@@ -141,6 +141,28 @@ fn diagnostic_lines_include_previous_chunks_and_multiline_strings() {
     assert_eq!(lex("\"one\ntwo\\f", "previous\n").err().unwrap().line, 3);
 }
 
+#[test]
+fn lexer_accepts_signed_integer_boundaries() {
+    let cases = [
+        (i128::MIN.to_string(), i128::MIN),
+        (i128::MAX.to_string(), i128::MAX),
+        ("-0x80000000000000000000000000000000".into(), i128::MIN),
+        ("0x7fffffffffffffffffffffffffffffff".into(), i128::MAX),
+    ];
+    for (src, expected) in cases {
+        let lexed = lex(&src, "").unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(lexed.integers, [expected], "{src}");
+    }
+    for src in [
+        "170141183460469231731687303715884105728",
+        "-170141183460469231731687303715884105729",
+        "0x80000000000000000000000000000000",
+        "-0x80000000000000000000000000000001",
+    ] {
+        assert!(lex(src, "").is_err(), "{src}");
+    }
+}
+
 // A serialized module contains many mangled symbols. Classify each byte
 // of a word with one lookup, including the non-ASCII bytes allowed in symbols.
 const IDENT: u8 = 1;
@@ -241,6 +263,7 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                 i += 3;
             }
             b'0'..=b'9' | b'-' | b'+' if c != b'+' || b.get(i + 1).is_some_and(|d| d.is_ascii_digit()) => {
+                let start = i;
                 let neg = c == b'-';
                 if c == b'-' || c == b'+' {
                     i += 1;
@@ -252,7 +275,16 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                     while i < b.len() && b[i].is_ascii_hexdigit() {
                         i += 1
                     }
-                    i128::from_str_radix(&src[hs..i], 16).map_err(|e| err(i, e.to_string()))?
+                    let magnitude = u128::from_str_radix(&src[hs..i], 16).map_err(|e| err(i, e.to_string()))?;
+                    let limit = if neg { i128::MIN.unsigned_abs() } else { i128::MAX as u128 };
+                    if magnitude > limit {
+                        return Err(err(i, "number too large to fit in target type".into()));
+                    }
+                    if neg {
+                        if magnitude == limit { i128::MIN } else { -(magnitude as i128) }
+                    } else {
+                        magnitude as i128
+                    }
                 } else {
                     while i < b.len() && b[i].is_ascii_digit() {
                         i += 1
@@ -260,10 +292,10 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                     if st == i {
                         return Err(err(i, "expected number".into()));
                     }
-                    src[st..i].parse::<i128>().map_err(|e| err(i, e.to_string()))?
+                    src[start..i].parse::<i128>().map_err(|e| err(i, e.to_string()))?
                 };
                 toks.push(Tok::Int(integers.len()));
-                integers.push(if neg { -v } else { v });
+                integers.push(v);
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let st = i;
@@ -461,6 +493,8 @@ impl<'a> P<'a> {
             sig.call_conv = CallConv::Cold;
         } else if self.eat_ident("sysv64") {
             sig.call_conv = CallConv::SysV64;
+        } else if self.eat_ident("win64cc") {
+            sig.call_conv = CallConv::Win64;
         }
         Ok(sig)
     }
@@ -476,7 +510,7 @@ impl<'a> P<'a> {
             } else if self.eat_ident("aggregate") {
                 let members = self.int()?;
                 let stride = self.int()?;
-                if !(1..=4).contains(&members) || !matches!(stride, 4 | 8 | 16) {
+                if !(1..=4).contains(&members) || !matches!(stride, 2 | 4 | 8 | 16) {
                     return self.err("invalid aggregate parameter layout");
                 }
                 p.purpose = ArgPurpose::Aggregate { members: members as u8, stride: stride as u8 };
@@ -512,6 +546,27 @@ impl<'a> P<'a> {
                 d.nounwind = true
             } else if self.eat_ident("dropglue") {
                 d.drop_glue = true
+            } else if self.eat_ident("target_features") {
+                let raw = self.string()?;
+                let feats: Vec<String> = raw
+                    .split(',')
+                    .map(|f| f.trim())
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if feats.is_empty() {
+                    return self.err("target_features requires at least one feature name");
+                }
+                if feats.iter().any(|f| !crate::TargetFeatures::is_valid_name(f)) {
+                    return self.err("invalid target feature name");
+                }
+                d.target_features = crate::TargetFeatures::new(feats);
+            } else if self.eat_ident("align") {
+                let align = self.alignment()?;
+                if align > (1 << 29) {
+                    return self.err("function alignment exceeds 2^29");
+                }
+                d.align = align;
             } else if self.eat_ident("wasmimport") {
                 d.wasm_import = Some(Box::new(crate::WasmImport { module: self.string()?, name: self.string()? }));
             } else {
@@ -522,7 +577,6 @@ impl<'a> P<'a> {
     }
 }
 
-/// Parses a module.
 /// Parses the text of one function, as `print::write_function` prints it,
 /// whose symbols `decls` declares (the function itself among them).
 pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseError> {
@@ -540,6 +594,7 @@ pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseE
     parse_body(&mut p, decls, &decls.funcs[id.index()])
 }
 
+/// Parses a module.
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     let threads = crate::threads::limit().min(8);
     let chunks = lex_chunks(src, 1 << 20, threads)?;
@@ -547,6 +602,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     // Pass 1: declare all symbols, remember function body positions.
     let mut bodies: Vec<(FuncId, usize, usize)> = Vec::new();
     let mut datas: Vec<(DataId, usize, usize)> = Vec::new();
+    let mut data_aliases: Vec<(String, Linkage, String)> = Vec::new();
     let mut personality: Option<String> = None;
     let mut dfuncs: Vec<(String, DebugFunc)> = Vec::new();
     for (ci, chunk) in chunks.iter().enumerate() {
@@ -561,10 +617,16 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             let kw = chunk.word(at, len);
             match kw {
                 "ptr32" => m.decls.ptr_32 = true,
-                "wasm_simd" => m.decls.wasm_simd = true,
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
+                "commute_float_nans" => m.decls.commute_float_nans = true,
+                "home" => {
+                    while !p.at_eol() {
+                        m.decls.home.push(p.integer("home module")?);
+                    }
+                }
+                "whole_program" => m.decls.whole_program = true,
                 "personality" => personality = Some(p.sym()?.to_string()),
                 "debug" => {
                     let (producer, name, comp_dir) = (p.string()?, p.string()?, p.string()?);
@@ -607,6 +669,18 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                         p.pos += 1
                     }
                 }
+                "data_alias" => {
+                    let name = p.sym()?.to_string();
+                    let linkage_s = p.ident()?;
+                    let linkage = Linkage::from_name(linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
+                    let target = p.sym()?.to_string();
+                    if !p.at_eol() {
+                        return p.err("unexpected token after data_alias");
+                    }
+                    data_aliases.push((name, linkage, target));
+                }
+                // `wasm_simd` and the other wasm feature keywords.
+                _ if let Some(feature) = crate::WasmFeatures::from_keyword(kw) => m.decls.wasm_features.insert(feature),
                 _ => return p.err(format!("unknown top-level item {kw}")),
             }
         }
@@ -623,6 +697,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         m.decls.debug = Some(dbg);
     }
     // Pass 2: data contents.
+    // A `zero` initializer is the one length the text claims without
+    // carrying its bytes: bound what the module can allocate for it, as the
+    // wire decoder bounds its own allocations.
+    let mut zero_fill_budget = crate::wire::MAX_DECODE_BYTES;
     for (id, ci, pos) in datas {
         let mut p = P { lexed: &chunks[ci], pos };
         p.expect_ident("align")?;
@@ -630,6 +708,13 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let zeroed = m.decls.data(id).kind == DataKind::Zeroed;
         let (bytes, mut relocs) = if p.eat_ident("zero") {
             let size: usize = p.integer("zero-fill size")?;
+            if size > zero_fill_budget {
+                return p.err(format!(
+                    "zero-filled data exceeds the {}-byte module decode budget",
+                    crate::wire::MAX_DECODE_BYTES
+                ));
+            }
+            zero_fill_budget -= size;
             let mut bytes = Vec::new();
             if bytes.try_reserve_exact(size).is_err() { return p.err("zero-fill size too large"); }
             bytes.resize(size, 0);
@@ -650,15 +735,30 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             if zeroed || bytes.len().saturating_sub(offset as usize) < m.decls.ptr_bytes() as usize {
                 return p.err("relocation has no initialized pointer-sized slot");
             }
-            let name = p.sym()?;
-            let target = lookup_sym(&m, name).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)?;
+            let target = symbol_ref(&mut p, &m.decls)?;
             let addend = p.offset()?;
             relocs.push(DataReloc { offset, target, addend });
+        }
+        if p.eat_ident("used") {
+            m.decls.datas[id.index()].used = true;
+        }
+        if p.eat_ident("compiler_used") {
+            m.decls.datas[id.index()].compiler_used = true;
+        }
+        if p.eat_ident("section") {
+            let s = p.string()?;
+            m.decls.datas[id.index()].section = Some(s);
         }
         if !p.at_eol() {
             return p.err("unexpected token after data contents");
         }
         m.decls.define_data(id, align, bytes, relocs);
+    }
+    for (name, linkage, target) in data_aliases {
+        let Some(target_id) = m.decls.data_by_name(&target) else {
+            return Err(ParseError { line: 0, msg: format!("unknown data alias target @{target}") });
+        };
+        m.decls.add_data_alias(&name, target_id, linkage);
     }
     // Pass 3: function bodies.
     let parse_one = |&(id, ci, pos): &(FuncId, usize, usize)| {
@@ -684,11 +784,37 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     Ok(m)
 }
 
-fn lookup_sym(m: &Module, name: &str) -> Option<Symbol> {
-    if let Some(f) = m.decls.func_by_name(name) {
+/// Parses a symbol reference: `@name`, or `data @name` / `func @name` when
+/// a function and a data object share the name. Functions and data have
+/// separate name spaces (a merged whole program can hold both), so the bare
+/// form keeps meaning the function, and the printer writes the kind when
+/// that would be wrong.
+fn symbol_ref(p: &mut P<'_>, decls: &ModuleDecls) -> R<Symbol> {
+    enum Kind {
+        Func,
+        Data,
+    }
+    let kind = if p.eat_ident("data") {
+        Some(Kind::Data)
+    } else if p.eat_ident("func") {
+        Some(Kind::Func)
+    } else {
+        None
+    };
+    let name = p.sym()?;
+    let found = match kind {
+        Some(Kind::Data) => decls.data_by_name(name).map(Symbol::Data),
+        Some(Kind::Func) => decls.func_by_name(name).map(Symbol::Func),
+        None => lookup_sym(decls, name),
+    };
+    found.map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
+}
+
+fn lookup_sym(decls: &ModuleDecls, name: &str) -> Option<Symbol> {
+    if let Some(f) = decls.func_by_name(name) {
         return Some(Symbol::Func(f));
     }
-    m.decls.data_by_name(name).map(Symbol::Data)
+    decls.data_by_name(name).map(Symbol::Data)
 }
 
 /// The names of a body (slices of the source).
@@ -819,8 +945,20 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             if f.opt_cap > 3 { return p.err("invalid optimization level"); }
             continue;
         }
+        if first == "opt_size" && cur.is_none() {
+            let mode = p.ident()?;
+            let Some(mode) = crate::OptSize::from_name(mode) else {
+                return p.err(format!("unknown size optimization mode `{mode}` (none, s, z)"));
+            };
+            f.opt_size = mode;
+            continue;
+        }
         if first == "pre_opt" && cur.is_none() {
             f.pre_opt = true;
+            f.heap_promoted = p.integer("promoted size")?;
+            continue;
+        }
+        if first == "heap_promoted" && cur.is_none() {
             f.heap_promoted = p.integer("promoted size")?;
             continue;
         }
@@ -861,6 +999,11 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
                     let vn = p.ident()?;
                     p.expect_punct(':')?;
                     let ty = p.ty()?;
+                    // A block parameter's index is a u16: `append_block_param`
+                    // panics past it, and text is untrusted input.
+                    if f.block_params(b).len() > u16::MAX as usize {
+                        return p.err("block has more parameters than the u16 index range");
+                    }
                     let v = f.append_block_param(b, ty);
                     cx.define(&mut f, vn, v).or_else(|e| p.err(e))?;
                     if p.eat_punct(')') {
@@ -938,6 +1081,7 @@ fn fix_inferred_types(f: &mut Function) {
             let want = match f.insts[i] {
                 InstData::Binary { args, .. } | InstData::Overflow { args, .. } => f.value_type(args[0]),
                 InstData::Select { args, .. } => f.value_type(args[0]),
+                InstData::VSelect { args } => f.value_type(args[0]),
                 _ => continue,
             };
             let r = f.first_result(inst);
@@ -991,27 +1135,22 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
         let s = p.ident()?;
         AtomicOrdering::ALL.iter().copied().find(|o| o.name() == s).map_or_else(|| p.err("bad ordering"), Ok)
     };
-    let symref = |p: &mut P<'_>| -> R<Symbol> {
-        let name = p.sym()?;
-        if let Some(fid) = decls.func_by_name(name) {
-            return Ok(Symbol::Func(fid));
-        }
-        decls.data_by_name(name).map(Symbol::Data).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
-    };
+    let symref = |p: &mut P<'_>| -> R<Symbol> { symbol_ref(p, decls) };
 
     if let Some(shape) = suffix.and_then(VecShape::from_name) {
         let lane_u8 = |p: &mut P<'_>| -> R<u8> {
             let l = p.int()?;
             if !(0..i128::from(shape.lanes())).contains(&l) { p.err("lane index out of range") } else { Ok(l as u8) }
         };
+        let vty = shape.vec_type();
         let inst = match base {
             "splat" => {
                 let arg = val!();
-                f.make_inst(InstData::Splat { shape, arg }, &[Type::V128])
+                f.make_inst(InstData::Splat { shape, arg }, &[vty])
             }
             "vbitmask" => {
                 let arg = val!();
-                f.make_inst(InstData::VBitmask { shape, arg }, &[Type::I32])
+                f.make_inst(InstData::VBitmask { shape, arg }, &[shape.bitmask_ty()])
             }
             "extractlane" => {
                 let arg = val!();
@@ -1025,7 +1164,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                 let b = val!();
                 comma!();
                 let lane = lane_u8(p)?;
-                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[Type::V128])
+                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[vty])
             }
             "vicmp" | "vfcmp" => {
                 let s = p.ident()?;
@@ -1039,7 +1178,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                     let cc = FloatCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad floatcc"), Ok)?;
                     InstData::VFcmp { cc, shape, args: [a, b] }
                 };
-                f.make_inst(data, &[Type::V128])
+                f.make_inst(data, &[vty])
             }
             _ => {
                 if let Some(&op) = base.strip_prefix("vreduce_").and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
@@ -1047,12 +1186,12 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                     f.make_inst(InstData::VReduce { op, shape, arg }, &[shape.lane_ty()])
                 } else if let Some(&op) = base.strip_prefix('v').and_then(|n| UnaryOp::ALL.iter().find(|o| o.name() == n)) {
                     let arg = val!();
-                    f.make_inst(InstData::VUnary { op, shape, arg }, &[Type::V128])
+                    f.make_inst(InstData::VUnary { op, shape, arg }, &[vty])
                 } else if let Some(&op) = base.strip_prefix('v').and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
                     let a = val!();
                     comma!();
                     let b = val!();
-                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[Type::V128])
+                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[vty])
                 } else {
                     return p.err(format!("unknown vector instruction {opname}"));
                 }
@@ -1073,7 +1212,26 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let a = val!();
             comma!();
             let b = val!();
-            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[Type::V128]));
+            let ty = f.value_type(m);
+            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[ty]));
+        }
+        "vconcat" => {
+            let lo = val!();
+            comma!();
+            let hi = val!();
+            // A badly typed operand is left to the verifier.
+            let ty = f.value_type(lo).double_vector().unwrap_or(Type::V256);
+            return Ok(f.make_inst(InstData::VConcat { args: [lo, hi] }, &[ty]));
+        }
+        "vhalf" => {
+            let hi = match suffix {
+                Some("lo") => false,
+                Some("hi") => true,
+                _ => return p.err(format!("{opname}: expected vhalf.lo or vhalf.hi")),
+            };
+            let arg = val!();
+            let ty = f.value_type(arg).half_vector().unwrap_or(Type::V128);
+            return Ok(f.make_inst(InstData::VHalf { hi, arg }, &[ty]));
         }
         "shuffle" => {
             let a = val!();
@@ -1100,7 +1258,12 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
     let inst = match base {
         "iconst" => {
             let ty = suffix_ty(p)?;
-            let v = p.int()? as i64;
+            let v = p.int()?;
+            // Wider than 64 bits the immediate is sign-extended, so it must fit an i64.
+            if i64::try_from(v).is_err() && (ty.bits() > 64 || u64::try_from(v).is_err()) {
+                return p.err("iconst immediate out of range");
+            }
+            let v = v as i64;
             let imm = if ty.bits() < 64 { (v as u64 & ty.mask()) as i64 } else { v };
             f.make_inst(InstData::Iconst { ty, imm }, &[ty])
         }
@@ -1158,6 +1321,15 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             }
             let offset = p.offset()?;
             f.make_inst(InstData::StackAddr { slot: StackSlot::new(slot), offset }, &[f.ptr_ty()])
+        }
+        "lifetime_start" | "lifetime_end" => {
+            let s = p.ident()?;
+            let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;
+            if slot >= f.slots.len() {
+                return p.err("undefined stack slot");
+            }
+            let kind = if opname == "lifetime_start" { LifetimeKind::Start } else { LifetimeKind::End };
+            f.make_inst(InstData::Lifetime { kind, slot: StackSlot::new(slot) }, &[])
         }
         "symbol_addr" => {
             let sym = symref(p)?;
@@ -1371,7 +1543,7 @@ mod metadata_tests {
             "data @x local bss align 3 zero 1", "decl @f(i64, ... i64, ...) import"] {
             assert!(parse_module(decl).is_err(), "{decl}");
         }
-        for item in ["ro_args 0", "deref_args 0 8 1", "noalias_args -1", "pre_opt 4294967296", "opt_cap 256",
+        for item in ["ro_args 0", "deref_args 0 8 1", "noalias_args -1", "pre_opt 4294967296", "opt_cap 256", "opt_size bogus",
             "ss0 = slot -1 align 8", "ss3 = slot 8 align 8", "sig2 = (i64)", "loc -1", "trap 65536",
             "v1 = load.i8 v0+4294967296", "v1 = extractlane.i8x16 v0, 4294967296"] {
             let src = format!("func @f(i64) export {{\n{item}\nblock0(v0: i64):\n  return\n}}\n");
@@ -1380,6 +1552,44 @@ mod metadata_tests {
             } else { src };
             assert!(parse_module(&src).is_err(), "{item}");
         }
+    }
+
+    #[test]
+    fn iconst_immediates_must_fit_their_type() {
+        let parse = |c: &str| parse_module(&format!("func @f() export {{\nblock0:\n  v0 = {c}\n  return\n}}\n"));
+        for c in ["iconst.i128 18446744073709551615", "iconst.i128 0x10000000000000000", "iconst.i64 18446744073709551616"] {
+            assert!(parse(c).is_err(), "{c}");
+        }
+        for c in ["iconst.i128 -1", "iconst.i64 0x8000000000000000", "iconst.i64 -9223372036854775808"] {
+            assert!(parse(c).is_ok(), "{c}");
+        }
+    }
+
+    #[test]
+    fn zero_filled_data_is_bounded_by_the_module_decode_budget() {
+        // A tiny text module must not allocate a multi-gigabyte buffer from
+        // the length a `zero` initializer claims.
+        let over = crate::wire::MAX_DECODE_BYTES + 1;
+        let err = parse_module(&format!("data @x local bss align 1 zero {over}")).unwrap_err();
+        assert!(err.msg.contains("decode budget"), "{err}");
+        // The budget is per module, shared by all its zero-filled data.
+        let half = crate::wire::MAX_DECODE_BYTES / 2 + 1;
+        let src = format!("data @a local bss align 1 zero {half}\ndata @b local bss align 1 zero {half}\n");
+        assert!(parse_module(&src).is_err());
+    }
+
+    #[test]
+    fn a_block_with_more_parameters_than_u16_indices_is_a_parse_error() {
+        // `append_block_param` panics past the u16 parameter index range: a
+        // text module must fail with a parse error before it gets there.
+        let params = |n: usize| (0..n).map(|i| format!("v{i}: i64, ")).collect::<String>();
+        let parse = |n: usize| {
+            parse_module(&format!("func @f() export {{\nblock0({}last: i64):\n  return\n}}\n", params(n)))
+        };
+        // The last representable parameter index is u16::MAX.
+        assert!(parse(u16::MAX as usize).is_ok());
+        let err = parse(u16::MAX as usize + 1).unwrap_err();
+        assert_eq!(err.msg, "block has more parameters than the u16 index range");
     }
 }
 

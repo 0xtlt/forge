@@ -37,14 +37,17 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   operands; `madd/msub`; `bic/orn/eon`; addressing modes `[x, #imm]`
   (scaled/unscaled/large), `[x, x, lsl #n]` (also when the shift is shared),
   `[x, w, sxtw|uxtw]`, stack slots `[sp, #off]`; extending loads
-  (`ldrsb`, `ldrh`, ...); `mul` by power of two → `lsl`.
+  (`ldrsb`, `ldrh`, ...); `mul` by power of two → `lsl`. A `uext`/`sext` of
+  a constant is a constant for all of these (unoptimized code widens every
+  constant shift and rotate amount: `rotl x, uext(13)` is `ror x, x, #51`).
 * Constants: `movz/movn/movk` minimal sequences or `orr #bitmask`; floats via
   `movi d, #0`, `fmov #imm8`, one `mov` + `fmov`, else an `ldr s|d` from the
   function's literal pool (also when rematerialized under pressure). Single-instruction constants are
   rematerialized at each use **in their defining block**; uses in other blocks
   share the definition (so constants hoisted out of loops stay hoisted).
-* Switch: dense (≥4 cases, range ≤ 3·cases) → bounds check + inline relative
-  jump table (`adr/ldrsw/add/br`); otherwise a binary/linear compare tree.
+* Switch: dense (≥4 merged ranges, key span < 3·retained cases and < 65,536)
+  → bounds check + inline relative jump table (`adr/ldrsw/add/br`); otherwise a
+  binary/linear compare tree.
 * Critical edges and edges with block arguments out of multi-successor
   blocks get **edge blocks**; empty ones are threaded away at emission.
 * Loop rotation by placement: a small loop-header test block is placed after
@@ -56,13 +59,24 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   sunk to the jump (so `i + 1` and `i` can share a register).
 * Machine DCE removes constant materializations whose uses all folded into
   immediates in later blocks.
-* Load/store pairing (`pair_accesses`, after lowering): 8-byte (x, d) and
-  16-byte (q) loads/stores off one base at adjacent offsets become
-  `ldp`/`stp` (a load moves up past instructions that write no memory, a
+* Load/store pairing (`pair_accesses`, after lowering): 4-byte (w, s),
+  8-byte (x, d) and 16-byte (q) loads/stores off one base at adjacent offsets
+  become `ldp`/`stp` (a load moves up past instructions that write no memory, a
   store down past instructions that touch none, within 12 instructions);
-  offsets outside the scaled 7-bit range fall back to two accesses.
-* MemOp: inline `ldp/stp` + overlapping tail for constant lengths ≤ 128
-  (memcpy/memset) or ≤ 16 (memmove); otherwise calls `memcpy/memmove/memset`.
+  offsets outside the scaled 7-bit range fall back to two accesses. Loads
+  that would read a store in flight stay single (`Forwarding`): Apple cores
+  forward a store to a load of the same address and size, but an `ldp` that
+  reads part of its bytes from one store waits for it (an M4 Pro runs
+  `str x, [p, #8]; ldp x, x, [p]` about 1.5 times slower than the same
+  with two `ldr`). A load pair is not made when a store of the 16 live
+  instructions before it writes part of its bytes (an `stp` of exactly
+  them is fine); the scan stops at calls and other barriers and follows
+  unconditional jumps back (unoptimized code reloads what it has just
+  stored, across blocks). `FORGE_NO_FORWARD_AWARE_PAIRING=1` pairs them
+  all.
+* MemOp: inline `ldp/stp` + overlapping tail for constant lengths up to 384
+  bytes (`memcpy`), 192 bytes (`memset`), or 16 bytes (`memmove`); otherwise
+  calls `memcpy/memmove/memset`.
 * Atomics (LSE): `ldadd/ldclr/ldeor/ldset/ldsmax/ldsmin/ldumax/ldumin/swp`
   with `a/l/al` suffixes, `cas` via x16, `nand` via a CAS loop, `ldar/stlr`,
   `dmb ish` / `dmb ishld`.
@@ -72,6 +86,14 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     for `acc ± x*y` (8-32-bit lanes); i64x2 `imul` is scalarized (2 `mul`),
     i64x2 min/max are `cmgt/cmhi` + `bsl`; `select(x cc y, x, y)` becomes
     `smin/smax/umin/umax`.
+  * long ops: a multiply whose operands are lanes half as wide, both zero-
+    or both sign-extended (a shuffle with zero, a shift pair, a constant
+    that fits; what `vmull`/`vmlal` become), is `umull/smull` (`2` for the
+    high halves), `umlal/smlal` under an add; `band(t, low) + ushr(t, w)`
+    and `sshr(ishl(t, w), w) + sshr(t, w)`, the widening add of the lanes
+    of `t` in pairs, are `uaddlp/saddlp`, `uadalp/sadalp` onto an
+    accumulator, and `udot/sdot` by ones for bytes summed into 32-bit lanes
+    where the target has DotProd (Apple Silicon; `FORGE_AARCH64_DOTPROD=0/1`).
   * shifts: constant splat amounts → `shl/ushr/sshr #imm` (modulo the lane
     width, 0 = move); other constants → `ushl/sshl` by a (negated) constant;
     variable → `and` with lanes-1, `neg` for right shifts, `ushl/sshl`.
@@ -88,11 +110,17 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     (lane 0), float lane 0 is a register alias (`VecLane0`, free when
     coalesced), other float lanes `mov s|d, v.T[i]`; a single-use vector
     load becomes a scalar load. insertlane: `ins` from a GPR or straight
-    from another vector's lane (`mov v.T[i], w.T[j]`).
+    from another vector's lane (`mov v.T[i], v.T[j]`).
   * shuffles: identity (move), dup lane, zip1/2, uzp1/2, trn1/2 (either
     operand order), ext, rev16/32/64, one-lane `ins`, else `tbl` (single
     source, or a zero-vector operand via out-of-range indices) or
     `tbl` + `tbx` (two sources, no consecutive-register constraint).
+  * pairwise ops: a lane-wise op of the even and the odd lanes of `x:y`
+    (two single-use shuffles, also of one vector with itself in the
+    single-source form the shuffle canonicalization leaves; the odd lanes
+    first for integers) is `addp`, `umaxp/uminp/smaxp/sminp` (8-32-bit
+    lanes) or `faddp` (f32x4/f64x2) of `x, y`: what `vpaddq`/`vpmaxq`
+    become (`umaxp v, v, v` reduces a 64-byte block in `memchr`).
   * reductions: `addv` / `addp d`, `s|u min|max v` (i64x2: scalar `cmp` +
     `csel`), f64x2 `faddp/fminnmp/fmaxnmp d`, f32x4 `fadd` strictly ordered
     (`faddp s` + 2 × `mov s, v.s[i]; fadd`), f32x4 min/max `fminnmv/
@@ -126,8 +154,12 @@ extended-register `cmp` form), division/remainder, right shifts and rotates,
 selectors, narrow overflow ops, call arguments / returns with `ArgExt`
 (Darwin: extended to 32 bits by the caller). `trunc` is free (register
 alias). Values known to be zero-extended (narrow loads, compare results,
-`uext`, masked `and`, constants, atomics) skip the extension. 32-bit
-operations use W registers.
+`uext`, masked `and`, constants, atomics, 32-bit shifts and rotates but by
+a multiple of 32) skip the extension. 32-bit operations use W registers,
+but for an `add`/`sub` of 32 bits of a word, `trunc.i32(ushr.i64 w, k)`
+(the high half of a pair of `u32` packed in a `u64`): the `x` form
+`add x, x, w, lsr #k`, whose low half is the result, and which is not
+known to be zero-extended.
 
 ### ABI (`abi.rs`; Apple arm64 below, the other platforms in the table further down)
 
@@ -227,16 +259,24 @@ whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
 
 ## Unsupported / known gaps
 
-* i128: multiply-with-overflow, `smulhi/umulhi`, atomics and variadic i128
-  arguments are rejected with `CodegenError::Unsupported`.
+* i128: atomics and anonymous variadic i128 arguments are rejected with
+  `CodegenError::Unsupported` (a fixed `i128` parameter of a variadic call is
+  an ordinary `i128` argument). Checked multiplication and signed/unsigned
+  high multiplication (`smulhi`/`umulhi`) are legalized to 64-bit operations
+  before instruction selection.
 * Atomic operations on floats and v128; scalar `select` on v128 (the IR
-  verifier rejects it); variadic v128 arguments.
-* No `fmla` (the IR has no fused multiply-add), no by-element (`v.s[i]`)
-  operand forms, no `ld1`/`st1` lane loads/stores, no `tbl2`.
+  verifier rejects it); variadic v128 arguments on Windows ARM64 (its
+  variadic home area saves only x0-x7; Darwin and AAPCS64 pass them like
+  named ones).
+* No `fmla` (the IR has no fused multiply-add). Scalar and vector `fmul`
+  support a `.d[i]` multiplier; other by-element forms, `ld1`/`st1` lane
+  loads/stores, and `tbl2` are unsupported.
 * A 128-bit parallel-move cycle costs a `str q`/`ldr q` pair through the
   stack (no free-register or `eor`-swap cycle breaking).
-* Spill slots beyond ~32 KiB of spill area (error), no spill-slot sharing.
-* No `ldp/stp` merging of 4-byte or narrower accesses, no `adrp+ldr`
+* Stack frames above 4 GiB are rejected. Same-width spill slots that do not
+  interfere share frame space; coloring is capped at 1,024 in-use cells and
+  a bounded liveness matrix, with only unused slots removed on fallback.
+* No `ldp/stp` merging of accesses narrower than 4 bytes, no `adrp+ldr`
   folding of global loads.
 * Very large functions with huge liveness (hundreds of values live across
   thousands of blocks) compile at ~0.6-1M IR insts/s instead of ~3M.

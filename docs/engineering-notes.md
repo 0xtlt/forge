@@ -57,9 +57,12 @@ see `crates/forge-opt/README.md`),
 caller hands a private stack slot is no longer made `noalias` and
 dereferenceable, see `crates/forge-opt/src/argfacts.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
-object writer), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
-in a few constants or symbol addresses no longer share one body taking them
-as arguments, see `merge_parameterized` in
+object writer, as with `-Z merge-functions=disabled`; unlike that option it
+also stops the merging of duplicate function bodies in the IR, see
+`crates/forge-opt/src/merge_funcs.rs`), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
+in a few constants, symbol addresses or callees no longer share one body
+taking them as arguments, see `merge_parameterized` and
+`merge_shared_callees_with_uses` in
 `crates/forge-opt/src/merge_funcs.rs`), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
 identical ones of other crates), `FORGE_NO_ALLOC_REDIRECT=1` (an executable's allocations go
@@ -211,7 +214,7 @@ forge doctor                      # is the installation sound?
 forge build --release             # in any Rust project, instead of cargo
 forge run / test / check / clippy / doc / install / bench ...
 forge store status                # size, units, space saved
-forge store gc [--older-than DAYS] [--max-size 5G] [--all]
+forge store gc [--older-than AGE] [--max-size 5G] [--all]
 forge store verify [--dry-run]    # rehash every file, quarantine what is damaged or tampered
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
@@ -258,9 +261,9 @@ shares the store with the others.
 
 
 `forge watch` (in place of cargo-watch) runs `forge check`, or each `-x CMD`
-in order, when a file of the workspace changes: FSEvents on macOS and
-inotify on Linux wake it up, so it uses no CPU while it waits, and it scans
-on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
+in order, when a file of the workspace changes: FSEvents on macOS, inotify
+on Linux and `ReadDirectoryChangesW` on Windows wake it up, so it uses no CPU
+while it waits, and it scans on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
 editors' temporary files and what the root `.gitignore` names are ignored,
 with `-i GLOB` for more and `-w PATH` to watch something else. An edit
 during a run stops it (SIGTERM to the whole process group) and starts over;
@@ -280,8 +283,8 @@ is cargo's runner.
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
 `--power auto|eco|max` (see "Power and CPU use"),
-`--host-macros` (opt-in: proc-macros and host libraries through Forge too,
-see below). Environment: `FORGE_STORE`
+`--no-host-macros` (proc-macros and host libraries with LLVM; by default
+Forge compiles them too on macOS and glibc Linux, see below). Environment: `FORGE_STORE`
 (store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
 of the plugin), `FORGE_POWER`, `FORGE_JOBS`, `FORGE_THREADS` (`1` turns the
 parallel frontend off), `FORGE_CODEGEN_THREADS`, `FORGE_NO_JOBSERVER_THREADS`, `FORGE_SCHEDULER=0`,
@@ -395,7 +398,7 @@ forge dist: demo 1.2.3 (profile release) -> /work/demo/dist
 * **Targets** are Rust triples or short names: `macos-arm64`, `macos-x64`,
   `linux-x64` and `linux-arm64` (musl; `-gnu` for glibc), `windows-x64`
   (`windows-msvc`), `windows-gnu`, `wasm` (`wasm32-unknown-unknown`), `wasi`
-  (`wasm32-wasip1`), `host`, `macos` / `linux` / `linux-musl` / `linux-gnu`
+  (`wasm32-wasip1`), `wasip2` (`wasm32-wasip2`), `host`, `macos` / `linux` / `linux-musl` / `linux-gnu`
   (the host's architecture) and `all-desktop` (`macos-arm64`, `macos-x64`,
   `linux-x64`, `linux-arm64`, `windows-x64`). A name rustc does not know is
   refused before anything is built.
@@ -406,7 +409,8 @@ forge dist: demo 1.2.3 (profile release) -> /work/demo/dist
 * **The package** is the current one, `--package`, or the only workspace
   member with a binary. Its name, version, binaries (`--bin` picks some) and
   its `README*` / `LICENSE*` / `COPYING*` files (the workspace's when it has
-  none) are found with `cargo metadata`.
+  none, and the `readme` / `license-file` the manifest names) are found with
+  `cargo metadata`.
 * **Artifacts**: `<name>-<version>-<triple>.tar.gz`, `.zip` for Windows, and
   the bare `<bin>-<version>-<triple>.wasm` for WebAssembly (`--format
   tar.gz|zip|none` decides otherwise). The binaries are copies stripped with
@@ -468,14 +472,20 @@ the machine a build uses:
 
 | mode | cargo's `-j` | `-Zthreads` | macOS quality of service |
 |---|---|---|---|
-| `auto` (default) on AC power | cores - 4, at least 1 | 2, 1 for units LLVM generates code for | default |
+| `auto` (default) on AC power (`build`/`test`, desktop or WSL) | cores − min(4, cores / 4) (all cores if ≤ 4) | 2, 1 for units LLVM generates code for | default |
+| `auto` (default) on AC power (`check`/`clippy`/`doc`, desktop or WSL) | every core | min(4, cores), 1 for units LLVM generates code for | default |
 | `auto` on battery, `eco` | half the performance cores, at least 1 | 1 | utility |
-| `max` | every core | 4 | default |
+| `max`, or `auto` in CI / headless Linux (incl. containers) on AC | every core | 4 | default |
 
-The power source is `pmset -g batt`'s, and AC where that cannot be asked
-(other systems, desktops). Utility quality of service is
-`/usr/sbin/taskpolicy -c utility`, when it exists: macOS keeps the compilers
-away from the performance cores' boost clocks. `forge run`, `test` and `bench`
+The power source is `pmset -g batt`'s on macOS, `/sys/class/power_supply` on
+Linux, `GetSystemPowerStatus` on Windows, and AC where that cannot be asked
+(other systems, desktops). The performance cores are the first performance
+level on macOS, `/sys/devices/cpu_core/cpus` on Linux, and on Windows the
+logical processors of the cores in the highest efficiency class
+(`GetLogicalProcessorInformationEx`); every core where all are alike. Headless Linux means Linux (including containers) without `DISPLAY` or
+`WAYLAND_DISPLAY`, outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`), while on AC
+power. Utility quality of service is `/usr/sbin/taskpolicy -c utility`, when it
+exists: macOS keeps the compilers away from the performance cores' boost clocks. `forge run`, `test` and `bench`
 only run the compilers that way, not your programs.
 
 * `-j` / `--jobs` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and
@@ -488,6 +498,21 @@ only run the compilers that way, not your programs.
 * `FORGE_THREADS=<n>` replaces the mode's `-Zthreads` for every unit.
 * `FORGE_VERBOSE=1` prints what was chosen.
 
+Build scripts, and crates whose root file's directory holds less than
+150 kB of `.rs` files, get one thread whatever the mode, unless
+`FORGE_THREADS` is set. The parallel frontend costs CPU on every unit it is
+on (about 10% with no second thread to run, half as much again with them)
+and only pays on a crate large enough to keep its threads busy. On six
+projects (cold and incremental dev, O1 and release builds, 4 threads, Ryzen
+7 PRO 8700GE) the rule saves up to 9% of the CPU (1-9% wherever a crate is
+small enough; `regex`, whose crates are all larger, is unchanged), an
+incremental build is up to 4% faster, and no build is slower. 300 kB also takes `proc-macro2`, which `syn`
+waits for: builds of `syn` get 3-6% slower. Other rules were slower too: one
+thread for the dependencies that depend on nothing makes `regex` 14-25%
+slower (`regex-syntax` is what it waits for), and holding the jobserver's
+tokens back while more than 4 units run costs 2-8% of wall time. The rule looks at the sources only, so a unit keeps its
+key in the store from build to build.
+
 `-Zthreads` is part of a unit's key in the store: rustc's outputs are
 equivalent whatever the number of threads, but not identical (64 of the 83
 artifacts of a release build of `forge-tool` differ between 1 and 4; none did
@@ -495,6 +520,29 @@ between 2 and 4, which nothing guarantees). So the
 first build of a crate on battery does not find the units stored on AC. A
 project that is already built is not compiled again when the power source
 changes; set `FORGE_THREADS` to share the store between modes.
+
+**Stable toolchains.** A stable rustc takes `-Zthreads` only with
+`RUSTC_BOOTSTRAP=1`. Forge sets that on the units its backend compiles, for
+`-Zcodegen-backend`, and on no other unit. So on stable, those units get the
+mode's threads, with the same 150 kB rule, and the units LLVM compiles
+(`--llvm`, fallbacks, the metadata-only units of `check`) keep one thread:
+`RUSTC_BOOTSTRAP=1` is never set for the parallel frontend alone.
+`RUSTC_BOOTSTRAP=-1` turns both options off. Before the first build with a
+stable `rustc` binary, the front-end compiles an empty library with
+`-Zthreads=2` and `RUSTC_BOOTSTRAP=1`, and keeps the answer in
+`$FORGE_HOME/cache` (`rustc-threads-*`): a `rustc` that fails or prints
+anything, such as one built without the parallel frontend, builds with one
+thread. A probe still running after 30 s counts as a no for that build and
+is asked again by the next one. Measured on `rustc 1.100.1`, cold builds
+with an empty store, with and without it, interleaved: on the Ryzen 7 PRO
+8700GE (headless, `max`, 4 threads; median of 5) dev and release builds took
+17-35% less wall time (realworld 19% / 17%, synbench 34% / 29%, `clap` 24% /
+20%, `tokio` 34% / 35%) for 10-34% more CPU, and the first dev build after an
+edit of `clap_builder` or `tokio` 33-40% less; later edits, and edits of
+small crates, are unchanged. On an M4 Pro (`auto` on AC, 2 threads; median of
+11) cold builds took 3-28% less wall time for 0-14% more CPU. No build failed,
+and no build of `serde`, `syn`, `tokio`, `clap`, `regex` or Forge itself with
+4 or 8 threads did either.
 
 **One budget for the machine.** Builds in several worktrees at once share
 the machine's slots, one per thread of work, instead of using every core
@@ -513,6 +561,18 @@ bounded by cargo alone. Extra threads need macOS, Linux or Android; elsewhere
 only the number of rustc processes is shared. Under an inherited jobserver
 (`make -j`) that is the case too: rustc's threads are the ones make has tokens
 for. `FORGE_SCHEDULER=0` turns all of it off.
+
+**Memory.** A rustc also waits for memory: the estimated peaks of the
+running jobs (each crate's last peak RSS) must fit in the RAM less a headroom
+of 15%. While less than the headroom is available, a job is admitted while it
+and the running ones, at their estimates, fit above a floor of 5%: the number
+of rustc falls with the memory left instead of dropping to one, and one runs
+below the floor. On macOS, the file cache counts as available, also the part
+a build keeps active. A job that memory holds back takes no CPU slot, and one
+that waited 3 s goes before the jobs that came after it. A build in which
+memory held a rustc back for a second or more ends with a note (not with
+`--quiet`). `FORGE_SCHEDULER_MEM=0` turns it off, `FORGE_MAX_MEMORY` sets the
+budget.
 
 **Threads inside rustc.** Under a pipe jobserver (the one of plain cargo
 with `-Zcodegen-backend`, of `FORGE_SCHEDULER=0`, or of `make -j`) the
@@ -557,12 +617,24 @@ no C file. This covers compiler calls that resolve `cc`, `c++`, `clang`,
   header, or one that appears, is a miss. The key also covers the compiler
   (and the SDK), the options and, with debug information, the working
   directory and the contents of every file read.
-* An object is shared between worktrees unless it contains a path of one of
-  them, such as debug information for a generated header.
+* For cached `-c` compilations, when the compiler supports `-ffile-prefix-map`
+  and the caller did not pass a prefix-map or coverage/profile flag, Forge
+  adds `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated headers
+  and sources under `target/` (such as `OUT_DIR`) produce worktree-independent
+  debug information and `__FILE__` expansions and are shared across worktrees.
+  Workspace C/C++ files are not remapped and keep their real paths; to step
+  into generated files under `target/` in a debugger, map `/forge-target` back
+  to `<target_dir>` (for example `settings set target.source-map /forge-target
+  <target_dir>` in `lldb` or `set substitute-path /forge-target <target_dir>`
+  in `gdb`).
+* An object that still contains a local worktree path (for example, a workspace
+  file with debug info, an explicit path macro, or a compiler without
+  `-ffile-prefix-map`) stays keyed to its own worktree.
 * Only `-c` of one source with `-o` is cached. Links, several sources,
-  options that read or write other files, dependency files without `-MF` and
-  `-MT`, and compilations that fail go to the compiler unchanged. Failures
-  are never stored.
+  sanitizers, coverage/profile flags, options that read or write other files,
+  dependency files without `-MF` and `-MT`, and compilations that fail go to
+  the compiler unchanged (with no `-ffile-prefix-map` added). Failures are
+  never stored.
 * The build's last line counts the objects (`C/C++: 312 objects reused, 0
   compiled`); `forge store status` shows the cache and `forge store gc` prunes
   it with the same limits as the store (`--max-size` applies to each).
@@ -771,21 +843,24 @@ one is not marked as a target directory): `forge install cargo-bloat` takes
 unless the profile says `"abort"`, and always unwinding for `test` and
 `bench`. The Forge backend compiles both (see "Unwinding" below). In a
 `panic = "abort"` build, the units cargo still compiles without
-`-C panic=abort` are host code (build scripts, proc-macro dependencies) and
-stay on LLVM.
+`-C panic=abort` are host code (build scripts, proc-macro dependencies):
+build scripts stay on LLVM, proc-macros and their dependencies are Forge's
+on macOS and glibc Linux hosts unless `--no-host-macros` (see "Proc-macros
+and host libraries with Forge" below).
 
 **When LLVM is used instead**, with a one-line reason: `--llvm`,
-a toolchain that is not nightly, an unsupported target, or a missing plugin
+an unsupported target, or a missing plugin
 (or one built for another rustc). When that is the installation's fault
-(the plugin is missing or another rustc's, or no nightly was found), the
+(the plugin is missing or another rustc's, or no compatible toolchain was found), the
 line is a `forge: warning:` that points to `forge doctor`, printed even with
 `--quiet`, and the frontend gets one thread (`-Zthreads=1`) unless
 `FORGE_THREADS` is set: a build nobody meant for LLVM does not burn the CPU
 time of the parallel frontend too. The wrapper accepts the targets listed in
 [Cross-compilation](cross-compilation.md) (the x64 Windows ones with
 `FORGE_EXPERIMENTAL_WINDOWS=1`). Per
-crate: proc-macros, build scripts and their dependencies (they run inside
-the compiler and unwind), and any crate the backend cannot compile yet
+crate: build scripts (they run inside the compiler and unwind), proc-macros
+and their dependencies with `--no-host-macros` or on other hosts than macOS
+and glibc Linux, and any crate the backend cannot compile yet
 (today: e.g. `portable-atomic`, whose 128-bit atomics are inline assembly
 with loops). In that case
 the first attempt fails, `forge` records it in the store and runs cargo
@@ -799,23 +874,31 @@ that crate and continuing the build``. (`FORGE_TEST_PANIC=<crate>` makes
 the plugin panic in a crate, for the test of this in
 `tests/run_forge_cargo.sh`.)
 
-**Proc-macros and host libraries with Forge (`--host-macros`, opt-in).**
-`forge build --host-macros` (or `FORGE_HOST_MACROS=1`) also gives the Forge
-backend the proc-macros and the libraries of the host side: what a
-proc-macro or a build script links (`proc-macro2`, `quote`, `syn`, ...).
-Build scripts themselves stay on LLVM. Only on an Apple Arm64 or a glibc
-Linux (Arm64, x86-64) host with the
-plugin in use (`build`, `run`, `test`...; not `check`, not `--llvm`). Host
-code has no `--target`: it is code for the machine that builds whatever the
-build's target, and a cross build compiles the very units of a native one.
-Without the option nothing changes: the same command lines, store keys and
-cargo fingerprints as before, and no extra file is read or written.
+**Proc-macros and host libraries with Forge (on by default, `--no-host-macros`).**
+`forge build` also gives the Forge backend the proc-macros and the
+libraries of the host side: what a proc-macro or a build script links
+(`proc-macro2`, `quote`, `syn`, ...). Build scripts themselves stay on
+LLVM. Only on a macOS or a glibc Linux (Arm64, x86-64) host with the plugin
+in use (`build`, `run`, `test`...; not `--llvm`); elsewhere nothing changes
+and nothing is said. `--no-host-macros` (or `FORGE_HOST_MACROS=0`, `false`,
+`no`, `off`) turns it off, `--host-macros` (or any other non-empty value of
+the variable) on: the last flag wins, and a flag wins over the variable.
+Host code has no `--target`: it is code for the machine that builds
+whatever the build's target, and a cross build compiles the very units of a
+native one. With the option off, the command lines, store keys and cargo
+fingerprints are those of LLVM-compiled host code, and no extra file is
+read or written.
 
 The option is in cargo's fingerprints and in the keys of the units it
-routes, and nowhere else: turning it on or off compiles the host code again
-(or takes it from the store, which keeps both) with what depends on it, and
-the target code that uses no proc-macro is the same unit either way. The
-program is the same file with and without it (checked on the two below).
+routes, and nowhere else: turning it on or off compiles again the host code
+a Forge build compiled (or takes it from the store, which keeps both) with
+what depends on it, and the target code that uses no proc-macro is the same
+unit either way. The program is the same file with and without it (checked
+on the two below). Host code plain cargo compiled (rust-analyzer's `cargo
+check`, a `cargo build`) is LLVM's, and a Forge build keeps it as long as
+it is up to date, with the option on or off: compiling it again with Forge
+would only have the next `cargo check` compile it again with LLVM, and so
+on (see "Plain cargo in the same target directory" below).
 
 Cold `forge build --release -j4` on an M4 Pro, minimum of 6 interleaved
 runs, wall / CPU: realworld (serde's derive) 2.41 s / 10.30 s without,
@@ -824,14 +907,15 @@ thiserror, strum, tokio, async-trait, derive_more, tracing, paste) 4.14 s /
 17.4 s without, 3.77 s / 15.8 s with. Builds from the store and no-op
 builds are the same either way.
 
-It is opt-in because a proc-macro does not fail where it is compiled: rustc
-loads it and runs it while compiling another crate. What `forge` does then:
+A proc-macro does not fail where it is compiled: rustc loads it and runs it
+while compiling another crate. What `forge` does then:
 
 | what happens | what `forge` does |
 |---|---|
 | the plugin cannot compile the proc-macro or a host library | as for any crate: LLVM for that crate, one warning line |
 | rustc cannot load the proc-macro (`can't find crate`, `invalid metadata files` for a file that is there), or the proc-macro does not link | LLVM for that proc-macro and for the host libraries Forge compiled for it; cargo runs again |
-| rustc crashes (a signal, an ICE) before macro expansion is over, with such proc-macros to load | rustc runs once more; if it compiles, a note and nothing else; if it crashes again, LLVM for the proc-macros its backtrace names, or for all it could load, and cargo runs again |
+| rustc crashes (a crash signal of this host, an ICE) before macro expansion is over, with such proc-macros to load | rustc runs once more; if it compiles, a note and nothing else; if it crashes again, LLVM for the proc-macros its backtrace names, or for all it could load, and cargo runs again |
+| the backend fails on target code (it panics, or does not support something yet), and none of the above | as without the option: LLVM compiles that crate within the same cargo run |
 | the proc-macro panics, or expands to code that does not compile | nothing: rustc's diagnostics as they are (an LLVM-compiled macro says the same of the same input); when the build fails on a macro's panic, one `forge: note:` names the option |
 
 A fallback is a suspicion until the next attempt on the crate that failed.
@@ -844,9 +928,10 @@ compiled with LLVM``. If it fails the same way, Forge was not to blame: the
 markers are removed, a note says so, and rustc's failure is the build's.
 What nothing detects is a proc-macro that quietly expands to other tokens.
 Doc tests are compiled by rustdoc, outside all of this: a proc-macro that
-fails there fails the doc test. `tests/run_forge_host_macros.sh` covers the
-routing, the caches, a macro's own panic, each of the fallbacks and both
-ways out of one, and a cross build.
+fails there fails the doc test. `tests/run_forge_host_macros.sh` (macOS and
+glibc Linux) covers the routing, the opt-out flags, the caches, a macro's
+own panic, each of the fallbacks and both ways out of one, and a cross
+build.
 
 ### Design
 
@@ -867,10 +952,70 @@ Changing the backend binary, switching `--llvm`, or changing a `FORGE_*`
 code-generation option rebuilds affected artifacts in an existing target
 directory. An unchanged configuration still gives a no-op build; store
 hits and `--no-store` builds record the same dependency.
+
+Each unit depends on the settings that change what it is, and on no other,
+so that the commands of an edit loop (`forge check`, `forge build`,
+`forge test --no-run`) keep the units cargo shares between them:
+
+* target code depends on all of them;
+* the host code LLVM compiles in a Forge build (build scripts; with
+  `--no-host-macros`, proc-macros and the host libraries of a cross or
+  `panic = "abort"` build) depends
+  on what makes it host code and on what LLVM is told, not on the plugin or
+  on its options: a new plugin leaves it alone;
+* a unit that only writes metadata (`check`, `clippy`) depends on what
+  changes the paths in it, whichever backend the build uses.
+
+`check`, `clippy`, `doc` and `fix` generate no target code, but they compile
+host code: build scripts, proc-macros and their libraries, the same units
+`build` and `test` compile. They are given the configuration of `build`,
+with the Forge backend where `build` uses it. A check that gave that code
+to LLVM would have cargo compile it again, and every crate that depends on
+it, each time the user goes from one command to the other.
+
 After upgrading from a version without this dependency, run `forge clean`
 once in an existing target directory to enable configuration tracking.
 
-**The key** of a unit is a SHA-256 over everything that determines rustc's
+**Plain cargo in the same target directory.** rust-analyzer runs `cargo
+check` in the project's `target/`, and a `cargo build` by hand lands there
+too. Cargo does not see the wrapper, so a unit cargo compiled and the same
+unit `forge` compiled are one unit to it, with one fingerprint, and the two
+share what they can:
+
+* target code plain cargo compiled is LLVM's: a Forge build compiles it
+  again (the front-end removes the fingerprints of such units, which it
+  finds by the configuration id they lack), and the next `cargo build`
+  compiles it again with LLVM;
+* metadata (`check`), build scripts, and proc-macros with the libraries
+  only host code links are as good whoever compiled them: a `forge` command
+  keeps those cargo compiled as long as they are up to date, whether or not
+  it compiles host code with Forge itself (`--host-macros`, the default
+  where it can). rustc loads an LLVM proc-macro as well as Forge's, and the
+  program is the same;
+* the other way, the units a `forge` command compiled depend on its
+  configuration id, which plain cargo does not have: the first `cargo
+  check` after a `forge build` compiles that host code again, once, and
+  from there both keep cargo's.
+
+So `cargo check` and `forge build` (or `forge check`) take turns without
+compiling anything after the first round, in either order and with
+`--host-macros` on or off (`tests/shared_target_fingerprint.rs`,
+`tests/run_forge_host_macros.sh`). Before `forge` kept cargo's host code
+with the option on, each turn compiled every proc-macro, its libraries and
+the crates that use them again (34 units, 4 to 5 s for `cargo check` and as
+much for `forge build` on a program with nine proc-macros). With
+rust-analyzer at work, the proc-macros of a dev build are therefore mostly
+cargo's: the option pays in the builds rust-analyzer does not share, such
+as cold and release builds, and for a proc-macro just edited, until the
+next `cargo check`.
+
+A library that both a proc-macro and the target code use is a case of its
+own, with plain cargo alone too: a build compiles it with the target's
+debuginfo, for both, and a check without, so `cargo check` and `cargo
+build` each have their copy of it and of the proc-macro. Each command
+keeps its own, and switching compiles nothing either.
+
+**The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's
 output:
 
 * rustc (`rustc -vV` and its path), the plugin's content hash, and whether
@@ -884,7 +1029,13 @@ output:
 * the working directory. A crate of the workspace is at the same place in
   every checkout of it (next section); a path crate outside the workspace is
   tied to where it lives;
-* the build script's `OUT_DIR` by content, and what the script printed;
+* the build script's `OUT_DIR` by content, and what the script printed. A
+  file there that spells the directory's own path (the dep-info of a compiler
+  probe, as `anyhow`'s build script leaves one) is hashed around the path,
+  and the wrapper's own records of a probe's artifacts are left out: the same
+  files generated in another checkout give the same key. A source that spells
+  the path is still hashed as it is with the other sources, and an output
+  that holds it is not stored;
 * files named by codegen flags (linker scripts, PGO profiles);
 * the identity of each `--extern`;
 * the hash of every source file rustc read and every `env!` variable it
@@ -906,6 +1057,19 @@ are simply compiled, as with cargo. Paths inside the target directory are
 replaced by placeholders in keys, dep-info and diagnostics, and the
 `OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
 lets a registry crate with a build script be shared between projects.
+
+On MSVC, two more things would hold the target directory. The CodeView debug
+info of an object names the object file by its full path (`S_OBJNAME`), in
+the unit's output directory: that directory is remapped too, to
+`/forge-objects`. And the linker always writes a PDB, which names every
+object and archive it read; the DLL or executable carries the PDB's
+signature and the time of the link, so it also changes from one link to the
+next, and with it the key of every crate built against a proc-macro. A build
+script or a proc-macro that cargo builds without debug info
+(`-C strip=debuginfo`, the default) is linked with `/DEBUG:NONE /Brepro`: no
+PDB, and a timestamp derived from the content, so it links to the same bytes
+in every target directory. (A proc-macro whose dependencies are built with
+debug info is not stripped by cargo, keeps its PDB and is not stored.)
 
 **`check` and `clippy`.** A unit that only writes metadata is stored even
 when cargo asks for incremental compilation: with an empty `target/`, a
@@ -957,20 +1121,42 @@ A unit that knows where it was compiled is never given to another checkout:
   instrumentation, has the checkout in its key, as before.
 
 Cargo compiles workspace crates of dev builds incrementally, and the store
-takes none of those. So the first `build`, `run` or `test` of a profile in a
-target directory that does not have it yet is compiled without
-`-C incremental`. The wrapper drops the flag; cargo is not told
-(`CARGO_INCREMENTAL=0` is in its fingerprints: the second build would
-compile everything again). The next builds are incremental as usual, and
-the first edit of a crate fills its incremental cache. This does not happen
+takes none of those by default. So the first `build`, `run` or `test` of a
+profile in a target directory that does not have it yet (or one freshly seeded
+by `forge worktree seed`, marked with `.forge-seeded` until the first build
+succeeds) is compiled without `-C incremental`. The wrapper drops the flag;
+cargo is not told (`CARGO_INCREMENTAL=0` is in its fingerprints: the second
+build would compile everything again). The next builds are incremental as usual,
+and the first edit of a crate fills its incremental cache. This does not happen
 when `CARGO_INCREMENTAL` is set, when the rustflags name an incremental
 directory, or when a cargo config file names the target directory.
+
+With opt-in `FORGE_STORE_INCREMENTAL=1` (off by default; also accepts `true`,
+`yes`, `on`), eligible workspace crates whose `--out-dir` is workspace-relative
+are compiled with `-Zremap-cwd-prefix=/forge-workspace` and a relative
+`--out-dir` on nightly toolchains (or when Forge's plugin already sets
+`RUSTC_BOOTSTRAP=1`, respecting `RUSTC_BOOTSTRAP=-1`; ordinary stable `--llvm`
+builds never enable `RUSTC_BOOTSTRAP=1`). On a cold miss, `rustc` runs in an
+isolated temporary incremental directory and stores the finalized session
+separately under `v2/incr/<ab>/<k1>/<k2>` referencing blobs in `v2/blobs/`
+(leaving `v2/units/` manifests unchanged). On a store hit in another worktree,
+restore is lazy: Forge writes only a small pointer under
+`<incremental>/.forge-pending/<crate>-<extra>.ptr` and materializes the cached
+session right before `rustc` runs on the first warm edit of that crate (never
+clobbering an existing local finalized session, and degrading gracefully if any
+optional incremental blob is missing). `forge store verify` checks `v2/incr/`
+independently and quarantines only a broken incremental record while leaving
+the compiled unit in `v2/units/` intact; `forge store gc` evicts `v2/incr/`
+records alongside their parent units so no orphan blobs remain.
 
 `FORGE_RELOCATE_WORKSPACE=0` turns all of this off (the next build compiles
 the workspace's crates again). A debugger needs to be
 told where the sources of a shared crate are (LLDB: `settings set
 target.source-map /forge-workspace $PWD`), until it is compiled
-incrementally, which maps nothing. Not on Windows hosts.
+incrementally without `FORGE_STORE_INCREMENTAL=1`, which maps nothing (when
+`FORGE_STORE_INCREMENTAL=1` is active, warm incremental edits keep
+`-Zremap-cwd-prefix=/forge-workspace` so debug paths remain mapped under
+`/forge-workspace`). Not on Windows hosts.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the
@@ -980,32 +1166,62 @@ normal compile. These partial hits appear with `FORGE_TIME=1`. The store
 summary counts complete rustc units. This is what is left to a library that
 does not hit as a unit, for example one that depends on a changed crate.
 
-**The store** holds one file per distinct content (`blobs/<sha256>`) and
+**The store** holds one file per distinct content (`v2/blobs/<blake3>`) and
 one manifest per unit. Files enter and leave it with APFS `clonefile`:
 `target/` and the store share disk blocks, copy-on-write, so neither can
-corrupt the other and a hit costs no disk space. On other filesystems, or
-across volumes, it degrades to a copy. On APFS, a rebuilt output that is
+corrupt the other and a hit costs no disk space. Linux reflinks (`FICLONE`)
+and Windows ReFS block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`, on a Dev
+Drive) do the same. On other filesystems, or across volumes, it degrades to a
+copy. On APFS, a rebuilt output that is
 byte-identical to an existing store blob can share its blocks too. Each
 worktree keeps its own Cargo fingerprints and incremental state.
 `forge store gc` drops units not
-used for 30 days (or the least recently used ones above `--max-size`) and
-then the files no unit refers to. A missing or truncated file is a miss,
-never an error.
+used for 30 days (or, above `--max-size`, the least recently used final
+links first: binaries, test harnesses, examples, benchmarks, `cdylib`s and
+`staticlib`s, which a later build can link again from the libraries still
+stored; then the least recently used of the other units, whole-program
+objects and quarantined files) and
+then the files no unit refers to, however new. It holds the store's lock
+(`v2/gc.lock`) while it does, and a build holds it shared from the first
+file of a unit to its manifest, so a file no manifest names is never one a
+build is still storing, and `--max-size` bounds the whole store. A build
+never waits for that lock: a unit compiled while `gc` runs is not stored.
+With `max_size = "8G"` under `[store]` in
+`$FORGE_HOME/config.toml` (`forge store config set --max-size 8G`), a build
+that compiled anything starts `forge store gc --auto` in the background,
+which, when the store is larger, collects it in that same order, final
+links first, down to 90% of that size, so the
+units of the next builds fit without collecting again; it leaves at once if
+a build is storing a unit or another `gc` runs. Whatever the size, it also
+reclaims the legacy `v1/` directories as `forge store gc` does (see
+Security below). A build starts none within
+5 minutes of the last one (by the time of `v2/gc.auto`): back-to-back
+`forge build && forge test` neither walks the store again nor takes its lock
+from the second command, whose units are stored. A missing
+or truncated file is a miss, never an error. A final link's manifest
+carries a `final-link` line; a manifest without one, as forge 0.1.10 and
+earlier wrote them all, counts as a library. Those versions read a marked
+manifest as damaged: a miss, which their `gc` drops and their `store
+verify` quarantines.
 
-**Security.** Every blob is named by the SHA-256 of its bytes, and every
+**Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all
 it restores before anything reaches `target/`: a damaged or tampered entry is
 a miss, and the unit is compiled again. `forge store verify` rehashes the
 whole store (and the C/C++ object cache), checks every manifest against the
 files it names, and moves what fails, and anything that does not belong in
-the layout (a symbolic link, a stray file), to `<store>/v1/quarantine`; it
+the layout (a symbolic link, a stray file), to `<store>/v2/quarantine`; it
 exits with 1 when it found something (`--dry-run` only reports).
 `FORGE_STORE_VERIFY=1` does the same during builds for an entry that fails
-verification. `forge store gc` empties the quarantine by age. The store
+verification. `forge store gc` empties the quarantine by age and, whatever
+its options, reclaims the legacy `v1/` directories of the store and the
+C/C++ object cache, all but the files changed within the last hour (an
+older Forge still running may be writing them), never following a link or
+a junction; `forge store status` shows their size. The store
 creates its directories private to their owner (`0700`), writes manifests
 and logs `0600` through fresh temporary files renamed into place, opens
 store files without following symbolic links, and only accepts lowercase
-SHA-256 keys and blob names, so no entry can name a path outside the store.
+BLAKE3 keys and blob names, so no entry can name a path outside the store.
 Forge loads its plugin into rustc only if no other user could have replaced
 it: the file and the directories above it must belong to you or root and not
 be writable by others (`FORGE_ALLOW_UNTRUSTED_BACKEND=1` overrides with a
@@ -1896,7 +2112,10 @@ tests/run_torture.sh              # tests/rust_torture vs LLVM -O2, Forge -O0..-
 tests/torture_gen.py --seeds 0:200 # random UB-free Rust programs, LLVM vs Forge -O0..-O3
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
 tests/run_wasm.sh                 # wasm32-wasip1 programs and wasm32-unknown-unknown exports in Node, LLVM vs Forge -O0 and -O3
+tests/run_wasip2.sh               # the same programs as wasm32-wasip2 components in wasmtime, LLVM vs Forge -O0 and -O3 (skips without wasmtime or the std)
+tests/run_wasm_relaxed_simd.sh    # the 20 relaxed SIMD instructions on wasm32-wasip1 in Node, LLVM vs Forge -O0 and -O3
 tests/run_wasm_torture.sh         # tests/rust_torture on wasm32-wasip1 in Node vs LLVM -O2, Forge O0 O2 O3 Os Oz, +lto, +simd128
+tests/run_wasm_threads.sh         # wasm32-wasip1-threads and +atomics on a shared memory in Node Workers, LLVM vs Forge -O0 and -O3
 tests/torture_gen.py --seeds 0:250 --target wasm32-wasip1 --opts "0 2 3 s z 3+simd128"  # random programs on wasm32
 tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
 tests/run_stack_protector.sh      # -Zstack-protector=none/strong/all: canary aborts an overflow (+ x86-64 under Rosetta 2)
@@ -1995,9 +2214,15 @@ output as LLVM for the programs tried).
 `x86_64-unknown-linux-gnu` uses the x86-64 backend with the same ELF
 writer: `R_X86_64_PLT32` calls, `REX_GOTPCRELX` GOT loads for imported, weak
 and exported symbols (relaxed by the linker when they bind locally),
-general-dynamic thread-locals (`lea rdi, sym@TLSGD` / `call
-__tls_get_addr` in the 16-byte form linkers relax to initial-exec or
-local-exec), `.eh_frame` built from the frame description, `panic=unwind`
+thread-locals in the model LLVM's `getTLSModel` picks for rustc
+(`forge_codegen::TlsOptions`, from the crate types, the relocation model and
+`-Z tls-model`): local exec (`mov r, fs:[0]` / `lea r, [r + sym@TPOFF]`) for
+an executable's own variables, initial exec (`add r, [rip + sym@GOTTPOFF]`)
+for the others, both plain instructions without call clobbers; and
+general dynamic (`lea rdi, sym@TLSGD` / `call __tls_get_addr` in the 16-byte
+form linkers relax) for code that may go into a shared object (`cdylib`,
+`dylib`, `proc-macro`, PIC `rlib`; local dynamic is lowered the same way),
+`.eh_frame` built from the frame description, `panic=unwind`
 (see Unwinding). The code needs an x86-64-v2 CPU (SSE4.2, POPCNT). The same scripts drive it with
 `FORGE_LINUX_ARCH=amd64`, in a `linux/amd64` container (emulated on Apple
 silicon, so timings are indicative only):
@@ -2105,11 +2330,90 @@ The DLL checks the installed archive before using its packaged copy. Missing
 tools, unrecognized archive layouts, changed inputs and debug links use the
 original rlibs. Application builds use the installed rustc sysroot.
 
-AVX2-enabled Windows functions can use 256-bit integer arithmetic, bitwise
-operations, equality, byte shuffle, high-half 16-bit multiply and byte masks.
-Forge splits live vector results into 128-bit halves and emits `vzeroupper`
-before ordinary code resumes. Win64 functions save and describe the low 128
-bits of any nonvolatile XMM registers they allocate in the unwind record.
+x86-64 functions with AVX, AVX2, or FMA lower 256-bit vectors directly onto
+YMM registers (`Type::V256`) with VEX encodings across Linux, macOS, and Win64,
+inserting `vzeroupper` at non-AVX call and return boundaries. Win64 functions
+save and describe the low 128 bits of any nonvolatile XMM registers they
+allocate in the unwind record. Runtime feature detection unmasks AVX, AVX2,
+FMA, VPCLMULQDQ, XSAVE/OSXSAVE and the AVX-512 group below in CPUID and
+executes native `xgetbv` without masking `XCR0`, while keeping the other
+AVX-512 features, VAES, GFNI, SHA-512 and SM3/SM4 masked identically across
+Linux, macOS, and Win64 (`FORGE_NO_V256=1` disables `Type::V256` inside
+function bodies while preserving ABI boundaries).
+
+The IR also has a 512-bit vector type (`Type::V512`, with the lane shapes
+`i8x64`, `i16x32`, `i32x16`, `i64x8`, `f32x16` and `f64x8`). `vconcat` joins
+two `v256` into a `v512` and `vhalf` splits one, the way they do between
+`v128` and `v256`, and `vbitmask.i8x64` returns an `i64`. The reference
+interpreter evaluates all of it. `forge-x86_64` has the `EVEX` encoder
+(`src/evex.rs`: one table row per instruction, for `xmm0`-`xmm31`, `ymm`,
+`zmm`, write masks, broadcasts and `disp8*N`) and the `VEX` encodings of the
+opmask instructions; `tests/evex_encoding.rs` builds its cases from that
+table and compares every one with LLVM's assembler and disassembler.
+
+An x86-64 function with AVX512F keeps `v512` values in `zmm0`-`zmm14`
+(`zmm15` is the vector scratch; the allocator's vector unit is 64 bytes in
+such a function, so spills are 64-byte unaligned `vmovups` on the
+16-byte-aligned stack). Moves, loads, stores and constants are one `EVEX.512`
+instruction each (zero is `vpxord`, all ones `vpternlogd $0xff`, a repeated
+16-byte pattern `vbroadcasti32x4`, anything else a 64-byte literal), and so
+is each lane-wise operation whose instruction the function's features
+enable (AVX512BW for byte and word lanes, AVX512DQ for `vpmullq`, the
+64-bit conversions and the mask moves). The rest runs on the two 256-bit
+halves (`vextracti64x4` / `vinserti64x4`) with the AVX2 lowering. Compares
+go through `k1`, which never outlives the instruction that writes it. SysV
+passes `__m512` in `zmm0`-`zmm7` and 64-byte-aligned stack slots (a variadic
+one is an ABI error), Win64 by reference to a 64-byte-aligned copy; both
+return it in `zmm0`. `vzeroupper` follows the `ymm` rules. A function
+without AVX512F that uses a `v512` is an `Unsupported` error on every
+target. `FORGE_NO_V512=1` has the contract of `FORGE_NO_V256=1`: no `v512`
+inside function bodies, `zmm` kept at ABI boundaries, the same program
+output (`tests/run_x86_avx512_p1.sh` compares LLVM, Forge and Forge with the
+switch on a host with AVX-512).
+
+Runtime feature detection exposes AVX512F, AVX512VL, AVX512BW, AVX512DQ and
+AVX512IFMA by default, together or not at all, and only where the OS saves
+the opmask and `zmm` state: `codegen_cpuid` keeps their CPUID bits when
+`cpuid(1).ecx` has OSXSAVE and `xgetbv(0) & 0xE6 == 0xE6` (`xgetbv` runs
+only behind the OSXSAVE test). The prebuilt `std_detect` applies the same
+`XCR0` test to them. F16C follows AVX instead, with no `XCR0` test, as
+`std_detect` reports it from its CPUID bit alone, so that the raw bit and
+`is_x86_feature_detected!("f16c")` agree whatever the OS saves; Forge lowers
+F16C with `VEX` instructions or in software, never with `EVEX`. The
+extensions CMPXCHG16B, MOVBE, RDRAND, RDSEED, ADX, ERMSB, GFNI, VAES and
+AVX-VNNI are exposed too (#1158; see
+[x86-64 CPU features](x86-64-cpu-features.md)). AVX-512 CD, VBMI, VBMI2,
+VNNI, BITALG, VPOPCNTDQ, BF16, FP16 and VP2INTERSECT stay masked; with
+AVX512CD masked,
+`x86-64-v4` code is not selected at run time for now. Every `llvm.x86.*`
+intrinsic of the exposed features is lowered natively, by an exact model,
+or rejected at compile time; none falls back to `abort()`. An unhandled
+intrinsic that only a still-masked feature uses keeps that fallback, which
+run-time detection never reaches, so a crate with such a function still
+compiles. Code can still reach a masked feature without detection, such as
+`fearless_simd` with its level forced to AVX-512 (#1188), so AVX512-VBMI's
+byte permutes and `vpmultishiftqb` are lowered although VBMI stays masked:
+one `EVEX` instruction in a function with VBMI (and VL below 512 bits), an
+exact model otherwise (`tests/run_x86_avx512_vbmi.sh`). The common AVX512F, VL and DQ intrinsics are lowered:
+`_mm512_{max,min}_{ps,pd}` and `_mm512_permutevar_{ps,pd}` natively; the
+float/integer and `f32`/`f64` conversions (`_mm512_cvtps_epi32`,
+`_mm512_cvttpd_epu32`, `_mm256_cvtpd_epi64`, `_mm512_cvt_roundepi64_ps`,
+...) with an exact model, or each 256-bit half with the `VEX` instruction
+when it has one; every gather and scatter lane by lane, a lane the mask
+clears never touching memory (`tests/run_x86_avx512_common.sh`). The
+14-bit estimates `vrcp14p{s,d}` and `vrsqrt14p{s,d}` are always the
+instruction, `FORGE_NO_V512=1` included: their results are the CPU's own
+(Zen 4's depend on every mantissa bit), so no model could match them.
+`_mm{,256,512}_roundscale_{ps,pd}` and their masked forms are one
+`vrndscalep{s,d}` (an exact model of it under `FORGE_NO_V512=1`), and the
+scalar `_mm_roundscale_{ss,sd}` that model always: `x` rounded to a
+multiple of `2^-M`, `M = imm[7:4]`, as `imm[2:0]` says, a NaN quieted with
+its payload kept (`tests/run_x86_avx512_rndscale.sh`).
+`FORGE_X86_EXPOSE=avx,avx2,fma,ext` masks the AVX-512 group again for one
+build (`avx,avx2,fma,avx512` masks the extensions instead).
+`FORGE_NO_V512=1` keeps it exposed but removes Forge's own `zmm` and `EVEX`
+code with the same program output, which tells a wrong instruction from a
+wrong dispatch path when triaging.
 
 From a native Windows GNU PowerShell, select the same nightly for the DLL and
 its clients. The November 13 nightly was used for these tests.
@@ -2131,6 +2435,9 @@ symbols. Forge fingerprints the entire backend DLL on each Cargo invocation.
 Keeping DWARF beside the DLL reduces that read. The package includes both
 debug files and their GNU debug links for GDB. Choose a fresh output directory.
 Running `forge setup` from the package also installs both debug files.
+An MSVC build (`x86_64-pc-windows-msvc` host) needs no `objcopy`: its linker
+already keeps the debug information in `forge.pdb` and
+`rustc_codegen_forge.pdb`, which the script copies beside the two images.
 
 ```powershell
 cargo build --release -p rustc_codegen_forge -p forge-tool
@@ -2151,6 +2458,13 @@ LLVM and Forge producers and consumers in both directions.
 .\scripts\windows\test-x64-rust-abi.ps1
 .\scripts\windows\test-x64-workloads.ps1
 ```
+
+`test-x64.ps1` and `test-x64-workloads.ps1` target the host of the `rustc` on
+`PATH` (`-Target` picks one). With an MSVC toolchain they compare
+`x86_64-pc-windows-msvc` code and need no MinGW: `test-x64.ps1` skips the
+unwind suite, and the workloads build with `panic=abort` on both sides so
+Forge, not the LLVM fallback, compiles them. `test-x64-rust-abi.ps1` runs on
+either host; `test-x64-ffi.ps1` still links with GCC.
 
 To compile and test the workspace with Cargo invoking the backend directly,
 keep the bootstrap DLL in its original directory and use a separate target
@@ -2182,13 +2496,16 @@ Differences from `x86_64-pc-windows-gnu`:
 
 * Large fixed stack frames probe with MSVC's `__chkstk` instead of MinGW's
   `___chkstk_ms`.
-* Build with `-Cpanic=abort`. Framed functions emit standard `.pdata` /
-  `.xdata` unwind info for stack unwinding, while `panic=unwind` (which
-  requires MSVC `__CxxFrameHandler3` funclets and `FuncInfo` tables) is not
-  yet implemented; `rustc_codegen_forge` warns and omits cleanup pads when
-  invoked with `panic=unwind`, `forge-object` rejects Itanium LSDAs on MSVC
-  targets, and `forge` keeps unwinding MSVC builds on LLVM unless `--unwind`
-  is passed.
+* Framed functions emit standard `.pdata` / `.xdata` unwind info for stack
+  unwinding. `panic=unwind` uses MSVC C++ EH, as rustc+LLVM do:
+  `forge_codegen::wineh` outlines the cleanup code and catch handlers of a
+  function with unwind edges into funclets that share its frame, and the
+  x86-64 backend lays them out with a `.pdata` range each and
+  `__CxxFrameHandler3`'s `FuncInfo`. `rustc_codegen_forge` makes terminate
+  pads `catch (...)` and gives calls in cleanup code none (an exception
+  leaving a cleanup funclet terminates in the CRT), and `catch_unwind`
+  catches `rust_panic&` through a copy of std's type descriptor
+  (`__forge_eh_catch_typeinfo`).
 * When cross-linking `x86_64-pc-windows-msvc` from a non-Windows host without
   an explicit `-Clinker`, `forge` passes `-Clinker=rust-lld` (`lld-link`
   flavor).
@@ -2196,8 +2513,8 @@ Differences from `x86_64-pc-windows-gnu`:
 ## Unwinding
 
 `panic=unwind` works on aarch64-apple-darwin,
-aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu
-and x86_64-pc-windows-gnu: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
+aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu,
+x86_64-pc-windows-gnu and x86_64-pc-windows-msvc: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
 during unwinding aborts like with LLVM, and libtest harnesses
 (`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
 compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
@@ -2205,7 +2522,10 @@ compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
 `FORGE_LINUX_ARCH=amd64 TARGET=x86_64-unknown-linux-gnu` in the emulated
 one; for x86-64 Darwin with `TARGET=x86_64-apple-darwin`, run under
 Rosetta 2); `regex-syntax`'s test suite (147 tests) gives the same output
-with both backends on these targets.
+with both backends on these targets. On MSVC,
+`scripts/windows/test-x64.ps1 -Suite Unwind` compares the same programs
+with LLVM at O0 and O3. CI runs that suite and
+`cargo test --locked -p forge --test e2e_unwind` as separate steps.
 
 How it is built:
 
@@ -2368,6 +2688,97 @@ byte buffers of 8 bytes or more.
   builds a program with an unchecked copy into a stack buffer for each mode:
   in bounds it runs, past the buffer it aborts in `__stack_chk_fail`.
 
+## Inline assembly on x86-64
+
+An `asm!` block runs inside its function, as with LLVM: `mov {}, rsp`,
+`mov {}, rbp` and `lea {}, [rip]` read the function's own stack pointer,
+frame and address. The plugin (`crates/rustc_codegen_forge/src/asm_x86_inline.rs`)
+gives each register operand a fixed register, substitutes the template and
+assembles it alone with the system assembler (`cc -c`, once per distinct
+template and target in a rustc process). The code goes to the backend as a
+call to an import whose name carries it, `__forge_x86_asm_<hex>` followed by
+`_`-separated tokens:
+
+| Token | Meaning |
+|---|---|
+| `i<t><n>` | the next call argument goes in register `n` before the code |
+| `s` | the next call argument is a `symbol_addr` that relocations refer to; it is never materialized |
+| `o<t><n>` | the next call result is register `n` after the code |
+| `kg<n>` / `kx<n>` | the code overwrites GPR / XMM `n` |
+| `r<offset><kind><arg>a<addend>` | relocation of the 32-bit field at `offset` against the symbol of argument `arg`; kind `c` (call), `p` (RIP-relative) or `g` (GOT entry); addend in Forge's convention (`m` = negative) |
+| `t` | the code may use the stack (no `nostack`) or reads rbp: the function gets an aligned rbp frame |
+| `a<bytes>` | the code starts at a multiple of `bytes` (a power of two, 2 to 64) |
+
+`<t>` is the type: `q` (i64) for GPRs, `s`/`d`/`v` (f32/f64/v128) for XMM.
+`forge-x86_64` (`src/asm.rs`, `src/lower/asm.rs`) emits it like a call with
+no call: argument moves into the fixed registers, the bytes in place
+(`MInst::Asm`), result moves; callee-saved registers the code touches are
+saved by the prologue, other values stay out of the clobbered registers.
+rsp and rbp never hold operands (the frame's); operands in r11 or xmm15
+are staged through per-asm stack slots inside `MInst::Asm` emission so
+allocator edits never disturb them. `pause`, `nop` and the x86 fences are
+their exact instruction whenever an assembler is present.
+
+Templates with alignment directives (`.p2align`, `.balign`, `.align`, and
+their `w`/`l` forms) also go in place. The assembler pads them, fill bytes
+and `max_skip` included, as if the code started at a multiple of its text
+section's alignment, which covers every directive; the plugin passes that
+alignment as `a<bytes>` (more than 64 bytes stays out of line). The backend
+reserves `align - 1` NOP bytes before the code at emission, so branch
+relaxation, branch folding and loop alignment see a block of fixed size;
+once no offset moves any more (`place_aligned_asm`), the NOPs the alignment
+needs stay before the code and the rest follow it. Only the block's own
+relocations move, and the function is aligned at least as much as its
+blocks. Branches inside the code are relative to it and move with it.
+
+The assembled SysV wrapper of before stays the fallback for templates that
+cannot go in place: other sections or data (`.pushsection`), `.org`,
+alignment beyond 64 bytes, symbol definitions, references to symbols that are not
+operands, symbol operands outside ELF and COFF, wide vector operands
+(`ymm`/`zmm`/upper AVX-512), and `may_unwind`. A template that would then
+read rsp, rbp (any width) or a rip-relative address without a symbol
+(`[rip]`, `[rip + 8]`, unlike `[rip + {sym}]`) is a compile error instead:
+in the wrapper it would read the wrapper's frame. `tests/run_inline_asm.sh`
+and `crates/forge-x86_64/tests/inline_asm.rs` run these cases.
+
+### `label` operands, and operands that name a symbol
+
+A block with `label` operands (asm goto) ends in one of several places,
+and the backend has no instruction with more than one way out. The plugin
+turns the choice into a value (`exit_stubs` in
+`crates/rustc_codegen_forge/src/asm.rs`): after the template come one stub
+per `label` operand and one for falling through, each recording its number
+(0 for falling through, `k` for the `k`-th `label` operand) before all of
+them meet at the end of the code. The template names the stubs
+(`.Lforge_asm_exit_<k>`, `Lforge_asm_exit_<k>` on Mach-O: labels the
+assembler keeps to itself). The block is then code with one way in and one
+way out, as any other, plus one more result; the function `switch`es on it
+to the blocks of the labels once the outputs are written, so an output is
+set on every way out, as rustc defines it.
+
+| Where the block is | Where the number is recorded |
+|---|---|
+| x86-64, in place | a general register no operand uses, declared as one more `oq<n>` output |
+| x86-64, wrapper | a slot of the wrapper's frame (the code may use every register), returned in rax |
+| aarch64, wrapper | x0, saved first, then a slot of the wrapper's frame, returned in x0 |
+
+In place, the block goes out of line when its operands leave no general
+register. A wrapper adds the hash of its name to its labels: the wrappers
+of a crate are assembled in one file. A template without an instruction
+has nothing to jump with, and falls through. `options(noreturn)` leaves
+only the labels: falling through is a trap.
+
+`sym` operands name what a pointer to the item would call (the shim of a
+`#[track_caller]` function), a thread-local `static` under its own name on
+ELF (the template applies the relocations of its thread-local model; on
+x86-64 such a block is out of line), and are written quoted, as LLVM
+prints them, when the name has characters outside `[0-9A-Za-z_$.]`
+(`exit@GLIBC_2.2.5`, any `#[export_name]`). A `const` operand that is an
+address (`asm_const_ptr`) is written `symbol+offset` when it points into a
+`static` or to a function, and is a compile error when it points into a
+constant without a name, whose data each codegen unit names for itself.
+`tests/rust/inline_asm_goto.rs` runs all of these against LLVM.
+
 ## Not supported yet
 
 * Rust panic unwinding on Windows ARM64 MSVC. Foreign
@@ -2377,13 +2788,11 @@ byte buffers of 8 bytes or more.
   fast-math), strided or early-exit loops. Only the common
   `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and
   larger SIMD types are emulated lane by lane.
-* Inline assembly with `label` operands, and register classes outside
+* Inline assembly with register classes outside
   aarch64 general/vector registers or x86-64 general/XMM registers.
-  x86-64 on Mach-O and ELF uses assembled SysV wrappers for complete
-  templates, including explicit registers, `div`, locked memory operations,
-  labels, and Intel/AT&T syntax; call effects conservatively cover asm options.
-  Explicit x86 high-byte register operands and wider SIMD classes are not
-  supported. Straight-line aarch64 templates are assembled by the plugin,
+  x86-64 templates run in place (see "Inline assembly on x86-64"), with an
+  assembled SysV wrapper as the fallback. Explicit x86 high-byte register
+  operands and wider SIMD classes are not supported. Straight-line aarch64 templates are assembled by the plugin,
   one instruction each; any other template (labels and branches, explicit
   registers, exclusive load/store loops: portable-atomic's 128-bit
   atomics) becomes a wrapper function called with the operands in a
@@ -2391,10 +2800,11 @@ byte buffers of 8 bytes or more.
   and naked functions; see `crates/rustc_codegen_forge/src/asm.rs`.
 * Debug info beyond line tables (see "Debug info"): no variables, types
   or inlined-function records.
-* Scalar f16 and half SIMD arithmetic. Scalar f128 arithmetic and casts
-  have mixed-backend coverage on Windows x64 GNU. On x86-64, half SIMD
+* Half SIMD arithmetic. Scalar f16 and f128 arithmetic, casts, and ABI are
+  supported on AArch64 and x86-64 (direct `q`/`xmm` registers on AAPCS64
+  and SysV x86-64, indirect/sret on Win64). On x86-64, half SIMD
   shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
-  Apple and Windows AArch64 and Windows x64 GNU support C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
+  Apple and Windows AArch64, Windows x64 GNU and System V x86-64 (Linux, macOS) support C-variadic definitions, including passing and copying a `va_list`; on System V x86-64 the definition spills the free argument registers to a register save area and `va_arg` follows the AMD64 ABI for integers, pointers, `f64`, `i128` and `f128`. Other targets (AArch64 Linux) support calls to variadic functions only. `extern "sysv64"` and `extern "win64"` variadic functions can be called on every x86-64 target. `--emit=llvm-ir` writes the Forge IR of each codegen unit. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Apple device binaries have SDK link coverage. Simulator and Mac Catalyst

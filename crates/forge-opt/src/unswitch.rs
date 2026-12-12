@@ -1,0 +1,562 @@
+//! Loop unswitching.
+//!
+//! A loop that branches on a value computed outside it runs the same test on
+//! every iteration (`match` on a captured enum, `if slice.is_empty()`, a
+//! configuration flag):
+//!
+//! ```text
+//! H(..):  ...; brif c, T, E        c defined before the loop
+//! T:      ...; jump J
+//! E:      ...; jump J
+//! J:      ...; jump H
+//! ```
+//!
+//! The test splits the loop into a diamond. Later loop passes want a single
+//! chain from the header to the latch ([`crate::vectorize`]), and
+//! if-conversion only flattens small pure diamonds, so the loop stays scalar.
+//!
+//! This pass unswitches one such branch per loop: with one entry edge and at
+//! most [`MAX_BODY`] instructions in the loop, the loop is cloned and each
+//! copy keeps one destination of the branch (it becomes a `jump`), with a
+//! new preheader branching on the same value to pick the copy. A `brif`
+//! has two destinations; a `switch` is unswitched when its edges reach
+//! exactly two distinct destinations (same block and arguments). Each copy
+//! is then a plain chain for the passes that follow. Everything the loop
+//! executes, including its exits, side effects and possible panics, still
+//! happens once per iteration in exactly one copy, so the order of side
+//! effects is unchanged.
+//!
+//! At most [`MAX_UNSWITCHES`] distinct invariant conditions per function are
+//! unswitched. Each condition is unswitched in every loop family that still
+//! tests it, so independent selectors do not leave the original family scalar
+//! after a clone was specialized. A family is cloned at most once per
+//! condition: two selectors therefore make at most four families per loop.
+
+use forge_ir::*;
+use smallvec::SmallVec;
+
+use crate::PassCtx;
+use crate::util::*;
+
+/// Largest loop (all instructions of its blocks) that is unswitched.
+const MAX_BODY: usize = 64;
+/// Most distinct invariant conditions unswitched per function.
+const MAX_UNSWITCHES: usize = 2;
+
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    if !may_have_loops(f) {
+        return false;
+    }
+    let mut changed = false;
+    let mut tried: Vec<Value> = Vec::new();
+    for _ in 0..MAX_UNSWITCHES {
+        let Some(first) = pick(f, None, &tried, &[]) else { break };
+        let arg = first.arg;
+        tried.push(arg);
+        // Cover every existing family testing this condition, including the
+        // original family when an earlier condition was unswitched in its
+        // clone first. `done` bounds the round to one clone per family.
+        let mut done: Vec<Block> = Vec::new();
+        let mut next = Some(first);
+        while let Some(cand) = next {
+            let Some(clone) = unswitch(f, &cand) else { break };
+            changed = true;
+            done.push(cand.header);
+            done.push(clone);
+            // The destination a copy cannot take is unreachable now: remove
+            // it so the copy is a chain, and fold and drop specialization.
+            for _ in 0..3 {
+                let mut ch = crate::run_pass("cfg_simplify", f, cx);
+                ch |= crate::run_pass("instcombine", f, cx);
+                crate::run_pass("dce", f, cx);
+                if !ch {
+                    break;
+                }
+            }
+            next = pick(f, Some(arg), &[], &done);
+        }
+    }
+    changed
+}
+
+struct Candidate {
+    header: Block,
+    blocks: Vec<Block>,
+    /// The block of the invariant branch, the branch, and the value it tests
+    /// (a `brif`'s condition or a `switch`'s argument).
+    branch_block: Block,
+    branch: Inst,
+    /// The invariant value tested by the branch.
+    arg: Value,
+    /// One edge of the branch per copy; every edge belongs to the copy of
+    /// the first edge to the same destination.
+    edges: [usize; 2],
+    /// The loop's single entry edge.
+    entry: (Inst, usize),
+}
+
+fn value_block(f: &Function, blocks_of: &[Block], v: Value) -> Option<Block> {
+    match f.value_def(v) {
+        ValueDef::Param(b, _) => Some(b),
+        ValueDef::Result(i, _) => {
+            let b = blocks_of[i.index()];
+            b.is_valid().then_some(b)
+        }
+        ValueDef::Alias(_) => None,
+    }
+}
+
+/// Same destination: same block, and arguments equal after alias resolution.
+fn same_dest(f: &Function, a: BlockCall, b: BlockCall) -> bool {
+    a.block == b.block && {
+        let (x, y) = (f.list(a.args), f.list(b.args));
+        x.len() == y.len() && x.iter().zip(y).all(|(&p, &q)| f.resolve(p) == f.resolve(q))
+    }
+}
+
+fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block]) -> Option<Candidate> {
+    let ana = analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    let blocks_of = inst_blocks(f);
+    'loops: for l in li.loops.iter().rev() {
+        let h = l.header;
+        if done.contains(&h) || f.blocks[h.index()].cold {
+            continue;
+        }
+        let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
+        if size > MAX_BODY {
+            continue;
+        }
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &l.blocks {
+            in_loop.insert(b.index());
+        }
+        // A cloned invoke or landing pad would no longer be entered through
+        // the edge it belongs to.
+        for &b in &l.blocks {
+            if f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::LandingPad))
+                || f.terminator(b).is_some_and(|t| matches!(*f.inst(t), InstData::Invoke { .. }))
+            {
+                continue 'loops;
+            }
+        }
+        // One entry edge.
+        let mut entry: Option<(Inst, usize)> = None;
+        for &p in cfg.preds(h) {
+            if in_loop.contains(p.index()) {
+                continue;
+            }
+            let Some(t) = f.terminator(p) else { continue };
+            for e in 0..num_edges(f, t) {
+                if edge(f, t, e).block == h && entry.replace((t, e)).is_some() {
+                    continue 'loops;
+                }
+            }
+        }
+        let Some((et, ee)) = entry else { continue };
+        let entry_block = blocks_of[et.index()];
+        for &b in &l.blocks {
+            if b == h {
+                continue;
+            }
+            let Some(bt) = f.terminator(b) else { continue };
+            let (arg, edges) = match *f.inst(bt) {
+                InstData::Brif { cond, .. } => (f.resolve(cond), [0, 1]),
+                InstData::Switch { arg, table } => {
+                    let sw = &f.switches[table.index()];
+                    let mut reps: SmallVec<[usize; 4]> = SmallVec::new();
+                    for e in 0..sw.cases.len() + 1 {
+                        let bc = edge(f, bt, e);
+                        if !reps.iter().any(|&r| same_dest(f, bc, edge(f, bt, r))) {
+                            reps.push(e);
+                            if reps.len() > 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if reps.len() != 2 {
+                        continue;
+                    }
+                    (f.resolve(arg), [reps[0], reps[1]])
+                }
+                _ => continue,
+            };
+            // Every destination stays in the loop, and none is the header
+            // (a copy would be entered at its own back edge).
+            if (0..num_edges(f, bt)).any(|e| {
+                let d = edge(f, bt, e).block;
+                d == h || !in_loop.contains(d.index())
+            }) {
+                continue;
+            }
+            if const_of(f, arg).is_some() || tried.contains(&arg) || wanted.is_some_and(|v| v != arg) {
+                continue;
+            }
+            let Some(ab) = value_block(f, &blocks_of, arg) else { continue };
+            if in_loop.contains(ab.index()) || !dt.dominates(ab, entry_block) {
+                continue;
+            }
+            // A value of the loop used after it would be defined by the copy
+            // too: no branch of this loop can be unswitched.
+            if !crate::peel::outside_uses(f, &l.blocks, &in_loop).is_empty() {
+                continue 'loops;
+            }
+            return Some(Candidate {
+                header: h,
+                blocks: l.blocks.clone(),
+                branch_block: b,
+                branch: bt,
+                arg,
+                edges,
+                entry: (et, ee),
+            });
+        }
+    }
+    None
+}
+
+fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
+    let h = c.header;
+    let orig = *f.inst(c.branch);
+    let target0 = edge(f, c.branch, c.edges[0]);
+    let bmap = crate::tagsplit::clone_blocks(f, &c.blocks);
+    let hc = bmap[&h];
+    let bt_c = f.terminator(bmap[&c.branch_block])?;
+    let target1 = edge(f, bt_c, c.edges[1]);
+    f.insts[c.branch.index()] = InstData::Jump { dest: target0 };
+    f.insts[bt_c.index()] = InstData::Jump { dest: target1 };
+    // A new preheader picks the copy with the same branch.
+    let ph = f.create_block();
+    let tys: SmallVec<[Type; 4]> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
+    let params: SmallVec<[Value; 4]> = tys.iter().map(|&t| f.append_block_param(ph, t)).collect();
+    let plist = f.make_list(&params);
+    let copy = |f: &Function, bc: BlockCall| if same_dest(f, bc, target0) { h } else { hc };
+    let term = match orig {
+        InstData::Brif { cond, then_dest, else_dest } => InstData::Brif {
+            cond,
+            then_dest: BlockCall { block: copy(f, then_dest), args: plist },
+            else_dest: BlockCall { block: copy(f, else_dest), args: plist },
+        },
+        InstData::Switch { arg, table } => {
+            let t = f.switches[table.index()].clone();
+            let cases = t.cases.iter().map(|&(v, bc)| (v, BlockCall { block: copy(f, bc), args: plist })).collect();
+            let default = BlockCall { block: copy(f, t.default), args: plist };
+            InstData::Switch { arg, table: f.create_switch(SwitchData { cases, default }) }
+        }
+        _ => unreachable!(),
+    };
+    let j = f.make_inst(term, &[]);
+    f.append_inst(ph, j);
+    edge_mut(f, c.entry.0, c.entry.1).block = ph;
+    let pos = f.layout.iter().position(|&x| x == h).unwrap();
+    f.layout.insert(pos, ph);
+    pipe_fast_mark_cfg_dirty();
+    Some(hc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{OptLevel, PassCtx, run_pass, run_passes};
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    /// A counted loop `for i in 0..n` that
+    /// * branches on the loop-invariant `sel` between two loading arms,
+    /// * then on the varying `p == 0.0` between two float arms,
+    /// * and stores the result at `buf[i]`.
+    ///
+    /// `drive` points `a` and `b` at other parts of `@mem`.
+    fn source() -> String {
+        let mut bytes = Vec::new();
+        for j in 0..96 {
+            let x = match j / 32 {
+                0 => j as f64 * 0.25 - 2.0,
+                1 => 1.5 - (j % 32) as f64 * 0.125,
+                _ => (j % 5) as f64 - 1.0,
+            };
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        format!(
+            r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i8) local {{
+block0(buf: i64, n: i64, a: i64, b: i64, sel: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block8
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  brif sel, block3, block4
+block3:
+  pa = iadd a, off
+  xa = load.f64 notrap pa
+  jump block5(xa)
+block4:
+  pb = iadd b, off
+  xb = load.f64 notrap pb
+  jump block5(xb)
+block5(p: f64):
+  z = fconst.f64 0x0
+  iszero = fcmp eq p, z
+  brif iszero, block6, block7
+block6:
+  d = fconst.f64 0x3fd8000000000000
+  jump block9(d)
+block7:
+  sq = fmul p, p
+  jump block9(sq)
+block8:
+  return
+block9(v: f64):
+  pd = iadd buf, off
+  store notrap v, pd
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+}}
+func @drive(i64, i8) export {{
+block0(n: i64, sel: i8):
+  buf = symbol_addr @mem
+  c256 = iconst.i64 256
+  a = iadd buf, c256
+  c512 = iconst.i64 512
+  b = iadd buf, c512
+  call @kernel(buf, n, a, b, sel)
+  return
+}}
+"#
+        )
+    }
+
+    /// The module before and after `passes` ran on `kernel`.
+    fn optimize(source: &str, passes: &[&str]) -> (Module, Module) {
+        let original = parse_module(source).unwrap();
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let cx = PassCtx { decls: &optimized.decls, level: OptLevel::O2, attrs: None };
+        let kernel = optimized.decls.func_by_name("kernel").unwrap();
+        run_passes(passes, optimized.bodies[kernel.index()].as_mut().unwrap(), &cx);
+        verify_module(&optimized).unwrap();
+        (original, optimized)
+    }
+
+    fn kernel(m: &Module) -> &Function {
+        m.body(m.decls.func_by_name("kernel").unwrap()).unwrap()
+    }
+
+    fn vector_ops(m: &Module) -> Vec<InstData> {
+        let f = kernel(m);
+        f.layout_insts().map(|(_, i)| *f.inst(i)).filter(|d| matches!(d, InstData::VBinary { .. } | InstData::VSelect { .. })).collect()
+    }
+
+    fn has_vector_mul(m: &Module) -> bool {
+        vector_ops(m).iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F64x2, .. }))
+    }
+
+    /// Same results, stores and traps in the optimized module.
+    fn check_over_grid(source: &str, passes: &[&str]) {
+        let (original, optimized) = optimize(source, passes);
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for sel in [0i8, 1, 2] {
+            for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 16, 17, 31, 32] {
+                let args = [Val::i64(n), Val::i8(sel)];
+                let before = run_outcome(&original, driver, &args, 100_000);
+                let after = run_outcome(&optimized, driver, &args, 100_000);
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n} sel={sel}: {e}"));
+            }
+        }
+    }
+
+    const TO_VECTORIZE: &[&str] = &["loop_unswitch", "cfg_simplify", "instcombine", "dce", "ifconv", "loop_vectorize"];
+
+    #[test]
+    fn an_invariant_diamond_is_unswitched_so_the_loop_vectorizes() {
+        let source = source();
+        // The loading arms are not pure, so if-conversion leaves the
+        // invariant diamond alone: the loop is not one chain and stays scalar.
+        let (_, plain) = optimize(&source, &["cfg_simplify", "instcombine", "dce", "ifconv", "loop_vectorize"]);
+        assert!(vector_ops(&plain).is_empty(), "{}", kernel(&plain));
+
+        // Unswitched, each copy is a chain: if-conversion flattens the
+        // varying float diamond and the loop vectorizes.
+        let (_, optimized) = optimize(&source, TO_VECTORIZE);
+        assert!(has_vector_mul(&optimized), "{}", kernel(&optimized));
+        // Both copies keep the scalar loop as the fallback.
+        check_over_grid(&source, TO_VECTORIZE);
+    }
+
+    #[test]
+    fn an_invariant_switch_is_unswitched_too() {
+        let source = source().replace("  brif sel, block3, block4\n", "  switch sel, block4 [0: block3]\n");
+        let (_, optimized) = optimize(&source, TO_VECTORIZE);
+        assert!(has_vector_mul(&optimized), "{}", kernel(&optimized));
+        // Values other than 0 take the default, in the preheader too.
+        check_over_grid(&source, TO_VECTORIZE);
+    }
+
+    #[test]
+    fn the_invariant_branch_is_specialized_in_both_copies() {
+        let source = source();
+        let mut m = parse_module(&source).unwrap();
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        let k = m.decls.func_by_name("kernel").unwrap();
+        let body = m.bodies[k.index()].as_mut().unwrap();
+        let blocks = body.layout.len();
+        assert!(run_pass("loop_unswitch", body, &cx));
+        assert!(body.layout.len() > blocks);
+        forge_ir::verify::verify_function(body, Some(cx.decls)).unwrap();
+
+        // Only the new preheader tests `sel`: both copies took one arm.
+        let entry = body.entry_block().unwrap();
+        let sel = body.block_params(entry)[4];
+        let tests: Vec<Inst> = body
+            .layout_insts()
+            .filter(|&(_, i)| matches!(*body.inst(i), InstData::Brif { cond, .. } if body.resolve(cond) == sel))
+            .map(|(_, i)| i)
+            .collect();
+        assert_eq!(tests.len(), 1);
+        let InstData::Brif { then_dest, else_dest, .. } = *body.inst(tests[0]) else { unreachable!() };
+        assert_ne!(then_dest.block, else_dest.block);
+        let pb = body.layout.iter().copied().find(|&b| body.block_insts(b).contains(&tests[0])).unwrap();
+        let cfg = forge_ir::analysis::Cfg::compute(body);
+        // The preheader may have been merged into the entry block.
+        assert!(pb == entry || (cfg.preds(pb).len() == 1 && cfg.preds(pb)[0] == entry));
+        let dt = forge_ir::analysis::DomTree::compute(body, &cfg);
+        let li = forge_ir::analysis::LoopInfo::compute(body, &cfg, &dt);
+        for s in [then_dest.block, else_dest.block] {
+            assert!(li.loops.iter().any(|l| l.header == s), "{s} is not a loop header");
+        }
+    }
+
+    #[test]
+    fn a_varying_branch_is_not_unswitched() {
+        let source = source().replace("  brif sel, block3, block4\n", "  odd = icmp eq i, zero\n  brif odd, block3, block4\n");
+        let mut m = parse_module(&source).unwrap();
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        let k = m.decls.func_by_name("kernel").unwrap();
+        assert!(!run_pass("loop_unswitch", m.bodies[k.index()].as_mut().unwrap(), &cx));
+    }
+    /// The issue's two independent `get()` selectors: `first.get(i)` and
+    /// `second.get(i)` each choose between a buffer and a constant-like arm.
+    fn two_selector_source() -> String {
+        let mut bytes = Vec::new();
+        for j in 0..128 {
+            let x = match j / 32 {
+                0 => j as f64 * 0.25 - 2.0,
+                1 => 1.5 - (j % 32) as f64 * 0.125,
+                2 => (j % 5) as f64 - 1.0,
+                _ => 0.375 * (j % 7) as f64 + 0.5,
+            };
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        format!(
+            r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i64, i64, i8, i8) local {{
+block0(buf: i64, n: i64, a: i64, b: i64, c: i64, d: i64, sel_first: i8, sel_second: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block12
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  brif sel_first, block3, block4
+block3:
+  pa = iadd a, off
+  xa = load.f64 notrap pa
+  jump block5(xa)
+block4:
+  pb = iadd b, off
+  xb = load.f64 notrap pb
+  jump block5(xb)
+block5(p: f64):
+  brif sel_second, block6, block7
+block6:
+  pc = iadd c, off
+  ya = load.f64 notrap pc
+  jump block8(ya)
+block7:
+  pd = iadd d, off
+  yb = load.f64 notrap pd
+  jump block8(yb)
+block8(q: f64):
+  z = fconst.f64 0x0
+  iszero = fcmp eq p, z
+  brif iszero, block9, block10
+block9:
+  k = fconst.f64 0x3fd8000000000000
+  jump block11(k)
+block10:
+  diff = fsub q, p
+  m = fmul p, diff
+  r = fadd p, m
+  jump block11(r)
+block11(v: f64):
+  pbuf = iadd buf, off
+  store notrap v, pbuf
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block12:
+  return
+}}
+func @drive(i64, i8, i8) export {{
+block0(n: i64, sel_first: i8, sel_second: i8):
+  buf = symbol_addr @mem
+  c256 = iconst.i64 256
+  a = iadd buf, c256
+  c512 = iconst.i64 512
+  b = iadd buf, c512
+  c768 = iconst.i64 768
+  c = iadd buf, c768
+  c1024 = iconst.i64 1024
+  d = iadd buf, c1024
+  call @kernel(buf, n, a, b, c, d, sel_first, sel_second)
+  return
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn two_independent_selectors_cover_all_four_families() {
+        let source = two_selector_source();
+        let (original, optimized) = optimize(&source, crate::pipeline_late(OptLevel::O2));
+        let f = kernel(&optimized);
+        let vector_loops = f
+            .layout
+            .iter()
+            .filter(|&&b| {
+                f.successors(b).contains(&b)
+                    && f.block_insts(b)
+                        .iter()
+                        .any(|&i| matches!(*f.inst(i), InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F64x2, .. }))
+            })
+            .count();
+        assert_eq!(vector_loops, 4, "each selector family must vectorize:\n{f}");
+
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for sel_first in [0i8, 1] {
+            for sel_second in [0i8, 1] {
+                for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 16, 17, 31, 32] {
+                    let args = [Val::i64(n), Val::i8(sel_first), Val::i8(sel_second)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    let after = run_outcome(&optimized, driver, &args, 100_000);
+                    check_refines(&before, &after)
+                        .unwrap_or_else(|e| panic!("n={n} sel_first={sel_first} sel_second={sel_second}: {e}"));
+                }
+            }
+        }
+    }
+
+}

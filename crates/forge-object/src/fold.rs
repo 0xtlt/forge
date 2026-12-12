@@ -1,4 +1,5 @@
-//! Identical code folding, shared by the Mach-O, ELF and AMD64 COFF writers.
+//! Identical code folding, shared by the Mach-O, ELF, AMD64 COFF and
+//! WebAssembly writers.
 
 use forge_codegen::{CompiledFunction, RelocTarget, UnwindInfo};
 use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
@@ -56,6 +57,7 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// copies of a function that calls itself (the drop glue of a recursive
 /// type, a recursive visitor, instantiated by several crates), each of
 /// which names another target.
+#[cfg(test)]
 pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], enabled: bool) -> (Vec<u32>, Vec<u32>) {
     fold_identical_tagged(decls, funcs, enabled, &[])
 }
@@ -322,8 +324,12 @@ fn fixed_point(
 }
 
 /// Whether `d` is an anonymous constant allocation (see [`ANON_DATA_PREFIX`]).
-fn is_anon_const(d: &forge_ir::DataDecl) -> bool {
-    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && !d.bytes.is_empty() && d.name.starts_with(ANON_DATA_PREFIX)
+pub(crate) fn is_anon_const(d: &forge_ir::DataDecl) -> bool {
+    d.linkage == Linkage::Local
+        && d.kind == DataKind::ReadOnly
+        && !d.bytes.is_empty()
+        && d.section.is_none()
+        && d.name.starts_with(ANON_DATA_PREFIX)
 }
 
 /// Content keys of the anonymous constant allocations: two allocations
@@ -444,6 +450,7 @@ mod tests {
             unwind: UnwindInfo::CompactUnwind(0x0200_0000),
             num_insts: nops as u32 + 2,
             lsda: Vec::new(),
+            cold: false,
         };
         (d.func_by_name(name).unwrap(), cf)
     }

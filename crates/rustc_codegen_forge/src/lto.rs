@@ -24,9 +24,13 @@
 //!   with the crates it links statically (its dependency format; the
 //!   dylibs it links dynamically stay boundaries), under its export
 //!   contract ([`Exports`]: what rustc lists for the linker as the dylib's
-//!   exported symbols, metadata symbol included). Those names are roots of
-//!   the walk that selects bodies, and are never made local; every other
-//!   function only Rust code references is.
+//!   exported symbols, metadata symbol included). When `FORGE_DYLIB_EXPORTS`
+//!   is set to a non-empty comma-separated list of exact symbol names or
+//!   trailing-`*` prefixes (e.g. `__rustc_codegen_backend,rust_metadata_*`),
+//!   the dylib's export contract and linker export list are restricted to
+//!   matching symbols (while opaque-boundary pins stay protected). Those
+//!   names are roots of the walk that selects bodies, and are never made
+//!   local; every other function only Rust code references is.
 //!
 //! * A WebAssembly `cdylib` does what an executable does, under the
 //!   contract of its exports (`#[no_mangle]`, `#[export_name]`, what its
@@ -41,10 +45,15 @@
 //!   merge are linked again from their rlibs ([`relink_upstream_objects`]).
 //!
 //! Crates without such a file (the prebuilt std, LLVM-compiled crates) are
-//! boundaries. A boundary that is not from the sysroot could reference a
-//! dependency's function the module made local, and pull that dependency's
-//! object in next to the module's copy: the executable (or dylib) is then
-//! built without the whole-program step.
+//! boundaries. For a non-sysroot boundary whose rlib holds native relocatable
+//! objects (not bitcode-only archives or deferred stubs), Forge scans its
+//! archive members for undefined external references
+//! ([`scan_opaque_rlib_refs`]), pins those symbols in [`Exports`] so the
+//! merged module keeps them defined and writable, and runs whole-program LTO
+//! across the remaining Forge-built crates while linking the opaque rlib
+//! alongside. Only if an opaque boundary cannot be scanned (e.g. a
+//! bitcode-only `-C linker-plugin-lto` archive) does the executable (or dylib)
+//! fall back to building without the whole-program step.
 
 pub(crate) mod library;
 mod pruned;
@@ -53,13 +62,20 @@ use std::path::{Path, PathBuf};
 
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
-use rustc_structures::CrateType;
+use crate::CrateType;
 
 use crate::backend::ir;
 
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
-const MAGIC_WIRE: &str = "forge-lto 4";
+const MAGIC_WIRE: &str = "forge-lto 7";
+pub(crate) const GENERATED_ASM_EXT: &str = "forge-helpers.asm.o";
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssemblyHelper {
+    pub module: PathBuf,
+    pub bytes: Box<[u8]>,
+}
 
 /// What the whole-program mode asks of a module.
 #[derive(Clone, Debug, Default)]
@@ -70,45 +86,278 @@ pub(crate) enum Role {
     Write(PathBuf),
     /// Link the modules at these paths into the crate module.
     ///
-    /// `exports` is `None` for an executable: nothing outside the program
-    /// names a function only Rust code references. A Rust `dylib` gives the
-    /// names other images link against ([`Exports`]): they stay roots of
-    /// the reachability walk and keep their linkage.
-    Link { paths: Vec<PathBuf>, localize_statics: bool, exports: Option<Exports> },
+    /// `exports` is `None` for an executable with no opaque boundary pins:
+    /// nothing outside the program names a function only Rust code references.
+    /// A Rust `dylib` (or wasm `cdylib`) gives the names other images link
+    /// against ([`Exports`]), and an executable or dylib with opaque
+    /// non-sysroot dependencies unions in the symbols those opaque rlibs
+    /// reference: they stay roots of the reachability walk, keep their
+    /// linkage, and are not frozen or localized.
+    Link {
+        paths: Vec<PathBuf>,
+        helpers: Vec<AssemblyHelper>,
+        localize_statics: bool,
+        exports: Option<Exports>,
+        opaque_crates: usize,
+        is_dylib: bool,
+    },
 }
 
-/// The export contract of a Rust `dylib` linked by the whole-program step
-/// (`FORGE_DYLIB_LTO=1`): what rustc hands the linker as the dylib's
-/// exported symbols (`CrateInfo::exported_symbols`), i.e. the Rust-level
-/// exports of this crate and of every crate it links statically (public
-/// items, what their inline and generic functions reach, shared generics),
-/// the `#[no_mangle]`/`extern` symbols, and the crate metadata symbol.
+/// A single pattern in `FORGE_DYLIB_EXPORTS`.
+///
+/// Exact match (`name`) or trailing-`*` prefix match (`prefix*`, including bare
+/// `*` as the empty prefix matching every symbol) against canonical
+/// (target-independent, without Mach-O's leading `_`) symbol names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ExportPattern {
+    Exact(String),
+    Prefix(String),
+}
+
+impl ExportPattern {
+    fn matches(&self, canonical_name: &str) -> bool {
+        match self {
+            ExportPattern::Exact(exact) => canonical_name == exact,
+            ExportPattern::Prefix(prefix) => canonical_name.starts_with(prefix.as_str()),
+        }
+    }
+}
+
+impl std::fmt::Display for ExportPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExportPattern::Exact(exact) => f.write_str(exact),
+            ExportPattern::Prefix(prefix) => write!(f, "{prefix}*"),
+        }
+    }
+}
+
+/// Filter parsed from `FORGE_DYLIB_EXPORTS`.
+///
+/// Syntax: comma-separated list of canonical symbol names (exact match) or
+/// trailing-`*` prefixes (e.g. `__rustc_codegen_backend,rust_metadata_*`; bare
+/// `*` is accepted as `Prefix("")` and matches every symbol). Leading and
+/// trailing whitespace around each segment is trimmed and empty segments are
+/// ignored. Empty or whitespace-only values disable filtering (`Ok(None)`). Any
+/// malformed entry — wildcard `*` anywhere other than a single trailing `*`,
+/// unsupported glob characters (`?`, `[`, `]`), embedded whitespace or control
+/// characters, or a non-empty value with no patterns (e.g. `","`) — returns
+/// `Err(...)` rather than being silently ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DylibExportFilter {
+    patterns: Vec<ExportPattern>,
+}
+
+impl DylibExportFilter {
+    pub(crate) fn parse(raw: &str) -> Result<Option<Self>, String> {
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut patterns = Vec::new();
+        for seg in raw.split(',') {
+            let s = seg.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!(
+                    "FORGE_DYLIB_EXPORTS: invalid symbol pattern `{s}` (whitespace and control characters are not allowed)"
+                ));
+            }
+            if s.contains('?') || s.contains('[') || s.contains(']') {
+                return Err(format!(
+                    "FORGE_DYLIB_EXPORTS: invalid symbol pattern `{s}` (only exact names and a single trailing `*` prefix wildcard are supported)"
+                ));
+            }
+            if let Some(prefix) = s.strip_suffix('*') {
+                if prefix.contains('*') {
+                    return Err(format!(
+                        "FORGE_DYLIB_EXPORTS: invalid symbol pattern `{s}` (only a single trailing `*` prefix wildcard is supported)"
+                    ));
+                }
+                patterns.push(ExportPattern::Prefix(prefix.to_string()));
+            } else if s.contains('*') {
+                return Err(format!(
+                    "FORGE_DYLIB_EXPORTS: invalid symbol pattern `{s}` (`*` is only allowed as a trailing prefix wildcard)"
+                ));
+            } else {
+                patterns.push(ExportPattern::Exact(s.to_string()));
+            }
+        }
+        if patterns.is_empty() {
+            return Err(format!("FORGE_DYLIB_EXPORTS: value `{raw}` contains no symbol patterns"));
+        }
+        patterns.sort_unstable();
+        patterns.dedup();
+        Ok(Some(Self { patterns }))
+    }
+
+    pub(crate) fn from_env() -> Result<Option<Self>, String> {
+        let Some(raw) = std::env::var_os("FORGE_DYLIB_EXPORTS") else {
+            return Ok(None);
+        };
+        let raw = raw
+            .into_string()
+            .map_err(|_| "FORGE_DYLIB_EXPORTS: value is not valid UTF-8".to_string())?;
+        Self::parse(&raw)
+    }
+
+    pub(crate) fn matches(&self, canonical_name: &str) -> bool {
+        self.patterns.iter().any(|p| p.matches(canonical_name))
+    }
+
+    pub(crate) fn matches_exported_symbol(&self, e: &rustc_codegen_ssa::SymbolExport, darwin: bool) -> bool {
+        self.match_exported_symbol(e, darwin, None)
+    }
+
+    fn match_name(&self, canonical_name: &str, matched: Option<&mut [bool]>) -> bool {
+        match matched {
+            Some(hits) => {
+                let mut any = false;
+                for (p, hit) in self.patterns.iter().zip(hits.iter_mut()) {
+                    if p.matches(canonical_name) {
+                        *hit = true;
+                        any = true;
+                    }
+                }
+                any
+            }
+            None => self.matches(canonical_name),
+        }
+    }
+
+    fn match_exported_symbol(
+        &self,
+        e: &rustc_codegen_ssa::SymbolExport,
+        darwin: bool,
+        mut matched: Option<&mut [bool]>,
+    ) -> bool {
+        let name = crate::canonical_symbol_name_for_target(&e.name, darwin);
+        let link = e.link_name.as_deref().map(|n| crate::canonical_symbol_name_for_target(n, darwin));
+        // Evaluate both without short-circuiting so patterns matching only
+        // `link_name` are still marked matched when `name` matched another.
+        let hit_name = self.match_name(name, matched.as_deref_mut());
+        let hit_link = link.is_some_and(|l| self.match_name(l, matched));
+        hit_name || hit_link
+    }
+
+    pub(crate) fn key_into(&self, k: &mut Key) {
+        k.field(b"dylib export filter 1");
+        k.field(&(self.patterns.len() as u64).to_le_bytes());
+        for p in &self.patterns {
+            match p {
+                ExportPattern::Exact(s) => {
+                    k.field(b"exact");
+                    k.field(s.as_bytes());
+                }
+                ExportPattern::Prefix(s) => {
+                    k.field(b"prefix");
+                    k.field(s.as_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Validates `FORGE_DYLIB_EXPORTS` syntax if set.
+pub(crate) fn check_dylib_exports() -> Result<(), String> {
+    DylibExportFilter::from_env().map(|_| ())
+}
+
+/// Symbols that must remain visible across the whole-program boundary:
+///
+/// * For a Rust `dylib` or wasm `cdylib`, its export contract
+///   (`CrateInfo::exported_symbols`, metadata symbol included; optionally
+///   narrowed by `FORGE_DYLIB_EXPORTS` for a Rust `dylib`).
+/// * For partial whole-program LTO with opaque non-sysroot dependencies
+///   (e.g. LLVM-fallback rlibs), every undefined external symbol referenced
+///   by those opaque rlibs.
+///
 /// Sorted and deduplicated: it is part of the cache keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Exports(Vec<String>);
+pub(crate) struct Exports {
+    names: Vec<String>,
+    /// Number of symbols from a `dylib`/`cdylib` export contract (`Some` iff
+    /// linking a `dylib`/`cdylib`).
+    dylib_exports: Option<usize>,
+    /// Number of unique symbols pinned for opaque non-sysroot boundary crates.
+    opaque_pins: usize,
+    /// Active `FORGE_DYLIB_EXPORTS` filter, if any.
+    filter: Option<DylibExportFilter>,
+}
 
 impl Exports {
+    /// Export contract of a `dylib` or `cdylib`.
     pub(crate) fn new(names: impl IntoIterator<Item = String>) -> Exports {
+        let names = Self::normalize(names);
+        let count = names.len();
+        Exports { names, dylib_exports: Some(count), opaque_pins: 0, filter: None }
+    }
+
+    /// Boundary pins for an executable with opaque non-sysroot crates.
+    pub(crate) fn opaque_boundary(names: impl IntoIterator<Item = String>) -> Exports {
+        let names = Self::normalize(names);
+        let count = names.len();
+        Exports { names, dylib_exports: None, opaque_pins: count, filter: None }
+    }
+
+    /// Records the `FORGE_DYLIB_EXPORTS` filter used to construct this contract.
+    fn with_filter(mut self, filter: DylibExportFilter) -> Exports {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// Narrows a `dylib` export contract to symbols matching `filter`.
+    ///
+    /// Apply before [`Self::with_opaque_boundary`] so opaque-boundary pins are
+    /// never dropped by the dylib export filter.
+    #[cfg(test)]
+    pub(crate) fn filter_with(self, filter: DylibExportFilter) -> Exports {
+        let names: Vec<String> = self.names.into_iter().filter(|n| filter.matches(n)).collect();
+        let dylib_exports = self.dylib_exports.map(|_| names.len());
+        Exports { names, dylib_exports, opaque_pins: self.opaque_pins, filter: Some(filter) }
+    }
+
+    /// Unions opaque-boundary pins into an existing `dylib`/`cdylib` export contract.
+    pub(crate) fn with_opaque_boundary(self, boundary_refs: impl IntoIterator<Item = String>) -> Exports {
+        let pins = Self::normalize(boundary_refs);
+        let opaque_pins = pins.len();
+        let names = Self::normalize(self.names.into_iter().chain(pins));
+        Exports { names, dylib_exports: self.dylib_exports, opaque_pins, filter: self.filter }
+    }
+
+    fn normalize(names: impl IntoIterator<Item = String>) -> Vec<String> {
         let mut names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
         names.sort_unstable();
         names.dedup();
-        Exports(names)
+        names
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.0.binary_search_by(|n| n.as_str().cmp(name)).is_ok()
+        self.names.binary_search_by(|n| n.as_str().cmp(name)).is_ok()
     }
 
     pub(crate) fn names(&self) -> &[String] {
-        &self.0
+        &self.names
+    }
+
+    pub(crate) fn dylib_export_count(&self) -> Option<usize> {
+        self.dylib_exports
+    }
+
+    pub(crate) fn opaque_pin_count(&self) -> usize {
+        self.opaque_pins
     }
 
     /// Adds the contract to a cache key.
     pub(crate) fn key_into(&self, k: &mut Key) {
         k.field(b"dylib exports 1");
-        k.field(&(self.0.len() as u64).to_le_bytes());
-        for n in &self.0 {
+        k.field(&(self.names.len() as u64).to_le_bytes());
+        for n in &self.names {
             k.field(n.as_bytes());
+        }
+        if let Some(filter) = &self.filter {
+            filter.key_into(k);
         }
     }
 }
@@ -137,8 +386,9 @@ const MAX_FROZEN_ZEROED: usize = 256;
 /// and what they guarded goes: std's alloc-error `HOOK` (never set: the
 /// default hook is called directly), `Backtrace`'s and `std_detect`'s
 /// caches on wasm. The atomic loads of such a static become plain loads:
-/// no store publishes anything through it. Returns how many statics
-/// changed.
+/// no store publishes anything through it (except in a module with the
+/// wasm32 `atomics` feature, where every atomic access is kept). Returns
+/// how many statics changed.
 pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
     m: &mut ir::Module,
     private: &std::collections::HashSet<String, S>,
@@ -155,6 +405,7 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
         .map(|d| {
             // (A large zeroed one would take its size in the file.)
             (d.kind == DataKind::Writable || (d.kind == DataKind::Zeroed && d.bytes.len() <= MAX_FROZEN_ZEROED))
+                && d.section.is_none()
                 && matches!(d.linkage, Linkage::Local | Linkage::Hidden | Linkage::Export)
                 && (d.linkage == Linkage::Local || internalizable(&d.name, private, asm_syms, exports))
         })
@@ -222,6 +473,11 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
     if count == 0 {
         return 0;
     }
+    // With wasm32 `atomics` an atomic access stays one, whatever it reads:
+    // the memory may be shared, and no pass decides otherwise there.
+    if m.decls.wasm_features.contains(ir::WasmFeatures::ATOMICS) {
+        return count;
+    }
     for f in m.bodies.iter_mut().flatten() {
         let loads: Vec<_> = f
             .layout_insts()
@@ -256,7 +512,7 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
         }
     }
     for (i, d) in decls.datas.iter().enumerate() {
-        if d.linkage != Linkage::Local || d.kind.is_macho_initializer() {
+        if d.is_root() {
             work.push(Symbol::Data(ir::DataId::new(i)));
         }
     }
@@ -324,37 +580,227 @@ pub(crate) fn check_cli_crate_types(sess: &rustc_session::Session, types: &[Crat
     }
 }
 
-/// Whether the module `ir` of `rlib` comes with assembly (`global_asm!`, naked
-/// functions, out-of-line `asm!`), or cannot be read. That code is in an
-/// object of the rlib, not in the module.
-fn has_assembly(rlib: &Path, ir: &Path) -> bool {
+/// Raw LLVM bitcode stream magic (`"BC\xc0\xde"`).
+const LLVM_BITCODE_MAGIC: &[u8; 4] = b"BC\xc0\xde";
+/// Wrapped LLVM bitcode magic (little-endian `0x0B17C0DE`).
+const LLVM_BITCODE_WRAPPER_MAGIC: &[u8; 4] = &[0xde, 0xc0, 0x17, 0x0b];
+
+/// Converts an object-file symbol spelling back into its canonical Forge IR
+/// symbol name (the inverse of [`crate::asm_symbol_name`]).
+///
+/// * On Darwin/Mach-O, normal symbols carry a leading `_` prefix that Forge IR
+///   omits, while verbatim non-underscored symbols carry a `\x01` marker in IR.
+/// * On ELF and 64-bit COFF, object-file and canonical IR names match directly.
+fn object_symbol_to_canonical(name: &str, darwin: bool) -> String {
+    if darwin {
+        match name.strip_prefix('_') {
+            Some(stripped) => stripped.to_string(),
+            None => format!("\x01{name}"),
+        }
+    } else {
+        name.to_string()
+    }
+}
+
+/// Scans an opaque `.rlib` (e.g. an LLVM-fallback dependency or a crate with
+/// unmergeable assembly) and collects every undefined external symbol it
+/// references, normalized to canonical Forge IR symbol names and excluding
+/// symbols strongly defined within the `.rlib` itself.
+///
+/// Returns `Err(())` if the archive cannot be scanned soundly — for example,
+/// a bitcode-only `-C linker-plugin-lto` archive, a thin archive, a deferred
+/// Forge stub `.rlib`, an unsupported object format, or a corrupt member — so
+/// the caller can gracefully fall back to building without whole-program LTO.
+pub(crate) fn scan_opaque_rlib_refs(rlib: &Path, target: &rustc_target::spec::Target) -> Result<Vec<String>, ()> {
+    let format = match target.binary_format {
+        rustc_target::spec::BinaryFormat::Elf => object::BinaryFormat::Elf,
+        rustc_target::spec::BinaryFormat::MachO => object::BinaryFormat::MachO,
+        rustc_target::spec::BinaryFormat::Coff => object::BinaryFormat::Coff,
+        _ => return Err(()),
+    };
+    scan_opaque_rlib_refs_for(rlib, format, target.is_like_darwin)
+}
+
+fn is_llvm_bitcode(bytes: &[u8]) -> bool {
+    bytes.starts_with(LLVM_BITCODE_MAGIC) || bytes.starts_with(LLVM_BITCODE_WRAPPER_MAGIC)
+}
+
+fn scan_opaque_rlib_refs_for(rlib: &Path, format: object::BinaryFormat, darwin: bool) -> Result<Vec<String>, ()> {
+    use object::read::{ReadCache, archive::ArchiveFile};
+    use object::{Object as _, ObjectKind, ObjectSymbol as _, SymbolKind, SymbolSection};
+
+    let f = std::fs::File::open(rlib).map_err(|_| ())?;
+    let file = ReadCache::new(f);
+    let archive = ArchiveFile::parse(&file).map_err(|_| ())?;
+    if archive.is_thin() {
+        return Err(());
+    }
+
+    let mut strong_defs = rustc_hash::FxHashSet::<String>::default();
+    let mut undef_refs = rustc_hash::FxHashSet::<String>::default();
+
+    for member in archive.members() {
+        let member = member.map_err(|_| ())?;
+        let name = member.name();
+        if name == b"lib.rmeta"
+            || name == b"rust.metadata.bin"
+            || name == b"/"
+            || name == b"//"
+            || name == b"/SYM64/"
+            || name.starts_with(b"__.SYMDEF")
+        {
+            continue;
+        }
+        let bytes = member.data(&file).map_err(|_| ())?;
+        if is_llvm_bitcode(bytes) || bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
+            return Err(());
+        }
+        // Windows COFF short import library entries (Sig1=0, Sig2=0xFFFF,
+        // Version=0) carry no undefined references back into Rust crates.
+        // AnonObject headers with Version >= 1 (e.g. MSVC `/GL` LTCG or
+        // BigObj) fall through to `object::File::parse` so LTCG `.obj`
+        // members are rejected instead of silently skipped.
+        if format == object::BinaryFormat::Coff
+            && bytes.starts_with(&[0x00, 0x00, 0xff, 0xff, 0x00, 0x00])
+        {
+            continue;
+        }
+        let is_object_member = name.ends_with(b".o") || name.ends_with(b".obj") || name.ends_with(b".bc");
+        let obj = match object::File::parse(bytes) {
+            Ok(obj) if obj.format() == format && obj.kind() == ObjectKind::Relocatable => obj,
+            _ if is_object_member => return Err(()),
+            _ => continue,
+        };
+        for sym in obj.symbols() {
+            if matches!(sym.kind(), SymbolKind::File | SymbolKind::Section) {
+                continue;
+            }
+            let name_bytes = sym.name_bytes().map_err(|_| ())?;
+            if name_bytes.is_empty() {
+                continue;
+            }
+            let is_undef_ref = (sym.is_undefined() || sym.section() == SymbolSection::Undefined)
+                && !sym.is_definition()
+                && !sym.is_local();
+            let Ok(raw_name) = std::str::from_utf8(name_bytes) else {
+                if is_undef_ref {
+                    return Err(());
+                }
+                continue;
+            };
+            let canonical = object_symbol_to_canonical(raw_name, darwin);
+            if sym.is_definition() {
+                // A deferred Forge stub carries no real native objects, so its
+                // archive does not contain the crate's true external references.
+                if canonical.starts_with(DEFERRED_SYMBOL_PREFIX) {
+                    return Err(());
+                }
+                if !sym.is_local() && !sym.is_weak() && !sym.is_common() {
+                    strong_defs.insert(canonical);
+                }
+            } else if is_undef_ref {
+                if format == object::BinaryFormat::Coff
+                    && let Some(stripped) = canonical.strip_prefix("__imp_")
+                {
+                    undef_refs.insert(stripped.to_string());
+                }
+                undef_refs.insert(canonical);
+            }
+        }
+    }
+
+    let mut refs: Vec<String> = undef_refs.into_iter().filter(|n| !strong_defs.contains(n)).collect();
+    refs.sort_unstable();
+    Ok(refs)
+}
+
+/// Read the generated assembly member separately, or reject any assembly
+/// that cannot accompany the merged Rust module.
+fn assembly_helper(rlib: &Path, ir: &Path, allow_helpers: bool) -> Result<Option<Box<[u8]>>, ()> {
     use object::read::{ReadCache, archive::ArchiveFile};
     use std::io::{BufRead, Read};
     let mut line = String::new();
-    let Ok(f) = std::fs::File::open(ir) else { return true };
-    if std::io::BufReader::new(f).take(1024).read_line(&mut line).is_err() {
-        return true;
-    }
+    let f = std::fs::File::open(ir).map_err(|_| ())?;
+    std::io::BufReader::new(f).take(1024).read_line(&mut line).map_err(|_| ())?;
     if parse_header(line.trim_end_matches('\n')).is_none_or(|h| h.asm > 0) {
-        return true;
+        return Err(());
     }
-    // `global_asm!` and naked functions with literal symbol names need no
-    // symbol from the module, so only the archive tells: Forge writes their
-    // text as a separate `.rcgu.asm.o` member.
-    let Ok(f) = std::fs::File::open(rlib) else { return true };
+    let f = std::fs::File::open(rlib).map_err(|_| ())?;
     let file = ReadCache::new(f);
-    let Ok(archive) = ArchiveFile::parse(&file) else { return true };
-    archive.members().any(|m| m.map_or(true, |m| m.name().ends_with(b".asm.o")))
+    let archive = ArchiveFile::parse(&file).map_err(|_| ())?;
+    let mut helper = None;
+    for member in archive.members() {
+        let member = member.map_err(|_| ())?;
+        if !member.name().ends_with(b".asm.o") {
+            continue;
+        }
+        if !allow_helpers || !member.name().ends_with(GENERATED_ASM_EXT.as_bytes()) || helper.is_some() {
+            return Err(());
+        }
+        let bytes = member.data(&file).map_err(|_| ())?;
+        if !self_contained_helpers(bytes) {
+            return Err(());
+        }
+        helper = Some(bytes.into());
+    }
+    Ok(helper)
+}
+
+fn self_contained_helpers(bytes: &[u8]) -> bool {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget, SectionFlags, SymbolKind, elf};
+    let Ok(file) = object::File::parse(bytes) else { return false };
+    if file.format() != object::BinaryFormat::Elf || file.architecture() != object::Architecture::X86_64
+        || file.kind() != object::ObjectKind::Relocatable
+    {
+        return false;
+    }
+    let mut text = rustc_hash::FxHashSet::default();
+    for sym in file.symbols() {
+        if matches!(sym.kind(), SymbolKind::File | SymbolKind::Section) {
+            continue;
+        }
+        if sym.kind() != SymbolKind::Text || !sym.is_weak() || !sym.is_definition() {
+            return false;
+        }
+        let Ok(name) = sym.name() else { return false };
+        let Some(index) = sym.section_index() else { return false };
+        let Ok(section) = file.section_by_index(index) else { return false };
+        if !name.starts_with("__forge_asm_x86_") || section.name().ok().and_then(|s| s.strip_prefix(".text.")) != Some(name)
+            || !matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(elf::SHF_GROUP) != 0)
+        {
+            return false;
+        }
+        text.insert(index);
+    }
+    // A helper must have no references into the Rust code or data being
+    // merged. Its unwind records may refer back to its own text sections.
+    !text.is_empty() && file.sections().all(|section| {
+        let name = section.name().ok();
+        let alloc = matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(elf::SHF_ALLOC) != 0);
+        (!alloc || section.size() == 0 || text.contains(&section.index()) || matches!(name, Some(".eh_frame" | ".note.gnu.property")))
+            && section.relocations().all(|(_, reloc)| name == Some(".eh_frame") && match reloc.target() {
+                RelocationTarget::Section(index) => text.contains(&index),
+                RelocationTarget::Symbol(index) => file.symbol_by_index(index).ok().and_then(|s| s.section_index()).is_some_and(|s| text.contains(&s)),
+                _ => false,
+            })
+    })
+}
+
+/// Whether `FORGE_LTO=0` explicitly disabled whole-program LTO sidecars.
+fn explicitly_disabled() -> bool {
+    std::env::var("FORGE_LTO").is_ok_and(|v| v == "0")
 }
 
 /// Whether a library writes its module for a dependent that asked for LTO:
 /// cargo builds the dependencies of a `lto = true` profile with
 /// `-C linker-plugin-lto` (only for that dependent) or with bitcode
 /// embedded (for it and others), and every other one with
-/// `-C embed-bitcode=no`.
+/// `-C embed-bitcode=no`. Direct `rustc --crate-type=rlib` invocations
+/// default to `-C embed-bitcode=yes`, matching LLVM so a downstream crate
+/// compiled with `-C lto=thin`/`fat` can inline across the rlib boundary.
 fn bitcode_requested(sess: &rustc_session::Session) -> bool {
     sess.opts.cg.linker_plugin_lto.enabled()
-        || (sess.opts.cg.embed_bitcode && std::env::var_os("CARGO_CRATE_NAME").is_some())
+        || (sess.opts.cg.embed_bitcode && !explicitly_disabled())
 }
 
 /// A module the step cannot use leaves the crate to be built the usual
@@ -372,16 +818,179 @@ pub(crate) fn dylib_enabled() -> bool {
 }
 
 /// The export contract of this `dylib` or `cdylib` (see [`Exports`]).
-fn dylib_exports(tcx: TyCtxt<'_>, crate_type: CrateType) -> Exports {
+fn dylib_exports(tcx: TyCtxt<'_>, crate_type: CrateType, filter: Option<&DylibExportFilter>) -> Exports {
     let info = rustc_codegen_ssa::CrateInfo::new(tcx, tcx.sess.target.cpu.to_string());
     let listed = info.exported_symbols.get(&crate_type).into_iter().flatten();
-    let names = listed.flat_map(|e| {
-        std::iter::once(crate::canonical_symbol_name(tcx, &e.name).to_string())
-            .chain(e.link_name.as_deref().map(|n| crate::canonical_symbol_name(tcx, n).to_string()))
-    });
-    // (Listed already, outside wasm: the metadata section must survive.)
+    let darwin = tcx.sess.target.is_like_darwin;
+    let mut names = Vec::new();
+    for e in listed {
+        if filter.is_none_or(|f| f.matches_exported_symbol(e, darwin)) {
+            names.push(crate::canonical_symbol_name_for_target(&e.name, darwin).to_string());
+            if let Some(link) = e.link_name.as_deref() {
+                names.push(crate::canonical_symbol_name_for_target(link, darwin).to_string());
+            }
+        }
+    }
+    // (Listed already, outside wasm: the metadata section must survive unless
+    // excluded by `FORGE_DYLIB_EXPORTS`.)
     let metadata = rustc_middle::middle::exported_symbols::metadata_symbol_name(tcx);
-    Exports::new(names.chain(std::iter::once(metadata)))
+    if filter.is_none_or(|f| f.matches(&metadata)) {
+        names.push(metadata);
+    }
+    let exports = Exports::new(names);
+    match filter {
+        Some(f) => exports.with_filter(f.clone()),
+        None => exports,
+    }
+}
+
+const LINKED_DROP_MAGIC: &[u8] = b"forge-linked-drop 1\n";
+
+/// Sidecar next to a merged dylib's `.o` file recording the canonical names of
+/// symbols from merged crates that whole-program LTO internalized or pruned.
+///
+/// Stored alongside the emitted object (and alongside its LTO cache entry) so
+/// `link()` can remove ONLY those symbols from `CrateInfo::linked_symbols`
+/// across normal builds, LTO cache hits, and `-Zno-link` / `-Zlink-only` split
+/// builds without touching `#[used]` constructors, opaque dependencies, or
+/// `std` internal symbols.
+pub(crate) fn linked_drop_path(object: &Path) -> PathBuf {
+    let mut os = object.as_os_str().to_os_string();
+    os.push(".forge-linked-drop");
+    PathBuf::from(os)
+}
+
+/// Companion file next to a cached whole-program `.o` in `__FORGE_LTO_CACHE`.
+pub(crate) fn cache_linked_drop_path(object: &Path) -> PathBuf {
+    object.with_extension("linked-drop")
+}
+
+pub(crate) fn encode_linked_drop(names: &[String]) -> Vec<u8> {
+    let cap = LINKED_DROP_MAGIC.len() + names.iter().map(|n| n.len() + 1).sum::<usize>();
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(LINKED_DROP_MAGIC);
+    for name in names {
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
+pub(crate) fn write_linked_drop_bytes(path: &Path, payload: &[u8]) -> Result<(), String> {
+    if payload.len() <= LINKED_DROP_MAGIC.len() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    std::fs::write(path, payload).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+pub(crate) fn cache_put_linked_drop(path: &Path, payload: &[u8]) -> bool {
+    path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && store_object(path, payload).is_ok()
+}
+
+pub(crate) fn cache_get_linked_drop(path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    let len = bytes.len().checked_sub(32)?;
+    let (payload, digest) = bytes.split_at_checked(len)?;
+    if blake3::hash(payload).as_bytes() != digest || !payload.starts_with(LINKED_DROP_MAGIC) {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+fn parse_linked_drop(bytes: &[u8]) -> Option<Vec<String>> {
+    let rest = bytes.strip_prefix(LINKED_DROP_MAGIC)?;
+    let text = std::str::from_utf8(rest).ok()?;
+    Some(text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect())
+}
+
+fn read_linked_drop_sidecars(
+    sess: &rustc_session::Session,
+    compiled_modules: &rustc_codegen_ssa::CompiledModules,
+) -> (rustc_hash::FxHashSet<String>, Vec<(PathBuf, PathBuf)>) {
+    let mut dropped = rustc_hash::FxHashSet::default();
+    let mut sidecars = Vec::new();
+    for m in compiled_modules.modules.iter().chain(compiled_modules.allocator_module.iter()) {
+        let Some(obj_path) = m.object.as_deref() else { continue };
+        let drop_path = linked_drop_path(obj_path);
+        match std::fs::read(&drop_path) {
+            Ok(bytes) => {
+                let Some(names) = parse_linked_drop(&bytes) else {
+                    sess.dcx().fatal(format!(
+                        "rustc_codegen_forge: corrupt linked-symbol drop sidecar {}",
+                        drop_path.display()
+                    ));
+                };
+                dropped.extend(names);
+                sidecars.push((obj_path.to_path_buf(), drop_path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                sess.dcx().fatal(format!(
+                    "rustc_codegen_forge: cannot read {}: {e}",
+                    drop_path.display()
+                ));
+            }
+        }
+    }
+    (dropped, sidecars)
+}
+
+/// Prepares `crate_info.linked_symbols` and `crate_info.exported_symbols` for
+/// a `CrateType::Dylib` before `rustc_codegen_ssa::back::link::link_binary`
+/// generates `symbols.o` and the linker's export list (`-exported_symbols_list`
+/// on Mach-O, `--version-script` on ELF, `.def` on COFF):
+///
+/// 1. Removes from `crate_info.linked_symbols[&CrateType::Dylib]` ONLY the
+///    symbols that whole-program LTO internalized or pruned from merged crates
+///    (read from the `.forge-linked-drop` sidecar next to the merged `.o`).
+///    Symbols from unmerged/opaque dependencies (e.g. `#[used]` constructors),
+///    `std` internal symbols, weak lang items, and fallback builds are left
+///    untouched.
+/// 2. When `FORGE_DYLIB_LTO=1` and `FORGE_DYLIB_EXPORTS` are set, filters
+///    `crate_info.exported_symbols[&CrateType::Dylib]` to matching symbols and
+///    warns once per pattern that matched no exported symbols — covering
+///    merged, fallback, LTO-cache-hit, and `-Zno-link` / `-Zlink-only` builds.
+///
+/// Returns `(object_path, drop_sidecar_path)` pairs so the caller can remove
+/// each sidecar after `link_binary` iff `link_binary` removed its `.o` file.
+pub(crate) fn filter_dylib_link_exports(
+    sess: &rustc_session::Session,
+    info: &mut rustc_codegen_ssa::CrateInfo,
+    compiled_modules: &rustc_codegen_ssa::CompiledModules,
+) -> Vec<(PathBuf, PathBuf)> {
+    if info.crate_types != [CrateType::Dylib] {
+        return Vec::new();
+    }
+    let darwin = sess.target.is_like_darwin;
+    let (dropped_linked, drop_sidecars) = read_linked_drop_sidecars(sess, compiled_modules);
+    if !dropped_linked.is_empty()
+        && let Some(syms) = info.linked_symbols.get_mut(&CrateType::Dylib)
+    {
+        syms.retain(|(name, _)| !dropped_linked.contains(crate::canonical_symbol_name_for_target(name, darwin)));
+    }
+    if !dylib_enabled() {
+        return drop_sidecars;
+    }
+    let filter = match DylibExportFilter::from_env() {
+        Ok(Some(f)) => f,
+        Ok(None) => return drop_sidecars,
+        Err(e) => sess.dcx().fatal(e),
+    };
+    let mut matched = vec![false; filter.patterns.len()];
+    if let Some(syms) = info.exported_symbols.get_mut(&CrateType::Dylib) {
+        syms.retain(|e| filter.match_exported_symbol(e, darwin, Some(&mut matched)));
+    }
+    for (pattern, &hit) in filter.patterns.iter().zip(&matched) {
+        if !hit {
+            sess.dcx().warn(format!(
+                "FORGE_DYLIB_EXPORTS: pattern `{pattern}` matched no exported symbols in crate `{}` \
+                 (FORGE_DYLIB_EXPORTS uses canonical symbol names without a Mach-O leading `_`)",
+                info.local_crate_name,
+            ));
+        }
+    }
+    drop_sidecars
 }
 
 /// `FORGE_LTO=auto`, what `forge` sets for a release build whose profile
@@ -396,15 +1005,20 @@ pub(crate) fn auto() -> bool {
 
 /// Targets supported by automatic release whole-program compilation.
 fn auto_target(target: &rustc_target::spec::Target) -> bool {
-    use rustc_target::spec::{Arch, Env, Os};
-    deferred_target(target)
-        || (matches!(target.os, Os::Linux) && matches!(target.env, Env::Gnu | Env::Musl) && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
-        || target.arch == Arch::Wasm32
+    deferred_target(target) || target.arch == rustc_target::spec::Arch::Wasm32
 }
 
 /// Targets where the frontend can also defer native rlib code generation.
 fn deferred_target(target: &rustc_target::spec::Target) -> bool {
-    target.is_like_darwin || crate::is_win64(target)
+    use rustc_abi::Endian;
+    use rustc_target::spec::{Arch, Env, Os};
+    target.is_like_darwin
+        || crate::is_win64(target)
+        || (matches!(target.os, Os::Linux)
+            && matches!(target.env, Env::Gnu | Env::Musl)
+            && matches!(target.arch, Arch::AArch64 | Arch::X86_64)
+            && target.pointer_width == 64
+            && target.options.endian == Endian::Little)
 }
 
 fn sidecar(rlib: &Path) -> PathBuf {
@@ -428,8 +1042,12 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             let _ = std::fs::remove_file(sidecar(&p));
         }
     }
-    let asked = enabled() || cli_requested(tcx.sess) || (library && bitcode_requested(tcx.sess));
-    if !asked || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
+    let bitcode_lib = library && bitcode_requested(tcx.sess);
+    let asked = enabled() || cli_requested(tcx.sess) || bitcode_lib;
+    if !asked
+        || (!bitcode_lib && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No)
+        || tcx.sess.opts.incremental.is_some()
+    {
         return Role::None;
     }
     if auto() && !auto_target(&tcx.sess.target) {
@@ -464,6 +1082,14 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     let formats = tcx.dependency_formats(());
     let Some(list) = formats.get(&crate_type) else { return Role::None };
     let mut deps = Vec::new();
+    let mut helpers = Vec::new();
+    let mut boundary_refs = Vec::new();
+    let mut opaque_crates = 0usize;
+    let allow_helpers = tcx.sess.target.os == rustc_target::spec::Os::Linux
+        && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && tcx.sess.opts.output_types.should_link()
+        && !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
+        && drops_upstream_objects(tcx.sess);
     let sysroot_libs = tcx.sess.opts.sysroot.path().join("lib").join("rustlib");
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
@@ -479,36 +1105,81 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         let Some(rlib) = src.rlib.as_ref() else { continue };
         let ir = sidecar(rlib);
         if ir.is_file() {
-            // Under `-C lto` rustc drops the rlib's objects, its assembly
-            // object with them, and putting that one back would bring the
-            // crate's code twice: such a crate is linked from its rlib,
-            // and so is the whole program (see `note`).
-            if cli_requested(tcx.sess) && has_assembly(rlib, &ir) {
-                return note(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum)));
+            if cli_requested(tcx.sess) {
+                match assembly_helper(rlib, &ir, allow_helpers) {
+                    Ok(Some(bytes)) => {
+                        helpers.push(AssemblyHelper { module: ir.clone(), bytes });
+                        deps.push(ir);
+                    }
+                    Ok(None) => deps.push(ir),
+                    Err(()) => match scan_opaque_rlib_refs(rlib, &tcx.sess.target) {
+                        Ok(refs) => {
+                            if crate::env_flag("FORGE_TIME") {
+                                eprintln!(
+                                    "[forge] LTO: keeping crate `{}` opaque (assembly; {} boundary refs)",
+                                    tcx.crate_name(cnum),
+                                    refs.len()
+                                );
+                            }
+                            boundary_refs.extend(refs);
+                            opaque_crates += 1;
+                        }
+                        Err(()) => return note(tcx, &format!("crate `{}` has assembly", tcx.crate_name(cnum))),
+                    },
+                }
+            } else {
+                deps.push(ir);
             }
-            deps.push(ir);
         } else if !(rlib.starts_with(&sysroot_libs) || tcx.is_compiler_builtins(cnum)) {
-            return note(tcx, &format!("crate `{}` has no Forge IR", tcx.crate_name(cnum)));
+            match scan_opaque_rlib_refs(rlib, &tcx.sess.target) {
+                Ok(refs) => {
+                    if crate::env_flag("FORGE_TIME") {
+                        eprintln!(
+                            "[forge] LTO: keeping crate `{}` opaque (no Forge IR; {} boundary refs)",
+                            tcx.crate_name(cnum),
+                            refs.len()
+                        );
+                    }
+                    boundary_refs.extend(refs);
+                    opaque_crates += 1;
+                }
+                Err(()) => return note(tcx, &format!("crate `{}` has no Forge IR", tcx.crate_name(cnum))),
+            }
         }
     }
     deps.sort();
+    helpers.sort_unstable_by(|a, b| a.module.cmp(&b.module));
     if deps.is_empty() { return Role::None; }
     if dylib || cdylib {
         // Statics keep their linkage: the export contract names data too,
         // and a dylib's import cells are not this step's to fold.
-        return Role::Link { paths: deps, localize_statics: false, exports: Some(dylib_exports(tcx, crate_type)) };
+        let filter = if dylib {
+            match DylibExportFilter::from_env() {
+                Ok(f) => f,
+                Err(e) => tcx.dcx().fatal(e),
+            }
+        } else {
+            None
+        };
+        let mut exports = dylib_exports(tcx, crate_type, filter.as_ref());
+        if opaque_crates > 0 {
+            exports = exports.with_opaque_boundary(boundary_refs);
+        }
+        return Role::Link { paths: deps, helpers, localize_statics: false, exports: Some(exports), opaque_crates, is_dylib: dylib };
     }
     let localize_statics = crate::is_win64(&tcx.sess.target)
         && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
         && tcx.sess.opts.cg.link_dead_code != Some(true)
         && !tcx.sess.opts.unstable_opts.export_executable_symbols
         && tcx.sess.opts.cg.link_args.is_empty();
-    Role::Link { paths: deps, localize_statics, exports: None }
+    let exports = (!boundary_refs.is_empty()).then(|| Exports::opaque_boundary(boundary_refs));
+    Role::Link { paths: deps, helpers, localize_statics, exports, opaque_crates, is_dylib: false }
 }
 
 // ---- libraries without native code ----
 //
-// Under `forge` (`FORGE_LTO=auto`) the executable compiles the libraries'
+// Under `forge` (`FORGE_LTO=auto`, or profile-driven `FORGE_LTO=1` with
+// `FORGE_LAZY_LIBS=1`) the executable compiles the libraries'
 // bodies again from their modules, and the objects in the rlibs are never
 // loaded: making them was close to half of a library's backend time. So a
 // plain rlib stops once its module is written, and its object is a stub
@@ -525,10 +1196,10 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
 // it knows that no crate compiled by another backend can link the rlib
 // (proc-macros and build scripts are LLVM's; see its
 // `Invocation::deferred_side`). So not under plain cargo, not when the mode
-// is asked for by name (`FORGE_LTO=1`), not for host code, and
-// `FORGE_LAZY_LIBS=0` turns it off. Nor when the same compilation makes
-// another form of the library, or the object itself is asked for
-// (`--emit=obj`).
+// is asked for by name (`FORGE_LTO=1` without `FORGE_LAZY_LIBS=1`), not for
+// host code, and `FORGE_LAZY_LIBS=0` turns it off. Nor when the same
+// compilation makes another form of the library, or the object itself is
+// asked for (`--emit=obj`).
 
 /// The marker symbol of this library's stub object, when its native code
 /// is deferred.
@@ -545,14 +1216,22 @@ pub(crate) fn stub() -> Option<String> {
     STUB.lock().unwrap().clone()
 }
 
+fn deferred_mode_allows(lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
+    let is_auto = lto == Some("auto");
+    let is_enabled = lto.is_some_and(|v| !v.is_empty() && v != "0");
+    (is_auto && lazy_libs != Some("0")) || (is_enabled && lazy_libs == Some("1"))
+}
+
 fn deferred_library(tcx: TyCtxt<'_>) -> bool {
     use rustc_session::config::OutputType;
-    auto()
+    let lto_env = std::env::var("FORGE_LTO").ok();
+    let lazy_env = std::env::var("FORGE_LAZY_LIBS").ok();
+    deferred_mode_allows(lto_env.as_deref(), lazy_env.as_deref())
         && deferred_target(&tcx.sess.target)
         && std::env::var_os("__FORGE_LAZY_LIB").is_some()
         && !tcx.sess.opts.cg.save_temps
         && tcx.crate_types() == [CrateType::Rlib]
-        && !std::env::var("FORGE_LAZY_LIBS").is_ok_and(|v| v == "0")
+        && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
         && !crate::env_flag("FORGE_LTO_RAW")
         && tcx.sess.opts.output_types.keys().all(|t| matches!(t, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo))
 }
@@ -578,9 +1257,29 @@ struct Header<'a> {
     private: usize,
     asm: usize,
     level: u8,
+    opt_size: ir::OptSize,
     // Some("") denotes a deferred sidecar predating content identities.
     deferred: Option<&'a str>,
     target: Option<&'a str>,
+}
+
+fn format_opt_level(level: u8, opt_size: ir::OptSize) -> &'static str {
+    match opt_size {
+        ir::OptSize::Size => {
+            debug_assert_eq!(level, 2, "size opt-level expects base level 2, got {level}");
+            "s"
+        }
+        ir::OptSize::MinSize => {
+            debug_assert_eq!(level, 2, "minsize opt-level expects base level 2, got {level}");
+            "z"
+        }
+        ir::OptSize::None => match level {
+            0 => "0",
+            1 => "1",
+            2 => "2",
+            _ => "3",
+        },
+    }
 }
 
 fn parse_header(line: &str) -> Option<Header<'_>> {
@@ -588,15 +1287,17 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
         (Format::Wire, r)
     } else if let Some(r) = line.strip_prefix(MAGIC_BIN) {
         (Format::Bin, r)
-    } else if let Some(r) = line.strip_prefix(MAGIC) {
-        (Format::Text, r)
     } else {
-        return None;
+        (Format::Text, line.strip_prefix(MAGIC)?)
     };
     let mut fields = rest.strip_prefix(' ')?.split_ascii_whitespace();
     let private = fields.next()?.parse().ok()?;
     let asm = fields.next()?.parse().ok()?;
-    let level = fields.next()?.parse::<u8>().ok().filter(|&n| n <= 3)?;
+    let (level, opt_size) = match fields.next()? {
+        "s" => (2, ir::OptSize::Size),
+        "z" => (2, ir::OptSize::MinSize),
+        s => (s.parse::<u8>().ok().filter(|&n| n <= 3)?, ir::OptSize::None),
+    };
     let (deferred, target) = match fields.next() {
         None | Some("0") => (None, None),
         Some("1") => {
@@ -616,7 +1317,7 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
         _ => return None,
     };
     if fields.next().is_some() { return None; }
-    Some(Header { format, private, asm, level, deferred, target })
+    Some(Header { format, private, asm, level, opt_size, deferred, target })
 }
 
 // The rlib's symbol table selects the sidecar generation required by this
@@ -690,10 +1391,16 @@ pub(crate) fn missing_native_code(sess: &rustc_session::Session, why: String) ->
 /// is left for later (`Ok(false)`): there are others to compile meanwhile.
 pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions, out: &Path, wait: bool, config: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     let scan = scan(module, true)?;
+    let inline_policy = match scan.opt_size {
+        ir::OptSize::None => crate::backend::InlinePolicy::Default,
+        ir::OptSize::Size => crate::backend::InlinePolicy::Size,
+        ir::OptSize::MinSize => crate::backend::InlinePolicy::MinSize,
+    };
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, base.inline_policy as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8]);
+    key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
     if let Some(id) = config {
@@ -730,6 +1437,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
         2 => crate::backend::OptLevel::O2,
         _ => crate::backend::OptLevel::O3,
     };
+    opts.inline_policy = inline_policy;
     // What a library is compiled with (see `driver::compile_options`).
     opts.import_redirects = Vec::new();
     opts.system_alloc = None;
@@ -766,8 +1474,15 @@ fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
 
 /// Writes `module` (with the names of the functions only Rust code
 /// references, and the ones assembly names) to `path`.
-pub(crate) fn write(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8) -> Result<(), String> {
-    write_as(path, module, private, asm_syms, level, None).map(drop)
+pub(crate) fn write(
+    path: &Path,
+    module: &ir::Module,
+    private: &[String],
+    asm_syms: &[String],
+    level: u8,
+    opt_size: ir::OptSize,
+) -> Result<(), String> {
+    write_as(path, module, private, asm_syms, level, opt_size, None).map(drop)
 }
 
 fn module_identity(header: &str, target: &str, private: &[String], asm_syms: &[String], text: &str) -> String {
@@ -809,67 +1524,47 @@ fn module_identity_bin<'a>(
 
 /// Return the identity to include in the archive symbol. The header also
 /// records the producer's target for native fallback.
-pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8, deferred_target: Option<&str>) -> Result<String, String> {
-    write_as_with_digest(path, module, private, asm_syms, level, deferred_target, false).map(|(id, _)| id)
+pub(crate) fn write_as(
+    path: &Path,
+    module: &ir::Module,
+    private: &[String],
+    asm_syms: &[String],
+    level: u8,
+    opt_size: ir::OptSize,
+    deferred_target: Option<&str>,
+) -> Result<String, String> {
+    write_as_with_digest(path, module, private, asm_syms, level, opt_size, deferred_target, false).map(|(id, _)| id)
 }
 
-fn sha256_two_slices(a: &[u8], b: &[u8]) -> Option<[u8; 32]> {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn CC_SHA256_Init(c: *mut u8) -> i32;
-            fn CC_SHA256_Update(c: *mut u8, data: *const u8, len: u32) -> i32;
-            fn CC_SHA256_Final(md: *mut u8, c: *mut u8) -> i32;
-        }
-        // `CC_SHA256_CTX` is 104 bytes on macOS; use a 256-byte 8-byte-aligned buffer.
-        let mut ctx = [0u64; 32];
-        let mut digest = [0u8; 32];
-        // SAFETY: CommonCrypto SHA-256 context initialized and updated with live slices.
-        unsafe {
-            if CC_SHA256_Init(ctx.as_mut_ptr().cast()) == 0 {
-                return None;
-            }
-            for slice in [a, b] {
-                for chunk in slice.chunks(u32::MAX as usize) {
-                    if CC_SHA256_Update(ctx.as_mut_ptr().cast(), chunk.as_ptr(), chunk.len() as u32) == 0 {
-                        return None;
-                    }
-                }
-            }
-            if CC_SHA256_Final(digest.as_mut_ptr(), ctx.as_mut_ptr().cast()) == 0 {
-                return None;
-            }
-        }
-        Some(digest)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        use std::io::Read as _;
-        rustc_span::SourceFileHash::new(rustc_span::SourceFileHashAlgorithm::Sha256, a.chain(b))
-            .ok()
-            .and_then(|h| h.hash_bytes().try_into().ok())
-    }
+fn blake3_two_slices(a: &[u8], b: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(a);
+    hasher.update(b);
+    *hasher.finalize().as_bytes()
 }
 
-/// Like [`write_as`], optionally computing the on-disk SHA-256 digest in memory
+/// Like [`write_as`], optionally computing the on-disk BLAKE3 digest in memory
 /// so the library cache can publish without re-reading the written sidecar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_as_with_digest(
     path: &Path,
     module: &ir::Module,
     private: &[String],
     asm_syms: &[String],
     level: u8,
+    opt_size: ir::OptSize,
     deferred_target: Option<&str>,
-    compute_sha256: bool,
+    compute_digest: bool,
 ) -> Result<(String, Option<[u8; 32]>), String> {
     use std::fmt::Write as _;
     use std::io::Write as _;
-    let text_mode = crate::env_flag("FORGE_LTO_TEXT");
+    let level_tag = format_opt_level(level, opt_size);
+    let text_mode = text_sidecar_fits(crate::env_flag("FORGE_LTO_TEXT"), module, private, asm_syms);
     let mut id = String::new();
     let tmp = path.with_extension(format!("forge-lto.tmp{}", std::process::id()));
     if text_mode {
         let text = ir::print::module_to_string(module);
-        let mut header = format!("{MAGIC} {} {} {level}", private.len(), asm_syms.len());
+        let mut header = format!("{MAGIC} {} {} {level_tag}", private.len(), asm_syms.len());
         if let Some(target) = deferred_target {
             id = module_identity(&header, target, private, asm_syms, &text);
             write!(header, " 1 id={id} target={target}").unwrap();
@@ -897,7 +1592,7 @@ pub(crate) fn write_as_with_digest(
     forge_ir::sidecar::append_binary_body(&mut framed, &payload)
         .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
     drop(payload);
-    let mut header = format!("{MAGIC_WIRE} {} {} {level}", private.len(), asm_syms.len());
+    let mut header = format!("{MAGIC_WIRE} {} {} {level_tag}", private.len(), asm_syms.len());
     if let Some(target) = deferred_target {
         id = module_identity_bin(
             &header,
@@ -914,8 +1609,8 @@ pub(crate) fn write_as_with_digest(
         header.push_str(n);
         header.push('\n');
     }
-    let digest = if compute_sha256 && header.len().saturating_add(framed.len()) <= library::MAX_RECORD {
-        sha256_two_slices(header.as_bytes(), &framed)
+    let digest = if compute_digest && header.len().saturating_add(framed.len()) <= library::MAX_RECORD {
+        Some(blake3_two_slices(header.as_bytes(), &framed))
     } else {
         None
     };
@@ -938,6 +1633,8 @@ pub(crate) struct Loaded {
     pub asm_syms: Vec<String>,
     /// The crate's optimization level (1 to 3).
     pub level: u8,
+    /// The crate's size optimization level (`None`, `Size` for `-Os`, `MinSize` for `-Oz`).
+    pub opt_size: ir::OptSize,
 }
 
 // ---- reading the dependencies' modules ----
@@ -989,7 +1686,7 @@ enum ScanPayload {
         body_start: usize,
         /// Where the concatenated body bytes begin in `bytes` (set when `index` is `Some`).
         bodies_offset: usize,
-        index: Option<forge_ir::sidecar::BinIndex>,
+        index: Option<Box<forge_ir::sidecar::BinIndex>>,
     },
 }
 
@@ -998,6 +1695,7 @@ struct Scan {
     private: Vec<String>,
     asm_syms: Vec<String>,
     level: u8,
+    opt_size: ir::OptSize,
     target: Option<String>,
     syms: Vec<Sym>,
     funcs: Vec<FuncItem>,
@@ -1032,9 +1730,9 @@ impl Scan {
                 if let Some(index) = index {
                     let raw_bodies = bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?;
                     if wire {
-                        forge_ir::sidecar::decode_wire_indexed_module(index, raw_bodies, None, rebuild_indices)
+                        forge_ir::sidecar::decode_wire_indexed_module(*index, raw_bodies, None, rebuild_indices)
                     } else {
-                        forge_ir::sidecar::decode_indexed_module(index, raw_bodies, None)
+                        forge_ir::sidecar::decode_indexed_module(*index, raw_bodies, None)
                     }
                 } else if wire {
                     let (index, raw_bodies) = forge_ir::sidecar::decode_wire_index(&bytes[body_start..])
@@ -1064,6 +1762,33 @@ fn is_mangled(name: &str) -> bool {
 fn sym_at(s: &str) -> &str {
     let end = s.bytes().position(|c| matches!(c, b' ' | b'\t' | b'\n' | b'(' | b')' | b',' | b'+' | b'-' | b'\r')).unwrap_or(s.len());
     &s[..end]
+}
+
+/// Whether the text sidecar cannot carry `name` back: it writes one name per
+/// line and [`sym_at`] stops at a delimiter, so a name holding one reads back
+/// shorter (or empty). An empty name has no text form either.
+fn text_name_unrepresentable(name: &str) -> bool {
+    name.is_empty() || name.contains([' ', '\t', '\n', '(', ')', ',', '+', '-', '\r'])
+}
+
+/// Whether the text sidecar can carry the module back: `FORGE_LTO_TEXT` asks
+/// for text, but it writes names unquoted, one per line, and the text reader
+/// stops a name at a delimiter. A module with such a name takes the binary
+/// sidecar instead of a file the reader cannot read back.
+fn text_sidecar_fits(
+    text: bool,
+    module: &ir::Module,
+    private: &[String],
+    asm_syms: &[String],
+) -> bool {
+    text && module
+        .decls
+        .funcs
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(module.decls.datas.iter().map(|d| d.name.as_str()))
+        .chain(private.iter().chain(asm_syms).map(String::as_str))
+        .all(|n| !text_name_unrepresentable(n))
 }
 
 fn intern<'a>(table: &mut rustc_hash::FxHashMap<&'a str, u32>, syms: &mut Vec<Sym>, name: &'a str) -> u32 {
@@ -1176,7 +1901,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let nl = bytes.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
     let header_str = std::str::from_utf8(&bytes[..nl]).map_err(|_| bad())?;
-    let Header { format, private: np, asm: na, level, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
+    let Header { format, private: np, asm: na, level, opt_size, deferred, target } = parse_header(header_str).ok_or_else(bad)?;
     if format == Format::Text {
         let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         return scan_text_inner(path, text, eager);
@@ -1219,6 +1944,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
             private,
             asm_syms,
             level,
+            opt_size,
             target,
             syms: Vec::new(),
             funcs: Vec::new(),
@@ -1246,7 +1972,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         let id = intern(&mut table, &mut syms, &d.name);
         let s = &mut syms[id as usize];
         s.own = d.linkage == ir::Linkage::Local;
-        s.root |= d.linkage.is_definition() && (d.linkage != ir::Linkage::Local || d.kind.is_macho_initializer());
+        s.root |= d.linkage.is_definition() && d.is_root();
         data_sym.push(id);
     }
     for (di, d) in index.decls.datas.iter().enumerate() {
@@ -1287,10 +2013,11 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
         syms[id as usize].root = true;
     }
     Ok(Scan {
-        payload: ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index: Some(index) },
+        payload: ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index: Some(Box::new(index)) },
         private,
         asm_syms,
         level,
+        opt_size,
         target,
         syms,
         funcs,
@@ -1301,7 +2028,7 @@ fn scan_bytes_inner(path: &Path, bytes: Vec<u8>, eager: bool, wire_deferred_veri
 fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
-    let Header { private: np, asm: na, level, deferred, target, .. } = parse_header(header).ok_or_else(bad)?;
+    let Header { private: np, asm: na, level, opt_size, deferred, target, .. } = parse_header(header).ok_or_else(bad)?;
     let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
     // Grow from the names actually read instead of reserving a count from disk.
     let mut names = Vec::new();
@@ -1327,6 +2054,7 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
         private,
         asm_syms,
         level,
+        opt_size,
         target,
         syms: Vec::new(),
         funcs: Vec::new(),
@@ -1385,13 +2113,25 @@ fn scan_text_inner(path: &Path, text: String, eager: bool) -> Result<Scan, Strin
                 // The relocations follow the contents (a string, with `\`
                 // escapes).
                 let mut tail = &r[name.len()..];
-                if let Some(q) = tail.find('"') {
+                if kind != ir::DataKind::Zeroed.name()
+                    && let Some(q) = tail.find('"')
+                {
                     let b = tail.as_bytes();
                     let mut i = q + 1;
                     while i < b.len() && b[i] != b'"' {
                         i += if b[i] == b'\\' { 2 } else { 1 };
                     }
                     tail = tail.get(i..).unwrap_or("");
+                }
+                // A `section "..."` attribute ends the line; its string names
+                // no symbol.
+                if let Some(at) = tail.rfind(" section \"") {
+                    tail = &tail[..at];
+                    syms[id as usize].root = true;
+                }
+                if let Some(before) = tail.strip_suffix(" used") {
+                    tail = before;
+                    syms[id as usize].root = true;
                 }
                 let mut refs = Vec::new();
                 refs_in(&mut table, syms, tail, &mut refs);
@@ -1538,7 +2278,7 @@ impl Scans {
         let packer = pruned::Packer::new();
         let results = par_map(self.files, |fi, f| {
             let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
-            let Scan { payload, private, asm_syms, level, funcs, .. } = f;
+            let Scan { payload, private, asm_syms, level, opt_size, funcs, .. } = f;
             match payload {
                 ScanPayload::Text { text, ir } => {
                     let mut pruned = String::new();
@@ -1557,12 +2297,12 @@ impl Scans {
                         &text[ir..]
                     };
                     let module = ir::parse::parse_module(ir_text).map_err(|e| format!("a Forge LTO module: {e}"))?;
-                    let block = snapshot.as_ref().and_then(|_| packer.block_text(&text[..ir], private.len(), asm_syms.len(), level, ir_text));
-                    Ok((Loaded { module, private, asm_syms, level }, block))
+                    let block = snapshot.as_ref().and_then(|_| packer.block_text(&text[..ir], private.len(), asm_syms.len(), level, opt_size, ir_text));
+                    Ok((Loaded { module, private, asm_syms, level, opt_size }, block))
                 }
                 ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index } => {
                     let (idx, raw_bodies) = match index {
-                        Some(idx) => (idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
+                        Some(idx) => (*idx, bytes.get(bodies_offset..).ok_or_else(|| "truncated binary LTO module".to_string())?),
                         None if wire => forge_ir::sidecar::decode_wire_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                         None => forge_ir::sidecar::decode_binary_index(&bytes[body_start..]).map_err(|e| format!("a Forge LTO module: {e}"))?,
                     };
@@ -1573,9 +2313,9 @@ impl Scans {
                     };
                     let block = snapshot.as_ref().and_then(|_| {
                         if wire {
-                            packer.block_wire(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                            packer.block_wire(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
                         } else {
-                            packer.block_binary(&private, &asm_syms, level, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                            packer.block_binary(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
                         }
                     });
                     let module = if wire {
@@ -1584,7 +2324,7 @@ impl Scans {
                         forge_ir::sidecar::decode_indexed_module(idx, raw_bodies, Some(&keep))
                     }
                     .map_err(|e| format!("a Forge LTO module: {e}"))?;
-                    Ok((Loaded { module, private, asm_syms, level }, block))
+                    Ok((Loaded { module, private, asm_syms, level, opt_size }, block))
                 }
             }
         }).into_iter().map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
@@ -1776,8 +2516,21 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
 /// list does not know (a debugging aid, a pass switch) turns the cache off:
 /// what it changes or prints is not in the key.
 pub(crate) fn cache_root() -> Option<PathBuf> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::var_os("__FORGE_LTO_CACHE").filter(|d| !d.is_empty())?;
+        std::env::var_os("__FORGE_LTO_CACHE_ID")?;
+        if std::env::vars_os().any(|(k, _)| k.to_str().is_none_or(|k| k.starts_with("FORGE_") && !is_known_forge_env(k))) {
+            return None;
+        }
+        Some(PathBuf::from(dir))
+    })
+    .clone()
+}
+
+fn is_known_forge_env(name: &str) -> bool {
     const KNOWN: &[&str] = &[
-        "FORGE_LTO", "FORGE_DYLIB_LTO", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_VERIFY", "FORGE_HOME", "FORGE_BACKEND",
+        "FORGE_LTO", "FORGE_DYLIB_LTO", "FORGE_DYLIB_EXPORTS", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_VERIFY", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND",
         "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC",
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
         // These configure Cargo's native compiler cache or the Docker linker
@@ -1785,20 +2538,13 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
         "FORGE_NATIVE_CACHE", "FORGE_LINUX_ARCH", "FORGE_LINUX_CC", "FORGE_LINUX_RUN",
         "FORGE_LINUX_CONTAINER", "FORGE_LINUX_IMAGE", "FORGE_LINUX_MOUNTS",
         // How many threads run, not what they compile.
-        "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_CODEGEN_THREADS",
+        "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS",
         // Where `forge timings` collects events.
         "FORGE_TIMINGS_LOG",
+        // Native Forge PGO (hashed explicitly into LTO and library cache keys).
+        "FORGE_PGO_GEN", "FORGE_PGO_ATOMIC", "FORGE_PGO_USE",
     ];
-    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let dir = std::env::var_os("__FORGE_LTO_CACHE").filter(|d| !d.is_empty())?;
-        std::env::var_os("__FORGE_LTO_CACHE_ID")?;
-        if std::env::vars_os().any(|(k, _)| k.to_str().is_none_or(|k| k.starts_with("FORGE_") && !KNOWN.contains(&k))) {
-            return None;
-        }
-        Some(PathBuf::from(dir))
-    })
-    .clone()
+    KNOWN.contains(&name)
 }
 
 /// A 128-bit hash (two SipHash passes with different prefixes), in hex.
@@ -1824,6 +2570,23 @@ impl Key {
     pub(crate) fn hex(&self) -> String {
         use std::hash::Hasher;
         format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
+    }
+}
+
+/// Mixes the active PGO mode (and merged `.fprof` content hash for `FORGE_PGO_USE`)
+/// into a cache [`Key`] so plain, instrumented, and profile-optimized objects never collide.
+pub(crate) fn key_pgo_into(pgo: &crate::backend::PgoMode, k: &mut Key) {
+    match pgo {
+        crate::backend::PgoMode::Off => {}
+        crate::backend::PgoMode::Gen { output_path, atomic } => {
+            k.field(b"forge-pgo-gen 1");
+            k.field(output_path.as_bytes());
+            k.field(&[u8::from(*atomic)]);
+        }
+        crate::backend::PgoMode::Use(profile) => {
+            k.field(b"forge-pgo-use 1");
+            k.field(&profile.content_hash());
+        }
     }
 }
 
@@ -1970,6 +2733,17 @@ pub(crate) fn cache_put(object: &Path, hint: &Path, bytes: &[u8]) {
 }
 
 #[test]
+fn store_link_mode_env_does_not_disable_lto_cache() {
+    assert!(is_known_forge_env("FORGE_STORE_LINK_MODE"));
+    assert!(is_known_forge_env("FORGE_STORE_NO_CLONE"));
+    assert!(is_known_forge_env("FORGE_SINGLE_FLIGHT"));
+    assert!(is_known_forge_env("FORGE_MAX_MEMORY"));
+    assert!(is_known_forge_env("FORGE_SCHEDULER_MEM"));
+    assert!(is_known_forge_env("FORGE_STORE_INCREMENTAL"));
+    assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));
+}
+
+#[test]
 fn cached_object_requires_the_whole_file() {
     use object::{Architecture, BinaryFormat, Endianness, write};
     for format in [BinaryFormat::MachO, BinaryFormat::Elf, BinaryFormat::Coff] {
@@ -2016,8 +2790,8 @@ fn a_module_says_whether_its_rlib_has_native_code() {
     std::fs::create_dir_all(&dir).unwrap();
     let m = ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
     let (plain, deferred) = (dir.join("liba.forge-lto"), dir.join("libb.forge-lto"));
-    write(&plain, &m, &["p".to_string()], &[], 3).unwrap();
-    write_as(&deferred, &m, &["p".to_string()], &["a".to_string()], 2, Some("aarch64-apple-darwin")).unwrap();
+    write(&plain, &m, &["p".to_string()], &[], 3, ir::OptSize::None).unwrap();
+    write_as(&deferred, &m, &["p".to_string()], &["a".to_string()], 2, ir::OptSize::None, Some("aarch64-apple-darwin")).unwrap();
     assert!(deferred_identity(&plain).is_none());
     assert!(deferred_identity(&deferred).is_some_and(|id| id.len() == 32));
     assert!(deferred_identity(&dir.join("libmissing.forge-lto")).is_none());
@@ -2032,6 +2806,154 @@ fn a_module_says_whether_its_rlib_has_native_code() {
     old[last] ^= 1;
     std::fs::write(&deferred, &old).unwrap();
     assert!(scan(&deferred, false).is_err(), "check the body against the published identity");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sidecar_roundtrips_opt_size_in_wire_text_deferred_and_pruned() {
+    let dir = std::env::temp_dir().join(format!("forge-lto-opt-size-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+
+    // Wire plain + deferred round-trip for None, Size, MinSize.
+    let cases = [
+        ("o3", 3u8, ir::OptSize::None),
+        ("o2", 2u8, ir::OptSize::None),
+        ("os", 2u8, ir::OptSize::Size),
+        ("oz", 2u8, ir::OptSize::MinSize),
+    ];
+    let mut deferred_ids = Vec::new();
+    for (tag, level, opt_size) in cases {
+        let plain = dir.join(format!("lib{tag}.forge-lto"));
+        let deferred = dir.join(format!("lib{tag}_def.forge-lto"));
+        write(&plain, &m, &["f".to_string()], &[], level, opt_size).unwrap();
+        let id = write_as(&deferred, &m, &["f".to_string()], &[], level, opt_size, Some("aarch64-apple-darwin")).unwrap();
+        deferred_ids.push(id);
+
+        for path in [&plain, &deferred] {
+            let s = scan(path, false).unwrap();
+            assert_eq!((s.level, s.opt_size), (level, opt_size), "{tag}");
+            let loaded = make_scans(vec![s]).load(&["f"], None).unwrap();
+            assert_eq!((loaded[0].level, loaded[0].opt_size), (level, opt_size), "{tag}");
+        }
+    }
+    // Distinct opt_size headers yield distinct deferred identities.
+    assert_ne!(deferred_ids[1], deferred_ids[2], "o2 vs os must have distinct deferred identity");
+    assert_ne!(deferred_ids[2], deferred_ids[3], "os vs oz must have distinct deferred identity");
+
+    // Text headers with `s` and `z` (and rejection of malformed tokens).
+    for (tok, expected_level, expected_size) in [("s", 2, ir::OptSize::Size), ("z", 2, ir::OptSize::MinSize)] {
+        let header = format!("{MAGIC} 0 0 {tok}");
+        let h = parse_header(&header).unwrap();
+        assert_eq!((h.level, h.opt_size), (expected_level, expected_size));
+        let ir_text = "func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n";
+        let s = scan_text(Path::new("text.forge-lto"), format!("{header}\n{ir_text}"), false).unwrap();
+        assert_eq!((s.level, s.opt_size), (expected_level, expected_size));
+
+        // Pruned snapshot preserves opt_size across pack + parse.
+        let loc = pruned::Location::new(&dir, &format!("deps-{tok}"), "app", "compiler".as_ref());
+        let roots = pruned::root_key(&["f"]);
+        let ScanPayload::Text { text, ir: ir_off } = &s.payload else { unreachable!() };
+        let block = pruned::Packer::new()
+            .block_text(&text[..*ir_off], s.private.len(), s.asm_syms.len(), s.level, s.opt_size, ir_text)
+            .unwrap();
+        loc.write(roots, vec![block]);
+        let snap = loc.read(1).unwrap();
+        let loaded = snap.parse(&[PathBuf::from("text.forge-lto")]).unwrap();
+        assert_eq!((loaded[0].level, loaded[0].opt_size), (expected_level, expected_size));
+    }
+    for bad in ["4", "S", "Z", "sz", "2s"] {
+        assert!(parse_header(&format!("{MAGIC_WIRE} 0 0 {bad}")).is_none(), "{bad}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_text_sidecar_is_not_written_for_a_symbol_name_it_cannot_read_back() {
+    // A name from assembly or a C export can hold anything; the text format
+    // writes it unquoted after `@` and ends it at the first delimiter.
+    for name in [
+        "asm(tab)", "x)", "a b", "a-b", "a+b", "a,b", "a\tb", "a\nb", "a\rb", "a ",
+    ] {
+        assert!(text_name_unrepresentable(name), "{name}");
+        let cut = sym_at(name);
+        assert!(
+            cut.len() < name.len() && cut != name,
+            "{name}: the text reader reads {cut:?}"
+        );
+    }
+    for name in ["_RNvC6_123foo3barE", "_RNvNtC3std3mem1x", "x_1", "main"] {
+        assert!(!text_name_unrepresentable(name), "{name}");
+        assert_eq!(sym_at(name), name);
+    }
+    let mut m =
+        ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n")
+            .unwrap();
+    assert!(text_sidecar_fits(true, &m, &[], &[]));
+    assert!(
+        !text_sidecar_fits(false, &m, &[], &[]),
+        "text must be asked for"
+    );
+    assert!(
+        !text_sidecar_fits(true, &m, &["a b".to_string()], &[]),
+        "a header name"
+    );
+    assert!(
+        !text_sidecar_fits(true, &m, &[], &["a-b".to_string()]),
+        "an asm name"
+    );
+    m.decls.funcs[0].name = "a(b".to_string();
+    assert!(
+        !text_sidecar_fits(true, &m, &[], &[]),
+        "a name in the module body"
+    );
+
+    // What the text writer would write for "a b": the header keeps the name,
+    // but the reader of the body stops it at the space, so the module comes
+    // back with a different symbol.
+    let bad = "a b".to_string();
+    let text = format!(
+        "{MAGIC} 1 0 2\n{bad}\nfunc @{bad}(i64) -> i64 export {{\nblock0(v0: i64):\n  return v0\n}}\n"
+    );
+    let s = scan_text(Path::new("text.forge-lto"), text, false).unwrap();
+    assert_eq!(s.private, std::slice::from_ref(&bad));
+    assert_ne!(
+        s.syms[s.funcs[0].sym as usize].hash,
+        name_hash(&bad),
+        "the text body cut the name"
+    );
+
+    // `FORGE_LTO_TEXT` is the process environment, which a test cannot set
+    // without racing every other test: the same write with the text sidecar
+    // taken must still produce a sidecar that reads the name back whole.
+    let dir = std::env::temp_dir().join(format!("forge-lto-text-sym-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("liba.forge-lto");
+    let m =
+        ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n")
+            .unwrap();
+    let (id, digest) = write_as_with_digest(
+        &path,
+        &m,
+        std::slice::from_ref(&bad),
+        &[],
+        2,
+        ir::OptSize::None,
+        Some("aarch64-apple-darwin"),
+        true,
+    )
+    .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let header = std::str::from_utf8(bytes.split(|&b| b == b'\n').next().unwrap()).unwrap();
+    assert!(header.starts_with(MAGIC_WIRE), "{header}");
+    assert_eq!(id.len(), 32);
+    assert!(digest.is_some(), "the binary sidecar publishes its digest");
+    let s = scan(&path, true).unwrap();
+    assert_eq!(s.private, [bad], "the name reads back whole");
+    assert!(s.into_module().is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2072,7 +2994,7 @@ fn cached_native_code_follows_contents_even_with_an_identical_timestamp() {
     let stamp = std::time::SystemTime::now();
     let build = |value| {
         let m = ir::parse::parse_module(&format!("func @answer() -> i64 export {{\nblock0:\n  v0 = iconst.i64 {value}\n  return v0\n}}\n")).unwrap();
-        write_as(&module, &m, &[], &[], 2, Some("aarch64-apple-darwin")).unwrap();
+        write_as(&module, &m, &[], &[], 2, ir::OptSize::None, Some("aarch64-apple-darwin")).unwrap();
         std::fs::File::options().write(true).open(&module).unwrap().set_modified(stamp).unwrap();
         native_object(&module, &crate::backend::CompileOptions::default(), &output, true, Some("test".as_ref())).unwrap();
         std::fs::read(&output).unwrap()
@@ -2205,7 +3127,7 @@ fn a_replaced_sidecar_cannot_supply_code_for_an_earlier_archive() {
     let path = dir.join("module");
     let publish = |name| {
         let m = ir::parse::parse_module(&format!("func @{name}() export {{\nblock0:\n  return\n}}\n")).unwrap();
-        write_as(&path, &m, &[], &[], 2, Some("aarch64-apple-darwin")).unwrap()
+        write_as(&path, &m, &[], &[], 2, ir::OptSize::None, Some("aarch64-apple-darwin")).unwrap()
     };
     let original = publish("a");
     let replacement = publish("b");
@@ -2248,7 +3170,7 @@ fn a_dylib_export_contract_seeds_the_bodies_it_reads() {
         "func @unused() -> i64 export {\nblock0:\n  v0 = iconst.i64 9\n  return v0\n}\n",
     )).unwrap();
     let private = ["api", "inner", "unused"].map(String::from);
-    write(&path, &m, &private, &[], 3).unwrap();
+    write(&path, &m, &private, &[], 3, ir::OptSize::None).unwrap();
     let bodies = |own: &[&str]| -> Vec<String> {
         let scans = make_scans(vec![scan(&path, false).unwrap()]);
         let loaded = scans.load(own, None).unwrap();
@@ -2266,6 +3188,27 @@ fn a_dylib_export_contract_seeds_the_bodies_it_reads() {
     // So the pruned selection of one is not the other's.
     assert_ne!(pruned::root_key(&["main"]), pruned::root_key(&own));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn used_statics_are_roots_in_lazy_module_scans() {
+    let dir = std::env::temp_dir().join(format!("forge-used-static-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = "data @marker local rodata align 1 = \"x\" used\n";
+    let text = dir.join("text");
+    let mut bytes = format!("{MAGIC} 0 0 3\n").into_bytes();
+    forge_ir::sidecar::write_body(&mut bytes, source).unwrap();
+    std::fs::write(&text, bytes).unwrap();
+    let wire = dir.join("wire");
+    write(&wire, &ir::parse::parse_module(source).unwrap(), &[], &[], 3, ir::OptSize::None).unwrap();
+    for path in [&text, &wire] {
+        let scans = make_scans(vec![scan(path, false).unwrap()]);
+        let symbol = scans.files[0].syms.iter().position(|s| s.hash == name_hash("marker")).unwrap();
+        let node = scans.nodes[0][symbol];
+        let live = scans.live(&mut std::iter::empty());
+        assert!(live[node as usize], "{}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -2307,6 +3250,28 @@ fn statics_nothing_live_writes_become_read_only() {
     assert!(text.contains("v1 = load.i8 notrap aligned v0"), "{text}");
 }
 
+/// With the wasm32 `atomics` feature the statics are frozen all the same,
+/// but an atomic load stays one: `memory.atomic.wait32` and the other
+/// threads' instances are not in the module.
+#[test]
+fn statics_frozen_with_wasm_atomics_keep_their_atomic_loads() {
+    let text = concat!(
+        "data @used local bss align 4 zero 4\n",
+        "func @main() -> i32 export {\nblock0:\n",
+        "  v0 = symbol_addr @used\n  v1 = atomic_load.i32 seqcst v0\n  return v1\n}\n",
+    );
+    for (atomics, load) in [(false, "v1 = load.i32 notrap aligned v0"), (true, "v1 = atomic_load.i32 seqcst v0")] {
+        let prefix = if atomics { "ptr32\nwasm_atomics\n" } else { "ptr32\n" };
+        let mut m = ir::parse::parse_module(&format!("{prefix}{text}")).unwrap();
+        assert_eq!(m.decls.wasm_features.contains(ir::WasmFeatures::ATOMICS), atomics);
+        let none = std::collections::HashSet::<String>::new();
+        assert_eq!(freeze_unwritten_statics(&mut m, &none, &none, None), 1);
+        assert_eq!(m.decls.data(m.decls.data_by_name("used").unwrap()).kind, ir::DataKind::ReadOnly);
+        let text = ir::print::module_to_string(&m);
+        assert!(text.contains(load), "atomics {atomics}: {text}");
+    }
+}
+
 /// `tests/run_forge_dylib_lto.sh` with the plugin `FORGE_BACKEND` names
 /// (skipped without one): helper rlibs, the Rust dylib built from their
 /// modules, and an executable linked against it.
@@ -2324,6 +3289,2886 @@ fn a_rust_dylib_links_its_rlibs_end_to_end() {
     assert!(stdout.contains("all passed"), "{stdout}");
 }
 
+#[test]
+fn dylib_export_filter_parses_and_filters_contract() {
+    // Empty / whitespace-only disables filtering.
+    assert_eq!(DylibExportFilter::parse("").unwrap(), None);
+    assert_eq!(DylibExportFilter::parse("   \t ").unwrap(), None);
+
+    // Exact + trailing `*` prefix + whitespace trimming + empty segments ignored.
+    let filter = DylibExportFilter::parse("  __rustc_codegen_backend , rust_metadata_* , ,  ")
+        .unwrap()
+        .expect("non-empty filter");
+    assert!(filter.matches("__rustc_codegen_backend"));
+    assert!(filter.matches("rust_metadata_rustc_codegen_forge_deadbeef"));
+    assert!(filter.matches("rust_metadata_"));
+    assert!(!filter.matches("__rustc_codegen_backend_extra"));
+    assert!(!filter.matches("_rustc_codegen_backend"));
+    assert!(!filter.matches("other_rust_metadata_foo"));
+
+    // Order, whitespace, and duplicates normalize identically.
+    let normalized = DylibExportFilter::parse("rust_metadata_*,__rustc_codegen_backend,__rustc_codegen_backend,")
+        .unwrap()
+        .expect("normalized filter");
+    assert_eq!(filter, normalized);
+
+    // Bare `*` is accepted as `Prefix("")` and matches every symbol.
+    let star = DylibExportFilter::parse("*").unwrap().expect("bare `*` filter");
+    assert!(star.matches("anything"));
+    assert!(star.matches(""));
+    assert_eq!(star.patterns[0].to_string(), "*");
+    assert_eq!(ExportPattern::Exact("plugin_entry".to_string()).to_string(), "plugin_entry");
+    assert_eq!(ExportPattern::Prefix("rust_metadata_".to_string()).to_string(), "rust_metadata_*");
+
+    // `matches_exported_symbol` checks both canonical `name` and canonical `link_name`.
+    use rustc_middle::middle::exported_symbols::SymbolExportKind;
+    let sym_by_name = rustc_codegen_ssa::SymbolExport::new("\x01___rustc_codegen_backend".to_string(), SymbolExportKind::Text);
+    assert!(filter.matches_exported_symbol(&sym_by_name, true));
+    assert!(!filter.matches_exported_symbol(&sym_by_name, false));
+    let sym_by_link = rustc_codegen_ssa::SymbolExport::with_link_name(
+        "unmatched_name".to_string(),
+        SymbolExportKind::Text,
+        "rust_metadata_demo_abcd".to_string(),
+    );
+    assert!(filter.matches_exported_symbol(&sym_by_link, false));
+    assert!(filter.matches_exported_symbol(&sym_by_link, true));
+
+    // Malformed patterns are rejected loudly instead of silently ignored.
+    for bad in [
+        ",",
+        " , , ",
+        "*leading",
+        "mid*dle",
+        "double**",
+        "glob?",
+        "class[0]",
+        "has space",
+        "has\nnewline",
+        "has\0nul",
+    ] {
+        assert!(DylibExportFilter::parse(bad).is_err(), "expected error for `{bad}`");
+    }
+
+    // Filtering narrows the export contract so non-matching dependency exports
+    // become internalizable (`Local`), matching exports stay global (`Export`),
+    // and opaque `boundary_refs` unioned afterward remain protected.
+    let full = Exports::new([
+        "__rustc_codegen_backend".to_string(),
+        "rust_metadata_demo_1234".to_string(),
+        "_RNvC3dep7pub_api".to_string(),
+        "_RNvC3dep10dep_writer".to_string(),
+        "opaque_dep_fn".to_string(),
+    ]);
+    let filtered = full.clone().filter_with(filter.clone());
+    assert_eq!(filtered.names(), ["__rustc_codegen_backend", "rust_metadata_demo_1234"]);
+    assert_eq!(filtered.dylib_export_count(), Some(2));
+    assert_eq!(filtered.opaque_pin_count(), 0);
+
+    let with_opaque = filtered.clone().with_opaque_boundary(["opaque_dep_fn".to_string(), "opaque_static".to_string()]);
+    assert_eq!(with_opaque.dylib_export_count(), Some(2));
+    assert_eq!(with_opaque.opaque_pin_count(), 2);
+    assert_eq!(
+        with_opaque.names(),
+        ["__rustc_codegen_backend", "opaque_dep_fn", "opaque_static", "rust_metadata_demo_1234"]
+    );
+
+    let private: rustc_hash::FxHashSet<String> = [
+        "__rustc_codegen_backend",
+        "_RNvC3dep7pub_api",
+        "_RNvC3dep10dep_writer",
+        "opaque_dep_fn",
+        "guarded_static",
+        "opaque_static",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let asm: rustc_hash::FxHashSet<String> = Default::default();
+
+    // Unfiltered dylib keeps every listed dependency export global.
+    assert!(!internalizable("_RNvC3dep7pub_api", &private, &asm, Some(&full)));
+    assert!(!internalizable("_RNvC3dep10dep_writer", &private, &asm, Some(&full)));
+    assert!(!internalizable("__rustc_codegen_backend", &private, &asm, Some(&full)));
+
+    // Filtered dylib internalizes non-matching exports while keeping matched
+    // exports and opaque boundary refs global.
+    assert!(internalizable("_RNvC3dep7pub_api", &private, &asm, Some(&with_opaque)));
+    assert!(internalizable("_RNvC3dep10dep_writer", &private, &asm, Some(&with_opaque)));
+    assert!(!internalizable("__rustc_codegen_backend", &private, &asm, Some(&with_opaque)));
+    assert!(!internalizable("opaque_dep_fn", &private, &asm, Some(&with_opaque)));
+    assert!(!internalizable("opaque_static", &private, &asm, Some(&with_opaque)));
+
+    // Internalizing a dead dependency writer unlocks static freezing while
+    // keeping opaque-pinned statics writable.
+    let module_ir = concat!(
+        "data @guarded_static hidden bss align 4 zero 4\n",
+        "data @opaque_static hidden bss align 4 zero 4\n",
+        "func @_RNvC3dep10dep_writer() export {\nblock0:\n",
+        "  v0 = symbol_addr @guarded_static\n  v1 = iconst.i32 1\n  store aligned v1, v0\n  return\n}\n",
+        "func @__rustc_codegen_backend() -> i64 export {\nblock0:\n",
+        "  v0 = symbol_addr @guarded_static\n  v1 = load.i32 notrap aligned v0\n",
+        "  v2 = symbol_addr @opaque_static\n  v3 = load.i32 notrap aligned v2\n",
+        "  v4 = iadd v1, v3\n  v5 = sext.i64 v4\n  return v5\n}\n",
+    );
+    let full_with_opaque = full
+        .clone()
+        .with_opaque_boundary(["opaque_dep_fn".to_string(), "opaque_static".to_string()]);
+    let mut m_unfiltered = ir::parse::parse_module(module_ir).unwrap();
+    assert_eq!(freeze_unwritten_statics(&mut m_unfiltered, &private, &asm, Some(&full_with_opaque)), 0);
+
+    let mut m_filtered = ir::parse::parse_module(module_ir).unwrap();
+    // Simulate LTO internalizing non-matching functions before freezing statics.
+    for d in &mut m_filtered.decls.funcs {
+        if internalizable(&d.name, &private, &asm, Some(&with_opaque)) {
+            d.linkage = ir::Linkage::Local;
+        }
+    }
+    assert_eq!(freeze_unwritten_statics(&mut m_filtered, &private, &asm, Some(&with_opaque)), 1);
+    let kind = |m: &ir::Module, n: &str| m.decls.data(m.decls.data_by_name(n).unwrap()).kind;
+    assert_eq!(kind(&m_filtered, "guarded_static"), ir::DataKind::ReadOnly);
+    assert_eq!(kind(&m_filtered, "opaque_static"), ir::DataKind::Zeroed);
+
+    // Cache key changes between unfiltered, filtered, and differently-filtered contracts,
+    // even when the matched symbol names happen to be identical.
+    let key_of = |e: &Exports| {
+        let mut k = Key::new();
+        e.key_into(&mut k);
+        k.hex()
+    };
+    let exact_same_names_unfiltered = Exports::new(["__rustc_codegen_backend".to_string(), "rust_metadata_demo_1234".to_string()]);
+    let alt_filter = DylibExportFilter::parse("__rustc_codegen_backend,rust_metadata_demo_*").unwrap().unwrap();
+    let filtered_alt = full.clone().filter_with(alt_filter);
+    let filtered_norm = full.clone().filter_with(normalized);
+
+    assert_ne!(key_of(&full), key_of(&filtered));
+    assert_ne!(key_of(&exact_same_names_unfiltered), key_of(&filtered));
+    assert_ne!(key_of(&filtered), key_of(&filtered_alt));
+    assert_eq!(key_of(&filtered), key_of(&filtered_norm));
+}
+
+/// End-to-end test of `FORGE_DYLIB_LTO=1` + `FORGE_DYLIB_EXPORTS=...` across a
+/// Forge dependency rlib, an opaque stock-LLVM rlib (verifying `boundary_refs`
+/// remain protected), and a Rust dylib (`-C prefer-dynamic`): verifies via
+/// `object` and `nm` that ONLY matching symbols remain exported, the dylib
+/// links & runs cleanly, and malformed `FORGE_DYLIB_EXPORTS` fails cleanly.
+#[cfg(unix)]
+#[test]
+fn a_rust_dylib_with_filtered_exports_links_and_runs_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-dylib-exports-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dep_rs = dir.join("forge_dep.rs");
+    let mid_rs = dir.join("opaque_mid.rs");
+    let dylib_rs = dir.join("my_plugin.rs");
+    let host_rs = dir.join("host.rs");
+
+    std::fs::write(
+        &dep_rs,
+        r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static OPAQUE_COUNTER: AtomicU64 = AtomicU64::new(10);
+
+#[inline]
+pub fn bump_counter(delta: u64) -> u64 {
+    OPAQUE_COUNTER.fetch_add(delta, Ordering::SeqCst)
+}
+
+#[inline]
+pub fn read_counter() -> u64 {
+    OPAQUE_COUNTER.load(Ordering::SeqCst)
+}
+
+#[inline(never)]
+pub fn dep_public_helper(x: u64) -> u64 {
+    x.wrapping_mul(5).wrapping_add(3)
+}
+
+#[inline(never)]
+pub fn dep_for_opaque(x: u64) -> u64 {
+    x.wrapping_mul(7).wrapping_add(1)
+}
+
+#[inline(never)]
+pub fn dep_unused_sentinel(x: u64) -> u64 {
+    x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xdead_beef
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dep_unwanted_c_export(x: u64) -> u64 {
+    x.wrapping_add(999)
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &mid_rs,
+        r#"
+#[inline(never)]
+pub fn opaque_entry(x: u64) -> u64 {
+    let prev = forge_dep::bump_counter(32);
+    forge_dep::dep_for_opaque(x) + prev
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &dylib_rs,
+        r#"
+pub use forge_dep::dep_public_helper;
+
+#[inline(never)]
+pub fn plugin_internal_pub(x: u64) -> u64 {
+    forge_dep::dep_public_helper(x) + opaque_mid::opaque_entry(x) + forge_dep::read_counter()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn plugin_entry(x: u64) -> u64 {
+    plugin_internal_pub(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn plugin_unwanted_c_export(x: u64) -> u64 {
+    x ^ 0x55
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &host_rs,
+        r#"
+#[link(name = "my_plugin", kind = "dylib")]
+unsafe extern "C" {
+    fn plugin_entry(x: u64) -> u64;
+}
+
+fn main() {
+    let v = unsafe { plugin_entry(7) };
+    // dep_public_helper(7) = 38; opaque_entry(7) = 50 + 10 = 60; read_counter() = 42 => 140.
+    println!("plugin_entry={v}");
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let dep_rlib = dir.join("libforge_dep.rlib");
+    let mid_rlib = dir.join("libopaque_mid.rlib");
+    let dylib_path = dir.join(format!("libmy_plugin.{ext}"));
+    let host_bin = dir.join("host");
+
+    // 1. Compile `forge_dep` with Forge (`FORGE_LTO=1`).
+    let dep_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=rlib", "--crate-name=forge_dep"])
+        .arg(&dep_rs)
+        .arg("-o")
+        .arg(&dep_rlib)
+        .env("FORGE_LTO", "1")
+        .output()
+        .unwrap();
+    assert!(dep_out.status.success(), "forge_dep failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+    assert!(sidecar(&dep_rlib).is_file(), "forge_dep missing .forge-lto");
+
+    // 2. Compile `opaque_mid` with stock LLVM (opaque boundary crate).
+    let mid_out = clean_cmd()
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=rlib", "--crate-name=opaque_mid"])
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg(&mid_rs)
+        .arg("-o")
+        .arg(&mid_rlib)
+        .output()
+        .unwrap();
+    assert!(mid_out.status.success(), "opaque_mid failed:\n{}", String::from_utf8_lossy(&mid_out.stderr));
+
+    // 3. Malformed `FORGE_DYLIB_EXPORTS` must fail cleanly, never silently ignored.
+    let bad_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=my_plugin"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("opaque_mid={}", mid_rlib.display()))
+        .arg(&dylib_rs)
+        .arg("-o")
+        .arg(&dylib_path)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_*_bad")
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success(), "malformed FORGE_DYLIB_EXPORTS should fail");
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_err.contains("FORGE_DYLIB_EXPORTS"), "expected diagnostic mentioning FORGE_DYLIB_EXPORTS, got:\n{bad_err}");
+
+    // 4. Build `my_plugin` dylib with `FORGE_DYLIB_LTO=1` + `FORGE_DYLIB_EXPORTS=plugin_entry,rust_metadata_*`.
+    let dylib_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=my_plugin"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("opaque_mid={}", mid_rlib.display()))
+        .arg(&dylib_rs)
+        .arg("-o")
+        .arg(&dylib_path)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry, rust_metadata_*")
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    let dylib_err = String::from_utf8_lossy(&dylib_out.stderr);
+    assert!(dylib_out.status.success(), "my_plugin failed:\n{dylib_err}");
+    assert!(dylib_err.contains("whole program of 2 crates"), "expected whole-program merge:\n{dylib_err}");
+    assert!(dylib_err.contains("dylib exporting 2"), "expected filtered dylib export count of 2:\n{dylib_err}");
+    assert!(dylib_err.contains("1 opaque crate pinning"), "expected opaque boundary diagnostic:\n{dylib_err}");
+    assert!(
+        !dylib_err.contains("FORGE_DYLIB_EXPORTS: pattern"),
+        "matched patterns should not emit an unmatched-pattern warning:\n{dylib_err}"
+    );
+
+    // 5. Inspect the linked dylib with `object` to verify ONLY matching symbols are exported.
+    let darwin = cfg!(target_os = "macos");
+    let read_exported_symbols = |path: &Path| -> Vec<String> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut out: Vec<String> = if darwin {
+            use object::macho::{MachHeader64, N_EXT, N_PEXT, N_SECT, N_STAB, N_TYPE};
+            use object::read::macho::{MachHeader as _, Nlist as _};
+            let header = MachHeader64::<object::Endianness>::parse(bytes.as_slice(), 0).unwrap();
+            let endian = header.endian().unwrap();
+            let mut cmds = header.load_commands(endian, bytes.as_slice(), 0).unwrap();
+            let mut out = Vec::new();
+            while let Some(cmd) = cmds.next().unwrap() {
+                if let Some(symtab) = cmd.symtab().unwrap() {
+                    let table = symtab
+                        .symbols::<MachHeader64<object::Endianness>, _>(endian, bytes.as_slice())
+                        .unwrap();
+                    for nlist in table.iter() {
+                        let n_type = nlist.n_type();
+                        if n_type & N_STAB == 0
+                            && n_type & N_EXT != 0
+                            && n_type & N_PEXT == 0
+                            && (n_type & N_TYPE) == N_SECT
+                        {
+                            let raw = std::str::from_utf8(nlist.name(endian, table.strings()).unwrap()).unwrap();
+                            out.push(object_symbol_to_canonical(raw, true));
+                        }
+                    }
+                }
+            }
+            out
+        } else {
+            use object::{Object as _, ObjectSymbol as _};
+            let parsed = object::File::parse(bytes.as_slice()).unwrap();
+            parsed
+                .dynamic_symbols()
+                .filter(|s| s.is_definition() && s.is_global())
+                .filter_map(|s| s.name().ok().map(str::to_string))
+                .collect()
+        };
+        out.sort();
+        out
+    };
+    let exported = read_exported_symbols(&dylib_path);
+    assert_eq!(exported.len(), 2, "expected exactly 2 exported symbols, got: {exported:?}");
+    assert_eq!(exported[0], "plugin_entry", "got: {exported:?}");
+    assert!(
+        exported[1].starts_with("rust_metadata_my_plugin_"),
+        "expected rust_metadata_my_plugin_*, got: {exported:?}"
+    );
+
+    // Also verify via `nm` that unwanted symbols are absent from global exports.
+    let nm_args: &[&str] = if darwin { &["-gU"] } else { &["-D", "--defined-only"] };
+    let nm = Command::new("nm").args(nm_args).arg(&dylib_path).output().unwrap();
+    assert!(nm.status.success(), "nm failed: {}", String::from_utf8_lossy(&nm.stderr));
+    let nm_out = String::from_utf8_lossy(&nm.stdout);
+    assert!(nm_out.contains("plugin_entry"), "nm missing plugin_entry:\n{nm_out}");
+    assert!(nm_out.contains("rust_metadata_my_plugin_"), "nm missing metadata:\n{nm_out}");
+    for hidden in [
+        "dep_public_helper",
+        "dep_for_opaque",
+        "dep_unused_sentinel",
+        "dep_unwanted_c_export",
+        "plugin_internal_pub",
+        "plugin_unwanted_c_export",
+        "opaque_entry",
+    ] {
+        assert!(!nm_out.contains(hidden), "symbol `{hidden}` should not be exported:\n{nm_out}");
+    }
+
+    // 6. Link and execute a host binary against the filtered dylib.
+    let host_out = clean_cmd()
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "-L"])
+        .arg(&dir)
+        .arg(&host_rs)
+        .arg("-o")
+        .arg(&host_bin)
+        .output()
+        .unwrap();
+    assert!(host_out.status.success(), "host build failed:\n{}", String::from_utf8_lossy(&host_out.stderr));
+
+    let libdir_out = clean_cmd().args(["--print", "target-libdir"]).output().unwrap();
+    assert!(libdir_out.status.success());
+    let target_libdir = String::from_utf8_lossy(&libdir_out.stdout).trim().to_string();
+    let lib_path_var = if darwin { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+    let run = Command::new(&host_bin)
+        .env(lib_path_var, format!("{}:{target_libdir}", dir.display()))
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "host run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "plugin_entry=140");
+
+    // 7. Unmatched pattern in `FORGE_DYLIB_EXPORTS` emits a single warning naming
+    // the unmatched pattern and explaining canonical names without a Mach-O `_`.
+    let warn_dylib = dir.join(format!("libmy_plugin_warn.{ext}"));
+    let warn_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=my_plugin"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("opaque_mid={}", mid_rlib.display()))
+        .arg(&dylib_rs)
+        .arg("-o")
+        .arg(&warn_dylib)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*,_typo_pattern")
+        .output()
+        .unwrap();
+    let warn_err = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(warn_out.status.success(), "my_plugin unmatched-pattern build failed:\n{warn_err}");
+    assert_eq!(
+        warn_err.matches("FORGE_DYLIB_EXPORTS: pattern").count(),
+        1,
+        "expected exactly one unmatched-pattern warning:\n{warn_err}"
+    );
+    assert!(
+        warn_err.contains("FORGE_DYLIB_EXPORTS: pattern `_typo_pattern` matched no exported symbols"),
+        "expected warning naming `_typo_pattern`:\n{warn_err}"
+    );
+    assert!(
+        warn_err.contains("canonical symbol names without a Mach-O leading `_`"),
+        "expected warning explaining canonical names without Mach-O leading `_`:\n{warn_err}"
+    );
+
+    // 8. Split `-Zno-link` + `-Zlink-only` build (where `driver::merged()` is
+    // empty in the link-only process) must still apply `FORGE_DYLIB_EXPORTS`,
+    // link without undefined symbols, and run cleanly.
+    let split_dir = dir.join("split");
+    std::fs::create_dir_all(&split_dir).unwrap();
+    let nolink_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=my_plugin", "-Zno-link"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("opaque_mid={}", mid_rlib.display()))
+        .arg(&dylib_rs)
+        .arg("--out-dir")
+        .arg(&split_dir)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*")
+        .output()
+        .unwrap();
+    assert!(nolink_out.status.success(), "-Zno-link failed:\n{}", String::from_utf8_lossy(&nolink_out.stderr));
+    let rlink_path = std::fs::read_dir(&split_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("rlink"))
+        .expect("missing .rlink output from -Zno-link");
+    let split_dylib = split_dir.join(format!("libmy_plugin.{ext}"));
+    let linkonly_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .arg("-Zlink-only")
+        .arg(&rlink_path)
+        .arg("-o")
+        .arg(&split_dylib)
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*")
+        .output()
+        .unwrap();
+    assert!(
+        linkonly_out.status.success(),
+        "-Zlink-only failed:\n{}",
+        String::from_utf8_lossy(&linkonly_out.stderr)
+    );
+    let split_exported = read_exported_symbols(&split_dylib);
+    assert_eq!(split_exported.len(), 2, "split build exported: {split_exported:?}");
+    assert_eq!(split_exported[0], "plugin_entry");
+    assert!(split_exported[1].starts_with("rust_metadata_my_plugin_"));
+
+    let split_host_bin = split_dir.join("host");
+    let split_host_out = clean_cmd()
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "-L"])
+        .arg(&split_dir)
+        .arg(&host_rs)
+        .arg("-o")
+        .arg(&split_host_bin)
+        .output()
+        .unwrap();
+    assert!(
+        split_host_out.status.success(),
+        "split host build failed:\n{}",
+        String::from_utf8_lossy(&split_host_out.stderr)
+    );
+    let split_run = Command::new(&split_host_bin)
+        .env(lib_path_var, format!("{}:{target_libdir}", split_dir.display()))
+        .output()
+        .unwrap();
+    assert!(
+        split_run.status.success(),
+        "split host run failed:\n{}",
+        String::from_utf8_lossy(&split_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&split_run.stdout).trim(), "plugin_entry=140");
+
+    // 9. Non-merged fallback build (a standalone dylib with no Forge deps, so
+    // `lto::role` returns `Role::None` and `driver::merged()` is empty) still
+    // applies `FORGE_DYLIB_EXPORTS` to linker exports and runs cleanly.
+    let solo_dir = dir.join("solo");
+    std::fs::create_dir_all(&solo_dir).unwrap();
+    let solo_rs = solo_dir.join("solo_plugin.rs");
+    let solo_host_rs = solo_dir.join("solo_host.rs");
+    std::fs::write(
+        &solo_rs,
+        r#"
+#[inline(never)]
+pub fn solo_internal_pub(x: u64) -> u64 {
+    x.wrapping_mul(6).wrapping_add(4)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn solo_entry(x: u64) -> u64 {
+    solo_internal_pub(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn solo_unwanted_c_export(x: u64) -> u64 {
+    x ^ 0xaa
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &solo_host_rs,
+        r#"
+#[link(name = "solo_plugin", kind = "dylib")]
+unsafe extern "C" {
+    fn solo_entry(x: u64) -> u64;
+}
+
+fn main() {
+    println!("solo_entry={}", unsafe { solo_entry(7) });
+}
+"#,
+    )
+    .unwrap();
+    let solo_dylib = solo_dir.join(format!("libsolo_plugin.{ext}"));
+    let solo_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=solo_plugin"])
+        .arg(&solo_rs)
+        .arg("-o")
+        .arg(&solo_dylib)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "solo_entry,rust_metadata_*")
+        .output()
+        .unwrap();
+    assert!(solo_out.status.success(), "solo_plugin failed:\n{}", String::from_utf8_lossy(&solo_out.stderr));
+    let solo_exported = read_exported_symbols(&solo_dylib);
+    assert_eq!(solo_exported.len(), 2, "solo fallback build exported: {solo_exported:?}");
+    assert!(
+        solo_exported[0].starts_with("rust_metadata_solo_plugin_"),
+        "expected rust_metadata_solo_plugin_*, got: {solo_exported:?}"
+    );
+    assert_eq!(solo_exported[1], "solo_entry", "got: {solo_exported:?}");
+
+    let solo_host_bin = solo_dir.join("solo_host");
+    let solo_host_out = clean_cmd()
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "-L"])
+        .arg(&solo_dir)
+        .arg(&solo_host_rs)
+        .arg("-o")
+        .arg(&solo_host_bin)
+        .output()
+        .unwrap();
+    assert!(
+        solo_host_out.status.success(),
+        "solo host build failed:\n{}",
+        String::from_utf8_lossy(&solo_host_out.stderr)
+    );
+    let solo_run = Command::new(&solo_host_bin)
+        .env(lib_path_var, format!("{}:{target_libdir}", solo_dir.display()))
+        .output()
+        .unwrap();
+    assert!(
+        solo_run.status.success(),
+        "solo host run failed:\n{}",
+        String::from_utf8_lossy(&solo_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&solo_run.stdout).trim(), "solo_entry=46");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn linked_drop_sidecar_roundtrips_and_detects_corruption() {
+    let dir = std::env::temp_dir().join(format!("forge-linked-drop-unit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let names = vec!["_RNvC3dep1a".to_string(), "_RNvC3dep1b".to_string()];
+    let encoded = encode_linked_drop(&names);
+    assert_eq!(parse_linked_drop(&encoded), Some(names.clone()));
+    assert_eq!(parse_linked_drop(b"wrong header\n"), None);
+
+    let obj_path = dir.join("cgu.rcgu.o");
+    let drop_path = linked_drop_path(&obj_path);
+    write_linked_drop_bytes(&drop_path, &encoded).unwrap();
+    assert!(drop_path.is_file());
+    assert_eq!(parse_linked_drop(&std::fs::read(&drop_path).unwrap()), Some(names.clone()));
+
+    // Writing an empty drop-list removes any stale sidecar.
+    let empty = encode_linked_drop(&[]);
+    write_linked_drop_bytes(&drop_path, &empty).unwrap();
+    assert!(!drop_path.exists());
+
+    // Cache round-trip and checksum corruption detection.
+    let cache_obj = dir.join("cache").join("entry.o");
+    let cache_drop = cache_linked_drop_path(&cache_obj);
+    assert!(cache_put_linked_drop(&cache_drop, &encoded));
+    assert_eq!(cache_get_linked_drop(&cache_drop), Some(encoded.clone()));
+    let mut corrupt = std::fs::read(&cache_drop).unwrap();
+    corrupt[0] ^= 0xff;
+    std::fs::write(&cache_drop, &corrupt).unwrap();
+    assert_eq!(cache_get_linked_drop(&cache_drop), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test verifying that `filter_dylib_link_exports`:
+/// 1. Preserves `#[used]` constructors in unmerged/opaque stock-LLVM
+///    dependencies across fallback, merged + opaque (cache miss, cache hit, and
+///    `FORGE_LTO_PRUNE=1`), and `-Zno-link` / `-Zlink-only` split builds while
+///    still exporting ONLY symbols matching `FORGE_DYLIB_EXPORTS`.
+/// 2. Emits the unmatched-pattern warning once in `filter_dylib_link_exports`
+///    even on the fallback path (and on `-Zlink-only`, not `-Zno-link`).
+#[cfg(unix)]
+#[test]
+fn a_rust_dylib_with_filtered_exports_preserves_used_constructors_and_warns_on_fallback() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-dylib-used-ctor-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let reg_state_rs = dir.join("reg_state.rs");
+    let reg_rs = dir.join("reg.rs");
+    let dep_rs = dir.join("forge_dep.rs");
+    let fallback_dylib_rs = dir.join("fallback_plugin.rs");
+    let merged_dylib_rs = dir.join("merged_plugin.rs");
+    let host_rs = dir.join("host.rs");
+
+    // `reg_state` holds the atomic flag; `reg` has ONLY a `#[used]` constructor
+    // that sets it, with NO symbols called directly by the dylib — so `reg`'s
+    // archive member is ONLY pulled in if `CrateInfo::linked_symbols` keeps its
+    // `#[used]` static!
+    std::fs::write(
+        &reg_state_rs,
+        r#"
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub static REGISTERED: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(never)]
+pub fn registered() -> usize {
+    REGISTERED.load(Ordering::SeqCst)
+}
+"#,
+    )
+    .unwrap();
+
+    let init_section = if cfg!(target_os = "macos") {
+        "__DATA,__mod_init_func"
+    } else {
+        ".init_array"
+    };
+    std::fs::write(
+        &reg_rs,
+        format!(
+            r#"
+use std::sync::atomic::Ordering;
+
+extern "C" fn register_ctor() {{
+    reg_state::REGISTERED.store(1, Ordering::SeqCst);
+}}
+
+#[used]
+#[unsafe(link_section = "{init_section}")]
+static REGISTER_INIT: extern "C" fn() = register_ctor;
+
+#[used]
+static REGISTER_MARKER: u8 = 0x42;
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        &dep_rs,
+        r#"
+#[inline(never)]
+pub fn dep_public_helper(x: u64) -> u64 {
+    x.wrapping_mul(3).wrapping_add(11)
+}
+
+#[inline(never)]
+pub fn dep_unused_sentinel(x: u64) -> u64 {
+    x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xfeed_face
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &fallback_dylib_rs,
+        r#"
+extern crate reg;
+
+#[inline(never)]
+pub fn fallback_unwanted_pub(x: u64) -> u64 {
+    x.wrapping_add(1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn plugin_entry(x: u64) -> u64 {
+    (reg_state::registered() as u64) * 1000 + fallback_unwanted_pub(x)
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &merged_dylib_rs,
+        r#"
+extern crate reg;
+
+pub use forge_dep::dep_public_helper;
+
+#[inline(never)]
+pub fn merged_unwanted_pub(x: u64) -> u64 {
+    forge_dep::dep_public_helper(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn plugin_entry(x: u64) -> u64 {
+    (reg_state::registered() as u64) * 1000 + merged_unwanted_pub(x)
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &host_rs,
+        r#"
+#[link(name = "ctor_plugin", kind = "dylib")]
+unsafe extern "C" {
+    fn plugin_entry(x: u64) -> u64;
+}
+
+fn main() {
+    let v = unsafe { plugin_entry(7) };
+    println!("registered={} value={}", v / 1000, v % 1000);
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let darwin = cfg!(target_os = "macos");
+    let lib_path_var = if darwin { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+    let libdir_out = clean_cmd().args(["--print", "target-libdir"]).output().unwrap();
+    assert!(libdir_out.status.success());
+    let target_libdir = String::from_utf8_lossy(&libdir_out.stdout).trim().to_string();
+
+    let read_exported_symbols = |path: &Path| -> Vec<String> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut out: Vec<String> = if darwin {
+            use object::macho::{MachHeader64, N_EXT, N_PEXT, N_SECT, N_STAB, N_TYPE};
+            use object::read::macho::{MachHeader as _, Nlist as _};
+            let header = MachHeader64::<object::Endianness>::parse(bytes.as_slice(), 0).unwrap();
+            let endian = header.endian().unwrap();
+            let mut cmds = header.load_commands(endian, bytes.as_slice(), 0).unwrap();
+            let mut out = Vec::new();
+            while let Some(cmd) = cmds.next().unwrap() {
+                if let Some(symtab) = cmd.symtab().unwrap() {
+                    let table = symtab
+                        .symbols::<MachHeader64<object::Endianness>, _>(endian, bytes.as_slice())
+                        .unwrap();
+                    for nlist in table.iter() {
+                        let n_type = nlist.n_type();
+                        if n_type & N_STAB == 0
+                            && n_type & N_EXT != 0
+                            && n_type & N_PEXT == 0
+                            && (n_type & N_TYPE) == N_SECT
+                        {
+                            let raw = std::str::from_utf8(nlist.name(endian, table.strings()).unwrap()).unwrap();
+                            out.push(object_symbol_to_canonical(raw, true));
+                        }
+                    }
+                }
+            }
+            out
+        } else {
+            use object::{Object as _, ObjectSymbol as _};
+            let parsed = object::File::parse(bytes.as_slice()).unwrap();
+            parsed
+                .dynamic_symbols()
+                .filter(|s| s.is_definition() && s.is_global())
+                .filter_map(|s| s.name().ok().map(str::to_string))
+                .collect()
+        };
+        out.sort();
+        out
+    };
+
+    let run_host = |sub_dir: &Path, expected: &str| {
+        let host_bin = sub_dir.join("host");
+        let host_out = clean_cmd()
+            .args(["--edition=2024", "-O", "-Cprefer-dynamic", "-L"])
+            .arg(sub_dir)
+            .arg(&host_rs)
+            .arg("-o")
+            .arg(&host_bin)
+            .output()
+            .unwrap();
+        assert!(host_out.status.success(), "host build failed:\n{}", String::from_utf8_lossy(&host_out.stderr));
+        let run = Command::new(&host_bin)
+            .env(lib_path_var, format!("{}:{target_libdir}", sub_dir.display()))
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "host run failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+    };
+
+    // Build stock-LLVM `reg_state` and `reg` rlibs, plus Forge `forge_dep` rlib.
+    let reg_state_rlib = dir.join("libreg_state.rlib");
+    let reg_rlib = dir.join("libreg.rlib");
+    let dep_rlib = dir.join("libforge_dep.rlib");
+
+    let rs_out = clean_cmd()
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=rlib", "--crate-name=reg_state"])
+        .arg(&reg_state_rs)
+        .arg("-o")
+        .arg(&reg_state_rlib)
+        .output()
+        .unwrap();
+    assert!(rs_out.status.success(), "reg_state failed:\n{}", String::from_utf8_lossy(&rs_out.stderr));
+
+    let reg_out = clean_cmd()
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=rlib", "--crate-name=reg"])
+        .arg("--extern")
+        .arg(format!("reg_state={}", reg_state_rlib.display()))
+        .arg(&reg_rs)
+        .arg("-o")
+        .arg(&reg_rlib)
+        .output()
+        .unwrap();
+    assert!(reg_out.status.success(), "reg failed:\n{}", String::from_utf8_lossy(&reg_out.stderr));
+    assert!(!sidecar(&reg_rlib).is_file());
+
+    let dep_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=rlib", "--crate-name=forge_dep"])
+        .arg(&dep_rs)
+        .arg("-o")
+        .arg(&dep_rlib)
+        .env("FORGE_LTO", "1")
+        .output()
+        .unwrap();
+    assert!(dep_out.status.success(), "forge_dep failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+    assert!(sidecar(&dep_rlib).is_file());
+
+    // (a) Fallback path (no Forge deps): `#[used]` constructor in `reg` MUST run.
+    let fb_dir = dir.join("fallback");
+    std::fs::create_dir_all(&fb_dir).unwrap();
+    let fb_dylib = fb_dir.join(format!("libctor_plugin.{ext}"));
+    let fb_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=ctor_plugin"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("reg_state={}", reg_state_rlib.display()))
+        .arg("--extern")
+        .arg(format!("reg={}", reg_rlib.display()))
+        .arg(&fallback_dylib_rs)
+        .arg("-o")
+        .arg(&fb_dylib)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*")
+        .output()
+        .unwrap();
+    let fb_err = String::from_utf8_lossy(&fb_out.stderr);
+    assert!(fb_out.status.success(), "fallback dylib failed:\n{fb_err}");
+    assert!(!fb_err.contains("FORGE_DYLIB_EXPORTS: pattern"), "unexpected warning:\n{fb_err}");
+    let fb_exported = read_exported_symbols(&fb_dylib);
+    assert_eq!(fb_exported.len(), 2, "fallback exported: {fb_exported:?}");
+    assert_eq!(fb_exported[0], "plugin_entry");
+    assert!(fb_exported[1].starts_with("rust_metadata_ctor_plugin_"));
+    run_host(&fb_dir, "registered=1 value=8");
+
+    // (a2) Fallback path unmatched-pattern warning: `_plugin_entry` must warn once.
+    let fb_warn_dylib = fb_dir.join(format!("libctor_plugin_warn.{ext}"));
+    let fb_warn_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=ctor_plugin"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("reg_state={}", reg_state_rlib.display()))
+        .arg("--extern")
+        .arg(format!("reg={}", reg_rlib.display()))
+        .arg(&fallback_dylib_rs)
+        .arg("-o")
+        .arg(&fb_warn_dylib)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "_plugin_entry,rust_metadata_*")
+        .output()
+        .unwrap();
+    let fb_warn_err = String::from_utf8_lossy(&fb_warn_out.stderr);
+    assert!(fb_warn_out.status.success(), "fallback warn build failed:\n{fb_warn_err}");
+    assert_eq!(
+        fb_warn_err.matches("FORGE_DYLIB_EXPORTS: pattern").count(),
+        1,
+        "expected exactly one unmatched-pattern warning on fallback path:\n{fb_warn_err}"
+    );
+    assert!(
+        fb_warn_err.contains("FORGE_DYLIB_EXPORTS: pattern `_plugin_entry` matched no exported symbols"),
+        "expected warning mentioning `_plugin_entry`:\n{fb_warn_err}"
+    );
+    assert!(
+        fb_warn_err.contains("canonical symbol names without a Mach-O leading `_`"),
+        "expected warning explaining no leading `_`:\n{fb_warn_err}"
+    );
+
+    // (b) Merged + opaque path (cache miss AND LTO cache hit, plus `FORGE_LTO_PRUNE=1`):
+    // `forge_dep` is merged, `reg_state` + `reg` are opaque; `#[used]` constructor
+    // MUST run and ONLY `plugin_entry` + `rust_metadata_*` are exported.
+    let cache_dir = dir.join("lto-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    for &(label, expect_hit, prune) in &[
+        ("merged-miss", false, false),
+        ("merged-hit", true, false),
+        ("merged-prune", false, true),
+    ] {
+        let sub = dir.join(label);
+        std::fs::create_dir_all(&sub).unwrap();
+        let dylib_path = sub.join(format!("libctor_plugin.{ext}"));
+        let mut cmd = clean_cmd();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=ctor_plugin"])
+            .arg("-L")
+            .arg(&dir)
+            .arg("--extern")
+            .arg(format!("forge_dep={}", dep_rlib.display()))
+            .arg("--extern")
+            .arg(format!("reg_state={}", reg_state_rlib.display()))
+            .arg("--extern")
+            .arg(format!("reg={}", reg_rlib.display()))
+            .arg(&merged_dylib_rs)
+            .arg("-o")
+            .arg(&dylib_path)
+            .env("FORGE_LTO", "1")
+            .env("FORGE_DYLIB_LTO", "1")
+            .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*")
+            .env("FORGE_TIME", "1");
+        if prune {
+            cmd.env("FORGE_LTO_PRUNE", "1");
+        } else {
+            cmd.env("__FORGE_LTO_CACHE", &cache_dir)
+                .env("__FORGE_LTO_CACHE_ID", "ctor-e2e-cache-v1");
+        }
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{label} failed:\n{err}");
+        if expect_hit {
+            assert!(err.contains("whole program from the store"), "{label}: expected LTO cache hit:\n{err}");
+        } else {
+            assert!(err.contains("whole program of 2 crates"), "{label}: expected whole-program merge:\n{err}");
+        }
+        assert!(!err.contains("FORGE_DYLIB_EXPORTS: pattern"), "{label}: unexpected warning:\n{err}");
+        let exported = read_exported_symbols(&dylib_path);
+        assert_eq!(exported.len(), 2, "{label} exported: {exported:?}");
+        assert_eq!(exported[0], "plugin_entry");
+        assert!(exported[1].starts_with("rust_metadata_ctor_plugin_"));
+        // dep_public_helper(7) = 7 * 3 + 11 = 32; registered = 1.
+        run_host(&sub, "registered=1 value=32");
+    }
+
+    // (c) Split `-Zno-link` + `-Zlink-only` build with merged `forge_dep` + opaque `reg`:
+    // verifies `.forge-linked-drop` survives `-Zno-link`, is applied and cleaned up
+    // by `-Zlink-only`, `registered=1`, and unmatched-pattern warning fires once on
+    // `-Zlink-only` (not `-Zno-link`).
+    let split_dir = dir.join("split");
+    std::fs::create_dir_all(&split_dir).unwrap();
+    let nolink_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-O", "-Cprefer-dynamic", "--crate-type=dylib", "--crate-name=ctor_plugin", "-Zno-link"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("reg_state={}", reg_state_rlib.display()))
+        .arg("--extern")
+        .arg(format!("reg={}", reg_rlib.display()))
+        .arg(&merged_dylib_rs)
+        .arg("--out-dir")
+        .arg(&split_dir)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*,_split_typo")
+        .output()
+        .unwrap();
+    let nolink_err = String::from_utf8_lossy(&nolink_out.stderr);
+    assert!(nolink_out.status.success(), "split -Zno-link failed:\n{nolink_err}");
+    assert!(
+        !nolink_err.contains("FORGE_DYLIB_EXPORTS: pattern"),
+        "-Zno-link should not emit unmatched-pattern warning before link:\n{nolink_err}"
+    );
+    let drop_sidecars_before: Vec<_> = std::fs::read_dir(&split_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".forge-linked-drop")))
+        .collect();
+    assert!(!drop_sidecars_before.is_empty(), "expected .forge-linked-drop sidecar after -Zno-link");
+    let rlink_path = std::fs::read_dir(&split_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("rlink"))
+        .expect("missing .rlink from -Zno-link");
+
+    let split_dylib = split_dir.join(format!("libctor_plugin.{ext}"));
+    let linkonly_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .arg("-Zlink-only")
+        .arg(&rlink_path)
+        .arg("-o")
+        .arg(&split_dylib)
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*,_split_typo")
+        .output()
+        .unwrap();
+    let linkonly_err = String::from_utf8_lossy(&linkonly_out.stderr);
+    assert!(linkonly_out.status.success(), "split -Zlink-only failed:\n{linkonly_err}");
+    assert_eq!(
+        linkonly_err.matches("FORGE_DYLIB_EXPORTS: pattern").count(),
+        1,
+        "expected exactly one unmatched-pattern warning on -Zlink-only:\n{linkonly_err}"
+    );
+    assert!(
+        linkonly_err.contains("FORGE_DYLIB_EXPORTS: pattern `_split_typo` matched no exported symbols"),
+        "expected warning naming `_split_typo`:\n{linkonly_err}"
+    );
+    let drop_sidecars_after: Vec<_> = std::fs::read_dir(&split_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".forge-linked-drop")))
+        .collect();
+    assert!(
+        drop_sidecars_after.is_empty(),
+        "expected .forge-linked-drop sidecar to be cleaned up after -Zlink-only: {drop_sidecars_after:?}"
+    );
+    let split_exported = read_exported_symbols(&split_dylib);
+    assert_eq!(split_exported.len(), 2, "split exported: {split_exported:?}");
+    assert_eq!(split_exported[0], "plugin_entry");
+    assert!(split_exported[1].starts_with("rust_metadata_ctor_plugin_"));
+    run_host(&split_dir, "registered=1 value=32");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end native Forge PGO test for an executable (`panic=unwind`):
+/// 1. Compiles with `FORGE_PGO_GEN=<dir>`, runs training workload (and tests
+///    `FORGE_PGO_GEN_OUT` runtime directory override), verifies `.fprof` counters.
+/// 2. Recompiles with `FORGE_PGO_USE=<dir>`, verifies hot functions are placed in
+///    `__text`/`.text` while cold functions are placed in `__text_cold`/`.text.unlikely`,
+///    verifies cross-section calls (hot -> cold -> hot) AND `panic=unwind` + `catch_unwind`
+///    across both hot and cold text sections.
+#[cfg(unix)]
+#[test]
+fn native_pgo_executable_gen_use_cold_section_and_unwind_end_to_end() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-pgo-exe-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prof_dir = dir.join("prof");
+    let override_dir = dir.join("prof_override");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let src_rs = dir.join("pgo_app.rs");
+    std::fs::write(
+        &src_rs,
+        r#"
+use std::hint::black_box;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn hot_callee(x: u64) -> u64 {
+    let mut acc = x.wrapping_mul(3).wrapping_add(7);
+    for i in 0..4u64 {
+        acc = acc.wrapping_add(i * 5);
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn hot_caller(n: u64) -> u64 {
+    let mut sum = 0u64;
+    for i in 0..n {
+        sum = sum.wrapping_add(hot_callee(black_box(i)));
+    }
+    sum
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn cold_never_called(x: u64) -> u64 {
+    // Calls back into a hot function to test cross-section cold -> hot calls too.
+    hot_callee(x).wrapping_add(1000)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn cold_panic_helper(trigger: bool) -> u64 {
+    let _guard = DropTracker(black_box(1));
+    if trigger {
+        panic!("cold_section_boom");
+    }
+    cold_never_called(5)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn hot_panic_helper(trigger: bool) -> u64 {
+    let _guard = DropTracker(black_box(2));
+    if trigger {
+        panic!("hot_section_boom");
+    }
+    hot_callee(5)
+}
+
+struct DropTracker(u64);
+impl Drop for DropTracker {
+    #[inline(never)]
+    fn drop(&mut self) {
+        black_box(self.0);
+    }
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "train".to_string());
+    match mode.as_str() {
+        "train" => {
+            let sum = hot_caller(black_box(200));
+            let caught = catch_unwind(AssertUnwindSafe(|| hot_panic_helper(true))).is_err();
+            println!("train sum={sum} hot_caught={caught}");
+        }
+        "cold" => {
+            let v = cold_never_called(black_box(10));
+            println!("cold val={v}");
+        }
+        "unwind_cold" => {
+            let caught = catch_unwind(AssertUnwindSafe(|| cold_panic_helper(true))).is_err();
+            println!("unwind_cold caught={caught}");
+        }
+        other => panic!("unknown mode {other}"),
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Build instrumented executable with `FORGE_PGO_GEN`.
+    let gen_bin = dir.join("pgo_app_gen");
+    let gen_out = clean_cmd()
+        .arg(&src_rs)
+        .args(["--edition=2024", "-O", "-C", "panic=unwind", "-o"])
+        .arg(&gen_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    assert!(
+        gen_out.status.success(),
+        "FORGE_PGO_GEN build failed:\n{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+
+    // 2. Run training workload; verify output and `.fprof` generation.
+    let train_run = Command::new(&gen_bin).arg("train").output().unwrap();
+    assert!(
+        train_run.status.success(),
+        "instrumented train run failed:\n{}",
+        String::from_utf8_lossy(&train_run.stderr)
+    );
+    let train_stdout = String::from_utf8_lossy(&train_run.stdout).trim().to_string();
+    assert!(train_stdout.contains("hot_caught=true"), "unexpected train stdout: {train_stdout}");
+
+    let profile = ir::pgo::PgoProfile::load(&prof_dir).expect("load generated .fprof directory");
+    assert!(profile.files_loaded() >= 1, "expected at least one .fprof file in {}", prof_dir.display());
+    assert_eq!(profile.files_ignored(), 0);
+    let find_entry = |name: &str| {
+        profile
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing `{name}` in profile"))
+    };
+    assert!(find_entry("hot_caller").counters.iter().any(|&c| c > 0), "hot_caller must have non-zero counts");
+    assert!(find_entry("hot_callee").counters.iter().any(|&c| c >= 200), "hot_callee must have >= 200 counts");
+    assert!(find_entry("cold_never_called").counters.iter().all(|&c| c == 0), "cold_never_called must be 0");
+    assert!(find_entry("cold_panic_helper").counters.iter().all(|&c| c == 0), "cold_panic_helper must be 0");
+
+    // 2b. Verify `FORGE_PGO_GEN_OUT` runtime directory override writes into override_dir.
+    let ov_run = Command::new(&gen_bin)
+        .arg("train")
+        .env("FORGE_PGO_GEN_OUT", &override_dir)
+        .output()
+        .unwrap();
+    assert!(ov_run.status.success());
+    let ov_profile = ir::pgo::PgoProfile::load(&override_dir).expect("load override .fprof directory");
+    assert!(ov_profile.files_loaded() >= 1);
+
+    // 3. Recompile with `FORGE_PGO_USE` (keeping object via `-C save-temps` to inspect sections on both Mach-O & ELF).
+    let use_dir = dir.join("use_build");
+    std::fs::create_dir_all(&use_dir).unwrap();
+    let use_bin = use_dir.join("pgo_app_use");
+    let use_out = clean_cmd()
+        .arg(&src_rs)
+        .args(["--edition=2024", "-O", "-C", "panic=unwind", "-C", "save-temps", "-o"])
+        .arg(&use_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_USE", &prof_dir)
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    let use_err = String::from_utf8_lossy(&use_out.stderr);
+    assert!(use_out.status.success(), "FORGE_PGO_USE build failed:\n{use_err}");
+    assert!(use_err.contains("[forge] pgo: matched"), "expected FORGE_TIME PGO summary, got:\n{use_err}");
+
+    // 4. Verify runtime output across hot path, cross-section cold path, AND panic=unwind through cold section!
+    let run_mode = |mode: &str| {
+        let out = Command::new(&use_bin).arg(mode).output().unwrap();
+        assert!(out.status.success(), "PGO binary failed in mode `{mode}`:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(run_mode("train"), train_stdout);
+    let cold_out = run_mode("cold");
+    assert!(cold_out.starts_with("cold val="), "unexpected cold output: {cold_out}");
+    assert_eq!(run_mode("unwind_cold"), "unwind_cold caught=true");
+
+    // 5. Inspect emitted object/binary via `object` crate to confirm hot/cold section separation.
+    let inspect_paths: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        vec![use_bin.clone()]
+    } else {
+        let mut objs: Vec<PathBuf> = std::fs::read_dir(&use_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "o"))
+            .collect();
+        objs.sort();
+        assert!(!objs.is_empty(), "expected at least one saved .o file in {}", use_dir.display());
+        objs
+    };
+    let inspect_blobs: Vec<(PathBuf, Vec<u8>)> =
+        inspect_paths.into_iter().map(|p| { let b = std::fs::read(&p).unwrap(); (p, b) }).collect();
+    let sym_sec = |name: &str| -> String {
+        if cfg!(target_os = "macos") {
+            use object::macho::{MachHeader64, N_SECT, N_STAB, N_TYPE};
+            use object::read::macho::{MachHeader as _, Nlist as _, Section as _, Segment as _};
+            let (inspect_path, bin_bytes) = &inspect_blobs[0];
+            let header = MachHeader64::<object::Endianness>::parse(bin_bytes.as_slice(), 0).unwrap();
+            let endian = header.endian().unwrap();
+            let mut cmds = header.load_commands(endian, bin_bytes.as_slice(), 0).unwrap();
+            let mut sections: Vec<String> = Vec::new();
+            let mut found_sect: Option<usize> = None;
+            let target = format!("_{name}");
+            while let Some(cmd) = cmds.next().unwrap() {
+                if let Some((seg, data)) = cmd.segment_64().unwrap() {
+                    if seg.nsects(endian) > 0 {
+                        for sec in seg.sections(endian, data).unwrap() {
+                            sections.push(String::from_utf8_lossy(sec.name()).to_string());
+                        }
+                    }
+                } else if let Some(symtab) = cmd.symtab().unwrap() {
+                    let table = symtab
+                        .symbols::<MachHeader64<object::Endianness>, _>(endian, bin_bytes.as_slice())
+                        .unwrap();
+                    for nlist in table.iter() {
+                        if nlist.n_type() & N_STAB == 0
+                            && (nlist.n_type() & N_TYPE) == N_SECT
+                            && nlist.name(endian, table.strings()).ok() == Some(target.as_bytes())
+                        {
+                            found_sect = Some(nlist.n_sect() as usize);
+                        }
+                    }
+                }
+            }
+            let idx = found_sect.unwrap_or_else(|| panic!("missing symbol `{target}` in {}", inspect_path.display()));
+            sections[idx - 1].clone()
+        } else {
+            for (_, bin_bytes) in &inspect_blobs {
+                let obj = object::File::parse(bin_bytes.as_slice()).unwrap();
+                if let Some(sym) = obj.symbols().find(|s| s.name() == Ok(name) && s.section_index().is_some()) {
+                    return obj.section_by_index(sym.section_index().unwrap()).unwrap().name().unwrap().to_string();
+                }
+            }
+            panic!(
+                "missing symbol `{name}` across {:?}",
+                inspect_blobs.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>()
+            );
+        }
+    };
+    let hot_caller_sec = sym_sec("hot_caller");
+    let hot_callee_sec = sym_sec("hot_callee");
+    let cold_fn_sec = sym_sec("cold_never_called");
+    let cold_panic_sec = sym_sec("cold_panic_helper");
+    if cfg!(target_os = "macos") {
+        assert_eq!(hot_caller_sec, "__text", "hot_caller in unexpected section `{hot_caller_sec}`");
+        assert_eq!(hot_callee_sec, "__text", "hot_callee in unexpected section `{hot_callee_sec}`");
+        assert_eq!(cold_fn_sec, "__text_cold", "cold_never_called should be in `__text_cold`");
+        assert_eq!(cold_panic_sec, "__text_cold", "cold_panic_helper should be in `__text_cold`");
+    } else {
+        assert!(
+            hot_caller_sec.starts_with(".text") && !hot_caller_sec.starts_with(".text.unlikely"),
+            "hot_caller in unexpected section `{hot_caller_sec}`"
+        );
+        assert!(
+            hot_callee_sec.starts_with(".text") && !hot_callee_sec.starts_with(".text.unlikely"),
+            "hot_callee in unexpected section `{hot_callee_sec}`"
+        );
+        assert_eq!(
+            cold_fn_sec, ".text.unlikely.cold_never_called",
+            "cold_never_called should be in its own `.text.unlikely.<name>` section"
+        );
+        assert_eq!(
+            cold_panic_sec, ".text.unlikely.cold_panic_helper",
+            "cold_panic_helper should be in its own `.text.unlikely.<name>` section"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end native Forge PGO test for a Rust `dylib` built with
+/// `FORGE_LTO=1` + `FORGE_DYLIB_LTO=1` + `FORGE_DYLIB_EXPORTS=...`:
+/// verifies `.fprof` is flushed cleanly when the host exits, and that rebuilding
+/// with `FORGE_PGO_USE` separates hot vs cold functions cleanly across sections.
+#[cfg(unix)]
+#[test]
+fn native_pgo_rust_dylib_lto_gen_and_use_end_to_end() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-pgo-dylib-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prof_dir = dir.join("prof");
+    let gen_dir = dir.join("gen");
+    let use_dir = dir.join("use");
+    std::fs::create_dir_all(&gen_dir).unwrap();
+    std::fs::create_dir_all(&use_dir).unwrap();
+
+    let dep_rs = dir.join("pgo_dep.rs");
+    let dylib_rs = dir.join("pgo_plugin.rs");
+    let host_rs = dir.join("host.rs");
+
+    std::fs::write(
+        &dep_rs,
+        r#"
+#[inline(never)]
+pub fn dep_hot_work(x: u64) -> u64 {
+    let mut v = x;
+    for i in 0..8u64 {
+        v = v.wrapping_mul(3).wrapping_add(i + 1);
+    }
+    v
+}
+
+#[inline(never)]
+pub fn dep_cold_work(x: u64) -> u64 {
+    x.wrapping_mul(0x1234_5678).wrapping_add(99)
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &dylib_rs,
+        r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn pgo_plugin_entry(mode: u64, x: u64) -> u64 {
+    if mode == 0 {
+        let mut acc = 0u64;
+        for i in 0..64u64 {
+            acc = acc.wrapping_add(pgo_dep::dep_hot_work(x.wrapping_add(i)));
+        }
+        acc
+    } else {
+        pgo_dep::dep_cold_work(x)
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &host_rs,
+        r#"
+#[link(name = "pgo_plugin", kind = "dylib")]
+unsafe extern "C" {
+    fn pgo_plugin_entry(mode: u64, x: u64) -> u64;
+}
+
+fn main() {
+    let mode: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let v = unsafe { pgo_plugin_entry(mode, 11) };
+    println!("dylib_res={v}");
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Build dependency rlib (with `.forge-lto` sidecar).
+    let dep_rlib = dir.join("libpgo_dep.rlib");
+    let dep_out = clean_cmd()
+        .arg(&dep_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_dep", "--crate-type", "rlib", "-O", "-C", "prefer-dynamic", "-o"])
+        .arg(&dep_rlib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_LTO", "1")
+        .output()
+        .unwrap();
+    assert!(dep_out.status.success(), "dep rlib failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+
+    // 2. Build instrumented dylib with `FORGE_LTO=1` + `FORGE_DYLIB_LTO=1` + `FORGE_DYLIB_EXPORTS` + `FORGE_PGO_GEN`.
+    let gen_dylib = gen_dir.join(format!("libpgo_plugin.{ext}"));
+    let gen_dylib_out = clean_cmd()
+        .arg(&dylib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_plugin", "--crate-type", "dylib", "-O", "-C", "prefer-dynamic", "--extern"])
+        .arg(format!("pgo_dep={}", dep_rlib.display()))
+        .arg("-o")
+        .arg(&gen_dylib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "pgo_plugin_entry,rust_metadata_*")
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(gen_dylib_out.status.success(), "gen dylib failed:\n{}", String::from_utf8_lossy(&gen_dylib_out.stderr));
+
+    // 3. Build host binary against gen_dylib and run training workload (mode 0).
+    let lib_path_var = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+    let libdir_out = clean_cmd().args(["--print", "target-libdir"]).output().unwrap();
+    assert!(libdir_out.status.success());
+    let target_libdir = String::from_utf8_lossy(&libdir_out.stdout).trim().to_string();
+    let run_host_in = |lib_dir: &Path, mode: &str| -> String {
+        let host_bin = lib_dir.join("host");
+        let build = clean_cmd()
+            .arg(&host_rs)
+            .args(["--edition=2024", "-C", "prefer-dynamic", "-L"])
+            .arg(lib_dir)
+            .arg("-o")
+            .arg(&host_bin)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "host build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let mut run = Command::new(&host_bin);
+        run.arg(mode);
+        run.env(lib_path_var, format!("{}:{target_libdir}", lib_dir.display()));
+        let out = run.output().unwrap();
+        assert!(out.status.success(), "host run failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let train_out = run_host_in(&gen_dir, "0");
+    assert!(train_out.starts_with("dylib_res="), "unexpected host output: {train_out}");
+
+    // Verify `.fprof` was flushed on host exit!
+    let profile = ir::pgo::PgoProfile::load(&prof_dir).expect("load dylib .fprof directory");
+    assert!(profile.files_loaded() >= 1, "dylib must flush .fprof on host exit");
+    assert!(
+        profile.iter().any(|f| f.name == "pgo_plugin_entry" && f.counters.iter().any(|&c| c > 0)),
+        "pgo_plugin_entry must have non-zero profile counts"
+    );
+    assert!(
+        profile.iter().any(|f| f.name.contains("dep_hot_work") && f.counters.iter().any(|&c| c > 0)),
+        "dep_hot_work must have non-zero profile counts"
+    );
+    assert!(
+        profile.iter().any(|f| f.name.contains("dep_cold_work") && f.counters.iter().all(|&c| c == 0)),
+        "dep_cold_work must have zero profile counts"
+    );
+
+    // 4. Rebuild dylib with `FORGE_PGO_USE`.
+    let use_dylib = use_dir.join(format!("libpgo_plugin.{ext}"));
+    let use_dylib_out = clean_cmd()
+        .arg(&dylib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_plugin", "--crate-type", "dylib", "-O", "-C", "prefer-dynamic", "-C", "save-temps", "--extern"])
+        .arg(format!("pgo_dep={}", dep_rlib.display()))
+        .arg("-o")
+        .arg(&use_dylib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_LTO", "1")
+        .env("FORGE_DYLIB_LTO", "1")
+        .env("FORGE_DYLIB_EXPORTS", "pgo_plugin_entry,rust_metadata_*")
+        .env("FORGE_PGO_USE", &prof_dir)
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    let use_err = String::from_utf8_lossy(&use_dylib_out.stderr);
+    assert!(use_dylib_out.status.success(), "PGO-use dylib build failed:\n{use_err}");
+    assert!(use_err.contains("[forge] pgo: matched"), "expected FORGE_TIME PGO summary, got:\n{use_err}");
+
+    // Verify identical output on hot path AND working cold path on PGO-optimized dylib!
+    assert_eq!(run_host_in(&use_dir, "0"), train_out);
+    let cold_out = run_host_in(&use_dir, "1");
+    assert_eq!(cold_out, format!("dylib_res={}", 11u64.wrapping_mul(0x1234_5678).wrapping_add(99)));
+
+    // Verify hot/cold section separation in the PGO-optimized dylib/object.
+    let inspect_path = if cfg!(target_os = "macos") {
+        use_dylib.clone()
+    } else {
+        std::fs::read_dir(&use_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.extension().is_some_and(|e| e == "o")
+                    && std::fs::read(p)
+                        .ok()
+                        .and_then(|b| {
+                            let obj = object::File::parse(&*b).ok()?;
+                            Some(obj.symbols().any(|s| s.name() == Ok("pgo_plugin_entry") && s.section_index().is_some()))
+                        })
+                        .unwrap_or(false)
+            })
+            .expect("expected saved .o file containing `pgo_plugin_entry`")
+    };
+    let dylib_bytes = std::fs::read(&inspect_path).unwrap();
+    let cold_sec_name = if cfg!(target_os = "macos") { "__text_cold" } else { ".text.unlikely" };
+    if cfg!(target_os = "macos") {
+        use object::macho::{MachHeader64, N_SECT, N_STAB, N_TYPE};
+        use object::read::macho::{MachHeader as _, Nlist as _, Section as _, Segment as _};
+        let header = MachHeader64::<object::Endianness>::parse(dylib_bytes.as_slice(), 0).unwrap();
+        let endian = header.endian().unwrap();
+        let mut cmds = header.load_commands(endian, dylib_bytes.as_slice(), 0).unwrap();
+        let mut sections: Vec<(String, u64)> = Vec::new();
+        let mut entry_sect: Option<usize> = None;
+        while let Some(cmd) = cmds.next().unwrap() {
+            if let Some((seg, data)) = cmd.segment_64().unwrap() {
+                if seg.nsects(endian) > 0 {
+                    for sec in seg.sections(endian, data).unwrap() {
+                        sections.push((String::from_utf8_lossy(sec.name()).to_string(), sec.size(endian)));
+                    }
+                }
+            } else if let Some(symtab) = cmd.symtab().unwrap() {
+                let table = symtab
+                    .symbols::<MachHeader64<object::Endianness>, _>(endian, dylib_bytes.as_slice())
+                    .unwrap();
+                for nlist in table.iter() {
+                    if nlist.n_type() & N_STAB == 0
+                        && (nlist.n_type() & N_TYPE) == N_SECT
+                        && nlist.name(endian, table.strings()).ok() == Some(b"_pgo_plugin_entry")
+                    {
+                        entry_sect = Some(nlist.n_sect() as usize);
+                    }
+                }
+            }
+        }
+        let cold_size = sections
+            .iter()
+            .find(|(name, _)| name == cold_sec_name)
+            .map(|(_, sz)| *sz)
+            .unwrap_or_else(|| panic!("expected `{cold_sec_name}` section in {}, found {sections:?}", inspect_path.display()));
+        assert!(cold_size > 0, "`{cold_sec_name}` must be non-empty");
+        let entry_sec = &sections[entry_sect.expect("missing `_pgo_plugin_entry`") - 1].0;
+        assert_eq!(entry_sec, "__text", "hot export `pgo_plugin_entry` should be in `__text`, got `{entry_sec}`");
+    } else {
+        let obj = object::File::parse(&*dylib_bytes).unwrap();
+        let cold_secs: Vec<_> = obj
+            .sections()
+            .filter(|s| s.name().is_ok_and(|n| n.starts_with(".text.unlikely.")))
+            .collect();
+        assert!(!cold_secs.is_empty(), "expected `.text.unlikely.*` section(s) in {}", inspect_path.display());
+        assert!(
+            cold_secs.iter().all(|s| !s.data().unwrap().is_empty()),
+            "every `.text.unlikely.*` section must be non-empty"
+        );
+        let entry_sym = obj.symbols().find(|s| s.name() == Ok("pgo_plugin_entry") && s.section_index().is_some()).unwrap();
+        let entry_sec = obj.section_by_index(entry_sym.section_index().unwrap()).unwrap().name().unwrap();
+        assert!(
+            entry_sec.starts_with(".text") && !entry_sec.starts_with(".text.unlikely."),
+            "hot export `pgo_plugin_entry` should remain in hot text section, got `{entry_sec}`"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies multi-crate (`rlib` + `bin`, without LTO) PGO instrumentation under
+/// `FORGE_PGO_GEN=<dir>` writes distinct `.fprof` files for BOTH crates without
+/// clobbering, rejects explicit `.fprof` file paths and existing regular files
+/// for `FORGE_PGO_GEN`, and allows `FORGE_PGO_USE` to consume either a directory
+/// or a single `.fprof` file.
+#[cfg(unix)]
+#[test]
+fn native_pgo_multicrate_rlib_and_bin_directory_mode_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-pgo-multicrate-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prof_dir = dir.join("prof");
+
+    let lib_rs = dir.join("pgo_lib.rs");
+    let bin_rs = dir.join("pgo_bin.rs");
+    std::fs::write(
+        &lib_rs,
+        r#"
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn lib_hot_fn(x: u64) -> u64 {
+    x.wrapping_mul(5).wrapping_add(11)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn lib_cold_fn(x: u64) -> u64 {
+    x.wrapping_mul(97).wrapping_add(3)
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &bin_rs,
+        r#"
+use std::hint::black_box;
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn bin_hot_fn(n: u64) -> u64 {
+    let mut sum = 0u64;
+    for i in 0..n {
+        sum = sum.wrapping_add(pgo_lib::lib_hot_fn(black_box(i)));
+    }
+    sum
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn bin_cold_fn(x: u64) -> u64 {
+    pgo_lib::lib_cold_fn(x).wrapping_add(1)
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("cold") {
+        println!("cold={}", bin_cold_fn(black_box(7)));
+    } else {
+        println!("hot={}", bin_hot_fn(black_box(50)));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Compile-time rejection of `.fprof` file path and existing regular file for `FORGE_PGO_GEN`.
+    let bad_fprof = dir.join("single.fprof");
+    let bad_fprof_out = clean_cmd()
+        .arg(&lib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_lib", "--crate-type", "rlib", "-O", "-o"])
+        .arg(dir.join("libbad1.rlib"))
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &bad_fprof)
+        .output()
+        .unwrap();
+    assert!(!bad_fprof_out.status.success(), "FORGE_PGO_GEN=<file>.fprof must fail at compile time");
+    let bad_fprof_err = String::from_utf8_lossy(&bad_fprof_out.stderr);
+    assert!(bad_fprof_err.contains("output directory"), "expected clear error, got:\n{bad_fprof_err}");
+
+    let existing_regular = dir.join("not_a_dir");
+    std::fs::write(&existing_regular, b"x").unwrap();
+    let bad_file_out = clean_cmd()
+        .arg(&lib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_lib", "--crate-type", "rlib", "-O", "-o"])
+        .arg(dir.join("libbad2.rlib"))
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &existing_regular)
+        .output()
+        .unwrap();
+    assert!(!bad_file_out.status.success(), "FORGE_PGO_GEN=<existing regular file> must fail at compile time");
+    let bad_file_err = String::from_utf8_lossy(&bad_file_out.stderr);
+    assert!(bad_file_err.contains("output directory"), "expected clear error, got:\n{bad_file_err}");
+
+    // 2. Build BOTH `pgo_lib` (rlib) and `pgo_bin` (bin) separately under `FORGE_PGO_GEN=<dir>`.
+    let gen_rlib = dir.join("libpgo_lib_gen.rlib");
+    let lib_out = clean_cmd()
+        .arg(&lib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_lib", "--crate-type", "rlib", "-O", "-o"])
+        .arg(&gen_rlib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(lib_out.status.success(), "lib gen failed:\n{}", String::from_utf8_lossy(&lib_out.stderr));
+
+    let gen_bin = dir.join("pgo_bin_gen");
+    let bin_out = clean_cmd()
+        .arg(&bin_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_bin", "-O", "--extern"])
+        .arg(format!("pgo_lib={}", gen_rlib.display()))
+        .arg("-o")
+        .arg(&gen_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(bin_out.status.success(), "bin gen failed:\n{}", String::from_utf8_lossy(&bin_out.stderr));
+
+    // 3. Run the instrumented binary and verify BOTH crates flushed distinct `.fprof` files.
+    let run = Command::new(&gen_bin).output().unwrap();
+    assert!(run.status.success(), "instrumented bin failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    let expected_stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    assert!(expected_stdout.starts_with("hot="), "unexpected stdout: {expected_stdout}");
+
+    let profile = ir::pgo::PgoProfile::load(&prof_dir).expect("load multi-crate .fprof directory");
+    assert!(
+        profile.files_loaded() >= 2,
+        "expected >= 2 .fprof files (one per crate), got {}",
+        profile.files_loaded()
+    );
+    assert_eq!(profile.files_ignored(), 0);
+    let find_fn = |name: &str| {
+        profile
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing `{name}` in merged multi-crate profile"))
+    };
+    assert!(find_fn("lib_hot_fn").counters.iter().any(|&c| c >= 50), "lib_hot_fn missing hot counts");
+    assert!(find_fn("lib_cold_fn").counters.iter().all(|&c| c == 0), "lib_cold_fn should have 0 counts");
+    assert!(find_fn("bin_hot_fn").counters.iter().any(|&c| c > 0), "bin_hot_fn missing hot counts");
+    assert!(find_fn("bin_cold_fn").counters.iter().all(|&c| c == 0), "bin_cold_fn should have 0 counts");
+
+    // 4. Verify `FORGE_PGO_USE` still accepts a single `.fprof` file as well as a directory.
+    let single_fprof = dir.join("merged_single.fprof");
+    std::fs::write(&single_fprof, profile.write_bytes()).unwrap();
+    let use_rlib = dir.join("libpgo_lib_use.rlib");
+    let use_lib = clean_cmd()
+        .arg(&lib_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_lib", "--crate-type", "rlib", "-O", "-o"])
+        .arg(&use_rlib)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_USE", &single_fprof)
+        .output()
+        .unwrap();
+    assert!(use_lib.status.success(), "FORGE_PGO_USE=<single.fprof> failed:\n{}", String::from_utf8_lossy(&use_lib.stderr));
+
+    let use_bin = dir.join("pgo_bin_use");
+    let use_bin_out = clean_cmd()
+        .arg(&bin_rs)
+        .args(["--edition=2024", "--crate-name", "pgo_bin", "-O", "--extern"])
+        .arg(format!("pgo_lib={}", use_rlib.display()))
+        .arg("-o")
+        .arg(&use_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_USE", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(use_bin_out.status.success(), "FORGE_PGO_USE=<dir> failed:\n{}", String::from_utf8_lossy(&use_bin_out.stderr));
+
+    let run_use = Command::new(&use_bin).output().unwrap();
+    assert!(run_use.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_use.stdout).trim(), expected_stdout);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end B3+B4 native Forge PGO test:
+/// Verifies intra-function cold-region outlining (`*.cold.*` placed in `__text_cold` /
+/// `.text.unlikely.*`), hot-case switch peeling, and `panic=unwind` + `catch_unwind`
+/// through an outlined `*.cold.*` region with Drop guards in the hot caller frame.
+#[cfg(unix)]
+#[test]
+fn native_pgo_b3_b4_intra_fn_split_switch_peel_and_unwind_end_to_end() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-pgo-b3b4-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prof_dir = dir.join("prof");
+    let use_dir = dir.join("use");
+    std::fs::create_dir_all(&use_dir).unwrap();
+
+    let src_rs = dir.join("pgo_b3b4.rs");
+    std::fs::write(
+        &src_rs,
+        r#"
+use std::hint::black_box;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DROPS: AtomicU64 = AtomicU64::new(0);
+
+struct DropGuard(u64);
+impl Drop for DropGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        DROPS.fetch_add(self.0, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn hot_with_cold_split(x: u64, mode: u32) -> u64 {
+    let _g = DropGuard(1);
+    if mode == 99 {
+        // Large cold region that never runs during training, including an unwinding panic.
+        let mut v = x.wrapping_mul(0x9e37_79b9);
+        v = v.wrapping_add(17) ^ (v >> 7);
+        v = v.wrapping_mul(0xbf58_476d) ^ (v >> 13);
+        v = v.wrapping_add(x.rotate_left(9));
+        v = v.wrapping_mul(0x94d0_49bb) ^ (v >> 11);
+        v = v.wrapping_add(black_box(v));
+        if x & 1 == 1 {
+            panic!("outlined_cold_boom_{v}");
+        }
+        return v.wrapping_add(12345);
+    }
+    // 6-arm switch where case 3 dominates (>80%).
+    match mode {
+        0 => x.wrapping_add(11),
+        1 => x.wrapping_mul(3).wrapping_add(7),
+        2 => x.wrapping_sub(5),
+        3 => x.wrapping_mul(5).wrapping_add(1),
+        4 => x ^ 0x55aa,
+        5 => x.rotate_left(3),
+        _ => x.wrapping_add(99),
+    }
+}
+
+fn main() {
+    let cmd = std::env::args().nth(1).unwrap_or_else(|| "train".to_string());
+    match cmd.as_str() {
+        "train" => {
+            let mut sum = 0u64;
+            for i in 0..400u64 {
+                let mode = if i % 10 < 8 { 3 } else { (i % 6) as u32 };
+                sum = sum.wrapping_add(hot_with_cold_split(black_box(i), black_box(mode)));
+            }
+            println!("train={sum}");
+        }
+        "cold_ret" => {
+            let mut found = 0u64;
+            for x in 0..32u64 {
+                if let Ok(v) = catch_unwind(AssertUnwindSafe(|| hot_with_cold_split(black_box(x), black_box(99)))) {
+                    found = v;
+                    break;
+                }
+            }
+            println!("cold_ret={found} drops={}", DROPS.load(Ordering::Relaxed));
+        }
+        "cold_panic" => {
+            let mut caught = false;
+            for x in 0..32u64 {
+                if catch_unwind(AssertUnwindSafe(|| hot_with_cold_split(black_box(x), black_box(99)))).is_err() {
+                    caught = true;
+                    break;
+                }
+            }
+            println!("cold_panic={caught} drops={}", DROPS.load(Ordering::Relaxed));
+        }
+        other => panic!("unknown cmd {other}"),
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let gen_bin = dir.join("b3b4_gen");
+    let gen_out = clean_cmd()
+        .arg(&src_rs)
+        .args(["--edition=2024", "-O", "-C", "panic=unwind", "-o"])
+        .arg(&gen_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_GEN", &prof_dir)
+        .output()
+        .unwrap();
+    assert!(gen_out.status.success(), "gen failed:\n{}", String::from_utf8_lossy(&gen_out.stderr));
+
+    let run = |bin: &Path, arg: &str| -> String {
+        let out = Command::new(bin).arg(arg).output().unwrap();
+        assert!(out.status.success(), "{arg} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let expected_train = run(&gen_bin, "train");
+    let expected_cold_ret = run(&gen_bin, "cold_ret");
+    let expected_cold_panic = run(&gen_bin, "cold_panic");
+    assert!(expected_cold_panic.starts_with("cold_panic=true drops="), "{expected_cold_panic}");
+    // Remove profiles generated by cold runs; re-train cleanly with ONLY hot path!
+    let _ = std::fs::remove_dir_all(&prof_dir);
+    assert_eq!(run(&gen_bin, "train"), expected_train);
+
+    let use_bin = use_dir.join("b3b4_use");
+    let use_out = clean_cmd()
+        .arg(&src_rs)
+        .args(["--edition=2024", "-O", "-C", "panic=unwind", "-C", "save-temps", "-o"])
+        .arg(&use_bin)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_PGO_USE", &prof_dir)
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    let use_err = String::from_utf8_lossy(&use_out.stderr);
+    assert!(use_out.status.success(), "use failed:\n{use_err}");
+    assert!(use_err.contains("[forge] pgo: matched"), "expected pgo summary:\n{use_err}");
+
+    // Verify exact runtime results on hot, cold return, AND cold panic unwind with DropGuard!
+    assert_eq!(run(&use_bin, "train"), expected_train);
+    assert_eq!(run(&use_bin, "cold_ret"), expected_cold_ret);
+    assert_eq!(run(&use_bin, "cold_panic"), expected_cold_panic);
+
+    // Inspect saved object(s) to confirm `hot_with_cold_split.cold.*` was emitted into the cold text section!
+    let objs: Vec<PathBuf> = std::fs::read_dir(&use_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "o"))
+        .collect();
+    assert!(!objs.is_empty(), "expected saved .o files");
+    let mut found_cold_split = false;
+    for p in &objs {
+        let bytes = std::fs::read(p).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        for sym in obj.symbols() {
+            let Ok(name) = sym.name() else { continue };
+            let Some(sec_idx) = sym.section_index() else { continue };
+            if name.contains("hot_with_cold_split.cold.") {
+                let sec = obj.section_by_index(sec_idx).unwrap().name().unwrap();
+                if cfg!(target_os = "macos") {
+                    assert_eq!(sec, "__text_cold", "{name} should be in __text_cold, got {sec}");
+                } else {
+                    assert!(sec.starts_with(".text.unlikely."), "{name} should be in .text.unlikely.*, got {sec}");
+                }
+                found_cold_split = true;
+            }
+        }
+    }
+    assert!(found_cold_split, "expected outlined `hot_with_cold_split.cold.*` symbol in cold section");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+fn make_test_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = b"!<arch>\n".to_vec();
+    for &(name, data) in members {
+        assert!(name.len() <= 16, "test archive helper expects short member name: {name}");
+        out.extend_from_slice(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 644, data.len()).as_bytes());
+        out.extend_from_slice(data);
+        if data.len() % 2 != 0 {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn scan_opaque_rlib_refs_extracts_external_refs_across_formats() {
+    use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope, write};
+
+    // Round-trip check for canonicalization vs assembler spelling.
+    for darwin in [false, true] {
+        for raw in ["_ZN4dep1fE", "__ZN4dep1fE", "_plain", "raw_no_underscore"] {
+            let canon = object_symbol_to_canonical(raw, darwin);
+            assert_eq!(crate::asm_symbol_name(&canon, darwin), raw, "darwin={darwin} raw={raw}");
+        }
+    }
+    assert_eq!(object_symbol_to_canonical("__ZN4dep1fE", true), "_ZN4dep1fE");
+    assert_eq!(object_symbol_to_canonical("_plain", true), "plain");
+    assert_eq!(object_symbol_to_canonical("raw_no_underscore", true), "\x01raw_no_underscore");
+    assert_eq!(object_symbol_to_canonical("_ZN4dep1fE", false), "_ZN4dep1fE");
+
+    let dir = std::env::temp_dir().join(format!("forge-opaque-scan-formats-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (format, arch, darwin) in [
+        (BinaryFormat::Elf, Architecture::X86_64, false),
+        (BinaryFormat::MachO, Architecture::Aarch64, true),
+        (BinaryFormat::Coff, Architecture::X86_64, false),
+    ] {
+        let sym = |name: &str| crate::asm_symbol_name(name, darwin).into_bytes();
+
+        let mut obj1 = write::Object::new(format, arch, Endianness::Little);
+        obj1.set_mangling(write::Mangling::None);
+        let text1 = obj1.section_id(write::StandardSection::Text);
+        obj1.append_section_data(text1, &[0; 32], 4);
+        // Strong definition inside member 1.
+        obj1.add_symbol(write::Symbol {
+            name: sym("intra_strong"),
+            value: 0,
+            size: 8,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: false,
+            section: write::SymbolSection::Section(text1),
+            flags: SymbolFlags::None,
+        });
+        // Weak definition inside member 1 (should NOT suppress external pin).
+        obj1.add_symbol(write::Symbol {
+            name: sym("intra_weak"),
+            value: 8,
+            size: 8,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: true,
+            section: write::SymbolSection::Section(text1),
+            flags: SymbolFlags::None,
+        });
+        // Local definition inside member 1.
+        obj1.add_symbol(write::Symbol {
+            name: sym("intra_local"),
+            value: 16,
+            size: 8,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Compilation,
+            weak: false,
+            section: write::SymbolSection::Section(text1),
+            flags: SymbolFlags::None,
+        });
+        // External undefined references from member 1 (including a verbatim
+        // non-underscored symbol on Mach-O).
+        let ext1: &[&str] = if darwin {
+            &["_ZN9forge_dep10keep_aliveE", "forge_dep_static", "intra_weak", "\x01raw_verbatim"]
+        } else {
+            &["_ZN9forge_dep10keep_aliveE", "forge_dep_static", "intra_weak"]
+        };
+        for &ext in ext1 {
+            obj1.add_symbol(write::Symbol {
+                name: sym(ext),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Unknown,
+                scope: SymbolScope::Dynamic,
+                weak: false,
+                section: write::SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+        }
+        let bytes1 = obj1.write().unwrap();
+
+        let mut obj2 = write::Object::new(format, arch, Endianness::Little);
+        obj2.set_mangling(write::Mangling::None);
+        let text2 = obj2.section_id(write::StandardSection::Text);
+        obj2.append_section_data(text2, &[0; 16], 4);
+        obj2.add_symbol(write::Symbol {
+            name: sym("other_strong"),
+            value: 0,
+            size: 8,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: false,
+            section: write::SymbolSection::Section(text2),
+            flags: SymbolFlags::None,
+        });
+        for ext in ["intra_strong", "_RNvC9forge_dep6helper"] {
+            obj2.add_symbol(write::Symbol {
+                name: sym(ext),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Unknown,
+                scope: SymbolScope::Dynamic,
+                weak: false,
+                section: write::SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+        }
+        let bytes2 = obj2.write().unwrap();
+
+        let rlib = dir.join(format!("libopaque-{format:?}.rlib"));
+        let archive = make_test_archive(&[
+            ("/", &[0, 0, 0, 0]),
+            ("lib.rmeta", b"not an object file at all"),
+            ("m1.rcgu.o", &bytes1),
+            ("m2.rcgu.o", &bytes2),
+        ]);
+        std::fs::write(&rlib, archive).unwrap();
+
+        let refs = scan_opaque_rlib_refs_for(&rlib, format, darwin)
+            .unwrap_or_else(|()| panic!("failed to scan {format:?}"));
+        let expected: Vec<&str> = if darwin {
+            vec![
+                "\x01raw_verbatim",
+                "_RNvC9forge_dep6helper",
+                "_ZN9forge_dep10keep_aliveE",
+                "forge_dep_static",
+                "intra_weak",
+            ]
+        } else {
+            vec![
+                "_RNvC9forge_dep6helper",
+                "_ZN9forge_dep10keep_aliveE",
+                "forge_dep_static",
+                "intra_weak",
+            ]
+        };
+        assert_eq!(refs, expected, "{format:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_opaque_rlib_refs_rejects_bitcode_and_deferred_archives() {
+    use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope, write};
+
+    let dir = std::env::temp_dir().join(format!("forge-opaque-scan-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Raw LLVM bitcode (`BC\xc0\xde`) in a `.rcgu.o` member must return Err(()).
+    let raw_bc = dir.join("librawbc.rlib");
+    std::fs::write(&raw_bc, make_test_archive(&[("lib.rmeta", b"meta"), ("cgu0.rcgu.o", b"BC\xc0\xde\x35\x14\x00\x00")])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&raw_bc, BinaryFormat::Elf, false), Err(()));
+    assert_eq!(scan_opaque_rlib_refs_for(&raw_bc, BinaryFormat::MachO, true), Err(()));
+    assert_eq!(scan_opaque_rlib_refs_for(&raw_bc, BinaryFormat::Coff, false), Err(()));
+
+    // Bitcode wrapper (`\xde\xc0\x17\x0b`) in a `.rcgu.o` member must return Err(()).
+    let wrapped_bc = dir.join("libwrapbc.rlib");
+    std::fs::write(&wrapped_bc, make_test_archive(&[("lib.rmeta", b"meta"), ("cgu0.rcgu.o", b"\xde\xc0\x17\x0b\x00\x00\x00\x00")])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&wrapped_bc, BinaryFormat::MachO, true), Err(()));
+
+    // Corrupt `.rcgu.o` member must return Err(()).
+    let corrupt = dir.join("libcorrupt.rlib");
+    std::fs::write(&corrupt, make_test_archive(&[("cgu0.rcgu.o", b"not valid object bytes")])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&corrupt, BinaryFormat::Elf, false), Err(()));
+
+    // Deferred Forge stub `.rlib` must return Err(()).
+    let mut stub_obj = write::Object::new(BinaryFormat::MachO, Architecture::Aarch64, Endianness::Little);
+    let text = stub_obj.section_id(write::StandardSection::Text);
+    stub_obj.append_section_data(text, &[0; 4], 4);
+    stub_obj.add_symbol(write::Symbol {
+        name: stub_marker("dep_deadbeef").into_bytes(),
+        value: 0,
+        size: 4,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Dynamic,
+        weak: false,
+        section: write::SymbolSection::Section(text),
+        flags: SymbolFlags::None,
+    });
+    let stub_rlib = dir.join("libstub.rlib");
+    std::fs::write(&stub_rlib, make_test_archive(&[("lib.rmeta", b"meta"), ("stub.rcgu.o", &stub_obj.write().unwrap())])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&stub_rlib, BinaryFormat::MachO, true), Err(()));
+
+    // Metadata-only `.rlib` (no `.o` members) succeeds with zero refs.
+    let meta_only = dir.join("libmeta.rlib");
+    std::fs::write(&meta_only, make_test_archive(&[("lib.rmeta", b"meta")])).unwrap();
+    assert_eq!(scan_opaque_rlib_refs_for(&meta_only, BinaryFormat::Elf, false), Ok(Vec::new()));
+
+    // Missing archive returns Err(()).
+    assert_eq!(scan_opaque_rlib_refs_for(&dir.join("missing.rlib"), BinaryFormat::Elf, false), Err(()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opaque_boundary_exports_protect_statics_and_distinguish_dylib() {
+    let mut m = ir::parse::parse_module(concat!(
+        "data @pinned hidden bss align 4 zero 4\n",
+        "data @free hidden bss align 4 zero 4\n",
+        "func @main() -> i64 export {\nblock0:\n",
+        "  v0 = symbol_addr @pinned\n  v1 = load.i32 notrap aligned v0\n",
+        "  v2 = symbol_addr @free\n  v3 = load.i32 notrap aligned v2\n",
+        "  v4 = iadd v1, v3\n  v5 = sext.i64 v4\n  return v5\n}\n",
+    )).unwrap();
+    let private: std::collections::HashSet<String> = ["pinned", "free"].map(String::from).into();
+    let boundary = Exports::opaque_boundary(["pinned".to_string(), "pinned".to_string()]);
+    assert_eq!(boundary.dylib_export_count(), None);
+    assert_eq!(boundary.opaque_pin_count(), 1);
+    assert!(!internalizable("pinned", &private, &Default::default(), Some(&boundary)));
+    assert!(internalizable("free", &private, &Default::default(), Some(&boundary)));
+    // Only `@free` becomes read-only; `@pinned` remains writable for the opaque crate.
+    assert_eq!(freeze_unwritten_statics(&mut m, &private, &Default::default(), Some(&boundary)), 1);
+    let kind = |n: &str| m.decls.data(m.decls.data_by_name(n).unwrap()).kind;
+    assert_eq!(kind("pinned"), ir::DataKind::Zeroed);
+    assert_eq!(kind("free"), ir::DataKind::ReadOnly);
+
+    // Unioning into a dylib export contract preserves both counts distinctly.
+    let combined = Exports::new(["api_a".to_string(), "api_b".to_string()])
+        .with_opaque_boundary(["api_b".to_string(), "opaque_pin".to_string()]);
+    assert_eq!(combined.dylib_export_count(), Some(2));
+    assert_eq!(combined.opaque_pin_count(), 2);
+    assert_eq!(combined.names(), ["api_a", "api_b", "opaque_pin"]);
+}
+
+/// Real end-to-end 3-crate partial whole-program LTO test:
+///   `forge_dep` (Forge) -> `llvm_mid` (stock LLVM) -> `forge_exe` (Forge)
+/// under `FORGE_LTO=1`, `FORGE_LTO=1 FORGE_LTO_PRUNE=1`, `-C lto=thin`, and
+/// `-C lto=fat`, plus a real stock-LLVM `-C linker-plugin-lto` bitcode-only
+/// `.rlib` verifying `scan_opaque_rlib_refs` returns `Err(())` and falls back.
+#[cfg(unix)]
+#[test]
+fn partial_lto_across_opaque_llvm_crate_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-partial-lto-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dep_rs = dir.join("forge_dep.rs");
+    let mid_rs = dir.join("llvm_mid.rs");
+    let exe_rs = dir.join("forge_exe.rs");
+
+    std::fs::write(
+        &dep_rs,
+        r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Private static mutated ONLY via `#[inline]` function inlined into `llvm_mid`,
+// and only read in `forge_exe`: must NOT be frozen to read-only by Forge LTO.
+static PRIVATE_COUNTER: AtomicU64 = AtomicU64::new(10);
+
+// Public static mutated by `llvm_mid` and read by `forge_exe`.
+pub static SHARED_VAL: AtomicU64 = AtomicU64::new(100);
+
+// Private static only read by `forge_exe` (never referenced by `llvm_mid`).
+static UNTOUCHED_PRIVATE: AtomicU64 = AtomicU64::new(77);
+
+#[inline]
+pub fn bump_counter(delta: u64) -> u64 {
+    PRIVATE_COUNTER.fetch_add(delta, Ordering::SeqCst)
+}
+
+#[inline]
+pub fn read_counter() -> u64 {
+    PRIVATE_COUNTER.load(Ordering::SeqCst)
+}
+
+#[inline]
+pub fn read_untouched() -> u64 {
+    UNTOUCHED_PRIVATE.load(Ordering::SeqCst)
+}
+
+#[inline(never)]
+pub fn used_by_llvm_only(x: u64) -> u64 {
+    x.wrapping_mul(7).wrapping_add(3)
+}
+
+#[inline(never)]
+pub fn used_by_exe_only(x: u64) -> u64 {
+    x.wrapping_mul(11).wrapping_add(5)
+}
+
+#[inline(never)]
+pub fn generic_op<T: Copy + Into<u64>>(v: T) -> u64 {
+    v.into().wrapping_mul(3).wrapping_add(1)
+}
+
+#[inline(never)]
+pub fn unused_dead_sentinel(x: u64) -> u64 {
+    x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xdead_beef
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &mid_rs,
+        r#"
+use std::sync::atomic::Ordering;
+
+pub use forge_dep::used_by_exe_only as reexported_dep_fn;
+
+#[inline(never)]
+pub fn mid_entry(x: u64) -> u64 {
+    let from_dep = forge_dep::used_by_llvm_only(x);
+    let g = forge_dep::generic_op(x as u32);
+    let prev = forge_dep::bump_counter(32);
+    forge_dep::SHARED_VAL.fetch_add(23, Ordering::SeqCst);
+    from_dep + g + prev
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &exe_rs,
+        r#"
+use std::sync::atomic::Ordering;
+
+fn main() {
+    let mid = llvm_mid::mid_entry(7);
+    let direct = llvm_mid::reexported_dep_fn(9) + forge_dep::generic_op(7u32);
+    let counter = forge_dep::read_counter();
+    let shared = forge_dep::SHARED_VAL.load(Ordering::SeqCst);
+    let untouched = forge_dep::read_untouched();
+    println!("mid={mid} direct={direct} counter={counter} shared={shared} untouched={untouched}");
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Test `FORGE_LTO=1` (both eager and `FORGE_LTO_PRUNE=1`) and `-C lto=thin`/`fat`.
+    let modes: &[(&str, bool, Option<&str>, bool)] = &[
+        ("env-eager", false, None, false),
+        ("env-prune", false, None, true),
+        ("cli-thin", true, Some("thin"), false),
+        ("cli-fat", true, Some("fat"), false),
+    ];
+
+    for &(label, cli_lto, lto_arg, prune) in modes {
+        let sub = dir.join(label);
+        std::fs::create_dir_all(&sub).unwrap();
+        let dep_rlib = sub.join("libforge_dep.rlib");
+        let mid_rlib = sub.join("libllvm_mid.rlib");
+        let bin = sub.join("forge_exe");
+
+        // Compile `forge_dep` with Forge backend.
+        let mut dep_cmd = clean_cmd();
+        dep_cmd
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "--crate-type=rlib", "--crate-name=forge_dep"])
+            .arg(&dep_rs)
+            .arg("-o")
+            .arg(&dep_rlib);
+        if cli_lto {
+            dep_cmd.arg("-Clinker-plugin-lto");
+        } else {
+            dep_cmd.env("FORGE_LTO", "1");
+        }
+        let dep_out = dep_cmd.output().unwrap();
+        assert!(dep_out.status.success(), "{label} forge_dep failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+        assert!(sidecar(&dep_rlib).is_file(), "{label}: forge_dep missing .forge-lto sidecar");
+
+        // Compile `llvm_mid` with stock LLVM (no `-Zcodegen-backend`, no `.forge-lto`).
+        let mid_out = clean_cmd()
+            .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "--crate-type=rlib", "--crate-name=llvm_mid"])
+            .arg("--extern")
+            .arg(format!("forge_dep={}", dep_rlib.display()))
+            .arg(&mid_rs)
+            .arg("-o")
+            .arg(&mid_rlib)
+            .output()
+            .unwrap();
+        assert!(mid_out.status.success(), "{label} llvm_mid failed:\n{}", String::from_utf8_lossy(&mid_out.stderr));
+        assert!(!sidecar(&mid_rlib).is_file(), "{label}: llvm_mid should not have .forge-lto");
+
+        // Compile & link `forge_exe` with Forge backend.
+        let mut exe_cmd = clean_cmd();
+        exe_cmd
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "--crate-name=forge_exe"])
+            .arg("-L")
+            .arg(&sub)
+            .arg("--extern")
+            .arg(format!("forge_dep={}", dep_rlib.display()))
+            .arg("--extern")
+            .arg(format!("llvm_mid={}", mid_rlib.display()))
+            .arg(&exe_rs)
+            .arg("-o")
+            .arg(&bin)
+            .env("FORGE_TIME", "1");
+        if let Some(arg) = lto_arg {
+            exe_cmd.arg(format!("-Clto={arg}"));
+        } else {
+            exe_cmd.env("FORGE_LTO", "1");
+        }
+        if prune {
+            exe_cmd.env("FORGE_LTO_PRUNE", "1");
+        }
+        let exe_out = exe_cmd.output().unwrap();
+        let exe_err = String::from_utf8_lossy(&exe_out.stderr);
+        assert!(exe_out.status.success(), "{label} forge_exe failed:\n{exe_err}");
+        assert!(!exe_err.contains("has no Forge IR"), "{label}: unexpectedly fell back:\n{exe_err}");
+        assert!(exe_err.contains("whole program of 2 crates"), "{label}: whole-program LTO did not merge forge_dep + forge_exe:\n{exe_err}");
+        assert!(exe_err.contains("1 opaque crate pinning"), "{label}: missing opaque-boundary diagnostic:\n{exe_err}");
+        assert!(!exe_err.contains("dylib exporting"), "{label}: executable logged as dylib:\n{exe_err}");
+
+        // Execute and check exact runtime output.
+        let run = Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "{label} binary failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // mid = (7*7 + 3) + (7*3 + 1) + 10 = 84; direct = (9*11 + 5) + (7*3 + 1) = 126; counter = 10 + 32 = 42; shared = 100 + 23 = 123; untouched = 77.
+        assert_eq!(stdout.trim(), "mid=84 direct=126 counter=42 shared=123 untouched=77", "{label}: wrong output");
+
+        // Verify symbol survival vs dead-stripping in the linked binary.
+        let nm = Command::new("nm").arg(&bin).output().unwrap();
+        assert!(nm.status.success(), "{label}: nm failed");
+        let syms = String::from_utf8_lossy(&nm.stdout);
+        assert!(syms.contains("used_by_llvm_only"), "{label}: used_by_llvm_only missing from binary symbols");
+        assert!(!syms.contains("unused_dead_sentinel"), "{label}: unused_dead_sentinel was NOT dead-stripped!");
+    }
+
+    // 2. Real bitcode-only `.rlib` (`-C linker-plugin-lto` on stock LLVM):
+    // `scan_opaque_rlib_refs` must return `Err(())` and `FORGE_LTO=1` must fall
+    // back cleanly with the expected diagnostic rather than crashing.
+    let bc_dir = dir.join("bitcode");
+    std::fs::create_dir_all(&bc_dir).unwrap();
+    let dep_rlib = dir.join("env-eager/libforge_dep.rlib");
+    let bc_rlib = bc_dir.join("libllvm_mid.rlib");
+    let bc_out = clean_cmd()
+        .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "-Clinker-plugin-lto", "--crate-type=rlib", "--crate-name=llvm_mid"])
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg(&mid_rs)
+        .arg("-o")
+        .arg(&bc_rlib)
+        .output()
+        .unwrap();
+    assert!(bc_out.status.success(), "bitcode llvm_mid failed:\n{}", String::from_utf8_lossy(&bc_out.stderr));
+    let host_format = if cfg!(target_os = "macos") { object::BinaryFormat::MachO } else { object::BinaryFormat::Elf };
+    assert_eq!(
+        scan_opaque_rlib_refs_for(&bc_rlib, host_format, cfg!(target_os = "macos")),
+        Err(()),
+        "bitcode-only -Clinker-plugin-lto rlib must fail scan_opaque_rlib_refs"
+    );
+
+    // Trigger `lto::role` on the bitcode-only `.rlib` using a no-op linker so
+    // `rustc` computes `dependency_formats` and runs the full Forge LTO check,
+    // verifying the clean warning fallback without failing on raw bitcode.
+    let bc_fallback = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "-Clinker=true", "--crate-name=forge_exe"])
+        .arg("-L")
+        .arg(dir.join("env-eager"))
+        .arg("--extern")
+        .arg(format!("forge_dep={}", dep_rlib.display()))
+        .arg("--extern")
+        .arg(format!("llvm_mid={}", bc_rlib.display()))
+        .arg(&exe_rs)
+        .arg("-o")
+        .arg(bc_dir.join("forge_exe"))
+        .env("FORGE_LTO", "1")
+        .output()
+        .unwrap();
+    let bc_err = String::from_utf8_lossy(&bc_fallback.stderr);
+    assert!(bc_fallback.status.success(), "bitcode fallback failed:\n{bc_err}");
+    assert!(
+        bc_err.contains("FORGE_LTO: crate `llvm_mid` has no Forge IR: building without the whole-program step"),
+        "expected clean fallback warning for bitcode-only rlib, got:\n{bc_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deferred_library_mode_and_targets_match_frontend() {
+    assert!(deferred_mode_allows(Some("auto"), None));
+    assert!(deferred_mode_allows(Some("auto"), Some("1")));
+    assert!(!deferred_mode_allows(Some("auto"), Some("0")));
+    assert!(deferred_mode_allows(Some("1"), Some("1")));
+    assert!(!deferred_mode_allows(Some("1"), None));
+    assert!(!deferred_mode_allows(Some("1"), Some("0")));
+    assert!(!deferred_mode_allows(Some("0"), Some("1")));
+    assert!(!deferred_mode_allows(Some(""), Some("1")));
+    assert!(!deferred_mode_allows(None, Some("1")));
+    assert!(!deferred_mode_allows(None, None));
+
+    use rustc_target::spec::{Target, TargetTuple};
+    for yes in [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-apple-ios",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
+        "x86_64-pc-windows-gnullvm",
+        "x86_64-uwp-windows-msvc",
+    ] {
+        let target = Target::expect_builtin(&TargetTuple::from_tuple(yes));
+        assert!(deferred_target(&target), "{yes}");
+    }
+    for no in [
+        "x86_64-unknown-linux-gnux32",
+        "aarch64_be-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu_ilp32",
+        "wasm32-unknown-unknown",
+        "wasm32-wasip1",
+        "i686-unknown-linux-gnu",
+        "aarch64-pc-windows-msvc",
+    ] {
+        let target = Target::expect_builtin(&TargetTuple::from_tuple(no));
+        assert!(!deferred_target(&target), "{no}");
+    }
+}
+
+/// Real cross-crate whole-program LTO test verifying that per-function
+/// `#[target_feature]` attributes survive `.forge-lto` serialization and block
+/// inlining into baseline callers even under `#[inline(always)]`, while still
+/// allowing inlining into callers with a compatible feature superset and
+/// allowing baseline callees into `#[target_feature]` callers.
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn lto_blocks_cross_target_feature_inlining_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let feat = if cfg!(target_arch = "aarch64") { "dotprod" } else { "aes" };
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("forge-lto-target-feature-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let dep_rs = dir.join("tf_dep.rs");
+    let exe_rs = dir.join("tf_exe.rs");
+    let dep_rlib = dir.join("libtf_dep.rlib");
+    let bin = dir.join("tf_exe");
+
+    std::fs::write(
+        &dep_rs,
+        format!(
+            r#"
+#[target_feature(enable = "{feat}")]
+#[inline]
+#[unsafe(no_mangle)]
+pub unsafe fn dep_feat_helper(x: u64) -> u64 {{
+    x.wrapping_mul(3).wrapping_add(11)
+}}
+
+#[inline(always)]
+pub fn dep_base_helper(x: u64) -> u64 {{
+    x.wrapping_add(7)
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        &exe_rs,
+        format!(
+            r#"
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn tf_base_caller(x: u64) -> u64 {{
+    let a = unsafe {{ tf_dep::dep_feat_helper(x) }};
+    tf_dep::dep_base_helper(a)
+}}
+
+#[target_feature(enable = "{feat}")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+unsafe fn tf_feat_caller(x: u64) -> u64 {{
+    let a = unsafe {{ tf_dep::dep_feat_helper(x) }};
+    tf_dep::dep_base_helper(a)
+}}
+
+fn main() {{
+    let x = std::hint::black_box(5u64);
+    let _ = tf_base_caller(x);
+    let _ = unsafe {{ tf_feat_caller(x) }};
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let dep_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--crate-type=rlib", "--crate-name=tf_dep"])
+        .arg(&dep_rs)
+        .arg("-o")
+        .arg(&dep_rlib)
+        .env("FORGE_LTO", "1")
+        .output()
+        .unwrap();
+    assert!(dep_out.status.success(), "tf_dep failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+    let dep_sidecar = sidecar(&dep_rlib);
+    assert!(dep_sidecar.is_file(), "tf_dep missing .forge-lto sidecar");
+
+    // Verify `.forge-lto` wire sidecar preserved `target_features` on `dep_feat_helper`.
+    let raw = std::fs::read(&dep_sidecar).unwrap();
+    let (decoded, body_start) = ir::sidecar::decode_split(raw).unwrap();
+    let dep_mod = ir::sidecar::decode_wire_module(&decoded[body_start..]).unwrap();
+    let feat_id = dep_mod
+        .decls
+        .funcs
+        .iter()
+        .position(|f| f.name.ends_with("dep_feat_helper"))
+        .expect("dep_feat_helper decl missing in sidecar");
+    assert!(
+        dep_mod.decls.funcs[feat_id].target_features().iter().any(|f| f == feat),
+        "sidecar lost `{feat}` target_feature on dep_feat_helper: {:?}",
+        dep_mod.decls.funcs[feat_id].target_features()
+    );
+
+    // Link via whole-program LTO and inspect post-compact IR of both callers.
+    let exe_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--crate-name=tf_exe"])
+        .arg("-L")
+        .arg(&dir)
+        .arg("--extern")
+        .arg(format!("tf_dep={}", dep_rlib.display()))
+        .arg(&exe_rs)
+        .arg("-o")
+        .arg(&bin)
+        .env("FORGE_LTO", "1")
+        .env("FORGE_PRINT_AFTER", "compact")
+        .env("FORGE_PRINT_FUNC", "tf_")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&exe_out.stderr);
+    assert!(exe_out.status.success(), "tf_exe failed:\n{stderr}");
+
+    let last_body = |needle: &str| -> String {
+        let mut last = None;
+        for chunk in stderr.split("; after compact\n") {
+            if chunk.starts_with("func @") && chunk.lines().next().is_some_and(|l| l.contains(needle)) {
+                last = Some(chunk.to_string());
+            }
+        }
+        last.unwrap_or_else(|| panic!("missing post-compact IR for `{needle}` in:\n{stderr}"))
+    };
+    let base_ir = last_body("tf_base_caller");
+    let feat_ir = last_body("tf_feat_caller");
+    assert!(
+        base_ir.contains("call @") && base_ir.contains("dep_feat_helper"),
+        "baseline caller must NOT inline cross-crate `#[target_feature(enable = \"{feat}\")]` callee:\n{base_ir}"
+    );
+    assert!(
+        !base_ir.contains("dep_base_helper"),
+        "baseline caller should still inline baseline dep_base_helper:\n{base_ir}"
+    );
+    assert!(
+        !feat_ir.contains("call @"),
+        "matching `#[target_feature(enable = \"{feat}\")]` caller should inline both callees:\n{feat_ir}"
+    );
+}
+
+fn drops_upstream_objects(sess: &rustc_session::Session) -> bool {
+    use rustc_session::config::Lto;
+    match sess.lto() {
+        Lto::Fat => true,
+        Lto::Thin => !sess.opts.cg.linker_plugin_lto.enabled(),
+        _ => false,
+    }
+}
+
 /// Under `-C lto` (fat, or thin without `-C linker-plugin-lto`) rustc links
 /// none of the Rust objects of the rlibs: it expects the crate's own
 /// object to hold the whole program. Forge's holds what the whole-program
@@ -2334,11 +6179,8 @@ fn a_rust_dylib_links_its_rlibs_end_to_end() {
 /// that breaks the cycles inside std is not made under LTO either.
 pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut rustc_codegen_ssa::CrateInfo) {
     use rustc_middle::middle::dependency_format::Linkage;
-    use rustc_session::config::Lto;
-    use rustc_structures::NativeLibKind;
-    let lto = sess.lto();
-    let dropped = lto == Lto::Fat || (lto == Lto::Thin && !sess.opts.cg.linker_plugin_lto.enabled());
-    if !dropped {
+    use crate::NativeLibKind;
+    if !drops_upstream_objects(sess) {
         return;
     }
     let merged = crate::driver::merged();

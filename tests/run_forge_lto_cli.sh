@@ -3,9 +3,12 @@
 # that links for `lto = true`; its dependencies get `-C linker-plugin-lto`):
 #
 # * an executable runs the whole-program step over a dependency's module;
+# * an x86-64 Linux dependency with only generated inline-asm helpers can
+#   still be merged;
 # * a dependency with `global_asm!` (whose code is only in its rlib, which
-#   rustc does not link under `-C lto`) keeps the executable working: it
-#   is built from the rlibs, without the step;
+#   rustc does not link under `-C lto`) stays opaque and is relinked from its
+#   rlib while the remaining Forge dependencies still merge in whole-program LTO;
+# * a dependency's `#[no_mangle]` function no Rust code calls stays exported;
 # * a staticlib, a native cdylib and a dylib are refused with a clear
 #   error (rustc links no upstream Rust object under `-C lto`, and Forge
 #   cannot put them back there soundly).
@@ -16,12 +19,13 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 case "$(uname -s)" in Darwin) EXT=dylib ;; *) EXT=so ;; esac
 PLUGIN=${1:-${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.$EXT}}
 TOOLCHAIN=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")
+TOOLCHAIN=${FORGE_TOOLCHAIN:-$TOOLCHAIN}
 [ -f "$PLUGIN" ] || { echo "no plugin at $PLUGIN"; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-lto-cli.XXXXXX")
 if [ -z "${FORGE_TEST_KEEP:-}" ]; then trap 'rm -rf "$T"' EXIT; else echo "keeping $T"; fi
-unset RUSTFLAGS FORGE_LTO FORGE_DYLIB_LTO __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB
+unset RUSTFLAGS FORGE_TOOLCHAIN FORGE_TEST_KEEP FORGE_LTO FORGE_DYLIB_LTO FORGE_DYLIB_EXPORTS __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB
 cd "$T"
-rustc() { "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort -Zcodegen-backend="$PLUGIN" "$@"; }
+rustc() { command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort -Zcodegen-backend="$PLUGIN" "$@"; }
 fails=0
 ok() { echo "ok    $1"; }
 fail() { echo "FAIL  $1"; fails=$((fails + 1)); }
@@ -33,7 +37,7 @@ cat > asm.rs <<'RS'
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(".globl {s}", "{s}:", "add x0, x0, x1", "ret", s = sym_name!());
 #[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(".globl {s}", "{s}:", "lea rax, [rdi + rsi]", "ret", s = sym_name!());
+core::arch::global_asm!(".globl {s}", "{s}:", "leaq (%rdi,%rsi), %rax", "ret", s = sym_name!(), options(att_syntax));
 RS
 # The symbol of the assembly function, with the platform's prefix.
 if [ "$(uname -s)" = Darwin ]; then SYM=_forge_asm_add; else SYM=forge_asm_add; fi
@@ -51,25 +55,128 @@ fn main() {
 RS
 rustc --crate-type rlib -Clinker-plugin-lto plain.rs
 rustc --crate-type rlib -Clinker-plugin-lto asm.rs
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib plain.rs --out-dir llvm
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib asm.rs --out-dir llvm
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main.rs -L llvm --extern plain=llvm/libplain.rlib --extern asm=llvm/libasm.rlib -o want
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib plain.rs --out-dir llvm
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort --crate-type rlib asm.rs --out-dir llvm
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main.rs -L llvm --extern plain=llvm/libplain.rlib --extern asm=llvm/libasm.rlib -o want
 want=$(./want)
 
-# The dependency with assembly: built from the rlibs, and it runs.
+# The dependency with assembly: kept opaque and relinked from its rlib, while
+# `plain` + `main` still merge via partial whole-program LTO.
 FORGE_TIME=1 rustc -Clto main.rs -L . --extern plain=libplain.rlib --extern asm=libasm.rlib -o got-asm 2> asm.log || { cat asm.log; fail "exe with an assembly dependency: build"; }
 if [ -x got-asm ] && [ "$(./got-asm)" = "$want" ]; then ok "exe with an assembly dependency runs"; else fail "exe with an assembly dependency: wrong output"; fi
-if grep -q "whole program of" asm.log; then fail "exe with an assembly dependency: merged it"; else ok "assembly dependency is not merged"; fi
+if grep -q "whole program of 2 crates" asm.log && grep -q "1 opaque crate pinning" asm.log; then ok "assembly dependency stays opaque while plain merges"; else cat asm.log; fail "exe with an assembly dependency: expected partial LTO over 2 crates with 1 opaque"; fi
+
+if [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
+    cat > helper.rs <<'RS'
+#[inline(never)]
+pub fn flip(word: &std::sync::atomic::AtomicU64) {
+    unsafe {
+        core::arch::asm!(
+            ".p2align 7",
+            "lock not qword ptr [{word}]",
+            word = in(reg) word.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+}
+RS
+    cat > helper_main.rs <<'RS'
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn main() {
+    let word = AtomicU64::new(42);
+    helper::flip(&word);
+    assert_eq!(word.load(Ordering::SeqCst), !42);
+}
+RS
+    rustc --crate-type rlib -Clinker-plugin-lto helper.rs
+    ar t libhelper.rlib | grep -q '\.rcgu\.forge-helpers\.asm\.o$'
+    for lto in fat thin; do
+        FORGE_TIME=1 rustc -Clto=$lto helper_main.rs --extern helper=libhelper.rlib -o got-helper 2> helper.log || {
+            cat helper.log; fail "-Clto=$lto exe with generated assembly: build"; continue;
+        }
+        if ./got-helper && grep -q "whole program of 2 crates" helper.log; then
+            ok "-Clto=$lto exe with generated assembly: whole program, same output"
+        else
+            cat helper.log
+            fail "-Clto=$lto exe with generated assembly"
+        fi
+    done
+
+    helper_cached() {
+        __FORGE_LTO_CACHE="$T/helper-cache" __FORGE_LTO_CACHE_ID=lto-cli-test FORGE_TIME=1 \
+            rustc -Clto=fat helper_main.rs --extern helper=libhelper.rlib -o got-helper-cache
+    }
+    if helper_cached 2> helper-cold.log && ./got-helper-cache && grep -q "whole program of 2 crates" helper-cold.log \
+        && helper_cached 2> helper-warm.log && ./got-helper-cache && grep -q "whole program from the store" helper-warm.log; then
+        ok "cached whole-program object keeps generated assembly"
+    else
+        cat helper-cold.log
+        if [ -f helper-warm.log ]; then cat helper-warm.log; fi
+        fail "cached whole-program object keeps generated assembly"
+    fi
+
+    cat > helper_reloc.rs <<'RS'
+#[inline(never)]
+pub fn read() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("mov rax, qword ptr [rip + forge_lto_word]", out("rax") value, options(nostack, readonly));
+    }
+    value
+}
+RS
+    cat > helper_reloc_main.rs <<'RS'
+#[no_mangle]
+pub static forge_lto_word: u64 = 42;
+
+fn main() { assert_eq!(helper_reloc::read(), forge_lto_word); }
+RS
+    rustc --crate-type rlib -Clinker-plugin-lto helper_reloc.rs
+    if FORGE_TIME=1 FORGE_LTO=1 rustc -Clto helper_reloc_main.rs --extern helper_reloc=libhelper_reloc.rlib -o got-reloc 2> helper-reloc.log \
+        && ./got-reloc && grep -q 'keeping crate `helper_reloc` opaque' helper-reloc.log && ! grep -q "whole program of" helper-reloc.log; then
+        ok "generated assembly with an external relocation stays opaque"
+    else
+        cat helper-reloc.log
+        fail "generated assembly with an external relocation keeps the fallback"
+    fi
+fi
 
 # Without it: the whole-program step runs.
 cat > main2.rs <<'RS'
 fn main() { let mut x = 1u64; for i in 0..1000 { x = plain::mix(x, i); } println!("{x}"); }
 RS
-"$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main2.rs --extern plain=llvm/libplain.rlib -o want2
+command rustc "+$TOOLCHAIN" --edition=2021 -Copt-level=3 -Cpanic=abort main2.rs --extern plain=llvm/libplain.rlib -o want2
 for lto in fat thin; do
     FORGE_TIME=1 rustc -Clto=$lto main2.rs --extern plain=libplain.rlib -o got2 2> plain.log || { cat plain.log; fail "-Clto=$lto exe: build"; continue; }
     if [ "$(./got2)" = "$(./want2)" ] && grep -q "whole program of 2 crates" plain.log; then ok "-Clto=$lto exe: whole program, same output"; else cat plain.log; fail "-Clto=$lto exe"; fi
 done
+
+# A dependency's `#[no_mangle]` function that no Rust code calls (an
+# interposer such as crash-handler's `pthread_create`) keeps its export: made
+# local, it took its crate's object out of the rlib next to the module's
+# copies of its statics, and the link failed (rustc 1.100 marks `#[no_mangle]`
+# with a flag, not a symbol name).
+cat > hook.rs <<'RS'
+use std::sync::atomic::{AtomicU64, Ordering};
+static CALLS: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub extern "C" fn forge_lto_hook(x: u64) -> u64 { CALLS.fetch_add(1, Ordering::Relaxed); x + 1 }
+pub fn calls() -> u64 { CALLS.load(Ordering::Relaxed) }
+RS
+cat > hook_main.rs <<'RS'
+fn main() { println!("{}", hook::calls()); }
+RS
+# What `forge build --release` does (`FORGE_LTO` without `-C lto`): rustc
+# links the rlibs, so a dropped export pulls its object back in.
+FORGE_LTO=1 rustc --crate-type rlib hook.rs
+if FORGE_TIME=1 FORGE_LTO=1 rustc hook_main.rs --extern hook=libhook.rlib -o got-hook 2> hook.log \
+    && [ "$(./got-hook)" = 0 ] && grep -q "whole program of 2 crates" hook.log; then
+    ok "dependency's #[no_mangle] function: whole program, links and runs"
+else
+    cat hook.log
+    fail "dependency's #[no_mangle] function"
+fi
 
 # Refused crate types.
 echo 'pub extern "C" fn f() -> u64 { plain::mix(1, 2) }' > lib.rs

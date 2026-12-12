@@ -45,7 +45,8 @@ fn num(s: &str) -> Option<u64> {
 }
 
 /// The version before its `+build` metadata. The metadata is dropped, but it
-/// must be dot-separated non-empty alphanumeric identifiers, as Cargo requires.
+/// must contain only dot-separated non-empty identifiers of ASCII
+/// alphanumerics or hyphens, as Cargo requires.
 fn strip_build(s: &str) -> Option<&str> {
     let Some((version, build)) = s.split_once('+') else { return Some(s) };
     build.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(version)
@@ -167,6 +168,9 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
     if matches!(rest, "*" | "x" | "X") {
         return (op.is_none()).then_some(None);
     }
+    // Build metadata follows a complete version (`1.2.3+b`), as Cargo's
+    // parser has it: `1.2+b` is not a shorter way to write `1.2`.
+    let has_build = rest.contains('+');
     let rest = strip_build(rest)?;
     let (core, pre) = match rest.split_once('-') {
         Some((c, p)) => (c, parse_pre(p)?),
@@ -197,14 +201,13 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
             patch = Some(num(p)?);
         }
     }
-    if !pre.is_empty() && patch.is_none() {
+    if (has_build || !pre.is_empty()) && patch.is_none() {
         return None;
     }
     let op = match (op, wildcard) {
         (None, true) | (Some(Op::Exact), true) => Op::Wildcard,
-        (Some(_), true) => return None,
         (None, false) => Op::Caret,
-        (Some(op), false) => op,
+        (Some(op), _) => op,
     };
     Some(Some(Comparator { op, major, minor, patch, pre }))
 }
@@ -264,7 +267,8 @@ impl Comparator {
             Op::GreaterEq => exact() || greater(),
             Op::Less => less(),
             Op::LessEq => exact() || less(),
-            Op::Wildcard => v.major == self.major && self.minor.is_none_or(|m| v.minor == m),
+            // A wildcard names no pre-release: it matches like `=` (Cargo, semver).
+            Op::Wildcard => exact(),
             Op::Tilde => {
                 if v.major != self.major || self.minor.is_some_and(|m| v.minor != m) {
                     return false;
@@ -434,6 +438,10 @@ mod tests {
             assert!(Version::parse(bad).is_none(), "{bad}");
         }
         assert!(VersionReq::parse(">= 1.2.3+").is_none());
+        // Build metadata needs a full version, as in Cargo.
+        assert!(VersionReq::parse("1+b").is_none());
+        assert!(VersionReq::parse("1.2+b").is_none());
+        assert!(VersionReq::parse("1.2.3+b").is_some());
         let mut list: Vec<Version> = ["1.0.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "0.9.9"]
             .iter()
             .map(|s| v(s))
@@ -484,6 +492,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_comparators_accept_wildcards() {
+        assert!(m("~1.*", "1.9.0"));
+        assert!(!m("~1.*", "2.0.0"));
+        assert!(m("^1.*", "1.9.0"));
+        assert!(!m("^1.*", "2.0.0"));
+        assert!(m(">1.*", "2.0.0"));
+        assert!(!m(">1.*", "1.9.9"));
+        assert!(m(">= 1.x", "1.0.0"));
+        assert!(!m(">= 1.x", "0.9.9"));
+        assert!(m("<1.*", "0.9.9"));
+        assert!(!m("<1.*", "1.0.0"));
+        assert!(m("<=1.*", "1.9.9"));
+        assert!(!m("<=1.*", "2.0.0"));
+        assert!(m("~1.2.*", "1.2.9"));
+        assert!(!m("~1.2.*", "1.3.0"));
+        assert!(m(">1.2.*", "1.3.0"));
+        assert!(!m(">1.2.*", "1.2.9"));
+        assert!(m(">= 1.2.x", "1.2.0"));
+        assert!(!m(">= 1.2.x", "1.1.9"));
+        assert!(m("<1.2.*", "1.1.9"));
+        assert!(!m("<1.2.*", "1.2.0"));
+        assert!(m("<=1.2.*", "1.2.9"));
+        assert!(!m("<=1.2.*", "1.3.0"));
+        // Wildcards do not opt in to pre-releases, just like partial comparators.
+        assert!(!m(">=1.x", "1.0.0-alpha"));
+        for bad in ["~1.*.3", ">=1.2.x.4"] {
+            assert!(VersionReq::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn compound_and_alternative_ranges() {
         assert!(m(">= 1.2.3, < 1.3", "1.2.5"));
         assert!(!m(">= 1.2.3, < 1.3", "1.3.0"));
@@ -492,7 +531,6 @@ mod tests {
         assert!(m("^0.8.1 || >= 0.9.2", "0.8.4"));
         assert!(m("^0.8.1 || >= 0.9.2", "1.0.0"));
         assert!(!m("^0.8.1 || >= 0.9.2", "0.9.0"));
-        assert!(VersionReq::parse(">= 1.2.x").is_none());
         assert!(VersionReq::parse("bogus").is_none());
         assert!(VersionReq::parse("1.2.3.4").is_none());
     }
@@ -571,5 +609,18 @@ mod tests {
         assert!(!rs("~1.2.3", "1.3.0"));
         assert!(rs(">= 0.6.14, < 1.0.0", "0.9.0"));
         assert!(!rs(">= 0.6.14, < 1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn a_wildcard_compares_the_pre_release_like_an_exact_one() {
+        // Cargo (semver): a wildcard ends in the exact test, which compares
+        // the pre-release too, so `1.*` matches no pre-release version even
+        // beside a comparator that names one.
+        assert!(m("^1.2.3-alpha", "1.2.3-alpha"));
+        assert!(!m("1.*, ^1.2.3-alpha", "1.2.3-alpha"));
+        assert!(!m("1.2.*, >=1.2.3-alpha", "1.2.3-alpha"));
+        assert!(!m("1.*, =1.2.3-rc.1", "1.2.3-rc.1"));
+        // A release is still matched by both.
+        assert!(m("1.*, ^1.2.3-alpha", "1.2.3"));
     }
 }

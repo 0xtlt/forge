@@ -74,12 +74,27 @@ fn konst(f: &Function, v: Value) -> Option<InstData> {
 }
 
 /// `i` with its operands blanked out (`None`: never moved).
-fn shape(f: &Function, i: Inst) -> Option<InstData> {
+fn shape(f: &Function, decls: &ModuleDecls, i: Inst) -> Option<InstData> {
     let mut d = *f.inst(i);
     let z = Value::new(0);
     let blank = |l: ValueList| ValueList { start: 0, len: l.len };
+    // A guaranteed tail call stays whole in its arm: shared, its marker
+    // would get the callee as a block parameter (no `return_call` of a
+    // function by its name is left) or its result would reach the call
+    // through one (next to another arm's plain call of the same signature).
+    if crate::util::is_musttail_call(f, decls, i) {
+        return None;
+    }
     match &mut d {
-        InstData::Call { args, .. } => *args = blank(*args),
+        InstData::Call { callee, args } => {
+            // Inline `asm!` calls can depend on their `[rip]` position and
+            // require literal `symbol_addr` operands for `sym` relocations
+            // rather than block parameters.
+            if crate::util::is_inline_asm_call(decls, *callee) {
+                return None;
+            }
+            *args = blank(*args);
+        }
         InstData::CallIndirect { callee, args, .. } => {
             *callee = z;
             *args = blank(*args);
@@ -273,7 +288,7 @@ fn same_operand_types(f: &Function, x: Inst, y: Inst) -> bool {
 
 /// Matched non-constant instructions of `a` and `b` from the end (index 0:
 /// the terminators), compared by shape only (invokes by [`invoke_end`]).
-fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Inst, Inst); 16]>) {
+fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Inst, Inst); 16]>) {
     out.clear();
     let (ia, ib) = (f.block_insts(a), f.block_insts(b));
     let (mut pa, mut pb) = (ia.len(), ib.len());
@@ -297,8 +312,8 @@ fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Ins
             (InstData::Invoke { .. }, InstData::Invoke { .. }) => invoke_end(f, x) == invoke_end(f, y) && pad_local(f, x, ext) && pad_local(f, y, ext),
             (InstData::Switch { table: a, .. }, InstData::Switch { table: b, .. }) => same_switch(f, a, b),
             _ => {
-                let s = shape(f, x);
-                s.is_some() && s == shape(f, y)
+                let s = shape(f, decls, x);
+                s.is_some() && s == shape(f, decls, y)
             }
         };
         if !same {
@@ -319,6 +334,8 @@ fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Ins
     }
 }
 
+type ParamPlan = (Vec<Src>, Vec<SmallVec<[Value; 8]>>);
+
 /// Operand sources and parameter tuples of the first `len` instructions of
 /// the tail shared by `members = 0..n_members` (`0` is the leader), or `None`
 /// if some operand is computed inside one tail and not at the same place in
@@ -334,7 +351,7 @@ fn classify_with_params(
     epoch: u32,
     n_members: usize,
     len: usize,
-) -> Option<(Vec<Src>, Vec<SmallVec<[Value; 8]>>)> {
+) -> Option<ParamPlan> {
     let internal = |v: Value, m: usize| -> Option<(u32, u32)> {
         if let ValueDef::Result(di, r) = f.value_def(v)
             && let Some(&(g, dm, dk)) = tail_pos.get(di.index())
@@ -360,8 +377,8 @@ fn classify_with_params(
                 None => Src::Shared(u),
             };
             let mut ku: Option<Option<InstData>> = None;
-            for m in 1..n_members {
-                let v = all_ops[m][k][s];
+            for (m, member_ops) in all_ops[..n_members].iter().enumerate().skip(1) {
+                let v = member_ops[k][s];
                 let pv = internal(v, m);
                 match (pu, pv) {
                     (Some(p), Some(q)) if p == q => {}
@@ -600,7 +617,7 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
                 let &[b] = blocks.as_slice() else { return false };
                 crate::util::stack_addr_stays_local(
                     f, b, f.block_insts(b), StackSlot::new(s), &sc.outside, cx.decls,
-                    |callee, k| crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.arg_nocapture(k)),
+                    |callee| crate::fnattr::summary_of(cx, callee),
                 )
             })
             .collect()
@@ -772,6 +789,17 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
             }
         }
     }
+    // The blocks that use a slot say nothing of where its markers are, and
+    // two lifetimes need not nest: a slot that now holds another's bytes is
+    // unscoped, like the one merged into it.
+    let mut merged = vec![false; nslots];
+    for (s, &to) in remap.iter().enumerate() {
+        if to.index() != s {
+            merged[s] = true;
+            merged[to.index()] = true;
+        }
+    }
+    crate::util::drop_lifetimes_where(f, |s| merged[s.index()]);
     true
 }
 
@@ -791,7 +819,11 @@ fn merge_const_blocks(f: &mut Function) -> bool {
         let Some((&term, body)) = f.block_insts(b).split_last() else { continue };
         let bucket_key = match *f.inst(term) {
             InstData::Jump { dest } if dest.block != b => {
-                (0u64 << 60) | ((dest.args.len as u64) << 32) | (dest.block.0 as u64)
+                // Keep `0u64 << 60` tag explicit for symmetry with Return (`1u64 << 60`) and Trap (`2u64 << 60`).
+                #[allow(clippy::identity_op)]
+                {
+                    (0u64 << 60) | ((dest.args.len as u64) << 32) | (dest.block.0 as u64)
+                }
             }
             InstData::Return { args } => (1u64 << 60) | ((args.len as u64) << 32),
             InstData::Trap { code } => (2u64 << 60) | (code.0 as u64),
@@ -937,17 +969,27 @@ fn merge_const_blocks(f: &mut Function) -> bool {
             })
             .collect()
     };
-    let mut seen: FxHashMap<(u8, u32, SmallVec<[ArgKey; 4]>), Block> = FxHashMap::default();
+    let loop_class = if f.ptr_32 && crate::util::may_have_loops(f) {
+        loop_merge_class(f)
+    } else {
+        None
+    };
+    type ConstBlockKey = (u8, u32, u32, SmallVec<[ArgKey; 4]>);
+    let mut seen: FxHashMap<ConstBlockKey, Block> = FxHashMap::default();
     let mut redir: FxHashMap<Block, Block> = FxHashMap::default();
     for &b in &cands {
         let (&term, body) = f.block_insts(b).split_last().unwrap();
         if any_const_body && body.iter().any(|&i| f.inst_results(i).any(|v| outside[v.index()])) {
             continue;
         }
+        let lc = loop_class.as_ref().map_or(u32::MAX, |v| v[b.index()]);
+        if lc == u32::MAX - 1 {
+            continue;
+        }
         let key = match *f.inst(term) {
-            InstData::Jump { dest } => (0u8, dest.block.0, arg_keys(f, b, dest.args)),
-            InstData::Return { args } => (1u8, 0u32, arg_keys(f, b, args)),
-            InstData::Trap { code } => (2u8, code.0 as u32, SmallVec::new()),
+            InstData::Jump { dest } => (0u8, dest.block.0, lc, arg_keys(f, b, dest.args)),
+            InstData::Return { args } => (1u8, 0u32, u32::MAX, arg_keys(f, b, args)),
+            InstData::Trap { code } => (2u8, code.0 as u32, u32::MAX, SmallVec::new()),
             _ => continue,
         };
         match seen.entry(key) {
@@ -1580,6 +1622,61 @@ fn forward(f: &mut Function) -> bool {
     any
 }
 
+/// On `wasm32` (`ptr_32`), tail merging must preserve CFG reducibility so
+/// functions stay on the zero-overhead Ramsey structured-CFG path rather than
+/// falling back to the irreducible `br_table` state-machine dispatcher.
+///
+/// For each block `b`, returns the innermost natural loop containing both `b`
+/// and at least one successor of `b` (`u32::MAX` if no successor stays inside
+/// any loop containing `b`, or `u32::MAX - 1` if `b` is a loop header so
+/// `merge_const_blocks` never redirects a loop header). Merging blocks that
+/// share the same class cannot create a second entry into any natural loop.
+fn loop_merge_class(f: &Function) -> Option<Vec<u32>> {
+    let ana = crate::util::analyses_loops(f);
+    let li = ana.li();
+    if li.loops.is_empty() {
+        return None;
+    }
+    let in_loop = |b: Block, target: u32| -> bool {
+        let mut cur = li.block_loop[b.index()];
+        while let Some(lid) = cur {
+            if lid == target {
+                return true;
+            }
+            cur = li.loops[lid as usize].parent;
+        }
+        false
+    };
+    let mut is_header = vec![false; f.blocks.len()];
+    for lp in &li.loops {
+        is_header[lp.header.index()] = true;
+    }
+    let mut cls = vec![u32::MAX; f.blocks.len()];
+    for &b in &f.layout {
+        if is_header[b.index()] {
+            cls[b.index()] = u32::MAX - 1;
+            continue;
+        }
+        let Some(mut cur) = li.block_loop[b.index()] else { continue };
+        let Some(t) = f.terminator(b) else { continue };
+        loop {
+            let mut stays = false;
+            f.for_each_dest(t, |bc| {
+                stays |= in_loop(bc.block, cur);
+            });
+            if stays {
+                cls[b.index()] = cur;
+                break;
+            }
+            match li.loops[cur as usize].parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+    Some(cls)
+}
+
 #[derive(Default)]
 struct TailMergeScratch {
     inst_block: Vec<u32>,
@@ -1587,8 +1684,8 @@ struct TailMergeScratch {
     tail_pos: Vec<(u32, u16, u8)>,
     tail_gen: u32,
     /// The blocks of each tail shape, and the shapes in layout order.
-    groups: FxHashMap<(End, InstData), SmallVec<[Block; 4]>>,
-    keys: Vec<(End, InstData)>,
+    groups: FxHashMap<(End, InstData, u32), SmallVec<[Block; 4]>>,
+    keys: Vec<(End, InstData, u32)>,
 }
 
 /// A larger table of tail shapes is freed after its round: emptying it
@@ -1611,6 +1708,11 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     let mut keys = std::mem::take(&mut sc.keys);
     groups.clear();
     keys.clear();
+    let loop_class = if f.ptr_32 && crate::util::may_have_loops(f) {
+        loop_merge_class(f)
+    } else {
+        None
+    };
     for &b in &f.layout {
         let Some(t) = f.terminator(b) else { continue };
         let end = match *f.inst(t) {
@@ -1632,10 +1734,26 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             _ => continue,
         };
         let Some(prev) = f.block_insts(b).iter().rev().skip(1).copied().find(|&i| !is_konst(f.inst(i))) else { continue };
-        let Some(prev) = shape(f, prev) else {
+        let Some(prev) = shape(f, decls, prev) else {
             continue;
         };
-        let key = (end, prev);
+        let lc = match end {
+            End::Return | End::Trap(_) => u32::MAX,
+            _ => match loop_class.as_ref() {
+                Some(v) => {
+                    let c = v[b.index()];
+                    // In `round()`, a loop header `H` stays the header (its
+                    // tail moves into a new block dominated by `H`), so it
+                    // shares the class of its own loop (`li.block_loop[H]`)
+                    // unless it exits; keep headers separate from non-headers
+                    // for simplicity and guaranteed reducibility.
+                    if c == u32::MAX - 1 { continue; }
+                    c
+                }
+                None => u32::MAX,
+            },
+        };
+        let key = (end, prev, lc);
         let g = groups.entry(key).or_default();
         if g.is_empty() {
             keys.push(key);
@@ -1790,7 +1908,7 @@ fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
             let mut lens: Vec<(usize, Block, Vec<Inst>)> = Vec::new();
             let mut lead_tail: Vec<Inst> = Vec::new();
             for &b in avail.iter().take(MAX_CANDS) {
-                walk(f, leader, b, ext, &mut pair);
+                walk(f, decls, leader, b, ext, &mut pair);
                 if pair.len() >= 2 {
                     if pair.len() > lead_tail.len() {
                         lead_tail = pair.iter().map(|p| p.0).collect();
@@ -2951,6 +3069,231 @@ block5(res: i64):
         assert_eq!(stores(f).len(), 3, "{opt}");
         for tag in [0, 1, 2] {
             check_run(&orig, &opt, id, &[tag, 11, 29]);
+        }
+    }
+
+    #[test]
+    fn inline_asm_calls_are_never_tail_merged() {
+        // Two branches calling the same `__forge_x86_asm_` template with distinct
+        // `symbol_addr` operands must not merge (turning the `sym` operand into a
+        // block parameter breaks x86-64 inline asm lowering).
+        let src_sym = r#"
+data @a local rodata align 8 = "\01\00\00\00\00\00\00\00"
+data @b local rodata align 8 = "\02\00\00\00\00\00\00\00"
+decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind
+func @f(i64) -> i64 export {
+block0(cond: i64):
+  zero = iconst.i64 0
+  cmp = icmp ne cond, zero
+  brif cmp, block1, block2
+block1:
+  sa = symbol_addr @a
+  r1 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sa)
+  return r1
+block2:
+  sb = symbol_addr @b
+  r2 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sb)
+  return r2
+}
+"#;
+        let (_, opt, id, changed) = merge(src_sym);
+        assert!(!changed, "{opt}");
+        let f = opt.body(id).unwrap();
+        let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
+        assert_eq!(calls, 2, "{opt}");
+
+        // Identical zero-arg `[rip]` templates in separate branches must also stay
+        // distinct so each site observes its own code address.
+        let src_rip = r#"
+decl @__forge_x86_asm_488d0500000000_oq0() -> i64 import nounwind
+func @f(i64) -> i64 export {
+block0(cond: i64):
+  zero = iconst.i64 0
+  cmp = icmp ne cond, zero
+  brif cmp, block1, block2
+block1:
+  r1 = call @__forge_x86_asm_488d0500000000_oq0()
+  return r1
+block2:
+  r2 = call @__forge_x86_asm_488d0500000000_oq0()
+  return r2
+}
+"#;
+        let (_, opt, id, changed) = merge(src_rip);
+        assert!(!changed, "{opt}");
+        let f = opt.body(id).unwrap();
+        let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
+        assert_eq!(calls, 2, "{opt}");
+    }
+
+    #[test]
+    fn guaranteed_tail_calls_are_never_tail_merged() {
+        // `become` as the frontend writes it: `p = call
+        // @__forge_wasm_musttail(callee)`, `call_indirect p(..)`, `return`.
+        // The backend needs each one whole in its arm, the marker's operand a
+        // literal `symbol_addr` and its result read by its own call alone.
+        let whole = |opt: &Module, id: FuncId, markers: usize| {
+            let f = opt.body(id).unwrap();
+            let mut seen = 0;
+            for &b in &f.layout {
+                let insts = f.block_insts(b);
+                for (k, &i) in insts.iter().enumerate() {
+                    let InstData::Call { callee, args } = *f.inst(i) else { continue };
+                    assert_eq!(opt.decls.func(callee).name, forge_ir::wasm_intrinsic::MUSTTAIL, "{opt}");
+                    seen += 1;
+                    let addr = f.resolve(f.list(args)[0]);
+                    assert!(matches!(f.value_inst_data(addr), Some(InstData::SymbolAddr { .. })), "callee by block parameter:\n{opt}");
+                    assert_eq!(k + 3, insts.len(), "{opt}");
+                    let InstData::CallIndirect { callee: through, .. } = *f.inst(insts[k + 1]) else { panic!("marker without its call:\n{opt}") };
+                    assert_eq!(f.resolve(through), f.first_result(i), "{opt}");
+                    assert!(matches!(f.inst(insts[k + 2]), InstData::Return { .. }), "{opt}");
+                }
+            }
+            assert_eq!(seen, markers, "{opt}");
+            let indirect = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::CallIndirect { .. })).count();
+            (seen, indirect)
+        };
+        // Two arms that `become` two functions returning two values: shared,
+        // the callee would be a block parameter and the `return_call` of a
+        // function by its name (the only tail call between a caller and a
+        // callee that both return on the operand stack) would be gone.
+        let two = r#"
+ptr32
+decl @MARKER(i32) -> i32 import nounwind
+decl @a(i32, i32) -> i32, i32 import
+decl @b(i32, i32) -> i32, i32 import
+func @f(i32, i32) -> i32, i32 export {
+  sig0 = (i32, i32) -> i32, i32
+block0(c: i32, x: i32):
+  brif c, block1, block2
+block1:
+  a1 = symbol_addr @a
+  p1 = call @MARKER(a1)
+  u1, v1 = call_indirect sig0, p1(c, x)
+  return u1, v1
+block2:
+  a2 = symbol_addr @b
+  p2 = call @MARKER(a2)
+  u2, v2 = call_indirect sig0, p2(c, x)
+  return u2, v2
+}
+"#;
+        // A `match` with three such arms: three `return_call`, not one
+        // `return_call_indirect`.
+        let three = r#"
+ptr32
+decl @MARKER(i32) -> i32 import nounwind
+decl @op0(i32, i64) -> i64 import
+decl @op1(i32, i64) -> i64 import
+decl @op2(i32, i64) -> i64 import
+func @f(i32, i64) -> i64 export {
+  sig0 = (i32, i64) -> i64
+block0(pc: i32, acc: i64):
+  brif pc, block1, block2
+block1:
+  a0 = symbol_addr @op0
+  p0 = call @MARKER(a0)
+  r0 = call_indirect sig0, p0(pc, acc)
+  return r0
+block2:
+  one = iconst.i64 1
+  odd = band acc, one
+  brif odd, block3, block4
+block3:
+  a1 = symbol_addr @op1
+  p1 = call @MARKER(a1)
+  r1 = call_indirect sig0, p1(pc, acc)
+  return r1
+block4:
+  a2 = symbol_addr @op2
+  p2 = call @MARKER(a2)
+  r2 = call_indirect sig0, p2(pc, acc)
+  return r2
+}
+"#;
+        // One arm leaves with `become`, the other calls a function pointer
+        // of the same signature: shared, the marker's result would reach the
+        // call through a block parameter, next to an address no marker made.
+        let mixed = r#"
+ptr32
+decl @MARKER(i32) -> i32 import nounwind
+decl @g(i32, i32) -> i32 import
+func @f(i32, i32, i32) -> i32 export {
+  sig0 = (i32, i32) -> i32
+block0(c: i32, x: i32, fp: i32):
+  brif c, block1, block2
+block1:
+  a1 = symbol_addr @g
+  p1 = call @MARKER(a1)
+  r1 = call_indirect sig0, p1(c, x)
+  return r1
+block2:
+  r2 = call_indirect sig0, fp(c, x)
+  return r2
+}
+"#;
+        for (src, markers, calls) in [(two, 2, 2), (three, 3, 3), (mixed, 1, 2)] {
+            let (_, opt, id, changed) = merge(&src.replace("MARKER", forge_ir::wasm_intrinsic::MUSTTAIL));
+            assert!(!changed, "{opt}");
+            assert_eq!(whole(&opt, id, markers), (markers, calls), "{opt}");
+            // It is the marker that keeps them apart: the same arms around
+            // any other opaque call share one `call_indirect`.
+            let (_, opt, id, changed) = merge(&src.replace("MARKER", "opaque"));
+            assert!(changed, "{opt}");
+            let f = opt.body(id).unwrap();
+            let indirect = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::CallIndirect { .. })).count();
+            assert_eq!(indirect, 1, "{opt}");
+        }
+    }
+
+    #[test]
+    fn ptr32_tailmerge_preserves_cfg_reducibility() {
+        // `block1` (preheader outside loop) and `block3` (inside loop) have
+        // identical tails jumping to `block2` (the loop header). Merging them
+        // on `ptr32` would make the merged tail a second entry into the loop
+        // cycle, turning the CFG irreducible for WebAssembly.
+        let src = r#"
+ptr32
+decl @tick(i32) -> i32 import nounwind
+func @f(i32, i32) -> i32 export {
+block0(n: i32, flag: i32):
+  z = iconst.i32 0
+  c = icmp ne flag, z
+  brif c, block1, block4
+block1:
+  a1 = call @tick(n)
+  jump block2(a1)
+block2(x: i32):
+  one = iconst.i32 1
+  x2 = isub x, one
+  done = icmp eq x2, z
+  brif done, block5(x2), block3
+block3:
+  a2 = call @tick(x2)
+  jump block2(a2)
+block4:
+  jump block5(n)
+block5(res: i32):
+  return res
+}
+"#;
+        let (_, opt, id, changed) = merge(src);
+        assert!(!changed, "must not merge loop preheader with loop latch on ptr32:\n{opt}");
+        // Verify CFG stays reducible: every back-edge target dominates its source.
+        let f = opt.body(id).unwrap();
+        let ana = crate::util::analyses_loops(f);
+        let dom = ana.dt();
+        let mut rpo_pos = vec![u32::MAX; f.blocks.len()];
+        for (pos, &b) in ana.rpo().iter().enumerate() {
+            rpo_pos[b.index()] = pos as u32;
+        }
+        for &b in &f.layout {
+            let Some(term) = f.terminator(b) else { continue };
+            f.for_each_dest(term, |bc| {
+                if rpo_pos[bc.block.index()] <= rpo_pos[b.index()] {
+                    assert!(dom.dominates(bc.block, b), "irreducible back-edge {b} -> {}:\n{opt}", bc.block);
+                }
+            });
         }
     }
 }

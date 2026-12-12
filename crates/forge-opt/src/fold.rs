@@ -22,6 +22,24 @@ fn f64b(b: u128) -> f64 {
     f64::from_bits(b as u64)
 }
 
+/// True if `bits` is a NaN of the float type `ty`.
+fn is_nan(ty: Type, bits: u128) -> bool {
+    match ty {
+        Type::F32 => f32b(bits).is_nan(),
+        Type::F64 => f64b(bits).is_nan(),
+        _ => false,
+    }
+}
+
+/// The NaN `bits` quieted: the quiet bit set, sign and payload kept.
+fn quiet(ty: Type, bits: u128) -> u128 {
+    match ty {
+        Type::F32 => bits | 1 << 22,
+        Type::F64 => bits | 1 << 51,
+        _ => bits,
+    }
+}
+
 fn mulhi_u128(a: u128, b: u128) -> u128 {
     let (al, ah) = (a & u64::MAX as u128, a >> 64);
     let (bl, bh) = (b & u64::MAX as u128, b >> 64);
@@ -49,6 +67,13 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
             return None;
         }
     }
+    // A rounding operation returns a NaN operand quieted on both targets
+    // (`roundss`/`roundsd`, `frintm/p/z/n/a`). The host library may keep the
+    // signaling encoding, and which lowering it gets is not stable even
+    // between two crates of one binary, so quiet it here (the interpreter
+    // does the same) rather than fold a NaN no target would produce.
+    let rounds = matches!(op, Sqrt | Floor | Ceil | FTrunc | Nearest | Round);
+    let x = if rounds && is_nan(from, x) { quiet(from, x) } else { x };
     let fl = |r32: fn(f32) -> f32, r64: fn(f64) -> f64| -> u128 {
         if from == Type::F32 { r32(f32b(x)).to_bits() as u128 } else { r64(f64b(x)).to_bits() as u128 }
     };
@@ -252,9 +277,14 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         Umin => a.min(b),
         Umax => a.max(b),
         Sqdmulh | Sqrdmulh => {
-            let round = if op == Sqrdmulh { 1i128 << (w - 1) } else { 0 };
-            let r = (2 * sa * sb + round) >> w;
-            mask(ty, r.min(smax_of(ty)) as u128)
+            // `2 * sa * sb` does not fit i128 for 64-bit lanes: it is 2^127
+            // when both lanes are MIN. Halve the fraction instead,
+            // (2p + 2^(w-1)) >> w == (p + 2^(w-2)) >> (w-1), and saturate the
+            // quotient to the lane: MIN * MIN is the one product whose
+            // result leaves it.
+            let p = sa * sb;
+            let r = if op == Sqrdmulh { (p + (1i128 << (w - 2))) >> (w - 1) } else { p >> (w - 1) };
+            mask(ty, r.clamp(smin_of(ty), smax_of(ty)) as u128)
         }
         _ => unreachable!(),
     })
@@ -412,22 +442,26 @@ pub fn signed_max_bits(ty: Type) -> u128 {
 /// Lane `i` of `v` viewed as `shape` (zero-extended bits).
 #[inline]
 pub fn lane(shape: VecShape, v: u128, i: u32) -> u128 {
+    debug_assert!(shape.bits() == 128);
     mask(shape.lane_ty(), v >> (i * shape.lane_bits()))
 }
 
 /// `v` with lane `i` replaced by `x`.
 #[inline]
 pub fn set_lane(shape: VecShape, v: u128, i: u32, x: u128) -> u128 {
+    debug_assert!(shape.bits() == 128);
     let w = shape.lane_bits();
     let m = mask(shape.lane_ty(), u128::MAX) << (i * w);
     (v & !m) | ((x << (i * w)) & m)
 }
 
 pub fn vsplat(shape: VecShape, x: u128) -> u128 {
+    debug_assert!(shape.bits() == 128);
     (0..shape.lanes()).fold(0, |v, i| set_lane(shape, v, i, x))
 }
 
 fn lanewise(shape: VecShape, mut f: impl FnMut(u32) -> Option<u128>) -> Option<u128> {
+    debug_assert!(shape.bits() == 128);
     let mut v = 0;
     for i in 0..shape.lanes() {
         v = set_lane(shape, v, i, f(i)?);
@@ -438,6 +472,7 @@ fn lanewise(shape: VecShape, mut f: impl FnMut(u32) -> Option<u128>) -> Option<u
 /// Lane-wise unary op; for conversions `shape` is the result shape and the
 /// operand has same-width lanes of the other kind.
 pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> Option<u128> {
+    debug_assert!(shape.bits() == 128);
     let from = match op {
         UnaryOp::SToF | UnaryOp::UToF => shape.as_int(),
         UnaryOp::FToSSat | UnaryOp::FToUSat => shape.as_float()?,
@@ -447,6 +482,7 @@ pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> Option<u128> {
 }
 
 pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> {
+    debug_assert!(shape.bits() == 128);
     if op.can_trap() {
         return None;
     }
@@ -460,12 +496,14 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> 
 }
 
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
+    debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
     let ones = mask(t, u128::MAX);
     lanewise(shape, |i| Some(if icmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ones } else { 0 })).unwrap()
 }
 
 pub fn vfcmp(cc: FloatCC, shape: VecShape, a: u128, b: u128) -> u128 {
+    debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
     let ones = mask(t, u128::MAX);
     lanewise(shape, |i| Some(if fcmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ones } else { 0 })).unwrap()
@@ -487,6 +525,7 @@ pub fn shuffle(a: u128, b: u128, idx: &[u8; 16]) -> u128 {
 
 /// Sequential left fold over the lanes: `op(op(l0, l1), l2) ...`.
 pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> Option<u128> {
+    debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
     let mut acc = lane(shape, v, 0);
     for i in 1..shape.lanes() {
@@ -497,6 +536,7 @@ pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> Option<u128> {
 
 /// If every lane of `v` (as `shape`) holds the same bits, those bits.
 pub fn splat_value(shape: VecShape, v: u128) -> Option<u128> {
+    debug_assert!(shape.bits() == 128);
     let x = lane(shape, v, 0);
     (vsplat(shape, x) == v).then_some(x)
 }
@@ -519,6 +559,21 @@ mod tests {
             assert_eq!(inclusive_bounds(ty, (Ne, 0), (Ult, umax)), Some((1, umax - 1, false)));
             assert_eq!(inclusive_bounds(ty, (Sge, 0), (Ule, umax)), None);
         }
+    }
+
+    #[test]
+    fn sqdmulh_saturates_without_wrapping_the_doubled_product() {
+        // MIN * MIN is 2^126, so the doubled product is 2^127: past i128::MAX.
+        let min = 1u128 << 63;
+        let max = min - 1;
+        assert_eq!(binary(BinaryOp::Sqdmulh, Type::I64, min, min), Some(max));
+        assert_eq!(binary(BinaryOp::Sqrdmulh, Type::I64, min, min), Some(max));
+        // MIN * (MIN + 1) stays just below the maximum.
+        assert_eq!(binary(BinaryOp::Sqdmulh, Type::I64, min, min + 1), Some(max));
+        assert_eq!(binary(BinaryOp::Sqrdmulh, Type::I64, min, min + 1), Some(max));
+        // The narrow lanes keep their results.
+        let i32_min = 1u128 << 31;
+        assert_eq!(binary(BinaryOp::Sqdmulh, Type::I32, i32_min, i32_min), Some((1u128 << 31) - 1));
     }
 
     #[test]

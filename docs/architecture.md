@@ -57,8 +57,8 @@ Adding a target means writing a new `forge-<isa>` crate that implements `TargetI
 
 `forge` sets itself as Cargo's `RUSTC_WRAPPER`, like sccache does. Cargo keeps doing dependency resolution, scheduling, fingerprints and build scripts. `forge` sees every rustc invocation, so it can choose the backend per crate and fall back to LLVM for a crate it cannot compile.
 
-- **The store** (`~/.forge/store`) holds one blob per distinct content and one manifest per unit. Files are cloned in and out with APFS `clonefile` on macOS, so a hit costs no disk space. Other systems copy.
-- **The key** of a unit is a SHA-256 over everything that determines rustc's output (see [Security → What the key covers](security.md#what-the-key-covers)).
+- **The store** (`~/.forge/store`) holds one blob per distinct content and one manifest per unit. Files are cloned in and out with APFS `clonefile` on macOS, `FICLONE` on Linux filesystems with reflinks and block cloning on Windows ReFS (Dev Drive), so a hit costs no disk space. Other filesystems copy.
+- **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's output (see [Security → What the key covers](security.md#what-the-key-covers)).
 - **Workspaces across checkouts.** In keys and debug info, the workspace root is remapped to `/forge-workspace`. A new git worktree therefore takes its unchanged workspace crates from the store. `FORGE_RELOCATE_WORKSPACE=0` turns this off.
 - **Native C/C++ cache.** On Unix, the objects that build scripts compile with `cc`, `clang`, `gcc` (and their C++ variants) are cached in `$FORGE_HOME/native-cache`. If `ccache` is on `PATH`, Forge uses it instead.
 
@@ -72,10 +72,12 @@ Forge has its own whole-program mode instead of LLVM's LTO. Each library writes 
 |---|---|
 | Release profile with no `lto` key | `FORGE_LTO=auto`: whole-program mode for executables on Darwin, Linux (AArch64 and x86-64, glibc and musl) and x64 Windows. Not for test harnesses. No warning when a dependency has no IR |
 | `lto = true` / `"fat"` / `"thin"` in the profile | `FORGE_LTO=1` (rustc itself is told nothing) |
-| `lto = false` / `"off"` | Off |
+| `lto = false` | Off |
+| `lto = "off"` | Off, and rustc gets `-C lto=off`, so it skips the per-crate merge of an optimized crate's codegen units too (each is optimized alone): larger binaries. `forge` warns unless `FORGE_LTO` is set |
 | `FORGE_LTO=0` / `1` | Off / on anywhere. Overrides the profile |
 | `FORGE_LTO_RAW=1` | Libraries write unoptimized modules, and the executable optimizes everything from scratch (more cross-crate inlining, about twice the work) |
 | `FORGE_DYLIB_LTO=1` | Same step for a Rust `dylib`. It keeps global what rustc exports and makes the rest local |
+| `FORGE_DYLIB_EXPORTS=<list>` | With `FORGE_DYLIB_LTO=1`, narrows every Rust `dylib` crate in the build to comma-separated exact canonical symbol names or trailing-`*` prefixes (without Mach-O's leading `_`, e.g. `__rustc_codegen_backend,rust_metadata_*`), restricting both the LTO export contract and linker exports across normal, cached, fallback, and `-Zno-link`/`-Zlink-only` split builds while preserving `#[used]` constructors and unmerged dependencies |
 | `FORGE_LAZY_LIBS=0` | Libraries keep their native objects. By default under `forge`, a plain rlib on Darwin and x64 Windows stops after writing its module, and its object becomes a stub. A link that needs its code compiles the module on demand |
 
 A dependency without a module (the prebuilt std) is a boundary. With `FORGE_BUILD_STD=1`, std becomes part of the program as well. Each whole-program object is also stored (`lto/<key>/<key>.o`), so relinking an unchanged program skips the optimizer and code generator. Implementation: `crates/rustc_codegen_forge/src/lto.rs`.
@@ -107,19 +109,22 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | Variable | Effect |
 |---|---|
 | `FORGE_VECTORIZE=0` | No loop or SLP vectorizer |
-| `FORGE_WASM_SIMD=1` / `0` | wasm32: `simd128` on / off whatever `-Ctarget-feature` says (`cfg` and vectorizers alike) |
+| `FORGE_WASM_SIMD=1` / `0` | wasm32: `simd128` on / off whatever `-Ctarget-feature` says (`cfg` and vectorizers alike); off also turns `relaxed-simd` off |
 | `FORGE_NO_VECTOR_SIMD=1` | Emulate portable SIMD / NEON intrinsics lane by lane |
 | `FORGE_NO_WIDE_SIMD=1` | Emulate vectors wider than 128 bits lane by lane |
+| `FORGE_X86_EXPOSE=<groups>` | x86-64: expose only these groups of CPU features to run-time detection (`avx`, `avx2`, `fma`, `avx512`, `ext`, or `none`); unset exposes all of them. See [x86-64 CPU features](x86-64-cpu-features.md) |
+| `FORGE_NO_V256=1` / `FORGE_NO_V512=1` | x86-64: no `v256` / `v512` instructions inside function bodies (128-bit, resp. 128/256-bit, lowering instead); the `ymm` / `zmm` ABI is kept |
 | `FORGE_NO_CRATE_OPT=1` | Optimize each CGU alone |
 | `FORGE_NO_TAIL_CALLS=1` | No tail calls |
 | `FORGE_INLINE_THRESHOLD=<n>` | Inliner threshold |
 | `FORGE_UNWIND_CALL_COST=<n>` | Extra inlining cost per call that may unwind |
 | `FORGE_NO_UNWIND=1` | Compile without unwinding: no cleanup pads or LSDAs |
 | `FORGE_NO_DEBUGINFO=1` | No DWARF even with `-Cdebuginfo` |
-| `FORGE_NO_ICF=1` | No identical-code folding in the object writer |
+| `FORGE_NO_ICF=1` | No identical-code folding in the object writer (as `-Z merge-functions=disabled`), and no merging of duplicate function bodies in `forge-opt` (which `-Z merge-functions=disabled` keeps) |
 | `FORGE_NO_DEVIRT=1`, `FORGE_NO_ARGFACTS=1`, `FORGE_NO_FASTPATH=1`, `FORGE_NO_PARAM_MERGE=1` | Turn off individual optimizations (see [`forge-opt`](../crates/forge-opt/README.md)) |
-| `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple) |
+| `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple and Linux GNU/musl) |
 | `FORGE_AARCH64_FP16=0` | Promote `f16` arithmetic to `f32` on AArch64 (see [`f16`](f16.md)) |
+| `FORGE_AARCH64_DOTPROD=0` / `1` | AArch64: without / with `udot`/`sdot` whatever the target's baseline (on for Apple Silicon) |
 | `FORGE_X86_NO_PEEPHOLE=1`, `FORGE_X86_NO_EDGE_HOIST=1`, `FORGE_X86_NO_TAIL_MERGE=1` | Turn off x86-64 emitter optimizations |
 | `FORGE_NO_INT_SCHED=1`, `FORGE_NO_CCMP_GUARD=1`, `FORGE_NO_EDGE_CSEL=1`, `FORGE_NO_EDGE_COPY_HOIST=1`, `FORGE_NO_NARROW_PEEPHOLE=1` | Turn off AArch64 emitter optimizations |
 
@@ -133,4 +138,4 @@ RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib" \
   cargo +nightly-2026-11-13 build --release --target aarch64-apple-darwin
 ```
 
-Passing `--target` keeps build scripts and proc-macros on LLVM, because they run inside the compiler. `forge` handles that routing, the LLVM fallback and the store for you.
+Passing `--target` keeps build scripts and proc-macros on LLVM, because they run inside the compiler. `forge` handles that routing (on macOS and Linux glibc hosts it compiles proc-macros and their libraries with Forge too), the LLVM fallback and the store for you.

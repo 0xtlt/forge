@@ -2,8 +2,9 @@
 //! gives the rustc it runs.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -19,8 +20,7 @@ impl Drop for Fixture {
 }
 
 fn script(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(path, text);
 }
 
 impl Fixture {
@@ -98,6 +98,131 @@ fn cargo_gets_the_jobs_of_the_mode_unless_the_user_chose() {
     assert_eq!(arguments(&f.run(&["build"], &power)), "build");
     // Nothing is left of any of these builds.
     assert_eq!(fs::read_dir(f.0.join("home/scheduler/builds")).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_linux_containers_use_full_cores_in_auto_mode() {
+    let say = "echo \"$@\"; echo \"threads=$__FORGE_THREADS llvm=$__FORGE_LLVM_THREADS\"";
+    let f = Fixture::new("linux-headless", say, "");
+    // Forge only exports `__FORGE_THREADS` / `__FORGE_LLVM_THREADS` on nightly toolchains.
+    let nightly = "rustc 1.90.0-nightly (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0-nightly\\n";
+    script(&f.0.join("rustc"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '{nightly}'; exit 0; fi\n"));
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let run = |extra: &[(&str, &str)]| {
+        let mut cmd = f.forge(&["build"], &[]);
+        for name in [
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "BUILDKITE",
+            "CIRCLECI",
+            "JENKINS_URL",
+            "TF_BUILD",
+            "TRAVIS",
+            "BITBUCKET_BUILD_NUMBER",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "WSL_DISTRO_NAME",
+            "WSL_INTEROP",
+            "container",
+        ] {
+            cmd.env_remove(name);
+        }
+        cmd.envs(extra.iter().copied());
+        let out = cmd.output().unwrap();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), out)
+    };
+    let headless = run(&[("container", "docker")]);
+    let headless_args = arguments(&headless);
+    // Skip on battery-powered Linux laptops where `auto` enters `eco` mode.
+    let eco = run(&[("container", "docker"), ("FORGE_POWER", "eco")]);
+    if cores > 1 && headless_args == arguments(&eco) && headless.0.contains("threads= llvm=") {
+        return;
+    }
+    let max_threads = cores.min(4);
+    let expected_headless = if max_threads > 1 {
+        format!("threads={max_threads} llvm={max_threads}")
+    } else {
+        "threads= llvm=".to_string()
+    };
+    assert_eq!(headless_args, format!("build -j {cores}"));
+    assert!(headless.0.contains(&expected_headless), "{}", headless.0);
+
+    let podman = run(&[("container", "podman")]);
+    assert_eq!(arguments(&podman), format!("build -j {cores}"));
+    assert!(podman.0.contains(&expected_headless), "{}", podman.0);
+
+    let reserved = if cores <= 4 { 0 } else { (cores / 4).min(4) };
+    let desktop_jobs = cores.saturating_sub(reserved).max(1);
+    let desktop_threads = desktop_jobs.min(2);
+    // LLVM thread count 1 omits `__FORGE_LLVM_THREADS`.
+    let expected_desktop = if desktop_threads > 1 {
+        format!("threads={desktop_threads} llvm=")
+    } else {
+        "threads= llvm=".to_string()
+    };
+    for env in [
+        [("container", "docker"), ("DISPLAY", ":0")],
+        [("container", "docker"), ("WAYLAND_DISPLAY", "wayland-0")],
+        [("container", "docker"), ("WSL_DISTRO_NAME", "Ubuntu")],
+    ] {
+        let out = run(&env);
+        assert_eq!(arguments(&out), format!("build -j {desktop_jobs}"), "{env:?}");
+        assert!(out.0.contains(&expected_desktop), "{env:?}: {}", out.0);
+    }
+}
+
+/// What the wrapper gives each unit cargo compiles: one front-end thread
+/// for build scripts and small crates, the mode's for every other unit.
+/// `FORGE_THREADS` is for every unit, and a unit's own `-Zthreads` stands.
+#[test]
+fn build_scripts_and_small_crates_get_one_frontend_thread() {
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let max = cores.min(4);
+    // A build script, a small dependency, a large one, a small crate of the
+    // workspace, and one with its own number of threads.
+    let units = [
+        ("script", "", "--crate-name build_script_build large/build.rs --crate-type bin --emit=dep-info,link"),
+        ("small", "", "--crate-name small small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("large", "", "--crate-name large large/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("p", "CARGO_PRIMARY_PACKAGE=1", "--crate-name p src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
+        ("own", "", "--crate-name own small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow -Zthreads=3"),
+    ];
+    let sources = "mkdir -p src small/src large/src && : > src/lib.rs && : > small/src/lib.rs && head -c 200000 /dev/zero > large/src/lib.rs";
+    let cargo: Vec<String> = units
+        .iter()
+        .map(|(name, env, args)| format!("{env} \"$RUSTC_WRAPPER\" \"$RUSTC\" {args} --out-dir \"$PWD/target\" | sed 's/^/{name}: /'"))
+        .collect();
+    let f = Fixture::new("adaptive-threads", &format!("{sources}\n{}", cargo.join("\n")), "echo \"$@\"");
+    let nightly = "rustc 1.90.0-nightly (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0-nightly\\n";
+    script(&f.0.join("rustc"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '{nightly}'; exit 0; fi\necho \"$@\"\n"));
+    let threads = |env: &[(&str, &str)]| {
+        let (stdout, out) = f.run(&["build", "--llvm", "--no-store"], env);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        units.map(|(name, _, _)| {
+            let line = stdout.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap_or_else(|| panic!("{name}: {stdout}"));
+            let flags: Vec<&str> = line.split_whitespace().filter(|a| a.starts_with("-Zthreads=")).collect();
+            assert!(flags.len() <= 1, "{line}");
+            (name, flags.first().map(|f| f["-Zthreads=".len()..].to_string()))
+        })
+    };
+    let n = (max > 1).then(|| max.to_string());
+    let three = Some("3".to_string());
+    assert_eq!(
+        threads(&[("FORGE_POWER", "max")]),
+        [("script", None), ("small", None), ("large", n), ("p", None), ("own", three.clone())]
+    );
+    // The user's number, for every unit.
+    let two = Some("2".to_string());
+    assert_eq!(
+        threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "2")]),
+        [("script", two.clone()), ("small", two.clone()), ("large", two.clone()), ("p", two), ("own", three.clone())]
+    );
+    // One thread for every unit: none says so.
+    let none: [(&str, Option<String>); 5] = [("script", None), ("small", None), ("large", None), ("p", None), ("own", three)];
+    assert_eq!(threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "1")]), none);
+    assert_eq!(threads(&[("FORGE_POWER", "eco")]), none);
 }
 
 #[test]
@@ -418,6 +543,82 @@ fn cargo_s_own_configuration_says_how_many_jobs() {
     check(&["build"], &[("CARGO_BUILD_JOBS", "5")], 5);
     write("project/.cargo/config.toml", "include = [{ path = \"included.toml\" }]\n[build]\njobs = 2\n");
     check(&["build"], &[], 2);
+}
+
+#[test]
+fn warns_when_overriding_build_rustc_wrapper_from_cargo_config() {
+    let f = Fixture::new("wrapper-note", SAY, "");
+    fs::create_dir(f.0.join("project/.cargo")).unwrap();
+    fs::write(f.0.join("project/.cargo/config.toml"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
+    let default_store = f.0.join("home/store");
+    let default_native = std::path::absolute(f.0.join("home/native-cache")).unwrap();
+
+    // Fixture sets FORGE_NATIVE_CACHE=0: note lists only the active store path.
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "replacing build.rustc-wrapper=sccache for this build (first build populates {})",
+            default_store.display()
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("native-cache"), "{err}");
+
+    // With built-in native cache enabled, note includes both configured paths.
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_NATIVE_CACHE", "1")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "replacing build.rustc-wrapper=sccache for this build (first build populates {} and {})",
+            default_store.display(),
+            default_native.display(),
+        )),
+        "{err}"
+    );
+
+    // FORGE_STORE overrides the store path shown in the note.
+    let custom_store = f.0.join("custom-store");
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_STORE", custom_store.to_str().unwrap())]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "replacing build.rustc-wrapper=sccache for this build (first build populates {})",
+            custom_store.display()
+        )),
+        "{err}"
+    );
+
+    // --no-store omits the store population hint.
+    let (_, out) = f.run(&["build", "--no-store"], &[("FORGE_POWER", "max")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("replacing build.rustc-wrapper=sccache for this build"), "{err}");
+    assert!(!err.contains("populates"), "{err}");
+
+    // Quiet mode suppresses the note and skips `cargo config get` for build.rustc-wrapper.
+    let log = f.0.join("config-calls");
+    let spy = format!(
+        "if [ \"$1\" = config ] || [ \"$3\" = config ]; then echo \"$@\" >> \"{}\"; exit 1; fi\n{SAY}",
+        log.display()
+    );
+    script(
+        &f.0.join("cargo"),
+        &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then echo 'cargo 1.90.0'; exit 0; fi\n{spy}\n"),
+    );
+    let (_, out) = f.run(&["build", "-q", "-j", "2", "--config", "build.rustc-wrapper=\"sccache\""], &[("FORGE_POWER", "max")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("replacing "));
+    assert!(!fs::read_to_string(&log).unwrap_or_default().contains("build.rustc-wrapper"));
+
+    // Explicit RUSTC_WRAPPER="" disables config's wrapper, so no override note is printed.
+    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("RUSTC_WRAPPER", "")]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("replacing "), "{err}");
 }
 
 /// With real tools: the number of front-end threads is in a unit's key in

@@ -27,6 +27,37 @@ pub enum Loc {
     /// recomputes the value (e.g. re-materializes a constant). Only ever a
     /// move source.
     Remat(u32),
+    /// A spilled 1-input rematerializable value (vreg number, e.g. `AddImm` /
+    /// `Lea`), recomputed from its base register (`Some(r)` = physical
+    /// register `r`, `None` = [`Loc::Scratch`]). Only ever a move source.
+    RematBase(u32, Option<PReg>),
+}
+
+impl Loc {
+    /// The physical register read by this source location, if any.
+    #[inline]
+    pub fn read_reg(self) -> Option<PReg> {
+        match self {
+            Loc::Reg(r) | Loc::RematBase(_, Some(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Whether this location reads or writes [`Loc::Scratch`].
+    #[inline]
+    pub fn uses_scratch(self) -> bool {
+        matches!(self, Loc::Scratch | Loc::RematBase(_, None))
+    }
+
+    #[inline]
+    fn reads(self, loc: Loc) -> bool {
+        self == loc
+            || match (self, loc) {
+                (Loc::RematBase(_, Some(r)), Loc::Reg(d)) => r == d,
+                (Loc::RematBase(_, None), Loc::Scratch) => true,
+                _ => false,
+            }
+    }
 }
 
 /// Sequentializes the parallel move `moves` (`(src, dst, tag)` triples with
@@ -75,7 +106,7 @@ fn sequence<T: Copy + std::fmt::Debug>(
         let mut i = 0;
         while i < work.len() {
             let d = work[i].1;
-            if !work.iter().any(|m| m.0 == d) {
+            if !work.iter().any(|m| m.0.reads(d)) {
                 out.push(work.swap_remove(i));
                 progressed = true;
             } else {
@@ -105,11 +136,15 @@ fn sequence<T: Copy + std::fmt::Debug>(
         // (with the tag of the value it holds, i.e. of a move reading it)
         // and redirect its readers.
         let d = work[0].1;
-        let tag = work.iter().find(|m| m.0 == d).map_or(work[0].2, |m| m.2);
+        let tag = work.iter().find(|m| m.0.reads(d)).map_or(work[0].2, |m| m.2);
         out.push((d, Loc::Scratch, tag));
         for m in work.iter_mut() {
             if m.0 == d {
                 m.0 = Loc::Scratch;
+            } else if let (Loc::RematBase(v, Some(r)), Loc::Reg(dr)) = (m.0, d)
+                && r == dr
+            {
+                m.0 = Loc::RematBase(v, None);
             }
         }
     }
@@ -130,6 +165,7 @@ mod tests {
             Loc::Stack(s) => 100 + s as usize,
             Loc::Scratch => 999,
             Loc::Remat(v) => 500 + v as usize,
+            Loc::RematBase(_, _) => unreachable!("RematBase tested separately"),
         };
         let mut st: Vec<i64> = (0..1000).map(|i| i as i64).collect();
         let init = st.clone();
@@ -193,5 +229,57 @@ mod tests {
         assert_eq!(out[1], (r(0), r(2), false));
         assert_eq!(out.len(), 5);
         assert!(out[2..].iter().any(|&(_, d, tag)| d == Loc::Scratch && tag));
+    }
+
+    #[test]
+    fn remat_base_respects_read_dependencies_and_cycles() {
+        assert_eq!(std::mem::size_of::<Loc>(), 8);
+        let r = |n| Loc::Reg(PReg(n));
+        let sim = |moves: &[(Loc, Loc, ())], addends: &[i64]| {
+            let mut work = Vec::new();
+            let mut out = Vec::new();
+            sequentialize_with_fanout(moves, &mut work, &mut out);
+            let mut regs = [0i64; 16];
+            for (i, reg) in regs.iter_mut().enumerate() {
+                *reg = 100 + i as i64;
+            }
+            let init = regs;
+            let mut scratch = -1i64;
+            for &(s, d, _) in &out {
+                let val = match s {
+                    Loc::Reg(p) => regs[p.0 as usize],
+                    Loc::Scratch => scratch,
+                    Loc::RematBase(v, Some(p)) => regs[p.0 as usize] + addends[v as usize],
+                    Loc::RematBase(v, None) => scratch + addends[v as usize],
+                    _ => unreachable!(),
+                };
+                match d {
+                    Loc::Reg(p) => regs[p.0 as usize] = val,
+                    Loc::Scratch => scratch = val,
+                    _ => unreachable!(),
+                }
+            }
+            for &(s, d, _) in moves {
+                let want = match s {
+                    Loc::Reg(p) => init[p.0 as usize],
+                    Loc::RematBase(v, Some(p)) => init[p.0 as usize] + addends[v as usize],
+                    _ => unreachable!(),
+                };
+                let Loc::Reg(p) = d else { unreachable!() };
+                assert_eq!(regs[p.0 as usize], want, "{moves:?} -> {out:?}");
+            }
+        };
+        // Non-cyclic: r1 is overwritten while r4 reads r1 via RematBase.
+        sim(&[(r(3), r(1), ()), (Loc::RematBase(0, Some(PReg(1))), r(4), ())], &[16]);
+        // Cycle: r1 <- r2 + 16, r2 <- r1 + 32.
+        sim(
+            &[
+                (Loc::RematBase(0, Some(PReg(2))), r(1), ()),
+                (Loc::RematBase(1, Some(PReg(1))), r(2), ()),
+            ],
+            &[16, 32],
+        );
+        // Mixed cycle: r1 <- r2 + 8, r2 <- r1.
+        sim(&[(Loc::RematBase(0, Some(PReg(2))), r(1), ()), (r(1), r(2), ())], &[8]);
     }
 }

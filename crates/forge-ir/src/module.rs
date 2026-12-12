@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 use crate::entity::*;
 use crate::function::Function;
 use crate::types::*;
+use crate::wasm_features::WasmFeatures;
 
 /// Compact open-addressed string -> index map backed by the names already
 /// stored in `ModuleDecls::{funcs, datas}`, avoiding duplicate `String` clones.
@@ -230,6 +231,9 @@ pub enum InlineHint {
     Never,
 }
 
+/// Number of leading parameters tracked by [`FuncDecl::nocapture`] bitmasks.
+pub const NOCAPTURE_MAX_ARGS: usize = 30;
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FuncDecl {
     pub name: String,
@@ -244,9 +248,99 @@ pub struct FuncDecl {
     /// Drop glue (`drop_in_place::<T>`): it destroys the value its
     /// argument points to, and is called wherever such a value dies.
     pub drop_glue: bool,
+    /// Bitmask of parameters (`0..NOCAPTURE_MAX_ARGS`) proven not to capture their pointer
+    /// argument (populated by `forge-opt::fnattr` alongside ABI `nocapture`).
+    #[serde(skip)]
+    pub nocapture: u32,
     /// Explicit host import, independent of the linker symbol name.
     #[serde(skip)]
     pub wasm_import: Option<Box<WasmImport>>,
+    /// Per-function target features enabled beyond the compilation baseline
+    /// (`#[target_feature(enable = "...")]`), sorted and deduplicated.
+    /// A callee may be inlined into a caller only when every feature required
+    /// by the callee is also enabled on the caller.
+    #[serde(skip)]
+    pub target_features: Option<Box<TargetFeatures>>,
+    /// Explicit minimum function code alignment in bytes (`#[align(N)]`), or
+    /// `0` when unspecified (use the backend default).
+    #[serde(default)]
+    pub align: u32,
+}
+
+impl FuncDecl {
+    /// Target features required by this function beyond the baseline.
+    #[inline]
+    pub fn target_features(&self) -> &[String] {
+        self.target_features.as_deref().map_or(&[], TargetFeatures::as_slice)
+    }
+
+    /// True when every target feature required by `self` (as a callee) is also
+    /// enabled on `caller`, allowing `self` to be inlined into `caller`.
+    #[inline]
+    pub fn target_features_compatible_with(&self, caller: &FuncDecl) -> bool {
+        match (&self.target_features, &caller.target_features) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(callee), Some(caller)) => callee.is_subset_of(caller),
+        }
+    }
+}
+
+/// Sorted, deduplicated set of per-function target features enabled beyond the
+/// module baseline (e.g. from `#[target_feature(enable = "...")]`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TargetFeatures(Box<[String]>);
+
+impl TargetFeatures {
+    /// True for valid ASCII target-feature names (alphanumeric, `_`, `-`, `.`, `+`).
+    #[inline]
+    pub fn is_valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+    }
+
+    /// Builds a canonical (sorted, deduplicated) feature set. Returns `None` if
+    /// no non-empty features remain.
+    pub fn new(mut features: Vec<String>) -> Option<Box<Self>> {
+        features.retain(|f| !f.is_empty());
+        if features.is_empty() {
+            return None;
+        }
+        features.sort_unstable();
+        features.dedup();
+        Some(Box::new(Self(features.into_boxed_slice())))
+    }
+
+    pub(crate) fn from_sorted_unique(features: Vec<String>) -> Box<Self> {
+        debug_assert!(!features.is_empty());
+        debug_assert!(features.windows(2).all(|w| w[0] < w[1]));
+        Box::new(Self(features.into_boxed_slice()))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    /// True if every feature in `self` is also present in `other`.
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        if self.0.len() > other.0.len() {
+            return false;
+        }
+        let mut j = 0;
+        for f in &self.0 {
+            while j < other.0.len() && other.0[j].as_str() < f.as_str() {
+                j += 1;
+            }
+            if j == other.0.len() || other.0[j].as_str() != f.as_str() {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,6 +411,39 @@ pub struct DataDecl {
     #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
+    /// Keep this definition in the object file and ask the linker to retain it
+    /// (`#[used(linker)]` / ELF `SHF_GNU_RETAIN`).
+    #[serde(skip)]
+    pub used: bool,
+    /// Keep this definition through IR optimization into the object file, while
+    /// allowing the linker to garbage-collect it (`#[used(compiler)]`).
+    #[serde(skip)]
+    pub compiler_used: bool,
+    /// Object section from `#[link_section]`, in the target's own syntax.
+    #[serde(skip)]
+    pub section: Option<String>,
+}
+
+/// An alternate symbol name pointing to the same storage as `target` (used for
+/// externally implementable statics, where the foreign symbol must share the
+/// exact address of the implementing static).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DataAlias {
+    pub name: String,
+    pub target: DataId,
+    pub linkage: Linkage,
+}
+
+impl DataDecl {
+    /// Does something outside the IR use this object (an exported symbol, a
+    /// loader table, a section a linker or runtime walks)?
+    pub fn is_root(&self) -> bool {
+        self.linkage != Linkage::Local
+            || self.used
+            || self.compiler_used
+            || self.kind.is_macho_initializer()
+            || self.section.is_some()
+    }
 }
 
 /// Source-level debug information of a module: what the object writer
@@ -347,8 +474,10 @@ pub struct DebugFunc {
 
 /// A source location in 64 bits: file index (28 bits: a whole program has
 /// the files of all its crates), line (24 bits) and column (12 bits, in
-/// bytes; 0: unknown, as is a column too large for the field). Lines and
-/// columns are 1-based; 0 is "no location".
+/// bytes). Lines and columns are 1-based; zero means no location. An
+/// oversized file index makes the whole location unknown, an oversized
+/// line saturates at the largest 24-bit value, and an oversized column
+/// becomes unknown.
 #[inline]
 pub fn pack_loc(file: u32, line: u32, col: u32) -> u64 {
     if file >= 1 << FILE_BITS {
@@ -383,6 +512,9 @@ pub fn unpack_loc(loc: u64) -> (u32, u32, u32) {
 pub struct ModuleDecls {
     pub funcs: Vec<FuncDecl>,
     pub datas: Vec<DataDecl>,
+    /// Alternate symbols aliasing an existing data definition.
+    #[serde(skip)]
+    pub data_aliases: Vec<DataAlias>,
     /// Panics unwind (`panic=unwind`): a call may leave its caller through
     /// an unwind edge ([`InstData::Invoke`](crate::InstData::Invoke)) or,
     /// without one, straight out of the function, unless the callee is
@@ -396,6 +528,13 @@ pub struct ModuleDecls {
     /// `unreachable`): a `switch` whose default only is that trap need not
     /// test for it. When false (the default) the trap is reached.
     pub unreachable_traps: bool,
+    /// Floating-point `fadd` and `fmul` may commute their operands even when
+    /// both could be NaN (Rust RFC 3514 leaves arithmetic NaN sign and
+    /// payload unspecified). When false (the default), strict IEEE-754
+    /// destination-NaN ordering is preserved unless an operand is known
+    /// non-NaN.
+    #[serde(skip)]
+    pub commute_float_nans: bool,
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
@@ -412,11 +551,21 @@ pub struct ModuleDecls {
     /// Whether pointers in this module are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
     #[serde(skip)]
     pub ptr_32: bool,
-    /// wasm32: the module may use SIMD128 beyond what its source asked for
-    /// (the vectorizers run). Set when `simd128` is an enabled target
-    /// feature, so it agrees with `cfg(target_feature = "simd128")`.
+    /// wasm32: the optional WebAssembly features the module may use, the
+    /// enabled target features among [`WasmFeatures::ALL`]. They agree with
+    /// `cfg(target_feature)`. See [`ModuleDecls::wasm_simd`] for
+    /// [`WasmFeatures::SIMD128`].
     #[serde(skip)]
-    pub wasm_simd: bool,
+    pub wasm_features: WasmFeatures,
+    /// Enables x86-64-specific cost decisions in the optimizer.
+    #[serde(skip)]
+    pub x86_64: bool,
+    /// Unwinding goes through MSVC C++ EH funclets (`*-windows-msvc`): the
+    /// backend runs handler and cleanup code as separate funclets
+    /// (`forge_codegen::wineh`), and the optimizer keeps to the shapes they
+    /// can express.
+    #[serde(skip)]
+    pub msvc_eh: bool,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]
@@ -432,6 +581,16 @@ impl ModuleDecls {
     #[inline]
     pub fn ptr_ty(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }
+    }
+
+    /// wasm32: the module may use SIMD128 beyond what its source asked for
+    /// (the vectorizers run). True when `simd128` is an enabled target
+    /// feature ([`WasmFeatures::SIMD128`] of
+    /// [`wasm_features`](Self::wasm_features)), so it agrees with
+    /// `cfg(target_feature = "simd128")`.
+    #[inline]
+    pub fn wasm_simd(&self) -> bool {
+        self.wasm_features.contains(WasmFeatures::SIMD128)
     }
 
     #[inline]
@@ -472,7 +631,10 @@ impl ModuleDecls {
             noreturn: false,
             nounwind: false,
             drop_glue: false,
+            nocapture: 0,
             wasm_import: None,
+            target_features: None,
+            align: 0,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);
         id
@@ -497,9 +659,25 @@ impl ModuleDecls {
             align: 1,
             bytes: Vec::new(),
             relocs: Vec::new(),
+            used: false,
+            compiler_used: false,
+            section: None,
         });
         self.data_names.insert_unique_with_hash(hash, id.0);
         id
+    }
+
+    /// Adds a symbol alias targeting `target`, or upgrades an existing alias
+    /// with the same name when `linkage` has higher linker precedence.
+    pub fn add_data_alias(&mut self, name: &str, target: DataId, linkage: Linkage) {
+        if let Some(existing) = self.data_aliases.iter_mut().find(|a| a.name == name) {
+            if linkage.supersedes(existing.linkage) {
+                existing.target = target;
+                existing.linkage = linkage;
+            }
+            return;
+        }
+        self.data_aliases.push(DataAlias { name: name.to_string(), target, linkage });
     }
 
     /// Defines (or redefines) the contents of a data object.
@@ -762,8 +940,14 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
 pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let mut out = Module::new();
     out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
-    // The first module's (the crate being compiled, for the link step).
-    out.decls.wasm_simd = mods.first().is_some_and(|m| m.decls.wasm_simd);
+    // The union: code that needs a feature keeps it wherever it ends up.
+    // An `atomics` module in particular reaches its thread-locals through
+    // `__tls_base` and its atomic operations must stay atomic, so the
+    // merged module must not lose the feature to the order of its inputs.
+    out.decls.wasm_features = mods.iter().fold(WasmFeatures::empty(), |all, m| all | m.decls.wasm_features);
+    // Conservative AND: only allow commuting NaN payloads when every input
+    // module opts in, so a strict module cannot lose NaN operand ordering.
+    out.decls.commute_float_nans = !mods.is_empty() && mods.iter().all(|m| m.decls.commute_float_nans);
     if mods.iter().any(|m| {
         m.decls.ptr_32 != out.decls.ptr_32
             || m.bodies.iter().flatten().any(|body| body.ptr_32 != out.decls.ptr_32)
@@ -811,8 +995,24 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 Some(e) => {
                     let ed = &out.decls.funcs[e.index()];
                     let (el, edef) = (ed.linkage, out.bodies.get(e.index()).is_some_and(|b| b.is_some()));
-                    if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) && defined && edef {
-                        home[e.index()] = HOME_SHARED;
+                    if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) {
+                        // Copies of one instance: one symbol, so every reference
+                        // stays together. The first body stays; a copy that only
+                        // declared the symbol takes the other copy's only body
+                        // instead of being renamed apart from it.
+                        if defined && edef {
+                            home[e.index()] = HOME_SHARED;
+                        } else if defined {
+                            let ed = &mut out.decls.funcs[e.index()];
+                            let mut replacement = d;
+                            replacement.noreturn |= ed.noreturn;
+                            replacement.nounwind |= ed.nounwind;
+                            replacement.cold |= ed.cold;
+                            replacement.drop_glue |= ed.drop_glue;
+                            replacement.align = replacement.align.max(ed.align);
+                            *ed = replacement;
+                            keep[i] = true;
+                        }
                         e
                     } else if d.linkage == Linkage::Local {
                         let name = fresh_name(
@@ -850,31 +1050,69 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
                         ed.drop_glue |= d.drop_glue;
-                        if !ed.linkage.is_definition() && let Some(import) = d.wasm_import {
-                            if ed.wasm_import.as_ref().is_some_and(|old| *old != import) {
-                                return Err(format!("conflicting Wasm host imports for `{}`", ed.name));
+                        ed.align = ed.align.max(d.align);
+                        if !ed.linkage.is_definition() {
+                            if ed.target_features.is_none() {
+                                ed.target_features = d.target_features;
                             }
-                            ed.wasm_import = Some(import);
+                            if let Some(import) = d.wasm_import {
+                                if ed.wasm_import.as_ref().is_some_and(|old| *old != import) {
+                                    return Err(format!("conflicting Wasm host imports for `{}`", ed.name));
+                                }
+                                ed.wasm_import = Some(import);
+                            }
                         }
                         e
                     } else if d.linkage.supersedes(el) {
                         let ed = &mut out.decls.funcs[e.index()];
-                        let mut replacement = d;
                         if !el.is_definition() {
+                            let mut replacement = d;
                             replacement.noreturn |= ed.noreturn;
                             replacement.nounwind |= ed.nounwind;
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
-                        } else if let Some(debug) = out.decls.debug.as_deref_mut() {
-                            // The debug entry must describe the prevailing body.
-                            debug.funcs.retain(|df| df.func != e);
+                            replacement.align = replacement.align.max(ed.align);
+                            *ed = replacement;
+                        } else if !defined && edef {
+                            // The earlier body stays: this copy is a declaration
+                            // without one (a strong reference next to a weak
+                            // definition), so only the symbol's linkage changes.
+                            // The signature, target features and other attributes
+                            // describe the kept body, and the inliner gates on them.
+                            ed.linkage = d.linkage;
+                        } else {
+                            if defined
+                                && let Some(debug) = out.decls.debug.as_deref_mut()
+                            {
+                                // The debug entry must describe the prevailing
+                                // body: this module brings one. A
+                                // declaration-only duplicate leaves the earlier
+                                // body (and its entry) in place.
+                                debug.funcs.retain(|df| df.func != e);
+                            }
+                            *ed = d;
                         }
-                        *ed = replacement;
                         keep[i] = defined;
                         e
                     } else {
-                        // Already defined (weak duplicate): keep the first.
-                        if defined && el == d.linkage {
+                        // A duplicate definition: one body stays, the first
+                        // one - unless only this module brought a body. The
+                        // linkages need not match: a declaration of one
+                        // linkage and the body under another name one symbol.
+                        if defined && !edef {
+                            let ed = &mut out.decls.funcs[e.index()];
+                            let mut replacement = d;
+                            replacement.noreturn |= ed.noreturn;
+                            replacement.nounwind |= ed.nounwind;
+                            replacement.cold |= ed.cold;
+                            replacement.drop_glue |= ed.drop_glue;
+                            replacement.align = replacement.align.max(ed.align);
+                            if el.supersedes(replacement.linkage) {
+                                replacement.linkage = el;
+                            }
+                            *ed = replacement;
+                            keep[i] = true;
+                        } else if defined && el == d.linkage {
                             home[e.index()] = HOME_SHARED;
                         }
                         e
@@ -926,10 +1164,13 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         out.decls.rename_data(e, n);
                         out.decls.push_data_unique_hash(d, hash)
                     } else {
+                        let ed = &mut out.decls.datas[e.index()];
+                        ed.used |= d.used;
+                        ed.compiler_used |= d.compiler_used;
                         if d.linkage.supersedes(el) {
-                            let ed = &mut out.decls.datas[e.index()];
                             ed.linkage = d.linkage;
                             ed.kind = d.kind;
+                            ed.section = d.section.take();
                         } else {
                             keep = false;
                         }
@@ -953,6 +1194,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 for r in &mut relocs { r.target = map_sym(r.target); }
             }
             out.decls.define_data(id, align, bytes, relocs);
+        }
+        for a in decls.data_aliases {
+            out.decls.add_data_alias(&a.name, dmap[a.target.index()], a.linkage);
         }
         if out.bodies.len() < out.decls.funcs.len() {
             out.bodies.resize_with(out.decls.funcs.len(), || None);
@@ -1046,7 +1290,11 @@ fn merged_file(od: &mut DebugInfo, files: &mut FxHashMap<String, u32>, file_map:
     if *slot == u32::MAX {
         let name = &d.files[file as usize];
         // A name relative to another directory than the result's.
-        let full = if name.starts_with('/') || d.comp_dir == od.comp_dir { name.clone() } else { format!("{}/{name}", d.comp_dir) };
+        let full = if d.comp_dir == od.comp_dir || name.starts_with('/') || std::path::Path::new(name).is_absolute() {
+            name.clone()
+        } else {
+            format!("{}/{name}", d.comp_dir)
+        };
         *slot = *files.entry(full).or_insert_with_key(|full| {
             od.files.push(full.clone());
             od.files.len() as u32 - 1
@@ -1088,6 +1336,13 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
         }
         m.decls.push_data_unique(d);
     }
+    m.decls.data_aliases.retain_mut(|a| {
+        if dead.contains(a.target.index()) {
+            return false;
+        }
+        a.target = dmap[a.target.index()];
+        true
+    });
     let last = next.saturating_sub(1);
     for body in m.bodies.iter_mut().flatten() {
         for inst in body.insts.iter_mut() {
@@ -1106,7 +1361,17 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
 /// literals, vtables. Their address identifies nothing, so two with the same
 /// contents can be one object.
 fn is_anon_const(d: &DataDecl) -> bool {
-    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.name.starts_with("__forge_alloc.")
+    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.section.is_none() && d.name.starts_with("__forge_alloc.")
+}
+
+/// True for a named, non-interposable immutable static defined in this module
+/// that an anonymous read-only constant with identical contents can redirect to
+/// (matching LLVM's `ConstantMerge` at `-O`).
+fn is_merge_target_static(d: &DataDecl) -> bool {
+    !is_anon_const(d)
+        && matches!(d.linkage, Linkage::Local | Linkage::Hidden)
+        && d.kind == DataKind::ReadOnly
+        && d.section.is_none()
 }
 
 /// Merges anonymous read-only constants with identical contents (bytes,
@@ -1120,18 +1385,41 @@ fn is_anon_const(d: &DataDecl) -> bool {
 /// Besides the size, each pointer in such a table is a rebase the dynamic
 /// loader applies at startup, on a page it has to copy.
 pub fn merge_identical_consts(m: &mut Module) -> usize {
+    merge_identical_consts_inner(m, false)
+}
+
+/// Like [`merge_identical_consts`], and also redirects anonymous read-only
+/// constants to matching non-interposable immutable statics defined in the
+/// module. Named statics themselves are never removed.
+pub fn merge_identical_consts_with_statics(m: &mut Module) -> usize {
+    merge_identical_consts_inner(m, true)
+}
+
+fn merge_identical_consts_inner(m: &mut Module, merge_into_statics: bool) -> usize {
     let n = m.decls.datas.len();
-    // `rep[i]`: the object `i` is merged into (itself when it stays); always
-    // an earlier object.
+    // `rep[i]`: the object `i` is merged into (itself when it stays).
     let mut rep: Vec<u32> = (0..n as u32).collect();
     let mut removed = 0;
 
     // Split candidates into zero-reloc (deduplicated once, zero allocations)
     // and with-relocs (iterated to fixpoint via zero-alloc hash buckets).
     let mut with_relocs: Vec<usize> = Vec::new();
+    let mut static_with_relocs: Vec<usize> = Vec::new();
     {
         let datas = &m.decls.datas;
         let mut zero_seen: FxHashMap<(u32, &[u8]), u32> = FxHashMap::default();
+        if merge_into_statics {
+            for (i, d) in datas.iter().enumerate() {
+                if !is_merge_target_static(d) {
+                    continue;
+                }
+                if d.relocs.is_empty() {
+                    zero_seen.entry((d.align, &d.bytes[..])).or_insert(i as u32);
+                } else {
+                    static_with_relocs.push(i);
+                }
+            }
+        }
         for (i, d) in datas.iter().enumerate() {
             if !is_anon_const(d) {
                 continue;
@@ -1154,7 +1442,7 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
 
     if !with_relocs.is_empty() {
         let mut by_hash: FxHashMap<u64, SmallVec<[u32; 1]>> =
-            FxHashMap::with_capacity_and_hasher(with_relocs.len(), Default::default());
+            FxHashMap::with_capacity_and_hasher(with_relocs.len() + static_with_relocs.len(), Default::default());
         let map_target = |target: Symbol, rep: &[u32]| match target {
             Symbol::Data(t) => Symbol::Data(DataId::new(rep[t.index()] as usize)),
             s => s,
@@ -1186,6 +1474,10 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
         loop {
             let mut changed = false;
             by_hash.clear();
+            for &s in &static_with_relocs {
+                let h = hash_reloc_data(&datas[s], &rep);
+                by_hash.entry(h).or_default().push(s as u32);
+            }
             for &i in &with_relocs {
                 if rep[i] != i as u32 {
                     continue;
@@ -1215,15 +1507,30 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
     if removed == 0 {
         return 0;
     }
-    // Compact the table and renumber the references.
-    let mut dmap: Vec<DataId> = Vec::with_capacity(n);
+    // `used` is not part of the identity: if any copy is a root, the
+    // representative that remains must be one too.
+    for i in 0..n {
+        let root = rep[i] as usize;
+        if root != i {
+            let used = m.decls.datas[i].used;
+            let compiler_used = m.decls.datas[i].compiler_used;
+            m.decls.datas[root].used |= used;
+            m.decls.datas[root].compiler_used |= compiler_used;
+        }
+    }
+    // Compact the table and renumber the references (two passes so a constant
+    // can redirect to a named static declared later in `datas`).
+    let mut dmap: Vec<DataId> = vec![DataId::new(0); n];
     let mut next = 0;
     for i in 0..n {
         if rep[i] == i as u32 {
-            dmap.push(DataId::new(next));
+            dmap[i] = DataId::new(next);
             next += 1;
-        } else {
-            dmap.push(dmap[rep[i] as usize]);
+        }
+    }
+    for i in 0..n {
+        if rep[i] != i as u32 {
+            dmap[i] = dmap[rep[i] as usize];
         }
     }
     let old = std::mem::take(&mut m.decls.datas);
@@ -1240,6 +1547,9 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
             }
         }
         m.decls.push_data_unique(d);
+    }
+    for a in &mut m.decls.data_aliases {
+        a.target = dmap[a.target.index()];
     }
     let rewrite_body = |body: &mut Function| {
         for inst in body.insts.iter_mut() {

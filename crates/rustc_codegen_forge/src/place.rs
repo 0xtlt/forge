@@ -11,6 +11,7 @@ use rustc_middle::ty::layout::TyAndLayout;
 #[allow(unused_imports)]
 use rustc_index::Idx;
 use rustc_middle::ty::{self, Ty};
+use rustc_target::spec::Arch;
 
 use crate::base::FunctionCx;
 
@@ -197,7 +198,7 @@ impl<'tcx> CValue<'tcx> {
                         fx.mark_nonnull(v, s)
                     }
                     BackendRepr::SimdVector { .. } => {
-                        let ty = crate::simd::simd_abi_type(fx.tcx, layout);
+                        let ty = crate::simd::simd_copy_type(fx.tcx, layout);
                         ptr.load(fx, ty, MemFlags::default())
                     }
                     _ => bug(format_args!("load_scalar on non-scalar layout {:?}", layout.ty)),
@@ -298,7 +299,7 @@ impl<'tcx> CPlace<'tcx> {
         if layout.size.bytes() == 0 {
             return CPlace { inner: CPlaceInner::Addr(Pointer::dangling(crate::layout_align(layout)), None), layout };
         }
-        if layout.size.bytes() >= u32::MAX as u64 - 64 {
+        if layout.size.bytes() > u32::MAX as u64 {
             fx.tcx.dcx().fatal(format!("values of type {} are too big to store on the stack", layout.ty));
         }
         let ptr = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);
@@ -385,28 +386,46 @@ impl<'tcx> CPlace<'tcx> {
         }
         match self.inner {
             CPlaceInner::Var(var) => {
+                let ty = fx.bcx.var_type(var);
+                let dl = &fx.tcx.data_layout;
                 let data = match (from.0, from.1.backend_repr) {
-                    (CValueInner::Scalar(v), _) => v,
-                    (_, BackendRepr::Scalar(_)) => from.load_scalar(fx),
+                    (CValueInner::Scalar(v), _) if fx.bcx.ty(v).bits() == ty.bits() => v,
+                    (_, BackendRepr::Scalar(s)) if s.size(dl).bits() as u32 == ty.bits() => from.load_scalar(fx),
                     _ => {
                         let (ptr, _) = from.force_stack(fx);
                         CValue::by_ref(ptr, dst_layout).load_scalar(fx)
                     }
                 };
-                let ty = fx.bcx.var_type(var);
                 let data = fx.bitcast_to(data, ty);
                 fx.bcx.def_var(var, data);
             }
             CPlaceInner::VarPair(va, vb) => {
+                let (ta, tb) = (fx.bcx.var_type(va), fx.bcx.var_type(vb));
+                let dl = &fx.tcx.data_layout;
+                let dst_b_off = match dst_layout.backend_repr {
+                    BackendRepr::ScalarPair { b_offset, .. } => Some(b_offset),
+                    _ => None,
+                };
                 let (a, b) = match (from.0, from.1.backend_repr) {
-                    (CValueInner::ScalarPair(a, b), _) => (a, b),
-                    (_, BackendRepr::ScalarPair { .. }) => from.load_scalar_pair(fx),
+                    (CValueInner::ScalarPair(a, b), BackendRepr::ScalarPair { b_offset, .. })
+                        if Some(b_offset) == dst_b_off
+                            && fx.bcx.ty(a).bits() == ta.bits()
+                            && fx.bcx.ty(b).bits() == tb.bits() =>
+                    {
+                        (a, b)
+                    }
+                    (_, BackendRepr::ScalarPair { a, b, b_offset })
+                        if Some(b_offset) == dst_b_off
+                            && a.size(dl).bits() as u32 == ta.bits()
+                            && b.size(dl).bits() as u32 == tb.bits() =>
+                    {
+                        from.load_scalar_pair(fx)
+                    }
                     _ => {
                         let (ptr, _) = from.force_stack(fx);
                         CValue::by_ref(ptr, dst_layout).load_scalar_pair(fx)
                     }
                 };
-                let (ta, tb) = (fx.bcx.var_type(va), fx.bcx.var_type(vb));
                 let a = fx.bitcast_to(a, ta);
                 let b = fx.bitcast_to(b, tb);
                 fx.bcx.def_var(va, a);
@@ -437,10 +456,23 @@ impl<'tcx> CPlace<'tcx> {
                                 to_ptr.store(fx, v, MemFlags::default());
                                 return;
                             }
-                            // SIMD vectors move as one register (`v128` / `f64`) so their
+                            // SIMD vectors move as one register (`v128` / `v256` / `f64` / `i32` / `i16` / `i8`) so their
                             // stack slots see uniform accesses and SROA can promote them.
-                            BackendRepr::SimdVector { .. } if matches!(dst_layout.size.bytes(), 8 | 16) => {
+                            // On `wasm32` without `simd128`, 16-byte vectors fall through to
+                            // scalar `emit_memcpy` so no `v128` (`0xfd`) instructions are emitted.
+                            // On x86-64 without AVX (or with `FORGE_NO_V256=1`), 32-byte vectors
+                            // fall through to `emit_memcpy` so no `v256` instructions are emitted;
+                            // 64-byte ones likewise without AVX512F (or with `FORGE_NO_V512=1`).
+                            BackendRepr::SimdVector { .. } if simd_vector_copy_ok(fx, dst_layout.size.bytes()) => {
                                 let v = from.load_scalar(fx);
+                                to_ptr.store(fx, v, MemFlags::default());
+                                return;
+                            }
+                            _ if matches!(dst_layout.backend_repr, BackendRepr::SimdVector { .. })
+                                && simd_vector_copy_ok(fx, dst_layout.size.bytes()) =>
+                            {
+                                let ty = crate::simd::simd_copy_type(fx.tcx, dst_layout);
+                                let v = from_ptr.load(fx, ty, MemFlags::default());
                                 to_ptr.store(fx, v, MemFlags::default());
                                 return;
                             }
@@ -564,7 +596,9 @@ pub(crate) fn codegen_field<'tcx>(
 ) -> (Pointer, TyAndLayout<'tcx>) {
     let field_offset = layout.fields.offset(field.index());
     let field_layout = layout.field(&*fx, field.index());
-    if field_layout.is_sized() || matches!(field_layout.ty.kind(), ty::Slice(..) | ty::Str) {
+    // An alignment known here, or offset 0, which any alignment leaves alone
+    // (the field of a newtype of an extern type, whose alignment nobody knows).
+    if field_layout.is_sized() || matches!(field_layout.ty.kind(), ty::Slice(..) | ty::Str) || field_offset.bytes() == 0 {
         return (base.offset_i64(fx, field_offset.bytes() as i64), field_layout);
     }
     // Unsized tail (dyn Trait): align the offset dynamically.
@@ -615,6 +649,75 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
                 self.bitcast_to(v, ty)
             }
             _ => v,
+        }
+    }
+}
+
+#[inline]
+fn allow_simd_vector_copy(
+    is_wasm32: bool,
+    module_wasm_simd: bool,
+    fn_has_simd128: bool,
+    fn_has_v256: bool,
+    fn_has_v512: bool,
+    size_bytes: u64,
+) -> bool {
+    match size_bytes {
+        1 | 2 | 4 | 8 => true,
+        16 => !is_wasm32 || module_wasm_simd || fn_has_simd128,
+        32 => fn_has_v256,
+        64 => fn_has_v512,
+        _ => false,
+    }
+}
+
+fn simd_vector_copy_ok(fx: &FunctionCx<'_, '_, '_>, size_bytes: u64) -> bool {
+    allow_simd_vector_copy(
+        fx.tcx.sess.target.arch == Arch::Wasm32,
+        fx.mcx.module.decls.wasm_simd(),
+        fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128"),
+        crate::simd::v256_enabled(fx),
+        crate::simd::v512_enabled(fx),
+        size_bytes,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allow_simd_vector_copy;
+
+    #[test]
+    fn simd_vector_copy_respects_wasm32_simd128() {
+        // 1-, 2-, 4-, and 8-byte SIMD vectors use scalar carriers (`i8`/`i16`/`i32`/`f64`)
+        // and are always safe on wasm32.
+        for size in [1, 2, 4, 8] {
+            assert!(allow_simd_vector_copy(true, false, false, false, false, size));
+            assert!(allow_simd_vector_copy(false, false, false, false, false, size));
+        }
+
+        // 16-byte SIMD vectors require `simd128` on wasm32 (either module-wide
+        // via `-Ctarget-feature=+simd128` or per-function via `#[target_feature]`).
+        assert!(!allow_simd_vector_copy(true, false, false, false, false, 16));
+        assert!(allow_simd_vector_copy(true, true, false, false, false, 16));
+        assert!(allow_simd_vector_copy(true, false, true, false, false, 16));
+        assert!(allow_simd_vector_copy(true, true, true, false, false, 16));
+
+        // Non-wasm32 targets always allow 16-byte single-register copies.
+        assert!(allow_simd_vector_copy(false, false, false, false, false, 16));
+
+        // 32-byte SIMD vectors require `fn_has_v256` (x86-64 with AVX enabled and V256 allowed).
+        assert!(!allow_simd_vector_copy(false, false, false, false, false, 32));
+        assert!(allow_simd_vector_copy(false, false, false, true, false, 32));
+
+        // 64-byte SIMD vectors require `fn_has_v512` (x86-64 with AVX512F enabled and V512 allowed).
+        assert!(!allow_simd_vector_copy(false, false, false, true, false, 64));
+        assert!(allow_simd_vector_copy(false, false, false, true, true, 64));
+        assert!(!allow_simd_vector_copy(false, false, false, false, true, 32));
+
+        // Other vector widths always fall back to `emit_memcpy`.
+        for size in [0, 48, 128] {
+            assert!(!allow_simd_vector_copy(false, true, true, true, true, size));
+            assert!(!allow_simd_vector_copy(true, true, true, false, false, size));
         }
     }
 }

@@ -23,6 +23,31 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     simplify_inner(f, Some(cx))
 }
 
+/// The blocks that cleanup pads (the pads of `invoke .., unwind`) reach
+/// without unwinding.
+fn cleanup_code(f: &Function) -> Vec<bool> {
+    let mut seen = vec![false; f.blocks.len()];
+    let mut stack: Vec<Block> = Vec::new();
+    for &b in &f.layout {
+        if let Some(&t) = f.blocks[b.index()].insts.last()
+            && let InstData::Invoke { unwind, catch: false, .. } = f.insts[t.index()]
+        {
+            stack.push(unwind.block);
+        }
+    }
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut seen[b.index()], true) {
+            continue;
+        }
+        let Some(&t) = f.blocks[b.index()].insts.last() else { continue };
+        match f.insts[t.index()] {
+            InstData::Invoke { normal, .. } => stack.push(normal.block),
+            _ => f.for_each_dest(t, |bc| stack.push(bc.block)),
+        }
+    }
+    seen
+}
+
 /// A cleanup that ends by resuming into a landing pad of its own function
 /// (what inlining leaves of a callee's `_Unwind_Resume` under an invoking
 /// call: `call @_Unwind_Resume(e)`, `invoke .., unwind pad`) jumps to what
@@ -34,6 +59,24 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// resuming a caught exception through the unwinder would enter the same
 /// cleanup again instead of reaching the handler in this frame.
 ///
+/// With MSVC C++ EH ([`ModuleDecls::msvc_eh`]), a cleanup does not jump
+/// into a catch handler: the cleanup runs as a funclet of its own, which
+/// ends by resuming, and the CRT then enters the handler's funclet. (The
+/// cleanups that inlining puts under a catching call are catch handlers
+/// themselves, and still jump.)
+///
+/// With WebAssembly exception handling
+/// ([`WasmFeatures::EXCEPTION_HANDLING`]) no resume under a catching call
+/// jumps to its pad. A pad is entered there by the catch clause its code
+/// asks for, and a handler may read the address of its exception: that
+/// is `catch $__cpp_exception`, which the exceptions of the embedder (a
+/// JavaScript `Error`, another tag) go past. A cleanup that continued in
+/// such a handler would be entered as it is, and they would skip what the
+/// cleanup drops. It keeps its resume instead: `catch_all_ref`, the
+/// cleanup, `throw_ref`. A cleanup still jumps into the cleanup it
+/// resumes to under a call that does not catch: neither reads the
+/// exception, both throw it again.
+///
 /// A pass of the late pipeline only (`chain_resumes`): a body is judged
 /// for inlining with its `_Unwind_Resume` calls. Without them the bodies
 /// that hold inlined cleanups look smaller and more of them are copied
@@ -44,15 +87,22 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
     }
     // (block, the exception it resumes with, the pad)
     let mut sites: SmallVec<[(Block, Value, BlockCall); 8]> = SmallVec::new();
+    let mut cleanup: Option<Vec<bool>> = None;
     for &b in &f.layout {
         let insts = f.block_insts(b);
         let n = insts.len();
         if n < 2 {
             continue;
         }
-        let InstData::Invoke { unwind, .. } = f.insts[insts[n - 1].index()] else { continue };
+        let InstData::Invoke { unwind, catch, .. } = f.insts[insts[n - 1].index()] else { continue };
         let InstData::Call { callee, args } = f.insts[insts[n - 2].index()] else { continue };
         if cx.decls.func(callee).name != "_Unwind_Resume" {
+            continue;
+        }
+        if catch && cx.decls.msvc_eh && cleanup.get_or_insert_with(|| cleanup_code(f))[b.index()] {
+            continue;
+        }
+        if catch && cx.decls.wasm_features.contains(WasmFeatures::EXCEPTION_HANDLING) {
             continue;
         }
         let &[e] = f.list(args) else { continue };
@@ -226,8 +276,9 @@ fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     if remove_trivial_params_bloom(f, &mut alias_bloom) {
         changed = true;
     }
-    if f.ptr_32 && split_packed_i64_params(f) {
+    if split_packed_i64_params(f) {
         changed = true;
+        remove_trivial_params_bloom(f, &mut alias_bloom);
     }
     // At the iteration limit the last round may have stranded blocks.
     if round_changed {
@@ -318,6 +369,58 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
     true
 }
 
+/// The largest value `v` may hold, from its definition: a mask by a
+/// constant, or a zero extension of a narrower value.
+fn max_value(f: &Function, v: Value) -> u64 {
+    let ty_mask = f.value_type(v).mask();
+    match f.value_inst_data(v) {
+        Some(&InstData::Binary { op: BinaryOp::Band, args }) => {
+            args.iter().filter_map(|&a| iconst_of(f, a)).map(|(_, c)| c as u64 & ty_mask).min().unwrap_or(ty_mask)
+        }
+        Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => f.value_type(arg).mask() & ty_mask,
+        _ => ty_mask,
+    }
+}
+
+/// Values a switch covers before its default is known to be dead.
+const MAX_COVERED: u64 = 1024;
+
+/// A switch whose cases cover every value its selector may hold never
+/// takes its default (`match len & 3 { 0 => .., 1 => .., 2 => .., 3 => .. }`
+/// keeps a panic there): the edge most cases share becomes the default,
+/// and those cases go. One compare less on the way to each arm, and the
+/// panic is unreachable.
+fn covered_default(f: &mut Function, arg: Value, table: SwitchRef) -> bool {
+    let max = max_value(f, arg);
+    let sw = &f.switches[table.index()];
+    if max >= MAX_COVERED || (sw.cases.len() as u64) <= max {
+        return false;
+    }
+    let mut seen = vec![false; max as usize + 1];
+    for &(k, _) in &sw.cases {
+        if let Some(s) = seen.get_mut(k as usize) {
+            *s = true;
+        }
+    }
+    if !seen.iter().all(|&s| s) {
+        return false;
+    }
+    // The first case of each key decides; the most shared edge wins.
+    let mut firsts: SmallVec<[(u64, BlockCall); 8]> = SmallVec::new();
+    for &(k, bc) in &sw.cases {
+        if k <= max && !firsts.iter().any(|&(o, _)| o == k) {
+            firsts.push((k, bc));
+        }
+    }
+    let count = |bc: &BlockCall| firsts.iter().filter(|(_, o)| same_args(f, o, bc)).count();
+    let Some(&(_, new_default)) = firsts.iter().max_by_key(|(k, bc)| (count(bc), *k)) else { return false };
+    firsts.retain(|(_, bc)| !same_args(f, bc, &new_default));
+    let sw = &mut f.switches[table.index()];
+    sw.cases = firsts.into_iter().collect();
+    sw.default = new_default;
+    true
+}
+
 /// Folds terminators whose outcome is known.
 pub fn fold_branches(f: &mut Function) -> bool {
     fold_branches_inner(f, None)
@@ -378,8 +481,11 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                 });
                 changed |= cases.len() != n0;
                 f.switches[table.index()].cases = cases;
+                changed |= covered_default(f, arg, table);
                 if f.switches[table.index()].cases.is_empty() {
-                    f.insts[t.index()] = InstData::Jump { dest: default };
+                    // The default may be a case's edge now.
+                    let dest = f.switches[table.index()].default;
+                    f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
                 } else {
                     changed |= small_switch(f, b, t, arg, table);
@@ -569,7 +675,11 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                             // but expose call + return so tail calls still lower.
                             if !f.slots.is_empty() && sc.npreds[d.index()] >= 3 {
                                 let ins = f.block_insts(p);
-                                if ins.len() < 2 || !f.inst(ins[ins.len() - 2]).is_call() {
+                                let mut k = ins.len() - 1;
+                                while k > 0 && matches!(*f.inst(ins[k - 1]), InstData::Unary { op: UnaryOp::NonNull, .. }) {
+                                    k -= 1;
+                                }
+                                if k == 0 || !f.inst(ins[k - 1]).is_call() {
                                     continue;
                                 }
                             }
@@ -965,9 +1075,12 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
 enum PackedHalf {
     Val(Value),
     Const(u32),
+    Trunc(Value),
+    HiOf(Value),
 }
 
-/// Matches a 64-bit integer built from two 32-bit halves (`(lo & 0xFFFF_FFFF) | (hi << 32)`).
+/// Matches a 64-bit integer built from two 32-bit halves (`(lo & 0xFFFF_FFFF) | (hi << 32)`),
+/// including partial half updates like `(x & 0xFFFF_FFFF_0000_0000) | uext(lo)`.
 fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
     let v = f.resolve(v);
     let &InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd, args: [a, b] } =
@@ -986,6 +1099,15 @@ fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
             {
                 Some(PackedHalf::Val(f.resolve(arg)))
             }
+            InstData::Binary { op: BinaryOp::Band, args: [y, z] } => {
+                if iconst_of(f, z).is_some_and(|(_, k)| k == 0xFFFF_FFFF) {
+                    Some(PackedHalf::Trunc(f.resolve(y)))
+                } else if iconst_of(f, y).is_some_and(|(_, k)| k == 0xFFFF_FFFF) {
+                    Some(PackedHalf::Trunc(f.resolve(z)))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     };
@@ -998,7 +1120,16 @@ fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
             InstData::Binary { op: BinaryOp::Ishl, args: [y, sh] }
                 if iconst_of(f, sh).is_some_and(|(_, k)| k == 32) =>
             {
-                lo_half(y)
+                Some(lo_half(y).unwrap_or_else(|| PackedHalf::Trunc(f.resolve(y))))
+            }
+            InstData::Binary { op: BinaryOp::Band, args: [y, z] } => {
+                if iconst_of(f, z).is_some_and(|(_, k)| k == 0xFFFF_FFFF_0000_0000) {
+                    Some(PackedHalf::HiOf(f.resolve(y)))
+                } else if iconst_of(f, y).is_some_and(|(_, k)| k == 0xFFFF_FFFF_0000_0000) {
+                    Some(PackedHalf::HiOf(f.resolve(z)))
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -1009,60 +1140,130 @@ fn unpack_i64_pair(f: &Function, v: Value) -> Option<(PackedHalf, PackedHalf)> {
     }
 }
 
-/// On 32-bit pointer targets (`wasm32`), slices and 2x32-bit structs are
+/// 2x32-bit structs (e.g. `[f32; 2]`, `(u32, u32)`, and slices on `wasm32`) are
 /// often carried across loop/join block parameters packed into a single `i64`
-/// (`bor (uext lo), (ishl (uext hi), 32)`). When every user of such an `i64`
-/// block parameter only extracts its 32-bit halves (`trunc` and `trunc (ushr 32)`),
-/// split it into two `i32` block parameters so the loop body avoids re-packing
-/// and unpacking on every iteration and exposes the `i32` induction variables
-/// to downstream passes.
+/// (`bor (uext lo), (ishl (uext hi), 32)` or partial-half mask updates). When
+/// every user of such an `i64` block parameter only reads its 32-bit halves,
+/// split it into two `i32` block parameters so loops and joins avoid packing,
+/// masking, and unpacking and expose invariant/dead halves to downstream passes.
+const NO_LIST: u32 = u32::MAX;
+
 fn split_packed_i64_params(f: &mut Function) -> bool {
     if f.layout.len() < 2 {
         return false;
     }
     let has_i64_param = f.layout.iter().skip(1).any(|&b| {
-        f.block_params(b).iter().any(|&p| f.value_type(p) == Type::I64)
+        let ps = f.block_params(b);
+        !ps.is_empty() && ps.len() < 32 && ps.iter().any(|&p| f.value_type(p) == Type::I64)
     });
     if !has_i64_param {
         return false;
     }
+    let entry = f.layout[0];
     let mut any_changed = false;
+    let mut list_of: Vec<u32> = Vec::new();
+    let mut inc_of: Vec<u32> = Vec::new();
     for _ in 0..8 {
-        let mut users: Vec<SmallVec<[Inst; 4]>> = vec![SmallVec::new(); f.values.len()];
-        let mut inc: Vec<SmallVec<[(Block, Inst, usize); 4]>> = vec![SmallVec::new(); f.blocks.len()];
+        // A param is split only when an edge passes it a packed pair: the
+        // users of those params (and of their shifts) and the edges into
+        // their blocks are all that is looked at, and nothing is allocated
+        // when there are none (`i64` pointers and sizes passed around).
+        let mut cands: SmallVec<[(Block, Value); 8]> = SmallVec::new();
+        for &b in &f.layout {
+            let Some(t) = f.terminator(b) else { continue };
+            if !matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }) {
+                continue;
+            }
+            for e in 0..num_edges(f, t) {
+                let bc = edge(f, t, e);
+                let ps = f.block_params(bc.block);
+                if bc.block == entry || ps.len() >= 32 {
+                    continue;
+                }
+                for (&p, &arg) in ps.iter().zip(f.list(bc.args)) {
+                    if f.value_type(arg) == Type::I64
+                        && unpack_i64_pair(f, arg).is_some()
+                        && !cands.iter().any(|&(_, q)| q == p)
+                    {
+                        cands.push((bc.block, p));
+                    }
+                }
+            }
+        }
+        if cands.is_empty() {
+            break;
+        }
+        list_of.clear();
+        list_of.resize(f.values.len(), NO_LIST);
+        inc_of.clear();
+        inc_of.resize(f.blocks.len(), NO_LIST);
+        let mut lists: Vec<SmallVec<[Inst; 4]>> = Vec::with_capacity(cands.len());
+        let mut incs: Vec<SmallVec<[(Block, Inst, usize); 4]>> = Vec::new();
+        for &(b, p) in &cands {
+            list_of[p.index()] = lists.len() as u32;
+            lists.push(SmallVec::new());
+            if inc_of[b.index()] == NO_LIST {
+                inc_of[b.index()] = incs.len() as u32;
+                incs.push(SmallVec::new());
+            }
+        }
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                if let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [x, _] } = *f.inst(i)
+                    && list_of[f.resolve(x).index()] != NO_LIST
+                {
+                    list_of[f.first_result(i).index()] = lists.len() as u32;
+                    lists.push(SmallVec::new());
+                }
+            }
+        }
         for &b in &f.layout {
             for &i in f.block_insts(b) {
                 f.for_each_arg(i, |v| {
-                    let v = f.resolve(v);
-                    if !users[v.index()].contains(&i) {
-                        users[v.index()].push(i);
+                    let k = list_of[f.resolve(v).index()];
+                    if k != NO_LIST && !lists[k as usize].contains(&i) {
+                        lists[k as usize].push(i);
                     }
                 });
             }
             if let Some(t) = f.terminator(b) {
                 for e in 0..num_edges(f, t) {
-                    let dst = edge(f, t, e).block;
-                    inc[dst.index()].push((b, t, e));
+                    let k = inc_of[edge(f, t, e).block.index()];
+                    if k != NO_LIST {
+                        incs[k as usize].push((b, t, e));
+                    }
                 }
             }
         }
+        let users_of = |v: Value| -> &[Inst] {
+            match list_of[v.index()] {
+                NO_LIST => &[],
+                k => &lists[k as usize],
+            }
+        };
+        let inc_into = |b: Block| -> &[(Block, Inst, usize)] {
+            match inc_of[b.index()] {
+                NO_LIST => &[],
+                k => &incs[k as usize],
+            }
+        };
         let mut split_one = None;
         'find: for &b in f.layout.iter().skip(1) {
             let nparams = f.block_params(b).len();
-            if nparams == 0 || nparams >= 32 || inc[b.index()].is_empty() {
+            if nparams == 0 || nparams >= 32 || inc_into(b).is_empty() {
                 continue;
             }
-            if !inc[b.index()].iter().all(|&(_, t, _)| {
+            if !inc_into(b).iter().all(|&(_, t, _)| {
                 matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. })
             }) {
                 continue;
             }
             for k in 0..nparams {
                 let p = f.block_params(b)[k];
-                if f.value_type(p) != Type::I64 || users[p.index()].is_empty() {
+                if f.value_type(p) != Type::I64 || users_of(p).is_empty() {
                     continue;
                 }
-                let has_packed = inc[b.index()].iter().any(|&(_, t, e)| {
+                let has_packed = inc_into(b).iter().any(|&(_, t, e)| {
                     let arg = f.list(edge(f, t, e).args)[k];
                     unpack_i64_pair(f, arg).is_some()
                 });
@@ -1072,13 +1273,27 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                 let mut lo_users: SmallVec<[Inst; 4]> = SmallVec::new();
                 let mut hi_shifts: SmallVec<[Inst; 4]> = SmallVec::new();
                 let mut hi_users: SmallVec<[Inst; 4]> = SmallVec::new();
+                let mut lo_masks: SmallVec<[Inst; 4]> = SmallVec::new();
+                let mut hi_masks: SmallVec<[Inst; 4]> = SmallVec::new();
                 let mut ok = true;
-                for &u in &users[p.index()] {
+                for &u in users_of(p) {
                     match *f.inst(u) {
                         InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8 | Type::I16 | Type::I32, arg }
                             if f.resolve(arg) == p =>
                         {
                             lo_users.push(u);
+                        }
+                        InstData::Binary { op: BinaryOp::Band, args: [x, y] }
+                            if (f.resolve(x) == p && f.resolve(y) != p && iconst_of(f, y).is_some_and(|(_, c)| c == 0xFFFF_FFFF))
+                                || (f.resolve(y) == p && f.resolve(x) != p && iconst_of(f, x).is_some_and(|(_, c)| c == 0xFFFF_FFFF)) =>
+                        {
+                            lo_masks.push(u);
+                        }
+                        InstData::Binary { op: BinaryOp::Band, args: [x, y] }
+                            if (f.resolve(x) == p && f.resolve(y) != p && iconst_of(f, y).is_some_and(|(_, c)| c == 0xFFFF_FFFF_0000_0000))
+                                || (f.resolve(y) == p && f.resolve(x) != p && iconst_of(f, x).is_some_and(|(_, c)| c == 0xFFFF_FFFF_0000_0000)) =>
+                        {
+                            hi_masks.push(u);
                         }
                         InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [x, sh] }
                             if f.resolve(x) == p
@@ -1086,12 +1301,12 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                                 && iconst_of(f, sh).is_some_and(|(_, c)| c == 32) =>
                         {
                             let sr = f.first_result(u);
-                            if users[sr.index()].is_empty() {
+                            if users_of(sr).is_empty() {
                                 ok = false;
                                 break;
                             }
                             hi_shifts.push(u);
-                            for &tu in &users[sr.index()] {
+                            for &tu in users_of(sr) {
                                 if matches!(
                                     *f.inst(tu),
                                     InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8 | Type::I16 | Type::I32, arg }
@@ -1139,13 +1354,13 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                         }
                     }
                 }
-                if ok && (!lo_users.is_empty() || !hi_users.is_empty()) {
-                    split_one = Some((b, k, p, lo_users, hi_shifts, hi_users, inc[b.index()].clone()));
+                if ok && (!lo_users.is_empty() || !hi_users.is_empty() || !lo_masks.is_empty() || !hi_masks.is_empty()) {
+                    split_one = Some((b, k, p, lo_users, hi_shifts, hi_users, lo_masks, hi_masks, SmallVec::<[(Block, Inst, usize); 4]>::from_slice(inc_into(b))));
                     break 'find;
                 }
             }
         }
-        let Some((b, k, p, lo_users, hi_shifts, hi_users, edges)) = split_one else {
+        let Some((b, k, p, lo_users, hi_shifts, hi_users, lo_masks, hi_masks, edges)) = split_one else {
             break;
         };
         let hi_idx = f.blocks[b.index()].params.len();
@@ -1169,6 +1384,26 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                         let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: v }, Type::I32);
                         f.blocks[pb.index()].insts.insert(pos, ei);
                         ev
+                    }
+                }
+                PackedHalf::Trunc(v) => {
+                    if v == p {
+                        p_lo
+                    } else {
+                        let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: v }, Type::I32);
+                        f.blocks[pb.index()].insts.insert(pos, ti);
+                        tv
+                    }
+                }
+                PackedHalf::HiOf(v) => {
+                    if v == p {
+                        p_hi
+                    } else {
+                        let (c32i, c32v) = make_const(f, Type::I64, 32).unwrap();
+                        let (shi, shv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [v, c32v] }, Type::I64);
+                        let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: shv }, Type::I32);
+                        f.blocks[pb.index()].insts.splice(pos..pos, [c32i, shi, ti]);
+                        tv
                     }
                 }
             }
@@ -1222,6 +1457,22 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
                     *arg = p_hi;
                 }
             }
+        }
+        for u in lo_masks {
+            f.insts[u.index()] = InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: p_lo };
+        }
+        for u in hi_masks {
+            let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: p_hi }, Type::I64);
+            let (ci, cv) = make_const(f, Type::I64, 32).unwrap();
+            let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [ev, cv] }, Type::I64);
+            'find_u: for &blk in &f.layout {
+                if let Some(pos) = f.blocks[blk.index()].insts.iter().position(|&x| x == u) {
+                    f.blocks[blk.index()].insts.splice(pos..pos, [ei, ci, si]);
+                    break 'find_u;
+                }
+            }
+            f.replace_uses(f.first_result(u), sv);
+            dead_insts.push(u);
         }
         if !dead_insts.is_empty() {
             for &blk in &f.layout {
@@ -1306,6 +1557,46 @@ block5(v: i64):
             assert!(matches!(f.inst(f.terminator(arm).unwrap()), InstData::Return { .. }));
             verify_module(&m).unwrap();
         }
+    }
+
+    #[test]
+    fn shared_return_exposes_indirect_tail_call_through_nonnull() {
+        let mut m = parse_module(r#"
+func @f(i64, i64, i64) -> i8 export {
+  ss0 = slot 8 align 8
+  sig0 = (i64) -> i8
+block0(tag: i64, fp: i64, x: i64):
+  slot = stack_addr ss0
+  store x, slot
+  switch tag, block1 [1: block2, 2: block3, 3: block4]
+block1:
+  a = iconst.i8 1
+  jump block5(a)
+block2:
+  b = iconst.i8 2
+  jump block5(b)
+block3:
+  c = iconst.i8 3
+  jump block5(c)
+block4:
+  d = call_indirect sig0, fp(x)
+  e = nonnull.i8 d
+  jump block5(e)
+block5(v: i8):
+  return v
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let blocks = f.layout.clone();
+        assert!(simplify(f));
+        let &[call, nn, ret] = f.block_insts(blocks[4]) else {
+            panic!("the indirect call + nonnull should return directly");
+        };
+        assert!(matches!(f.inst(call), InstData::CallIndirect { .. }));
+        assert!(matches!(f.inst(nn), InstData::Unary { op: UnaryOp::NonNull, .. }));
+        assert!(matches!(f.inst(ret), InstData::Return { args } if f.list(*args) == [f.first_result(nn)]));
+        verify_module(&m).unwrap();
     }
 
     fn check_switch(ty: Type, cases: &str, expected: &str, inputs: impl IntoIterator<Item = u64>) {
@@ -1402,6 +1693,95 @@ block3:
         for (p0, n0) in [(100i32, 0i32), (100, 7), (100, 8), (100, 25)] {
             let args = [Val::i32(p0), Val::i32(n0)];
             check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    #[test]
+    fn splits_packed_i64_param_with_half_mask_on_64bit() {
+        let orig = parse_module(r#"
+func @f(i32, i32) -> i32 export {
+block0(lo0: i32, hi0: i32):
+  c32 = iconst.i64 32
+  c1 = iconst.i32 1
+  himask = iconst.i64 18446744069414584320
+  a0 = uext.i64 lo0
+  b0 = uext.i64 hi0
+  sh0 = ishl b0, c32
+  pk0 = bor a0, sh0
+  jump block1(pk0)
+block1(pk: i64):
+  lo = trunc.i32 pk
+  sh = ushr pk, c32
+  hi = trunc.i32 sh
+  go = icmp ult lo, hi
+  brif go, block2, block3
+block2:
+  lo1 = iadd lo, c1
+  lo1w = uext.i64 lo1
+  keephi = band pk, himask
+  pk1 = bor keephi, lo1w
+  jump block1(pk1)
+block3:
+  res = iadd lo, hi
+  return res
+}
+"#).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(!f.ptr_32);
+        assert!(simplify(f));
+        assert!(crate::dce::dce(f));
+        let text = forge_ir::print::function_to_string(f, None);
+        verify_module(&m).unwrap();
+        assert!(!text.contains("ishl") && !text.contains("ushr") && !text.contains("band"), "{text}");
+        for (lo0, hi0) in [(0i32, 0), (0, 5), (3, 7), (10, 4)] {
+            let args = [Val::i32(lo0), Val::i32(hi0)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    /// `match len & 3` with all four arms: the default (a panic) can never
+    /// run, so the edge most cases share takes its place and the panic
+    /// goes. A mask that leaves a value uncovered keeps the default.
+    #[test]
+    fn a_switch_that_covers_its_selector_drops_its_default() {
+        let src = |mask: u64, cases: &str| format!(r#"
+decl @panic() import noreturn
+func @f(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 {mask}
+  m = band x, k
+  switch m, block9 [{cases}]
+block1:
+  a = iconst.i64 10
+  return a
+block2:
+  b = iconst.i64 20
+  return b
+block3:
+  c = iconst.i64 30
+  return c
+block9:
+  call @panic()
+  trap 1
+}}
+"#);
+        let four = "0: block1, 1: block2, 2: block3, 3: block2";
+        let eight = format!("{four}, 4: block1, 5: block1, 6: block3, 7: block1");
+        // Mask 1 with both values to block2: the switch becomes a jump there.
+        for (mask, cases, dropped) in [(3, four, true), (7, four, false), (7, &eight, true), (1, "0: block2, 1: block2", true)] {
+            let orig = parse_module(&src(mask, cases)).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            simplify(f);
+            let text = forge_ir::print::function_to_string(f, Some(&m.decls));
+            verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            assert_eq!(!text.contains("@panic"), dropped, "mask {mask} [{cases}]\n{text}");
+            for x in 0..16 {
+                check_refines(&run_outcome(&orig, id, &[Val::i64(x)], 100), &run_outcome(&m, id, &[Val::i64(x)], 100)).unwrap();
+            }
         }
     }
 }

@@ -40,8 +40,13 @@ impl Cfg {
         // is the fill cursor of `s` and ends up as the start of `s + 1`.
         pred_start.clear();
         pred_start.resize(n + 2, 0u32);
+        let mut recorded = BitSet::new(n);
         for &b in &f.layout {
-            if succ_range[b.index()].1 != 0 {
+            // A block listed twice is recorded at its first position only:
+            // recording it again would move its range past the edges of the
+            // blocks in between, and the fill below walks `succ_range` in
+            // layout order.
+            if !recorded.insert(b.index()) {
                 continue;
             }
             let start = succ_data.len();
@@ -89,8 +94,9 @@ impl Cfg {
     }
     /// Is this exactly what [`Cfg::compute`] returns for `f` now (the same
     /// successor and predecessor lists for every block)? One walk over the
-    /// terminators, without allocating: what an analysis cache asks before
-    /// it hands out a `Cfg` computed earlier.
+    /// terminators, without building a new `Cfg`: what an analysis cache asks before
+    /// it hands out a `Cfg` computed earlier. Large switches use thread-local
+    /// destination-mark scratch, which can grow during this check.
     pub fn is_current(&self, f: &Function) -> bool {
         if self.succ_range.len() != f.blocks.len() {
             return false;
@@ -281,9 +287,26 @@ impl DomTree {
     /// [`DomTree::compute`] in the vectors of `old` (a tree that is no
     /// longer needed).
     pub fn compute_in(f: &Function, cfg: &Cfg, old: DomTree) -> DomTree {
+        Self::compute_with(f, cfg, None, old)
+    }
+
+    /// [`DomTree::compute_in`] given `rpo`, the [`reverse_postorder`] of
+    /// `f` and `cfg` already at hand: it is copied instead of walked again.
+    pub fn compute_in_from_rpo(f: &Function, cfg: &Cfg, rpo: &[Block], old: DomTree) -> DomTree {
+        Self::compute_with(f, cfg, Some(rpo), old)
+    }
+
+    fn compute_with(f: &Function, cfg: &Cfg, known_rpo: Option<&[Block]>, old: DomTree) -> DomTree {
         let n = f.blocks.len();
-        let DomTree { mut idom, mut rpo_index, rpo, children: BlockLists { mut start, mut data }, mut pre, mut post } = old;
-        let rpo = reverse_postorder_in(f, cfg, rpo);
+        let DomTree { mut idom, mut rpo_index, mut rpo, children: BlockLists { mut start, mut data }, mut pre, mut post } = old;
+        let rpo = match known_rpo {
+            Some(known) => {
+                rpo.clear();
+                rpo.extend_from_slice(known);
+                rpo
+            }
+            None => reverse_postorder_in(f, cfg, rpo),
+        };
         rpo_index.clear();
         rpo_index.resize(n, u32::MAX);
         for (i, &b) in rpo.iter().enumerate() {
@@ -571,6 +594,33 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_layout_blocks_keep_later_predecessors() {
+        // `d` returns (no successors) and is listed twice: the second
+        // listing used to overwrite its recorded range with one starting
+        // past the successor pool, so the predecessor fill skipped `x` and
+        // the dominator tree then indexed an undefined dominator.
+        let mut f = Function::default();
+        let a = f.append_block();
+        let d = f.append_block();
+        let x = f.append_block();
+        let z = f.append_block();
+        let t = f.make_inst(InstData::Jump { dest: BlockCall { block: x, args: ValueList::EMPTY } }, &[]);
+        f.append_inst(a, t);
+        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(d, t);
+        let t = f.make_inst(InstData::Jump { dest: BlockCall { block: z, args: ValueList::EMPTY } }, &[]);
+        f.append_inst(x, t);
+        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(z, t);
+        f.layout = vec![a, d, x, z, d];
+        let cfg = Cfg::compute(&f);
+        assert_eq!(cfg.preds(x), &[a]);
+        assert_eq!(cfg.preds(z), &[x]);
+        let dt = DomTree::compute(&f, &cfg);
+        assert!(dt.dominates(a, z) && dt.dominates(x, z));
+    }
+
+    #[test]
     fn block_marks_forget_earlier_generations() {
         let mut marks = BlockMarks { generation: u32::MAX - 1, ..Default::default() };
         for n in [3, 3, 8, 2] {
@@ -600,7 +650,12 @@ mod tests {
                 f.append_inst(b, term);
             }
             let cfg = Cfg::compute(&f);
-            let info = LoopInfo::compute(&f, &cfg, &DomTree::compute(&f, &cfg));
+            let dt = DomTree::compute(&f, &cfg);
+            // A tree built on a known block order, in the vectors of another
+            // tree, is the one computed from scratch.
+            let rpo = reverse_postorder(&f, &cfg);
+            assert_eq!(DomTree::compute_in_from_rpo(&f, &cfg, &rpo, dt.clone()), dt);
+            let info = LoopInfo::compute(&f, &cfg, &dt);
             for (i, l) in info.loops.iter().enumerate() {
                 let parent = info.loops.iter().enumerate()
                     .filter(|(j, outer)| *j != i && outer.blocks.contains(&l.header))

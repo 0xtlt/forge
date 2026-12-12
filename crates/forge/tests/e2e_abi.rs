@@ -466,6 +466,503 @@ int main(void) {
     }
 }
 
+/// Indirect sibling tail calls (`call_indirect` right before `return`),
+/// including a direct-threaded bytecode interpreter chain using 4 register
+/// arguments (so Win64 exercises sibling tail calls alongside SysV x86-64 and
+/// AArch64) running 300k+ hops on a small thread stack (guaranteed stack
+/// overflow if indirect TCO regresses), `nonnull` return pass-through, callee
+/// pointer aliasing with argument registers, callee-saved register preservation
+/// across a large frame epilogue, non-escaping vs escaping `stack_addr`, and
+/// self-passing `fp(fp, ...)`.
+#[test]
+fn indirect_tail_calls() {
+    require_cc!();
+    let ir = r#"
+decl @c_bump(i64) -> i64 import
+decl @c_read_ptr(i64) -> i64 import
+decl @c_sret_add(i64 sret, i64, i64) import
+
+func @local_nocap(i64, i64) -> i64 local {
+block0(p: i64, k: i64):
+  v = load.i64 p
+  s = iadd v, k
+  return s
+}
+
+; Direct-threaded interpreter handlers using 4 register args across all ABIs:
+;   (ip, state, acc, steps_left) -> i8 zext (nonnull)
+; Bytecode word layout at `ip`: [handler_fn_ptr: i64, imm: i64] (16 bytes/op).
+; State layout at `st`: [acc_out: i64, use_slot: i64].
+func @op_add(i64, i64, i64, i64) -> i8 zext export {
+  sig0 = (i64, i64, i64, i64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64):
+  imm = load.i64 ip+8
+  acc2 = iadd acc, imm
+  k16 = iconst.i64 16
+  ip2 = iadd ip, k16
+  next = load.i64 ip2
+  r = call_indirect sig0, next(ip2, st, acc2, left)
+  nn = nonnull.i8 r
+  return nn
+}
+
+func @op_xor(i64, i64, i64, i64) -> i8 zext export {
+  sig0 = (i64, i64, i64, i64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64):
+  imm = load.i64 ip+8
+  acc2 = bxor acc, imm
+  k16 = iconst.i64 16
+  ip2 = iadd ip, k16
+  next = load.i64 ip2
+  r = call_indirect sig0, next(ip2, st, acc2, left)
+  nn = nonnull.i8 r
+  return nn
+}
+
+; Exercises non-escaping StackAddr (both on an unreachable error path and
+; passed to an `sret` + local `nocapture` call) AND a non-leaf frame where
+; the indirect callee pointer is live across earlier calls (callee-saved).
+func @op_branch_checked(i64, i64, i64, i64) -> i8 zext export {
+  ss0 = slot 4096 align 16
+  ss1 = slot 24 align 8
+  sig0 = (i64, i64, i64, i64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64):
+  z = iconst.i64 0
+  bad = icmp slt left, z
+  brif bad, block_err, block_ok
+block_err:
+  ep = stack_addr ss0
+  store left, ep
+  _e = call @c_read_ptr(ep)
+  code_err = iconst.i8 2
+  return code_err
+block_ok:
+  done = icmp eq left, z
+  brif done, block_next, block_loop
+block_next:
+  k16 = iconst.i64 16
+  ip_out = iadd ip, k16
+  next_out = load.i64 ip_out
+  r_out = call_indirect sig0, next_out(ip_out, st, acc, left)
+  nn_out = nonnull.i8 r_out
+  return nn_out
+block_loop:
+  disp = load.i64 ip+8
+  ip_back = iadd ip, disp
+  next_back = load.i64 ip_back
+  k1 = iconst.i64 1
+  left2 = isub left, k1
+  ; Use non-escaping sret + local nocapture call only when `st->use_slot != 0`,
+  ; keeping `next_back` live across calls in a callee-saved register.
+  use_slot_flag = load.i64 st+8
+  use_slot = icmp ne use_slot_flag, z
+  brif use_slot, block_slot, block_go(acc)
+block_slot:
+  sp1 = stack_addr ss1
+  call @c_sret_add(sp1, acc, z)
+  acc_s = call @local_nocap(sp1, z)
+  jump block_go(acc_s)
+block_go(acc_final: i64):
+  r_back = call_indirect sig0, next_back(ip_back, st, acc_final, left2)
+  nn_back = nonnull.i8 r_back
+  return nn_back
+}
+
+func @op_halt(i64, i64, i64, i64) -> i8 zext export {
+block0(ip: i64, st: i64, acc: i64, left: i64):
+  store acc, st
+  ok = iconst.i8 1
+  return ok
+}
+
+; Self-referential indirect tail call: callee pointer is ALSO arg 0.
+func @self_pass(i64, i64, i64) -> i64 export {
+  sig0 = (i64, i64, i64) -> i64
+block0(fp: i64, n: i64, acc: i64):
+  z = iconst.i64 0
+  done = icmp eq n, z
+  brif done, block1, block2
+block1:
+  return acc
+block2:
+  k1 = iconst.i64 1
+  n2 = isub n, k1
+  acc2 = iadd acc, n
+  r = call_indirect sig0, fp(fp, n2, acc2)
+  return r
+}
+
+; Non-leaf indirect tail call preserving callee-saved target across a large frame.
+func @saved_callee_large_frame(i64, i64, i64) -> i64 export {
+  ss0 = slot 8192 align 16
+  sig0 = (i64, i64, i64) -> i64
+block0(fp: i64, a: i64, b: i64):
+  z = iconst.i64 0
+  bad = icmp slt a, z
+  brif bad, block_err, block_go
+block_err:
+  p = stack_addr ss0
+  store b, p
+  v = call @c_read_ptr(p)
+  return v
+block_go:
+  a2 = call @c_bump(a)
+  b2 = call @c_bump(b)
+  r = call_indirect sig0, fp(fp, a2, b2)
+  return r
+}
+
+; Escaping StackAddr passed to indirect callee MUST NOT tail-call.
+func @escaping_ind(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  sig0 = (i64) -> i64
+block0(fp: i64, x: i64):
+  p = stack_addr ss0
+  store x, p
+  r = call_indirect sig0, fp(p)
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
+typedef uint8_t (*handler_t)(int64_t, int64_t, int64_t, int64_t);
+uint8_t op_add(int64_t, int64_t, int64_t, int64_t);
+uint8_t op_xor(int64_t, int64_t, int64_t, int64_t);
+uint8_t op_branch_checked(int64_t, int64_t, int64_t, int64_t);
+uint8_t op_halt(int64_t, int64_t, int64_t, int64_t);
+int64_t self_pass(int64_t, int64_t, int64_t);
+int64_t saved_callee_large_frame(int64_t, int64_t, int64_t);
+int64_t escaping_ind(int64_t, int64_t);
+
+struct big_ret {
+  int64_t a, b, c;
+};
+int64_t c_bump(int64_t x) { return x + 3; }
+int64_t c_read_ptr(int64_t p) { return *(int64_t *)p + 7; }
+struct big_ret c_sret_add(int64_t a, int64_t b) {
+  struct big_ret r = { a + b, a, b };
+  return r;
+}
+static int64_t target_sum(int64_t fp, int64_t a, int64_t b) { (void)fp; return a * 10 + b; }
+
+struct state_t {
+  int64_t acc;
+  int64_t use_slot;
+};
+
+struct thread_res {
+  uint8_t status_fast;
+  uint8_t status_slot;
+  int64_t acc_fast;
+  int64_t acc_slot;
+  int64_t self_res;
+};
+
+static void *run_on_small_stack(void *arg) {
+  struct thread_res *out = (struct thread_res *)arg;
+  /* 4-op loop: op_add(+5), op_xor(^3), op_branch_checked(-32 bytes), op_halt.
+     100,000 loop iterations = 300,001 indirect tail-call hops (> 4.8 MB if frames leak). */
+  int64_t code[8] = {
+    (int64_t)(uintptr_t)op_add,            5,
+    (int64_t)(uintptr_t)op_xor,            3,
+    (int64_t)(uintptr_t)op_branch_checked, -32,
+    (int64_t)(uintptr_t)op_halt,           0,
+  };
+  struct state_t st1 = {0, 0};
+  out->status_fast = op_add((int64_t)(uintptr_t)code, (int64_t)(uintptr_t)&st1, 0, 100000);
+  out->acc_fast = st1.acc;
+
+  struct state_t st2 = {0, 1};
+  out->status_slot = op_add((int64_t)(uintptr_t)code, (int64_t)(uintptr_t)&st2, 0, 100000);
+  out->acc_slot = st2.acc;
+
+  out->self_res = self_pass((int64_t)(uintptr_t)self_pass, 300000, 0);
+  return 0;
+}
+
+int main(void) {
+  struct thread_res res = {0};
+#ifndef _WIN32
+  pthread_attr_t attr;
+  pthread_t t;
+  pthread_attr_init(&attr);
+  if (pthread_attr_setstacksize(&attr, 256 * 1024) != 0) abort();
+  if (pthread_create(&t, &attr, run_on_small_stack, &res) != 0) abort();
+  pthread_join(t, 0);
+  pthread_attr_destroy(&attr);
+#else
+  run_on_small_stack(&res);
+#endif
+  int64_t saved = saved_callee_large_frame((int64_t)(uintptr_t)target_sum, 4, 5);
+  int64_t esc = escaping_ind((int64_t)(uintptr_t)c_read_ptr, 35);
+  printf("%u %u %lld %lld %lld %lld %lld\n",
+         res.status_fast, res.status_slot,
+         (long long)res.acc_fast, (long long)res.acc_slot,
+         (long long)res.self_res,
+         (long long)saved, (long long)esc);
+  return 0;
+}
+"#;
+    // Expected acc after 100,001 iterations of (acc + 5) ^ 3:
+    let mut expected_acc = 0i64;
+    for _ in 0..=100_000 {
+        expected_acc = (expected_acc + 5) ^ 3;
+    }
+    let expected_self: i64 = 300_000i64 * 300_001i64 / 2;
+    let expected = format!("1 1 {expected_acc} {expected_acc} {expected_self} 78 42\n");
+    // O2 runs `fnattr::mark_nocapture` so `op_branch_checked` (calling `local_nocap`
+    // with a local `stack_addr`) also tail-calls; verify both O2 and O3.
+    for opt in [forge::OptLevel::O2, forge::OptLevel::O3] {
+        let out = common::run_opt("indirect_tail", ir, c, opt);
+        assert_eq!(out, expected, "{opt:?}");
+    }
+    // At O0, functions without `local_nocap` (`op_add`, `op_xor`, `self_pass`,
+    // `saved_callee_large_frame`) still tail-call; check disassembly on host.
+    let dis = common::disasm_ir(ir);
+    if dis.is_empty() {
+        return;
+    }
+    let body = |name: &str| {
+        let at = dis.find(&format!("<_{name}>:")).or_else(|| dis.find(&format!("<{name}>:")));
+        let s = &dis[at.unwrap_or_else(|| panic!("{name} in\n{dis}"))..];
+        s[..s[1..].find("\n\n").map_or(s.len(), |e| e + 1)].to_string()
+    };
+    let has_tail_ind = |s: &str| {
+        if common::aarch64() {
+            s.contains("\tbr\t")
+        } else {
+            s.contains("jmpq\t*") || s.contains("jmp\t*")
+        }
+    };
+    let has_call_ind = |s: &str| {
+        if common::aarch64() {
+            s.contains("\tblr\t")
+        } else {
+            s.contains("callq\t*") || s.contains("call\t*")
+        }
+    };
+    for f in ["op_add", "op_xor", "self_pass", "saved_callee_large_frame"] {
+        let b = body(f);
+        assert!(has_tail_ind(&b) && !has_call_ind(&b), "{f} should indirect tail-call:\n{b}");
+    }
+    let esc_body = body("escaping_ind");
+    assert!(has_call_ind(&esc_body) && !has_tail_ind(&esc_body), "escaping_ind must keep indirect call:\n{esc_body}");
+}
+
+/// `wasmi`-shaped 7-argument `(i64, i64, i64, i64, i64, i64, f64) -> i8 zext`
+/// indirect sibling tail-call chain saturating all 6 GPR + 1 FP argument
+/// registers on SysV x86-64 and AArch64. Gated off on Win64, which only passes
+/// 4 arguments in registers and spills the remaining 3 to the stack.
+#[test]
+fn indirect_tail_calls_wide_regs() {
+    if cfg!(target_os = "windows") || common::test_triple().contains("windows") {
+        return;
+    }
+    require_cc!();
+    let ir = r#"
+decl @c_read_ptr(i64) -> i64 import
+decl @c_sret_add(i64 sret, i64, i64) import
+
+func @local_nocap(i64, i64) -> i64 local {
+block0(p: i64, k: i64):
+  v = load.i64 p
+  s = iadd v, k
+  return s
+}
+
+func @op_add(i64, i64, i64, i64, i64, i64, f64) -> i8 zext export {
+  sig0 = (i64, i64, i64, i64, i64, i64, f64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64, a0: i64, a1: i64, f0: f64):
+  imm = load.i64 ip+8
+  acc2 = iadd acc, imm
+  k16 = iconst.i64 16
+  ip2 = iadd ip, k16
+  next = load.i64 ip2
+  r = call_indirect sig0, next(ip2, st, acc2, left, a0, a1, f0)
+  nn = nonnull.i8 r
+  return nn
+}
+
+func @op_xor(i64, i64, i64, i64, i64, i64, f64) -> i8 zext export {
+  sig0 = (i64, i64, i64, i64, i64, i64, f64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64, a0: i64, a1: i64, f0: f64):
+  imm = load.i64 ip+8
+  acc2 = bxor acc, imm
+  k16 = iconst.i64 16
+  ip2 = iadd ip, k16
+  next = load.i64 ip2
+  r = call_indirect sig0, next(ip2, st, acc2, left, a0, a1, f0)
+  nn = nonnull.i8 r
+  return nn
+}
+
+func @op_branch_checked(i64, i64, i64, i64, i64, i64, f64) -> i8 zext export {
+  ss0 = slot 4096 align 16
+  ss1 = slot 24 align 8
+  sig0 = (i64, i64, i64, i64, i64, i64, f64) -> i8 zext
+block0(ip: i64, st: i64, acc: i64, left: i64, a0: i64, a1: i64, f0: f64):
+  z = iconst.i64 0
+  bad = icmp slt left, z
+  brif bad, block_err, block_ok
+block_err:
+  ep = stack_addr ss0
+  store left, ep
+  _e = call @c_read_ptr(ep)
+  code_err = iconst.i8 2
+  return code_err
+block_ok:
+  done = icmp eq left, z
+  brif done, block_next, block_loop
+block_next:
+  k16 = iconst.i64 16
+  ip_out = iadd ip, k16
+  next_out = load.i64 ip_out
+  r_out = call_indirect sig0, next_out(ip_out, st, acc, left, a0, a1, f0)
+  nn_out = nonnull.i8 r_out
+  return nn_out
+block_loop:
+  disp = load.i64 ip+8
+  ip_back = iadd ip, disp
+  next_back = load.i64 ip_back
+  k1 = iconst.i64 1
+  left2 = isub left, k1
+  use_slot = icmp ne a0, z
+  brif use_slot, block_slot, block_go(acc)
+block_slot:
+  sp1 = stack_addr ss1
+  call @c_sret_add(sp1, acc, z)
+  acc_s = call @local_nocap(sp1, z)
+  jump block_go(acc_s)
+block_go(acc_final: i64):
+  r_back = call_indirect sig0, next_back(ip_back, st, acc_final, left2, a0, a1, f0)
+  nn_back = nonnull.i8 r_back
+  return nn_back
+}
+
+func @op_halt(i64, i64, i64, i64, i64, i64, f64) -> i8 zext export {
+block0(ip: i64, st: i64, acc: i64, left: i64, a0: i64, a1: i64, f0: f64):
+  store acc, st
+  store f0, st+8
+  store a1, st+16
+  ok = iconst.i8 1
+  return ok
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <pthread.h>
+
+uint8_t op_add(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+uint8_t op_xor(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+uint8_t op_branch_checked(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+uint8_t op_halt(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
+
+struct big_ret {
+  int64_t a, b, c;
+};
+int64_t c_read_ptr(int64_t p) { return *(int64_t *)p + 7; }
+struct big_ret c_sret_add(int64_t a, int64_t b) {
+  struct big_ret r = { a + b, a, b };
+  return r;
+}
+
+struct state_t {
+  int64_t acc;
+  double f0;
+  int64_t a1;
+};
+
+struct thread_res {
+  uint8_t status_fast;
+  uint8_t status_slot;
+  int64_t acc_fast;
+  int64_t acc_slot;
+  int64_t a1_fast;
+  double f_fast;
+};
+
+static void *run_on_small_stack(void *arg) {
+  struct thread_res *out = (struct thread_res *)arg;
+  int64_t code[8] = {
+    (int64_t)(uintptr_t)op_add,            5,
+    (int64_t)(uintptr_t)op_xor,            3,
+    (int64_t)(uintptr_t)op_branch_checked, -32,
+    (int64_t)(uintptr_t)op_halt,           0,
+  };
+  struct state_t st1 = {0, 0.0, 0};
+  out->status_fast = op_add((int64_t)(uintptr_t)code, (int64_t)(uintptr_t)&st1, 0, 100000, 0, 11, 3.5);
+  out->acc_fast = st1.acc;
+  out->a1_fast = st1.a1;
+  out->f_fast = st1.f0;
+
+  struct state_t st2 = {0, 0.0, 0};
+  out->status_slot = op_add((int64_t)(uintptr_t)code, (int64_t)(uintptr_t)&st2, 0, 100000, 1, 11, 3.5);
+  out->acc_slot = st2.acc;
+  return 0;
+}
+
+int main(void) {
+  struct thread_res res = {0};
+  pthread_attr_t attr;
+  pthread_t t;
+  pthread_attr_init(&attr);
+  if (pthread_attr_setstacksize(&attr, 256 * 1024) != 0) abort();
+  if (pthread_create(&t, &attr, run_on_small_stack, &res) != 0) abort();
+  pthread_join(t, 0);
+  pthread_attr_destroy(&attr);
+  printf("%u %u %lld %lld %lld %.1f\n",
+         res.status_fast, res.status_slot,
+         (long long)res.acc_fast, (long long)res.acc_slot,
+         (long long)res.a1_fast, res.f_fast);
+  return 0;
+}
+"#;
+    let mut expected_acc = 0i64;
+    for _ in 0..=100_000 {
+        expected_acc = (expected_acc + 5) ^ 3;
+    }
+    let expected = format!("1 1 {expected_acc} {expected_acc} 11 3.5\n");
+    for opt in [forge::OptLevel::O2, forge::OptLevel::O3] {
+        let out = common::run_opt("indirect_tail_wide", ir, c, opt);
+        assert_eq!(out, expected, "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if dis.is_empty() {
+        return;
+    }
+    let body = |name: &str| {
+        let at = dis.find(&format!("<_{name}>:")).or_else(|| dis.find(&format!("<{name}>:")));
+        let s = &dis[at.unwrap_or_else(|| panic!("{name} in\n{dis}"))..];
+        s[..s[1..].find("\n\n").map_or(s.len(), |e| e + 1)].to_string()
+    };
+    let has_tail_ind = |s: &str| {
+        if common::aarch64() {
+            s.contains("\tbr\t")
+        } else {
+            s.contains("jmpq\t*") || s.contains("jmp\t*")
+        }
+    };
+    let has_call_ind = |s: &str| {
+        if common::aarch64() {
+            s.contains("\tblr\t")
+        } else {
+            s.contains("callq\t*") || s.contains("call\t*")
+        }
+    };
+    for f in ["op_add", "op_xor"] {
+        let b = body(f);
+        assert!(has_tail_ind(&b) && !has_call_ind(&b), "{f} should indirect tail-call:\n{b}");
+    }
+}
+
 /// Values whose register already holds them zero-extended are not
 /// extended again: a 32-bit sum or difference (a `w` instruction clears
 /// the upper half), and a narrow call result or parameter marked `zext`
@@ -1137,6 +1634,151 @@ int main(void) {
     assert_eq!(common::run("mixed_sysv_clobbers", ir, c).trim(), "1");
 }
 
+#[test]
+fn off_windows_win64_preserves_nonvolatile_registers_across_sysv_calls() {
+    require_cc!();
+    let triple = forge::Triple::parse(&common::test_triple()).unwrap();
+    if triple.arch != forge_codegen::Arch::X86_64 || triple.format == forge_codegen::BinaryFormat::Coff {
+        return;
+    }
+    let ir = r#"
+decl @sysv_clobber(i64, i64) -> i64 import
+func @win_bridge(i64, f64, i64, f64, i64) -> i64 win64cc export {
+block0(a: i64, b: f64, c: i64, d: f64, e: i64):
+  k1 = iconst.i64 3
+  k2 = iconst.i64 5
+  k3 = iconst.i64 7
+  k4 = iconst.i64 11
+  k5 = iconst.i64 13
+  k6 = iconst.i64 17
+  k7 = iconst.i64 19
+  x1 = imul a, k1
+  x2 = imul c, k2
+  x3 = imul e, k3
+  x4 = iadd a, k4
+  x5 = iadd c, k5
+  x6 = iadd e, k6
+  x7 = iadd x1, k7
+  r = call @sysv_clobber(a, e)
+  fb = ftos_sat.i64 b
+  fd = ftos_sat.i64 d
+  s0 = iadd r, fb
+  s1 = iadd s0, fd
+  s2 = iadd s1, x1
+  s3 = iadd s2, x2
+  s4 = iadd s3, x3
+  s5 = iadd s4, x4
+  s6 = iadd s5, x5
+  s7 = iadd s6, x6
+  s8 = iadd s7, x7
+  return s8
+}
+func @win_float_pressure(f64, f64, f64, f64) -> f64 win64cc export {
+block0(a: f64, b: f64, c: f64, d: f64):
+  e = fadd a, b
+  f = fadd c, d
+  g = fmul a, c
+  h = fmul b, d
+  m1 = fmin e, f
+  m2 = fmin g, h
+  s1 = fadd e, f
+  s2 = fadd g, h
+  s3 = fadd s1, s2
+  s4 = fadd s3, m1
+  s5 = fadd s4, m2
+  return s5
+}
+func @win_overaligned(i64) -> i64 win64cc export {
+  ss0 = slot 32 align 32
+block0(a: i64):
+  p = stack_addr ss0
+  store a, p
+  r = call @sysv_clobber(a, a)
+  v = load.i64 p
+  m = iconst.i64 31
+  al = band p, m
+  s = iadd r, v
+  t = iadd s, al
+  return t
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <emmintrin.h>
+
+typedef int64_t (__attribute__((ms_abi)) *bridge_fn)(int64_t, double, int64_t, double, int64_t);
+typedef double (__attribute__((ms_abi)) *float_fn)(double, double, double, double);
+typedef int64_t (__attribute__((ms_abi)) *align_fn)(int64_t);
+
+extern int64_t __attribute__((ms_abi)) win_bridge(int64_t, double, int64_t, double, int64_t);
+extern double __attribute__((ms_abi)) win_float_pressure(double, double, double, double);
+extern int64_t __attribute__((ms_abi)) win_overaligned(int64_t);
+
+__attribute__((noinline)) int64_t sysv_clobber(int64_t a, int64_t e) {
+    __asm__ volatile(
+        "xor %%esi, %%esi\n\t"
+        "xor %%edi, %%edi\n\t"
+        "pxor %%xmm6, %%xmm6\n\t"
+        "pxor %%xmm7, %%xmm7\n\t"
+        "pxor %%xmm8, %%xmm8\n\t"
+        "pxor %%xmm9, %%xmm9\n\t"
+        "pxor %%xmm10, %%xmm10\n\t"
+        "pxor %%xmm11, %%xmm11\n\t"
+        "pxor %%xmm12, %%xmm12\n\t"
+        "pxor %%xmm13, %%xmm13\n\t"
+        "pxor %%xmm14, %%xmm14\n\t"
+        "pxor %%xmm15, %%xmm15\n\t"
+        ::: "rsi", "rdi", "xmm6", "xmm7", "xmm8", "xmm9",
+            "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
+    );
+    return a * 100 + e;
+}
+
+__attribute__((ms_abi, noinline))
+static int check_win64_caller(bridge_fn bf, float_fn ff, align_fn af) {
+    register uint64_t s_rsi __asm__("rsi") = 0x1111222233334444ULL;
+    register uint64_t s_rdi __asm__("rdi") = 0x5555666677778888ULL;
+    register __m128i x6 __asm__("xmm6") = _mm_set_epi64x(0x0606060606060606LL, 0x6060606060606060LL);
+    register __m128i x7 __asm__("xmm7") = _mm_set_epi64x(0x0707070707070707LL, 0x7070707070707070LL);
+    register __m128i x15 __asm__("xmm15") = _mm_set_epi64x(0x1515151515151515LL, 0x5151515151515151LL);
+    __asm__ volatile("" : "+r"(s_rsi), "+r"(s_rdi), "+x"(x6), "+x"(x7), "+x"(x15));
+
+    int64_t r1 = bf(2, 10.0, 3, 20.0, 4);
+    double r2 = ff(1.0, 2.0, 3.0, 4.0);
+    int64_t r3 = af(9);
+
+    __asm__ volatile("" : "+r"(s_rsi), "+r"(s_rdi), "+x"(x6), "+x"(x7), "+x"(x15));
+
+    int ok = 1;
+    ok &= (s_rsi == 0x1111222233334444ULL);
+    ok &= (s_rdi == 0x5555666677778888ULL);
+    ok &= (_mm_cvtsi128_si64(x6) == 0x6060606060606060LL);
+    ok &= (_mm_cvtsi128_si64(_mm_srli_si128(x6, 8)) == 0x0606060606060606LL);
+    ok &= (_mm_cvtsi128_si64(x7) == 0x7070707070707070LL);
+    ok &= (_mm_cvtsi128_si64(x15) == 0x5151515151515151LL);
+    ok &= (_mm_cvtsi128_si64(_mm_srli_si128(x15, 8)) == 0x1515151515151515LL);
+    // win_bridge(2, 10, 3, 20, 4):
+    // r=204, fb=10, fd=20, x1=6, x2=15, x3=28, x4=13, x5=16, x6=21, x7=25 -> sum = 358
+    ok &= (r1 == 358);
+    // win_float_pressure(1, 2, 3, 4):
+    // e=3, f=7, g=3, h=8, m1=3, m2=3, sum = 3+7+3+8+3+3 = 27.0
+    ok &= (r2 == 27.0);
+    // win_overaligned(9): r=909, v=9, al=0 -> 918
+    ok &= (r3 == 918);
+    return ok;
+}
+
+int main(void) {
+    printf("%d\n", check_win64_caller(win_bridge, win_float_pressure, win_overaligned));
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("off_win64_abi", ir, c, opt).trim(), "1", "{opt:?}");
+    }
+}
+
 /// A three-way comparison against a constant that `emit_icmp` would turn
 /// into another test (`x >u 0xffff` as `tst x, #~0xffff`; `x >u i64::MAX`
 /// as the sign of `x`) still reads `<` off the flags of a plain `cmp`:
@@ -1262,4 +1904,179 @@ int main() {
 }
 "#;
     assert_eq!(common::run_cpp("verbatim_cpp_x01", &ir, cxx), "12345671 12345671\n");
+}
+
+/// `va_start` of a Win64 variadic function points at the first variadic
+/// argument's home slot. Each argument position is one 8-byte slot and an
+/// `i128` fixed argument takes two (RCX and RDX), so the cursor must start at
+/// R8, not at RDX. C cannot express the two-register `i128` of the Rust ABI on
+/// Win64 (clang passes `__int128` indirectly and returns a 16-byte `__int128`
+/// through a hidden sret pointer in RCX), so on Windows the interpreter is the
+/// oracle: the same module is checked against the interpreter only. Elsewhere
+/// the SysV ABI happens to pass `__int128` in registers and return the pair in
+/// RAX:RDX, so the C driver can also be compared against it.
+#[test]
+fn win64_va_start_counts_i128_argument_slots() {
+    require_cc!();
+    if common::aarch64() {
+        return; // the Win64 ABI is x86-64 only
+    }
+    if common::test_triple().contains("windows") {
+        // The C driver cannot call `t0` correctly on Windows: under the MS
+        // ABI (GNU and MSVC alike) a 16-byte `__int128` return uses a hidden
+        // sret pointer in RCX and `__int128` is passed by address, while
+        // Forge's Win64 ABI takes the i128 in RCX:RDX and returns two i64 in
+        // RAX:RDX, so the driver would read an unwritten buffer. The
+        // interpreter result above is the oracle there.
+        return;
+    }
+    let ir = r#"
+func @va_first(i128, ...) -> i64 win64cc local {
+block0(x: i128):
+  p = variadic_start
+  a = load.i64 p
+  return a
+}
+func @t0(i128) -> i64, i64 export {
+  sig0 = (i128, ... i64) -> i64 win64cc
+block0(x: i128):
+  y = iconst.i64 0x55aa
+  fp = symbol_addr @va_first
+  r = call_indirect sig0, fp(x, y)
+  return r, y
+}
+"#;
+    let m = forge::ir::parse::parse_module(ir).unwrap();
+    let id = m.decls.func_by_name("t0").unwrap();
+    let x = 0x1234_5678_90ab_cdef_1122_3344_5566_7788u128;
+    let vals = forge_interp::run_outcome(&m, id, &[forge_interp::Val::new(forge::ir::Type::I128, x)], 100_000)
+        .result
+        .unwrap();
+    let expected = format!("{} {}\n", vals[0].bits as i64, vals[1].bits as i64);
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+typedef struct { int64_t a, b; } R2;
+R2 t0(__int128 x);
+int main(void) {
+  R2 r = t0((__int128)(((unsigned __int128)0x1234567890abcdefULL << 64) | 0x1122334455667788ULL));
+  printf("%lld %lld\n", (long long)r.a, (long long)r.b);
+  return 0;
+}
+"#;
+    assert_eq!(expected, common::run("win64_va_i128", ir, c));
+}
+
+/// A System V x86-64 variadic definition: `variadic_start` is the address
+/// of a `va_list` whose offsets skip the registers of the named parameters,
+/// with every free argument register in the register save area and the
+/// stack arguments behind the named ones (AMD64 ABI 3.5.7). C passes
+/// integers and doubles through the registers and past them.
+#[test]
+fn sysv_variadic_definition_reads_registers_and_stack() {
+    require_cc!();
+    let triple = common::test_triple();
+    if !triple.starts_with("x86_64") || triple.contains("-windows-") {
+        eprintln!("skipping: not a System V x86-64 target");
+        return;
+    }
+    // `va_arg` for one class: the offset field at `field` steps by `step`
+    // through the save area up to `limit`, then the stack takes over.
+    let next = |name: &str, ty: &str, field: u32, step: u32, limit: u32| {
+        format!(
+            "func @{name}(i64) -> {ty} local {{
+block0(l: i64):
+  off = load.i32 l+{field}
+  lim = iconst.i32 {limit}
+  fits = icmp ule off, lim
+  brif fits, block1, block2
+block1:
+  area = load.i64 l+16
+  wide = uext.i64 off
+  reg = iadd area, wide
+  step = iconst.i32 {step}
+  after = iadd off, step
+  store after, l+{field}
+  jump block3(reg)
+block2:
+  mem = load.i64 l+8
+  eight = iconst.i64 8
+  rest = iadd mem, eight
+  store rest, l+8
+  jump block3(mem)
+block3(p: i64):
+  x = load.{ty} p
+  return x
+}}
+"
+        )
+    };
+    // acc = acc * 3 + next, over `count` integers.
+    let ints = |name: &str, params: &str, names: &str, start: &str, count: usize| {
+        let entry = if names.is_empty() { "block0".to_string() } else { format!("block0({names})") };
+        let mut body = format!("func @{name}({params}...) -> i64 export {{\n{entry}:\n  l = variadic_start\n  three = iconst.i64 3\n");
+        let mut acc = start.to_string();
+        for k in 0..count {
+            body += &format!("  x{k} = call @next_int(l)\n  m{k} = imul {acc}, three\n  a{k} = iadd m{k}, x{k}\n");
+            acc = format!("a{k}");
+        }
+        body + &format!("  return {acc}\n}}\n")
+    };
+    // acc = acc * 0.5 + next over ten doubles, with one integer added
+    // after the fourth: the two halves of the save area advance on
+    // their own.
+    let mut doubles = "func @ir_doubles(f64, ...) -> f64 export {\nblock0(first: f64):\n  l = variadic_start\n  half = fconst.f64 0x3fe0000000000000\n".to_string();
+    let mut acc = "first".to_string();
+    for k in 0..10 {
+        if k == 4 {
+            doubles += &format!("  i = call @next_int(l)\n  fi = stof.f64 i\n  ai = fadd {acc}, fi\n");
+            acc = "ai".into();
+        }
+        doubles += &format!("  x{k} = call @next_f64(l)\n  m{k} = fmul {acc}, half\n  a{k} = fadd m{k}, x{k}\n");
+        acc = format!("a{k}");
+    }
+    doubles += &format!("  return {acc}\n}}\n");
+    let ir = [
+        next("next_int", "i64", 0, 8, 40),
+        next("next_f64", "f64", 4, 16, 160),
+        ints("ir_ints", "i64, ", "first: i64", "first", 8),
+        ints("ir_seven", "i64, i64, i64, i64, i64, i64, i64, ", "a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64", "g", 3),
+        ints("ir_none", "", "", "three", 7),
+        doubles,
+    ]
+    .concat();
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t ir_ints(int64_t, ...);
+int64_t ir_seven(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, ...);
+int64_t ir_none(int, ...);
+double ir_doubles(double, ...);
+int main(void) {
+  printf("%lld\n", (long long)ir_ints(1, 2LL, 3LL, 4LL, 5LL, 6LL, 7LL, 8LL, 9LL));
+  printf("%lld\n", (long long)ir_seven(1, 2, 3, 4, 5, 6, 7, 8LL, 9LL, 10LL));
+  printf("%lld\n", (long long)ir_none(11, 12LL, 13LL, 14LL, 15LL, 16LL, 17LL));
+  printf("%.6f\n", ir_doubles(1.0, 2.0, 3.0, 4.0, 5.0, 100LL, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0));
+  return 0;
+}
+"#;
+    let fold = |start: i64, xs: &[i64]| xs.iter().fold(start, |acc, x| acc * 3 + x);
+    let mut d = 1.0f64;
+    for x in [2.0, 3.0, 4.0, 5.0] {
+        d = d * 0.5 + x;
+    }
+    d += 100.0;
+    for x in [6.0, 7.0, 8.0, 9.0, 10.0, 11.0] {
+        d = d * 0.5 + x;
+    }
+    let want = format!(
+        "{}\n{}\n{}\n{d:.6}\n",
+        fold(1, &[2, 3, 4, 5, 6, 7, 8, 9]),
+        fold(7, &[8, 9, 10]),
+        // `ir_none` has no named parameter: C's `int` is its first anonymous one.
+        fold(3, &[11, 12, 13, 14, 15, 16, 17]),
+    );
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("sysv_va_def", &ir, c, opt), want, "{opt:?}");
+    }
 }

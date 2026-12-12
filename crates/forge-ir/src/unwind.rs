@@ -39,9 +39,10 @@ impl Function {
     }
 }
 
-/// The cleanup code of `f`: per block, whether it is only reached through
-/// an unwind edge (landing pads and what they alone lead to). Empty for a
-/// function without `invoke`.
+/// The cleanup code of `f`: per block, whether no path from the entry
+/// reaches it without crossing an unwind edge (landing pads and what they
+/// alone lead to). Blocks unreachable from the entry are also marked.
+/// Empty for a function without `invoke`.
 pub fn cleanup_blocks(f: &Function) -> Vec<bool> {
     if !f.has_invoke() {
         return Vec::new();
@@ -59,6 +60,19 @@ pub fn cleanup_blocks(f: &Function) -> Vec<bool> {
         }
     }
     pad
+}
+
+/// MSVC C++ EH: the data object that a `catch (rust_panic&)` handler names,
+/// a copy of std's `TypeDescriptor` for Rust panics (`__CxxFrameHandler3`
+/// matches type descriptors by name). A module that catches Rust panics on
+/// MSVC defines it.
+pub const MSVC_CATCH_TYPEINFO: &str = "__forge_eh_catch_typeinfo";
+
+/// Does `f` catch: has it a call that unwinds to a catch pad?
+pub fn catches(f: &Function) -> bool {
+    f.layout.iter().any(|&b| {
+        f.blocks[b.index()].insts.last().is_some_and(|&t| matches!(f.insts[t.index()], InstData::Invoke { catch: true, .. }))
+    })
 }
 
 /// Is an instruction left between an invoking call and its `invoke`?
@@ -79,8 +93,12 @@ pub fn has_invoke_tail(f: &Function) -> bool {
 /// path. Returns whether `f` changed.
 pub fn split_invoke_tails(f: &mut Function) -> bool {
     let mut changed = false;
-    for bi in 0..f.layout.len() {
+    // A split inserts a block into the layout: walk by index so the blocks
+    // shifted behind it (the last ones included) are still visited.
+    let mut bi = 0;
+    while bi < f.layout.len() {
         let b = f.layout[bi];
+        bi += 1;
         let Some(t) = f.terminator(b) else { continue };
         let InstData::Invoke { normal, .. } = *f.inst(t) else { continue };
         let insts = &f.blocks[b.index()].insts;
@@ -91,7 +109,8 @@ pub fn split_invoke_tails(f: &mut Function) -> bool {
         changed = true;
         let tail: Vec<Inst> = insts[p + 1..insts.len() - 1].to_vec();
         let nb = f.create_block();
-        f.layout.insert(bi + 1, nb);
+        f.layout.insert(bi, nb);
+        bi += 1;
         f.blocks[nb.index()].cold = f.blocks[b.index()].cold;
         f.blocks[b.index()].insts.retain(|i| !tail.contains(i));
         f.blocks[nb.index()].insts = tail;
@@ -241,4 +260,33 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
         f.resolve_all_aliases();
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::{FunctionBuilder, SsaState};
+    use crate::{FuncId, Signature, Type};
+
+    #[test]
+    fn splitting_a_tail_visits_the_blocks_shifted_behind_it() {
+        // Two invoke blocks with a tail after the invoking call. Splitting
+        // the first inserts a block into the layout; the second, then last,
+        // must still be split.
+        let mut f = Function::new("tails", Signature::new(&[], &[]));
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let first = b.create_block();
+        let last = b.create_block();
+        for block in [first, last] {
+            b.switch_to_block(block);
+            let _ = b.call(FuncId(0), &[], &[]);
+            let _ = b.iconst(Type::I64, 7);
+            b.invoke(last, last, false);
+        }
+        b.seal_all_blocks();
+        assert!(has_invoke_tail(&f), "{f}");
+        assert!(split_invoke_tails(&mut f));
+        assert!(!has_invoke_tail(&f), "{f}");
+    }
 }

@@ -112,3 +112,22 @@ fn protection_turns_tail_calls_into_calls() {
     assert_eq!(branch_opcode(&cf, g), [0xe8], "call g: the canary is checked after it returns");
     assert_eq!(fs_guard_loads(&cf.code).len(), 2);
 }
+
+#[test]
+fn protection_turns_indirect_tail_calls_into_calls() {
+    let ir = |mode: &str| {
+        format!(
+            "func @t(i64, i64) -> i64 export {{\n  stack_protector {mode}\n  sig0 = (i64) -> i64\nblock0(fp: i64, x: i64):\n  v1 = call_indirect sig0, fp(x)\n  return v1\n}}\n"
+        )
+    };
+    let has_ff_modrm = |code: &[u8], reg_op: u8| {
+        code.windows(2).any(|w| w[0] == 0xff && (w[1] & 0xf8) == (0xc0 | (reg_op << 3)))
+    };
+    let unprot = compile("x86_64-unknown-linux-gnu", &ir("none"), "t");
+    assert!(has_ff_modrm(&unprot.code, 4), "unprotected should emit jmp *%r: {:02x?}", unprot.code);
+    assert!(!has_ff_modrm(&unprot.code, 2), "unprotected should not emit call *%r: {:02x?}", unprot.code);
+    let prot = compile("x86_64-unknown-linux-gnu", &ir("all"), "t");
+    assert!(has_ff_modrm(&prot.code, 2), "protected must emit call *%r so canary runs: {:02x?}", prot.code);
+    assert!(!has_ff_modrm(&prot.code, 4), "protected must not emit jmp *%r: {:02x?}", prot.code);
+    assert_eq!(fs_guard_loads(&prot.code).len(), 2);
+}

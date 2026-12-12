@@ -32,6 +32,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 }
 
 pub fn compact(f: &mut Function) {
+    crate::pgo::repair_block_counts(f);
+    crate::util::drop_unreferenced_lifetimes(f);
     let ninsts = f.num_live_insts();
     if ninsts != f.insts.len() || !is_canonical(f) {
         rebuild(f, ninsts);
@@ -45,6 +47,7 @@ fn is_canonical(f: &Function) -> bool {
     if f.layout.len() != f.blocks.len()
         || f.insts.len() != f.results.len()
         || (!f.locs.is_empty() && f.locs.len() != f.insts.len())
+        || (!f.pgo_block_counts.is_empty() && f.pgo_block_counts.len() != f.blocks.len())
     {
         return false;
     }
@@ -92,7 +95,7 @@ fn is_canonical(f: &Function) -> bool {
                 InstData::Jump { dest } => canonical_list(dest.args),
                 InstData::Brif { then_dest, else_dest, .. } => canonical_list(then_dest.args) && canonical_list(else_dest.args),
                 InstData::Invoke { normal, unwind, .. } => canonical_list(normal.args) && canonical_list(unwind.args),
-                InstData::StackAddr { slot, .. } => {
+                InstData::StackAddr { slot, .. } | InstData::Lifetime { slot, .. } => {
                     if slot.index() > next_slot {
                         false
                     } else {
@@ -153,9 +156,13 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     g.deref_args = std::mem::take(&mut f.deref_args);
     g.heap_promoted = f.heap_promoted;
     g.opt_cap = f.opt_cap;
+    g.opt_size = f.opt_size;
     g.pre_opt = f.pre_opt;
     g.aarch64_fp16 = f.aarch64_fp16;
     g.stack_protector = f.stack_protector;
+    g.pgo_entry_count = f.pgo_entry_count;
+    let has_pgo_counts = !f.pgo_block_counts.is_empty();
+    let mut new_pgo_counts = if has_pgo_counts { Vec::with_capacity(f.layout.len()) } else { Vec::new() };
     let nb = f.blocks.len();
     // The new function's tables are filled to known sizes: allocate once.
     let mut layout = std::mem::take(&mut f.layout);
@@ -181,9 +188,13 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     // Assign every value before remapping uses, including forward references.
     // Keep the old instruction IDs in the live blocks until that second pass.
     for b in &mut layout {
+        let old_idx = b.index();
         let new_block = Block::new(blocks.len());
-        bmap[b.index()] = new_block;
-        let mut block = std::mem::take(&mut f.blocks[b.index()]);
+        bmap[old_idx] = new_block;
+        if has_pgo_counts {
+            new_pgo_counts.push(f.pgo_block_counts.get(old_idx).copied().unwrap_or(0));
+        }
+        let mut block = std::mem::take(&mut f.blocks[old_idx]);
         *b = new_block;
         for (idx, p) in block.params.iter_mut().enumerate() {
             let param = g.make_value(f.value_type(*p), ValueDef::Param(new_block, idx as u16));
@@ -272,6 +283,15 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
                 }
                 InstData::StackAddr { slot: smap[slot.index()], offset }
             }
+            // `compact` dropped the markers of the slots without a
+            // `stack_addr` first: this slot is kept.
+            InstData::Lifetime { kind, slot } => {
+                if !smap[slot.index()].is_valid() {
+                    let s = f.slots[slot.index()];
+                    smap[slot.index()] = g.create_stack_slot(s.size, s.align);
+                }
+                InstData::Lifetime { kind, slot: smap[slot.index()] }
+            }
             mut d => {
                 remap_fixed(&mut d, mv);
                 d
@@ -283,6 +303,7 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
         let _ = COMPACT_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
     g.blocks = blocks;
+    g.pgo_block_counts = new_pgo_counts;
     *f = g;
 }
 
@@ -294,7 +315,8 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => *arg = mv(*arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => *arg = mv(*arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 *a = mv(*a);
@@ -308,7 +330,8 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             args[0] = mv(args[0]);
             args[1] = mv(args[1]);
         }
@@ -340,6 +363,7 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::Fconst { .. }
         | InstData::VariadicStart
         | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }

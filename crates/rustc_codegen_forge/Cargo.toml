@@ -16,10 +16,13 @@ smallvec.workspace = true
 rustc-hash.workspace = true
 object = { workspace = true, features = ["read_core", "archive"] }
 
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+[dev-dependencies]
+forge-interp = { path = "../forge-interp" }
+
+[target.'cfg(not(windows))'.dependencies]
 blake3 = "1"
 
-[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
+[target.'cfg(windows)'.dependencies]
 blake3 = { version = "1", features = ["pure"] }
 
 [package.metadata.rust-analyzer]

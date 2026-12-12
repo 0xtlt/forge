@@ -1,8 +1,10 @@
-# Check the build and install workloads from bench/cargo_vs_forge.py on MinGW.
+# Check the build and install workloads from bench/cargo_vs_forge.py on Windows x64.
 param(
     [string]$Backend = 'target\debug\rustc_codegen_forge.dll',
     [string]$Frontend = 'target\debug\forge.exe',
-    [string]$Toolchain = $env:RUSTUP_TOOLCHAIN
+    [string]$Toolchain = $env:RUSTUP_TOOLCHAIN,
+    # Defaults to the host of the rustc on PATH: x86_64-pc-windows-gnu or x86_64-pc-windows-msvc.
+    [ValidateSet('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')][string]$Target
 )
 $ErrorActionPreference = 'Stop'
 foreach ($key in @('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')) {
@@ -13,7 +15,11 @@ $env:FORGE_BACKEND = (Resolve-Path $Backend).Path
 $forge = (Resolve-Path $Frontend).Path
 $dir = New-Item -ItemType Directory -Force "target\win64-workloads-$([guid]::NewGuid())"
 $env:FORGE_STORE = "$dir\store"
-$triple = 'x86_64-pc-windows-gnu'
+if (!$Target) {
+    $Target = (& rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
+    if ($Target -notin @('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')) { throw "Pass -Target: rustc's host is $Target" }
+}
+$triple = $Target
 $inputFile = (Resolve-Path 'crates\forge-x86_64\src\emit.rs').Path
 $selection = @()
 if ($Toolchain) { $selection += "+$Toolchain" }

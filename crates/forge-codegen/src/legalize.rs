@@ -2,7 +2,7 @@
 //!
 //! [`legalize_i128`] rebuilds a function so that no value has type `i128`:
 //! every `i128` value becomes a `(lo, hi)` pair of `i64` values. The result
-//! is an *internal* form consumed by instruction selection, with two
+//! is an *internal* form consumed by instruction selection, with three
 //! conventions the verifier does not know about:
 //!
 //! * Signatures (the function's own, callees', `call_indirect` sigs) keep
@@ -121,9 +121,10 @@ pub fn legalize_i128(f: &Function, decls: &ModuleDecls, s: &mut LegalizeScratch)
     if !uses_i128 {
         return Ok(None);
     }
-    let mut l = Legalizer { old: f, decls, new: Function::new(f.name.clone(), f.sig.clone()), map: std::mem::take(&mut s.map) };
+    let mut l = Legalizer { old: f, decls, new: Function::new_with_ptr(f.name.clone(), f.sig.clone(), f.ptr_32), map: std::mem::take(&mut s.map) };
     l.new.aarch64_fp16 = f.aarch64_fp16;
     l.new.stack_protector = f.stack_protector;
+    l.new.opt_size = f.opt_size;
     let r = l.run();
     s.map = std::mem::take(&mut l.map);
     r.map(|()| Some(l.new)).map_err(|e| CodegenError::Unsupported(format!("{}: {e}", f.name)))
@@ -151,6 +152,8 @@ impl Legalizer<'_> {
             self.new.create_block();
         }
         self.new.layout = old.layout.clone();
+        self.new.pgo_entry_count = old.pgo_entry_count;
+        self.new.pgo_block_counts = old.pgo_block_counts.clone();
         // The preferred emission order too: without it the backend emits
         // the blocks in `layout` order with every edge block inline (blocks
         // added below are not in it; they are emitted last, where `layout`
@@ -224,6 +227,17 @@ impl Legalizer<'_> {
             return None;
         }
         self.new.iconst_value(v)
+    }
+    /// `hi` is the sign word of `lo`: `lo >> 63` (arithmetic), what `sext`
+    /// to `i128` makes, or the matching constant.
+    fn is_sign_of(&self, hi: Value, lo: Value) -> bool {
+        if let (Some(h), Some(l)) = (self.k(hi), self.k(lo)) {
+            return h == l >> 63;
+        }
+        matches!(
+            self.new.value_inst_data(hi),
+            Some(&InstData::Binary { op: BinaryOp::Sshr, args: [x, n] }) if self.new.resolve(x) == lo && self.k(n) == Some(63)
+        )
     }
     fn bin(&mut self, b: Block, op: BinaryOp, x: Value, y: Value) -> Value {
         use BinaryOp::*;
@@ -732,7 +746,15 @@ impl Legalizer<'_> {
             }
             InstData::Call { callee, args } => {
                 let sig = &self.decls.func(callee).sig;
-                if sig.variadic_from.is_some() && old.list(args).iter().any(|&a| self.is128(a)) {
+                // An anonymous variadic i128 has no ABI location once it is
+                // flattened into two i64 values: AAPCS64 starts the pair at
+                // an even register and aligns it to 16 bytes on the stack,
+                // Darwin aligns the stack slot to 16 bytes. A fixed (or
+                // declared) parameter keeps its i128 type in the signature
+                // and is classified normally.
+                if sig.variadic_from.is_some()
+                    && old.list(args).iter().skip(sig.params.len()).any(|&a| self.is128(a))
+                {
                     return Err("variadic i128 arguments are not supported".into());
                 }
                 let mut fa: SmallVec<[Value; 8]> = SmallVec::new();
@@ -745,6 +767,13 @@ impl Legalizer<'_> {
                 self.map_results(i, &res);
             }
             InstData::CallIndirect { sig, callee, args } => {
+                // Same as `Call`: through a function pointer the extra
+                // arguments are only known by their flattened types.
+                if self.new.sigs[sig.index()].variadic_from.is_some()
+                    && old.list(args).iter().skip(self.new.sigs[sig.index()].params.len()).any(|&a| self.is128(a))
+                {
+                    return Err("variadic i128 arguments are not supported".into());
+                }
                 let mut fa: SmallVec<[Value; 8]> = SmallVec::new();
                 for &a in old.list(args) {
                     self.flat(a, &mut fa);
@@ -866,7 +895,8 @@ impl Legalizer<'_> {
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
-            | InstData::Fence { .. } => {}
+            | InstData::Fence { .. }
+            | InstData::Lifetime { .. } => {}
             InstData::Unary { arg, .. } => m(arg),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -902,12 +932,14 @@ impl Legalizer<'_> {
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
             | InstData::VReduce { arg, .. }
-            | InstData::VBitmask { arg, .. } => m(arg),
+            | InstData::VBitmask { arg, .. }
+            | InstData::VHalf { arg, .. } => m(arg),
             InstData::InsertLane { args, .. }
             | InstData::VBinary { args, .. }
             | InstData::VIcmp { args, .. }
             | InstData::VFcmp { args, .. }
-            | InstData::Shuffle { args, .. } => args.iter_mut().for_each(m),
+            | InstData::Shuffle { args, .. }
+            | InstData::VConcat { args } => args.iter_mut().for_each(m),
             InstData::VSelect { args } => args.iter_mut().for_each(m),
             _ => return Err(format!("internal: unexpected {}", d.opcode_name())),
         }
@@ -1117,6 +1149,14 @@ impl Legalizer<'_> {
                     }
                 }
                 let lo = self.bin(b, Imul, alo, blo);
+                if self.is_sign_of(ahi, alo) && self.is_sign_of(bhi, blo) && (self.k(alo).is_none() || self.k(blo).is_none()) {
+                    // Both factors are sign-extended words: the product is
+                    // the signed widening one, whose high word is one
+                    // `smulhi` and needs no cross terms.
+                    let hi = self.add1(b, InstData::Binary { op: Smulhi, args: [alo, blo] }, Type::I64);
+                    self.set2(res, lo, hi);
+                    return Ok(());
+                }
                 let h0 = self.bin(b, Umulhi, alo, blo);
                 let h1 = self.bin(b, Imul, alo, bhi);
                 let h2 = self.bin(b, Imul, ahi, blo);
@@ -1171,6 +1211,26 @@ mod tests {
         let i = f.terminator(f.layout[0]).unwrap();
         let InstData::Return { args } = *f.inst(i) else { panic!("expected return") };
         f.list(args)
+    }
+
+    #[test]
+    fn lifetime_markers_stay_with_their_slot() {
+        let f = legalized(
+            "
+func @f(i128) -> i128 export {
+  ss0 = slot 16 align 16
+block0(x: i128):
+  lifetime_start ss0
+  a = stack_addr ss0
+  store x, a
+  y = load.i128 a
+  lifetime_end ss0
+  return y
+}
+",
+        );
+        let marks: Vec<_> = f.layout_insts().filter_map(|(_, i)| f.inst(i).lifetime_slot()).collect();
+        assert_eq!(marks, [StackSlot::new(0); 2]);
     }
 
     #[test]
@@ -1365,6 +1425,43 @@ block2:
         assert!(g.values.iter().all(|v| v.ty != Type::I128));
         assert_eq!(g.layout, f.layout);
         assert_eq!(g.emit_order, f.emit_order);
+    }
+
+    #[test]
+    fn sign_extended_factors_take_the_high_word_from_one_smulhi() {
+        let multiplies = |ty: &str, x: &str, y: &str| {
+            let f = legalized(&format!("func @f({ty}, {ty}) -> i128 export {{\nblock0(a: {ty}, b: {ty}):\n{x}\n{y}\n r = imul x, y\n return r\n}}"));
+            let count = |op| f.insts.iter().filter(|i| matches!(i, InstData::Binary { op: o, .. } if *o == op)).count();
+            (count(BinaryOp::Imul), count(BinaryOp::Smulhi), count(BinaryOp::Umulhi))
+        };
+        // The signed widening product: low word and signed high word.
+        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = sext.i128 b"), (1, 1, 0));
+        assert_eq!(multiplies("i32", " x = sext.i128 a", " y = sext.i128 b"), (1, 1, 0));
+        // A constant that is its own sign extension is a sign-extended word.
+        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = iconst.i128 -3"), (1, 1, 0));
+        assert_eq!(multiplies("i64", " x = iconst.i128 12345", " y = sext.i128 b"), (1, 1, 0));
+        // The unsigned one keeps `umulhi`, and has no cross terms either.
+        assert_eq!(multiplies("i64", " x = uext.i128 a", " y = uext.i128 b"), (1, 0, 1));
+        // One factor of each kind, or a constant with a high word of its
+        // own: the general expansion, a cross term for each nonzero high word.
+        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = uext.i128 b"), (2, 0, 1));
+        let wide = " h = iconst.i128 3\n n = iconst.i128 64\n s = ishl h, n\n l = iconst.i128 5\n y = bor s, l";
+        assert_eq!(multiplies("i64", " x = sext.i128 a", wide), (3, 0, 1));
+    }
+
+    #[test]
+    fn a_constant_and_its_sign_word_are_recognized() {
+        // The halves of a constant `i128` that fits in a signed word.
+        let old = Function::default();
+        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
+        let b = l.new.append_block();
+        for x in [0i64, 1, -1, 7, -7, i64::MAX, i64::MIN] {
+            let lo = l.iconst(b, Type::I64, x);
+            let hi = l.iconst(b, Type::I64, x >> 63);
+            assert!(l.is_sign_of(hi, lo), "{x}");
+            let other = l.iconst(b, Type::I64, !(x >> 63));
+            assert!(!l.is_sign_of(other, lo), "{x}");
+        }
     }
 }
 

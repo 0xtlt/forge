@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::native_objects;
-use crate::sha256::Sha256;
+use crate::hash::Hasher;
 
 const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
 const CHECK: &str = "forge-ccache-compiler-check";
@@ -29,13 +29,13 @@ pub(super) fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
         .and_then(|file| std::path::absolute(file).ok())
 }
 
-pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
+pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Option<PathBuf> {
     let inherited = std::env::var_os(WRAPPERS);
     let enabled = !no_store && std::env::var_os("FORGE_NATIVE_CACHE").as_deref() != Some(OsStr::new("0"));
     cmd.env_remove(XCODE_DEVELOPER).env_remove(XCODE_SDK).env_remove(native_objects::STORE);
     if !enabled && inherited.is_none() {
         cmd.env("PATH", path);
-        return;
+        return None;
     }
     let dirs: Vec<_> = std::env::split_paths(&path)
         .filter(|dir| Some(dir.as_os_str()) != inherited.as_deref())
@@ -57,8 +57,8 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
             && let Some(wrappers) = make_wrappers(&dirs, &executable)
             && let Ok(path) = std::env::join_paths(std::iter::once(&wrappers).chain(&dirs))
         {
-            cmd.env(WRAPPERS, wrappers).env("PATH", path).env(native_objects::STORE, root);
-            return;
+            cmd.env(WRAPPERS, wrappers).env("PATH", path).env(native_objects::STORE, &root);
+            return Some(root);
         }
     } else if enabled
         && let Some(cache) = cache
@@ -77,19 +77,139 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
         if let Some((developer, sdk)) = pinned_xcode() {
             cmd.env(XCODE_DEVELOPER, developer).env(XCODE_SDK, sdk);
         }
-        return;
+        return None;
     }
     cmd.env("PATH", path);
+    None
 }
 
+fn hash_metadata(hash: &mut Hasher, md: &fs::Metadata) {
+    for value in [
+        md.dev(),
+        md.ino(),
+        md.size(),
+        md.mtime() as u64,
+        md.mtime_nsec() as u64,
+        md.ctime() as u64,
+        md.ctime_nsec() as u64,
+    ] {
+        hash.field(value.to_le_bytes());
+    }
+}
+
+fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
+    let canon = cache.canonicalize().ok()?;
+    let md = fs::metadata(&canon).ok()?;
+    let mut hash = Hasher::derive_key("forge store v2 ccache respects path");
+    hash.field(canon.as_os_str().as_encoded_bytes());
+    hash_metadata(&mut hash, &md);
+    hash.field(path.as_encoded_bytes());
+    let mut env_vars: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k.to_str().is_some_and(|name| {
+                name.starts_with("CCACHE_") || matches!(name, "HOME" | "XDG_CONFIG_HOME")
+            })
+        })
+        .collect();
+    env_vars.sort_unstable();
+    for (k, v) in &env_vars {
+        hash.field(k.as_encoded_bytes());
+        hash.field(v.as_encoded_bytes());
+    }
+    let mut config_paths: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("CCACHE_CONFIGPATH") {
+        config_paths.push(PathBuf::from(p));
+    }
+    if let Some(p) = std::env::var_os("CCACHE_DIR") {
+        config_paths.push(PathBuf::from(p).join("ccache.conf"));
+    }
+    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME") {
+        config_paths.push(PathBuf::from(p).join("ccache/ccache.conf"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        config_paths.push(home.join(".config/ccache/ccache.conf"));
+        config_paths.push(home.join("Library/Preferences/ccache/ccache.conf"));
+        config_paths.push(home.join(".ccache/ccache.conf"));
+    }
+    config_paths.push(PathBuf::from("/etc/ccache.conf"));
+    if let Some(prefix) = canon.parent().and_then(Path::parent) {
+        config_paths.push(prefix.join("etc/ccache.conf"));
+    }
+    for cfg in config_paths {
+        hash.field(cfg.as_os_str().as_encoded_bytes());
+        match fs::metadata(&cfg) {
+            Ok(md) => {
+                hash.field("file");
+                hash_metadata(&mut hash, &md);
+            }
+            Err(_) => hash.field("absent"),
+        }
+    }
+    Some(hash.hex())
+}
+
+const RESPECTS_CACHE_FILE: &str = "ccache-respects";
+const MAX_RESPECTS_ENTRIES: usize = 16;
+
 fn respects_path(cache: &Path, path: &OsStr) -> bool {
+    let cache_dir = crate::store::forge_home().join("cache");
+    respects_path_in(cache, path, &cache_dir)
+}
+
+fn respects_path_in(cache: &Path, path: &OsStr, cache_dir: &Path) -> bool {
+    let key = respects_path_cache_key(cache, path);
+    let cache_file = cache_dir.join(RESPECTS_CACHE_FILE);
+    if let Some(key) = key.as_deref()
+        && let Ok(text) = fs::read_to_string(&cache_file)
+    {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('\t')
+                && k == key
+            {
+                match v {
+                    "1" => return true,
+                    "0" => return false,
+                    _ => {}
+                }
+            }
+        }
+    }
     // These settings override standard ccache compiler lookup. Keep explicit
     // ccache configurations in charge instead of installing aliases.
-    Command::new(cache)
+    let Ok(out) = Command::new(cache)
         .env("PATH", path)
         .args(["--get-config=compiler", "--get-config=path"])
         .output()
-        .is_ok_and(|out| out.status.success() && out.stdout == b"\n\n")
+    else {
+        return false;
+    };
+    let ok = out.status.success() && out.stdout == b"\n\n";
+    if out.status.success()
+        && let Some(key) = key
+    {
+        let mut entries = Vec::with_capacity(MAX_RESPECTS_ENTRIES);
+        entries.push(format!("{key}\t{}", ok as u8));
+        if let Ok(existing) = fs::read_to_string(&cache_file) {
+            for line in existing.lines() {
+                if entries.len() >= MAX_RESPECTS_ENTRIES {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once('\t')
+                    && k != key
+                    && matches!(v, "0" | "1")
+                {
+                    entries.push(format!("{k}\t{v}"));
+                }
+            }
+        }
+        let body = format!("{}\n", entries.join("\n"));
+        let tmp = cache_dir.join(format!("{RESPECTS_CACHE_FILE}.tmp.{}", std::process::id()));
+        if crate::store::with_private_parent(&tmp, || fs::write(&tmp, &body)).is_ok() {
+            let _ = fs::rename(&tmp, &cache_file);
+        }
+    }
+    ok
 }
 
 fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
@@ -111,7 +231,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
     }
     // Stable paths keep PATH lookups reproducible across runs. ccache can
     // recognize its own symlinks and skip them when explicitly invoked.
-    let mut hash = Sha256::new();
+    let mut hash = Hasher::derive_key("forge store v2 native wrapper dir");
     hash.field(executable.as_os_str().as_encoded_bytes());
     hash.field(cache.as_os_str().as_encoded_bytes());
     for driver in &drivers {
@@ -122,7 +242,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
         .join("cache")
         .join(WRAPPER_DIR)
         .join(hash.hex());
-    let fresh = match crate::store::with_parent(&dir, || fs::DirBuilder::new().mode(0o700).create(&dir)) {
+    let fresh = match crate::store::with_private_parent(&dir, || fs::DirBuilder::new().mode(0o700).create(&dir)) {
         Ok(()) => true,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(_) => return None,
@@ -197,7 +317,7 @@ fn session_cc() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn xcode_sdk_identity(root: &Path, hash: &mut Sha256) -> Option<()> {
+fn xcode_sdk_identity(root: &Path, hash: &mut Hasher) -> Option<()> {
     let canonical = root.canonicalize().ok()?;
     hash.field(root.as_os_str().as_encoded_bytes());
     hash.field(canonical.as_os_str().as_encoded_bytes());
@@ -232,8 +352,7 @@ pub(super) fn compiler_identity(compiler: &Path) -> Option<String> {
         compiler.canonicalize().ok()?
     };
     let metadata = compiler_file(&resolved)?.metadata().ok()?;
-    let mut hash = Sha256::new();
-    hash.field("forge-native-compiler-v1");
+    let mut hash = Hasher::derive_key("forge store v2 native compiler");
     #[cfg(target_os = "macos")]
     if compiler.parent() == Some(Path::new("/usr/bin"))
         || resolved.ancestors().any(|p| p.extension() == Some(OsStr::new("xctoolchain")))
@@ -318,7 +437,7 @@ mod tests {
     fn sdk_replacement_at_the_same_path_changes_native_identity() {
         let sdk = crate::store::test_dir("sdk-identity");
         let fingerprint = || {
-            let mut hash = Sha256::new();
+            let mut hash = Hasher::derive_key("forge store v2 xcode sdk identity test");
             xcode_sdk_identity(&sdk, &mut hash)?;
             Some(hash.hex())
         };
@@ -329,5 +448,47 @@ mod tests {
         fs::write(settings, b"SDK build B").unwrap();
         assert_ne!(fingerprint().unwrap(), first);
         fs::remove_dir_all(sdk).unwrap();
+    }
+
+    #[test]
+    fn respects_path_caches_and_invalidates_on_binary_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::store::test_dir("ccache-respects");
+        let cache_dir = dir.join("cache");
+        let log = dir.join("calls");
+        let fake = dir.join("ccache");
+        let write_fake = |out: &str| {
+            fs::write(&fake, format!("#!/bin/sh\necho call >> '{}'\nprintf '{out}'\n", log.display())).unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_fake("\\n\\n");
+        let path = OsStr::new("/usr/bin:/bin");
+        assert!(respects_path_in(&fake, path, &cache_dir));
+        assert!(respects_path_in(&fake, path, &cache_dir));
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+        // Replacing the binary changes its identity metadata and invalidates the cache.
+        let replaced = dir.join("ccache.new");
+        fs::write(&replaced, format!("#!/bin/sh\necho call >> '{}'\nprintf 'custom\\n\\n'\n", log.display())).unwrap();
+        fs::set_permissions(&replaced, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&replaced, &fake).unwrap();
+        assert!(!respects_path_in(&fake, path, &cache_dir));
+        assert!(!respects_path_in(&fake, path, &cache_dir));
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+
+        // Distinct PATH values share one bounded cache file instead of
+        // accumulating per-key files on disk.
+        for i in 0..24 {
+            let p = OsString::from(format!("/usr/bin:/bin:/opt/p{i}"));
+            assert!(!respects_path_in(&fake, &p, &cache_dir));
+        }
+        let cache_files: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(cache_files, vec![OsString::from(RESPECTS_CACHE_FILE)]);
+        let recorded = fs::read_to_string(cache_dir.join(RESPECTS_CACHE_FILE)).unwrap();
+        assert_eq!(recorded.lines().count(), MAX_RESPECTS_ENTRIES);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,5 +1,5 @@
-//! Compact binary codec for Forge IR (`forge-lto 4` sidecars, module digests,
-//! and `FunctionCache` keys).
+//! Compact binary codec for Forge IR (`forge-lto 7` sidecars, module digests,
+//! and `FunctionCache`).
 //!
 //! Uses a 1-byte-fast-path prefix varint (`0..250` in 1 byte, `251` + u16,
 //! `252` + u32, `253` + u64) with zero bit-shifting, delta encoding for
@@ -15,10 +15,10 @@ use smallvec::SmallVec;
 
 use crate::{
     AbiParam, ArgExt, ArgPurpose, AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall,
-    BlockData, CallConv, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
-    FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind,
+    BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
+    FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
-    SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape,
+    SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
 };
 
 #[inline]
@@ -362,6 +362,8 @@ fn enc_type(t: Type) -> u8 {
         Type::F64 => 6,
         Type::V128 => 7,
         Type::F16 => 8,
+        Type::V256 => 9,
+        Type::V512 => 10,
     }
 }
 
@@ -377,6 +379,8 @@ fn dec_type(b: u8) -> io::Result<Type> {
         6 => Type::F64,
         7 => Type::V128,
         8 => Type::F16,
+        9 => Type::V256,
+        10 => Type::V512,
         _ => return Err(invalid()),
     })
 }
@@ -526,12 +530,24 @@ fn enc_vecshape(s: VecShape) -> u8 {
         VecShape::I64x2 => 3,
         VecShape::F32x4 => 4,
         VecShape::F64x2 => 5,
+        VecShape::I8x32 => 6,
+        VecShape::I16x16 => 7,
+        VecShape::I32x8 => 8,
+        VecShape::I64x4 => 9,
+        VecShape::F32x8 => 10,
+        VecShape::F64x4 => 11,
+        VecShape::I8x64 => 12,
+        VecShape::I16x32 => 13,
+        VecShape::I32x16 => 14,
+        VecShape::I64x8 => 15,
+        VecShape::F32x16 => 16,
+        VecShape::F64x8 => 17,
     }
 }
 
 #[inline]
 fn dec_vecshape(b: u8) -> io::Result<VecShape> {
-    VecShape::ALL.get(b as usize).copied().ok_or_else(invalid)
+    VecShape::WIRE.get(b as usize).copied().ok_or_else(invalid)
 }
 
 #[inline]
@@ -756,6 +772,7 @@ pub(crate) fn write_signature<const COUNT: bool>(w: &mut Writer<'_, COUNT>, sig:
         CallConv::Fast => 1,
         CallConv::Cold => 2,
         CallConv::SysV64 => 3,
+        CallConv::Win64 => 4,
     };
     match sig.variadic_from {
         None => w.u8(cc),
@@ -781,6 +798,7 @@ pub(crate) fn read_signature(r: &mut Reader<'_>) -> io::Result<Signature> {
         1 => CallConv::Fast,
         2 => CallConv::Cold,
         3 => CallConv::SysV64,
+        4 => CallConv::Win64,
         _ => return Err(invalid()),
     };
     let variadic_from = if cc_byte & 0x80 != 0 { Some(r.varu16()?) } else { None };
@@ -1060,6 +1078,23 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             enc_block_call(w, unwind);
             w.bool(catch);
         }
+        InstData::VConcat { args } => {
+            w.u8(41);
+            w.varu32(args[0].0);
+            w.varu32(args[1].0);
+        }
+        InstData::VHalf { hi, arg } => {
+            w.u8(42);
+            w.bool(hi);
+            w.varu32(arg.0);
+        }
+        InstData::Lifetime { kind, slot } => {
+            w.u8(match kind {
+                LifetimeKind::Start => 43,
+                LifetimeKind::End => 44,
+            });
+            w.varu32(slot.0);
+        }
     }
 }
 
@@ -1124,6 +1159,10 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         38 => InstData::Return { args: dec_value_list_tagged(r)? },
         39 => InstData::Trap { code: TrapCode(r.varu16()?) },
         40 => InstData::Invoke { normal: dec_block_call(r)?, unwind: dec_block_call(r)?, catch: r.bool()? },
+        41 => InstData::VConcat { args: [Value(r.varu32()?), Value(r.varu32()?)] },
+        42 => InstData::VHalf { hi: r.bool()?, arg: Value(r.varu32()?) },
+        43 => InstData::Lifetime { kind: LifetimeKind::Start, slot: StackSlot(r.varu32()?) },
+        44 => InstData::Lifetime { kind: LifetimeKind::End, slot: StackSlot(r.varu32()?) },
         _ => return Err(invalid()),
     })
 }
@@ -1131,32 +1170,71 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
 pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &FuncDecl) {
     w.str(&d.name);
     write_signature(w, &d.sig);
-    w.u8(enc_linkage(d.linkage));
+    // Bit 7 of the linkage byte marks an explicit non-zero function alignment
+    // (encoded as a trailing u32 after the flags/metadata fields).
+    w.u8(enc_linkage(d.linkage) | (((d.align != 0) as u8) << 7));
     let flags = enc_inline(d.inline)
         | ((d.cold as u8) << 2)
         | ((d.noreturn as u8) << 3)
         | ((d.nounwind as u8) << 4)
         | ((d.drop_glue as u8) << 5)
+        | ((d.target_features.is_some() as u8) << 6)
         | ((d.wasm_import.is_some() as u8) << 7);
     w.u8(flags);
+    if let Some(tf) = &d.target_features {
+        let feats = tf.as_slice();
+        w.len(feats.len());
+        for feat in feats {
+            w.str(feat);
+        }
+    }
     if let Some(import) = &d.wasm_import {
         w.str(&import.module);
         w.str(&import.name);
+    }
+    if d.align != 0 {
+        w.varu32(d.align);
     }
 }
 
 pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     let name = r.string()?;
     let sig = read_signature(r)?;
-    let linkage = dec_linkage(r.u8()?)?;
+    let raw_linkage = r.u8()?;
+    let has_align = (raw_linkage & 0x80) != 0;
+    let linkage = dec_linkage(raw_linkage & 0x7f)?;
     let flags = r.u8()?;
-    if flags & 0x40 != 0 {
-        return Err(invalid());
-    }
+    let target_features = if flags & 0x40 != 0 {
+        let (n, mut feats) = r.vec(2)?;
+        if n == 0 {
+            return Err(invalid());
+        }
+        for _ in 0..n {
+            let feat = r.string()?;
+            if !crate::TargetFeatures::is_valid_name(&feat)
+                || feats.last().is_some_and(|prev: &String| prev.as_str() >= feat.as_str())
+            {
+                return Err(invalid());
+            }
+            feats.push(feat);
+        }
+        Some(crate::TargetFeatures::from_sorted_unique(feats))
+    } else {
+        None
+    };
     let wasm_import = if flags & 0x80 != 0 {
         Some(Box::new(crate::WasmImport { module: r.string()?, name: r.string()? }))
     } else {
         None
+    };
+    let align = if has_align {
+        let a = r.varu32()?;
+        if a == 0 || !a.is_power_of_two() || a > (1 << 29) {
+            return Err(invalid());
+        }
+        a
+    } else {
+        0
     };
     Ok(FuncDecl {
         name,
@@ -1167,7 +1245,10 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         noreturn: (flags & 0x08) != 0,
         nounwind: (flags & 0x10) != 0,
         drop_glue: (flags & 0x20) != 0,
+        nocapture: 0,
         wasm_import,
+        target_features,
+        align,
     })
 }
 
@@ -1183,6 +1264,15 @@ pub(crate) fn write_data_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         enc_symbol(w, rel.target);
         w.vars64(rel.addend);
     }
+    match &d.section {
+        Some(s) => {
+            w.u8(1);
+            w.str(s);
+        }
+        None => w.u8(0),
+    }
+    let used_flags = (d.used as u8) | ((d.compiler_used as u8) << 1);
+    w.u8(used_flags);
 }
 
 pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
@@ -1198,7 +1288,18 @@ pub(crate) fn read_data_decl(r: &mut Reader<'_>) -> io::Result<DataDecl> {
         let addend = r.vars64()?;
         relocs.push(DataReloc { offset, target, addend });
     }
-    Ok(DataDecl { name, linkage, kind, align, bytes, relocs })
+    let section = match r.u8()? {
+        0 => None,
+        1 => Some(r.string()?),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data section flag")),
+    };
+    let used_flags = r.u8()?;
+    if used_flags & !0x03 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data used flag"));
+    }
+    let used = (used_flags & 0x01) != 0;
+    let compiler_used = (used_flags & 0x02) != 0;
+    Ok(DataDecl { name, linkage, kind, align, bytes, relocs, used, compiler_used, section })
 }
 
 pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, decls: &ModuleDecls) {
@@ -1217,8 +1318,26 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
         | ((decls.personality.is_some() as u8) << 4)
         | ((decls.debug.is_some() as u8) << 5)
         | ((decls.ptr_32 as u8) << 6)
-        | ((decls.wasm_simd as u8) << 7);
+        | ((decls.wasm_simd() as u8) << 7);
     w.u8(flags);
+    // `simd128` is bit 7 above, as it was before the other wasm features
+    // existed: a module without them encodes as it always did.
+    let wasm_ext = decls.wasm_features.bits() & !WasmFeatures::SIMD128.bits();
+    let flags2 = (decls.commute_float_nans as u8)
+        | ((!decls.data_aliases.is_empty() as u8) << 1)
+        | (((wasm_ext != 0) as u8) << 2);
+    w.u8(flags2);
+    if wasm_ext != 0 {
+        w.u8(wasm_ext);
+    }
+    if !decls.data_aliases.is_empty() {
+        w.len(decls.data_aliases.len());
+        for a in &decls.data_aliases {
+            w.str(&a.name);
+            w.u8(enc_linkage(a.linkage));
+            w.varu32(a.target.0);
+        }
+    }
     if let Some(p) = decls.personality {
         w.varu32(p.0);
     }
@@ -1253,6 +1372,35 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     }
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
+    let flags2 = r.u8()?;
+    if flags2 & !0x07 != 0 {
+        return Err(invalid());
+    }
+    // 0x04: a byte of the wasm features other than `simd128` follows
+    // ([`WasmFeatures::bits`]). It is written only when one is set, so it
+    // is never zero, and `simd128` stays in `flags`.
+    let mut wasm_features = if (flags2 & 0x04) != 0 {
+        let ext = r.u8()?;
+        if ext == 0 || ext & WasmFeatures::SIMD128.bits() != 0 {
+            return Err(invalid());
+        }
+        WasmFeatures::from_bits(ext).ok_or_else(invalid)?
+    } else {
+        WasmFeatures::empty()
+    };
+    wasm_features.set(WasmFeatures::SIMD128, (flags & 0x80) != 0);
+    let data_aliases = if (flags2 & 0x02) != 0 {
+        let (na, mut aliases) = r.vec(3)?;
+        for _ in 0..na {
+            let name = r.string()?;
+            let linkage = dec_linkage(r.u8()?)?;
+            let target = DataId(r.varu32()?);
+            aliases.push(DataAlias { name, target, linkage });
+        }
+        aliases
+    } else {
+        Vec::new()
+    };
     let personality = if (flags & 0x10) != 0 { Some(FuncId(r.varu32()?)) } else { None };
     let home = r.u32_vec()?;
     let debug = if (flags & 0x20) != 0 {
@@ -1279,13 +1427,15 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     let mut decls = ModuleDecls::default();
     decls.funcs = funcs;
     decls.datas = datas;
+    decls.data_aliases = data_aliases;
     decls.unwind = (flags & 0x01) != 0;
     decls.no_trap_after_noreturn = (flags & 0x02) != 0;
     decls.unreachable_traps = (flags & 0x04) != 0;
     decls.personality = personality;
     decls.whole_program = (flags & 0x08) != 0;
     decls.ptr_32 = (flags & 0x40) != 0;
-    decls.wasm_simd = (flags & 0x80) != 0;
+    decls.wasm_features = wasm_features;
+    decls.commute_float_nans = (flags2 & 0x01) != 0;
     decls.home = home;
     decls.debug = debug;
     Ok(decls)
@@ -1337,7 +1487,8 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
     // the bytes it was.)
     let locs_flag = if f.locs.is_empty() { 0 } else { LOCS_COLUMNS };
     w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5) | locs_flag);
-    w.u8(f.opt_cap);
+    debug_assert!(f.opt_cap <= 3, "opt_cap {} exceeds 2-bit wire range", f.opt_cap);
+    w.u8((f.opt_cap & 0x03) | ((f.opt_size.bits() & 0x03) << 4));
 
     w.len(f.insts.len());
     for inst in &f.insts {
@@ -1514,7 +1665,12 @@ pub(crate) fn read_function(
     };
     let pre_opt = (flags & 0x04) != 0;
     let ptr_32 = (flags & 0x10) != 0;
-    let opt_cap = r.u8()?;
+    let opt_byte = r.u8()?;
+    if (opt_byte & !0x33) != 0 {
+        return Err(invalid());
+    }
+    let opt_cap = opt_byte & 0x03;
+    let opt_size = crate::OptSize::from_bits((opt_byte >> 4) & 0x03).ok_or_else(invalid)?;
 
     let (n_insts, mut insts) = r.vec(1)?;
     for _ in 0..n_insts {
@@ -1714,8 +1870,11 @@ pub(crate) fn read_function(
             emit_order,
             heap_promoted,
             opt_cap,
+            opt_size,
             pre_opt,
             locs,
+            pgo_entry_count: None,
+            pgo_block_counts: Vec::new(),
         },
         has_alias,
     ))

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bincode::Options;
 
-use crate::{BitSet, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol, ValueDef, ValueList};
+use crate::{BitSet, BlockCall, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol};
 
 const TAG: &[u8] = b"\xffLZ4";
 // LZ4 blocks have an external size. Bound each allocation made from disk
@@ -138,7 +138,7 @@ pub fn decode(data: Vec<u8>) -> io::Result<Vec<u8>> {
 /// Like [`decode`], also returning the byte offset where the decoded body
 /// begins (immediately after the header and symbol name lines).
 pub fn decode_split(data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
-    let binary = data.starts_with(b"forge-lto 3 ") || data.starts_with(b"forge-lto 4 ");
+    let binary = data.starts_with(b"forge-lto 3 ") || data.starts_with(b"forge-lto 7 ");
     // 0xff cannot occur in the UTF-8 header or symbol names.
     let Some(i) = data.iter().position(|&b| b == 0xff) else {
         return if binary { Err(invalid()) } else { Ok((data, 0)) };
@@ -229,15 +229,46 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.defined_funcs().any(|(_, f)| f.stack_protector != crate::StackProtector::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support stack_protector"));
     }
+    if module.defined_funcs().any(|(_, f)| f.opt_size != crate::OptSize::None) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support opt_size"));
+    }
+    if module.decls.datas.iter().any(|d| d.used || d.compiler_used) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support used statics"));
+    }
+    if !module.decls.data_aliases.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support data aliases"));
+    }
+    if module.decls.datas.iter().any(|d| d.section.is_some()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support link_section"));
+    }
+    if module.decls.funcs.iter().any(|f| f.target_features.is_some()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support target_features"));
+    }
+    if module.decls.commute_float_nans {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support commute_float_nans"));
+    }
+    if module.decls.wasm_simd() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm_simd"));
+    }
+    if !module.decls.wasm_features.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm_features"));
+    }
+    if module.decls.funcs.iter().any(|f| f.wasm_import.is_some()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm imports"));
+    }
+    if module.decls.funcs.iter().any(|f| f.align != 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support function alignment"));
+    }
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
-    let encode_one = |f: &Function| -> io::Result<(Vec<FuncId>, Vec<DataId>, Vec<u8>)> {
+    type EncodedFunc = (Vec<FuncId>, Vec<DataId>, Vec<u8>);
+    let encode_one = |f: &Function| -> io::Result<EncodedFunc> {
         let (frefs, drefs) = collect_body_refs(f);
         let bytes = bincode::DefaultOptions::new().serialize(f).map_err(io::Error::other)?;
         Ok((frefs, drefs, bytes))
     };
-    let encoded: Vec<(Vec<FuncId>, Vec<DataId>, Vec<u8>)> = if n >= 128 && crate::threads::limit() > 1 {
-        let slots: Vec<std::sync::Mutex<Option<io::Result<(Vec<FuncId>, Vec<DataId>, Vec<u8>)>>>> =
+    let encoded: Vec<EncodedFunc> = if n >= 128 && crate::threads::limit() > 1 {
+        let slots: Vec<std::sync::Mutex<Option<io::Result<EncodedFunc>>>> =
             (0..n).map(|_| std::sync::Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         crate::threads::run(n / 32 + 1, || {
@@ -300,6 +331,60 @@ fn body_range(entry: &BinFuncEntry) -> io::Result<std::ops::Range<usize>> {
     Ok(start..end)
 }
 
+/// Bound the per-function body array a module decode allocates: one
+/// `Option<Function>` per declared function. A 256 MiB index can declare tens
+/// of millions of functions (a minimal `FuncDecl` is a few bytes), far more
+/// than the decode budget holds.
+fn check_body_slots(num_funcs: usize) -> io::Result<()> {
+    if num_funcs > crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Branch arguments are read by the target block's parameter position
+/// (`heapfwd`, `unroll`, the x86-64 ABI) and `compact` asserts on the
+/// dangling value a missing argument leaves. The verifier checks this for
+/// laid-out calls; a body decoded from disk must be checked before any pass
+/// sees it. Only laid-out calls: a pass that removes a block parameter fixes
+/// the incoming edges of the CFG, which is the layout, and a dead block may
+/// keep stale arguments.
+fn check_branch_arity(body: &Function) -> io::Result<()> {
+    let check = |bc: &BlockCall| -> io::Result<()> {
+        if body.list(bc.args).len() != body.blocks[bc.block.index()].params.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Forge sidecar branch argument count does not match the target block",
+            ));
+        }
+        Ok(())
+    };
+    for &b in &body.layout {
+        for &i in &body.blocks[b.index()].insts {
+            match body.insts[i.index()] {
+                InstData::Jump { dest } => check(&dest)?,
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    check(&then_dest)?;
+                    check(&else_dest)?;
+                }
+                InstData::Invoke { normal, unwind, .. } => {
+                    check(&normal)?;
+                    check(&unwind)?;
+                }
+                InstData::Switch { table, .. } => {
+                    let switch = body.switches.get(table.index()).ok_or_else(invalid)?;
+                    for (_, bc) in &switch.cases {
+                        check(bc)?;
+                    }
+                    check(&switch.default)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decode and validate the index before any bodies are deserialized.
 pub fn decode_binary_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
     let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
@@ -351,6 +436,7 @@ fn decode_binary_func(bodies: &[u8], entry: &BinFuncEntry, decls: &ModuleDecls) 
     {
         return Err(invalid());
     }
+    check_branch_arity(&body)?;
     let mut blocks = BitSet::new(body.blocks.len());
     let mut insts = BitSet::new(body.insts.len());
     for block in &body.layout {
@@ -425,6 +511,7 @@ pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[
     if keep.is_some_and(|keep| keep.len() != index.funcs.len()) {
         return Err(invalid());
     }
+    check_body_slots(index.decls.funcs.len())?;
     index.decls.rebuild_indices();
     let mut module_bodies: Vec<Option<Function>> = vec![None; index.decls.funcs.len()];
     for (i, entry) in index.funcs.iter().enumerate() {
@@ -436,7 +523,7 @@ pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[
     Ok(Module { decls: index.decls, bodies: module_bodies })
 }
 
-// ---- compact fixed-width binary codec (`forge-lto 4`) ----
+// ---- compact fixed-width binary codec (`forge-lto 7`) ----
 
 fn write_wire_index(out: &mut Vec<u8>, decls: &ModuleDecls, entries: &[BinFuncEntry]) {
     write_wire_index_to(
@@ -555,7 +642,7 @@ fn validate_wire_index(index: &BinIndex, bodies_len: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Encode `module` into the compact `forge-lto 4` payload (`[index_len][wire BinIndex][bodies]`).
+/// Encode `module` into the compact `forge-lto 7` payload (`[index_len][wire BinIndex][bodies]`).
 pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
     let n = work.len();
@@ -580,7 +667,8 @@ pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     let (decls_bytes, entries, blobs, total_bodies) = if n >= 64 && crate::threads::limit() > 1 {
         let chunks: Vec<&[(FuncId, &Function)]> = work.chunks(CHUNK_FUNCS).collect();
         let num_chunks = chunks.len();
-        let slots: Vec<std::sync::Mutex<Option<io::Result<(Vec<BinFuncEntry>, Vec<u8>)>>>> =
+        type EncodedChunk = (Vec<BinFuncEntry>, Vec<u8>);
+        let slots: Vec<std::sync::Mutex<Option<io::Result<EncodedChunk>>>> =
             (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
         let decls_slot: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
         // Task 0 encodes `module.decls` concurrently with the function chunks.
@@ -655,7 +743,7 @@ pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode and validate a `forge-lto 4` index before any bodies are deserialized.
+/// Decode and validate a `forge-lto 7` index before any bodies are deserialized.
 pub fn decode_wire_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
     let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
     let index_len = u32::from_le_bytes(*len_bytes) as usize;
@@ -669,7 +757,6 @@ pub fn decode_wire_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
 struct WireDecodeScratch {
     blocks: BitSet,
     insts: BitSet,
-    aliases: Vec<u8>,
     frefs: Vec<FuncId>,
     drefs: Vec<DataId>,
 }
@@ -683,14 +770,15 @@ fn decode_wire_func(
     let slice = bodies.get(body_range(entry)?).ok_or_else(invalid)?;
     let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
     let mut r = crate::wire::Reader::new(slice);
-    let (body, has_alias) = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
+    let (body, _) = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
     if body.ptr_32 != decls.ptr_32 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Forge sidecar function and module pointer widths differ"));
     }
     if !r.is_empty() || body.layout.is_empty() || body.insts.len() != body.results.len() {
         return Err(invalid());
     }
-    validate_wire_value_ranges(&body, has_alias, &mut scratch.aliases)?;
+    crate::verify::check_indices(&body, Some(decls)).map_err(|_| invalid())?;
+    check_branch_arity(&body)?;
     scratch.blocks.reset(body.blocks.len());
     scratch.insts.reset(body.insts.len());
     scratch.frefs.clear();
@@ -726,80 +814,7 @@ fn decode_wire_func(
     Ok(body)
 }
 
-fn validate_wire_value_ranges(body: &Function, has_alias: bool, aliases: &mut Vec<u8>) -> io::Result<()> {
-    let list_in_bounds = |list: ValueList| {
-        list.start.checked_add(list.len).is_some_and(|end| end as usize <= body.pool.len())
-    };
-    for inst in &body.insts {
-        let valid = match *inst {
-            InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args } => {
-                list_in_bounds(args)
-            }
-            InstData::Jump { dest } => list_in_bounds(dest.args),
-            InstData::Brif { then_dest, else_dest, .. } => {
-                list_in_bounds(then_dest.args) && list_in_bounds(else_dest.args)
-            }
-            InstData::Invoke { normal, unwind, .. } => {
-                list_in_bounds(normal.args) && list_in_bounds(unwind.args)
-            }
-            _ => true,
-        };
-        if !valid {
-            return Err(invalid());
-        }
-    }
-    for table in &body.switches {
-        if !list_in_bounds(table.default.args)
-            || table.cases.iter().any(|(_, call)| !list_in_bounds(call.args))
-        {
-            return Err(invalid());
-        }
-    }
-    if body.results.iter().any(|res| {
-        res.first.checked_add(u32::from(res.len)).is_none_or(|end| end as usize > body.values.len())
-    }) {
-        return Err(invalid());
-    }
-
-    if !has_alias {
-        return Ok(());
-    }
-
-    // Mark each chain while walking it, then mark the whole chain as validated.
-    // Shared tails are checked once, even when aliases point forward.
-    const UNVISITED: u8 = 0;
-    const VISITING: u8 = 1;
-    const VALIDATED: u8 = 2;
-    aliases.clear();
-    aliases.resize(body.values.len(), UNVISITED);
-    for (start, data) in body.values.iter().enumerate() {
-        if !matches!(data.def, ValueDef::Alias(_)) || aliases[start] == VALIDATED {
-            continue;
-        }
-        let mut index = start;
-        loop {
-            let state = aliases.get_mut(index).ok_or_else(invalid)?;
-            let ValueDef::Alias(next) = body.values[index].def else { break };
-            if *state == VALIDATED {
-                break;
-            }
-            if *state == VISITING {
-                return Err(invalid());
-            }
-            *state = VISITING;
-            index = next.index();
-        }
-        index = start;
-        while aliases[index] == VISITING {
-            aliases[index] = VALIDATED;
-            let ValueDef::Alias(next) = body.values[index].def else { unreachable!() };
-            index = next.index();
-        }
-    }
-    Ok(())
-}
-
-/// Build a pruned `forge-lto 4` payload containing only entries where `keep[i]` is true.
+/// Build a pruned `forge-lto 7` payload containing only entries where `keep[i]` is true.
 pub fn encode_pruned_wire(
     decls: &ModuleDecls,
     funcs: &[BinFuncEntry],
@@ -842,13 +857,13 @@ pub fn encode_pruned_wire(
     Ok(out)
 }
 
-/// Reconstruct a full [`Module`] from a `forge-lto 4` payload.
+/// Reconstruct a full [`Module`] from a `forge-lto 7` payload.
 pub fn decode_wire_module(payload: &[u8]) -> io::Result<Module> {
     let (index, bodies) = decode_wire_index(payload)?;
     decode_wire_indexed_module(index, bodies, None, true)
 }
 
-/// Reconstruct a module from its validated `forge-lto 4` index, optionally
+/// Reconstruct a module from its validated `forge-lto 7` index, optionally
 /// skipping dead bodies and optionally skipping symbol-name index rebuilds
 /// (e.g. when the module is passed straight into [`crate::merge_modules`]).
 pub fn decode_wire_indexed_module(
@@ -861,9 +876,7 @@ pub fn decode_wire_indexed_module(
         return Err(invalid());
     }
     let num_funcs = index.decls.funcs.len();
-    if num_funcs > crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>() {
-        return Err(invalid());
-    }
+    check_body_slots(num_funcs)?;
     if rebuild_indices {
         index.decls.rebuild_indices();
     }
@@ -876,7 +889,8 @@ pub fn decode_wire_indexed_module(
         const CHUNK_FUNCS: usize = 32;
         let chunks: Vec<&[usize]> = live.chunks(CHUNK_FUNCS).collect();
         let num_chunks = chunks.len();
-        let slots: Vec<std::sync::Mutex<Option<io::Result<Vec<(FuncId, Function)>>>>> =
+        type DecodedChunk = Vec<(FuncId, Function)>;
+        let slots: Vec<std::sync::Mutex<Option<io::Result<DecodedChunk>>>> =
             (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         let decls = &index.decls;
@@ -927,6 +941,7 @@ pub fn decode_wire_indexed_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ValueDef, ValueList};
 
     #[test]
     fn chunked_bodies_restore_every_byte_and_require_a_complete_stream() {
@@ -1056,6 +1071,35 @@ block0:
     }
 
     #[test]
+    fn decoded_body_arrays_are_bounded_by_the_decode_budget() {
+        // One `Option<Function>` per declared function: a forge-lto 3 index
+        // may declare far more functions than it has bodies, so the count is
+        // bounded before the array is allocated (as the wire decoder does).
+        let limit = crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>();
+        assert!(check_body_slots(limit).is_ok());
+        assert!(check_body_slots(limit + 1).is_err());
+        let decl = crate::FuncDecl {
+            name: String::new(),
+            sig: crate::Signature::default(),
+            linkage: crate::Linkage::Import,
+            inline: crate::InlineHint::None,
+            cold: false,
+            noreturn: false,
+            nounwind: false,
+            drop_glue: false,
+            nocapture: 0,
+            wasm_import: None,
+            target_features: None,
+            align: 0,
+        };
+        let mut index = BinIndex { decls: ModuleDecls::default(), funcs: Vec::new() };
+        index.decls.funcs = vec![decl; limit + 1];
+        // Before the bound this allocated the whole body array and returned
+        // a module of empty bodies.
+        assert!(decode_indexed_module(index, &[], None).is_err());
+    }
+
+    #[test]
     fn binary_sidecar_roundtrips_and_prunes_without_parsing_dead_bodies() {
         let src = r#"
 data @msg local rodata align 1 = "hi"
@@ -1111,10 +1155,10 @@ block0:
 "#;
         let m = crate::parse::parse_module(src).unwrap();
         let payload = encode_wire_module(&m).unwrap();
-        let mut framed = b"forge-lto 4 0 0 2\n".to_vec();
+        let mut framed = b"forge-lto 7 0 0 2\n".to_vec();
         write_binary_body(&mut framed, &payload).unwrap();
         let (decoded, body_start) = decode_split(framed).unwrap();
-        assert_eq!(&decoded[..body_start], b"forge-lto 4 0 0 2\n");
+        assert_eq!(&decoded[..body_start], b"forge-lto 7 0 0 2\n");
         let full = decode_wire_module(&decoded[body_start..]).unwrap();
         assert_eq!(full.to_string(), m.to_string());
 
@@ -1140,8 +1184,8 @@ block0:
         assert!(decode_wire_index(&corrupt(|f| f[1].id = f[0].id)).is_err());
         assert!(decode_wire_index(&corrupt(|f| f[0].data_refs.push(DataId::new(0)))).is_err());
         assert!(decode_wire_module(&corrupt(|f| f[0].data_refs.clear())).is_err());
-        // Unframed forge-lto 4 is rejected.
-        let mut unframed = b"forge-lto 4 0 0 2\n".to_vec();
+        // Unframed forge-lto 7 is rejected.
+        let mut unframed = b"forge-lto 7 0 0 2\n".to_vec();
         unframed.extend_from_slice(&payload);
         assert!(decode_split(unframed).is_err());
     }
@@ -1280,6 +1324,31 @@ block0:
         assert!(decode(&alias).is_err());
         alias.values[1].def = ValueDef::Alias(crate::Value(2));
         assert!(decode(&alias).is_err());
+
+        // The list itself can be in bounds while the value it names is not.
+        let mut bad = valid.clone();
+        bad.pool[0] = crate::Value(valid.values.len() as u32);
+        assert!(decode(&bad).is_err());
+
+        // Fixed instruction operands need the same check as pooled ones.
+        let mut bad = valid.clone();
+        bad.insts[1] = InstData::Unary {
+            op: crate::UnaryOp::Bnot,
+            ty: crate::Type::I64,
+            arg: crate::Value(valid.values.len() as u32),
+        };
+        assert!(decode(&bad).is_err());
+
+        // Range validation also covers switch tables not referenced by an instruction.
+        let mut bad = valid.clone();
+        bad.switches.push(crate::SwitchData {
+            cases: Vec::new(),
+            default: crate::BlockCall {
+                block: valid.layout[0],
+                args: ValueList { start: u32::MAX, len: 1 },
+            },
+        });
+        assert!(decode(&bad).is_err());
     }
 
     #[test]
@@ -1306,5 +1375,174 @@ block0:
         let payload = encode_wire_module(&m).unwrap();
         let round = decode_wire_module(&payload).unwrap();
         assert_eq!(round.to_string(), m.to_string());
+    }
+
+    #[test]
+    fn wire_sidecar_roundtrips_opt_size_and_rejects_reserved_bits() {
+        let src = r#"
+func @f_none(i64) -> i64 export {
+  opt_cap 3
+block0(v0: i64):
+  return v0
+}
+func @f_size(i64) -> i64 export {
+  opt_cap 2
+  opt_size s
+block0(v0: i64):
+  return v0
+}
+func @f_minsize(i64) -> i64 export {
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  return v0
+}
+"#;
+        let m = crate::parse::parse_module(src).unwrap();
+        let f_none = m.decls.func_by_name("f_none").unwrap();
+        let f_size = m.decls.func_by_name("f_size").unwrap();
+        let f_minsize = m.decls.func_by_name("f_minsize").unwrap();
+        assert_eq!(m.body(f_none).unwrap().opt_size, crate::OptSize::None);
+        assert_eq!(m.body(f_size).unwrap().opt_size, crate::OptSize::Size);
+        assert_eq!(m.body(f_minsize).unwrap().opt_size, crate::OptSize::MinSize);
+
+        // Text round-trip.
+        let text = crate::print::module_to_string(&m);
+        let parsed = crate::parse::parse_module(&text).unwrap();
+        assert_eq!(parsed.body(parsed.decls.func_by_name("f_none").unwrap()).unwrap().opt_size, crate::OptSize::None);
+        assert_eq!(parsed.body(parsed.decls.func_by_name("f_size").unwrap()).unwrap().opt_size, crate::OptSize::Size);
+        assert_eq!(parsed.body(parsed.decls.func_by_name("f_minsize").unwrap()).unwrap().opt_size, crate::OptSize::MinSize);
+
+        // Wire round-trip.
+        let payload = encode_wire_module(&m).unwrap();
+        let wire = decode_wire_module(&payload).unwrap();
+        assert_eq!(wire.body(wire.decls.func_by_name("f_none").unwrap()).unwrap().opt_cap, 3);
+        assert_eq!(wire.body(wire.decls.func_by_name("f_none").unwrap()).unwrap().opt_size, crate::OptSize::None);
+        assert_eq!(wire.body(wire.decls.func_by_name("f_size").unwrap()).unwrap().opt_cap, 2);
+        assert_eq!(wire.body(wire.decls.func_by_name("f_size").unwrap()).unwrap().opt_size, crate::OptSize::Size);
+        assert_eq!(wire.body(wire.decls.func_by_name("f_minsize").unwrap()).unwrap().opt_cap, 2);
+        assert_eq!(wire.body(wire.decls.func_by_name("f_minsize").unwrap()).unwrap().opt_size, crate::OptSize::MinSize);
+
+        // Legacy forge-lto 3 rejects non-None opt_size.
+        assert!(encode_binary_module(&m).is_err());
+
+        // Wire byte[1] holds opt_cap (bits 0..2) | opt_size (bits 4..6); reserved bits and opt_size=3 fail decode.
+        let mut bytes = Vec::new();
+        crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), m.body(f_none).unwrap(), false);
+        assert_eq!(bytes[1], 3);
+        for bad_opt_byte in [0x04u8, 0x30, 0x40, 0x80] {
+            let mut bad = bytes.clone();
+            bad[1] = bad_opt_byte;
+            let entry = BinFuncEntry { id: f_none, offset: 0, len: bad.len() as u32, func_refs: Vec::new(), data_refs: Vec::new() };
+            assert!(decode_wire_func(&bad, &entry, &m.decls, &mut WireDecodeScratch::default()).is_err(), "{bad_opt_byte:#x}");
+        }
+    }
+
+    #[test]
+    fn decoded_bodies_reject_branch_argument_count_mismatches() {
+        // A branch argument list is indexed by the target block's parameter
+        // position: `heapfwd` reads `block_params(b)[k]` for the k-th argument,
+        // `unroll` and the x86-64 ABI index it the same way, and `compact`
+        // asserts on the dangling value a missing argument leaves. The verifier
+        // rejects it; a body decoded from disk must be rejected before any
+        // pass looks at it.
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  jump block1(v0)
+block1(v1: i64):
+  return v1
+}
+"#;
+        for short in [true, false] {
+            let mut m = crate::parse::parse_module(src).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            let jump = f.blocks[0].insts[0];
+            let target = f.layout[1];
+            let v = f.block_params(f.layout[0])[0];
+            let args = if short { crate::ValueList::EMPTY } else { f.make_list(&[v, v]) };
+            f.insts[jump.index()] = crate::InstData::Jump { dest: crate::BlockCall { block: target, args } };
+            let wire = encode_wire_module(&m).unwrap();
+            assert!(decode_wire_module(&wire).is_err(), "wire, short = {short}");
+            let binary = encode_binary_module(&m).unwrap();
+            assert!(decode_binary_module(&binary).is_err(), "binary, short = {short}");
+        }
+        // A consistent branch still decodes in both formats.
+        let m = crate::parse::parse_module(src).unwrap();
+        assert!(decode_wire_module(&encode_wire_module(&m).unwrap()).is_ok());
+        assert!(decode_binary_module(&encode_binary_module(&m).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn binary_v3_module_decls_bincode_wire_compat() {
+        // Pre-PR `forge-lto 3` bincode layout for `ModuleDecls` (without `data_aliases`).
+        #[derive(serde::Serialize)]
+        struct V3ModuleDecls<'a> {
+            funcs: &'a [crate::FuncDecl],
+            datas: &'a [crate::DataDecl],
+            unwind: bool,
+            no_trap_after_noreturn: bool,
+            unreachable_traps: bool,
+            personality: Option<FuncId>,
+            whole_program: bool,
+            home: &'a [u32],
+            debug: &'a Option<Box<crate::DebugInfo>>,
+        }
+        #[derive(serde::Serialize)]
+        struct V3BinIndex<'a> {
+            decls: V3ModuleDecls<'a>,
+            funcs: &'a [BinFuncEntry],
+        }
+
+        let src = r#"
+unwind
+data @val local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+func @f() -> i64 export {
+block0:
+  v0 = symbol_addr @val
+  v1 = load.i64 v0
+  return v1
+}
+"#;
+        let m = crate::parse::parse_module(src).unwrap();
+        let fid = m.decls.func_by_name("f").unwrap();
+        let body = m.body(fid).unwrap();
+        let body_bytes = bincode::DefaultOptions::new().serialize(body).unwrap();
+        let entry = BinFuncEntry {
+            id: fid,
+            func_refs: Vec::new(),
+            data_refs: vec![m.decls.data_by_name("val").unwrap()],
+            offset: 0,
+            len: body_bytes.len() as u32,
+        };
+        let v3_index = V3BinIndex {
+            decls: V3ModuleDecls {
+                funcs: &m.decls.funcs,
+                datas: &m.decls.datas,
+                unwind: m.decls.unwind,
+                no_trap_after_noreturn: m.decls.no_trap_after_noreturn,
+                unreachable_traps: m.decls.unreachable_traps,
+                personality: m.decls.personality,
+                whole_program: m.decls.whole_program,
+                home: &m.decls.home,
+                debug: &m.decls.debug,
+            },
+            funcs: &[entry],
+        };
+        let index_bytes = bincode::DefaultOptions::new().serialize(&v3_index).unwrap();
+        let mut payload = Vec::with_capacity(4 + index_bytes.len() + body_bytes.len());
+        payload.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&index_bytes);
+        payload.extend_from_slice(&body_bytes);
+
+        let decoded = decode_binary_module(&payload).expect("legacy forge-lto 3 payload must decode cleanly");
+        assert_eq!(decoded.to_string(), m.to_string());
+        assert_eq!(encode_binary_module(&m).unwrap(), payload);
+
+        // Modules carrying data aliases still use forge-lto 7 and are rejected by forge-lto 3.
+        let mut with_alias = m;
+        let val_id = with_alias.decls.data_by_name("val").unwrap();
+        with_alias.decls.add_data_alias("val_alias", val_id, crate::Linkage::Weak);
+        assert!(encode_binary_module(&with_alias).is_err());
     }
 }

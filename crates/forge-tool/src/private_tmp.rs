@@ -7,8 +7,9 @@
 //! readable by its owner only, and removed with its contents when dropped.
 //!
 //! On Unix the parent directory must also be safe to create in: private to
-//! the current user, or sticky like `/tmp`. Otherwise another user could
-//! rename the fresh directory away and put their own in its place.
+//! the current user, or sticky and owned by root or the current user (like
+//! `/tmp`). Otherwise another user could rename the fresh directory away and
+//! put their own in its place.
 
 use std::fs::{self, File};
 use std::collections::hash_map::RandomState;
@@ -24,9 +25,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// On Unix it is created with mode `0700` under a random name, in a parent
 /// that is either owned by the current user and not writable by group or
-/// others, or has the sticky bit set (like `/tmp`): no other user can then
-/// remove or replace the entry. A world- or group-writable parent without
-/// the sticky bit is refused with [`io::ErrorKind::PermissionDenied`].
+/// others, or has the sticky bit set and is owned by root or the current
+/// user (like `/tmp`): no other user can then remove or replace the entry.
+/// A world- or group-writable parent without the sticky bit is refused with
+/// [`io::ErrorKind::PermissionDenied`].
 ///
 /// On Windows no such check is made: [`std::env::temp_dir`] defaults to the
 /// per-user `%LOCALAPPDATA%\Temp`, and the directory relies on that
@@ -63,6 +65,11 @@ impl PrivateDir {
         &self.path
     }
 
+    /// Leave the directory and its contents on disk.
+    pub fn keep(mut self) -> PathBuf {
+        std::mem::take(&mut self.path)
+    }
+
     /// Creates the file `name` in the directory, failing if anything
     /// (a symlink included) is already there.
     pub fn create_file(&self, name: &str) -> io::Result<File> {
@@ -77,14 +84,18 @@ impl PrivateDir {
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         // Does not follow symlinks inside the directory.
-        let _ = fs::remove_dir_all(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
 /// Refuses a parent another user could rename entries out of: on Unix it
-/// must be a directory owned by the current user with no group or other
-/// write bit, or a sticky directory owned by root or the current user.
-/// Symlinks to the parent are followed.
+/// must be a directory owned by the current user that no other user can
+/// write to (only root's group, gid 0, and on Linux this user's private
+/// group may, and in a Linux user namespace no group: see `trust.rs`), or a
+/// sticky directory owned by root or the current user. Symlinks to the
+/// parent are followed.
 #[cfg(unix)]
 fn check_parent(parent: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -94,9 +105,9 @@ fn check_parent(parent: &Path) -> io::Result<()> {
     }
     let mode = meta.mode();
     let uid = meta.uid();
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    let private = uid == euid && mode & 0o022 == 0;
+    let writers = crate::trust::Writers::current();
+    let euid = writers.euid;
+    let private = uid == euid && !writers.others_can_write(mode, meta.gid());
     let sticky = mode & 0o1000 != 0 && (uid == 0 || uid == euid);
     if private || sticky {
         Ok(())
@@ -220,8 +231,13 @@ mod tests {
         set_mode(0o777);
         assert_eq!(PrivateDir::new_in(&shared, "t").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+        // Group-writable: only by this user's private group (`umask 002`).
         set_mode(0o775);
-        assert_eq!(PrivateDir::new_in(&shared, "t").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(&shared).unwrap());
+        match PrivateDir::new_in(&shared, "t") {
+            Ok(_dir) => assert!(crate::trust::Writers::current().group(gid), "group {gid} is not private"),
+            Err(e) => assert!(e.kind() == io::ErrorKind::PermissionDenied && !crate::trust::Writers::current().group(gid), "{e}"),
+        }
         // Sticky like `/tmp`, or private to the owner: accepted.
         set_mode(0o1777);
         drop(PrivateDir::new_in(&shared, "t").unwrap());

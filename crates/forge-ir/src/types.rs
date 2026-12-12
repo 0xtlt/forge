@@ -1,7 +1,7 @@
 use std::fmt;
 
 /// Value types. Pointers are plain integers of the target pointer width
-/// (`I64` on every currently supported target).
+/// (`I32` on wasm32 and `I64` on the other currently supported targets).
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Type {
@@ -12,16 +12,25 @@ pub enum Type {
     I128,
     F32,
     F64,
-    /// 128 bits held in a SIMD register (q register on AArch64). Moved by
-    /// load/store, block params, call args/returns and `bitcast` to/from
+    /// 128 bits held in a SIMD register (q register on AArch64, xmm on x86-64).
+    /// Moved by load/store, block params, call args/returns and `bitcast` to/from
     /// `i128`; the lane-wise vector instructions (`VBinary`, `Splat`, ...)
     /// give it a lane layout per instruction (`VecShape`).
     V128,
     F16,
+    /// 256 bits held in a wide SIMD register (ymm on x86-64). Moved by
+    /// load/store, block params, call args/returns, `vconcat`/`vhalf`, and
+    /// wide lane-wise vector instructions (`VecShape`).
+    V256,
+    /// 512 bits held in a full-width SIMD register (zmm on x86-64 with
+    /// AVX-512). Moved like `V256`; `vconcat` builds it from two `v256`
+    /// halves and `vhalf` splits it back.
+    V512,
 }
 
 impl Type {
     pub const PTR: Type = Type::I64;
+    pub const COUNT: usize = Type::V512 as usize + 1;
 
     #[inline]
     pub fn bits(self) -> u32 {
@@ -31,6 +40,8 @@ impl Type {
             Type::I32 | Type::F32 => 32,
             Type::I64 | Type::F64 => 64,
             Type::I128 | Type::V128 => 128,
+            Type::V256 => 256,
+            Type::V512 => 512,
         }
     }
     #[inline]
@@ -43,7 +54,7 @@ impl Type {
     }
     #[inline]
     pub fn is_vector(self) -> bool {
-        self == Type::V128
+        matches!(self, Type::V128 | Type::V256 | Type::V512)
     }
     /// Lives in the floating-point/SIMD register file.
     #[inline]
@@ -72,6 +83,22 @@ impl Type {
             _ => return None,
         })
     }
+    /// The vector type twice as wide (`v128` to `v256`, `v256` to `v512`).
+    pub fn double_vector(self) -> Option<Type> {
+        match self {
+            Type::V128 => Some(Type::V256),
+            Type::V256 => Some(Type::V512),
+            _ => None,
+        }
+    }
+    /// The vector type half as wide (`v512` to `v256`, `v256` to `v128`).
+    pub fn half_vector(self) -> Option<Type> {
+        match self {
+            Type::V256 => Some(Type::V128),
+            Type::V512 => Some(Type::V256),
+            _ => None,
+        }
+    }
     /// The integer type with the same width (identity for integers).
     pub fn as_int(self) -> Type {
         match self {
@@ -79,7 +106,8 @@ impl Type {
             Type::F32 => Type::I32,
             Type::F64 => Type::I64,
             Type::V128 => Type::I128,
-            t => t,
+            Type::V256 | Type::V512 => panic!("{self} has no matching scalar integer type"),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => self,
         }
     }
     /// Mask of the significant bits of an integer of this type (stored in u64).
@@ -98,6 +126,8 @@ impl Type {
             Type::F32 => "f32",
             Type::F64 => "f64",
             Type::V128 => "v128",
+            Type::V256 => "v256",
+            Type::V512 => "v512",
         }
     }
     pub fn from_name(s: &str) -> Option<Type> {
@@ -111,6 +141,8 @@ impl Type {
             "f32" => Type::F32,
             "f64" => Type::F64,
             "v128" => Type::V128,
+            "v256" => Type::V256,
+            "v512" => Type::V512,
             _ => return None,
         })
     }
@@ -123,7 +155,7 @@ pub fn float_minmax_bits(ty: Type, a: u128, b: u128, maximum: bool) -> u128 {
         Type::F16 => (0x7c00, 0x200),
         Type::F32 => (f32::INFINITY.to_bits() as u128, 1 << 22),
         Type::F64 => (f64::INFINITY.to_bits() as u128, 1 << 51),
-        _ => unreachable!("floating-point min/max requires f32 or f64"),
+        _ => unreachable!("floating-point min/max requires f16, f32 or f64"),
     };
     let sign = 1 << (ty.bits() - 1);
     let mask = sign * 2 - 1;
@@ -222,6 +254,8 @@ pub enum CallConv {
     Cold,
     /// Explicit System V AMD64 convention on a Windows target.
     SysV64,
+    /// Explicit Microsoft x64 convention, including on non-Windows hosts.
+    Win64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -241,6 +275,14 @@ impl Signature {
             call_conv: CallConv::Default,
             variadic_from: None,
         }
+    }
+
+    pub fn uses_v256(&self) -> bool {
+        self.params.iter().any(|p| p.ty == Type::V256) || self.returns.iter().any(|r| r.ty == Type::V256)
+    }
+
+    pub fn uses_v512(&self) -> bool {
+        self.params.iter().any(|p| p.ty == Type::V512) || self.returns.iter().any(|r| r.ty == Type::V512)
     }
 }
 

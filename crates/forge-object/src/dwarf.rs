@@ -219,14 +219,16 @@ fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, file
     }
 }
 
-/// `cu_range`: start (symbol and addend) and size of the code all the
-/// functions are in, when it is one range (Mach-O: lldb finds the unit of
-/// an address by it).
+/// `cu_ranges`: contiguous `(symbol, addend, size)` code ranges covered by this
+/// compile unit (Mach-O: `lldb` / `dsymutil` finds the unit of an address by
+/// them). One range emits `DW_AT_low_pc` + `DW_AT_high_pc`; multiple ranges
+/// (e.g. `__text` + `__text_cold` under PGO) emit `DW_AT_low_pc = 0` +
+/// `DW_AT_ranges` backed by `.debug_ranges` / `__debug_ranges`.
 pub(crate) fn emit(
     obj: &mut Object,
     dbg: &DebugInfo,
     fns: &[DebugRange],
-    cu_range: Option<(SymbolId, i64, u64)>,
+    cu_ranges: &[(SymbolId, i64, u64)],
 ) -> Result<(), ObjectError> {
     if fns.is_empty() {
         return Ok(());
@@ -242,6 +244,23 @@ pub(crate) fn emit(
     let abbrev_sec = section(obj, "abbrev");
     let info_sec = section(obj, "info");
     let line_sec = section(obj, "line");
+    // The functions of one text section share line sequences.
+    let shared = cu_ranges.iter().filter(|&&(_, _, size)| size > 0).count() == 1;
+    // No ranges given (ELF, a section per function): the unit covers its
+    // functions. Without them a reader can't find the unit of an address
+    // (`llvm-symbolizer` then names another unit's file).
+    let derived: Vec<(SymbolId, i64, u64)>;
+    let cu_ranges = if cu_ranges.is_empty() && !macho {
+        derived = fns.iter().map(|r| (r.sym, r.addend, r.size)).collect();
+        &derived[..]
+    } else {
+        cu_ranges
+    };
+    let non_empty_ranges: Vec<(SymbolId, i64, u64)> =
+        cu_ranges.iter().copied().filter(|&(_, _, size)| size > 0).collect();
+    let use_range_list = non_empty_ranges.len() > 1;
+    let single_range = (!use_range_list).then(|| non_empty_ranges.first().copied()).flatten();
+    let ranges_sec = use_range_list.then(|| section(obj, "ranges"));
     let err = |e: object::write::Error| ObjectError(e.to_string());
 
     // ---- .debug_abbrev
@@ -255,8 +274,10 @@ pub(crate) fn emit(
         0x1b, 0x08, // comp_dir, string
         0x10, 0x17, // stmt_list, sec_offset
     ];
-    if cu_range.is_some() {
+    if single_range.is_some() {
         abbrev.extend_from_slice(&[0x11, 0x01, 0x12, 0x06]); // low_pc, addr; high_pc, data4
+    } else if use_range_list {
+        abbrev.extend_from_slice(&[0x11, 0x01, 0x55, 0x17]); // low_pc, addr (0); ranges, sec_offset
     }
     #[rustfmt::skip]
     abbrev.extend_from_slice(&[
@@ -293,12 +314,30 @@ pub(crate) fn emit(
     let header_len = (line.len() - 10) as u32;
     line[6..10].copy_from_slice(&header_len.to_le_bytes());
     let mut line_relocs = Vec::with_capacity(fns.len());
-    line_program(&mut line, &mut line_relocs, dbg.files.len() as u32, fns, cu_range.is_some());
+    line_program(&mut line, &mut line_relocs, dbg.files.len() as u32, fns, shared);
     let len = (line.len() - 4) as u32;
     line[0..4].copy_from_slice(&len.to_le_bytes());
     obj.append_section_data(line_sec, &line, 1);
     for (at, sym, addend) in line_relocs {
         obj.add_relocation(line_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
+    }
+
+    // ---- .debug_ranges (when CU spans multiple code ranges, e.g. `__text` + `__text_cold`)
+    if let Some(ranges_sec) = ranges_sec {
+        let mut ranges_data = Vec::with_capacity((non_empty_ranges.len() + 1) * 16);
+        let mut ranges_relocs = Vec::with_capacity(non_empty_ranges.len() * 2);
+        for &(sym, addend, size) in &non_empty_ranges {
+            ranges_relocs.push((ranges_data.len() as u64, sym, addend));
+            ranges_data.extend_from_slice(&[0; 8]);
+            ranges_relocs.push((ranges_data.len() as u64, sym, addend + size as i64));
+            ranges_data.extend_from_slice(&[0; 8]);
+        }
+        // End-of-list entry: (0, 0).
+        ranges_data.extend_from_slice(&[0; 16]);
+        obj.append_section_data(ranges_sec, &ranges_data, 1);
+        for (at, sym, addend) in ranges_relocs {
+            obj.add_relocation(ranges_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
+        }
     }
 
     // ---- .debug_info
@@ -321,10 +360,16 @@ pub(crate) fn emit(
     let stmt_at = info.len() as u64;
     info.extend_from_slice(&[0; 4]);
     let mut info_relocs = Vec::with_capacity(fns.len() + 1);
-    if let Some((sym, addend, size)) = cu_range {
+    let mut ranges_at = None;
+    if let Some((sym, addend, size)) = single_range {
         info_relocs.push((info.len() as u64, sym, addend));
         info.extend_from_slice(&[0; 8]);
         info.extend_from_slice(&(size as u32).to_le_bytes());
+    } else if use_range_list {
+        // DW_AT_low_pc = 0 (base address 0), DW_AT_ranges = 0 (start of __debug_ranges).
+        info.extend_from_slice(&[0; 8]);
+        ranges_at = Some(info.len() as u64);
+        info.extend_from_slice(&[0; 4]);
     }
     for r in fns {
         info.push(2);
@@ -345,12 +390,16 @@ pub(crate) fn emit(
         obj.add_relocation(info_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
     }
     if !macho {
-        // Section offsets are relocated on ELF and COFF (the linker
+        // Section offsets are relocated on ELF (the linker
         // concatenates the sections); Mach-O keeps them as written.
         let a = obj.section_symbol(abbrev_sec);
         let l = obj.section_symbol(line_sec);
         obj.add_relocation(info_sec, Relocation { offset: abbrev_at, symbol: a, addend: 0, flags: abs(32) }).map_err(err)?;
         obj.add_relocation(info_sec, Relocation { offset: stmt_at, symbol: l, addend: 0, flags: abs(32) }).map_err(err)?;
+        if let (Some(at), Some(rsec)) = (ranges_at, ranges_sec) {
+            let r = obj.section_symbol(rsec);
+            obj.add_relocation(info_sec, Relocation { offset: at, symbol: r, addend: 0, flags: abs(32) }).map_err(err)?;
+        }
     }
     Ok(())
 }
@@ -618,5 +667,43 @@ mod tests {
         let (mut apart_rows, _) = decode_program(&apart, &apart_relocs);
         apart_rows.sort_by_key(|r| r.0);
         assert_eq!(apart_rows, rows);
+    }
+
+    /// On ELF the unit's address ranges are its functions' (each in a
+    /// section of its own): one function is `low_pc` + `high_pc`, more are
+    /// a `.debug_ranges` list.
+    #[test]
+    fn elf_units_cover_their_functions() {
+        use object::{Object as _, ObjectSection as _};
+        let unit = |sizes: &[u64]| {
+            let mut obj = Object::new(BinaryFormat::Elf, object::Architecture::X86_64, object::Endianness::Little);
+            let funcs: Vec<_> = (0..sizes.len())
+                .map(|k| DebugFunc { func: forge_ir::FuncId::new(k), name: format!("f{k}"), linkage_name: format!("f{k}"), file: 0, line: 3 })
+                .collect();
+            let dbg = DebugInfo { producer: "p".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs: funcs.clone() };
+            let fns: Vec<_> = sizes
+                .iter()
+                .zip(&funcs)
+                .map(|(&size, func)| {
+                    let sec = obj.add_section(Vec::new(), format!(".text.{}", func.name).into_bytes(), SectionKind::Text);
+                    obj.append_section_data(sec, &vec![0xc3; size as usize], 16);
+                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, rows: &[] }
+                })
+                .collect();
+            emit(&mut obj, &dbg, &fns, &[]).unwrap();
+            let bytes = obj.write().unwrap();
+            let file = object::File::parse(&*bytes).unwrap();
+            let abbrev = file.section_by_name(".debug_abbrev").unwrap().data().unwrap().to_vec();
+            let ranges = file.section_by_name(".debug_ranges").map(|s| (s.data().unwrap().len(), s.relocations().count()));
+            (abbrev, ranges)
+        };
+        let unit_attrs = |abbrev: &[u8]| abbrev[..abbrev.windows(2).position(|w| w == [0, 0]).unwrap()].to_vec();
+        let (abbrev, ranges) = unit(&[5]);
+        assert!(unit_attrs(&abbrev).ends_with(&[0x11, 0x01, 0x12, 0x06]), "{abbrev:x?}");
+        assert_eq!(ranges, None);
+        // Two ranges and the end of the list; a relocation for each bound.
+        let (abbrev, ranges) = unit(&[5, 9]);
+        assert!(unit_attrs(&abbrev).ends_with(&[0x11, 0x01, 0x55, 0x17]), "{abbrev:x?}");
+        assert_eq!(ranges, Some((48, 4)));
     }
 }

@@ -37,10 +37,18 @@ pub struct Aarch64Isa {
     triple: Triple,
     env: RegEnv,
     platform: abi::Platform,
-    /// LSE atomics (ARMv8.1): every Apple arm64 CPU has them; the baseline
-    /// of the other targets is ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
+    /// Targets guaranteed to run on 16 KiB-page Apple Silicon hardware
+    /// (macOS, Catalyst, simulators, visionOS), excluding Armv8.0 iOS/tvOS
+    /// device targets that may have 4 KiB pages.
+    apple_silicon: bool,
+    /// LSE atomics (ARMv8.1): enabled by default on Apple Silicon targets;
+    /// other targets default to ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
     lse: bool,
     crc: bool,
+    /// Dot product instructions (Armv8.2 DotProd, in every Apple Silicon
+    /// core): on by default on Apple Silicon (Macs, simulators, visionOS).
+    /// `FORGE_AARCH64_DOTPROD=0/1` overrides.
+    dotprod: bool,
     fp16: bool,
     fp16_override: Option<bool>,
     /// x18 is free for the program: Linux, but not Android (shadow call
@@ -69,9 +77,13 @@ impl Aarch64Isa {
             // Apple Silicon Macs (including simulators) and Vision Pro have LSE.
             Err(_) => apple_silicon,
         };
+        let dotprod = match std::env::var("FORGE_AARCH64_DOTPROD") {
+            Ok(v) => v != "0",
+            Err(_) => apple_silicon,
+        };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
         let fp16_override = std::env::var("FORGE_AARCH64_FP16").ok().map(|v| v != "0");
-        Aarch64Isa { triple, env: regs::reg_env(x18), platform, lse, crc: apple_silicon, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
+        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, dotprod, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
     }
 }
 
@@ -83,7 +95,7 @@ impl TargetIsa for Aarch64Isa {
         &self.triple
     }
     fn cache_features(&self) -> Option<u64> {
-        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3)
+        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4)
     }
     fn compile_function(
         &self,
@@ -91,6 +103,18 @@ impl TargetIsa for Aarch64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
+        if func.uses_v256() {
+            return Err(CodegenError::Unsupported(format!(
+                "{}: 256-bit vectors (v256) are not supported on aarch64",
+                func.name
+            )));
+        }
+        if func.uses_v512() {
+            return Err(CodegenError::Unsupported(format!(
+                "{}: 512-bit vectors (v512) are not supported on aarch64",
+                func.name
+            )));
+        }
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
@@ -114,8 +138,9 @@ impl TargetIsa for Aarch64Isa {
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
+            s.lower.darwin = self.apple_silicon;
             s.lower.canary_slot = canary_slot;
-            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
+            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, dotprod: self.dotprod, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)
         })();
@@ -138,4 +163,89 @@ pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
 pub(crate) fn no_tail_calls() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_NO_TAIL_CALLS").is_ok_and(|v| v != "0"))
+}
+
+#[cfg(test)]
+mod bitwise_select_tests {
+    use super::*;
+
+    /// The vector `and`/`bic`/`orr` and `bsl`/`bit`/`bif` (16B) of the code
+    /// of `src`'s function, without optimization.
+    fn ops(src: &str) -> (usize, usize) {
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let words: Vec<u32> = code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        // `mov` (`orr` of one register) is a copy, not logic.
+        let mov = |w: u32| w & 0xffe0_fc00 == 0x4ea0_1c00 && (w >> 16) & 31 == (w >> 5) & 31;
+        let logic = words.iter().filter(|&&w| matches!(w & 0xffe0_fc00, 0x4e20_1c00 | 0x4e60_1c00 | 0x4ea0_1c00) && !mov(w)).count();
+        let select = words.iter().filter(|&&w| matches!(w & 0xffe0_fc00, 0x6e60_1c00 | 0x6ea0_1c00 | 0x6ee0_1c00)).count();
+        (logic, select)
+    }
+
+    #[test]
+    fn and_or_select_is_one_bsl() {
+        // `vbslq_u8` as stdarch writes it (no instcombine at -O0), and the
+        // other operand orders.
+        for (t1, t2, or) in [
+            ("vband.i8x16 m, a", "vband.i8x16 b, n", "vbor.i8x16 t1, t2"),
+            ("vband.i32x4 a, m", "vband.i32x4 n, b", "vbor.i32x4 t2, t1"),
+            ("vband.i64x2 m, a", "vband.i16x8 n, b", "vbor.i8x16 t2, t1"),
+        ] {
+            let src = format!(
+                "func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = {t1}\n  t2 = {t2}\n  r = {or}\n  return r\n}}\n"
+            );
+            assert_eq!(ops(&src), (0, 1), "{src}");
+        }
+        // An AND that lives on keeps the three instructions.
+        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = vband.i8x16 m, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, t1\n  return r\n}\n";
+        assert_eq!(ops(src).1, 0, "{src}");
+    }
+}
+
+#[cfg(test)]
+mod wide_vector_tests {
+    use super::*;
+
+    #[test]
+    fn v256_functions_return_unsupported() {
+        let srcs = [
+            "func @v256_param(v256) -> v256 export {\nblock0(v0: v256):\n  return v0\n}\n",
+            "func @v256_concat(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+            "func @v256_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x8 v0\n  v2 = viadd.i32x8 v1, v1\n  v3 = extractlane.i32x8 v2, 7\n  return v3\n}\n",
+            "func @v256_mem(i64) export {\nblock0(p: i64):\n  v0 = load.v256 p\n  store v0, p\n  return\n}\n",
+        ];
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let mut ctx = CodegenContext::default();
+        for src in srcs {
+            let m = forge_ir::parse::parse_module(src).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let err = isa.compile_function(&m.decls, f, &mut ctx).unwrap_err();
+            assert!(matches!(err, CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn v512_functions_return_unsupported() {
+        let srcs = [
+            "func @v512_param(v512) -> v512 export {\nblock0(v0: v512):\n  return v0\n}\n",
+            "func @v512_concat(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+            "func @v512_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x16 v0\n  v2 = viadd.i32x16 v1, v1\n  v3 = extractlane.i32x16 v2, 15\n  return v3\n}\n",
+            "func @v512_mask(i8) -> i64 export {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
+            "func @v512_mem(i64) export {\nblock0(p: i64):\n  v0 = load.v512 p\n  store v0, p\n  return\n}\n",
+        ];
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let mut ctx = CodegenContext::default();
+        for src in srcs {
+            let m = forge_ir::parse::parse_module(src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            match isa.compile_function(&m.decls, f, &mut ctx) {
+                Err(CodegenError::Unsupported(why)) => assert!(why.contains("v512"), "{why}"),
+                other => panic!("expected Unsupported, got {other:?}\n{src}"),
+            }
+        }
+    }
 }

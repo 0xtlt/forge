@@ -11,12 +11,15 @@
 //!   the build by modification time, and a worktree checked out before the
 //!   other one was built would pass for fresh with different sources. Those
 //!   units stay behind, with their fingerprints, and Cargo builds them.
-//! * Units that contain no path of the other checkout (a binary with
-//!   `env!("OUT_DIR")`, a CMake cache). A build script's own `OUT_DIR` in
+//! * Units that contain no path of the other checkout. Artifacts that
+//!   embed one, such as a binary using `env!("OUT_DIR")` or a CMake cache,
+//!   stay behind. A build script's own `OUT_DIR` in
 //!   what it told Cargo is rewritten, as Cargo itself does.
 //!
-//! Incremental state, final binaries and documentation are not copied:
-//! rustc does not reuse incremental state from another working directory.
+//! Incremental state, final binaries and documentation are not copied from
+//! the source checkout: the first `forge build` in the seeded worktree treats
+//! workspace crates as cold (hitting the shared build store, and staging lazy
+//! portable incremental session pointers when `FORGE_STORE_INCREMENTAL=1`).
 //! Files are copy-on-write clones where the filesystem has them, and keep
 //! their modification times, which Cargo compares with each other.
 
@@ -54,6 +57,10 @@ pub fn cmd(args: &[String]) -> i32 {
                     _ => from = Some(Path::new(a)),
                 }
             }
+        }
+        Some((help, [])) if help == "-h" || help == "--help" => {
+            println!("{USAGE}");
+            return 0;
         }
         _ => {
             eprintln!("{USAGE}");
@@ -216,6 +223,13 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
                 copy(piece, &staging.join(rel), &mut total)?;
             }
             unit.rewrite(&real, &staging, &foreign, &dest)?;
+        }
+        // Mark each seeded profile directory so the first `forge build` treats
+        // workspace crates as cold (hits the shared store, and stages lazy
+        // portable incremental pointers when `FORGE_STORE_INCREMENTAL=1`) while
+        // Cargo skips the seeded dependencies.
+        for profile in profiles(&staging) {
+            fs::write(profile.join(front::SEEDED_MARKER), b"")?;
         }
         // Cargo's mark of a target directory, which the wrapper looks for.
         let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
@@ -451,20 +465,36 @@ fn sibling_link(path: &Path) -> Option<PathBuf> {
     (matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()).then_some(target)
 }
 
-/// `include!("../x")` leaves the parent in the path.
-fn normalized(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => drop(out.pop()),
-            part => out.push(part),
+fn is_dep_info(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("d"))
+}
+
+/// The directory `from` replaced by `to` in dep-info text: as it is in a
+/// rule's output, space-escaped as it is in its inputs (see
+/// `wrapper::Paths::depinfo_paths`).
+fn replace_depinfo_dir(text: &str, from: &str, to: &str) -> String {
+    let (from, to) = (format!("{from}/"), format!("{to}/"));
+    let (escaped_from, escaped_to) = (from.replace(' ', "\\ "), to.replace(' ', "\\ "));
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.starts_with('#') {
+            out.push_str(&line.replace(from.as_str(), to.as_str()));
+            continue;
+        }
+        match line.split_once(": ") {
+            Some((output, inputs)) if !inputs.contains(": ") => {
+                out.push_str(&output.replace(from.as_str(), to.as_str()));
+                out.push_str(": ");
+                out.push_str(&inputs.replace(escaped_from.as_str(), escaped_to.as_str()));
+            }
+            // An empty rule for a source file: inputs only.
+            None if line.trim_end_matches(['\r', '\n']).ends_with(':') => {
+                out.push_str(&line.replace(escaped_from.as_str(), escaped_to.as_str()));
+            }
+            _ => out.push_str(line),
         }
     }
     out
-}
-
-fn is_dep_info(path: &Path) -> bool {
-    path.extension() == Some(OsStr::new("d"))
 }
 
 impl Unit {
@@ -486,7 +516,7 @@ impl Unit {
             let Ok(text) = fs::read_to_string(file) else { return State::Unknown };
             // rustc adds an empty rule for every source.
             for source in text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.strip_suffix(':')) {
-                let source = normalized(Path::new(&source.replace("\\ ", " ")));
+                let source = crate::normalized_path(Path::new(&source.replace("\\ ", " ")));
                 if cargo_home.iter().any(|home| source.starts_with(home)) {
                     pinned = true;
                 } else if !(source.starts_with(target) || source.canonicalize().is_ok_and(|s| s.starts_with(target))) {
@@ -545,8 +575,16 @@ impl Unit {
         // Longest first: the target directory is below the checkout.
         for file in self.files().unwrap_or_default().iter().filter(|f| is_dep_info(f)) {
             let Some(file) = moved(file) else { continue };
-            for path in foreign.iter().rev().filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| p.ends_with("/target")) {
-                replace(&file, &format!("{path}/"), &format!("{dest}/"))?;
+            let text = fs::read_to_string(&file)?;
+            let mut rewritten = text.clone();
+            // The target directory is below the checkout; the canonical spelling of a
+            // target reached through a link need not be named `target`.
+            let target_spellings = foreign.iter().rev().filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| p.ends_with("/target") || Path::new(*p) == target);
+            for path in target_spellings {
+                rewritten = replace_depinfo_dir(&rewritten, path, dest);
+            }
+            if rewritten != text {
+                rewrite_file(&file, rewritten.as_bytes())?;
             }
         }
         Ok(())
@@ -726,5 +764,70 @@ mod tests {
         assert_eq!(found[0].pieces.len(), 4);
         assert_eq!(found[0].state(&target, &[PathBuf::from("/cargo/registry/src")]), State::Pinned);
         fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn dep_info_paths_are_rewritten_with_their_escaping() {
+        let root = store::test_dir("seed-spaces").canonicalize().unwrap();
+        let target = root.join("old dir/target");
+        let dest = root.join("new dir/target");
+        let staging = root.join("staging");
+        let file = target.join("debug/deps/x.d");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(staging.join("debug/deps")).unwrap();
+        let escaped = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+        let text = format!(
+            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n# env-dep:GENERATED={}/generated.h\n",
+            target.display(),
+            escaped(&target),
+            escaped(&target),
+            target.display()
+        );
+        fs::write(&file, &text).unwrap();
+        fs::copy(&file, staging.join("debug/deps/x.d")).unwrap();
+        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![target.join("debug/deps")], run: None };
+        let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
+        unit.rewrite(&target, &staging, &foreign, &dest).unwrap();
+        let expected = format!(
+            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n# env-dep:GENERATED={}/generated.h\n",
+            dest.display(),
+            escaped(&dest),
+            escaped(&dest),
+            dest.display()
+        );
+        assert_eq!(fs::read_to_string(staging.join("debug/deps/x.d")).unwrap(), expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dep_info_names_the_target_by_its_canonical_path() {
+        let root = store::test_dir("seed-real-target").canonicalize().unwrap();
+        // A target reached through a link: its canonical path is not named `target`.
+        let target = root.join("cache dir");
+        let dest = root.join("new dir/target");
+        let staging = root.join("staging");
+        let file = target.join("debug/deps/x.d");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(staging.join("debug/deps")).unwrap();
+        let escaped = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+        let text = format!(
+            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n",
+            target.display(),
+            escaped(&target),
+            escaped(&target)
+        );
+        fs::write(&file, &text).unwrap();
+        fs::copy(&file, staging.join("debug/deps/x.d")).unwrap();
+        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![target.join("debug/deps")], run: None };
+        let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
+        unit.rewrite(&target, &staging, &foreign, &dest).unwrap();
+        let expected = format!(
+            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n",
+            dest.display(),
+            escaped(&dest),
+            escaped(&dest)
+        );
+        assert_eq!(fs::read_to_string(staging.join("debug/deps/x.d")).unwrap(), expected);
+        fs::remove_dir_all(root).unwrap();
     }
 }

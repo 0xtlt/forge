@@ -288,7 +288,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                 }
             });
             match (ok, off) {
-                (true, Some(o)) => {
+                (true, Some(o)) if i32::try_from(o).is_ok() => {
                     const_merge |= with_const;
                     set.insert(pv, o);
                     params.push((pv, b));
@@ -367,19 +367,32 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         }
         match *f.inst(i) {
             InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. } => {}
-            InstData::Load { ty, addr, offset, .. } => {
-                let Some(o) = off_of(f, addr) else { return false };
-                if !in_bounds(o + offset as i64, ty.bytes() as u64) {
+            InstData::Load { flags, ty, addr, offset, .. } => {
+                // A volatile access is observable however private the
+                // allocation is: promoting it would drop or reorder it.
+                if flags.contains(MemFlags::VOLATILE) {
+                    return false;
+                }
+                // A derived offset can be near i64::MAX: a sum that does not
+                // fit is outside every allocation, but must not wrap.
+                let Some(o) = off_of(f, addr).and_then(|o| o.checked_add(offset as i64)) else {
+                    return false;
+                };
+                if !in_bounds(o, ty.bytes() as u64) {
                     return false;
                 }
                 read = true;
             }
-            InstData::Store { value, addr, offset, .. } => {
-                if in_set(f, value) {
+            InstData::Store { flags, value, addr, offset } => {
+                // Same for a volatile store, even one that is never read:
+                // the never-read case below removes the writes.
+                if flags.contains(MemFlags::VOLATILE) || in_set(f, value) {
                     return false;
                 }
-                let Some(o) = off_of(f, addr) else { return false };
-                if !in_bounds(o + offset as i64, f.value_type(value).bytes() as u64) {
+                let Some(o) = off_of(f, addr).and_then(|o| o.checked_add(offset as i64)) else {
+                    return false;
+                };
+                if !in_bounds(o, f.value_type(value).bytes() as u64) {
                     return false;
                 }
                 writes.push((b, i));
@@ -425,7 +438,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                 } else {
                     let Some(s) = crate::fnattr::summary_of(cx, callee) else { return false };
                     for (k, &v) in a.iter().enumerate() {
-                        if in_set(f, v) && !s.arg_nocapture(k) {
+                        if in_set(f, v) && (!s.arg_nocapture(k) || (s.arg_null_tested(k) && off_of(f, v) != Some(0))) {
                             return false;
                         }
                     }

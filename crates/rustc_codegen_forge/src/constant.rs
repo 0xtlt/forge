@@ -163,6 +163,40 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
             }
         },
         ConstValue::Indirect { alloc_id, offset } => {
+            if matches!(layout.backend_repr, rustc_abi::BackendRepr::SimdVector { .. })
+                && layout.size.bytes() == 32
+                && crate::simd::v256_enabled(fx)
+            {
+                let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
+                let inner = alloc.inner();
+                if inner.mutability == Mutability::Not
+                    && inner.provenance().ptrs().is_empty()
+                    && let Ok(bytes) = inner.get_bytes_strip_provenance(
+                        fx,
+                        rustc_middle::mir::interpret::alloc_range(offset, rustc_abi::Size::from_bytes(32)),
+                    )
+                    && let Ok(arr) = <[u8; 32]>::try_from(bytes)
+                {
+                    return CValue::by_val(crate::simd::vconst256_bytes(fx, arr), layout);
+                }
+            }
+            if matches!(layout.backend_repr, rustc_abi::BackendRepr::SimdVector { .. })
+                && layout.size.bytes() == 64
+                && crate::simd::v512_enabled(fx)
+            {
+                let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
+                let inner = alloc.inner();
+                if inner.mutability == Mutability::Not
+                    && inner.provenance().ptrs().is_empty()
+                    && let Ok(bytes) = inner.get_bytes_strip_provenance(
+                        fx,
+                        rustc_middle::mir::interpret::alloc_range(offset, rustc_abi::Size::from_bytes(64)),
+                    )
+                    && let Ok(arr) = <[u8; 64]>::try_from(bytes)
+                {
+                    return CValue::by_val(crate::simd::vconst512_bytes(fx, arr), layout);
+                }
+            }
             let p = pointer_for_allocation(fx, alloc_id);
             CValue::by_ref(Pointer::new(p).offset_i64(fx, offset.bytes() as i64), layout)
         }
@@ -229,7 +263,8 @@ fn static_linkage(tcx: ty::TyCtxt<'_>, def_id: DefId) -> Linkage {
         match linkage {
             RLinkage::External => Linkage::Export,
             RLinkage::Internal => Linkage::Local,
-            RLinkage::ExternalWeak | RLinkage::WeakAny | RLinkage::WeakODR => Linkage::Weak,
+            // `linkonce` is a weak definition the linker may also drop when nothing refers to it: as for functions, keeping it is one way to honor it.
+            RLinkage::ExternalWeak | RLinkage::WeakAny | RLinkage::WeakODR | RLinkage::LinkOnceAny | RLinkage::LinkOnceODR => Linkage::Weak,
             l => tcx.dcx().fatal(format!("unsupported static linkage {l:?}")),
         }
     } else if tcx.is_reachable_non_generic(def_id) {
@@ -320,7 +355,37 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
         tcx.dcx().fatal(format!("`{symbol_name}` declared as both a static and a function"));
     }
     let id = mcx.module.declare_data(symbol_name, linkage, kind);
+    if definition {
+        if attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER) {
+            mcx.module.decls.datas[id.index()].used = true;
+        } else if attrs.flags.contains(CodegenFnAttrFlags::USED_COMPILER) {
+            mcx.module.decls.datas[id.index()].compiler_used = true;
+        }
+    }
+    if definition && let Some(section) = attrs.link_section {
+        if tls {
+            tcx.dcx().fatal(format!(
+                "thread-local static `{symbol_name}` with #[link_section = \"{}\"] is not supported by rustc_codegen_forge",
+                section.as_str()
+            ));
+        }
+        if !kind.is_macho_initializer() {
+            mcx.module.decls.datas[id.index()].section = Some(section.as_str().to_string());
+        }
+    }
     mcx.statics.insert(def_id, (id, definition));
+    if definition && !attrs.foreign_item_symbol_aliases.is_empty() {
+        let is_compiler_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE);
+        for &(alias_def_id, alias_linkage, alias_vis) in &attrs.foreign_item_symbol_aliases {
+            let alias_instance = Instance::mono(tcx, alias_def_id);
+            let alias_name = crate::instance_symbol_name(tcx, alias_instance);
+            if alias_name == symbol_name {
+                continue;
+            }
+            let alias_ir_linkage = crate::driver::linkage_for(alias_linkage, alias_vis, is_compiler_builtins);
+            mcx.module.decls.add_data_alias(alias_name, id, alias_ir_linkage);
+        }
+    }
     id
 }
 
@@ -374,7 +439,7 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                 let decl = mcx.module.decls.data(id);
                 if crate::is_win64(&tcx.sess.target)
                     && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
-                    && (tcx.crate_types().contains(&rustc_structures::CrateType::Rlib)
+                    && (tcx.crate_types().contains(&crate::CrateType::Rlib)
                         || tcx.sess.lto() == rustc_session::config::Lto::Thin)
                     && matches!(decl.linkage, Linkage::Export | Linkage::Weak | Linkage::Hidden)
                     && decl.kind != DataKind::ThreadLocal

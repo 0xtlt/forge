@@ -19,7 +19,7 @@ CARGO="$HOME/.cargo/bin/cargo +$TOOLCHAIN"
 [ -f "$PLUGIN" ] || { echo "no plugin at $PLUGIN"; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-wasm-lto.XXXXXX")
 if [ -z "${FORGE_TEST_KEEP:-}" ]; then trap 'rm -rf "$T"' EXIT; else echo "keeping $T"; fi
-unset RUSTFLAGS FORGE_LTO FORGE_DYLIB_LTO __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB CARGO_PROFILE_RELEASE_LTO
+unset RUSTFLAGS FORGE_LTO FORGE_DYLIB_LTO FORGE_DYLIB_EXPORTS __FORGE_LTO_CACHE __FORGE_LTO_CACHE_ID __FORGE_LAZY_LIB CARGO_PROFILE_RELEASE_LTO
 
 mkdir -p "$T/dep/src" "$T/app/src" "$T/lib/src"
 cat > "$T/Cargo.toml" <<'TOML'
@@ -49,6 +49,8 @@ pub fn parse<V: Visitor>(s: &str, v: &mut V) -> usize {
 pub fn mix(a: u32, b: u32) -> u32 { a.wrapping_mul(2654435761) ^ b.rotate_left(7) }
 #[no_mangle]
 pub extern "C" fn dep_exported(x: u32) -> u32 { mix(x, x.wrapping_add(1)) }
+#[link_section = "__wasm_bindgen_unstable"]
+static DEP_META: [u8; 4] = *b"DEP;";
 RS
 cat > "$T/app/Cargo.toml" <<'TOML'
 [package]
@@ -95,14 +97,19 @@ fn input(len: usize) -> &'static str { unsafe { core::str::from_utf8(core::slice
 #[no_mangle] pub extern "C" fn buf() -> *mut u8 { &raw mut BUF as *mut u8 }
 #[no_mangle] pub extern "C" fn hash(a: u32, b: u32) -> u32 { dep::mix(a, b) }
 #[export_name = "renamed_sum"] pub extern "C" fn sum(len: usize) -> i64 { let mut s = Sum(0); dep::parse(input(len), &mut s); s.0 }
+#[link_section = "__wasm_bindgen_unstable"]
+static LIB_META: [u8; 4] = *b"LIB;";
 RS
 cat > "$T/run_lib.mjs" <<'JS'
 import { readFileSync } from "node:fs";
-const { instance } = await WebAssembly.instantiate(readFileSync(process.argv[2]), {});
+const mod = new WebAssembly.Module(readFileSync(process.argv[2]));
+const instance = await WebAssembly.instantiate(mod, {});
 const e = instance.exports;
 const s = "a=1,b=22,c=-3,d=x";
 new Uint8Array(e.memory.buffer).set(new TextEncoder().encode(s), e.buf());
-console.log(Object.keys(e).sort().join(","), e.hash(3, 4), e.dep_exported(9), e.renamed_sum(s.length));
+const meta = WebAssembly.Module.customSections(mod, "__wasm_bindgen_unstable")
+    .map(b => Buffer.from(b).toString("utf8")).join("").split(";").filter(Boolean).sort().join(";");
+console.log(Object.keys(e).sort().join(","), e.hash(3, 4), e.dep_exported(9), e.renamed_sum(s.length), meta);
 JS
 
 fails=0

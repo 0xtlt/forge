@@ -298,3 +298,59 @@ fn nothing_is_written_without_debug_info() {
         assert!(!obj.sections().any(|s| s.name().is_ok_and(|n| n.contains("debug_"))), "{triple}");
     }
 }
+
+#[test]
+fn shrink_wrapped_function_keeps_valid_debug_line_and_identical_code() {
+    let make = |debug: bool| {
+        let loc = |line: u32| if debug { format!("  loc 0 {line} 5\n") } else { String::new() };
+        let header = if debug {
+            "debug \"forge\" \"unit\" \"/src\"\ndfile \"sw.rs\"\ndfunc @guarded \"m::guarded\" 0 10\n"
+        } else {
+            ""
+        };
+        let src = format!(
+            "{header}decl @ext(i64, i64) -> i64 import\n\
+             func @guarded(i64, i64, i64) -> i64 export {{\n\
+             block0(a: i64, b: i64, c: i64):\n{}  brif c, block_body, block_ret\n\
+             block_ret:\n{}  z = iconst.i64 0\n  return z\n\
+             block_body:\n{}  r1 = call @ext(a, b)\n{}  r2 = call @ext(r1, a)\n{}  s = iadd r2, b\n  return s\n}}\n",
+            loc(11),
+            loc(12),
+            loc(14),
+            loc(15),
+            loc(16),
+        );
+        forge::ir::parse::parse_module(&src).unwrap()
+    };
+    let (with, without) = (make(true), make(false));
+    for triple in TRIPLES {
+        let (a, b) = (compile(&with, triple), compile(&without, triple));
+        assert_eq!(a[0].1.code, b[0].1.code, "{triple}: debug info changed shrink-wrapped code");
+        let prologue_offset = match a[0].1.unwind {
+            forge_codegen::UnwindInfo::CompactUnwindAt { prologue_offset, .. } => prologue_offset,
+            // x86-64 ELF: the first row follows the prologue's `push rbp`.
+            forge_codegen::UnwindInfo::DwarfCfi(ref cfi) if triple.starts_with("x86_64") && cfi[0] & 0xc0 == 0x40 => {
+                u32::from(cfi[0] & 0x3f) - 1
+            }
+            ref u => panic!("{triple}: expected shrink-wrapping, got {u:?}"),
+        };
+        assert!(prologue_offset > 0, "{triple}: expected prologue_offset > 0");
+        let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: forge::OptLevel::O2, verify: true, threads: 1, ..Default::default() };
+        let bytes = forge::compile_module(with.clone(), &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let line_sec = obj.sections().find(|s| s.name().is_ok_and(|n| n == ".debug_line" || n == "__debug_line")).unwrap();
+        let (files, sequences) = line_program(line_sec.data().unwrap());
+        assert_eq!(files, ["sw.rs"], "{triple}");
+        assert_eq!(sequences.len(), 1, "{triple}");
+        assert!(sequences[0].is_sorted_by_key(|r| r.offset), "{triple}");
+        if triple.contains("linux") {
+            let eh = obj.section_by_name(".eh_frame").expect(".eh_frame").data().unwrap();
+            let cie_len = u32::from_le_bytes(eh[0..4].try_into().unwrap()) as usize;
+            let fde = &eh[4 + cie_len..];
+            // To the prologue (AArch64), or past its `push rbp` (x86-64).
+            let units = if triple.starts_with("aarch64") { prologue_offset / 4 } else { prologue_offset + 1 };
+            assert!(units > 0 && units < 64, "{triple}: unexpected units {units}");
+            assert_eq!(fde[17], 0x40 | units as u8, "{triple}: expected DW_CFA_advance_loc({units}), got {:#x}", fde[17]);
+        }
+    }
+}

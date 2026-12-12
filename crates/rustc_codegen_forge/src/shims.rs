@@ -41,6 +41,18 @@ pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu:
         Signature::new(&[], &[Type::I32])
     };
     let entry_name = tcx.sess.target.options.entry_name.as_ref();
+    if mcx.module.decls.func_by_name(entry_name).is_some()
+        || mcx.module.decls.data_by_name(entry_name).is_some()
+    {
+        let mut diag = tcx.dcx().struct_span_fatal(
+            tcx.def_span(main_def_id),
+            format!("entry symbol `{entry_name}` declared multiple times"),
+        );
+        diag.help(
+            "did you use `#[no_mangle]` on `fn main`? Use `#![no_main]` to suppress the usual Rust-generated entry point",
+        );
+        diag.emit();
+    }
     let cmain_id = mcx.module.declare_func(entry_name, cmain_sig.clone(), Linkage::Export);
 
     let main_instance = Instance::mono(tcx, main_def_id);
@@ -165,7 +177,7 @@ fn create_windows_heap_wrapper(
     let init_id = mcx.module.declare_func(&init_name, sig.clone(), Linkage::Local);
     mcx.module.decls.funcs[init_id.index()].cold = true;
     mcx.module.decls.funcs[init_id.index()].inline = forge_ir::InlineHint::Never;
-    let mut init_fn = Function::new(init_name, sig.clone());
+    let mut init_fn = Function::new_with_ptr(init_name, sig.clone(), mcx.module.decls.ptr_32);
     let mut b = FunctionBuilder::new(&mut init_fn, &mut mcx.ssa);
     let block = b.create_block();
     let args: Vec<_> = sig.params.iter().map(|v| b.append_block_param(block, v.ty)).collect();
@@ -288,4 +300,36 @@ fn create_wrapper_function(mcx: &mut ModuleCx<'_>, sig: Signature, wrapper: &str
     }
     mcx.ssa = ssa;
     mcx.module.define_func(wrapper_id, func);
+}
+
+/// Emits a forwarding wrapper function for an externally implementable item
+/// (EII) symbol alias targeting `aliasee_id`.
+///
+/// Generating a forwarding function (matching `rustc_codegen_llvm`'s
+/// `add_function_aliases`) keeps weak default aliases in their own symbol and
+/// section/atom so linkers on both ELF and Mach-O can coalesce or override
+/// them independently of the implementing function.
+pub(crate) fn codegen_fn_alias(
+    mcx: &mut ModuleCx<'_>,
+    alias_id: forge_ir::FuncId,
+    aliasee_id: forge_ir::FuncId,
+) {
+    let sig = mcx.module.decls.func(alias_id).sig.clone();
+    let alias_name = mcx.module.decls.func(alias_id).name.clone();
+    let rets: Vec<Type> = sig.returns.iter().map(|r| r.ty).collect();
+    let mut func = Function::new_with_ptr(alias_name, sig.clone(), mcx.module.decls.ptr_32);
+    let mut ssa = std::mem::take(&mut mcx.ssa);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let block = b.create_block();
+        let args: Vec<_> = sig.params.iter().map(|p| b.append_block_param(block, p.ty)).collect();
+        b.switch_to_block(block);
+        b.seal_block(block);
+        let call = b.call(aliasee_id, &args, &rets);
+        let results: Vec<_> = b.func.inst_results(call).collect();
+        b.ret(&results);
+        b.finalize();
+    }
+    mcx.ssa = ssa;
+    mcx.module.define_func(alias_id, func);
 }

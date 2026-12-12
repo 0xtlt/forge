@@ -89,7 +89,9 @@ pub struct LowerCtx {
     /// loop); empty when the function has no loop.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
-    loop_has_call: Vec<bool>,
+    /// Per-loop PGO execution count of the loop header (`empty` without PGO).
+    pub(crate) loop_pgo: Vec<u64>,
+    pub(crate) loop_has_call: Vec<bool>,
     /// Constants created by the lowering itself inside loops: (preheader
     /// block, bits, vreg), materialized before the preheader's terminator.
     late_consts: Vec<(u32, u128, Reg)>,
@@ -117,6 +119,10 @@ pub struct LowerCtx {
     /// Per machine block id: the block is rarely executed (a cold IR
     /// block, an edge out of one or into one). Missing entries: false.
     pub cold_ids: Vec<bool>,
+    /// Function PGO entry count (`None` without PGO).
+    pub pgo_entry_count: Option<u64>,
+    /// Per-main-mblock PGO execution count (parallel to `order`; empty without PGO).
+    pub pgo_ids: Vec<u64>,
     reachable: Vec<bool>,
     pub(crate) order: Vec<Block>,
     // output
@@ -158,6 +164,8 @@ pub struct LowerCtx {
     /// Windows unwind codes describe); the other platforms use the order
     /// of Mach-O compact unwind.
     pub ms_frame: bool,
+    /// Apple arm64 target (16 KiB hardware guard pages).
+    pub darwin: bool,
     /// The stack-protector canary slot (`forge_codegen::stack_protect`):
     /// the frame layout puts it above every other slot.
     pub canary_slot: Option<u32>,
@@ -199,7 +207,14 @@ struct SwitchRange {
 #[derive(Clone, Copy)]
 enum SwitchTest {
     Below(u64),
+    BelowEq(u64),
     InRange(u64, u64),
+}
+
+#[derive(Clone, Copy)]
+enum TreeNode {
+    Cond { id: u32, test: SwitchTest, taken: u32, not_taken: u32 },
+    Pivot { id: u32, pivot: u64, eq: u32, lt: u32, gt: u32 },
 }
 
 const NONE: u32 = u32::MAX;
@@ -216,6 +231,8 @@ pub struct Lower<'a> {
     pub lse: bool,
     /// Hardware CRC32 is part of the target baseline.
     pub crc: bool,
+    /// The target has the dot product instructions (`udot`/`sdot`, FEAT_DotProd).
+    pub dotprod: bool,
     pub fp16: bool,
     /// x18 is an ordinary caller-saved register (not reserved by the platform).
     pub x18: bool,
@@ -275,9 +292,9 @@ fn float_cond(cc: FloatCC) -> Cond {
 /// Register class of a value of type `ty`.
 fn class_of(ty: Type) -> RegClass {
     match ty {
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 => RegClass::Vector,
-        _ => RegClass::Int,
+        Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
     }
 }
 
@@ -300,6 +317,12 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
+        if f.uses_v256() {
+            return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on aarch64".into()));
+        }
+        if f.uses_v512() {
+            return Err(CodegenError::Unsupported("512-bit vectors (v512) are not supported on aarch64".into()));
+        }
         let c = &mut *self.c;
         let nv = f.values.len();
         let ni = f.insts.len();
@@ -330,6 +353,7 @@ impl<'a> Lower<'a> {
         c.block_hoist.resize(nb, NONE);
         c.loop_of.clear();
         c.loop_parent.clear();
+        c.loop_pgo.clear();
         c.loop_has_call.clear();
         c.late_consts.clear();
         for h in &mut c.hoisted {
@@ -355,6 +379,8 @@ impl<'a> Lower<'a> {
         c.zf_block = u32::MAX;
         c.zf_shared.clear();
         c.cold_ids.clear();
+        c.pgo_entry_count = f.pgo_entry_count;
+        c.pgo_ids.clear();
         c.outgoing_size = 0;
         c.has_calls = false;
         c.uses_incoming_stack = false;
@@ -362,7 +388,7 @@ impl<'a> Lower<'a> {
             && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart));
         c.tail_call = None;
         c.invoke_call = None;
-        c.has_stack_addr = false;
+        c.has_stack_addr = f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         let check_stack_addr = !f.slots.is_empty() || f.sig.variadic_from.is_some();
         c.aux.clear();
         c.aux_insts.clear();
@@ -402,6 +428,9 @@ impl<'a> Lower<'a> {
             c.mblock_of[b.index()] = i as u32;
         }
         c.cold_ids.extend(c.order.iter().map(|&b| f.blocks[b.index()].cold && b != entry));
+        if !f.pgo_block_counts.is_empty() {
+            c.pgo_ids.extend(c.order.iter().map(|&b| f.pgo_block_counts.get(b.index()).copied().unwrap_or(0)));
+        }
         c.num_mblock_ids = c.order.len() as u32;
 
         // Uses, colors, aliases, edges (also collecting cheap presence flags
@@ -422,7 +451,8 @@ impl<'a> Lower<'a> {
             for &inst in insts {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                if d.writes_memory() || matches!(*d, InstData::Trap { .. }) {
+                // A lifetime marker emits nothing: loads fold across it.
+                if (d.writes_memory() && !matches!(*d, InstData::Lifetime { .. })) || matches!(*d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -785,14 +815,28 @@ impl<'a> Lower<'a> {
         }
         self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
         self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+        if !f.pgo_block_counts.is_empty() {
+            self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+        }
         // Loops containing a call: a constant hoisted above one lives across
         // the call (callee-saved register or rematerialized in the loop).
         let mut has_call = std::mem::take(&mut self.c.hoist_has_call);
         has_call.clear();
         has_call.extend(li.loops.iter().map(|lp| {
             lp.blocks.iter().any(|&b| {
+                if f.blocks[b.index()].cold {
+                    return false;
+                }
                 f.block_insts(b).iter().any(|&i| match f.inst(i) {
-                    InstData::Call { .. } | InstData::CallIndirect { .. } => true,
+                    InstData::Call { callee, .. } => {
+                        if let Some(lc) = forge_codegen::legalize::func_id_libcall(*callee) {
+                            !lc.noreturn()
+                        } else {
+                            let d = self.decls.func(*callee);
+                            !d.cold && !d.noreturn
+                        }
+                    }
+                    InstData::CallIndirect { .. } => true,
                     InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
                     _ => false,
                 })
@@ -815,30 +859,67 @@ impl<'a> Lower<'a> {
             }
         }
         for &b in &self.c.order {
-            let Some(mut l) = li.block_loop[b.index()] else { continue };
-            if call_aware && has_call[l as usize] {
-                continue;
+            let Some(l0) = li.block_loop[b.index()] else { continue };
+            // Outermost enclosing loop (ignoring call presence): used for
+            // expensive constants (multi-insn / literal-pool 64-bit ints,
+            // non-imm8 floats, vectors) and `StackAddr`, which regalloc still
+            // rematerializes under pressure without spilling.
+            let mut outer_l = l0;
+            while let Some(p) = li.loops[outer_l as usize].parent {
+                outer_l = p;
             }
-            while let Some(p) = li.loops[l as usize].parent {
-                if call_aware && has_call[p as usize] {
-                    break;
+            let outer_pre = dt.idom(li.loops[outer_l as usize].header).filter(|pre| self.c.reachable[pre.index()]);
+            // Outermost enclosing call-free loop: used for cheap 1-insn constants.
+            let call_free_pre = if call_aware && has_call[l0 as usize] {
+                None
+            } else {
+                let mut l = l0;
+                while let Some(p) = li.loops[l as usize].parent {
+                    if call_aware && has_call[p as usize] {
+                        break;
+                    }
+                    l = p;
                 }
-                l = p;
+                dt.idom(li.loops[l as usize].header).filter(|pre| self.c.reachable[pre.index()])
+            };
+            if let Some(pre) = call_free_pre {
+                self.c.block_hoist[b.index()] = pre.0;
             }
-            let Some(pre) = dt.idom(li.loops[l as usize].header) else { continue };
-            if !self.c.reachable[pre.index()] {
-                continue;
-            }
-            self.c.block_hoist[b.index()] = pre.0;
             for &inst in f.block_insts(b) {
                 let d = f.inst(inst);
-                if matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
-                    || Self::is_const_splat(f, d)
-                {
-                    let r = f.first_result(inst);
-                    if edge_uses[r.index()] != 0 && edge_uses[r.index()] == self.c.uses[r.index()] && self.is_cheap_const(r) {
+                let is_const = matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
+                    || Self::is_const_splat(f, d);
+                let is_stack_addr = matches!(d, InstData::StackAddr { .. });
+                if !is_const && !is_stack_addr {
+                    continue;
+                }
+                let r = f.first_result(inst);
+                // Only truly expensive constants (literal-pool 64-bit ints with
+                // `const_cost >= 3`, or non-zero vector constants) are worth
+                // hoisting across hot calls into callee-saved registers. Cheap
+                // 1-2 insn constants and 1-insn `StackAddr` (`add rd, sp, #imm`)
+                // hoist out of all loops without hot calls (ignoring cold blocks
+                // and cold/noreturn calls).
+                let expensive_across_call = match *d {
+                    InstData::Iconst { ty, .. } => {
+                        self.iconst(r).is_some_and(|c| const_cost(c, size_of(ty)) >= 3)
+                    }
+                    InstData::Vconst { bits } => bits != [0, 0],
+                    _ => false,
+                };
+                let pre = if expensive_across_call {
+                    outer_pre
+                } else {
+                    if is_const
+                        && edge_uses[r.index()] != 0
+                        && edge_uses[r.index()] == self.c.uses[r.index()]
+                        && self.is_cheap_const(r)
+                    {
                         continue;
                     }
+                    call_free_pre
+                };
+                if let Some(pre) = pre {
                     self.c.hoist_to[inst.index()] = pre.0;
                     self.c.hoisted[pre.index()].push(inst);
                 }
@@ -986,12 +1067,20 @@ impl<'a> Lower<'a> {
     }
 
     /// Integer constant value of `v` (bit pattern masked to its type).
+    /// Extensions of constants count: unoptimized code widens every
+    /// constant shift and rotate amount (`uext.i64 (iconst.i32 13)`), which
+    /// would otherwise take a register and, for a left rotate, a `neg`.
     fn iconst(&self, v: Value) -> Option<u64> {
         let v = self.f.resolve(v);
         let ty = self.ty(v);
         match self.f.value_inst_data(v)? {
             InstData::Iconst { imm, .. } => Some(*imm as u64 & ty.mask()),
             InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => self.iconst(*arg).map(|c| c & ty.mask()),
+            // (A wider result would not fit the `u64`.)
+            InstData::Unary { op: UnaryOp::Uext, arg, .. } if ty.bits() <= 64 => self.iconst(*arg).map(|c| c & ty.mask()),
+            InstData::Unary { op: UnaryOp::Sext, arg, .. } if ty.bits() <= 64 => {
+                self.iconst(*arg).map(|c| sext_bits(c, self.ty(*arg).bits()) as u64 & ty.mask())
+            }
             _ => None,
         }
     }
@@ -1044,9 +1133,15 @@ impl<'a> Lower<'a> {
             return r;
         }
         // A slot address is one `add x, sp, #off`: recomputed at each use
-        // (usually straight into an argument register) instead of living
-        // in a callee-saved register or a spill slot across calls.
-        if let Some(&InstData::StackAddr { slot, offset }) = self.f.value_inst_data(v) {
+        // outside loops or in loops with hot calls (usually straight into an
+        // argument register) instead of burning a callee-saved register + mov.
+        // Inside a hot-call-free loop (ignoring cold blocks/calls), reuse a
+        // hoisted / outer-block `StackAddr` vreg so hot loops don't repeat
+        // `add reg, sp, #off` on every access.
+        if let Some(&InstData::StackAddr { slot, offset }) = self.f.value_inst_data(v)
+            && !self.is_hoisted(v)
+            && self.f.value_inst(v).is_some_and(|d| self.remat_here(self.c.inst_block[d.index()]))
+        {
             self.consume(v);
             let r = self.new_int();
             self.emit(MInst::StackAddr { rd: r, slot: slot.0, off: offset as i64 });
@@ -1104,9 +1199,15 @@ impl<'a> Lower<'a> {
     /// (same block, single use, pure or a load with no intervening side
     /// effect), returns that instruction.
     fn fusable(&self, v: Value, user: Inst) -> Option<Inst> {
+        self.fusable_used(v, user, 1)
+    }
+
+    /// [`Lower::fusable`] for a value `user` (with what is fused into it)
+    /// reads `uses` times.
+    fn fusable_used(&self, v: Value, user: Inst, uses: u32) -> Option<Inst> {
         let v = self.f.resolve(v);
         let d = self.f.value_inst(v)?;
-        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != 1 {
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != uses {
             return None;
         }
         if self.c.fused[d.index()] {
@@ -1127,6 +1228,23 @@ impl<'a> Lower<'a> {
         for r in self.f.inst_results(d) {
             self.c.uses[r.index()] = 0;
         }
+    }
+
+    /// `v = trunc.i32 (ushr.i64 w, k)` with a constant `0 < k < 64`, all in
+    /// `at`'s block: 32 bits of a word from bit `k` (its high half
+    /// `(w >> 32) as u32` for `k = 32`), the `lsr #k` operand of an `x`-form
+    /// `add`/`sub` at `at` (see `word_bits_operand`): `w` and `k`. Static, so
+    /// that `known_zext_base` agrees with what is lowered.
+    fn word_bits(&self, v: Value, at: Inst) -> Option<(Value, u8)> {
+        let v = self.f.resolve(v);
+        let block = self.c.inst_block[at.index()];
+        let def = |v: Value| self.f.value_inst(v).filter(|d| self.c.inst_block[d.index()] == block);
+        let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg } = *self.f.inst(def(v)?) else { return None };
+        let InstData::Binary { op: BinaryOp::Ushr, args: [w, k] } = *self.f.inst(def(self.f.resolve(arg))?) else {
+            return None;
+        };
+        let k = self.iconst(k).filter(|k| (1..64).contains(k))?;
+        (self.ty(w) == Type::I64).then_some((w, k as u8))
     }
 
     /// True if the 64-bit register of `v` is known to hold the zero-extended value.
@@ -1170,10 +1288,22 @@ impl<'a> Lower<'a> {
                     Some(k) => ty.bits() <= 32 && k & (ty.bits() as u64 - 1) != 0,
                     None => ty.bits() == 32,
                 },
+                // The other 32-bit shifts and rotates are `lsl/asr/ror w`
+                // (`ubfm/sbfm/extr w`, `lslv/asrv/rorv w`), unless a
+                // constant amount is 0 modulo 32 (a plain `mov`).
+                InstData::Binary { op: BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr, args } => {
+                    ty == Type::I32 && self.iconst(args[1]).is_none_or(|k| k & 31 != 0)
+                }
+                // An addition or subtraction of bits of a word may be the
+                // `x` form (`add x, x, x, lsr #32`, see `word_bits`).
+                InstData::Binary { op: BinaryOp::Iadd, args } if ty == Type::I32 => {
+                    !args.iter().any(|&a| self.word_bits(a, i).is_some())
+                }
+                InstData::Binary { op: BinaryOp::Isub, args } if ty == Type::I32 => self.word_bits(args[1], i).is_none(),
                 // 32-bit arithmetic / unary ops emit a `w` instruction, which
                 // clears the upper half of its register.
                 InstData::Binary {
-                    op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
+                    op: BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
                         | BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
                     ..
                 } => ty == Type::I32,
@@ -2062,12 +2192,26 @@ impl<'a> Lower<'a> {
         let abi = classify(&f.sig, &[], self.platform)?;
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
+        let mismatch = || CodegenError::Invalid("entry block params do not match the signature".into());
         let mut pi = 0;
         for loc in abi.args.iter().copied() {
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
-                ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
-                ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
-                l => ([(l, params[pi]), (l, params[pi])], 1),
+                ArgLoc::RegPair(a, b) => {
+                    let [Some(&lo), Some(&hi)] = [params.get(pi), params.get(pi + 1)] else {
+                        return Err(mismatch());
+                    };
+                    ([(ArgLoc::Reg(a), lo), (ArgLoc::Reg(b), hi)], 2)
+                }
+                ArgLoc::StackPair(off) => {
+                    let [Some(&lo), Some(&hi)] = [params.get(pi), params.get(pi + 1)] else {
+                        return Err(mismatch());
+                    };
+                    ([(ArgLoc::Stack(off), lo), (ArgLoc::Stack(off + 8), hi)], 2)
+                }
+                l => {
+                    let Some(&p) = params.get(pi) else { return Err(mismatch()) };
+                    ([(l, p), (l, p)], 1)
+                }
             };
             pi += n;
             for &(l, p) in &slots[..n] {
@@ -2090,7 +2234,7 @@ impl<'a> Lower<'a> {
             }
         }
         if pi != params.len() {
-            return Err(CodegenError::Invalid("entry block params do not match the signature".into()));
+            return Err(mismatch());
         }
         Ok(())
     }
@@ -2240,39 +2384,65 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The direct call right before `ret` if it can become a tail call: the
-    /// return passes the call's results through unchanged, both signatures
-    /// return the same way, the callee takes no stack arguments, and no
-    /// stack slot address can outlive the frame.
+    /// The direct or indirect call right before `ret` if it can become a tail
+    /// call: the return passes the call's results through unchanged, both
+    /// signatures return the same way, the callee takes no stack arguments,
+    /// and no stack slot address can outlive the frame.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.has_stack_addr || crate::no_tail_calls() {
+        if self.c.canary_slot.is_some() || crate::no_tail_calls() {
             return None;
         }
-        let insts = f.block_insts(Block::new(self.cur_block as usize));
+        let block = Block::new(self.cur_block as usize);
+        let insts = f.block_insts(block);
         let k = insts.iter().position(|&i| i == ret)?;
-        let call = *insts.get(k.checked_sub(1)?)?;
+        let mut call_pos = k.checked_sub(1)?;
+        while matches!(*f.inst(insts[call_pos]), InstData::Unary { op: UnaryOp::NonNull, .. }) {
+            call_pos = call_pos.checked_sub(1)?;
+        }
+        let call = insts[call_pos];
         if !self.c.hoisted[self.cur_block as usize].is_empty() {
             return None;
         }
-        let InstData::Call { callee, args } = *f.inst(call) else { return None };
-        // Calls the backend expands in place are not calls.
-        if forge_codegen::legalize::func_id_libcall(callee).is_none() && self.decls.func(callee).name.starts_with("__forge_") {
-            return None;
-        }
         let lib_sig;
-        let sig = match forge_codegen::legalize::func_id_libcall(callee) {
-            Some(lc) => {
-                lib_sig = forge_codegen::legalize::libcall_signature(lc);
-                &lib_sig
+        let (sig, args) = match *f.inst(call) {
+            InstData::Call { callee, args } => {
+                // Calls the backend expands in place are not calls.
+                if forge_codegen::legalize::func_id_libcall(callee).is_none()
+                    && self.decls.func(callee).name.starts_with("__forge_")
+                {
+                    return None;
+                }
+                let sig = match forge_codegen::legalize::func_id_libcall(callee) {
+                    Some(lc) => {
+                        lib_sig = forge_codegen::legalize::libcall_signature(lc);
+                        &lib_sig
+                    }
+                    None => &self.decls.func(callee).sig,
+                };
+                (sig, args)
             }
-            None => &self.decls.func(callee).sig,
+            InstData::CallIndirect { sig, args, .. } => (&f.sigs[sig.index()], args),
+            _ => return None,
         };
         if sig.variadic_from.is_some() || sig.returns != f.sig.returns {
             return None;
         }
+        let strip_nonnull = |mut v: Value| {
+            loop {
+                v = f.resolve(v);
+                if let ValueDef::Result(d, 0) = f.value_def(v)
+                    && let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = *f.inst(d)
+                {
+                    v = arg;
+                    continue;
+                }
+                return v;
+            }
+        };
         let results: SmallVec<[Value; 2]> = f.inst_results(call).collect();
-        if f.list(ret_args) != &results[..] {
+        let ret_vals = f.list(ret_args);
+        if ret_vals.len() != results.len() || !ret_vals.iter().zip(&results).all(|(&a, &r)| strip_nonnull(a) == r) {
             return None;
         }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
@@ -2281,7 +2451,13 @@ impl<'a> Lower<'a> {
         }
         let abi = classify(sig, &[], self.platform).ok()?;
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
-        (abi.stack_size == 0 && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
+        if abi.stack_size != 0 || !abi.args.iter().all(in_regs) || !abi.rets.iter().all(in_regs) {
+            return None;
+        }
+        if self.c.has_stack_addr && forge_codegen::tail_call::stack_addr_escapes_to_tail_call(f, self.decls, block, call) {
+            return None;
+        }
+        Some(call)
     }
 
     fn add_info(&mut self, ci: CallInfo) -> u32 {
@@ -3203,11 +3379,37 @@ impl<'a> Lower<'a> {
             })
         {
             self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
-        } else if ranges.len() >= 4 && span < 3 * n && span < 1 << 16 {
+        } else if ranges.len() >= 4
+            && (ranges.len() >= MIN_JUMP_TABLE_RANGES || self.value_arms(&ranges))
+            && span < 3 * n
+            && span < 1 << 16
+        {
             self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive);
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
+    }
+
+    /// Does every case only produce values: pass arguments to its
+    /// destination, or run a block that writes no memory, calls nothing
+    /// and leaves by a jump or a return? Emission folds a jump table over
+    /// such arms into a lookup of the values ([`emit::value_tables`]), with
+    /// no indirect branch left.
+    fn value_arms(&self, ranges: &[SwitchRange]) -> bool {
+        let f = self.f;
+        ranges.iter().all(|r| {
+            if !r.dest.args.is_empty() {
+                return true;
+            }
+            let Some((&last, body)) = f.block_insts(r.dest.block).split_last() else { return false };
+            matches!(f.inst(last), InstData::Jump { .. } | InstData::Return { .. })
+                && body.iter().all(|&i| {
+                    let d = f.inst(i);
+                    (!d.writes_memory() || matches!(d, InstData::Lifetime { .. }))
+                        && !d.is_terminator()
+                        && !matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE))
+                })
+        })
     }
 
     /// A switch whose keys inside the type are all powers of two can go
@@ -3376,11 +3578,22 @@ impl<'a> Lower<'a> {
         // With more than one leaf chain, several blocks fall back to default.
         let force = ranges.len() > 3;
         let mut ndef = 0;
-        self.tree_nodes(ranges, default, force, NONE, &mut nodes, &mut ndef);
-        for (id, test, taken, not_taken) in nodes {
+        self.tree_nodes(ranges, default, force, Some(0), NONE, &mut nodes, &mut ndef);
+        for node in nodes {
+            let id = match node {
+                TreeNode::Cond { id, .. } | TreeNode::Pivot { id, .. } => id,
+            };
             let saved = (id != NONE).then(|| std::mem::take(&mut self.c.cur));
-            let kind = self.switch_test(sel, sz, test);
-            self.emit(MInst::CondBr { kind, taken, not_taken });
+            match node {
+                TreeNode::Cond { test, taken, not_taken, .. } => {
+                    let kind = self.switch_test(sel, sz, test);
+                    self.emit(MInst::CondBr { kind, taken, not_taken });
+                }
+                TreeNode::Pivot { pivot, eq, lt, gt, .. } => {
+                    self.cmp_imm(sel, pivot, sz);
+                    self.emit(MInst::CmpBr3 { eq, lt, gt });
+                }
+            }
             if let Some(saved) = saved {
                 self.push_aux(id, (0, 0));
                 self.c.cur = saved;
@@ -3391,6 +3604,7 @@ impl<'a> Lower<'a> {
     fn switch_test(&mut self, sel: Reg, sz: Size, test: SwitchTest) -> CondBrKind {
         let (reg, val, cond) = match test {
             SwitchTest::Below(val) => (sel, val, Cond::Lo),
+            SwitchTest::BelowEq(val) => (sel, val, Cond::Ls),
             SwitchTest::InRange(0, 0) => return CondBrKind::Zero(sel, sz),
             SwitchTest::InRange(lo, hi) if lo == hi => (sel, lo, Cond::Eq),
             SwitchTest::InRange(lo, hi) => (self.switch_index(sel, sz, lo), hi - lo, Cond::Ls),
@@ -3399,17 +3613,20 @@ impl<'a> Lower<'a> {
         CondBrKind::Cond(cond)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tree_nodes(
         &mut self,
         ranges: &[SwitchRange],
         default: BlockCall,
         force: bool,
+        lower_bound: Option<u64>,
         id: u32,
-        nodes: &mut Vec<(u32, SwitchTest, u32, u32)>,
+        nodes: &mut Vec<TreeNode>,
         ndef: &mut u32,
     ) {
         if ranges.len() <= 3 {
             let mut cur_id = id;
+            let mut lb = lower_bound;
             for (k, &r) in ranges.iter().enumerate() {
                 let t = self.edge_target(r.dest);
                 let next = if k + 1 == ranges.len() {
@@ -3421,7 +3638,14 @@ impl<'a> Lower<'a> {
                 } else {
                     self.new_mblock_id()
                 };
-                nodes.push((cur_id, SwitchTest::InRange(r.lo, r.hi), t, next));
+                let test = if lb == Some(r.lo) && r.lo < r.hi {
+                    lb = r.hi.checked_add(1);
+                    SwitchTest::BelowEq(r.hi)
+                } else {
+                    lb = if lb == Some(r.lo) && r.lo == r.hi { r.hi.checked_add(1) } else { None };
+                    SwitchTest::InRange(r.lo, r.hi)
+                };
+                nodes.push(TreeNode::Cond { id: cur_id, test, taken: t, not_taken: next });
                 cur_id = next;
             }
             return;
@@ -3429,9 +3653,17 @@ impl<'a> Lower<'a> {
         let mid = ranges.len() / 2;
         let left = self.new_mblock_id();
         let right = self.new_mblock_id();
-        nodes.push((id, SwitchTest::Below(ranges[mid].lo), left, right));
-        self.tree_nodes(&ranges[..mid], default, force, left, nodes, ndef);
-        self.tree_nodes(&ranges[mid..], default, force, right, nodes, ndef);
+        let pivot = ranges[mid];
+        if pivot.lo == pivot.hi {
+            let eq = self.edge_target(pivot.dest);
+            nodes.push(TreeNode::Pivot { id, pivot: pivot.lo, eq, lt: left, gt: right });
+            self.tree_nodes(&ranges[..mid], default, force, lower_bound, left, nodes, ndef);
+            self.tree_nodes(&ranges[mid + 1..], default, force, pivot.hi.checked_add(1), right, nodes, ndef);
+        } else {
+            nodes.push(TreeNode::Cond { id, test: SwitchTest::Below(pivot.lo), taken: left, not_taken: right });
+            self.tree_nodes(&ranges[..mid], default, force, lower_bound, left, nodes, ndef);
+            self.tree_nodes(&ranges[mid..], default, force, Some(pivot.lo), right, nodes, ndef);
+        }
     }
 }
 
@@ -3441,6 +3673,13 @@ impl<'a> Lower<'a> {
 pub(crate) fn mem_effect(mi: &MInst) -> u8 {
     match mi {
         MInst::Load { .. } | MInst::LoadPair { .. } | MInst::VecLd1r { .. } => 1,
+        MInst::VecLdSt { word, .. } => {
+            if crate::inst::ldst_is_load(*word) {
+                1
+            } else {
+                2
+            }
+        }
         MInst::Store { .. }
         | MInst::StorePair { .. }
         | MInst::AtomicRmw { .. }
@@ -3455,9 +3694,11 @@ pub(crate) fn mem_effect(mi: &MInst) -> u8 {
         | MInst::CallInd { .. }
         | MInst::Ret { .. }
         | MInst::TailCall { .. }
+        | MInst::TailCallInd { .. }
         | MInst::Jump { .. }
         | MInst::Invoke { .. }
         | MInst::CondBr { .. }
+        | MInst::CmpBr3 { .. }
         | MInst::JumpTable { .. }
         | MInst::Trap { .. }
         | MInst::MemInline { .. }
@@ -4342,6 +4583,8 @@ fn merge_zero_stores(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut 
 /// (`disjoint`): a copy from one stack slot to another, word by word, is
 /// `ldp; stp`. Neither moves past an instruction that writes a register it
 /// reads (`clear_of`), nor a load past one that reads its destination.
+/// A load pair that would read part of its bytes from a store in flight
+/// stays two loads (see [`Forwarding`]).
 fn pair_accesses(
     insts: &mut Vec<MInst>,
     mblocks: &mut [MBlock],
@@ -4353,7 +4596,9 @@ fn pair_accesses(
     gone.clear();
     gone.resize(insts.len(), false);
     let mut any = false;
-    for mb in mblocks.iter() {
+    let aware = forward_aware_pairing();
+    let mut fw: Option<Forwarding> = None;
+    for (bi, mb) in mblocks.iter().enumerate() {
         let (s, e) = (mb.start as usize, mb.end as usize);
         for i in s..e {
             if gone[i] {
@@ -4389,7 +4634,10 @@ fn pair_accesses(
                                 let base = amode_regs(m2);
                                 let regs_ok = !base.contains(&Some(rd))
                                     && clear_of(&insts[i + 1..j], &gone[i + 1..j], infos, &[Some(rd2), base[0], base[1]], Some(rd2));
-                                if regs_ok && stores.iter().all(|&(m, n)| disjoint(m, n, m2, size)) {
+                                if regs_ok
+                                    && stores.iter().all(|&(m, n)| disjoint(m, n, m2, size))
+                                    && !(aware && fw.get_or_insert_with(|| Forwarding::new(mblocks, insts)).stored_before(insts, gone, bi, i, p))
+                                {
                                     insts[i] = p;
                                     gone[j] = true;
                                     any = true;
@@ -4466,6 +4714,116 @@ fn pair_accesses(
         mb.end = w as u32;
     }
     insts.truncate(w);
+}
+
+/// `FORGE_NO_FORWARD_AWARE_PAIRING=1` pairs loads whatever stores they
+/// read from (see [`Forwarding`]).
+fn forward_aware_pairing() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("FORGE_NO_FORWARD_AWARE_PAIRING").is_ok_and(|v| v != "0"))
+}
+
+/// The `asize` bytes at `a` and the `bsize` bytes at `b` surely overlap:
+/// one base (register, stack slot or frame area) and intersecting offsets.
+fn overlaps(a: AMode, asize: i64, b: AMode, bsize: i64) -> bool {
+    let apart = |o1: i64, o2: i64| {
+        o2.wrapping_sub(o1) as u64 >= asize as u64 && o1.wrapping_sub(o2) as u64 >= bsize as u64
+    };
+    match (a, b) {
+        (AMode::RegOff { rn, off }, AMode::RegOff { rn: rn2, off: off2 }) => rn == rn2 && !apart(off, off2),
+        (AMode::Slot { slot, off }, AMode::Slot { slot: s2, off: off2 }) => slot == s2 && !apart(off, off2),
+        (AMode::OutArg { off }, AMode::OutArg { off: off2 }) | (AMode::InArg { off }, AMode::InArg { off: off2 }) => {
+            !apart(off, off2)
+        }
+        _ => false,
+    }
+}
+
+/// Store-to-load forwarding ahead of a candidate `ldp`.
+///
+/// Apple cores hand a stored register to a later load of the same address
+/// and size, but an `ldp` that reads part of its bytes from a store still
+/// in flight (and the rest from another store or from memory) does not
+/// take that path and waits for the store to complete: on an M4 Pro,
+/// `str x, [p, #8]; ldp x, x, [p]` in a dependent chain runs about 1.5
+/// times slower than the same with two `ldr`. Unoptimized code keeps every
+/// variable in memory and reloads what it has just stored, so a load that
+/// would read a store of the last few instructions stays single, unless
+/// that store wrote exactly the bytes of the pair. The scan follows
+/// unconditional jumps back (unoptimized code splits straight-line code
+/// into blocks), up to `FORWARD_WINDOW` live instructions.
+struct Forwarding<'a> {
+    mblocks: &'a [MBlock],
+    /// Position of the one block that ends in a `jump` to each block id
+    /// (`NONE`: no such block, or several).
+    jumped_from: Vec<u32>,
+}
+
+const FORWARD_WINDOW: usize = 16;
+const FORWARD_HOPS: usize = 4;
+
+impl<'a> Forwarding<'a> {
+    fn new(mblocks: &'a [MBlock], insts: &[MInst]) -> Self {
+        let ids = mblocks.iter().map(|mb| mb.id as usize + 1).max().unwrap_or(0);
+        let mut jumped_from = vec![NONE; ids];
+        let mut jumps = vec![0u8; ids];
+        for (k, mb) in mblocks.iter().enumerate() {
+            if mb.end > mb.start
+                && let MInst::Jump { target } = insts[mb.end as usize - 1]
+                && let Some(n) = jumps.get_mut(target as usize)
+            {
+                *n = n.saturating_add(1);
+                jumped_from[target as usize] = k as u32;
+            }
+        }
+        for (from, n) in jumped_from.iter_mut().zip(&jumps) {
+            if *n != 1 {
+                *from = NONE;
+            }
+        }
+        Forwarding { mblocks, jumped_from }
+    }
+
+    /// A store in the few instructions before `i` (in block `bi`) writes
+    /// part of what the load pair `pair` reads, but not all of it from
+    /// the same address.
+    fn stored_before(&self, insts: &[MInst], gone: &[bool], mut bi: usize, mut i: usize, pair: MInst) -> bool {
+        let (mem, size) = access_of(&pair).unwrap();
+        let mut budget = FORWARD_WINDOW;
+        for _ in 0..FORWARD_HOPS {
+            let start = self.mblocks[bi].start as usize;
+            while i > start {
+                i -= 1;
+                if gone[i] {
+                    continue;
+                }
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                match insts[i] {
+                    MInst::Store { .. } | MInst::StorePair { .. } => {
+                        let (m, n) = access_of(&insts[i]).unwrap();
+                        if overlaps(m, n, mem, size) {
+                            // A store of exactly these bytes (an `stp` of
+                            // the same pair) leaves the pair as it was.
+                            return (m, n) != (mem, size);
+                        }
+                    }
+                    _ if mem_effect(&insts[i]) == 2 => return false,
+                    _ => {}
+                }
+            }
+            // On into the block that jumps here, before its jump.
+            let from = self.jumped_from[self.mblocks[bi].id as usize];
+            if from == NONE {
+                return false;
+            }
+            bi = from as usize;
+            i = self.mblocks[bi].end as usize - 1;
+        }
+        false
+    }
 }
 
 /// A `stp xzr, xzr` off a register, a stack slot or the outgoing
@@ -4728,7 +5086,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::Q128,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V256 | Type::V512 => unreachable!(),
     }
 }
 
@@ -4742,7 +5100,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::Q128,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V256 | Type::V512 => unreachable!(),
     }
 }
 
@@ -5274,6 +5632,18 @@ fn pow2_ctz_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_POW2_CTZ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6))
 }
+
+/// Fewest ranges a switch whose cases do work of their own needs before it
+/// goes through a jump table rather than a tree of compares (LLVM's AArch64
+/// lowering starts tables at the same count of clusters, on Apple and
+/// generic CPUs alike). The table's indirect branch waits for the load of
+/// its entry, so a misprediction costs more than one of the tree's
+/// compares on a register: `miniz_oxide`'s `match match_len & 3` after
+/// each LZ77 copy (one, two or three more bytes to store) spent a third of
+/// inflate's time at the targets of its four-entry table. A smaller table
+/// stays where its cases only produce values, which emission turns into
+/// a branchless lookup ([`Lower::value_arms`]).
+const MIN_JUMP_TABLE_RANGES: usize = 10;
 
 /// `FORGE_NO_POW2_SWITCH=1`: no switch on the exponents of powers of two.
 fn pow2_switch_off() -> bool {

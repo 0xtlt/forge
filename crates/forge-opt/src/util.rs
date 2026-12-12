@@ -7,6 +7,89 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
+/// Whether `callee` is an in-place x86-64 inline assembly call
+/// (`forge_ir::x86_intrinsic::X86_ASM_PREFIX`), which can depend on its
+/// frame/`[rip]` position and requires literal `SymbolAddr` operands for `sym`
+/// relocations.
+#[inline]
+pub(crate) fn is_inline_asm_call(decls: &ModuleDecls, callee: FuncId) -> bool {
+    decls.func(callee).name.starts_with(forge_ir::x86_intrinsic::X86_ASM_PREFIX)
+}
+
+/// Whether `i` is half of a guaranteed WebAssembly tail call (Rust's
+/// `become`): the call of the `__forge_wasm_musttail` marker
+/// (`forge_ir::wasm_intrinsic::MUSTTAIL`), or the `call_indirect` of its
+/// result. The backend needs the two as the frontend left them: the marker's
+/// operand a literal `symbol_addr` where the callee is named (a
+/// `return_call`, the only tail call there is between some return
+/// conventions), its result read by that one call, and the call followed by
+/// the `return` of its results.
+pub(crate) fn is_musttail_call(f: &Function, decls: &ModuleDecls, i: Inst) -> bool {
+    let marker = |callee: FuncId| {
+        let d = decls.func(callee);
+        d.linkage == Linkage::Import && d.name == forge_ir::wasm_intrinsic::MUSTTAIL
+    };
+    match *f.inst(i) {
+        InstData::Call { callee, .. } => marker(callee),
+        InstData::CallIndirect { callee, .. } => {
+            matches!(f.value_inst_data(f.resolve(callee)), Some(&InstData::Call { callee, .. }) if marker(callee))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `d` is a pure register-to-register backend instruction intrinsic
+/// (lowered in place to a single target instruction without memory effects,
+/// control flow, or call-clobber overhead).
+#[inline]
+pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
+    d.linkage == Linkage::Import
+        && (forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name) || forge_ir::wasm_intrinsic::is_pure(&d.name))
+}
+
+/// Whether `d` is an in-place backend instruction intrinsic (including
+/// memory-accessing single-instruction intrinsics such as `vbroadcastf128`,
+/// `vmaskmovps`, and `prefetch`, excluding fixed-ABI `RawCall` ops like
+/// `cpuid`/`xgetbv`).
+#[inline]
+pub(crate) fn is_backend_intrinsic(d: &FuncDecl) -> bool {
+    d.linkage == Linkage::Import
+        && (forge_ir::x86_intrinsic::lookup_x86_intrinsic(&d.name)
+            .is_some_and(|(s, _)| s.kind != forge_ir::x86_intrinsic::X86IntrinsicKind::RawCall)
+            || forge_ir::wasm_intrinsic::is_pure(&d.name))
+}
+
+thread_local! {
+    /// When `true` on the current worker thread, early per-function passes
+    /// (`sroa`, `slotfwd`, `cse`, `tagphi`) leave stack slots of size `>= 32`
+    /// bytes intact so generic SIMD helpers retaining feature-blocked calls do
+    /// not prematurely split `__m256*` values into scalar `i64` phis/copies
+    /// before being inlined into a feature-unlocking (`avx`/`avx2`/`fma`) caller.
+    static DEFER_WIDE_SLOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn defer_wide_slots() -> bool {
+    DEFER_WIDE_SLOTS.with(|c| c.get())
+}
+
+pub(crate) struct DeferWideSlotsGuard(bool);
+
+impl DeferWideSlotsGuard {
+    #[inline]
+    pub(crate) fn enter(defer: bool) -> Self {
+        let prev = DEFER_WIDE_SLOTS.with(|c| c.replace(defer));
+        Self(prev)
+    }
+}
+
+impl Drop for DeferWideSlotsGuard {
+    #[inline]
+    fn drop(&mut self) {
+        DEFER_WIDE_SLOTS.with(|c| c.set(self.0));
+    }
+}
+
 /// Whether every use of a slot address in this block (or outlined suffix)
 /// stays in the region. All of the slot's `StackAddr`s must be in `insts`, and
 /// `outside` marks values with uses the scan cannot see.
@@ -17,10 +100,21 @@ pub(crate) fn stack_addr_stays_local(
     slot: StackSlot,
     outside: &[bool],
     decls: &ModuleDecls,
-    nocapture: impl Fn(FuncId, usize) -> bool,
+    summary: impl Fn(FuncId) -> Option<crate::fnattr::Summary>,
 ) -> bool {
     let mut derived = SmallVec::<[Value; 8]>::new();
     let invoking = f.invoking_call(block);
+    let is_unmodified = |mut v: Value| -> bool {
+        v = f.resolve(v);
+        for _ in 0..8 {
+            match f.value_inst_data(v) {
+                Some(&InstData::StackAddr { slot: s, offset }) => return s == slot && offset == 0,
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
+                _ => return false,
+            }
+        }
+        false
+    };
     for &i in insts {
         let local = |v| derived.contains(&f.resolve(v));
         match *f.inst(i) {
@@ -37,8 +131,13 @@ pub(crate) fn stack_addr_stays_local(
             InstData::Call { callee, args } => {
                 let d = decls.func(callee);
                 let terminal = d.noreturn && d.nounwind && invoking != Some(i);
-                if !terminal && f.list(args).iter().enumerate().any(|(k, &a)| local(a) && !nocapture(callee, k)) {
-                    return false;
+                if !terminal {
+                    let s = summary(callee);
+                    if f.list(args).iter().enumerate().any(|(k, &a)| {
+                        local(a) && !s.is_some_and(|s| s.arg_nocapture(k) && (!s.arg_null_tested(k) || is_unmodified(a)))
+                    }) {
+                        return false;
+                    }
                 }
                 continue;
             }
@@ -82,7 +181,12 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
 /// addresses with strong references, nonzero constants, and selects/extensions of those).
 pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
     fn go(f: &Function, decls: &ModuleDecls, v: Value, d: u32) -> bool {
-        match f.value_inst_data(f.resolve(v)) {
+        let v = f.resolve(v);
+        if let ValueDef::Param(b, idx) = f.values[v.index()].def {
+            return f.entry_block() == Some(b)
+                && f.deref_args.iter().chain(&f.ro_args).any(|&(i, n)| i == u32::from(idx) && n > 0);
+        }
+        match f.value_inst_data(v) {
             Some(&InstData::Iconst { ty, imm }) => mask(ty, imm as i128 as u128) != 0,
             Some(InstData::Unary { op: UnaryOp::NonNull, .. })
             | Some(InstData::StackAddr { .. })
@@ -153,9 +257,8 @@ pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
             (imm as i128 as u128 == bits).then_some(InstData::Iconst { ty, imm })
         }
         Type::I64 => Some(InstData::Iconst { ty, imm: bits as u64 as i64 }),
-        // No v128 constants in the IR.
-        Type::V128 => None,
-        _ => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
+        Type::I8 | Type::I16 | Type::I32 => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
+        Type::V128 | Type::V256 | Type::V512 => None,
     }
 }
 
@@ -851,7 +954,15 @@ pub fn analyses_rpo(f: &Function) -> Rc<Analyses> {
 /// [`analyses`] with the dominator tree.
 pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
     let a = analyses(f);
-    a.dt.get_or_init(|| DomTree::compute_in(f, &a.cfg, a.old_dt.take().unwrap_or_default()));
+    a.dt.get_or_init(|| {
+        let old = a.old_dt.take().unwrap_or_default();
+        // The block order of `analyses_rpo`, if a pass asked for it, is the
+        // one the tree is built on.
+        match a.rpo.get() {
+            Some(rpo) => DomTree::compute_in_from_rpo(f, &a.cfg, rpo, old),
+            None => DomTree::compute_in(f, &a.cfg, old),
+        }
+    });
     a
 }
 
@@ -907,6 +1018,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::Fconst { .. }
         | InstData::VariadicStart
         | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
@@ -918,7 +1030,8 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. } => r(arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => r(arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
@@ -932,7 +1045,8 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             let [a, b] = args;
             r(a);
             r(b);
@@ -1003,6 +1117,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::Fconst { .. }
         | InstData::VariadicStart
         | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
@@ -1014,7 +1129,8 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
         | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. } => r(arg),
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => r(arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
@@ -1028,7 +1144,8 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::VBinary { args, .. }
         | InstData::VIcmp { args, .. }
         | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. } => {
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
             let [a, b] = args;
             r(a);
             r(b);
@@ -1152,23 +1269,168 @@ pub fn dom_preorder(dt: &DomTree) -> Vec<Block> {
     out
 }
 
-/// Conservative loop test: false only if every edge goes forward in layout
-/// order (then the layout is a topological order and there is no cycle).
+/// True if the CFG has a cycle. Exact, and independent of layout order:
+/// the layout is ordered for the code, not for the graph, so an acyclic
+/// function can still jump from a later block to an earlier one.
 pub fn may_have_loops(f: &Function) -> bool {
-    let mut seen = BitSet::new(f.blocks.len());
-    for &b in &f.layout {
-        // Include b itself so self edges count. The layout lists each
-        // placed block once, so the set represents positions through b.
-        seen.insert(b.index());
+    // A cycle among the placed blocks, not a back edge in layout order: the
+    // layout is ordered for the code (hot fallthrough first, cold arms and
+    // shared returns after), so an acyclic function can jump from a later
+    // block to an earlier one, and reading that as a loop kept loop-free
+    // helpers (a UTF-8 decode, `String::push`) out of the O1 leaf inlining
+    // budget. Kahn's algorithm: the blocks a cycle keeps never lose their
+    // last incoming edge. Blocks outside the layout are unreachable and keep
+    // whatever the transforms left in them, as before.
+    //
+    // Most layouts are already a topological order: when every edge between
+    // placed blocks goes to a later one (and no block is placed twice), there
+    // is no cycle, without the walk of Kahn's algorithm.
+    const UNPLACED: u32 = u32::MAX;
+    let mut pos = vec![UNPLACED; f.blocks.len()];
+    let mut indegree = vec![0u32; f.blocks.len()];
+    let mut forward = true;
+    for (k, &b) in f.layout.iter().enumerate() {
+        forward &= std::mem::replace(&mut pos[b.index()], k as u32) == UNPLACED;
+    }
+    for (k, &b) in f.layout.iter().enumerate() {
         if let Some(t) = f.terminator(b) {
-            let mut back = false;
-            f.for_each_dest(t, |bc| back |= seen.contains(bc.block.index()));
-            if back {
-                return true;
+            f.for_each_dest(t, |d| {
+                let p = pos[d.block.index()];
+                if p != UNPLACED {
+                    indegree[d.block.index()] += 1;
+                    forward &= p > k as u32;
+                }
+            });
+        }
+    }
+    if forward {
+        return false;
+    }
+    let mut ready: Vec<Block> = f.layout.iter().copied().filter(|&b| indegree[b.index()] == 0).collect();
+    let mut left = f.layout.len();
+    while let Some(b) = ready.pop() {
+        left -= 1;
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |d| {
+                if pos[d.block.index()] == UNPLACED {
+                    return;
+                }
+                let e = &mut indegree[d.block.index()];
+                *e -= 1;
+                if *e == 0 {
+                    ready.push(d.block);
+                }
+            });
+        }
+    }
+    left != 0
+}
+
+/// Deletes the [`InstData::Lifetime`] markers of the slots no `stack_addr`
+/// names any more (nothing can reach them). Returns true if any went.
+pub fn drop_unreferenced_lifetimes(f: &mut Function) -> bool {
+    let mut referenced = vec![false; f.slots.len()];
+    let mut any = false;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::StackAddr { slot, .. } => referenced[slot.index()] = true,
+                InstData::Lifetime { .. } => any = true,
+                _ => {}
             }
         }
     }
-    false
+    any && drop_lifetimes_where(f, |s| !referenced[s.index()])
+}
+
+/// Deletes every [`InstData::Lifetime`] marker of the slots `drop` picks:
+/// they then live as long as the frame, which is always sound (unlike
+/// dropping some of a slot's starts). Returns true if any went.
+pub fn drop_lifetimes_where(f: &mut Function, drop: impl Fn(StackSlot) -> bool) -> bool {
+    let mut changed = false;
+    let Function { layout, blocks, insts, .. } = f;
+    for &b in layout.iter() {
+        let list = &mut blocks[b.index()].insts;
+        let n = list.len();
+        list.retain(|&i| !insts[i.index()].lifetime_slot().is_some_and(&drop));
+        changed |= list.len() != n;
+    }
+    changed
+}
+
+/// The slots that may be live where one of `targets` is entered: started
+/// by a marker on some path from the entry and not ended since. (A scoped
+/// slot is dead where the function starts.)
+pub fn slots_live_entering(f: &Function, targets: &[Block]) -> Vec<StackSlot> {
+    let scoped = scoped_slots(f);
+    if scoped.is_empty() || targets.is_empty() {
+        return Vec::new();
+    }
+    let words = f.slots.len().div_ceil(64);
+    let nb = f.blocks.len();
+    let mut gens = vec![0u64; nb * words];
+    let mut kills = vec![0u64; nb * words];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            if let InstData::Lifetime { kind, slot } = *f.inst(i) {
+                let (w, bit) = (b.index() * words + slot.index() / 64, 1u64 << (slot.index() % 64));
+                match kind {
+                    LifetimeKind::Start => {
+                        gens[w] |= bit;
+                        kills[w] &= !bit;
+                    }
+                    LifetimeKind::End => {
+                        kills[w] |= bit;
+                        gens[w] &= !bit;
+                    }
+                }
+            }
+        }
+    }
+    let ana = analyses_rpo(f);
+    let mut live_in = vec![0u64; nb * words];
+    let mut live_out = vec![0u64; nb * words];
+    loop {
+        let mut changed = false;
+        for &b in ana.rpo() {
+            let at = b.index() * words;
+            for w in 0..words {
+                let mut x = 0;
+                for &p in ana.cfg.preds(b) {
+                    x |= live_out[p.index() * words + w];
+                }
+                live_in[at + w] = x;
+                let o = gens[at + w] | (x & !kills[at + w]);
+                if o != live_out[at + w] {
+                    live_out[at + w] = o;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (0..f.slots.len())
+        .filter(|&s| targets.iter().any(|t| live_in[t.index() * words + s / 64] >> (s % 64) & 1 != 0))
+        .map(StackSlot::new)
+        .collect()
+}
+
+/// The slots of `f` with [`InstData::Lifetime`] markers (empty if none).
+pub fn scoped_slots(f: &Function) -> Vec<bool> {
+    let mut scoped = Vec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            if let InstData::Lifetime { slot, .. } = *f.inst(i) {
+                if scoped.is_empty() {
+                    scoped.resize(f.slots.len(), false);
+                }
+                scoped[slot.index()] = true;
+            }
+        }
+    }
+    scoped
 }
 
 /// True if a block's instructions contain anything that writes memory.
@@ -1204,7 +1466,7 @@ pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
             let crate::alias::Base::Val(v) = base else { continue };
             if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v)
                 && off >= 0
-                && off + ty.bytes() as i64 <= n
+                && off.checked_add(ty.bytes() as i64).is_some_and(|end| end <= n)
             {
                 *f.inst_mut(i) = InstData::Load { ty, flags: flags.with(want), addr, offset };
                 changed = true;
@@ -1322,8 +1584,9 @@ block3:
         let mut acyclic = function(&m, "acyclic").clone();
         assert!(!may_have_loops(&acyclic));
         assert!(Requirement::for_pass("coiv").met(&acyclic, &cx_empty, Some(crate::FuncFlags::compute(&acyclic, &cx_empty))));
+        // Reordering the layout does not make a cycle: the check is on the CFG.
         acyclic.layout.swap(1, 2);
-        assert!(may_have_loops(&acyclic));
+        assert!(!may_have_loops(&acyclic));
         assert!(analyses_loops(&acyclic).li().loops.is_empty());
         compare_pipelines(&acyclic, &m.decls);
         assert!(may_have_loops(function(&m, "loopy")));
@@ -1430,6 +1693,69 @@ block2: cold
     }
 
     #[test]
+    fn pure_backend_intrinsic_agrees_with_x86_registry() {
+        use forge_ir::x86_intrinsic::{X86ImmKind, X86_INTRINSICS, X86_INTRINSIC_PREFIX};
+
+        for entry in X86_INTRINSICS {
+            let sym = match entry.imm {
+                X86ImmKind::None => format!("{X86_INTRINSIC_PREFIX}{}", entry.name),
+                X86ImmKind::U8 | X86ImmKind::U8Below(_) => format!("{X86_INTRINSIC_PREFIX}{}_0", entry.name),
+            };
+            let mut decls = ModuleDecls::default();
+            let id = decls.declare_func(&sym, Signature::new(&[], &[]), Linkage::Import);
+            assert_eq!(
+                is_pure_backend_intrinsic(decls.func(id)),
+                entry.pure,
+                "purity mismatch for `{sym}`"
+            );
+
+            let local_id = decls.declare_func(&format!("{sym}_local"), Signature::new(&[], &[]), Linkage::Local);
+            assert!(!is_pure_backend_intrinsic(decls.func(local_id)));
+        }
+
+        // Local/exported definitions with the exact same name are not backend intrinsics.
+        let mut decls = ModuleDecls::default();
+        let exported = decls.declare_func("__forge_x86_pshufb", Signature::new(&[], &[]), Linkage::Export);
+        assert!(!is_pure_backend_intrinsic(decls.func(exported)));
+
+        // Inline asm and out-of-range immediates must never be classified as pure.
+        for sym in ["__forge_x86_asm_90", "__forge_x86_cmpps_8", "__forge_x86_sha1rnds4_4", "__forge_x86_avx2_bogus"] {
+            let id = decls.declare_func(sym, Signature::new(&[], &[]), Linkage::Import);
+            assert!(!is_pure_backend_intrinsic(decls.func(id)), "`{sym}` must not be pure");
+        }
+    }
+
+    #[test]
+    fn pure_backend_intrinsic_agrees_with_wasm_registry() {
+        use forge_ir::wasm_intrinsic::{WASM_INTRINSIC_PREFIX, WASM_INTRINSICS};
+
+        let mut relaxed = 0;
+        for entry in WASM_INTRINSICS {
+            let sym = format!("{WASM_INTRINSIC_PREFIX}{}", entry.name);
+            let mut decls = ModuleDecls::default();
+            let id = decls.declare_func(&sym, Signature::new(&[], &[]), Linkage::Import);
+            assert_eq!(is_pure_backend_intrinsic(decls.func(id)), entry.pure, "purity mismatch for `{sym}`");
+            // Only the pure ones count as one instruction for the inliner:
+            // `memory.size`/`memory.grow` keep the cost of the calls they were.
+            assert_eq!(is_backend_intrinsic(decls.func(id)), entry.pure, "`{sym}`");
+            relaxed += usize::from(entry.name.starts_with("relaxed_") && entry.pure);
+
+            // A definition with the same name is not the instruction.
+            let local_id = decls.declare_func(&format!("{sym}_local"), Signature::new(&[], &[]), Linkage::Local);
+            assert!(!is_pure_backend_intrinsic(decls.func(local_id)));
+        }
+        assert_eq!(relaxed, 20, "the relaxed SIMD instructions are pure");
+
+        let mut decls = ModuleDecls::default();
+        let exported = decls.declare_func("__forge_wasm_relaxed_swizzle", Signature::new(&[], &[]), Linkage::Export);
+        assert!(!is_pure_backend_intrinsic(decls.func(exported)) && !is_backend_intrinsic(decls.func(exported)));
+        for sym in ["__forge_wasm_memory_grow", "__forge_wasm_relaxed_bogus", "__forge_wasm_"] {
+            let id = decls.declare_func(sym, Signature::new(&[], &[]), Linkage::Import);
+            assert!(!is_pure_backend_intrinsic(decls.func(id)), "`{sym}` must not be pure");
+        }
+    }
+
+    #[test]
     fn adaptive_pipeline_preserves_semantics_on_generated_ir() {
         use forge_interp::progen::{GenConfig, generate};
         use forge_interp::{check_refines, run_outcome};
@@ -1446,5 +1772,54 @@ block2: cold
                 check_refines(&expected, &actual).unwrap_or_else(|e| panic!("seed {seed} ({func}): {e}"));
             }
         }
+    }
+
+    #[test]
+    fn mark_ro_arg_loads_rejects_overflowing_offset() {
+        let m = parse_module(r#"
+func @ro_overflow(i64) -> i64 export {
+  ro_args 0 16
+block0(v0: i64):
+  v1 = load.i64 v0 + 8
+  v2 = iconst.i64 9223372036854775800
+  v3 = iadd v0, v2
+  v4 = load.i64 v3
+  v5 = load.i64 v0 + 12
+  v6 = iadd v1, v4
+  v7 = iadd v6, v5
+  return v7
+}
+"#).unwrap();
+        verify_module(&m).unwrap();
+        let mut f = function(&m, "ro_overflow").clone();
+        assert!(mark_ro_arg_loads(&mut f));
+        assert!(!mark_ro_arg_loads(&mut f));
+        verify_function(&f, Some(&m.decls)).unwrap();
+
+        let loads: Vec<MemFlags> = f
+            .block_insts(f.entry_block().unwrap())
+            .iter()
+            .filter_map(|&i| match *f.inst(i) {
+                InstData::Load { flags, .. } => Some(flags),
+                _ => None,
+            })
+            .collect();
+        let want = MemFlags::READONLY.with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
+        assert_eq!(loads.len(), 3);
+        assert_eq!(loads[0], want, "in-bounds load at offset 8 must be marked");
+        assert!(
+            !loads[1].contains(MemFlags::READONLY)
+                && !loads[1].contains(MemFlags::NOTRAP)
+                && !loads[1].contains(MemFlags::SCOPED),
+            "overflowing load at i64::MAX - 7 must not be marked: {:?}",
+            loads[1]
+        );
+        assert!(
+            !loads[2].contains(MemFlags::READONLY)
+                && !loads[2].contains(MemFlags::NOTRAP)
+                && !loads[2].contains(MemFlags::SCOPED),
+            "out-of-bounds load at offset 12 must not be marked: {:?}",
+            loads[2]
+        );
     }
 }

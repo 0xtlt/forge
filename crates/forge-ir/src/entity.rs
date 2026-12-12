@@ -115,6 +115,9 @@ impl BitSet {
     }
     /// `self |= other`; returns true if anything changed.
     pub fn union_with(&mut self, other: &BitSet) -> bool {
+        if self.words.len() < other.words.len() {
+            self.words.resize(other.words.len(), 0);
+        }
         let mut changed = false;
         for (a, b) in self.words.iter_mut().zip(&other.words) {
             let n = *a | *b;
@@ -147,5 +150,24 @@ impl BitSet {
 impl fmt::Debug for BitSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn union_with_includes_bits_beyond_destination_capacity() {
+        let mut left = BitSet::new(1);
+        left.insert(0);
+        let mut right = BitSet::new(130);
+        right.insert(1);
+        right.insert(64);
+        right.insert(129);
+
+        assert!(left.union_with(&right));
+        assert_eq!(left.iter().collect::<Vec<_>>(), [0, 1, 64, 129]);
+        assert!(!left.union_with(&right));
     }
 }

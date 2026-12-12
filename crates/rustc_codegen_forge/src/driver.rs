@@ -82,6 +82,9 @@ pub(crate) struct ForgeModule {
     /// The module holds the whole crate (its CGUs are linked, or it has
     /// only one).
     whole_crate: bool,
+    /// Canonical names of symbols from merged crates that whole-program dylib
+    /// LTO internalized or pruned, to drop from `CrateInfo::linked_symbols`.
+    dropped_linked_symbols: Vec<String>,
 }
 
 impl ForgeModule {
@@ -97,6 +100,7 @@ impl ForgeModule {
             lto: &crate::lto::Role::None,
             lto_private: Vec::new(),
             whole_crate: false,
+            dropped_linked_symbols: Vec::new(),
         }
     }
 }
@@ -179,9 +183,10 @@ pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> &'static crate::lto::Role {
 /// Whether an item rustc gave `Hidden` visibility can only be referenced
 /// from this crate: rustc's own `can_be_internalized` (it makes such a
 /// function internal itself when one CGU holds all its users). Not the
-/// symbols the linker resolves across crates: std-internal symbols
-/// (allocator, panic handler), externally implementable items, the entry
-/// point (called by the `main` wrapper).
+/// symbols the linker resolves across crates: `#[no_mangle]` and
+/// `#[export_name]` items, std-internal symbols (allocator, panic handler),
+/// externally implementable items, the entry point (called by the `main`
+/// wrapper).
 fn crate_private<'tcx>(tcx: TyCtxt<'tcx>, instance: rustc_middle::ty::Instance<'tcx>) -> bool {
     use rustc_middle::ty::{InstanceKind, ShimKind};
     let def_id = match instance.def {
@@ -198,13 +203,11 @@ fn crate_private<'tcx>(tcx: TyCtxt<'tcx>, instance: rustc_middle::ty::Instance<'
         _ => return false,
     };
     let attrs = tcx.codegen_fn_attrs(def_id);
-    !(attrs.flags.intersects(
-        CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL
-            | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM
-            | CodegenFnAttrFlags::OFFLOAD_KERNEL
-            | CodegenFnAttrFlags::USED_COMPILER
-            | CodegenFnAttrFlags::USED_LINKER,
-    ) || attrs.symbol_name.is_some()
+    // `#[no_mangle]` is a flag in rustc 1.100 and a symbol name in newer
+    // ones: `contains_extern_indicator` sees it, and `#[export_name]`, in both.
+    !(attrs.contains_extern_indicator()
+        || attrs.flags.intersects(CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER)
+        || !attrs.foreign_item_symbol_aliases.is_empty()
         || attrs.linkage.is_some()
         || tcx.is_entrypoint(def_id))
 }
@@ -238,6 +241,26 @@ fn size_policy(tcx: TyCtxt<'_>) -> crate::backend::InlinePolicy {
     }
 }
 
+fn opt_size_of(policy: crate::backend::InlinePolicy) -> crate::backend::ir::OptSize {
+    match policy {
+        crate::backend::InlinePolicy::Size => crate::backend::ir::OptSize::Size,
+        crate::backend::InlinePolicy::MinSize => crate::backend::ir::OptSize::MinSize,
+        crate::backend::InlinePolicy::Default | crate::backend::InlinePolicy::ShareCallees => {
+            crate::backend::ir::OptSize::None
+        }
+    }
+}
+
+/// Whether identical function bodies may share code: `-Z merge-functions`
+/// (the target's setting when not given), off only when it is `disabled`.
+fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
+    #[cfg(forge_rustc_1_100)]
+    let merge = tcx.sess.merge_functions();
+    #[cfg(not(forge_rustc_1_100))]
+    let merge = tcx.sess.opts.unstable_opts.merge_functions.unwrap_or(tcx.sess.target.merge_functions);
+    merge != rustc_target::spec::MergeFunctions::Disabled
+}
+
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
@@ -250,7 +273,27 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         private_statics: Vec::new(),
         inline_policy: size_policy(tcx),
         system_alloc: system_alloc(tcx),
+        tls: tls_options(tcx),
+        static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
+        no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
+        fold_identical: merge_functions_enabled(tcx),
+        pgo: crate::pgo_mode().unwrap_or_default(),
     }
+}
+
+/// Thread-local models of this output, from rustc's PIE level and `dso_local` rules (`codegen_llvm` context.rs, mono_item.rs).
+fn tls_options(tcx: TyCtxt<'_>) -> crate::backend::TlsOptions {
+    use rustc_target::spec::{RelocModel, TlsModel as R};
+    use crate::backend::TlsModel;
+    let all_exe = tcx.crate_types().iter().all(|&t| t == crate::CrateType::Executable);
+    let reloc = tcx.sess.relocation_model();
+    let model = match tcx.sess.tls_model() {
+        R::GeneralDynamic | R::Emulated => TlsModel::GeneralDynamic,
+        R::LocalDynamic => TlsModel::LocalDynamic,
+        R::InitialExec => TlsModel::InitialExec,
+        R::LocalExec => TlsModel::LocalExec,
+    };
+    crate::backend::TlsOptions { shared: reloc == RelocModel::Pic && !all_exe, local_definitions: all_exe || reloc == RelocModel::Pie, model }
 }
 
 /// Does std's `System` allocator end in `malloc`/`free`/`realloc` for
@@ -262,11 +305,13 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
     t.is_like_darwin && t.pointer_width == 64 && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
 }
 
-/// Use the process heap only for the ordinary allocator supplied by std.
+/// Use the process heap only for the ordinary allocator supplied by std
+/// when this crate generates the allocator shim itself.
 pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
     crate::is_win64(&tcx.sess.target)
-        && tcx.crate_types() == [rustc_structures::CrateType::Executable]
-        && tcx.allocator_kind(()) == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
+        && tcx.crate_types() == [crate::CrateType::Executable]
+        && rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx)
+            == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
         && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::std)
         && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
 }
@@ -310,14 +355,16 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
 /// With the default allocator, the shim this crate is linked with defines
 /// `__rust_alloc` and friends as jumps to std's `__rdl_alloc`...: the
 /// crate's own calls go there directly (what LTO makes of the shim), one
-/// taken branch less per allocation and per free. Only known where the
-/// shim is generated (an executable); libraries keep calling the shim.
+/// taken branch less per allocation and per free. Only known where this
+/// crate actually generates the shim (a statically linked executable);
+/// libraries and executables linking a dynamic crate such as `libstd.so`
+/// keep calling `__rust_alloc` and friends exported by the dylib.
 fn allocator_redirects(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
     use rustc_ast::expand::allocator::{ALLOCATOR_METHODS, AllocatorKind, default_fn_name, global_fn_name};
     use rustc_symbol_mangling::mangle_internal_symbol;
     if crate::env_flag("FORGE_NO_ALLOC_REDIRECT") || windows_heap_shim(tcx)
-        || tcx.allocator_kind(()) != Some(AllocatorKind::Default)
-        || tcx.crate_types().iter().any(|t| *t != rustc_structures::CrateType::Executable)
+        || rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx) != Some(AllocatorKind::Default)
+        || tcx.crate_types().iter().any(|t| *t != crate::CrateType::Executable)
     {
         return Vec::new();
     }
@@ -355,6 +402,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mut lto_private: Vec<String> = Vec::new();
     let lto = lto_role(tcx);
     let mut is_naked: Vec<bool> = vec![false; mono_items.len()];
+    let mut fn_aliases: Vec<(forge_ir::FuncId, forge_ir::FuncId)> = Vec::new();
 
     // Declare all functions of this CGU with their final linkage first so
     // calls between them are direct and local.
@@ -362,24 +410,44 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         if let MonoItem::Fn(instance) = item {
             let attrs = tcx.codegen_instance_attrs(instance.def);
             // A naked function is defined by the module's assembly.
-            if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+            let id = if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
                 is_naked[idx] = true;
-                mcx.declare_instance_with_attrs(instance, crate::backend::ir::Linkage::Import, &attrs);
-                continue;
-            }
-            let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
-            let id = mcx.declare_instance_with_attrs(instance, linkage, &attrs);
-            if data.linkage == RLinkage::External && !is_compiler_builtins
-                && (data.visibility == Visibility::Hidden || !matches!(lto, crate::lto::Role::None))
-                && crate_private(tcx, instance)
-            {
-                let name = &mcx.module.decls.func(id).name;
-                if data.visibility == Visibility::Hidden {
-                    private.push(name.clone());
+                mcx.declare_instance_with_attrs(instance, crate::backend::ir::Linkage::Import, &attrs)
+            } else {
+                let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
+                let id = mcx.declare_instance_with_attrs(instance, linkage, &attrs);
+                if data.linkage == RLinkage::External && !is_compiler_builtins
+                    && (data.visibility == Visibility::Hidden || !matches!(lto, crate::lto::Role::None))
+                    && crate_private(tcx, instance)
+                {
+                    let name = &mcx.module.decls.func(id).name;
+                    if data.visibility == Visibility::Hidden {
+                        private.push(name.clone());
+                    }
+                    if !matches!(lto, crate::lto::Role::None) {
+                        lto_private.push(name.clone());
+                    }
                 }
-                if !matches!(lto, crate::lto::Role::None) {
-                    lto_private.push(name.clone());
+                id
+            };
+            // Declare externally implementable item (EII) function aliases.
+            for &(alias_def_id, alias_linkage, alias_vis) in &attrs.foreign_item_symbol_aliases {
+                let alias_instance = rustc_middle::ty::Instance::mono(tcx, alias_def_id);
+                let alias_name = crate::instance_symbol_name(tcx, alias_instance);
+                if alias_name == mcx.module.decls.func(id).name {
+                    continue;
                 }
+                let alias_ir_linkage = linkage_for(alias_linkage, alias_vis, is_compiler_builtins);
+                let aliasee = mcx.module.decls.func(id).clone();
+                let alias_id = mcx.module.declare_func(alias_name, aliasee.sig, alias_ir_linkage);
+                let alias_decl = &mut mcx.module.decls.funcs[alias_id.index()];
+                alias_decl.cold = aliasee.cold;
+                alias_decl.noreturn = aliasee.noreturn;
+                alias_decl.nounwind = aliasee.nounwind;
+                alias_decl.target_features = aliasee.target_features;
+                alias_decl.align = aliasee.align;
+                mcx.instances.insert(alias_instance, alias_id);
+                fn_aliases.push((alias_id, id));
             }
         }
     }
@@ -416,6 +484,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             MonoItem::GlobalAsm(item_id) => crate::asm::codegen_global_asm(&mut mcx, item_id),
         }
     }
+    for (alias_id, aliasee_id) in fn_aliases {
+        crate::shims::codegen_fn_alias(&mut mcx, alias_id, aliasee_id);
+    }
     crate::shims::maybe_create_entry_wrapper(&mut mcx, cgu.is_primary());
     mcx.finalize_constants();
     // What the assembly names is referenced from another object.
@@ -427,6 +498,13 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         }
         if let Some(d) = decls.data_by_name(name) && decls.data(d).linkage == Linkage::Local {
             decls.datas[d.index()].linkage = Linkage::Hidden;
+        }
+    }
+    if !crate::env_flag("FORGE_NO_CONST_MERGE") {
+        if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
+            crate::backend::ir::merge_identical_consts_with_statics(&mut mcx.module);
+        } else {
+            crate::backend::ir::merge_identical_consts(&mut mcx.module);
         }
     }
 
@@ -516,7 +594,8 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical)).as_bytes());
+    crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
         for n in list {
@@ -533,17 +612,53 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
     Some(k.hex())
 }
 
-/// The dependencies' modules the whole-program step linked into this
-/// crate's object: their code needs nothing from the rlibs.
-static MERGED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+struct MergedModules {
+    paths: Vec<PathBuf>,
+    helpers: Vec<&'static crate::lto::AssemblyHelper>,
+}
+
+static MERGED: std::sync::Mutex<MergedModules> = std::sync::Mutex::new(MergedModules { paths: Vec::new(), helpers: Vec::new() });
 
 /// The modules (`.forge-lto` paths) of [`MERGED`].
 pub(crate) fn merged() -> Vec<PathBuf> {
-    MERGED.lock().unwrap().clone()
+    MERGED.lock().unwrap().paths.clone()
 }
 
+fn remember_merged(paths: &[PathBuf], helpers: &'static [crate::lto::AssemblyHelper]) {
+    let mut merged = MERGED.lock().unwrap();
+    for helper in helpers {
+        if paths.contains(&helper.module) && !merged.paths.contains(&helper.module) {
+            merged.helpers.push(helper);
+        }
+    }
+    merged.paths.extend_from_slice(paths);
+}
+
+pub(crate) fn lto_assembly_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
+    let helpers = std::mem::take(&mut MERGED.lock().unwrap().helpers);
+    helpers.into_iter().enumerate().map(|(i, helper)| {
+        let name = format!("forge-lto-asm.{i}");
+        let object = outputs.temp_path_for_cgu(OutputType::Object, &name);
+        std::fs::write(&object, &helper.bytes).map_err(|e| format!("cannot write {}: {e}", object.display()))?;
+        Ok(CompiledModule {
+            name,
+            kind: ModuleKind::Regular,
+            object: None,
+            global_asm_object: Some(object),
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+            #[cfg(not(forge_rustc_1_100))]
+            links_from_incr_cache: Vec::new(),
+        })
+    }).collect()
+}
+
+type DeferredDeps = (Vec<(String, PathBuf)>, crate::backend::CompileOptions);
+
 /// What [`deferred_objects`] needs, found while the `TyCtxt` is there.
-static DEFERRED: std::sync::Mutex<Option<(Vec<(String, PathBuf)>, crate::backend::CompileOptions)>> = std::sync::Mutex::new(None);
+static DEFERRED: std::sync::Mutex<Option<DeferredDeps>> = std::sync::Mutex::new(None);
 
 /// Notes the dependencies whose rlibs carry no native code (see
 /// `crate::lto`, "libraries without native code").
@@ -559,7 +674,7 @@ pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
 /// (or taken from an earlier link's), to be linked as this crate's own.
 pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
     let Some((deps, opts)) = DEFERRED.lock().unwrap().take() else { return Ok(Vec::new()) };
-    let merged = std::mem::take(&mut *MERGED.lock().unwrap());
+    let merged = MERGED.lock().unwrap().paths.clone();
     let todo: Vec<(String, PathBuf, PathBuf)> = deps
         .into_iter()
         .filter(|(_, module)| !merged.contains(module))
@@ -627,6 +742,8 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
             bytecode: None,
             assembly: None,
             llvm_ir: None,
+            #[cfg(not(forge_rustc_1_100))]
+            links_from_incr_cache: Vec::new(),
         })
         .collect())
 }
@@ -651,13 +768,20 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
         // all of the work.
         crate::lto::Role::Write(path) => {
             if lto_raw(module) {
-                crate::lto::write(path, &module.module, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level))?;
+                crate::lto::write(
+                    path,
+                    &module.module,
+                    &module.lto_private,
+                    &module.asm_syms,
+                    level_number(module.opts.opt_level),
+                    opt_size_of(module.opts.inline_policy),
+                )?;
                 if crate::env_flag("FORGE_TIME") {
                     eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed());
                 }
             }
         }
-        crate::lto::Role::Link { paths, localize_statics, exports } => {
+        crate::lto::Role::Link { paths, helpers, localize_statics, exports, opaque_crates, is_dylib } => {
             // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
@@ -673,6 +797,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let decls = &module.module.decls;
             let mut own = decls.funcs.iter().map(|d| d.name.as_str())
                 .chain(decls.datas.iter().map(|d| d.name.as_str()))
+                .chain(decls.data_aliases.iter().map(|a| a.name.as_str()))
                 .chain(module.asm_syms.iter().map(String::as_str))
                 .chain(exports.iter().flat_map(|e| e.names()).map(String::as_str));
             let (loaded, actual_key) = match crate::lto::take_or_read(&paths, &mut own) {
@@ -703,12 +828,23 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let mut parts = Vec::with_capacity(1 + loaded.len());
             parts.push(own);
             let level = level_number(module.opts.opt_level);
+            let root_size = opt_size_of(module.opts.inline_policy);
             for mut l in loaded {
-                // Each crate keeps its own level (the Forge-built std is
-                // compiled at O2).
-                if l.level < level {
+                // Each crate keeps its own optimization level and size policy
+                // (e.g. the Forge-built std at O2, or dependency crates built
+                // with `opt-level = "s"` / `"z"`). Unoptimized bitcode rlibs
+                // (`l.level == 0`) stay uncapped so the LTO link optimizes them
+                // at the root crate's level.
+                let cap_level = l.level > 0 && l.level < level;
+                let set_size = l.opt_size > root_size;
+                if cap_level || set_size {
                     for b in l.module.bodies.iter_mut().flatten() {
-                        b.opt_cap = l.level;
+                        if cap_level {
+                            b.opt_cap = if b.opt_cap == 0 { l.level } else { b.opt_cap.min(l.level) };
+                        }
+                        if set_size {
+                            b.opt_size = b.opt_size.max(l.opt_size);
+                        }
                     }
                 }
                 private.extend(l.private);
@@ -718,19 +854,32 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let n = parts.len();
             let mut m = crate::backend::ir::try_merge_modules(parts)?;
             if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-                crate::backend::ir::merge_identical_consts(&mut m);
+                if module.opts.opt_level != crate::backend::OptLevel::O0 {
+                    crate::backend::ir::merge_identical_consts_with_statics(&mut m);
+                } else {
+                    crate::backend::ir::merge_identical_consts(&mut m);
+                }
             }
             let mut internalized = 0;
+            let mut dropped_linked = Vec::new();
             // (Read once: the lookup was 2% of this step for carnet's bench.)
             let internalize = !crate::env_flag("FORGE_LTO_NO_INTERNALIZE");
             let exports = exports.as_ref();
             for (i, d) in m.decls.funcs.iter_mut().enumerate() {
                 if internalize && matches!(d.linkage, Linkage::Hidden | Linkage::Export)
-                    && m.bodies.get(i).is_some_and(|b| b.is_some())
                     && crate::lto::internalizable(&d.name, &private, &asm_syms, exports)
                 {
-                    d.linkage = Linkage::Local;
-                    internalized += 1;
+                    if m.bodies.get(i).is_some_and(|b| b.is_some()) {
+                        d.linkage = Linkage::Local;
+                        internalized += 1;
+                        if *is_dylib {
+                            dropped_linked.push(d.name.clone());
+                        }
+                    } else if *is_dylib {
+                        // Pruned before merge (`Scans::load` / `pruned::Snapshot`):
+                        // the merged object will not define it globally either.
+                        dropped_linked.push(d.name.clone());
+                    }
                 }
             }
             // Rust statics and MinGW's companion import cells have the
@@ -741,8 +890,16 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                         && crate::lto::internalizable(&d.name, &private, &asm_syms, exports)
                     {
                         module.opts.private_statics.push(d.name.clone());
+                        if *is_dylib {
+                            dropped_linked.push(d.name.clone());
+                        }
                     }
                 }
+            }
+            if *is_dylib {
+                dropped_linked.sort_unstable();
+                dropped_linked.dedup();
+                module.dropped_linked_symbols = dropped_linked;
             }
             // (Not with `FORGE_LTO_ONLY`: the dependencies left out may
             // write them.)
@@ -752,11 +909,20 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 0
             };
             m.decls.whole_program = true;
-            MERGED.lock().unwrap().extend(paths.iter().cloned());
+            remember_merged(&paths, helpers);
             module.module = m;
             module.opts.threads = 0;
             if crate::env_flag("FORGE_TIME") {
-                let kind = exports.map_or(String::new(), |e| format!(", dylib exporting {}", e.names().len()));
+                use std::fmt::Write as _;
+                let mut kind = String::new();
+                if let Some(n) = exports.and_then(|e| e.dylib_export_count()) {
+                    let _ = write!(kind, ", dylib exporting {n}");
+                }
+                if *opaque_crates > 0 {
+                    let pins = exports.map_or(0, |e| e.opaque_pin_count());
+                    let noun = if *opaque_crates == 1 { "crate" } else { "crates" };
+                    let _ = write!(kind, ", {opaque_crates} opaque {noun} pinning {pins} boundary symbols");
+                }
                 eprintln!(
                     "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, linked {:?}",
                     module.module.defined_funcs().count(),
@@ -802,22 +968,127 @@ fn run_object_tool(
     cmd.arg("-o").arg(output).args(inputs).output()
 }
 
-fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
+pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     let msvc = triple == "x86_64-pc-windows-msvc";
-    let default_cc = if msvc || cfg!(all(windows, target_env = "msvc")) {
-        "clang"
-    } else if cfg!(windows) {
-        "gcc"
-    } else {
-        "cc"
-    };
-    let mut cmd = Command::new(cc.unwrap_or_else(|| default_cc.into()));
+    let target_apple = triple.contains("apple");
     // Clang must produce COFF for MSVC even when the host uses ELF.
-    // Apple's `cc` is also clang and needs the target explicitly.
-    if msvc || cfg!(target_vendor = "apple") || triple.contains("apple") {
+    // Apple targets and macOS's default `cc` are also clang and take `-target`.
+    let (program, target_flag) = match cc {
+        Some(cc) => (cc, msvc || target_apple),
+        None if msvc => ("clang".into(), true),
+        None => match (!target_apple).then(|| cross_assembler(triple)).flatten() {
+            Some(found) => found,
+            None if cfg!(all(windows, target_env = "msvc")) => ("clang".into(), target_apple),
+            None if cfg!(windows) => ("gcc".into(), target_apple),
+            None => ("cc".into(), cfg!(target_vendor = "apple") || target_apple),
+        },
+    };
+    let mut cmd = Command::new(program);
+    if target_flag {
         cmd.arg("-target").arg(triple);
     }
     cmd
+}
+
+/// Assembles `source` (AT&T syntax at the start, like `as`) into `object` with
+/// the assembler for `triple`.
+pub(crate) fn run_assembler(triple: &str, source: &Path, object: &Path) -> std::io::Result<std::process::Output> {
+    let cc = target_cc(triple, |v| std::env::var_os(v));
+    if triple == "x86_64-pc-windows-msvc"
+        && cc.is_none()
+        && let Some(mut cmd) = rustc_assembler(triple, false, on_path("clang"), source)?
+    {
+        let out = cmd.arg("-o").arg(object).output();
+        let _ = std::fs::remove_file(source.with_extension("rs"));
+        return out;
+    }
+    run_object_tool(assembler_command(triple, cc).arg("-c"), &[source], object)
+}
+
+/// rustup's MSVC toolchain needs no C compiler. Without one set or `clang` on
+/// `PATH`, the rustc this backend runs in assembles the file: LLVM's
+/// integrated assembler, behind a `global_asm!` that includes it.
+fn rustc_assembler(triple: &str, cc_set: bool, clang: bool, source: &Path) -> std::io::Result<Option<Command>> {
+    if triple != "x86_64-pc-windows-msvc" || cc_set || clang {
+        return Ok(None);
+    }
+    let Ok(rustc) = std::env::current_exe() else { return Ok(None) };
+    rustc_assembler_with(triple, cc_set, clang, &rustc, source)
+}
+
+fn rustc_assembler_with(
+    triple: &str,
+    cc_set: bool,
+    clang: bool,
+    rustc: &Path,
+    source: &Path,
+) -> std::io::Result<Option<Command>> {
+    if triple != "x86_64-pc-windows-msvc" || cc_set || clang {
+        return Ok(None);
+    }
+    if !rustc.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("rustc")) {
+        return Ok(None);
+    }
+    let stub = source.with_extension("rs");
+    std::fs::write(&stub, rustc_assembly_stub(source))?;
+    let mut cmd = Command::new(rustc);
+    cmd.args(["--crate-type=lib", "--emit=obj", "--crate-name=forge_asm", "-Cpanic=abort", "--cap-lints=allow"]);
+    cmd.arg("--target").arg(triple).arg(&stub);
+    Ok(Some(cmd))
+}
+
+fn rustc_assembly_stub(source: &Path) -> String {
+    // The stub sits next to `source`, and include_str! resolves from the stub's directory.
+    let name = source.file_name().map_or_else(|| source.to_string_lossy(), |n| n.to_string_lossy());
+    format!("#![no_std]\ncore::arch::global_asm!(include_str!({:?}), options(att_syntax, raw));\n", name)
+}
+
+/// Whether `triple` names another architecture or OS than the host's, so the
+/// host's own C compiler would assemble for the wrong machine.
+fn is_cross(triple: &str) -> bool {
+    let arch = match triple.split('-').next().unwrap_or("") {
+        "arm64" => "aarch64",
+        a => a,
+    };
+    let os = ["windows", "linux", "macos", "freebsd", "netbsd", "openbsd", "android"]
+        .into_iter()
+        .find(|os| triple.contains(os))
+        .or(triple.contains("darwin").then_some("macos"));
+    arch != std::env::consts::ARCH || os.is_some_and(|os| os != std::env::consts::OS)
+}
+
+/// The C compiler configured for `triple`, in the order of the `cc` crate:
+/// `CC_<triple>` (also with `_` for `-`), `TARGET_CC` when cross compiling,
+/// then `CC`.
+pub(crate) fn target_cc(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    var(&format!("CC_{triple}"))
+        .or_else(|| var(&format!("CC_{}", triple.replace('-', "_"))))
+        .or_else(|| if is_cross(triple) { var("TARGET_CC") } else { None })
+        .or_else(|| var("CC"))
+}
+
+fn on_path(program: &str) -> bool {
+    let exe = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&exe).is_file()))
+}
+
+/// When cross compiling: a GCC for the target on `PATH` (as distributions
+/// name them), else clang, which needs `-target`.
+fn cross_assembler(triple: &str) -> Option<(OsString, bool)> {
+    if !is_cross(triple) {
+        return None;
+    }
+    let arch = triple.split('-').next()?;
+    let mut names = vec![format!("{triple}-gcc")];
+    if triple.contains("windows") {
+        names.push(format!("{arch}-w64-mingw32-gcc"));
+    } else if triple.contains("linux") {
+        names.extend([format!("{arch}-linux-gnu-gcc"), format!("{arch}-linux-musl-gcc")]);
+    }
+    if let Some(gcc) = names.into_iter().find(|name| on_path(name)) {
+        return Some((gcc.into(), false));
+    }
+    on_path("clang").then(|| ("clang".into(), true))
 }
 
 /// The CGUs of the crate linked into one module (rustc's local ThinLTO,
@@ -856,8 +1127,13 @@ fn link_cgus(dcx: rustc_errors::DiagCtxtHandle<'_>, modules: Vec<(String, ForgeM
     let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
     let mut module = crate::backend::ir::try_merge_modules(parts).unwrap_or_else(|err| dcx.fatal(err));
     // Each CGU brought its own copy of the constants it mentions.
+    let mut opts = opts.expect("no modules");
     if !crate::env_flag("FORGE_NO_CONST_MERGE") {
-        crate::backend::ir::merge_identical_consts(&mut module);
+        if opts.opt_level != crate::backend::OptLevel::O0 {
+            crate::backend::ir::merge_identical_consts_with_statics(&mut module);
+        } else {
+            crate::backend::ir::merge_identical_consts(&mut module);
+        }
     }
     // Every CGU of the crate is in the module: what only they could
     // reference is local now (dead once inlined everywhere, and free to
@@ -873,7 +1149,6 @@ fn link_cgus(dcx: rustc_errors::DiagCtxtHandle<'_>, modules: Vec<(String, ForgeM
             }
         }
     }
-    let mut opts = opts.expect("no modules");
     opts.threads = 0;
     if crate::env_flag("FORGE_TIME") {
         eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
@@ -900,41 +1175,521 @@ fn msvc_assembly_uses_a_targeted_clang_driver() {
 }
 
 #[test]
+fn msvc_assembly_without_clang_falls_back_to_rustc() {
+    let rel_src = Path::new("dir").join("m.asm.s");
+    let abs_src = std::env::temp_dir().join("dir").join("m.asm.s");
+    let msvc = "x86_64-pc-windows-msvc";
+    let expected_stub = "#![no_std]\ncore::arch::global_asm!(include_str!(\"m.asm.s\"), options(att_syntax, raw));\n";
+    // A C compiler set or clang on PATH keeps the clang driver; other targets never use rustc.
+    assert!(rustc_assembler(msvc, true, false, &rel_src).unwrap().is_none());
+    assert!(rustc_assembler(msvc, false, true, &rel_src).unwrap().is_none());
+    assert!(rustc_assembler("x86_64-pc-windows-gnu", false, false, &rel_src).unwrap().is_none());
+    // Both relative and absolute source paths resolve via the sibling filename.
+    for src in [&rel_src, &abs_src] {
+        let stub = rustc_assembly_stub(src);
+        assert!(!stub.contains("dir"), "{stub}");
+        assert_eq!(stub, expected_stub);
+    }
+    // Only a rustc executable triggers the fallback, writing the stub next to `source`.
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-msvc-rustc-asm-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let src = dir.0.join("m.asm.s");
+    let stub_path = dir.0.join("m.asm.rs");
+    assert!(rustc_assembler_with(msvc, false, false, Path::new("/usr/bin/cargo"), &src).unwrap().is_none());
+    assert!(!stub_path.exists());
+    let rustc = Path::new("/toolchain/bin/rustc");
+    let cmd = rustc_assembler_with(msvc, false, false, rustc, &src).unwrap().expect("expected rustc fallback");
+    assert_eq!(cmd.get_program(), rustc);
+    let args: Vec<_> = cmd.get_args().collect();
+    assert_eq!(
+        args,
+        [
+            std::ffi::OsStr::new("--crate-type=lib"),
+            std::ffi::OsStr::new("--emit=obj"),
+            std::ffi::OsStr::new("--crate-name=forge_asm"),
+            std::ffi::OsStr::new("-Cpanic=abort"),
+            std::ffi::OsStr::new("--cap-lints=allow"),
+            std::ffi::OsStr::new("--target"),
+            std::ffi::OsStr::new(msvc),
+            stub_path.as_os_str(),
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&stub_path).unwrap(), expected_stub);
+}
+
+#[test]
+fn cross_assembly_uses_the_targets_c_compiler() {
+    let host = format!("{}-unknown-{}-gnu", std::env::consts::ARCH, std::env::consts::OS);
+    let cross = if std::env::consts::ARCH == "aarch64" { "x86_64-unknown-linux-musl" } else { "aarch64-unknown-linux-musl" };
+    assert!(!is_cross(&host));
+    assert!(is_cross(cross));
+    let underscored = format!("CC_{}", cross.replace('-', "_"));
+    let cc = |triple: &str, set: &[(&str, &str)]| {
+        target_cc(triple, |name| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v)))
+    };
+    assert_eq!(cc(cross, &[("CC", "host-cc")]), Some("host-cc".into()));
+    assert_eq!(cc(cross, &[("CC", "host-cc"), ("TARGET_CC", "t-cc")]), Some("t-cc".into()));
+    assert_eq!(cc(cross, &[("TARGET_CC", "t-cc"), (&underscored, "u-cc")]), Some("u-cc".into()));
+    // TARGET_CC only applies when cross compiling.
+    assert_eq!(cc(&host, &[("TARGET_CC", "t-cc"), ("CC", "host-cc")]), Some("host-cc".into()));
+    // An explicit non-Apple compiler is used as is (never passed `-target`, even on macOS hosts).
+    let cmd = assembler_command(cross, Some("my-cc".into()));
+    assert_eq!(cmd.get_program(), "my-cc");
+    assert_eq!(cmd.get_args().count(), 0);
+    let gcc = assembler_command("x86_64-unknown-linux-musl", Some("x86_64-linux-musl-gcc".into()));
+    assert_eq!(gcc.get_program(), "x86_64-linux-musl-gcc");
+    assert_eq!(gcc.get_args().count(), 0);
+    // Apple targets still pass `-target`.
+    let apple = assembler_command("aarch64-apple-darwin", None);
+    assert_eq!(apple.get_args().collect::<Vec<_>>(), ["-target", "aarch64-apple-darwin"]);
+}
+
+#[test]
 fn whole_program_keys_follow_the_export_contract() {
     use crate::lto::{Exports, Role};
     let m = crate::backend::ir::parse::parse_module("func @f() -> i64 export {\nblock0:\n  v0 = iconst.i64 1\n  return v0\n}\n").unwrap();
-    let role = |exports: Option<&[&str]>| -> &'static Role {
-        let exports = exports.map(|e| Exports::new(e.iter().map(|s| s.to_string())));
-        Box::leak(Box::new(Role::Link { paths: Vec::new(), localize_statics: false, exports }))
+    let role = |exports: Option<Exports>, opaque_crates: usize| -> &'static Role {
+        let is_dylib = exports.as_ref().is_some_and(|e| e.dylib_export_count().is_some());
+        Box::leak(Box::new(Role::Link { paths: Vec::new(), helpers: Vec::new(), localize_statics: false, exports, opaque_crates, is_dylib }))
+    };
+    let dylib_role = |exports: Option<&[&str]>| -> &'static Role {
+        role(exports.map(|e| Exports::new(e.iter().map(|s| s.to_string()))), 0)
     };
     let key = |lto: &'static Role| {
         let mut fm = ForgeModule::new(m.clone(), crate::backend::CompileOptions::default());
         fm.lto = lto;
         whole_program_key(&fm, "cgu", b"compiler", b"1")
     };
-    let exe = key(role(None)).unwrap();
-    let dylib = key(role(Some(&["f"]))).unwrap();
-    assert_eq!(key(role(None)).unwrap(), exe);
+    let exe = key(dylib_role(None)).unwrap();
+    let dylib = key(dylib_role(Some(&["f"]))).unwrap();
+    assert_eq!(key(dylib_role(None)).unwrap(), exe);
     // The same module under a dylib's contract is another program.
     assert_ne!(exe, dylib);
     // The contract is a set: its order and repeats do not matter.
-    assert_eq!(key(role(Some(&["f", "f"]))).unwrap(), dylib);
-    assert_eq!(key(role(Some(&["g", "f"]))).unwrap(), key(role(Some(&["f", "g"]))).unwrap());
-    assert_ne!(key(role(Some(&["f", "g"]))).unwrap(), dylib);
+    assert_eq!(key(dylib_role(Some(&["f", "f"]))).unwrap(), dylib);
+    assert_eq!(key(dylib_role(Some(&["g", "f"]))).unwrap(), key(dylib_role(Some(&["f", "g"]))).unwrap());
+    assert_ne!(key(dylib_role(Some(&["f", "g"]))).unwrap(), dylib);
     // An empty contract is still a dylib's.
-    assert_ne!(key(role(Some(&[]))).unwrap(), exe);
+    assert_ne!(key(dylib_role(Some(&[]))).unwrap(), exe);
+    // Filtering a dylib contract with `FORGE_DYLIB_EXPORTS` changes the key
+    // (even when the matched symbol names happen to be identical).
+    let filter_a = crate::lto::DylibExportFilter::parse("f").unwrap().unwrap();
+    let filter_b = crate::lto::DylibExportFilter::parse("f*").unwrap().unwrap();
+    let filtered_a = key(role(Some(Exports::new(["f".to_string(), "g".to_string()]).filter_with(filter_a)), 0)).unwrap();
+    let filtered_b = key(role(Some(Exports::new(["f".to_string(), "g".to_string()]).filter_with(filter_b)), 0)).unwrap();
+    assert_ne!(filtered_a, dylib);
+    assert_ne!(filtered_a, filtered_b);
+    // Opaque boundary pins change the executable's cache key too, and follow
+    // set semantics regardless of order or duplicates.
+    let opaque = key(role(Some(Exports::opaque_boundary(["f".to_string()])), 1)).unwrap();
+    assert_ne!(exe, opaque);
+    assert_eq!(opaque, key(role(Some(Exports::opaque_boundary(["f".to_string(), "f".to_string()])), 1)).unwrap());
+    assert_ne!(opaque, key(role(Some(Exports::opaque_boundary(["f".to_string(), "g".to_string()])), 1)).unwrap());
     assert!(key(&Role::None).is_none());
+
+    // PGO mode and profile content hash must distinguish LTO cache keys so plain,
+    // instrumented, and profile-optimized objects never collide.
+    let pgo_key = |pgo: crate::backend::PgoMode| {
+        let opts = crate::backend::CompileOptions { pgo, ..Default::default() };
+        let mut fm = ForgeModule::new(m.clone(), opts);
+        fm.lto = dylib_role(None);
+        whole_program_key(&fm, "cgu", b"compiler", b"1").unwrap()
+    };
+    let k_off = pgo_key(crate::backend::PgoMode::Off);
+    let k_gen = pgo_key(crate::backend::PgoMode::Gen { output_path: "/tmp/pgo".into(), atomic: false });
+    let k_gen_atomic = pgo_key(crate::backend::PgoMode::Gen { output_path: "/tmp/pgo".into(), atomic: true });
+    let p1 = std::sync::Arc::new(crate::backend::ir::pgo::PgoProfile::from_entries(vec![
+        crate::backend::ir::pgo::FuncProfile { name: "f".into(), cfg_hash: 1, num_blocks: 1, num_counters: 1, counters: vec![10] },
+    ]));
+    let p2 = std::sync::Arc::new(crate::backend::ir::pgo::PgoProfile::from_entries(vec![
+        crate::backend::ir::pgo::FuncProfile { name: "f".into(), cfg_hash: 1, num_blocks: 1, num_counters: 1, counters: vec![20] },
+    ]));
+    let k_use1 = pgo_key(crate::backend::PgoMode::Use(p1));
+    let k_use2 = pgo_key(crate::backend::PgoMode::Use(p2));
+    assert_eq!(k_off, exe);
+    assert_ne!(k_off, k_gen);
+    assert_ne!(k_gen, k_gen_atomic);
+    assert_ne!(k_off, k_use1);
+    assert_ne!(k_gen, k_use1);
+    assert_ne!(k_use1, k_use2);
+}
+
+/// Compiling a heap-allocating executable with `-C prefer-dynamic` links
+/// dynamically against `libstd` (whose allocator shim exports `__rust_alloc`
+/// etc. while keeping `__rdl_alloc` hidden on ELF). The executable must keep
+/// calling `__rust_*` instead of redirecting to `__rdl_*`, and link and run
+/// cleanly at both `-O0` and `-O2`.
+#[test]
+fn prefer_dynamic_executable_uses_dylib_allocator_shim() {
+    use object::{Object as _, ObjectSymbol as _};
+    use std::process::Command;
+
+    let lib_name = if cfg!(target_os = "windows") {
+        "rustc_codegen_forge.dll"
+    } else if cfg!(target_os = "macos") {
+        "librustc_codegen_forge.dylib"
+    } else {
+        "librustc_codegen_forge.so"
+    };
+    let plugin = std::env::var_os("FORGE_BACKEND")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+        })
+        .or_else(|| {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target-plugin/release")
+                .join(lib_name);
+            p.is_file().then_some(p)
+        });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let libdir_out = Command::new(&rustc).args(["--print", "target-libdir"]).output().unwrap();
+    assert!(libdir_out.status.success(), "rustc --print target-libdir failed");
+    let target_libdir = PathBuf::from(String::from_utf8_lossy(&libdir_out.stdout).trim());
+    let has_dynamic_std = std::fs::read_dir(&target_libdir).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { return false };
+            if cfg!(target_os = "windows") {
+                name.starts_with("std-") && name.ends_with(".dll")
+            } else if cfg!(target_os = "macos") {
+                name.starts_with("libstd-") && name.ends_with(".dylib")
+            } else {
+                name.starts_with("libstd-") && name.ends_with(".so")
+            }
+        })
+    });
+    if !has_dynamic_std {
+        eprintln!("skipped: no dynamic libstd in {}", target_libdir.display());
+        return;
+    }
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-prefer-dynamic-alloc-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let rs_path = dir.0.join("alloc_dyn.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+use std::hint::black_box;
+
+fn main() {
+    let mut v: Vec<u64> = Vec::with_capacity(black_box(4));
+    for i in 1..=black_box(16u64) {
+        v.push(i);
+    }
+    let zeros = vec![0u8; black_box(64)];
+    let mut s = String::from("sum=");
+    let sum: u64 = v.iter().sum();
+    s.push_str(&sum.to_string());
+    let boxed = Box::new((s, zeros.len()));
+    println!("{}:{}", boxed.0, boxed.1);
+}
+"#,
+    )
+    .unwrap();
+
+    for opt in ["0", "2"] {
+        let out_dir = dir.0.join(format!("o{opt}"));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let compile = Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args([
+                "--edition=2024",
+                "--crate-name=alloc_dyn",
+                "-Cprefer-dynamic",
+                "-Ccodegen-units=1",
+                "--emit=obj,link",
+            ])
+            .arg(format!("-Copt-level={opt}"))
+            .arg(&rs_path)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "rustc -Cprefer-dynamic -O{opt} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+
+        let obj_path = {
+            let o = out_dir.join("alloc_dyn.o");
+            if o.is_file() { o } else { out_dir.join("alloc_dyn.obj") }
+        };
+        let obj_bytes = std::fs::read(&obj_path).unwrap();
+        let obj = object::File::parse(obj_bytes.as_slice()).unwrap();
+        for sym in obj.symbols() {
+            let Ok(name) = sym.name() else { continue };
+            for forbidden in ["__rdl_alloc", "__rdl_alloc_zeroed", "__rdl_dealloc", "__rdl_realloc"] {
+                assert!(
+                    !name.contains(forbidden),
+                    "object for -Cprefer-dynamic -O{opt} must not reference `{forbidden}` (found `{name}`)"
+                );
+            }
+        }
+
+        let bin_name = if cfg!(target_os = "windows") { "alloc_dyn.exe" } else { "alloc_dyn" };
+        let bin_path = out_dir.join(bin_name);
+        let mut run = Command::new(&bin_path);
+        if cfg!(target_os = "windows") {
+            let mut paths = vec![target_libdir.clone()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            run.env("PATH", std::env::join_paths(paths).unwrap());
+        } else if cfg!(target_os = "macos") {
+            run.env("DYLD_LIBRARY_PATH", &target_libdir);
+        } else {
+            run.env("LD_LIBRARY_PATH", &target_libdir);
+        }
+        let out = run.output().unwrap();
+        assert!(
+            out.status.success(),
+            "running -Cprefer-dynamic -O{opt} binary failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sum=136:64");
+    }
+}
+
+/// `-Zfunction-sections=no` reaches the object writer: a crate's object
+/// holds one `.text` section instead of one per function, and the merged
+/// code still links and runs.
+#[test]
+fn function_sections_disabled_shares_the_text_section() {
+    use std::process::Command;
+
+    let lib_name = if cfg!(target_os = "windows") {
+        "rustc_codegen_forge.dll"
+    } else if cfg!(target_os = "macos") {
+        "librustc_codegen_forge.dylib"
+    } else {
+        "librustc_codegen_forge.so"
+    };
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+    if cfg!(target_os = "macos") {
+        // Mach-O functions share one `__text` (subsections via symbols) with
+        // or without the flag: there is no per-function section to split.
+        eprintln!("skipped: function sections are a no-op on Mach-O");
+        return;
+    }
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-function-sections-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let rs_path = dir.0.join("function_sections.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+#[inline(never)]
+#[no_mangle]
+pub fn alpha(x: u64) -> u64 {
+    x.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17) ^ 0xdead_beef
+}
+#[inline(never)]
+#[no_mangle]
+pub fn beta(x: u64) -> u64 {
+    x.wrapping_mul(0x94d049bb133111eb).rotate_left(31) + 7
+}
+
+fn main() {
+    println!("{} {}", alpha(2), beta(3));
+}
+"#,
+    )
+    .unwrap();
+
+    // The object's text sections, for a compile with `flag` and `emit`.
+    let compile = |flag: Option<&str>, emit: &str, out: &std::path::Path| {
+        let mut cmd = Command::new(&rustc);
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-name=function_sections", "-Copt-level=2", "-Ccodegen-units=1"])
+            .arg(format!("--emit={emit}"))
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(out);
+        if let Some(flag) = flag {
+            cmd.arg(flag);
+        }
+        let compile = cmd.output().unwrap();
+        assert!(
+            compile.status.success(),
+            "rustc {flag:?} --emit={emit} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+    };
+    let text_sections = |path: &std::path::Path| -> Vec<String> {
+        use object::{Object as _, ObjectSection as _};
+        let bytes = std::fs::read(path).unwrap();
+        let file = object::File::parse(&*bytes).unwrap();
+        file.sections()
+            .filter_map(|s| s.name().ok())
+            .filter(|n| n.starts_with(".text"))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // `.text.unlikely.` holds cold code in both modes; count the rest.
+    let hot = |v: &[String]| v.iter().filter(|n| !n.starts_with(".text.unlikely")).count();
+    let split = dir.0.join("split.o");
+    compile(None, "obj", &split);
+    let split = text_sections(&split);
+    assert!(hot(&split) > 1, "without the flag every function has its own section: {split:?}");
+
+    let shared = dir.0.join("shared.o");
+    compile(Some("-Zfunction-sections=no"), "obj", &shared);
+    let shared = text_sections(&shared);
+    assert_eq!(hot(&shared), 1, "with the flag all functions share one `.text`: {shared:?}");
+
+    // The merged sections still link and run.
+    let exe = dir.0.join("shared");
+    compile(Some("-Zfunction-sections=no"), "link", &exe);
+    let run = Command::new(&exe).output().unwrap();
+    assert!(run.status.success(), "running the merged binary failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "16637982751713773106 11297731430843969183",
+    );
+}
+
+/// `-Z merge-functions=disabled` stops identical code folding: two functions
+/// with the same machine code keep distinct addresses, as they do with
+/// LLVM's MergeFunctions pass off. Without it they are folded, as LLVM folds
+/// them by default.
+#[test]
+fn merge_functions_disabled_keeps_function_addresses_distinct() {
+    use std::process::Command;
+
+    let lib_name = if cfg!(target_os = "windows") {
+        "rustc_codegen_forge.dll"
+    } else if cfg!(target_os = "macos") {
+        "librustc_codegen_forge.dylib"
+    } else {
+        "librustc_codegen_forge.so"
+    };
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-merge-functions-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let rs_path = dir.0.join("merge_functions.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+use std::hint::black_box;
+
+#[inline(never)]
+#[no_mangle]
+pub fn fold_a(x: u64) -> u64 {
+    x.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17) ^ 0xdead_beef
+}
+#[inline(never)]
+#[no_mangle]
+pub fn fold_b(x: u64) -> u64 {
+    x.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17) ^ 0xdead_beef
+}
+
+fn main() {
+    // `black_box`: the addresses are compared at run time, not folded.
+    let a = black_box(fold_a as usize);
+    let b = black_box(fold_b as usize);
+    println!("{}", a == b);
+}
+"#,
+    )
+    .unwrap();
+
+    for (flag, folded) in [(None, true), (Some("-Zmerge-functions=disabled"), false)] {
+        let exe = dir.0.join(if folded { "folded" } else { "distinct" });
+        let mut cmd = Command::new(&rustc);
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-name=merge_functions", "-Copt-level=2", "-Ccodegen-units=1"])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&exe);
+        if let Some(flag) = flag {
+            cmd.arg(flag);
+        }
+        let compile = cmd.output().unwrap();
+        assert!(
+            compile.status.success(),
+            "rustc {flag:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "running the {flag:?} binary failed");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            folded.to_string(),
+            "with {flag:?}, two identical functions {} share one address",
+            if folded { "must" } else { "must not" },
+        );
+    }
 }
 
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
 /// out-of-line `asm!` blocks, each wrapper once) with the system assembler
-/// into an object next to the module's own.
+/// into an object next to the module's own. wasm32 assembly that only
+/// defines tags is assembled here.
 fn assemble_text(
     output_filenames: &rustc_session::config::OutputFilenames,
     name: &str,
-    asm: &[(String, String)],
-    triple: &str,
+    module: &ForgeModule,
 ) -> Result<Option<PathBuf>, String> {
+    let asm = &module.asm;
     if asm.is_empty() {
         return Ok(None);
     }
@@ -946,16 +1701,32 @@ fn assemble_text(
             text.push('\n');
         }
     }
-    // The name rustc restores the object under from the incremental cache.
-    let object = output_filenames.temp_path_ext_for_cgu("asm.o", name);
+    let triple = &module.opts.triple;
+    // Role::Write excludes incremental builds, which restore the name `asm.o`.
+    let generated = matches!(module.lto, crate::lto::Role::Write(_))
+        && module.whole_crate && module.assembly_linker.is_none()
+        && triple.starts_with("x86_64-") && triple.contains("-linux-")
+        && module.asm_syms.is_empty() && asm.iter().all(|(sym, _)| sym.starts_with("__forge_asm_x86_"));
+    let extension = if generated { crate::lto::GENERATED_ASM_EXT } else { "asm.o" };
+    let object = output_filenames.temp_path_ext_for_cgu(extension, name);
+    // Assembly that only defines tags (std's `__cpp_exception`) needs no
+    // assembler, and the host's may not know wasm32 (Apple's clang, MSVC's).
+    if triple.starts_with("wasm32-")
+        && let Some(bytes) = crate::backend::assemble_wasm_tags(&text)
+    {
+        std::fs::write(&object, bytes).map_err(|e| format!("error writing assembly object file: {e}"))?;
+        return Ok(Some(object));
+    }
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
-    let mut cmd = assembler_command(triple, std::env::var_os("CC"));
-    let out = run_object_tool(cmd.arg("-c"), &[&source], &object)
-        .map_err(|e| format!("cannot run the system assembler for {name}: {e}"))?;
+    // Both errors start like a failure of Forge's own code generation, so
+    // `forge` gives the crate to LLVM, whose integrated assembler takes
+    // what the system one may not (#258).
+    let out = run_assembler(triple, &source, &object)
+        .map_err(|e| format!("forge failed to compile {name}: cannot run the system assembler: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "the system assembler failed on the assembly of {name} ({}):\n{}",
+            "forge failed to compile {name}: the system assembler failed on its assembly ({}):\n{}",
             source.display(),
             String::from_utf8_lossy(&out.stderr)
         ));
@@ -993,6 +1764,15 @@ fn finish_assembly(
     if !out.status.success() {
         return Err(format!("cannot combine the objects for {name}: {}", String::from_utf8_lossy(&out.stderr)));
     }
+    // `ld -r` / `rust-lld -flavor gnu -r` keeps SHT_LLVM_ADDRSIG sections with
+    // `sh_link = 0` and stale symbol indices, triggering noisy `lld --icf=safe`
+    // warnings on final link. Neutralize them in the joined ELF object.
+    if !triple.contains("-apple-") && !triple.contains("-windows-")
+        && let Ok(mut joined_bytes) = std::fs::read(&joined)
+    {
+        forge::neutralize_unlinked_elf_addrsig(&mut joined_bytes);
+        let _ = std::fs::write(&joined, &joined_bytes);
+    }
     std::fs::rename(&joined, object).map_err(|e| format!("cannot publish the combined object for {name}: {e}"))?;
     if !save_temps {
         let _ = std::fs::remove_file(asm);
@@ -1022,6 +1802,30 @@ fn inline_policy(module: &ForgeModule) -> crate::backend::InlinePolicy {
     }
 }
 
+/// `--emit=llvm-ir`: Forge has no LLVM IR, so the file rustc expects for a
+/// regular codegen unit holds the unit's Forge IR as lowered from MIR. rustc
+/// copies the file of a single unit to the crate's `.ll` output and fails
+/// when it is missing.
+fn emit_ir_text(
+    output_filenames: &rustc_session::config::OutputFilenames,
+    module: &ForgeModule,
+    kind: ModuleKind,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    if kind != ModuleKind::Regular || !output_filenames.outputs.contains_key(&OutputType::LlvmAssembly) {
+        return Ok(None);
+    }
+    let path = output_filenames.temp_path_for_cgu(OutputType::LlvmAssembly, name);
+    let text = ir_text(name, &module.module);
+    std::fs::write(&path, text).map_err(|e| format!("error writing {}: {e}", path.display()))?;
+    Ok(Some(path))
+}
+
+/// The text of an `--emit=llvm-ir` file.
+fn ir_text(name: &str, module: &crate::backend::ir::Module) -> String {
+    format!("; Forge IR of codegen unit {name} (rustc_codegen_forge emits no LLVM IR)\n{module}")
+}
+
 fn emit_module(
     output_filenames: &rustc_session::config::OutputFilenames,
     save_temps: bool,
@@ -1031,17 +1835,34 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
+    let ir_file = emit_ir_text(output_filenames, &module, kind, &name)?;
+    let is_dylib = matches!(module.lto, crate::lto::Role::Link { is_dylib: true, .. });
     let mut cache = whole_program_cache(&module, &name);
     if let Some((object, hint)) = &cache {
         let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
-        if let Some(len) = crate::lto::cache_get(object, &tmp_file) {
+        let drop_path = is_dylib.then(|| crate::lto::linked_drop_path(&tmp_file));
+        let cache_drop = is_dylib.then(|| crate::lto::cache_linked_drop_path(object));
+        let cached_drop = match &cache_drop {
+            Some(path) => crate::lto::cache_get_linked_drop(path),
+            None => Some(Vec::new()),
+        };
+        if let Some(drop_payload) = cached_drop
+            && let Some(len) = crate::lto::cache_get(object, &tmp_file)
+        {
             // Its age is what `forge store gc` goes by.
-            let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-            crate::lto::cache_note(object, hint);
-            if let crate::lto::Role::Link { paths, .. } = module.lto {
-                MERGED.lock().unwrap().extend(paths.iter().cloned());
+            let now = std::time::SystemTime::now();
+            let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(now));
+            if let Some(path) = &cache_drop {
+                let _ = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(now));
             }
-            let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
+            crate::lto::cache_note(object, hint);
+            if let Some(path) = &drop_path {
+                crate::lto::write_linked_drop_bytes(path, &drop_payload)?;
+            }
+            if let crate::lto::Role::Link { paths, helpers, .. } = module.lto {
+                remember_merged(paths, helpers);
+            }
+            let asm_object = assemble_text(output_filenames, &name, &module)?;
             let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
             if crate::env_flag("FORGE_TIME") {
                 eprintln!("[forge] cgu {name}: whole program from the store, {len} bytes");
@@ -1054,11 +1875,16 @@ fn emit_module(
                 dwarf_object: None,
                 bytecode: None,
                 assembly: None,
-                llvm_ir: None,
+                llvm_ir: ir_file,
+                #[cfg(not(forge_rustc_1_100))]
+                links_from_incr_cache: Vec::new(),
             });
         }
         // A failed copy can leave a partial or read-only output behind.
         let _ = std::fs::remove_file(&tmp_file);
+        if let Some(path) = &drop_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
     whole_program(&mut module, &name, &mut cache)?;
     module.opts.inline_policy = inline_policy(&module);
@@ -1068,7 +1894,9 @@ fn emit_module(
     }
     let n_funcs = module.module.defined_funcs().count();
     let is_whole_program = module.module.decls.whole_program;
-    let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
+    let dropped_linked = std::mem::take(&mut module.dropped_linked_symbols);
+    let drop_payload = (is_whole_program && is_dylib).then(|| crate::lto::encode_linked_drop(&dropped_linked));
+    let asm_object = assemble_text(output_filenames, &name, &module)?;
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
     let stub = crate::lto::stub().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());
@@ -1093,6 +1921,7 @@ fn emit_module(
             &module.lto_private,
             &module.asm_syms,
             level_number(module.opts.opt_level),
+            opt_size_of(module.opts.inline_policy),
             target,
             want_digest,
         )?;
@@ -1132,7 +1961,14 @@ fn emit_module(
                 let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
                 if let Ok((bytes, _)) = &res {
                     if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-                        crate::lto::cache_put(object, hint, bytes);
+                        if let Some(payload) = drop_payload.as_deref() {
+                            let cache_drop = crate::lto::cache_linked_drop_path(object);
+                            if crate::lto::cache_put_linked_drop(&cache_drop, payload) {
+                                crate::lto::cache_put(object, hint, bytes);
+                            }
+                        } else {
+                            crate::lto::cache_put(object, hint, bytes);
+                        }
                     }
                     // Overlap writing the object file to disk with any
                     // background FunctionCache publish threads.
@@ -1160,6 +1996,12 @@ fn emit_module(
     if !obj_written {
         std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
     }
+    let drop_path = crate::lto::linked_drop_path(&tmp_file);
+    if let Some(payload) = drop_payload.as_deref() {
+        crate::lto::write_linked_drop_bytes(&drop_path, payload)?;
+    } else {
+        let _ = std::fs::remove_file(&drop_path);
+    }
     let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
     if crate::env_flag("FORGE_TIME") {
         eprintln!("[forge] cgu {name}: {n_funcs} fns, {} bytes, backend {:?}", bytes.len(), t0.elapsed());
@@ -1172,7 +2014,9 @@ fn emit_module(
         dwarf_object: None,
         bytecode: None,
         assembly: None,
-        llvm_ir: None,
+        llvm_ir: ir_file,
+        #[cfg(not(forge_rustc_1_100))]
+        links_from_incr_cache: Vec::new(),
     })
 }
 
@@ -1188,30 +2032,44 @@ impl ExtraBackendMethods for ForgeDriver {
         ForgeModule::new(mcx.module, compile_options(tcx))
     }
 
+    #[cfg(forge_rustc_1_100)]
     fn compile_codegen_unit(
         &self,
         tcx: TyCtxt<'_>,
         cgu_name: Symbol,
         _bitcode_needed: bool,
     ) -> (ModuleCodegen<ForgeModule>, u64) {
-        let start_time = Instant::now();
-        let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
-        let (module, _) = tcx.dep_graph.with_task(
-            dep_node,
-            tcx,
-            || {
-                let ahead = LOWERED.lock().unwrap().as_mut().and_then(|l| l.remove(&cgu_name));
-                let m = ahead.unwrap_or_else(|| codegen_cgu(tcx, cgu_name));
-                ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), m)
-            },
-            Some(rustc_middle::dep_graph::hash_result),
-        );
-        let elapsed = start_time.elapsed();
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] cgu {cgu_name}: MIR->IR {elapsed:?}");
-        }
-        (module, elapsed.as_nanos() as u64)
+        compile_codegen_unit_impl(tcx, cgu_name)
     }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn compile_codegen_unit(
+        &self,
+        tcx: TyCtxt<'_>,
+        cgu_name: Symbol,
+    ) -> (ModuleCodegen<ForgeModule>, u64) {
+        compile_codegen_unit_impl(tcx, cgu_name)
+    }
+}
+
+fn compile_codegen_unit_impl(tcx: TyCtxt<'_>, cgu_name: Symbol) -> (ModuleCodegen<ForgeModule>, u64) {
+    let start_time = Instant::now();
+    let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
+    let (module, _) = tcx.dep_graph.with_task(
+        dep_node,
+        tcx,
+        || {
+            let ahead = LOWERED.lock().unwrap().as_mut().and_then(|l| l.remove(&cgu_name));
+            let m = ahead.unwrap_or_else(|| codegen_cgu(tcx, cgu_name));
+            ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), m)
+        },
+        Some(rustc_middle::dep_graph::hash_result),
+    );
+    let elapsed = start_time.elapsed();
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] cgu {cgu_name}: MIR->IR {elapsed:?}");
+    }
+    (module, elapsed.as_nanos() as u64)
 }
 
 fn run_thin_lto_impl(
@@ -1244,8 +2102,13 @@ impl WriteBackendMethods for ForgeDriver {
         Arc::new(|_, _| ())
     }
 
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
     fn target_machine_factory(&self, _sess: &Session, _opt_level: OptLevel) -> TargetMachineFactoryFn<Self> {
+        Arc::new(|_, _| ())
+    }
+
+    #[cfg(not(forge_rustc_1_100))]
+    fn target_machine_factory(&self, _sess: &Session, _opt_level: OptLevel, _target_features: &[String]) -> TargetMachineFactoryFn<Self> {
         Arc::new(|_, _| ())
     }
 

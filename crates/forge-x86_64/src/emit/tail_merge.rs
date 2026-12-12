@@ -84,8 +84,8 @@ fn same_inst(a: &MInst, b: &MInst, infos: &[CallInfo]) -> bool {
         (MInst::CallInd { rn: r1, info: i1 }, MInst::CallInd { rn: r2, info: i2 }) => r1 == r2 && info(i1, i2),
         // (Position-dependent, or the interface of a call without its
         // unwinding: left alone.)
-        (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,
-        (MInst::RawCall { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap { .. }, _) => false,
+        (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,
+        (MInst::RawCall { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. } | MInst::Trap { .. }, _) => false,
         _ => a == b,
     }
 }
@@ -98,7 +98,14 @@ fn remat_key(insts: &[MInst], remat_def: &[u32], v: u32) -> Option<MInst> {
         MInst::MovImm { sz, value, .. } => Some(MInst::MovImm { sz, rd: zero, value: if sz == Sz::L { value & 0xffff_ffff } else { value } }),
         MInst::FConst { sz, bits, .. } => Some(MInst::FConst { sz, rd: zero, bits }),
         MInst::VConst { bits, .. } => Some(MInst::VConst { rd: zero, bits }),
+        MInst::VConst256 { bits, .. } => Some(MInst::VConst256 { rd: zero, bits }),
+        MInst::VConst512 { idx, .. } => Some(MInst::VConst512 { rd: zero, idx }),
         MInst::StackAddr { slot, off, .. } => Some(MInst::StackAddr { rd: zero, slot, off }),
+        MInst::Lea { sz, mem: AMode::Base { disp, .. }, .. } => Some(MInst::Lea { sz, rd: zero, mem: AMode::Base { base: zero, disp } }),
+        MInst::AluImm { op: op @ (AluOp::Add | AluOp::Sub), sz, flags: false, imm, .. } => {
+            Some(MInst::AluImm { op, sz, flags: false, rd: zero, rn: zero, imm })
+        }
+        MInst::SymbolAddr { target, offset, got: false, .. } => Some(MInst::SymbolAddr { rd: zero, target, offset, got: false }),
         _ => None,
     }
 }
@@ -109,6 +116,9 @@ fn same_edit(a: &Edit, b: &Edit, insts: &[MInst], remat_def: &[u32]) -> bool {
     }
     match (a.from, b.from) {
         (Loc::Remat(x), Loc::Remat(y)) => x == y || remat_key(insts, remat_def, x).is_some_and(|k| remat_key(insts, remat_def, y) == Some(k)),
+        (Loc::RematBase(x, bx), Loc::RematBase(y, by)) => {
+            bx == by && (x == y || remat_key(insts, remat_def, x).is_some_and(|k| remat_key(insts, remat_def, y) == Some(k)))
+        }
         (x, y) => x == y,
     }
 }
@@ -258,13 +268,16 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
                 lc.num_mblock_ids += 1;
                 forward.push(id);
                 let cold = lc.mblocks[h].cold;
+                let sunk = lc.mblocks[h].sunk;
+                let ir_block = lc.mblocks[h].ir_block;
                 lc.mblocks[h].end = he - l;
-                lc.mblocks.push(MBlock { id, cold, start: he - l, end: he, ..Default::default() });
+                lc.mblocks.push(MBlock { id, cold, sunk, ir_block, start: he - l, end: he, ..Default::default() });
                 let s = lc.mblocks.len() - 1;
                 splits.push((h as u32, s as u32));
                 hosts[hk] = s as u32;
                 s
             };
+            lc.mblocks[s].shared_tail = true;
             // `b` gives its tail away: a jump to the shared one in its place.
             if gone.is_empty() {
                 gone.resize(edits.len(), false);
@@ -274,7 +287,15 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
             for x in &mut gone[k0..k1] {
                 *x = true;
             }
-            if matches!(lc.insts[(be - l) as usize], MInst::MovImm { .. } | MInst::FConst { .. } | MInst::VConst { .. } | MInst::StackAddr { .. }) {
+            if matches!(
+                lc.insts[(be - l) as usize],
+                MInst::MovImm { .. }
+                    | MInst::FConst { .. }
+                    | MInst::VConst { .. }
+                    | MInst::VConst256 { .. }
+                    | MInst::VConst512 { .. }
+                    | MInst::StackAddr { .. } | MInst::SymbolAddr { got: false, .. }
+            ) {
                 moved_defs.push((be - l, lc.mblocks[s].start));
             }
             lc.insts[(be - l) as usize] = MInst::Jump { target: lc.mblocks[s].id };

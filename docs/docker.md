@@ -1,6 +1,6 @@
 # Docker images
 
-`forge docker` writes a multi-stage Dockerfile and builds it. The dependency layer stays cached until a manifest or `Cargo.lock` changes. Inside the Linux container, your code is compiled by the Forge backend, not by LLVM.
+`forge docker` writes a multi-stage Dockerfile and builds it. The dependency layer stays cached until a manifest, `Cargo.lock`, or the recorded build configuration changes. Inside the Linux container, your code is compiled by the Forge backend, not by LLVM.
 
 ```sh
 forge docker init      # Dockerfile + .dockerignore: static musl binary on distroless, non-root

@@ -1,5 +1,6 @@
 [package]
 name = "forge-wasm"
+description = "WebAssembly 32-bit backend of Forge: instruction selection, ABI, encoding"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

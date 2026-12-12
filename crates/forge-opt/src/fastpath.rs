@@ -8,7 +8,8 @@
 //! per module after every inlining decision, splits such a function in two:
 //!
 //! * the function itself keeps the blocks that reach a `return` through
-//!   blocks that need no frame (no call, no stack slot). Where they leave
+//!   blocks that need no frame (no call, nothing that lowers to one, no
+//!   landing pad, and no stack-slot address use). Where they leave
 //!   for the rest, the block they enter becomes `return call @f.slow(..)`,
 //!   a tail call: this half is a leaf and its values stay in the registers
 //!   a call would clobber;
@@ -53,8 +54,10 @@ pub(crate) struct Budget {
     pub shared: usize,
 }
 
-/// Arguments passed in registers, per register file.
+/// Arguments passed in registers, per register file (AArch64; SysV x86-64
+/// FP registers). SysV x86-64 has only six integer argument registers.
 const MAX_REGS: usize = 8;
+const MAX_X86_SYSV_INT_REGS: usize = 6;
 
 /// `FORGE_FASTPATH_COST=<n>` (tuning): [`MAX_COST`].
 fn max_cost() -> usize {
@@ -78,6 +81,37 @@ fn stats() -> bool {
 fn disabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_NO_FASTPATH").is_ok_and(|v| v != "0"))
+}
+
+/// `FORGE_NO_SHRINK_WRAP=1` disables machine-level shrink-wrapping (matching
+/// `forge-aarch64` / `forge-x86_64`), so `fastpath` keeps splitting trivial
+/// early-return guards when it is set.
+pub(crate) fn shrink_wrap_env_enabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var_os("FORGE_NO_SHRINK_WRAP").is_some_and(|v| v != "0"))
+}
+
+/// Whether `f` will receive a stack-protector canary in codegen (matching
+/// `forge_codegen::stack_protect::needs_canary`), which disables machine
+/// shrink-wrapping.
+fn has_stack_canary(f: &Function) -> bool {
+    if f.ptr_32 {
+        return false;
+    }
+    match f.stack_protector {
+        StackProtector::None => false,
+        StackProtector::Basic => f.slots.iter().any(|s| s.align <= 1 && s.size >= 8),
+        StackProtector::Strong => f.slots.iter().any(|s| s.size > 0),
+        StackProtector::All => true,
+    }
+}
+
+/// Whether machine-level shrink-wrapping is expected to run for `f` on the
+/// current target. When shrink-wrapping is disabled (Windows targets, variadic
+/// functions, stack-protector functions, or `FORGE_NO_SHRINK_WRAP=1`),
+/// `fastpath` keeps its existing `.slow` outlining behavior.
+fn shrink_wrap_applies(f: &Function, target_shrink_wrap: bool) -> bool {
+    target_shrink_wrap && f.sig.call_conv != forge_ir::CallConv::Win64 && f.sig.variadic_from.is_none() && !has_stack_canary(f)
 }
 
 /// May the code generator need a frame for `i`: a call, or what it lowers
@@ -178,16 +212,215 @@ fn reaches_return(f: &Function, set: &BitSet) -> BitSet {
 /// would use the address of a stack slot ([`split_address_edges`] may help).
 const ADDRESSES: &str = "stack addresses";
 
-fn plan(f: &Function, budget: Budget, win64: bool) -> Result<Plan, &'static str> {
+fn plan(f: &Function, decls: &ModuleDecls, budget: Budget, win64: bool, shrink_wrap: bool) -> Result<Plan, &'static str> {
     let entry = f.entry_block().ok_or("no body")?;
     if f.block_insts(entry).iter().any(|&i| needs_frame(f, i)) {
         return Err("the entry needs a frame");
     }
     let mut addresses = false;
-    plan_in(f, entry, budget, win64, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
+    plan_in(f, decls, entry, budget, win64, shrink_wrap, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
 }
 
-fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
+/// Whether `t` is cold or immediately calls a cold/noreturn callee or traps.
+fn target_is_cold(f: &Function, decls: &ModuleDecls, t: Block) -> bool {
+    if f.blocks[t.index()].cold {
+        return true;
+    }
+    for &i in f.block_insts(t) {
+        match *f.inst(i) {
+            InstData::Call { callee, .. } => {
+                let d = decls.func(callee);
+                if d.cold || d.noreturn {
+                    return true;
+                }
+            }
+            InstData::Trap { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `v` is a constant, an unmodified entry parameter, or a trivial
+/// cast/select of those (no real fast-path computation).
+fn is_trivial_value(f: &Function, entry: Block, v: Value, depth: u8) -> bool {
+    let v = f.resolve(v);
+    match f.values[v.index()].def {
+        ValueDef::Param(b, _) => b == entry,
+        ValueDef::Result(i, _) => match *f.inst(i) {
+            InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } | InstData::SymbolAddr { .. } => true,
+            InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc | UnaryOp::Bitcast, arg, .. }
+                if depth > 0 =>
+            {
+                is_trivial_value(f, entry, arg, depth - 1)
+            }
+            InstData::Select { args: [a, b], .. } if depth > 0 => {
+                is_trivial_value(f, entry, a, depth - 1) && is_trivial_value(f, entry, b, depth - 1)
+            }
+            _ => false,
+        },
+        ValueDef::Alias(_) => false,
+    }
+}
+
+/// Root pointer behind constant-offset pointer arithmetic.
+fn addr_root(f: &Function, mut v: Value) -> Value {
+    for _ in 0..8 {
+        v = f.resolve(v);
+        match f.value_inst_data(v) {
+            Some(InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b] }) => {
+                if matches!(f.value_inst_data(f.resolve(*b)), Some(InstData::Iconst { .. })) {
+                    v = *a;
+                    continue;
+                }
+                if matches!(f.value_inst_data(f.resolve(*a)), Some(InstData::Iconst { .. })) {
+                    v = *b;
+                    continue;
+                }
+                break;
+            }
+            Some(InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) => v = *arg,
+            _ => break,
+        }
+    }
+    f.resolve(v)
+}
+
+/// Whether `v` is a trivial value or a direct field load from an entry parameter
+/// (e.g. copying an input struct unchanged into `sret` on an empty guard).
+fn is_sret_copy_value(f: &Function, entry: Block, v: Value) -> bool {
+    let v = f.resolve(v);
+    if is_trivial_value(f, entry, v, 4) {
+        return true;
+    }
+    if let Some(InstData::Load { addr, .. }) = f.value_inst_data(v) {
+        let root = addr_root(f, *addr);
+        return matches!(f.values[root.index()].def, ValueDef::Param(b, _) if b == entry);
+    }
+    false
+}
+
+/// Whether `rest` contains a cycle (a loop in the outlined body).
+fn rest_has_cycle(f: &Function, rest: &BitSet) -> bool {
+    let n = f.blocks.len();
+    // 0 = unvisited, 1 = on DFS stack, 2 = finished
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in rest.iter() {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        stack.push((start, 0));
+        while let Some((b, si)) = stack.last_mut() {
+            let b = *b;
+            let mut next_succ = None;
+            for (idx, s) in f.successors(Block::new(b)).into_iter().enumerate() {
+                if idx == *si {
+                    next_succ = Some(s.index());
+                    *si += 1;
+                    break;
+                }
+            }
+            if let Some(s) = next_succ {
+                if !rest.contains(s) {
+                    continue;
+                }
+                match state[s] {
+                    1 => return true,
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                state[b] = 2;
+                stack.pop();
+            }
+        }
+    }
+    false
+}
+
+/// Reject splitting functions whose outlined `rest` is non-cold and whose kept
+/// half is merely a trivial early-return guard (returning void, constants, or
+/// unmodified parameters without performing real fast-path work). Outlining
+/// the common body into a distant `.slow` symbol hurts iTLB and adds a tail
+/// call on the hot path, while machine-level shrink-wrapping already avoids
+/// the prologue/epilogue on the early return in place.
+fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: &BitSet, rest: &BitSet, targets: &[Block]) -> bool {
+    if targets.iter().all(|&t| target_is_cold(f, decls, t)) {
+        return false;
+    }
+    // Check if any kept return produces a computed or loaded value.
+    for b in keep.iter() {
+        if let Some(t) = f.terminator(Block::new(b))
+            && let InstData::Return { args } = *f.inst(t)
+        {
+            for &v in f.list(args) {
+                if !is_trivial_value(f, entry, v, 4) {
+                    return false;
+                }
+            }
+        }
+    }
+    // Find blocks in `keep` that cannot reach `targets` through `keep`:
+    // these execute exclusively on the early-return side (not shared setup
+    // before the guard branch).
+    let n = f.blocks.len();
+    let mut reaches_rest = BitSet::new(n);
+    let mut stack: Vec<usize> = Vec::new();
+    for b in keep.iter() {
+        if f.successors(Block::new(b)).into_iter().any(|s| targets.contains(&s)) && reaches_rest.insert(b) {
+            stack.push(b);
+        }
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in keep.iter() {
+        for s in f.successors(Block::new(b)) {
+            if keep.contains(s.index()) {
+                preds[s.index()].push(b);
+            }
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for &p in &preds[b] {
+            if reaches_rest.insert(p) {
+                stack.push(p);
+            }
+        }
+    }
+    let sret_param = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn).and_then(|i| f.block_params(entry).get(i).copied());
+    let mut has_trivial_sret_store = false;
+    for b in keep.iter() {
+        if reaches_rest.contains(b) || rest.contains(b) {
+            continue;
+        }
+        for &i in f.block_insts(Block::new(b)) {
+            match *f.inst(i) {
+                InstData::AtomicStore { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => return false,
+                InstData::Store { value, addr, .. } => {
+                    let to_sret = sret_param.is_some_and(|sr| addr_root(f, addr) == f.resolve(sr));
+                    if !to_sret || !is_sret_copy_value(f, entry, value) {
+                        return false;
+                    }
+                    has_trivial_sret_store = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_trivial_sret_store {
+        let rest_insts: usize = rest.iter().map(|b| f.blocks[b].insts.len()).sum();
+        if rest_insts <= 16 && !rest_has_cycle(f, rest) {
+            return false;
+        }
+    }
+    true
+}
+
+fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win64: bool, shrink_wrap: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
     let n = f.blocks.len();
     // The blocks the entry reaches through blocks that need no frame and
     // are not cold. Only those, and the ones they leave for, are looked at:
@@ -277,6 +510,9 @@ fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &
     // behind the kept part's `return`s has nothing to gain.
     if !rest.iter().any(|b| bad.contains(b) || f.blocks[b].insts.iter().any(|&i| needs_frame(f, i))) {
         return Err("nothing needs a frame");
+    }
+    if shrink_wrap_applies(f, shrink_wrap) && is_trivial_early_exit(f, decls, entry, &keep, &rest, &targets) {
+        return Err("trivial early exit");
     }
     let shape = (shared, keep.iter().map(|b| f.blocks[b].insts.len()).sum::<usize>(), targets.iter().filter(|t| f.blocks[t.index()].cold).count());
     // Where the kept blocks define each of their values.
@@ -414,16 +650,26 @@ fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &
     }
     // Everything travels in registers, or the call is no tail call. An own
     // parameter no target hands over goes first when there are too many.
+    let fn_win64 = f.sig.call_conv == forge_ir::CallConv::Win64 || (win64 && f.sig.call_conv != forge_ir::CallConv::SysV64);
     let fits = |params: &[AbiParam]| {
-        if win64 {
+        // `ByVal` arguments travel on the caller's stack and cannot be
+        // forwarded as `ByVal` in a register-only tail call. Returning `false`
+        // forces the trim path below, where any kept `ByVal` parameter becomes
+        // an `ArgPurpose::Normal` pointer: the callee-owned stack copy remains
+        // valid across the tail-call `jmp`.
+        if params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
+            return false;
+        }
+        if fn_win64 {
             // The optional selector shares one of the four positional slots.
             // Win64 passes vector arguments through temporaries in the caller.
             return params.len() + usize::from(targets.len() > 1) <= 4
-                && params.iter().all(|p| !matches!(p.ty, Type::I128 | Type::V128));
+                && params.iter().all(|p| p.ty != Type::I128 && !p.ty.is_vector());
         }
+        let max_ints = if decls.x86_64 { MAX_X86_SYSV_INT_REGS } else { MAX_REGS };
         let fps = params.iter().filter(|p| p.ty.uses_fp_regs()).count();
         let ints = params.len() - fps + usize::from(targets.len() > 1);
-        ints <= MAX_REGS && fps <= MAX_REGS && params.iter().all(|p| p.ty != Type::I128)
+        ints <= max_ints && fps <= MAX_REGS && params.iter().all(|p| p.ty != Type::I128)
     };
     if !fits(&params) {
         let mut renum = vec![usize::MAX; params.len()];
@@ -450,13 +696,40 @@ fn plan_in(f: &Function, entry: Block, budget: Budget, win64: bool, addresses: &
 }
 
 fn zero(f: &mut Function, ty: Type, out: &mut Vec<Inst>) -> Value {
-    let (i, v) = if ty == Type::V128 { make_vconst(f, 0) } else { make_const(f, ty, 0).expect("a scalar constant") };
-    out.push(i);
-    v
+    match ty {
+        Type::V256 => {
+            let (zi, zv) = make_vconst(f, 0);
+            out.push(zi);
+            let (ci, cv) = make1(f, InstData::VConcat { args: [zv, zv] }, Type::V256);
+            out.push(ci);
+            cv
+        }
+        Type::V512 => {
+            let (zi, zv) = make_vconst(f, 0);
+            out.push(zi);
+            let (hi, hv) = make1(f, InstData::VConcat { args: [zv, zv] }, Type::V256);
+            out.push(hi);
+            let (ci, cv) = make1(f, InstData::VConcat { args: [hv, hv] }, Type::V512);
+            out.push(ci);
+            cv
+        }
+        Type::V128 => {
+            let (i, v) = make_vconst(f, 0);
+            out.push(i);
+            v
+        }
+        _ => {
+            let (i, v) = make_const(f, ty, 0).expect("a scalar constant");
+            out.push(i);
+            v
+        }
+    }
 }
 
 /// The copy of `f` entered at the plan's targets.
 fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
+    // The slots the first half may have started: live on the way in.
+    let started = crate::util::slots_live_entering(f, &p.targets);
     let mut g = f.clone();
     g.resolve_all_aliases();
     g.name = name.to_string();
@@ -512,6 +785,7 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
         let mut new = Vec::with_capacity(old.len());
         for i in old {
             let mut subst: smallvec::SmallVec<[(Value, Value); 2]> = smallvec::SmallVec::new();
+            let mut prep: smallvec::SmallVec<[Inst; 4]> = smallvec::SmallVec::new();
             for a in g.inst_args(i) {
                 if subst.iter().any(|l| l.0 == a) {
                     continue;
@@ -521,7 +795,7 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
                 } else if p.remat.contains(&a) {
                     let d = *g.value_inst_data(a).unwrap();
                     let (ni, nv) = make1(&mut g, d, f.value_type(a));
-                    new.push(ni);
+                    prep.push(ni);
                     subst.push((a, nv));
                 } else if let Some(&nv) = direct.get(&a) {
                     subst.push((a, nv));
@@ -529,9 +803,17 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
                     let ptr_ty = g.ptr_ty();
                     let (ai, av) = make1(&mut g, InstData::StackAddr { slot, offset: 0 }, ptr_ty);
                     let (li, lv) = make1(&mut g, InstData::Load { ty: f.value_type(a), flags, addr: av, offset: 0 }, f.value_type(a));
-                    new.extend([ai, li]);
+                    prep.extend([ai, li]);
                     subst.push((a, lv));
                 }
+            }
+            if !prep.is_empty() {
+                let at = if matches!(g.inst(i), InstData::Invoke { .. }) {
+                    new.iter().rposition(|&prev| g.inst(prev).is_call()).unwrap_or(new.len())
+                } else {
+                    new.len()
+                };
+                new.splice(at..at, prep);
             }
             if !subst.is_empty() {
                 g.map_args(i, |a| subst.iter().find(|l| l.0 == a).map_or(a, |l| l.1));
@@ -589,6 +871,10 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
             InstData::Switch { arg: sel, table }
         }
     };
+    for slot in started {
+        let li = g.make_inst(InstData::Lifetime { kind: LifetimeKind::Start, slot }, &[]);
+        g.blocks[e.index()].insts.push(li);
+    }
     let ti = g.make_inst(term, &[]);
     g.blocks[e.index()].insts.push(ti);
     g.layout.insert(0, e);
@@ -635,6 +921,7 @@ fn fast_half(f: &mut Function, p: &Plan, slow: FuncId) {
     }
     remove_unreachable_blocks(f);
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. })) {
+        crate::util::drop_lifetimes_where(f, |_| true);
         f.slots.clear();
     }
     f.emit_order.clear();
@@ -690,19 +977,19 @@ fn split_address_edges(f: &mut Function) -> bool {
     changed
 }
 
-pub fn run(m: &mut Module, level: OptLevel, win64: bool) -> bool {
-    !disabled() && run_with(m, level, Budget { cost: max_cost(), shared: max_shared() }, win64)
+pub fn run(m: &mut Module, level: OptLevel, win64: bool, target_shrink_wrap: bool) -> bool {
+    !disabled() && run_with(m, level, Budget { cost: max_cost(), shared: max_shared() }, win64, target_shrink_wrap && shrink_wrap_env_enabled())
 }
 
 /// [`run`] with what a split may cost.
-pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: bool) -> bool {
+pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: bool, shrink_wrap: bool) -> bool {
     let candidates: Vec<usize> = (0..m.bodies.len())
         .filter(|&k| {
             let d = m.decls.func(FuncId::new(k));
             !d.noreturn
                 && !d.cold
                 && !d.name.starts_with("__forge_")
-                && m.bodies[k].as_ref().is_some_and(|f| f.layout.len() >= 3 && f.sig.variadic_from.is_none())
+                && m.bodies[k].as_ref().is_some_and(|f| f.opt_size == OptSize::None && f.layout.len() >= 3 && f.sig.variadic_from.is_none())
         })
         .collect();
     if candidates.is_empty() {
@@ -711,14 +998,14 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
     let show_stats = stats();
     let analyze_one = |k: usize| {
         let f = m.bodies[k].as_ref().unwrap();
-        let mut p = plan(f, budget, win64);
+        let mut p = plan(f, &m.decls, budget, win64, shrink_wrap);
         let mut replacement = None;
         // An edge that hands a stack address to the rest keeps its block
         // from being kept: try with such edges in blocks of their own.
         if p.as_ref().is_err_and(|&why| why == ADDRESSES) && passes_address(f) {
             let mut split = f.clone();
             split_address_edges(&mut split);
-            if let Ok(q) = plan(&split, budget, win64) {
+            if let Ok(q) = plan(&split, &m.decls, budget, win64, shrink_wrap) {
                 replacement = Some(split);
                 p = Ok(q);
             }
@@ -768,15 +1055,28 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
             continue;
         }
         let nounwind = m.decls.func(id).nounwind;
+        let target_features = m.decls.func(id).target_features.clone();
         let mut f = replacement.unwrap_or_else(|| m.bodies[k].take().unwrap());
         m.bodies[k] = None;
         if show_stats {
             eprintln!("fastpath: {} split, targets {} cold {} shared {} kept {} of {} params {}", f.name, p.targets.len(), p.shape.2, p.shape.0, p.shape.1, f.num_live_insts(), p.params.len());
         }
-        let (g, slots) = slow_half(&f, &p, &name);
+        let (mut g, slots) = slow_half(&f, &p, &name);
+        if f.pgo_entry_count.is_some() {
+            let slow_cnt: u64 = p
+                .targets
+                .iter()
+                .map(|&t| f.pgo_block_counts.get(t.index()).copied().unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+            g.pgo_entry_count = Some(slow_cnt);
+            if slow_cnt == 0 {
+                g.pgo_block_counts = vec![0; g.blocks.len()];
+            }
+        }
         let slow = m.declare_func(&name, g.sig.clone(), Linkage::Local);
         m.decls.funcs[slow.index()].inline = InlineHint::Never;
         m.decls.funcs[slow.index()].nounwind = nounwind;
+        m.decls.funcs[slow.index()].target_features = target_features;
         // Debug info: the slow half is code of the function it was split
         // from (its instructions keep their locations): a line table for
         // it too, under its own symbol.
@@ -810,7 +1110,8 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
             clean_pair(item);
         }
     } else {
-        let slots: Vec<std::sync::Mutex<Option<(usize, FuncId, Function, Function, bool)>>> =
+        type CleanWorkItem = (usize, FuncId, Function, Function, bool);
+        let slots: Vec<std::sync::Mutex<Option<CleanWorkItem>>> =
             work.into_iter().map(|w| std::sync::Mutex::new(Some(w))).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         forge_ir::threads::run(wthreads, || {
@@ -829,4 +1130,159 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         m.define_func(slow, g);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_case(src: &str, x86_64: bool, win64: bool) -> (Module, bool) {
+        let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        m.decls.x86_64 = x86_64;
+        let changed = run_with(&mut m, OptLevel::O3, Budget { cost: 8, shared: 8 }, win64, true);
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        (m, changed)
+    }
+
+    #[test]
+    fn fastpath_enforces_x86_sysv_6_int_cap_win64_4_cap_and_byval_trim() {
+        // 6 live int args: splits on SysV x86-64 (cap 6), rejected on Win64 (cap 4).
+        let six_live = r#"
+decl @work(i64, i64, i64, i64, i64, i64) -> i64 import
+func @six(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v2
+  return a
+block2:
+  r = call @work(v0, v1, v2, v3, v4, v5)
+  return r
+}
+"#;
+        let (m, changed) = run_case(six_live, true, false);
+        assert!(changed, "6 live ints must split on SysV x86-64");
+        assert_eq!(m.decls.func(m.decls.func_by_name("six.slow").unwrap()).sig.params.len(), 6);
+        assert!(!run_case(six_live, true, true).1, "6 live ints must not split on Win64 (cap 4)");
+
+        // 7 live int args: rejected on SysV x86-64 (cap 6), splits on AArch64 (cap 8).
+        let seven_live = r#"
+decl @work(i64, i64, i64, i64, i64, i64, i64) -> i64 import
+func @seven(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v2
+  return a
+block2:
+  r = call @work(v0, v1, v2, v3, v4, v5, v6)
+  return r
+}
+"#;
+        assert!(!run_case(seven_live, true, false).1, "7 live ints must not split on SysV x86-64");
+        assert!(run_case(seven_live, false, false).1, "7 live ints must still split on AArch64");
+
+        // 7 total int args with 1 dead in slow path: trims down to 6 and splits on SysV x86-64.
+        let seven_trims_to_six = r#"
+decl @work(i64, i64, i64, i64, i64, i64) -> i64 import
+func @trim6(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v6
+  return a
+block2:
+  r = call @work(v1, v2, v3, v4, v5, v6)
+  return r
+}
+"#;
+        let (m, changed) = run_case(seven_trims_to_six, true, false);
+        assert!(changed, "7 int args with 1 dead in slow path must trim to 6 on SysV x86-64");
+        assert_eq!(m.decls.func(m.decls.func_by_name("trim6.slow").unwrap()).sig.params.len(), 6);
+
+        // 4 live int args on Win64: fits (cap 4); 5 live int args on Win64: rejected.
+        let four_live = r#"
+decl @work(i64, i64, i64, i64) -> i64 import
+func @four(i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v2
+  return a
+block2:
+  r = call @work(v0, v1, v2, v3)
+  return r
+}
+"#;
+        let five_live = r#"
+decl @work(i64, i64, i64, i64, i64) -> i64 import
+func @five(i64, i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v1, v2
+  return a
+block2:
+  r = call @work(v0, v1, v2, v3, v4)
+  return r
+}
+"#;
+        assert!(run_case(four_live, true, true).1, "4 live ints must split on Win64");
+        assert!(!run_case(five_live, true, true).1, "5 live ints must not split on Win64");
+        assert!(run_case(five_live, true, false).1, "5 live ints must split on SysV x86-64");
+
+        // `ByVal` forces the trim path and kept `ByVal` params become `Normal` pointers.
+        let byval_case = r#"
+decl @work(i64, i64) -> i64 import
+func @with_byval(i64, i64 byval 32 8, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v0, v2
+  return a
+block2:
+  r = call @work(v1, v2)
+  return r
+}
+"#;
+        let (m, changed) = run_case(byval_case, true, false);
+        assert!(changed, "ByVal param should take trim path and split");
+        let slow_sig = &m.decls.func(m.decls.func_by_name("with_byval.slow").unwrap()).sig;
+        assert_eq!(slow_sig.params.len(), 2);
+        assert!(slow_sig.params.iter().all(|p| p.purpose == ArgPurpose::Normal), "{slow_sig:?}");
+    }
+
+    #[test]
+    fn fastpath_skips_opt_size_functions_in_o3_module() {
+        let src = r#"
+decl @work(i64, i64) -> i64 import
+func @o3_fn(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v0, v1
+  return a
+block2:
+  r = call @work(v0, v1)
+  return r
+}
+func @size_fn(i64, i64) -> i64 export {
+  opt_cap 2
+  opt_size s
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  a = iadd v0, v1
+  return a
+block2:
+  r = call @work(v0, v1)
+  return r
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let changed = run_with(&mut m, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, false);
+        assert!(changed);
+        assert!(m.decls.func_by_name("o3_fn.slow").is_some(), "O3 function should split");
+        assert!(m.decls.func_by_name("size_fn.slow").is_none(), "opt_size=s function must not split");
+    }
 }

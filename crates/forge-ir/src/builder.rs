@@ -71,6 +71,9 @@ pub struct SsaState {
     defs: FxHashMap<(Variable, Block), Value>,
     blocks: Vec<BlockSsa>,
     num_blocks: usize,
+    /// The `(variable, block)` pairs of the single-predecessor chain the
+    /// current `read_var` follows (a cycle of them has no entry value).
+    reading: Vec<(Variable, Block)>,
 }
 
 impl SsaState {
@@ -86,6 +89,7 @@ impl SsaState {
             b.incomplete.clear();
         }
         self.num_blocks = 0;
+        self.reading.clear();
     }
 
     fn block(&mut self, b: Block) -> &mut BlockSsa {
@@ -216,23 +220,33 @@ impl<'a> FunctionBuilder<'a> {
             return v;
         }
         let ty = self.var_type(var);
-        let sb = self.ssa.block(b);
-        let val = if !sb.sealed {
+        // All incoming edges from one terminator: the value at the sole
+        // predecessor block is the value here.
+        let (sealed, single_pred, no_preds) = {
+            let sb = self.ssa.block(b);
+            let single_pred = match (sb.preds.first(), sb.preds.last()) {
+                (Some(&(pred, edge)), Some(&(_, last))) if edge.branch == last.branch => Some(pred),
+                _ => None,
+            };
+            (sb.sealed, single_pred, sb.preds.is_empty())
+        };
+        let val = if !sealed {
             let p = self.func.append_block_param(b, ty);
-            sb.incomplete.push(var);
+            self.ssa.block(b).incomplete.push(var);
             p
-        } else if let Some(&(pred, edge)) = sb.preds.first()
-            && edge.branch == sb.preds.last().unwrap().1.branch
+        } else if let Some(pred) = single_pred
+            && !self.ssa.reading.contains(&(var, b))
         {
-            // All incoming edges belong to one terminator.
-            self.read_var(var, pred)
-        } else if sb.preds.is_empty() {
+            // A cycle of such blocks (in unreachable code) has no entry
+            // value: stop following it and make a parameter instead of
+            // recursing forever.
+            self.ssa.reading.push((var, b));
+            let val = self.read_var(var, pred);
+            self.ssa.reading.pop();
+            val
+        } else if no_preds {
             // Undefined (or entry block): materialize a zero.
-            let inst = self.zero_inst(ty);
-            let entry_like = b;
-            let insts = &mut self.func.blocks[entry_like.index()].insts;
-            insts.insert(0, inst);
-            self.func.first_result(inst)
+            self.materialize_zero(b, ty)
         } else {
             let p = self.func.append_block_param(b, ty);
             self.ssa.record_def(var, b, p);
@@ -243,13 +257,44 @@ impl<'a> FunctionBuilder<'a> {
         val
     }
 
-    fn zero_inst(&mut self, ty: Type) -> Inst {
-        if ty == Type::V128 {
-            self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[ty])
-        } else if ty.is_float() {
-            self.func.make_inst(InstData::Fconst { ty, bits: 0 }, &[ty])
-        } else {
-            self.func.make_inst(InstData::Iconst { ty, imm: 0 }, &[ty])
+    fn materialize_zero(&mut self, b: Block, ty: Type) -> Value {
+        match ty {
+            Type::V256 => {
+                let lo = self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[Type::V128]);
+                let lo_val = self.func.first_result(lo);
+                let wide = self.func.make_inst(InstData::VConcat { args: [lo_val, lo_val] }, &[Type::V256]);
+                let insts = &mut self.func.blocks[b.index()].insts;
+                insts.insert(0, lo);
+                insts.insert(1, wide);
+                self.func.first_result(wide)
+            }
+            Type::V512 => {
+                let lo = self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[Type::V128]);
+                let lo_val = self.func.first_result(lo);
+                let half = self.func.make_inst(InstData::VConcat { args: [lo_val, lo_val] }, &[Type::V256]);
+                let half_val = self.func.first_result(half);
+                let full = self.func.make_inst(InstData::VConcat { args: [half_val, half_val] }, &[Type::V512]);
+                let insts = &mut self.func.blocks[b.index()].insts;
+                insts.insert(0, lo);
+                insts.insert(1, half);
+                insts.insert(2, full);
+                self.func.first_result(full)
+            }
+            Type::V128 => {
+                let inst = self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[ty]);
+                self.func.blocks[b.index()].insts.insert(0, inst);
+                self.func.first_result(inst)
+            }
+            Type::F16 | Type::F32 | Type::F64 => {
+                let inst = self.func.make_inst(InstData::Fconst { ty, bits: 0 }, &[ty]);
+                self.func.blocks[b.index()].insts.insert(0, inst);
+                self.func.first_result(inst)
+            }
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => {
+                let inst = self.func.make_inst(InstData::Iconst { ty, imm: 0 }, &[ty]);
+                self.func.blocks[b.index()].insts.insert(0, inst);
+                self.func.first_result(inst)
+            }
         }
     }
 
@@ -381,43 +426,54 @@ impl<'a> FunctionBuilder<'a> {
         let ty = self.ty(a);
         self.ins1(InstData::Select { cond, args: [a, b] }, ty)
     }
-    // ---- 128-bit vectors (see `VecShape` for the ops allowed per shape) ----
+    // ---- vectors (see `VecShape` for the ops allowed per shape) ----
     pub fn vconst(&mut self, bits: u128) -> Value {
         self.ins1(InstData::Vconst { bits: [bits as u64, (bits >> 64) as u64] }, Type::V128)
     }
     pub fn splat(&mut self, shape: VecShape, arg: Value) -> Value {
-        self.ins1(InstData::Splat { shape, arg }, Type::V128)
+        self.ins1(InstData::Splat { shape, arg }, shape.vec_type())
     }
     pub fn extract_lane(&mut self, shape: VecShape, v: Value, lane: u8) -> Value {
         self.ins1(InstData::ExtractLane { shape, lane, arg: v }, shape.lane_ty())
     }
     pub fn insert_lane(&mut self, shape: VecShape, v: Value, lane: u8, x: Value) -> Value {
-        self.ins1(InstData::InsertLane { shape, lane, args: [v, x] }, Type::V128)
+        self.ins1(InstData::InsertLane { shape, lane, args: [v, x] }, shape.vec_type())
     }
     pub fn vunary(&mut self, op: UnaryOp, shape: VecShape, arg: Value) -> Value {
-        self.ins1(InstData::VUnary { op, shape, arg }, Type::V128)
+        self.ins1(InstData::VUnary { op, shape, arg }, shape.vec_type())
     }
     pub fn vbinary(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VBinary { op, shape, args: [a, b] }, Type::V128)
+        self.ins1(InstData::VBinary { op, shape, args: [a, b] }, shape.vec_type())
     }
     pub fn vicmp(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VIcmp { cc, shape, args: [a, b] }, Type::V128)
+        self.ins1(InstData::VIcmp { cc, shape, args: [a, b] }, shape.vec_type())
     }
     pub fn vfcmp(&mut self, cc: FloatCC, shape: VecShape, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VFcmp { cc, shape, args: [a, b] }, Type::V128)
+        self.ins1(InstData::VFcmp { cc, shape, args: [a, b] }, shape.vec_type())
     }
     pub fn vselect(&mut self, mask: Value, a: Value, b: Value) -> Value {
-        self.ins1(InstData::VSelect { args: [mask, a, b] }, Type::V128)
+        let ty = self.ty(mask);
+        self.ins1(InstData::VSelect { args: [mask, a, b] }, ty)
     }
     pub fn shuffle(&mut self, a: Value, b: Value, idx: [u8; 16]) -> Value {
         self.ins1(InstData::Shuffle { args: [a, b], idx }, Type::V128)
     }
     /// Sign bit of every lane, lane 0 in bit 0, as an `i32`.
     pub fn vbitmask(&mut self, shape: VecShape, v: Value) -> Value {
-        self.ins1(InstData::VBitmask { shape, arg: v }, Type::I32)
+        self.ins1(InstData::VBitmask { shape, arg: v }, shape.bitmask_ty())
     }
     pub fn vreduce(&mut self, op: BinaryOp, shape: VecShape, v: Value) -> Value {
         self.ins1(InstData::VReduce { op, shape, arg: v }, shape.lane_ty())
+    }
+    /// Two `v128` halves into a `v256`, or two `v256` halves into a `v512`.
+    pub fn vconcat(&mut self, lo: Value, hi: Value) -> Value {
+        let ty = self.func.value_type(lo).double_vector().expect("vconcat operands must be v128 or v256");
+        self.ins1(InstData::VConcat { args: [lo, hi] }, ty)
+    }
+    /// One `v128` half of a `v256`, or one `v256` half of a `v512`.
+    pub fn vhalf(&mut self, hi: bool, v: Value) -> Value {
+        let ty = self.func.value_type(v).half_vector().expect("vhalf operand must be v256 or v512");
+        self.ins1(InstData::VHalf { hi, arg: v }, ty)
     }
     /// Converts an integer to `ty` by sign/zero extension or truncation.
     pub fn int_cast(&mut self, v: Value, ty: Type, signed: bool) -> Value {
@@ -480,6 +536,10 @@ impl<'a> FunctionBuilder<'a> {
     pub fn fence(&mut self, order: AtomicOrdering) {
         self.ins(InstData::Fence { order }, &[]);
     }
+    /// A [`InstData::Lifetime`] marker of `slot`.
+    pub fn lifetime(&mut self, kind: LifetimeKind, slot: StackSlot) {
+        self.ins(InstData::Lifetime { kind, slot }, &[]);
+    }
 
     // ---------------------------------------------------------- terminators
 
@@ -523,7 +583,7 @@ impl<'a> FunctionBuilder<'a> {
     /// block params created by SSA construction.
     pub fn finalize(mut self) {
         self.seal_all_blocks();
-        // Unreachable blocks with no terminator get a trap so the function is well-formed.
+        // Any block still without a terminator gets a trap so the function is well-formed.
         for i in 0..self.func.layout.len() {
             let b = self.func.layout[i];
             if self.func.terminator(b).is_none() {
@@ -547,6 +607,21 @@ pub fn remove_trivial_params(func: &mut Function) {
     if !func.layout.iter().skip(1).any(|b| !func.block_params(*b).is_empty()) {
         return;
     }
+    // Unreachable blocks may hold cycles of parameters without a preheader,
+    // where replacing a parameter with the value around the cycle is not
+    // sound. Nothing there runs: leave them alone.
+    let mut reachable = vec![false; func.blocks.len()];
+    let mut work = vec![entry];
+    reachable[entry.index()] = true;
+    while let Some(b) = work.pop() {
+        if let Some(t) = func.terminator(b) {
+            func.for_each_dest(t, |bc| {
+                if !std::mem::replace(&mut reachable[bc.block.index()], true) {
+                    work.push(bc.block);
+                }
+            });
+        }
+    }
     // Only the argument lists change during the fixpoint. Each edge keeps
     // its position in the terminator, even when it shares its destination.
     let mut incoming: Vec<SmallVec<[Edge; 2]>> = vec![SmallVec::new(); func.blocks.len()];
@@ -564,7 +639,7 @@ pub fn remove_trivial_params(func: &mut Function) {
         let mut changed = false;
         for bi in 0..func.layout.len() {
             let b = func.layout[bi];
-            if b == entry || func.blocks[b.index()].params.is_empty() {
+            if b == entry || !reachable[b.index()] || func.blocks[b.index()].params.is_empty() {
                 continue;
             }
             keep.clear();
@@ -586,8 +661,18 @@ pub fn remove_trivial_params(func: &mut Function) {
                     same = Some(a);
                 }
                 if trivial && let Some(s) = same {
-                    func.replace_uses(p, s);
-                    *retain = false;
+                    // A value computed later in `b` does not dominate the
+                    // parameter's uses: a loop without a preheader passes its
+                    // own result around the back edge.
+                    let computed_here = s.index() > p.index()
+                        && match func.values[s.index()].def {
+                            ValueDef::Result(inst, _) => func.blocks[b.index()].insts.contains(&inst),
+                            _ => false,
+                        };
+                    if !computed_here {
+                        func.replace_uses(p, s);
+                        *retain = false;
+                    }
                 }
             }
             if keep.iter().all(|&k| k) {

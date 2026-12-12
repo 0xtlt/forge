@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-/// Physical register numbers are below this limit; virtual registers above.
+/// Physical register encodings are below this limit; virtual register encodings start at it.
 pub const PREG_LIMIT: u32 = 128;
 
 /// Register class of a virtual register: which register bank it lives in
@@ -109,7 +109,7 @@ impl Reg {
     pub fn as_vreg(self) -> Option<VReg> {
         (self.0 >= PREG_LIMIT).then(|| VReg(self.0 - PREG_LIMIT))
     }
-    /// Physical register number; panics on a virtual register.
+    /// Physical register number; debug-asserts that the register is physical.
     #[inline]
     pub fn to_preg(self) -> PReg {
         debug_assert!(!self.is_virtual(), "unallocated virtual register {self:?}");

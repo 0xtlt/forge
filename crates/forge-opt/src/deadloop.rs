@@ -10,11 +10,17 @@
 //! non-volatile loads), none of its values is used outside it, and all its
 //! exit edges go to one block with the same arguments (defined outside the
 //! loop). Rust has no forward-progress guarantee, so the loop must also
-//! provably terminate: its header reads memory at a pointer that every back
-//! edge advances by a nonzero constant. An endless run would read ever
-//! further away from any allocation, which is undefined behavior, so every
-//! defined execution leaves the loop, through the one exit, with the same
-//! arguments. (This is syn's `Cursor` walk over `None` groups whose result
+//! provably terminate. Both accepted proofs require an integer header
+//! parameter advanced by the same nonzero constant on every back edge and an
+//! acyclic body apart from those back edges. A header load through that
+//! parameter proves termination: an endless run would read ever further away
+//! from any allocation, which is undefined behavior. Alternatively, a test
+//! dominating every latch can compare the parameter (or its next value) with
+//! a loop-invariant bound: `!=` requires an odd step, ordered tests require a
+//! unit step in the appropriate direction, and inclusive tests also require a
+//! non-extreme constant bound. Every defined execution therefore leaves the
+//! loop through the one exit with the same arguments. (This is syn's `Cursor`
+//! walk over `None` groups whose result
 //! `peek_keyword` drops; LLVM keeps it: it cannot assume progress for Rust.)
 
 use forge_ir::*;
@@ -212,14 +218,14 @@ fn remove_one(f: &mut Function) -> bool {
                     }
                 }
             }
-            if f.block_insts(h).iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if strip(f, addr) == p)) {
-                return true;
-            }
             let (true, Some(step)) = (uniform_step, same_step) else { return false };
             // Check that the loop body (excluding back edges to `h`) is acyclic,
             // so no inner cycle can prevent reaching the exit test on every turn.
             if !body_is_acyclic(f, h, &l.blocks, &in_loop) {
                 return false;
+            }
+            if f.block_insts(h).iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if strip(f, addr) == p)) {
+                return true;
             }
             let ty = f.value_type(p);
             let umax = mask(ty, u128::MAX);
@@ -244,9 +250,11 @@ fn remove_one(f: &mut Function) -> bool {
                     let v = strip(f, v);
                     v == p || step_of(f, v, p) == Some(step)
                 };
-                let (stay_cc, bound) = if is_iv(x) && !def.contains(f.resolve(y).index()) {
+                // A constant is the same on every turn wherever it is made.
+                let fixed = |v: Value| !def.contains(f.resolve(v).index()) || iconst_of(f, f.resolve(v)).is_some();
+                let (stay_cc, bound) = if is_iv(x) && fixed(y) {
                     (stay_cc, f.resolve(y))
-                } else if is_iv(y) && !def.contains(f.resolve(x).index()) {
+                } else if is_iv(y) && fixed(x) {
                     (stay_cc.swap(), f.resolve(x))
                 } else {
                     return false;
@@ -357,5 +365,114 @@ block2:
         let f = ule.bodies[id.index()].as_mut().unwrap();
         assert!(!run(f, &cx));
         assert!(may_have_loops(f));
+    }
+
+    #[test]
+    fn a_constant_bound_is_invariant_inside_the_loop_too() {
+        // What is left of `for i in 0..64 { a[i] = 0 }` once the stores are a
+        // `memset`: the bound is an `iconst` of the loop block.
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  one = iconst.i64 1
+  last = iconst.i64 63
+  done = icmp eq i, last
+  i1 = iadd i, one
+  brif done, block2, block1(i1)
+block2:
+  return n
+}
+"#;
+        let pass = |src: &str| {
+            let mut m = parse_module(src).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+            let changed = run(m.bodies[0].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            (changed, may_have_loops(m.bodies[0].as_ref().unwrap()))
+        };
+        assert_eq!(pass(src), (true, false));
+        assert_eq!(pass(&src.replace("icmp eq i, last", "icmp eq last, i")), (true, false));
+        // A bound of the loop that moves with the counter is never met.
+        assert_eq!(pass(&src.replace("last = iconst.i64 63", "last = bxor i, one")), (false, true));
+        // A constant bound an even step jumps over.
+        assert_eq!(pass(&src.replace("one = iconst.i64 1", "one = iconst.i64 2")), (false, true));
+    }
+
+    #[test]
+    fn keeps_pointer_loop_that_oscillates_or_has_inner_cycle() {
+        let mut osc = parse_module(r#"
+func @osc(i32) -> i64 export {
+  ss0 = slot 8 align 8
+block0(stop: i32):
+  base = stack_addr ss0
+  one = iconst.i32 1
+  store one, base
+  store one, base+4
+  four = iconst.i64 4
+  jump block1(base)
+block1(p: i64):
+  v = load.i32 notrap p
+  c = icmp eq v, stop
+  brif c, block5, block2
+block2:
+  at_base = icmp eq p, base
+  brif at_base, block3, block4
+block3:
+  p1 = iadd p, four
+  jump block1(p1)
+block4:
+  p2 = isub p, four
+  jump block1(p2)
+block5:
+  z = iconst.i64 7
+  return z
+}
+"#).unwrap();
+        verify_module(&osc).unwrap();
+        let before_osc = osc.clone();
+        let id = osc.decls.func_by_name("osc").unwrap();
+        let cx = PassCtx { decls: &osc.decls, level: OptLevel::O2, attrs: None };
+        let changed = run(osc.bodies[id.index()].as_mut().unwrap(), &cx);
+        assert!(!changed, "oscillating infinite pointer loop was removed");
+        forge_interp::check_refines(
+            &forge_interp::run_outcome(&before_osc, id, &[forge_interp::Val::i32(0)], 500),
+            &forge_interp::run_outcome(&osc, id, &[forge_interp::Val::i32(0)], 500),
+        ).unwrap();
+
+        let mut inner = parse_module(r#"
+func @inner(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(flag: i64):
+  base = stack_addr ss0
+  one = iconst.i32 1
+  store one, base
+  four = iconst.i64 4
+  jump block1(base)
+block1(p: i64):
+  v = load.i32 notrap p
+  brif v, block2, block4
+block2:
+  brif flag, block2, block3
+block3:
+  p1 = iadd p, four
+  jump block1(p1)
+block4:
+  z = iconst.i64 7
+  return z
+}
+"#).unwrap();
+        verify_module(&inner).unwrap();
+        let before_inner = inner.clone();
+        let id = inner.decls.func_by_name("inner").unwrap();
+        let cx = PassCtx { decls: &inner.decls, level: OptLevel::O2, attrs: None };
+        let changed = run(inner.bodies[id.index()].as_mut().unwrap(), &cx);
+        assert!(!changed, "outer pointer loop with infinite inner cycle was removed");
+        forge_interp::check_refines(
+            &forge_interp::run_outcome(&before_inner, id, &[forge_interp::Val::i64(1)], 500),
+            &forge_interp::run_outcome(&inner, id, &[forge_interp::Val::i64(1)], 500),
+        ).unwrap();
     }
 }

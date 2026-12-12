@@ -8,6 +8,8 @@
 //! LLVM for `--llvm`; `scripts/linux/docker-native.sh` builds one for real.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -133,8 +135,24 @@ fn cook_compiles_dependencies_and_the_real_build_only_the_workspace() {
     fs::copy(&recipe, build.join("recipe.json")).unwrap();
     let mut cook = vec!["docker", "cook", "--release", "--locked", "--recipe-path", "recipe.json"];
     cook.extend(Sandbox::backend());
-    let log = ok(&s.forge(&build, &cook, &[]));
+    let out = s.forge(&build, &cook, &[]);
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(compiled(&log, "tinydep"), "{log}");
+    if !out.status.success() {
+        let outputs = files(&build.join("target/release"));
+        assert!(
+            !outputs.iter().any(|d| d.starts_with("libtinydep-") && d.ends_with(".rlib")),
+            "cook failed despite leaving the dependency in the target directory: {outputs:?}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{log}");
+        assert!(
+            log.contains("the build left no outputs of the 1 dependencies in ./target/release")
+                && log.contains("the next build would compile them again")
+                && log.contains("FORGE_CARGO selects the cargo"),
+            "{log}"
+        );
+        return;
+    }
 
     // The stubs are gone, the manifests stay.
     assert!(!build.join("app/src").exists());
@@ -265,14 +283,79 @@ fn build_runs_docker_with_buildkit() {
 
     let fake = s.0.join("fake-docker");
     let log = s.0.join("docker-args");
-    fs::write(&fake, format!("#!/bin/sh\necho \"BUILDKIT=$DOCKER_BUILDKIT $*\" > {}\n", log.display())).unwrap();
-    let mut perms = fs::metadata(&fake).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    fs::set_permissions(&fake, perms).unwrap();
+    common::write_executable(&fake, &format!("#!/bin/sh\necho \"BUILDKIT=$DOCKER_BUILDKIT $*\" > {}\n", log.display()));
     ok(&s.forge(&project, &["docker", "build", "--", "--no-cache"], &[("FORGE_DOCKER", fake.to_str().unwrap())]));
     let args = fs::read_to_string(&log).unwrap();
     // A virtual workspace: the tag comes from the directory.
     assert_eq!(args.trim(), "BUILDKIT=1 build --file ./Dockerfile --tag project:latest --no-cache .");
+}
+
+#[test]
+fn symlinked_member_cooks_in_empty_dir_and_warnings_stay_accurate() {
+    let s = Sandbox::new("symlink");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+
+    for (tag, pattern) in [("literal", "crates/x"), ("glob", "crates/*")] {
+        let ws = s.0.join(format!("ws-{tag}"));
+        s.write(
+            &format!("ws-{tag}"),
+            &[
+                ("Cargo.toml", &format!("[workspace]\nmembers = [\"{pattern}\"]\nresolver = \"2\"\n")),
+                ("shared/x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+                ("shared/x/src/lib.rs", "pub fn x() -> u32 { 1 }\n"),
+            ],
+        );
+        fs::create_dir_all(ws.join("crates")).unwrap();
+        std::os::unix::fs::symlink(ws.join("shared/x"), ws.join("crates/x")).unwrap();
+
+        let recipe = s.0.join(format!("recipe-{tag}.json"));
+        ok(&s.forge(&ws, &["docker", "prepare", "--recipe-path", recipe.to_str().unwrap()], &[]));
+
+        // Cook in a genuinely empty directory without pre-creating any symlink.
+        let build = s.0.join(format!("build-{tag}"));
+        fs::create_dir_all(&build).unwrap();
+        fs::copy(&recipe, build.join("recipe.json")).unwrap();
+        ok(&s.forge(&build, &["docker", "cook", "--no-build", "--recipe-path", "recipe.json"], &[]));
+
+        let meta = Command::new(&cargo)
+            .args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"])
+            .arg(build.join("Cargo.toml"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&meta.stdout);
+        let stderr = String::from_utf8_lossy(&meta.stderr);
+        assert!(meta.status.success(), "{tag}: cargo metadata failed:\n{stdout}{stderr}");
+        assert!(stdout.contains("\"name\":\"x\""), "{tag}: {stdout}");
+    }
+
+    // Missing path dependency warns "does not exist"; escaping symlink warns "outside the workspace".
+    let outside = s.0.join("outside-pkg");
+    s.write(
+        "outside-pkg",
+        &[
+            ("Cargo.toml", "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("src/lib.rs", ""),
+        ],
+    );
+    let warn_ws = s.0.join("ws-warn");
+    s.write(
+        "ws-warn",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
+            (
+                "crates/ok/Cargo.toml",
+                "[package]\nname = \"ok\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nghost = { path = \"../ghost\" }\n",
+            ),
+            ("crates/ok/src/lib.rs", ""),
+        ],
+    );
+    std::os::unix::fs::symlink(&outside, warn_ws.join("crates/ext")).unwrap();
+
+    let warn_recipe = s.0.join("recipe-warn.json");
+    let out = s.forge(&warn_ws, &["docker", "prepare", "--recipe-path", warn_recipe.to_str().unwrap()], &[]);
+    let log = ok(&out);
+    assert!(log.contains("crates/ghost/Cargo.toml does not exist"), "{log}");
+    assert!(log.contains("crates/ext is outside the workspace"), "{log}");
 }
 
 /// The names of the files under `dir`, at any depth.

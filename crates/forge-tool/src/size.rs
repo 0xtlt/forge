@@ -13,7 +13,7 @@
 mod binfmt;
 mod demangle;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -44,8 +44,9 @@ pub struct Report {
 pub struct Entry {
     pub name: String,
     pub size: u64,
-    /// `code`, `data`... for sections; the number of functions for crates.
+    /// `code`, `data`... for sections; empty for crates.
     pub kind: String,
+    /// The number of functions for crates; zero for sections.
     pub count: u64,
 }
 
@@ -116,22 +117,30 @@ impl Report {
     }
 
     /// Keeps the functions (and crates) whose name contains `filter`.
-    pub fn filtered(mut self, filter: &str) -> Report {
-        self.functions.retain(|f| f.name.contains(filter) || f.krate.contains(filter));
-        self.crates.retain(|c| c.name.contains(filter) || self.functions.iter().any(|f| f.krate == c.name));
+    pub fn filtered(mut self, filter: &str, baseline: Option<&Report>) -> Report {
+        let known = baseline.and_then(Report::listed_functions);
+        self.functions.retain(|f| (f.name.contains(filter) || f.krate.contains(filter)) && known.as_ref().is_none_or(|names| names.contains(f.name.as_str())));
         let sizes: HashMap<&str, (u64, u64)> = self.functions.iter().fold(HashMap::new(), |mut m, f| {
             let e = m.entry(f.krate.as_str()).or_default();
             e.0 = e.0.saturating_add(f.size);
             e.1 = e.1.saturating_add(f.count);
             m
         });
-        for c in &mut self.crates {
-            let (size, count) = sizes.get(c.name.as_str()).copied().unwrap_or_default();
+        self.crates.retain_mut(|c| {
+            // Even a truncated function list comes with complete crate totals.
+            if c.name.contains(filter) {
+                return true;
+            }
+            let Some(&(size, count)) = sizes.get(c.name.as_str()) else { return false };
             c.size = size;
             c.count = count;
-        }
-        self.crates.retain(|c| c.size > 0);
+            c.size > 0
+        });
         self
+    }
+
+    fn listed_functions(&self) -> Option<HashSet<&str>> {
+        self.functions_total.map(|_| self.functions.iter().map(|f| f.name.as_str()).collect())
     }
 
     /// Everything, every function included: what `--save-baseline` writes,
@@ -247,7 +256,7 @@ fn deltas<'a>(old: impl Iterator<Item = (&'a str, u64)>, new: impl Iterator<Item
 pub fn diff(old: &Report, new: &Report) -> Diff {
     // A baseline cut to its largest functions: only those are compared (any
     // other would look new).
-    let known: Option<std::collections::HashSet<&str>> = old.functions_total.map(|_| old.functions.iter().map(|f| f.name.as_str()).collect());
+    let known = old.listed_functions();
     let new_functions = new.functions.iter().filter(|f| known.as_ref().is_none_or(|k| k.contains(f.name.as_str())));
     Diff {
         file_size: Delta { name: "file".into(), old: old.file_size, new: new.file_size },
@@ -282,7 +291,11 @@ pub fn human(n: u64) -> String {
     }
     let mut v = n as f64 / 1024.0;
     let mut u = 0;
-    while v >= 1024.0 && u + 1 < UNITS.len() {
+    // The unit is picked before the value is rounded to the one decimal
+    // printed, so a size just under a unit boundary would show the next
+    // unit's "1024.0" (1048575 bytes read "1024.0 KiB"). Step up whenever
+    // that is what the rounded text would be.
+    while u + 1 < UNITS.len() && (v >= 1024.0 || format!("{v:.1}") == "1024.0") {
         v /= 1024.0;
         u += 1;
     }
@@ -432,6 +445,7 @@ pub fn render_diff(old: &Report, new: &Report, d: &Diff, view: &View) -> String 
 
 #[derive(Debug, Default, PartialEq)]
 struct Opts {
+    toolchain: Option<String>,
     path: Option<String>,
     release: bool,
     bin: Option<String>,
@@ -447,8 +461,8 @@ struct Opts {
     cargo: Vec<String>,
 }
 
-fn parse_opts(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { top: 20, ..Opts::default() };
+fn parse_opts_with(toolchain: Option<&str>, args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { toolchain: toolchain.map(str::to_string), top: 20, ..Opts::default() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| -> Result<String, String> {
@@ -458,13 +472,16 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
         };
         let key = a.split_once('=').map_or(a.as_str(), |(k, _)| k);
+        if a.contains("=") && matches!(key, "--release" | "-r" | "--crates" | "--sections" | "--json") {
+            return Err(format!("{key} does not take a value"));
+        }
         match key {
             "--release" | "-r" => o.release = true,
             "--bin" => o.bin = Some(value("--bin")?),
             "--target" => o.target = Some(value("--target")?),
             "--crates" => o.crates = true,
             "--sections" => o.sections = true,
-            "-n" | "--top" => o.top = value("-n")?.parse().map_err(|_| "-n needs a number".to_string())?,
+            "-n" | "--top" => o.top = value(key)?.parse().map_err(|_| format!("{key} needs a number"))?,
             "--filter" => o.filter = Some(value("--filter")?),
             "--diff" => o.diff = Some(value("--diff")?),
             "--save-baseline" => o.save_baseline = Some(value("--save-baseline")?),
@@ -475,11 +492,25 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--all-features" | "--no-default-features" | "--locked" | "--offline" | "--frozen" => o.cargo.push(a.clone()),
             _ if a.starts_with('-') => return Err(format!("unknown option {a}")),
+            _ if o.toolchain.is_none()
+                && o.path.is_none()
+                && o.cargo.is_empty()
+                && a.len() > 1
+                && a.starts_with('+')
+                && !Path::new(a).exists() =>
+            {
+                o.toolchain = Some(a.clone());
+            }
             _ if o.path.is_none() => o.path = Some(a.clone()),
             _ => return Err(format!("unexpected argument {a}")),
         }
     }
     Ok(o)
+}
+
+#[cfg(test)]
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    parse_opts_with(None, args)
 }
 
 /// A report of the binary at `path`.
@@ -520,9 +551,14 @@ fn built_executables(messages: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Builds the project with `forge build` and returns its executable.
-fn build(o: &Opts) -> Result<PathBuf, i32> {
-    let mut args = vec!["build".to_string(), "--message-format=json-render-diagnostics".to_string()];
+/// Arguments passed to `forge build` for `o`.
+fn build_args(o: &Opts) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(tc) = &o.toolchain {
+        args.push(tc.clone());
+    }
+    args.push("build".into());
+    args.push("--message-format=json-render-diagnostics".into());
     if o.release {
         args.push("--release".into());
     }
@@ -533,7 +569,12 @@ fn build(o: &Opts) -> Result<PathBuf, i32> {
         args.push(format!("--target={t}"));
     }
     args.extend(o.cargo.iter().cloned());
-    let parsed = crate::front::parse_cargo_args(&args);
+    args
+}
+
+/// Builds the project with `forge build` and returns its executable.
+fn build(o: &Opts) -> Result<PathBuf, i32> {
+    let parsed = crate::front::parse_cargo_args(&build_args(o));
     let run = crate::front::run_cargo(&parsed, crate::front::Kind::Codegen, true);
     if run.code != 0 {
         return Err(run.code);
@@ -559,8 +600,12 @@ fn build(o: &Opts) -> Result<PathBuf, i32> {
 }
 
 pub fn cmd(args: &[String]) -> i32 {
+    cmd_with_toolchain(None, args)
+}
+
+pub fn cmd_with_toolchain(toolchain: Option<&str>, args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!(
+        println!(
             "usage: forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections]\n\
              \x20                 [-n TOP] [--filter SUBSTR] [--diff BASELINE_OR_BIN] [--save-baseline FILE] [--json]\n\n\
              Without PATH, builds the project's binary with `forge build` and measures it.\n\
@@ -575,7 +620,7 @@ pub fn cmd(args: &[String]) -> i32 {
         );
         return 0;
     }
-    let o = match parse_opts(args) {
+    let o = match parse_opts_with(toolchain, args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("forge size: {e} (see forge size --help)");
@@ -615,14 +660,14 @@ pub fn cmd(args: &[String]) -> i32 {
             eprintln!("forge size: baseline saved to {file}");
         }
     }
-    let filter = |r: Report| match &o.filter {
-        Some(f) => r.filtered(f),
+    let filter = |r: Report, baseline: Option<&Report>| match &o.filter {
+        Some(f) => r.filtered(f, baseline),
         None => r,
     };
     let view = View { sections: o.sections || !o.crates, crates: o.crates, functions: !o.crates && !o.sections, top: o.top };
-    let report = filter(report);
+    let report = filter(report, old.as_ref());
     if let Some(old) = old {
-        let old = filter(old);
+        let old = filter(old, None);
         if let Some(n) = old.functions_total {
             eprintln!(
                 "forge size: the baseline lists {} of its {n} functions (saved with --json -n): only those are compared (save one with --save-baseline)",

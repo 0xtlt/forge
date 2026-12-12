@@ -6,11 +6,17 @@ param(
     [ValidateSet('Smoke', 'Rust', 'Unwind', 'All')][string]$Suite = 'Smoke',
     [Parameter(Mandatory, ParameterSetName='program')][string[]]$Programs,
     [Parameter(ParameterSetName='program')][ValidateSet('abort', 'unwind')][string]$Panic = 'abort',
-    [int[]]$OptLevels = @(0, 3)
+    [int[]]$OptLevels = @(0, 3),
+    # Defaults to the host of the rustc on PATH: x86_64-pc-windows-gnu or x86_64-pc-windows-msvc.
+    [ValidateSet('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')][string]$Target
 )
 $ErrorActionPreference = 'Stop'
 $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 $env:RUST_BACKTRACE = '0'
+if (!$Target) {
+    $Target = (& rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value
+    if ($Target -notin @('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')) { throw "Pass -Target: rustc's host is $Target" }
+}
 $dll = (Resolve-Path $Backend).Path
 $dir = New-Item -ItemType Directory -Force "target\win64-parity-$([guid]::NewGuid())"
 
@@ -18,7 +24,7 @@ function Compare-Program([string]$source, [string]$strategy) {
     $name = [IO.Path]::GetFileNameWithoutExtension($source)
     $expected = switch ($name) {
         'harness' { 101 }           # Intentionally failing libtest cases.
-        'double_panic' { -1073740791 } # Windows fail-fast in the panic runtime.
+        { $_ -in @('double_panic', 'extern_c_abort', 'extern_c_abort_bare') } { -1073740791 } # Windows fail-fast in the panic runtime.
         default { 0 }
     }
     foreach ($opt in $OptLevels) {
@@ -26,7 +32,7 @@ function Compare-Program([string]$source, [string]$strategy) {
         $errors = @{}
         foreach ($compiler in @('llvm', 'forge')) {
             $exe = Join-Path $dir "$name.O$opt.$compiler.exe"
-            $options = @('--edition=2021', '--target', 'x86_64-pc-windows-gnu', "-Cpanic=$strategy", "-Copt-level=$opt")
+            $options = @('--edition=2021', '--target', $Target, "-Cpanic=$strategy", "-Copt-level=$opt")
             if ($opt -eq 3) { $options += "-Cstrip=debuginfo" }
             if ($compiler -eq 'forge') { $options += "-Zcodegen-backend=$dll" }
             $runArgs = ''

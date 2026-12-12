@@ -110,6 +110,13 @@ pub enum RelocTarget {
     WasmType(u32),
     /// WebAssembly object-local unsigned 64x64->high64 multiply helper.
     WasmUmulhi64,
+    /// WebAssembly `__tls_base` global: the address of the running
+    /// thread's block of thread-local data.
+    WasmTlsBase,
+    /// WebAssembly `__cpp_exception` tag: the exceptions of the Itanium
+    /// C++ ABI, which Rust panics are (one `i32`, the address of the
+    /// `_Unwind_Exception`).
+    WasmCppException,
 }
 
 /// Relocation kinds. Names follow the instruction field being patched, not a
@@ -179,6 +186,15 @@ pub enum RelocKind {
     WasmGlobalIndexLeb,
     /// WebAssembly `R_WASM_TABLE_NUMBER_LEB` (5-byte padded ULEB128).
     WasmTableNumberLeb,
+    /// x86-64 ELF local-exec TLS: absolute thread-pointer offset (`lea r, [r + sym@TPOFF]`).
+    X86TpOff32,
+    /// x86-64 ELF initial-exec TLS: RIP-relative GOT entry of the offset (`add r, [rip + sym@GOTTPOFF]`).
+    X86GotTpOff32,
+    /// WebAssembly `R_WASM_MEMORY_ADDR_TLS_SLEB` (5-byte padded SLEB128,
+    /// with addend): the offset of a thread-local from `__tls_base`.
+    WasmMemoryAddrTlsSleb,
+    /// WebAssembly `R_WASM_TAG_INDEX_LEB` (5-byte padded ULEB128).
+    WasmTagIndexLeb,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -190,15 +206,28 @@ pub struct Reloc {
     pub addend: i64,
 }
 
-/// Unwind information for one function.
+/// Per-function unwind information and object-writer metadata.
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum UnwindInfo {
     #[default]
     None,
     /// Mach-O compact unwind encoding (`__LD,__compact_unwind`).
     CompactUnwind(u32),
-    /// Win64 UNWIND_INFO followed in the object by optional handler data.
-    WindowsX64 { record: Vec<u8>, code_len: u32 },
+    /// Compact unwind encoding for a shrink-wrapped function whose prologue
+    /// starts at `prologue_offset` bytes from function entry (all instructions
+    /// in `[0, prologue_offset)` execute with no frame).
+    CompactUnwindAt { encoding: u32, prologue_offset: u32 },
+    /// Raw DWARF CFI instructions for a function whose frame cannot be
+    /// represented in Mach-O compact unwind (for example, an off-Windows
+    /// Win64 function saving `rsi`, `rdi`, `xmm6..15`, or more than 5 GPRs).
+    DwarfCfi(Vec<u8>),
+    /// Win64 UNWIND_INFO followed in the object by optional handler data,
+    /// for the code before `code_len`. `ranges` is the code after it that
+    /// unwinds with a record of its own (MSVC EH funclets: each starts with
+    /// its own prologue), in increasing order. `cxx` makes
+    /// `__CxxFrameHandler3` the handler of the function and of its ranges
+    /// with `handler` set.
+    WindowsX64 { record: Vec<u8>, code_len: u32, ranges: Vec<Win64Range>, cxx: Option<Box<CxxFuncInfo>> },
     /// Windows ARM64 frame encoding and byte offsets of return/tail-call
     /// epilogues in the final code. Each restores the same set of registers.
     WindowsArm64 { frame: u32, varargs_home: bool, reset_sp: bool, epilogues: Box<[u32]> },
@@ -207,13 +236,97 @@ pub enum UnwindInfo {
         indirect_sigs: Vec<forge_ir::Signature>,
         uses_stack_pointer: bool,
         uses_indirect_table: bool,
-        uses_simd: bool,
+        /// The optional WebAssembly features the function's code uses, as
+        /// [`forge_ir::WasmFeatures::bits`]: the object writer declares
+        /// the union over its functions in the `target_features` section.
+        features_used: u8,
     },
 }
 
+impl UnwindInfo {
+    /// Returns `(encoding, prologue_offset)` for compact-unwind records.
+    #[inline]
+    pub fn compact_unwind(&self) -> Option<(u32, u32)> {
+        match *self {
+            UnwindInfo::CompactUnwind(enc) => Some((enc, 0)),
+            UnwindInfo::CompactUnwindAt { encoding, prologue_offset } => Some((encoding, prologue_offset)),
+            _ => None,
+        }
+    }
+}
+
+/// Code of a Win64 function that has an unwind record of its own: one
+/// `.pdata` entry from `start` to `end` (byte offsets in the function's code).
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Win64Range {
+    pub start: u32,
+    pub end: u32,
+    /// UNWIND_INFO of the range.
+    pub record: Vec<u8>,
+    /// The range is a catch funclet: it gets the function's C++ EH handler
+    /// (cleanup funclets get none, as with MSVC and LLVM).
+    pub handler: bool,
+}
+
+/// The `__CxxFrameHandler3` tables of an x64 function (the `FuncInfo` of
+/// MSVC C++ EH). Code positions are byte offsets in the function's code;
+/// state -1 is outside every state.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct CxxFuncInfo {
+    /// One entry per state.
+    pub unwind_map: Vec<CxxUnwindEntry>,
+    /// Try blocks in LLVM's x64 order: a try block nested in another one's
+    /// try range comes before it, one nested in its handlers after it.
+    pub try_blocks: Vec<CxxTryBlock>,
+    /// `(code offset, state)` by increasing offset: the state of the code up
+    /// to the next entry. As in LLVM on x64, a state change after a call
+    /// takes effect at the call's end + 1.
+    pub ip_to_state: Vec<(u32, i32)>,
+    /// Offset of the frame's UnwindHelp slot from the establisher frame.
+    pub unwind_help: i32,
+}
+
+/// Leaving a state: the state to continue in (lower than the state left)
+/// and the cleanup funclet to run, if any.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CxxUnwindEntry {
+    pub to_state: i32,
+    pub action: Option<u32>,
+}
+
+/// Code in states `try_low..=try_high` is caught by `handlers`, in order;
+/// the handlers run in states `try_high + 1..=catch_high`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CxxTryBlock {
+    pub try_low: i32,
+    pub try_high: i32,
+    pub catch_high: i32,
+    pub handlers: Vec<CxxHandler>,
+}
+
+/// One catch clause (`HandlerType`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CxxHandler {
+    /// `HT_*` flags: 0x8 catches by reference, 0x40 is `catch (...)`.
+    pub adjectives: u32,
+    /// The `TypeDescriptor` caught; `None` for `catch (...)`.
+    pub type_descriptor: Option<DataId>,
+    /// Where the runtime stores the caught object, from the establisher
+    /// frame; 0 for none.
+    pub catch_obj: i32,
+    /// Offset of the catch funclet: the start of a range with `handler`.
+    pub handler: u32,
+    /// Offset of the parent's establisher frame from the funclet's.
+    pub frame: u32,
+}
+
 /// A literal shared by all loads of its low bits, at their widest width.
+/// `bits` holds bytes `0..16`, `hi` bytes `16..32` and `upper` bytes `32..64`
+/// (zero for a literal of 32 bytes or fewer).
 pub struct Literal {
     pub bits: u128,
+    pub hi: u128,
+    pub upper: [u128; 2],
     pub size: u32,
     pub offset: u32,
 }
@@ -223,10 +336,19 @@ pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) ->
     let align = pool.iter().map(|c| c.size).max().unwrap_or(4);
     code.resize(code.len().next_multiple_of(align as usize), padding);
     // Widest first keeps every narrower entry naturally aligned.
-    for size in [16, 8, 4] {
+    for size in [64, 32, 16, 8, 4] {
         for c in pool.iter_mut().filter(|c| c.size == size) {
             c.offset = code.len() as u32;
-            code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
+            if size >= 32 {
+                code.extend_from_slice(&c.bits.to_le_bytes());
+                code.extend_from_slice(&c.hi.to_le_bytes());
+                if size == 64 {
+                    code.extend_from_slice(&c.upper[0].to_le_bytes());
+                    code.extend_from_slice(&c.upper[1].to_le_bytes());
+                }
+            } else {
+                code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
+            }
         }
     }
     align
@@ -234,13 +356,25 @@ pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) ->
 
 /// Reuse a literal loaded at multiple widths, retaining its widest load.
 pub fn intern_literal(pool: &mut Vec<Literal>, bits: u128, size: u32) -> u32 {
-    let index = match pool.iter().position(|c| c.bits == bits) {
+    intern_literal256(pool, bits, 0, size)
+}
+
+/// Intern a literal up to 32 bytes wide (`lo` in bytes `0..16`, `hi` in bytes `16..32`).
+pub fn intern_literal256(pool: &mut Vec<Literal>, lo: u128, hi: u128, size: u32) -> u32 {
+    intern_literal512(pool, [lo, hi, 0, 0], size)
+}
+
+/// Intern a literal up to 64 bytes wide: `words[i]` holds bytes
+/// `16 * i..16 * i + 16`. A full-width entry is 64-byte aligned.
+pub fn intern_literal512(pool: &mut Vec<Literal>, words: [u128; 4], size: u32) -> u32 {
+    let [lo, hi, upper @ ..] = words;
+    let index = match pool.iter().position(|c| c.bits == lo && c.hi == hi && c.upper == upper) {
         Some(i) => {
             pool[i].size = pool[i].size.max(size);
             i
         }
         None => {
-            pool.push(Literal { bits, size, offset: 0 });
+            pool.push(Literal { bits: lo, hi, upper, size, offset: 0 });
             pool.len() - 1
         }
     };
@@ -266,6 +400,10 @@ pub struct CompiledFunction {
     /// Line-table rows: `(code offset, packed source location)` by
     /// increasing offset; empty without debug info.
     pub lines: Vec<(u32, u64)>,
+    /// Place this function in the cold text section (`__TEXT,__text_cold` on Mach-O,
+    /// `.text.unlikely` on ELF, `.text$cold` on COFF).
+    #[serde(default)]
+    pub cold: bool,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.
@@ -458,4 +596,103 @@ pub trait TargetIsa: Send + Sync {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError>;
+}
+
+#[cfg(test)]
+mod literal256_tests {
+    use super::*;
+
+    #[test]
+    fn literal256_intern_and_append_aligns_to_32_bytes() {
+        let mut pool = Vec::new();
+        let i0 = intern_literal(&mut pool, 0x1122_3344, 4);
+        let i1 = intern_literal256(&mut pool, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20, 32);
+        let i2 = intern_literal(&mut pool, 0xaabb_ccdd_eeff_0011, 16);
+        // Re-interning the same 32-byte literal reuses the entry.
+        assert_eq!(
+            intern_literal256(&mut pool, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20, 32),
+            i1
+        );
+        // Same low 128 bits with different high 128 bits does not collide.
+        let i3 = intern_literal(&mut pool, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 16);
+        assert_ne!(i3, i1);
+
+        let mut code = vec![0x90; 13];
+        let align = append_literals(&mut code, &mut pool, 0xCC);
+        assert_eq!(align, 32);
+        assert_eq!(pool[i1 as usize].offset, 32);
+        assert_eq!(pool[i2 as usize].offset, 64);
+        assert_eq!(pool[i3 as usize].offset, 80);
+        assert_eq!(pool[i0 as usize].offset, 96);
+        assert_eq!(&code[32..48], &0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128.to_le_bytes());
+        assert_eq!(&code[48..64], &0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20u128.to_le_bytes());
+    }
+
+    #[test]
+    fn literal512_intern_and_append_aligns_to_64_bytes() {
+        let words = [
+            0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+            0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20,
+            0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30,
+            0x3132_3334_3536_3738_393a_3b3c_3d3e_3f40,
+        ];
+        let mut pool = Vec::new();
+        let i0 = intern_literal(&mut pool, 0x1122_3344, 4);
+        let i1 = intern_literal512(&mut pool, words, 64);
+        let i2 = intern_literal256(&mut pool, words[0], words[1], 32);
+        let i3 = intern_literal(&mut pool, words[0], 16);
+        // The same 64 bytes reuse their entry.
+        assert_eq!(intern_literal512(&mut pool, words, 64), i1);
+        // The same low words with other upper words are other literals.
+        assert!(i1 != i2 && i2 != i3 && i1 != i3);
+        let mut other = words;
+        other[3] ^= 1;
+        let i4 = intern_literal512(&mut pool, other, 64);
+        assert_ne!(i4, i1);
+        // A narrower literal has no upper words, whichever way it is interned.
+        assert_eq!(intern_literal512(&mut pool, [words[0], words[1], 0, 0], 32), i2);
+        assert_eq!(intern_literal512(&mut pool, [words[0], 0, 0, 0], 16), i3);
+        assert_eq!(pool.len(), 5);
+
+        let mut code = vec![0x90; 13];
+        let align = append_literals(&mut code, &mut pool, 0xCC);
+        assert_eq!(align, 64);
+        assert!(code[13..64].iter().all(|&b| b == 0xCC));
+        // Widest first: each entry is aligned to its own size.
+        assert_eq!(pool[i1 as usize].offset, 64);
+        assert_eq!(pool[i4 as usize].offset, 128);
+        assert_eq!(pool[i2 as usize].offset, 192);
+        assert_eq!(pool[i3 as usize].offset, 224);
+        assert_eq!(pool[i0 as usize].offset, 240);
+        assert_eq!(code.len(), 244);
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(&code[64 + 16 * i..80 + 16 * i], &word.to_le_bytes());
+        }
+        assert_eq!(&code[176..192], &other[3].to_le_bytes());
+        assert_eq!(&code[192..208], &words[0].to_le_bytes());
+        assert_eq!(&code[208..224], &words[1].to_le_bytes());
+        assert_eq!(&code[224..240], &words[0].to_le_bytes());
+        assert_eq!(&code[240..244], &0x1122_3344u32.to_le_bytes());
+    }
+
+    /// A pool without a 64-byte entry is laid out as it was before the
+    /// pool could hold one.
+    #[test]
+    fn literal_pools_without_wide_entries_are_unchanged() {
+        let mut pool = Vec::new();
+        let a = intern_literal(&mut pool, 0xdead_beef, 4);
+        let b = intern_literal(&mut pool, 0x0123_4567_89ab_cdef, 8);
+        let c = intern_literal(&mut pool, 0xdead_beef, 8);
+        assert_eq!(a, c, "one entry, at its widest load");
+        let mut code = vec![0x90; 5];
+        assert_eq!(append_literals(&mut code, &mut pool, 0xCC), 8);
+        assert_eq!((pool[a as usize].offset, pool[b as usize].offset), (8, 16));
+        assert_eq!(code.len(), 24);
+        assert!(pool.iter().all(|l| l.hi == 0 && l.upper == [0; 2]));
+
+        let mut empty: Vec<Literal> = Vec::new();
+        let mut code = vec![0x90; 5];
+        assert_eq!(append_literals(&mut code, &mut empty, 0xCC), 4);
+        assert_eq!(code.len(), 8);
+    }
 }

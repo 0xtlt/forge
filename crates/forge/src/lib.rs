@@ -8,9 +8,28 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use forge_codegen as codegen;
-pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, Triple};
+pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
+pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
+pub use forge_wasm::features as wasm_features;
+
+/// Profile-guided optimization mode for a module compilation.
+#[derive(Clone, Debug, Default)]
+pub enum PgoMode {
+    #[default]
+    Off,
+    /// Instrument the module with MST edge counters and emit a self-contained
+    /// `.fprof` exit flush routine writing per-module profiles into the
+    /// `output_path` directory (overridable at runtime via `FORGE_PGO_GEN_OUT`).
+    Gen {
+        output_path: String,
+        atomic: bool,
+    },
+    /// Apply a pre-loaded merged `.fprof` profile to guide optimization and
+    /// function/block layout.
+    Use(std::sync::Arc<ir::pgo::PgoProfile>),
+}
 
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
@@ -40,6 +59,20 @@ pub struct CompileOptions {
     pub private_statics: Vec<String>,
     /// How freely shared bodies are copied (see [`InlinePolicy`]).
     pub inline_policy: InlinePolicy,
+    /// ELF thread-local models the output allows (the default, general dynamic, is always valid).
+    pub tls: TlsOptions,
+    /// Static relocation model (`-Crelocation-model=static`): relocated
+    /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
+    pub static_reloc: bool,
+    /// `-Zno-unique-section-names`: on ELF, per-function and per-object
+    /// sections are named `.text`, `.rodata`, ... instead of `.text.<name>`.
+    pub no_unique_section_names: bool,
+    /// Identical code folding (`-Z merge-functions`, on unless rustc's
+    /// MergeFunctions option is `disabled`): functions with the same machine
+    /// code share one body, and identical anonymous constants one copy.
+    pub fold_identical: bool,
+    /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
+    pub pgo: PgoMode,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -69,6 +102,11 @@ impl Default for CompileOptions {
             private_statics: Vec::new(),
             inline_policy: InlinePolicy::Default,
             system_alloc: None,
+            tls: TlsOptions::default(),
+            static_reloc: false,
+            no_unique_section_names: false,
+            fold_identical: true,
+            pgo: PgoMode::Off,
         }
     }
 }
@@ -91,6 +129,11 @@ impl From<CodegenError> for Error {
 
 /// Looks up the instruction-set backend for `triple`.
 pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
+    lookup_isa_with_tls(triple, TlsOptions::default())
+}
+
+/// [`lookup_isa`] for an output whose thread-locals may use the models `tls` allows.
+pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
     // One arm per supported (architecture, OS) pair: a target without its
@@ -98,7 +141,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     // another platform's conventions.
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa(t)),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_tls(t, tls)),
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
@@ -117,7 +160,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
             }
         }
         _ => Err(Error(format!(
-            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-apple-darwin, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl, wasm32-unknown-unknown, wasm32-wasip1)"
+            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-apple-darwin, x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl, wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2)"
         ))),
     }
 }
@@ -181,7 +224,7 @@ pub fn compile_module_hooked(
     opts: &CompileOptions,
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
-    let isa = lookup_isa(&opts.triple)?;
+    let isa = lookup_isa_with_tls(&opts.triple, opts.tls)?;
     // `FORGE_TIME=1`: the wall time of each phase, to stderr.
     let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
     let mut clock = std::time::Instant::now();
@@ -195,6 +238,47 @@ pub fn compile_module_hooked(
     };
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
+    }
+    let pgo_target = match isa.triple().format {
+        codegen::BinaryFormat::MachO => Some(forge_opt::pgo::PgoTarget::MachO),
+        codegen::BinaryFormat::Elf => Some(forge_opt::pgo::PgoTarget::Elf),
+        codegen::BinaryFormat::Coff => Some(forge_opt::pgo::PgoTarget::Coff),
+        codegen::BinaryFormat::Wasm => None,
+    };
+    let pre_opt_pgo = after_inline.is_none() && !matches!(opts.pgo, PgoMode::Off);
+    let mut pgo_apply_stats = None;
+    if pre_opt_pgo {
+        if module.decls.whole_program
+            && opts.opt_level != OptLevel::O0
+            && std::env::var_os("FORGE_OPT_DEAD_FUNCTIONS").is_none()
+        {
+            forge_opt::inline::remove_dead_functions(&mut module);
+        }
+        if module.decls.unwind {
+            for body in module.bodies.iter_mut().flatten() {
+                ir::unwind::split_unwind_edges(body);
+            }
+        }
+        match &opts.pgo {
+            PgoMode::Off => {}
+            PgoMode::Gen { output_path, atomic } => {
+                if let Some(target) = pgo_target {
+                    let pgo_stats = forge_opt::pgo::instrument_module(&mut module, target, output_path, *atomic);
+                    if opts.verify {
+                        ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
+                    }
+                    if time {
+                        eprintln!(
+                            "[forge] pgo-gen: instrumented {} fns ({} counters) -> {output_path}",
+                            pgo_stats.instrumented_funcs, pgo_stats.total_counters
+                        );
+                    }
+                }
+            }
+            PgoMode::Use(profile) => {
+                pgo_apply_stats = Some(forge_opt::pgo::apply_profile(&mut module, profile));
+            }
+        }
     }
     let started = phase_start();
     forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
@@ -222,11 +306,68 @@ pub fn compile_module_hooked(
         }
         forge_opt::inline::remove_dead_functions(&mut module);
     }
+    let pgo_layout = match &opts.pgo {
+        PgoMode::Off => None,
+        PgoMode::Gen { output_path, atomic } => {
+            if !pre_opt_pgo
+                && let Some(target) = pgo_target
+            {
+                let pgo_stats = forge_opt::pgo::instrument_module(&mut module, target, output_path, *atomic);
+                if opts.verify {
+                    ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
+                }
+                if time {
+                    eprintln!(
+                        "[forge] pgo-gen: instrumented {} fns ({} counters) -> {output_path}",
+                        pgo_stats.instrumented_funcs, pgo_stats.total_counters
+                    );
+                }
+            }
+            None
+        }
+        PgoMode::Use(profile) => {
+            let pgo_stats = if let Some(stats) = pgo_apply_stats {
+                stats
+            } else {
+                let stats = forge_opt::pgo::apply_profile(&mut module, profile);
+                if opts.opt_level >= OptLevel::O2 {
+                    let decls = &module.decls;
+                    for body in module.bodies.iter_mut().flatten() {
+                        if forge_opt::pgo::has_hot_pgo(body) {
+                            let peeled = forge_opt::pgo::peel_hot_switches_func(body);
+                            forge_opt::layout::layout(body, Some(decls));
+                            if peeled {
+                                forge_opt::compact::compact(body);
+                            }
+                        }
+                    }
+                    if !module.decls.ptr_32 {
+                        forge_opt::pgo_split::run(&mut module);
+                    }
+                }
+                stats
+            };
+            let layout = forge_opt::pgo::compute_c3_layout(&module);
+            if time {
+                eprintln!(
+                    "[forge] pgo: matched {}/{} fns ({} hot, {} cold, {} mismatched)",
+                    pgo_stats.matched, pgo_stats.total, pgo_stats.hot, pgo_stats.cold, pgo_stats.mismatched
+                );
+            }
+            Some(layout)
+        }
+    };
     lap("prepare");
     let started = phase_start();
-    let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
+    let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref())?;
     lap("codegen");
-    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };
+    let object_opts = forge_object::ObjectOptions {
+        unwind_info: true,
+        fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical,
+        static_reloc: opts.static_reloc,
+        no_unique_section_names: opts.no_unique_section_names,
+        function_sections: opts.function_sections,
+    };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
     add_phase_time(&CODEGEN_NANOS, started);
@@ -280,7 +421,9 @@ pub fn compile_module_deferred_with_marker(
     }
     let mut marker = Err("deferred module was not written".to_owned());
     let started = phase_start();
-    forge_opt::optimize_module_early(&mut module, opts.opt_level, &mut |m| marker = after_inline(m));
+    module.decls.x86_64 = opts.triple.starts_with("x86_64-");
+    module.decls.msvc_eh = opts.triple.ends_with("-windows-msvc");
+    forge_opt::optimize_module_early_with_policy(&mut module, opts.opt_level, opts.inline_policy, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
 }
@@ -295,8 +438,8 @@ pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Op
     let archive = ArchiveFile::parse(&file).ok()?;
     archive.symbols().ok()??.flatten().find_map(|symbol| {
         let name = std::str::from_utf8(symbol.name()).ok()?;
-        // Mach-O decorates the marker with a leading underscore. AMD64 COFF
-        // records its IR spelling directly in the archive index.
+        // Mach-O decorates the marker with a leading underscore. ELF and
+        // AMD64 COFF record its IR spelling directly in the archive index.
         let name = [name, name.strip_prefix('_')?].into_iter().find(|s| s.starts_with(DEFERRED_SYMBOL_PREFIX))?;
         let matches_crate = crate_marker.is_none_or(|marker| {
             name == marker || name.strip_prefix(marker).and_then(|s| s.strip_prefix('_'))
@@ -312,8 +455,18 @@ pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> 
     stub.decls.ptr_32 = isa.pointer_bytes() == 4;
     let id = stub.decls.declare_data(marker, ir::Linkage::Export, ir::DataKind::ReadOnly);
     stub.decls.define_data(id, 1, vec![0], Vec::new());
-    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false };
+    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() };
     forge_object::write_object(isa.triple(), &stub.decls, &[], &object_opts).map_err(|e| Error(e.to_string()))
+}
+
+/// Is `x << shift`, for an `x` of `bits` bits, a multiple of `align` (a
+/// power of two) whenever it is not zero? Forge IR shifts by the amount
+/// masked to the operand's width (`shift & (bits - 1)`), as the machines
+/// do: an `i32` shifted by 32 is not shifted at all, so the amount must be
+/// masked by the width of the value, not always by 63.
+fn shift_meets_align(bits: u32, shift: u64, align: u64) -> bool {
+    debug_assert!(bits.is_power_of_two() && align.is_power_of_two());
+    (shift & u64::from(bits - 1)) >= u64::from(align.trailing_zeros())
 }
 
 /// See [`CompileOptions::system_alloc`].
@@ -367,7 +520,7 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
                 // divisible by its alignment therefore meets glibc's size test.
                 match body.value_inst_data(size) {
                     Some(&InstData::Binary { op: ir::BinaryOp::Ishl, args: [_, bits] }) =>
-                        cst(bits).is_some_and(|b| (b & 63) >= u64::from(al.trailing_zeros())),
+                        cst(bits).is_some_and(|b| shift_meets_align(body.value_type(size).bits(), b, al)),
                     Some(&InstData::Binary { op: ir::BinaryOp::Imul | ir::BinaryOp::Band, args }) =>
                         args.into_iter().any(|v| cst(v).is_some_and(|k| k.is_multiple_of(al))),
                     _ => false,
@@ -409,7 +562,7 @@ pub fn optimize_module(module: &mut ir::Module, level: OptLevel) {
 
 /// Writes the object file for already compiled functions.
 pub fn codegen_object(isa: &dyn TargetIsa, module: &ir::Module, funcs: &[(ir::FuncId, CompiledFunction)]) -> Vec<u8> {
-    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true, fold_identical: false })
+    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() })
         .expect("object writing failed")
 }
 
@@ -426,7 +579,22 @@ pub fn compile_functions(
     module: &ir::Module,
     threads: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    let work: Vec<(ir::FuncId, &ir::Function)> = module.defined_funcs().collect();
+    compile_functions_with_layout(isa, module, threads, None)
+}
+
+/// Compiles every defined function of `module`, emitting them in `layout.order`
+/// and marking cold functions with `CompiledFunction::cold = true` when `layout`
+/// is supplied.
+fn compile_functions_with_layout(
+    isa: &dyn TargetIsa,
+    module: &ir::Module,
+    threads: usize,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    let work: Vec<(ir::FuncId, &ir::Function)> = match layout {
+        Some(l) => l.order.iter().filter_map(|&id| module.body(id).map(|f| (id, f))).collect(),
+        None => module.defined_funcs().collect(),
+    };
     let sizes: Vec<usize> = work.iter().map(|(_, f)| f.num_live_insts()).collect();
     let total: usize = sizes.iter().sum();
     // 0: what the process was given (see `ir::threads`), which can grow
@@ -437,9 +605,13 @@ pub fn compile_functions(
     let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
     let decls = &module.decls;
     let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
-    let cache = isa.cache_features().and_then(|features| {
-        ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
-    });
+    let cache = if layout.is_some() {
+        None
+    } else {
+        isa.cache_features().and_then(|features| {
+            ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
+        })
+    };
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
         let (id, f) = work[k];
         let key = cache.as_ref().and_then(|c| c.key(f, decls));
@@ -447,7 +619,8 @@ pub fn compile_functions(
             && let Some(compiled) = c.restore(id, key) {
             return Ok(compiled);
         }
-        let compiled = isa.compile_function(decls, f, ctx)?;
+        let mut compiled = isa.compile_function(decls, f, ctx)?;
+        compiled.align = compiled.align.max(decls.func(id).align);
         if let (Some(c), Some(key)) = (&cache, key) {
             c.record(id, key, &compiled);
         }
@@ -488,7 +661,10 @@ pub fn compile_functions(
     }
     let mut funcs = Vec::with_capacity(work.len());
     for (k, r) in out.into_iter().enumerate() {
-        let cf = r.unwrap()?;
+        let mut cf = r.unwrap()?;
+        if let Some(l) = layout {
+            cf.cold = l.is_cold.get(work[k].0.index()).copied().unwrap_or(false);
+        }
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
     }
@@ -558,6 +734,11 @@ block7:
                     system_alloc: None,
                     private_statics: Vec::new(),
                     inline_policy: Default::default(),
+                    tls: Default::default(),
+                    static_reloc: false,
+                    no_unique_section_names: false,
+                    fold_identical: true,
+                    pgo: PgoMode::Off,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());
@@ -597,5 +778,159 @@ block0:
             }).collect();
             assert_eq!(calls, expected);
         }
+    }
+
+    /// An array's byte count `x << k` is a multiple of 16 only if the
+    /// shift, masked to the width of `x`, is at least 4: an `i64` shifted by
+    /// 64, or an `i32` by 32, is not shifted at all.
+    #[test]
+    fn allocator_fast_path_masks_shifts_by_value_width() {
+        for (bits, shifts) in [
+            (32, [(3, false), (4, true), (31, true), (32, false), (36, true), (64, false), (u64::MAX, true)]),
+            (64, [(3, false), (4, true), (32, true), (63, true), (64, false), (68, true), (u64::MAX, true)]),
+        ] {
+            for (shift, meets) in shifts {
+                assert_eq!(shift_meets_align(bits, shift, 16), meets, "i{bits} << {shift}");
+                assert!(shift_meets_align(bits, shift, 1), "i{bits} << {shift}");
+            }
+        }
+        // The calls a system allocator may take, with the size `16 << k`.
+        let mut source = String::from("decl @alloc(i64, i64) -> i64 import\nfunc @f() export {\nblock0:\n  a = iconst.i64 16\n");
+        for (k, shift) in [4, 32, 64].into_iter().enumerate() {
+            source += &format!("  s{k} = iconst.i64 {shift}\n  z{k} = ishl a, s{k}\n  c{k} = call @alloc(z{k}, a)\n");
+        }
+        source += "  return\n}\n";
+        let sa = SystemAlloc { names: ["alloc", "dealloc", "resize"].map(str::to_owned), malloc_align: 1 };
+        let mut m = ir::parse::parse_module(&source).unwrap();
+        call_system_allocator(&mut m, &sa);
+        ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let calls: Vec<_> = f.layout_insts().filter_map(|(_, inst)| match *f.inst(inst) {
+            ir::InstData::Call { callee, .. } => Some(m.decls.func(callee).name.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(calls, ["malloc", "malloc", "alloc"]);
+    }
+
+    #[test]
+    fn pgo_b3_b4_emits_valid_macho_and_elf_objects_with_cold_split_sections() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+        let ir = r#"
+decl @ext_work(i64) -> i64 import
+func @hot_entry(i64, i8) -> i64 export {
+block0(x: i64, cold_flag: i8):
+  brif cold_flag, block1, block2
+block1:
+  k1 = iconst.i64 3
+  a1 = iadd x, k1
+  a2 = imul a1, k1
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k1
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  a9 = iadd a8, k1
+  a10 = imul a9, a2
+  a11 = iadd a10, a4
+  return a11
+block2:
+  r = call @ext_work(x)
+  return r
+}
+"#;
+        let base_mod = ir::parse::parse_module(ir).unwrap();
+        let f = base_mod.defined_funcs().next().unwrap().1;
+        let hash = ir::pgo::cfg_hash(f);
+        let mst = forge_opt::pgo::CfgMst::build(f);
+        // Synthesize MST counters matching 1000 executions of block0 -> block2, 0 of block1.
+        let mut counters = vec![0u64; mst.num_counters as usize];
+        for e in &mst.edges {
+            if let Some(ci) = e.counter_idx
+                && ((e.src == mst.v_root && e.dst == 0)
+                    || (e.src == 0 && mst.rpo[e.dst] == f.layout[2])
+                    || (e.dst == mst.v_root && mst.rpo[e.src] == f.layout[2]))
+            {
+                counters[ci as usize] = 1000;
+            }
+        }
+        let profile = std::sync::Arc::new(ir::pgo::PgoProfile::from_entries(vec![ir::pgo::FuncProfile {
+            name: "hot_entry".into(),
+            cfg_hash: hash,
+            num_blocks: mst.rpo.len() as u32,
+            num_counters: mst.num_counters,
+            counters,
+        }]));
+
+        for triple in ["arm64-apple-macosx11.0.0", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let opts = CompileOptions {
+                triple: triple.to_string(),
+                opt_level: OptLevel::O3,
+                verify: true,
+                threads: 1,
+                pgo: PgoMode::Use(profile.clone()),
+                ..Default::default()
+            };
+            let bytes = compile_module(base_mod.clone(), &opts)
+                .unwrap_or_else(|e| panic!("PGO compile failed for {triple}: {e}"));
+            let obj = object::File::parse(&*bytes).unwrap();
+            let mut found_hot = false;
+            let mut found_cold_split = false;
+            for sym in obj.symbols() {
+                let Ok(name) = sym.name() else { continue };
+                let Some(sec_idx) = sym.section_index() else { continue };
+                let sec_name = obj.section_by_index(sec_idx).unwrap().name().unwrap();
+                if name == "hot_entry" || name == "_hot_entry" {
+                    found_hot = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text");
+                    } else {
+                        assert!(sec_name.starts_with(".text") && !sec_name.starts_with(".text.unlikely"));
+                    }
+                }
+                if name.contains("hot_entry.cold.") {
+                    found_cold_split = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text_cold", "{triple}: {name} in {sec_name}");
+                    } else {
+                        assert!(sec_name.starts_with(".text.unlikely."), "{triple}: {name} in {sec_name}");
+                    }
+                }
+            }
+            assert!(found_hot, "{triple}: missing hot_entry");
+            assert!(found_cold_split, "{triple}: expected outlined hot_entry.cold.* in cold section");
+        }
+    }
+
+    /// `wasm32-wasip2` (WASI 0.2, whose link makes a component) has the
+    /// wasm32 backend of `wasm32-wasip1`: same ABI, same relocatable
+    /// objects. The lookup is what `rustc_codegen_forge` checks a session's
+    /// target with.
+    #[test]
+    fn wasm32_wasip2_has_the_wasm_backend() {
+        use codegen::{Arch, OperatingSystem as Os};
+        for triple in ["wasm32-wasip2", "wasm32-unknown-wasip2"] {
+            let t = Triple::parse(triple).unwrap();
+            assert_eq!((t.arch, t.os), (Arch::Wasm32, Os::Wasi), "{triple}");
+        }
+        for triple in ["wasm32-wasip2", "wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-unknown-unknown"] {
+            let isa = lookup_isa(triple).unwrap_or_else(|e| panic!("{triple}: {e}"));
+            assert_eq!(isa.triple().arch, Arch::Wasm32, "{triple}");
+        }
+        // A target without a backend is told the list, which names it.
+        let e = lookup_isa("aarch64-unknown-none").err().expect("no bare-metal backend").to_string();
+        assert!(e.contains("wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2)"), "{e}");
+
+        const IR: &str = "ptr32\nfunc @add(i32, i32) -> i32 export {\nblock0(v0: i32, v1: i32):\n  v2 = iadd v0, v1\n  return v2\n}\n";
+        let object = |triple: &str| {
+            let opts = CompileOptions { triple: triple.to_string(), verify: true, threads: 1, ..Default::default() };
+            compile_module(ir::parse::parse_module(IR).unwrap(), &opts).unwrap()
+        };
+        let p2 = object("wasm32-wasip2");
+        // A relocatable core module (the linker makes the component), and
+        // the same one as for WASI 0.1.
+        assert_eq!(&p2[..8], b"\0asm\x01\x00\x00\x00");
+        assert_eq!(p2, object("wasm32-wasip1"));
     }
 }

@@ -1,4 +1,6 @@
-//! Single-thread O2 per-function pipeline in a loop (for sampling profilers).
+//! Single-thread O2 per-function pipeline, or a comma-separated pass list,
+//! in a loop (for sampling profilers).
+//! `cargo run --release -p forge-opt --example profile -- [iters] [pass,pass,...]`
 use forge_interp::progen::{self, GenConfig};
 use forge_opt::*;
 #[path = "common/cputime.rs"]

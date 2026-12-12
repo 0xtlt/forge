@@ -15,8 +15,10 @@ use forge::ir::parse::parse_module;
 
 /// `str xzr, [sp]`
 const A64_PROBE_SP: u32 = 0xf900_03ff;
-/// `sub sp, sp, #1, lsl #12`
+/// `sub sp, sp, #1, lsl #12` (4 KiB page on Linux/Windows)
 const A64_SUB_PAGE: u32 = 0xd140_07ff;
+/// `sub sp, sp, #4, lsl #12` (16 KiB page on Darwin)
+const A64_SUB_PAGE_DARWIN: u32 = 0xd140_13ff;
 /// `test [rsp], esp`
 const X86_PROBE_RSP: [u8; 3] = [0x85, 0x24, 0x24];
 
@@ -84,21 +86,31 @@ fn frames_past_the_unprobed_limit_touch_their_bottom() {
 
 #[test]
 fn page_multiples_and_residuals_are_probed() {
-    // 3 pages and a 4000-byte residual: one probe per page plus one for
-    // the residual (which alone is past the unprobed limit).
+    // 3 pages (4 KiB) and a 4000-byte residual (~16 KiB total): on Linux and
+    // Windows, one probe per 4 KiB page plus one for the residual; on Darwin
+    // (16 KiB hardware guard pages), a single probe at the bottom suffices.
     let size = 3 * 4096 + 4000 - 32;
-    for t in A64 {
+    for t in ["aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"] {
         let w = a64_words(&compile(&frame_ir(size, 16), t));
         assert_eq!(w.iter().filter(|&&w| w == A64_SUB_PAGE).count(), 3, "{t}: {w:08x?}");
         assert_eq!(w.iter().filter(|&&w| w == A64_PROBE_SP).count(), 4, "{t}: {w:08x?}");
     }
+    let w_darwin_small = a64_words(&compile(&frame_ir(size, 16), "aarch64-apple-darwin"));
+    assert_eq!(w_darwin_small.iter().filter(|&&w| w == A64_SUB_PAGE_DARWIN).count(), 0, "{w_darwin_small:08x?}");
+    assert_eq!(w_darwin_small.iter().filter(|&&w| w == A64_PROBE_SP).count(), 1, "{w_darwin_small:08x?}");
+    // 3 Darwin pages (16 KiB) and a 4000-byte residual: 3 page probes + 1 residual probe.
+    let darwin_size = 3 * 16384 + 4000 - 32;
+    let w_darwin = a64_words(&compile(&frame_ir(darwin_size, 16), "aarch64-apple-darwin"));
+    assert_eq!(w_darwin.iter().filter(|&&w| w == A64_SUB_PAGE_DARWIN).count(), 3, "{w_darwin:08x?}");
+    assert_eq!(w_darwin.iter().filter(|&&w| w == A64_PROBE_SP).count(), 4, "{w_darwin:08x?}");
     for t in X86 {
         assert_eq!(count(&compile(&frame_ir(size, 16), t), &X86_PROBE_RSP), 4, "{t}");
     }
     // 256 KiB: a counted loop (one probe in its body) and nothing after it.
     for t in A64 {
+        let sub_page = if t.contains("darwin") { A64_SUB_PAGE_DARWIN } else { A64_SUB_PAGE };
         let w = a64_words(&compile(&frame_ir(256 << 10, 16), t));
-        let at = w.iter().position(|&w| w == A64_SUB_PAGE).expect("page loop");
+        let at = w.iter().position(|&w| w == sub_page).expect("page loop");
         assert_eq!(w[at + 1], A64_PROBE_SP, "{t}");
         assert_eq!(w.iter().filter(|&&w| w == A64_PROBE_SP).count(), 1, "{t}: {w:08x?}");
     }
@@ -252,4 +264,35 @@ int main(void) {
 }
 "#;
     assert_eq!(common::run("stack_probe_guard", BIG_FRAMES_IR, c), "faulted dirty=0\n");
+}
+
+#[test]
+fn over_aligned_zero_slot_realigns_the_frame() {
+    // A zero-sized slot still hands out its address, aligned to the slot.
+    // Nothing else here needs a frame (no call, no callee-saved register),
+    // so the prologue must realign sp for the slot alone.
+    let ir = "func @zst() -> i64 export {\n  ss0 = slot 0 align 65536\nblock0:\n  v0 = stack_addr ss0\n  return v0\n}\n";
+    // 64 KiB is past every probe interval: the alignment gap is walked page
+    // by page (`csel x16, x16, x17, hi` / `cmovbe r11, rsp`).
+    for t in A64 {
+        let w = a64_words(&compile(ir, t));
+        assert!(w.contains(&0x9a91_8210), "{t}: {w:08x?}");
+    }
+    for t in X86 {
+        assert_eq!(count(&compile(ir, t), &[0x4c, 0x0f, 0x46, 0xdc]), 1, "{t}");
+    }
+    // Executed: the address is a multiple of 64 KiB. At entry sp is 8 mod 16
+    // (the return address is pushed), so a prologue that never realigned
+    // cannot return one.
+    require_cc!();
+    let c = r#"
+#include <stdint.h>
+#include <stdio.h>
+int64_t zst(void);
+int main(void) {
+  printf("%d\n", (int)(zst() & 0xffff));
+  return 0;
+}
+"#;
+    assert_eq!(common::run("stack_probe_zst", ir, c), "0\n");
 }

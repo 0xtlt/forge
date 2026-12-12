@@ -8,14 +8,15 @@
 //! forge cross linux-x64 test              # forge test --target x86_64-unknown-linux-musl
 //! ```
 //!
-//! Each target is an ordinary `forge build --release --target <TRIPLE>` of
-//! the package (same target directory, same store keys as a build by hand),
-//! so a target that is already built costs a fingerprint check. What the
-//! build left is then copied, stripped and packed:
+//! Each target is an ordinary `forge build --target <TRIPLE>` of the package
+//! with the selected profile (`--release` by default, `--profile <PROF>`
+//! otherwise), with the same target directory and store keys as a build by
+//! hand, so a target that is already built costs a fingerprint check. What
+//! the build left is then copied, stripped and packed:
 //!
 //! * `<name>-<version>-<triple>.tar.gz`, or `.zip` for Windows: the binaries,
-//!   and the package's `README*` and license files, in a directory of the
-//!   archive's name;
+//!   and the package's `README*` and license files (and the readme and
+//!   license file the manifest names), in a directory of the archive's name;
 //! * for WebAssembly, the bare `<bin>-<version>-<triple>.wasm`;
 //! * `SHA256SUMS`, in the format `sha256sum -c` and `shasum -a 256 -c` read.
 //!
@@ -79,8 +80,11 @@ A value is never an option: `--out-dir --dry-run` is refused. `--flag=<value>`
 passes a value that starts with `-`.
 
 targets:
-  macos-arm64, macos-x64, linux-x64 (musl), linux-arm64 (musl), linux-x64-gnu, linux-arm64-gnu,
-  windows-x64 (msvc), windows-gnu, wasm (wasm32-unknown-unknown), wasi (wasm32-wasip1),
+  macos-arm64, macos-x64, linux-x64 / linux-x64-musl (musl), linux-arm64 / linux-arm64-musl (musl),
+  linux-x64-gnu, linux-arm64-gnu,
+  windows / windows-x64 / windows-msvc (msvc), windows-gnu,
+  wasm / wasm32 (wasm32-unknown-unknown), wasi / wasip1 (wasm32-wasip1),
+  wasip2 (wasm32-wasip2, a component),
   macos / linux / linux-musl / linux-gnu (the host's architecture), host,
   all-desktop (macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64)
 
@@ -102,6 +106,9 @@ const LINUX_ARM64_GNU: &str = "aarch64-unknown-linux-gnu";
 const LINUX_X64_GNU: &str = "x86_64-unknown-linux-gnu";
 const WASM: &str = "wasm32-unknown-unknown";
 const WASI: &str = "wasm32-wasip1";
+/// WASI 0.2: the output is a component, not a core module. `wasi` stays
+/// the name of WASI 0.1, as in rustc's `wasm32-wasi` before it.
+const WASIP2: &str = "wasm32-wasip2";
 
 /// Short names of targets.
 const ALIASES: &[(&str, &[&str])] = &[
@@ -121,6 +128,7 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("wasm32", &[WASM]),
     ("wasi", &[WASI]),
     ("wasip1", &[WASI]),
+    ("wasip2", &[WASIP2]),
     ("all-desktop", &[MACOS_ARM64, MACOS_X64, LINUX_X64_MUSL, LINUX_ARM64_MUSL, wrapper::WINDOWS_MSVC]),
 ];
 
@@ -152,7 +160,9 @@ fn resolve_spec(spec: &str, resolver: &Resolver) -> Result<Vec<String>, String> 
     }
     if let Some((_, os)) = HOST_ARCH_ALIASES.iter().find(|(alias, _)| *alias == lower) {
         let host = (resolver.host)();
-        let arch = if host.starts_with("aarch64") || host.starts_with("arm64") { "aarch64" } else { "x86_64" };
+        // The architecture is the first component of the host's triple:
+        // `aarch64`, `x86_64`, `i686`, `armv7`, `riscv64gc`...
+        let arch = host.split('-').next().filter(|arch| !arch.is_empty()).unwrap_or("x86_64");
         return Ok(vec![format!("{arch}-{os}")]);
     }
     if !name.is_empty() && (resolver.known)(name) {
@@ -175,6 +185,14 @@ struct Target {
     requested: String,
 }
 
+impl Target {
+    /// The target for what the archive depends on (its format, the `.exe` of
+    /// its binaries): what the target is, not what its file is called.
+    fn kind(&self) -> String {
+        target_kind(&self.triple, &self.label)
+    }
+}
+
 /// The name of a target in file names. `specs/board.json` is `board`: a
 /// path never goes into the name of an artifact.
 fn target_label(triple: &str) -> String {
@@ -184,14 +202,40 @@ fn target_label(triple: &str) -> String {
     Path::new(triple).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// The target for what the archive depends on: the triple itself, or for a
+/// target specification what its file says (`llvm-target`, or `arch` and
+/// `os`), since the name of the file says nothing. A specification that does
+/// not say falls back to its label.
+fn target_kind(triple: &str, label: &str) -> String {
+    if !triple.ends_with(".json") {
+        return triple.to_string();
+    }
+    let spec = fs::read_to_string(triple).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    spec.and_then(|spec| {
+        spec.get("llvm-target").and_then(Value::as_str).map(str::to_string).or_else(|| {
+            let arch = spec.get("arch").and_then(Value::as_str)?;
+            let os = spec.get("os").and_then(Value::as_str)?;
+            Some(format!("{arch}-unknown-{os}"))
+        })
+    })
+    .unwrap_or_else(|| label.to_string())
+}
+
 /// The targets of lists like `macos-arm64,linux-x64`, each once, in the
 /// order they were first named.
 fn resolve_targets(specs: &[String], resolver: &Resolver) -> Result<Vec<Target>, String> {
     let mut targets: Vec<Target> = Vec::new();
-    for spec in specs.iter().flat_map(|list| list.split(',')).map(str::trim).filter(|s| !s.is_empty()) {
-        for triple in resolve_spec(spec, resolver)? {
-            if !targets.iter().any(|t| t.triple == triple) {
-                targets.push(Target { label: target_label(&triple), triple, requested: spec.to_string() });
+    for spec in specs {
+        // A target specification is a path, and a path can have a comma: a
+        // value that names one is not a list.
+        let whole = spec.trim();
+        let one = whole.contains(',') && (whole.contains('/') || whole.ends_with(".json")) && resolve_spec(whole, resolver).is_ok();
+        let names: Vec<&str> = if one { vec![whole] } else { spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect() };
+        for name in names {
+            for triple in resolve_spec(name, resolver)? {
+                if !targets.iter().any(|t| t.triple == triple) {
+                    targets.push(Target { label: target_label(&triple), triple, requested: name.to_string() });
+                }
             }
         }
     }
@@ -201,8 +245,8 @@ fn resolve_targets(specs: &[String], resolver: &Resolver) -> Result<Vec<Target>,
     Ok(targets)
 }
 
-// What follows reads the target's label: the path of a specification says
-// nothing.
+// What follows reads the target itself: a triple, or for a specification
+// what its file says. The name of the file says nothing.
 
 fn is_windows(triple: &str) -> bool {
     triple.contains("-windows")
@@ -218,6 +262,8 @@ fn exe_suffix(triple: &str) -> &'static str {
         ".exe"
     } else if is_wasm(triple) {
         ".wasm"
+    } else if triple.ends_with("-uefi") {
+        ".efi"
     } else {
         ""
     }
@@ -373,10 +419,14 @@ struct Config {
 fn parse_config(metadata: &Value) -> Result<Option<Config>, String> {
     let Some(table) = metadata.pointer("/forge/dist") else { return Ok(None) };
     let table = table.as_object().ok_or("metadata.forge.dist is not a table")?;
-    let strings = |key: &str, value: &Value| -> Result<Vec<String>, String> {
+    // A list in one string, the way the command line takes it: only
+    // `targets` has such a form. An include is a path, and a path can have
+    // a comma (an array is how several are written).
+    let strings = |key: &str, value: &Value, comma_list: bool| -> Result<Vec<String>, String> {
         let wrong = || format!("metadata.forge.dist: `{key}` is not a list of strings");
         match value {
-            Value::String(list) => Ok(list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            Value::String(list) if comma_list => Ok(list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            Value::String(one) => Ok(if one.is_empty() { Vec::new() } else { vec![one.clone()] }),
             Value::Array(items) => items.iter().map(|item| item.as_str().map(str::to_string).ok_or_else(wrong)).collect(),
             _ => Err(wrong()),
         }
@@ -384,8 +434,8 @@ fn parse_config(metadata: &Value) -> Result<Option<Config>, String> {
     let mut config = Config::default();
     for (key, value) in table {
         match key.as_str() {
-            "targets" => config.targets = strings(key, value)?,
-            "include" => config.include = strings(key, value)?,
+            "targets" => config.targets = strings(key, value, true)?,
+            "include" => config.include = strings(key, value, false)?,
             "format" => config.format = Some(parse_format(value.as_str().ok_or("metadata.forge.dist: `format` is not a string")?)?),
             "out-dir" => config.out_dir = Some(value.as_str().ok_or("metadata.forge.dist: `out-dir` is not a string")?.to_string()),
             "strip" => config.strip = Some(value.as_bool().ok_or("metadata.forge.dist: `strip` is not true or false")?),
@@ -401,6 +451,8 @@ struct Project {
     name: String,
     version: String,
     manifest: PathBuf,
+    /// Cargo's package ID when building the manifest alone selects other members.
+    build_package: Option<String>,
     /// The package's directory.
     dir: PathBuf,
     workspace_root: PathBuf,
@@ -410,6 +462,10 @@ struct Project {
     gated_bins: BTreeSet<String>,
     /// The file names of its `cdylib`s: what a WebAssembly library ships.
     cdylibs: Vec<String>,
+    /// The readme and license file the manifest names (from cargo metadata),
+    /// checked and resolved: they need not be `README*` or `LICENSE*`, and an
+    /// inherited one is in the workspace's directory.
+    named_docs: Vec<Doc>,
     config: Config,
 }
 
@@ -482,13 +538,27 @@ impl Project {
             Some(config) => config,
             None => parse_config(metadata.get("metadata").unwrap_or(&Value::Null))?.unwrap_or_default(),
         };
+        let workspace_root = metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from);
+        // Prepared here, where cargo's manifest has already resolved an
+        // inherited `readme.workspace`, so nothing reads the package's raw
+        // `readme` value: a copy of it is one cargo rejects.
+        let mut named_docs = Vec::new();
+        for key in ["readme", "license_file"] {
+            let Some(path) = package.get(key).and_then(Value::as_str) else { continue };
+            let doc = named_doc(&dir, &workspace_root, key, path)?;
+            add_doc(&mut named_docs, doc, &format!("the manifest's `{key}`"), true)?;
+        }
+        let id = text("id")?;
+        let build_package = (dir == workspace_root && !strs(metadata, "workspace_default_members").eq([id.as_str()])).then_some(id);
         Ok(Project {
             name: text("name")?,
             version: text("version")?,
-            workspace_root: metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from),
+            workspace_root,
+            build_package,
             bins: bins_of(package),
             gated_bins,
             cdylibs,
+            named_docs,
             manifest,
             dir,
             config,
@@ -496,9 +566,30 @@ impl Project {
     }
 }
 
+/// Adds `doc` to `docs`, unless one of its names (also by case: one file where
+/// the archive is unpacked on macOS or Windows) is already there. `replace`
+/// says whether `doc` may take the place of one there: what the manifest
+/// names does, so that a `readme = "docs/README.md"` is the archive's
+/// `README.md` rather than a name no archive can have twice. Otherwise `what`
+/// names where it came from, in the error.
+fn add_doc(docs: &mut Vec<Doc>, doc: Doc, what: &str, replace: bool) -> Result<(), String> {
+    match docs.iter().position(|d| d.name.eq_ignore_ascii_case(&doc.name)) {
+        Some(at) if same_file(&docs[at].path, &doc.path) => Ok(()),
+        Some(at) if replace => {
+            docs[at] = doc;
+            Ok(())
+        }
+        Some(at) => Err(format!("{what}: the archives already have a file named `{}`", docs[at].name)),
+        None => {
+            docs.push(doc);
+            Ok(())
+        }
+    }
+}
+
 /// The files every archive gets besides the binaries: `README*` and the
 /// license files of the package, or of the workspace when the package has
-/// none.
+/// none. [`Plan::new`] adds the readme and license file the manifest names.
 fn find_docs(dir: &Path, workspace_root: &Path) -> Vec<Doc> {
     const GROUPS: &[&[&str]] = &[&["readme"], &["license", "licence", "copying"]];
     let files = |dir: &Path, prefixes: &[&str]| -> Vec<PathBuf> {
@@ -533,9 +624,25 @@ struct Doc {
 }
 
 /// Whether `name` can be a file of an archive, on every system that unpacks
-/// it: one component, no separator of any system.
+/// it: one component, no separator of any system, and a name Windows can
+/// make too (no `<>:"|?*`, no trailing dot or space, not a device name).
 fn entry_name(name: &str) -> Result<(), String> {
-    let wrong = name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) || name.chars().any(char::is_control);
+    // Windows ignores the case of a name and the extension of a device name:
+    // `con.txt` is `CON`, and `COM1.log` is `COM1`. It reads the superscript
+    // digits as digits too.
+    const DEVICES: [&str; 28] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+        "LPT7", "LPT8", "LPT9", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+    ];
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches([' ', '.']);
+    let wrong = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+        || name.contains(['<', '>', ':', '"', '|', '?', '*'])
+        || name.ends_with(['.', ' '])
+        || DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem));
     if wrong { Err(format!("`{}` cannot be the name of a file in an archive", name.escape_debug())) } else { Ok(()) }
 }
 
@@ -565,6 +672,41 @@ fn include_doc(dir: &Path, root: &Path, include: &str) -> Result<Doc, String> {
     let name = file_name(&path);
     entry_name(&name).map_err(|why| refused(&why))?;
     // The file that was checked is the file that is packed.
+    Ok(Doc { name, path: real })
+}
+
+/// The readme or license file the manifest names, as an archive entry.
+///
+/// `path` is what cargo's metadata says, from the package's directory: a
+/// subdirectory of it, or `../` into the workspace for an inherited one. It
+/// is held to the workspace root the way `include_doc` holds `include` to the
+/// package, so neither an absolute path nor a symbolic link can pack a file
+/// from outside it, and a `..` cannot leave the workspace. The checked file is
+/// the one that is packed.
+fn named_doc(dir: &Path, workspace_root: &Path, key: &str, path: &str) -> Result<Doc, String> {
+    let refused = |why: String| format!("the manifest's `{key}` = `{path}`: {why}");
+    let wrong = path.is_empty()
+        || (path.len() >= 2 && path.as_bytes()[1] == b':' && path.as_bytes()[0].is_ascii_alphabetic())
+        || path.starts_with(['/', '\\'])
+        || Path::new(path).is_absolute();
+    if wrong {
+        return Err(refused("not a path from the package's directory".into()));
+    }
+    // `..` is allowed here, unlike in `include_doc`: it is how cargo writes an
+    // inherited readme, and the resolved path below has to be in the workspace
+    // anyway, so it cannot reach any further.
+    let named = dir.join(path);
+    let real = named.canonicalize().ok().filter(|real| real.is_file()).ok_or_else(|| refused(format!("no such file in {}", dir.display())))?;
+    // Both sides resolved: a workspace root reached through a symbolic link is
+    // still the workspace.
+    let root = workspace_root.canonicalize().unwrap_or_else(|_| workspace_root.to_path_buf());
+    if !real.starts_with(&root) {
+        return Err(refused(format!("a symbolic link leads out of the workspace, to {}", real.display())));
+    }
+    // The name the manifest gives it, as `include_doc` uses the `include`:
+    // a symbolic link inside the workspace is packed under its own name.
+    let name = file_name(&named);
+    entry_name(&name).map_err(refused)?;
     Ok(Doc { name, path: real })
 }
 
@@ -646,7 +788,7 @@ fn products(project: &Project, bins: &[String], target: &Target) -> Result<Vec<P
     if !project.bins.is_empty() {
         return Ok(of(&project.bins, Kind::Bin, true));
     }
-    if is_wasm(&target.label) && !project.cdylibs.is_empty() {
+    if is_wasm(&target.kind()) && !project.cdylibs.is_empty() {
         return Ok(of(&project.cdylibs, Kind::Cdylib, false));
     }
     Err(format!("package `{}` has no binary target to pack for {} (--package names another member of the workspace)", project.name, target.triple))
@@ -706,17 +848,18 @@ impl Plan {
             (None, None) => cwd.join("dist"),
         };
         let mut docs = find_docs(&project.dir, &project.workspace_root);
+        // What cargo's metadata names, which the scan around the package does
+        // not have to find: a readme or license file of another name, in a
+        // subdirectory, or inherited from the workspace. It takes the place of
+        // a file of the scan under the same name.
+        for doc in project.named_docs.clone() {
+            add_doc(&mut docs, doc, "the manifest's readme or license file", true)?;
+        }
         if !config.include.is_empty() {
             let root = project.dir.canonicalize().map_err(|e| format!("{}: {e}", project.dir.display()))?;
             for include in &config.include {
                 let doc = include_doc(&project.dir, &root, include)?;
-                // Names that differ by their case are one file where the
-                // archive is unpacked on macOS or Windows.
-                match docs.iter().find(|d| d.name.eq_ignore_ascii_case(&doc.name)) {
-                    Some(there) if same_file(&there.path, &doc.path) => {}
-                    Some(there) => return Err(format!("metadata.forge.dist: include `{include}`: the archives already have a file named `{}`", there.name)),
-                    None => docs.push(doc),
-                }
+                add_doc(&mut docs, doc, &format!("metadata.forge.dist: include `{include}`"), false)?;
             }
         }
         let mut plan = Plan {
@@ -734,6 +877,7 @@ impl Plan {
         };
         let mut written: BTreeMap<String, String> = BTreeMap::new();
         for target in targets {
+            let kind = target.kind();
             let packed = products(project, &opts.bins, &target)?;
             let Target { triple, label, requested } = target;
             name_component("target", &label)?;
@@ -743,10 +887,10 @@ impl Plan {
                     plan.bins.push(name.clone());
                 }
             }
-            let format = format.for_target(&label);
+            let format = format.for_target(&kind);
             let stem = |name: &str| format!("{name}-{}-{label}", plan.version);
             let outputs: Vec<String> = match format {
-                Format::Raw => packed.iter().map(|p| stem(&p.name) + exe_suffix(&label)).collect(),
+                Format::Raw => packed.iter().map(|p| stem(&p.name) + exe_suffix(&kind)).collect(),
                 format => vec![format!("{}.{}", stem(&plan.name), format.name())],
             };
             for output in &outputs {
@@ -759,7 +903,7 @@ impl Plan {
             }
             if format != Format::Raw {
                 for product in &packed {
-                    let file = format!("{}{}", product.name, exe_suffix(&label));
+                    let file = format!("{}{}", product.name, exe_suffix(&kind));
                     if let Some(doc) = plan.docs.iter().find(|d| d.name.eq_ignore_ascii_case(&file)) {
                         return Err(format!("{}: `{}` is the name of a binary of the archive for {triple}: it cannot be packed next to it", doc.path.display(), doc.name));
                     }
@@ -773,6 +917,9 @@ impl Plan {
                 build.extend(["--profile".into(), plan.profile.clone()]);
             }
             build.extend(["--target".into(), triple.clone(), "--manifest-path".into(), plan.manifest.display().to_string()]);
+            if let Some(id) = &project.build_package {
+                build.extend(["--package".into(), id.clone()]);
+            }
             build.extend(opts.bins.iter().flat_map(|bin| ["--bin".to_string(), bin.clone()]));
             build.push("--message-format=json-render-diagnostics".into());
             build.extend(extra.iter().cloned());
@@ -922,10 +1069,14 @@ fn pax_record(key: &str, value: &str) -> Vec<u8> {
     }
 }
 
+/// The largest time a ustar header holds: its 12-byte time field is 11
+/// octal digits (2242-03-16 12:56:31 UTC).
+const USTAR_MAX_TIME: u64 = (1 << 33) - 1;
+
 /// A ustar archive: no owner, one time stamp. A path ustar has no room for
-/// (a file name over 100 bytes, or directories over 155) is in a PAX
-/// extended header in front of its entry, which GNU tar, bsdtar and the
-/// others read.
+/// (a file name over 100 bytes, or directories over 155), or a time past what
+/// its octal field holds, is in a PAX extended header in front of its entry,
+/// which GNU tar, bsdtar and the others read.
 fn tar(entries: &[Entry], mtime: u64) -> Result<Vec<u8>, String> {
     /// `value` in octal, in all of the field but its last byte (a NUL).
     fn octal(field: &mut [u8], value: u64) -> Option<()> {
@@ -953,22 +1104,32 @@ fn tar(entries: &[Entry], mtime: u64) -> Result<Vec<u8>, String> {
         out.resize(out.len().next_multiple_of(512), 0);
         Some(())
     }
+    // A time past the 11 octal digits of a header's field (SOURCE_DATE_EPOCH
+    // is any u64) stays exact in a PAX record; the header keeps the largest
+    // time it holds, as GNU tar writes it.
+    let header_time = mtime.min(USTAR_MAX_TIME);
+    let time_record = (header_time != mtime).then(|| pax_record("mtime", &mtime.to_string()));
     let mut out = Vec::new();
     for entry in entries {
         let path = if entry.dir { format!("{}/", entry.path) } else { entry.path.clone() };
         let too_large = || format!("{path}: too large for a tar archive");
-        let split = match split_tar_path(&path) {
-            Some(split) => split,
-            None => {
-                // The whole path, then what fits of it for a tar that does
-                // not read PAX.
-                let base = entry.path.rsplit('/').next().unwrap_or_default();
-                let name = format!("PaxHeaders/{}", cut(base, 100 - "PaxHeaders/".len()));
-                member(&mut out, ("", &name), b'x', 0o644, &pax_record("path", &path), mtime).ok_or_else(too_large)?;
-                ("", cut(&path, 100))
-            }
-        };
-        member(&mut out, split, if entry.dir { b'5' } else { b'0' }, entry.mode, &entry.data, mtime).ok_or_else(too_large)?;
+        let split = split_tar_path(&path);
+        let mut records = Vec::new();
+        if split.is_none() {
+            records.extend_from_slice(&pax_record("path", &path));
+        }
+        if let Some(record) = &time_record {
+            records.extend_from_slice(record);
+        }
+        if !records.is_empty() {
+            let base = entry.path.rsplit('/').next().unwrap_or_default();
+            let name = format!("PaxHeaders/{}", cut(base, 100 - "PaxHeaders/".len()));
+            member(&mut out, ("", &name), b'x', 0o644, &records, header_time).ok_or_else(too_large)?;
+        }
+        // The whole path, then what fits of it for a tar that does not read
+        // PAX.
+        let split = split.unwrap_or(("", cut(&path, 100)));
+        member(&mut out, split, if entry.dir { b'5' } else { b'0' }, entry.mode, &entry.data, header_time).ok_or_else(too_large)?;
     }
     out.resize(out.len() + 1024, 0);
     Ok(out)
@@ -995,15 +1156,21 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + (month <= 2) as i64, month, day)
 }
 
-/// The time and date of a zip entry (UTC), which start in 1980.
+/// The first and last time stamp a zip entry holds (UTC): 1980-01-01
+/// 00:00:00 and 2107-12-31 23:59:58, the ends of its seven bits of years from
+/// 1980 and its seconds in twos.
+const ZIP_FIRST: u64 = 315_532_800;
+const ZIP_LAST: u64 = 4_354_819_198;
+
+/// The time and date of a zip entry (UTC), which start in 1980 and end in
+/// 2107: a time stamp outside is clamped to the range, as reproducible builds
+/// clamp to what the format holds.
 fn dos_time(epoch: u64) -> (u16, u16) {
+    let epoch = epoch.clamp(ZIP_FIRST, ZIP_LAST);
     let (year, month, day) = civil_from_days((epoch / 86_400) as i64);
-    if year < 1980 {
-        return (0, 1 << 5 | 1);
-    }
     let secs = epoch % 86_400;
     let time = (secs / 3600) << 11 | (secs % 3600 / 60) << 5 | (secs % 60 / 2);
-    (time as u16, (((year - 1980).min(127) as u32) << 9 | month << 5 | day) as u16)
+    (time as u16, (((year - 1980) as u32) << 9 | month << 5 | day) as u16)
 }
 
 const NO_ZIP64: &str = "it would need ZIP64, which forge dist does not write: use --format tar.gz";
@@ -1145,13 +1312,8 @@ impl OutLock {
             file.lock().map_err(err)?;
             // The run that had the lock removed the file: this lock is on a
             // file nobody else will open. Again, on the one that is there.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let current = matches!((file.metadata(), fs::symlink_metadata(&path)), (Ok(ours), Ok(there)) if ours.dev() == there.dev() && ours.ino() == there.ino());
-                if !current {
-                    continue;
-                }
+            if !Self::still_named(&file, &path) {
+                continue;
             }
             return Ok(OutLock {
                 file,
@@ -1159,6 +1321,18 @@ impl OutLock {
                 path,
             });
         }
+    }
+
+    /// Is `file` the one at `path`? Only Unix removes the file on drop.
+    #[cfg(unix)]
+    fn still_named(file: &fs::File, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(ours), Ok(there)) if ours.dev() == there.dev() && ours.ino() == there.ino())
+    }
+
+    #[cfg(not(unix))]
+    fn still_named(_: &fs::File, _: &Path) -> bool {
+        true
     }
 }
 
@@ -1397,7 +1571,7 @@ fn dist_target(plan: &Plan, target: &TargetPlan, forge: &Path, stripper: &Stripp
         let hint = if target.std_missing { format!("; the toolchain has no standard library for it: rustup target add {}", target.triple) } else { String::new() };
         return Err(format!("build failed ({code}){hint}"));
     }
-    let built = built_products(&messages, &plan.manifest, &target.products, exe_suffix(&target.label))?;
+    let built = built_products(&messages, &plan.manifest, &target.products, exe_suffix(&target_kind(&target.triple, &target.label)))?;
     let mut files = Vec::new();
     for (i, path) in &built {
         let read = || fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
@@ -1749,6 +1923,7 @@ mod tests {
             ("wasm32", &["wasm32-unknown-unknown"]),
             ("wasi", &["wasm32-wasip1"]),
             ("wasip1", &["wasm32-wasip1"]),
+            ("wasip2", &["wasm32-wasip2"]),
             (
                 "all-desktop",
                 &["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc"],
@@ -1763,6 +1938,18 @@ mod tests {
     }
 
     #[test]
+    fn the_help_names_every_target() {
+        // A name resolve_spec takes and --help does not show is a name only
+        // the source knows: `windows` is MSVC, not the GNU target a Windows
+        // user with MinGW might expect.
+        let named = |name: &str| HELP.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).any(|word| word == name);
+        for name in ALIASES.iter().map(|(alias, _)| *alias).chain(HOST_ARCH_ALIASES.iter().map(|(alias, _)| *alias)) {
+            assert!(named(name), "`{name}` is a target name but not in --help");
+        }
+        assert!(named("host"));
+    }
+
+    #[test]
     fn aliases_without_an_architecture_take_the_host_s() {
         assert_eq!(on(ARM_MAC, &["host"]).unwrap(), [ARM_MAC]);
         assert_eq!(on(ARM_MAC, &["linux-musl"]).unwrap(), ["aarch64-unknown-linux-musl"]);
@@ -1771,6 +1958,13 @@ mod tests {
         assert_eq!(on(ARM_MAC, &["macos"]).unwrap(), [ARM_MAC]);
         assert_eq!(on("x86_64-unknown-linux-gnu", &["linux-musl"]).unwrap(), ["x86_64-unknown-linux-musl"]);
         assert_eq!(on("x86_64-pc-windows-msvc", &["macos"]).unwrap(), ["x86_64-apple-darwin"]);
+        // The host's architecture, whichever it is: not only the two with a
+        // Forge backend.
+        for host in ["i686-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf", "powerpc64le-unknown-linux-gnu"] {
+            let arch = host.split('-').next().unwrap();
+            assert_eq!(on(host, &["linux"]).unwrap(), [format!("{arch}-unknown-linux-musl")], "{host}");
+            assert_eq!(on(host, &["macos"]).unwrap(), [format!("{arch}-apple-darwin")], "{host}");
+        }
     }
 
     #[test]
@@ -1837,6 +2031,56 @@ mod tests {
     }
 
     #[test]
+    fn a_target_specification_is_read_for_the_archive_it_gets() {
+        let dir = crate::store::test_dir("dist-spec-kind");
+        fs::create_dir_all(&dir).unwrap();
+        let spec = |name: &str, json: &str| {
+            fs::write(dir.join(name), json).unwrap();
+            dir.join(name).display().to_string()
+        };
+        let win = spec("win.json", "{\"llvm-target\":\"x86_64-pc-windows-msvc\"}");
+        let wasm = spec("wasm.json", "{\"arch\":\"wasm32\",\"os\":\"unknown\"}");
+        // A specification that does not say keeps being read by its name.
+        let quiet = spec("wasm32-quiet.json", "{}");
+        let project = Project { name: "demo".into(), version: "1.0.0".into(), bins: strings(&["demo"]), ..Project::default() };
+        let resolver = Resolver { host: &|| ARM_MAC.to_string(), known: &|triple| known(triple) || Path::new(triple).is_file() };
+        let planned = |targets: &str| {
+            Plan::new(&parse_opts(&strings(&["--targets", targets])).unwrap(), &project, Path::new("/work"), &resolver, &|_| true).unwrap()
+        };
+        // The archive follows the target, not what its file is called.
+        let windows = planned(&win);
+        assert_eq!(windows.targets[0].format, Format::Zip);
+        assert_eq!(windows.targets[0].outputs, ["demo-1.0.0-win.zip"]);
+        let web = planned(&wasm);
+        assert_eq!(web.targets[0].format, Format::Raw);
+        assert_eq!(web.targets[0].outputs, ["demo-1.0.0-wasm.wasm"]);
+        let silent = planned(&quiet);
+        assert_eq!(silent.targets[0].format, Format::Raw);
+        assert_eq!(silent.targets[0].outputs, ["demo-1.0.0-wasm32-quiet.wasm"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_target_specification_path_may_have_a_comma() {
+        let dir = crate::store::test_dir("dist-spec-comma");
+        let spec = dir.join("board,rev2.json");
+        fs::write(&spec, "{}").unwrap();
+        let spec = spec.display().to_string();
+        let resolver = Resolver { host: &|| ARM_MAC.to_string(), known: &|triple| known(triple) || Path::new(triple).is_file() };
+        // The whole path is one specification, not a list `.../board` and
+        // `rev2.json`.
+        let targets = resolve_targets(&strings(&[spec.as_str()]), &resolver).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!((targets[0].label.as_str(), targets[0].triple.as_str()), ("board,rev2", spec.as_str()));
+        // A list without a path is still a list.
+        assert_eq!(on(ARM_MAC, &["wasi,linux-x64"]).unwrap(), [WASI, LINUX_X64_MUSL]);
+        // `wasi` is WASI 0.1; WASI 0.2 has its own name.
+        assert_eq!(on(ARM_MAC, &["wasi,wasip1,wasip2,wasm32-wasip2"]).unwrap(), [WASI, WASIP2]);
+        assert!(wrapper::supported_target(WASIP2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn names_of_artifacts_stay_in_the_output_directory() {
         for wrong in ["", "..", "1..2", "../1.0", "1/2", "1\\2", "1 2", "1\n2", "..\\x"] {
             let err = name_component("version", wrong).unwrap_err();
@@ -1849,6 +2093,13 @@ mod tests {
             assert!(entry_name(wrong).unwrap_err().contains("cannot be the name of a file in an archive"), "{wrong:?}");
         }
         for fine in ["README.md", "demo.exe", "LICENSE-MIT", "..hidden", "a b"] {
+            entry_name(fine).unwrap();
+        }
+        // Windows unpacks them too: its rules for a file name apply.
+        for wrong in ["CON", "con.txt", "AUX.tar.gz", "COM1.log", "lpt9", "COM¹", "trailing.", "trailing ", "a:b", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b"] {
+            assert!(entry_name(wrong).unwrap_err().contains("cannot be the name of a file in an archive"), "{wrong:?}");
+        }
+        for fine in ["COM0", "LPT10", "console", "COM1foo", "foo.CON"] {
             entry_name(fine).unwrap();
         }
         let project = Project { name: "demo".into(), version: "1.0.0".into(), bins: strings(&["demo"]), ..Project::default() };
@@ -1872,6 +2123,7 @@ mod tests {
         assert_eq!(Format::Auto.for_target(wrapper::WINDOWS_GNU), Format::Zip);
         assert_eq!(Format::Auto.for_target(WASM), Format::Raw);
         assert_eq!(Format::Auto.for_target(WASI), Format::Raw);
+        assert_eq!(Format::Auto.for_target(WASIP2), Format::Raw);
         assert_eq!(Format::TarGz.for_target(WASI), Format::TarGz);
         assert_eq!(Format::Zip.for_target(MACOS_ARM64), Format::Zip);
         for name in ["auto", "tar.gz", "zip", "none"] {
@@ -1880,6 +2132,8 @@ mod tests {
         assert_eq!(Format::parse("tgz"), Some(Format::TarGz));
         assert!(parse_format("7z").unwrap_err().contains("unknown format `7z`"));
         assert_eq!([exe_suffix(MACOS_ARM64), exe_suffix(wrapper::WINDOWS_MSVC), exe_suffix(WASI)], ["", ".exe", ".wasm"]);
+        assert_eq!(exe_suffix(WASIP2), ".wasm");
+        assert_eq!(exe_suffix("x86_64-unknown-uefi"), ".efi");
     }
 
     #[test]
@@ -1941,6 +2195,11 @@ mod tests {
         // A list in one string, the way the command line takes it.
         let one = parse_config(&json!({ "forge": { "dist": { "targets": "macos-arm64, linux-x64" } } })).unwrap().unwrap();
         assert_eq!(one.targets, ["macos-arm64", "linux-x64"]);
+        // An include stays one path: a comma is a character of a file name.
+        for include in [json!("NOTES,extra.md"), json!(["NOTES,extra.md"])] {
+            let inc = parse_config(&json!({ "forge": { "dist": { "include": include } } })).unwrap().unwrap();
+            assert_eq!(inc.include, ["NOTES,extra.md"]);
+        }
         assert_eq!(parse_config(&json!({ "forge": { "dist": {} } })).unwrap(), Some(Config::default()));
         for none in [Value::Null, json!({}), json!({ "forge": {} }), json!({ "docs": { "rs": {} } })] {
             assert_eq!(parse_config(&none).unwrap(), None);
@@ -2081,6 +2340,55 @@ mod tests {
     }
 
     #[test]
+    fn the_manifest_s_files_stay_in_the_workspace() {
+        let dir = crate::store::test_dir("dist-named-docs-outside");
+        let _ = fs::remove_dir_all(&dir);
+        let pkg = dir.join("pkg");
+        fs::create_dir_all(pkg.join("docs")).unwrap();
+        fs::write(dir.join("secret.txt"), "outside").unwrap();
+        for file in ["README.md", "docs/INTRO.md"] {
+            fs::write(pkg.join(file), file).unwrap();
+        }
+
+        // An absolute path, of this system or another, and a `..` that leaves
+        // the package for a directory that is not the workspace.
+        let secret = dir.join("secret.txt").display().to_string();
+        for absolute in [secret.as_str(), "/etc/passwd", "\\\\server\\share\\x", "\\x", "C:\\x", "c:/x", ""] {
+            let err = named_doc(&pkg, &pkg, "readme", absolute).unwrap_err();
+            assert!(err.contains(&format!("the manifest's `readme` = `{absolute}`: not a path from the package's directory")), "{absolute}: {err}");
+        }
+        for up in ["../secret.txt", "docs/../../secret.txt", "docs\\..\\..\\secret.txt", ".."] {
+            let err = named_doc(&pkg, &pkg, "readme", up).unwrap_err();
+            assert!(err.contains("a symbolic link leads out of the workspace") || err.contains("no such file in"), "{up}: {err}");
+        }
+        assert!(named_doc(&pkg, &pkg, "readme", "missing.md").unwrap_err().contains("no such file in"));
+        assert!(named_doc(&pkg, &pkg, "readme", "docs").unwrap_err().contains("no such file in"));
+
+        // A `..` that stays in the workspace is how an inherited readme reads,
+        // and it packs.
+        fs::write(dir.join("README.md"), "workspace\n").unwrap();
+        let inherited = named_doc(&pkg, &dir, "readme", "../README.md").unwrap();
+        assert_eq!(inherited, Doc { name: "README.md".into(), path: dir.join("README.md").canonicalize().unwrap() });
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A link out of the workspace, straight or through a directory,
+            // is refused; one that stays inside it is the file it names.
+            symlink(dir.join("secret.txt"), pkg.join("NOTICE")).unwrap();
+            symlink(&dir, pkg.join("up")).unwrap();
+            symlink("docs/INTRO.md", pkg.join("MANUAL.md")).unwrap();
+            for escape in ["NOTICE", "up/secret.txt"] {
+                let err = named_doc(&pkg, &pkg, "license_file", escape).unwrap_err();
+                assert!(err.contains(&format!("the manifest's `license_file` = `{escape}`: a symbolic link leads out of the workspace")), "{err}");
+            }
+            let linked = named_doc(&pkg, &pkg, "readme", "MANUAL.md").unwrap();
+            assert_eq!(linked, Doc { name: "MANUAL.md".into(), path: pkg.canonicalize().unwrap().join("docs/INTRO.md") });
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn includes_stay_in_the_package() {
         let dir = crate::store::test_dir("dist-include");
         let _ = fs::remove_dir_all(&dir);
@@ -2155,6 +2463,33 @@ mod tests {
         with(&["docs/deep/demo"], &["--format", "none"]).unwrap();
         fs::write(pkg.join("docs/demo.EXE"), "").unwrap();
         assert!(with(&["docs/demo.EXE"], &["--targets", "linux-x64,windows-x64"]).unwrap_err().contains("archive for x86_64-pc-windows-msvc"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_manifest_s_readme_and_license_file_are_packed() {
+        let dir = crate::store::test_dir("dist-named-docs");
+        fs::write(dir.join("README.md"), "root\n").unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/INTRO.md"), "intro\n").unwrap();
+        fs::create_dir_all(dir.join("LICENSES")).unwrap();
+        fs::write(dir.join("LICENSES/MIT.txt"), "mit\n").unwrap();
+        // The manifest's readme takes the place of the readme the scan found
+        // under the same name: a package with both `README.md` and
+        // `readme = "docs/README.md"` still packs, once, with the named one.
+        fs::write(dir.join("docs/README.md"), "another\n").unwrap();
+        let readme = named_doc(&dir, &dir, "readme", "docs/README.md").unwrap();
+        assert_eq!(readme, Doc { name: "README.md".into(), path: dir.join("docs/README.md").canonicalize().unwrap() });
+        let mut project = project(&dir);
+        project.named_docs = vec![readme];
+        let replaced = plan(&[], &project).unwrap();
+        assert_eq!(replaced.docs.iter().filter(|d| d.name == "README.md").count(), 1);
+        let at = replaced.docs.iter().position(|d| d.name == "README.md").unwrap();
+        assert_eq!(replaced.docs[at].path, dir.join("docs/README.md").canonicalize().unwrap());
+        // A named file of another name is one more entry.
+        project.named_docs = vec![named_doc(&dir, &dir, "readme", "docs/INTRO.md").unwrap(), named_doc(&dir, &dir, "license_file", "LICENSES/MIT.txt").unwrap()];
+        let names: Vec<String> = plan(&[], &project).unwrap().docs.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names, ["README.md", "INTRO.md", "MIT.txt"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2241,6 +2576,19 @@ mod tests {
         assert_eq!(dos_time(0), (0, 1 << 5 | 1));
     }
 
+    #[test]
+    fn dos_times_clamp_to_the_zip_range() {
+        // 2108 is a leap year and 2107 is not: clamping only the year names a
+        // 29 February that never was.
+        let (_, date) = dos_time(4_359_916_800); // 2108-02-29 00:00:00 UTC
+        assert_eq!(((date >> 9) + 1980, date >> 5 & 15, date & 31), (2107, 12, 31));
+        // Zip holds 1980-01-01 00:00:00 to 2107-12-31 23:59:58: seven bits of
+        // years from 1980, five of days, and seconds in twos.
+        let last = 4_354_819_198;
+        assert_eq!(dos_time(last), (23 << 11 | 59 << 5 | 29, 127 << 9 | 12 << 5 | 31));
+        assert_eq!(dos_time(u64::MAX), dos_time(last));
+    }
+
     fn entries() -> Vec<Entry> {
         let binary: Vec<u8> = (0..70_000u32).flat_map(|i| ((i % 251) * (i % 13)).to_le_bytes()).collect();
         vec![
@@ -2256,7 +2604,7 @@ mod tests {
     fn read_tar(tar: &[u8]) -> Vec<(String, u8, u64, u64, Vec<u8>)> {
         let text = |field: &[u8]| String::from_utf8(field.iter().copied().take_while(|b| *b != 0).collect()).unwrap();
         let number = |field: &[u8]| u64::from_str_radix(text(field).trim(), 8).unwrap();
-        let (mut at, mut found, mut pax_path) = (0, Vec::new(), None);
+        let (mut at, mut found, mut pax_path, mut pax_time) = (0, Vec::new(), None, None);
         while tar[at..at + 512].iter().any(|b| *b != 0) {
             let header = &tar[at..at + 512];
             assert_eq!(&header[257..265], b"ustar\x0000");
@@ -2268,19 +2616,29 @@ mod tests {
             let data = tar[at + 512..at + 512 + size].to_vec();
             at += 512 + size.next_multiple_of(512);
             if header[156] == b'x' {
-                // One record: its length, which counts all of it.
-                let record = String::from_utf8(data).unwrap();
-                let (len, rest) = record.split_once(' ').unwrap();
-                assert_eq!(len.parse::<usize>().unwrap(), record.len(), "{record}");
+                // Records: each starts with its length, which counts all of it.
                 assert!(name.starts_with("PaxHeaders/") && name.len() <= 100, "{name}");
-                pax_path = Some(rest.strip_prefix("path=").unwrap().strip_suffix('\n').unwrap().to_string());
+                let mut rest = String::from_utf8(data).unwrap();
+                while !rest.is_empty() {
+                    let (len, _) = rest.split_once(' ').unwrap();
+                    let len: usize = len.parse().unwrap();
+                    let record = rest[..len].to_string();
+                    let body = record.split_once(' ').unwrap().1.strip_suffix('\n').unwrap();
+                    match body.split_once('=').unwrap() {
+                        ("path", value) => pax_path = Some(value.to_string()),
+                        ("mtime", value) => pax_time = Some(value.parse().unwrap()),
+                        (key, _) => panic!("unexpected PAX record {key}"),
+                    }
+                    rest = rest[len..].to_string();
+                }
                 continue;
             }
             let short = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             let path = pax_path.take().inspect(|long: &String| assert!(long.starts_with(&short), "{short}")).unwrap_or(short);
-            found.push((path, header[156], number(&header[100..108]), number(&header[136..148]), data));
+            let mtime = pax_time.take().unwrap_or_else(|| number(&header[136..148]));
+            found.push((path, header[156], number(&header[100..108]), mtime, data));
         }
-        assert!(pax_path.is_none(), "a PAX header without its entry");
+        assert!(pax_path.is_none() && pax_time.is_none(), "a PAX header without its entry");
         assert!(tar[at..].len() >= 1024 && tar[at..].iter().all(|b| *b == 0), "two empty blocks at the end");
         found
     }
@@ -2318,7 +2676,8 @@ mod tests {
         let dir = crate::store::test_dir("dist-tar");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.tar.gz"), &archive).unwrap();
-        if system(&dir, "tar", &["-xzf", "a.tar.gz"]).is_some() {
+        // `-p`: the modes of the archive, not those the umask leaves.
+        if system(&dir, "tar", &["-xpzf", "a.tar.gz"]).is_some() {
             assert_eq!(fs::read(dir.join("demo-1.0.0-x/demo")).unwrap(), entries[1].data);
             assert_eq!(fs::read(dir.join("demo-1.0.0-x/README.md")).unwrap(), b"# demo\n");
             #[cfg(unix)]
@@ -2393,6 +2752,40 @@ mod tests {
             assert_eq!(fs::read(dir.join(&deep)).unwrap(), b"deep");
             assert_eq!(fs::read(dir.join(&accents)).unwrap(), b"accents");
             assert!(dir.join(&long_dir).is_dir());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A time ustar cannot hold (its 11 octal digits end at 2242) stays
+    /// exact in a PAX record, as GNU tar writes it.
+    #[test]
+    fn tar_times_past_ustar_are_in_a_pax_header() {
+        assert_eq!(USTAR_MAX_TIME, 8_589_934_591);
+        // The largest time ustar holds, like an ordinary one, needs no PAX
+        // header: the archive is the same size whatever the time is.
+        assert_eq!(tar(&entries(), USTAR_MAX_TIME).unwrap().len(), tar(&entries(), 1).unwrap().len());
+        // One second later, and the largest u64: a PAX record, exact.
+        for late in [1 << 33, u64::MAX] {
+            let archive = tar(&entries(), late).unwrap();
+            assert_eq!(archive, tar(&entries(), late).unwrap());
+            let read = read_tar(&archive);
+            assert_eq!(read.len(), 4);
+            assert!(read.iter().all(|e| e.3 == late), "{read:?}");
+            // The headers keep the largest time they hold, the record the real one.
+            for block in archive.chunks(512).filter(|b| &b[257..265] == b"ustar\x0000") {
+                let field = String::from_utf8(block[136..147].to_vec()).unwrap();
+                assert_eq!(u64::from_str_radix(&field, 8).unwrap(), USTAR_MAX_TIME);
+            }
+        }
+        // The system's tar reads the time.
+        let late = 1 << 33;
+        let dir = crate::store::test_dir("dist-pax-time");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.tar"), tar(&entries(), late).unwrap()).unwrap();
+        if system(&dir, "tar", &["-xf", "a.tar"]).is_some() {
+            let stamp = fs::metadata(dir.join("demo-1.0.0-x/EMPTY")).unwrap().modified().unwrap();
+            assert_eq!(stamp, std::time::UNIX_EPOCH + std::time::Duration::from_secs(late));
         }
         let _ = fs::remove_dir_all(&dir);
     }

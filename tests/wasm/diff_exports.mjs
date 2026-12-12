@@ -26,11 +26,13 @@ const cases = {
     relocs: small.map(i => [i % 5, i * 37 - 100]),
     fields: small.map(i => [i * 0x01010101]),
     switchy: [...Array(300).keys()].map(i => [i * 2654435761 >>> 0]),
+    custom_ref_sum: [[]],
 };
 
 function load(path) {
-    const exports = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path)), {}).exports;
-    return (name, args) => {
+    const mod = new WebAssembly.Module(readFileSync(path));
+    const exports = new WebAssembly.Instance(mod, {}).exports;
+    const call = (name, args) => {
         try {
             const r = exports[name](...args);
             // A returned pointer designates two 64-bit halves in memory.
@@ -44,6 +46,7 @@ function load(path) {
             return "trap";
         }
     };
+    return { mod, call };
 }
 
 const [reference, candidate] = process.argv.slice(2).map(load);
@@ -51,10 +54,18 @@ let calls = 0, traps = 0, failures = 0;
 for (const [name, argLists] of Object.entries(cases)) {
     for (const args of argLists) {
         // A trap leaves the instance's shadow stack unwound, which is fine for these leaf calls.
-        const [want, got] = [reference(name, args), candidate(name, args)];
+        const [want, got] = [reference.call(name, args), candidate.call(name, args)];
         calls++;
         traps += want === "trap";
         if (want !== got && failures++ < 20) console.error(`${name}(${args.join(", ")}): reference ${want}, candidate ${got}`);
+    }
+}
+for (const sec of ["__wasm_bindgen_unstable", "custom_used", "custom_ref"]) {
+    const want = WebAssembly.Module.customSections(reference.mod, sec).map(b => Buffer.from(b).toString("hex"));
+    const got = WebAssembly.Module.customSections(candidate.mod, sec).map(b => Buffer.from(b).toString("hex"));
+    if (want.length === 0 || JSON.stringify(want) !== JSON.stringify(got)) {
+        failures++;
+        console.error(`custom section ${sec}: reference ${JSON.stringify(want)}, candidate ${JSON.stringify(got)}`);
     }
 }
 if (failures) {

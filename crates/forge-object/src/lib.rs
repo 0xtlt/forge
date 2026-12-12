@@ -12,9 +12,11 @@
 use forge_codegen::{BinaryFormat, CompiledFunction, RelocKind, RelocTarget, Triple};
 use forge_ir::{FuncId, ModuleDecls};
 
+mod codeview;
 mod coff;
 mod dwarf;
 mod elf;
+pub use elf::neutralize_unlinked_addrsig as neutralize_unlinked_elf_addrsig;
 mod fold;
 mod local_names;
 mod macho;
@@ -44,7 +46,7 @@ impl std::fmt::Display for ObjectError {
 }
 impl std::error::Error for ObjectError {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ObjectOptions {
     /// Emit unwind tables (compact unwind on Mach-O, `.eh_frame` on ELF,
     /// `.pdata` / `.xdata` on COFF).
@@ -54,6 +56,34 @@ pub struct ObjectOptions {
     /// ELF, AMD64 COFF and WebAssembly; off for unoptimized builds, where
     /// every function keeps its own code).
     pub fold_identical: bool,
+    /// Static relocation model (`-Crelocation-model=static`): relocated
+    /// read-only data on ELF lives in `.rodata` rather than `.data.rel.ro`,
+    /// since no dynamic relocations are applied at load time.
+    pub static_reloc: bool,
+    /// `-Zno-unique-section-names` (ELF): functions and data objects keep
+    /// one section each, but the sections take the plain names (`.text`,
+    /// `.rodata`, ...) rather than `.text.<name>`, which shrinks the section
+    /// name table. Cold functions go to `.text.unlikely.`, as with LLVM.
+    pub no_unique_section_names: bool,
+    /// `-Zfunction-sections` (on unless disabled): every function and data
+    /// object gets a section of its own, so `--gc-sections` and ICF work per
+    /// symbol. Off, they share one section per kind (`.text`, `.rodata`,
+    /// ...), as LLVM lays them out without `-ffunction-sections`. Mach-O is
+    /// unaffected: subsections via symbols delimit functions in one
+    /// `__text` either way.
+    pub function_sections: bool,
+}
+
+impl Default for ObjectOptions {
+    fn default() -> Self {
+        ObjectOptions {
+            unwind_info: false,
+            fold_identical: false,
+            static_reloc: false,
+            no_unique_section_names: false,
+            function_sections: true,
+        }
+    }
 }
 
 /// Cleanup-only tables contain a byte header and ULEB128 fields. Keep the
@@ -63,8 +93,9 @@ fn lsda_align(table: &[u8]) -> u64 {
 }
 
 /// Writes an object file for `triple` containing the compiled `funcs` and
-/// every data object defined in `decls`. Functions declared in `decls` but
-/// not present in `funcs` become undefined (imported) symbols.
+/// every data object defined in `decls`. Function declarations absent from
+/// `funcs` become undefined (imported) symbols only when referenced;
+/// unreferenced imports are not emitted.
 pub fn write_object(
     triple: &Triple,
     decls: &ModuleDecls,
@@ -137,6 +168,11 @@ fn check_bounds(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Re
             if !target_ok {
                 return Err(ObjectError(format!("{}: relocation at {:#x} names an undeclared symbol", d.name, r.offset)));
             }
+        }
+    }
+    for alias in &decls.data_aliases {
+        if !data_ok(alias.target) {
+            return Err(ObjectError(format!("{}: data alias names an undeclared target", alias.name)));
         }
     }
     Ok(())
@@ -227,7 +263,7 @@ block0(x: i32):
         let m = forge_ir::parse::parse_module(ir).unwrap();
         let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
         let funcs: Vec<_> = m.defined_funcs().map(|(id, f)| (id, forge_wasm::lower::compile_function(&m.decls, f).unwrap())).collect();
-        let write = |fold| write_object(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: fold }).unwrap();
+        let write = |fold| write_object(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: fold, ..Default::default() }).unwrap();
         let (plain, folded) = (write(false), write(true));
         // `a`, `b` and `c` are one body (`c` an alias symbol of it), and
         // the two constants one segment; `wide` differs by its type only.

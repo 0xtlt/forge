@@ -1,12 +1,14 @@
 //! Loop-invariant code motion.
 //!
-//! Gives every natural loop a preheader (a block outside the loop whose
-//! only successor is the header; created when missing), then hoists, from
-//! the innermost loops outwards, every instruction whose operands are all
-//! defined outside the loop and which can execute speculatively:
+//! Gives every natural loop with an outside predecessor a preheader (a block
+//! outside the loop whose only successor is the header; created when missing;
+//! a loop entered by an unwind edge keeps its landing pad as the target),
+//! then hoists, from the innermost loops outwards, every instruction whose
+//! operands are all defined outside the loop and which can execute
+//! speculatively:
 //! * pure instructions (constants themselves stay put: they are copied into
 //!   the preheader when a hoisted instruction needs them);
-//! * division/remainder by a constant that is neither 0 nor -1;
+//! * division/remainder by a nonzero constant, except signed division/remainder by -1;
 //! * non-volatile loads marked both `readonly` and `notrap`;
 //! * other non-volatile loads when nothing in the loop may write their
 //!   bytes (no aliasing store or copy, no call that may touch them) and
@@ -14,8 +16,8 @@
 //!   before the loop with no call in between (e.g. a partition's pivot,
 //!   with the scratch buffer it writes being a different `noalias` slice),
 //!   or they read an argument's dereferenceable bytes
-//!   ([`Function::deref_args`]: `self.table`'s pointer in a loop over
-//!   `&mut self` that only writes the table's elements);
+//!   ([`Function::deref_args`] or [`Function::ro_args`]: `self.table`'s pointer
+//!   in a loop over `&mut self` that only writes the table's elements);
 //! * one in-bounds scalar load from a private stack slot in the header of
 //!   a call-free loop, when the loop cannot write its bytes.
 
@@ -45,7 +47,84 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
     }
 }
 
-/// Ensures every loop has a preheader. Returns true if blocks were created.
+/// True if executing `d` is guaranteed to transfer control normally to the next
+/// instruction without trapping, unwinding, diverging, or synchronizing.
+fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
+    match *d {
+        InstData::Binary { op, args: [_, b] } if op.can_trap() => {
+            iconst_of(f, b).is_some_and(|(ty, k)| k != 0 && (!matches!(op, BinaryOp::Sdiv | BinaryOp::Srem) || sext(ty, k) != -1))
+        }
+        InstData::Load { flags, .. } | InstData::Store { flags, .. } => {
+            flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)
+        }
+        InstData::Call { callee, .. } => is_pure_backend_intrinsic(cx.decls.func(callee)),
+        // A lifetime marker neither traps nor leaves.
+        InstData::Lifetime { .. } => true,
+        _ => d.is_pure(),
+    }
+}
+
+/// Marks every block in `blocks` (a loop's blocks in RPO, starting at its
+/// header `blocks[0]`) that is guaranteed to be entered on the first iteration
+/// before any loop exit, backedge/inner cycle, trap, unwind, call, or sync
+/// barrier.
+fn compute_must_exec(
+    f: &Function,
+    cx: &PassCtx,
+    blocks: &[Block],
+    block_pos: &mut [usize],
+    must_exec: &mut BitSet,
+) {
+    must_exec.clear();
+    let m = blocks.len();
+    if m == 0 {
+        return;
+    }
+    for (idx, &b) in blocks.iter().enumerate() {
+        block_pos[b.index()] = idx;
+    }
+    let mut reach = SmallVec::<[bool; 16]>::from_elem(false, m);
+    reach[0] = true;
+    let mut max_jump = 0usize;
+    for (idx, &b) in blocks.iter().enumerate() {
+        if !reach[idx] {
+            continue;
+        }
+        if max_jump <= idx {
+            must_exec.insert(b.index());
+        }
+        let insts = f.block_insts(b);
+        let Some((&term, body)) = insts.split_last() else {
+            break;
+        };
+        let safe_term = matches!(*f.inst(term), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. });
+        if !safe_term || !body.iter().all(|&i| transfer_safe_inst(f, cx, f.inst(i))) {
+            // Execution may stop inside `b`, so no strictly later block is
+            // guaranteed to be reached before stopping.
+            break;
+        }
+        f.for_each_dest(term, |bc| {
+            let sp = block_pos[bc.block.index()];
+            if sp < m && sp > idx {
+                reach[sp] = true;
+                max_jump = max_jump.max(sp);
+            } else {
+                // Loop exit or backedge/cycle edge.
+                max_jump = m;
+            }
+        });
+        if max_jump >= m {
+            break;
+        }
+    }
+    for &b in blocks {
+        block_pos[b.index()] = usize::MAX;
+    }
+}
+
+/// Ensures every loop with an outside predecessor has a preheader, except
+/// one entered by an unwind edge (its landing pad must stay the target).
+/// Returns true if blocks were created.
 fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
     let mut created = false;
     let mut in_loop = BitSet::new(f.blocks.len());
@@ -57,6 +136,16 @@ fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
         }
         let h = l.header;
         let outside: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index())).collect();
+        // An unwind edge must target its landing pad directly: codegen records
+        // that block as the pad address, and the pad reads the state the
+        // unwinder set up for it. A landing pad is entered only through its
+        // invoke, so a loop entered that way gets no preheader.
+        if outside
+            .iter()
+            .any(|&p| f.terminator(p).is_some_and(|t| matches!(f.inst(t), InstData::Invoke { unwind, .. } if unwind.block == h)))
+        {
+            continue;
+        }
         if outside.len() == 1 {
             let p = outside[0];
             if let Some(t) = f.terminator(p)
@@ -126,6 +215,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
     };
     let mut alias: Option<crate::alias::AliasInfo> = None;
     let mut in_loop = BitSet::new(f.blocks.len());
+    let mut must_exec = BitSet::new(f.blocks.len());
+    let mut block_pos = vec![usize::MAX; f.blocks.len()];
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {
         in_loop.clear();
@@ -138,6 +229,12 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         let ph = outside[0];
+        // A preheader only jumps to its header. A loop that kept an outside
+        // invoke edge (see make_preheaders) has none: hoisting into the
+        // invoke block would also run on the unwinding path.
+        if !matches!(f.terminator(ph).map(|t| *f.inst(t)), Some(InstData::Jump { dest }) if dest.block == h) {
+            continue;
+        }
         let invariant = |f: &Function, iblock: &[Block], v: Value| -> bool {
             match f.value_def(v) {
                 ValueDef::Param(b, _) => !in_loop.contains(b.index()),
@@ -149,7 +246,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             }
         };
         // Memory the loop may write (for hoisting plain loads).
-        let mut writes: SmallVec<[crate::alias::Loc; 8]> = SmallVec::new();
+        let mut writes: SmallVec<[(crate::alias::Loc, Block, Inst); 8]> = SmallVec::new();
         let mut opaque = false;
         let mut sync = false;
         let mut has_call = false;
@@ -160,10 +257,17 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         for &b in &l.blocks {
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
-                    InstData::Store { addr, offset, value, .. } => writes.push(crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64)),
+                    InstData::Store { addr, offset, value, .. } => {
+                        writes.push((crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), b, i));
+                    }
                     InstData::MemOp { args: [d, _, n], .. } => {
                         let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
-                        writes.push(crate::alias::loc(f, d, 0, len));
+                        writes.push((crate::alias::loc(f, d, 0, len), b, i));
+                    }
+                    // A lifetime marker clobbers its slot, and only it.
+                    InstData::Lifetime { slot, .. } => {
+                        let size = u64::from(f.slots[slot.index()].size);
+                        writes.push((crate::alias::Loc { base: crate::alias::Base::Slot(slot), off: 0, size }, b, i));
                     }
                     ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) => {
                         has_call = true;
@@ -182,22 +286,41 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         }
-        // Blocks with an edge out of the loop: a block dominating all of
-        // them runs whenever the loop is entered.
-        let exiting: SmallVec<[Block; 4]> =
-            l.blocks.iter().copied().filter(|&b| f.successors(b).iter().any(|s| !in_loop.contains(s.index()))).collect();
+        let blocks: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
+        compute_must_exec(f, cx, &blocks, &mut block_pos, &mut must_exec);
         // A `readonly notrap` load cannot fault where it is, which may be
         // only because a test before it found its pointer valid (a vtable
-        // entry behind `Option<&dyn T>`, `None` passing a null vtable).
-        // It moves to the preheader only when nothing in the loop decides
-        // whether it runs, or when it reads the function's own arguments
-        // (`scoped`, for the whole call) or constant data.
-        let anywhere = |f: &Function, i: Inst, b: Block| -> bool {
-            let InstData::Load { flags, addr, offset, .. } = *f.inst(i) else { return true };
-            if flags.contains(MemFlags::SCOPED) || (!sync && exiting.iter().all(|&e| dt.dominates(b, e))) {
+        // entry behind `Option<&dyn T>`, `None` passing a null vtable) or
+        // because an earlier call may unwind/diverge before reaching it.
+        // It moves to the preheader only when execution of the loop header is
+        // guaranteed to reach it on the first turn before any exit, backedge,
+        // trap, call, or sync barrier, or when it reads the function's own
+        // arguments (`scoped`, for the whole call) or in-bounds constant/stack data.
+        let anywhere = |f: &Function, i: Inst, guaranteed: bool| -> bool {
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return true };
+            if flags.contains(MemFlags::SCOPED) || (!sync && guaranteed) {
                 return true;
             }
-            matches!(crate::alias::decompose(f, addr, offset as i64).0, crate::alias::Base::Sym(_) | crate::alias::Base::Slot(_))
+            let (base, off) = crate::alias::decompose(f, addr, offset as i64);
+            let size = i64::from(ty.bytes());
+            match base {
+                crate::alias::Base::Slot(s) => {
+                    let slot = &f.slots[s.index()];
+                    let aligned = !flags.contains(MemFlags::ALIGNED) || (slot.align >= ty.bytes() && off % size == 0);
+                    aligned && off >= 0 && off <= i64::from(slot.size) - size
+                }
+                crate::alias::Base::Sym(Symbol::Data(id)) => {
+                    let d = cx.decls.data(id);
+                    let aligned = !flags.contains(MemFlags::ALIGNED) || (d.align >= ty.bytes() && off % size == 0);
+                    // Exclude imports and weak definitions: a weak symbol may
+                    // be overridden at link time by a smaller definition.
+                    !matches!(d.linkage, Linkage::Import | Linkage::WeakImport | Linkage::Weak)
+                        && aligned
+                        && off >= 0
+                        && off <= d.bytes.len() as i64 - size
+                }
+                _ => false,
+            }
         };
         // A wide dispatch in a lookup loop executes only one arm. Hoisting
         // every arm's field loads adds work even on a one-iteration hit and
@@ -221,18 +344,19 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // Keep at most one additional stack value live around a loop and
         // avoid adding liveness across a call.
         let mut stack_hoisted = false;
-        let blocks: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
         for &b in &blocks {
             let n = f.blocks[b.index()].insts.len();
+            let mut prefix_safe = must_exec.contains(b.index());
             for k in 0..n.saturating_sub(1) {
                 let i = f.blocks[b.index()].insts[k];
                 let d = *f.inst(i);
+                let guaranteed = prefix_safe;
+                prefix_safe &= transfer_safe_inst(f, cx, &d);
                 let is_load = matches!(d, InstData::Load { .. });
-                if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b))
-                    && !exiting.iter().all(|&e| dt.dominates(b, e)) {
+                if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b)) && !guaranteed {
                     continue;
                 }
-                let stack_proof = if hoistable(f, &d) && anywhere(f, i, b) {
+                let stack_proof = if hoistable(f, &d) && anywhere(f, i, guaranteed) {
                     false
                 } else if let InstData::Load { ty, flags, addr, offset } = d {
                     if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 || calls.len() > 16 {
@@ -244,12 +368,22 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
                     // Reject loads that obviously overlap a same-base write or fail the
                     // speculation / slot-alignment checks before computing full AliasInfo.
-                    if writes.iter().any(|w| w.base == l.base && w.base != crate::alias::Base::Unknown && w.overlaps(&l, f.ptr_32)) {
+                    if writes.iter().any(|&(w, _, _)| w.base == l.base && w.base != crate::alias::Base::Unknown && w.overlaps(&l, f.ptr_32)) {
                         continue;
                     }
                     let in_arg = matches!(l.base, crate::alias::Base::Val(v) if !ty.is_vector()
                         && deref.iter().any(|&(p, n)| p == v && l.off >= 0 && l.off <= n - ty.bytes() as i64));
-                    let need_stack_proof = if in_arg || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
+                    let in_slot_notrap = matches!(l.base, crate::alias::Base::Slot(s) if !ty.is_vector()
+                        && flags.contains(MemFlags::NOTRAP)
+                        && !has_call
+                        && {
+                            let slot = &f.slots[s.index()];
+                            let size = i64::from(ty.bytes());
+                            let aligned = !flags.contains(MemFlags::ALIGNED)
+                                || (slot.align >= ty.bytes() && l.off % size == 0);
+                            size <= 8 && aligned && l.off >= 0 && l.off <= i64::from(slot.size) - size
+                        });
+                    let need_stack_proof = if in_arg || in_slot_notrap || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
                         false
                     } else {
                         if b != h || has_call || stack_hoisted {
@@ -267,7 +401,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     };
                     if !writes.is_empty() || !calls.is_empty() {
                         let a = alias.get_or_insert_with(|| crate::alias::AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
-                        if writes.iter().any(|w| a.may_alias(w, &l)) || calls.iter().any(|&c| a.call_may_write(f, cx, c, &l)) {
+                        if writes.iter().any(|&(w, wb, wi)| a.may_alias_at(wb, wi, &w, &l)) || calls.iter().any(|&c| a.call_may_write(f, cx, c, &l)) {
                             continue;
                         }
                         if need_stack_proof && !a.is_private(l.base) {
@@ -318,7 +452,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 // A load moved ahead of a loop's exits or traps loses any
                 // promise about the validity of a Rust bool at that point.
-                if is_load && (stack_proof || !exiting.iter().all(|&e| dt.dominates(b, e))) {
+                if is_load && (stack_proof || !guaranteed) {
                     crate::util::drop_speculation_unsafe_flags(f, &[i]);
                 }
                 iblock[i.index()] = ph;
@@ -510,5 +644,309 @@ block2:
             let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
             assert_eq!(in_entry, hoisted, "{}", forge_ir::print::function_to_string(f, None));
         }
+    }
+
+    /// LTO inlining a `&mut self` method turns `self` (`World`) into a local
+    /// `StackSlot` (`ss0`) alongside an inner local array (`weights`, `ss1`).
+    /// Even when `ss0` is passed to external calls before/after the loop and
+    /// `ss1` is dynamically indexed (and escaped), invariant `notrap` loads
+    /// from `ss0` hoist cleanly out of the loop body.
+    #[test]
+    fn lto_disjoint_stack_slot_hoists_world_vec_header_past_weights_store() {
+        let src = r#"
+decl @init_world(i64) import
+decl @pick_weight(i64) import
+decl @finish_world(i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 256 align 8
+  ss1 = slot 16 align 2
+block0(n: i64):
+  world = stack_addr ss0
+  weights = stack_addr ss1
+  call @init_world(world)
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(j: i64, acc: i64):
+  c = icmp ult j, n
+  brif c, block2, block3
+block2:
+  ptr = load.i64 notrap stack world+152
+  len = load.i64 notrap stack world+160
+  k1 = iconst.i64 1
+  off = ishl j, k1
+  waddr = iadd weights, off
+  wval = trunc.i16 len
+  store wval, waddr
+  s = iadd ptr, len
+  nacc = iadd acc, s
+  jn = iadd j, k1
+  jump block1(jn, nacc)
+block3:
+  call @pick_weight(weights)
+  call @finish_world(world)
+  return acc
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(licm(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+        let entry_offsets: Vec<_> = f
+            .block_insts(f.entry_block().unwrap())
+            .iter()
+            .filter_map(|&i| match f.inst(i) {
+                InstData::Load { offset, .. } => Some(*offset),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entry_offsets, vec![152, 160], "{}", forge_ir::print::function_to_string(f, None));
+    }
+
+    /// A `readonly notrap` load inside an infinite loop (no normal exiting
+    /// blocks), behind a conditional branch, after a call that may unwind or
+    /// diverge, or after an inner loop must not be hoisted to the preheader.
+    /// Guaranteed loads before any call/exit/branch (including past a pure
+    /// diamond merge) and in-bounds defined rodata loads still hoist.
+    #[test]
+    fn readonly_notrap_loads_require_guaranteed_execution_or_proven_bounds() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "infinite_loop_guarded_vtable_after_call",
+                r#"
+decl @maybe_stop() import
+decl @sink(i64) import
+func @f(i64, i64) export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  call @maybe_stop()
+  brif v0, block2, block1
+block2:
+  v2 = load.i64 notrap aligned readonly v1+24
+  call @sink(v2)
+  jump block1
+}
+"#,
+                false,
+            ),
+            (
+                "infinite_loop_conditional_without_call",
+                r#"
+func @f(i64, i64) export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  brif v0, block2, block1
+block2:
+  v2 = load.i64 notrap readonly v1
+  brif v2, block1, block1
+}
+"#,
+                false,
+            ),
+            (
+                "exiting_loop_load_after_call_in_header",
+                r#"
+decl @maybe_stop() import
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  call @maybe_stop()
+  v2 = load.i64 notrap readonly v1
+  brif v0, block2, block1
+block2:
+  return v2
+}
+"#,
+                false,
+            ),
+            (
+                "load_after_inner_loop_that_may_diverge",
+                r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  jump block2
+block2:
+  brif v0, block2, block3
+block3:
+  v2 = load.i64 notrap readonly v1
+  brif v2, block4, block1
+block4:
+  return v2
+}
+"#,
+                false,
+            ),
+            (
+                "conditional_out_of_bounds_rodata_and_import_data_stay",
+                r#"
+data @small local rodata align 8 = "\01\00\00\00\00\00\00\00"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  p = symbol_addr @small
+  jump block1
+block1:
+  brif v0, block2, block3
+block2:
+  v1 = load.i64 notrap readonly p+8
+  brif v1, block1, block3
+block3:
+  z = iconst.i64 0
+  return z
+}
+"#,
+                false,
+            ),
+            (
+                "header_load_before_call_hoists",
+                r#"
+decl @maybe_stop() import
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  v2 = load.i64 notrap readonly v1
+  call @maybe_stop()
+  brif v0, block2, block1
+block2:
+  return v2
+}
+"#,
+                true,
+            ),
+            (
+                "pure_diamond_merge_load_hoists",
+                r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  jump block1
+block1:
+  brif v0, block2, block3
+block2:
+  k1 = iconst.i64 1
+  jump block4(k1)
+block3:
+  k2 = iconst.i64 2
+  jump block4(k2)
+block4(v2: i64):
+  v3 = load.i64 notrap readonly v1
+  v4 = iadd v2, v3
+  brif v4, block5, block1
+block5:
+  return v4
+}
+"#,
+                true,
+            ),
+            (
+                "conditional_weak_data_stays",
+                r#"
+data @tbl weak rodata align 8 = "\2a\00\00\00\00\00\00\00"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  p = symbol_addr @tbl
+  jump block1
+block1:
+  brif v0, block2, block3
+block2:
+  v1 = load.i64 notrap aligned readonly p
+  brif v1, block1, block3
+block3:
+  z = iconst.i64 0
+  return z
+}
+"#,
+                false,
+            ),
+            (
+                "conditional_in_bounds_defined_rodata_hoists",
+                r#"
+data @tbl local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  p = symbol_addr @tbl
+  jump block1
+block1:
+  brif v0, block2, block3
+block2:
+  v1 = load.i64 notrap aligned readonly p
+  brif v1, block1, block3
+block3:
+  z = iconst.i64 0
+  return z
+}
+"#,
+                true,
+            ),
+        ];
+
+        for &(name, src, expect_hoisted) in cases {
+            let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let in_entry = f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. }));
+            assert_eq!(in_entry, expect_hoisted, "{name}:\n{}", forge_ir::print::function_to_string(f, None));
+        }
+    }
+
+    /// An unwind edge must target its landing pad directly: codegen records
+    /// that block as the pad address, and the pad reads the state the
+    /// unwinder set up for it. A preheader in between puts another block,
+    /// and the instructions LICM hoists into it, on the unwinding path.
+    #[test]
+    fn an_unwind_edge_keeps_its_landing_pad() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+decl @g() import
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  sp = stack_addr ss0
+  store notrap v0, sp
+  call @g()
+  invoke block4, unwind block1
+block1:
+  pad = landingpad
+  v = load.i64 notrap readonly sp
+  brif v, block2, block3
+block2:
+  jump block1
+block3:
+  return v
+block4:
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        licm(f, &cx);
+        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+        let text = forge_ir::print::function_to_string(f, None);
+        let unwind = f
+            .layout_insts()
+            .find_map(|(_, i)| match f.inst(i) {
+                InstData::Invoke { unwind, .. } => Some(unwind.block),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            f.block_insts(unwind).iter().any(|&i| matches!(f.inst(i), InstData::LandingPad)),
+            "the unwind edge no longer targets its landing pad:\n{text}"
+        );
+        // The load is only known to be readable inside the loop, so it stays.
+        assert!(
+            f.block_insts(unwind).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. })),
+            "the load left the loop:\n{text}"
+        );
     }
 }

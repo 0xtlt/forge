@@ -265,7 +265,7 @@ check "FORGE_RELOCATE_WORKSPACE=0 shares no workspace crate" 0 "$(hits "$log")"
 cd $W
 
 # The store survives losing files, and gc empties it.
-find $FORGE_HOME/store/v1/blobs -type f | head -40 | xargs rm -f
+find $FORGE_HOME/store/v2/blobs -type f | head -40 | xargs rm -f
 $FORGE clean -q
 $FORGE build -q --release; check "build with blobs missing from the store" "$ref" "$(./target/release/app)"
 contains "store status" "compiled units" "$($FORGE store status)"
@@ -326,7 +326,7 @@ cd $W
 for p in one two; do
   mkdir -p $T/$p && cp -R $ROOT/bench/realworld/Cargo.toml $ROOT/bench/realworld/src $T/$p/
 done
-wholes() { find $FORGE_HOME/store/v1/lto -name '*.o' 2>/dev/null | wc -l | tr -d ' '; }
+wholes() { find $FORGE_HOME/store/v2/lto -name '*.o' 2>/dev/null | wc -l | tr -d ' '; }
 cd $T/one && log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
 wholes1=$(wholes)
 cp $T/one/Cargo.lock $T/two/

@@ -31,6 +31,25 @@ fn darwin_writes_macho() {
 }
 
 #[test]
+fn deferred_optimization_uses_target_architecture() {
+    let module = forge::ir::parse::parse_module(IR).unwrap();
+    let darwin = [("x86_64-apple-darwin", true), ("aarch64-apple-darwin", false)];
+    let windows = [("x86_64-pc-windows-msvc", true), ("x86_64-pc-windows-gnu", true)];
+    let windows_enabled = std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1");
+    let windows = windows.into_iter().filter(|_| windows_enabled);
+    for (triple, x86_64) in darwin.into_iter().chain(windows) {
+        let opts = forge::CompileOptions { triple: triple.to_owned(), opt_level: forge::OptLevel::O2, verify: true, ..Default::default() };
+        let mut check = |optimized: &forge::ir::Module| {
+            assert_eq!(optimized.decls.x86_64, x86_64, "{triple}");
+            assert_eq!(optimized.decls.msvc_eh, triple.ends_with("-windows-msvc"), "{triple}");
+            let f = optimized.body(optimized.decls.func_by_name("f").unwrap()).unwrap();
+            assert!(f.pre_opt, "{triple}");
+        };
+        forge::compile_module_deferred(module.clone(), &opts, &mut check, "__forge_deferred_test").unwrap();
+    }
+}
+
+#[test]
 fn linux_writes_elf() {
     for t in ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"] {
         let obj = compile(t).unwrap();
@@ -68,13 +87,171 @@ block0(v0: i32):
   return v4
 }
 "#;
-    for t in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+    for t in ["wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2"] {
         let m = forge::ir::parse::parse_module(ir32).unwrap();
         let opts = forge::CompileOptions { triple: t.to_string(), verify: true, threads: 1, ..Default::default() };
         let obj = forge::compile_module(m, &opts).unwrap();
         assert_eq!(&obj[..8], b"\0asm\x01\x00\x00\x00", "{t}");
         let find = |n: &[u8]| obj.windows(n.len()).any(|w| w == n);
         assert!(find(b"linking") && find(b"reloc.CODE") && find(b"target_features"), "{t}");
+    }
+}
+
+/// Drop glues alike but for the wasm-bindgen import each calls
+/// (`js_sys::Map::clear`, `js_sys::Set::clear`): the shape of #1183.
+fn drop_glues_calling_bindgen_imports() -> String {
+    let mut ir = String::from("ptr32\n");
+    for k in 0..2 {
+        ir += &format!("decl @clear{k}(i32) import nounwind wasmimport \"__wbindgen_placeholder__\" \"__wbg_clear_{k}\"\n");
+    }
+    for k in 0..2 {
+        ir += &format!("func @drop{k}(i32) local dropglue noinline {{\nblock0(p: i32):\n  v0 = load.i32 p\n");
+        for j in 1..10 {
+            ir += &format!("  t{j} = imul v{}, v{}\n  v{j} = iadd t{j}, v0\n", j - 1, j - 1);
+        }
+        ir += &format!("  call @clear{k}(v9)\n  return\n}}\n");
+    }
+    ir + "func @driver(i32) export {\nblock0(p: i32):\n  call @drop0(p)\n  call @drop1(p)\n  return\n}\n"
+}
+
+/// The relocations of a WebAssembly object's code that put a function in
+/// the table (`R_WASM_TABLE_INDEX_*`): one per function address taken.
+fn wasm_code_table_index_relocs(module: &[u8]) -> usize {
+    let (_, relocs) = wasm_custom_sections(module).into_iter().find(|(name, _)| name == "reloc.CODE").unwrap();
+    let mut p = 0;
+    let _section = uleb(&relocs, &mut p);
+    let count = uleb(&relocs, &mut p);
+    let mut table = 0;
+    for _ in 0..count {
+        let kind = relocs[p];
+        p += 1;
+        let _offset = uleb(&relocs, &mut p);
+        let _symbol = uleb(&relocs, &mut p);
+        // `R_WASM_MEMORY_ADDR_*`, `R_WASM_FUNCTION_OFFSET_*` and
+        // `R_WASM_SECTION_OFFSET_I32` carry a signed LEB128 addend.
+        if matches!(kind, 3..=5 | 8 | 9 | 11 | 14..=17 | 21..=23 | 25) {
+            while relocs[p] & 0x80 != 0 {
+                p += 1;
+            }
+            p += 1;
+        }
+        table += usize::from(matches!(kind, 1 | 2 | 12 | 18 | 19 | 24));
+    }
+    assert_eq!(p, relocs.len());
+    table
+}
+
+/// On wasm32 a shared body never calls an import through the table: an
+/// import's type may change after the link (wasm-bindgen gives a `JsValue`
+/// parameter the type `externref`, and fixes only direct calls), and the
+/// `call_indirect` would then trap. The drop glues keep their direct calls.
+#[test]
+fn wasm32_merged_functions_keep_imports_out_of_the_table() {
+    let ir = drop_glues_calling_bindgen_imports();
+    for t in ["wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2"] {
+        for inline_policy in [forge::InlinePolicy::Default, forge::InlinePolicy::Size, forge::InlinePolicy::MinSize] {
+            let m = forge::ir::parse::parse_module(&ir).unwrap();
+            let opts = forge::CompileOptions {
+                triple: t.to_string(),
+                opt_level: forge::OptLevel::O2,
+                inline_policy,
+                verify: true,
+                threads: 1,
+                ..Default::default()
+            };
+            let obj = forge::compile_module(m, &opts).unwrap();
+            let find = |n: &[u8]| obj.windows(n.len()).any(|w| w == n);
+            assert!(find(b"__wbg_clear_0") && find(b"__wbg_clear_1"), "{t} {inline_policy:?}");
+            assert_eq!(wasm_code_table_index_relocs(&obj), 0, "{t} {inline_policy:?}");
+            assert!(!find(b"forge.shared."), "{t} {inline_policy:?}");
+        }
+    }
+}
+
+fn uleb(b: &[u8], p: &mut usize) -> usize {
+    let (mut x, mut shift) = (0usize, 0);
+    loop {
+        let byte = b[*p];
+        *p += 1;
+        x |= ((byte & 0x7f) as usize) << shift;
+        if byte & 0x80 == 0 {
+            return x;
+        }
+        shift += 7;
+    }
+}
+
+/// The custom sections of a WebAssembly module: name and payload, in order.
+fn wasm_custom_sections(module: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut p = 8;
+    while p < module.len() {
+        let id = module[p];
+        p += 1;
+        let len = uleb(module, &mut p);
+        let payload = &module[p..p + len];
+        p += len;
+        if id == 0 {
+            let mut q = 0;
+            let name_len = uleb(payload, &mut q);
+            let name = String::from_utf8(payload[q..q + name_len].to_vec()).unwrap();
+            out.push((name, payload[q + name_len..].to_vec()));
+        }
+    }
+    out
+}
+
+/// wit-bindgen describes the world a crate implements in a
+/// `component-type:*` custom section: a `#[link_section]` static of bytes,
+/// without a relocation. `wasm-component-ld` reads it from the module
+/// `wasm-ld` linked to make the component of a `wasm32-wasip2` link, so the
+/// object must carry the bytes as they are, under the same name.
+#[test]
+fn wasm32_wasip2_objects_keep_component_type_custom_sections() {
+    const WORLD: &str = "component-type:wit-bindgen:0.41.0:example:host@0.1.0:greeter:encoded world";
+    const OTHER: &str = "component-type:wit-bindgen:0.41.0:example:host@0.1.0:logger:encoded world";
+    // An encoded world is a component itself: its header, NULs, bytes
+    // above 0x7f and a length that is not a multiple of four.
+    let world: &[u8] = b"\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xff\x80\x7f";
+    let (first, second): (&[u8], &[u8]) = (b"\0asm\x0d\0\x01\0\x07", b"\x01\0\0\xfe\"");
+    let bytes = |b: &[u8]| b.iter().map(|byte| format!("\\{byte:02x}")).collect::<String>();
+    let ir = format!(
+        "ptr32\n\
+         data @__WIT_BINDGEN_COMPONENT_TYPE export rodata align 1 = \"{}\" section \"{WORLD}\"\n\
+         data @logger_a local rodata align 4 = \"{}\" section \"{OTHER}\"\n\
+         data @logger_b local rodata align 4 = \"{}\" used section \"{OTHER}\"\n\
+         func @run() -> i32 export {{\nblock0:\n  v0 = iconst.i32 0\n  return v0\n}}\n",
+        bytes(world),
+        bytes(first),
+        bytes(second),
+    );
+    let object = |triple: &str, opt_level: forge::OptLevel| {
+        let m = forge::ir::parse::parse_module(&ir).unwrap();
+        let opts = forge::CompileOptions { triple: triple.to_string(), opt_level, verify: true, threads: 1, ..Default::default() };
+        forge::compile_module(m, &opts).unwrap()
+    };
+    for opt_level in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        let obj = object("wasm32-wasip2", opt_level);
+        // A relocatable core module: the linker makes the component.
+        assert_eq!(&obj[..8], b"\0asm\x01\x00\x00\x00", "{opt_level:?}");
+        let customs = wasm_custom_sections(&obj);
+        let names: Vec<&str> = customs.iter().map(|(name, _)| name.as_str()).collect();
+        let payload = |name: &str| {
+            let mut found = customs.iter().filter(|(n, _)| n == name);
+            let (_, payload) = found.next().unwrap_or_else(|| panic!("{opt_level:?}: no `{name}` in {names:?}"));
+            assert!(found.next().is_none(), "{opt_level:?}: `{name}` twice in {names:?}");
+            payload.as_slice()
+        };
+        assert_eq!(payload(WORLD), world, "{opt_level:?}");
+        // Statics of one section follow each other without padding.
+        assert_eq!(payload(OTHER), [first, second].concat(), "{opt_level:?}");
+        // Ahead of the linking metadata, and with no relocation section of
+        // their own (`reloc.CODE` and `reloc.DATA` are the only kinds).
+        let at = |name: &str| names.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{opt_level:?}: no `{name}` in {names:?}"));
+        assert!(at(WORLD) < at("linking") && at(OTHER) < at("linking"), "{opt_level:?}: {names:?}");
+        assert!(names.iter().all(|n| !n.starts_with("reloc.") || matches!(*n, "reloc.CODE" | "reloc.DATA")), "{opt_level:?}: {names:?}");
+        // WASI 0.1 and 0.2 share the object format.
+        assert_eq!(obj, object("wasm32-wasip1", opt_level), "{opt_level:?}");
     }
 }
 
@@ -253,4 +430,101 @@ fn wasm32_vectorizer_ops_all_lower() {
     for d in no {
         assert!(!forge_opt::vectorize::wasm_simd_ok(&d), "{d:?}");
     }
+}
+
+/// Whole-program wasm32 rebuilds through `FunctionCache` (`.early`, `.bodies`,
+/// `.codegen`) must preserve `Function::ptr_32` across every cache layer.
+#[test]
+fn wasm32_whole_program_body_cache_rebuild_keeps_ptr_32() {
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("wasm32-body-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = dir.join("wb_main.bodies");
+
+    let build_module = |main_bias: i64| {
+        let mut ir = String::from("ptr32\n");
+        for (name, pre_opt) in [("work_early", false), ("work_preopt", true)] {
+            writeln!(ir, "func @{name}(i32, i32) -> i32 export {{").unwrap();
+            if pre_opt {
+                ir.push_str("  pre_opt 0\n");
+            }
+            ir.push_str("block0(p: i32, x: i32):\n");
+            ir.push_str("  v0 = load.i32 p\n");
+            ir.push_str("  a0 = iadd v0, x\n");
+            // Keep >= 32 live instructions through early and late optimization.
+            for i in 1..=20 {
+                let off = i * 4;
+                writeln!(ir, "  o{i} = iconst.i32 {off}").unwrap();
+                writeln!(ir, "  q{i} = iadd p, o{i}").unwrap();
+                writeln!(ir, "  l{i} = load.i32 q{i}").unwrap();
+                writeln!(ir, "  a{i} = bxor a{}, l{i}", i - 1).unwrap();
+                writeln!(ir, "  store a{i}, q{i}").unwrap();
+            }
+            ir.push_str("  return a20\n}\n");
+        }
+        writeln!(
+            ir,
+            "func @main(i32, i32) -> i32 export {{\n\
+             block0(p: i32, x: i32):\n\
+               k = iconst.i32 {main_bias}\n\
+               y = iadd x, k\n\
+               r1 = call @work_early(p, y)\n\
+               r2 = call @work_preopt(p, r1)\n\
+               return r2\n\
+             }}"
+        )
+        .unwrap();
+        for i in 0..509 {
+            writeln!(ir, "func @f{i}() export {{\nblock0:\n  return\n}}").unwrap();
+        }
+        let mut m = forge::ir::parse::parse_module(&ir).unwrap();
+        m.decls.whole_program = true;
+        m
+    };
+
+    let opts = forge::CompileOptions {
+        triple: "wasm32-unknown-unknown".to_string(),
+        opt_level: forge::OptLevel::O3,
+        verify: true,
+        threads: 1,
+        ..Default::default()
+    };
+
+    // Cold build: populates `.early`, `.bodies`, and `.codegen`.
+    let cold = forge::ir::body_cache::with_body_cache(Some(cache.clone()), || {
+        forge::compile_module(build_module(1), &opts).unwrap()
+    });
+    assert!(cold.starts_with(b"\0asm"));
+    assert!(cache.with_extension("early").is_file(), "expected .early snapshot");
+    assert!(cache.with_extension("bodies").is_file(), "expected .bodies snapshot");
+    assert!(cache.with_extension("codegen").is_file(), "expected .codegen snapshot");
+
+    // Warm rebuild after editing `main`: hits `.early`, `.bodies`, and `.codegen`.
+    let warm = forge::ir::body_cache::with_body_cache(Some(cache.clone()), || {
+        forge::compile_module(build_module(2), &opts).unwrap()
+    });
+    assert!(warm.starts_with(b"\0asm"));
+
+    // Drop `.codegen` so functions restored from `.bodies` must go through
+    // `forge_wasm::lower::compile_function` (requiring `func.ptr_32 == true`).
+    std::fs::remove_file(cache.with_extension("codegen")).unwrap();
+    let from_bodies = forge::ir::body_cache::with_body_cache(Some(cache.clone()), || {
+        forge::compile_module(build_module(1), &opts).unwrap()
+    });
+    assert_eq!(from_bodies, cold, "object rebuilt from .bodies cache must match cold build");
+
+    // Drop `.codegen` and `.bodies` so functions restored from `.early` run
+    // the late pipeline and wasm32 lowering with `func.ptr_32 == true`.
+    std::fs::remove_file(cache.with_extension("codegen")).unwrap();
+    std::fs::remove_file(cache.with_extension("bodies")).unwrap();
+    let from_early = forge::ir::body_cache::with_body_cache(Some(cache.clone()), || {
+        forge::compile_module(build_module(1), &opts).unwrap()
+    });
+    assert_eq!(from_early, cold, "object rebuilt from .early cache must match cold build");
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
