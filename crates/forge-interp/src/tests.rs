@@ -262,6 +262,7 @@ block0(v0: i64, v1: f64):
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn stack_object_provenance_allows_accesses_within_an_object() {
     let mut m = Memory::default();
     m.stack.resize(32, 0);
@@ -273,6 +274,7 @@ fn stack_object_provenance_allows_accesses_within_an_object() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn stack_object_provenance_only_checks_the_object_an_access_starts_in() {
     let mut m = Memory::default();
     m.stack.resize(48, 0);
@@ -283,6 +285,7 @@ fn stack_object_provenance_only_checks_the_object_an_access_starts_in() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn stack_object_provenance_forgets_finished_frames() {
     let mut m = Memory::default();
     m.stack.resize(32, 0);
@@ -293,18 +296,21 @@ fn stack_object_provenance_forgets_finished_frames() {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "extends past it"))]
+#[cfg(debug_assertions)]
 fn stack_object_provenance_traps_a_cross_object_access() {
     let mut m = Memory::default();
     m.stack.resize(32, 0);
     m.add_stack_object(STACK_BASE, 8);
     m.add_stack_object(STACK_BASE + 8, 8);
     // Starts in the first object and ends in the second.
-    let _ = m.slice(STACK_BASE + 4, 8);
+    assert_eq!(
+        m.slice(STACK_BASE + 4, 8).err(),
+        Some(Trap::StackProvenance { addr: STACK_BASE + 4, size: 8 })
+    );
 }
 
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "extends past it"))]
+#[cfg(debug_assertions)]
 fn stack_provenance_traps_a_load_crossing_a_slot() {
     let src = r#"
 func @main() -> i64 export {
@@ -316,7 +322,7 @@ block0:
   return v1
 }
 "#;
-    let _ = run(src, "main", &[]);
+    assert!(matches!(run(src, "main", &[]), Err(Trap::StackProvenance { .. })));
 }
 
 #[test]
@@ -334,6 +340,7 @@ block0:
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn data_object_provenance_allows_accesses_within_an_object() {
     let mut m = Memory::default();
     m.data.resize(32, 0);
@@ -345,17 +352,18 @@ fn data_object_provenance_allows_accesses_within_an_object() {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "extends past it"))]
+#[cfg(debug_assertions)]
 fn data_object_provenance_traps_a_cross_object_access() {
     let mut m = Memory::default();
     m.data.resize(32, 0);
     m.add_data_object(DATA_BASE, 8);
     m.add_data_object(DATA_BASE + 8, 8);
     // Starts in the first object and ends in the second.
-    let _ = m.slice(DATA_BASE + 4, 8);
+    assert!(matches!(m.slice(DATA_BASE + 4, 8), Err(Trap::ObjectBounds { .. })));
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn heap_object_provenance_allows_accesses_within_an_object() {
     let mut m = Memory::default();
     let a = m.malloc(16).unwrap();
@@ -366,6 +374,7 @@ fn heap_object_provenance_allows_accesses_within_an_object() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn heap_object_provenance_only_checks_the_object_an_access_starts_in() {
     let mut m = Memory::default();
     let a = m.malloc(8).unwrap();
@@ -375,17 +384,17 @@ fn heap_object_provenance_only_checks_the_object_an_access_starts_in() {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "extends past it"))]
+#[cfg(debug_assertions)]
 fn heap_object_provenance_traps_a_cross_object_access() {
     let mut m = Memory::default();
     let a = m.malloc(8).unwrap();
     let _ = m.malloc(8).unwrap();
     // Starts in the first block and extends past its end.
-    let _ = m.slice(a + 4, 8);
+    assert!(matches!(m.slice(a + 4, 8), Err(Trap::ObjectBounds { .. })));
 }
 
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "extends past it"))]
+#[cfg(debug_assertions)]
 fn heap_provenance_traps_a_load_crossing_an_allocation() {
     let src = r#"
 decl @malloc(i64) -> i64 import
@@ -398,10 +407,11 @@ block0:
   return v3
 }
 "#;
-    let _ = run(src, "main", &[]);
+    assert!(matches!(run(src, "main", &[]), Err(Trap::ObjectBounds { .. })));
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn heap_provenance_allows_a_load_within_an_allocation() {
     let src = r#"
 decl @malloc(i64) -> i64 import
@@ -417,6 +427,7 @@ block0:
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn heap_provenance_follows_realloc() {
     let src = r#"
 decl @malloc(i64) -> i64 import
@@ -435,7 +446,7 @@ block0:
 }
 
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "extends past it"))]
+#[cfg(debug_assertions)]
 fn data_provenance_traps_a_load_crossing_a_global() {
     let src = r#"
 data @g0 local data align 1 = "\01\02\03\04"
@@ -447,10 +458,11 @@ block0:
   return v1
 }
 "#;
-    let _ = run(src, "main", &[]);
+    assert!(matches!(run(src, "main", &[]), Err(Trap::ObjectBounds { .. })));
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn data_provenance_allows_a_load_within_a_global() {
     let src = r#"
 data @g local data align 8 = "\01\00\00\00\00\00\00\00"

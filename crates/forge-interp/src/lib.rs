@@ -170,6 +170,9 @@ pub enum Trap {
     /// A memory access starts inside one object but extends past its end
     /// (UB): the flat model would let it reach the next object.
     ObjectBounds { addr: u64, size: u64 },
+    /// A stack access that starts inside one stack object and extends past
+    /// its end (UB: a real machine has no provenance between objects).
+    StackProvenance { addr: u64, size: u64 },
     /// Wrong number of arguments passed to a function by the embedder.
     BadArity,
     /// Error raised by a host function.
@@ -191,6 +194,7 @@ impl Trap {
                 | Trap::OutOfBounds { .. }
                 | Trap::DeadSlot { .. }
                 | Trap::ObjectBounds { .. }
+                | Trap::StackProvenance { .. }
                 | Trap::BadIndirectCall(_)
                 | Trap::BadArity
         )
@@ -294,10 +298,10 @@ impl Memory {
     /// it is UB.
     #[cfg(debug_assertions)]
     fn check_object(&self, addr: u64, len: u64) -> Result<(), Trap> {
-        let objects = match addr >> self.region_shift() {
-            1 => &self.data_objects,
-            2 => &self.stack_objects,
-            3 => &self.heap_objects,
+        let (objects, stack) = match addr >> self.region_shift() {
+            1 => (&self.data_objects, false),
+            2 => (&self.stack_objects, true),
+            3 => (&self.heap_objects, false),
             _ => return Ok(()),
         };
         // Objects are recorded in increasing address order.
@@ -310,7 +314,11 @@ impl Memory {
             return Ok(());
         }
         if addr.saturating_add(len) > end {
-            return Err(Trap::ObjectBounds { addr, size: len });
+            return Err(if stack {
+                Trap::StackProvenance { addr, size: len }
+            } else {
+                Trap::ObjectBounds { addr, size: len }
+            });
         }
         Ok(())
     }
@@ -789,7 +797,6 @@ impl<'m> Interpreter<'m> {
         let scoped = self.scoped_slots(f);
         for &s in scoped.iter() {
             self.kill_slot(slot_addr[s as usize], f.slots[s as usize].size);
-        }
         }
         self.depth += 1;
         let r = self.run(f, &slot_addr, args);
