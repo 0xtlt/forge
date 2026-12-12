@@ -1013,6 +1013,20 @@ fn is_missing_or_win_delete_pending(err: &io::Error) -> bool {
     is_missing_or_delete_pending(err, cfg!(windows))
 }
 
+/// Whether a failed [`Store::promote_compressed_blob`] still leaves the hit
+/// servable by streaming straight from `<sha>.zst`, as a busy `gc` does: the
+/// store could not write `v2/tmp/`, `gc.lock` or the raw blob. Corrupt data
+/// is not one of these: it must fail the restore so the unit is rebuilt.
+fn promotion_failure_can_stream(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ReadOnlyFilesystem
+            | io::ErrorKind::StorageFull
+            | io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Combines retryable raw/`.zst` lookup errors from a single attempt,
 /// preserving any non-`NotFound` error (such as Windows `PermissionDenied`)
 /// over `NotFound` so genuine access errors are never overwritten with
@@ -4546,14 +4560,16 @@ impl Store {
         let blob_md = match store_file_metadata(&blob, Some(output.size)) {
             Ok(md) => Some(md),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match self.promote_compressed_blob(&output.sha, Some(output.size))? {
-                    PromoteResult::Promoted => match store_file_metadata(&blob, Some(output.size)) {
+                match self.promote_compressed_blob(&output.sha, Some(output.size)) {
+                    Ok(PromoteResult::Promoted) => match store_file_metadata(&blob, Some(output.size)) {
                         Ok(md) => Some(md),
                         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                         Err(e) => return Err(e),
                     },
-                    PromoteResult::GcBusy => None,
-                    PromoteResult::NotFound => return Err(e),
+                    Ok(PromoteResult::GcBusy) => None,
+                    Err(promote_err) if promotion_failure_can_stream(&promote_err) => None,
+                    Ok(PromoteResult::NotFound) => return Err(e),
+                    Err(promote_err) => return Err(promote_err),
                 }
             }
             Err(e) => return Err(e),
@@ -4670,7 +4686,8 @@ impl Store {
         }
 
         // 3. Single-pass stream copy (or direct zstd decompress when `gc` holds
-        //    the exclusive lock) + BLAKE3 verify fallback.
+        //    the exclusive lock or promotion could not write the store) +
+        //    BLAKE3 verify fallback.
         let copy_mode = if output.exec { 0o755 } else { 0o644 };
         let (tmp, mut to) = loop {
             let tmp = temp_sibling(&dest);
@@ -4718,14 +4735,16 @@ impl Store {
         let have_raw = match store_file_metadata(&blob, Some(output.size)) {
             Ok(_) => true,
             Err(e) if is_missing_or_win_delete_pending(&e) => {
-                match self.promote_compressed_blob(&output.sha, Some(output.size))? {
-                    PromoteResult::Promoted => match store_file_metadata(&blob, Some(output.size)) {
+                match self.promote_compressed_blob(&output.sha, Some(output.size)) {
+                    Ok(PromoteResult::Promoted) => match store_file_metadata(&blob, Some(output.size)) {
                         Ok(_) => true,
                         Err(e) if is_missing_or_win_delete_pending(&e) => false,
                         Err(e) => return Err(e),
                     },
-                    PromoteResult::GcBusy => false,
-                    PromoteResult::NotFound => return Err(e),
+                    Ok(PromoteResult::GcBusy) => false,
+                    Err(promote_err) if promotion_failure_can_stream(&promote_err) => false,
+                    Ok(PromoteResult::NotFound) => return Err(e),
+                    Err(promote_err) => return Err(promote_err),
                 }
             }
             Err(e) => return Err(e),
@@ -4756,7 +4775,8 @@ impl Store {
         };
         if let Some(mut to) = new_file {
             // Stream-copy (or direct zstd decompress when `gc` holds the
-            // exclusive lock) and verify BLAKE3 in a single pass directly into
+            // exclusive lock or promotion could not write the store) and
+            // verify BLAKE3 in a single pass directly into
             // the newly created temporary file (including `.exe` and `.dll` on
             // Windows) so non-cloned restores avoid a double read and never
             // publish unverified bytes.
@@ -10961,6 +10981,44 @@ mod tests {
             .publish_with_metadata()
             .unwrap();
         assert_eq!(fs::read(&dest2).unwrap(), data);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_zst_hit_streams_when_promotion_cannot_stage_in_tmp() {
+        if running_as_root() {
+            return;
+        }
+        let dir = test_dir("cold-zstd-promote-fallback");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+        let data: Vec<u8> = (0..65536).map(|i| ((i / 29) & 0xff) as u8).collect();
+        let (manifest, sha) = put_bytes_unit(&store, &"6".repeat(64), &"a".repeat(64), "libfallback.rlib", &data);
+        set_mtime(&manifest, cold);
+        set_mtime(&store.blob_path(&sha), cold);
+        assert_eq!(store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap().blobs_compressed, 1);
+        assert!(store.compressed_blob_path(&sha).is_file());
+
+        // Stands in for a full disk or an unwritable `v2/tmp/`: promotion
+        // cannot stage the decompressed blob, but the hit is still servable
+        // straight from `<sha>.zst`.
+        let tmp_dir = store.root.join("tmp");
+        let tmp_mode = fs::metadata(&tmp_dir).unwrap().permissions().mode();
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let out = Output { rel: "libfallback.rlib".into(), sha: sha.clone(), size: data.len() as u64, exec: false };
+        let dest = dir.join("wt/libfallback.rlib");
+        let res = store
+            .stage_output_with_policy(&out, dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .and_then(StagedOutput::publish_with_metadata);
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(tmp_mode)).unwrap();
+
+        let (_, method, _) = res.expect("a failed promotion must fall back to streaming from .zst");
+        assert_eq!(method, Method::Copy);
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert!(!store.blob_path(&sha).exists());
+        assert!(store.compressed_blob_path(&sha).is_file(), "the .zst must stay when promotion fails");
 
         let _ = fs::remove_dir_all(&dir);
     }
