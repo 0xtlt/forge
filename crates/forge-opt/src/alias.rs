@@ -580,6 +580,8 @@ struct AliasScratch {
     root: Vec<u32>,
     taint: Vec<u32>,
     spans: Spans,
+    /// The `iadd`/`isub` instructions in `rpo` order (see [`sanitize_roots_with_taint`]).
+    addsub: Vec<Inst>,
 }
 
 thread_local! {
@@ -1566,6 +1568,7 @@ type SlotFlowResult = (
 fn sanitize_roots_with_taint<const RESOLVED: bool>(
     f: &Function,
     rpo: &[Block],
+    addsub: &[Inst],
     root: &mut Vec<u32>,
     taint: &[u32],
     root_bit: &[(u32, u32)],
@@ -1605,37 +1608,45 @@ fn sanitize_roots_with_taint<const RESOLVED: bool>(
         }
     };
     let mut mixed_any = false;
-    for &b in rpo {
-        for &i in f.block_insts(b) {
-            match *f.inst(i) {
-                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
-                    let v = f.first_result(i);
-                    let rv = root[v.index()];
-                    if rv < ROOT_MIXED {
-                        let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
-                        if (root[x.index()] == rv && offset_bad(y, rv))
-                            || (root[y.index()] == rv && offset_bad(x, rv))
-                        {
-                            root[v.index()] = ROOT_MIXED;
-                            mixed_any = true;
-                        }
+    // (Only sums and differences are looked at: those of the walk in
+    // `rpo` order that collected them, not the walk again.)
+    for &i in addsub {
+        match *f.inst(i) {
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                let v = f.first_result(i);
+                let rv = root[v.index()];
+                if rv < ROOT_MIXED {
+                    let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                    if (root[x.index()] == rv && offset_bad(y, rv))
+                        || (root[y.index()] == rv && offset_bad(x, rv))
+                    {
+                        root[v.index()] = ROOT_MIXED;
+                        mixed_any = true;
                     }
                 }
-                InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
-                    let v = f.first_result(i);
-                    let rv = root[v.index()];
-                    if rv < ROOT_MIXED {
-                        let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
-                        if root[x.index()] == rv && offset_bad(y, rv) {
-                            root[v.index()] = ROOT_MIXED;
-                            mixed_any = true;
-                        }
-                    }
-                }
-                _ => {}
             }
+            InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                let v = f.first_result(i);
+                let rv = root[v.index()];
+                if rv < ROOT_MIXED {
+                    let (x, y) = (res::<RESOLVED>(f, x), res::<RESOLVED>(f, y));
+                    if root[x.index()] == rv && offset_bad(y, rv) {
+                        root[v.index()] = ROOT_MIXED;
+                        mixed_any = true;
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    debug_assert!(
+        addsub.iter().copied().eq(rpo
+            .iter()
+            .flat_map(|&b| f.block_insts(b).iter().copied())
+            .filter(|&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }))),
+        "forge-opt: sums of the alias walk differ in {}",
+        f.name
+    );
     if !mixed_any {
         return false;
     }
@@ -1758,13 +1769,30 @@ fn compute_slot_flow<const RESOLVED: bool>(
                 || (tx == 0 && is_zero(xr) && is_inbounds_slot_addr(yr, ty)))
     };
 
+    // Unreachable blocks default to all-captured so queries never under-approximate.
+    let mut slot_block_cap = vec![(u32::MAX, u32::MAX); f.blocks.len()];
+    let mut slot_mid_cap = Vec::new();
+    let mut slot_call_cap = Vec::new();
+    let mut slot_leaked = 0u32;
+    let mut block_mids: SmallVec<[(Inst, u32); 16]> = SmallVec::new();
     let mut converged = false;
     for _ in 0..16 {
         let mut again = false;
         seen.fill(false);
+        // Each round records the masks before each access and call, the
+        // leaks, and the captures on entry to and exit from each block. The
+        // last round met each block with its final entry captures and each
+        // value with its final taint (a change after its use would have asked
+        // for one more round), so what it records is the fixed point's: no
+        // walk again to collect it.
+        slot_mid_cap.clear();
+        slot_call_cap.clear();
+        slot_leaked = 0;
         for &b in rpo {
             seen[b.index()] = true;
-            let mut cur = entry_cap[b.index()];
+            let ent = entry_cap[b.index()];
+            let mut cur = ent;
+            block_mids.clear();
             for &i in f.block_insts(b) {
                 let d = f.inst(i);
                 let t = |taint: &[u32], v: Value| taint[res::<RESOLVED>(f, v).index()];
@@ -1790,6 +1818,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         let tab = tx | ty;
                         if tab != 0 && !is_slot_null_check(cc, xr, yr, tx, ty) {
                             cur |= tab;
+                            slot_leaked |= tab;
                             slot_taint[f.first_result(i).index()] |= tab;
                         }
                     }
@@ -1797,10 +1826,12 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         let tab = t(&slot_taint, x) | t(&slot_taint, y);
                         if tab != 0 {
                             cur |= tab;
+                            slot_leaked |= tab;
                             slot_taint[f.first_result(i).index()] |= tab;
                         }
                     }
                     InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
+                        block_mids.push((i, cur));
                         let ta = cur | (t(&slot_taint, addr) & !root_slot_bit(addr));
                         if ta != 0 {
                             slot_taint[f.first_result(i).index()] |= ta;
@@ -1812,15 +1843,18 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         }
                     }
                     InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
+                        block_mids.push((i, cur));
                         cur |= t(&slot_taint, value) | (t(&slot_taint, addr) & !root_slot_bit(addr));
                     }
                     InstData::AtomicRmw { value, addr, .. } => {
+                        block_mids.push((i, cur));
                         cur |= t(&slot_taint, value) | (t(&slot_taint, addr) & !root_slot_bit(addr));
                         if cur != 0 {
                             slot_taint[f.first_result(i).index()] |= cur;
                         }
                     }
                     InstData::AtomicCas { addr, expected, replacement, .. } => {
+                        block_mids.push((i, cur));
                         cur |= t(&slot_taint, expected)
                             | t(&slot_taint, replacement)
                             | (t(&slot_taint, addr) & !root_slot_bit(addr));
@@ -1829,6 +1863,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         }
                     }
                     InstData::MemOp { kind, args: [dst, src, len] } => {
+                        block_mids.push((i, cur));
                         cur |= t(&slot_taint, len) | (t(&slot_taint, dst) & !root_slot_bit(dst));
                         if kind == MemOpKind::Set {
                             cur |= t(&slot_taint, src);
@@ -1837,6 +1872,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         }
                     }
                     InstData::Call { callee, args } => {
+                        slot_call_cap.push((i, cur));
                         let noreturn = cx.is_some_and(|c| crate::fnattr::ignores_noreturn_call(c.decls, callee));
                         if !noreturn {
                             let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
@@ -1848,6 +1884,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                                     } else if s.is_some_and(|s| s.arg_null_tested(j)) {
                                         if !is_unmodified_slot_taint(a, ta) {
                                             cur |= ta;
+                                            slot_leaked |= ta;
                                         }
                                     } else {
                                         cur |= ta & !root_slot_bit(a);
@@ -1862,16 +1899,18 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         }
                     }
                     InstData::CallIndirect { sig, callee, args } => {
+                        slot_call_cap.push((i, cur));
                         let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
                         cur |= t(&slot_taint, callee);
                         for (j, &a) in f.list(args).iter().enumerate() {
                             let ta = t(&slot_taint, a);
-                            if ta != 0
-                                && (j >= crate::fnattr::MAX_ARGS
-                                    || abi >> j & 1 == 0
-                                    || !is_unmodified_slot_taint(a, ta))
-                            {
-                                cur |= ta;
+                            if ta != 0 {
+                                if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                    cur |= ta;
+                                } else if !is_unmodified_slot_taint(a, ta) {
+                                    cur |= ta;
+                                    slot_leaked |= ta;
+                                }
                             }
                         }
                         if cur != 0 {
@@ -1882,8 +1921,16 @@ fn compute_slot_flow<const RESOLVED: bool>(
                     }
                     InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
                         match *d {
-                            InstData::Brif { cond, .. } => cur |= t(&slot_taint, cond),
-                            InstData::Switch { arg, .. } => cur |= t(&slot_taint, arg),
+                            InstData::Brif { cond, .. } => {
+                                let tc = t(&slot_taint, cond);
+                                cur |= tc;
+                                slot_leaked |= tc;
+                            }
+                            InstData::Switch { arg, .. } => {
+                                let ta = t(&slot_taint, arg);
+                                cur |= ta;
+                                slot_leaked |= ta;
+                            }
                             _ => {}
                         }
                         f.for_each_dest(i, |bc| {
@@ -1923,6 +1970,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
                         let tc = t(&slot_taint, cond);
                         if tc != 0 {
                             cur |= tc;
+                            slot_leaked |= tc;
                         }
                         let ta = tc | t(&slot_taint, a) | t(&slot_taint, b);
                         if ta != 0 {
@@ -1944,6 +1992,10 @@ fn compute_slot_flow<const RESOLVED: bool>(
                     }
                 }
             }
+            slot_block_cap[b.index()] = (ent, cur);
+            if ent != cur {
+                slot_mid_cap.extend_from_slice(&block_mids);
+            }
         }
         if !again {
             converged = true;
@@ -1954,6 +2006,34 @@ fn compute_slot_flow<const RESOLVED: bool>(
         slot_taint.clear();
         return (Vec::new(), slot_taint, u32::MAX, Vec::new(), Vec::new(), Vec::new(), entry_cap);
     }
+    slot_mid_cap.sort_unstable_by_key(|x| x.0);
+    slot_call_cap.sort_unstable_by_key(|x| x.0);
+    debug_assert!(
+        {
+            let (leaked, block_cap, mid_cap, call_cap) = slot_flow_caps::<RESOLVED>(
+                f, rpo, cx, &slot_taint, &entry_cap, &root_slot_bit, &is_unmodified_slot_taint, &is_slot_null_check,
+            );
+            leaked == slot_leaked && block_cap == slot_block_cap && mid_cap == slot_mid_cap && call_cap == slot_call_cap
+        },
+        "forge-opt: slot captures of the last round differ in {}",
+        f.name
+    );
+    (slot_cap_bit, slot_taint, slot_leaked, slot_block_cap, slot_mid_cap, slot_call_cap, entry_cap)
+}
+
+/// The masks of [`compute_slot_flow`] by one more walk over its fixed point:
+/// what its last round collects (checked in debug builds).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn slot_flow_caps<const RESOLVED: bool>(
+    f: &Function,
+    rpo: &[Block],
+    cx: Option<&crate::PassCtx>,
+    slot_taint: &[u32],
+    entry_cap: &[u32],
+    root_slot_bit: &dyn Fn(Value) -> u32,
+    is_unmodified_slot_taint: &dyn Fn(Value, u32) -> bool,
+    is_slot_null_check: &dyn Fn(IntCC, Value, Value, u32, u32) -> bool,
+) -> (u32, Vec<(u32, u32)>, Vec<(Inst, u32)>, Vec<(Inst, u32)>) {
     // Unreachable blocks default to all-captured so queries never under-approximate.
     let mut slot_block_cap = vec![(u32::MAX, u32::MAX); f.blocks.len()];
     let mut slot_mid_cap = Vec::new();
@@ -2089,7 +2169,7 @@ fn compute_slot_flow<const RESOLVED: bool>(
     }
     slot_mid_cap.sort_unstable_by_key(|x| x.0);
     slot_call_cap.sort_unstable_by_key(|x| x.0);
-    (slot_cap_bit, slot_taint, slot_leaked, slot_block_cap, slot_mid_cap, slot_call_cap, entry_cap)
+    (slot_leaked, slot_block_cap, slot_mid_cap, slot_call_cap)
 }
 
 struct SlotFacts {
@@ -2857,6 +2937,8 @@ impl AliasInfo {
             std::mem::take(&mut scratch.joined_dirty),
         );
         let has_span_edges = !span.edges.is_empty();
+        let mut addsub = std::mem::take(&mut scratch.addsub);
+        addsub.clear();
         if !has_slots && roots.is_err() {
             for &b in rpo {
                 if slot_walk {
@@ -2875,6 +2957,9 @@ impl AliasInfo {
                         }
                     }
                     if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
+                        if !matches!(*d, InstData::Select { .. }) {
+                            addsub.push(i);
+                        }
                         span.inst(f, i, d);
                     }
                 }
@@ -2959,6 +3044,9 @@ impl AliasInfo {
                         r.inst::<RESOLVED>(f, i, d);
                     }
                     if matches!(*d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. }) {
+                        if !matches!(*d, InstData::Select { .. }) {
+                            addsub.push(i);
+                        }
                         span.inst(f, i, d);
                     }
                 }
@@ -3049,6 +3137,7 @@ impl AliasInfo {
         let mut root_changed = sanitize_roots_with_taint::<RESOLVED>(
             f,
             rpo,
+            &addsub,
             &mut root,
             &taint,
             &root_bit,
@@ -3076,6 +3165,7 @@ impl AliasInfo {
             root_changed = sanitize_roots_with_taint::<RESOLVED>(
                 f,
                 rpo,
+                &addsub,
                 &mut root,
                 &taint,
                 &root_bit,
@@ -3095,7 +3185,9 @@ impl AliasInfo {
         scratch.joined_state = joined_state;
         scratch.joined_val = joined_val;
         scratch.joined_dirty = joined_dirty;
+        scratch.addsub = addsub;
         if scratch.taint_seen.capacity() <= 1 << 16
+            && scratch.addsub.capacity() <= 1 << 16
             && scratch.taint_entry_cap.capacity() <= 1 << 16
             && scratch.slot_entry_cap.capacity() <= 1 << 16
             && scratch.span_edges.capacity() <= 1 << 16
@@ -3207,6 +3299,15 @@ impl AliasInfo {
     pub fn may_alias(&self, a: &Loc, b: &Loc) -> bool {
         use Base::*;
         if a.base != b.base {
+            // Two stack slots, two symbols or two thread-locals, or a slot
+            // and a symbol or thread-local: apart, whatever else is known
+            // (the answer of the arms below, without the lookups first).
+            if matches!(
+                (a.base, b.base),
+                (Slot(_), Slot(_) | Sym(_) | Tls(_)) | (Sym(_) | Tls(_), Slot(_)) | (Sym(_), Sym(_)) | (Tls(_), Tls(_))
+            ) {
+                return false;
+            }
             if self.span_apart(a, b) {
                 return false;
             }

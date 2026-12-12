@@ -306,11 +306,43 @@ pub(crate) fn compute_acyclic_umax(
             }
         }
         for &i in f.block_insts(b) {
+            let d = *f.inst(i);
+            // Only these can bound their result below its type's maximum
+            // (every other instruction is `full` below): the rest are
+            // skipped before their result is looked up.
+            if !matches!(
+                d,
+                InstData::Overflow { .. }
+                    | InstData::Iconst { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Fcmp { .. }
+                    | InstData::VBitmask { .. }
+                    | InstData::Load { .. }
+                    | InstData::Unary {
+                        op: UnaryOp::Uext | UnaryOp::Trunc | UnaryOp::Sext | UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt,
+                        ..
+                    }
+                    | InstData::Binary {
+                        op: BinaryOp::Band
+                            | BinaryOp::Umin
+                            | BinaryOp::Urem
+                            | BinaryOp::Ushr
+                            | BinaryOp::Ishl
+                            | BinaryOp::Udiv
+                            | BinaryOp::Bor
+                            | BinaryOp::Bxor
+                            | BinaryOp::Iadd
+                            | BinaryOp::Smax,
+                        ..
+                    }
+                    | InstData::Select { .. }
+            ) {
+                continue;
+            }
             let nres = f.num_results(i);
             if nres == 0 {
                 continue;
             }
-            let d = *f.inst(i);
             if let InstData::Overflow { op, args: [a, b_arg] } = d {
                 let r0 = f.result(i, 0);
                 let r1 = f.result(i, 1);
