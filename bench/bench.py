@@ -3791,7 +3791,8 @@ def prepare_ripgrep_fixture(work_dir: Path) -> Path:
                 lines.append(
                     f"line={line_idx:04d} shard={shard_idx:02d} item={w0}_{w1}_{w2} count={num:04d}"
                 )
-        (fixture_dir / f"shard_{shard_idx:02d}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        block = "\n".join(lines) + "\n"
+        (fixture_dir / f"shard_{shard_idx:02d}.txt").write_text(block * 24, encoding="utf-8")
     return fixture_dir
 
 
@@ -6828,8 +6829,8 @@ def analyze_report_findings(
         # 2.5. shopify (wasm32-wasip1)
         shopify = suites.get("shopify")
         if shopify and shopify.get("status") not in ("skipped", "error"):
-            size_lim = int(shopify.get("size_limit_bytes") or SHOPIFY_SIZE_LIMIT)
-            instr_lim = int(shopify.get("instr_limit") or SHOPIFY_INSTR_LIMIT)
+            size_lim = SHOPIFY_SIZE_LIMIT
+            instr_lim = SHOPIFY_INSTR_LIMIT
             for row in shopify.get("profiles", []):
                 prof_name = row["profile"]
                 c = row.get("cargo") or {}
@@ -8476,8 +8477,8 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                 lines.append(f"_Error: {escape_md_cell(shopify.get('error', 'unexpected error'))}_")
                 lines.append("")
             else:
-                size_lim = int(shopify.get("size_limit_bytes") or SHOPIFY_SIZE_LIMIT)
-                instr_lim = int(shopify.get("instr_limit") or SHOPIFY_INSTR_LIMIT)
+                size_lim = SHOPIFY_SIZE_LIMIT
+                instr_lim = SHOPIFY_INSTR_LIMIT
                 runner_name = escape_md_cell(shopify.get("runner") or "unknown", max_len=64)
                 tc_name = fmt_md_code(shopify.get("toolchain") or "")
                 lines.append(
