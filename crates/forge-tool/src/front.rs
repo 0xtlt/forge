@@ -95,7 +95,7 @@ pub(crate) fn is_frontend_check(subcommand: Option<&str>) -> bool {
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub struct ConfigArgs {
     pub(crate) overrides: Vec<String>,
-    directory: Option<PathBuf>,
+    pub(crate) directory: Option<PathBuf>,
     unstable: Vec<String>,
 }
 
@@ -2960,7 +2960,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     }
     if parsed.subcommand.as_deref() == Some("install") {
         // `install --path`: the project's release build, and a copy.
-        if let Some(code) = crate::install::run(&parsed) {
+        if let Some(code) = crate::install::run(&mut parsed) {
             return code;
         }
     }
