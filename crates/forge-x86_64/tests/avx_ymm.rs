@@ -918,3 +918,30 @@ block0(a: v256, b: v256, c128: v128, ptr: i64, s: f32):
         }
     }
 }
+
+#[test]
+fn avx2_vicmp_folds_memory_operands_and_128bit_splat_uses_vpbroadcastb() {
+    let ir = r#"
+func @scan_eq(i64, i8) -> i32 export target_features "avx,avx2" {
+block0(ptr: i64, needle: i8):
+  splat128 = splat.i8x16 needle
+  v128 = load.v128 notrap ptr
+  eq128 = vicmp.i8x16 eq v128, splat128
+  m128 = vbitmask.i8x16 eq128
+  splat256 = splat.i8x32 needle
+  v256 = load.v256 notrap ptr+16
+  eq256 = vicmp.i8x32 eq v256, splat256
+  m256 = vbitmask.i8x32 eq256
+  res = bor m128, m256
+  return res
+}
+"#;
+    let f = compile("x86_64-unknown-linux-gnu", ir).expect("compile");
+    if let Some(asm) = disasm_x86_64("vicmp_mem_fold", &f.code) {
+        assert!(asm.contains("vpbroadcastb\txmm"), "expected 128-bit vpbroadcastb:\n{asm}");
+        assert!(asm.contains("vpcmpeqb\txmm") && asm.contains("xmmword ptr"), "expected folded 128-bit vpcmpeqb [mem]:\n{asm}");
+        assert!(asm.contains("vpcmpeqb\tymm") && asm.contains("ymmword ptr"), "expected folded 256-bit vpcmpeqb [mem]:\n{asm}");
+        assert!(!asm.contains("vmovdqu"), "expected no separate vector loads:\n{asm}");
+        assert!(!asm.contains("vpshufb"), "expected no pshufb splat under AVX2:\n{asm}");
+    }
+}

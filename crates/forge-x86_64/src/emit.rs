@@ -3712,6 +3712,10 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::MOVMSKPS
         | sse::MOVMSKPD
         | sse::PMOVMSKB
+        | sse::VPBROADCASTB
+        | sse::VPBROADCASTW
+        | sse::VPBROADCASTD
+        | sse::VPBROADCASTQ
         | sse::AESIMC
         | sse::AESKEYGENASSIST => Some(V2),
 

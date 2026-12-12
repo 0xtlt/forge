@@ -12,6 +12,7 @@
 //! a shared bare return whose operands are available on the branch edge.
 
 use forge_ir::*;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
@@ -165,27 +166,48 @@ fn swap_loads(f: &mut Function) -> bool {
 }
 
 const MAX_SIDE_INSTS: usize = 3;
+/// Pure-only private side blocks may hold one extra instruction (e.g. an inner
+/// `ifconv` result `icmp + bxor + select` feeding an enclosing range check).
+const MAX_PURE_SIDE_INSTS: usize = 4;
 const MAX_SELECTS: usize = 3;
 
-/// If `b` is a candidate side block, returns its jump target.
-fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block, an: &mut Option<Analyses>) -> Option<BlockCall> {
-    if npreds[b.index()] != 1 || f.blocks[b.index()].cold || b == h {
+/// If `b` is a candidate side block, returns its jump target and whether it is
+/// shared with other predecessors (`npreds[b] > 1`, meaning it must be cloned
+/// rather than moved into `h`).
+fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block, entry: Block, an: &mut Option<Analyses>) -> Option<(BlockCall, bool)> {
+    let np = npreds[b.index()];
+    if np == 0 || f.blocks[b.index()].cold || b == h || b == entry {
         return None;
     }
+    let shared = np > 1;
     let insts = f.block_insts(b);
     let (&last, body) = insts.split_last()?;
-    // Constants cost nothing to compute on the path that does not need them.
-    if body.iter().filter(|&&i| !matches!(f.inst(i), InstData::Iconst { .. } | InstData::Fconst { .. })).count() > MAX_SIDE_INSTS {
-        return None;
-    }
     let InstData::Jump { dest } = *f.inst(last) else { return None };
     if dest.block == b || dest.block == h {
         return None;
     }
-    if !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i) || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an)) {
+    // Constants cost nothing to compute on the path that does not need them.
+    let non_const = body.iter().filter(|&&i| !matches!(f.inst(i), InstData::Iconst { .. } | InstData::Fconst { .. })).count();
+    let all_pure = body.iter().all(|&i| f.inst(i).is_pure());
+    if shared {
+        // Cloning a shared side block duplicates its instructions into `h`,
+        // so keep it tiny and free of dominance-dependent loads.
+        if non_const > MAX_SIDE_INSTS || body.len() > MAX_SIDE_INSTS + 3 {
+            return None;
+        }
+        if !all_pure && !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i)) {
+            return None;
+        }
+        return Some((dest, true));
+    }
+    let limit = if all_pure { MAX_PURE_SIDE_INSTS } else { MAX_SIDE_INSTS };
+    if non_const > limit {
         return None;
     }
-    Some(dest)
+    if !all_pure && !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i) || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an)) {
+        return None;
+    }
+    Some((dest, false))
 }
 
 /// Reference argument guarantees hold throughout this function, including
@@ -471,60 +493,94 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>) -> bool {
             an = None;
             continue;
         }
-        let ts = side_block(f, tb, &npreds, h, &mut an);
-        let es = side_block(f, eb, &npreds, h, &mut an);
-        // (then side, else side, join call args from each side)
-        let (join, targs, eargs, t_side, e_side) =
-            match (ts, es) {
-                (Some(tj), Some(ej)) if tj.block == ej.block => (
-                    tj.block,
-                    subst(f, tb, then_dest.args, tj.args),
-                    subst(f, eb, else_dest.args, ej.args),
-                    Some(tb),
-                    Some(eb),
-                ),
-                (Some(tj), _) if tj.block == eb => (
-                    eb,
-                    subst(f, tb, then_dest.args, tj.args),
-                    f.list(else_dest.args).iter().map(|&v| f.resolve(v)).collect(),
-                    Some(tb),
-                    None,
-                ),
-                (_, Some(ej)) if ej.block == tb => (
-                    tb,
-                    f.list(then_dest.args).iter().map(|&v| f.resolve(v)).collect(),
-                    subst(f, eb, else_dest.args, ej.args),
-                    None,
-                    Some(eb),
-                ),
-                _ => continue,
-            };
+        let ts = side_block(f, tb, &npreds, h, entry, &mut an);
+        let es = side_block(f, eb, &npreds, h, entry, &mut an);
+        // (join, then-side info, else-side info)
+        // Each side is `Option<(Block, BlockCall /* jump dest */, bool /* shared */)>`.
+        let (join, t_side, e_side) = match (ts, es) {
+            (Some((tj, tsh)), Some((ej, esh))) if tj.block == ej.block => {
+                (tj.block, Some((tb, tj, tsh)), Some((eb, ej, esh)))
+            }
+            (Some((tj, tsh)), _) if tj.block == eb => (eb, Some((tb, tj, tsh)), None),
+            (_, Some((ej, esh))) if ej.block == tb => (tb, None, Some((eb, ej, esh))),
+            _ => continue,
+        };
         if join == h || join == entry {
             continue;
         }
-        let nsel = targs.iter().zip(&eargs).filter(|(a, b)| a != b).count();
-        if nsel > MAX_SELECTS || needs_vector_select(f, &targs, &eargs) {
+        // Pre-check operand counts and vector-select constraints before mutating IR.
+        let targs_preview = match t_side {
+            Some((s, tj, _)) => subst(f, s, then_dest.args, tj.args),
+            None => f.list(then_dest.args).iter().map(|&v| f.resolve(v)).collect(),
+        };
+        let eargs_preview = match e_side {
+            Some((s, ej, _)) => subst(f, s, else_dest.args, ej.args),
+            None => f.list(else_dest.args).iter().map(|&v| f.resolve(v)).collect(),
+        };
+        // Note: cloning a shared side only replaces values defined inside that
+        // side (so two operands equal in preview stay distinct after cloning,
+        // while differing types/vectors remain identical). Check the upper bound
+        // on selects and vector selects conservatively.
+        let nsel = targs_preview.iter().zip(&eargs_preview).filter(|(a, b)| a != b).count();
+        if nsel > MAX_SELECTS || needs_vector_select(f, &targs_preview, &eargs_preview) {
             continue;
         }
-        // Side blocks' params become the branch args.
-        for (side, bc) in [(t_side, then_dest), (e_side, else_dest)] {
-            if let Some(s) = side {
+        let mut moved: Vec<Inst> = Vec::new();
+        let mut join_delta: i32 = match (t_side, e_side) {
+            (Some(_), Some(_)) => 1,
+            _ => 0,
+        };
+        let mut lower_side = |f: &mut Function, side: Option<(Block, BlockCall, bool)>, bc: BlockCall| -> SmallVec<[Value; 4]> {
+            let Some((s, dest, shared)) = side else {
+                return f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
+            };
+            if !shared {
                 let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(s));
                 let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
                 for (&p, &a) in params.iter().zip(&args) {
                     f.replace_uses(p, a);
                 }
+                let res: SmallVec<[Value; 4]> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
+                let insts = std::mem::take(&mut f.blocks[s.index()].insts);
+                let (&last, body) = insts.split_last().unwrap();
+                moved.extend_from_slice(body);
+                // Keep the (now unreachable) side block well-formed.
+                f.blocks[s.index()].insts = vec![last];
+                npreds[s.index()] = 0;
+                join_delta -= 1;
+                res
+            } else {
+                // Clone `s`'s body into `moved` without touching `s`, leaving it
+                // intact for its remaining predecessor(s).
+                let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
+                let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(s));
+                let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
+                for (&p, &a) in params.iter().zip(&args) {
+                    vmap.insert(p, a);
+                }
+                let body_len = f.block_insts(s).len() - 1;
+                for k in 0..body_len {
+                    let i = f.block_insts(s)[k];
+                    let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
+                    let ni = f.make_inst(*f.inst(i), &tys);
+                    let pairs: SmallVec<[(Value, Value); 2]> = f.inst_results(i).zip(f.inst_results(ni)).collect();
+                    vmap.extend(pairs);
+                    f.copy_loc(i, ni);
+                    crate::unroll::remap_inst(f, ni, &vmap);
+                    moved.push(ni);
+                }
+                npreds[s.index()] = npreds[s.index()].saturating_sub(1);
+                f.list(dest.args)
+                    .iter()
+                    .map(|&v| {
+                        let r = f.resolve(v);
+                        vmap.get(&r).copied().unwrap_or(r)
+                    })
+                    .collect()
             }
-        }
-        let mut moved: Vec<Inst> = Vec::new();
-        for s in [t_side, e_side].into_iter().flatten() {
-            let insts = std::mem::take(&mut f.blocks[s.index()].insts);
-            let (&last, body) = insts.split_last().unwrap();
-            moved.extend_from_slice(body);
-            // Keep the (now unreachable) side block well-formed.
-            f.blocks[s.index()].insts = vec![last];
-            npreds[s.index()] = 0;
-        }
+        };
+        let targs = lower_side(f, t_side, then_dest);
+        let eargs = lower_side(f, e_side, else_dest);
         let cond = f.resolve(cond);
         let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
         for (&a, &b) in targs.iter().zip(&eargs) {
@@ -545,8 +601,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>) -> bool {
         insts.extend(moved);
         let j = f.make_inst(InstData::Jump { dest }, &[]);
         f.append_inst(h, j);
-        // The join keeps the same number of incoming edges from h's side.
-        npreds[join.index()] = npreds[join.index()].saturating_sub(1);
+        npreds[join.index()] = (npreds[join.index()] as i32 + join_delta).max(0) as u32;
         changed = true;
         an = None;
     }
@@ -941,4 +996,50 @@ block0(c: i8, p: i64):
         forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
     }
 
+    /// Range-table binary search comparator (`if x < lo -> shared; else if x > hi -> shared; else -> join(0)`):
+    /// cloning the tiny shared pure block lets both branches if-convert to `select`.
+    #[test]
+    fn if_converts_chained_range_check_with_shared_side_block() {
+        let orig = forge_ir::parse::parse_module(
+            r#"
+func @range_step(i32, i32, i32, i64) -> i64 export {
+block0(x: i32, lo: i32, hi: i32, half: i64):
+  c1 = icmp ult x, lo
+  brif c1, block2, block1
+block1:
+  c2 = icmp ugt x, hi
+  brif c2, block2, block3
+block2:
+  gt = icmp ugt x, hi
+  one = iconst.i8 1
+  r = bxor gt, one
+  jump block4(r)
+block3:
+  z = iconst.i8 0
+  jump block4(z)
+block4(flag: i8):
+  z64 = iconst.i64 0
+  add = select flag, z64, half
+  return add
+}
+"#,
+        )
+        .unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("range_step").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        assert_eq!(f.layout.len(), 1, "expected branchless single block:\n{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+        for lo in [0u32, 10, 100] {
+            for hi in [lo, lo + 5] {
+                for x in [0u32, lo.saturating_sub(1), lo, lo + 2, hi, hi + 1, u32::MAX] {
+                    let args = [Val::i32(x as i32), Val::i32(lo as i32), Val::i32(hi as i32), Val::u64(42)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+    }
 }

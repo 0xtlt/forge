@@ -770,6 +770,72 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     add_cuts(dst);
                     if kind != MemOpKind::Set {
                         add_cuts(src);
+                        // If `src` is an escaped stack slot written with only a
+                        // few narrow (< 8 byte) store fields inside the copied
+                        // range (e.g. a struct's `bool`/`u8` tag next to
+                        // uninitialized padding written on a fast path before a
+                        // merge and copy, as opposed to a byte-array buffer),
+                        // align the copy cuts to those stores so we neither
+                        // trigger a store-to-load forwarding stall (narrow store
+                        // followed by 8-byte load) nor block dead-padding DCE.
+                        if len <= 64
+                            && let Some((s, o)) = an.derived(f, src)
+                            && (an.slots[s.index()].bad || !an.slots[s.index()].memops.iter().any(|&(m, _)| m == i))
+                        {
+                            let su = &an.slots[s.index()];
+                            let mut narrow: SmallVec<[(i64, i64); 4]> = SmallVec::new();
+                            let mut too_many = false;
+                            for acc in &su.accesses {
+                                if !acc.store {
+                                    continue;
+                                }
+                                let w = i64::from(acc.ty.bytes());
+                                if w <= 0 || w >= 8 {
+                                    continue;
+                                }
+                                let rel = acc.off.wrapping_sub(o);
+                                if rel < 0 || rel.checked_add(w).is_none_or(|e| e > len as i64) {
+                                    continue;
+                                }
+                                let span = (rel, rel + w);
+                                if !narrow.contains(&span) {
+                                    if narrow.len() >= 4 {
+                                        too_many = true;
+                                        break;
+                                    }
+                                    narrow.push(span);
+                                }
+                            }
+                            if !too_many {
+                                let dst_slot = an.derived(f, dst).and_then(|(ds, doff)| {
+                                    let dsu = &an.slots[ds.index()];
+                                    (!dsu.bad && dsu.memops.iter().any(|&(m, _)| m == i)).then_some((dsu, doff))
+                                });
+                                for (lo, hi) in narrow {
+                                    // Never cut inside or partially across an
+                                    // existing access on `dst` (e.g. an `i32`
+                                    // load at `+1..+5` or an `i64` load at
+                                    // `+0..+8` of a packed `Option<[u8; 4]>`):
+                                    // cutting across it forces SROA to reassemble
+                                    // the scalar with shifts/ORs.
+                                    let splits_dst = dst_slot.is_some_and(|(dsu, doff)| {
+                                        dsu.accesses.iter().any(|acc| {
+                                            let dlo = acc.off.wrapping_sub(doff);
+                                            let dhi = dlo.wrapping_add(i64::from(acc.ty.bytes()));
+                                            dlo < hi && lo < dhi && (dlo != lo || dhi != hi)
+                                        })
+                                    });
+                                    if splits_dst {
+                                        continue;
+                                    }
+                                    for p in [lo, hi] {
+                                        if p > 0 && p < len as i64 {
+                                            cuts.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     cuts.sort_unstable();
                     cuts.dedup();
@@ -4589,6 +4655,152 @@ block3:
                 assert!(has_memop(f), "{op} of {len} bytes expanded:\n{f}");
                 same_outcome(&before, &after, id);
             }
+        }
+    }
+
+    /// Expanding a copy from an escaped stack slot written with a narrow field
+    /// right before the copy aligns the copy cuts to the narrow store so we do
+    /// not emit an overlapping 8-byte load (STLF stall) and CSE/DCE can forward
+    /// the field and drop trailing padding.
+    #[test]
+    fn copy_from_escaped_slot_with_narrow_store_aligns_cuts() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+decl @escape(i64) import
+func @f(i64, i64, i8, i8) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(a: i64, b: i64, flag: i8, slow: i8):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  one = iconst.i64 1
+  store notrap aligned one, p0
+  store notrap aligned a, p0+8
+  store notrap aligned b, p0+16
+  store notrap aligned flag, p0+24
+  n32 = iconst.i64 32
+  memcpy p1, p0, n32
+  brif slow, block1, block2
+block1:
+  call @escape(p0)
+  jump block2
+block2:
+  x = load.i64 notrap aligned p1+8
+  y = load.i8 notrap aligned p1+24
+  y64 = uext.i64 y
+  r = iadd x, y64
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["sroa", "cse", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
+        assert!(!ir.contains("load.i64") && !ir.contains("load.i8"), "expected CSE forwarding & dead padding DCE:\n{ir}");
+        for (a, b, flag) in [(10u64, 20u64, 0u8), (100, 200, 1)] {
+            let args = [Val::u64(a), Val::u64(b), Val::i8(flag as i8), Val::i8(0)];
+            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
+        }
+    }
+
+    /// Even when the narrow store to an escaped stack slot happens in a
+    /// predecessor block (e.g. a fast path before merging with a slow-path
+    /// call), expanding the copy in the merge block still aligns its cut to
+    /// the narrow store so we emit `load.i8` instead of an STLF-stalling
+    /// overlapping `load.i64`.
+    #[test]
+    fn copy_from_escaped_slot_with_predecessor_narrow_store_aligns_cuts() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+decl @fill_slow(i64) import
+func @f(i64, i64, i8, i8) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(a: i64, b: i64, flag: i8, slow: i8):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  brif slow, block2, block1
+block1:
+  one = iconst.i64 1
+  store notrap aligned one, p0
+  store notrap aligned a, p0+8
+  store notrap aligned b, p0+16
+  store notrap aligned flag, p0+24
+  jump block3
+block2:
+  call @fill_slow(p0)
+  jump block3
+block3:
+  n32 = iconst.i64 32
+  memcpy p1, p0, n32
+  x = load.i64 notrap aligned p1+8
+  y = load.i8 notrap aligned p1+24
+  y64 = uext.i64 y
+  r = iadd x, y64
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
+        assert!(ir.contains("load.i8 notrap aligned") && !ir.contains("load.i64 notrap aligned v0+24"), "expected 1-byte load at +24, not 8-byte STLF load:\n{ir}");
+        for (a, b, flag) in [(10u64, 20u64, 0u8), (100, 200, 1)] {
+            let args = [Val::u64(a), Val::u64(b), Val::i8(flag as i8), Val::i8(0)];
+            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
+        }
+    }
+
+    /// Do not align copy cuts to a narrow store in an escaped source slot when
+    /// `dst` reads the enclosing range as a wider scalar (e.g. a packed
+    /// `Option<[u8; 4]>` read as `i64`), which would force SROA to reassemble
+    /// the wider scalar via shifts and ORs.
+    #[test]
+    fn copy_from_escaped_slot_does_not_split_wider_dst_access() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+decl @escape(i64) import
+func @f(i32, i8, i8) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(lo: i32, hi: i8, slow: i8):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  brif slow, block1, block2
+block1:
+  call @escape(p0)
+  jump block3
+block2:
+  store notrap aligned lo, p0
+  store notrap aligned hi, p0+4
+  jump block3
+block3:
+  n8 = iconst.i64 8
+  memcpy p1, p0, n8
+  v = load.i64 notrap aligned p1
+  return v
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
+        assert!(ir.contains("load.i64 notrap aligned") && !ir.contains("ishl"), "expected single i64 copy without shift/OR reassembly:\n{ir}");
+        for (lo, hi) in [(0x1234_5678u32, 0x9au8), (0, 1)] {
+            let args = [Val::i32(lo as i32), Val::i8(hi as i8), Val::i8(0)];
+            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
         }
     }
 }

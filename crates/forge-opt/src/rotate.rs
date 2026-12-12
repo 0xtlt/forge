@@ -49,6 +49,12 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         }
         changed = true;
     }
+    for _ in 0..MAX_ROUNDS {
+        if !rotate_trivial_nested_brif(f) {
+            break;
+        }
+        changed = true;
+    }
     changed
 }
 
@@ -383,4 +389,176 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
         return true;
     }
     false
+}
+
+/// Rotates a nested loop (`depth >= 2`) whose header is a bare `brif` (a single
+/// instruction, e.g. `while mask != 0 { ... mask &= mask - 1; }` inside a SIMD
+/// scan or hash-table probe loop) by duplicating that single `brif` into its
+/// unconditional-jump predecessors (entry and latch).
+///
+/// The header becomes a plain `jump` to the loop body (merged by `cfg_simplify`),
+/// eliminating the unconditional jump over the inner latch on every outer-loop
+/// iteration when the inner loop runs zero times.
+fn rotate_trivial_nested_brif(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let ana = analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+    for l in &li.loops {
+        if l.depth < 2 {
+            continue;
+        }
+        let h = l.header;
+        if h == entry {
+            continue;
+        }
+        let &[term] = f.block_insts(h) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+        if then_dest.block == else_dest.block {
+            continue;
+        }
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &l.blocks {
+            in_loop.insert(b.index());
+        }
+        let then_in = in_loop.contains(then_dest.block.index());
+        let else_in = in_loop.contains(else_dest.block.index());
+        if then_in == else_in {
+            continue;
+        }
+        let (stay, exit, then_stays) = if then_in { (then_dest, else_dest, true) } else { (else_dest, then_dest, false) };
+        if stay.block == h {
+            continue;
+        }
+        let preds: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().collect();
+        if preds.len() < 2 || preds.len() > 4 {
+            continue;
+        }
+        // Every predecessor must end in a plain `jump h(...)` and at least one
+        // entry must come from outside `l`.
+        let mut has_entry = false;
+        let mut has_latch = false;
+        let mut all_jumps = true;
+        for &p in &preds {
+            if in_loop.contains(p.index()) {
+                has_latch = true;
+            } else {
+                has_entry = true;
+            }
+            if !matches!(f.terminator(p).map(|t| f.inst(t)), Some(InstData::Jump { dest }) if dest.block == h) {
+                all_jumps = false;
+                break;
+            }
+        }
+        if !all_jumps || !has_entry || !has_latch {
+            continue;
+        }
+        // No block outside `l` may directly reference `h`'s block parameters
+        // (once entries can jump straight to `exit`, `h` no longer dominates `exit`).
+        let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
+        if !params.is_empty() {
+            let mut escapes = false;
+            for &b in &f.layout {
+                if in_loop.contains(b.index()) || !dt.is_reachable(b) {
+                    continue;
+                }
+                for &i in f.block_insts(b) {
+                    f.for_each_arg(i, |v| {
+                        let v = f.resolve(v);
+                        if params.contains(&v) {
+                            escapes = true;
+                        }
+                    });
+                    if escapes {
+                        break;
+                    }
+                }
+                if escapes {
+                    break;
+                }
+            }
+            if escapes {
+                continue;
+            }
+        }
+        let cond = f.resolve(cond);
+        let exit_args: SmallVec<[Value; 8]> = f.list(exit.args).iter().map(|&v| f.resolve(v)).collect();
+        let exit_block = exit.block;
+        let stay_args: SmallVec<[Value; 8]> = f.list(stay.args).iter().map(|&v| f.resolve(v)).collect();
+        let stay_block = stay.block;
+        let subst_val = |v: Value, pargs: &[Value]| -> Value {
+            params.iter().position(|&p| p == v).map_or(v, |idx| pargs[idx])
+        };
+        for &p in &preds {
+            let pt = f.terminator(p).unwrap();
+            let InstData::Jump { dest } = *f.inst(pt) else { unreachable!() };
+            let pargs: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
+            let pcond = subst_val(cond, &pargs);
+            let pexit_args: SmallVec<[Value; 8]> = exit_args.iter().map(|&v| subst_val(v, &pargs)).collect();
+            let stay_call = f.block_call(h, &pargs);
+            let exit_call = f.block_call(exit_block, &pexit_args);
+            let (td, ed) = if then_stays { (stay_call, exit_call) } else { (exit_call, stay_call) };
+            f.insts[pt.index()] = InstData::Brif { cond: pcond, then_dest: td, else_dest: ed };
+        }
+        let stay_call = f.block_call(stay_block, &stay_args);
+        f.insts[term.index()] = InstData::Jump { dest: stay_call };
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn rotates_trivial_nested_brif_header() {
+        let orig = parse_module(
+            r#"
+func @scan_bits(i64, i32) -> i64 export {
+block0(n: i64, seed: i32):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  done = icmp uge i, n
+  brif done, block6(acc), block2
+block2:
+  i32v = trunc.i32 i
+  mask0 = bxor i32v, seed
+  jump block3(mask0, acc)
+block3(mask: i32, a: i64):
+  brif mask, block4, block5(a)
+block4:
+  one64 = iconst.i64 1
+  a1 = iadd a, one64
+  m1 = iconst.i32 -1
+  pm = iadd mask, m1
+  next_mask = band mask, pm
+  jump block3(next_mask, a1)
+block5(a_out: i64):
+  one = iconst.i64 1
+  i1 = iadd i, one
+  jump block1(i1, a_out)
+block6(res: i64):
+  return res
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("scan_bits").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        crate::run_pass("cfg_simplify", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        // Entry block2 should now branch directly on mask0 instead of jumping to block3.
+        assert!(ir.contains("brif "), "expected rotated direct brif:\n{ir}");
+        for (n, seed) in [(0u64, 0u32), (1, 0), (5, 0b10101), (8, 0)] {
+            let args = [Val::u64(n), Val::i32(seed as i32)];
+            check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+        }
+    }
 }

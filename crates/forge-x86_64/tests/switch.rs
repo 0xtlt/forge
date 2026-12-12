@@ -492,3 +492,14 @@ fn binary_tree_switches_have_no_duplicate_pivot_compares() {
 
     run("binary_tree_pivots", &all);
 }
+
+#[test]
+fn dense_cluster_with_sparse_outlier_uses_jump_table() {
+    // 16 dense cases [1..=20] plus one sparse outlier 255 (like bytecode dispatch).
+    let keys: Vec<u64> = [1, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19, 20, 255].to_vec();
+    let cases: Vec<(u64, usize)> = keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let mut all = Runs::new();
+    let f = check_dispatch(&mut all, 8, &cases, cases.len());
+    assert!(has_jump_table(&f), "expected jump table for dense [1..=20] cluster despite 255 outlier: {:02x?}", f.code);
+    run("dense_cluster_outlier", &all);
+}
