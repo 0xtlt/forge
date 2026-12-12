@@ -744,6 +744,20 @@ fn dirs_are_cold(dirs: &[PathBuf]) -> bool {
     dirs.iter().all(|dir| !dir.exists() || dir.join(SEEDED_MARKER).is_file())
 }
 
+/// The target directory `parsed` builds into, or `None` when a Cargo config
+/// file selects the target/build directory.
+fn resolved_target_dir(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if var("CARGO_BUILD_BUILD_DIR").is_some()
+        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
+        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir"])
+    {
+        return None;
+    }
+    let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
+    Some(target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir)))
+}
+
 /// The targets Cargo builds for, as far as they can be told in-process the
 /// way [`effective_targets`] tells them: explicit `--target` first, then
 /// `CARGO_BUILD_TARGET` and Cargo configuration. `None` when only Cargo can
@@ -765,15 +779,7 @@ fn configured_targets(parsed: &CargoArgs) -> Option<Vec<String>> {
 /// config file selects the target/build directory, or the profile or the
 /// targets cannot be resolved in-process.
 fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    if var("CARGO_BUILD_BUILD_DIR").is_some()
-        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
-        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir"])
-    {
-        return None;
-    }
-    let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
-    let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
+    let target = resolved_target_dir(parsed, cwd, root)?;
     profile_dirs(&target, profile_dir_name(&parsed.profile)?, &configured_targets(parsed)?)
 }
 
@@ -2893,6 +2899,25 @@ fn auto_gc_due(roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| Store::new(root).auto_gc_due())
 }
 
+/// Starts `cmd` out of the terminal's process group, without waiting for it,
+/// and reaps it here if this process outlives it.
+fn spawn_detached(mut cmd: Command) {
+    // Out of the terminal's process group: a Ctrl-C meant for the next
+    // command does not stop a collection halfway.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        // Reaped here when this process outlives it; adopted by init otherwise.
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 /// With `store.max_size` set, starts `forge store gc --auto` on the store
 /// the build used, and returns without waiting for it. Not while each store
 /// it collects is within [`store::AUTO_GC_INTERVAL`] of its last one:
@@ -2909,20 +2934,35 @@ fn collect_after_build(store_root: &Path) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // Out of the terminal's process group: a Ctrl-C meant for the next
-    // command does not stop a collection halfway.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    #[cfg(windows)]
+    spawn_detached(cmd);
+}
+
+/// With `[target] max_size` set, starts `forge target gc --auto` on the target
+/// directory the build used, and returns without waiting for it. Not while it
+/// is within [`crate::target_gc::AUTO_GC_INTERVAL`] of the last collection.
+fn collect_target_after_build(parsed: &CargoArgs, cwd: &Path, project_dir: &Path, store_root: &Path) {
+    if !matches!(crate::target_gc::load_target_max_size(), Ok(Some(_))) {
+        return;
+    }
+    let Some(root) = workspace_root(project_dir) else { return };
+    let Some(target) = resolved_target_dir(parsed, cwd, &root) else { return };
+    // Never a directory that holds the project or the store (after
+    // resolving symbolic links: a path prefix is not containment).
+    if crate::target_gc::path_within(&root, &target)
+        || crate::target_gc::path_within(store_root, &target)
+        || !crate::target_gc::auto_gc_due(&target)
     {
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        return;
     }
-    if let Ok(mut child) = cmd.spawn() {
-        // Reaped here when this process outlives it; adopted by init otherwise.
-        std::thread::spawn(move || child.wait());
-    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = Command::new(exe);
+    cmd.args(["target", "gc", "--auto"])
+        .env("FORGE_TARGET_DIR", &target)
+        .env("FORGE_STORE", store_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    spawn_detached(cmd);
 }
 
 /// Runs cargo for `args` (everything after `forge`). Returns the exit code.
@@ -5701,6 +5741,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if !parsed.no_store && compiled_anything(&log) {
         collect_after_build(&store_root);
     }
+    if compiled_anything(&log) {
+        collect_target_after_build(parsed, &cwd, &project_dir, &store_root);
+    }
     if let Some(path) = session {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(crate::s3::breaker_file(path));
@@ -6575,6 +6618,177 @@ pub fn du_cmd(args: &[String]) -> i32 {
     0
 }
 
+/// `forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all]
+/// [--dry-run]`: prune stale artifacts from the project's Cargo target
+/// directory (see `target_gc.rs`).
+pub fn target_cmd(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] [--dry-run]";
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            println!("       with `[target] max_size` in $FORGE_HOME/config.toml, a target above it is collected after builds");
+            0
+        }
+        Some("gc") => target_gc_cmd(&args[1..]),
+        Some(other) => {
+            eprintln!("forge target: unknown command `{other}` (gc)");
+            2
+        }
+        None => {
+            eprintln!("{USAGE}");
+            2
+        }
+    }
+}
+
+fn target_gc_cmd(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] [--dry-run]";
+    let auto = args == ["--auto"];
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let store_root = Store::resolve_root(&cwd).path;
+    let root = match target_gc_checked(
+        auto,
+        &cwd,
+        &store_root,
+        var("FORGE_TARGET_DIR").map(PathBuf::from),
+        var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from),
+    ) {
+        Ok(root) => root,
+        Err(why) => {
+            eprintln!("forge target gc: {why}");
+            return 1;
+        }
+    };
+    if auto {
+        let max = match crate::target_gc::load_target_max_size() {
+            Ok(Some(max)) => max,
+            Ok(None) => return 0,
+            Err(why) => {
+                eprintln!("forge: {why}");
+                return 1;
+            }
+        };
+        return match crate::target_gc::auto_gc(&root, max) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("forge: cannot collect {}: {e}", root.display());
+                1
+            }
+        };
+    }
+    let mut policy = crate::target_gc::GcPolicy {
+        older_than: Some(crate::target_gc::DEFAULT_MAX_AGE),
+        ..crate::target_gc::GcPolicy::default()
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let ok = match a.as_str() {
+            "--all" => {
+                policy.all = true;
+                true
+            }
+            "--dry-run" => {
+                policy.dry_run = true;
+                true
+            }
+            "--older-than" => it.next().and_then(|s| parse_age(s)).map(|age| policy.older_than = Some(age)).is_some(),
+            "--max-size" => it.next().and_then(|s| store::parse_size(s)).map(|b| policy.max_bytes = Some(b)).is_some(),
+            flag if flag.starts_with("--max-size=") => {
+                store::parse_size(&flag["--max-size=".len()..]).map(|b| policy.max_bytes = Some(b)).is_some()
+            }
+            _ => false,
+        };
+        if !ok {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    }
+    // Without `--max-size`, the configured `target.max_size` bounds it.
+    if policy.max_bytes.is_none() {
+        match crate::target_gc::load_target_max_size() {
+            Ok(Some(max)) => policy.max_bytes = Some(max),
+            Ok(None) => {}
+            Err(why) => {
+                eprintln!("forge: {why}");
+                return 1;
+            }
+        }
+    }
+    match crate::target_gc::gc(&root, &policy) {
+        Ok(crate::target_gc::GcOutcome::Collected(r)) => {
+            for problem in &r.problems {
+                eprintln!("forge: {problem}");
+            }
+            let verb = if policy.dry_run { "would remove" } else { "removed" };
+            println!(
+                "{verb} {} files ({}); {} files left ({})",
+                r.files_removed,
+                store::human(r.bytes_freed),
+                r.files_kept,
+                store::human(r.bytes_kept)
+            );
+            if r.problems.is_empty() { 0 } else { 1 }
+        }
+        Ok(crate::target_gc::GcOutcome::Busy) => {
+            eprintln!("forge target gc: a build is using {}; try again when it finishes", root.display());
+            1
+        }
+        Err(e) => {
+            eprintln!("forge: cannot collect {}: {e}", root.display());
+            1
+        }
+    }
+}
+
+/// The checked target directory of one `forge target gc` invocation:
+/// [`target_gc_dir_from`], then the store check that every invocation (manual
+/// or `--auto`) goes through.
+fn target_gc_checked(
+    auto: bool,
+    cwd: &Path,
+    store_root: &Path,
+    forge_target_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let root = workspace_root(cwd);
+    let target = target_gc_dir_from(auto, forge_target_dir, cargo_target_dir, cwd, root.as_deref())?;
+    match target_gc_refusal(&target, store_root) {
+        Some(why) => Err(why),
+        None => Ok(target),
+    }
+}
+
+/// [`target_gc_checked`] from explicit environment values: `forge_target_dir`
+/// is honoured only for the automatic invocation.
+fn target_gc_dir_from(
+    auto: bool,
+    forge_target_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
+    cwd: &Path,
+    root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let target = match (auto, forge_target_dir) {
+        (true, Some(dir)) => cwd.join(dir),
+        _ => match cargo_target_dir {
+            Some(dir) => cwd.join(dir),
+            None => root.ok_or_else(|| format!("no Cargo.toml above {}", cwd.display()))?.join("target"),
+        },
+    };
+    if root.is_some_and(|root| crate::target_gc::path_within(root, &target)) {
+        return Err(format!("{} holds the project; refusing to prune it", target.display()));
+    }
+    Ok(target)
+}
+
+/// Why a collection must not run on `target`, if it must not: the store may
+/// live inside it. Both paths are compared after resolving symbolic links.
+fn target_gc_refusal(target: &Path, store_root: &Path) -> Option<String> {
+    crate::target_gc::path_within(store_root, target).then(|| {
+        format!("the store at {} is inside {}; move one of them first", store_root.display(), target.display())
+    })
+}
+
 fn sanitize_slot(name: &str) -> Option<String> {
     let valid = !name.is_empty()
         && !name.starts_with(['-', '.'])
@@ -7092,6 +7306,64 @@ mod tests {
         }
         assert!(!cache.exists());
         assert!(!auto_gc_due(&roots), "the second build starts one");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_manual_target_gc_ignores_the_auto_target_override() {
+        let cwd = Path::new("/tmp/forge-target-gc-project");
+        let root = Path::new("/tmp/forge-target-gc-project");
+        let overridden = PathBuf::from("/elsewhere/target");
+        assert_eq!(
+            target_gc_dir_from(true, Some(overridden.clone()), None, cwd, Some(root)).unwrap(),
+            overridden,
+            "the automatic invocation is told the build's target directory"
+        );
+        assert_eq!(
+            target_gc_dir_from(false, Some(overridden), None, cwd, Some(root)).unwrap(),
+            root.join("target"),
+            "a manual invocation honoured FORGE_TARGET_DIR"
+        );
+        assert_eq!(
+            target_gc_dir_from(false, None, Some(PathBuf::from("custom")), cwd, Some(root)).unwrap(),
+            cwd.join("custom"),
+            "CARGO_TARGET_DIR is still the project's own choice"
+        );
+    }
+
+    #[test]
+    fn the_auto_path_checks_the_store_location() {
+        let dir = store::test_dir("target-gc-auto-store");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+        let target = dir.join("target");
+        let store = target.join("store");
+        fs::create_dir_all(&store).unwrap();
+        // The automatic invocation is the one FORGE_TARGET_DIR points: it
+        // must not skip the store check on its way out.
+        let err = target_gc_checked(true, &dir, &store, Some(target.clone()), None).unwrap_err();
+        assert!(err.contains("inside"), "{err}");
+        // Nor does the manual invocation.
+        let err = target_gc_checked(false, &dir, &store, None, None).unwrap_err();
+        assert!(err.contains("inside"), "{err}");
+        // A store outside the target is fine.
+        let outside = dir.join("store");
+        fs::create_dir_all(&outside).unwrap();
+        assert_eq!(target_gc_checked(true, &dir, &outside, Some(target.clone()), None).unwrap(), target);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_target_that_holds_the_store_is_refused_after_resolving_paths() {
+        let dir = store::test_dir("target-gc-store-inside");
+        let target = dir.join("target");
+        let store = target.join("store");
+        fs::create_dir_all(&store).unwrap();
+        let refusal = target_gc_refusal(&target, &store).expect("the store inside the target was not refused");
+        assert!(refusal.contains("inside"), "{refusal}");
+        // `..` is resolved before the comparison: lexically it is outside.
+        let roundabout = dir.join("target").join("..").join("target").join("store");
+        assert!(target_gc_refusal(&target, &roundabout).is_some());
+        assert!(target_gc_refusal(&target, &dir.join("elsewhere")).is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 

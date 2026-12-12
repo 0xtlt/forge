@@ -453,6 +453,18 @@ forge du [DIR]
 
 Shows the real disk use of a target directory. Plain `du` counts every clone as a full copy. On macOS, `forge du` asks APFS how many bytes each file owns exclusively; on Linux, it uses FIEMAP to distinguish shared extents from private ones. On Unix filesystems that cannot report shared blocks, it says so and counts their allocated blocks as exclusive.
 
+## `forge target gc`
+
+```sh
+forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] [--dry-run]
+```
+
+Prunes a Cargo target directory, which is a cache: build units not compiled for 30 days (or `DAYS`) are removed, and with `--max-size N` the least recently built ones are evicted until what is left fits `N` (default: `[target] max_size` from `$FORGE_HOME/config.toml`, if set). `--all` removes everything a collection may remove, and `--dry-run` only reports.
+
+Removal is by build unit, never by file: a fingerprint directory, the `deps/` artifacts and `.d` dep-info sharing its hash, its `build/` directory and its incremental sessions go together. A unit's age is Cargo's own record (its fingerprint, or the `.d` file Cargo writes with it), not an artifact's mtime. Only Cargo's layout is touched: a directory that is not a Cargo target directory (no profile directory holds `.cargo-lock`) is refused, and anything inside `target/` that Cargo did not create is left alone. It never removes Cargo's `CACHEDIR.TAG`, its `.cargo-lock` files, or Forge's own collection stamp. It scans without a build's lock, then takes each profile directory's lock only around the removals and re-checks the unit under it, so a build is blocked for the deletes, not the walk. A store inside the target directory is refused. `FORGE_TARGET_DIR` is honoured only by the automatic `--auto` invocation; a command typed by a person uses the project's target directory.
+
+With `max_size = "20G"` under `[target]` in `$FORGE_HOME/config.toml`, a build that compiled anything starts `forge target gc --auto` in the background: a target directory above that size is collected down to 90% of it, at most once every 5 minutes. Like `store.max_size`, this is opt-in, and the collection never waits for a build, nor a build for it.
+
 ## `forge install`
 
 `forge install --path DIR` runs `forge build --release` and copies the binaries into `<root>/bin`. It reuses the project's lockfile, target directory and store, so installing a project that is already built compiles nothing. `.crates.toml` and `.crates2.json` are written exactly as Cargo writes them, so `cargo install --list` and `cargo uninstall` keep working.
