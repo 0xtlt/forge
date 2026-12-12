@@ -364,6 +364,10 @@ pub struct CompiledFunction {
     /// `.text.unlikely` on ELF, `.text$cold` on COFF).
     #[serde(default)]
     pub cold: bool,
+    /// Frame offset of each IR stack slot, relative to the DWARF CFA:
+    /// `(slot, offset)`. Empty when the backend cannot describe the frame.
+    #[serde(default)]
+    pub debug_slots: Vec<(u32, i64)>,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.

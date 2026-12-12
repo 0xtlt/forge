@@ -323,7 +323,7 @@ pub(crate) fn write(
             .filter_map(|f| {
                 let k = *at.get(&f.func)?;
                 let sym = syms.funcs[f.func.index()]?;
-                Some(crate::dwarf::DebugRange { sym, addend: 0, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
+                Some(crate::dwarf::DebugRange { sym, addend: 0, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines, slots: &funcs[k].1.debug_slots })
             })
             .collect();
         crate::dwarf::emit(&mut obj, dbg, &ranges, &[])?;
@@ -1012,6 +1012,7 @@ block0(v0: i64):
         let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
         let ext = RelocTarget::Func(func("ext"));
         let f = CompiledFunction {
+            debug_slots: Vec::new(),
             lines: Vec::new(),
             code: code(&[
                 0x9400_0000, // bl ext
@@ -1048,7 +1049,8 @@ block0(v0: i64):
             lsda: Vec::new(),
             cold: false,
         };
-        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
+        let leaf = |unwind| CompiledFunction {
+            debug_slots: Vec::new(), code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
         let funcs = vec![
             (func("f"), f),
             (func("g"), leaf(UnwindInfo::CompactUnwind(0x0200_0000))),
@@ -1090,6 +1092,7 @@ block0(v0: i64):
         let d = &m.decls;
         let func = |n: &str| d.func_by_name(n).unwrap();
         let cf = |words: &[u32], relocs: Vec<Reloc>| CompiledFunction {
+            debug_slots: Vec::new(),
             lines: Vec::new(),
             code: code(words),
             relocs,
@@ -1206,7 +1209,8 @@ block0(v0: i64):
         let mut m = forge_ir::parse::parse_module(&src).unwrap();
         let id = m.decls.data_by_name("reg").unwrap();
         m.decls.datas[id.index()].section = Some(section.to_string());
-        let g = CompiledFunction { code: code(&[0xD65F_03C0]), align: 4, ..Default::default() };
+        let g = CompiledFunction {
+            debug_slots: Vec::new(), code: code(&[0xD65F_03C0]), align: 4, ..Default::default() };
         let funcs = [(m.decls.func_by_name("g").unwrap(), g)];
         let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
         write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() }).unwrap()
@@ -1311,7 +1315,8 @@ block0(v0: i64):
         let m = forge_ir::parse::parse_module(IR).unwrap();
         let d = &m.decls;
         let f = d.func_by_name("f").unwrap();
-        let ret = CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
+        let ret = CompiledFunction {
+            debug_slots: Vec::new(), code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
         let with = |offset, kind, target| {
             let mut cf = ret.clone();
             cf.relocs.push(Reloc { offset, kind, target, addend: 0 });
@@ -1383,6 +1388,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
         let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
         let f = CompiledFunction {
+            debug_slots: Vec::new(),
             lines: Vec::new(),
             code: vec![
                 0xE8, 0, 0, 0, 0, // call ext
@@ -1531,6 +1537,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         let d = &m.decls;
         let func = |n: &str| d.func_by_name(n).unwrap();
         let cf = |lsda: &[u8]| CompiledFunction {
+            debug_slots: Vec::new(),
             lines: Vec::new(),
             code: code(&[0xD65F_03C0]),
             relocs: vec![],
@@ -1610,6 +1617,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         let d = &m.decls;
         let func = |n: &str| d.func_by_name(n).unwrap();
         let cf = |lsda: &[u8]| CompiledFunction {
+            debug_slots: Vec::new(),
             lines: Vec::new(),
             code: vec![0xC3],
             relocs: vec![],
@@ -1699,7 +1707,8 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
                     forge_codegen::Reloc { offset: 8, kind: data_kind, target: RelocTarget::Data(imp_data), addend: 0 },
                 ]
             };
-            let cf = CompiledFunction { code, relocs, align: 4, ..Default::default() };
+            let cf = CompiledFunction {
+                debug_slots: Vec::new(), code, relocs, align: 4, ..Default::default() };
             let bytes = write(&triple, &m.decls, &[(exp_fn, cf)], &ObjectOptions::default()).unwrap();
             let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
             let names: Vec<String> = obj.symbols().filter_map(|s| s.name().ok().map(str::to_string)).collect();
@@ -1778,6 +1787,7 @@ block0:
             let triple = Triple::parse(target).unwrap();
             let caller = if triple.arch == Arch::X86_64 {
                 CompiledFunction {
+                    debug_slots: Vec::new(),
                     code: vec![
                         0xE8, 0, 0, 0, 0, // call direct_imp
                         0xE8, 0, 0, 0, 0, // call direct_local
@@ -1800,6 +1810,7 @@ block0:
                 }
             } else {
                 CompiledFunction {
+                    debug_slots: Vec::new(),
                     code: code(&[
                         0x9400_0000, // bl direct_imp
                         0x9400_0000, // bl direct_local
@@ -1821,7 +1832,8 @@ block0:
                     ..Default::default()
                 }
             };
-            let ret_fn = |b: Vec<u8>| CompiledFunction { code: b, align: 4, ..Default::default() };
+            let ret_fn = |b: Vec<u8>| CompiledFunction {
+                debug_slots: Vec::new(), code: b, align: 4, ..Default::default() };
             let ret_bytes = if triple.arch == Arch::X86_64 { vec![0xC3] } else { code(&[0xD65F_03C0]) };
             let funcs = vec![
                 (func("caller"), caller),
@@ -1884,7 +1896,8 @@ block0:
         ir.push_str("data @ptr_table export rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @f159\n");
         let m = forge_ir::parse::parse_module(&ir).unwrap();
         let funcs: Vec<_> = (0..160)
-            .map(|i| (m.decls.func_by_name(&format!("f{i}")).unwrap(), CompiledFunction { code: vec![0xC3], align: 4, ..Default::default() }))
+            .map(|i| (m.decls.func_by_name(&format!("f{i}")).unwrap(), CompiledFunction {
+                debug_slots: Vec::new(), code: vec![0xC3], align: 4, ..Default::default() }))
             .collect();
         let bytes = write(&Triple::parse("x86_64-unknown-linux-gnu").unwrap(), &m.decls, &funcs, &ObjectOptions::default()).unwrap();
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
@@ -1917,7 +1930,8 @@ block0:
         ] {
             let triple = Triple::parse(triple_str).unwrap();
             let ret = if triple.arch == Arch::X86_64 { vec![0xC3] } else { code(&[0xD65F_03C0]) };
-            let funcs = [(m.decls.func_by_name("target").unwrap(), CompiledFunction { code: ret, align: 4, ..Default::default() })];
+            let funcs = [(m.decls.func_by_name("target").unwrap(), CompiledFunction {
+                debug_slots: Vec::new(), code: ret, align: 4, ..Default::default() })];
 
             // Default (PIC/PIE-safe): relocated rodata lives in `.data.rel.ro.*`.
             let pic_bytes = write(&triple, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
@@ -1994,7 +2008,8 @@ block0:
                     }
                 }
                 code.push(0xC3);
-                funcs.push((func(body_fn), CompiledFunction { code, relocs: rs, align: 16, ..Default::default() }));
+                funcs.push((func(body_fn), CompiledFunction {
+                    debug_slots: Vec::new(), code, relocs: rs, align: 16, ..Default::default() }));
             }
             for &name in extra_fns {
                 let imm = if name.starts_with("fold_") {
@@ -2004,7 +2019,8 @@ block0:
                 } else {
                     3
                 };
-                funcs.push((func(name), CompiledFunction { code: imm_body(imm), align: 16, ..Default::default() }));
+                funcs.push((func(name), CompiledFunction {
+                    debug_slots: Vec::new(), code: imm_body(imm), align: 16, ..Default::default() }));
             }
             let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
             write(&triple, d, &funcs, &ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: true }).unwrap()
@@ -2128,6 +2144,7 @@ block0:
         let cold2 = m.declare_func("cold_fn_2", Default::default(), Linkage::Export);
         let cold_weak = m.declare_func("cold_weak", Default::default(), Linkage::Weak);
         let hot_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: code(&[0x9400_0000, 0xD65F_03C0]),
             relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(cold1), addend: 0 }],
             align: 4,
@@ -2136,6 +2153,7 @@ block0:
             ..Default::default()
         };
         let cold1_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: code(&[0x9400_0000, 0xD65F_03C0]),
             relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
             align: 4,
@@ -2145,6 +2163,7 @@ block0:
             ..Default::default()
         };
         let cold2_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: code(&[0xD503_201F, 0x9400_0000, 0xD65F_03C0]),
             relocs: vec![Reloc { offset: 4, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
             align: 4,
@@ -2154,6 +2173,7 @@ block0:
             ..Default::default()
         };
         let cold_weak_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: code(&[0xD503_201F, 0xD503_201F, 0x9400_0000, 0xD65F_03C0]),
             relocs: vec![Reloc { offset: 8, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
             align: 4,
@@ -2261,6 +2281,7 @@ block0:
             (
                 m.decls.func_by_name("win_plain").unwrap(),
                 CompiledFunction {
+                    debug_slots: Vec::new(),
                     code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
                     relocs: vec![],
                     align: 16,
@@ -2274,6 +2295,7 @@ block0:
             (
                 m.decls.func_by_name("win_lsda").unwrap(),
                 CompiledFunction {
+                    debug_slots: Vec::new(),
                     code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
                     relocs: vec![],
                     align: 16,

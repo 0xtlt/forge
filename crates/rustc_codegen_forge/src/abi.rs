@@ -449,12 +449,17 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
 
 // --------------------------------------------------------------- prelude
 
-fn make_local_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, local: Local, info: LocalInfo<'tcx>) -> CPlace<'tcx> {
+fn make_local_place<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    local: Local,
+    info: LocalInfo<'tcx>,
+    force_stack: bool,
+) -> CPlace<'tcx> {
     let layout = info.layout;
     if layout.is_unsized() {
         fx.tcx.dcx().span_fatal(fx.mir.local_decls[local].source_info.span, "unsized locals are not supported");
     }
-    if !info.needs_address {
+    if !force_stack && !info.needs_address {
         match layout.backend_repr {
             BackendRepr::Scalar(_) => return CPlace::new_var(fx, layout),
             BackendRepr::ScalarPair { .. } => return CPlace::new_var_pair(fx, layout),
@@ -504,7 +509,7 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     let ret_layout = fx.fn_abi.ret.layout;
     let ret_place = match fx.fn_abi.ret.mode {
         PassMode::Indirect { .. } => CPlace::for_ptr(Pointer::new(*params.split_off_first().unwrap()), ret_layout),
-        _ => make_local_place(fx, RETURN_PLACE, locals[RETURN_PLACE]),
+        _ => make_local_place(fx, RETURN_PLACE, locals[RETURN_PLACE], false),
     };
     assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
 
@@ -524,7 +529,8 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
             CPlace::for_ptr(slot, layout)
         } else if Some(local) == fx.mir.spread_arg {
             let ty::Tuple(tys) = info.layout.ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
-            let place = make_local_place(fx, local, info);
+            let force = fx.debug_locals;
+            let place = make_local_place(fx, local, info, force);
             for i in 0..tys.len() {
                 if let Some(v) = cvalue_for_param(fx, arg_abis.next().unwrap(), &mut params) {
                     let field = place.place_field(fx, FieldIdx::new(i));
@@ -542,7 +548,8 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
                     None => CPlace::for_ptr(addr, v.layout()),
                 }
             } else {
-                let place = make_local_place(fx, local, info);
+                let force = fx.debug_locals;
+                let place = make_local_place(fx, local, info, force);
                 if let Some(v) = value {
                     place.write_cvalue(fx, v);
                 }
@@ -566,7 +573,11 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     assert!(params.is_empty(), "param left behind");
 
     for local in fx.mir.vars_and_temps_iter() {
-        let place = make_local_place(fx, local, locals[local]);
+        let force = fx.debug_locals
+            && fx.mir.var_debug_info.iter().any(
+                |v| matches!(&v.value, rustc_middle::mir::VarDebugInfoContents::Place(p) if p.local == local && p.projection.is_empty()),
+            );
+        let place = make_local_place(fx, local, locals[local], force);
         assert_eq!(fx.local_map.push(place), local);
     }
 }

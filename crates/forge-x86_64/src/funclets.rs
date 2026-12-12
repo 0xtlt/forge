@@ -205,5 +205,6 @@ pub(crate) fn assemble(
         lsda: Vec::new(),
         lines,
         cold: false,
+        debug_slots: Vec::new(),
     })
 }

@@ -1,6 +1,9 @@
 //! DWARF line tables (version 4): `.debug_line`, and a compile unit in
 //! `.debug_info` / `.debug_abbrev` with one subprogram per function (name,
-//! address range, declaration line). Strings are inline (`DW_FORM_string`),
+//! address range, declaration line). With variable debug info (full debug
+//! info at `-Copt-level=0`) a subprogram also has `DW_TAG_formal_parameter`
+//! and `DW_TAG_variable` children with a `DW_AT_location` (a `DW_OP_fbreg`
+//! frame offset) and a base type DIE. Strings are inline (`DW_FORM_string`),
 //! so no `.debug_str` and no relocations into it.
 //!
 //! On ELF each function is its own line-table sequence (its own section:
@@ -32,6 +35,8 @@ pub(crate) struct DebugRange<'a> {
     /// [`forge_ir::pack_loc`]); the function's own line covers the code
     /// before the first row.
     pub rows: &'a [(u32, u64)],
+    /// Frame offset of each IR stack slot, relative to the CFA.
+    pub slots: &'a [(u32, i64)],
 }
 
 fn uleb(out: &mut Vec<u8>, mut v: u64) {
@@ -270,14 +275,37 @@ pub(crate) fn emit(
     #[rustfmt::skip]
     abbrev.extend_from_slice(&[
         0, 0,
-        // 2: DW_TAG_subprogram, no children
-        2, 0x2e, 0,
+        // 2: DW_TAG_subprogram, has children
+        2, 0x2e, 1,
         0x11, 0x01, // low_pc, addr
         0x12, 0x06, // high_pc, data4 (size)
         0x03, 0x08, // name, string
         0x6e, 0x08, // linkage_name, string
         0x3a, 0x0f, // decl_file, udata
         0x3b, 0x0f, // decl_line, udata
+        0x40, 0x18, // frame_base, exprloc
+        0, 0,
+        // 3: DW_TAG_formal_parameter
+        3, 0x05, 0,
+        0x03, 0x08, // name, string
+        0x49, 0x13, // type, ref4
+        0x02, 0x18, // location, exprloc
+        0x3a, 0x0f, // decl_file, udata
+        0x3b, 0x0f, // decl_line, udata
+        0, 0,
+        // 4: DW_TAG_variable
+        4, 0x34, 0,
+        0x03, 0x08, // name, string
+        0x49, 0x13, // type, ref4
+        0x02, 0x18, // location, exprloc
+        0x3a, 0x0f, // decl_file, udata
+        0x3b, 0x0f, // decl_line, udata
+        0, 0,
+        // 5: DW_TAG_base_type
+        5, 0x24, 0,
+        0x03, 0x08, // name, string
+        0x0b, 0x0f, // byte_size, udata
+        0x3e, 0x0b, // encoding, data1
         0, 0,
         0,
     ]);
@@ -329,11 +357,20 @@ pub(crate) fn emit(
     }
 
     // ---- .debug_info
+    // One base type DIE per source type name, shared by the variables.
+    let mut types: Vec<(&str, u32, u8)> = Vec::new();
+    for v in &dbg.vars {
+        if !types.iter().any(|t| t.0 == v.type_name) {
+            types.push((&v.type_name, v.type_size, v.type_encoding));
+        }
+    }
     let info_cap = 128
         + dbg.producer.len()
         + dbg.name.len()
         + dbg.comp_dir.len()
-        + fns.iter().map(|r| 24 + r.func.name.len() + r.func.linkage_name.len()).sum::<usize>();
+        + fns.iter().map(|r| 24 + r.func.name.len() + r.func.linkage_name.len()).sum::<usize>()
+        + types.iter().map(|t| t.0.len() + 8).sum::<usize>()
+        + dbg.vars.iter().map(|v| 24 + v.name.len()).sum::<usize>();
     let mut info = Vec::with_capacity(info_cap);
     info.extend_from_slice(&[0; 4]); // unit_length
     info.extend_from_slice(&4u16.to_le_bytes());
@@ -359,6 +396,15 @@ pub(crate) fn emit(
         ranges_at = Some(info.len() as u64);
         info.extend_from_slice(&[0; 4]);
     }
+    // Type DIEs, and their offsets (DW_FORM_ref4: from the unit's start).
+    let mut type_at = Vec::with_capacity(types.len());
+    for &(name, size, encoding) in &types {
+        type_at.push(info.len() as u32);
+        info.push(5);
+        cstr(&mut info, name);
+        uleb(&mut info, u64::from(size));
+        info.push(encoding);
+    }
     for r in fns {
         info.push(2);
         info_relocs.push((info.len() as u64, r.sym, r.addend));
@@ -369,6 +415,24 @@ pub(crate) fn emit(
         // (0: no file, for an index that is none of the unit's files.)
         uleb(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
         uleb(&mut info, r.func.line as u64);
+        // DW_AT_frame_base: the CFA from .eh_frame / __eh_frame.
+        info.extend_from_slice(&[1, 0x9c]); // DW_OP_call_frame_cfa
+        for v in dbg.vars.iter().filter(|v| v.func == r.func.func) {
+            // A variable without a frame offset has no location to name.
+            let Some(&(_, cfa)) = r.slots.iter().find(|&&(slot, _)| Some(slot) == v.slot) else { continue };
+            info.push(if v.arg { 3 } else { 4 });
+            cstr(&mut info, &v.name);
+            let t = types.iter().position(|t| t.0 == v.type_name).unwrap();
+            info.extend_from_slice(&type_at[t].to_le_bytes());
+            let mut expr = Vec::new();
+            expr.push(0x91); // DW_OP_fbreg
+            sleb(&mut expr, cfa + v.offset);
+            uleb(&mut info, expr.len() as u64);
+            info.extend_from_slice(&expr);
+            uleb(&mut info, if (v.file as usize) < dbg.files.len() { v.file as u64 + 1 } else { 0 });
+            uleb(&mut info, v.line as u64);
+        }
+        info.push(0); // end of the subprogram's children
     }
     info.push(0); // end of the unit's children
     let len = (info.len() - 4) as u32;
@@ -615,10 +679,10 @@ mod tests {
         // A at 0 (12 bytes), B at 16 (10, after padding), C at 26 (no line
         // of its own), D at 40. Listed out of address order.
         let fns = [
-            DebugRange { sym, addend: 16, size: 10, func: &f20, rows: &b },
-            DebugRange { sym, addend: 0, size: 12, func: &f7, rows: &a },
-            DebugRange { sym, addend: 40, size: 8, func: &f20, rows: &d },
-            DebugRange { sym, addend: 26, size: 6, func: &f0, rows: &c },
+            DebugRange { sym, addend: 16, size: 10, func: &f20, rows: &b, slots: &[] },
+            DebugRange { sym, addend: 0, size: 12, func: &f7, rows: &a, slots: &[] },
+            DebugRange { sym, addend: 40, size: 8, func: &f20, rows: &d, slots: &[] },
+            DebugRange { sym, addend: 26, size: 6, func: &f0, rows: &c, slots: &[] },
         ];
         // Every row at its address, and the ends of the sequences.
         let decode_program = |p: &[u8], relocs: &[(u64, SymbolId, i64)]| {
@@ -655,5 +719,50 @@ mod tests {
         let (mut apart_rows, _) = decode_program(&apart, &apart_relocs);
         apart_rows.sort_by_key(|r| r.0);
         assert_eq!(apart_rows, rows);
+    }
+
+    #[test]
+    fn subprograms_name_their_variables() {
+        use forge_ir::{DebugVar, FuncId};
+        use object::{Object as _, ObjectSection as _};
+
+        let mut obj = Object::new(BinaryFormat::Elf, object::Architecture::X86_64, object::Endianness::Little);
+        let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+        let sym = obj.section_symbol(text);
+        let func = DebugFunc { func: FuncId::new(0), name: "m::f".into(), linkage_name: "m::f".into(), file: 0, line: 3 };
+        let mut dbg = DebugInfo {
+            producer: "forge".into(),
+            name: "unit".into(),
+            comp_dir: "/src".into(),
+            files: vec!["lib.rs".into()],
+            funcs: vec![func],
+            ..Default::default()
+        };
+        dbg.vars.push(DebugVar {
+            func: FuncId::new(0),
+            name: "n".into(),
+            type_name: "u32".into(),
+            type_size: 4,
+            type_encoding: 0x07, // DW_ATE_unsigned
+            file: 0,
+            line: 3,
+            arg: true,
+            slot: Some(0),
+            offset: 0,
+        });
+        let fns = [DebugRange { sym, addend: 0, size: 8, func: &dbg.funcs[0], rows: &[], slots: &[(0, -24)] }];
+        emit(&mut obj, &dbg, &fns, &[(sym, 0, 8)]).unwrap();
+        let bytes = obj.write().unwrap();
+        let file = object::File::parse(&*bytes).unwrap();
+        let info = file.section_by_name(".debug_info").unwrap().data().unwrap();
+        // The variable's base type.
+        assert!(info.windows(4).any(|w| w == b"u32\0"), "no u32 base type");
+        // The formal parameter: abbrev 3, name "n", a type reference, then
+        // DW_AT_location = DW_OP_fbreg(-24), decl_file and decl_line.
+        let at = info.windows(2).position(|w| w == b"n\0").unwrap();
+        assert_eq!(info[at - 1], 3, "not a DW_TAG_formal_parameter");
+        assert_eq!(info[at + 2 + 4..at + 2 + 7], [2, 0x91, 0x68], "no DW_OP_fbreg location");
+        // DW_AT_frame_base = DW_OP_call_frame_cfa.
+        assert!(info.windows(2).any(|w| w == [1, 0x9c]), "no frame base");
     }
 }

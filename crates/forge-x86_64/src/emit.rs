@@ -522,6 +522,21 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         });
         lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
     }
+    // A variable's DWARF location is `DW_OP_fbreg` from the CFA (rbp + 16
+    // after the prologue): rsp + slot offset, minus the saved registers,
+    // the locals and the return address + saved rbp above rbp.
+    let has_debug_vars = decls.debug.as_ref().is_some_and(|d| !d.vars.is_empty());
+    let debug_slots = if has_debug_vars && frame.realign == 0 && !frame.funclet && !frame.win64 {
+        ec.slot_off
+            .iter()
+            .enumerate()
+            .map(|(slot, &off)| {
+                (slot as u32, i64::from(off) - i64::from(frame.locals) - 8 * frame.saved.len() as i64 - 16)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(CompiledFunction {
         lines: std::mem::take(&mut ec.lines),
         code: std::mem::take(&mut ec.code),
@@ -532,6 +547,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         num_insts,
         lsda,
         cold: false,
+        debug_slots,
     })
 }
 
@@ -2350,7 +2366,10 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     // The pieces of a function with funclets share the parent's slots, and
     // the parent's own code does not show where a funclet reads them: give
     // each slot its own memory there.
-    let coloring = if ec.eh.is_some() {
+    // Debug variables name slots for the whole function: do not share a
+    // slot between variables whose lifetimes do not overlap.
+    let debug_slots = decls.debug.as_ref().is_some_and(|d| !d.vars.is_empty());
+    let coloring = if ec.eh.is_some() || debug_slots {
         forge_codegen::stack_slots::SlotColoring {
             group_of: (0..nir as u32).collect(),
             groups: ir_size.iter().copied().zip(ir_align.iter().copied()).collect(),

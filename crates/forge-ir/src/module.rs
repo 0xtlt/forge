@@ -427,7 +427,7 @@ impl DataDecl {
 }
 
 /// Source-level debug information of a module: what the object writer
-/// turns into DWARF line tables.
+/// turns into DWARF line tables and variable DIEs.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct DebugInfo {
     pub producer: String,
@@ -438,6 +438,8 @@ pub struct DebugInfo {
     pub files: Vec<String>,
     /// Sorted by function.
     pub funcs: Vec<DebugFunc>,
+    /// Arguments and local variables, by function.
+    pub vars: Vec<DebugVar>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -450,6 +452,32 @@ pub struct DebugFunc {
     pub file: u32,
     /// Line of the definition (1-based; 0: unknown).
     pub line: u32,
+}
+
+/// An argument or local variable of a function: its source name and type,
+/// and the stack slot it lives in (the backend turns the slot into a
+/// frame offset when the object is written).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct DebugVar {
+    pub func: FuncId,
+    /// Source-level name.
+    pub name: String,
+    /// Source-level type name.
+    pub type_name: String,
+    /// Size of the type in bytes.
+    pub type_size: u32,
+    /// DWARF base type encoding (`DW_ATE_*`).
+    pub type_encoding: u8,
+    /// Index into [`DebugInfo::files`].
+    pub file: u32,
+    /// Line of the declaration (1-based; 0: unknown).
+    pub line: u32,
+    /// `true` for a function argument.
+    pub arg: bool,
+    /// Index of the stack slot holding the variable (none: no location).
+    pub slot: Option<u32>,
+    /// Byte offset of the variable in that slot.
+    pub offset: i64,
 }
 
 /// A source location in 64 bits: file index (28 bits: a whole program has
@@ -1169,10 +1197,17 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                     od.funcs.push(DebugFunc { func: fmap[df.func.index()], file, ..df.clone() });
                 }
             }
+            for dv in &d.vars {
+                if keep[dv.func.index()] {
+                    let file = merged_file(od, &mut files, &mut file_map, &d, dv.file);
+                    od.vars.push(DebugVar { func: fmap[dv.func.index()], file, ..dv.clone() });
+                }
+            }
         }
     }
     if let Some(od) = out.decls.debug.as_deref_mut() {
         od.funcs.sort_by_key(|f| f.func);
+        od.vars.sort_by_key(|v| v.func);
     }
     let n = out.decls.funcs.len();
     out.bodies.resize_with(n, || None);

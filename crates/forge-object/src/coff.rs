@@ -1002,6 +1002,7 @@ mod tests {
         let ext = m.declare_func("ext", Default::default(), Linkage::Import);
         let tls = m.declare_data("tls_var", Linkage::Import, DataKind::ThreadLocal);
         let body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0; 16], align: 16, num_insts: 3, lines: vec![],
             relocs: vec![
                 Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(ext), addend: 0 },
@@ -1039,6 +1040,7 @@ mod tests {
         for (name, landing_pad) in [("a", 4), ("b", 4), ("c", 8)] {
             let id = m.declare_func(name, Default::default(), Linkage::Export);
             funcs.push((id, CompiledFunction {
+                debug_slots: Vec::new(),
                 code: vec![0x90; 12],
                 unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![], cxx: None },
                 lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite {
@@ -1073,6 +1075,7 @@ mod tests {
         let funclet = vec![1, 6, 2, 0, 6, 0x32, 1, 0x50];
         let range = |start, end| forge_codegen::Win64Range { start, end, record: funclet.clone(), handler: false };
         let body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0x90; 48],
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 16, ranges: vec![range(16, 30), range(30, 40)], cxx: None },
             ..Default::default()
@@ -1129,6 +1132,7 @@ mod tests {
             unwind_help: 72,
         };
         let body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0x90; 64],
             unwind: UnwindInfo::WindowsX64 {
                 record: vec![1, 4, 1, 0, 4, 0x42, 0, 0],
@@ -1297,6 +1301,7 @@ mod tests {
         let plain = m.declare_func("plain", Default::default(), Linkage::Export);
         let UnwindInfo::WindowsX64 { ref record, .. } = cxx_body.unwind else { unreachable!() };
         let plain_body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0x90; 16],
             unwind: UnwindInfo::WindowsX64 { record: record.clone(), code_len: 16, ranges: vec![], cxx: None },
             ..Default::default()
@@ -1335,6 +1340,7 @@ mod tests {
         let alias = m.declare_func("alias", Default::default(), Linkage::Export);
         let weak = m.declare_func("weak", Default::default(), Linkage::Weak);
         let body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0xc3],
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![], cxx: None },
             ..Default::default()
@@ -1363,17 +1369,20 @@ mod tests {
         let alias = m.declare_func("alias", Default::default(), Linkage::Export);
         let distinct = m.declare_func("distinct", Default::default(), Linkage::Export);
         let leaf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0xc3], align: 4,
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![], cxx: None },
             ..Default::default()
         };
         let caller = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0xe8, 0, 0, 0, 0, 0xc3],
             relocs: vec![Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(second), addend: 0 }],
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None },
             ..leaf.clone()
         };
-        let independent = CompiledFunction { code: vec![0xcc, 0xc3], ..leaf.clone() };
+        let independent = CompiledFunction {
+            debug_slots: Vec::new(), code: vec![0xcc, 0xc3], ..leaf.clone() };
         let funcs = [(first, caller.clone()), (second, leaf), (alias, caller), (distinct, independent)];
         let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
         let opts = ObjectOptions { fold_identical: true, unwind_info: true, ..Default::default() };
@@ -1539,6 +1548,7 @@ block0(v0: i64):
         let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
         let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
         let f = CompiledFunction {
+            debug_slots: Vec::new(),
             lines: Vec::new(),
             code: words(&[0x9400_0000, 0x9000_0000, 0x9100_0000, 0x9140_0200, 0x9100_0000, 0x1400_0000]),
             relocs: vec![
@@ -1555,7 +1565,8 @@ block0(v0: i64):
             lsda: Vec::new(),
             cold: false,
         };
-        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
+        let g = CompiledFunction {
+            debug_slots: Vec::new(), code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
         let triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
         let bytes = write(&triple, d, &[(func("f"), f), (func("g"), g)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
@@ -1608,6 +1619,7 @@ block0(v0: i64):
         let tl = m.declare_data("tl_var", Linkage::Local, DataKind::ThreadLocal);
         m.decls.define_data(tl, 8, 7u64.to_le_bytes().to_vec(), Vec::new());
         let f_body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0x90; 24],
             align: 16,
             num_insts: 5,
@@ -1622,6 +1634,7 @@ block0(v0: i64):
             cold: false,
         };
         let w_body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0xc3],
             align: 16,
             num_insts: 1,
@@ -1717,6 +1730,7 @@ block0(v0: i64):
         let u = m.declare_func("u", Default::default(), Linkage::Export);
         let dbg = |func, name: &str| forge_ir::DebugFunc { func, name: name.into(), linkage_name: String::new(), file: 0, line: 1 };
         m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+            vars: Vec::new(),
             producer: "forge test".into(),
             name: "t".into(),
             comp_dir: r"D:\w".into(),
@@ -1724,7 +1738,8 @@ block0(v0: i64):
             // `u` has no debug info; `w` is a second copy of a name.
             funcs: vec![dbg(f, "t::f"), dbg(g, "t::g<u8>"), dbg(w, "t::f")],
         }));
-        let body = |n, lines| CompiledFunction { code: vec![0x90; n], lines, unwind: UnwindInfo::None, ..Default::default() };
+        let body = |n, lines| CompiledFunction {
+            debug_slots: Vec::new(), code: vec![0x90; n], lines, unwind: UnwindInfo::None, ..Default::default() };
         // `f`: line 1, then line 3 of the other file from offset 2.
         let f_lines = vec![(2, forge_ir::pack_loc(1, 3, 1))];
         let funcs = [(f, body(5, f_lines)), (g, body(6, vec![])), (w, body(7, vec![])), (u, body(8, vec![]))];
@@ -1858,13 +1873,15 @@ block0(v0: i64):
 
         let dbg = |func, name: String| forge_ir::DebugFunc { func, name, linkage_name: String::new(), file: 0, line: 1 };
         m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+            vars: Vec::new(),
             producer: "forge test".into(),
             name: "long".into(),
             comp_dir: r"D:\w".into(),
             files: vec!["src/long.rs".into()],
             funcs: vec![dbg(f1, name1), dbg(f2, name2), dbg(f3, name3)],
         }));
-        let body = || CompiledFunction { code: vec![0x90; 8], unwind: UnwindInfo::None, ..Default::default() };
+        let body = || CompiledFunction {
+            debug_slots: Vec::new(), code: vec![0x90; 8], unwind: UnwindInfo::None, ..Default::default() };
         let funcs = [(f1, body()), (f2, body()), (f3, body())];
         let opts = ObjectOptions::default();
 
@@ -1933,6 +1950,7 @@ block0(v0: i64):
         let mut m = forge_ir::Module::new();
         let f = m.declare_func("f", Default::default(), Linkage::Export);
         let body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0x90; 12],
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![], cxx: None },
             lsda: vec![0xff, 0xff, 1, 0],
@@ -1954,6 +1972,7 @@ block0(v0: i64):
         m.decls.datas[exp_data.index()].align = 4;
 
         let body = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0xE8, 0, 0, 0, 0, 0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xC3],
             relocs: vec![
                 forge_codegen::Reloc { offset: 1, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_cpp), addend: 0 },
@@ -2007,7 +2026,8 @@ block0(v0: i64):
         );
         m.decls.datas[crt.index()].section = Some(".CRT$XCU".into());
 
-        let body = CompiledFunction { code: vec![0xc3], align: 4, ..Default::default() };
+        let body = CompiledFunction {
+            debug_slots: Vec::new(), code: vec![0xc3], align: 4, ..Default::default() };
         let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
         let bytes = write(&triple, &m.decls, &[(init_fn, body)], &ObjectOptions::default()).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
@@ -2042,6 +2062,7 @@ block0(v0: i64):
         let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
         let cold = m.declare_func("cold_fn", Default::default(), Linkage::Export);
         let hot_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0xc3],
             align: 16,
             num_insts: 1,
@@ -2049,6 +2070,7 @@ block0(v0: i64):
             ..Default::default()
         };
         let cold_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0x90, 0xc3],
             align: 16,
             num_insts: 2,

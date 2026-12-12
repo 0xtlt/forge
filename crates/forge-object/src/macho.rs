@@ -921,7 +921,7 @@ pub(crate) fn write(
                     });
                     (dbg_text, lo)
                 };
-                Some(crate::dwarf::DebugRange { sym, addend, size, func: f, rows: &funcs[k].1.lines })
+                Some(crate::dwarf::DebugRange { sym, addend, size, func: f, rows: &funcs[k].1.lines, slots: &funcs[k].1.debug_slots })
             })
             .collect();
         let mut cu_ranges: Vec<(SymbolId, i64, u64)> = Vec::new();
@@ -1089,6 +1089,7 @@ block0(v0: i64):
         let func = |n: &str| d.func_by_name(n).unwrap();
         let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
         let cf = |words: &[u32], relocs: Vec<Reloc>| CompiledFunction {
+            debug_slots: Vec::new(),
             lines: Vec::new(),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             relocs,
@@ -1145,7 +1146,8 @@ block0(v0: i64):
         let mut m = forge_ir::parse::parse_module(&src).unwrap();
         let id = m.decls.data_by_name("reg").unwrap();
         m.decls.datas[id.index()].section = Some(section.to_string());
-        let f = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let f = CompiledFunction {
+            debug_slots: Vec::new(), code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
         let funcs = [(m.decls.func_by_name("f").unwrap(), f)];
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
         write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() })
@@ -1206,7 +1208,8 @@ block0(v0: i64):
                 add_attr(&mut m);
                 add_init(&mut m);
             }
-            let ret = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+            let ret = CompiledFunction {
+                debug_slots: Vec::new(), code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
             let funcs = [(f1, ret.clone()), (f2, ret)];
             let triple = Triple::parse("aarch64-apple-darwin").unwrap();
             let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() }).unwrap();
@@ -1229,7 +1232,8 @@ block0(v0: i64):
         let b = m.declare_data("init_b", Linkage::Local, DataKind::ReadOnly);
         m.decls.define_data(b, 8, vec![0; 8], Vec::new());
         m.decls.datas[b.index()].section = Some("__DATA,__mod_init_func,regular,no_dead_strip".into());
-        let ret = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let ret = CompiledFunction {
+            debug_slots: Vec::new(), code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
         let err = write(&triple, &m.decls, &[(f, ret)], &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() }).unwrap_err();
         assert!(err.0.contains("__mod_init_func"), "{err}");
@@ -1241,6 +1245,7 @@ block0(v0: i64):
         let table = forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 4, pad: 4, catch: false }], 8);
         let function = |name, word: u32| {
             let cf = CompiledFunction {
+                debug_slots: Vec::new(),
                 code: [word, 0xd65f03c0].into_iter().flat_map(u32::to_le_bytes).collect(),
                 align: 4,
                 unwind: UnwindInfo::CompactUnwind(0x0400_0000),
@@ -1268,6 +1273,7 @@ block0(v0: i64):
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
         let tables = |name: &str, word: u32, pad: u32, fold_identical: bool| {
             let cf = CompiledFunction {
+                debug_slots: Vec::new(),
                 code: [word, 0xd65f03c0].into_iter().flat_map(u32::to_le_bytes).collect(),
                 align: 4,
                 unwind: UnwindInfo::CompactUnwind(0x0400_0000),
@@ -1303,6 +1309,7 @@ block0(v0: i64):
         let triple = Triple::parse("x86_64-apple-darwin").unwrap();
         let object = |name: &str, code: &[u8], pad: u32| {
             let cf = CompiledFunction {
+                debug_slots: Vec::new(),
                 code: code.to_vec(),
                 align: 16,
                 unwind: UnwindInfo::CompactUnwind(0x0100_0000),
@@ -1374,8 +1381,10 @@ block0(v0: i64):
         let copy = m.declare_func("memcpy", Default::default(), Linkage::Local);
         let rep = m.declare_func("copy", Default::default(), Linkage::Export);
         let caller = m.declare_func("caller", Default::default(), Linkage::Export);
-        let leaf = CompiledFunction { code: 0xd65f03c0u32.to_le_bytes().to_vec(), ..Default::default() };
+        let leaf = CompiledFunction {
+            debug_slots: Vec::new(), code: 0xd65f03c0u32.to_le_bytes().to_vec(), ..Default::default() };
         let calls = CompiledFunction {
+            debug_slots: Vec::new(),
             code: [0x94000000u32; 3].into_iter().flat_map(u32::to_le_bytes).collect(),
             relocs: [LibCall::Memcpy, LibCall::Memset, LibCall::Memset].into_iter().enumerate().map(|(i, call)| {
                 Reloc { offset: 4 * i as u32, kind: K::Arm64Call26, target: RelocTarget::LibCall(call), addend: 0 }
@@ -1399,7 +1408,8 @@ block0(v0: i64):
         let mut m = forge_ir::Module::default();
         let local = m.declare_func("forge.cold.args.1", Default::default(), Linkage::Local);
         let export = m.declare_func("forge.shared.2", Default::default(), Linkage::Export);
-        let code = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let code = CompiledFunction {
+            debug_slots: Vec::new(), code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
         let funcs = [(local, code.clone()), (export, code)];
         let t = Triple::parse("aarch64-apple-darwin").unwrap();
         let file = write(&t, &m.decls, &funcs, &ObjectOptions { fold_identical: false, ..Default::default() }).unwrap();
@@ -1415,7 +1425,8 @@ block0(v0: i64):
         let parent = m.declare_func("parse", Default::default(), Linkage::Export);
         let slow = m.declare_func("parse.slow", Default::default(), Linkage::Local);
         m.decls.funcs[slow.index()].inline = forge_ir::InlineHint::Never;
-        let code = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let code = CompiledFunction {
+            debug_slots: Vec::new(), code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
         let funcs = [(parent, code.clone()), (slow, code)];
         let t = Triple::parse("aarch64-apple-darwin").unwrap();
         for (debug, spelling) in [(false, "_slow._parse"), (true, "_parse.slow")] {
@@ -1463,6 +1474,7 @@ block0(v0: i64):
         let ret = |n: &str, nops: usize| {
             let words = std::iter::repeat_n(0xD503_201Fu32, nops).chain([0xD65F_03C0]);
             let cf = CompiledFunction {
+                debug_slots: Vec::new(),
             lines: Vec::new(),
                 code: words.flat_map(|w| w.to_le_bytes()).collect(),
                 relocs: Vec::new(),
@@ -1538,6 +1550,7 @@ data @u local rodata align 1 = "de"
 
         let caller = m.declare_func("caller", Default::default(), Linkage::Export);
         let caller_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: vec![0; 16],
             relocs: vec![
                 forge_codegen::Reloc { offset: 0, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(imp_cpp), addend: 0 },
@@ -1548,7 +1561,8 @@ data @u local rodata align 1 = "de"
             align: 4,
             ..Default::default()
         };
-        let raw_fn_cf = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let raw_fn_cf = CompiledFunction {
+            debug_slots: Vec::new(), code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
 
         for triple_str in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
             let triple = Triple::parse(triple_str).unwrap();
@@ -1584,6 +1598,7 @@ data @u local rodata align 1 = "de"
         let cold1 = m.declare_func("cold_fn_1", Default::default(), Linkage::Export);
         let cold2 = m.declare_func("cold_fn_2", Default::default(), Linkage::Export);
         let hot_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: [0x9400_0000u32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
             relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(cold1), addend: 0 }],
             align: 4,
@@ -1592,6 +1607,7 @@ data @u local rodata align 1 = "de"
             ..Default::default()
         };
         let cold1_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: [0x9400_0000u32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
             relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
             align: 4,
@@ -1602,6 +1618,7 @@ data @u local rodata align 1 = "de"
             ..Default::default()
         };
         let cold2_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: [0xD503_201Fu32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
             relocs: vec![],
             align: 4,
@@ -1667,6 +1684,7 @@ data @u local rodata align 1 = "de"
         let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
         let cold = m.declare_func("cold_fn", Default::default(), Linkage::Export);
         m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+            vars: Vec::new(),
             producer: "forge".into(),
             name: "unit.rs".into(),
             comp_dir: "/src".into(),
@@ -1677,6 +1695,7 @@ data @u local rodata align 1 = "de"
             ],
         }));
         let hot_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: [0xD503_201Fu32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
             lines: vec![(0, forge_ir::pack_loc(0, 11, 1))],
             align: 4,
@@ -1685,6 +1704,7 @@ data @u local rodata align 1 = "de"
             ..Default::default()
         };
         let cold_cf = CompiledFunction {
+            debug_slots: Vec::new(),
             code: [0xD503_201Fu32, 0xD503_201F, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
             lines: vec![(0, forge_ir::pack_loc(0, 21, 1))],
             align: 4,
@@ -1754,6 +1774,7 @@ block0:
             (
                 m.decls.func_by_name("win_hot").unwrap(),
                 CompiledFunction {
+                    debug_slots: Vec::new(),
                     code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
                     relocs: vec![],
                     align: 16,
@@ -1767,6 +1788,7 @@ block0:
             (
                 m.decls.func_by_name("win_lsda").unwrap(),
                 CompiledFunction {
+                    debug_slots: Vec::new(),
                     code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
                     relocs: vec![],
                     align: 16,
@@ -1780,6 +1802,7 @@ block0:
             (
                 m.decls.func_by_name("win_cold").unwrap(),
                 CompiledFunction {
+                    debug_slots: Vec::new(),
                     code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
                     relocs: vec![],
                     align: 16,

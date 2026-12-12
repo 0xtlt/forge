@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 
 use crate::{
     AbiParam, ArgExt, ArgPurpose, AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall,
-    BlockData, CallConv, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
+    BlockData, CallConv, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, DebugVar, FloatCC,
     FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
     SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape,
@@ -1303,6 +1303,22 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
             w.varu32(df.file);
             w.varu32(df.line);
         }
+        w.len(dbg.vars.len());
+        for dv in &dbg.vars {
+            w.varu32(dv.func.0);
+            w.str(&dv.name);
+            w.str(&dv.type_name);
+            w.varu32(dv.type_size);
+            w.u8(dv.type_encoding);
+            w.varu32(dv.file);
+            w.varu32(dv.line);
+            w.bool(dv.arg);
+            w.bool(dv.slot.is_some());
+            if let Some(slot) = dv.slot {
+                w.varu32(slot);
+            }
+            w.vars32(dv.offset as i32);
+        }
     }
 }
 
@@ -1340,7 +1356,21 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
             let line = r.varu32()?;
             dfuncs.push(DebugFunc { func, name, linkage_name, file, line });
         }
-        Some(Box::new(DebugInfo { producer, name, comp_dir, files, funcs: dfuncs }))
+        let (nvars, mut dvars) = r.vec(11)?;
+        for _ in 0..nvars {
+            let func = FuncId(r.varu32()?);
+            let name = r.string()?;
+            let type_name = r.string()?;
+            let type_size = r.varu32()?;
+            let type_encoding = r.u8()?;
+            let file = r.varu32()?;
+            let line = r.varu32()?;
+            let arg = r.bool()?;
+            let slot = if r.bool()? { Some(r.varu32()?) } else { None };
+            let offset = i64::from(r.vars32()?);
+            dvars.push(DebugVar { func, name, type_name, type_size, type_encoding, file, line, arg, slot, offset });
+        }
+        Some(Box::new(DebugInfo { producer, name, comp_dir, files, funcs: dfuncs, vars: dvars }))
     } else {
         None
     };

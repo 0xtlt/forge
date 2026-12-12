@@ -443,6 +443,7 @@ mod tests {
     fn calls(d: &ModuleDecls, name: &str, target: &str, nops: usize) -> (FuncId, CompiledFunction) {
         let words = std::iter::repeat_n(0xD503_201Fu32, nops).chain([0x9400_0000, 0xD65F_03C0]);
         let cf = CompiledFunction {
+            debug_slots: Vec::new(),
             lines: Vec::new(),
             code: words.flat_map(|w| w.to_le_bytes()).collect(),
             relocs: vec![Reloc { offset: 4 * nops as u32, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(d.func_by_name(target).unwrap()), addend: 0 }],
