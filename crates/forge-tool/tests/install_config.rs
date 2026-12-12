@@ -1,10 +1,21 @@
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn path_installs_use_the_packages_cargo_config() {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("forge-install-config-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let _fixture = Fixture(dir.clone());
     let project = dir.join("project/app");
     let caller = dir.join("caller");
     fs::create_dir_all(project.join("src")).unwrap();
@@ -22,7 +33,6 @@ fn path_installs_use_the_packages_cargo_config() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let exe = caller.join("installed/bin").join(format!("app{}", std::env::consts::EXE_SUFFIX));
     let output = Command::new(exe).output().unwrap();
-    fs::remove_dir_all(dir).unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "package");
 }

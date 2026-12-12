@@ -380,9 +380,6 @@ impl Plan {
 
     /// Finish the build selection, or leave this install to Cargo.
     fn for_path(mut self, toolchain: Option<&str>) -> Option<Self> {
-        if std::env::var_os("FORGE_CARGO_INSTALL").is_some() {
-            return None;
-        }
         let manifest = front::read_manifest(&self.path)?;
         let name = manifest.get("package")?.get("name")?.as_str()?;
         if manifest.get("workspace").is_some_and(|w| w.get("default-members").is_some()) {
@@ -665,24 +662,46 @@ fn rewrite(file: &mut File, text: &str) -> std::io::Result<()> {
 /// starts at the package. Only directories below their common ancestor
 /// can give the two commands different configuration.
 fn same_build_config(cwd: &Path, package: &Path) -> bool {
-    let Ok(cwd) = fs::canonicalize(cwd) else { return false };
-    let Ok(package) = fs::canonicalize(package) else { return false };
     let has_config = |start: &Path, other: &Path| {
         start.ancestors().take_while(|dir| !other.starts_with(dir)).any(|dir| {
             ["config", "config.toml"].iter().any(|name| dir.join(".cargo").join(name).try_exists().unwrap_or(true))
         })
     };
-    !has_config(&cwd, &package) && !has_config(&package, &cwd)
+    !has_config(cwd, package) && !has_config(package, cwd)
 }
 
 /// Runs the install if `forge` does it itself; `None` hands it to cargo.
-pub fn run(parsed: &CargoArgs) -> Option<i32> {
-    let plan = Plan::new(&parsed.cargo)?.for_path(parsed.toolchain.as_deref())?;
-    let root = plan.install_root()?;
-    let cwd = std::env::current_dir().ok()?;
-    if !same_build_config(&cwd, &cwd.join(&plan.path)) {
+pub fn run(parsed: &mut CargoArgs) -> Option<i32> {
+    if std::env::var_os("FORGE_CARGO_INSTALL").is_some() {
         return None;
     }
+    // Leave unrelated global options and explicit lock policies to Cargo.
+    let (global, command) = parsed.cargo.split_at(parsed.subcommand_at);
+    if !global.is_empty() && parsed.config_args.directory.is_none() {
+        return None;
+    }
+    if global.iter().any(|a| matches!(a.as_str(), "--locked" | "--frozen")) {
+        return None;
+    }
+    let plan = Plan::new(command)?;
+    let cwd = front::invocation_dir(parsed);
+    // Collapse ../app without resolving links: Cargo looks for config along
+    // the supplied path, including parents of a directory link.
+    let package = crate::deps::workspace_path(&cwd, &plan.path);
+    if !global.is_empty() || !same_build_config(&cwd, &package) {
+        // Keep the original invocation (including -C and relative --root).
+        // Older Cargo versions otherwise re-resolve even a locked path install.
+        let workspace = front::find_toolchain_in(parsed.toolchain.as_deref(), &cwd).ok()
+            .and_then(|tc| front::workspace_metadata(&tc, &package.join("Cargo.toml"), &parsed.config_args.overrides).ok())
+            .and_then(|m| m["workspace_root"].as_str().map(PathBuf::from))
+            .or_else(|| front::workspace_root(&package));
+        if workspace.is_some_and(|root| root.join("Cargo.lock").is_file()) {
+            parsed.cargo.push("--locked".into());
+        }
+        return None;
+    }
+    let plan = plan.for_path(parsed.toolchain.as_deref())?;
+    let root = plan.install_root()?;
     let build = CargoArgs {
         toolchain: parsed.toolchain.clone(),
         subcommand: Some("build".into()),
@@ -1147,8 +1166,8 @@ mod tests {
 
     #[test]
     fn shared_ancestor_config_matches_across_dotdot_paths() {
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("forge-install-same-cfg-{}-{nonce}", std::process::id()));
+        let tmp = crate::private_tmp::PrivateDir::new("install-config").unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
         let caller = dir.join("caller");
         let app = dir.join("app");
         fs::create_dir_all(dir.join(".cargo")).unwrap();
@@ -1156,12 +1175,53 @@ mod tests {
         fs::create_dir_all(&app).unwrap();
         fs::write(dir.join(".cargo/config.toml"), "").unwrap();
 
-        assert!(same_build_config(&caller, &caller.join("../app")));
+        let package = crate::deps::workspace_path(&caller, Path::new("../app"));
+        assert!(same_build_config(&caller, &crate::deps::workspace_path(&caller, &app)));
+        assert!(same_build_config(&caller, &package));
 
         fs::create_dir_all(app.join(".cargo")).unwrap();
         fs::write(app.join(".cargo/config.toml"), "").unwrap();
-        assert!(!same_build_config(&caller, &caller.join("../app")));
+        assert!(!same_build_config(&caller, &package));
+    }
 
-        fs::remove_dir_all(dir).unwrap();
+    #[test]
+    fn config_fallback_locks_the_workspace_from_cargos_invocation_directory() {
+        let tmp = crate::private_tmp::PrivateDir::new("install-lock").unwrap();
+        let dir = tmp.path();
+        let caller = dir.join("caller");
+        fs::create_dir(&caller).unwrap();
+        fs::create_dir_all(dir.join("app/.cargo")).unwrap();
+        fs::create_dir_all(dir.join("app/src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers=['app']\n").unwrap();
+        fs::write(dir.join("app/Cargo.toml"), "[package]\nname='app'\nversion='1.0.0'\n").unwrap();
+        fs::write(dir.join("app/src/main.rs"), "fn main() {}").unwrap();
+        fs::write(dir.join("app/.cargo/config"), "[env]\nORIGIN='package'\n").unwrap();
+        let args = ["-C", caller.to_str().unwrap(), "install", "--path", "../app"].map(String::from);
+        let mut parsed = front::parse_cargo_args(&args);
+        assert_eq!(run(&mut parsed), None);
+        assert_eq!(parsed.cargo, args);
+
+        fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+        let mut parsed = front::parse_cargo_args(&args);
+        assert_eq!(run(&mut parsed), None);
+        assert_eq!(parsed.cargo.last().unwrap(), "--locked");
+
+        let app = dir.join("app");
+        let mut plain = front::parse_cargo_args(&["install", "--path", app.to_str().unwrap()].map(String::from));
+        assert_eq!(run(&mut plain), None);
+        assert_eq!(plain.cargo.last().unwrap(), "--locked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_above_a_directory_link_is_visible() {
+        let tmp = crate::private_tmp::PrivateDir::new("install-link").unwrap();
+        let cwd = tmp.path().canonicalize().unwrap();
+        fs::create_dir(cwd.join("app")).unwrap();
+        fs::create_dir_all(cwd.join("parent/.cargo")).unwrap();
+        fs::write(cwd.join("parent/.cargo/config.toml"), "").unwrap();
+        std::os::unix::fs::symlink(cwd.join("app"), cwd.join("parent/link")).unwrap();
+        let package = crate::deps::workspace_path(&cwd, Path::new("parent/link"));
+        assert!(!same_build_config(&cwd, &package));
     }
 }

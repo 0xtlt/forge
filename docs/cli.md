@@ -455,7 +455,11 @@ Shows the real disk use of a target directory. Plain `du` counts every clone as 
 
 ## `forge install`
 
-`forge install --path DIR` runs `forge build --release` and copies the binaries into `<root>/bin`. It reuses the project's lockfile, target directory and store, so installing a project that is already built compiles nothing. `.crates.toml` and `.crates2.json` are written exactly as Cargo writes them, so `cargo install --list` and `cargo uninstall` keep working. When the package and the caller discover different Cargo configuration files, Forge runs Cargo's own `install` so the installed binary uses the package's settings. Any other form (`forge install <crate>`, `--git`, ...) is Cargo's own `install`, run with the Forge backend and the store. `FORGE_CARGO_INSTALL=1` forces that path.
+`forge install --path DIR` runs `forge build --release` and copies the binaries into `<root>/bin`. It reuses the project's lockfile, target directory and store, so installing a project that is already built compiles nothing. `.crates.toml` and `.crates2.json` are written exactly as Cargo writes them, so `cargo install --list` and `cargo uninstall` keep working.
+
+When the package and caller discover different Cargo configuration files, or when using `-C DIR`, Forge delegates a plain path install to Cargo to preserve the package's settings and caller-relative paths. If the workspace has a `Cargo.lock`, Forge adds `--locked` to keep the pinned versions.
+
+Any other form (`forge install <crate>`, `--git`, ...) is Cargo's own `install`, run with the Forge backend and the store. `FORGE_CARGO_INSTALL=1` forces that path.
 
 ## `forge setup`
 
