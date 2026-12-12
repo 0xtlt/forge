@@ -133,15 +133,26 @@ pub enum CryptoOp {
     Eor3,
     /// rd = rn ^ (rm & !ra) (`acc` is `ra`)
     Bcax,
+    /// xar vd.2d, vn.2d, vm.2d, #imm6: ror64(vn ^ vm, imm6) per lane
+    Xar(u8),
 }
 
 impl CryptoOp {
     /// True if the instruction updates `rd` in place (its first source).
     pub fn destructive(self) -> bool {
         use CryptoOp::*;
-        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Pmull2 | Rax1 | Eor3 | Bcax)
+        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Pmull2 | Rax1 | Eor3 | Bcax | Xar(_))
     }
     pub fn from_name(name: &str) -> Option<CryptoOp> {
+        if let Some(rest) = name.strip_prefix("xar_") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                let imm: u8 = rest.parse().ok()?;
+                if imm < 64 && rest.len() == if imm < 10 { 1 } else { 2 } {
+                    return Some(CryptoOp::Xar(imm));
+                }
+            }
+            return None;
+        }
         Some(match name {
             "sha1c" => CryptoOp::Sha1c,
             "sha1p" => CryptoOp::Sha1p,
@@ -970,8 +981,8 @@ impl MInst {
                 }
                 v(rn, Use)
             }
-            MInst::VecCrypto { rd, acc, rn, rm, .. } => {
-                v(rd, EarlyDef);
+            MInst::VecCrypto { op, rd, acc, rn, rm } => {
+                v(rd, if op.destructive() { EarlyDef } else { Def });
                 v(acc, Use);
                 v(rn, Use);
                 v(rm, Use)
@@ -1206,8 +1217,8 @@ impl MInst {
                 }
                 v(rn, Use)
             }
-            MInst::VecCrypto { rd, acc, rn, rm, .. } => {
-                v(rd, EarlyDef);
+            MInst::VecCrypto { op, rd, acc, rn, rm } => {
+                v(rd, if op.destructive() { EarlyDef } else { Def });
                 v(acc, Use);
                 v(rn, Use);
                 v(rm, Use)

@@ -695,6 +695,27 @@ fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
 
+fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
+    if !is_aarch64(fx) {
+        return false;
+    }
+    if fx.tcx.codegen_instance_attrs(fx.instance.def).target_features.iter().any(|f| f.name.as_str() == feat) {
+        return true;
+    }
+    if let Some(cli) = fx.tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| {
+        if f.strip_prefix('+') == Some(feat) {
+            Some(true)
+        } else if f.strip_prefix('-') == Some(feat) {
+            Some(false)
+        } else {
+            None
+        }
+    }) {
+        return cli;
+    }
+    fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+}
+
 fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
 }
@@ -894,6 +915,56 @@ fn neon_words() {
     assert_eq!(shift_insert_word(false, 64, 16, 64), 0x6F40_4400); // sri.2d #64
     assert_eq!(shift_insert_word(false, 64, 8, 1), 0x7F7F_4400); // sri d0, d0, #1
     assert_eq!(shift_insert_word(false, 64, 8, 64), 0x7F40_4400); // sri d0, d0, #64
+}
+
+fn emit_xar_fallback(bcx: &mut forge_ir::builder::FunctionBuilder<'_>, a: Value, b: Value, n: Value) -> Value {
+    let n = bcx.int_cast(n, Type::I64, false);
+    let x = bcx.vbinary(BinaryOp::Bxor, VecShape::I64x2, a, b);
+    let mut out = bcx.vconst(0);
+    for lane in 0..2 {
+        let v = bcx.extract_lane(VecShape::I64x2, x, lane);
+        let r = bcx.binary(BinaryOp::Rotr, v, n);
+        out = bcx.insert_lane(VecShape::I64x2, out, lane, r);
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn xar_fallback_ir_matches_semantics() {
+    use forge_interp::{Interpreter, Val};
+    use forge_ir::builder::{FunctionBuilder, SsaState};
+    use forge_ir::{Function, Linkage, Module, Signature};
+    let sig = Signature::new(&[Type::V128, Type::V128, Type::I64], &[Type::V128]);
+    let mut m = Module::new();
+    let id = m.decls.declare_func("xar_fb", sig.clone(), Linkage::Export);
+    let mut f = Function::new("xar_fb".to_owned(), sig);
+    let mut ssa = SsaState::default();
+    let mut bcx = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = bcx.create_block();
+    let a = bcx.append_block_param(entry, Type::V128);
+    let b = bcx.append_block_param(entry, Type::V128);
+    let n = bcx.append_block_param(entry, Type::I64);
+    bcx.switch_to_block(entry);
+    bcx.seal_block(entry);
+    let out = emit_xar_fallback(&mut bcx, a, b, n);
+    bcx.ret(&[out]);
+    m.define_func(id, f);
+    forge_ir::verify::verify_module(&m).unwrap();
+
+    let mut interp = Interpreter::new(&m);
+    let a_lo = 0x0123_4567_89ab_cdefu64;
+    let a_hi = 0xfedc_ba98_7654_3210u64;
+    let b_lo = 0x5555_5555_5555_5555u64;
+    let b_hi = 0xaaaa_aaaa_aaaa_aaaau64;
+    let va = Val::new(Type::V128, u128::from(a_lo) | (u128::from(a_hi) << 64));
+    let vb = Val::new(Type::V128, u128::from(b_lo) | (u128::from(b_hi) << 64));
+    for imm in [0u32, 1, 7, 32, 63] {
+        let got = interp.call("xar_fb", &[va, vb, Val::i64(i64::from(imm))]).unwrap()[0].bits;
+        let want_lo = (a_lo ^ b_lo).rotate_right(imm);
+        let want_hi = (a_hi ^ b_hi).rotate_right(imm);
+        assert_eq!(got, u128::from(want_lo) | (u128::from(want_hi) << 64), "imm={imm}");
+    }
 }
 
 #[cfg(test)]
@@ -5098,6 +5169,13 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        "xar" => {
+            let a = op(fx, 0).load_scalar(fx);
+            let b = op(fx, 1).load_scalar(fx);
+            let n = op(fx, 2).load_scalar(fx);
+            let out = emit_xar_fallback(&mut fx.bcx, a, b, n);
+            ret.write_cvalue(fx, CValue::by_val(out, ret.layout()));
+        }
         _ => fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge yet")),
     }
 }
@@ -5116,6 +5194,33 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         "bcaxs" | "bcaxu" => "bcax",
         b => b,
     };
+    let scalar_ty = |fx: &FunctionCx<'_, '_, 'tcx>, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>| match layout.backend_repr {
+        BackendRepr::Scalar(s) => Some(fx.scalar_ty(s)),
+        BackendRepr::SimdVector { .. } if layout.size.bytes() == 16 => Some(V),
+        _ => None,
+    };
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.layout_of(fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx)));
+    if base == "xar" {
+        if !has_a64_feature(fx, "sha3")
+            || args.len() != 3
+            || scalar_ty(fx, arg_ty(fx, 0)) != Some(V)
+            || scalar_ty(fx, arg_ty(fx, 1)) != Some(V)
+            || !arg_ty(fx, 2).backend_repr.is_scalar()
+            || scalar_ty(fx, ret.layout()) != Some(V)
+        {
+            return false;
+        }
+        let imm_scalar = codegen_operand(fx, &args[2].node).load_scalar(fx);
+        let Some(imm) = const_int_operand(fx.bcx.func, imm_scalar).filter(|n| (0..64).contains(n)) else {
+            return false;
+        };
+        let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+        let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+        let name = format!("__forge_a64_xar_{imm}");
+        let r = fx.lib_call(&name, &[V, V], &[V], &[a, b])[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return true;
+    }
     let (params, result): (&[Type], Type) = match base {
         "crc32b" | "crc32h" | "crc32w" | "crc32cb" | "crc32ch" | "crc32cw" => (&[Type::I32, Type::I32], Type::I32),
         "crc32x" | "crc32cx" => (&[Type::I32, Type::I64], Type::I32),
@@ -5127,12 +5232,6 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         "pmull64" => (&[Type::I64, Type::I64], V),
         _ => return false,
     };
-    let scalar_ty = |fx: &FunctionCx<'_, '_, 'tcx>, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>| match layout.backend_repr {
-        BackendRepr::Scalar(s) => Some(fx.scalar_ty(s)),
-        BackendRepr::SimdVector { .. } if layout.size.bytes() == 16 => Some(V),
-        _ => None,
-    };
-    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.layout_of(fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx)));
     if args.len() != params.len()
         || (0..args.len()).any(|i| scalar_ty(fx, arg_ty(fx, i)) != Some(params[i]))
         || scalar_ty(fx, ret.layout()) != Some(result)

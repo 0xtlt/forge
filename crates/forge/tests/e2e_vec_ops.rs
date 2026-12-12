@@ -1174,3 +1174,72 @@ int main(void) {
         assert!(out.trim_end().ends_with("bad 0"), "{tag}:\n{out}");
     }
 }
+
+/// AArch64 SHA-3 `xar` (`__forge_a64_xar_<imm6>`): verifies edge immediates,
+/// both 64-bit lanes, live operands, and aliased operands at O0 and O2.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_crypto_xar() {
+    if !std::arch::is_aarch64_feature_detected!("sha3") {
+        return;
+    }
+    let imms: &[u8] = &[0, 1, 7, 32, 63];
+    let mut ir = String::new();
+    let mut c = String::from(
+        "#include <arm_neon.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\
+         typedef uint64x2_t V;\n",
+    );
+    for &imm in imms {
+        ir += &format!("decl @__forge_a64_xar_{imm}(v128, v128) -> v128 import\n");
+        ir += &format!(
+            "func @xar_{imm}(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  r = call @__forge_a64_xar_{imm}(a, b)\n  return r\n}}\n"
+        );
+        c += &format!("V xar_{imm}(V, V);\n");
+    }
+    ir += "func @xar_live(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  r = call @__forge_a64_xar_63(a, b)\n  t = vbxor.i64x2 r, a\n  u = vbxor.i64x2 t, b\n  return u\n}\n";
+    ir += "func @xar_alias(v128) -> v128 export {\nblock0(a: v128):\n  r = call @__forge_a64_xar_7(a, a)\n  return r\n}\n";
+    c += "V xar_live(V, V);\nV xar_alias(V);\n";
+    c += r#"
+static uint64_t ror64(uint64_t x, unsigned n) {
+  return (n == 0) ? x : ((x >> n) | (x << (64 - n)));
+}
+int main(void) {
+  static const uint64_t A[3][2] = {
+    {0x0123456789abcdefULL, 0xfedcba9876543210ULL},
+    {0x8000000000000001ULL, 0x0000000000000000ULL},
+    {0xffffffffffffffffULL, 0xdeadbeefcafebabeULL},
+  };
+  static const uint64_t B[3][2] = {
+    {0x5555555555555555ULL, 0xaaaaaaaaaaaaaaaaULL},
+    {0x0000000000000001ULL, 0x8000000000000000ULL},
+    {0x13579bdf2468ace0ULL, 0x9e3779b97f4a7c15ULL},
+  };
+  int bad = 0, checked = 0;
+  for (int i = 0; i < 3; i++) {
+    V va = vld1q_u64(A[i]), vb = vld1q_u64(B[i]);
+    uint64_t got[2];
+"#;
+    for &imm in imms {
+        c += &format!(
+            "    checked++; vst1q_u64(got, xar_{imm}(va, vb));\n\
+             if (got[0] != ror64(A[i][0] ^ B[i][0], {imm}) || got[1] != ror64(A[i][1] ^ B[i][1], {imm})) {{ bad++; printf(\"xar_{imm} %d\\n\", i); }}\n"
+        );
+    }
+    c += r#"
+    checked++;
+    vst1q_u64(got, xar_live(va, vb));
+    if (got[0] != (ror64(A[i][0] ^ B[i][0], 63) ^ A[i][0] ^ B[i][0]) ||
+        got[1] != (ror64(A[i][1] ^ B[i][1], 63) ^ A[i][1] ^ B[i][1])) { bad++; printf("xar_live %d\n", i); }
+    checked++;
+    vst1q_u64(got, xar_alias(va));
+    if (got[0] != 0 || got[1] != 0) { bad++; printf("xar_alias %d\n", i); }
+  }
+  printf("checked %d bad %d\n", checked, bad);
+  return 0;
+}
+"#;
+    for (opt, tag) in [(forge::OptLevel::O0, "o0"), (forge::OptLevel::O2, "o2")] {
+        let out = common::run_opt(&format!("a64_crypto_xar_{tag}"), &ir, &c, opt);
+        assert!(out.trim_end().ends_with("bad 0"), "{tag}:\n{out}");
+    }
+}

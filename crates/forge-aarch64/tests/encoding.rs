@@ -2958,3 +2958,88 @@ fn pmull_encodings_match_the_assembler() {
         assert_eq!(g, w, "{:?} #{}: assembler {g:08x}, encoder {w:08x}", regs[k / 3], k % 3);
     }
 }
+
+/// SHA-3 (`xar`, `eor3`, `bcax`, `rax1`) encodings across every register and
+/// every 6-bit rotate immediate `0..64`, plus `CryptoOp::from_name` parsing
+/// and lowering of `__forge_a64_xar_*`.
+#[test]
+fn sha3_encodings_match_the_assembler() {
+    for imm in 0..64u8 {
+        assert_eq!(CryptoOp::from_name(&format!("xar_{imm}")), Some(CryptoOp::Xar(imm)));
+        assert!(!CryptoOp::Xar(imm).destructive());
+    }
+    for bad in ["xar", "xar_", "xar_00", "xar_01", "xar_64", "xar_128", "xar_255", "xar_-1", "xar_+1", "xar_abc"] {
+        assert_eq!(CryptoOp::from_name(bad), None, "unexpectedly parsed `{bad}`");
+    }
+
+    let mut asm = String::from(".arch_extension sha3\n");
+    let mut want = Vec::new();
+    let mut labels = Vec::new();
+
+    // Every immediate 0..64 with varied registers covering all 0..32.
+    for imm in 0..64u8 {
+        let d = (u32::from(imm) * 5 + 1) % 32;
+        let n = (u32::from(imm) * 7 + 3) % 32;
+        let m = (u32::from(imm) * 11 + 13) % 32;
+        asm += &format!("xar v{d}.2d, v{n}.2d, v{m}.2d, #{imm}\n");
+        want.push(enc_crypto(CryptoOp::Xar(imm), d, n, m, 0));
+        labels.push(format!("xar v{d}.2d, v{n}.2d, v{m}.2d, #{imm}"));
+    }
+    // Every register in each operand position for edge immediates plus eor3/bcax/rax1.
+    for r in 0..32u32 {
+        let d = r;
+        let n = (r * 7 + 3) % 32;
+        let m = (r * 13 + 5) % 32;
+        let a = (r * 17 + 11) % 32;
+        for imm in [0u8, 1, 7, 32, 63] {
+            asm += &format!("xar v{d}.2d, v{n}.2d, v{m}.2d, #{imm}\n");
+            want.push(enc_crypto(CryptoOp::Xar(imm), d, n, m, 0));
+            labels.push(format!("xar v{d}.2d, v{n}.2d, v{m}.2d, #{imm}"));
+        }
+        asm += &format!(
+            "eor3 v{d}.16b, v{n}.16b, v{m}.16b, v{a}.16b\n\
+             bcax v{d}.16b, v{n}.16b, v{m}.16b, v{a}.16b\n\
+             rax1 v{d}.2d, v{n}.2d, v{m}.2d\n"
+        );
+        want.extend([
+            enc_crypto(CryptoOp::Eor3, d, n, m, a),
+            enc_crypto(CryptoOp::Bcax, d, n, m, a),
+            enc_crypto(CryptoOp::Rax1, d, n, m, 0),
+        ]);
+        labels.extend([
+            format!("eor3 v{d}, v{n}, v{m}, v{a}"),
+            format!("bcax v{d}, v{n}, v{m}, v{a}"),
+            format!("rax1 v{d}, v{n}, v{m}"),
+        ]);
+    }
+    let Some(got) = assemble(&asm) else { return };
+    assert_eq!(got.len(), want.len());
+    for (k, (&g, &w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g, w, "{}: assembler {g:08x}, encoder {w:08x}", labels[k]);
+    }
+
+    // Compiling `__forge_a64_xar_63(a, b)` emits `xar v0.2d, v0.2d, v1.2d, #63; ret`
+    // directly, reusing v0 with no extra vector move.
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::verify_module;
+    let ir = "\
+decl @__forge_a64_xar_63(v128, v128) -> v128 import
+func @f(v128, v128) -> v128 export {
+block0(a: v128, b: v128):
+  r = call @__forge_a64_xar_63(a, b)
+  return r
+}
+";
+    let m = parse_module(ir).unwrap();
+    verify_module(&m).unwrap();
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    assert_eq!(
+        words,
+        vec![enc_crypto(CryptoOp::Xar(63), 0, 0, 1, 0), 0xD65F_03C0],
+        "expected single xar + ret, got {words:#x?}"
+    );
+}
