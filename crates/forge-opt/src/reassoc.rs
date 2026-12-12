@@ -24,6 +24,15 @@
 //!   recognize in it; so do balanced trees, which a chain does not
 //!   improve on.
 //!
+//! A tree whose root the block passes back to one of its leaves, a loop's
+//! parameter (`s' = ((s + a) + b) + c`), is a sum carried from trip to
+//! trip: that leaf is there when the block starts but only after the
+//! previous trip's root, whatever depth it has here. It is added last
+//! (`((a + b) + c) + s`), so the trips wait for one addition each instead
+//! of one per leaf; the other leaves keep the order above. `runroll`'s
+//! per-trip sums (`s + ((a0 + a1) + (a2 + a3))`) already add it last and
+//! keep their shape.
+//!
 //! An operation with a constant is no node of a tree: the constant stays
 //! the outermost operand, where the passes before put it and where an
 //! address or an immediate form takes it (`base + index * 8 + 16`).
@@ -330,6 +339,17 @@ fn trees(f: &mut Function) -> bool {
         if !trees {
             continue;
         }
+        // Values the block passes to a block parameter: a tree that becomes
+        // the parameter it adds to is a sum carried from trip to trip.
+        let mut carried: SmallVec<[(Value, Value); 8]> = SmallVec::new();
+        if let Some(t) = f.terminator(b) {
+            for e in 0..crate::util::num_edges(f, t) {
+                let dest = crate::util::edge(f, t, e);
+                for (&a, &p) in f.list(dest.args).iter().zip(f.block_params(dest.block)) {
+                    carried.push((f.resolve(a), p));
+                }
+            }
+        }
         let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
         let mut removed = false;
         for &i in &insts {
@@ -368,7 +388,20 @@ fn trees(f: &mut Function) -> bool {
             let sum = |d: u32, l: u32| d.max(l) + 1;
             let best = leaves[1..].iter().fold(leaves[0].0, |d, l| sum(d, l.0));
             let root = f.first_result(i);
-            if best >= depth[root.index()] {
+            // A sum carried around a loop (`s' = s + ...`, `s` the parameter
+            // `s'` goes back to) is there at the start of the block but only
+            // after the previous trip's root: added last, the trips wait for
+            // one addition each. Left alone when it already is.
+            let back = carried.iter().filter(|c| c.0 == root).map(|c| c.1).find(|&p| leaves.iter().filter(|l| l.1 == p).count() == 1);
+            if let Some(p) = back {
+                if args.contains(&p) {
+                    out.push(i);
+                    continue;
+                }
+                let k = leaves.iter().position(|l| l.1 == p).unwrap();
+                let last = leaves.remove(k);
+                leaves.push(last);
+            } else if best >= depth[root.index()] {
                 out.push(i);
                 continue;
             }
@@ -489,6 +522,56 @@ block0(e: i64, a: i64, f: i64, w: i64):
         assert_eq!(f.block_insts(b).len(), orig.body(orig.decls.func_by_name("round").unwrap()).unwrap().block_insts(b).len(), "as many instructions:\n{m}");
         for args in [[1, 2, 3, 4], [u64::MAX, 1 << 63, 0x1234_5678_9abc_def0, 7], [0, 0, 0, 0]] {
             same(&orig, &m, "round", &args);
+        }
+    }
+
+    #[test]
+    fn a_sum_carried_around_a_loop_is_added_last() {
+        // `s` comes back as `t2`: in source order it waits for three
+        // additions a trip (and depth alone would put it first, as the value
+        // there earliest); added last, for one. `u` already is.
+        let src = r#"
+func @carry(i64, i64) -> i64 export {
+block0(n: i64, x: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, zero, zero)
+block1(i: i64, s: i64, u: i64):
+  a = imul i, x
+  b = bxor i, x
+  t0 = iadd s, a
+  t1 = iadd t0, b
+  t2 = iadd t1, i
+  p = iadd a, b
+  q = iadd i, x
+  r = iadd p, q
+  v = iadd u, r
+  next = iadd i, one
+  more = icmp ne next, n
+  brif more, block1(next, t2, v), block2(t2, v)
+block2(rs: i64, ru: i64):
+  out = bxor rs, ru
+  return out
+}
+"#;
+        let (orig, m, changed) = opt(src);
+        assert!(changed);
+        let f = m.body(m.decls.func_by_name("carry").unwrap()).unwrap();
+        let h = f.layout[1];
+        let back = f.inst(f.terminator(h).unwrap());
+        let InstData::Brif { then_dest, .. } = *back else { panic!("{m}") };
+        let args = f.list(then_dest.args).to_vec();
+        for (k, kept) in [(1, false), (2, true)] {
+            let param = f.block_params(h)[k];
+            let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = f.value_inst_data(args[k]) else { panic!("{m}") };
+            assert!(*x == param || *y == param, "param {k} added last:\n{m}");
+            if kept {
+                let ov = orig.body(orig.decls.func_by_name("carry").unwrap()).unwrap();
+                assert_eq!(f.block_insts(h).len(), ov.block_insts(ov.layout[1]).len(), "{m}");
+            }
+        }
+        for args in [[1, 5], [3, 7], [17, u64::MAX], [9, 0x1234_5678_9abc_def0]] {
+            same(&orig, &m, "carry", &args);
         }
     }
 
