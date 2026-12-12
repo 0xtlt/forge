@@ -3429,6 +3429,23 @@ fn should_inline(
             _ => 1000,
         });
     }
+    if level == OptLevel::O3 && !wasm32 && !hot_caller && !resolved_callback
+        && crate::options().inline_threshold.is_none() && !cd.is_leaf()
+    {
+        // A call outside a hot path costs little next to the loop it enters.
+        // Don't copy the loop and its nested calls into several callers.
+        // A constant argument can specialize the body (xxh3's default
+        // secret), which is worth more than the copy costs.
+        if !single_site && cd.has_loop && nconst_args == 0 {
+            threshold = threshold.min(O3_THRESHOLD);
+        }
+        // Once a non-leaf helper is shared beyond the few-site budget,
+        // copying its nested calls into non-hot callers rarely pays for
+        // itself without a constant argument to specialize on.
+        if nonwrapper && info.call_sites[callee.index()] > O3_FEW_SITES && nconst_args == 0 {
+            threshold = threshold.min(O2_THRESHOLD);
+        }
+    }
     if loop_depth > 0 {
         if level == OptLevel::O1 {
             threshold += threshold / 4;
@@ -4834,7 +4851,11 @@ fn inline_into(
                     let d = decls.func(callee);
                     let dn = done[callee.index()].get();
                     let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && caller_size == 0) {
-                        if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
+                        if !decls.ptr_32 && !hot_fn && orig_size >= BIG_CALLER && nconst == 0
+                            && dn.is_some_and(|dn| !dn.is_leaf())
+                        {
+                            REPEAT_NOLOOP_COST
+                        } else if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
                             MANY_SITES_O3_NONLEAF_HINT_THRESHOLD
                         } else {
                             MANY_SITES_O3_THRESHOLD
@@ -9251,6 +9272,92 @@ block1:
         let kept = (0..16).filter(|k| calls(&opt, &format!("u{k}"), "hl")).count();
         assert_eq!(kept, 0, "O1 16-site #[inline] leaf within O1_HINT_LEAF_MAX_TOTAL (160) must still inline:\n{opt}");
         check_run(&orig, &opt, "u0", &[5, 2]);
+    }
+
+    #[test]
+    fn o3_shares_expensive_loops_without_constants() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let body = chain("v", "acc", "i", 74);
+        let pre = chain("p", "x", "y", 90);
+        let src = format!(r#"
+decl @sink(i64) import nounwind
+func @decode(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, n: i64):
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+{body}
+  call @sink(v74)
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(v74, next), block2
+block2:
+  return v74
+}}
+func @big(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{pre}
+  r = call @decode(p90, y)
+  return r
+}}
+func @other(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @decode(y, x)
+  return r
+}}
+func @constant(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  k = iconst.i64 7
+  r = call @decode(k, y)
+  return r
+}}"#);
+        let orig = parse_module(&src).unwrap();
+        let mut m = orig.clone();
+        verify_module(&m).unwrap();
+        optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        assert!(calls(&m, "big", "decode") && calls(&m, "other", "decode"));
+        assert!(!calls(&m, "constant", "decode"), "a constant argument should preserve loop specialization:\n{m}");
+        check_run(&orig, &m, "constant", &[5, 2]);
+    }
+
+    #[test]
+    fn o3_hot_big_caller_keeps_many_site_nonleaf_inline() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let helper_body = chain("v", "x", "y", 32);
+        let big_body = chain("p", "x", "y", 160);
+        let mut wrappers = String::new();
+        for i in 0..14 {
+            wrappers.push_str(&format!(
+                "func @w{i}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @helper(x, y)\n  return r\n}}\n"
+            ));
+        }
+        let src = format!(
+            "decl @sink(i64) -> i64 import nounwind\n\
+             func @helper(i64, i64) -> i64 local inlinehint {{\nblock0(x: i64, y: i64):\n\
+             {helper_body}\
+               r = call @sink(v32)\n  return r\n}}\n\
+             func @big_cold(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n\
+             {big_body}\
+               r = call @helper(p160, y)\n  return r\n}}\n\
+             func @big_hot(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n\
+             {big_body}\
+               r = call @helper(p160, y)\n  return r\n}}\n\
+             func @driver(i64, i64) -> i64 export {{\nblock0(x: i64, n: i64):\n  jump block1(x, n)\n\
+             block1(acc: i64, i: i64):\n  a = call @big_hot(acc, i)\n  one = iconst.i64 1\n  next = isub i, one\n  brif next, block1(a, next), block2\n\
+             block2:\n  return a\n}}\n\
+             {wrappers}"
+        );
+        let orig = parse_module(&src).unwrap();
+        let mut m = orig.clone();
+        verify_module(&m).unwrap();
+        optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        assert!(calls(&m, "big_cold", "helper"), "non-hot big caller should keep many-site non-leaf helper out of line:\n{m}");
+        assert!(!calls(&m, "big_hot", "helper"), "hot big caller (called in loop) must not be capped at REPEAT_NOLOOP_COST:\n{m}");
     }
 
     #[test]
