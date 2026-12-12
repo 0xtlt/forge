@@ -2716,6 +2716,13 @@ impl<'a> Lower<'a> {
                     "pmulhrsw" => sse::PMULHRSW,
                     "packusdw" => sse::PACKUSDW,
                     "pshufb" => sse::PSHUFB,
+                    "pavgb" => sse::PAVGB,
+                    "pavgw" => sse::PAVGW,
+                    "pmaddwd" => sse::PMADDWD,
+                    "psadbw" => sse::PSADBW,
+                    "packsswb" => sse::PACKSSWB,
+                    "packssdw" => sse::PACKSSDW,
+                    "packuswb" => sse::PACKUSWB,
                     "minps" => sse::MINPS,
                     "maxps" => sse::MAXPS,
                     "minss" => sse::MINSS,
@@ -3337,6 +3344,7 @@ impl<'a> Lower<'a> {
             | K::EvexTernary
             | K::EvexTernaryImm
             | K::EvexMadd52
+            | K::EvexFma
             | K::EvexShiftCount
             | K::EvexCmpMask
             | K::EvexBlendMask
@@ -4105,7 +4113,7 @@ block1(v6: i64, v7: i64):
             assert_eq!(bmis[0].keeps_flags(), keeps_flags, "{name} keeps_flags mismatch");
         }
 
-        // SSSE3 / SSE4.1 two-operand packed helpers.
+        // SSE2 / SSSE3 / SSE4.1 two-operand packed helpers.
         for (name, expected) in [
             ("psignb", sse::PSIGNB),
             ("psignw", sse::PSIGNW),
@@ -4113,6 +4121,13 @@ block1(v6: i64, v7: i64):
             ("pmaddubsw", sse::PMADDUBSW),
             ("pmulhrsw", sse::PMULHRSW),
             ("packusdw", sse::PACKUSDW),
+            ("pavgb", sse::PAVGB),
+            ("pavgw", sse::PAVGW),
+            ("pmaddwd", sse::PMADDWD),
+            ("psadbw", sse::PSADBW),
+            ("packsswb", sse::PACKSSWB),
+            ("packssdw", sse::PACKSSDW),
+            ("packuswb", sse::PACKUSWB),
         ] {
             let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
             let mut decls = ModuleDecls::default();

@@ -985,6 +985,12 @@ fn cases() -> Vec<Case> {
         (PUNPCKHDQ, "punpckhdq", false),
         (PUNPCKHQDQ, "punpckhqdq", false),
         (PSADBW, "psadbw", true),
+        (PAVGB, "pavgb", true),
+        (PAVGW, "pavgw", true),
+        (PMADDWD, "pmaddwd", true),
+        (PACKSSWB, "packsswb", false),
+        (PACKSSDW, "packssdw", false),
+        (PACKUSWB, "packuswb", false),
         (AESENC, "aesenc", false),
         (AESENCLAST, "aesenclast", false),
         (AESDEC, "aesdec", false),
@@ -2799,6 +2805,14 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VAlu { op: sse::VPSRLVD, comm: false, rd: x(8), rn: x(9), rm: x(10) }, true, false, "vpsrlvd xmm8, xmm9, xmm10");
     push(MInst::VAlu { op: sse::VPSRLVQ, comm: false, rd: x(1), rn: x(2), rm: x(3) }, true, false, "vpsrlvq xmm1, xmm2, xmm3");
     push(MInst::VAlu { op: sse::VPSRAVD, comm: false, rd: x(8), rn: x(9), rm: x(10) }, true, false, "vpsravd xmm8, xmm9, xmm10");
+    // The SSE2 packed helpers take their VEX three-operand form in AVX code.
+    push(MInst::VAlu { op: sse::PSADBW, comm: true, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpsadbw xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::PAVGB, comm: false, rd: x(1), rn: x(1), rm: x(3) }, false, false, "vpavgb xmm1, xmm1, xmm3");
+    push(MInst::VAlu { op: sse::PAVGW, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpavgw xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::PMADDWD, comm: false, rd: x(1), rn: x(2), rm: x(1) }, false, false, "vpmaddwd xmm1, xmm2, xmm1");
+    push(MInst::VAlu { op: sse::PACKSSWB, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpacksswb xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::PACKSSDW, comm: false, rd: x(1), rn: x(2), rm: x(3) }, false, false, "vpackssdw xmm1, xmm2, xmm3");
+    push(MInst::VAlu { op: sse::PACKUSWB, comm: false, rd: x(12), rn: x(13), rm: x(14) }, false, false, "vpackuswb xmm12, xmm13, xmm14");
 
     // VEX.128 re-encoded SSE ops (non-destructive 3-operand VEX.128, VMI shifts, scalar ops, etc.)
     push(MInst::VAlu { op: sse::ADDSS, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vaddss xmm8, xmm9, xmm10");

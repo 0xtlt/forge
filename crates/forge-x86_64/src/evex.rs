@@ -708,6 +708,26 @@ evex_ops! {
     VPMOVSXWQ = "vpmovsxwq", Of38, P66, W0, 0x24, rm_from(Opd::Xmm, RmKind::Any), QuarterMem, F, ANY, MZ, NB;
     VPMOVSXDQ = "vpmovsxdq", Of38, P66, W0, 0x25, rm_from(Opd::Half, RmKind::Any), HalfMem, F, ANY, MZ, NB;
 
+    // ---- float fused multiply-add: `213` multiplies the destination by
+    // `vvvv` and adds `r/m`, `231` adds the product of `vvvv` and `r/m` to
+    // the destination
+    VFMADD213PS = "vfmadd213ps", Of38, P66, W0, 0xA8, RVM, Full, F, ANY, MZ, BC;
+    VFMADD213PD = "vfmadd213pd", Of38, P66, W1, 0xA8, RVM, Full, F, ANY, MZ, BC;
+    VFMADD231PS = "vfmadd231ps", Of38, P66, W0, 0xB8, RVM, Full, F, ANY, MZ, BC;
+    VFMADD231PD = "vfmadd231pd", Of38, P66, W1, 0xB8, RVM, Full, F, ANY, MZ, BC;
+    VFMSUB213PS = "vfmsub213ps", Of38, P66, W0, 0xAA, RVM, Full, F, ANY, MZ, BC;
+    VFMSUB213PD = "vfmsub213pd", Of38, P66, W1, 0xAA, RVM, Full, F, ANY, MZ, BC;
+    VFMSUB231PS = "vfmsub231ps", Of38, P66, W0, 0xBA, RVM, Full, F, ANY, MZ, BC;
+    VFMSUB231PD = "vfmsub231pd", Of38, P66, W1, 0xBA, RVM, Full, F, ANY, MZ, BC;
+    VFNMADD213PS = "vfnmadd213ps", Of38, P66, W0, 0xAC, RVM, Full, F, ANY, MZ, BC;
+    VFNMADD213PD = "vfnmadd213pd", Of38, P66, W1, 0xAC, RVM, Full, F, ANY, MZ, BC;
+    VFNMADD231PS = "vfnmadd231ps", Of38, P66, W0, 0xBC, RVM, Full, F, ANY, MZ, BC;
+    VFNMADD231PD = "vfnmadd231pd", Of38, P66, W1, 0xBC, RVM, Full, F, ANY, MZ, BC;
+    VFNMSUB213PS = "vfnmsub213ps", Of38, P66, W0, 0xAE, RVM, Full, F, ANY, MZ, BC;
+    VFNMSUB213PD = "vfnmsub213pd", Of38, P66, W1, 0xAE, RVM, Full, F, ANY, MZ, BC;
+    VFNMSUB231PS = "vfnmsub231ps", Of38, P66, W0, 0xBE, RVM, Full, F, ANY, MZ, BC;
+    VFNMSUB231PD = "vfnmsub231pd", Of38, P66, W1, 0xBE, RVM, Full, F, ANY, MZ, BC;
+
     // ---- 52-bit integer fused multiply-add, wide carry-less multiply
     VPMADD52LUQ = "vpmadd52luq", Of38, P66, W1, 0xB4, RVM, Full, Ifma, ANY, MZ, BC;
     VPMADD52HUQ = "vpmadd52huq", Of38, P66, W1, 0xB5, RVM, Full, Ifma, ANY, MZ, BC;

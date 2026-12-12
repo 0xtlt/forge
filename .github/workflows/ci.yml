@@ -230,6 +230,34 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_avx512_rndscale.sh
 
+      - name: Test x86-64 SSE2 packed helpers on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_sse2_packed.sh
+
+      - name: Test x86-64 AVX-512 FMA on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_avx512_fma.sh
+
+      - name: Test AArch64 NEON pairwise and absolute differences
+        if: startsWith(matrix.target, 'aarch64')
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_neon_pairwise_abd.sh
+
+      - name: Test AArch64 NEON structured loads and stores
+        if: startsWith(matrix.target, 'aarch64')
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_neon_structured.sh
+
       - name: Test C-variadic definitions and calls against C
         if: matrix.target != 'aarch64-unknown-linux-gnu'
         env:
