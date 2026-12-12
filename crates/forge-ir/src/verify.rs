@@ -39,7 +39,14 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         return Err("personality out of range".into());
     }
     // Object string tables are NUL-terminated.
-    if let Some(name) = d.funcs.iter().map(|f| &f.name).chain(d.datas.iter().map(|d| &d.name)).find(|n| n.contains('\0')) {
+    if let Some(name) = d
+        .funcs
+        .iter()
+        .map(|f| &f.name)
+        .chain(d.datas.iter().map(|d| &d.name))
+        .chain(d.data_aliases.iter().map(|a| &a.name))
+        .find(|n| n.contains('\0'))
+    {
         return Err(format!("symbol name {name:?} contains a NUL byte"));
     }
     for func in &d.funcs {
@@ -70,6 +77,17 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
             if data.kind == DataKind::Zeroed || data.bytes.len().saturating_sub(r.offset as usize) < ptr {
                 return Err(format!("@{}: relocation has no initialized pointer-sized slot", data.name));
             }
+        }
+    }
+    for alias in &d.data_aliases {
+        if alias.target.index() >= nd {
+            return Err(format!("@{}: data alias target out of range", alias.name));
+        }
+        if !alias.linkage.is_definition() {
+            return Err(format!("@{}: data alias must have a definition linkage", alias.name));
+        }
+        if !d.datas[alias.target.index()].linkage.is_definition() {
+            return Err(format!("@{}: data alias target @{} is not defined", alias.name, d.datas[alias.target.index()].name));
         }
     }
     Ok(())
@@ -122,7 +140,22 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             ValueDef::Param(b, _) if b.index() >= nb => {
                 return Err(format!("v{k}: parameter of an invalid block"));
             }
-            ValueDef::Alias(t) => value(t)?,
+            ValueDef::Alias(t) => {
+                value(t)?;
+                // An alias renames a value: `replace_uses` (the only way a
+                // pass makes one) asserts that the two types are equal.
+                // Passes read an operand's own type without resolving it
+                // (codegen takes the width of a store from
+                // `value_type(value)`), so a body decoded from disk must
+                // not give the alias another type.
+                if vd.ty != f.values[t.index()].ty {
+                    return Err(format!(
+                        "v{k}: alias of {t} has type {}, but {t} is {}",
+                        vd.ty,
+                        f.values[t.index()].ty
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -148,8 +181,14 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             }
         }
     }
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
         b.params.iter().try_for_each(|&v| value(v))?;
+        // `ValueDef::Param` numbers parameters with a u16 and
+        // `append_block_param`/`retain_block_params` panic past it: a count
+        // above the last representable index would wrap when compared below.
+        if b.params.len() > u16::MAX as usize + 1 {
+            return Err(format!("block{bi}: parameter count {} exceeds the u16 index range", b.params.len()));
+        }
         if let Some(i) = b.insts.iter().find(|i| i.index() >= ni) {
             return Err(format!("{i} out of range"));
         }
@@ -194,7 +233,9 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
     }
     for d in &f.insts {
         match *d {
-            InstData::StackAddr { slot, .. } if slot.index() >= f.slots.len() => return Err(format!("{slot} out of range")),
+            InstData::StackAddr { slot, .. } | InstData::Lifetime { slot, .. } if slot.index() >= f.slots.len() => {
+                return Err(format!("{slot} out of range"));
+            }
             InstData::CallIndirect { sig, .. } if sig.index() >= f.sigs.len() => return Err(format!("{sig} out of range")),
             _ => {}
         }
@@ -216,6 +257,11 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             }
             _ => {}
         }
+    }
+    // Every table, not only those a Switch instruction still references.
+    for t in &f.switches {
+        t.cases.iter().try_for_each(|(_, bc)| call(bc))?;
+        call(&t.default)?;
     }
     for i in 0..ni {
         let mut bad = None;
@@ -577,8 +623,10 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
-                InstData::VBitmask { shape, arg } => (t(arg) != shape.vec_type() || res(0) != Type::I32)
-                    .then(|| format!("vbitmask.{shape} takes a {} and gives an i32", shape.vec_type())),
+                InstData::VBitmask { shape, arg } => (t(arg) != shape.vec_type() || res(0) != shape.bitmask_ty())
+                    .then(|| {
+                        format!("vbitmask.{shape} takes a {} and gives an {}", shape.vec_type(), shape.bitmask_ty())
+                    }),
                 InstData::VReduce { op, shape, arg } => {
                     use BinaryOp::*;
                     let ok = if shape.is_float() {
@@ -595,12 +643,17 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
-                InstData::VConcat { args } => (t(args[0]) != Type::V128
-                    || t(args[1]) != Type::V128
-                    || res(0) != Type::V256)
-                .then(|| "vconcat takes two v128 operands and produces v256".into()),
-                InstData::VHalf { arg, .. } => (t(arg) != Type::V256 || res(0) != Type::V128)
-                    .then(|| "vhalf takes a v256 operand and produces v128".into()),
+                InstData::VConcat { args } => {
+                    let wide = t(args[0]).double_vector();
+                    (wide.is_none() || t(args[1]) != t(args[0]) || Some(res(0)) != wide).then(|| {
+                        "vconcat takes two v128 operands and produces v256, or two v256 and produces v512".into()
+                    })
+                }
+                InstData::VHalf { arg, .. } => {
+                    let half = t(arg).half_vector();
+                    (half.is_none() || Some(res(0)) != half)
+                        .then(|| "vhalf takes a v256 operand and produces v128, or a v512 and produces v256".into())
+                }
                 InstData::Return { args } => {
                     let a = f.list(args);
                     if a.len() != f.sig.returns.len() {
@@ -690,8 +743,16 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         InstData::VSelect { args } => &[t(args[0])],
         InstData::Overflow { args, .. } => &[t(args[0]), Type::I8],
         InstData::Icmp { .. } | InstData::Fcmp { .. } => &[Type::I8],
-        InstData::Vconst { .. } | InstData::Shuffle { .. } | InstData::VHalf { .. } => &[Type::V128],
-        InstData::VConcat { .. } => &[Type::V256],
+        InstData::Vconst { .. } | InstData::Shuffle { .. } => &[Type::V128],
+        // An operand of the wrong type is reported by the operand checks.
+        InstData::VHalf { arg, .. } => match t(arg) {
+            Type::V512 => &[Type::V256],
+            _ => &[Type::V128],
+        },
+        InstData::VConcat { args } => match t(args[0]) {
+            Type::V256 => &[Type::V512],
+            _ => &[Type::V256],
+        },
         InstData::Splat { shape, .. }
         | InstData::InsertLane { shape, .. }
         | InstData::VUnary { shape, .. }
@@ -700,10 +761,13 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::VFcmp { shape, .. } => match shape.vec_type() {
             Type::V128 => &[Type::V128],
             Type::V256 => &[Type::V256],
-            _ => unreachable!(),
+            _ => &[Type::V512],
         },
         InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => &[shape.lane_ty()],
-        InstData::VBitmask { .. } => &[Type::I32],
+        InstData::VBitmask { shape, .. } => match shape.bitmask_ty() {
+            Type::I64 => &[Type::I64],
+            _ => &[Type::I32],
+        },
         InstData::VariadicStart
         | InstData::StackAddr { .. }
         | InstData::SymbolAddr { .. }
@@ -713,6 +777,7 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::MemOp { .. }
         | InstData::AtomicStore { .. }
         | InstData::Fence { .. }
+        | InstData::Lifetime { .. }
         | InstData::Jump { .. }
         | InstData::Brif { .. }
         | InstData::Switch { .. }
@@ -752,6 +817,29 @@ fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_parameters_past_the_u16_index_range_are_rejected() {
+        // `ValueDef::Param` numbers a block's parameters with a u16, and
+        // `append_block_param`/`retain_block_params` panic past that: a body
+        // decoded from disk with more must be rejected before a pass
+        // rebuilds the parameter list.
+        let mut f = Function::default();
+        let b = f.append_block();
+        f.layout.push(b);
+        fn add(f: &mut Function, b: Block, def_index: u16) {
+            let v = f.make_value(Type::I32, ValueDef::Param(b, def_index));
+            f.blocks[b.index()].params.push(v);
+        }
+        // 65536 parameters: the last representable index is u16::MAX.
+        for i in 0..=u16::MAX {
+            add(&mut f, b, i);
+        }
+        check_indices(&f, None).unwrap();
+        // The 65537th wraps to parameter 0 and used to pass.
+        add(&mut f, b, 0);
+        assert!(check_indices(&f, None).is_err());
+    }
 
     #[test]
     fn unwind_arguments_must_be_available_before_the_invoking_call() {
@@ -875,5 +963,29 @@ mod tests {
         let mut f = good;
         f.insts[t.index()] = InstData::Return { args: ValueList::EMPTY };
         assert!(verify_function(&f, None).is_err());
+    }
+
+    #[test]
+    fn an_alias_must_keep_the_type_of_its_target() {
+        // `replace_uses` is the only way a pass makes an alias, and it
+        // asserts that the two types are equal: an alias renames a value.
+        // Codegen reads an operand's own type without resolving it (the
+        // width of a store is `value_type(value)`), so a body decoded from
+        // disk that gives an alias another type would write the wrong
+        // number of bytes.
+        let mut f = Function::new("f", Signature::new(&[Type::I64], &[]));
+        let b = f.append_block();
+        let p = f.append_block_param(b, Type::I64);
+        let c = f.make_inst(InstData::Iconst { ty: Type::I8, imm: 0 }, &[Type::I8]);
+        f.append_inst(b, c);
+        // The builder would have given this the type of the renamed value.
+        let a = f.make_value(Type::I64, ValueDef::Alias(f.first_result(c)));
+        let st = f.make_inst(InstData::Store { flags: MemFlags::trusted(), value: a, addr: p, offset: 0 }, &[]);
+        f.append_inst(b, st);
+        let ret = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(b, ret);
+        // Only the address of a store is type-checked.
+        let err = verify_function(&f, None).unwrap_err();
+        assert!(err.msg.contains("alias of"), "{}", err.msg);
     }
 }

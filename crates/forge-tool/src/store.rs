@@ -1,7 +1,7 @@
 //! The shared build store (`~/.forge/store` unless `FORGE_STORE` is set).
 //!
 //! ```text
-//! <store>/v2/blobs/ab/<blake3>          one file per distinct output content
+//! <store>/v2/blobs/ab/<blake3>[.zst]  one file per distinct output content (cold unshared blobs may be zstd-compressed)
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
 //! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
@@ -709,10 +709,41 @@ pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
     changed + margin < at
 }
 
-/// Bytes that deleting `path` would free: 0 for a file whose blocks are all
-/// shared with a clone. `None` where the OS cannot tell.
+/// Bytes of `path` that no clone shares: 0 for a file whose blocks are all
+/// shared with a clone. APFS reports the same private size for every hard
+/// link to an inode, so `du` accounts for the link count. `None` where the
+/// OS cannot tell.
 #[cfg(target_os = "macos")]
 pub fn private_size(path: &Path) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    /// `EF_MAY_SHARE_BLOCKS`: the file is a clone, or was cloned.
+    const MAY_SHARE_BLOCKS: u64 = 0x1;
+    /// `EF_IS_SPARSE`: part of the file has no blocks.
+    const IS_SPARSE: u64 = 0x10;
+    let (size, flags) = private_size_and_flags(path)?;
+    // APFS gives a file its blocks when it is written out, and the last
+    // close of a descriptor open for writing does that. A child forked by
+    // another thread has such a descriptor until its `exec`: the file is
+    // whole and closed here, and none of its blocks are its own yet. They
+    // would pass for blocks shared with a clone. Writing the file out
+    // settles it; a file that was never cloned and has blocks to wait for
+    // is the only one asked twice.
+    if flags & MAY_SHARE_BLOCKS == 0
+        && (size == 0 || flags & IS_SPARSE != 0)
+        && let Ok(file) = open_regular(path)
+        && file.metadata().is_ok_and(|md| md.len() > 0)
+        // SAFETY: `file` is an open descriptor.
+        && unsafe { libc::fsync(file.as_raw_fd()) } == 0
+        && let Some((settled, _)) = private_size_and_flags(path)
+    {
+        return Some(settled);
+    }
+    Some(size)
+}
+
+/// What APFS says of `path` now: its private bytes, and its `EF_*` flags.
+#[cfg(target_os = "macos")]
+fn private_size_and_flags(path: &Path) -> Option<(u64, u64)> {
     use std::ffi::{c_char, c_int, c_void};
     #[repr(C)]
     struct AttrList {
@@ -728,16 +759,18 @@ pub fn private_size(path: &Path) -> Option<u64> {
     struct Buf {
         len: u32,
         size: i64,
+        flags: u64,
     }
     unsafe extern "C" {
         fn getattrlist(path: *const c_char, list: *mut c_void, buf: *mut c_void, size: usize, options: u32) -> c_int;
     }
     const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x8;
+    const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x200;
     const FSOPT_NOFOLLOW: u32 = 0x1;
     const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x20;
     let p = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut list = AttrList { bitmapcount: 5, reserved: 0, commonattr: 0, volattr: 0, dirattr: 0, fileattr: 0, forkattr: ATTR_CMNEXT_PRIVATESIZE };
-    let mut buf = Buf { len: 0, size: 0 };
+    let mut list = AttrList { bitmapcount: 5, reserved: 0, commonattr: 0, volattr: 0, dirattr: 0, fileattr: 0, forkattr: ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS };
+    let mut buf = Buf { len: 0, size: 0, flags: 0 };
     // SAFETY: the buffers are valid for the sizes passed.
     let r = unsafe {
         getattrlist(
@@ -748,8 +781,8 @@ pub fn private_size(path: &Path) -> Option<u64> {
             FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
         )
     };
-    let (len, size) = (buf.len, buf.size);
-    (r == 0 && len as usize >= size_of::<Buf>() && size >= 0).then_some(size as u64)
+    let (len, size, flags) = (buf.len, buf.size, buf.flags);
+    (r == 0 && len as usize >= size_of::<Buf>() && size >= 0).then_some((size as u64, flags))
 }
 
 #[cfg(target_os = "linux")]
@@ -826,7 +859,7 @@ pub fn private_size(path: &Path) -> Option<u64> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 pub fn private_size(_path: &Path) -> Option<u64> {
     None
 }
@@ -885,6 +918,61 @@ pub(crate) fn valid_blob_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Extension appended to cold single-link blobs compressed at rest with zstd.
+const COMPRESSED_BLOB_SUFFIX: &str = ".zst";
+
+/// Zstandard compression level used for cold local blobs (matches S3 L2 so
+/// compressed local blobs can be uploaded directly without re-compression).
+const LOCAL_ZSTD_LEVEL: i32 = crate::s3::ZSTD_LEVEL;
+
+/// Maximum Zstandard decoder window log for local compressed blobs (32 MiB).
+const MAX_LOCAL_ZSTD_WINDOW_LOG: u32 = crate::s3::MAX_BLOB_ZSTD_WINDOW_LOG;
+
+/// Minimum raw size for cold compression: tiny blobs occupy a single block
+/// anyway and gain nothing from zstd framing.
+const MIN_COMPRESS_BLOB_BYTES: u64 = 4096;
+
+/// Minimum byte savings required to keep a compressed blob over raw.
+const MIN_COMPRESS_SAVINGS_BYTES: u64 = 1024;
+
+/// Maximum raw blob size eligible for cold compression (512 MiB, matching
+/// [`crate::s3::MAX_BLOB_DECOMPRESSED`]).
+const MAX_COMPRESS_BLOB_BYTES: u64 = crate::s3::MAX_BLOB_DECOMPRESSED as u64;
+
+/// Hard upper bound on decompressed bytes when reading/verifying a local
+/// `.zst` blob whose uncompressed size is not specified (1 GiB).
+const MAX_LOCAL_BLOB_DECOMPRESSED: u64 = 1 << 30;
+
+/// How long a raw unshared blob (and every unit referencing it) must remain
+/// untouched before `gc` compresses it at rest.
+pub const COLD_BLOB_AGE: Duration = Duration::from_secs(24 * 3600);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlobEntry<'a> {
+    Raw(&'a str),
+    Compressed(&'a str),
+}
+
+impl<'a> BlobEntry<'a> {
+    fn sha(self) -> &'a str {
+        match self {
+            BlobEntry::Raw(sha) | BlobEntry::Compressed(sha) => sha,
+        }
+    }
+}
+
+fn parse_blob_entry_name(name: &str) -> Option<BlobEntry<'_>> {
+    if valid_blob_id(name) {
+        return Some(BlobEntry::Raw(name));
+    }
+    if let Some(sha) = name.strip_suffix(COMPRESSED_BLOB_SUFFIX)
+        && valid_blob_id(sha)
+    {
+        return Some(BlobEntry::Compressed(sha));
+    }
+    None
+}
+
 // Short dep-info templates and diagnostics travel in the unit manifest. The
 // digest covers the original bytes just as it does for a separate blob.
 const MAX_INLINE: usize = 256 << 10;
@@ -892,12 +980,108 @@ const MAX_INLINE_HEX: usize = 32 << 10;
 
 pub(crate) fn inline_parts(reference: &str) -> Option<(&str, &str)> {
     let (sha, hex) = reference.strip_prefix("lz4:")?.split_once(':')?;
+    // The payload is hex: [`decode_inline`] can read nothing else. Checking it
+    // here keeps `Manifest::parse` from accepting a reference every read then
+    // fails on, which would stay a permanent miss instead of a damaged entry.
     (valid_blob_id(sha) && (8..=MAX_INLINE_HEX).contains(&hex.len())
-        && hex.len().is_multiple_of(2) && hex.is_ascii()).then_some((sha, hex))
+        && hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((sha, hex))
 }
 
 pub(crate) fn valid_replay(reference: &str) -> bool {
     valid_blob_id(reference) || inline_parts(reference).is_some()
+}
+
+const BLOB_TRANSITION_ATTEMPTS: usize = 3;
+
+/// Returns `true` when `err` indicates that a blob representation is absent or
+/// (when `allow_delete_pending` is true, i.e. on Windows NTFS) in
+/// `STATUS_DELETE_PENDING` while a concurrent `gc` compression or promotion
+/// unlinks it after publishing the alternate representation (`<sha>` <->
+/// `<sha>.zst`).
+///
+/// NTFS reports `ERROR_ACCESS_DENIED` (`PermissionDenied`, OS error 5) when
+/// opening a path that has been unlinked while another reader still holds an
+/// open handle. Callers falling through on this predicate must preserve any
+/// non-`NotFound` error if all retries and both representations fail.
+fn is_missing_or_delete_pending(err: &io::Error, allow_delete_pending: bool) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+        || (allow_delete_pending && err.kind() == io::ErrorKind::PermissionDenied)
+}
+
+fn is_missing_or_win_delete_pending(err: &io::Error) -> bool {
+    is_missing_or_delete_pending(err, cfg!(windows))
+}
+
+/// Combines retryable raw/`.zst` lookup errors from a single attempt,
+/// preserving any non-`NotFound` error (such as Windows `PermissionDenied`)
+/// over `NotFound` so genuine access errors are never overwritten with
+/// `NotFound`.
+fn merge_retryable_blob_err(slot: &mut Option<io::Error>, err: io::Error) {
+    if slot.as_ref().is_none_or(|prev| prev.kind() == io::ErrorKind::NotFound) {
+        *slot = Some(err);
+    }
+}
+
+fn backoff_blob_retry(last_err: Option<&io::Error>, allow_delete_pending: bool) {
+    if allow_delete_pending && last_err.is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+        std::thread::sleep(Duration::from_millis(1));
+    } else {
+        std::thread::yield_now();
+    }
+}
+
+/// Tries `try_raw` then `try_zst` across concurrent `<sha>` <-> `<sha>.zst`
+/// transitions.
+///
+/// On Windows (`allow_delete_pending == true`), `PermissionDenied` on one
+/// representation falls through to the alternate representation (and retries)
+/// to tolerate NTFS `STATUS_DELETE_PENDING`. If every attempt fails, any
+/// non-`NotFound` error from the final pass is preserved rather than being
+/// overwritten by `NotFound`.
+///
+/// On Unix (`allow_delete_pending == false`), only `NotFound` falls through or
+/// retries; `PermissionDenied` fails immediately on the first attempt.
+fn retry_raw_or_compressed<T>(
+    mut try_raw: impl FnMut() -> io::Result<T>,
+    mut try_zst: impl FnMut() -> io::Result<T>,
+    allow_delete_pending: bool,
+) -> io::Result<T> {
+    let mut last_err = None;
+    for attempt in 0..BLOB_TRANSITION_ATTEMPTS {
+        let mut iter_err = None;
+        match try_raw() {
+            Ok(val) => return Ok(val),
+            Err(e) if is_missing_or_delete_pending(&e, allow_delete_pending) => {
+                merge_retryable_blob_err(&mut iter_err, e);
+            }
+            Err(e) => return Err(e),
+        }
+        match try_zst() {
+            Ok(val) => return Ok(val),
+            Err(e) if is_missing_or_delete_pending(&e, allow_delete_pending) => {
+                merge_retryable_blob_err(&mut iter_err, e);
+            }
+            Err(e) => return Err(e),
+        }
+        last_err = iter_err;
+        if attempt + 1 < BLOB_TRANSITION_ATTEMPTS {
+            backoff_blob_retry(last_err.as_ref(), allow_delete_pending);
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found")))
+}
+
+/// Checks whether a raw `<sha>` blob is genuinely live (not a Windows NTFS
+/// delete-pending directory entry whose metadata is still visible via
+/// `FindFirstFileW` while `CreateFileW` fails with `ERROR_ACCESS_DENIED`).
+fn raw_blob_live(raw: &Path, expected_size: Option<u64>) -> bool {
+    let md = if cfg!(windows) {
+        open_regular(raw).and_then(|f| f.metadata())
+    } else {
+        fs::symlink_metadata(raw)
+    };
+    md.is_ok_and(|md| md.is_file() && expected_size.is_none_or(|sz| md.len() == sz))
 }
 
 fn store_file_metadata(path: &Path, size: Option<u64>) -> io::Result<fs::Metadata> {
@@ -997,6 +1181,220 @@ fn read_manifest_text(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     open_regular(path)?.take(MAX_MANIFEST).read_to_string(&mut text)?;
     Ok(text)
+}
+
+/// Tracks whether an underlying reader failed with an OS I/O error so zstd
+/// framing/corruption errors can be distinguished from transient/OS read errors
+/// (and mapped strictly to [`io::ErrorKind::InvalidData`] for quarantine).
+struct TrackReadError<R> {
+    inner: R,
+    io_err: Option<io::Error>,
+}
+
+impl<R> TrackReadError<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, io_err: None }
+    }
+}
+
+impl<R: Read> Read for TrackReadError<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                let kind = e.kind();
+                let msg = e.to_string();
+                self.io_err = Some(e);
+                Err(io::Error::new(kind, msg))
+            }
+        }
+    }
+}
+
+/// Streams a Zstandard-compressed blob from `reader`, enforces `window_log_max`
+/// and `max_uncompressed` (or `expected_size`), computes BLAKE3 over the
+/// decompressed bytes, invokes `on_chunk` for each decompressed slice, and
+/// verifies exact length and digest. Returns the verified uncompressed size.
+fn decompress_and_verify<R: Read>(
+    reader: R,
+    sha: &str,
+    expected_size: Option<u64>,
+    max_uncompressed: u64,
+    buf: &mut Vec<u8>,
+    mut on_chunk: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<u64> {
+    let cap = expected_size.map_or(max_uncompressed, |sz| sz.min(max_uncompressed));
+    if expected_size.is_some_and(|sz| sz > max_uncompressed) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed blob exceeds maximum size"));
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(io::BufReader::new(TrackReadError::new(reader)))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("corrupt compressed blob: {e}")))?;
+    decoder
+        .window_log_max(MAX_LOCAL_ZSTD_WINDOW_LOG)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid zstd window limit: {e}")))?;
+    buf.resize(STREAM_BUF_SIZE, 0);
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    loop {
+        let n = match decoder.read(buf) {
+            Ok(n) => n,
+            Err(e) => {
+                if let Some(io_err) = decoder.get_mut().get_mut().io_err.take() {
+                    return Err(io_err);
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("corrupt compressed blob: {e}")));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > cap {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed blob exceeds expected size"));
+        }
+        hasher.update(&buf[..n]);
+        on_chunk(&buf[..n])?;
+    }
+    if expected_size.is_some_and(|sz| total != sz) || hasher.finalize().to_hex().as_str() != sha {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+    }
+    Ok(total)
+}
+
+/// Opens a compressed `.zst` store blob without following symlinks and verifies
+/// its zstd framing, size cap, and decompressed BLAKE3 digest in streaming
+/// constant memory. Returns the verified uncompressed byte length.
+fn verify_compressed_blob(
+    path: &Path,
+    sha: &str,
+    expected_size: Option<u64>,
+    buf: &mut Vec<u8>,
+) -> io::Result<u64> {
+    let file = open_regular(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty compressed blob"));
+    }
+    decompress_and_verify(file, sha, expected_size, MAX_LOCAL_BLOB_DECOMPRESSED, buf, |_| Ok(()))
+}
+
+/// Returns the uncompressed byte length of a `.zst` store blob in O(1) by
+/// reading the zstd frame header's pledged content size (at most 18 bytes),
+/// falling back to streaming decompression only when the header omits it.
+fn compressed_blob_size(path: &Path, sha: &str) -> io::Result<u64> {
+    let mut file = open_regular(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty compressed blob"));
+    }
+    let mut hdr = [0u8; 18];
+    let mut filled = 0;
+    while filled < hdr.len() {
+        let n = file.read(&mut hdr[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    match zstd::zstd_safe::get_frame_content_size(&hdr[..filled]) {
+        Ok(Some(size)) if size <= MAX_LOCAL_BLOB_DECOMPRESSED => Ok(size),
+        Ok(Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "compressed blob exceeds maximum size",
+        )),
+        Ok(None) => {
+            file.seek(io::SeekFrom::Start(0))?;
+            decompress_and_verify(
+                file,
+                sha,
+                None,
+                MAX_LOCAL_BLOB_DECOMPRESSED,
+                &mut Vec::new(),
+                |_| Ok(()),
+            )
+        }
+        Err(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt compressed blob header")),
+    }
+}
+
+/// RAII drop guard removing a temporary file unless explicitly disarmed after
+/// atomic publication.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Reads and BLAKE3-verifies the uncompressed bytes of a `.zst` store blob.
+fn read_verified_compressed_bytes(path: &Path, sha: &str, expected_size: Option<u64>) -> io::Result<Vec<u8>> {
+    let file = open_regular(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty compressed blob"));
+    }
+    let mut out = Vec::new();
+    if let Some(sz) = expected_size
+        && let Ok(cap) = usize::try_from(sz)
+    {
+        out.try_reserve_exact(cap).map_err(io::Error::other)?;
+    }
+    let mut scratch = Vec::new();
+    decompress_and_verify(file, sha, expected_size, MAX_LOCAL_BLOB_DECOMPRESSED, &mut scratch, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Streams `from` through a zstd encoder into `to` while computing BLAKE3 over
+/// the raw bytes, verifying exact `expected_size` and `sha` before flushing.
+/// Returns the compressed byte length written to `to`.
+fn compress_and_verify(
+    from: &mut fs::File,
+    to: fs::File,
+    sha: &str,
+    expected_size: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<(fs::File, u64)> {
+    let mut encoder = zstd::stream::write::Encoder::new(io::BufWriter::new(to), LOCAL_ZSTD_LEVEL)?;
+    encoder.set_pledged_src_size(Some(expected_size))?;
+    buf.resize(STREAM_BUF_SIZE, 0);
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    loop {
+        let n = from.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > expected_size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+        }
+        hasher.update(&buf[..n]);
+        encoder.write_all(&buf[..n])?;
+    }
+    if total != expected_size || hasher.finalize().to_hex().as_str() != sha {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+    }
+    let mut writer = encoder.finish()?;
+    writer.flush()?;
+    let to = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
+    let compressed_len = to.metadata()?.len();
+    Ok((to, compressed_len))
 }
 
 fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
@@ -1622,29 +2020,53 @@ fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && (b_mode == 0o444 || b_mode == 0o555)
 }
 
+/// A lock on a file of the store, released when this is dropped.
+///
+/// Released, not left to the close: the lock belongs to the open file, and a
+/// child forked by any thread shares that file until its `exec` closes the
+/// descriptor. Closing ours alone leaves the lock held until then, and
+/// whoever asks next without waiting finds the file busy: a collection that
+/// does nothing, a unit that is not stored.
+#[derive(Debug)]
+pub struct FileLock(fs::File);
+
+impl std::ops::Deref for FileLock {
+    type Target = fs::File;
+
+    fn deref(&self) -> &fs::File {
+        &self.0
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Acquires an exclusive `flock` on a store blob with a bounded wait.
 ///
 /// Any process holding a read-only descriptor to a hardlink of the blob (or a
 /// suspended `forge` process) could otherwise stall restores indefinitely. On
 /// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
-/// (such as Linux NFS or illumos/Solaris) — returns `false` so the caller
+/// (such as Linux NFS or illumos/Solaris) — returns `None` so the caller
 /// safely falls back to copying.
 #[cfg(unix)]
-fn try_lock_blob_bounded(file: &fs::File, timeout: Duration) -> bool {
+fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> {
     let deadline = Instant::now() + timeout;
     let mut backoff = Duration::from_millis(1);
     loop {
         match file.try_lock() {
-            Ok(()) => return true,
+            Ok(()) => return Some(FileLock(file)),
             Err(fs::TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    return false;
+                    return None;
                 }
                 std::thread::sleep(backoff.min(deadline - now));
                 backoff = (backoff * 2).min(Duration::from_millis(20));
             }
-            Err(fs::TryLockError::Error(_)) => return false,
+            Err(fs::TryLockError::Error(_)) => return None,
         }
     }
 }
@@ -2364,6 +2786,19 @@ pub(super) fn with_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>)
     }
 }
 
+/// [`with_parent`] for a path of Forge's own under `$FORGE_HOME`: the
+/// missing directories, `$FORGE_HOME` included, are created private to
+/// their owner ([`create_private_dir_all`]).
+pub(crate) fn with_private_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match op() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && let Some(parent) = path.parent() => {
+            create_private_dir_all(parent)?;
+            op()
+        }
+        result => result,
+    }
+}
+
 impl Store {
     pub fn resolve_root(cwd: &Path) -> ResolvedStore {
         resolve_root_with_env(&forge_home(), cwd, std::env::var_os("FORGE_STORE").as_deref())
@@ -2594,13 +3029,13 @@ impl Store {
     /// while `gc` holds it, a file no manifest names belongs to no build.
     /// Never waits: `None` while a `gc` holds it, and the writer then stores
     /// nothing, so a build never stalls on a collection.
-    pub fn write_lock(&self) -> io::Result<Option<fs::File>> {
+    pub fn write_lock(&self) -> io::Result<Option<FileLock>> {
         self.lock(false, false)
     }
 
     /// `None` when `wait` is false and another process holds the lock in a
     /// mode that excludes this one.
-    fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<fs::File>> {
+    fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<FileLock>> {
         let file = self.open_control_file("gc.lock")?;
         let locked = match (exclusive, wait) {
             (true, true) => file.lock(),
@@ -2614,7 +3049,7 @@ impl Store {
                 result => result.map_err(io::Error::from),
             },
         };
-        locked.map(|()| Some(file))
+        locked.map(|()| Some(FileLock(file)))
     }
 
     /// The regular file `name` at the top of the store (`gc.lock`,
@@ -2633,8 +3068,14 @@ impl Store {
     /// (`what` in errors), created private as `create` says: never through a
     /// link or a reparse point, nor into a FIFO.
     fn open_private_file(&self, path: &Path, create: Create, what: &str) -> io::Result<fs::File> {
+        self.open_private_file_with(path, create, false, what)
+    }
+
+    /// [`Store::open_private_file`], with every write at the end of the
+    /// file when `append`.
+    fn open_private_file_with(&self, path: &Path, create: Create, append: bool, what: &str) -> io::Result<fs::File> {
         let mut options = fs::File::options();
-        options.read(true).write(true);
+        options.read(true).write(true).append(append);
         match create {
             Create::No => {}
             Create::IfMissing => {
@@ -2803,6 +3244,13 @@ impl Store {
         self.root.join("blobs").join(shard).join(sha)
     }
 
+    /// Where a cold zstd-compressed blob `sha` lives (`<sha>.zst`, keyed by the
+    /// raw content BLAKE3 digest).
+    pub fn compressed_blob_path(&self, sha: &str) -> PathBuf {
+        let shard = sha.get(..2).filter(|_| valid_blob_id(sha)).unwrap_or("invalid");
+        self.root.join("blobs").join(shard).join(format!("{sha}{COMPRESSED_BLOB_SUFFIX}"))
+    }
+
     /// Where damaged or tampered entries are moved to (see [`Store::verify`]).
     pub fn quarantine_dir(&self) -> PathBuf {
         self.root.join("quarantine")
@@ -2842,12 +3290,23 @@ impl Store {
         if self.check_parent(&blob).is_err() {
             return;
         }
-        let damaged = match verified_bytes(&blob, sha) {
+        match verified_bytes(&blob, sha) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                if let Ok(dest) = self.quarantine(&blob) {
+                    eprintln!("forge: store: blob {sha} failed verification; quarantined at {}", dest.display());
+                }
+                return;
+            }
+            Ok(_) => return,
+            Err(_) => {}
+        }
+        let zst = self.compressed_blob_path(sha);
+        let zst_damaged = match verify_compressed_blob(&zst, sha, None, &mut Vec::new()) {
             Err(e) => e.kind() == io::ErrorKind::InvalidData,
             Ok(_) => false,
         };
-        if damaged && let Ok(dest) = self.quarantine(&blob) {
-            eprintln!("forge: store: blob {sha} failed verification; quarantined at {}", dest.display());
+        if zst_damaged && let Ok(dest) = self.quarantine(&zst) {
+            eprintln!("forge: store: blob {sha}{COMPRESSED_BLOB_SUFFIX} failed verification; quarantined at {}", dest.display());
         }
     }
 
@@ -2971,6 +3430,9 @@ impl Store {
             Ok(method)
         })();
         let _ = fs::remove_file(&tmp);
+        if result.is_ok() {
+            let _ = fs::remove_file(self.compressed_blob_path(sha));
+        }
         result
     }
 
@@ -3279,10 +3741,9 @@ impl Store {
             return Ok(false);
         }
 
-        let blob_file = open_regular(blob)?;
-        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+        let Some(blob_file) = try_lock_blob_bounded(open_regular(blob)?, Duration::from_secs(2)) else {
             return Ok(false);
-        }
+        };
         let bmd = blob_file.metadata()?;
         if !bmd.is_file() || bmd.len() != md.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
@@ -3343,7 +3804,6 @@ impl Store {
                 Err(_) => return Ok(false),
             }
         };
-        let _ = blob_file.unlock();
         drop(blob_file);
 
         let result = (|| -> io::Result<bool> {
@@ -3455,6 +3915,8 @@ impl Store {
         let result = self.with_store_parent(&blob, || fs::rename(staged_path, &blob));
         if result.is_err() {
             let _ = fs::remove_file(staged_path);
+        } else {
+            let _ = fs::remove_file(self.compressed_blob_path(sha));
         }
         result
     }
@@ -3469,12 +3931,14 @@ impl Store {
             }).is_ok_and(|existing| existing == data);
         if !present {
             self.write_file(&blob, data)?;
+            let _ = fs::remove_file(self.compressed_blob_path(sha));
         }
         Ok(())
     }
 
-    /// Fast check whether blob `sha` is already present in local L1 (regular
-    /// file, matching `expected_size` if given, and verified if `verify_reads`).
+    /// Fast check whether blob `sha` is already present in local L1 (raw or
+    /// cold zstd-compressed regular file, matching `expected_size` if given,
+    /// and verified if `verify_reads`).
     pub fn has_blob(&self, sha: &str, expected_size: Option<u64>) -> bool {
         if !valid_blob_id(sha) {
             return false;
@@ -3483,18 +3947,33 @@ impl Store {
         if self.check_parent(&blob).is_err() {
             return false;
         }
-        let Ok(md) = fs::symlink_metadata(&blob) else { return false };
-        if !md.is_file() || expected_size.is_some_and(|sz| md.len() != sz) {
-            return false;
-        }
-        if self.verify_reads || self.saw_invalid_data.load(Ordering::Relaxed) {
-            verified_bytes(&blob, sha).is_ok()
-        } else {
-            true
-        }
+        let zst = self.compressed_blob_path(sha);
+        let verify = self.verify_reads || self.saw_invalid_data.load(Ordering::Relaxed);
+        let check_raw = || -> io::Result<()> {
+            let md = fs::symlink_metadata(&blob)?;
+            if !md.is_file() || expected_size.is_some_and(|sz| md.len() != sz) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "blob metadata mismatch"));
+            }
+            if verify {
+                verified_bytes(&blob, sha)?;
+            }
+            Ok(())
+        };
+        let check_zst = || -> io::Result<()> {
+            let md = fs::symlink_metadata(&zst)?;
+            if !md.is_file() || md.len() == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed blob metadata mismatch"));
+            }
+            if verify {
+                verify_compressed_blob(&zst, sha, expected_size, &mut Vec::new())?;
+            }
+            Ok(())
+        };
+        retry_raw_or_compressed(check_raw, check_zst, cfg!(windows)).is_ok()
     }
 
-    /// Returns the byte length of blob `sha` in local L1 if it exists as a regular file.
+    /// Returns the uncompressed byte length of blob `sha` in local L1 if it
+    /// exists as a raw or compressed regular file.
     pub fn blob_size(&self, sha: &str) -> Option<u64> {
         if !valid_blob_id(sha) {
             return None;
@@ -3503,8 +3982,20 @@ impl Store {
         if self.check_parent(&blob).is_err() {
             return None;
         }
-        let md = fs::symlink_metadata(&blob).ok()?;
-        md.is_file().then_some(md.len())
+        let zst = self.compressed_blob_path(sha);
+        retry_raw_or_compressed(
+            || {
+                let md = fs::symlink_metadata(&blob)?;
+                if md.is_file() {
+                    Ok(md.len())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"))
+                }
+            },
+            || compressed_blob_size(&zst, sha),
+            cfg!(windows),
+        )
+        .ok()
     }
 
     pub fn ingest_replay(&self, bytes: &[u8]) -> io::Result<String> {
@@ -3530,7 +4021,202 @@ impl Store {
         }
         let blob = self.blob_path(sha);
         self.check_parent(&blob)?;
-        verified_bytes(&blob, sha).inspect_err(|e| self.on_read_failure(sha, e))
+        let zst = self.compressed_blob_path(sha);
+        let err = match retry_raw_or_compressed(
+            || verified_bytes(&blob, sha),
+            || read_verified_compressed_bytes(&zst, sha, None),
+            cfg!(windows),
+        ) {
+            Ok(data) => return Ok(data),
+            Err(e) => e,
+        };
+        if err.kind() != io::ErrorKind::NotFound {
+            self.on_read_failure(sha, &err);
+        }
+        Err(err)
+    }
+
+    /// If blob `sha` is stored locally only as a compressed `.zst` file (no raw
+    /// blob present), reads the raw `.zst` frame (capped at `max_compressed`),
+    /// verifies its zstd framing, `max_decompressed` cap, window log, and
+    /// decompressed BLAKE3 digest against `sha`, and returns the compressed
+    /// bytes so callers such as S3 upload can transmit them without
+    /// re-compressing.
+    pub fn read_verified_compressed_blob(
+        &self,
+        sha: &str,
+        max_decompressed: usize,
+        max_compressed: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if !valid_blob_id(sha) {
+            return Err(io::Error::other("bad blob name"));
+        }
+        let raw = self.blob_path(sha);
+        self.check_parent(&raw)?;
+        let raw_present = if cfg!(windows) {
+            raw_blob_live(&raw, None)
+        } else {
+            fs::symlink_metadata(&raw).is_ok()
+        };
+        if raw_present {
+            return Ok(None);
+        }
+        let zst = self.compressed_blob_path(sha);
+        let file = match open_regular(&zst) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_missing_or_win_delete_pending(&e) && raw_blob_live(&raw, None) => {
+                return Ok(None);
+            }
+            Err(e) => {
+                self.on_read_failure(sha, &e);
+                return Err(e);
+            }
+        };
+        let len = file.metadata()?.len();
+        if len == 0 || len > max_compressed {
+            let err = io::Error::new(
+                io::ErrorKind::InvalidData,
+                if len == 0 { "empty compressed blob" } else { "compressed blob exceeds cap" },
+            );
+            self.on_read_failure(sha, &err);
+            return Err(err);
+        }
+        let mut compressed = Vec::new();
+        let cap = usize::try_from(len).map_err(io::Error::other)?;
+        compressed.try_reserve_exact(cap).map_err(io::Error::other)?;
+        file.take(max_compressed.saturating_add(1)).read_to_end(&mut compressed)?;
+        if compressed.len() as u64 > max_compressed {
+            let err = io::Error::new(io::ErrorKind::InvalidData, "compressed blob exceeds cap");
+            self.on_read_failure(sha, &err);
+            return Err(err);
+        }
+        let mut scratch = Vec::new();
+        decompress_and_verify(
+            io::Cursor::new(&compressed),
+            sha,
+            None,
+            max_decompressed as u64,
+            &mut scratch,
+            |_| Ok(()),
+        )
+        .inspect_err(|e| self.on_read_failure(sha, e))?;
+        Ok(Some(compressed))
+    }
+
+    /// Transparently promotes a cold `<sha>.zst` blob back to raw `<sha>` on
+    /// cache hit so subsequent restores immediately resume zero-copy hardlink
+    /// or reflink sharing.
+    fn promote_compressed_blob(&self, sha: &str, expected_size: Option<u64>) -> io::Result<PromoteResult> {
+        if !valid_blob_id(sha) {
+            return Err(io::Error::other("bad blob name"));
+        }
+        let raw = self.blob_path(sha);
+        let zst = self.compressed_blob_path(sha);
+        self.check_parent(&zst)?;
+        let mut saw_zst = false;
+        let mut last_zst_err = None;
+        for attempt in 0..BLOB_TRANSITION_ATTEMPTS {
+            match fs::symlink_metadata(&zst) {
+                Ok(md) if md.is_file() => {
+                    saw_zst = true;
+                    break;
+                }
+                Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file")),
+                Err(e) if is_missing_or_win_delete_pending(&e) => {
+                    if raw_blob_live(&raw, None) {
+                        return Ok(PromoteResult::Promoted);
+                    }
+                    last_zst_err = Some(e);
+                    if attempt + 1 < BLOB_TRANSITION_ATTEMPTS {
+                        backoff_blob_retry(last_zst_err.as_ref(), cfg!(windows));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !saw_zst {
+            if let Some(e) = last_zst_err
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+            return Ok(PromoteResult::NotFound);
+        }
+        // Hold shared `gc.lock` while publishing raw and unlinking `.zst` so
+        // promotion never collides with an active `Store::gc`. If `gc` holds
+        // the exclusive lock, leave `v2/blobs/` untouched and let the caller
+        // stream-decompress directly to its staging file without stalling.
+        let Some(_lock) = self.write_lock()? else {
+            return Ok(PromoteResult::GcBusy);
+        };
+        if raw_blob_live(&raw, expected_size) {
+            let _ = fs::remove_file(&zst);
+            return Ok(PromoteResult::Promoted);
+        }
+        let zst_file = match open_regular(&zst) {
+            Ok(f) => f,
+            Err(e) if is_missing_or_win_delete_pending(&e) => {
+                if raw_blob_live(&raw, None) {
+                    return Ok(PromoteResult::Promoted);
+                }
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+                return Ok(PromoteResult::NotFound);
+            }
+            Err(e) => return Err(e),
+        };
+        if zst_file.metadata()?.len() == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty compressed blob"));
+        }
+        let tmp = self.tmp_path();
+        let tmp_file = self.with_store_parent(&tmp, || create_private_file(&tmp))?;
+        let mut scratch = Vec::new();
+        let decode_res = (|| -> io::Result<()> {
+            let mut writer = io::BufWriter::new(tmp_file);
+            decompress_and_verify(
+                zst_file,
+                sha,
+                expected_size,
+                MAX_LOCAL_BLOB_DECOMPRESSED,
+                &mut scratch,
+                |chunk| writer.write_all(chunk),
+            )?;
+            writer.flush()
+        })();
+        if let Err(e) = decode_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        // Publish via `hard_link` first so two concurrent promoters keep the
+        // first published inode (allowing both worktrees to share a hardlink).
+        let publish_res = match self.with_store_parent(&raw, || fs::hard_link(&tmp, &raw)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if raw_blob_live(&raw, expected_size) {
+                    Ok(())
+                } else {
+                    self.with_store_parent(&raw, || fs::rename(&tmp, &raw))
+                }
+            }
+            Err(_) => self.with_store_parent(&raw, || fs::rename(&tmp, &raw)),
+        };
+        let _ = fs::remove_file(&tmp);
+        if let Err(e) = &publish_res
+            && cfg!(windows)
+            && e.kind() == io::ErrorKind::PermissionDenied
+        {
+            // On Windows NTFS, `raw` can still be in `STATUS_DELETE_PENDING`
+            // while another reader holds an open handle on the just-compressed
+            // raw file, causing `hard_link`/`rename` onto `raw` to fail with
+            // `ERROR_ACCESS_DENIED`. Leave `<sha>.zst` intact and let the
+            // caller stream directly from `<sha>.zst`.
+            return Ok(PromoteResult::GcBusy);
+        }
+        publish_res?;
+        let _ = fs::remove_file(&zst);
+        Ok(PromoteResult::Promoted)
     }
 
     /// Prepare a fresh, verified file beside its destination. The caller
@@ -3686,6 +4372,56 @@ impl Store {
         }
     }
 
+    /// Streams blob `sha` into `to` (copying raw `<sha>` or decompressing
+    /// `<sha>.zst`) while verifying exact `expected_size` and BLAKE3 digest.
+    /// Retries across concurrent raw <-> `.zst` transitions so compression or
+    /// promotion unlinking one representation right after publishing the other
+    /// never surfaces a spurious `NotFound`.
+    fn stream_blob_to_file(
+        &self,
+        blob: &Path,
+        sha: &str,
+        expected_size: u64,
+        to: &mut fs::File,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let zst = self.compressed_blob_path(sha);
+        enum OpenedBlob {
+            Raw(fs::File),
+            Compressed(fs::File),
+        }
+        match retry_raw_or_compressed(
+            || open_regular(blob).map(OpenedBlob::Raw),
+            || open_regular(&zst).map(OpenedBlob::Compressed),
+            cfg!(windows),
+        )? {
+            OpenedBlob::Raw(mut from) => {
+                if from.metadata()?.len() != expected_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "store file truncated or incorrect size",
+                    ));
+                }
+                copy_and_verify(&mut from, to, sha, expected_size, bytes)
+            }
+            OpenedBlob::Compressed(zst_file) => {
+                if zst_file.metadata()?.len() == 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "empty compressed blob"));
+                }
+                let mut writer = io::BufWriter::new(&mut *to);
+                decompress_and_verify(
+                    zst_file,
+                    sha,
+                    Some(expected_size),
+                    MAX_LOCAL_BLOB_DECOMPRESSED,
+                    bytes,
+                    |chunk| writer.write_all(chunk),
+                )?;
+                writer.flush()
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     fn try_stage_hardlink(
@@ -3700,7 +4436,11 @@ impl Store {
         min_mtime: Option<SystemTime>,
         bytes: &mut Vec<u8>,
     ) -> io::Result<Option<StagedOutput>> {
-        let blob_file = open_regular(blob)?;
+        let blob_file = match open_regular(blob) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
         // Serialize the exclusive-blob (`nlink == 1`) mtime/mode transition
         // and `hard_link` against concurrent restores of the same blob so
         // `touch_file_now` never mutates `mtime` on an already-shared inode,
@@ -3708,9 +4448,9 @@ impl Store {
         // and no caller links a still-writable blob before `0444`/`0555` is set.
         // Bounded wait ensures a stalled peer or NFS/illumos `EBADF` safely
         // falls back to copy instead of hanging.
-        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+        let Some(blob_file) = try_lock_blob_bounded(blob_file, Duration::from_secs(2)) else {
             return Ok(None);
-        }
+        };
         let md = blob_file.metadata()?;
         if !md.is_file() || md.len() != output.size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
@@ -3765,7 +4505,6 @@ impl Store {
                 Err(_) => return Ok(None),
             }
         };
-        let _ = blob_file.unlock();
         drop(blob_file);
         let mut staged = StagedOutput {
             tmp,
@@ -3804,117 +4543,134 @@ impl Store {
     ) -> io::Result<StagedOutput> {
         let blob = self.blob_path(&output.sha);
         self.check_parent(&blob)?;
-        let blob_md = store_file_metadata(&blob, Some(output.size))?;
-        let blob_dev = blob_md.dev();
-        let mode = link_mode();
-
-        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let target_dev = match fs::metadata(parent) {
-            Ok(md) => md.dev(),
+        let blob_md = match store_file_metadata(&blob, Some(output.size)) {
+            Ok(md) => Some(md),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(parent)?;
-                fs::metadata(parent)?.dev()
+                match self.promote_compressed_blob(&output.sha, Some(output.size))? {
+                    PromoteResult::Promoted => match store_file_metadata(&blob, Some(output.size)) {
+                        Ok(md) => Some(md),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e),
+                    },
+                    PromoteResult::GcBusy => None,
+                    PromoteResult::NotFound => return Err(e),
+                }
             }
             Err(e) => return Err(e),
         };
-        let same_fs = blob_dev == target_dev;
-        if !same_fs && mode != LinkMode::Copy {
-            self.note_cross_device();
-        }
+        if let Some(blob_md) = blob_md {
+            let blob_dev = blob_md.dev();
+            let mode = link_mode();
 
-        // 1. In `auto` mode on the same filesystem, try copy-on-write reflink
-        //    first (cached per `(store_dev, target_dev)` so non-reflink mounts
-        //    such as ext4 skip failing `FICLONE` ioctls after the first probe).
-        if mode == LinkMode::Auto && same_fs && reflink_cache::get(blob_dev, target_dev) != Some(false) {
-            let cloned_tmp = loop {
-                let tmp = temp_sibling(&dest);
-                if tmp == dest { continue; }
-                match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
-                    Ok(()) => break Some(tmp),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) if is_exdev(&e) => {
-                        self.note_cross_device();
-                        break None;
-                    }
-                    Err(_) => break None,
+            let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let target_dev = match fs::metadata(parent) {
+                Ok(md) => md.dev(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(parent)?;
+                    fs::metadata(parent)?.dev()
                 }
+                Err(e) => return Err(e),
             };
-            if let Some(tmp) = cloned_tmp {
-                let mut staged = StagedOutput {
-                    tmp,
-                    dest,
-                    method: Method::Clone,
-                    published: false,
-                    verified_metadata: None,
-                };
-                store_file_metadata(&staged.tmp, Some(output.size))?;
-                let mut file = open_regular(&staged.tmp)?;
-                file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
-                touch_file_now(&file)?;
-                // Snapshot the descriptor before reading so its stamp cannot
-                // pick up timestamps from a later write to the verified bytes.
-                let before = file.metadata().ok();
-                verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
-                if let (Some(before), Ok(after)) = (before, file.metadata()) {
-                    if before.len() != output.size || !same_file_version(&before, &after) {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+            let same_fs = blob_dev == target_dev;
+            if !same_fs && mode != LinkMode::Copy {
+                self.note_cross_device();
+            }
+
+            // 1. In `auto` mode on the same filesystem, try copy-on-write reflink
+            //    first (cached per `(store_dev, target_dev)` so non-reflink mounts
+            //    such as ext4 skip failing `FICLONE` ioctls after the first probe).
+            if mode == LinkMode::Auto && same_fs && reflink_cache::get(blob_dev, target_dev) != Some(false) {
+                let cloned_tmp = loop {
+                    let tmp = temp_sibling(&dest);
+                    if tmp == dest { continue; }
+                    match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
+                        Ok(()) => break Some(tmp),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(e) if is_exdev(&e) => {
+                            self.note_cross_device();
+                            break None;
+                        }
+                        Err(_) => break None,
                     }
-                    staged.verified_metadata = Some(before);
+                };
+                if let Some(tmp) = cloned_tmp {
+                    let mut staged = StagedOutput {
+                        tmp,
+                        dest,
+                        method: Method::Clone,
+                        published: false,
+                        verified_metadata: None,
+                    };
+                    store_file_metadata(&staged.tmp, Some(output.size))?;
+                    let mut file = open_regular(&staged.tmp)?;
+                    file.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
+                    touch_file_now(&file)?;
+                    // Snapshot the descriptor before reading so its stamp cannot
+                    // pick up timestamps from a later write to the verified bytes.
+                    let before = file.metadata().ok();
+                    verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
+                    if let (Some(before), Ok(after)) = (before, file.metadata()) {
+                        if before.len() != output.size || !same_file_version(&before, &after) {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+                        }
+                        staged.verified_metadata = Some(before);
+                    }
+                    return Ok(staged);
                 }
+            }
+
+            // 2. Safe read-only (`0444` or opt-in `0555`) hardlink on the same
+            //    filesystem (non-reflink `auto` fallback when non-root, or explicit
+            //    `FORGE_STORE_LINK_MODE=hardlink`).
+            //    Strict allowlist:
+            //    - `0444` (`auto` and `hardlink`): non-empty, non-executable
+            //      `.rlib` and `.forge-lto` files
+            //    - `0555` (`hardlink` ONLY): non-empty, executable build-script
+            //      binaries and proc-macro shared libraries (`.so`/`.dylib`)
+            //    In `auto` mode, skip hardlinking as root (`euid == 0`) because root
+            //    bypasses read-only permissions and could truncate shared blobs.
+            let hardlink_spec = match policy {
+                RestorePolicy::NoHardlink => None,
+                RestorePolicy::AllowSharedHardlink if !output.exec && hardlink_eligible_path(&dest) => {
+                    Some((0o444u32, true, false))
+                }
+                RestorePolicy::ExclusiveHardlinkOnly if !output.exec && hardlink_eligible_path(&dest) => {
+                    Some((0o444u32, false, false))
+                }
+                RestorePolicy::AllowSharedExecHardlink
+                    if mode == LinkMode::Hardlink && output.exec && hardlink_exec_eligible_path(&dest) =>
+                {
+                    Some((0o555u32, true, true))
+                }
+                _ => None,
+            };
+            let allow_hardlink = match mode {
+                LinkMode::Hardlink => true,
+                LinkMode::Auto => !running_as_root(),
+                LinkMode::Copy => false,
+            };
+            if allow_hardlink
+                && same_fs
+                && output.size > 0
+                && let Some((desired_mode, allow_shared_blob, enforce_min_mtime)) = hardlink_spec
+                && let Some(staged) = self.try_stage_hardlink(
+                    &blob,
+                    output,
+                    &dest,
+                    target_dev,
+                    desired_mode,
+                    allow_shared_blob,
+                    enforce_min_mtime,
+                    min_mtime,
+                    bytes,
+                )?
+            {
                 return Ok(staged);
             }
         }
 
-        // 2. Safe read-only (`0444` or opt-in `0555`) hardlink on the same
-        //    filesystem (non-reflink `auto` fallback when non-root, or explicit
-        //    `FORGE_STORE_LINK_MODE=hardlink`).
-        //    Strict allowlist:
-        //    - `0444` (`auto` and `hardlink`): non-empty, non-executable
-        //      `.rlib` and `.forge-lto` files
-        //    - `0555` (`hardlink` ONLY): non-empty, executable build-script
-        //      binaries and proc-macro shared libraries (`.so`/`.dylib`)
-        //    In `auto` mode, skip hardlinking as root (`euid == 0`) because root
-        //    bypasses read-only permissions and could truncate shared blobs.
-        let hardlink_spec = match policy {
-            RestorePolicy::NoHardlink => None,
-            RestorePolicy::AllowSharedHardlink if !output.exec && hardlink_eligible_path(&dest) => {
-                Some((0o444u32, true, false))
-            }
-            RestorePolicy::ExclusiveHardlinkOnly if !output.exec && hardlink_eligible_path(&dest) => {
-                Some((0o444u32, false, false))
-            }
-            RestorePolicy::AllowSharedExecHardlink
-                if mode == LinkMode::Hardlink && output.exec && hardlink_exec_eligible_path(&dest) =>
-            {
-                Some((0o555u32, true, true))
-            }
-            _ => None,
-        };
-        let allow_hardlink = match mode {
-            LinkMode::Hardlink => true,
-            LinkMode::Auto => !running_as_root(),
-            LinkMode::Copy => false,
-        };
-        if allow_hardlink
-            && same_fs
-            && output.size > 0
-            && let Some((desired_mode, allow_shared_blob, enforce_min_mtime)) = hardlink_spec
-            && let Some(staged) = self.try_stage_hardlink(
-                &blob,
-                output,
-                &dest,
-                target_dev,
-                desired_mode,
-                allow_shared_blob,
-                enforce_min_mtime,
-                min_mtime,
-                bytes,
-            )?
-        {
-            return Ok(staged);
-        }
-
-        // 3. Single-pass stream copy + BLAKE3 verify fallback.
+        // 3. Single-pass stream copy (or direct zstd decompress when `gc` holds
+        //    the exclusive lock) + BLAKE3 verify fallback.
         let copy_mode = if output.exec { 0o755 } else { 0o644 };
         let (tmp, mut to) = loop {
             let tmp = temp_sibling(&dest);
@@ -3937,11 +4693,7 @@ impl Store {
             published: false,
             verified_metadata: None,
         };
-        let mut from = open_regular(&blob)?;
-        if from.metadata()?.len() != output.size {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
-        }
-        copy_and_verify(&mut from, &mut to, &output.sha, output.size, bytes)?;
+        self.stream_blob_to_file(&blob, &output.sha, output.size, &mut to, bytes)?;
         to.set_permissions(fs::Permissions::from_mode(copy_mode))?;
         touch_file_now(&to)?;
         let md = to.metadata()?;
@@ -3963,15 +4715,31 @@ impl Store {
     ) -> io::Result<StagedOutput> {
         let blob = self.blob_path(&output.sha);
         self.check_parent(&blob)?;
-        store_file_metadata(&blob, Some(output.size))?;
+        let have_raw = match store_file_metadata(&blob, Some(output.size)) {
+            Ok(_) => true,
+            Err(e) if is_missing_or_win_delete_pending(&e) => {
+                match self.promote_compressed_blob(&output.sha, Some(output.size))? {
+                    PromoteResult::Promoted => match store_file_metadata(&blob, Some(output.size)) {
+                        Ok(_) => true,
+                        Err(e) if is_missing_or_win_delete_pending(&e) => false,
+                        Err(e) => return Err(e),
+                    },
+                    PromoteResult::GcBusy => false,
+                    PromoteResult::NotFound => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let (tmp, new_file) = loop {
             let tmp = temp_sibling(&dest);
             if tmp == dest { continue; }
-            match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
-                Ok(()) => break (tmp, None),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) if is_exdev(&e) => self.note_cross_device(),
-                Err(_) => {}
+            if have_raw {
+                match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
+                    Ok(()) => break (tmp, None),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) if is_exdev(&e) => self.note_cross_device(),
+                    Err(_) => {}
+                }
             }
             match with_parent(&tmp, || fs::File::create_new(&tmp)) {
                 Ok(file) => break (tmp, Some(file)),
@@ -3987,15 +4755,12 @@ impl Store {
             published: false,
         };
         if let Some(mut to) = new_file {
-            // Stream-copy and verify BLAKE3 in a single pass directly into the
-            // newly created temporary file (including `.exe` and `.dll` on
+            // Stream-copy (or direct zstd decompress when `gc` holds the
+            // exclusive lock) and verify BLAKE3 in a single pass directly into
+            // the newly created temporary file (including `.exe` and `.dll` on
             // Windows) so non-cloned restores avoid a double read and never
             // publish unverified bytes.
-            let mut from = open_regular(&blob)?;
-            if from.metadata()?.len() != output.size {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
-            }
-            copy_and_verify(&mut from, &mut to, &output.sha, output.size, bytes)?;
+            self.stream_blob_to_file(&blob, &output.sha, output.size, &mut to, bytes)?;
             #[cfg(windows)]
             touch_file_now(&to)?;
         } else {
@@ -4132,9 +4897,18 @@ impl Store {
         valid_single_component(&crate_dir).then_some(crate_dir)
     }
 
+    /// Appends `data` to the file `path` of the store, created private to its
+    /// owner if missing, in private directories of the store created as
+    /// needed: never through a symbolic link, nor into a FIFO.
+    pub(crate) fn append_private(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.open_private_file_with(path, Create::IfMissing, true, "a log of the store")?.write_all(data)
+    }
+
     /// Writes `data` to a fresh private temporary file, then renames it over
-    /// `dest`: readers see the old file or the whole new one.
-    fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
+    /// `dest`: readers see the old file or the whole new one. Missing
+    /// directories of the store are created private, and whatever was at
+    /// `dest`, a symbolic link included, is replaced, never written through.
+    pub(crate) fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
         let tmp = self.tmp_path();
         let result = self.with_store_parent(&tmp, || create_private_file(&tmp))
             .and_then(|mut file| file.write_all(data))
@@ -4152,9 +4926,15 @@ impl Store {
         }
         let mut options = fs::File::options();
         options.write(true);
+        // A FIFO planted here must not hang the open: it fails the check below.
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-        let _ = options.open(manifest).and_then(|f| f.set_modified(SystemTime::now()));
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let _ = options.open(manifest).and_then(|f| {
+            if !f.metadata()?.is_file() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
+            }
+            f.set_modified(SystemTime::now())
+        });
     }
 
     pub fn log_stat(&self, kind: &str, bytes: u64, ms: u64, method: Method) {
@@ -4164,19 +4944,53 @@ impl Store {
         #[cfg(unix)]
         {
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         if self.check_dirs(&self.root).is_err() {
             return;
         }
         if let Ok(mut f) = options.open(self.root.join("stats.log")) {
-
+            // A FIFO or device planted here must neither hang the open nor
+            // absorb the line: the stats log is a regular file or nothing.
+            if !f.metadata().is_ok_and(|md| md.is_file()) {
+                return;
+            }
             let _ = f.write_all(line.as_bytes());
         }
     }
 
     fn manifest_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.root.join("units")).flat_map(child_entries)
+    }
+
+    /// Every manifest (path, size, mtime), or the first error listing a
+    /// directory of `units/` or reading a manifest's metadata: a collection
+    /// that missed units would take the files they name for unreferenced
+    /// ones and remove them.
+    fn all_manifest_entries(&self) -> io::Result<Vec<(PathBuf, u64, SystemTime)>> {
+        let list = |dir: &Path| match list_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            listed => listed.map_err(|e| io::Error::new(e.kind(), format!("cannot list {}: {e}", dir.display()))),
+        };
+        let units = self.root.join("units");
+        if !fs::symlink_metadata(&units).is_ok_and(|md| md.is_dir()) {
+            return Ok(Vec::new());
+        }
+        let mut manifests = Vec::new();
+        for shard in list(&units)?.into_iter().filter(is_directory) {
+            for unit in list(&shard.path())?.into_iter().filter(is_directory) {
+                for entry in list(&unit.path())? {
+                    let path = entry.path();
+                    match fs::metadata(&path) {
+                        Ok(md) if md.is_file() => manifests.push((path, md.len(), md.modified().unwrap_or(UNIX_EPOCH))),
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))),
+                    }
+                }
+            }
+        }
+        Ok(manifests)
     }
 
     fn incr_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
@@ -4239,13 +5053,17 @@ impl Store {
             unreadable(&mut report, &self.root, &e);
             return report;
         }
-        let mut good = std::collections::HashSet::new();
+        let mut good: HashMap<String, u64> = HashMap::new();
         let mut bytes = Vec::new();
         for (shard, entries) in self.shards("blobs", &mut report, &mut flag, &unreadable) {
             for entry in entries {
                 let path = entry.path();
                 let name = entry.file_name().into_string().unwrap_or_default();
-                if !valid_blob_id(&name) || !name.starts_with(&shard) {
+                let Some(parsed) = parse_blob_entry_name(&name) else {
+                    flag(&mut report, &path, "not a blob name");
+                    continue;
+                };
+                if !parsed.sha().starts_with(&shard) {
                     flag(&mut report, &path, "not a blob name");
                     continue;
                 }
@@ -4253,10 +5071,14 @@ impl Store {
                     flag(&mut report, &path, "not a regular file");
                     continue;
                 }
-                match read_verified(&path, &name, None, &mut bytes) {
-                    Ok(_) => {
+                let res = match parsed {
+                    BlobEntry::Raw(sha) => read_verified(&path, sha, None, &mut bytes).map(|_| bytes.len() as u64),
+                    BlobEntry::Compressed(sha) => verify_compressed_blob(&path, sha, None, &mut bytes),
+                };
+                match res {
+                    Ok(uncompressed_len) => {
                         report.blobs_ok += 1;
-                        good.insert(name);
+                        good.entry(parsed.sha().to_owned()).or_insert(uncompressed_len);
                     }
                     // Removed by a concurrent `gc` since it was listed.
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4267,6 +5089,19 @@ impl Store {
                 }
             }
         }
+        // Not `read_blob`: an audit with `--dry-run` must not quarantine.
+        let verified_blob_size = |sha: &str| -> Option<u64> {
+            if let Some(&sz) = good.get(sha) {
+                return Some(sz);
+            }
+            if !valid_blob_id(sha) {
+                return None;
+            }
+            if let Ok(raw) = verified_bytes(&self.blob_path(sha), sha) {
+                return Some(raw.len() as u64);
+            }
+            verify_compressed_blob(&self.compressed_blob_path(sha), sha, None, &mut Vec::new()).ok()
+        };
         let mut live_units = std::collections::HashSet::new();
         for (shard, entries) in self.shards("units", &mut report, &mut flag, &unreadable) {
             for unit in entries {
@@ -4305,14 +5140,11 @@ impl Store {
                         flag(&mut report, &path, "malformed manifest");
                         continue;
                     };
-                    // Not `read_blob`: an audit with `--dry-run` must not quarantine.
-                    let blob_ok = |sha: &str| good.contains(sha) || (valid_blob_id(sha) && verified_bytes(&self.blob_path(sha), sha).is_ok());
                     let replay_ok = |r: &str| r.is_empty() || match inline_parts(r) {
                         Some((sha, hex)) => decode_inline(sha, hex).is_ok(),
-                        None => blob_ok(r),
+                        None => verified_blob_size(r).is_some(),
                     };
-                    let size_ok = |sha: &str, size: u64| fs::symlink_metadata(self.blob_path(sha)).is_ok_and(|md| md.len() == size);
-                    let broken = m.outputs.iter().find(|o| !blob_ok(&o.sha) || !size_ok(&o.sha, o.size)).map(|o| format!("output {} is missing or damaged", o.rel))
+                    let broken = m.outputs.iter().find(|o| verified_blob_size(&o.sha) != Some(o.size)).map(|o| format!("output {} is missing or damaged", o.rel))
                         .or_else(|| (!replay_ok(&m.stderr) || !replay_ok(&m.stdout)).then(|| "diagnostics are missing or damaged".into()))
                         .or_else(|| m.depinfo.as_ref().filter(|(_, r)| !replay_ok(r)).map(|_| "dep-info is missing or damaged".into()));
                     match broken {
@@ -4370,9 +5202,7 @@ impl Store {
                         flag(&mut report, &path, "incremental record has no matching unit manifest");
                         continue;
                     }
-                    let blob_ok = |sha: &str| good.contains(sha) || (valid_blob_id(sha) && verified_bytes(&self.blob_path(sha), sha).is_ok());
-                    let size_ok = |sha: &str, size: u64| fs::symlink_metadata(self.blob_path(sha)).is_ok_and(|md| md.len() == size);
-                    if let Some(f) = inc.files.iter().find(|f| !blob_ok(&f.sha) || !size_ok(&f.sha, f.size)) {
+                    if let Some(f) = inc.files.iter().find(|f| verified_blob_size(&f.sha) != Some(f.size)) {
                         flag(&mut report, &path, &format!("incremental file {} is missing or damaged", f.name));
                     }
                 }
@@ -4429,6 +5259,14 @@ impl Store {
         found
     }
 
+    /// `v2/stats.log`'s text, read as a regular file: a link, a FIFO or a
+    /// device planted there is no log, and must not hang the read.
+    fn read_stats_log(&self) -> Option<String> {
+        let mut text = String::new();
+        open_regular(&self.root.join("stats.log")).ok()?.read_to_string(&mut text).ok()?;
+        Some(text)
+    }
+
     pub fn status(&self) -> Status {
         let mut st = Status::default();
         if self.check_dirs(&self.root).is_err() {
@@ -4452,12 +5290,26 @@ impl Store {
                 st.quarantine_bytes += md.len();
             }
         }
-        for len in self.all_blobs().chain(self.lto_objects()).filter_map(|e| entry_size(&e)) {
+        for entry in self.all_blobs() {
+            let Some(len) = entry_size(&entry) else { continue };
+            st.blobs += 1;
+            st.blob_bytes += len;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(parse_blob_entry_name)
+                .is_some_and(|e| matches!(e, BlobEntry::Compressed(_)))
+            {
+                st.compressed_blobs += 1;
+                st.compressed_blob_bytes += len;
+            }
+        }
+        for len in self.lto_objects().filter_map(|e| entry_size(&e)) {
             st.blobs += 1;
             st.blob_bytes += len;
         }
         st.legacy_bytes = legacy_v1_bytes(&self.legacy_dir());
-        if let Ok(text) = fs::read_to_string(self.root.join("stats.log")) {
+        if let Some(text) = self.read_stats_log() {
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
                 if f.len() != 4 {
@@ -4510,13 +5362,14 @@ impl Store {
     /// least recently used first, then the other units, whole-program
     /// objects and quarantined files in one least-recently-used order.
     pub fn gc(&self, opts: &GcOpts) -> io::Result<GcReport> {
-        Ok(self.collect(opts, true)?.unwrap_or_default())
+        Ok(self.collect(opts, true, false)?.unwrap_or_default())
     }
 
     /// [`Store::gc`], or `None` at once while a build is storing a unit or
     /// another `gc` runs.
+    #[cfg(test)]
     pub fn try_gc(&self, opts: &GcOpts) -> io::Result<Option<GcReport>> {
-        self.collect(opts, false)
+        self.collect(opts, false, false)
     }
 
     /// Where an older Forge kept this store: the legacy `v1/` beside `v2/`,
@@ -4581,6 +5434,7 @@ impl Store {
             Err(fs::TryLockError::WouldBlock) => return Ok(AutoGc::NotDue),
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
+        let stamp = FileLock(stamp);
         if !created && !self.auto_gc_due() {
             return Ok(AutoGc::NotDue);
         }
@@ -4591,7 +5445,7 @@ impl Store {
             return Ok(AutoGc::WithinBudget);
         }
         let opts = GcOpts { older_than: None, max_bytes: Some(auto_gc_target(max)), all: false };
-        match self.try_gc(&opts)? {
+        match self.collect(&opts, false, true)? {
             Some(_) => Ok(AutoGc::Collected),
             None => {
                 // Due again, with a time every filesystem can record.
@@ -4601,7 +5455,344 @@ impl Store {
         }
     }
 
-    fn collect(&self, opts: &GcOpts, wait: bool) -> io::Result<Option<GcReport>> {
+    /// Compresses a single cold, unshared raw blob `<sha>` to `<sha>.zst`
+    /// without holding the exclusive `gc.lock` during heavy zstd CPU/IO.
+    ///
+    /// Stream-compresses and BLAKE3-verifies the raw blob into a private
+    /// temporary file outside `gc.lock`, then briefly acquires a non-blocking
+    /// exclusive `gc.lock` (plus a non-blocking per-blob `flock` on Unix) only
+    /// to re-verify inode identity, `nlink == 1`, cold `mtime`, and CoW
+    /// sharing before atomically renaming `<tmp>` to `<sha>.zst` and unlinking
+    /// `<sha>`. If any build holds shared `gc.lock` or any condition changed,
+    /// the RAII guard deletes the temporary file and the blob is skipped so
+    /// active builds are never blocked.
+    fn compress_cold_blob(
+        &self,
+        sha: &str,
+        raw_path: &Path,
+        raw_len: u64,
+        now: SystemTime,
+        cold_age: Duration,
+        buf: &mut Vec<u8>,
+    ) -> io::Result<Option<(PathBuf, u64)>> {
+        if !valid_blob_id(sha)
+            || !(MIN_COMPRESS_BLOB_BYTES..=MAX_COMPRESS_BLOB_BYTES).contains(&raw_len)
+        {
+            return Ok(None);
+        }
+        let zst_path = self.compressed_blob_path(sha);
+        if self.check_parent(&zst_path).is_err() || fs::symlink_metadata(&zst_path).is_ok() {
+            return Ok(None);
+        }
+        let mut blob_file = match open_regular(raw_path) {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        };
+        let md = match blob_file.metadata() {
+            Ok(md) => md,
+            Err(_) => return Ok(None),
+        };
+        if !md.is_file() || md.len() != raw_len {
+            return Ok(None);
+        }
+        let blob_mtime = md.modified().unwrap_or(UNIX_EPOCH);
+        if !now.duration_since(blob_mtime).is_ok_and(|age| age >= cold_age) {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        let (orig_dev, orig_ino, priv_bytes) = {
+            if md.nlink() != 1 {
+                return Ok(None);
+            }
+            let Ok(path_md) = fs::symlink_metadata(raw_path) else {
+                return Ok(None);
+            };
+            if path_md.dev() != md.dev() || path_md.ino() != md.ino() {
+                return Ok(None);
+            }
+            let allocated = md.blocks().saturating_mul(512);
+            let priv_bytes = private_size(raw_path);
+            if let Some(p) = priv_bytes
+                && (p == 0 || (allocated > 0 && p < allocated))
+            {
+                return Ok(None);
+            }
+            (md.dev(), md.ino(), priv_bytes)
+        };
+        #[cfg(not(unix))]
+        let priv_bytes: Option<u64> = None;
+
+        let mut tmp_guard = TempFileGuard::new(self.tmp_path());
+        let tmp_file = match self.with_store_parent(&tmp_guard.path, || create_private_file(&tmp_guard.path)) {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        };
+        let (tmp_file, zst_len) = match compress_and_verify(&mut blob_file, tmp_file, sha, raw_len, buf) {
+            Ok(res) => res,
+            Err(_) => return Ok(None),
+        };
+        // Release the read handle before taking any lock or unlinking on Windows.
+        drop(blob_file);
+
+        let baseline = priv_bytes.map_or(raw_len, |p| raw_len.min(p));
+        if zst_len == 0
+            || zst_len.saturating_add(MIN_COMPRESS_SAVINGS_BYTES) > baseline
+            || zst_len.saturating_mul(10) > baseline.saturating_mul(9)
+        {
+            return Ok(None);
+        }
+        let _ = tmp_file.set_modified(blob_mtime);
+        drop(tmp_file);
+
+        // Briefly acquire exclusive `gc.lock` non-blocking to commit only the
+        // atomic rename + unlink. If a build currently holds shared `gc.lock`,
+        // drop the temp file via `TempFileGuard` and skip so builds never stall.
+        let Some(_gc_lock) = self.lock(true, false)? else {
+            return Ok(None);
+        };
+        if fs::symlink_metadata(&zst_path).is_ok() {
+            return Ok(None);
+        }
+        let commit_file = match open_regular(raw_path) {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        };
+        #[cfg(unix)]
+        let commit_file = {
+            // Never race a concurrent reader inside `try_stage_hardlink`.
+            if commit_file.try_lock().is_err() {
+                return Ok(None);
+            }
+            FileLock(commit_file)
+        };
+        let cur_md = match commit_file.metadata() {
+            Ok(md) => md,
+            Err(_) => return Ok(None),
+        };
+        if !cur_md.is_file() || cur_md.len() != raw_len {
+            return Ok(None);
+        }
+        let cur_mtime = cur_md.modified().unwrap_or(UNIX_EPOCH);
+        if !now.duration_since(cur_mtime).is_ok_and(|age| age >= cold_age) {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            if cur_md.nlink() != 1 || cur_md.dev() != orig_dev || cur_md.ino() != orig_ino {
+                return Ok(None);
+            }
+            let Ok(path_md) = fs::symlink_metadata(raw_path) else {
+                return Ok(None);
+            };
+            if path_md.dev() != orig_dev || path_md.ino() != orig_ino {
+                return Ok(None);
+            }
+            let allocated = cur_md.blocks().saturating_mul(512);
+            if let Some(p) = private_size(raw_path)
+                && (p == 0 || (allocated > 0 && p < allocated))
+            {
+                return Ok(None);
+            }
+        }
+
+        if self.with_store_parent(&zst_path, || fs::rename(&tmp_guard.path, &zst_path)).is_err() {
+            return Ok(None);
+        }
+        tmp_guard.disarm();
+
+        #[cfg(unix)]
+        {
+            let still_unshared = commit_file.metadata().is_ok_and(|cur| {
+                cur.is_file() && cur.nlink() == 1 && cur.dev() == orig_dev && cur.ino() == orig_ino
+            }) && fs::symlink_metadata(raw_path).is_ok_and(|cur| {
+                cur.dev() == orig_dev && cur.ino() == orig_ino
+            });
+            if !still_unshared || fs::remove_file(raw_path).is_err() {
+                let _ = fs::remove_file(&zst_path);
+                return Ok(None);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            drop(commit_file);
+            if fs::remove_file(raw_path).is_err() {
+                let _ = fs::remove_file(&zst_path);
+                return Ok(None);
+            }
+        }
+        Ok(Some((zst_path, zst_len)))
+    }
+
+    /// Scans for cold, unshared raw blobs and compresses them outside the
+    /// exclusive `gc.lock` (each candidate acquires exclusive `gc.lock` only
+    /// briefly via non-blocking `try_lock` for its atomic rename + unlink).
+    fn compress_cold_blobs_unlocked(
+        &self,
+        opts: &GcOpts,
+        now: SystemTime,
+        compress_stop_at_budget: bool,
+        report: &mut GcReport,
+    ) -> io::Result<()> {
+        let unit_incr_path = |unit_path: &Path| -> Option<PathBuf> {
+            let k2 = unit_path.file_name()?.to_str()?;
+            let k1 = unit_path.parent()?.file_name()?.to_str()?;
+            (valid_blob_id(k1) && valid_blob_id(k2)).then(|| self.incr_path(k1, k2))
+        };
+        let unit_key = |unit_path: &Path| {
+            unit_path
+                .parent()?
+                .file_name()?
+                .to_str()
+                .filter(|k1| valid_blob_id(k1))
+                .map(str::to_owned)
+        };
+        let mut blob_last_used: HashMap<String, SystemTime> = HashMap::new();
+        let mut live_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut non_blob_bytes: u64 = 0;
+
+        for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            if opts.older_than.is_some_and(|limit| age >= limit) {
+                continue;
+            }
+            let Some(m) = read_manifest_text(&path).ok().and_then(|s| Manifest::parse(&s)) else {
+                continue;
+            };
+            let mut blobs = m.into_blob_ids();
+            if compress_stop_at_budget {
+                non_blob_bytes = non_blob_bytes.saturating_add(len);
+                if let Some(k1) = unit_key(&path) {
+                    live_keys.insert(k1);
+                }
+            }
+            if let Some(ip) = unit_incr_path(&path)
+                && let Ok(md) = fs::symlink_metadata(&ip)
+                && md.is_file()
+                && let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s))
+            {
+                blobs.extend(inc.into_blob_ids());
+                if compress_stop_at_budget {
+                    non_blob_bytes = non_blob_bytes.saturating_add(md.len());
+                }
+            }
+            for sha in blobs {
+                blob_last_used
+                    .entry(sha)
+                    .and_modify(|t| {
+                        if mtime > *t {
+                            *t = mtime;
+                        }
+                    })
+                    .or_insert(mtime);
+            }
+        }
+        if blob_last_used.is_empty() {
+            return Ok(());
+        }
+
+        if compress_stop_at_budget {
+            for (_, len, mtime) in self.lto_objects().filter_map(cache_file) {
+                let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+                if !opts.older_than.is_some_and(|limit| age >= limit) {
+                    non_blob_bytes = non_blob_bytes.saturating_add(len);
+                }
+            }
+            for entry in root_entries(&self.quarantine_dir()) {
+                let Ok(md) = fs::symlink_metadata(entry.path()) else { continue };
+                if !md.is_file() {
+                    continue;
+                }
+                let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+                if !opts.older_than.is_some_and(|limit| now.duration_since(mtime).unwrap_or(Duration::ZERO) >= limit) {
+                    non_blob_bytes = non_blob_bytes.saturating_add(md.len());
+                }
+            }
+            for record in self.key_entries() {
+                if let (Ok(k1), Some(len)) = (record.file_name().into_string(), record_size(&record))
+                    && live_keys.contains(&k1)
+                {
+                    non_blob_bytes = non_blob_bytes.saturating_add(len);
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct ScanBlob {
+            raw: Option<(PathBuf, u64, SystemTime)>,
+            zst_len: Option<u64>,
+        }
+        let mut scanned: HashMap<String, ScanBlob> = HashMap::new();
+        for (path, len, mtime) in self.all_blobs().filter_map(cache_file) {
+            let parsed = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(parse_blob_entry_name)
+                .map(|entry| match entry {
+                    BlobEntry::Raw(sha) => (false, sha.to_owned()),
+                    BlobEntry::Compressed(sha) => (true, sha.to_owned()),
+                });
+            match parsed {
+                Some((false, sha)) if blob_last_used.contains_key(&sha) => {
+                    scanned.entry(sha).or_default().raw = Some((path, len, mtime));
+                }
+                Some((true, sha)) if blob_last_used.contains_key(&sha) => {
+                    scanned.entry(sha).or_default().zst_len = Some(len);
+                }
+                _ => {}
+            }
+        }
+
+        let mut current_total = if compress_stop_at_budget {
+            let blob_total: u64 = scanned
+                .values()
+                .map(|e| e.raw.as_ref().map_or_else(|| e.zst_len.unwrap_or(0), |r| r.1))
+                .sum();
+            blob_total.saturating_add(non_blob_bytes)
+        } else {
+            u64::MAX
+        };
+        if compress_stop_at_budget && opts.max_bytes.is_some_and(|max| current_total <= max) {
+            return Ok(());
+        }
+
+        let mut candidates: Vec<(SystemTime, String, PathBuf, u64)> = scanned
+            .into_iter()
+            .filter_map(|(sha, entry)| {
+                let (path, len, blob_mtime) = entry.raw?;
+                if entry.zst_len.is_some()
+                    || !(MIN_COMPRESS_BLOB_BYTES..=MAX_COMPRESS_BLOB_BYTES).contains(&len)
+                {
+                    return None;
+                }
+                let last_used = blob_last_used.get(&sha).copied().unwrap_or(blob_mtime);
+                if !now.duration_since(last_used).is_ok_and(|age| age >= COLD_BLOB_AGE)
+                    || !now.duration_since(blob_mtime).is_ok_and(|age| age >= COLD_BLOB_AGE)
+                {
+                    return None;
+                }
+                Some((last_used, sha, path, len))
+            })
+            .collect();
+        candidates.sort_by_key(|(last_used, _, _, _)| *last_used);
+
+        let mut scratch = Vec::new();
+        for (_, sha, path, raw_len) in candidates {
+            if compress_stop_at_budget && opts.max_bytes.is_some_and(|max| current_total <= max) {
+                break;
+            }
+            if let Some((_, zst_len)) =
+                self.compress_cold_blob(&sha, &path, raw_len, now, COLD_BLOB_AGE, &mut scratch)?
+            {
+                let saved = raw_len.saturating_sub(zst_len);
+                report.blobs_compressed += 1;
+                report.bytes_compressed_saved += saved;
+                current_total = current_total.saturating_sub(saved);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect(&self, opts: &GcOpts, wait: bool, compress_stop_at_budget: bool) -> io::Result<Option<GcReport>> {
         let now = SystemTime::now();
         let mut report = GcReport::default();
         // Never sweep through a `v2` that leads somewhere else.
@@ -4612,6 +5803,17 @@ impl Store {
         gc_legacy_v1(&self.legacy_dir(), now, &mut report);
         if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return Ok(Some(report));
+        }
+        if !wait && self.lock(true, false)?.is_none() {
+            return Ok(None);
+        }
+        // Compress cold, unshared raw blobs BEFORE acquiring exclusive
+        // `gc.lock` for sweep/eviction, so shrinking cold blobs can keep units
+        // in cache under `max_bytes` without holding `gc.lock` across heavy
+        // zstd compression. Skip when deleting everything (`--all` or
+        // `--max-size 0`).
+        if !opts.all && opts.max_bytes != Some(0) {
+            self.compress_cold_blobs_unlocked(opts, now, compress_stop_at_budget, &mut report)?;
         }
         let Some(_lock) = self.lock(true, wait)? else { return Ok(None) };
         let unit_incr_path = |unit_path: &Path| -> Option<PathBuf> {
@@ -4639,7 +5841,7 @@ impl Store {
             blobs: Vec<String>,
         }
         let mut kept: Vec<KeptUnit> = Vec::new();
-        for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
+        for (path, len, mtime) in self.all_manifest_entries()? {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
             // A successfully evicted unit has no live references to trace.
@@ -4653,27 +5855,60 @@ impl Store {
                 let final_link = m.final_link;
                 let mut blobs = m.into_blob_ids();
                 let mut incr = None;
-                if let Some(ip) = unit_incr_path(&path)
-                    && let Ok(md) = fs::symlink_metadata(&ip)
-                    && md.is_file()
-                {
-                    let ilen = md.len();
-                    if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
-                        blobs.extend(inc.into_blob_ids());
-                        report.bytes_left += ilen;
-                        incr = Some((ip, ilen));
-                    } else if fs::remove_file(&ip).is_ok() {
-                        report.bytes_freed += ilen;
+                if let Some(ip) = unit_incr_path(&path) {
+                    match fs::symlink_metadata(&ip) {
+                        Ok(md) if md.is_file() => {
+                            let ilen = md.len();
+                            if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
+                                blobs.extend(inc.into_blob_ids());
+                                report.bytes_left += ilen;
+                                incr = Some((ip, ilen));
+                            } else {
+                                match fs::remove_file(&ip) {
+                                    Ok(()) => report.bytes_freed += ilen,
+                                    // Gone since it was listed.
+                                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                                    // Left there: the files it names may still be in use.
+                                    Err(e) => {
+                                        return Err(io::Error::new(
+                                            e.kind(),
+                                            format!("cannot read or remove the incremental record {}: {e}", ip.display()),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(io::Error::new(
+                                e.kind(),
+                                format!("cannot read the incremental record {}: {e}", ip.display()),
+                            ));
+                        }
                     }
                 }
                 kept.push(KeptUnit { path, mtime, final_link, len, incr, blobs });
                 report.bytes_left += len;
-            } else if fs::remove_file(&path).is_ok() {
-                report.units_removed += 1;
-                report.bytes_freed += len;
-                remove_unit_incr(&path, &mut report);
             } else {
-                report.bytes_left += len;
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        report.units_removed += 1;
+                        report.bytes_freed += len;
+                        remove_unit_incr(&path, &mut report);
+                    }
+                    // Gone since it was listed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    // Left there: the files it names may still be in use, and
+                    // an unreadable manifest does not say which ones. Sweeping
+                    // them as unreferenced would leave it naming gone blobs.
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("cannot read or remove the manifest {}: {e}", path.display()),
+                        ));
+                    }
+                }
             }
         }
         // Whole-program objects (`true`), and quarantined files: evicted by
@@ -4708,25 +5943,83 @@ impl Store {
                 objects.push((path, len, mtime, false));
             }
         }
-        if let Some(max) = opts.max_bytes {
-            // Evict final links first, then the other units and whole-program
-            // objects in the same LRU order. A program a later build asks for
-            // again is linked from the libraries still stored.
-            let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
-            let sizes: HashMap<String, u64> =
-                self.all_blobs().filter_map(|e| Some((e.file_name().into_string().ok()?, entry_size(&e)?))).collect();
-            // A key record (`explain.rs`) is shared by the units of its key,
-            // like a blob: it goes with the last of them.
-            let mut records: HashMap<String, u64> = HashMap::new();
+        // Inventory blobs on disk, sweep blobs already unreferenced by any
+        // surviving unit, and deduplicate any dual `(raw, .zst)` pairs before
+        // evaluating `max_bytes`.
+        #[derive(Default)]
+        struct BlobDiskEntry {
+            raw: Option<(PathBuf, u64)>,
+            zst: Option<(PathBuf, u64)>,
+        }
+        impl BlobDiskEntry {
+            fn total_bytes(&self) -> u64 {
+                self.raw.as_ref().map_or(0, |r| r.1) + self.zst.as_ref().map_or(0, |z| z.1)
+            }
+        }
+        let referenced_blobs: std::collections::HashSet<&str> = kept
+            .iter()
+            .flat_map(|unit| unit.blobs.iter().map(String::as_str))
+            .collect();
+        let mut blob_map: HashMap<String, BlobDiskEntry> = HashMap::new();
+        for (path, len, _) in self.all_blobs().filter_map(cache_file) {
+            let parsed = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(parse_blob_entry_name)
+                .map(|entry| match entry {
+                    BlobEntry::Raw(sha) => (false, sha.to_owned()),
+                    BlobEntry::Compressed(sha) => (true, sha.to_owned()),
+                });
+            match parsed {
+                Some((false, sha)) if referenced_blobs.contains(sha.as_str()) => {
+                    blob_map.entry(sha).or_default().raw = Some((path, len));
+                }
+                Some((true, sha)) if referenced_blobs.contains(sha.as_str()) => {
+                    blob_map.entry(sha).or_default().zst = Some((path, len));
+                }
+                _ => {
+                    if fs::remove_file(&path).is_ok() {
+                        report.blobs_removed += 1;
+                        report.bytes_freed += len;
+                    } else {
+                        report.bytes_left += len;
+                    }
+                }
+            }
+        }
+        drop(referenced_blobs);
+        // If both `<sha>` and `<sha>.zst` exist for a live blob (e.g. from an
+        // interrupted transition), remove the redundant `.zst` first.
+        for entry in blob_map.values_mut() {
+            if entry.raw.is_some()
+                && let Some((zst_path, zst_len)) = entry.zst.as_ref()
+                && fs::remove_file(zst_path).is_ok()
+            {
+                report.blobs_removed += 1;
+                report.bytes_freed += *zst_len;
+                entry.zst = None;
+            }
+        }
+        // Key records (`explain.rs`) are shared by the units of their key,
+        // like blobs: they go with the last of them.
+        let mut records: HashMap<String, u64> = HashMap::new();
+        if opts.max_bytes.is_some() {
             for record in self.key_entries() {
                 if let (Ok(k1), Some(len)) = (record.file_name().into_string(), record_size(&record)) {
                     *records.entry(k1).or_default() += len;
                 }
             }
+        }
+        if let Some(max) = opts.max_bytes {
+            // Evict final links first, then the other units and whole-program
+            // objects in the same LRU order. A program a later build asks for
+            // again is linked from the libraries still stored.
+            let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let record_ref = |k1: &str| format!("keys/{k1}");
             for unit in &kept {
                 for sha in &unit.blobs {
-                    refs.entry(sha.clone()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
+                    let size = blob_map.get(sha).map_or(0, BlobDiskEntry::total_bytes);
+                    refs.entry(sha.clone()).or_insert((0, size)).0 += 1;
                 }
                 if let Some(k1) = unit_key(&unit.path)
                     && let Some(&len) = records.get(&k1)
@@ -4789,17 +6082,18 @@ impl Store {
             }
         }
         let live: std::collections::HashSet<&str> = kept.iter().flat_map(|u| u.blobs.iter().map(String::as_str)).collect();
-        for (path, len, _) in self.all_blobs().filter_map(cache_file) {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if live.contains(name) {
-                report.bytes_left += len;
-                continue;
-            }
-            if fs::remove_file(&path).is_ok() {
-                report.blobs_removed += 1;
-                report.bytes_freed += len;
-            } else {
-                report.bytes_left += len;
+        for (sha, entry) in blob_map {
+            let is_live = live.contains(sha.as_str());
+            let files = entry.raw.into_iter().chain(entry.zst);
+            for (path, len) in files {
+                if is_live {
+                    report.bytes_left += len;
+                } else if fs::remove_file(&path).is_ok() {
+                    report.blobs_removed += 1;
+                    report.bytes_freed += len;
+                } else {
+                    report.bytes_left += len;
+                }
             }
         }
         // Empty directories and leftovers of interrupted builds.
@@ -5153,6 +6447,10 @@ pub struct Status {
     pub manifest_bytes: u64,
     pub blobs: u64,
     pub blob_bytes: u64,
+    /// Cold unshared blobs stored compressed at rest (`<blake3>.zst`), included
+    /// in `blobs` and `blob_bytes`.
+    pub compressed_blobs: u64,
+    pub compressed_blob_bytes: u64,
     /// What verification moved to `quarantine/` (see [`Store::quarantine`]).
     pub quarantine_bytes: u64,
     /// Files of an older Forge's `v1/` layout beside `v2/`, which `gc`
@@ -5190,6 +6488,17 @@ pub const AUTO_GC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// pushing it over again at once.
 pub fn auto_gc_target(max: u64) -> u64 {
     max - max / 10
+}
+
+/// Outcome of [`Store::promote_compressed_blob`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromoteResult {
+    /// Raw `<sha>` is now present on disk.
+    Promoted,
+    /// `<sha>.zst` exists, but `gc` currently holds the exclusive store lock.
+    GcBusy,
+    /// Neither `<sha>` nor `<sha>.zst` exists.
+    NotFound,
 }
 
 /// Whether [`Store::open_private_file`] creates the file.
@@ -5243,17 +6552,23 @@ pub struct GcReport {
     pub units_removed: u64,
     pub units_kept: u64,
     pub blobs_removed: u64,
+    pub blobs_compressed: u64,
     pub bytes_freed: u64,
-    /// Logical bytes in manifests, ordinary blobs, whole-program objects and
-    /// quarantined files after collection.
+    pub bytes_compressed_saved: u64,
+    /// Logical bytes in manifests, ordinary blobs (raw and compressed),
+    /// whole-program objects and quarantined files after collection.
     pub bytes_left: u64,
 }
 
 pub fn human(bytes: u64) -> String {
     let b = bytes as f64;
-    if b >= 1e9 {
+    // The unit follows what is printed (one decimal in kB and MB): a size
+    // that would read as a full "1000.0" of one unit is the next one, so
+    // 999_999 bytes is "1.0 MB", not "1000.0 kB".
+    let prints_full_unit = |v: f64| format!("{v:.1}") == "1000.0";
+    if b >= 1e9 || prints_full_unit(b / 1e6) {
         format!("{:.2} GB", b / 1e9)
-    } else if b >= 1e6 {
+    } else if b >= 1e6 || prints_full_unit(b / 1e3) {
         format!("{:.1} MB", b / 1e6)
     } else if b >= 1e3 {
         format!("{:.1} kB", b / 1e3)
@@ -5322,6 +6637,14 @@ mod tests {
         assert!(Manifest::parse(&text.replace(&m.outputs[0].sha, &invalid)).is_none());
         assert!(Manifest::parse(&text.replace(&m.stderr, &"/".repeat(64))).is_none());
         assert!(Manifest::parse(&text.replace("stdout\t\n", "stdout\tnot-a-digest\n")).is_none());
+        // A replay reference is a blob name or inline hex: one no decoder can
+        // read is not a manifest either.
+        let inline = store.ingest_replay(b"warning\n").unwrap();
+        assert!(Manifest::parse(&text.replace(&m.stderr, &inline)).is_some());
+        for bad in ["zzzzzzzz", "0123abcg", "aaaa:aaa"] {
+            let broken = text.replace(&m.stderr, &format!("lz4:{}:{bad}", "d".repeat(64)));
+            assert_eq!(Manifest::parse(&broken), None, "{bad}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5559,6 +6882,87 @@ mod tests {
         let invalid = io::ErrorKind::InvalidData;
         assert_eq!(result.unwrap(), (true, invalid, invalid, invalid));
         assert!(!out.exists() && !copy.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A FIFO where a manifest belongs does not hang `touch`.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_a_manifest_does_not_hang() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::sync::mpsc;
+        let dir = test_dir("store-touch-fifo");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let manifest = store.unit_dir(&"a".repeat(64)).join("b".repeat(64));
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        let c = std::ffi::CString::new(manifest.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let (root, manifest) = (dir.join("store"), manifest.clone());
+            std::thread::spawn(move || {
+                Store::new(&root).touch(&manifest);
+                tx.send(()).unwrap();
+            })
+        };
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        if result.is_err() {
+            // Unblock the stuck open before failing.
+            let _reader = std::os::unix::fs::OpenOptionsExt::custom_flags(fs::File::options().read(true), libc::O_NONBLOCK).open(&manifest);
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+            panic!("touching a FIFO in the store hung");
+        }
+        worker.join().unwrap();
+        // A regular manifest is still touched.
+        let regular = store.unit_dir(&"c".repeat(64)).join("d".repeat(64));
+        fs::create_dir_all(regular.parent().unwrap()).unwrap();
+        fs::write(&regular, b"manifest").unwrap();
+        fs::File::options().write(true).open(&regular).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        store.touch(&regular);
+        assert!(fs::metadata(&regular).unwrap().modified().unwrap() > UNIX_EPOCH);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A FIFO where the stats log belongs neither hangs a build logging a
+    /// hit nor `forge store status`.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_stats_log_does_not_hang() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::sync::mpsc;
+        let dir = test_dir("store-stats-fifo");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let stats = store.root.join("stats.log");
+        let c = std::ffi::CString::new(stats.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let root = dir.join("store");
+            std::thread::spawn(move || {
+                let store = Store::new(&root);
+                store.log_stat("hit", 1, 1, Method::Copy);
+                let status = store.status();
+                tx.send((status.hits, status.blobs)).unwrap();
+            })
+        };
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        if let Err(mpsc::RecvTimeoutError::Timeout) = result {
+            // Hold both ends so whichever open is blocked returns, then fail.
+            let open = |read: bool| {
+                let mut options = fs::File::options();
+                options.read(read).write(!read);
+                std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+                options.open(&stats).ok()
+            };
+            let (reader, writer) = (open(true), open(false));
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+            drop((reader, writer));
+            panic!("a FIFO at stats.log hung");
+        }
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), (0, 0));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -6012,6 +7416,31 @@ mod tests {
         assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
         assert_eq!(store.ingest_file(&dst, &sha).unwrap(), Method::Copy);
         assert_eq!(materialize(&store, &sha, &dir.join("restored"), false).unwrap(), Method::Copy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file's blocks are its own while a descriptor that wrote it is
+    /// still open somewhere, as it is in a child forked before the close,
+    /// until that child's `exec`. APFS has not allocated them yet, and
+    /// reports none of them as private.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_size_counts_blocks_not_allocated_yet() {
+        let dir = test_dir("macos-private-pending");
+        let (file, clone) = (dir.join("file"), dir.join("clone"));
+        let mut writer = fs::File::create(&file).unwrap();
+        writer.write_all(&[7; 65536]).unwrap();
+        let forked = writer.try_clone().unwrap();
+        drop(writer);
+        let allocated = fs::metadata(&file).unwrap().blocks() * 512;
+        assert!(allocated >= 65536);
+        assert_eq!(private_size(&file), Some(allocated));
+        // Blocks shared with a clone are still nobody's own.
+        if clone_file(&file, &clone).is_ok() {
+            assert_eq!(private_size(&file), Some(0));
+            assert_eq!(private_size(&clone), Some(0));
+        }
+        drop(forked);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7422,6 +8851,71 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A unit directory `gc` cannot list hides units whose files are still
+    /// in use: the collection fails instead of removing them as unreferenced.
+    #[cfg(unix)]
+    #[test]
+    fn gc_removes_nothing_when_it_cannot_list_every_unit() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return; // Permissions do not stop root.
+        }
+        let dir = test_dir("gc-unlisted-units");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let unit = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "kept", b"still used");
+        let sha = &unit.outputs[0].sha;
+        let opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
+        let k1_dir = store.unit_dir(&"a".repeat(64));
+        // Unreadable (`0o000`), or listed but not searchable (`0o400`: the
+        // names are there, the manifests' metadata is not).
+        let dirs = [store.root.join("units"), k1_dir.parent().unwrap().to_path_buf(), k1_dir.clone()];
+        for (unlisted, mode) in dirs.iter().map(|d| (d, 0o000)).chain([(&k1_dir, 0o400)]) {
+            fs::set_permissions(unlisted, fs::Permissions::from_mode(mode)).unwrap();
+            let gc = store.gc(&opts);
+            fs::set_permissions(unlisted, fs::Permissions::from_mode(0o700)).unwrap();
+            let err = gc.expect_err("gc must fail when it cannot see every unit");
+            assert!(err.to_string().contains(&unlisted.display().to_string()), "{err}");
+            assert_eq!(store.read_blob(sha).unwrap(), b"still used", "{} at {mode:o}", unlisted.display());
+        }
+        let r = store.gc(&opts).unwrap();
+        assert_eq!((r.units_kept, r.blobs_removed), (1, 0));
+        assert_eq!(store.read_blob(sha).unwrap(), b"still used");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A unit whose manifest can be neither read nor removed is not a
+    /// collection's to sweep: the files it names may still be in use, and
+    /// an unreadable manifest does not say which ones.
+    #[cfg(unix)]
+    #[test]
+    fn gc_fails_instead_of_removing_the_files_of_an_unreadable_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return; // Permissions do not stop root.
+        }
+        let dir = test_dir("gc-unreadable-manifest");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let unit = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "kept", b"still used");
+        let sha = unit.outputs[0].sha.clone();
+        let manifest = store.unit_dir(&"a".repeat(64)).join("1".repeat(64));
+        let unit_dir = manifest.parent().unwrap().to_path_buf();
+        let set = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        set(&manifest, 0o000);
+        set(&unit_dir, 0o500);
+        let opts = GcOpts { older_than: None, max_bytes: None, all: false };
+        let gc = store.gc(&opts);
+        set(&unit_dir, 0o700);
+        set(&manifest, 0o600);
+        let err = gc.expect_err("a collection must not sweep a unit it cannot read");
+        assert!(err.to_string().contains(&manifest.display().to_string()), "{err}");
+        assert_eq!(store.read_blob(&sha).unwrap(), b"still used", "the unit's files are still in use");
+        // Readable again, `--all` takes the unit and its files.
+        let r = store.gc(&GcOpts { all: true, ..opts }).unwrap();
+        assert_eq!((r.units_removed, r.blobs_removed), (1, 2));
+        assert!(store.read_blob(&sha).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn gc_prunes_old_units_and_only_unreferenced_blobs() {
         let dir = test_dir("gc");
@@ -7866,6 +9360,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// An incremental record a collection cannot read may name blobs that
+    /// are still in use. It is not a collection's to sweep.
+    #[cfg(unix)]
+    #[test]
+    fn gc_fails_instead_of_sweeping_blobs_of_an_unreadable_incremental_record() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return; // Permissions do not stop root.
+        }
+        let dir = test_dir("gc-unreadable-incr");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (k1, k2) = ("a".repeat(64), "1".repeat(64));
+        put(&store, &dir, &k1, &k2, "kept", b"still used");
+        let content = b"incremental object";
+        let sha = store.ingest_bytes(content).unwrap();
+        let session = IncrementalSession {
+            crate_dir: "foo-1abc".into(),
+            session_dir: "s-1000-2000-abcdef".into(),
+            files: vec![IncrementalFile { name: "dep-graph.bin".into(), sha: sha.clone(), size: content.len() as u64 }],
+        };
+        store.write_incremental(&k1, &k2, &session).unwrap();
+        let incr_dir = store.incr_path(&k1, &k2).parent().unwrap().to_path_buf();
+        let set = |mode: u32| fs::set_permissions(&incr_dir, fs::Permissions::from_mode(mode)).unwrap();
+        set(0o000);
+        let gc = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false });
+        set(0o700);
+        let err = gc.expect_err("a collection must not sweep an incremental record it cannot read");
+        assert!(err.to_string().contains(&incr_dir.display().to_string()), "{err}");
+        assert_eq!(store.read_blob(&sha).unwrap(), content, "the record's files are still in use");
+        assert_eq!(store.read_incremental(&k1, &k2), Some(session));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// What a build stores and what `store.max_size` collects in the
     /// background never wait for each other: whoever comes second gives up.
     #[test]
@@ -7893,6 +9420,42 @@ mod tests {
 
         let r = store.try_gc(&opts).unwrap().expect("nobody holds the lock");
         assert_eq!((r.units_removed, r.bytes_left), (1, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A lock is free as soon as its holder lets go of it, whoever else
+    /// still has its open file: a child forked meanwhile by another thread
+    /// has it until its `exec`, as the clones have it here.
+    #[cfg(unix)]
+    #[test]
+    fn a_released_lock_is_free_while_its_open_file_is_shared() {
+        let dir = test_dir("gc-lock-shared-file");
+        let store = Store::open(&dir.join("store")).unwrap();
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "unit", &[1; 4096]);
+
+        let gc = store.lock(true, true).unwrap().unwrap();
+        let forked = gc.try_clone().unwrap();
+        assert!(store.write_lock().unwrap().is_none());
+        drop(gc);
+        let writer = store.write_lock().unwrap().expect("the lock of a collection outlived it");
+        drop(forked);
+
+        let forked = writer.try_clone().unwrap();
+        drop(writer);
+        let opts = GcOpts { older_than: None, max_bytes: Some(0), all: false };
+        assert_eq!(store.try_gc(&opts).unwrap().expect("the lock of a writer outlived it").units_removed, 1);
+        drop(forked);
+
+        // `gc.auto`, whose lock an automatic collection holds to its end.
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
+        let stamp = store.open_auto_gc_stamp().unwrap().0;
+        stamp.try_lock().unwrap();
+        let (forked, stamp) = (stamp.try_clone().unwrap(), FileLock(stamp));
+        auto_gc_started(&store, SystemTime::now() - AUTO_GC_INTERVAL);
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::NotDue);
+        drop(stamp);
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
+        drop(forked);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8170,6 +9733,15 @@ mod tests {
         for bytes in [1, 999, 1_000, 1_500, 2_000_000, 7_000_000_000, 1_234_567_890] {
             assert_eq!(parse_size(&format_size(bytes)), Some(bytes));
         }
+    }
+
+    #[test]
+    fn a_decimal_size_that_rounds_to_a_full_unit_takes_the_next() {
+        assert_eq!(human(999), "999 B");
+        assert_eq!(human(1_000), "1.0 kB");
+        assert_eq!(human(999_949), "999.9 kB");
+        assert_eq!(human(999_999), "1.0 MB");
+        assert_eq!(human(999_999_999), "1.00 GB");
     }
 
     #[test]
@@ -9138,5 +10710,882 @@ mod tests {
         assert!(!fresh.exists() && !stale.exists() && keep.is_dir());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        #[cfg(unix)]
+        {
+            let orig_mode = fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            if orig_mode & 0o200 == 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(orig_mode | 0o200)).unwrap();
+                fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(orig_mode)).unwrap();
+                return;
+            }
+        }
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    fn put_bytes_unit(store: &Store, k1: &str, k2: &str, rel: &str, content: &[u8]) -> (PathBuf, String) {
+        let sha = store.ingest_bytes(content).unwrap();
+        let m = Manifest {
+            crate_name: rel.to_string(),
+            created: now_secs(),
+            compile_ms: 15,
+            final_link: false,
+            inputs: vec![("src/lib.rs".into(), hash::hex_of(b"src"))],
+            env: vec![],
+            outputs: vec![Output { rel: rel.to_string(), sha: sha.clone(), size: content.len() as u64, exec: false }],
+            depinfo: None,
+            stderr: store.ingest_replay(b"").unwrap(),
+            stdout: String::new(),
+        };
+        store.write_manifest(k1, k2, &m).unwrap();
+        (store.unit_manifest_path(k1, k2), sha)
+    }
+
+    fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut s = seed;
+        while out.len() < len {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mixed = (s ^ (s >> 33)).wrapping_mul(0xff51afd7ed558ccd);
+            out.extend_from_slice(&mixed.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    #[test]
+    fn gc_compresses_cold_unshared_blobs_and_skips_hot_small_and_incompressible() {
+        let dir = test_dir("cold-zstd-basic");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+
+        // 1. Cold compressible 64 KiB blob -> must compress.
+        let cold_data: Vec<u8> = (0..65536).map(|i| ((i / 17) & 0xff) as u8).collect();
+        let (m_cold, sha_cold) = put_bytes_unit(&store, &"1".repeat(64), &"a".repeat(64), "libcold.rlib", &cold_data);
+        set_mtime(&m_cold, cold);
+        set_mtime(&store.blob_path(&sha_cold), cold);
+
+        // 2. Hot manifest referencing an old blob -> must stay raw.
+        let hot_data: Vec<u8> = (0..65536).map(|i| (((i / 19) + 3) & 0xff) as u8).collect();
+        let (_, sha_hot) = put_bytes_unit(&store, &"2".repeat(64), &"a".repeat(64), "libhot.rlib", &hot_data);
+        set_mtime(&store.blob_path(&sha_hot), cold);
+
+        // 3. Cold tiny blob (< 4 KiB) -> must stay raw.
+        let tiny_data = vec![b'z'; 2048];
+        let (m_tiny, sha_tiny) = put_bytes_unit(&store, &"3".repeat(64), &"a".repeat(64), "libtiny.rlib", &tiny_data);
+        set_mtime(&m_tiny, cold);
+        set_mtime(&store.blob_path(&sha_tiny), cold);
+
+        // 4. Cold incompressible blob (high entropy) -> must stay raw.
+        let rand_data = incompressible_bytes(32768, 0x1234_5678_9abc_def0);
+        let (m_rand, sha_rand) = put_bytes_unit(&store, &"4".repeat(64), &"a".repeat(64), "librand.rlib", &rand_data);
+        set_mtime(&m_rand, cold);
+        set_mtime(&store.blob_path(&sha_rand), cold);
+
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.blobs_compressed, 1);
+        assert!(r.bytes_compressed_saved > 50_000, "saved={}", r.bytes_compressed_saved);
+        assert_eq!(r.units_removed, 0);
+        assert_eq!(r.units_kept, 4);
+
+        let zst_path = store.compressed_blob_path(&sha_cold);
+        assert!(!store.blob_path(&sha_cold).exists(), "raw blob must be removed after compression");
+        assert!(zst_path.is_file(), "compressed .zst blob must exist");
+        let zst_len = fs::metadata(&zst_path).unwrap().len();
+        assert!(zst_len < 16_384, "compressed size unexpectedly large: {zst_len}");
+
+        assert!(store.blob_path(&sha_hot).is_file() && !store.compressed_blob_path(&sha_hot).exists());
+        assert!(store.blob_path(&sha_tiny).is_file() && !store.compressed_blob_path(&sha_tiny).exists());
+        assert!(store.blob_path(&sha_rand).is_file() && !store.compressed_blob_path(&sha_rand).exists());
+
+        // `store status` accurately counts compressed blobs and bytes.
+        let st = store.status();
+        assert_eq!(st.compressed_blobs, 1);
+        assert_eq!(st.compressed_blob_bytes, zst_len);
+        assert_eq!(st.blobs, 4);
+        assert_eq!(st.bytes(), r.bytes_left);
+
+        // `store verify` validates both raw and `.zst` blobs cleanly.
+        let audit = store.verify(true);
+        assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+        assert_eq!(audit.blobs_ok, 4);
+        assert_eq!(audit.blobs_bad, 0);
+        assert_eq!(audit.units_ok, 4);
+        assert_eq!(audit.units_bad, 0);
+
+        // `has_blob`, `blob_size`, `read_blob`, and `read_verified_compressed_blob` work seamlessly.
+        assert!(store.has_blob(&sha_cold, Some(cold_data.len() as u64)));
+        assert_eq!(store.blob_size(&sha_cold), Some(cold_data.len() as u64));
+        assert_eq!(store.read_blob(&sha_cold).unwrap(), cold_data);
+        let zst_bytes = store
+            .read_verified_compressed_blob(&sha_cold, crate::s3::MAX_BLOB_DECOMPRESSED, crate::s3::MAX_BLOB_COMPRESSED)
+            .unwrap()
+            .expect("compressed blob should be returned without re-compressing");
+        assert_eq!(zst_bytes, fs::read(&zst_path).unwrap());
+        assert!(
+            store
+                .read_verified_compressed_blob(&sha_hot, crate::s3::MAX_BLOB_DECOMPRESSED, crate::s3::MAX_BLOB_COMPRESSED)
+                .unwrap()
+                .is_none(),
+            "raw blobs should return None from read_verified_compressed_blob"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_skips_hardlinked_and_cow_shared_cold_blobs_until_unshared() {
+        let dir = test_dir("cold-zstd-shared");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+
+        // Part A: hardlinked blob (`nlink == 2`) must never be compressed while linked.
+        let hl_data: Vec<u8> = (0..65536).map(|i| ((i / 13) & 0xff) as u8).collect();
+        let (m_hl, sha_hl) = put_bytes_unit(&store, &"5".repeat(64), &"a".repeat(64), "libhl.rlib", &hl_data);
+        let raw_hl = store.blob_path(&sha_hl);
+        let wt_link = dir.join("wt-libhl.rlib");
+        fs::hard_link(&raw_hl, &wt_link).unwrap();
+        assert_eq!(fs::symlink_metadata(&raw_hl).unwrap().nlink(), 2);
+        set_mtime(&m_hl, cold);
+        set_mtime(&raw_hl, cold);
+
+        let r1 = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r1.blobs_compressed, 0, "hardlinked blob (nlink > 1) must not be compressed");
+        assert!(raw_hl.is_file() && !store.compressed_blob_path(&sha_hl).exists());
+        assert_eq!(fs::symlink_metadata(&raw_hl).unwrap().nlink(), 2);
+
+        // Removing the worktree hardlink drops `nlink` to 1 -> next GC compresses it.
+        fs::remove_file(&wt_link).unwrap();
+        assert_eq!(fs::symlink_metadata(&raw_hl).unwrap().nlink(), 1);
+        let r2 = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r2.blobs_compressed, 1);
+        assert!(!raw_hl.exists() && store.compressed_blob_path(&sha_hl).is_file());
+
+        // Part B: on CoW filesystems (APFS / btrfs / XFS), an actively cloned blob
+        // (`private_size == Some(0)`) must not be compressed until the clone is removed.
+        let cow_data: Vec<u8> = (0..65536).map(|i| (((i / 11) + 7) & 0xff) as u8).collect();
+        let wt_cow = dir.join("wt-libcow.rlib");
+        fs::write(&wt_cow, &cow_data).unwrap();
+        let sha_cow = hash::hex_of(&cow_data);
+        let method = store.ingest_file(&wt_cow, &sha_cow).unwrap();
+        let m_cow = Manifest {
+            crate_name: "cow".into(),
+            created: now_secs(),
+            compile_ms: 10,
+            final_link: false,
+            inputs: vec![],
+            env: vec![],
+            outputs: vec![Output { rel: "libcow.rlib".into(), sha: sha_cow.clone(), size: cow_data.len() as u64, exec: false }],
+            depinfo: None,
+            stderr: store.ingest_replay(b"").unwrap(),
+            stdout: String::new(),
+        };
+        store.write_manifest(&"6".repeat(64), &"a".repeat(64), &m_cow).unwrap();
+        let raw_cow = store.blob_path(&sha_cow);
+        set_mtime(&store.unit_manifest_path(&"6".repeat(64), &"a".repeat(64)), cold);
+        set_mtime(&raw_cow, cold);
+
+        if method == Method::Clone && private_size(&raw_cow) == Some(0) {
+            let r3 = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+            assert_eq!(r3.blobs_compressed, 0, "CoW-cloned blob must stay raw while shared");
+            assert!(raw_cow.is_file() && !store.compressed_blob_path(&sha_cow).exists());
+
+            fs::remove_file(&wt_cow).unwrap();
+            // The blocks stay shared until the last descriptor on the removed
+            // clone is closed: a child forked while it was open has one until
+            // its `exec`.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while private_size(&raw_cow) == Some(0) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let r4 = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+            assert_eq!(r4.blobs_compressed, 1, "unshared blob should compress once CoW clone is gone");
+            assert!(!raw_cow.exists() && store.compressed_blob_path(&sha_cow).is_file());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_zst_hit_promotes_to_raw_and_handles_gc_lock_contention() {
+        let dir = test_dir("cold-zstd-promote");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+        let data: Vec<u8> = (0..65536).map(|i| ((i / 23) & 0xff) as u8).collect();
+        let (manifest, sha) = put_bytes_unit(&store, &"7".repeat(64), &"a".repeat(64), "libpromo.rlib", &data);
+        set_mtime(&manifest, cold);
+        set_mtime(&store.blob_path(&sha), cold);
+
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.blobs_compressed, 1);
+        assert!(!store.blob_path(&sha).exists());
+        assert!(store.compressed_blob_path(&sha).is_file());
+
+        let out = Output { rel: "libpromo.rlib".into(), sha: sha.clone(), size: data.len() as u64, exec: false };
+
+        // 1. While an exclusive `gc.lock` is held, cache hits still succeed via
+        //    direct streaming decompression without mutating `v2/blobs/`.
+        let gc_lock = store.lock(true, true).unwrap().unwrap();
+        let dest_busy = dir.join("busy/libpromo.rlib");
+        let (_, method_busy, _) = store
+            .stage_output_with_policy(&out, dest_busy.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap()
+            .publish_with_metadata()
+            .unwrap();
+        assert_eq!(method_busy, Method::Copy);
+        assert_eq!(fs::read(&dest_busy).unwrap(), data);
+        assert!(!store.blob_path(&sha).exists(), "must not publish raw blob while gc holds exclusive lock");
+        assert!(store.compressed_blob_path(&sha).is_file());
+        drop(gc_lock);
+
+        // 2. Normal cache hit promotes `<sha>.zst` back to raw `<sha>` and removes `.zst`.
+        let dest1 = dir.join("wt1/libpromo.rlib");
+        store
+            .stage_output_with_policy(&out, dest1.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap()
+            .publish_with_metadata()
+            .unwrap();
+        assert_eq!(fs::read(&dest1).unwrap(), data);
+        assert!(store.blob_path(&sha).is_file(), "cold hit must promote blob back to raw");
+        assert!(!store.compressed_blob_path(&sha).exists(), "compressed .zst must be removed after promotion");
+
+        // 3. A subsequent hit immediately uses the promoted raw blob cleanly.
+        let dest2 = dir.join("wt2/libpromo.rlib");
+        store
+            .stage_output_with_policy(&out, dest2.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .unwrap()
+            .publish_with_metadata()
+            .unwrap();
+        assert_eq!(fs::read(&dest2).unwrap(), data);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_and_read_quarantine_corrupt_zst_and_reject_zip_bomb() {
+        let dir = test_dir("cold-zstd-corrupt");
+        let mut store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+        let data: Vec<u8> = (0..65536).map(|i| ((i / 7) & 0xff) as u8).collect();
+        let (manifest, sha) = put_bytes_unit(&store, &"8".repeat(64), &"a".repeat(64), "libbad.rlib", &data);
+        set_mtime(&manifest, cold);
+        set_mtime(&store.blob_path(&sha), cold);
+
+        assert_eq!(store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap().blobs_compressed, 1);
+        let zst = store.compressed_blob_path(&sha);
+        assert!(zst.is_file());
+
+        // Case A: Corrupt the `.zst` frame -> `verify --dry-run` flags both blob & unit.
+        let orig_zst = fs::read(&zst).unwrap();
+        let mut tampered = orig_zst.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xff;
+        fs::write(&zst, &tampered).unwrap();
+
+        let dry = store.verify(true);
+        assert_eq!(dry.blobs_bad, 1);
+        assert_eq!(dry.units_bad, 1);
+        assert!(zst.is_file(), "dry-run must not move files");
+
+        // `FORGE_STORE_VERIFY=1` (`verify_reads = true`) quarantines corrupt `.zst` on read.
+        store.verify_reads = true;
+        let out = Output { rel: "libbad.rlib".into(), sha: sha.clone(), size: data.len() as u64, exec: false };
+        let err = store
+            .stage_output_with_policy(&out, dir.join("out/libbad.rlib"), &mut Vec::new(), RestorePolicy::NoHardlink, None)
+            .err()
+            .expect("corrupt .zst must fail restore");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!zst.exists(), "verify_reads must quarantine corrupt .zst");
+
+        // Case B: Zip bomb (2 MiB of zeros compressed to < 200 bytes) planted under a small expected output.
+        let bomb_sha = hash::hex_of(b"tiny");
+        let bomb_zst = store.compressed_blob_path(&bomb_sha);
+        fs::create_dir_all(bomb_zst.parent().unwrap()).unwrap();
+        let bomb = crate::s3::compress_zstd(&vec![0u8; 2 << 20]).unwrap();
+        fs::write(&bomb_zst, &bomb).unwrap();
+        let bomb_out = Output { rel: "tiny.rlib".into(), sha: bomb_sha.clone(), size: 4, exec: false };
+        let err = store
+            .stage_output_with_policy(&bomb_out, dir.join("out/tiny.rlib"), &mut Vec::new(), RestorePolicy::NoHardlink, None)
+            .err()
+            .expect("zip bomb must be rejected by size cap");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!bomb_zst.exists(), "verify_reads must quarantine zip bomb .zst");
+
+        // Case C: Unexpected `.zst` names (`double .zst`, wrong shard) are quarantined by `verify`.
+        let bad_name = store.root.join("blobs/88").join(format!("{sha}.zst.zst"));
+        fs::create_dir_all(bad_name.parent().unwrap()).unwrap();
+        fs::write(&bad_name, &orig_zst).unwrap();
+        let live = store.verify(false);
+        assert!(!bad_name.exists(), "malformed .zst name must be quarantined");
+        assert!(live.quarantined >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_compresses_before_max_size_eviction_and_evicts_zst_when_over_budget() {
+        let dir = test_dir("cold-zstd-budget");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+
+        // 4 cold units, each with a 128 KiB highly compressible blob (~512 KiB raw total, ~1 KiB each compressed).
+        let mut shas = Vec::new();
+        for i in 0..4u8 {
+            let mut data = vec![i.wrapping_add(1); 128 * 1024];
+            data[0] = i;
+            let k1 = format!("{:064x}", i as u64 + 10);
+            let k2 = "a".repeat(64);
+            let (m, sha) = put_bytes_unit(&store, &k1, &k2, &format!("libu{i}.rlib"), &data);
+            let age = COLD_BLOB_AGE + Duration::from_secs(60 * (10 - u64::from(i)));
+            set_mtime(&m, now - age);
+            set_mtime(&store.blob_path(&sha), now - age);
+            shas.push(sha);
+        }
+
+        // 1. `auto_gc` with max = 380 KiB (target = 342 KiB): compressing just the
+        //    2 oldest cold blobs drops total below 342 KiB without evicting ANY unit
+        //    and leaves the 2 newer cold blobs raw!
+        assert_eq!(store.auto_gc(380 * 1024).unwrap(), AutoGc::Collected);
+        let st_after_auto = store.status();
+        assert_eq!(st_after_auto.units, 4, "compression must avoid evicting live units");
+        assert!(st_after_auto.bytes() <= auto_gc_target(380 * 1024));
+        assert!(st_after_auto.compressed_blobs >= 2 && st_after_auto.compressed_blobs < 4);
+        assert!(store.compressed_blob_path(&shas[0]).is_file(), "oldest cold blob compressed first");
+
+        // 2. Manual `gc --max-size 32000` compresses the remaining cold blobs and keeps all 4 units!
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(32_000), all: false }).unwrap();
+        assert_eq!(r.units_removed, 0);
+        assert_eq!(r.units_kept, 4);
+        assert!(r.bytes_left <= 32_000);
+        for sha in &shas {
+            assert!(store.compressed_blob_path(sha).is_file());
+        }
+
+        // 3. Tight `max_bytes` below compressed total evicts compressed units + their `.zst` blobs.
+        let r2 = store.gc(&GcOpts { older_than: None, max_bytes: Some(500), all: false }).unwrap();
+        assert!(r2.units_removed >= 1);
+        assert!(r2.blobs_removed >= 1);
+        assert!(r2.bytes_left <= 500);
+        assert!(store.verify(true).problems.is_empty());
+
+        // 4. `gc --all` removes remaining `.zst` blobs cleanly.
+        let r3 = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert_eq!(r3.units_kept, 0);
+        assert_eq!(store.status().blobs, 0);
+        assert_eq!(store.status().compressed_blobs, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_size_reads_zstd_frame_header_and_falls_back_when_unknown() {
+        let dir = test_dir("cold-zstd-blob-size");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+
+        // 1. Cold blob compressed by `gc` embeds pledged content size in the zstd frame header.
+        let data: Vec<u8> = (0..98_304).map(|i| ((i / 19) & 0xff) as u8).collect();
+        let (manifest, sha) = put_bytes_unit(&store, &"9".repeat(64), &"a".repeat(64), "libsize.rlib", &data);
+        set_mtime(&manifest, cold);
+        set_mtime(&store.blob_path(&sha), cold);
+
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+        assert_eq!(r.blobs_compressed, 1);
+        let zst = store.compressed_blob_path(&sha);
+        assert!(!store.blob_path(&sha).exists());
+        assert!(zst.is_file());
+        assert_eq!(store.blob_size(&sha), Some(data.len() as u64));
+
+        // 2. Corrupting the tail well past the 18-byte frame header leaves the O(1) header
+        //    size lookup intact, proving `blob_size()` does not decompress the payload.
+        let orig_zst = fs::read(&zst).unwrap();
+        assert!(orig_zst.len() > 32);
+        let mut tail_corrupt = orig_zst.clone();
+        let last = tail_corrupt.len() - 1;
+        tail_corrupt[last] ^= 0xff;
+        tail_corrupt[last - 1] ^= 0xff;
+        fs::write(&zst, &tail_corrupt).unwrap();
+        assert_eq!(store.blob_size(&sha), Some(data.len() as u64));
+        assert_eq!(store.read_blob(&sha).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::write(&zst, &orig_zst).unwrap();
+
+        // 3. A `.zst` frame written without pledged content size falls back cleanly to
+        //    streaming decompression and still returns the exact uncompressed length.
+        let fallback_data: Vec<u8> = (0..16_384).map(|i| ((i / 5) & 0xff) as u8).collect();
+        let fallback_sha = hash::hex_of(&fallback_data);
+        let fallback_zst = store.compressed_blob_path(&fallback_sha);
+        fs::create_dir_all(fallback_zst.parent().unwrap()).unwrap();
+        let mut encoded = Vec::new();
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut encoded, LOCAL_ZSTD_LEVEL).unwrap();
+            enc.write_all(&fallback_data).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(zstd::zstd_safe::get_frame_content_size(&encoded[..encoded.len().min(18)]).unwrap(), None);
+        fs::write(&fallback_zst, &encoded).unwrap();
+        assert_eq!(store.blob_size(&fallback_sha), Some(fallback_data.len() as u64));
+
+        // 4. Garbage header bytes return `None`.
+        let bad_sha = hash::hex_of(b"corrupt-header");
+        let bad_zst = store.compressed_blob_path(&bad_sha);
+        fs::create_dir_all(bad_zst.parent().unwrap()).unwrap();
+        fs::write(&bad_zst, b"not-a-zstd-frame-header-bytes").unwrap();
+        assert_eq!(store.blob_size(&bad_sha), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_compression_and_concurrent_restore_race_zero_not_found() {
+        #[cfg(unix)]
+        const NAME: &str = "store::tests::gc_compression_and_concurrent_restore_race_zero_not_found";
+        let run_stress = |tag: &str| {
+            let dir = test_dir(tag);
+            let root = dir.join("store");
+            let store = Store::open(&root).unwrap();
+            let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+
+            let mut items = Vec::new();
+            for idx in 0..4u8 {
+                let data: Vec<u8> = (0..65_536)
+                    .map(|i| (((i / 17) + usize::from(idx) * 3) & 0xff) as u8)
+                    .collect();
+                let k1 = format!("{:064x}", 0x200 + u64::from(idx));
+                let k2 = "1".repeat(64);
+                let name = format!("librace{idx}.rlib");
+                let (manifest, sha) = put_bytes_unit(&store, &k1, &k2, &name, &data);
+                set_mtime(&manifest, cold);
+                set_mtime(&store.blob_path(&sha), cold);
+                let out = Output {
+                    rel: name,
+                    sha: sha.clone(),
+                    size: data.len() as u64,
+                    exec: false,
+                };
+                items.push((manifest, sha, out, data));
+            }
+
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let compressions = std::sync::Arc::new(AtomicU64::new(0));
+            let gc_handle = {
+                let root = root.clone();
+                let targets: Vec<(PathBuf, PathBuf)> = items
+                    .iter()
+                    .map(|(m, sha, _, _)| (m.clone(), store.blob_path(sha)))
+                    .collect();
+                let stop = stop.clone();
+                let compressions = compressions.clone();
+                std::thread::spawn(move || {
+                    let store = Store::new(&root);
+                    let opts = GcOpts { older_than: None, max_bytes: None, all: false };
+                    let age_manifest = |p: &Path| {
+                        #[cfg(unix)]
+                        let opened = fs::File::open(p);
+                        #[cfg(not(unix))]
+                        let opened = fs::File::options().write(true).open(p);
+                        if let Ok(f) = opened {
+                            let _ = f.set_modified(cold);
+                        }
+                    };
+                    let age_raw = |p: &Path| {
+                        // Only backdate an unshared raw blob (`nlink == 1`) under its
+                        // per-blob lock so we simulate 24h passing without mutating
+                        // `mtime` on an actively hardlinked inode mid-verification.
+                        #[cfg(unix)]
+                        if let Ok(f) = fs::File::open(p)
+                            && f.try_lock().is_ok()
+                            && f.metadata().is_ok_and(|md| md.nlink() == 1)
+                        {
+                            let _ = f.set_modified(cold);
+                            let _ = f.unlock();
+                        }
+                        #[cfg(not(unix))]
+                        if let Ok(f) = fs::File::options().write(true).open(p) {
+                            let _ = f.set_modified(cold);
+                        }
+                    };
+                    while !stop.load(Ordering::Acquire) {
+                        for (manifest, raw) in &targets {
+                            age_manifest(manifest);
+                            age_raw(raw);
+                        }
+                        let r = store.gc(&opts).unwrap();
+                        if r.blobs_compressed > 0 {
+                            compressions.fetch_add(r.blobs_compressed, Ordering::Relaxed);
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            };
+
+            // Restores run until GC has compressed blobs under them, not for a
+            // fixed count, which a starved GC thread can outlast.
+            const MIN_RACE_COMPRESSIONS: u64 = 4;
+            let iters = 300usize;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let racing = move |i: usize, compressions: &AtomicU64| {
+                let n = compressions.load(Ordering::Relaxed);
+                assert!(Instant::now() < deadline, "GC compressed {n} blobs in 60s of racing restores");
+                i < iters || n < MIN_RACE_COMPRESSIONS
+            };
+            // A hardlink restore of an unshared blob refreshes its mtime and
+            // links it, so GC rightly skips that blob if the restore lands
+            // between GC's scan and its commit. On a fast filesystem reader1
+            // touches every blob within one GC pass, so restore the last blob
+            // by copy only: GC then always has a blob it can compress.
+            let copy_only = items.len() - 1;
+            let reader1 = {
+                let root = root.clone();
+                let dir = dir.clone();
+                let compressions = compressions.clone();
+                let items: Vec<(Output, Vec<u8>, RestorePolicy)> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (_, _, out, data))| {
+                        let policy = if idx == copy_only {
+                            RestorePolicy::NoHardlink
+                        } else {
+                            RestorePolicy::AllowSharedHardlink
+                        };
+                        (out.clone(), data.clone(), policy)
+                    })
+                    .collect();
+                std::thread::spawn(move || {
+                    let store = Store::new(&root);
+                    let mut scratch = Vec::new();
+                    for i in (0..).take_while(|&i| racing(i, &compressions)) {
+                        let (out, data, policy) = &items[i % items.len()];
+                        let dest = dir.join(format!("r1-{i}/{}", out.rel));
+                        let staged = store
+                            .stage_output_with_policy(
+                                out,
+                                dest.clone(),
+                                &mut scratch,
+                                *policy,
+                                None,
+                            )
+                            .unwrap_or_else(|e| panic!("reader1 iter {i} failed: {e} (kind={:?})", e.kind()));
+                        staged.publish_with_metadata().unwrap();
+                        assert_eq!(fs::read(&dest).unwrap(), *data);
+                        // Unshare immediately so GC can compress the blob again on subsequent rounds.
+                        let _ = fs::remove_file(&dest);
+                    }
+                })
+            };
+            let reader2 = {
+                let root = root.clone();
+                let dir = dir.clone();
+                let compressions = compressions.clone();
+                let items: Vec<(String, Output, Vec<u8>)> = items
+                    .iter()
+                    .map(|(_, sha, out, data)| (sha.clone(), out.clone(), data.clone()))
+                    .collect();
+                std::thread::spawn(move || {
+                    let store = Store::new(&root);
+                    let mut scratch = Vec::new();
+                    for i in (0..).take_while(|&i| racing(i, &compressions)) {
+                        let (sha, out, data) = &items[i % items.len()];
+                        let dest = dir.join(format!("r2-{i}/{}", out.rel));
+                        let staged = store
+                            .stage_output_with_policy(
+                                out,
+                                dest.clone(),
+                                &mut scratch,
+                                RestorePolicy::NoHardlink,
+                                None,
+                            )
+                            .unwrap_or_else(|e| panic!("reader2 iter {i} failed: {e} (kind={:?})", e.kind()));
+                        staged.publish_with_metadata().unwrap();
+                        assert_eq!(fs::read(&dest).unwrap(), *data);
+                        let _ = fs::remove_file(&dest);
+
+                        let read_back = store
+                            .read_blob(sha)
+                            .unwrap_or_else(|e| panic!("read_blob iter {i} failed: {e} (kind={:?})", e.kind()));
+                        assert_eq!(read_back, *data);
+                        assert_eq!(store.blob_size(sha), Some(data.len() as u64));
+                    }
+                })
+            };
+
+            reader1.join().unwrap();
+            reader2.join().unwrap();
+            stop.store(true, Ordering::Release);
+            gc_handle.join().unwrap();
+
+            for (manifest, _, _, _) in &items {
+                assert!(manifest.is_file(), "valid unit manifest must remain intact");
+            }
+            assert!(
+                compressions.load(Ordering::Relaxed) >= MIN_RACE_COMPRESSIONS,
+                "expected GC to compress cold blobs during race stress"
+            );
+            let audit = store.verify(true);
+            assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+            let _ = fs::remove_dir_all(&dir);
+        };
+
+        // Run under the current process's link mode (default `auto`, or `hardlink` when re-exec'd).
+        run_stress("cold-zstd-race");
+
+        #[cfg(unix)]
+        if std::env::var("FORGE_STORE_LINK_MODE").ok().as_deref() != Some("hardlink") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env("FORGE_STORE_LINK_MODE", "hardlink")
+                .env_remove("FORGE_STORE_NO_CLONE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn gc_compression_does_not_hold_exclusive_lock_during_zstd_work() {
+        let dir = test_dir("cold-zstd-lockfree");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+
+        // 10 cold compressible 4 MiB blobs (40 MiB total) with structured,
+        // non-trivial patterns so zstd compression takes noticeable CPU time
+        // while still saving > 50%.
+        let blob_len = 4 * 1024 * 1024usize;
+        for idx in 0..10u8 {
+            let mut data = Vec::with_capacity(blob_len);
+            let mut s: u64 = 0x9e37_79b9_7f4a_7c15 ^ u64::from(idx).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            // Build a 16 KiB pseudo-random block repeated with small per-block perturbations
+            // so zstd does non-trivial match finding while still achieving > 50% compression.
+            let mut base = Vec::with_capacity(16 * 1024);
+            while base.len() < 16 * 1024 {
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mixed = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                base.extend_from_slice(&mixed.to_le_bytes());
+            }
+            for chunk_idx in 0..(blob_len / base.len()) {
+                let start = data.len();
+                data.extend_from_slice(&base);
+                // Slightly perturb a few bytes per 16 KiB chunk so it isn't trivial RLE.
+                data[start] ^= (chunk_idx & 0xff) as u8;
+                data[start + 123] ^= ((chunk_idx >> 4) & 0xff) as u8;
+                data[start + 4096] ^= idx;
+            }
+            let k1 = format!("{:064x}", 0x100 + u64::from(idx));
+            let k2 = "c".repeat(64);
+            let (m, sha) = put_bytes_unit(&store, &k1, &k2, &format!("libbig{idx}.rlib"), &data);
+            set_mtime(&m, cold);
+            set_mtime(&store.blob_path(&sha), cold);
+        }
+
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let gc_handle = {
+            let root = root.clone();
+            let started = started.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let store = Store::new(&root);
+                started.store(true, Ordering::Release);
+                let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
+                done.store(true, Ordering::Release);
+                r
+            })
+        };
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // A temporary file while this lock is held: the collection is
+        // compressing a blob, and does not have the exclusive lock.
+        let tmp = root.join("v2/tmp");
+        let mut during_compression = 0u64;
+        while !done.load(Ordering::Acquire) {
+            if let Some(lock) = store.write_lock().unwrap() {
+                if fs::read_dir(&tmp).is_ok_and(|mut entries| entries.next().is_some()) {
+                    during_compression += 1;
+                }
+                drop(lock);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let report = gc_handle.join().unwrap();
+
+        assert!(
+            report.blobs_compressed >= 1,
+            "expected multi-MB cold blobs to compress, got {:?}",
+            report
+        );
+        // Once is enough: on a busy machine this thread gets few turns while
+        // the collection runs.
+        assert!(during_compression >= 1, "expected write_lock() to succeed during multi-MB zstd compression");
+        assert!(
+            fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none(),
+            "no stray temp files may remain in v2/tmp"
+        );
+        let audit = store.verify(true);
+        assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_or_compressed_fallback_handles_win_delete_pending_and_preserves_permission_denied() {
+        let not_found = || io::Error::new(io::ErrorKind::NotFound, "missing");
+        let perm_denied = || io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let invalid_data = || io::Error::new(io::ErrorKind::InvalidData, "corrupt");
+
+        assert!(is_missing_or_delete_pending(&not_found(), false));
+        assert!(is_missing_or_delete_pending(&not_found(), true));
+        assert!(!is_missing_or_delete_pending(&perm_denied(), false));
+        assert!(is_missing_or_delete_pending(&perm_denied(), true));
+        assert!(!is_missing_or_delete_pending(&invalid_data(), false));
+        assert!(!is_missing_or_delete_pending(&invalid_data(), true));
+        assert_eq!(is_missing_or_win_delete_pending(&perm_denied()), cfg!(windows));
+
+        // Windows mode: raw `PermissionDenied` (NTFS delete-pending) falls through to `.zst`
+        // immediately on attempt 0 without retrying.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let res = retry_raw_or_compressed(
+            || {
+                raw_calls += 1;
+                Err(perm_denied())
+            },
+            || {
+                zst_calls += 1;
+                Ok("from-zst")
+            },
+            true,
+        );
+        assert_eq!(res.unwrap(), "from-zst");
+        assert_eq!((raw_calls, zst_calls), (1, 1));
+
+        // Windows mode: raw `NotFound` then `.zst` `PermissionDenied` (delete-pending during
+        // promotion) retries and succeeds when raw becomes readable.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let res = retry_raw_or_compressed(
+            || {
+                raw_calls += 1;
+                if raw_calls == 1 { Err(not_found()) } else { Ok("from-raw") }
+            },
+            || {
+                zst_calls += 1;
+                Err(perm_denied())
+            },
+            true,
+        );
+        assert_eq!(res.unwrap(), "from-raw");
+        assert_eq!((raw_calls, zst_calls), (2, 1));
+
+        // Windows mode soundness: genuine `PermissionDenied` on raw with missing `.zst`
+        // MUST preserve `PermissionDenied` (never overwritten by `NotFound`).
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let err = retry_raw_or_compressed::<()>(
+            || {
+                raw_calls += 1;
+                Err(perm_denied())
+            },
+            || {
+                zst_calls += 1;
+                Err(not_found())
+            },
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((raw_calls, zst_calls), (BLOB_TRANSITION_ATTEMPTS, BLOB_TRANSITION_ATTEMPTS));
+
+        // Windows mode soundness: missing raw with genuine `PermissionDenied` on `.zst`
+        // MUST preserve `PermissionDenied`.
+        let err = retry_raw_or_compressed::<()>(|| Err(not_found()), || Err(perm_denied()), true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Windows mode soundness: non-retryable corruption on `.zst` fails immediately.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let err = retry_raw_or_compressed::<()>(
+            || {
+                raw_calls += 1;
+                Err(perm_denied())
+            },
+            || {
+                zst_calls += 1;
+                Err(invalid_data())
+            },
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!((raw_calls, zst_calls), (1, 1));
+
+        // Windows mode: transient delete-pending on raw that completes deletion into `NotFound`
+        // on subsequent retries surfaces `NotFound`.
+        let mut raw_calls = 0usize;
+        let err = retry_raw_or_compressed::<()>(
+            || {
+                raw_calls += 1;
+                if raw_calls == 1 { Err(perm_denied()) } else { Err(not_found()) }
+            },
+            || Err(not_found()),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Unix mode: genuine `PermissionDenied` on raw fails immediately without falling
+        // through to `.zst` or retrying.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let err = retry_raw_or_compressed(
+            || {
+                raw_calls += 1;
+                Err(perm_denied())
+            },
+            || {
+                zst_calls += 1;
+                Ok("should-not-fallback-on-unix")
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((raw_calls, zst_calls), (1, 0));
+
+        // Unix mode: `NotFound` on raw and `PermissionDenied` on `.zst` fails immediately.
+        let (mut raw_calls, mut zst_calls) = (0usize, 0usize);
+        let err = retry_raw_or_compressed::<()>(
+            || {
+                raw_calls += 1;
+                Err(not_found())
+            },
+            || {
+                zst_calls += 1;
+                Err(perm_denied())
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((raw_calls, zst_calls), (1, 1));
+
+        // Unix end-to-end check: unreadable raw blob surfaces `PermissionDenied` immediately.
+        #[cfg(unix)]
+        if !running_as_root() {
+            let dir = test_dir("blob-perm-denied-unix");
+            let store = Store::open(&dir.join("store")).unwrap();
+            let sha = store.ingest_bytes(b"permission-check-payload").unwrap();
+            let raw = store.blob_path(&sha);
+            fs::set_permissions(&raw, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = store.read_blob(&sha).unwrap_err();
+            fs::set_permissions(&raw, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

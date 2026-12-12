@@ -110,6 +110,9 @@ pub struct Summaries {
 /// `_Unwind_Resume`) is not looked at: drop glue that calls itself for a
 /// boxed field invokes itself, to free the box if the inner drop unwinds.
 pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn Fn(FuncId) -> bool) -> bool {
+    if decls.func(me).linkage == Linkage::Weak {
+        return false;
+    }
     let quiet = |callee: FuncId| callee == me || decls.func(callee).nounwind || known(callee);
     let Some(entry) = f.entry_block() else { return true };
     let mut seen = vec![false; f.blocks.len()];
@@ -214,7 +217,11 @@ pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, l
         return vec![false; n];
     }
     let mut nu: Vec<bool> = (0..n)
-        .map(|i| bodies.get(i).is_some_and(|b| b.is_some()) && (!locals_only || decls.funcs[i].linkage == Linkage::Local))
+        .map(|i| {
+            bodies.get(i).is_some_and(|b| b.is_some())
+                && decls.funcs[i].linkage != Linkage::Weak
+                && (!locals_only || decls.funcs[i].linkage == Linkage::Local)
+        })
         .collect();
     let check_ids: Vec<usize> = (0..n)
         .filter(|&i| nu[i] && !proven.get(i).copied().unwrap_or(false))
@@ -437,6 +444,17 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
         // not mark their inputs `nocapture`.
         return Some(Summary { no_write: true, ret_fresh: false, nocapture: 0, readonly: 0, null_tested: 0 });
     }
+    if let Some((spec, _)) = forge_ir::x86_intrinsic::lookup_x86_intrinsic(&d.name)
+        && matches!(
+            spec.kind,
+            forge_ir::x86_intrinsic::X86IntrinsicKind::AvxBroadcastMem
+                | forge_ir::x86_intrinsic::X86IntrinsicKind::AvxMaskLoad
+                | forge_ir::x86_intrinsic::X86IntrinsicKind::EvexMaskLoad
+        )
+    {
+        let ptrs = all & 0b1;
+        return Some(Summary { no_write: true, ret_fresh: false, nocapture: ptrs, readonly: ptrs, null_tested: 0 });
+    }
     let n = d.name.as_str();
     if matches!(n, "memcmp" | "bcmp") {
         let ptrs = all & 0b11;
@@ -529,11 +547,14 @@ pub fn summary_of(cx: &crate::PassCtx, callee: FuncId) -> Option<Summary> {
 
 /// Whether instruction `d` may write memory the function's caller-visible
 /// facts are about, or synchronize with another thread: `writes_memory`
-/// minus calls of `no_write` functions.
+/// minus calls of `no_write` functions and lifetime markers. Its callers
+/// carry known values over what does not clobber: past a marker the slot
+/// holds no defined value, so the one carried over refines it.
 #[inline]
 pub fn inst_clobbers(cx: &crate::PassCtx, d: &InstData) -> bool {
     match *d {
         InstData::Call { callee, .. } => !summary_of(cx, callee).is_some_and(|s| s.no_write),
+        InstData::Lifetime { .. } => false,
         _ => d.writes_memory(),
     }
 }
@@ -589,6 +610,9 @@ struct FnAttrScratch {
     affine: Vec<u32>,
     null_safe: Vec<u32>,
     seen: Vec<bool>,
+    /// The instructions a round of [`compute_affine_and_null_safe`] goes
+    /// through, with their blocks.
+    work: Vec<(Block, Inst)>,
 }
 
 thread_local! {
@@ -601,6 +625,7 @@ fn recycle_scratch(sc: FnAttrScratch) {
         && sc.affine.capacity() <= 1 << 16
         && sc.null_safe.capacity() <= 1 << 16
         && sc.seen.capacity() <= 1 << 16
+        && sc.work.capacity() <= 1 << 16
     {
         let _ = FNATTR_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
@@ -628,6 +653,14 @@ fn meet_fnattr_mask(a: u32, b: u32) -> u32 {
 /// * `null_safe[v]` has bit `k` set iff `v` is always `param_k` itself or `0`
 ///   (`nonnull`, `iconst 0`, `select`, block params), so testing `v == 0` or
 ///   `v != 0` reveals no address bits of a non-null `param_k`.
+///
+/// The walk that sets the starting values also finds whether a branch goes
+/// back to a block already walked, and lists the instructions a round can
+/// change a mask at, in walk order; the rounds go through that list only.
+/// Any other instruction leaves both masks as they are: no rule reads it,
+/// an `iadd`/`isub` that carries no taint only ever has operands whose
+/// `affine` is 0 (it writes the 0 it has), and a branch without arguments
+/// merges nothing. A round over the list is a round over the body.
 fn compute_affine_and_null_safe(
     f: &Function,
     entry: Block,
@@ -646,10 +679,14 @@ fn compute_affine_and_null_safe(
             sc.null_safe[p.index()] = 1 << k;
         }
     }
+    sc.work.clear();
+    sc.seen.fill(false);
+    let mut has_back = false;
     for &b in &f.layout {
         if paths.is_some_and(|p| !p.live.contains(b.index())) {
             continue;
         }
+        sc.seen[b.index()] = true;
         if b != entry {
             for &pv in f.block_params(b) {
                 if sc.taint[pv.index()] != 0 {
@@ -669,11 +706,24 @@ fn compute_affine_and_null_safe(
                         sc.affine[dst] = FNATTR_MASK_UNSET;
                         sc.null_safe[dst] = FNATTR_MASK_UNSET;
                     }
+                    sc.work.push((b, i));
                 }
                 InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } => {
                     let dst = f.first_result(i).index();
                     if sc.taint[dst] != 0 {
                         sc.affine[dst] = FNATTR_MASK_UNSET;
+                        sc.work.push((b, i));
+                    }
+                }
+                InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                    let mut merges = false;
+                    for e in 0..affine_edges(f, b, i, paths) {
+                        let bc = edge(f, i, e);
+                        has_back |= sc.seen[bc.block.index()];
+                        merges |= !f.list(bc.args).is_empty();
+                    }
+                    if merges {
+                        sc.work.push((b, i));
                     }
                 }
                 _ => {}
@@ -683,100 +733,8 @@ fn compute_affine_and_null_safe(
     let mut converged = false;
     for round in 0..32 {
         let mut changed = false;
-        let mut has_back = false;
-        if round == 0 {
-            sc.seen.fill(false);
-        }
-        for &b in &f.layout {
-            if paths.is_some_and(|p| !p.live.contains(b.index())) {
-                continue;
-            }
-            if round == 0 {
-                sc.seen[b.index()] = true;
-            }
-            for &i in f.block_insts(b) {
-                match *f.inst(i) {
-                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
-                        let count = if paths.is_some_and(|p| p.no_unwind.contains(b.index())) { 1 } else { num_edges(f, i) };
-                        for e in 0..count {
-                            let bc = edge(f, i, e);
-                            if round == 0 && sc.seen[bc.block.index()] {
-                                has_back = true;
-                            }
-                            for (k, &a) in f.list(bc.args).iter().enumerate() {
-                                let av = f.resolve(a).index();
-                                let pv = f.block_params(bc.block)[k].index();
-                                let ma = meet_fnattr_mask(sc.affine[pv], sc.affine[av]);
-                                if ma != sc.affine[pv] {
-                                    sc.affine[pv] = ma;
-                                    changed = true;
-                                }
-                                let mn = meet_fnattr_mask(sc.null_safe[pv], sc.null_safe[av]);
-                                if mn != sc.null_safe[pv] {
-                                    sc.null_safe[pv] = mn;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
-                        let av = f.resolve(arg).index();
-                        let dst = f.first_result(i).index();
-                        let ma = sc.affine[av];
-                        if sc.affine[dst] != ma {
-                            sc.affine[dst] = ma;
-                            changed = true;
-                        }
-                        let mn = sc.null_safe[av];
-                        if sc.null_safe[dst] != mn {
-                            sc.null_safe[dst] = mn;
-                            changed = true;
-                        }
-                    }
-                    InstData::Select { args: [a, b_val], .. } => {
-                        let (ai, bi) = (f.resolve(a).index(), f.resolve(b_val).index());
-                        let dst = f.first_result(i).index();
-                        let ma = meet_fnattr_mask(sc.affine[ai], sc.affine[bi]);
-                        if sc.affine[dst] != ma {
-                            sc.affine[dst] = ma;
-                            changed = true;
-                        }
-                        let mn = meet_fnattr_mask(sc.null_safe[ai], sc.null_safe[bi]);
-                        if sc.null_safe[dst] != mn {
-                            sc.null_safe[dst] = mn;
-                            changed = true;
-                        }
-                    }
-                    InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
-                        let (xi, yi) = (f.resolve(x).index(), f.resolve(y).index());
-                        let (ax, ay) = (sc.affine[xi], sc.affine[yi]);
-                        if ax == FNATTR_MASK_UNSET || ay == FNATTR_MASK_UNSET {
-                            continue;
-                        }
-                        let (tx, ty) = (sc.taint[xi], sc.taint[yi]);
-                        let ma = (ax & !ty) | (ay & !tx);
-                        let dst = f.first_result(i).index();
-                        if sc.affine[dst] != ma {
-                            sc.affine[dst] = ma;
-                            changed = true;
-                        }
-                    }
-                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
-                        let (xi, yi) = (f.resolve(x).index(), f.resolve(y).index());
-                        let ax = sc.affine[xi];
-                        if ax == FNATTR_MASK_UNSET {
-                            continue;
-                        }
-                        let ma = ax & !sc.taint[yi];
-                        let dst = f.first_result(i).index();
-                        if sc.affine[dst] != ma {
-                            sc.affine[dst] = ma;
-                            changed = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        for &(b, i) in &sc.work {
+            changed |= affine_step(f, b, i, paths, &sc.taint, &mut sc.affine, &mut sc.null_safe);
         }
         if !changed || (round == 0 && !has_back) {
             converged = true;
@@ -788,6 +746,24 @@ fn compute_affine_and_null_safe(
         sc.null_safe.fill(0);
         return;
     }
+    if cfg!(debug_assertions) {
+        let mut listed = vec![false; f.insts.len()];
+        for &(_, i) in &sc.work {
+            listed[i.index()] = true;
+        }
+        for &b in &f.layout {
+            if paths.is_some_and(|p| !p.live.contains(b.index())) {
+                continue;
+            }
+            for &i in f.block_insts(b) {
+                assert!(
+                    listed[i.index()] || !affine_step(f, b, i, paths, &sc.taint, &mut sc.affine, &mut sc.null_safe),
+                    "forge-opt: an instruction left out of the affine rounds moves a mask in {}",
+                    f.name
+                );
+            }
+        }
+    }
     for m in &mut sc.affine {
         if *m == FNATTR_MASK_UNSET {
             *m = 0;
@@ -798,6 +774,104 @@ fn compute_affine_and_null_safe(
             *m = 0;
         }
     }
+}
+
+/// The edges of terminator `i` of block `b` that [`compute_affine_and_null_safe`]
+/// merges along: the normal one alone when the unwind edge cannot be taken.
+#[inline]
+fn affine_edges(f: &Function, b: Block, i: Inst, paths: Option<&EffectPaths>) -> usize {
+    if paths.is_some_and(|p| p.no_unwind.contains(b.index())) { 1 } else { num_edges(f, i) }
+}
+
+/// One instruction of a round of [`compute_affine_and_null_safe`]; returns
+/// whether a mask changed.
+#[inline]
+fn affine_step(
+    f: &Function,
+    b: Block,
+    i: Inst,
+    paths: Option<&EffectPaths>,
+    taint: &[u32],
+    affine: &mut [u32],
+    null_safe: &mut [u32],
+) -> bool {
+    let mut changed = false;
+    match *f.inst(i) {
+        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+            for e in 0..affine_edges(f, b, i, paths) {
+                let bc = edge(f, i, e);
+                for (k, &a) in f.list(bc.args).iter().enumerate() {
+                    let av = f.resolve(a).index();
+                    let pv = f.block_params(bc.block)[k].index();
+                    let ma = meet_fnattr_mask(affine[pv], affine[av]);
+                    if ma != affine[pv] {
+                        affine[pv] = ma;
+                        changed = true;
+                    }
+                    let mn = meet_fnattr_mask(null_safe[pv], null_safe[av]);
+                    if mn != null_safe[pv] {
+                        null_safe[pv] = mn;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+            let av = f.resolve(arg).index();
+            let dst = f.first_result(i).index();
+            let ma = affine[av];
+            if affine[dst] != ma {
+                affine[dst] = ma;
+                changed = true;
+            }
+            let mn = null_safe[av];
+            if null_safe[dst] != mn {
+                null_safe[dst] = mn;
+                changed = true;
+            }
+        }
+        InstData::Select { args: [a, b_val], .. } => {
+            let (ai, bi) = (f.resolve(a).index(), f.resolve(b_val).index());
+            let dst = f.first_result(i).index();
+            let ma = meet_fnattr_mask(affine[ai], affine[bi]);
+            if affine[dst] != ma {
+                affine[dst] = ma;
+                changed = true;
+            }
+            let mn = meet_fnattr_mask(null_safe[ai], null_safe[bi]);
+            if null_safe[dst] != mn {
+                null_safe[dst] = mn;
+                changed = true;
+            }
+        }
+        InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+            let (xi, yi) = (f.resolve(x).index(), f.resolve(y).index());
+            let (ax, ay) = (affine[xi], affine[yi]);
+            if ax != FNATTR_MASK_UNSET && ay != FNATTR_MASK_UNSET {
+                let (tx, ty) = (taint[xi], taint[yi]);
+                let ma = (ax & !ty) | (ay & !tx);
+                let dst = f.first_result(i).index();
+                if affine[dst] != ma {
+                    affine[dst] = ma;
+                    changed = true;
+                }
+            }
+        }
+        InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+            let (xi, yi) = (f.resolve(x).index(), f.resolve(y).index());
+            let ax = affine[xi];
+            if ax != FNATTR_MASK_UNSET {
+                let ma = ax & !taint[yi];
+                let dst = f.first_result(i).index();
+                if affine[dst] != ma {
+                    affine[dst] = ma;
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
 }
 
 /// Returns `(leaked, null_tested)`:
@@ -1024,6 +1098,9 @@ fn summarize_on_paths(
 ) -> Option<Summary> {
     let entry = f.entry_block()?;
     let d = decls.func(me);
+    if d.linkage == Linkage::Weak {
+        return None;
+    }
     let params = f.block_params(entry);
     if f.sig.variadic_from.is_some() || f.sig != d.sig || params.len() != f.sig.params.len() {
         return None;
@@ -1355,8 +1432,13 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         }
         _ => abi_only(fi),
     };
+    // Weak definitions may be replaced by a strong override at link time, so
+    // their local bodies cannot prove any summary or nounwind property.
+    let analyzable = |i: usize| {
+        bodies.get(i).is_some_and(|b| b.is_some()) && decls.funcs[i].linkage != Linkage::Weak
+    };
     let mut cur: Vec<Option<Summary>> =
-        (0..n).map(|i| if bodies.get(i).is_some_and(|b| b.is_some()) { Some(top) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();
+        (0..n).map(|i| if analyzable(i) { Some(top) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();
     // Effects in a dead cleanup should not prevent proving readonly or
     // nocapture. Infer nounwind from local bodies because a call to an
     // interposable definition might behave differently at runtime.
@@ -1364,7 +1446,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
     let quiet = |g: FuncId| decls.func(g).nounwind || local_nounwind[g.index()];
     let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let defined: Vec<usize> = (0..n).filter(|&i| bodies.get(i).is_some_and(|b| b.is_some())).collect();
+    let defined: Vec<usize> = (0..n).filter(|&i| analyzable(i)).collect();
     let nd = defined.len();
     let threads = thread_limit.min(nd / 32 + 1);
     let mut queued = BitSet::new(n);
@@ -1375,7 +1457,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
             for (_, inst) in b.layout_insts() {
                 if let InstData::Call { callee, .. } = *b.inst(inst) {
                     let g = callee.index();
-                    if g != i && bodies.get(g).is_some_and(|x| x.is_some()) && !callees[i].contains(&(g as u32)) {
+                    if g != i && analyzable(g) && !callees[i].contains(&(g as u32)) {
                         callees[i].push(g as u32);
                         callers[g].push(i as u32);
                     }
@@ -1433,7 +1515,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
                 for (_, inst) in body.layout_insts() {
                     if let InstData::Call { callee, .. } = *body.inst(inst) {
                         let g = callee.index();
-                        if g != fi && bodies.get(g).is_some_and(|x| x.is_some()) && !f_callees.contains(&(g as u32)) {
+                        if g != fi && analyzable(g) && !f_callees.contains(&(g as u32)) {
                             f_callees.push(g as u32);
                         }
                     }
@@ -2321,5 +2403,349 @@ block0:
                 assert_eq!(got.result, Ok(vec![Val::i64(99)]), "{entry} {level:?}");
             }
         }
+    }
+
+    #[test]
+    fn weak_callees_are_opaque_for_summaries_and_nounwind() {
+        let src = r#"
+unwind
+decl @cleanup(i64) import
+func @weak_hook(i64) weak {
+block0(v0: i64):
+  return
+}
+func @call_weak_write() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  v0 = stack_addr ss0
+  v1 = iconst.i64 0
+  store notrap aligned v1, v0
+  call @weak_hook(v0)
+  v2 = load.i64 notrap aligned v0
+  return v2
+}
+func @call_weak_unwind(i64) -> i64 export {
+block0(v0: i64):
+  call @weak_hook(v0)
+  invoke block1, catch block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2: cold
+  v2 = landingpad
+  call @cleanup(v2)
+  v3 = iconst.i64 2
+  return v3
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let weak_id = orig.decls.func_by_name("weak_hook").unwrap();
+        let write_id = orig.decls.func_by_name("call_weak_write").unwrap();
+        let unwind_id = orig.decls.func_by_name("call_weak_unwind").unwrap();
+
+        // Direct helpers must refuse to summarize or prove nounwind for weak bodies.
+        assert!(summarize(orig.body(weak_id).unwrap(), weak_id, &orig.decls, &|_| None).is_none());
+        assert!(!body_nounwind(orig.body(weak_id).unwrap(), weak_id, &orig.decls, &|_| false));
+
+        for threads in [1, 4] {
+            let table = solve_module_with_threads(&orig.bodies, &orig.decls, threads).unwrap();
+            assert!(table.get(weak_id).is_none(), "threads={threads}: weak callee must not have a summary");
+            assert!(!table.nounwind(weak_id), "threads={threads}: weak callee must not be inferred nounwind");
+            assert!(!table.nounwind(unwind_id), "threads={threads}: caller of weak callee must not be inferred nounwind");
+            assert!(
+                !table.get(write_id).is_some_and(|s| s.no_write),
+                "threads={threads}: caller of weak callee must not be inferred no_write"
+            );
+        }
+
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            let mut m = orig.clone();
+            crate::optimize_module(&mut m, level);
+            verify_module(&m).unwrap();
+
+            // Store before the weak call and reload after it must survive (not folded to 0).
+            let write_fn = m.body(m.decls.func_by_name("call_weak_write").unwrap()).unwrap();
+            let weak_opt_id = m.decls.func_by_name("weak_hook").unwrap();
+            let mut saw_store = false;
+            let mut saw_call = false;
+            let mut saw_load_after_call = false;
+            for (_, i) in write_fn.layout_insts() {
+                match *write_fn.inst(i) {
+                    InstData::Store { .. } if !saw_call => saw_store = true,
+                    InstData::Call { callee, .. } if callee == weak_opt_id => saw_call = true,
+                    InstData::Load { .. } if saw_call => saw_load_after_call = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_store && saw_call && saw_load_after_call, "{level:?}: store/call/reload around weak callee must be preserved:\n{m}");
+
+            // Unwind edge and cleanup landing pad around the weak call must survive.
+            let unwind_fn = m.body(m.decls.func_by_name("call_weak_unwind").unwrap()).unwrap();
+            let cleanup_opt_id = m.decls.func_by_name("cleanup").unwrap();
+            let has_invoke = unwind_fn.layout_insts().any(|(_, i)| matches!(unwind_fn.inst(i), InstData::Invoke { .. }));
+            let has_cleanup = unwind_fn.layout_insts().any(|(_, i)| matches!(*unwind_fn.inst(i), InstData::Call { callee, .. } if callee == cleanup_opt_id));
+            assert!(has_invoke && has_cleanup, "{level:?}: invoke and cleanup pad around weak callee must be preserved:\n{m}");
+        }
+    }
+
+    #[test]
+    fn avx_float_fma_and_maskmov_summaries() {
+        let m = parse_module(r#"
+decl @__forge_x86_vfmadd_ps_256(v256, v256, v256) -> v256 import
+decl @__forge_x86_minps_256(v256, v256) -> v256 import
+decl @__forge_x86_cmpps_256_17(v256, v256) -> v256 import
+decl @__forge_x86_vtestz_ps_256(v256, v256) -> i32 import
+decl @__forge_x86_broadcastss_256(i64) -> v256 import
+decl @__forge_x86_maskload_ps_256(i64, v256) -> v256 import
+decl @__forge_x86_maskstore_ps_256(i64, v256, v256) import
+
+func @caller(i64, v256) -> i32 local {
+block0(p: i64, m: v256):
+  a = call @__forge_x86_broadcastss_256(p)
+  b = call @__forge_x86_maskload_ps_256(p, m)
+  c = call @__forge_x86_vfmadd_ps_256(a, b, m)
+  d = call @__forge_x86_minps_256(c, a)
+  e = call @__forge_x86_cmpps_256_17(d, b)
+  r = call @__forge_x86_vtestz_ps_256(e, m)
+  return r
+}
+"#).unwrap();
+        verify_module(&m).unwrap();
+        let table = solve_module(&m.bodies, &m.decls).unwrap();
+        for pure_sym in [
+            "__forge_x86_vfmadd_ps_256",
+            "__forge_x86_minps_256",
+            "__forge_x86_cmpps_256_17",
+            "__forge_x86_vtestz_ps_256",
+        ] {
+            let s = table.get(m.decls.func_by_name(pure_sym).unwrap()).unwrap();
+            assert!(s.no_write, "{pure_sym} must be no_write: {s:?}");
+        }
+        for ro_sym in ["__forge_x86_broadcastss_256", "__forge_x86_maskload_ps_256"] {
+            let s = table.get(m.decls.func_by_name(ro_sym).unwrap()).unwrap();
+            assert!(s.no_write && s.arg_readonly(0) && s.arg_nocapture(0), "{ro_sym} must be no_write+readonly+nocapture: {s:?}");
+        }
+        let store_id = m.decls.func_by_name("__forge_x86_maskstore_ps_256").unwrap();
+        assert!(table.get(store_id).is_none_or(|s| !s.no_write), "maskstore must not be no_write");
+        let caller = table.get(m.decls.func_by_name("caller").unwrap()).unwrap();
+        assert!(caller.no_write && caller.arg_readonly(0) && caller.arg_nocapture(0), "caller: {caller:?}");
+    }
+
+    /// The raw taint [`summarize_on_paths`] computes, to its fixed point.
+    fn raw_taint(f: &Function, entry: Block, ptrs: u32) -> Vec<u32> {
+        let mut taint = vec![0u32; f.values.len()];
+        for (k, &p) in f.block_params(entry).iter().enumerate() {
+            if ptrs >> k & 1 != 0 {
+                taint[p.index()] = 1 << k;
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (_, i) in f.layout_insts() {
+                let d = f.inst(i);
+                let mut flows: Vec<(u32, Value)> = Vec::new();
+                match d {
+                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                        for e in 0..num_edges(f, i) {
+                            let bc = edge(f, i, e);
+                            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                flows.push((taint[f.resolve(a).index()], f.block_params(bc.block)[k]));
+                            }
+                        }
+                    }
+                    InstData::Iconst { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Load { .. }
+                    | InstData::Call { .. }
+                    | InstData::CallIndirect { .. } => {}
+                    _ => {
+                        let mut t = 0;
+                        f.for_each_arg(i, |v| t |= taint[f.resolve(v).index()]);
+                        flows.extend(f.inst_results(i).map(|r| (t, r)));
+                    }
+                }
+                for (t, r) in flows {
+                    if t & !taint[r.index()] != 0 {
+                        taint[r.index()] |= t;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        taint
+    }
+
+    /// `affine` and `null_safe` as rounds over every instruction of the body
+    /// give them, as [`compute_affine_and_null_safe`] did before it listed the
+    /// instructions a round can change a mask at.
+    fn affine_over_the_whole_body(f: &Function, entry: Block, ptrs: u32, taint: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        let nv = f.values.len();
+        let (mut affine, mut null_safe) = (vec![0u32; nv], vec![0u32; nv]);
+        for (k, &p) in f.block_params(entry).iter().enumerate() {
+            if ptrs >> k & 1 != 0 {
+                affine[p.index()] = 1 << k;
+                null_safe[p.index()] = 1 << k;
+            }
+        }
+        for (b, i) in f.layout_insts() {
+            if b != entry && f.block_insts(b).first() == Some(&i) {
+                for &pv in f.block_params(b) {
+                    if taint[pv.index()] != 0 {
+                        affine[pv.index()] = FNATTR_MASK_UNSET;
+                        null_safe[pv.index()] = FNATTR_MASK_UNSET;
+                    }
+                }
+            }
+            match *f.inst(i) {
+                InstData::Iconst { ty, imm } if crate::util::mask(ty, imm as i128 as u128) == 0 => {
+                    null_safe[f.first_result(i).index()] = ptrs;
+                }
+                InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Select { .. } => {
+                    let dst = f.first_result(i).index();
+                    if taint[dst] != 0 {
+                        affine[dst] = FNATTR_MASK_UNSET;
+                        null_safe[dst] = FNATTR_MASK_UNSET;
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } => {
+                    let dst = f.first_result(i).index();
+                    if taint[dst] != 0 {
+                        affine[dst] = FNATTR_MASK_UNSET;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut seen = vec![false; f.blocks.len()];
+        let mut converged = false;
+        for round in 0..32 {
+            let (mut changed, mut has_back) = (false, false);
+            for &b in &f.layout {
+                seen[b.index()] = true;
+                for &i in f.block_insts(b) {
+                    if round == 0 && matches!(f.inst(i), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. }) {
+                        has_back |= (0..num_edges(f, i)).any(|e| seen[edge(f, i, e).block.index()]);
+                    }
+                    changed |= affine_step(f, b, i, None, taint, &mut affine, &mut null_safe);
+                }
+            }
+            if !changed || (round == 0 && !has_back) {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            affine.fill(0);
+            null_safe.fill(0);
+        }
+        for m in affine.iter_mut().chain(null_safe.iter_mut()) {
+            if *m == FNATTR_MASK_UNSET {
+                *m = 0;
+            }
+        }
+        (affine, null_safe)
+    }
+
+    #[test]
+    fn affine_rounds_over_the_listed_instructions_match_rounds_over_the_body() {
+        let m = parse_module(r#"
+decl @opaque(i64) import
+func @walk(i64, i64, i64) -> i64 local {
+block0(p: i64, n: i64, q: i64):
+  end = iadd p, n
+  z = iconst.i64 0
+  k8 = iconst.i64 8
+  jump block1(p, z)
+block1(cur: i64, acc: i64):
+  done = icmp eq cur, end
+  brif done, block3, block2
+block2:
+  v = load.i64 cur
+  acc2 = iadd acc, v
+  next = iadd cur, k8
+  nn = nonnull.i64 next
+  jump block1(nn, acc2)
+block3:
+  c = icmp ne acc, z
+  s = select c, q, z
+  call @opaque(s)
+  d = isub end, cur
+  j = iadd k8, n
+  jj = isub j, k8
+  r = iadd d, jj
+  return r
+}
+func @backward_layout(i64, i64) -> i64 local {
+block0(p: i64, c: i64):
+  brif c, block2, block1(p)
+block1(x: i64):
+  y = nonnull.i64 x
+  return y
+block2:
+  k = iconst.i64 16
+  r = iadd p, k
+  jump block1(r)
+}
+func @swap(i64, i64, i64) -> i64 local {
+block0(p: i64, q: i64, i: i64):
+  jump block1(p, q)
+block1(a: i64, b: i64):
+  switch i, block3 [1: block2, 2: block4]
+block2:
+  jump block1(b, a)
+block4:
+  l = load.i64 a
+  jump block1(a, l)
+block3:
+  s = iadd a, b
+  t = isub s, q
+  return t
+}
+func @chain(i64, i64) -> i64 local {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block4(p, n)
+block1(a: i64, k: i64):
+  one = iconst.i64 1
+  k1 = isub k, one
+  more = icmp ne k1, z
+  brif more, block2(a, k1), block3(a)
+block2(b: i64, kb: i64):
+  e = iadd b, z
+  jump block1(e, kb)
+block3(r: i64):
+  w = select r, r, z
+  return w
+block4(x: i64, kx: i64):
+  jump block1(x, kx)
+}
+"#).unwrap();
+        verify_module(&m).unwrap();
+        let mut sc = FnAttrScratch::default();
+        for (name, body) in m.bodies.iter().enumerate().filter_map(|(k, b)| b.as_ref().map(|b| (k, b))) {
+            let f = body;
+            let entry = f.entry_block().unwrap();
+            let ptrs = (1u32 << f.block_params(entry).len()) - 1;
+            sc.taint = raw_taint(f, entry, ptrs);
+            sc.seen.clear();
+            sc.seen.resize(f.blocks.len(), false);
+            compute_affine_and_null_safe(f, entry, ptrs, None, &mut sc);
+            let (affine, null_safe) = affine_over_the_whole_body(f, entry, ptrs, &sc.taint);
+            assert_eq!(sc.affine, affine, "affine of body {name}");
+            assert_eq!(sc.null_safe, null_safe, "null_safe of body {name}");
+            assert!(sc.work.len() < f.layout_insts().count(), "body {name}: the list leaves out the instructions no round changes");
+        }
+        // The walk keeps the masks the rules give: the loop pointer stays `p`
+        // plus an offset, the select of `q` and 0 stays null-safe for `q`.
+        let walk = m.bodies[m.decls.func_by_name("walk").unwrap().index()].as_ref().unwrap();
+        let entry = walk.entry_block().unwrap();
+        sc.taint = raw_taint(walk, entry, 0b111);
+        compute_affine_and_null_safe(walk, entry, 0b111, None, &mut sc);
+        let cur = walk.block_params(walk.layout[1])[0];
+        assert_eq!(sc.affine[cur.index()], 0b001);
+        let sel = walk.layout_insts().find(|&(_, i)| matches!(walk.inst(i), InstData::Select { .. })).unwrap().1;
+        assert_eq!(sc.null_safe[walk.first_result(sel).index()], 0b100);
     }
 }

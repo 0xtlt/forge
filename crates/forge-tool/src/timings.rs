@@ -95,7 +95,7 @@ fn note_state(kind: &str, detail: &str) {
                 s.detail = detail.to_string();
             }
         }
-        "llvm" | "fallback" => {
+        "llvm" | "fallback" | crate::wrapper::LLVM_RETRY => {
             s.backend = Some("llvm");
             s.detail = detail.to_string();
         }
@@ -360,12 +360,18 @@ fn critical_path(units: &[Unit]) -> Vec<usize> {
     path
 }
 
+/// Sums times that can be as extreme as a saved log's timestamps: the
+/// total saturates at `u64::MAX` instead of overflowing.
+fn sum_saturating(times: impl Iterator<Item = u64>) -> u64 {
+    times.fold(0, u64::saturating_add)
+}
+
 pub fn summarize(t: &Timeline, cpus: usize) -> Summary {
     let count = |s: &str| t.units.iter().filter(|u| u.status == s).count();
-    let phases = PHASES.map(|p| (p, t.units.iter().filter_map(|u| u.phase(p)).sum())).to_vec();
+    let phases = PHASES.map(|p| (p, sum_saturating(t.units.iter().filter_map(|u| u.phase(p))))).to_vec();
     Summary {
         wall: t.wall,
-        busy: t.units.iter().map(Unit::duration).sum(),
+        busy: sum_saturating(t.units.iter().map(Unit::duration)),
         cpus,
         hits: count("hit"),
         misses: count("miss"),
@@ -485,7 +491,7 @@ pub fn render(t: &Timeline, s: &Summary, top: usize) -> String {
     let pmax = s.phases.iter().map(|p| p.1).max().unwrap_or(0);
     if pmax > 0 {
         let _ = writeln!(out, "\nPhases (summed over crates; opt and codegen over the backend's threads)");
-        let hit_time: u64 = t.units.iter().filter(|u| u.status == "hit").map(Unit::duration).sum();
+        let hit_time = sum_saturating(t.units.iter().filter(|u| u.status == "hit").map(Unit::duration));
         for (name, us) in s.phases.iter().copied().chain([("store hits", hit_time)]) {
             let _ = writeln!(out, "  {name:<10} {:>8}  {}", secs(us), bar(us, pmax.max(hit_time), 32));
         }
@@ -748,6 +754,12 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
         };
         let key = if a.starts_with("--") { a.split_once('=').map_or(a.as_str(), |(k, _)| k) } else { a.as_str() };
+        // A flag takes no value: `--json=false` must not turn it on.
+        if let Some((flag, _)) = a.split_once('=')
+            && matches!(flag, "--release" | "-r" | "--json")
+        {
+            return Err(format!("{flag} does not take a value"));
+        }
         match key {
             "--" => {
                 o.cargo.extend(it.by_ref().cloned());
@@ -755,7 +767,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--release" | "-r" => o.release = true,
             "--html" => o.html = Some(value("--html")?),
             "--json" => o.json = true,
-            "--top" | "-n" => o.top = value("--top")?.parse().map_err(|_| "--top needs a number".to_string())?,
+            "--top" | "-n" => o.top = value(key)?.parse().map_err(|_| format!("{key} needs a number"))?,
             "--from-log" => o.from_log = Some(value("--from-log")?),
             "--save-log" => o.save_log = Some(value("--save-log")?),
             _ if o.toolchain.is_none() && o.cargo.is_empty() && a.len() > 1 && a.starts_with('+') => o.toolchain = Some(a.clone()),
@@ -799,7 +811,7 @@ fn timed_build(o: &Opts) -> Result<(String, i32), String> {
 
 pub fn cmd(args: &[String]) -> i32 {
     if args.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
-        eprintln!(
+        println!(
             "usage: forge timings [--release] [--html PATH] [--json] [--top N] [-- <cargo build args...>]\n\n\
              Builds with `forge build`, timing every rustc invocation: store hits and misses,\n\
              the Forge backend's phases, the C/C++ object cache, and the critical path.\n\
@@ -1001,6 +1013,25 @@ mod tests {
         assert_eq!((o.html.as_deref(), o.top), (Some("t.html"), 5));
         assert_eq!(o.cargo, a("-p foo --features x"));
         assert!(parse_opts(&a("--top")).is_err());
+        assert_eq!(parse_opts(&a("-n 3")).unwrap().top, 3);
+        assert_eq!(parse_opts(&a("--top x")), Err("--top needs a number".into()));
+        assert_eq!(parse_opts(&a("--top=x")), Err("--top needs a number".into()));
+        assert_eq!(parse_opts(&a("-n x")), Err("-n needs a number".into()));
+        assert_eq!(parse_opts(&a("--top")), Err("--top needs a value".into()));
+        assert_eq!(parse_opts(&a("-n")), Err("-n needs a value".into()));
+    }
+
+    /// A flag takes no value: an attached one is a usage error, not ignored.
+    #[test]
+    fn boolean_options_reject_attached_values() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for option in ["--release=false", "-r=false", "--json=false", "--json=1"] {
+            assert!(parse_opts(&a(option)).is_err(), "{option}");
+        }
+        assert_eq!(cmd(&a("--json=false")), 2);
+        // Options that take a value still accept one after `=`.
+        let o = parse_opts(&a("--top=5 --html=t.html")).unwrap();
+        assert_eq!((o.top, o.html.as_deref()), (5, Some("t.html")));
     }
 
     #[test]
@@ -1088,6 +1119,30 @@ mod tests {
         assert_eq!(cmd(&["--from-log".into(), s(&log_path), "--save-log".into(), s(&dir)]), 1);
         assert_eq!(cmd(&["--from-log".into(), s(&dir.join("missing"))]), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same extreme times, but long enough that their totals do not fit
+    /// in a `u64` either: the sums saturate like the timestamps do.
+    #[test]
+    fn extreme_timestamps_do_not_overflow_the_summary() {
+        let max = u64::MAX;
+        let log = format!(
+            "build\t0\t{max}\t0\n\
+             unit\ta\tt\tlib\t0\t{max}\thit\tstore\t\t1\n\
+             unit\tb\tt\tlib\t0\t{max}\thit\tstore\t\t2\n\
+             phase\ta\tbackend\t0\t{max}\t1\n\
+             phase\tb\tbackend\t0\t{max}\t2\n"
+        );
+        let t = parse_log(&log);
+        let s = summarize(&t, 4);
+        assert_eq!(s.busy, max);
+        assert_eq!(s.phases.iter().find(|p| p.0 == "backend").unwrap().1, max);
+        assert_eq!(s.critical_time(&t), max);
+        let j = to_json(&t, &s);
+        assert_eq!(j["busy_us"], max);
+        assert_eq!(j["phases_us"]["backend"], max);
+        // The terminal report sums the store hits too, next to the phases.
+        assert!(render(&t, &s, 3).contains("store hits"));
     }
 
     #[test]
