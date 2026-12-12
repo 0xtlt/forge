@@ -172,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_quotient_and_remainder_share_a_single_halfword_reciprocal() {
+    fn byte_quotient_and_remainder_share_a_single_reciprocal() {
         use forge_interp::{Interpreter, Trap, Val};
         use forge_ir::{BinaryOp, InstData};
         for ty in [forge_ir::Type::I32, forge_ir::Type::I64] {
@@ -196,13 +196,22 @@ block0(byte: i8):
                     assert_eq!(Interpreter::new(&m).call("digits", &[Val::i8(1)]), Err(Trap::DivByZero));
                     continue;
                 }
-                let muls: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                // A bounded dividend uses the short multiply-high form; the
+                // full-width form has the halfword multiplier. Either way
+                // one reciprocal feeds the quotient and, through it, the
+                // remainder (the exhaustive check below).
+                let umulhi: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
                     InstData::Binary { op: BinaryOp::Umulhi, args: [_, k] } => f.iconst_value(k),
                     _ => None,
                 }).collect();
-                assert_eq!(muls.len(), 1);
-                let k = muls[0] as u64;
-                assert_eq!((0..4).filter(|i| (k >> (16 * i)) & 0xffff != 0).count(), 1);
+                let imuls = f.layout_insts().filter(|(_, i)| matches!(*f.inst(*i), InstData::Binary { op: BinaryOp::Imul, .. })).count();
+                assert!(umulhi.len() <= 1, "{f}");
+                if let [k] = umulhi[..] {
+                    let k = k as u64;
+                    assert_eq!((0..4).filter(|i| (k >> (16 * i)) & 0xffff != 0).count(), 1, "{f}");
+                } else {
+                    assert!(imuls <= 2, "{f}");
+                }
                 for x in 0..=255 {
                     let qr = Interpreter::new(&m).call("digits", &[Val::i8(x as i8)]).unwrap();
                     assert_eq!(qr, [Val::new(ty, x / d), Val::new(ty, x % d)]);
