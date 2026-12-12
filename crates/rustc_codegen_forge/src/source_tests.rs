@@ -863,8 +863,18 @@ fn main() {
         assert!(obj_out.status.success(), "obj -O{opt}:\n{}", String::from_utf8_lossy(&obj_out.stderr));
         let obj_bytes = std::fs::read(&obj_path).unwrap();
         let file = object::File::parse(obj_bytes.as_slice()).unwrap();
-        let text = object::Object::section_by_name(&file, if cfg!(target_os = "macos") { "__text" } else { ".text" }).unwrap();
-        let words: Vec<u32> = object::ObjectSection::data(&text).unwrap().as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let words: Vec<u32> = object::Object::sections(&file)
+            .filter(|s| object::ObjectSection::kind(s) == object::SectionKind::Text)
+            .flat_map(|s| {
+                object::ObjectSection::data(&s)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         for imm in [0u32, 1, 7, 32, 63] {
             let expected = 0xCE80_0000 | (imm << 10);
             assert!(
