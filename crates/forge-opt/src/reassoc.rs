@@ -624,14 +624,37 @@ fn trees(f: &mut Function) -> bool {
                 }
             }
         }
+        // Track which carried parameters each value in this block transitively
+        // depends on, so we only force a carried parameter `p` to be added last
+        // when no other leaf in the same tree is already computed from `p`.
+        // When another leaf depends on `p` (e.g. `state += final_round(state)`),
+        // that leaf arrives strictly after `p`, so `p` must be added before it.
+        let mut dep_mask: Vec<u64> = if carried.is_empty() {
+            Vec::new()
+        } else {
+            let mut dm = vec![0u64; f.values.len()];
+            for (ci, &(_, p)) in carried.iter().enumerate().take(64) {
+                dm[p.index()] |= 1u64 << ci;
+            }
+            dm
+        };
         let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
         let mut removed = false;
         for &i in &insts {
             let own = latency(f, i);
             let mut d = 0;
-            f.for_each_arg(i, |a| d = d.max(depth[a.index()]));
+            let mut dm_val = 0u64;
+            f.for_each_arg(i, |a| {
+                d = d.max(depth[a.index()]);
+                if !dep_mask.is_empty() {
+                    dm_val |= dep_mask[a.index()];
+                }
+            });
             for r in f.inst_results(i) {
                 depth[r.index()] = d + own;
+                if !dep_mask.is_empty() {
+                    dep_mask[r.index()] = dm_val;
+                }
             }
             let Some((op, args)) = chain_op(f, i).filter(|_| !inner[i.index()]) else {
                 out.push(i);
@@ -669,9 +692,17 @@ fn trees(f: &mut Function) -> bool {
             // The leaf it arrives through is the parameter itself, or the
             // one leaf computed from it in the trip (`m' = min(min(a, m + 1), b)`:
             // `m + 1` joins last).
-            let back = carried.iter().filter(|c| c.0 == root).map(|c| c.1).find_map(|p| {
+            let back = carried.iter().enumerate().filter(|(_, c)| c.0 == root).find_map(|(ci, &(_, p))| {
                 if leaves.iter().any(|l| l.1 == p) {
-                    return (leaves.iter().filter(|l| l.1 == p).count() == 1).then_some(p);
+                    if leaves.iter().filter(|l| l.1 == p).count() != 1 {
+                        return None;
+                    }
+                    // If another leaf in this tree already depends on `p`, that leaf
+                    // arrives strictly after `p`: do not force `p` last.
+                    if ci < 64 && leaves.iter().any(|l| l.1 != p && (dep_mask[l.1.index()] & (1u64 << ci)) != 0) {
+                        return None;
+                    }
+                    return Some(p);
                 }
                 let mut from = leaves.iter().filter(|l| computed_from(f, l.1, p));
                 match (from.next(), from.next()) {
@@ -680,12 +711,16 @@ fn trees(f: &mut Function) -> bool {
                 }
             });
             if let Some(p) = back {
-                if args.contains(&p) {
-                    out.push(i);
-                    continue;
-                }
                 let k = leaves.iter().position(|l| l.1 == p).unwrap();
                 let last = leaves.remove(k);
+                if args.contains(&p) {
+                    let other = if args[0] == p { args[1] } else { args[0] };
+                    let rest_best = leaves[1..].iter().fold(leaves[0].0, |d, l| sum(d, l.0));
+                    if rest_best >= depth[other.index()] {
+                        out.push(i);
+                        continue;
+                    }
+                }
                 leaves.push(last);
             } else if best >= depth[root.index()] {
                 out.push(i);
@@ -694,11 +729,16 @@ fn trees(f: &mut Function) -> bool {
             let ty = f.value_type(root);
             let (mut d, mut acc) = leaves[0];
             for &(dl, l) in &leaves[1..leaves.len() - 1] {
-                let n = f.make_inst(InstData::Binary { op, args: [acc, l] }, &[ty]);
+                let prev_acc = acc;
+                let n = f.make_inst(InstData::Binary { op, args: [prev_acc, l] }, &[ty]);
                 f.copy_loc(i, n);
                 d = sum(d, dl);
                 acc = f.first_result(n);
                 depth.push(d);
+                if !dep_mask.is_empty() {
+                    let m = dep_mask[prev_acc.index()] | dep_mask[l.index()];
+                    dep_mask.push(m);
+                }
                 uses.push(1);
                 home.push(tag);
                 inner.push(false);
@@ -1146,5 +1186,125 @@ block3:
         let f2 = m2.body(id2).unwrap();
         let total2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
         assert_eq!(total2, 1, "multi-use sum must not distribute:\n{f2}");
+    }
+
+    #[test]
+    fn reassociates_inner_subtree_when_carried_param_is_outermost() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // `s` is already the outermost operand of `s2 = iadd s, inner`, where
+        // `inner = (((late + e1) + e2) + e3)` has depth 6 instead of 4.
+        // Reassociating `inner` cuts the inner critical path while keeping `s` last.
+        let src = r#"
+func @f(i32, i32, i32, i32) -> i32 export {
+block0(x: i32, y: i32, z: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, s: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t1 = imul x, y
+  t2 = imul t1, z
+  a1 = iadd t2, x
+  a2 = iadd a1, y
+  a3 = iadd a2, z
+  s2 = iadd s, a3
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2, s2)
+block3:
+  return s
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let changed = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        assert!(changed, "expected inner tree reassociation:\n{}", m.body(id).unwrap());
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        // `s` must still be an operand of `s2` (the outermost add passed back to block1).
+        let b2 = f.layout[2];
+        let term = f.terminator(b2).unwrap();
+        let s2 = f.list(crate::util::edge(f, term, 0).args)[1];
+        let s_param = f.block_params(f.layout[1])[1];
+        let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(f.value_inst(s2).unwrap()) else {
+            panic!("expected iadd root:\n{f}");
+        };
+        assert!(args.contains(&s_param), "carried param must remain outermost:\n{f}");
+        // The other operand of `s2` must add `t2` (the deep multiply) last, not first.
+        let other = if args[0] == s_param { args[1] } else { args[0] };
+        let InstData::Binary { op: BinaryOp::Iadd, args: oargs } = *f.inst(f.value_inst(other).unwrap()) else {
+            panic!("expected iadd inner root:\n{f}");
+        };
+        let has_mul = |v: Value| f.value_inst_data(v).is_some_and(|d| matches!(d, InstData::Binary { op: BinaryOp::Imul, .. }));
+        assert!(has_mul(oargs[0]) || has_mul(oargs[1]), "expected late multiply at inner root:\n{f}");
+        for n in [0u32, 1, 5] {
+            let args = [
+                Val::new(Type::I32, 7),
+                Val::new(Type::I32, 13),
+                Val::new(Type::I32, 29),
+                Val::new(Type::I32, n as u128),
+            ];
+            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn does_not_force_carried_param_last_when_another_leaf_depends_on_it() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // `s2 = (((s + k) + e) + late)` where `late` transitively depends on `s`
+        // (via `m1 = imul s, x; late = imul m1, y`). `late` arrives strictly after `s`,
+        // so `reassoc` must NOT pull `s` after `late`.
+        let src = r#"
+func @f(i32, i32, i32) -> i32 export {
+block0(x: i32, y: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, x)
+block1(i: i32, s: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  k = iconst.i32 7
+  m1 = imul s, x
+  late = imul m1, y
+  t1 = iadd s, k
+  t2 = iadd t1, y
+  s2 = iadd t2, late
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2, s2)
+block3:
+  return s
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let _ = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let b2 = f.layout[2];
+        let term = f.terminator(b2).unwrap();
+        let s2 = f.list(crate::util::edge(f, term, 0).args)[1];
+        let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(f.value_inst(s2).unwrap()) else {
+            panic!("expected iadd root:\n{f}");
+        };
+        let is_mul = |v: Value| f.value_inst_data(v).is_some_and(|d| matches!(d, InstData::Binary { op: BinaryOp::Imul, .. }));
+        assert!(is_mul(args[0]) || is_mul(args[1]), "dependent late leaf must stay last, not carried param:\n{f}");
+        for n in [0u32, 1, 5] {
+            let args = [
+                Val::new(Type::I32, 11),
+                Val::new(Type::I32, 19),
+                Val::new(Type::I32, n as u128),
+            ];
+            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
+        }
     }
 }
