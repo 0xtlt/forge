@@ -46,7 +46,7 @@ impl std::fmt::Display for ObjectError {
 }
 impl std::error::Error for ObjectError {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ObjectOptions {
     /// Emit unwind tables (compact unwind on Mach-O, `.eh_frame` on ELF,
     /// `.pdata` / `.xdata` on COFF).
@@ -65,6 +65,25 @@ pub struct ObjectOptions {
     /// `.rodata`, ...) rather than `.text.<name>`, which shrinks the section
     /// name table. Cold functions go to `.text.unlikely.`, as with LLVM.
     pub no_unique_section_names: bool,
+    /// `-Zfunction-sections` (on unless disabled): every function and data
+    /// object gets a section of its own, so `--gc-sections` and ICF work per
+    /// symbol. Off, they share one section per kind (`.text`, `.rodata`,
+    /// ...), as LLVM lays them out without `-ffunction-sections`. Mach-O is
+    /// unaffected: subsections via symbols delimit functions in one
+    /// `__text` either way.
+    pub function_sections: bool,
+}
+
+impl Default for ObjectOptions {
+    fn default() -> Self {
+        ObjectOptions {
+            unwind_info: false,
+            fold_identical: false,
+            static_reloc: false,
+            no_unique_section_names: false,
+            function_sections: true,
+        }
+    }
 }
 
 /// Cleanup-only tables contain a byte header and ULEB128 fields. Keep the
