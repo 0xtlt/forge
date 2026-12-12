@@ -387,6 +387,9 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub storage_slots: IndexVec<Local, Option<StackSlot>>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
     last_debug_span: Option<(Span, u64)>,
+    /// The x86 widen, compute and narrow chains of the body, lowered to one
+    /// packed instruction each (`crate::simd::find_chains`).
+    pub widening: Option<Box<crate::simd::WideningChains>>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
@@ -1062,6 +1065,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             exc_var: None,
             storage_slots: IndexVec::new(),
             last_debug_span: None,
+            widening: None,
         };
         codegen_fn_body(&mut fx, start_block);
         fx.bcx.finalize();
@@ -1203,6 +1207,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     let locals = analysis.locals;
     crate::abi::codegen_fn_prelude(fx, start_block, locals);
 
+    fx.widening = crate::simd::find_chains(fx);
     let reachable = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);
     let predecessors = fx.mir.basic_blocks.predecessors();
     for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
@@ -1360,8 +1365,10 @@ pub(crate) fn invoke_after_call(fx: &mut FunctionCx<'_, '_, '_>, can_unwind: boo
 }
 
 fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, bb_data: &'tcx BasicBlockData<'tcx>) {
+    if fx.widening.is_some() && crate::simd::codegen_chain_step(fx, bb) {
+        return;
+    }
     let source_info = bb_data.terminator().source_info;
-    let _ = bb;
     fx.unwind_dest = match &bb_data.terminator().kind {
         // On MSVC an exception that leaves cleanup code terminates in the
         // CRT: a call there that must not unwind needs no terminate pad.
