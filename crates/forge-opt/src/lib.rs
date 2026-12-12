@@ -821,6 +821,8 @@ static PASS_IDLE_RUNS: [AtomicU64; PASSES.len()] = [const { AtomicU64::new(0) };
 pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
 /// Time in `fnattr`: per-function summaries, and the module-wide solve.
 pub(crate) static FNATTR_NANOS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Time in `argfacts`: the pointer facts parameters get from their callers.
+pub(crate) static ARGFACTS_NANOS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PIPELINE_INSTS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs one named pass with the debugging hooks (verify / print / timing).
@@ -1365,6 +1367,7 @@ pub fn print_timings() {
     rows.push(("inline(clone)".into(), INLINE_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.push(("fnattr(func)".into(), FNATTR_NANOS[0].load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.push(("fnattr(solve)".into(), FNATTR_NANOS[1].load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
+    rows.push(("argfacts".into(), ARGFACTS_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     eprintln!(
         "forge-opt pass timings (cpu ms, summed over threads); pipeline input volume {} insts:",
