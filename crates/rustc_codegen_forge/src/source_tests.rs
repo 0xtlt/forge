@@ -351,3 +351,244 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `mem::swap` and `typed_swap_nonoverlapping` swap what LLVM's build
+/// swaps at every level, for values in registers and in memory: ZSTs,
+/// integers and floats of every width, arrays below and above the 64-byte
+/// inline copy, packed values at odd addresses, `MaybeUninit`, vectors,
+/// over-aligned and owning values, and a value swapped with itself. At
+/// -O0 no call to the intrinsic's fallback body is left.
+#[test]
+fn typed_swap_matches_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("typed-swap");
+    let src = dir.join("typed_swap.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![feature(core_intrinsics, portable_simd)]
+#![allow(internal_features)]
+use std::fmt::Debug;
+use std::hint::black_box;
+use std::intrinsics::typed_swap_nonoverlapping;
+use std::mem::{MaybeUninit, swap};
+use std::num::NonZeroU32;
+use std::simd::u32x4;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Zst;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pair {
+    a: u8,
+    b: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Packed {
+    a: u8,
+    b: u32,
+    c: u16,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct PackedU64(u64);
+
+#[repr(align(32))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Aligned([u64; 3]);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shape {
+    Dot,
+    Line(u16),
+    Box(u64, u8),
+}
+
+/// Swaps `a` and `b` with `mem::swap` and the intrinsic, then swaps the
+/// result with itself.
+#[inline(never)]
+fn check<T: Copy + Debug + PartialEq>(name: &str, a: T, b: T, self_swap: bool) {
+    let (mut x, mut y) = black_box((a, b));
+    swap(&mut x, &mut y);
+    assert!(x == b && y == a, "{name}");
+    println!("{name}: {x:?} {y:?}");
+    unsafe { typed_swap_nonoverlapping(&raw mut x, &raw mut y) };
+    assert!(x == a && y == b, "{name}");
+    if self_swap {
+        let p = black_box(&raw mut x);
+        unsafe { typed_swap_nonoverlapping(p, p) };
+        assert!(x == a, "{name}");
+    }
+    println!("{name}: {x:?} {y:?}");
+}
+
+/// The ub_checks of the fallback body reject `x == y` for values in memory
+/// in an optimized build with debug assertions, LLVM's and Forge's alike.
+const MEM_SELF_SWAP: bool = !cfg!(debug_checks);
+
+fn main() {
+    check("zst", Zst, Zst, true);
+    check("unit", (), (), true);
+    check("bool", true, false, true);
+    check("u8", 1u8, 0xfe, true);
+    check("u16", 0x1234u16, 0xfedc, true);
+    check("u32", 0x1234_5678u32, 0x9abc_def0, true);
+    check("u64", 0x0123_4567_89ab_cdefu64, !0x0123_4567_89ab_cdef, true);
+    check("u128", 0x0123_4567_89ab_cdef_0011_2233_4455_6677u128, u128::MAX - 7, true);
+    check("i128", i128::MIN + 3, -42i128, true);
+    check("f32", 1.5f32, -0.0, true);
+    check("f64", std::f64::consts::PI, f64::NEG_INFINITY, true);
+    check("char", 'é', '\u{10ffff}', true);
+    check("nonzero", NonZeroU32::new(7), None, true);
+    check("str", "left", "right side", true);
+    check("pair", Pair { a: 1, b: 0xdead_beef }, Pair { a: 0xff, b: 2 }, true);
+    check("tuple", (1u64, 2u64), (u64::MAX, 0), true);
+    check("simd", u32x4::from_array([1, 2, 3, 4]), u32x4::splat(9), true);
+    check("enum", Shape::Line(7), Shape::Box(u64::MAX, 3), MEM_SELF_SWAP);
+    check("enum-dot", Shape::Dot, Shape::Box(5, 6), MEM_SELF_SWAP);
+    check("u8x3", [1u8, 2, 3], [7, 8, 9], MEM_SELF_SWAP);
+    check("u8x24", std::array::from_fn::<u8, 24, _>(|i| i as u8), [0xa5; 24], MEM_SELF_SWAP);
+    check("u64x16", std::array::from_fn::<u64, 16, _>(|i| i as u64 * 0x0101_0101), [!0; 16], MEM_SELF_SWAP);
+    check("u8x200", [3u8; 200], [250u8; 200], MEM_SELF_SWAP);
+    check("aligned", Aligned([1, 2, 3]), Aligned([4, 5, 6]), MEM_SELF_SWAP);
+
+    // Owning values.
+    let (mut s, mut t) = black_box((String::from("first"), String::from("second string")));
+    swap(&mut s, &mut t);
+    let (mut v, mut w) = black_box((vec![1u64, 2, 3], Box::new([9u16; 5])));
+    let mut v2 = vec![7u64];
+    swap(&mut v, &mut v2);
+    let mut w2 = Box::new([1u16; 5]);
+    swap(&mut w, &mut w2);
+    println!("owned: {s} {t} {v:?} {v2:?} {w:?} {w2:?}");
+
+    // Packed values at odd addresses (alignment 1).
+    let mut buf = [0u8; 48];
+    let base = buf.as_mut_ptr();
+    unsafe {
+        let (p, q) = (base.add(1).cast::<Packed>(), base.add(9).cast::<Packed>());
+        p.write(Packed { a: 0x11, b: 0x2233_4455, c: 0x6677 });
+        q.write(Packed { a: 0x88, b: 0x99aa_bbcc, c: 0xddee });
+        swap(&mut *black_box(p), &mut *black_box(q));
+        let (r, u) = (base.add(19).cast::<PackedU64>(), base.add(29).cast::<PackedU64>());
+        r.write(PackedU64(0x0102_0304_0506_0708));
+        u.write(PackedU64(0xf0e0_d0c0_b0a0_9080));
+        swap(&mut *black_box(r), &mut *black_box(u));
+        if MEM_SELF_SWAP {
+            typed_swap_nonoverlapping(black_box(r), black_box(r));
+        }
+        let x = p.read();
+        let (a, b, c) = (x.a, x.b, x.c);
+        println!("packed: {a:x} {b:x} {c:x} {:x}", { r.read().0 });
+    }
+    println!("bytes: {buf:?}");
+
+    // MaybeUninit: only the initialized bytes move with meaning.
+    let mut a = MaybeUninit::new(0x1122_3344_5566_7788u64);
+    let mut b = MaybeUninit::<u64>::uninit();
+    swap(black_box(&mut a), black_box(&mut b));
+    println!("maybeuninit u64: {:x}", unsafe { b.assume_init() });
+    let mut c = MaybeUninit::<[u8; 24]>::uninit();
+    unsafe { c.as_mut_ptr().cast::<u8>().write_bytes(0x5a, 10) };
+    let mut d = MaybeUninit::new([0x33u8; 24]);
+    swap(black_box(&mut c), black_box(&mut d));
+    let head = unsafe { std::slice::from_raw_parts(d.as_ptr().cast::<u8>(), 10) };
+    println!("maybeuninit [u8; 24]: {head:?} {:?}", unsafe { c.assume_init() });
+    let mut e = MaybeUninit::new(Pair { a: 3, b: 4 });
+    let mut f = MaybeUninit::new(Pair { a: 5, b: 6 });
+    swap(black_box(&mut e), black_box(&mut f));
+    println!("maybeuninit pair: {:?} {:?}", unsafe { e.assume_init() }, unsafe { f.assume_init() });
+}
+"#,
+    )
+    .unwrap();
+    let configs: [(&str, &[&str]); 5] = [
+        ("O0", &["-Copt-level=0"]),
+        ("O1", &["-Copt-level=1"]),
+        ("O2", &["-Copt-level=2"]),
+        ("O3", &["-Copt-level=3"]),
+        ("O2-debug", &["-Copt-level=2", "-Cdebug-assertions=on", "--cfg=debug_checks"]),
+    ];
+    for (name, flags) in configs {
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{name}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+            let mut cmd = rustc();
+            if forge {
+                cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+            }
+            let out = cmd.arg("--edition=2024").args(flags).arg(&src).arg("-o").arg(&exe).output().unwrap();
+            assert!(out.status.success(), "forge: {forge}, {name}:\n{}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (run(false), run(true));
+        assert!(llvm.contains("maybeuninit pair"), "{name}: {llvm}");
+        assert_eq!(forge, llvm, "{name}");
+    }
+    // The fallback body's ub_checks run where LLVM's build runs them: for a
+    // value in memory swapped with itself, at -O2 with debug assertions,
+    // and not at -O0, where the swap is lowered in place.
+    let overlap = dir.join("overlap.rs");
+    std::fs::write(
+        &overlap,
+        r#"
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
+fn main() {
+    let mut a = std::hint::black_box([1u8, 2, 3]);
+    let p = std::hint::black_box(&raw mut a);
+    unsafe { std::intrinsics::typed_swap_nonoverlapping(p, p) };
+    println!("{a:?}");
+}
+"#,
+    )
+    .unwrap();
+    for (opt, checked) in [("0", false), ("2", true)] {
+        for forge in [false, true] {
+            let exe = dir.join(format!("overlap-{}-{opt}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+            let mut cmd = rustc();
+            if forge {
+                cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+            }
+            let out = cmd
+                .args(["--edition=2024", &format!("-Copt-level={opt}"), "-Cdebug-assertions=on"])
+                .arg(&overlap)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "forge: {forge}, -O{opt}:\n{}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&exe).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if checked {
+                assert!(!out.status.success(), "forge: {forge}, -O{opt}: the overlap went unchecked");
+                assert!(stderr.contains("ptr::swap_nonoverlapping requires"), "forge: {forge}, -O{opt}: {stderr}");
+            } else {
+                assert!(out.status.success(), "forge: {forge}, -O{opt}: {stderr}");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), "[1, 2, 3]\n", "forge: {forge}, -O{opt}");
+            }
+        }
+    }
+    // -O0 lowers every swap in place: no call to the fallback body.
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Ccodegen-units=1", "--emit=llvm-ir", "--crate-name=typed_swap"])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(dir.join("typed_swap.ll")).unwrap();
+    assert!(ir.contains("4core3mem4swap"), "no `mem::swap` in the IR");
+    // rustc still hands over the fallback bodies, which the linker drops
+    // unreferenced: only their definitions may name them.
+    let calls: Vec<_> =
+        ir.lines().filter(|l| l.contains("typed_swap_nonoverlapping") && !l.starts_with("func @")).collect();
+    assert!(calls.is_empty(), "calls to the fallback body at -O0: {calls:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
