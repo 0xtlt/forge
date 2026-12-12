@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::install::Json;
 use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
@@ -1195,10 +1195,23 @@ fn cargo_works(cargo: &Path) -> bool {
 
 /// What `<tool> -vV` prints, if it is `valid`.
 fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<String> {
-    // `rustc -vV` costs ~20 ms: remember it per binary. (Not executable any
-    // more: the same length and time, other permissions.) Another binary
-    // renamed over this one can have the same length and time (written in
-    // the same clock tick): its inode and change time tell them apart.
+    // `rustc -vV` costs ~20 ms: remember it per binary.
+    let cache = tool_cache(tool, name)?;
+    if let Ok(v) = fs::read_to_string(&cache) {
+        return Some(v);
+    }
+    let out = Command::new(tool).arg("-vV").output().ok()?;
+    let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && valid(v))?;
+    let _ = store::with_private_parent(&cache, || fs::write(&cache, &v));
+    Some(v)
+}
+
+/// Where `$FORGE_HOME/cache` keeps the answer `name` about the binary at
+/// `tool`. (Not executable any more: the same length and time, other
+/// permissions.) Another binary renamed over this one can have the same
+/// length and time (written in the same clock tick): its inode and change
+/// time tell them apart.
+fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
     let md = fs::metadata(tool).ok()?;
     let mut h = Hasher::derive_key("forge store v2 tool version");
     h.field(tool.as_os_str().as_encoded_bytes());
@@ -1208,14 +1221,7 @@ fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<Stri
         use std::os::unix::fs::MetadataExt;
         h.field(format!("{} {} {}.{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()));
     }
-    let cache = store::forge_home().join("cache").join(format!("{name}-{}", &h.hex()[..24]));
-    if let Ok(v) = fs::read_to_string(&cache) {
-        return Some(v);
-    }
-    let out = Command::new(tool).arg("-vV").output().ok()?;
-    let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && valid(v))?;
-    let _ = store::with_private_parent(&cache, || fs::write(&cache, &v));
-    Some(v)
+    Some(store::forge_home().join("cache").join(format!("{name}-{}", &h.hex()[..24])))
 }
 
 /// The toolchain file rustup would obey in `dir`, and what it asks for.
@@ -2466,6 +2472,105 @@ fn broken_warning(why: &str) -> String {
 /// parallel frontend too.
 fn frontend_threads(threads: usize, asked: bool, broken: bool) -> Option<usize> {
     if broken && !asked { Some(1) } else { (threads > 1).then_some(threads) }
+}
+
+/// Which units of a build may get `-Zthreads`, an option rustc takes on a
+/// nightly toolchain, or on a stable one with `RUSTC_BOOTSTRAP=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThreadsScope {
+    /// A nightly rustc: every unit.
+    Every,
+    /// A stable rustc with the Forge backend: the units Forge compiles, which
+    /// get `RUSTC_BOOTSTRAP=1` for the backend anyway
+    /// (`wrapper::Ctx::can_use_frontend_threads`), if the rustc runs the
+    /// parallel frontend ([`stable_parallel_frontend`]). LLVM's units, build
+    /// scripts and checks keep one thread: Forge never sets
+    /// `RUSTC_BOOTSTRAP=1` on them.
+    Forge,
+    /// `RUSTC_BOOTSTRAP=-1`, or a stable rustc without the Forge backend.
+    None,
+}
+
+fn frontend_threads_scope(nightly: bool, stable_bootstrap: bool, bootstrap_disabled: bool) -> ThreadsScope {
+    if bootstrap_disabled {
+        ThreadsScope::None
+    } else if nightly {
+        ThreadsScope::Every
+    } else if stable_bootstrap {
+        ThreadsScope::Forge
+    } else {
+        ThreadsScope::None
+    }
+}
+
+/// Does the stable `rustc` run the parallel frontend? It compiles an empty
+/// library with `-Zthreads=2` and `RUSTC_BOOTSTRAP=1`, and must succeed
+/// without a word on stderr ([`probe_parallel_frontend`]). The releases
+/// Forge has plugins for do; a rustc that refuses the option or warns about
+/// it keeps one thread instead of failing the build. Asked once per binary
+/// (`$FORGE_HOME/cache`, as for `rustc -vV`).
+fn stable_parallel_frontend(rustc: &Path) -> bool {
+    tool_cache(rustc, "rustc-threads").is_some_and(|cache| remembered_answer(&cache, || probe_parallel_frontend(rustc, THREADS_PROBE_TIMEOUT)))
+}
+
+/// The yes or no kept in `cache`, or else `ask`'s, kept there for next
+/// time. No answer from `ask` is a no, and is asked again next time.
+fn remembered_answer(cache: &Path, ask: impl FnOnce() -> Option<bool>) -> bool {
+    match fs::read_to_string(cache).as_deref() {
+        Ok("1") => return true,
+        Ok("0") => return false,
+        _ => {}
+    }
+    let Some(answer) = ask() else {
+        return false;
+    };
+    let _ = store::with_private_parent(cache, || fs::write(cache, if answer { "1" } else { "0" }));
+    answer
+}
+
+/// How long [`probe_parallel_frontend`] waits for rustc, which takes well
+/// under a second: past that, a machine too busy to say, or a hang.
+const THREADS_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `Some(true)` if `rustc` compiles an empty library with `-Zthreads=2`
+/// (and `RUSTC_BOOTSTRAP=1`) without a word on stderr, `Some(false)` if it
+/// fails or says anything, `None` if it could not be run or is not done
+/// within `timeout`.
+fn probe_parallel_frontend(rustc: &Path, timeout: Duration) -> Option<bool> {
+    let out = crate::private_tmp::PrivateDir::new("threads-probe").ok()?;
+    let child = Command::new(rustc)
+        .args(["-Zthreads=2", "--crate-type=lib", "--crate-name=forge_threads_probe", "--emit=metadata", "--out-dir"])
+        .arg(out.path())
+        .arg("-")
+        .env("RUSTC_BOOTSTRAP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = child.ok()?;
+    let stderr = child.stderr.take();
+    let said = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let _ = stderr.read_to_end(&mut text);
+        }
+        text
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    };
+    let said = said.join().unwrap_or_default();
+    Some(status.success() && said.iter().all(u8::is_ascii_whitespace))
 }
 
 /// The line that says a crate is compiled with LLVM because the Forge
@@ -4891,6 +4996,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // to LLVM during the build (`wrapper::host_generation`).
     let mut host_state = None;
     let mut broken = false;
+    // A stable toolchain whose units Forge compiles with `RUSTC_BOOTSTRAP=1`.
+    let mut stable_bootstrap = false;
     let mut refresh_after_build = Vec::new();
     match choose_backend(parsed, kind, &tc) {
         Ok((plugin, targets)) => {
@@ -5030,6 +5137,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", &backend_id);
             if !tc.nightly() {
                 cmd.env("__FORGE_RUSTC_BOOTSTRAP", "1");
+                stable_bootstrap = true;
             } else {
                 cmd.env_remove("__FORGE_RUSTC_BOOTSTRAP");
             }
@@ -5162,16 +5270,23 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             cmd.env("__FORGE_WORKSPACE_ROOT", root);
         }
     }
-    // rustc's parallel frontend (nightly). Measured on cold release builds:
+    // rustc's parallel frontend. Measured on cold release builds:
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
     // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
     // its jobserver, so the machine is not oversubscribed. Build scripts and
     // small crates get one thread, unless `FORGE_THREADS` says how many
     // every unit has (see `wrapper::one_frontend_thread`).
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
-    let allow_nightly_flags = tc.nightly() && !crate::wrapper::rustc_bootstrap_disabled();
-    for (name, threads) in [("__FORGE_THREADS", budget.threads), ("__FORGE_LLVM_THREADS", budget.llvm_threads)] {
-        match frontend_threads(threads, asked, broken).filter(|_| allow_nightly_flags) {
+    let threads = frontend_threads(budget.threads, asked, broken);
+    let llvm_threads = frontend_threads(budget.llvm_threads, asked, broken);
+    let (threads, llvm_threads) = match frontend_threads_scope(tc.nightly(), stable_bootstrap, crate::wrapper::rustc_bootstrap_disabled()) {
+        ThreadsScope::Every => (threads, llvm_threads),
+        // Asked of the rustc only when it would get more than one thread.
+        ThreadsScope::Forge => (threads.filter(|&n| n == 1 || stable_parallel_frontend(&tc.rustc)), None),
+        ThreadsScope::None => (None, None),
+    };
+    for (name, threads) in [("__FORGE_THREADS", threads), ("__FORGE_LLVM_THREADS", llvm_threads)] {
+        match threads {
             Some(threads) => cmd.env(name, threads.to_string()),
             None => cmd.env_remove(name),
         };
@@ -5203,7 +5318,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cmd.env("__FORGE_CLAMP", "1");
     }
     if std::env::var_os("FORGE_VERBOSE").is_some() {
-        note(&format!("{} jobs, {} front-end thread(s){}", jobs.count, frontend_threads(budget.threads, asked, broken).unwrap_or(1), if clamp { ", utility QoS" } else { "" }));
+        note(&format!("{} jobs, {} front-end thread(s){}", jobs.count, threads.unwrap_or(1), if clamp { ", utility QoS" } else { "" }));
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
@@ -7200,6 +7315,67 @@ mod tests {
         assert_eq!(frontend_threads(1, false, false), None);
         let warning = broken_warning("the Forge plugin is missing");
         assert!(warning.contains("forge doctor") && warning.contains("forge setup") && !warning.contains('\n'));
+    }
+
+    #[test]
+    fn stable_frontend_threads_are_for_the_units_forge_compiles() {
+        // nightly, stable_bootstrap, RUSTC_BOOTSTRAP=-1
+        assert_eq!(frontend_threads_scope(true, false, false), ThreadsScope::Every);
+        // A stable rustc with the Forge backend: its units, which have
+        // `RUSTC_BOOTSTRAP=1` for `-Zcodegen-backend` already.
+        assert_eq!(frontend_threads_scope(false, true, false), ThreadsScope::Forge);
+        // A stable rustc without it (`--llvm`, a check with no plugin, the
+        // run after a broken installation): nothing sets `RUSTC_BOOTSTRAP=1`.
+        assert_eq!(frontend_threads_scope(false, false, false), ThreadsScope::None);
+        for nightly in [false, true] {
+            for stable_bootstrap in [false, true] {
+                assert_eq!(frontend_threads_scope(nightly, stable_bootstrap, true), ThreadsScope::None, "{nightly} {stable_bootstrap}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rustc_without_the_parallel_frontend_keeps_one_thread() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = store::test_dir("threads-probe");
+        let rustc = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        // What the probe runs: an empty library, `-Zthreads=2`, `RUSTC_BOOTSTRAP=1`.
+        let quiet = rustc(
+            "quiet",
+            r#"[ "$RUSTC_BOOTSTRAP" = 1 ] && [ "$1" = -Zthreads=2 ] && [ "$(cat)" = "" ] || { echo "unexpected: $RUSTC_BOOTSTRAP $*" >&2; exit 1; }"#,
+        );
+        let refuses = rustc("refuses", "echo 'error: the option `Z` is only accepted on the nightly compiler' >&2; exit 1");
+        let warns = rustc("warns", "echo 'warning: -Zthreads has no effect: this rustc has no parallel frontend' >&2");
+        let hangs = rustc("hangs", "exec sleep 30");
+        let second = Duration::from_secs(10);
+        assert_eq!(probe_parallel_frontend(&quiet, second), Some(true));
+        assert_eq!(probe_parallel_frontend(&refuses, second), Some(false));
+        assert_eq!(probe_parallel_frontend(&warns, second), Some(false));
+        assert_eq!(probe_parallel_frontend(&dir.join("missing"), second), None);
+        let started = Instant::now();
+        assert_eq!(probe_parallel_frontend(&hangs, Duration::from_millis(200)), None);
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+
+        // The answer is kept; no answer is not, and is asked for again.
+        let cache = dir.join("cache/rustc-threads-x");
+        assert!(!remembered_answer(&cache, || None));
+        assert!(!cache.exists());
+        assert!(remembered_answer(&cache, || Some(true)));
+        assert_eq!(fs::read_to_string(&cache).unwrap(), "1");
+        assert!(remembered_answer(&cache, || panic!("asked again")));
+        fs::write(&cache, "0").unwrap();
+        assert!(!remembered_answer(&cache, || panic!("asked again")));
+        // Anything else in the file: asked again.
+        fs::write(&cache, "").unwrap();
+        assert!(!remembered_answer(&cache, || Some(false)));
+        assert_eq!(fs::read_to_string(&cache).unwrap(), "0");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

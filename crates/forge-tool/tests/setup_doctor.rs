@@ -1168,11 +1168,13 @@ fn stable_toolchain_default_store_ingest_and_hit() {
     let version = format!("rustc 1.100.1 (20ddd0171 2026-11-25)\\ncommit-hash: 20ddd0171\\nhost: {HOST}\\nrelease: 1.100.1\\n");
     let runs_log = f.0.join("rustc-runs.log");
     // Fake rustc that emits a real rlib + dep-info file into --out-dir so the
-    // wrapper's store path can ingest and replay the unit.
+    // wrapper's store path can ingest and replay the unit. The front-end's
+    // one-time probe of the parallel frontend is not a compilation.
     script(
         &dir.join("bin/rustc"),
         &format!(
             "if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\n\
+             case \" $* \" in *' --crate-name=forge_threads_probe '*) exit 0 ;; esac\n\
              echo run >> '{}'\n\
              out_dir=''\n\
              prev=''\n\

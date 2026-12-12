@@ -521,6 +521,29 @@ first build of a crate on battery does not find the units stored on AC. A
 project that is already built is not compiled again when the power source
 changes; set `FORGE_THREADS` to share the store between modes.
 
+**Stable toolchains.** A stable rustc takes `-Zthreads` only with
+`RUSTC_BOOTSTRAP=1`. Forge sets that on the units its backend compiles, for
+`-Zcodegen-backend`, and on no other unit. So on stable, those units get the
+mode's threads, with the same 150 kB rule, and the units LLVM compiles
+(`--llvm`, fallbacks, the metadata-only units of `check`) keep one thread:
+`RUSTC_BOOTSTRAP=1` is never set for the parallel frontend alone.
+`RUSTC_BOOTSTRAP=-1` turns both options off. Before the first build with a
+stable `rustc` binary, the front-end compiles an empty library with
+`-Zthreads=2` and `RUSTC_BOOTSTRAP=1`, and keeps the answer in
+`$FORGE_HOME/cache` (`rustc-threads-*`): a `rustc` that fails or prints
+anything, such as one built without the parallel frontend, builds with one
+thread. A probe still running after 30 s counts as a no for that build and
+is asked again by the next one. Measured on `rustc 1.100.1`, cold builds
+with an empty store, with and without it, interleaved: on the Ryzen 7 PRO
+8700GE (headless, `max`, 4 threads; median of 5) dev and release builds took
+17-35% less wall time (realworld 19% / 17%, synbench 34% / 29%, `clap` 24% /
+20%, `tokio` 34% / 35%) for 10-34% more CPU, and the first dev build after an
+edit of `clap_builder` or `tokio` 33-40% less; later edits, and edits of
+small crates, are unchanged. On an M4 Pro (`auto` on AC, 2 threads; median of
+11) cold builds took 3-28% less wall time for 0-14% more CPU. No build failed,
+and no build of `serde`, `syn`, `tokio`, `clap`, `regex` or Forge itself with
+4 or 8 threads did either.
+
 **One budget for the machine.** Builds in several worktrees at once share
 the machine's slots, one per thread of work, instead of using every core
 each. Each rustc holds one (a locked file in `$FORGE_HOME/scheduler/slots`)
