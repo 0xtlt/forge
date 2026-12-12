@@ -87,10 +87,12 @@ impl Lower<'_> {
                 defs.insert(p);
             }
         }
-        let clobbers = d.clobbers.union(defs);
+        // The frontend omits xmm16..31 clobbers (`Clobber::UpperVec`), so
+        // treat every inline asm block as clobbering the upper vector bank.
+        let clobbers = d.clobbers.union(defs).union(crate::upper::regs());
         self.c.asm_regs = self.c.asm_regs.union(clobbers).union(uses).union(scratch_regs);
         self.c.has_calls |= d.stack;
-        let info = self.add_info(CallInfo { uses, defs, clobbers, vararg_xmm: None, nounwind: true });
+        let info = self.add_info(CallInfo { uses, defs, clobbers, vararg_xmm: None, nounwind: true, keeps_ymm: false });
         let idx = self.c.asm.len() as u32;
         self.c.asm.push(AsmBlob { code: d.code, align: d.align, relocs, r11_in, r11_out, xmm15_in, xmm15_out });
         self.emit(MInst::Asm { idx, info });

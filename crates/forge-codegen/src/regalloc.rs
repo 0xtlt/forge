@@ -78,6 +78,23 @@ pub struct RegEnv {
     /// bits): for [`RegClass::Vector`] values they count as clobbered by
     /// every instruction with a clobber set.
     pub partially_saved: PRegSet,
+    /// Spill-slot width of [`RegClass::Vector`] values in 8-byte units:
+    /// `2` for 128-bit `xmm`/`v`, `4` for 256-bit `ymm` in AVX functions,
+    /// `8` for 512-bit `zmm` in AVX-512 functions. No other value is valid.
+    pub vector_units: u32,
+}
+
+impl RegEnv {
+    /// Spill-slot width of `class` in 8-byte units.
+    #[inline]
+    pub fn slot_units(&self, class: RegClass) -> u32 {
+        if class == RegClass::Vector {
+            debug_assert!(matches!(self.vector_units, 2 | 4 | 8));
+            self.vector_units
+        } else {
+            1
+        }
+    }
 }
 
 /// Instruction flag: a register-to-register copy `Def(dst), Use(src)`.
@@ -145,6 +162,20 @@ pub struct RaFunc {
     /// Optional PGO execution counts per block (from `Function::pgo_block_counts`).
     /// Indexed by block; empty when no PGO profile applies.
     pub block_pgo: Vec<u64>,
+    /// Allocatable registers that only the vregs marked in [`RaFunc::upper_ok`]
+    /// may take, e.g. x86 `xmm16..xmm31`, which only `EVEX` instructions can
+    /// name: a value goes there only if every instruction that reads or
+    /// writes it can. Empty: every vreg may take every register of its bank.
+    pub upper: PRegSet,
+    /// Vregs that may take the [`RaFunc::upper`] registers. Indexed by vreg;
+    /// missing entries mean `false`.
+    pub upper_ok: Vec<bool>,
+    /// Vregs among [`RaFunc::upper_ok`] that cost nothing more in an upper
+    /// register. Where the bank's values outnumber its other registers,
+    /// they take an upper one first, which leaves the others to the vregs
+    /// that cannot take an upper register or would cost more there.
+    /// Indexed by vreg; missing entries mean `false`.
+    pub upper_first: Vec<bool>,
 }
 
 impl RaFunc {
@@ -161,6 +192,9 @@ impl RaFunc {
         self.remat_base.clear();
         self.block_cold.clear();
         self.block_pgo.clear();
+        self.upper = PRegSet::EMPTY;
+        self.upper_ok.clear();
+        self.upper_first.clear();
     }
     pub fn new_vreg(&mut self, class: RegClass) -> VReg {
         let v = VReg(self.vreg_class.len() as u32);
@@ -373,11 +407,12 @@ fn kill_reg(holds: &mut Holds, r: PReg) {
 }
 
 #[inline]
-fn kill_slot(holds: &mut Holds, s: u32, class: RegClass) {
+fn kill_slot(holds: &mut Holds, s: u32, class: RegClass, env: &RegEnv) {
     if holds.list.is_empty() {
         return;
     }
-    holds.retain(|h| h.1 + h.2.slot_units() <= s || s + class.slot_units() <= h.1);
+    let su = env.slot_units(class);
+    holds.retain(|h| h.1 + env.slot_units(h.2) <= s || s + su <= h.1);
 }
 
 fn add_hold(holds: &mut Holds, h: (PReg, u32, RegClass)) {
@@ -413,7 +448,7 @@ fn keep_forwarded_remat(forwarded_remat: &mut [bool], fact: u32) {
 /// loaded into the register that has it, a store of a register into the
 /// slot it mirrors or a move between two registers that mirror one slot;
 /// a register move for a reload of a slot that another register mirrors.
-fn forward_edit(holds: &mut Holds, mut e: Edit, forwarded_remat: &mut [bool]) -> Option<Edit> {
+fn forward_edit(holds: &mut Holds, mut e: Edit, env: &RegEnv, forwarded_remat: &mut [bool]) -> Option<Edit> {
     match (e.from, e.to) {
         (Loc::Stack(s), Loc::Reg(q)) => {
             if holds.contains(&(q, s, e.class)) {
@@ -429,7 +464,7 @@ fn forward_edit(holds: &mut Holds, mut e: Edit, forwarded_remat: &mut [bool]) ->
             if holds.contains(&(r, s, e.class)) {
                 return None;
             }
-            kill_slot(holds, s, e.class);
+            kill_slot(holds, s, e.class, env);
             add_hold(holds, (r, s, e.class));
         }
         (Loc::Reg(r), Loc::Reg(q)) => {
@@ -461,7 +496,7 @@ fn forward_edit(holds: &mut Holds, mut e: Edit, forwarded_remat: &mut [bool]) ->
             add_hold(holds, h);
         }
         (_, Loc::Reg(q)) => kill_reg(holds, q),
-        (_, Loc::Stack(s)) => kill_slot(holds, s, e.class),
+        (_, Loc::Stack(s)) => kill_slot(holds, s, e.class, env),
         _ => {}
     }
     Some(e)
@@ -625,7 +660,7 @@ fn mirrors_at_block_starts(
                         at_call = Some(holds.clone());
                     }
                     while ei < ee && edits[ei].gap <= i {
-                        forward_edit(&mut holds, edits[ei], &mut []);
+                        forward_edit(&mut holds, edits[ei], env, &mut []);
                         ei += 1;
                     }
                     while ri < remat_defs.len() && remat_defs[ri] < i {
@@ -639,7 +674,7 @@ fn mirrors_at_block_starts(
                     i += 1;
                 }
                 while ei < ee {
-                    forward_edit(&mut holds, edits[ei], &mut []);
+                    forward_edit(&mut holds, edits[ei], env, &mut []);
                     ei += 1;
                 }
             }
@@ -678,8 +713,10 @@ fn mirrors_at_block_starts(
 /// back edge has the register (an empty edge block would otherwise stop
 /// being a conditional branch straight to the block). Returns whether
 /// `edits` changed.
+#[allow(clippy::too_many_arguments)]
 fn hoist_partial_reloads(
     f: &RaFunc,
+    env: &RegEnv,
     allocs: &[PReg],
     edits: &mut Vec<Edit>,
     ranges: &[(u32, u32)],
@@ -715,7 +752,7 @@ fn hoist_partial_reloads(
             }
             if let (Loc::Stack(s), Loc::Reg(q)) = (e.from, e.to) {
                 let fact = (q, s, e.class);
-                let written = slots.iter().any(|&(t, n)| t < s + e.class.slot_units() && s < t + n);
+                let written = slots.iter().any(|&(t, n)| t < s + env.slot_units(e.class) && s < t + n);
                 let mirrored = ins[h].iter().any(|m| m.1 == s && m.2 == e.class);
                 // One `ldp` with the reload next to it: half of it is no gain.
                 let pairs = |o: &Edit| {
@@ -753,7 +790,7 @@ fn hoist_partial_reloads(
                 regs.insert(r);
             }
             if let Loc::Stack(t) = e.to {
-                slots.push((t, e.class.slot_units()));
+                slots.push((t, env.slot_units(e.class)));
             }
         }
     }
@@ -882,7 +919,7 @@ fn forward_reloads_with_preds(
     let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
     let mut hoisted_any = false;
     if let Some(i) = &ins
-        && hoist_partial_reloads(f, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, i)
+        && hoist_partial_reloads(f, env, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, i)
     {
         hoisted_any = true;
         ranges = block_edits(f, &out.edits);
@@ -936,7 +973,7 @@ fn forward_reloads_with_preds(
                     at_call = Some(holds.clone());
                 }
                 while ei < ee && edits[ei].gap <= i {
-                    kept.extend(forward_edit(&mut holds, edits[ei], &mut forwarded_remat));
+                    kept.extend(forward_edit(&mut holds, edits[ei], env, &mut forwarded_remat));
                     ei += 1;
                 }
                 while ri < remat_defs.len() && remat_defs[ri] < i {
@@ -950,7 +987,7 @@ fn forward_reloads_with_preds(
                 i += 1;
             }
             while ei < ee {
-                kept.extend(forward_edit(&mut holds, edits[ei], &mut forwarded_remat));
+                kept.extend(forward_edit(&mut holds, edits[ei], env, &mut forwarded_remat));
                 ei += 1;
             }
         }
@@ -994,7 +1031,7 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
     let ranges = block_edits(f, &out.edits);
     let edits = std::mem::take(&mut out.edits);
     let w = nslots.div_ceil(64);
-    let units = |s: u32, c: RegClass| (s as usize..(s + c.slot_units()) as usize).filter(move |&u| u < nslots);
+    let units = |s: u32, c: RegClass| (s as usize..(s + env.slot_units(c)) as usize).filter(move |&u| u < nslots);
     let get = |set: &[u64], u: usize| set[u / 64] >> (u % 64) & 1 != 0;
     // Per block: the slots read before the block writes them, and written.
     let mut live_in = vec![0u64; nb * w];
@@ -1185,7 +1222,7 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
 /// slots come after the 8-byte ones, which the pair instructions only
 /// reach near the start of the area. A function too large for the bit
 /// matrix only loses its unused slots.
-fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
+fn color_spill_slots(f: &RaFunc, env: &RegEnv, block_weight: &[u32], out: &mut RaOutput) {
     const MAX_CELLS: usize = 1024;
     const MAX_WORDS: usize = 1 << 17;
     const MAX_ROUNDS: usize = 16;
@@ -1193,12 +1230,13 @@ fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
     if nslots == 0 {
         return;
     }
-    // Slots still in use, by their first unit: 1 or 2 units.
+    let vec_units = env.vector_units;
+    // Slots still in use, by their first unit: 1 or `vec_units` units.
     let mut width = vec![0u8; nslots];
     for e in &out.edits {
         for l in [e.from, e.to] {
             if let Loc::Stack(s) = l {
-                let n = e.class.slot_units() as u8;
+                let n = env.slot_units(e.class) as u8;
                 let w = &mut width[s as usize];
                 debug_assert!(*w == 0 || *w == n, "slot {s} used with two widths");
                 *w = (*w).max(n);
@@ -1211,7 +1249,7 @@ fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
     for (c, &s) in cells.iter().enumerate() {
         cell_of[s as usize] = c as u32;
     }
-    let wide = |c: usize| width[cells[c] as usize] == 2;
+    let wide = |c: usize| width[cells[c] as usize] > 1;
     let cell = |l: Loc| match l {
         Loc::Stack(s) => Some(cell_of[s as usize] as usize),
         _ => None,
@@ -1236,16 +1274,17 @@ fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
             *u += 1;
         }
     }
+    // Vector spill slots sit on 16-byte alignment (even 8-byte unit index).
     let wide_start = if used[1] != 0 { used[0].next_multiple_of(2) } else { used[0] };
     for e in &mut out.edits {
         for l in [&mut e.from, &mut e.to] {
             if let Some(c) = cell(*l) {
-                *l = Loc::Stack(if wide(c) { wide_start + 2 * place[c] } else { place[c] });
+                *l = Loc::Stack(if wide(c) { wide_start + vec_units * place[c] } else { place[c] });
             }
         }
     }
     out.edits.retain(|e| e.from != e.to);
-    out.num_spill_slots = wide_start + 2 * used[1];
+    out.num_spill_slots = wide_start + vec_units * used[1];
     sort_spill_runs(&mut out.edits);
 }
 
@@ -1922,9 +1961,11 @@ pub struct RegAllocator {
     remat_base_covers: Vec<bool>,
     has_remat_base: bool,
     num_slots: u32,
-    /// An unused 8-byte unit left by aligning a 16-byte slot (or NONE).
+    /// Spill-slot width of `RegClass::Vector` in 8-byte units (`env.vector_units`).
+    vector_units: u32,
+    /// An unused 8-byte unit left by aligning a vector slot (or NONE).
     slot_hole: u32,
-    /// 16-byte slot breaking 128-bit parallel-move cycles (or NONE).
+    /// Vector slot breaking vector parallel-move cycles (or NONE).
     vector_scratch_slot: u32,
 
     livein_start: Vec<u32>,
@@ -1953,6 +1994,11 @@ pub struct RegAllocator {
     fixed_nonempty: PRegSet,
     fixed_vec_nonempty: PRegSet,
     allocatable: PRegSet,
+    /// `RaFunc::upper`, `RaFunc::upper_ok` and `RaFunc::upper_first` of the
+    /// function being allocated.
+    upper: PRegSet,
+    upper_ok: Vec<bool>,
+    upper_first: Vec<bool>,
     used_callee: PRegSet,
     callee_pairs: &'static [(PReg, PReg)],
 
@@ -2036,7 +2082,7 @@ impl RegAllocator {
             }
         }
         if out.num_spill_slots > 0 {
-            color_spill_slots(f, &self.block_weight, out);
+            color_spill_slots(f, env, &self.block_weight, out);
         }
         debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
         if edit_stats_enabled() {
@@ -2313,6 +2359,15 @@ impl RegAllocator {
         let nb = f.blocks.len();
         let nv = f.vreg_class.len();
         self.allocatable = PRegSet::EMPTY;
+        self.upper = f.upper;
+        self.upper_ok.clear();
+        self.upper_first.clear();
+        if !f.upper.is_empty() {
+            self.upper_ok.extend((0..nv).map(|v| f.upper_ok.get(v).copied().unwrap_or(false)));
+            self.upper_first.extend((0..nv).map(|v| self.upper_ok[v] && f.upper_first.get(v).copied().unwrap_or(false)));
+        }
+        self.vector_units = env.vector_units;
+        debug_assert!(matches!(self.vector_units, 2 | 4 | 8));
         for c in &env.allocatable {
             for &p in c {
                 self.allocatable.insert(p);
@@ -3256,17 +3311,17 @@ impl RegAllocator {
         self.spill_slot[vreg as usize]
     }
 
-    /// A fresh spill slot for a value of `class` (8-byte units; 16-byte
+    /// A fresh spill slot for a value of `class` (8-byte units; vector
     /// slots are 16-byte aligned, the alignment hole is reused).
     fn new_slot(&mut self, class: RegClass) -> u32 {
-        if class.slot_units() == 2 {
+        if class == RegClass::Vector {
             if self.num_slots % 2 == 1 {
                 debug_assert_eq!(self.slot_hole, NONE);
                 self.slot_hole = self.num_slots;
                 self.num_slots += 1;
             }
             let s = self.num_slots;
-            self.num_slots += 2;
+            self.num_slots += self.vector_units;
             s
         } else if self.slot_hole != NONE {
             std::mem::replace(&mut self.slot_hole, NONE)
@@ -3306,6 +3361,9 @@ impl RegAllocator {
             return Ok(());
         }
         let regs: &[PReg] = &env.allocatable[bank];
+        // The registers of the bank a vreg that may not take an upper one
+        // chooses from.
+        let lower: SmallVec<[PReg; 32]> = regs.iter().copied().filter(|&r| !self.upper.contains(r)).collect();
         let stats = stats_enabled();
         self.unhandled.clear();
         self.unhandled_init.clear();
@@ -3325,6 +3383,13 @@ impl RegAllocator {
         if !sorted {
             self.unhandled_init.sort_unstable();
         }
+        // The upper registers first, for the vregs that cost nothing more
+        // there, where the bank's values outnumber its lower registers.
+        let upper_first: SmallVec<[PReg; 32]> = if lower.len() < regs.len() && self.overlap_exceeds(lower.len()) {
+            regs.iter().copied().filter(|&r| self.upper.contains(r)).chain(lower.iter().copied()).collect()
+        } else {
+            SmallVec::new()
+        };
         let mut init_idx = 0usize;
         self.active.clear();
         self.inactive.clear();
@@ -3439,6 +3504,14 @@ impl RegAllocator {
                 self.stat_active += self.active.len() as u64;
                 self.stat_inactive += self.inactive.len() as u64;
             }
+            let vreg = self.intervals[id as usize].vreg;
+            let regs: &[PReg] = if !self.takes_upper(vreg) {
+                &lower
+            } else if !upper_first.is_empty() && self.upper_first[vreg as usize] {
+                &upper_first
+            } else {
+                regs
+            };
             if !self.try_alloc_free(id, regs, env) {
                 self.alloc_blocked(id, regs, env)?;
             }
@@ -3514,11 +3587,38 @@ impl RegAllocator {
         next_intersection_hinted(fx, k as u32, &cur.ranges, start, limit)
     }
 
-    /// A whole-piece assignment can share the fixed range created by its
-    /// outgoing copy. Prefix allocation still respects the original fixed
-    /// range, so the hint cannot introduce an extra split at a clobber.
+    /// Whether `vreg` may take the [`RaFunc::upper`] registers.
     #[inline]
+    fn takes_upper(&self, vreg: u32) -> bool {
+        self.upper_ok.get(vreg as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether more than `n` intervals of `unhandled_init` (the bank's, by
+    /// start) overlap at some position, counting each from its start to
+    /// its end, holes included.
+    fn overlap_exceeds(&self, n: usize) -> bool {
+        let mut ends = BinaryHeap::new();
+        for &k in &self.unhandled_init {
+            let it = &self.intervals[k as u32 as usize];
+            let start = it.start();
+            while ends.peek().is_some_and(|&Reverse(e)| e <= start) {
+                ends.pop();
+            }
+            ends.push(Reverse(it.end()));
+            if ends.len() > n {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether piece `it` cannot move to `r`: a fixed use of `r` or a call
+    /// that clobbers it overlaps it, or `r` is an upper register its vreg
+    /// may not take (so recoloring never puts it there either).
     fn conflicts_with_fixed(&self, r: PReg, it: &Interval) -> bool {
+        if self.upper.contains(r) && !self.takes_upper(it.vreg) {
+            return true;
+        }
         if self.std_mask_for(it.class).contains(r)
             && self.next_std_clobber(&mut [], it, it.start(), it.end()).is_some()
         {
@@ -3527,6 +3627,9 @@ impl RegAllocator {
         self.conflicts_with_explicit_fixed_scan(&mut [], r, it)
     }
 
+    /// A whole-piece assignment can share the fixed range created by its
+    /// outgoing copy. Prefix allocation still respects the original fixed
+    /// range, so the hint cannot introduce an extra split at a clobber.
     #[inline]
     fn conflicts_with_explicit_fixed_scan(&self, scan: &mut [u32], r: PReg, it: &Interval) -> bool {
         let Some(pos) = self.next_explicit_fixed_below(scan, r, it, it.start(), u32::MAX) else { return false };
@@ -4896,11 +4999,11 @@ impl RegAllocator {
                 mate[b as usize] = a;
             }
         }
-        // The units that are not part of a 16-byte slot, in order, are
+        // The units that are not part of a vector slot, in order, are
         // given to the 8-byte slots: each with its mate right after it.
         let mut new = vec![NONE; n];
         for &s in &wide {
-            for u in [s, s + 1] {
+            for u in s..s + self.vector_units {
                 if (u as usize) < n {
                     new[u as usize] = u;
                 }
@@ -6130,6 +6233,7 @@ mod copy_optimization_tests {
             allocatable: [vec![PReg(1), PReg(0)], vec![]],
             callee_saved: PRegSet::EMPTY.with(PReg(1)),
             partially_saved: PRegSet::EMPTY,
+            vector_units: 2,
         };
         f.begin_block();
         inst(&mut f, &[(value, Def)], 0, NO_CLOBBER);
@@ -6156,6 +6260,7 @@ mod copy_optimization_tests {
             allocatable: [vec![PReg(0), PReg(1)], vec![]],
             callee_saved: PRegSet::EMPTY,
             partially_saved: PRegSet::EMPTY,
+            vector_units: 2,
         };
         for prior_use in [false, true] {
             let mut f = RaFunc::default();
@@ -6243,6 +6348,7 @@ mod copy_optimization_tests {
             allocatable: [vec![PReg(0), PReg(19), PReg(20)], vec![]],
             callee_saved: PRegSet::EMPTY,
             partially_saved: PRegSet::EMPTY,
+            vector_units: 2,
         };
         env.callee_saved.insert(PReg(19));
         env.callee_saved.insert(PReg(20));
@@ -6285,6 +6391,7 @@ mod hotness_eviction_tests {
             allocatable: [(0..n).map(PReg).collect(), vec![]],
             callee_saved: PRegSet::EMPTY,
             partially_saved: PRegSet::EMPTY,
+            vector_units: 2,
         }
     }
 
