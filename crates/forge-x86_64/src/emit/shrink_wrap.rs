@@ -1080,6 +1080,7 @@ mod tests {
             needs_vzeroupper: false,
             xscratch: 15,
             needs_frame: true,
+            fp: true,
             saved: vec![regs::RBX],
             saved_xmm: Vec::new(),
             locals: 0,

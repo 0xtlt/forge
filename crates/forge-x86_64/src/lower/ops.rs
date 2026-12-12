@@ -883,10 +883,14 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Ext { signed, from: nat_sz(aty), to: if wide && signed { Sz::Q } else { Sz::L }, rd, rn });
                 }
             }
-            UnaryOp::Ctz | UnaryOp::Clz if aty.bits() >= 32 && self.nonzero_at(inst, arg) => {
+            // The lowest set bit of a nonzero operand is among its own
+            // bits, whatever the bits above them hold: a narrow `ctz`
+            // scans the 32-bit register as it is.
+            UnaryOp::Ctz | UnaryOp::Clz if (aty.bits() >= 32 || op == UnaryOp::Ctz) && self.nonzero_at(inst, arg) => {
                 let rn = self.reg(arg);
                 let op = if op == UnaryOp::Ctz { BitOp::CtzNonZero } else { BitOp::ClzNonZero };
-                self.emit(MInst::Bit { op, sz: op_sz(aty), rd, rn });
+                let sz = if aty.bits() >= 32 { op_sz(aty) } else { Sz::L };
+                self.emit(MInst::Bit { op, sz, rd, rn });
             }
             UnaryOp::SToF | UnaryOp::UToF => {
                 let signed = op == UnaryOp::SToF;
@@ -919,12 +923,18 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// A `NonNull` marker or a unique incoming branch proved the input to
-    /// this bit scan nonzero.
+    /// A `NonNull` marker, an `or` with a nonzero constant, or a unique
+    /// incoming branch proved the input to this bit scan nonzero.
     fn nonzero_at(&self, inst: Inst, arg: Value) -> bool {
         let f = self.f;
         let arg = f.resolve(arg);
-        if matches!(f.value_inst_data(arg), Some(InstData::Unary { op: UnaryOp::NonNull, .. })) { return true }
+        match f.value_inst_data(arg) {
+            Some(InstData::Unary { op: UnaryOp::NonNull, .. }) => return true,
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [x, y] }) if self.iconst(x).or(self.iconst(y)).is_some_and(|c| c != 0) => {
+                return true;
+            }
+            _ => {}
+        }
         let b = Block(self.c.inst_block[inst.index()]);
         if Some(b) == f.entry_block() || self.c.in_edges[b.index()] != 1 { return false }
         let Some(t) = f.terminator(self.c.last_pred[b.index()]) else { return false };
@@ -968,9 +978,11 @@ impl<'a> Lower<'a> {
                 if bits >= 32 {
                     self.emit(MInst::Bit { op: BitOp::Ctz, sz, rd, rn });
                 } else {
+                    // The bit above the operand stops the scan at `bits` for
+                    // a zero input, so `bsf` never sees zero: no fix-up.
                     let t = self.new_int();
                     self.emit(MInst::AluImm { op: AluOp::Or, sz: Sz::L, flags: false, rd: t, rn, imm: 1 << bits });
-                    self.emit(MInst::Bit { op: BitOp::Ctz, sz: Sz::L, rd, rn: t });
+                    self.emit(MInst::Bit { op: BitOp::CtzNonZero, sz: Sz::L, rd, rn: t });
                 }
             }
             UnaryOp::Popcnt => {

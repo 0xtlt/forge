@@ -241,6 +241,8 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
     emit(&mut f, &mut insts, TI::Ret);
     // Constants may be rematerialized instead of spilled.
     if seed % 3 != 0 {
+        // Some of them never cross a call in a register.
+        f.cheap_remat = seed % 4 == 1;
         f.remat.resize(f.vreg_class.len(), false);
         for t in &insts {
             if let TI::Const(d, _) = t {
@@ -278,6 +280,7 @@ fn shuffle(p: &Prog, seed: u64) -> Prog {
     f.vreg_class = p.f.vreg_class.clone();
     f.clobbers = p.f.clobbers.clone();
     f.remat = p.f.remat.clone();
+    f.cheap_remat = p.f.cheap_remat;
     f.remat_base = p.f.remat_base.clone();
     let mut insts = Vec::new();
     for &ob in &perm {
@@ -2759,4 +2762,54 @@ fn non_commuting_reuse_avoids_rm_in_hints_and_recolor() {
     );
     let o_tight = alloc_checked(&tight, &env(2));
     assert_eq!(o_tight.num_spill_slots, 0, "tight fallback should reuse rm instead of spilling: {:?}", o_tight.edits);
+}
+
+/// Appends `t` to `f` (and `insts`); `TI::Call` clobbers `caller`.
+fn push_ti(f: &mut RaFunc, insts: &mut Vec<TI>, t: TI, caller: PRegSet) {
+    let s = f.operands.len() as u32;
+    let mut clob = NO_CLOBBER;
+    match &t {
+        TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+        TI::AddImm(d, a, _) => {
+            f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+            f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+        }
+        TI::Op(d, a, b, _) => {
+            f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+            f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+            f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
+        }
+        TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
+        TI::Call => clob = f.add_clobber_set(caller),
+        TI::Jump | TI::Ret => {}
+        _ => unreachable!("{t:?}"),
+    }
+    f.add_inst(s, 0, clob);
+    insts.push(t);
+}
+
+#[test]
+fn cheap_remat_value_keeps_no_callee_saved_register_across_a_call() {
+    // B0: k = 7; out k; call; out k; ret
+    //
+    // With `cheap_remat`, `k` has a register up to the call and is
+    // recreated after it: no callee-saved register is saved for it.
+    for cheap in [false, true] {
+        let mut f = RaFunc::default();
+        let k = f.new_vreg(RegClass::Int);
+        let mut insts = Vec::new();
+        let caller = PRegSet::EMPTY.with(PReg(0)).with(PReg(1));
+        f.begin_block();
+        for t in [TI::Const(k, 7), TI::Out(k), TI::Call, TI::Out(k), TI::Ret] {
+            push_ti(&mut f, &mut insts, t, caller);
+        }
+        f.remat = vec![true];
+        f.cheap_remat = cheap;
+        let prog = Prog { f, insts };
+        let (mut ra, mut o, e) = (RegAllocator::new(), RaOutput::default(), env(4));
+        ra.run(&prog.f, &e, &mut o).unwrap();
+        assert_eq!(run_alloc(&prog, &o, &e, 1), run_ref(&prog));
+        let saved = o.used.intersect(e.callee_saved);
+        assert_eq!(saved.is_empty(), cheap, "cheap {cheap}: used {:?}\n{:?}\n{}", o.used, o.edits, ra.dump());
+    }
 }

@@ -156,6 +156,15 @@ pub struct RaFunc {
     /// [`Loc::RematBase`] instead of stack reloads, and the spill store/slot
     /// is omitted if every reload rematerializes.
     pub remat_base: Vec<VReg>,
+    /// Every [`RaFunc::remat`] value is recreated by one instruction that
+    /// reads no other register (e.g. x86 `mov` of an immediate, `lea` of
+    /// a symbol or a stack slot). Such a value then keeps no register
+    /// across a call: a caller-saved one is clobbered there, and a
+    /// callee-saved one costs a save and a restore and is taken from a
+    /// value that has to cross the call in it or else go through the
+    /// stack. The value has a register up to the call, and is recreated
+    /// where it is next used after it.
+    pub cheap_remat: bool,
     /// Per-block coldness flags (e.g., panic/error/unlikely slow paths).
     /// Indexed by block; missing entries or an empty vec mean `false`.
     pub block_cold: Vec<bool>,
@@ -190,6 +199,7 @@ impl RaFunc {
         self.clobbers.clear();
         self.remat.clear();
         self.remat_base.clear();
+        self.cheap_remat = false;
         self.block_cold.clear();
         self.block_pgo.clear();
         self.upper = PRegSet::EMPTY;
@@ -1957,6 +1967,8 @@ pub struct RegAllocator {
     last_reg: Vec<u8>,
     spill_slot: Vec<u32>,
     remat_flags: Vec<bool>,
+    /// `RaFunc::cheap_remat`.
+    cheap_remat: bool,
     remat_base: Vec<u32>,
     remat_base_covers: Vec<bool>,
     has_remat_base: bool,
@@ -2458,6 +2470,7 @@ impl RegAllocator {
         self.vector_scratch_slot = NONE;
         self.remat_flags.clear();
         self.remat_flags.extend_from_slice(&f.remat);
+        self.cheap_remat = f.cheap_remat;
         self.remat_base.clear();
         self.has_remat_base = false;
         if ext_remat_enabled() && !f.remat_base.is_empty() {
@@ -3541,6 +3554,18 @@ impl RegAllocator {
         }
     }
 
+    /// The registers that a call takes from `vreg`, out of the
+    /// clobber set `std_mask`: every one, for a value recreated by one
+    /// instruction (see `RaFunc::cheap_remat`).
+    #[inline]
+    fn call_mask_for(&self, vreg: u32, std_mask: PRegSet, env: &RegEnv) -> PRegSet {
+        if self.cheap_remat && !std_mask.is_empty() && self.is_remat(vreg) {
+            std_mask.union(env.callee_saved)
+        } else {
+            std_mask
+        }
+    }
+
     #[inline]
     fn next_std_clobber(&self, scan: &mut [u32], cur: &Interval, start: u32, limit: u32) -> Option<u32> {
         if limit <= start || self.std_clobbers.first().is_none_or(|x| x.from >= cur.end().min(limit)) {
@@ -3649,7 +3674,7 @@ impl RegAllocator {
         // Fast path: track whole-interval register conflicts in a 16-byte bitset
         // instead of filling a 512-byte `free_until` array on every interval.
         let mut scan = std::mem::take(&mut self.fixed_scan);
-        let std_mask = self.std_mask_for(cur.class);
+        let std_mask = self.call_mask_for(cur.vreg, self.std_mask_for(cur.class), env);
         let std_hit = if !std_mask.is_empty() { self.next_std_clobber(&mut scan, cur, start, end) } else { None };
         let mut blocked = if std_hit.is_some() { std_mask } else { PRegSet::EMPTY };
         for &e in &self.active {
@@ -4052,7 +4077,7 @@ impl RegAllocator {
                 }
             }
             let mut scan = std::mem::take(&mut self.fixed_scan);
-            let std_mask = self.std_mask_for(cur.class);
+            let std_mask = self.call_mask_for(cur.vreg, self.std_mask_for(cur.class), env);
             let std_hit = if !std_mask.is_empty() { self.next_std_clobber(&mut scan, cur, start, end) } else { None };
             for &r in regs {
                 let mut p = if std_mask.contains(r) { std_hit } else { None };
