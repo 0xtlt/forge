@@ -26,6 +26,7 @@ pub mod alias;
 pub mod argfacts;
 pub mod boolmask;
 pub mod cfg_simplify;
+pub mod carry;
 pub mod coiv;
 pub mod compact;
 pub mod cse;
@@ -60,6 +61,7 @@ pub mod pgo_split;
 pub mod rewalk;
 pub mod promote;
 pub mod reassoc;
+pub mod rangever;
 pub mod rotate;
 mod bump;
 pub mod sink;
@@ -183,6 +185,8 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "promote", run: promote::run },
     Pass { name: "loop_loads", run: loop_loads::run },
+    Pass { name: "carry_store", run: carry::run },
+    Pass { name: "range_version", run: rangever::run },
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "bump", run: bump::run },
     Pass { name: "append_copy", run: append_copy::run },
@@ -319,7 +323,7 @@ impl Requirement {
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
-            "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
+            "deadloop" | "peel" | "licm" | "loop_loads" | "carry_store" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
             | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
@@ -522,6 +526,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "loop_vectorize",
             "slp",
             "instcombine",
+            // A value a trip stores for the next to load goes round in a
+            // register (after the loop passes, which see the loads).
+            "carry_store",
             "dce",
             "jump_thread",
             "branch_dup",
@@ -587,6 +594,12 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "instcombine",
             // After the loop passes, which look for the test in the header.
             "loop_loads",
+            // A copy of the loop without the bounds checks a guard before it
+            // decides, for both copies of which `carry_store` runs.
+            "range_version",
+            // A value a trip stores for the next to load goes round in a
+            // register (after the loop passes, which see the loads).
+            "carry_store",
             "cse",
             "memcpyopt",
             "dse",
@@ -773,7 +786,7 @@ pub(crate) fn options() -> &'static Options {
                 cfg_read_first: matches!(
                     name,
                     "cse" | "licm" | "deadloop" | "unroll" | "runroll" | "rotate"
-                        | "loop_loads" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
+                        | "loop_loads" | "carry_store" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
                         | "memcpyopt" | "slp" | "tagsplit" | "peel" | "rewalk" | "layout"
                 ),
                 compact_preserving: matches!(name, "layout" | "ro_args"),
