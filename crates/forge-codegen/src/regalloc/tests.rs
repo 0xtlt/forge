@@ -16,6 +16,9 @@ enum TI {
     Out(VReg),
     /// Clobbers caller-saved registers.
     Call,
+    /// Reads a vreg in a register, as an indirect call reads its target,
+    /// and clobbers caller-saved registers; outputs the value it read.
+    CallR(VReg),
     /// preg <- vreg
     ToPreg(PReg, VReg),
     /// Uses preg a, defines preg b = f(a); clobbers caller-saved.
@@ -105,6 +108,10 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
             }
             TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
             TI::Call => clob = f.add_clobber_set(caller),
+            TI::CallR(a) => {
+                f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                clob = f.add_clobber_set(caller);
+            }
             TI::ToPreg(p, v) => {
                 f.operands.push(Operand::new(Reg::preg(*p), OperandKind::Def));
                 f.operands.push(Operand::new(Reg::vreg(*v), OperandKind::Use));
@@ -196,6 +203,15 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
                     let d = f.new_vreg(RegClass::Int);
                     emit(&mut f, &mut insts, TI::AddImm(d, a, (rng.next() & 0xff) + 1));
                     avail.push(d);
+                }
+                7 => {
+                    // A call that reads a value (an indirect call's target),
+                    // often the same one twice in a row.
+                    let a = pick(&mut rng, &avail);
+                    emit(&mut f, &mut insts, TI::CallR(a));
+                    if rng.below(2) == 0 {
+                        emit(&mut f, &mut insts, TI::CallR(a));
+                    }
                 }
                 _ => {
                     let a = pick(&mut rng, &avail);
@@ -327,6 +343,7 @@ fn run_ref(p: &Prog) -> Vec<u64> {
                 TI::Mov(d, a) => vals[d.index()] = vals[a.index()],
                 TI::Out(a) => out.push(vals[a.index()]),
                 TI::Call => {}
+                TI::CallR(a) => out.push(vals[a.index()]),
                 TI::ToPreg(r, v) => preg[r.index()] = vals[v.index()],
                 TI::CallP(a, r) => preg[r.index()] = preg[a.index()].wrapping_mul(3) ^ preg[1],
                 TI::FromPreg(v, r) => vals[v.index()] = preg[r.index()],
@@ -412,6 +429,12 @@ fn run_alloc(p: &Prog, o: &RaOutput, env: &RegEnv, seed: u64) -> Vec<u64> {
                 TI::Mov(..) | TI::ToPreg(..) | TI::FromPreg(..) => regs[al(0)] = regs[al(1)],
                 TI::Out(_) => out.push(regs[al(0)]),
                 TI::Call => {
+                    for r in &caller {
+                        regs[r.index()] = rng.next();
+                    }
+                }
+                TI::CallR(_) => {
+                    out.push(regs[al(0)]);
                     for r in &caller {
                         regs[r.index()] = rng.next();
                     }
@@ -2380,6 +2403,10 @@ fn build(nv: usize, nregs: usize, blocks: Vec<TBlock>) -> Prog {
                 }
                 TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
                 TI::Call => clob = f.add_clobber_set(caller),
+                TI::CallR(a) => {
+                    f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                    clob = f.add_clobber_set(caller);
+                }
                 TI::Jump | TI::Ret => {}
                 other => panic!("not supported here: {other:?}"),
             }
@@ -2781,6 +2808,10 @@ fn push_ti(f: &mut RaFunc, insts: &mut Vec<TI>, t: TI, caller: PRegSet) {
         }
         TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
         TI::Call => clob = f.add_clobber_set(caller),
+        TI::CallR(a) => {
+            f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+            clob = f.add_clobber_set(caller);
+        }
         TI::Jump | TI::Ret => {}
         _ => unreachable!("{t:?}"),
     }
@@ -2811,5 +2842,58 @@ fn cheap_remat_value_keeps_no_callee_saved_register_across_a_call() {
         assert_eq!(run_alloc(&prog, &o, &e, 1), run_ref(&prog));
         let saved = o.used.intersect(e.callee_saved);
         assert_eq!(saved.is_empty(), cheap, "cheap {cheap}: used {:?}\n{:?}\n{}", o.used, o.edits, ra.dump());
+    }
+}
+
+#[test]
+fn cheap_remat_value_read_by_a_call_keeps_a_register_through_it() {
+    // A call that reads `k` in a register (an indirect call's target) and
+    // that `k` lives past leaves no gap between the read and the clobbers:
+    // `k` keeps a callee-saved register through it, also with
+    // `cheap_remat`, and gives it up at a call that does not read it.
+    let k = VReg(0);
+    let x = VReg(1);
+    let shapes: [&[TI]; 5] = [
+        // Read by both calls, and by nothing after.
+        &[TI::Const(k, 7), TI::CallR(k), TI::CallR(k), TI::Ret],
+        // Read by both calls and used after them.
+        &[TI::Const(k, 7), TI::CallR(k), TI::CallR(k), TI::Out(k), TI::Ret],
+        // Read by the first call, live across the second.
+        &[TI::Const(k, 7), TI::CallR(k), TI::Call, TI::CallR(k), TI::Out(k), TI::Ret],
+        // Crossing a call first, then read by calls.
+        &[TI::Const(k, 7), TI::Call, TI::CallR(k), TI::Call, TI::CallR(k), TI::Ret],
+        // Competing for the callee-saved registers with a value that
+        // crosses the calls.
+        &[TI::Const(x, 9), TI::AddImm(VReg(2), x, 1), TI::Const(k, 7), TI::CallR(k), TI::CallR(k), TI::Out(VReg(2)), TI::Out(k), TI::Ret],
+    ];
+    for nregs in [3, 4, 6] {
+        let caller = (0..nregs as u8 - 2).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r)));
+        for (si, shape) in shapes.iter().enumerate() {
+            for cheap in [false, true] {
+                let mut f = RaFunc::default();
+                for _ in 0..3 {
+                    f.new_vreg(RegClass::Int);
+                }
+                let mut insts = Vec::new();
+                f.begin_block();
+                for t in shape.iter() {
+                    push_ti(&mut f, &mut insts, t.clone(), caller);
+                }
+                f.remat = vec![true, false, false];
+                f.cheap_remat = cheap;
+                let prog = Prog { f, insts };
+                let (mut ra, mut o, e) = (RegAllocator::new(), RaOutput::default(), env(nregs));
+                if let Err(err) = ra.run(&prog.f, &e, &mut o) {
+                    panic!("shape {si} nregs {nregs} cheap {cheap}: {err}\n{}", ra.dump());
+                }
+                assert_eq!(run_alloc(&prog, &o, &e, 1), run_ref(&prog), "shape {si} nregs {nregs} cheap {cheap}\n{:?}\n{}", o.edits, ra.dump());
+                if cheap && si == 2 {
+                    // No register at the clobbers of the call that does not
+                    // read it (instruction 2): it is recreated after it.
+                    let held = ra.intervals.iter().any(|it| it.vreg == 0 && it.reg != NO_REG && it.covers(5));
+                    assert!(!held, "nregs {nregs}: {:?}\n{}", o.edits, ra.dump());
+                }
+            }
+        }
     }
 }

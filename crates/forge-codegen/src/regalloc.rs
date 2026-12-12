@@ -1646,6 +1646,45 @@ impl Interval {
     }
 }
 
+/// Where the standard calls that a piece lives across take registers from
+/// it ([`RegAllocator::call_hits`]).
+///
+/// The first one takes the registers it clobbers (`std_mask`, at
+/// `std_hit`). A value recreated by one instruction (see
+/// [`RaFunc::cheap_remat`]) gives up the callee-saved ones as well
+/// (`remat_mask`), at the first call that does not read it in a register
+/// (`remat_hit`): it is recreated after that call. A call that reads it
+/// leaves no gap between the read and its clobbers to give a register up
+/// in, so the value keeps a callee-saved one through that call.
+#[derive(Clone, Copy)]
+struct CallHits {
+    std_mask: PRegSet,
+    std_hit: Option<u32>,
+    remat_mask: PRegSet,
+    remat_hit: Option<u32>,
+}
+
+impl CallHits {
+    /// The registers taken from the piece somewhere in the range searched.
+    #[inline]
+    fn blocked(&self) -> PRegSet {
+        let std = if self.std_hit.is_some() { self.std_mask } else { PRegSet::EMPTY };
+        if self.remat_hit.is_some() { std.union(self.remat_mask) } else { std }
+    }
+
+    /// The first position where `r` is taken from the piece.
+    #[inline]
+    fn at(&self, r: PReg) -> Option<u32> {
+        if self.std_mask.contains(r) {
+            self.std_hit
+        } else if self.remat_mask.contains(r) {
+            self.remat_hit
+        } else {
+            None
+        }
+    }
+}
+
 /// First position `>= from` covered by both range lists.
 #[inline]
 fn next_intersection(a: &[Range], b: &[Range], from: u32) -> Option<u32> {
@@ -1967,8 +2006,10 @@ pub struct RegAllocator {
     last_reg: Vec<u8>,
     spill_slot: Vec<u32>,
     remat_flags: Vec<bool>,
-    /// `RaFunc::cheap_remat`.
-    cheap_remat: bool,
+    /// What a [`RaFunc::remat`] value gives up at a call besides the
+    /// registers the call clobbers: the callee-saved ones with
+    /// [`RaFunc::cheap_remat`], none otherwise (see [`CallHits`]).
+    remat_call_mask: PRegSet,
     remat_base: Vec<u32>,
     remat_base_covers: Vec<bool>,
     has_remat_base: bool,
@@ -2470,7 +2511,7 @@ impl RegAllocator {
         self.vector_scratch_slot = NONE;
         self.remat_flags.clear();
         self.remat_flags.extend_from_slice(&f.remat);
-        self.cheap_remat = f.cheap_remat;
+        self.remat_call_mask = if f.cheap_remat { env.callee_saved } else { PRegSet::EMPTY };
         self.remat_base.clear();
         self.has_remat_base = false;
         if ext_remat_enabled() && !f.remat_base.is_empty() {
@@ -3554,16 +3595,32 @@ impl RegAllocator {
         }
     }
 
-    /// The registers that a call takes from `vreg`, out of the
-    /// clobber set `std_mask`: every one, for a value recreated by one
-    /// instruction (see `RaFunc::cheap_remat`).
+    /// Where the standard calls that `cur` lives across, from `start` below
+    /// `limit`, take registers from it (see [`CallHits`]).
     #[inline]
-    fn call_mask_for(&self, vreg: u32, std_mask: PRegSet, env: &RegEnv) -> PRegSet {
-        if self.cheap_remat && !std_mask.is_empty() && self.is_remat(vreg) {
-            std_mask.union(env.callee_saved)
-        } else {
-            std_mask
+    fn call_hits(&self, scan: &mut [u32], cur: &Interval, start: u32, limit: u32) -> CallHits {
+        let std_mask = self.std_mask_for(cur.class);
+        let std_hit = if !std_mask.is_empty() { self.next_std_clobber(scan, cur, start, limit) } else { None };
+        let mut hits = CallHits { std_mask, std_hit, remat_mask: PRegSet::EMPTY, remat_hit: None };
+        if std_hit.is_some() && !self.remat_call_mask.is_empty() && self.is_remat(cur.vreg) {
+            hits.remat_mask = self.remat_call_mask;
+            let mut hit = std_hit;
+            while let Some(p) = hit
+                && self.reads_in_reg(cur, p - 1)
+            {
+                hit = self.next_std_clobber(scan, cur, p + 1, limit);
+            }
+            hits.remat_hit = hit;
         }
+        hits
+    }
+
+    /// Whether piece `it` is read in a register at position `pos`.
+    #[inline]
+    fn reads_in_reg(&self, it: &Interval, pos: u32) -> bool {
+        let us = it.uses(&self.uses);
+        let k = us.partition_point(|&u| (u >> 1) < pos);
+        us[k..].iter().take_while(|&&u| u >> 1 == pos).any(|&u| u & 1 != 0)
     }
 
     #[inline]
@@ -3644,9 +3701,7 @@ impl RegAllocator {
         if self.upper.contains(r) && !self.takes_upper(it.vreg) {
             return true;
         }
-        if self.std_mask_for(it.class).contains(r)
-            && self.next_std_clobber(&mut [], it, it.start(), it.end()).is_some()
-        {
+        if self.call_hits(&mut [], it, it.start(), it.end()).at(r).is_some() {
             return true;
         }
         self.conflicts_with_explicit_fixed_scan(&mut [], r, it)
@@ -3674,9 +3729,8 @@ impl RegAllocator {
         // Fast path: track whole-interval register conflicts in a 16-byte bitset
         // instead of filling a 512-byte `free_until` array on every interval.
         let mut scan = std::mem::take(&mut self.fixed_scan);
-        let std_mask = self.call_mask_for(cur.vreg, self.std_mask_for(cur.class), env);
-        let std_hit = if !std_mask.is_empty() { self.next_std_clobber(&mut scan, cur, start, end) } else { None };
-        let mut blocked = if std_hit.is_some() { std_mask } else { PRegSet::EMPTY };
+        let calls = self.call_hits(&mut scan, cur, start, end);
+        let mut blocked = calls.blocked();
         for &e in &self.active {
             let pr = PReg(e.reg);
             if blocked.contains(pr) {
@@ -3828,8 +3882,7 @@ impl RegAllocator {
             }
         }
         for &r in regs {
-            if let Some(p) = std_hit
-                && std_mask.contains(r)
+            if let Some(p) = calls.at(r)
                 && p < free_until[r.index()]
             {
                 free_until[r.index()] = p;
@@ -4077,10 +4130,9 @@ impl RegAllocator {
                 }
             }
             let mut scan = std::mem::take(&mut self.fixed_scan);
-            let std_mask = self.call_mask_for(cur.vreg, self.std_mask_for(cur.class), env);
-            let std_hit = if !std_mask.is_empty() { self.next_std_clobber(&mut scan, cur, start, end) } else { None };
+            let calls = self.call_hits(&mut scan, cur, start, end);
             for &r in regs {
-                let mut p = if std_mask.contains(r) { std_hit } else { None };
+                let mut p = calls.at(r);
                 let lim = p.unwrap_or(u32::MAX);
                 if let Some(q) = self.next_explicit_fixed_below(&mut scan, r, cur, start, lim) {
                     p = Some(q);

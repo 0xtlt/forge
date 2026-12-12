@@ -5,9 +5,14 @@ use forge_codegen::{CompiledFunction, Triple, UnwindInfo};
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 
 fn compile(ir: &str, triple: &str) -> CompiledFunction {
+    compile_named(ir, triple, None)
+}
+
+/// Compiles function `name` of `ir` (the first one if `None`).
+fn compile_named(ir: &str, triple: &str, name: Option<&str>) -> CompiledFunction {
     let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
-    let (_, body) = module.defined_funcs().next().unwrap();
+    let (_, body) = module.defined_funcs().find(|&(id, _)| name.is_none_or(|n| module.decls.func(id).name == n)).unwrap();
     let isa = forge_x86_64::isa(Triple::parse(triple).unwrap());
     isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"))
 }
@@ -16,42 +21,44 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
 }
 
-/// Ten values live around a loop that calls nothing, besides the counter:
-/// more than the caller-saved registers hold. Two arguments come on the
-/// stack.
-const PRESSURE: &str = r#"
-func @spin(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 export {
-block0(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64):
-  z = iconst.i64 0
-  jump block1(z, a1, a2, a3, a4, a5, a6, a7, n, a1, a7)
-block1(i: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64, s6: i64, s7: i64, s8: i64, s9: i64, s10: i64):
-  t1 = iadd s1, s2
-  t2 = bxor s2, s3
-  t3 = iadd s3, s4
-  t4 = bxor s4, s5
-  t5 = iadd s5, s6
-  t6 = bxor s6, s7
-  t7 = iadd s7, s8
-  t8 = bxor s8, s9
-  t9 = iadd s9, s10
-  t10 = bxor s10, s1
-  one = iconst.i64 1
-  i1 = iadd i, one
-  c = icmp ult i1, n
-  brif c, block1(i1, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10), block2
-block2:
-  r1 = iadd s1, s2
-  r2 = iadd r1, s3
-  r3 = iadd r2, s4
-  r4 = iadd r3, s5
-  r5 = iadd r4, s6
-  r6 = iadd r5, s7
-  r7 = iadd r6, s8
-  r8 = iadd r7, s9
-  r9 = iadd r8, s10
-  return r9
+/// `n` values live around a loop that calls nothing, besides the counter
+/// and the bound, then three ways out: a tail call and two returns. With a
+/// `slot` of that many bytes, stored to on entry and read on the way out.
+/// Seven values take callee-saved registers and a few spills, ten or more
+/// many spills.
+fn leaf_loop(n: usize, slot: Option<u32>) -> String {
+    let mut s = String::from("decl @g(i64) -> i64 import\nfunc @exits(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 export {\n");
+    if let Some(size) = slot {
+        s += &format!("  ss0 = slot {size} align 8\n");
+    }
+    s += "block0(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64):\n";
+    if slot.is_some() {
+        s += "  buf = stack_addr ss0\n  store n, buf\n";
+    }
+    let init: Vec<String> = (1..=n).map(|k| if k % 8 == 0 { "n".to_string() } else { format!("a{}", k % 8) }).collect();
+    s += &format!("  z = iconst.i64 0\n  jump block1(z, {})\n", init.join(", "));
+    let params: Vec<String> = (1..=n).map(|k| format!("s{k}: i64")).collect();
+    s += &format!("block1(i: i64, {}):\n", params.join(", "));
+    for k in 1..=n {
+        let op = if k % 2 == 1 { "iadd" } else { "bxor" };
+        s += &format!("  t{k} = {op} s{k}, s{}\n", k % n + 1);
+    }
+    let next: Vec<String> = (1..=n).map(|k| format!("t{k}")).collect();
+    s += &format!("  one = iconst.i64 1\n  i1 = iadd i, one\n  c = icmp ult i1, n\n  brif c, block1(i1, {}), block2\n", next.join(", "));
+    s += "block2:\n  r1 = iadd s1, s2\n";
+    for k in 3..=n {
+        s += &format!("  r{} = iadd r{}, s{k}\n", k - 1, k - 2);
+    }
+    let mut last = format!("r{}", n - 1);
+    if slot.is_some() {
+        s += &format!("  ld = load.i64 buf\n  rl = iadd {last}, ld\n");
+        last = "rl".into();
+    }
+    s += &format!(
+        "  k = iconst.i64 7\n  c2 = icmp ult {last}, k\n  brif c2, block3, block4\nblock3:\n  t = call @g(r2)\n  return t\nblock4:\n  c3 = icmp ult {last}, n\n  brif c3, block5, block6\nblock5:\n  return r1\nblock6:\n  return {last}\n}}\n"
+    );
+    s
 }
-"#;
 
 /// The DWARF call frame instructions in `cfi`, as `(opcode, operands)`;
 /// `DW_CFA_advance_loc` and `DW_CFA_offset` keep their low bits in the
@@ -75,11 +82,19 @@ fn cfi_ops(cfi: &[u8]) -> Vec<(u8, Vec<u64>)> {
         let op = cfi[k];
         k += 1;
         let args = match op {
-            0x00 => vec![],                                    // DW_CFA_nop
-            0x40..=0x7f => vec![],                             // DW_CFA_advance_loc
+            0x00 | 0x0a | 0x0b => vec![],                      // nop, remember_state, restore_state
+            0x40..=0x7f | 0xc0..=0xff => vec![],               // DW_CFA_advance_loc, DW_CFA_restore
             0x02 => {
                 k += 1;
                 vec![u64::from(cfi[k - 1])]
+            }
+            0x03 => {
+                k += 2;
+                vec![u64::from(u16::from_le_bytes([cfi[k - 2], cfi[k - 1]]))]
+            }
+            0x04 => {
+                k += 4;
+                vec![u64::from(u32::from_le_bytes(cfi[k - 4..k].try_into().unwrap()))]
             }
             0x0e | 0x0d => vec![uleb(&mut k)],                 // def_cfa_offset, def_cfa_register
             0x0c => vec![uleb(&mut k), uleb(&mut k)],          // def_cfa
@@ -93,7 +108,7 @@ fn cfi_ops(cfi: &[u8]) -> Vec<(u8, Vec<u64>)> {
 
 #[test]
 fn elf_leaf_saves_registers_without_a_frame_record() {
-    let cf = compile(PRESSURE, LINUX);
+    let cf = compile(&leaf_loop(7, None), LINUX);
     let code = &cf.code;
     // push rbx, or push r12..r15: no push rbp, no mov rbp, rsp.
     assert!(code[0] == 0x53 || (code[0] == 0x41 && (0x54..=0x57).contains(&code[1])), "{code:02x?}");
@@ -112,7 +127,7 @@ fn elf_leaf_saves_registers_without_a_frame_record() {
 
 #[test]
 fn darwin_leaf_keeps_its_frame_record() {
-    let cf = compile(PRESSURE, "x86_64-apple-darwin");
+    let cf = compile(&leaf_loop(7, None), "x86_64-apple-darwin");
     assert_eq!(cf.code[0], 0x55, "push rbp: {:02x?}", cf.code);
     assert!(matches!(cf.unwind, UnwindInfo::CompactUnwind(_) | UnwindInfo::CompactUnwindAt { .. }), "{:?}", cf.unwind);
 }
@@ -207,4 +222,234 @@ block3:
     let first = code.iter().position(|&b| matches!(b, 0x70..=0x7f | 0xeb | 0xe9) || b == 0x0f).unwrap();
     let jcc = matches!(code[first], 0x70..=0x7f) || (code[first] == 0x0f && (0x80..=0x8f).contains(&code[first + 1]));
     assert!(jcc, "first branch at {first}: {code:02x?}");
+}
+
+/// The indirect calls in `code` through a register (`call r64`), as
+/// register numbers.
+fn call_regs(code: &[u8]) -> Vec<u8> {
+    (0..code.len().saturating_sub(1))
+        .filter(|&k| code[k] == 0xff && code[k + 1] & 0xf8 == 0xd0)
+        .map(|k| (code[k + 1] & 7) | if k > 0 && code[k - 1] == 0x41 { 8 } else { 0 })
+        .collect()
+}
+
+#[test]
+fn callee_address_read_by_calls_keeps_a_callee_saved_register_through_them() {
+    // `p` is recreated by one `lea`, so it gives up its registers at a
+    // call it lives across. But the first call of each function reads it
+    // as its target, and it lives past that call: there is no gap between
+    // the read and the clobbers, so it keeps a callee-saved register
+    // through the call instead of getting none ("no register available").
+    // In `around` the direct call between does not read it.
+    let ir = r#"
+decl @g(i64) -> i64 import
+func @h(i64) -> i64 local noinline {
+block0(x: i64):
+  return x
+}
+func @twice(i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(x: i64):
+  p = symbol_addr @h
+  a = call_indirect sig0, p(x)
+  b = call_indirect sig0, p(a)
+  s = iadd b, x
+  return s
+}
+func @around(i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(x: i64):
+  p = symbol_addr @h
+  a = call_indirect sig0, p(x)
+  b = call @g(a)
+  c = call_indirect sig0, p(b)
+  s = iadd c, x
+  return s
+}
+"#;
+    for name in ["twice", "around"] {
+        let cf = compile_named(ir, LINUX, Some(name));
+        let regs = call_regs(&cf.code);
+        assert_eq!(regs.len(), 2, "{name}: {:02x?}", cf.code);
+        // rbx, r12..r15.
+        assert!(matches!(regs[0], 3 | 12..=15), "{name}: first call through r{}: {:02x?}", regs[0], cf.code);
+    }
+}
+
+/// A CFI row: its code offset, the CFA offset from rsp, and the saved
+/// registers (DWARF number, CFA offset).
+type CfiRow = (u32, u64, Vec<(u8, u64)>);
+
+/// The rows the call frame instructions `cfi` set, from the CIE's
+/// `CFA = rsp + 8`.
+fn cfi_rows(cfi: &[u8]) -> Vec<CfiRow> {
+    let mut rows = vec![(0u32, 8u64, Vec::new())];
+    let mut stack = Vec::new();
+    let mut pc = 0u32;
+    for (op, args) in cfi_ops(cfi) {
+        let (mut cfa, mut saved) = rows.last().map(|r| (r.1, r.2.clone())).unwrap();
+        match op {
+            0x40..=0x7f => {
+                pc += u32::from(op & 0x3f);
+                continue;
+            }
+            0x02..=0x04 => {
+                pc += args[0] as u32;
+                continue;
+            }
+            0x0e => cfa = args[0],
+            0x80..=0xbf => {
+                saved.retain(|&(r, _)| r != op & 0x3f);
+                saved.push((op & 0x3f, args[0] * 8));
+            }
+            0xc0..=0xff => saved.retain(|&(r, _)| r != op & 0x3f),
+            0x0a => {
+                stack.push((cfa, saved.clone()));
+                continue;
+            }
+            0x0b => (cfa, saved) = stack.pop().expect("restore_state without remember_state"),
+            _ => panic!("unexpected CFA opcode {op:#x}"),
+        }
+        if rows.last().unwrap().0 == pc {
+            *rows.last_mut().unwrap() = (pc, cfa, saved);
+        } else {
+            rows.push((pc, cfa, saved));
+        }
+    }
+    rows
+}
+
+#[test]
+fn elf_leaf_epilogues_are_described_by_the_cfi() {
+    // The rows of the CFI follow rsp through the prologue and through
+    // every epilogue: after `add rsp` and after each `pop` (whose register
+    // holds the caller's value again), down to `CFA = rsp + 8` at the
+    // `ret` or the tail call's `jmp`; the code after an epilogue is in
+    // the frame again (`remember_state` / `restore_state`). Spills, then
+    // a slot too: `add rsp, imm8` and `add rsp, imm32`.
+    for ir in [leaf_loop(7, None), leaf_loop(6, Some(256))] {
+        leaf_cfi_follows_rsp(&ir);
+    }
+}
+
+fn leaf_cfi_follows_rsp(ir: &str) {
+    let cf = compile(ir, LINUX);
+    let code = &cf.code;
+    assert_ne!(code[0], 0x55, "push rbp: {code:02x?}");
+    let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("expected DWARF CFI, got {:?}", cf.unwind) };
+    let rows = cfi_rows(cfi);
+    let full = rows.iter().map(|r| r.1).max().unwrap();
+    let prologue = rows.iter().find(|r| r.1 == full).unwrap().clone();
+    assert!(prologue.2.len() >= 2, "{rows:?}");
+    let at = |pc: u32| rows.iter().rev().find(|r| r.0 <= pc).unwrap().clone();
+    let mut exits = 0;
+    for w in rows.windows(2) {
+        let ((_, before, _), (pc, cfa, saved)) = (&w[0], &w[1]);
+        let pc = *pc as usize;
+        if cfa >= before {
+            continue;
+        }
+        // An epilogue's step: `pop r` (8 bytes) or `add rsp, imm`.
+        let step = before - cfa;
+        if code[pc - 1] & 0xf8 == 0x58 && step == 8 {
+            let reg = (code[pc - 1] & 7) | if code[pc - 2] == 0x41 { 8 } else { 0 };
+            assert!(prologue.2.iter().any(|&(r, _)| r == reg), "pop r{reg} at {pc:#x} was not saved: {rows:?}");
+            assert!(!saved.iter().any(|&(r, _)| r == reg), "r{reg} not restored at {pc:#x}: {rows:?}");
+        } else {
+            let imm8 = code[pc - 4..pc - 1] == [0x48, 0x83, 0xc4] && u64::from(code[pc - 1]) == step;
+            let imm32 = pc >= 7
+                && code[pc - 7..pc - 4] == [0x48, 0x81, 0xc4]
+                && u64::from(u32::from_le_bytes(code[pc - 4..pc].try_into().unwrap())) == step;
+            assert!(imm8 || imm32, "CFA - {step} at {pc:#x} after no add rsp or pop: {code:02x?}\n{rows:?}");
+        }
+        if *cfa != 8 {
+            continue;
+        }
+        // The end of an epilogue: the `ret` or the tail call is next, and
+        // the code after it has the frame again.
+        exits += 1;
+        assert!(saved.is_empty(), "{rows:?}");
+        let len = match code[pc] {
+            0xc3 => 1,
+            0xe9 => 5,
+            b => panic!("{b:#x} at {pc:#x} ends no epilogue: {code:02x?}\n{rows:?}"),
+        };
+        if pc + len < code.len() {
+            let body = at((pc + len) as u32);
+            assert_eq!((body.1, &body.2), (full, &prologue.2), "after the exit at {pc:#x}: {rows:?}");
+        }
+    }
+    // The tail call and a return at least: one epilogue each.
+    assert!(exits >= 2, "{exits} epilogues described: {code:02x?}\n{rows:?}");
+}
+
+/// A leaf that stores to and loads from a stack slot of `size` bytes.
+fn slot_leaf(size: u32) -> String {
+    format!(
+        r#"
+func @slot(i64) -> i64 export {{
+  ss0 = slot {size} align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p
+  y = load.i64 p
+  return y
+}}
+"#
+    )
+}
+
+#[test]
+fn elf_leaf_frame_over_a_kib_probes_the_stack() {
+    // `test [rsp], esp` once rsp moved more than 1 KiB below the last
+    // push, as with a frame record; a page or more keeps the record.
+    let probe = [0x85, 0x24, 0x24];
+    for (size, probed) in [(1000, false), (1100, true), (4000, true), (4072, true)] {
+        let cf = compile(&slot_leaf(size), LINUX);
+        assert_ne!(cf.code[0], 0x55, "slot {size}: push rbp: {:02x?}", cf.code);
+        assert_eq!(count(&cf.code, &probe), usize::from(probed), "slot {size}: {:02x?}", cf.code);
+    }
+    let cf = compile(&slot_leaf(4096), LINUX);
+    assert_eq!(cf.code[0], 0x55, "a page: push rbp: {:02x?}", cf.code);
+}
+
+/// `[base + disp8]` and `[base + disp32]` operands of `mov` and `lea` in
+/// `code`, from rsp (a SIB byte with no index) and from rbp.
+fn frame_disps(code: &[u8]) -> (usize, usize) {
+    let (mut d8, mut d32) = (0, 0);
+    for w in code.windows(3) {
+        if !matches!(w[0], 0x89 | 0x8b | 0x8d) {
+            continue;
+        }
+        match (w[1] & 0xc7, w[2]) {
+            (0x44, 0x24) | (0x45, _) => d8 += 1,
+            (0x84, 0x24) | (0x85, _) => d32 += 1,
+            _ => {}
+        }
+    }
+    (d8, d32)
+}
+
+#[test]
+fn elf_leaf_spills_take_short_displacements() {
+    // A leaf's spills go within 128 bytes above rsp, the 256-byte slot
+    // (used once) above them. A leaf with more spills than that window
+    // holds keeps its frame record, whose window below rbp is shorter to
+    // address: no spill takes a 4-byte displacement either way.
+    for slot in [None, Some(256)] {
+        for n in 6..=14 {
+            let cf = compile(&leaf_loop(n, slot), LINUX);
+            let (d8, d32) = frame_disps(&cf.code);
+            let fp = cf.code[0] == 0x55;
+            let what = format!("{n} values, slot {slot:?}: {d8} disp8, {d32} disp32, record {fp}: {:02x?}", cf.code);
+            if n == 6 || (n == 7 && slot.is_none()) {
+                assert!(!fp, "{what}");
+            }
+            if n >= 10 {
+                assert!(fp && d8 >= 2 * n, "{what}");
+            }
+            // The slot's address and its store at most.
+            assert!(d32 <= if slot.is_some() { 2 } else { 0 }, "{what}");
+        }
+    }
 }
