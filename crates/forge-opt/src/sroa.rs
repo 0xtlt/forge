@@ -2144,10 +2144,11 @@ fn copy_pieces(mut cuts: SmallVec<[i64; 8]>) -> Pieces {
 ///
 /// That pays where a narrower access runs in a loop the copy is not in
 /// (the fields of the decoding loop, copied in before it and out after).
-/// A copy run as often as the fields stays whole, and so does one between
-/// two slots: `ppv_lite86`'s `u32x4` lanes are copied a word at a time
-/// from `rand_chacha`'s state, which once inlined is a slot of 32 words
-/// whose copies [`expand_memops`] cuts at those words.
+/// A copy run as often as the fields stays whole; a slot-to-slot copy
+/// outside loops is split only when neither side has memops, escaped
+/// regions, or overlapping loop-interior accesses at least as wide as the
+/// copy (leaving `ppv_lite86`'s word-wide copies from `rand_chacha`'s
+/// 32-word state to [`expand_memops`]).
 fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
     let ana = analyses_loops(f);
     let li = ana.li();
@@ -2222,10 +2223,44 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
     for (l, st, cuts) in plans {
         let pieces = copy_pieces(cuts);
         let (InstData::Load { addr: la, offset: lo, .. }, InstData::Store { addr: sa, offset: so, .. }) = (*f.inst(l), *f.inst(st)) else { continue };
-        // Between two slots, the other one keeps its own fields: its wide
-        // copies are what `expand_memops` cuts a `memcpy` of it by.
-        if an.derived(f, la).is_some() && an.derived(f, sa).is_some() {
+        // Between two slots, keep the copy whole when either side has memops
+        // (`expand_memops` cuts a `memcpy` by its wide copies), aliases the
+        // same slot, or cannot be promoted cleanly. Otherwise (e.g. a copy
+        // through a temporary slot at loop exit), splitting avoids forcing the
+        // loop-hot slot into a wider packed integer PHI.
+        if pieces.len() <= 1 {
             continue;
+        }
+        if let (Some((ls, lo_base)), Some((ss, so_base))) = (an.derived(f, la), an.derived(f, sa)) {
+            let lsu = &an.slots[ls.index()];
+            let ssu = &an.slots[ss.index()];
+            let copy_len = pieces.last().map_or(0, |&(p, ty)| p + i64::from(ty.bytes()));
+            let has_loop_wide = |su: &SlotUses, base_off: i64| {
+                su.accesses.iter().any(|acc| {
+                    let alen = i64::from(acc.ty.bytes());
+                    alen >= copy_len
+                        && acc.off + alen > base_off
+                        && acc.off < base_off + copy_len
+                        && iblock
+                            .as_ref()
+                            .and_then(|ib| ib.get(acc.inst.index()).copied())
+                            .filter(|b| b.is_valid())
+                            .and_then(|b| li.block_loop[b.index()])
+                            .is_some()
+                })
+            };
+            if ls == ss
+                || lsu.bad
+                || ssu.bad
+                || !lsu.memops.is_empty()
+                || !ssu.memops.is_empty()
+                || regions[ls.index()].is_some()
+                || regions[ss.index()].is_some()
+                || has_loop_wide(lsu, lo_base + i64::from(lo))
+                || has_loop_wide(ssu, so_base + i64::from(so))
+            {
+                continue;
+            }
         }
         let last = pieces.last().map_or(0, |&(p, _)| p as i32);
         if pieces.len() > 1 && lo.checked_add(last).is_some() && so.checked_add(last).is_some() {
@@ -4453,6 +4488,86 @@ block0(a: i64, b: i64):
         let f = after.body(id).unwrap();
         assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. } | InstData::StackAddr { .. })), 0, "{f}");
         same_outcome(&before, &after, id);
+    }
+
+    #[test]
+    fn splits_slot_to_slot_wide_exit_copy_for_loop_fields() {
+        // A loop updates 4 `i32` fields of `ss0`, then copies `ss0` to a
+        // temporary `ss1` in two `i64` words at loop exit before returning the
+        // fields. Splitting the slot-to-slot exit copy lets SROA promote `ss0`
+        // as four `i32` loop-carried params instead of packed `i64` params.
+        let src = r#"
+func @f(i32, i32, i32) -> i32 export {
+  ss0 = slot 16 align 4
+  ss1 = slot 16 align 4
+block0(a: i32, b: i32, n: i32):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store notrap a, p0
+  store notrap b, p0+4
+  store notrap a, p0+8
+  store notrap b, p0+12
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  x0 = load.i32 notrap p0
+  x1 = load.i32 notrap p0+4
+  x2 = load.i32 notrap p0+8
+  x3 = load.i32 notrap p0+12
+  y0 = iadd x0, x1
+  y1 = bxor x1, x2
+  y2 = iadd x2, x3
+  y3 = bxor x3, y0
+  store notrap y0, p0
+  store notrap y1, p0+4
+  store notrap y2, p0+8
+  store notrap y3, p0+12
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  w0 = load.i64 notrap p0
+  store notrap w0, p1
+  w1 = load.i64 notrap p0+8
+  store notrap w1, p1+8
+  r0 = load.i32 notrap p1
+  r1 = load.i32 notrap p1+4
+  r2 = load.i32 notrap p1+8
+  r3 = load.i32 notrap p1+12
+  s0 = iadd r0, r1
+  s1 = iadd r2, r3
+  r = iadd s0, s1
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        sroa(after.bodies[id.index()].as_mut().unwrap());
+        forge_ir::verify::verify_module(&after).unwrap();
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        let hdr = f.layout[1];
+        assert!(
+            f.block_params(hdr).iter().all(|&v| f.value_type(v) == Type::I32),
+            "expected all i32 loop-carried params, no packed i64:\n{f}"
+        );
+        for (a, b, n) in [(1, 2, 0), (1, 2, 1), (0x1234_5678, 0x9abc_def0u32 as i32, 6)] {
+            let args = [
+                forge_interp::Val::new(Type::I32, (a as u32) as u128),
+                forge_interp::Val::new(Type::I32, (b as u32) as u128),
+                forge_interp::Val::new(Type::I32, n as u128),
+            ];
+            forge_interp::check_refines(
+                &forge_interp::run_outcome(&before, id, &args, 50_000),
+                &forge_interp::run_outcome(&after, id, &args, 50_000),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

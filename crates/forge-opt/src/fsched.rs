@@ -114,8 +114,352 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut sc = FSCHED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let mut changed = sink_constants(f, &mut sc);
     changed |= sink_increments(f, &mut sc);
+    changed |= sink_slack(f);
     changed |= schedule_blocks(f);
     recycle_scratch(sc);
+    changed
+}
+
+/// Minimum critical-path depth (cycles) for [`sink_slack`] to consider a block.
+const SINK_SLACK_MIN_MAKESPAN: i64 = 32;
+/// Minimum slack (cycles) an instruction must have to be sunk toward its first use.
+const SINK_SLACK_MIN_SLACK: i64 = 6;
+/// Minimum instruction count in a block for [`sink_slack`].
+const SINK_SLACK_MIN_INSTS: usize = 48;
+
+fn sink_slack_candidate(f: &Function, i: Inst) -> bool {
+    if f.num_results(i) != 1 {
+        return false;
+    }
+    let ty = f.value_type(f.first_result(i));
+    if !ty.is_int() || ty.bits() > 64 {
+        return false;
+    }
+    let d = f.inst(i);
+    if !d.is_pure() {
+        return false;
+    }
+    match *d {
+        // Keep multi-cycle multiplies in place so their latency remains hidden.
+        InstData::Binary { op: BinaryOp::Imul | BinaryOp::Smulhi | BinaryOp::Umulhi, .. } => false,
+        InstData::Binary { .. } | InstData::Icmp { .. } | InstData::Select { .. } => true,
+        InstData::Unary { op, .. } => op != UnaryOp::NonNull,
+        _ => false,
+    }
+}
+
+fn is_remat_const(f: &Function, v: Value) -> bool {
+    matches!(
+        f.value_inst_data(v),
+        Some(InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
+    )
+}
+
+/// Sinks high-slack single-cycle integer computations closer to their first
+/// in-block use when doing so does not increase live register pressure
+/// (`dies_at_k <= 1`).
+///
+/// In deep serial integer loops (e.g. message-schedule / feeder chains ahead of
+/// a long sequential dependency chain), premature clumps of off-critical-path
+/// work sit ahead of zero-slack instructions in program order and compete on
+/// oldest-first out-of-order schedulers. Sinking only high-slack definitions
+/// leaves symmetric parallel chains (zero slack) untouched while interleaving
+/// off-critical-path work right where each result is consumed.
+fn sink_slack(f: &mut Function) -> bool {
+    let any_big = f.layout.iter().any(|&b| {
+        let len = f.block_insts(b).len();
+        (SINK_SLACK_MIN_INSTS..=MAX_INSTS).contains(&len)
+    });
+    if !any_big {
+        return false;
+    }
+    let total_uses = f.use_counts();
+    let mut changed = false;
+
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let n = f.end_insert_pos(b);
+        if !(SINK_SLACK_MIN_INSTS..=MAX_INSTS).contains(&n) {
+            continue;
+        }
+        let orig = f.block_insts(b);
+        if orig[..n].iter().any(|&i| matches!(f.inst(i), InstData::LandingPad)) {
+            continue;
+        }
+        // Build index map for instructions in `0..n` and local use counts.
+        let mut pos_in_orig: FxHashMap<Inst, usize> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut local_uses: FxHashMap<Value, u32> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+        for (k, &i) in orig[..n].iter().enumerate() {
+            pos_in_orig.insert(i, k);
+        }
+        let mut preds: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
+        let mut users: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
+        for (k, &i) in orig[..n].iter().enumerate() {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                *local_uses.entry(v).or_insert(0) += 1;
+                if let Some(d) = f.value_inst(v)
+                    && let Some(&p) = pos_in_orig.get(&d)
+                    && !preds[k].contains(&p)
+                {
+                    preds[k].push(p);
+                    users[p].push(k);
+                }
+            });
+        }
+        // Compute ASAP, height, and slack on the dataflow DAG.
+        let mut lat = vec![1i64; n];
+        for (k, &i) in orig[..n].iter().enumerate() {
+            lat[k] = match *f.inst(i) {
+                InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } => 0,
+                InstData::Binary { op: BinaryOp::Imul | BinaryOp::Smulhi | BinaryOp::Umulhi, .. } => 3,
+                InstData::Binary { op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem, .. } => 12,
+                InstData::Call { .. } | InstData::CallIndirect { .. } => 12,
+                ref d => latency(d),
+            };
+        }
+        let mut asap = vec![0i64; n];
+        let mut makespan = 0i64;
+        for k in 0..n {
+            let mut t = 0i64;
+            for &p in &preds[k] {
+                t = t.max(asap[p] + lat[p]);
+            }
+            asap[k] = t;
+            makespan = makespan.max(t + lat[k]);
+        }
+        if makespan < SINK_SLACK_MIN_MAKESPAN {
+            continue;
+        }
+        let mut height = vec![0i64; n];
+        for k in (0..n).rev() {
+            let mut h = 0i64;
+            for &u in &users[k] {
+                h = h.max(height[u]);
+            }
+            height[k] = lat[k] + h;
+        }
+        let mut is_slack = vec![false; n];
+        let mut slack_of: FxHashMap<Inst, i64> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut any_cand = false;
+        for (k, &i) in orig[..n].iter().enumerate() {
+            let sl = makespan - (asap[k] + height[k]);
+            slack_of.insert(i, sl);
+            if sink_slack_candidate(f, i) {
+                any_cand = true;
+                if sl >= SINK_SLACK_MIN_SLACK {
+                    is_slack[k] = true;
+                }
+            }
+        }
+        if !any_cand {
+            continue;
+        }
+
+        // Maintain mutable ordering of `0..n`, plus per-Value use lists (insts using v in 0..n).
+        let mut order: Vec<Inst> = orig[..n].to_vec();
+        let mut cur_pos: FxHashMap<Inst, usize> = order.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+        let mut val_users: FxHashMap<Value, SmallVec<[Inst; 4]>> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+        for &i in &order {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                let list = val_users.entry(v).or_default();
+                if !list.contains(&i) {
+                    list.push(i);
+                }
+            });
+        }
+
+        // Find the start index of a contiguous low-slack local operand chain ending at
+        // `end_idx` (inclusive) that feeds `consumer`, stopping before any instruction
+        // not feeding that chain, any high-slack op, or `stop_at`.
+        let low_slack_chain_start = |f: &Function,
+                                     order: &[Inst],
+                                     cur_pos: &FxHashMap<Inst, usize>,
+                                     slack_of: &FxHashMap<Inst, i64>,
+                                     consumer: Inst,
+                                     end_idx: usize,
+                                     exclude: Inst|
+         -> usize {
+            let mut need: SmallVec<[Inst; 8]> = SmallVec::new();
+            f.for_each_arg(consumer, |v| {
+                let v = f.resolve(v);
+                if let Some(d) = f.value_inst(v)
+                    && d != exclude
+                    && let Some(&p) = cur_pos.get(&d)
+                    && p <= end_idx
+                    && slack_of.get(&d).copied().unwrap_or(0) < SINK_SLACK_MIN_SLACK
+                    && !need.contains(&d)
+                {
+                    need.push(d);
+                }
+            });
+            if need.is_empty() {
+                return end_idx + 1;
+            }
+            let mut start = end_idx + 1;
+            let min_scan = end_idx.saturating_sub(7);
+            for p in (min_scan..=end_idx).rev() {
+                let it = order[p];
+                if it == exclude
+                    || !need.contains(&it)
+                    || slack_of.get(&it).copied().unwrap_or(0) >= SINK_SLACK_MIN_SLACK
+                {
+                    break;
+                }
+                start = p;
+                f.for_each_arg(it, |v| {
+                    let v = f.resolve(v);
+                    if let Some(d) = f.value_inst(v)
+                        && d != exclude
+                        && let Some(&dp) = cur_pos.get(&d)
+                        && dp < p
+                        && slack_of.get(&d).copied().unwrap_or(0) < SINK_SLACK_MIN_SLACK
+                        && !need.contains(&d)
+                    {
+                        need.push(d);
+                    }
+                });
+            }
+            start
+        };
+
+        let mut block_changed = false;
+
+        // Phase 1: If a high-slack pure op sits immediately between a contiguous
+        // low-slack operand chain and their shared binary consumer `u` (e.g. from
+        // reassociation emitting early partial sums at the root after a critical
+        // leaf), lift it right before that low-slack chain when all of its own
+        // operands are already defined earlier. This keeps the critical-path chain
+        // contiguous with `u` and lets Phase 2 sink its feeders before the chain.
+        let orig_copy: Vec<Inst> = orig[..n].to_vec();
+        for (orig_k, &inst) in orig_copy.iter().enumerate() {
+            if !is_slack[orig_k] {
+                continue;
+            }
+            let r = f.first_result(inst);
+            let k = cur_pos[&inst];
+            if k == 0 || k + 1 >= order.len() {
+                continue;
+            }
+            let Some(r_users) = val_users.get(&r) else { continue };
+            if r_users.len() != 1 || total_uses[r.index()] != 1 {
+                continue;
+            }
+            let u = r_users[0];
+            let pos_u = cur_pos[&u];
+            if pos_u != k + 1 || slack_of.get(&u).copied().unwrap_or(0) >= SINK_SLACK_MIN_SLACK {
+                continue;
+            }
+            let chain_start = low_slack_chain_start(f, &order, &cur_pos, &slack_of, u, k - 1, inst);
+            if chain_start >= k {
+                continue;
+            }
+            // Verify all in-block operands of `inst` are defined strictly before `chain_start`.
+            let mut max_pred = None;
+            f.for_each_arg(inst, |v| {
+                let v = f.resolve(v);
+                if let Some(d) = f.value_inst(v)
+                    && let Some(&dp) = cur_pos.get(&d)
+                {
+                    max_pred = Some(max_pred.map_or(dp, |m: usize| m.max(dp)));
+                }
+            });
+            if max_pred.is_some_and(|mp| mp >= chain_start) {
+                continue;
+            }
+            let moved = order.remove(k);
+            debug_assert_eq!(moved, inst);
+            order.insert(chain_start, inst);
+            for (idx, &it) in order.iter().enumerate().take(k + 1).skip(chain_start) {
+                cur_pos.insert(it, idx);
+            }
+            block_changed = true;
+        }
+
+        // Phase 2: Walk backwards over the original instruction list so high-slack
+        // feeder chains sink together toward their first in-block use without
+        // increasing register pressure (`dies_at_k <= 1`), and single-use pure
+        // integer ops whose operands stay live (`dies_at_k == 0`) sink right before
+        // their sole consumer (strictly reducing live register pressure by 1).
+        for (orig_k, &inst) in orig_copy.iter().enumerate().rev() {
+            let high_slack = is_slack[orig_k];
+            if !high_slack && !sink_slack_candidate(f, inst) {
+                continue;
+            }
+            let r = f.first_result(inst);
+            if !high_slack && total_uses[r.index()] != 1 {
+                continue;
+            }
+            let k = cur_pos[&inst];
+            let Some(r_users) = val_users.get(&r) else { continue };
+            let Some((first_u_inst, first_u)) = r_users.iter().map(|&u| (u, cur_pos[&u])).min_by_key(|&(_, p)| p) else {
+                continue;
+            };
+            // Do not sink a loop counter / induction step straight into a branch comparison.
+            if matches!(f.inst(first_u_inst), InstData::Icmp { .. }) {
+                continue;
+            }
+            if first_u <= k + 2 {
+                continue;
+            }
+            // Check register pressure: count distinct non-constant operands of `inst`
+            // whose last use in the function is `inst` (no use after `k` in block, and
+            // no use outside `0..n`).
+            let mut ops: SmallVec<[Value; 4]> = SmallVec::new();
+            f.for_each_arg(inst, |v| {
+                let v = f.resolve(v);
+                if !is_remat_const(f, v) && !ops.contains(&v) {
+                    ops.push(v);
+                }
+            });
+            let mut dies_at_k = 0usize;
+            for &op in &ops {
+                let ext = total_uses[op.index()] > local_uses.get(&op).copied().unwrap_or(0);
+                if ext {
+                    continue;
+                }
+                let has_later = val_users
+                    .get(&op)
+                    .is_some_and(|us| us.iter().any(|&u| cur_pos[&u] > k));
+                if !has_later {
+                    dies_at_k += 1;
+                }
+            }
+            let max_dies = if high_slack { 1 } else { 0 };
+            if dies_at_k > max_dies {
+                continue;
+            }
+            // Move `inst` from `k` to right before `first_u` (or right before `first_u`'s
+            // contiguous low-slack operand chain when sinking a high-slack feeder).
+            let mut target = first_u - 1;
+            if high_slack && first_u > 0 && slack_of.get(&first_u_inst).copied().unwrap_or(0) < SINK_SLACK_MIN_SLACK {
+                let chain_start = low_slack_chain_start(f, &order, &cur_pos, &slack_of, first_u_inst, first_u - 1, inst);
+                if chain_start < first_u {
+                    if chain_start <= k + 1 {
+                        continue;
+                    }
+                    target = chain_start - 1;
+                }
+            }
+            if target <= k {
+                continue;
+            }
+            let moved = order.remove(k);
+            debug_assert_eq!(moved, inst);
+            order.insert(target, inst);
+            for (idx, &it) in order.iter().enumerate().take(target + 1).skip(k) {
+                cur_pos.insert(it, idx);
+            }
+            block_changed = true;
+        }
+
+        if block_changed {
+            order.extend_from_slice(&f.blocks[b.index()].insts[n..]);
+            f.blocks[b.index()].insts = order;
+            changed = true;
+        }
+    }
     changed
 }
 
@@ -933,5 +1277,107 @@ block2: cold
             forge_ir::print::function_to_string(f, Some(&decls))
         );
         forge_ir::verify::verify_function(f, Some(&decls)).unwrap();
+    }
+
+    /// On a deep serial integer block (`makespan >= 32`, `len >= 48`),
+    /// `sink_slack`:
+    /// 1. Lifts a high-slack partial sum past a tight low-slack chain feeding
+    ///    the same binary consumer and sinks its high-slack feeder chain right
+    ///    before that low-slack chain.
+    /// 2. Sinks a single-use pure integer op whose operand remains live
+    ///    (`dies_at_k == 0`) right before its sole consumer.
+    /// 3. Leaves multi-cycle multiplies (`imul`) in place.
+    #[test]
+    fn sink_slack_interleaves_feeders_and_sinks_zero_die_single_use() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        let mut body = String::from(
+            "func @f(i32, i32, i32, i32) -> i32 export {\n\
+             block0(a: i32, b: i32, c: i32, d: i32):\n\
+               k1 = iconst.i32 5\n\
+               k2 = iconst.i32 7\n\
+               m = imul c, d\n\
+               ctr = iadd a, k1\n\
+               f0 = bxor c, d\n\
+               f1 = iadd f0, k1\n\
+               f2 = bxor f1, k2\n",
+        );
+        // Build a 36-op critical serial chain on `x`, then consume `f2` and `m`
+        // after a tight 3-op low-slack chain (`lo0..lo2`) with a zero-die
+        // single-use shift (`late_sh`) placed early ahead of its sole use.
+        let mut prev = String::from("a");
+        for step in 0..36 {
+            let next = format!("s{step}");
+            if step % 2 == 0 {
+                body.push_str(&format!("  {next} = iadd {prev}, b\n"));
+            } else {
+                body.push_str(&format!("  {next} = bxor {prev}, k1\n"));
+            }
+            prev = next;
+        }
+        body.push_str(&format!(
+            "  late_sh = ishl {prev}, k1\n\
+               lo0 = bxor {prev}, b\n\
+               lo1 = band lo0, c\n\
+               lo2 = bxor lo1, d\n\
+               part = iadd f2, k2\n\
+               u1 = iadd part, lo2\n\
+               u2 = iadd u1, late_sh\n\
+               u3 = iadd u2, m\n\
+               u4 = iadd u3, {prev}\n\
+               cmp_done = icmp ult ctr, k2\n\
+               out = select cmp_done, u4, a\n\
+               return out\n\
+             }}\n"
+        ));
+
+        let orig = parse_module(&body).unwrap();
+        let after = sched(&body, OptLevel::O2);
+        let id = orig.decls.func_by_name("f").unwrap();
+        let f = after.body(id).unwrap();
+        let b0 = f.layout[0];
+        let insts = f.block_insts(b0);
+        let pos = |pred: &dyn Fn(&InstData) -> bool| -> usize {
+            insts.iter().position(|&i| pred(f.inst(i))).unwrap()
+        };
+        let pos_imul = pos(&|d| matches!(d, InstData::Binary { op: BinaryOp::Imul, .. }));
+        let pos_ishl = pos(&|d| matches!(d, InstData::Binary { op: BinaryOp::Ishl, .. }));
+        let pos_band = pos(&|d| matches!(d, InstData::Binary { op: BinaryOp::Band, .. }));
+        // `imul` stays near the top (never sunk).
+        assert!(pos_imul < 10, "imul should not be sunk (pos={pos_imul}):\n{f}");
+        // `ctr = iadd a, k1` whose first use is `icmp` stays near the top (never sunk into `icmp`).
+        let pos_ctr = insts.iter().position(|&i| {
+            matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, args } if args[0] == f.block_params(b0)[0] && matches!(crate::util::iconst_of(f, args[1]), Some((_, 5))))
+        }).unwrap();
+        assert!(pos_ctr < 10, "counter feeding icmp should not be sunk (pos={pos_ctr}):\n{f}");
+        // `late_sh` (single-use, dies_at_k == 0 because `s35` is still used by `u4`)
+        // sinks past `lo0..lo2` and `u1`, right before `u2`.
+        assert!(pos_ishl > pos_band, "zero-die single-use ishl should sink past band:\n{f}");
+        // High-slack feeder `f2` and `part` sit right before `lo0..lo2`, NOT at top of block.
+        let pos_u1 = insts.len() - 5; // u1, late_sh, u2, u3, u4, return -> check part before band
+        let r_band = f.first_result(insts[pos_band]);
+        let band_idx = pos_band;
+        // `f1 = iadd f0, k1` should have sunk down near `lo0` (well past index 20).
+        let pos_f0 = insts.iter().position(|&i| {
+            matches!(f.inst(i), InstData::Binary { op: BinaryOp::Bxor, args } if *args == [f.block_params(b0)[2], f.block_params(b0)[3]])
+        }).unwrap();
+        assert!(pos_f0 > 20 && pos_f0 < band_idx, "high-slack feeder f0 should sink near lo0..lo2 (f0={pos_f0}, band={band_idx}, u1={pos_u1}, r_band={r_band:?}):\n{f}");
+
+        for args in [
+            [
+                Val::new(Type::I32, 1),
+                Val::new(Type::I32, 2),
+                Val::new(Type::I32, 3),
+                Val::new(Type::I32, 4),
+            ],
+            [
+                Val::new(Type::I32, 0x1234_5678),
+                Val::new(Type::I32, 0x9abc_def0),
+                Val::new(Type::I32, 0xdead_beef),
+                Val::new(Type::I32, 42),
+            ],
+        ] {
+            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&after, id, &args, 10_000)).unwrap();
+        }
     }
 }
