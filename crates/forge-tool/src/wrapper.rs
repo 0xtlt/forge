@@ -267,6 +267,9 @@ pub struct Ctx {
     pub threads: Option<String>,
     /// The same for a unit LLVM generates code for.
     pub llvm_threads: Option<String>,
+    /// The front-end lets the wrapper give one thread to build scripts and
+    /// small crates ([`one_frontend_thread`]): `FORGE_THREADS` is not set.
+    pub adaptive_threads: bool,
     pub session: Option<PathBuf>,
     /// The canonical workspace root, when its crates are shared between
     /// checkouts.
@@ -367,6 +370,7 @@ impl Ctx {
             host_macros: var("__FORGE_HOST_MACROS").is_some(),
             threads: (!bootstrap_disabled).then(|| var("__FORGE_THREADS")).flatten(),
             llvm_threads: (!bootstrap_disabled).then(|| var("__FORGE_LLVM_THREADS")).flatten(),
+            adaptive_threads: var("__FORGE_ADAPTIVE_THREADS").is_some(),
             session: var("__FORGE_SESSION").map(PathBuf::from),
             workspace_root: var("__FORGE_WORKSPACE_ROOT").map(PathBuf::from),
             cold: var("__FORGE_COLD_TARGET").is_some(),
@@ -6843,6 +6847,62 @@ fn names_threads(args: &[String]) -> bool {
     false
 }
 
+/// Source, in bytes of `.rs` files next to and under a crate's root file,
+/// below which a crate gets one front-end thread ([`one_frontend_thread`]).
+/// Measured on cold and incremental dev, O1 and release builds of six
+/// projects (Ryzen 7 PRO 8700GE, 4 threads): 150 kB saves up to 9% of the
+/// CPU with no build slower; 300 kB also takes `proc-macro2` (183 kB),
+/// which `syn` waits for, and builds of `syn` get 3-6% slower.
+const SMALL_CRATE_SOURCE: u64 = 150_000;
+
+/// Does the unit get one front-end thread whatever the build's number?
+///
+/// rustc's parallel frontend costs CPU on every unit it is on (about 10%
+/// more with no second thread to run, half as much again with them), and
+/// only pays on a crate large enough to keep the threads busy. Two kinds of
+/// units get one thread:
+///
+/// * build scripts, a few hundred lines that are mostly linked;
+/// * crates with less than [`SMALL_CRATE_SOURCE`] of source, of the
+///   workspace too: they compile no slower with one thread, and an edit to
+///   one compiles faster (the threads cost more to start than they save).
+///
+/// Every other unit keeps the build's threads. The answer depends on the
+/// unit's sources only, never on how busy the machine is: the number of
+/// threads is in the unit's key in the store, and outputs differ with it.
+fn one_frontend_thread(inv: &Invocation, has_cargo_bin_name: bool) -> bool {
+    if inv.is_build_script(has_cargo_bin_name) {
+        return true;
+    }
+    let Some(root) = inv.hashed.iter().find_map(|&(flag, value)| (flag == "input").then_some(value)) else {
+        return false;
+    };
+    // `lib.rs` at the top of a package would count the whole package.
+    Path::new(root).parent().is_some_and(|dir| !dir.as_os_str().is_empty() && small_source(dir, SMALL_CRATE_SOURCE))
+}
+
+/// Do the `.rs` files in `dir` and under it hold fewer than `limit` bytes?
+/// No if it cannot tell: a directory it cannot read, or more entries than a
+/// crate's sources have (a target directory, say), so that a large crate is
+/// never taken for a small one.
+fn small_source(dir: &Path, limit: u64) -> bool {
+    fn walk(dir: &Path, left: &mut u64, entries: &mut u32) -> Option<()> {
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            *entries = entries.checked_sub(1)?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                walk(&entry.path(), left, entries)?;
+            } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+                *left = left.checked_sub(entry.metadata().ok()?.len()).filter(|&left| left > 0)?;
+            }
+        }
+        Some(())
+    }
+    let (mut left, mut entries) = (limit, 2_000);
+    walk(dir, &mut left, &mut entries).is_some()
+}
+
 /// The `-Zthreads` to add for the front-end's `threads`, given the unit's own
 /// arguments. rustc refuses `-Zthreads` next to `--jobs-frontend` (the user's
 /// choice then stands) and above `--jobs` / `-j` (it is lowered to that).
@@ -6942,9 +7002,17 @@ fn run_unit(
     // for bytes, so a stored unit is only given to builds that asked for
     // the same front-end. Cargo's fingerprint does not have the option
     // (`front::compilation_config`): what a target directory holds stays
-    // valid when the mode changes.
+    // valid when the mode changes. Which units get one thread
+    // ([`one_frontend_thread`]) depends only on the unit, never on the
+    // machine's load, so that a unit keeps its key from build to build.
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
-    let threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
+    let threads = if ctx.adaptive_threads && one_frontend_thread(inv, std::env::var_os("CARGO_BIN_NAME").is_some()) {
+        &None
+    } else if uses_forge || !codegen {
+        &ctx.threads
+    } else {
+        &ctx.llvm_threads
+    };
     let clippy = is_clippy_driver(&compiler[0]);
     // Clippy is not tested with the parallel frontend.
     if let Some(n) = threads.as_deref().filter(|_| !clippy).and_then(|n| frontend_threads_arg(n, expanded)) {
@@ -7344,6 +7412,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn build_scripts_and_small_crates_get_one_frontend_thread() {
+        let dir = std::env::temp_dir().join(format!("forge-wrapper-small-crate-test-{}", std::process::id()));
+        let src = |name: &str, files: &[(&str, usize)]| {
+            for (file, bytes) in files {
+                let path = dir.join(name).join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, vec![b' '; *bytes]).unwrap();
+            }
+            dir.join(name).join("src/lib.rs").to_string_lossy().into_owned()
+        };
+        let unit = |root: &str, bin_name: bool| {
+            let args = format!("--crate-name c {root} --crate-type lib --emit=dep-info,metadata,link --out-dir /t/deps");
+            let args: Vec<&str> = args.split_whitespace().collect();
+            one_frontend_thread(&Invocation::parse(args.iter().copied()).expect("a compilation"), bin_name)
+        };
+        let small = src("small", &[("src/lib.rs", 40_000), ("src/a/b.rs", 60_000), ("README.md", 400_000), ("src/data.bin", 400_000)]);
+        assert!(unit(&small, false));
+        // Every `.rs` file under the root's directory counts, at any depth.
+        let large = src("large", &[("src/lib.rs", 40_000), ("src/a/b/c/d.rs", 110_000)]);
+        assert!(!unit(&large, false));
+        let exact = src("exact", &[("src/lib.rs", SMALL_CRATE_SOURCE as usize)]);
+        assert!(!unit(&exact, false));
+        // More entries than a crate has: it cannot tell, so no.
+        let files: Vec<(String, usize)> = (0..2_001).map(|i| (format!("src/m{i}.txt"), 1)).collect();
+        let many = src("many", &files.iter().map(|(f, b)| (f.as_str(), *b)).collect::<Vec<_>>());
+        assert!(!unit(&many, false));
+        // A root at the top of a package, or one that is not there.
+        assert!(!unit("lib.rs", false));
+        assert!(!unit(&dir.join("missing/src/lib.rs").to_string_lossy(), false));
+        // Build scripts, whatever their size; a binary is not one.
+        let script = |bin_name: bool| {
+            let args = format!("--crate-name build_script_build {} --crate-type bin --emit=dep-info,link --out-dir /t/build", large.replace("src/lib.rs", "build.rs"));
+            let args: Vec<&str> = args.split_whitespace().collect();
+            one_frontend_thread(&Invocation::parse(args.iter().copied()).expect("a compilation"), bin_name)
+        };
+        assert!(script(false));
+        assert!(!script(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn frontend_threads_respect_the_units_jobs_flags() {
         let threads = |args: &str| frontend_threads_arg("4", &args.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(threads("--crate-name a src/lib.rs"), Some("-Zthreads=4".into()));
@@ -7545,6 +7654,7 @@ mod tests {
                     backend_id: "plugin-hash-1".into(),
                     threads: None,
                     llvm_threads: None,
+                    adaptive_threads: false,
                     session: None,
                     unwind: false,
                     cross: false,

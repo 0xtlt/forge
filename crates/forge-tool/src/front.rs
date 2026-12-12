@@ -5140,7 +5140,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // rustc's parallel frontend (nightly). Measured on cold release builds:
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
     // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
-    // its jobserver, so the machine is not oversubscribed.
+    // its jobserver, so the machine is not oversubscribed. Build scripts and
+    // small crates get one thread, unless `FORGE_THREADS` says how many
+    // every unit has (see `wrapper::one_frontend_thread`).
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
     let allow_nightly_flags = tc.nightly() && !crate::wrapper::rustc_bootstrap_disabled();
     for (name, threads) in [("__FORGE_THREADS", budget.threads), ("__FORGE_LLVM_THREADS", budget.llvm_threads)] {
@@ -5148,6 +5150,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             Some(threads) => cmd.env(name, threads.to_string()),
             None => cmd.env_remove(name),
         };
+    }
+    if asked || broken {
+        cmd.env_remove("__FORGE_ADAPTIVE_THREADS");
+    } else {
+        cmd.env("__FORGE_ADAPTIVE_THREADS", "1");
     }
     // Every build of the machine shares its cores. A number of jobs the user
     // asked for is theirs to have, if it is more than the mode's.
@@ -7428,7 +7435,7 @@ mod tests {
             ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"), ("FORGE_NO_LLD", "1"),
             ("FORGE_NO_LLVM_FALLBACK", "1"),
             // A build unplugged half way goes on where it was.
-            ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_SYSROOT", "/sysroot"),
+            ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_ADAPTIVE_THREADS", "1"), ("__FORGE_SYSROOT", "/sysroot"),
             ("__FORGE_FRESH_PROFILE", "1"),
             ("FORGE_THREADS", "4"),
             ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_SCHEDULER_MEM", "0"),
