@@ -972,9 +972,15 @@ fn codeview_name<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> String {
     }
     type_names::push_item_name(tcx, def_id, false, &mut name);
     // A closure has the generic arguments of the function it is in. An
-    // instance's arguments are already normalized.
+    // instance's arguments are not always normalized: a provided trait
+    // method reached through an impl has the impl's trait arguments, as
+    // `<I as Stream>::Slice` for `impl<I: Stream> Parser<I, I::Slice>`, and
+    // `push_generic_args` asserts that they are (#1243). They are normalized
+    // first, as `rustc_codegen_llvm` does.
     let generics = tcx.generics_of(tcx.typeck_root_def_id(def_id));
-    type_names::push_generic_args(tcx, instance.args.truncate_to(tcx, generics), &mut name);
+    let args = instance.args.truncate_to(tcx, generics);
+    let args = tcx.normalize_erasing_regions(typing_env, ty::Unnormalized::new_wip(args));
+    type_names::push_generic_args(tcx, args, &mut name);
     name
 }
 

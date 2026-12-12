@@ -97,6 +97,14 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_sse_convert.sh
 
+      - name: Test CodeView function names for x86_64-pc-windows-msvc on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: |
+          rustup target add --toolchain "$FORGE_TOOLCHAIN" x86_64-pc-windows-msvc
+          tests/run_codeview_names.sh
+
       - name: Test x86-64 SHA512 on Linux x86-64
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
