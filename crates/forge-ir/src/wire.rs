@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 use crate::{
     AbiParam, ArgExt, ArgPurpose, AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall,
     BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
-    FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind,
+    FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
     SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
 };
@@ -1088,6 +1088,13 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             w.bool(hi);
             w.varu32(arg.0);
         }
+        InstData::Lifetime { kind, slot } => {
+            w.u8(match kind {
+                LifetimeKind::Start => 43,
+                LifetimeKind::End => 44,
+            });
+            w.varu32(slot.0);
+        }
     }
 }
 
@@ -1154,6 +1161,8 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         40 => InstData::Invoke { normal: dec_block_call(r)?, unwind: dec_block_call(r)?, catch: r.bool()? },
         41 => InstData::VConcat { args: [Value(r.varu32()?), Value(r.varu32()?)] },
         42 => InstData::VHalf { hi: r.bool()?, arg: Value(r.varu32()?) },
+        43 => InstData::Lifetime { kind: LifetimeKind::Start, slot: StackSlot(r.varu32()?) },
+        44 => InstData::Lifetime { kind: LifetimeKind::End, slot: StackSlot(r.varu32()?) },
         _ => return Err(invalid()),
     })
 }

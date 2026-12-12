@@ -106,7 +106,11 @@ void rep(int64_t kind, int64_t lo, int64_t hi) { printf("R %lld %llx %llx\n", (l
 "#;
 
 fn run_seed(seed: u64, opt: forge::OptLevel) -> usize {
-    let mut cfg = progen::GenConfig::default();
+    run_seed_with(seed, opt, false)
+}
+
+fn run_seed_with(seed: u64, opt: forge::OptLevel, scopes: bool) -> usize {
+    let mut cfg = progen::GenConfig { scopes, ..Default::default() };
     if std::env::var_os("FORGE_PROGEN_BIG").is_some() || seed % 10 == 9 {
         cfg.funcs = 5;
         cfg.stmts = 90;
@@ -283,6 +287,21 @@ fn progen_differential_o2() {
 
 /// The other two levels: O1 on the first half of the seeds, O3 on the
 /// second (`FORGE_PROGEN_SEEDS`, default 10, from 2000 + `FORGE_PROGEN_START`).
+/// Slots live in scopes (lifetime markers), and the code generators give
+/// slots of disjoint scopes the same place in the frame.
+#[test]
+fn progen_differential_scoped() {
+    require_cc!();
+    let n: u64 = std::env::var("FORGE_PROGEN_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    let mut total = 0;
+    for seed in 3000 + start()..3000 + start() + n {
+        for level in [forge::OptLevel::O1, forge::OptLevel::O3] {
+            total += run_seed_with(seed, level, true);
+        }
+    }
+    eprintln!("{total} cases matched");
+}
+
 #[test]
 fn progen_differential_o1_o3() {
     require_cc!();

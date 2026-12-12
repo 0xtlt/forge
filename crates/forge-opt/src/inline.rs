@@ -55,6 +55,11 @@ use smallvec::SmallVec;
 
 use crate::{OptLevel, PassCtx, run_passes};
 
+/// The instructions of `f` that are code (not lifetime markers).
+fn code_insts(f: &Function) -> usize {
+    f.layout_insts().filter(|&(_, i)| !matches!(f.inst(i), InstData::Lifetime { .. })).count()
+}
+
 /// Inlining cost of a function body (roughly: machine instructions added).
 pub fn inline_cost(f: &Function) -> usize {
     f.layout_insts().map(|(_, i)| inst_cost(f, i)).sum()
@@ -118,6 +123,8 @@ fn inst_cost(f: &Function, i: Inst) -> usize {
     match f.inst(i) {
         // (An `invoke` falls through to its normal edge.)
         InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } | InstData::Invoke { .. } => 0,
+        // Lifetime markers emit no code.
+        InstData::Lifetime { .. } => 0,
         // These annotations and narrowing operations share the input's
         // register. Integer loads and comparisons already clear their high
         // bits, so widening their result adds no instruction either.
@@ -1464,7 +1471,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         dead_f
     };
     let decls = &m.decls;
-    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, |b| b.layout.iter().map(|&x| b.block_insts(x).len()).sum())).collect();
+    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, code_insts)).collect();
     let family = sccs(nf, &succ);
     let mut family_size = vec![0u32; nf];
     for &c in &family {
@@ -2304,7 +2311,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
             if d.cold || d.noreturn {
                 return None;
             }
-            let inst_count: usize = b.layout.iter().map(|&x| b.block_insts(x).len()).sum();
+            let inst_count = code_insts(b);
             let max_insts = if d.target_features.is_some() { 2 * FEATURE_LEAF_MAX } else { 2 * TINY_MAX };
             // Nothing larger is ever looked at.
             if b.layout.len() > 4 || inst_count > max_insts {
@@ -2701,9 +2708,14 @@ pub fn inline_always(m: &mut Module) -> bool {
     for i in order {
         let Some(mut f) = m.bodies[i].take() else { continue };
         let bodies = &m.bodies;
-        inlined |= inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
+        if inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
             if target[g.index()] { bodies[g.index()].as_ref() } else { None }
-        });
+        }) {
+            // Unoptimized code keeps every variable in a place of its own,
+            // as without inlining (rustc gives `-O0` no lifetime markers).
+            crate::util::drop_lifetimes_where(&mut f, |_| true);
+            inlined = true;
+        }
         m.bodies[i] = Some(f);
     }
     if inlined {
@@ -5461,12 +5473,22 @@ fn inline_call_ex(
         }
     }
     let centry = callee.layout[0];
+    // The callee's frame lives while the inlined body runs: the slots it
+    // brings without lifetime markers of their own (its byval copies too)
+    // start before the body and end where it returns, so that the backend
+    // can share their storage with the rest of the caller's slots.
+    let scope = crate::options().lifetimes;
+    let mut scoped_here: SmallVec<[StackSlot; 8]> = SmallVec::new();
     for ((&p, &a), param) in callee.block_params(centry).iter().zip(&args).zip(&callee.sig.params) {
         vmap[p.index()] = if let ArgPurpose::ByVal { size, align } = param.purpose {
             let slot = f.create_stack_slot(size, align);
             let mut state = forge_ir::builder::SsaState::default();
             let mut builder = forge_ir::builder::FunctionBuilder::new(f, &mut state);
             builder.switch_to_block(b);
+            if scope {
+                builder.lifetime(LifetimeKind::Start, slot);
+                scoped_here.push(slot);
+            }
             let copy = builder.stack_addr(slot, 0);
             let ptr_ty = builder.func.ptr_ty();
             let len = builder.iconst(ptr_ty, i64::from(size));
@@ -5572,6 +5594,7 @@ fn inline_call_ex(
                 catch,
             },
             InstData::StackAddr { slot, offset } => InstData::StackAddr { slot: smap[slot.index()], offset },
+            InstData::Lifetime { kind, slot } => InstData::Lifetime { kind, slot: smap[slot.index()] },
             InstData::Load { ty, flags, addr, offset } if flags.contains(MemFlags::SCOPED) => InstData::Load {
                 ty,
                 flags: flags.without(MemFlags::SCOPED).without(MemFlags::READONLY),
@@ -5606,6 +5629,16 @@ fn inline_call_ex(
                 .flat_map(|cb| callee.block_insts(cb))
                 .map(|&ci| callee.locs.get(ci.index()).copied().filter(|&l| l != 0).unwrap_or(call_loc)),
         );
+    }
+    if scope && !smap.is_empty() {
+        scope_inlined_slots(f, first_clone, &smap, b, &mut scoped_here);
+    }
+    if !scoped_here.is_empty() {
+        let ends: SmallVec<[Inst; 8]> = scoped_here
+            .iter()
+            .map(|&slot| f.make_inst(InstData::Lifetime { kind: LifetimeKind::End, slot }, &[]))
+            .collect();
+        f.blocks[cont.index()].insts.splice(0..0, ends);
     }
     // Enter the inlined body.
     let entry_call = f.block_call(bmap[centry.index()], &[]);
@@ -5670,6 +5703,34 @@ fn inline_call_ex(
     (blocks, cont)
 }
 
+/// Starts, at the end of `b` (the call's block, before the jump into the
+/// body), the lifetime of each slot of an inlined body that its cloned code
+/// uses (`stack_addr`) without markers of its own and that is not small
+/// ([`SCOPED_SLOT_MIN_BYTES`]), and pushes it on
+/// `scoped` for the caller to end where the body returns. The slots of the
+/// body are `smap` (in order), its instructions those from `first_clone`.
+fn scope_inlined_slots(f: &mut Function, first_clone: usize, smap: &[StackSlot], b: Block, scoped: &mut SmallVec<[StackSlot; 8]>) {
+    let base = smap[0].index();
+    debug_assert!(smap.iter().enumerate().all(|(k, s)| s.index() == base + k), "inlined slots are numbered in order");
+    // Per inlined slot: 1 = used, 2 = has markers.
+    let mut state = vec![0u8; smap.len()];
+    for d in &f.insts[first_clone..] {
+        match *d {
+            InstData::StackAddr { slot, .. } if slot.index() >= base => state[slot.index() - base] |= 1,
+            InstData::Lifetime { slot, .. } if slot.index() >= base => state[slot.index() - base] |= 2,
+            _ => {}
+        }
+    }
+    for (k, &st) in state.iter().enumerate() {
+        if st == 1 && f.slots[base + k].size >= SCOPED_SLOT_MIN_BYTES {
+            let slot = StackSlot::new(base + k);
+            let i = f.make_inst(InstData::Lifetime { kind: LifetimeKind::Start, slot }, &[]);
+            f.append_inst(b, i);
+            scoped.push(slot);
+        }
+    }
+}
+
 /// Remaps the inline (non-list) operands. Exhaustive on purpose: a new
 /// instruction kind must decide here how its operands are remapped.
 #[inline]
@@ -5729,6 +5790,7 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::Vconst { .. }
         | InstData::VariadicStart
         | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }

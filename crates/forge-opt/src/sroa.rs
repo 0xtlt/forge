@@ -37,7 +37,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // no whole-function constant-copy analysis.
     let c = f.layout_insts().any(|(_, i)| crate::slotfwd::is_const_copy_candidate(f, i)) && crate::slotfwd::const_copies(f, cx);
     let a = crate::slotfwd::run(f, cx);
-    sroa(f) | a | c
+    let changed = sroa(f) | a | c;
+    // The markers of the slots promoted away: barriers to the passes until
+    // `compact`, and nothing to scope.
+    if changed {
+        crate::util::drop_unreferenced_lifetimes(f);
+    }
+    changed
 }
 
 const MAX_MEMOP_EXPAND: u64 = 128;
@@ -3127,6 +3133,12 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
     }
     insert_store_backs(f, shareable);
+    // The store-backs run on every edge into a region, where a scoped
+    // slot need not be live (on a path that ended it, or that never
+    // started it): those slots are made unscoped.
+    if !partial.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| partial.iter().any(|p| p.0 == s));
+    }
     true
 }
 

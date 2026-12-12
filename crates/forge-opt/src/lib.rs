@@ -665,6 +665,10 @@ pub(crate) struct Options {
     pub store_sink: bool,
     /// Merge identical anonymous data (disabled by `FORGE_NO_CONST_MERGE`).
     pub const_merge: bool,
+    /// Inlining scopes the callee's slots that have no lifetime markers to
+    /// the inlined body (default; `FORGE_NO_LIFETIMES=1` disables, as it
+    /// disables the frontend's markers).
+    pub lifetimes: bool,
     /// Move every constant test of a block param that only receives
     /// three-way comparisons (`Ordering`s) to its incoming edges, as
     /// compares of their operands (default; `FORGE_NO_THREEWAY_FOLD=1`
@@ -798,6 +802,7 @@ pub(crate) fn options() -> &'static Options {
             alias_lb_eager: env("FORGE_ALIAS_LB_EAGER").is_some_and(|s| s != "0"),
             store_sink: env("FORGE_NO_STORE_SINK").is_none_or(|s| s == "0"),
             const_merge: env("FORGE_NO_CONST_MERGE").is_none_or(|s| s == "0"),
+            lifetimes: env("FORGE_NO_LIFETIMES").is_none_or(|s| s == "0"),
             threeway_fold: env("FORGE_NO_THREEWAY_FOLD").is_none_or(|s| s == "0"),
             adaptive_pipe: env("FORGE_NO_ADAPTIVE_PIPE").is_none_or(|s| s == "0"),
             devirt: env("FORGE_NO_DEVIRT").is_none_or(|s| s == "0"),

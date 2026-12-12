@@ -266,7 +266,7 @@ fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop) -> Option<(Vec<Inst>, bool
     for &b in &l.blocks {
         for &i in f.block_insts(b) {
             match *f.inst(i) {
-                InstData::Load { .. } | InstData::Store { .. } | InstData::MemOp { .. } => mem.push(i),
+                InstData::Load { .. } | InstData::Store { .. } | InstData::MemOp { .. } | InstData::Lifetime { .. } => mem.push(i),
                 InstData::Call { .. } | InstData::CallIndirect { .. } => {
                     unwinds |= cx.call_may_unwind(f, i);
                     mem.push(i);
@@ -360,6 +360,14 @@ fn check(
                 }
                 if writes {
                     clobbers.push(i);
+                }
+            }
+            // The location must stay live for the whole loop: its exit
+            // stores would write a dead slot.
+            InstData::Lifetime { slot, .. } => {
+                let whole = Loc { base: Base::Slot(slot), off: 0, size: u64::from(f.slots[slot.index()].size) };
+                if a.may_alias_at(iblock[i.index()], i, &whole, &target) {
+                    return None;
                 }
             }
             _ => {
@@ -821,6 +829,8 @@ fn known_at_end(f: &Function, b: Block, base: Base, off: i64, ty: Type) -> Optio
                 let same = !flags.contains(MemFlags::VOLATILE) && at(a, offset) && f.value_type(value) == ty;
                 return same.then(|| f.resolve(value));
             }
+            // What a marker leaves is undefined: the known value refines it.
+            InstData::Lifetime { .. } => {}
             ref d if d.writes_memory() => return None,
             _ => {}
         }

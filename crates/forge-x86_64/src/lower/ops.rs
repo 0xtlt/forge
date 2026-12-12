@@ -246,6 +246,8 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Mfence);
                 }
             }
+            // Used by the frame layout (stack slot coloring) only.
+            InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }
             | InstData::Splat { .. }
             | InstData::ExtractLane { .. }

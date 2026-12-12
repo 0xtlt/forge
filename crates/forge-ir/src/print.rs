@@ -471,6 +471,7 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::VariadicStart => write!(out, "variadic_start"),
         InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, off(offset as i64)),
+        InstData::Lifetime { kind, slot } => write!(out, "{} {}", kind.name(), slot),
         InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), off(offset as i64)),
         InstData::TlsAddr { data } => write!(out, "tls_addr {}", sym_name(decls, Symbol::Data(data))),
         InstData::Call { callee, args } => {

@@ -638,6 +638,7 @@ impl Function {
             | InstData::Fconst { .. }
             | InstData::VariadicStart
             | InstData::StackAddr { .. }
+            | InstData::Lifetime { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
@@ -732,6 +733,7 @@ impl Function {
             | InstData::Fconst { .. }
             | InstData::VariadicStart
             | InstData::StackAddr { .. }
+            | InstData::Lifetime { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }

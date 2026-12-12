@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use forge_ir::builder::{FunctionBuilder, SsaState};
 use forge_ir::{
-    AbiParam, Block, DataId, FuncId, InlineHint, IntCC, Linkage, MemFlags, MemOpKind, Signature, Symbol as IrSym,
-    Type, UnaryOp, Value,
+    AbiParam, Block, DataId, FuncId, InlineHint, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind, Signature,
+    StackSlot, Symbol as IrSym, Type, UnaryOp, Value,
 };
 use rustc_abi::{BackendRepr, FieldIdx, Primitive, Scalar, Size, TagEncoding, VariantIdx, Variants};
 use rustc_attr_ir::lang_items::LangItem;
@@ -380,6 +380,11 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub terminate_pads: Vec<(UnwindTerminateReason, Block)>,
     /// The exception pointer on its way from a landing pad to `resume`.
     pub exc_var: Option<forge_ir::builder::Variable>,
+    /// Per MIR local: the stack slot of its own whose `StorageLive` and
+    /// `StorageDead` become lifetime markers (when optimizing; empty
+    /// otherwise). The backend then lets slots whose lifetimes never
+    /// overlap share their storage.
+    pub storage_slots: IndexVec<Local, Option<StackSlot>>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
     last_debug_span: Option<(Span, u64)>,
 }
@@ -1049,6 +1054,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
             exc_var: None,
+            storage_slots: IndexVec::new(),
             last_debug_span: None,
         };
         codegen_fn_body(&mut fx, start_block);
@@ -1573,9 +1579,14 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>)
             let lval = codegen_place(fx, to_place_and_rval.0);
             codegen_rvalue(fx, lval, &to_place_and_rval.1);
         }
-        StatementKind::StorageLive(_)
-        | StatementKind::StorageDead(_)
-        | StatementKind::ConstEvalCounter
+        &StatementKind::StorageLive(local) | &StatementKind::StorageDead(local) => {
+            if let Some(&Some(slot)) = fx.storage_slots.get(local) {
+                let kind =
+                    if matches!(stmt.kind, StatementKind::StorageLive(_)) { LifetimeKind::Start } else { LifetimeKind::End };
+                fx.bcx.lifetime(kind, slot);
+            }
+        }
+        StatementKind::ConstEvalCounter
         | StatementKind::Nop
         | StatementKind::FakeRead(..)
         | StatementKind::PlaceMention(..)

@@ -521,7 +521,8 @@ impl<'a> Lower<'a> {
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                if (d.writes_memory() && !pure_call(d)) || matches!(d, InstData::Trap { .. }) {
+                // A lifetime marker emits nothing: loads fold across it.
+                if (d.writes_memory() && !pure_call(d) && !matches!(d, InstData::Lifetime { .. })) || matches!(d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;

@@ -1018,6 +1018,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::Fconst { .. }
         | InstData::VariadicStart
         | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
@@ -1116,6 +1117,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::Fconst { .. }
         | InstData::VariadicStart
         | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
@@ -1322,6 +1324,113 @@ pub fn may_have_loops(f: &Function) -> bool {
         }
     }
     left != 0
+}
+
+/// Deletes the [`InstData::Lifetime`] markers of the slots no `stack_addr`
+/// names any more (nothing can reach them). Returns true if any went.
+pub fn drop_unreferenced_lifetimes(f: &mut Function) -> bool {
+    let mut referenced = vec![false; f.slots.len()];
+    let mut any = false;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::StackAddr { slot, .. } => referenced[slot.index()] = true,
+                InstData::Lifetime { .. } => any = true,
+                _ => {}
+            }
+        }
+    }
+    any && drop_lifetimes_where(f, |s| !referenced[s.index()])
+}
+
+/// Deletes every [`InstData::Lifetime`] marker of the slots `drop` picks:
+/// they then live as long as the frame, which is always sound (unlike
+/// dropping some of a slot's starts). Returns true if any went.
+pub fn drop_lifetimes_where(f: &mut Function, drop: impl Fn(StackSlot) -> bool) -> bool {
+    let mut changed = false;
+    let Function { layout, blocks, insts, .. } = f;
+    for &b in layout.iter() {
+        let list = &mut blocks[b.index()].insts;
+        let n = list.len();
+        list.retain(|&i| !insts[i.index()].lifetime_slot().is_some_and(&drop));
+        changed |= list.len() != n;
+    }
+    changed
+}
+
+/// The slots that may be live where one of `targets` is entered: started
+/// by a marker on some path from the entry and not ended since. (A scoped
+/// slot is dead where the function starts.)
+pub fn slots_live_entering(f: &Function, targets: &[Block]) -> Vec<StackSlot> {
+    let scoped = scoped_slots(f);
+    if scoped.is_empty() || targets.is_empty() {
+        return Vec::new();
+    }
+    let words = f.slots.len().div_ceil(64);
+    let nb = f.blocks.len();
+    let mut gens = vec![0u64; nb * words];
+    let mut kills = vec![0u64; nb * words];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            if let InstData::Lifetime { kind, slot } = *f.inst(i) {
+                let (w, bit) = (b.index() * words + slot.index() / 64, 1u64 << (slot.index() % 64));
+                match kind {
+                    LifetimeKind::Start => {
+                        gens[w] |= bit;
+                        kills[w] &= !bit;
+                    }
+                    LifetimeKind::End => {
+                        kills[w] |= bit;
+                        gens[w] &= !bit;
+                    }
+                }
+            }
+        }
+    }
+    let ana = analyses_rpo(f);
+    let mut live_in = vec![0u64; nb * words];
+    let mut live_out = vec![0u64; nb * words];
+    loop {
+        let mut changed = false;
+        for &b in ana.rpo() {
+            let at = b.index() * words;
+            for w in 0..words {
+                let mut x = 0;
+                for &p in ana.cfg.preds(b) {
+                    x |= live_out[p.index() * words + w];
+                }
+                live_in[at + w] = x;
+                let o = gens[at + w] | (x & !kills[at + w]);
+                if o != live_out[at + w] {
+                    live_out[at + w] = o;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (0..f.slots.len())
+        .filter(|&s| targets.iter().any(|t| live_in[t.index() * words + s / 64] >> (s % 64) & 1 != 0))
+        .map(StackSlot::new)
+        .collect()
+}
+
+/// The slots of `f` with [`InstData::Lifetime`] markers (empty if none).
+pub fn scoped_slots(f: &Function) -> Vec<bool> {
+    let mut scoped = Vec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            if let InstData::Lifetime { slot, .. } = *f.inst(i) {
+                if scoped.is_empty() {
+                    scoped.resize(f.slots.len(), false);
+                }
+                scoped[slot.index()] = true;
+            }
+        }
+    }
+    scoped
 }
 
 /// True if a block's instructions contain anything that writes memory.

@@ -164,6 +164,9 @@ pub enum Trap {
     StepLimit,
     /// Call depth limit exceeded.
     StackOverflow,
+    /// A write to a scoped stack slot outside its lifetime (UB, see
+    /// [`InstData::Lifetime`]).
+    DeadSlot { addr: u64 },
     /// Wrong number of arguments passed to a function by the embedder.
     BadArity,
     /// Error raised by a host function.
@@ -180,7 +183,12 @@ impl Trap {
     pub fn is_ub(&self) -> bool {
         matches!(
             self,
-            Trap::DivByZero | Trap::IntOverflow | Trap::OutOfBounds { .. } | Trap::BadIndirectCall(_) | Trap::BadArity
+            Trap::DivByZero
+                | Trap::IntOverflow
+                | Trap::OutOfBounds { .. }
+                | Trap::DeadSlot { .. }
+                | Trap::BadIndirectCall(_)
+                | Trap::BadArity
         )
     }
 }
@@ -219,6 +227,9 @@ pub struct Memory {
     /// offsets fit in an `i32`, so pointer values round-trip through
     /// 32-bit arguments and still reach the region they name.
     pub ptr32: bool,
+    /// `[start, end)` of every scoped stack slot that is dead (outside its
+    /// `lifetime_start`..`lifetime_end`), in every frame: writing one is UB.
+    pub dead: Vec<(u64, u64)>,
 }
 
 impl Memory {
@@ -275,6 +286,9 @@ impl Memory {
         Ok(&r[off..end])
     }
     pub fn slice_mut(&mut self, addr: u64, len: u64) -> Result<&mut [u8], Trap> {
+        if !self.dead.is_empty() && len != 0 && self.dead.iter().any(|&(s, e)| addr < e && s < addr.wrapping_add(len)) {
+            return Err(Trap::DeadSlot { addr });
+        }
         let oob = Trap::OutOfBounds { addr, size: len };
         let off = (addr & self.region_mask()) as usize;
         let r = self.region_mut(addr).ok_or_else(|| oob.clone())?;
@@ -394,6 +408,9 @@ pub struct Interpreter<'m> {
     import_counter: u64,
     /// Exception pointer of the unwind edge taken last.
     exception: u64,
+    /// Per function body (by address): its scoped slots, those with
+    /// [`InstData::Lifetime`] markers.
+    scoped: FxHashMap<usize, std::rc::Rc<[u32]>>,
 }
 
 fn align_up(x: usize, a: usize) -> usize {
@@ -449,6 +466,7 @@ impl<'m> Interpreter<'m> {
             depth: 0,
             import_counter: 0,
             exception: 0,
+            scoped: FxHashMap::default(),
         };
         for (i, d) in module.decls.datas.iter().enumerate() {
             for r in &d.relocs {
@@ -672,11 +690,65 @@ impl<'m> Interpreter<'m> {
             return Err(Trap::StackOverflow);
         }
         self.mem.stack.resize(top, 0);
+        // Scoped slots start dead, filled with a pattern that a read
+        // before their `lifetime_start` would show.
+        let scoped = self.scoped_slots(f);
+        for &s in scoped.iter() {
+            self.kill_slot(slot_addr[s as usize], f.slots[s as usize].size);
+        }
         self.depth += 1;
         let r = self.run(f, &slot_addr, args);
         self.depth -= 1;
+        if !self.mem.dead.is_empty() {
+            let frame_start = stack_base + frame_base as u64;
+            self.mem.dead.retain(|&(s, _)| s < frame_start);
+        }
         self.mem.stack.truncate(frame_base);
         r
+    }
+
+    /// The slots of `f` with lifetime markers.
+    fn scoped_slots(&mut self, f: &Function) -> std::rc::Rc<[u32]> {
+        let key = f as *const Function as usize;
+        if let Some(s) = self.scoped.get(&key) {
+            return s.clone();
+        }
+        let mut seen = vec![false; f.slots.len()];
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                if let InstData::Lifetime { slot, .. } = *f.inst(i) {
+                    seen[slot.index()] = true;
+                }
+            }
+        }
+        let s: std::rc::Rc<[u32]> = (0..seen.len() as u32).filter(|&s| seen[s as usize]).collect();
+        self.scoped.insert(key, s.clone());
+        s
+    }
+
+    /// Scrambles a slot's bytes (its contents are unspecified at both ends
+    /// of a lifetime).
+    fn scramble_slot(&mut self, addr: u64, size: u32) {
+        let off = (addr & self.mem.region_mask()) as usize;
+        for (k, b) in self.mem.stack[off..off + size as usize].iter_mut().enumerate() {
+            *b = 0xA5 ^ (k as u8).wrapping_mul(0x3B);
+        }
+    }
+
+    /// `lifetime_end` (or a scoped slot at function entry).
+    fn kill_slot(&mut self, addr: u64, size: u32) {
+        self.scramble_slot(addr, size);
+        let end = addr + u64::from(size);
+        if !self.mem.dead.contains(&(addr, end)) {
+            self.mem.dead.push((addr, end));
+        }
+    }
+
+    /// `lifetime_start`.
+    fn revive_slot(&mut self, addr: u64, size: u32) {
+        let end = addr + u64::from(size);
+        self.mem.dead.retain(|&r| r != (addr, end));
+        self.scramble_slot(addr, size);
     }
 
     fn run(&mut self, f: &'m Function, slots: &[u64], args: &[Val]) -> Result<Vec<Val>, Trap> {
@@ -829,6 +901,13 @@ impl<'m> Interpreter<'m> {
                     InstData::VariadicStart => set!(0, variadic_start as u128),
                     InstData::StackAddr { slot, offset } => {
                         set!(0, slots[slot.index()].wrapping_add(offset as i64 as u64) as u128)
+                    }
+                    InstData::Lifetime { kind, slot } => {
+                        let (addr, size) = (slots[slot.index()], f.slots[slot.index()].size);
+                        match kind {
+                            LifetimeKind::Start => self.revive_slot(addr, size),
+                            LifetimeKind::End => self.kill_slot(addr, size),
+                        }
                     }
                     InstData::SymbolAddr { sym, offset } => {
                         set!(0, self.symbol_addr(sym).wrapping_add(offset as i64 as u64) as u128)

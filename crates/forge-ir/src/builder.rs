@@ -536,6 +536,10 @@ impl<'a> FunctionBuilder<'a> {
     pub fn fence(&mut self, order: AtomicOrdering) {
         self.ins(InstData::Fence { order }, &[]);
     }
+    /// A [`InstData::Lifetime`] marker of `slot`.
+    pub fn lifetime(&mut self, kind: LifetimeKind, slot: StackSlot) {
+        self.ins(InstData::Lifetime { kind, slot }, &[]);
+    }
 
     // ---------------------------------------------------------- terminators
 

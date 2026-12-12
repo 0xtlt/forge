@@ -728,6 +728,8 @@ fn zero(f: &mut Function, ty: Type, out: &mut Vec<Inst>) -> Value {
 
 /// The copy of `f` entered at the plan's targets.
 fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
+    // The slots the first half may have started: live on the way in.
+    let started = crate::util::slots_live_entering(f, &p.targets);
     let mut g = f.clone();
     g.resolve_all_aliases();
     g.name = name.to_string();
@@ -869,6 +871,10 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
             InstData::Switch { arg: sel, table }
         }
     };
+    for slot in started {
+        let li = g.make_inst(InstData::Lifetime { kind: LifetimeKind::Start, slot }, &[]);
+        g.blocks[e.index()].insts.push(li);
+    }
     let ti = g.make_inst(term, &[]);
     g.blocks[e.index()].insts.push(ti);
     g.layout.insert(0, e);
@@ -915,6 +921,7 @@ fn fast_half(f: &mut Function, p: &Plan, slow: FuncId) {
     }
     remove_unreachable_blocks(f);
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. })) {
+        crate::util::drop_lifetimes_where(f, |_| true);
         f.slots.clear();
     }
     f.emit_order.clear();

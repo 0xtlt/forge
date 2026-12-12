@@ -547,11 +547,14 @@ pub fn summary_of(cx: &crate::PassCtx, callee: FuncId) -> Option<Summary> {
 
 /// Whether instruction `d` may write memory the function's caller-visible
 /// facts are about, or synchronize with another thread: `writes_memory`
-/// minus calls of `no_write` functions.
+/// minus calls of `no_write` functions and lifetime markers. Its callers
+/// carry known values over what does not clobber: past a marker the slot
+/// holds no defined value, so the one carried over refines it.
 #[inline]
 pub fn inst_clobbers(cx: &crate::PassCtx, d: &InstData) -> bool {
     match *d {
         InstData::Call { callee, .. } => !summary_of(cx, callee).is_some_and(|s| s.no_write),
+        InstData::Lifetime { .. } => false,
         _ => d.writes_memory(),
     }
 }

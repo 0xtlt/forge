@@ -233,7 +233,9 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
     }
     for d in &f.insts {
         match *d {
-            InstData::StackAddr { slot, .. } if slot.index() >= f.slots.len() => return Err(format!("{slot} out of range")),
+            InstData::StackAddr { slot, .. } | InstData::Lifetime { slot, .. } if slot.index() >= f.slots.len() => {
+                return Err(format!("{slot} out of range"));
+            }
             InstData::CallIndirect { sig, .. } if sig.index() >= f.sigs.len() => return Err(format!("{sig} out of range")),
             _ => {}
         }
@@ -775,6 +777,7 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::MemOp { .. }
         | InstData::AtomicStore { .. }
         | InstData::Fence { .. }
+        | InstData::Lifetime { .. }
         | InstData::Jump { .. }
         | InstData::Brif { .. }
         | InstData::Switch { .. }

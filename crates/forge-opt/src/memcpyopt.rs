@@ -135,9 +135,17 @@ struct Fact {
     src_loc: Loc,
     /// ...which starts at this address value.
     src: Value,
+    /// The source's slot, when a lifetime marker of it came since the
+    /// copy: reading the source past it needs the slot unscoped.
+    unscope: Option<StackSlot>,
 }
 
 const MAX_FACTS: usize = 16;
+
+/// All of slot `s`.
+fn whole_slot(f: &Function, s: StackSlot) -> Loc {
+    Loc { base: Base::Slot(s), off: 0, size: u64::from(f.slots[s.index()].size) }
+}
 
 fn const_len(f: &Function, v: Value) -> Option<u64> {
     iconst_of(f, v).map(|(_, k)| k as u64).filter(|&n| n > 0 && n < (1 << 30))
@@ -148,6 +156,14 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
     let rpo = ana.rpo();
     let mut end_facts: Vec<SmallVec<[Fact; 4]>> = vec![SmallVec::new(); f.blocks.len()];
     let mut changed = false;
+    let mut unscope: SmallVec<[StackSlot; 4]> = SmallVec::new();
+    let mut used = |fa: &Fact| {
+        if let Some(s) = fa.unscope
+            && !unscope.contains(&s)
+        {
+            unscope.push(s);
+        }
+    };
     for &b in rpo {
         let preds = cfg.preds(b);
         let mut facts: SmallVec<[Fact; 4]> = match preds {
@@ -175,6 +191,7 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                                 flags = flags.without(MemFlags::NOTRAP);
                             }
                             f.insts[i.index()] = InstData::Load { ty, flags, addr: fa.src, offset: k };
+                            used(fa);
                             changed = true;
                         }
                     }
@@ -195,6 +212,7 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                             let k = sl.off - fa.dst.off;
                             let nsl = Loc { base: fa.src_loc.base, off: fa.src_loc.off + k, size: len };
                             if !alias.may_alias(&dl, &nsl) || dl == nsl {
+                                used(&fa);
                                 let ns = if k == 0 {
                                     fa.src
                                 } else {
@@ -230,7 +248,7 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                             if facts.len() == MAX_FACTS {
                                 facts.remove(0);
                             }
-                            facts.push(Fact { dst: dl, src_loc: sl, src: s });
+                            facts.push(Fact { dst: dl, src_loc: sl, src: s, unscope: None });
                         }
                     }
                 }
@@ -240,6 +258,23 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                     } else {
                         facts.retain(|fa| !alias.call_may_touch(&fa.dst) && !alias.call_may_touch(&fa.src_loc));
                     }
+                }
+                // A marker ends what its slot held. A copy into it is gone;
+                // a copy out of it still holds what the slot did, which the
+                // slot keeps when it has no markers (`x = move t;
+                // StorageDead(t)`, then reads of `x` read `t`).
+                InstData::Lifetime { slot, .. } => {
+                    let wl = whole_slot(f, slot);
+                    facts.retain(|fa| {
+                        if alias.may_alias(&fa.dst, &wl) {
+                            return false;
+                        }
+                        if fa.src_loc.base == Base::Slot(slot) {
+                            fa.unscope = Some(slot);
+                            return true;
+                        }
+                        !alias.may_alias(&fa.src_loc, &wl)
+                    });
                 }
                 // A synchronizing atomic (an acquire load, a fence) may make
                 // the writes of another thread visible: what the copy holds need
@@ -252,6 +287,9 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
         if !facts.is_empty() {
             end_facts[b.index()] = facts;
         }
+    }
+    if !unscope.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| unscope.contains(&s));
     }
     changed
 }
@@ -273,6 +311,7 @@ fn source_kept(
     src: &Loc,
     from: (Block, usize),
     to: (Block, usize),
+    crosses_own_marker: &std::cell::Cell<bool>,
 ) -> bool {
     let clobbers = |i: Inst| -> bool {
         match *f.inst(i) {
@@ -289,6 +328,14 @@ fn source_kept(
                     alias.call_may_touch(src)
                 }
             }
+            // Past a marker of the source's own slot (the temporary that
+            // dies right after it is moved), the source still holds its
+            // bytes once the caller unscopes it.
+            InstData::Lifetime { slot: x, .. } if src.base == Base::Slot(x) => {
+                crosses_own_marker.set(true);
+                false
+            }
+            InstData::Lifetime { slot: x, .. } => x != slot && alias.may_alias(&whole_slot(f, x), src),
             ref d => d.writes_memory() || d.is_sync_barrier(),
         }
     };
@@ -395,6 +442,8 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
     let mut changed = false;
     let mut fresh: Option<AliasInfo> = None;
     let mut fresh_stale = false;
+    // Sources read past their own lifetime markers by a committed rewrite.
+    let mut unscope: SmallVec<[StackSlot; 4]> = SmallVec::new();
     for s in 0..ns {
         if bad.contains(s) {
             continue;
@@ -447,6 +496,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         }
         // The bulk write and its offset in the destination.
         let mut bulk_write: Option<(Inst, i64)> = None;
+        let mut crossed: Option<StackSlot> = None;
         if let Some((ob, mi)) = bulk_in[s] {
             let Some(k) = f.block_insts(ob).iter().position(|&x| x == mi) else { continue };
             let InstData::MemOp { kind, args: [md, ms, mn] } = *f.inst(mi) else { continue };
@@ -466,10 +516,16 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                 } else {
                     alias
                 };
+                let crosses = std::cell::Cell::new(false);
                 if alias.may_alias(&dl, &src_loc)
-                    || !source_kept(f, cx, alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos))
+                    || !source_kept(f, cx, alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos), &crosses)
                 {
                     continue;
+                }
+                if crosses.get()
+                    && let Base::Slot(x) = src_loc.base
+                {
+                    crossed = Some(x);
                 }
             }
             stores.push((dt.rpo_index[ob.index()], k, mi, ob));
@@ -528,9 +584,13 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         }
         let pos = f.block_insts(b).iter().position(|&x| x == mc).unwrap();
         f.blocks[b.index()].insts.splice(pos..pos + 1, order);
+        unscope.extend(crossed);
         changed = true;
         fresh = None;
         fresh_stale = true;
+    }
+    if !unscope.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| unscope.contains(&s));
     }
     changed
 }
@@ -693,6 +753,8 @@ fn touches_slot(f: &Function, i: Inst, ds: StackSlot, dl: &Loc, d_escaped: bool)
             hit(loc(f, d, 0, len)) || (kind != MemOpKind::Set && hit(loc(f, s, 0, len)))
         }
         InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Return { .. } | InstData::Trap { .. } | InstData::Invoke { .. } => false,
+        // Accesses nothing; [`merge_scan`] looks at the destination's own.
+        InstData::Lifetime { .. } => false,
         ref d if d.is_pure() => false,
         _ => {
             // A call that is given the slot, an atomic access to it.
@@ -820,6 +882,7 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     let mut placed: rustc_hash::FxHashMap<Inst, SmallVec<[Inst; 2]>> = rustc_hash::FxHashMap::default();
     let mut touched_blocks: Vec<Block> = Vec::new();
     let mut seen_blocks = BitSet::new(f.blocks.len());
+    let mut unscope: SmallVec<[StackSlot; 2]> = SmallVec::new();
     'cand: for &(b, mpos, mc) in &cands {
         let InstData::MemOp { args: [d, src, n], .. } = *f.inst(mc) else { unreachable!() };
         let len = const_len(f, n).unwrap();
@@ -947,7 +1010,11 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             }
         }
         // Nothing else reads or writes the destination range from the
-        // first access to the copy...
+        // first access to the copy... A marker of the destination there
+        // (its `lifetime_start` after the source was built, the usual
+        // order) would come between the accesses that now write it and the
+        // copy: the destination is made unscoped instead.
+        let mut unscope_dst = false;
         let mut next = 0;
         for ci in first_ci..=last {
             let insts = f.block_insts(chain[ci]);
@@ -958,6 +1025,7 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
                     next += 1;
                     continue;
                 }
+                unscope_dst |= matches!(*f.inst(i), InstData::Lifetime { slot, .. } if slot == ds);
                 if touches_slot(f, i, ds, &dl, d_escaped) {
                     continue 'cand;
                 }
@@ -1027,6 +1095,9 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         removed.push(mc);
         dirty.insert(ss.index());
         dirty.insert(ds.index());
+        if unscope_dst {
+            unscope.push(ds);
+        }
         for &(ci, _, _) in &accs {
             if !touched_blocks.contains(&chain[ci]) {
                 touched_blocks.push(chain[ci]);
@@ -1052,6 +1123,9 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             new.push(i);
         }
         f.blocks[b.index()].insts = new;
+    }
+    if !unscope.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| unscope.contains(&s));
     }
     true
 }

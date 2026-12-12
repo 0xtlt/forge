@@ -1904,3 +1904,19 @@ fn merge_keeps_one_symbol_for_a_mangled_local_instance() {
     let id = m.decls.func_by_name("_Rfoo").unwrap();
     assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
 }
+
+#[test]
+fn lifetime_markers_roundtrip_through_text_and_binary() {
+    let src = "\nfunc @scoped(i64) -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\nblock0(v0: i64):\n  v1 = stack_addr ss0\n  lifetime_start ss0\n  store v0, v1\n  v2 = load.i64 v1\n  lifetime_end ss0\n  lifetime_start ss1\n  lifetime_end ss1\n  return v2\n}\n";
+    let m = parse_module(src).unwrap_or_else(|e| panic!("{e}"));
+    verify_module(&m).unwrap();
+    let text = module_to_string(&m);
+    assert_eq!(text, src);
+    let bin = crate::sidecar::encode_binary_module(&m).unwrap();
+    let back = crate::sidecar::decode_binary_module(&bin).unwrap();
+    assert_eq!(module_to_string(&back), src);
+    // A marker names a slot of its function.
+    let bad = src.replace("lifetime_start ss1", "lifetime_start ss2");
+    let m = parse_module(&bad);
+    assert!(m.is_err() || verify_module(&m.unwrap()).is_err());
+}
