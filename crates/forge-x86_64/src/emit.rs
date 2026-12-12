@@ -1634,11 +1634,8 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::EvexToGpr { .. }
         | MInst::EvexK { .. }
         | MInst::VConcat { .. }
-        | MInst::VConcatMem { .. }
         | MInst::VHalfHi { .. }
-        | MInst::VHalfHiStore { .. }
         | MInst::VexAlu256 { .. }
-        | MInst::VexAluMem256 { .. }
         | MInst::VexAluImm256 { .. }
         | MInst::VexUn256 { .. }
         | MInst::VexUnImm256 { .. }

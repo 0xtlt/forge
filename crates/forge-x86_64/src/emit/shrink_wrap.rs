@@ -421,7 +421,6 @@ fn analyze_guard_block(
             | MInst::VConst256 { rd, .. }
             | MInst::VConst512 { rd, .. }
             | MInst::SymbolAddr { rd, .. }
-            | MInst::VexBroadcastSym { rd, .. }
             | MInst::Load { rd, mem: AMode::InArg { .. }, .. }
                 if !rd.is_virtual() && callee_saved.contains(rd.to_preg()) =>
             {

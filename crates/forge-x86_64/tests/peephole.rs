@@ -2303,3 +2303,43 @@ fn masked_i64_load_narrows_and_sym_stack_amodes_fold() {
         ],
     );
 }
+
+#[test]
+fn zero_store_merge_does_not_cross_avx_memory_ops() {
+    let hdr = "func @f(i64, i64) -> i64 export target_features \"avx2\" {\nblock0(p: i64, q: i64):\n  z = iconst.i64 0\n";
+    // vextracti128 [p], ymm, 1 between two adjacent zero stores.
+    let st = compile(&format!(
+        "{hdr}  w = load.v256 q+32\n  store z, p\n  h = vhalf.hi w\n  store h, p\n  store z, p+8\n  return z\n}}\n"
+    ));
+    // vpaddq ymm, ymm, [p] reading the first zero store.
+    let alu = compile(&format!(
+        "{hdr}  a = load.v256 q+32\n  store z, p\n  b = load.v256 p\n  s = viadd.i64x4 a, b\n  store z, p+8\n  store s, q+32\n  return z\n}}\n"
+    ));
+    // vinserti128 ymm, ymm, [p], 1 reading the first zero store.
+    let ins = compile(&format!(
+        "{hdr}  lo = load.v128 q+32\n  store z, p\n  hi = load.v128 p\n  w = vconcat lo, hi\n  store z, p+8\n  store w, q+32\n  return z\n}}\n"
+    ));
+    for (name, f) in [("st", &st), ("alu", &alu), ("ins", &ins)] {
+        assert_eq!(sse_stores(f), 0, "{name}: zero stores must not merge across AVX memory op: {:02x?}", f.code);
+        assert_eq!(imm_q_stores(f), 2, "{name}: expected two separate zero stores: {:02x?}", f.code);
+    }
+    let w = word;
+    let st_want = buffer(&[(0, w(6)), (1, 0)]);
+    let alu_want = buffer(&[
+        (0, 0),
+        (1, 0),
+        (4, w(4)),
+        (5, w(5).wrapping_add(w(1))),
+        (6, w(6).wrapping_add(w(2))),
+        (7, w(7).wrapping_add(w(3))),
+    ]);
+    let ins_want = buffer(&[(0, 0), (1, 0), (4, w(4)), (5, w(5)), (6, 0), (7, w(1))]);
+    run(
+        "zero-store-avx-mem",
+        &[
+            (&st, Run::Buffer(st_want, Some(0))),
+            (&alu, Run::Buffer(alu_want, Some(0))),
+            (&ins, Run::Buffer(ins_want, Some(0))),
+        ],
+    );
+}
