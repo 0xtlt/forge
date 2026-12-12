@@ -1755,13 +1755,17 @@ fn retype_float_params(f: &mut Function, loops: &[(Block, Block)]) -> bool {
             if !ok {
                 continue;
             }
-            // Retype in place (the param keeps its position, so bundles of
-            // neighbouring params still line up).
+            // A new float param in the same position (bundles of neighbouring
+            // params still line up). `p` keeps its integer type: aliases that
+            // earlier rewrites left in the body name it, and an alias has the
+            // type of the value it names.
+            let np = f.make_value(fty, ValueDef::Param(h, k as u16));
+            f.blocks[h.index()].params[k] = np;
             let es = es.clone();
             for (t, e) in es {
                 let a = f.resolve(f.list(edge(f, t, e).args)[k]);
                 let na = if a == p {
-                    p
+                    np
                 } else if let Some((_, bits)) = iconst_of(f, a) {
                     let pb = f.layout.iter().copied().find(|&b| f.terminator(b) == Some(t)).unwrap();
                     let (ci, cv) = make_const(f, fty, bits).unwrap();
@@ -1778,18 +1782,18 @@ fn retype_float_params(f: &mut Function, loops: &[(Block, Block)]) -> bool {
                 let l = f.make_list(&args);
                 edge_mut(f, t, e).args = l;
             }
-            f.values[p.index()].ty = fty;
             for &(src, r) in &casts {
                 if src == p {
                     dead_casts.insert(f.value_inst(r).unwrap());
-                    f.replace_uses(r, p);
+                    f.replace_uses(r, np);
                 }
             }
             changed = true;
         }
     }
     if !dead_casts.is_empty() {
-        // The casts now read a float: drop them (their results are aliased).
+        // The casts read the old integer param: drop them (their results
+        // are aliased to the float one).
         for bi in 0..f.layout.len() {
             let b = f.layout[bi];
             f.blocks[b.index()].insts.retain(|i| !dead_casts.contains(i));
@@ -2451,5 +2455,52 @@ block0(p: i64, q: i64):
         let changed = crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx);
         verify_module(&m).unwrap();
         assert!(!changed, "unknown aliasing pointers in interleaved RMW must not SLP-reorder");
+    }
+
+    /// A loop-carried integer only read as a float becomes a float param
+    /// while an alias of the integer param is still in the body (the
+    /// parser leaves one for the exit's forward use, as other passes do
+    /// with `replace_uses`): the alias must keep the type of what it names.
+    #[test]
+    fn float_param_retype_keeps_stale_aliases_well_typed() {
+        for (int, float, init, step) in [("i32", "f32", "1", "-1082130432"), ("i64", "f64", "-1", "4607182418800017408")] {
+            let src = format!(
+                r#"
+func @f(i64) -> {float} export {{
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a = iconst.{int} {init}
+  jump block1(zero, a)
+block2:
+  r = bitcast.{float} x
+  return r
+block1(i: i64, x: {int}):
+  more = icmp ult i, n
+  brif more, block3, block2
+block3:
+  b = iconst.{int} {step}
+  i2 = iadd i, one
+  jump block1(i2, b)
+}}
+"#
+            );
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let id = orig.decls.func_by_name("f").unwrap();
+            assert!(orig.body(id).unwrap().has_aliases(), "{int}: the forward use must leave an alias");
+            let mut m = orig.clone();
+            let decls = m.decls.clone();
+            let cx = crate::PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx), "{int}");
+            verify_module(&m).unwrap_or_else(|e| panic!("{int}: {e}\n{m}"));
+            let f = m.body(id).unwrap();
+            let h = f.layout[2];
+            assert_eq!(f.value_type(f.block_params(h)[1]).to_string(), float, "{int}: not retyped\n{f}");
+            for n in 0..3 {
+                let (before, after) = (run_outcome(&orig, id, &[Val::i64(n)], 100), run_outcome(&m, id, &[Val::i64(n)], 100));
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("{int} n={n}: {e}\n{m}"));
+            }
+        }
     }
 }
