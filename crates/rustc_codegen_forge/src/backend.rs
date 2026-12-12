@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
+pub(crate) use forge::{CompileOptions, FramePointers, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
 
 /// The WebAssembly 2.0 features Forge's wasm32 code needs, and which of
 /// them a build's flags leave on.
@@ -61,6 +61,7 @@ mod stub {
         pub inline_policy: InlinePolicy,
         pub system_alloc: Option<SystemAlloc>,
         pub tls: TlsOptions,
+        pub frame_pointers: FramePointers,
         pub static_reloc: bool,
         pub no_unique_section_names: bool,
         pub fold_identical: bool,
@@ -74,6 +75,14 @@ mod stub {
         LocalDynamic,
         InitialExec,
         LocalExec,
+    }
+
+    #[derive(Copy, Clone, Debug, Default)]
+    pub(crate) enum FramePointers {
+        Always,
+        #[default]
+        NonLeaf,
+        MayOmit,
     }
 
     #[derive(Copy, Clone, Debug, Default)]

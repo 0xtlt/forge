@@ -1,6 +1,6 @@
 //! Leaf frames, narrow bit scans and loop entries on x86-64.
 
-use forge_codegen::{CompiledFunction, Triple, UnwindInfo};
+use forge_codegen::{CompiledFunction, FramePointers, Triple, UnwindInfo};
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 
@@ -136,6 +136,116 @@ fn darwin_leaf_keeps_its_frame_record() {
     let cf = compile(&leaf_loop(7, None), "x86_64-apple-darwin");
     assert_eq!(cf.code[0], 0x55, "push rbp: {:02x?}", cf.code);
     assert!(matches!(cf.unwind, UnwindInfo::CompactUnwind(_) | UnwindInfo::CompactUnwindAt { .. }), "{:?}", cf.unwind);
+}
+
+/// Compiles the first function of `ir` for x86-64 Linux under the
+/// frame-pointer policy `fp`.
+fn compile_fp(ir: &str, fp: FramePointers) -> CompiledFunction {
+    let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    let (_, body) = module.defined_funcs().next().unwrap();
+    let isa = forge_x86_64::isa_with_options(Triple::parse(LINUX).unwrap(), Default::default(), fp);
+    isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"))
+}
+
+/// The CFA offsets of the prologue (`DW_CFA_def_cfa_offset`, in order) and
+/// the number of registers it saves.
+fn prologue_cfa(cf: &CompiledFunction) -> (Vec<u64>, usize) {
+    let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("expected DWARF CFI, got {:?}", cf.unwind) };
+    let ops = cfi_ops(cfi);
+    assert!(ops.iter().all(|(op, _)| !matches!(op, 0x0c | 0x0d)), "CFA from rsp: {ops:?}");
+    let mut offs = Vec::new();
+    for (op, a) in &ops {
+        match op {
+            0x0e if offs.last().is_none_or(|&l| a[0] > l) => offs.push(a[0]),
+            0x0e | 0x0a => break,
+            _ => {}
+        }
+    }
+    (offs, ops.iter().filter(|(op, _)| op & 0xc0 == 0x80).count())
+}
+
+/// Two calls, `n` live across the first and `x` across the second.
+const FIB: &str = r#"
+func @fib(i64) -> i64 export {
+block0(n: i64):
+  two = iconst.i64 2
+  c = icmp ult n, two
+  brif c, block1, block2
+block1:
+  return n
+block2:
+  one = iconst.i64 1
+  a = isub n, one
+  x = call @fib(a)
+  b = isub n, two
+  y = call @fib(b)
+  s = iadd x, y
+  return s
+}
+"#;
+
+/// `a` live across the call (one callee-saved register), or nothing.
+const ONE_CALL: &str = r#"
+decl @g(i64) -> i64 import
+func @f(i64) -> i64 export {
+block0(a: i64):
+  r = call @g(a)
+  s = iadd r, a
+  return s
+}
+"#;
+
+const NO_LIVE_CALL: &str = r#"
+decl @g(i64) -> i64 import
+func @f(i64) -> i64 export {
+block0(a: i64):
+  r = call @g(a)
+  k = iconst.i64 3
+  s = iadd r, k
+  return s
+}
+"#;
+
+#[test]
+fn may_omit_frame_pointers_drop_the_record_of_functions_with_calls() {
+    // rustc's policy on x86-64 Linux: no `push rbp; mov rbp, rsp`, the CFA
+    // stays rsp-based, and rsp is 16-byte aligned at each call (the full
+    // CFA offset a multiple of 16: the CFA is 16-byte aligned).
+    for (ir, saves, full) in [(FIB, 2, 32), (ONE_CALL, 1, 16), (NO_LIVE_CALL, 0, 16)] {
+        let cf = compile_fp(ir, FramePointers::MayOmit);
+        let code = &cf.code;
+        assert_eq!(count(code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {code:02x?}");
+        assert_ne!(code[0], 0x55, "push rbp: {code:02x?}");
+        let (offs, saved) = prologue_cfa(&cf);
+        assert_eq!(saved, saves, "{ir}{offs:?} {code:02x?}");
+        assert_eq!(offs.last().copied(), Some(full), "{ir}{offs:?} {code:02x?}");
+        // One 8-byte slot is a `push rax`, never `sub rsp, 8`.
+        assert_eq!(count(code, &[0x48, 0x83, 0xec, 0x08]), 0, "sub rsp, 8: {code:02x?}");
+        if (8 + 8 * saves) % 16 != 0 {
+            assert_eq!(offs.len(), saves + 1, "{offs:?}");
+            assert!(code.contains(&0x50), "push rax: {code:02x?}");
+        } else {
+            assert_eq!(offs.len(), saves, "{offs:?}");
+        }
+    }
+}
+
+#[test]
+fn frame_pointer_policies_follow_rustc() {
+    // Non-leaf (the default, and Darwin's policy): the record in functions
+    // with calls only. Always: in leaves too.
+    for (ir, fp, record) in [
+        (FIB, FramePointers::NonLeaf, true),
+        (FIB, FramePointers::Always, true),
+        (FIB, FramePointers::MayOmit, false),
+        (leaf_loop(7, None).as_str(), FramePointers::NonLeaf, false),
+        (leaf_loop(7, None).as_str(), FramePointers::MayOmit, false),
+        (leaf_loop(7, None).as_str(), FramePointers::Always, true),
+    ] {
+        let code = compile_fp(ir, fp).code;
+        assert_eq!(count(&code, &[0x48, 0x89, 0xe5]) == 1, record, "{fp:?} mov rbp, rsp: {code:02x?}\n{ir}");
+    }
 }
 
 #[test]

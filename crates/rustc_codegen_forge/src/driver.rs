@@ -274,10 +274,25 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         inline_policy: size_policy(tcx),
         system_alloc: system_alloc(tcx),
         tls: tls_options(tcx),
+        frame_pointers: frame_pointers(tcx),
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
         fold_identical: merge_functions_enabled(tcx),
         pgo: crate::pgo_mode().unwrap_or_default(),
+    }
+}
+
+/// Which functions keep a frame record: the target's default ratcheted by
+/// `-Cforce-frame-pointers`, as `codegen_llvm` computes its `frame-pointer`
+/// attribute (attributes.rs; Forge has no `-Zinstrument-mcount`).
+fn frame_pointers(tcx: TyCtxt<'_>) -> crate::backend::FramePointers {
+    use rustc_target::spec::FramePointer;
+    let mut fp = tcx.sess.target.frame_pointer;
+    fp.ratchet(tcx.sess.opts.cg.force_frame_pointers);
+    match fp {
+        FramePointer::Always => crate::backend::FramePointers::Always,
+        FramePointer::NonLeaf => crate::backend::FramePointers::NonLeaf,
+        FramePointer::MayOmit => crate::backend::FramePointers::MayOmit,
     }
 }
 

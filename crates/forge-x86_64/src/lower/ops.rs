@@ -1983,8 +1983,19 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Setcc { cc: if one_first { cc } else { cc.invert() }, rd });
             }
             _ => {
-                let rn = self.reg(a);
-                let rm = self.reg(b);
+                let (rn, rm) = match self.zero_arm_source(cond, a, b, ty) {
+                    // The zero arm is the tested value itself, which is zero
+                    // when that arm is taken: no zero register.
+                    Some((x, true)) => {
+                        self.consume(a);
+                        (self.reg(x), self.reg(b))
+                    }
+                    Some((x, false)) => {
+                        self.consume(b);
+                        (self.reg(a), self.reg(x))
+                    }
+                    None => (self.reg(a), self.reg(b)),
+                };
                 let cc = self.lower_cond(cond, inst);
                 self.emit(MInst::Cmov { sz: op_sz(ty), cc, rd, rn, rm });
             }
@@ -2027,6 +2038,50 @@ impl<'a> Lower<'a> {
         let rn = self.reg(x);
         let rm = self.reg(y);
         self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
+    }
+
+    /// `select x, a, 0`, `select (x != 0), a, 0` or `select (x == 0), 0, b`:
+    /// the zero arm is taken exactly when `x` is zero, so `x`'s register can
+    /// stand for the constant (as LLVM selects `cmove r, x`), when its low
+    /// `ty` bits are then zero: `x` at least as wide as `ty`, or known
+    /// zero-extended. Returns `x` and whether the zero arm is `a`. The use
+    /// of `x` is counted, so the condition does not fold `x` into a memory
+    /// or flag operand.
+    fn zero_arm_source(&mut self, cond: Value, a: Value, b: Value, ty: Type) -> Option<(Value, bool)> {
+        let f = self.f;
+        let cv = f.resolve(cond);
+        let (x, zero_first) = match f.value_inst_data(cv) {
+            Some(&InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args }) => {
+                let x = match (self.iconst(args[0]), self.iconst(args[1])) {
+                    (_, Some(0)) => args[0],
+                    (Some(0), _) => args[1],
+                    _ => return None,
+                };
+                (f.resolve(x), cc == IntCC::Eq)
+            }
+            // Conditions the flags come from without the value itself.
+            Some(
+                InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Overflow { .. }
+                | InstData::VReduce { .. }
+                | InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor, .. },
+            ) => return None,
+            _ => (cv, false),
+        };
+        let (zero, other) = if zero_first { (a, b) } else { (b, a) };
+        let xt = self.ty(x);
+        if self.iconst(zero) != Some(0)
+            || self.iconst(other).is_some()
+            || !xt.is_int()
+            || !ty.is_int()
+            || xt.bits() > 64
+            || (xt.bits() < ty.bits() && !self.known_zext(x))
+        {
+            return None;
+        }
+        self.c.uses[x.index()] += 1;
+        Some((x, zero_first))
     }
 
     // ------------------------------------------------------------- calls
@@ -3579,6 +3634,44 @@ mod tests {
         for imm in 0..=255u8 {
             assert_eq!(and(blend_zero_mask(imm, true)), vpblendd([0; 8], x, imm), "{imm:#x}");
             assert_eq!(and(blend_zero_mask(imm, false)), vpblendd(x, [0; 8], imm), "{imm:#x}");
+        }
+    }
+
+    /// `if p { k } else { 0 }` on a loaded byte (sieve's prime sum), and
+    /// `x != 0 ? k : 0` / `x == 0 ? 0 : k`: the zero arm is the tested
+    /// value's register, no zero constant. A byte whose upper bits are not
+    /// known zero keeps the constant.
+    #[test]
+    fn a_select_of_zero_reads_the_tested_value() {
+        let lower = |body: &str| {
+            let ir = format!("func @f(i64, i64, i8) -> i64 export {{\nblock0(a: i64, b: i64, q: i8):\n{body}\n  return r\n}}\n");
+            let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            c.insts
+        };
+        let zero = |insts: &[MInst]| insts.iter().any(|i| matches!(i, MInst::MovImm { value: 0, .. }));
+        let cmovs = |insts: &[MInst]| insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count();
+        for body in [
+            "  p = load.i8 a\n  k = iadd b, b\n  z = iconst.i64 0\n  s = select p, k, z\n  e = uext.i64 p\n  r = iadd s, e",
+            "  z = iconst.i64 0\n  c = icmp ne b, z\n  k = iadd a, a\n  r = select c, k, z",
+            "  z = iconst.i64 0\n  c = icmp eq b, z\n  k = iadd a, a\n  r = select c, z, k",
+            "  p = load.i32 a\n  z = iconst.i32 0\n  c = icmp ne p, z\n  k = trunc.i32 b\n  s = select c, k, z\n  r = uext.i64 s",
+        ] {
+            let insts = lower(body);
+            assert_eq!(cmovs(&insts), 1, "{body}\n{insts:#?}");
+            assert!(!zero(&insts), "{body}\n{insts:#?}");
+        }
+        for body in [
+            // `q`'s upper bits are unknown: an i64 zero needs the constant.
+            "  z = iconst.i64 0\n  k = iadd a, b\n  r = select q, k, z",
+            // The zero arm is taken when `b` is not zero.
+            "  z = iconst.i64 0\n  c = icmp ne b, z\n  k = iadd a, a\n  r = select c, z, k",
+        ] {
+            let insts = lower(body);
+            assert!(zero(&insts), "{body}\n{insts:#?}");
         }
     }
 

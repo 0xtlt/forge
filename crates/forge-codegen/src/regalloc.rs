@@ -2054,6 +2054,8 @@ pub struct RegAllocator {
     upper_first: Vec<bool>,
     used_callee: PRegSet,
     callee_pairs: &'static [(PReg, PReg)],
+    /// See [`RegAllocator::set_vector_scratch`].
+    vector_scratch: bool,
 
     unhandled: BinaryHeap<Reverse<u64>>,
     unhandled_init: Vec<u64>,
@@ -3313,6 +3315,16 @@ impl RegAllocator {
     ///
     /// Panics if a register is out of range, is not callee-saved in `env`,
     /// or appears more than once.
+    /// Whether the ISA's [`Loc::Scratch`] holds a whole vector register (a
+    /// reserved SIMD register beside the integer one): vector
+    /// parallel-move cycles then go through it, a register-to-register
+    /// rotation, instead of a spill slot (a store and a reload on the path
+    /// of the values that rotate, loop-carried ones included). Off by
+    /// default: the scratch location is a 64-bit register.
+    pub fn set_vector_scratch(&mut self, on: bool) {
+        self.vector_scratch = on;
+    }
+
     pub fn set_callee_pairs(&mut self, pairs: &'static [(PReg, PReg)], env: &RegEnv) {
         let mut seen = PRegSet::EMPTY;
         for reg in pairs.iter().flat_map(|&(a, b)| [a, b]) {
@@ -5897,6 +5909,10 @@ impl RegAllocator {
     /// scratch operations.
     fn resolve_edits(&mut self, f: &RaFunc, edits: &mut Vec<Edit>) -> Result<(), String> {
         let mut wide_scratch = self.sequence_edits(f, edits)?;
+        if self.vector_scratch {
+            // The scratch location takes vectors: no cycle costs a slot.
+            return Ok(());
+        }
         if wide_scratch != 0 && self.before_float_recolor.iter().any(|&(id, reg)| self.intervals[id as usize].reg != reg) {
             self.swap_float_colors();
             std::mem::swap(&mut self.raw_edits, &mut self.alternate_edits);

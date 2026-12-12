@@ -52,6 +52,84 @@ fn strip(f: &Function, v: Value) -> Value {
     v
 }
 
+/// A lower bound on the number of trailing zero bits of `v` (`bits`, its
+/// width, when `v` is known to be zero).
+fn known_tz(f: &Function, v: Value, depth: u32) -> u32 {
+    let v = strip(f, v);
+    let ty = f.value_type(v);
+    if !ty.is_int() || ty.bits() > 64 {
+        return 0;
+    }
+    let bits = ty.bits();
+    if let Some((_, c)) = iconst_of(f, v) {
+        let c = mask(ty, c);
+        return if c == 0 { bits } else { c.trailing_zeros().min(bits) };
+    }
+    if depth == 0 {
+        return 0;
+    }
+    let tz = |x: Value| known_tz(f, x, depth - 1);
+    match f.value_inst_data(v) {
+        Some(&InstData::Binary { op: BinaryOp::Ishl, args: [x, y] }) => match iconst_of(f, y) {
+            Some((_, k)) if k < u128::from(bits) => (tz(x) + k as u32).min(bits),
+            _ => 0,
+        },
+        Some(&InstData::Binary { op: BinaryOp::Imul, args: [x, y] }) => (tz(x) + tz(y)).min(bits),
+        Some(&InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bor | BinaryOp::Bxor, args: [x, y] }) => {
+            tz(x).min(tz(y))
+        }
+        Some(&InstData::Binary { op: BinaryOp::Band, args: [x, y] }) => tz(x).max(tz(y)),
+        Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) => {
+            let narrow = f.value_type(f.resolve(arg)).bits();
+            let t = tz(arg);
+            if t >= narrow { bits } else { t }
+        }
+        _ => 0,
+    }
+}
+
+/// Appends the terms of `v` as a sum (`iadd` and `isub` trees flattened a
+/// few levels deep), each with its sign (`true`: subtracted).
+fn sum_terms(f: &Function, v: Value, neg: bool, depth: u32, out: &mut SmallVec<[(bool, Value); 8]>) {
+    let v = strip(f, v);
+    if depth > 0 && out.len() < 8 {
+        match f.value_inst_data(v) {
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                sum_terms(f, x, neg, depth - 1, out);
+                sum_terms(f, y, neg, depth - 1, out);
+                return;
+            }
+            Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
+                sum_terms(f, x, neg, depth - 1, out);
+                sum_terms(f, y, !neg, depth - 1, out);
+                return;
+            }
+            _ => {}
+        }
+    }
+    out.push((neg, v));
+}
+
+/// A lower bound on the trailing zero bits of `a - b` (wrapping): the terms
+/// both sides share cancel, `p + 4 * n` minus `p` leaves `4 * n`.
+fn diff_tz(f: &Function, a: Value, b: Value) -> u32 {
+    let mut terms: SmallVec<[(bool, Value); 8]> = SmallVec::new();
+    sum_terms(f, a, false, 4, &mut terms);
+    sum_terms(f, b, true, 4, &mut terms);
+    let mut i = 0;
+    while i < terms.len() {
+        let (neg, v) = terms[i];
+        if let Some(j) = (i + 1..terms.len()).find(|&j| terms[j] == (!neg, v)) {
+            terms.remove(j);
+            terms.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    let bits = f.value_type(f.resolve(a)).bits();
+    terms.iter().map(|&(_, v)| known_tz(f, v, 6)).min().unwrap_or(bits)
+}
+
 fn body_is_acyclic(f: &Function, header: Block, blocks: &[Block], in_loop: &BitSet) -> bool {
     if blocks.len() <= 1 {
         return true;
@@ -231,6 +309,29 @@ fn remove_one(f: &mut Function) -> bool {
             let umax = mask(ty, u128::MAX);
             let smax = crate::fold::signed_max_bits(ty) as i128;
             let smin = -(smax + 1);
+            // What the parameter starts from on each entry edge.
+            let mut inits: SmallVec<[Value; 2]> = SmallVec::new();
+            for &pred in cfg.preds(h) {
+                if in_loop.contains(pred.index()) {
+                    continue;
+                }
+                let Some(t) = f.terminator(pred) else { return false };
+                for e in 0..num_edges(f, t) {
+                    let bc = edge(f, t, e);
+                    if bc.block == h {
+                        inits.push(f.resolve(f.list(bc.args)[pi]));
+                    }
+                }
+            }
+            // The tested value walks `init + k * step` (or one step ahead):
+            // when `bound - init` is a multiple of the power of two in
+            // `step`, some `k` makes it equal `bound` (modulo 2^bits), and
+            // a power-of-two step reaches it without wrapping past it.
+            let meets = |bound: Value, step: u128| {
+                let need = step.trailing_zeros();
+                !inits.is_empty() && inits.iter().all(|&init| diff_tz(f, bound, init) >= need)
+            };
+            let down = mask(ty, 0u128.wrapping_sub(step));
             l.blocks.iter().any(|&b| {
                 if !latches.iter().all(|&lt| dt.dominates(b, lt)) {
                     return false;
@@ -263,9 +364,9 @@ fn remove_one(f: &mut Function) -> bool {
                     return false;
                 }
                 match stay_cc {
-                    IntCC::Ne => step & 1 == 1,
-                    IntCC::Ult | IntCC::Slt => step == 1,
-                    IntCC::Ugt | IntCC::Sgt => step == umax,
+                    IntCC::Ne => step & 1 == 1 || meets(bound, step),
+                    IntCC::Ult | IntCC::Slt => step == 1 || (step.is_power_of_two() && meets(bound, step)),
+                    IntCC::Ugt | IntCC::Sgt => step == umax || (down.is_power_of_two() && meets(bound, down)),
                     IntCC::Ule => step == 1 && iconst_of(f, bound).is_some_and(|(_, c)| mask(ty, c) < umax),
                     IntCC::Sle => step == 1 && iconst_of(f, bound).is_some_and(|(_, c)| sext(ty, c) < smax),
                     IntCC::Uge => step == umax && iconst_of(f, bound).is_some_and(|(_, c)| mask(ty, c) > 0),
@@ -399,6 +500,134 @@ block2:
         assert_eq!(pass(&src.replace("last = iconst.i64 63", "last = bxor i, one")), (false, true));
         // A constant bound an even step jumps over.
         assert_eq!(pass(&src.replace("one = iconst.i64 1", "one = iconst.i64 2")), (false, true));
+    }
+
+    /// Runs the pass on the only function of `src`: (changed, loops left).
+    fn run_on(src: &str) -> (bool, bool) {
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        let changed = run(m.bodies[0].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        (changed, may_have_loops(m.bodies[0].as_ref().unwrap()))
+    }
+
+    #[test]
+    fn removes_strided_pointer_walk_to_a_multiple_of_the_stride() {
+        // What `for x in s.iter_mut() { *x = x.to_le() }` leaves of a
+        // `&mut [u32]` once the store of the loaded value is gone: the end
+        // is the start plus `len << 2`, so a step of 4 meets it.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(p0: i64, n: i64):
+  two = iconst.i64 2
+  four = iconst.i64 4
+  bytes = ishl n, two
+  end = iadd p0, bytes
+  jump block1(p0)
+block1(p: i64):
+  done = icmp eq end, p
+  brif done, block2, block3
+block2:
+  return n
+block3:
+  p1 = iadd four, p
+  jump block1(p1)
+}
+"#;
+        assert_eq!(run_on(src), (true, false));
+        // `len * 4` and `len * 12` are multiples of 4 too.
+        assert_eq!(run_on(&src.replace("bytes = ishl n, two", "bytes = imul n, four")), (true, false));
+        let twelve = src.replace("bytes = ishl n, two", "twelve = iconst.i64 12\n  bytes = imul twelve, n");
+        assert_eq!(run_on(&twelve), (true, false));
+        // A fixed array: `end = p0 + 256`.
+        let fixed = src.replace("bytes = ishl n, two", "bytes = iconst.i64 256");
+        assert_eq!(run_on(&fixed), (true, false));
+        // The bound is tested against the next value.
+        let next = src.replace("done = icmp eq end, p\n  brif done, block2, block3", "q = iadd p, four\n  done = icmp eq q, end\n  brif done, block2, block3");
+        assert_eq!(run_on(&next), (true, false));
+        // `p0 + n` need not be a multiple of 4 away: an odd `n` never ends.
+        assert_eq!(run_on(&src.replace("end = iadd p0, bytes", "end = iadd p0, n")), (false, true));
+        // `len << 1` is only even: a step of 4 can jump over it.
+        let one = src.replace("two = iconst.i64 2", "two = iconst.i64 1");
+        assert_eq!(run_on(&one), (false, true));
+        // A start that is not the one the bound was computed from.
+        let other = src.replace("func @f(i64, i64) -> i64 export {\nblock0(p0: i64, n: i64):", "func @f(i64, i64, i64) -> i64 export {\nblock0(p0: i64, n: i64, s: i64):").replace("jump block1(p0)", "jump block1(s)");
+        assert_eq!(run_on(&other), (false, true));
+    }
+
+    #[test]
+    fn ordered_tests_take_power_of_two_steps_to_a_multiple() {
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  eight = iconst.i64 8
+  three = iconst.i64 3
+  end = ishl n, three
+  jump block1(z)
+block1(i: i64):
+  more = icmp ult i, end
+  brif more, block3, block2
+block2:
+  return n
+block3:
+  i1 = iadd i, eight
+  jump block1(i1)
+}
+"#;
+        assert_eq!(run_on(src), (true, false));
+        assert_eq!(run_on(&src.replace("icmp ult i, end", "icmp slt i, end")), (true, false));
+        // `n * 8` is not known to be a multiple of 16: `i` may jump past
+        // a bound near the top of the range and wrap.
+        assert_eq!(run_on(&src.replace("eight = iconst.i64 8", "eight = iconst.i64 16")), (false, true));
+        // A step that is not a power of two.
+        let six = src.replace("eight = iconst.i64 8", "eight = iconst.i64 24");
+        assert_eq!(run_on(&six), (false, true));
+        // Counting down by 8 to a multiple of 8.
+        let down = src
+            .replace("jump block1(z)", "jump block1(end)")
+            .replace("icmp ult i, end", "icmp ugt i, z")
+            .replace("i1 = iadd i, eight", "i1 = isub i, eight");
+        assert_eq!(run_on(&down), (true, false));
+        // ... but not to `n`, which 8 may step over.
+        let down_n = down.replace("icmp ugt i, z", "icmp ugt i, n");
+        assert_eq!(run_on(&down_n), (false, true));
+    }
+
+    #[test]
+    fn strided_removal_refines_the_original() {
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(p0: i64, n: i64):
+  two = iconst.i64 2
+  four = iconst.i64 4
+  bytes = ishl n, two
+  end = iadd p0, bytes
+  jump block1(p0)
+block1(p: i64):
+  done = icmp eq end, p
+  brif done, block2, block3
+block2:
+  return n
+block3:
+  p1 = iadd four, p
+  jump block1(p1)
+}
+"#;
+        let before = parse_module(src).unwrap();
+        let mut after = before.clone();
+        let id = after.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: OptLevel::O2, attrs: None };
+        assert!(run(after.bodies[id.index()].as_mut().unwrap(), &cx));
+        for n in [0i64, 1, 5, 64] {
+            let args = [forge_interp::Val::i64(0x1000), forge_interp::Val::i64(n)];
+            forge_interp::check_refines(
+                &forge_interp::run_outcome(&before, id, &args, 10_000),
+                &forge_interp::run_outcome(&after, id, &args, 10_000),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

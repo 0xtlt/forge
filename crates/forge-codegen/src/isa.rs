@@ -8,6 +8,42 @@ use forge_ir::{DataId, FuncId, Function, ModuleDecls};
 
 use crate::triple::Triple;
 
+/// Which functions keep a frame record (the saved frame pointer and the
+/// frame-pointer register pointing at it): rustc's `-Cforce-frame-pointers`
+/// over the target's default, as LLVM's `frame-pointer` attribute.
+/// Backends keep the record wherever their unwind information needs it.
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum FramePointers {
+    /// Every function that sets up a frame keeps the record.
+    Always,
+    /// Functions that call keep it; a leaf may go without.
+    #[default]
+    NonLeaf,
+    /// Any function may go without it.
+    MayOmit,
+}
+
+impl FramePointers {
+    /// A compact key for code caches; 0 for the default.
+    pub fn cache_bits(self) -> u64 {
+        match self {
+            FramePointers::NonLeaf => 0,
+            FramePointers::Always => 1,
+            FramePointers::MayOmit => 2,
+        }
+    }
+
+    /// Whether a function may go without its record, as far as this
+    /// policy goes: `calls` is whether it calls another function.
+    pub fn may_omit(self, calls: bool) -> bool {
+        match self {
+            FramePointers::Always => false,
+            FramePointers::NonLeaf => !calls,
+            FramePointers::MayOmit => true,
+        }
+    }
+}
+
 /// Runtime-library functions the backend may call on its own (memcpy for
 /// large copies, i128 division, ...). Names are C-level symbol names; the
 /// object writer adds the platform prefix (`_` on Mach-O).
