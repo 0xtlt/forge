@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 use crate::entity::*;
 use crate::function::Function;
 use crate::types::*;
+use crate::wasm_features::WasmFeatures;
 
 /// Compact open-addressed string -> index map backed by the names already
 /// stored in `ModuleDecls::{funcs, datas}`, avoiding duplicate `String` clones.
@@ -550,11 +551,12 @@ pub struct ModuleDecls {
     /// Whether pointers in this module are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
     #[serde(skip)]
     pub ptr_32: bool,
-    /// wasm32: the module may use SIMD128 beyond what its source asked for
-    /// (the vectorizers run). Set when `simd128` is an enabled target
-    /// feature, so it agrees with `cfg(target_feature = "simd128")`.
+    /// wasm32: the optional WebAssembly features the module may use, the
+    /// enabled target features among [`WasmFeatures::ALL`]. They agree with
+    /// `cfg(target_feature)`. See [`ModuleDecls::wasm_simd`] for
+    /// [`WasmFeatures::SIMD128`].
     #[serde(skip)]
-    pub wasm_simd: bool,
+    pub wasm_features: WasmFeatures,
     /// Enables x86-64-specific cost decisions in the optimizer.
     #[serde(skip)]
     pub x86_64: bool,
@@ -579,6 +581,16 @@ impl ModuleDecls {
     #[inline]
     pub fn ptr_ty(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }
+    }
+
+    /// wasm32: the module may use SIMD128 beyond what its source asked for
+    /// (the vectorizers run). True when `simd128` is an enabled target
+    /// feature ([`WasmFeatures::SIMD128`] of
+    /// [`wasm_features`](Self::wasm_features)), so it agrees with
+    /// `cfg(target_feature = "simd128")`.
+    #[inline]
+    pub fn wasm_simd(&self) -> bool {
+        self.wasm_features.contains(WasmFeatures::SIMD128)
     }
 
     #[inline]
@@ -928,8 +940,11 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
 pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let mut out = Module::new();
     out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
-    // The first module's (the crate being compiled, for the link step).
-    out.decls.wasm_simd = mods.first().is_some_and(|m| m.decls.wasm_simd);
+    // The union: code that needs a feature keeps it wherever it ends up.
+    // An `atomics` module in particular reaches its thread-locals through
+    // `__tls_base` and its atomic operations must stay atomic, so the
+    // merged module must not lose the feature to the order of its inputs.
+    out.decls.wasm_features = mods.iter().fold(WasmFeatures::empty(), |all, m| all | m.decls.wasm_features);
     // Conservative AND: only allow commuting NaN payloads when every input
     // module opts in, so a strict module cannot lose NaN operand ordering.
     out.decls.commute_float_nans = !mods.is_empty() && mods.iter().all(|m| m.decls.commute_float_nans);
@@ -980,8 +995,24 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 Some(e) => {
                     let ed = &out.decls.funcs[e.index()];
                     let (el, edef) = (ed.linkage, out.bodies.get(e.index()).is_some_and(|b| b.is_some()));
-                    if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) && defined && edef {
-                        home[e.index()] = HOME_SHARED;
+                    if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) {
+                        // Copies of one instance: one symbol, so every reference
+                        // stays together. The first body stays; a copy that only
+                        // declared the symbol takes the other copy's only body
+                        // instead of being renamed apart from it.
+                        if defined && edef {
+                            home[e.index()] = HOME_SHARED;
+                        } else if defined {
+                            let ed = &mut out.decls.funcs[e.index()];
+                            let mut replacement = d;
+                            replacement.noreturn |= ed.noreturn;
+                            replacement.nounwind |= ed.nounwind;
+                            replacement.cold |= ed.cold;
+                            replacement.drop_glue |= ed.drop_glue;
+                            replacement.align = replacement.align.max(ed.align);
+                            *ed = replacement;
+                            keep[i] = true;
+                        }
                         e
                     } else if d.linkage == Linkage::Local {
                         let name = fresh_name(
@@ -1034,22 +1065,33 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         e
                     } else if d.linkage.supersedes(el) {
                         let ed = &mut out.decls.funcs[e.index()];
-                        let mut replacement = d;
                         if !el.is_definition() {
+                            let mut replacement = d;
                             replacement.noreturn |= ed.noreturn;
                             replacement.nounwind |= ed.nounwind;
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
-                        } else if defined
-                            && let Some(debug) = out.decls.debug.as_deref_mut()
-                        {
-                            // The debug entry must describe the prevailing body:
-                            // this module brings one. A declaration-only duplicate
-                            // leaves the earlier body (and its entry) in place.
-                            debug.funcs.retain(|df| df.func != e);
+                            *ed = replacement;
+                        } else if !defined && edef {
+                            // The earlier body stays: this copy is a declaration
+                            // without one (a strong reference next to a weak
+                            // definition), so only the symbol's linkage changes.
+                            // The signature, target features and other attributes
+                            // describe the kept body, and the inliner gates on them.
+                            ed.linkage = d.linkage;
+                        } else {
+                            if defined
+                                && let Some(debug) = out.decls.debug.as_deref_mut()
+                            {
+                                // The debug entry must describe the prevailing
+                                // body: this module brings one. A
+                                // declaration-only duplicate leaves the earlier
+                                // body (and its entry) in place.
+                                debug.funcs.retain(|df| df.func != e);
+                            }
+                            *ed = d;
                         }
-                        *ed = replacement;
                         keep[i] = defined;
                         e
                     } else {

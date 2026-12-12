@@ -288,7 +288,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                 }
             });
             match (ok, off) {
-                (true, Some(o)) => {
+                (true, Some(o)) if i32::try_from(o).is_ok() => {
                     const_merge |= with_const;
                     set.insert(pv, o);
                     params.push((pv, b));

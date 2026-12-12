@@ -199,7 +199,24 @@ fn v0(s: &str) -> Option<Demangled> {
     if p.out.len() > MAX_OUTPUT {
         return None;
     }
-    // An instantiating crate may follow; it is not printed.
+    // An instantiating crate may follow; it is not printed. Its path ends
+    // where a nested item's suffix would begin.
+    let mut rest = &s[p.pos..];
+    if rest.starts_with(|c: char| c.is_ascii_uppercase()) {
+        let saved = std::mem::take(&mut p.out);
+        let parsed = p.path(false).is_some();
+        p.out = saved;
+        rest = if parsed { &s[p.pos..] } else { "" };
+    }
+    // A nested item's numeric suffix (`.0`, `.0.0`) is part of its name:
+    // `THREAD_INFO.0` and `THREAD_INFO.1` are different symbols, not one.
+    // Decoration suffixes (`.cold`, `.llvm.123`) are dropped: they name the
+    // same item.
+    if let Some(suffix) = rest.strip_prefix('.')
+        && suffix.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        p.out.push_str(rest);
+    }
     Some(Demangled { name: p.out, krate: p.krate })
 }
 
@@ -422,7 +439,14 @@ impl V0<'_> {
                 self.path(top)?;
                 let (name, dis) = self.ident()?;
                 match ns {
-                    b'C' => self.out.push_str(&format!("::{{closure#{dis}}}")),
+                    b'C' => {
+                        self.out.push_str("::{closure");
+                        if !name.is_empty() {
+                            self.out.push(':');
+                            self.out.push_str(&name);
+                        }
+                        self.out.push_str(&format!("#{dis}}}"));
+                    }
                     b'S' => {
                         self.out.push_str("::{shim");
                         if !name.is_empty() {
@@ -449,7 +473,9 @@ impl V0<'_> {
                 }
             }
             b'I' => {
-                self.path(false)?;
+                // A path in a value position is still one with its own
+                // turbofish: `a::f::<u8>::g`.
+                self.path(top)?;
                 // Generic arguments of a value path take a turbofish.
                 if top {
                     self.out.push_str("::");
@@ -564,6 +590,10 @@ impl V0<'_> {
 
     fn ty(&mut self) -> Option<()> {
         self.enter()?;
+        // The unstable splat feature marks a function argument type.
+        if self.eat(b'w') {
+            self.out.push_str("#[splat] ");
+        }
         let c = self.peek()?;
         if let Some(b) = Self::basic(c) {
             self.pos += 1;
@@ -599,7 +629,7 @@ impl V0<'_> {
                 self.out.push('[');
                 self.ty()?;
                 self.out.push_str("; ");
-                self.konst()?;
+                self.konst_value(true)?;
                 self.out.push(']');
             }
             b'S' => {
@@ -718,36 +748,188 @@ impl V0<'_> {
     }
 
     fn konst(&mut self) -> Option<()> {
+        self.konst_value(false)
+    }
+
+    /// A const value: a literal, or an expression. `in_value`: nested in
+    /// another expression, where it needs no braces of its own.
+    fn konst_value(&mut self, in_value: bool) -> Option<()> {
         self.enter()?;
         let c = self.next()?;
+        // A non-literal outside an expression is written in braces.
+        let mut braced = false;
+        let mut open_brace = |this: &mut Self| {
+            if !in_value {
+                braced = true;
+                this.out.push('{');
+            }
+        };
         match c {
             b'p' => self.out.push('_'),
-            b'B' => self.backref(|p| p.konst())?,
-            b'a' | b'h' | b'i' | b'j' | b'l' | b'm' | b'n' | b'o' | b's' | b't' | b'x' | b'y' | b'b' | b'c' => {
-                let neg = self.eat(b'n');
-                let start = self.pos;
-                while self.peek().is_some_and(|d| d.is_ascii_hexdigit()) {
-                    self.pos += 1;
+            // Integers: their value, in decimal when it fits in 64 bits.
+            b'h' | b't' | b'm' | b'y' | b'o' | b'j' => self.konst_uint()?,
+            b'a' | b's' | b'l' | b'x' | b'n' | b'i' => {
+                if self.eat(b'n') {
+                    self.out.push('-');
                 }
-                let hex = std::str::from_utf8(&self.s[start..self.pos]).ok()?;
-                if !self.eat(b'_') {
-                    return None;
-                }
-                let v = if hex.is_empty() { 0 } else { u128::from_str_radix(hex, 16).ok()? };
-                match c {
-                    b'b' => self.out.push_str(if v == 0 { "false" } else { "true" }),
-                    b'c' => self.out.push_str(&format!("{:?}", char::from_u32(v as u32)?)),
-                    _ => {
-                        if neg {
-                            self.out.push('-');
-                        }
-                        self.out.push_str(&v.to_string());
+                self.konst_uint()?;
+            }
+            b'b' => match self.hex_value()? {
+                0 => self.out.push_str("false"),
+                1 => self.out.push_str("true"),
+                _ => return None,
+            },
+            b'c' => {
+                let c = char::from_u32(u32::try_from(self.hex_value()?).ok()?)?;
+                self.out.push_str(&format!("{c:?}"));
+            }
+            b'e' => {
+                open_brace(self);
+                self.out.push('*');
+                self.konst_str()?;
+            }
+            b'R' | b'Q' => {
+                // A reference to a string prints as the string itself.
+                if c == b'R' && self.eat(b'e') {
+                    self.konst_str()?;
+                } else {
+                    open_brace(self);
+                    self.out.push('&');
+                    if c == b'Q' {
+                        self.out.push_str("mut ");
                     }
+                    self.konst_value(true)?;
                 }
             }
+            b'A' => {
+                open_brace(self);
+                self.out.push('[');
+                let mut n = 0;
+                while !self.eat(b'E') {
+                    if n > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.konst_value(true)?;
+                    n += 1;
+                }
+                self.out.push(']');
+            }
+            b'T' => {
+                open_brace(self);
+                self.out.push('(');
+                let mut n = 0;
+                while !self.eat(b'E') {
+                    if n > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.konst_value(true)?;
+                    n += 1;
+                }
+                if n == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            b'V' => {
+                open_brace(self);
+                self.path(true)?;
+                match self.next()? {
+                    b'U' => {}
+                    b'T' => {
+                        self.out.push('(');
+                        let mut n = 0;
+                        while !self.eat(b'E') {
+                            if n > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.konst_value(true)?;
+                            n += 1;
+                        }
+                        self.out.push(')');
+                    }
+                    b'S' => {
+                        self.out.push_str(" { ");
+                        let mut n = 0;
+                        while !self.eat(b'E') {
+                            if n > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.opt_base62(b's')?;
+                            let name = self.undisambiguated_ident()?;
+                            self.out.push_str(&name);
+                            self.out.push_str(": ");
+                            self.konst_value(true)?;
+                            n += 1;
+                        }
+                        self.out.push_str(" }");
+                    }
+                    _ => return None,
+                }
+            }
+            b'B' => self.backref(|p| p.konst_value(in_value))?,
             _ => return None,
         }
+        if braced {
+            self.out.push('}');
+        }
         self.depth -= 1;
+        Some(())
+    }
+
+    /// The hex nibbles of a leaf value, up to `_`.
+    fn hex_nibbles(&mut self) -> Option<&str> {
+        let start = self.pos;
+        loop {
+            match self.next()? {
+                b'_' => break,
+                d if d.is_ascii_hexdigit() => {}
+                _ => return None,
+            }
+        }
+        std::str::from_utf8(&self.s[start..self.pos - 1]).ok()
+    }
+
+    /// A leaf's value as a number (zero for no nibbles).
+    fn hex_value(&mut self) -> Option<u128> {
+        let hex = self.hex_nibbles()?;
+        if hex.is_empty() { Some(0) } else { u128::from_str_radix(hex, 16).ok() }
+    }
+
+    /// An integer value: decimal, or as written in hex when over `u64`.
+    fn konst_uint(&mut self) -> Option<()> {
+        let hex = self.hex_nibbles()?.to_string();
+        let digits = hex.trim_start_matches('0');
+        let v = if digits.len() > 16 {
+            None
+        } else if digits.is_empty() {
+            Some(0)
+        } else {
+            u64::from_str_radix(digits, 16).ok()
+        };
+        match v {
+            Some(v) => self.out.push_str(&v.to_string()),
+            None => {
+                self.out.push_str("0x");
+                self.out.push_str(&hex);
+            }
+        }
+        Some(())
+    }
+
+    /// A string value: hex-encoded UTF-8, quoted.
+    fn konst_str(&mut self) -> Option<()> {
+        let hex = self.hex_nibbles()?;
+        if hex.len() % 2 != 0 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks(2) {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            bytes.push((hi * 16 + lo) as u8);
+        }
+        let text = String::from_utf8(bytes).ok()?;
+        self.out.push_str(&format!("{text:?}"));
         Some(())
     }
 }
@@ -801,6 +983,8 @@ mod tests {
         check("__RNvCsdjJBDNaxZG_6my_app4main", "my_app::main", Some("my_app"));
         check("_RNCNvCs1234_7mycrate3foo0", "mycrate::foo::{closure#0}", Some("mycrate"));
         check("_RNCNvCs1234_7mycrate3foos_0", "mycrate::foo::{closure#1}", Some("mycrate"));
+        // A closure's name follows `closure`, when it has one.
+        check("_RNCNvCs1234_7mycrate3foo3bar", "mycrate::foo::{closure:bar#0}", Some("mycrate"));
         // A namespace with an empty identifier has no `:` before `#`.
         check("_RNvNKNvC3foo3bar00", "foo::bar::{K#0}", Some("foo"));
         // An empty identifier is one `0`: the next one may start with a digit.
@@ -810,6 +994,8 @@ mod tests {
         // A generic argument keeps its turbofish inside a closure path:
         // `a::f::<u8>::{closure#0}`.
         check("_RNCINvCs1234_1a1fhE0", "a::f::<u8>::{closure#0}", Some("a"));
+        // And in a value path inside another: `T::<()>::<u8>`.
+        check("_RIIC1TuEhE", "T::<()>::<u8>", Some("T"));
         // Inherent impl: `<mycrate::Foo>::new`, with the impl in mycrate.
         check("_RNvMs_Cs1234_7mycrateNtB4_3Foo3new", "<mycrate::Foo>::new", Some("mycrate"));
         // Trait impl in crate `app`: `<u32 as core::fmt::Debug>::fmt`.
@@ -818,8 +1004,28 @@ mod tests {
         check("_RINvCs1234_1a1fTlmEE", "a::f::<(i32, u32)>", Some("a"));
         check("_RINvCs1234_1a1fShE", "a::f::<[u8]>", Some("a"));
         check("_RINvCs1234_1a1fAhj4_E", "a::f::<[u8; 4]>", Some("a"));
+        // Const generic arguments of every value form: a literal is printed as
+        // it is, an expression gets braces only at the top of the argument.
+        check("_RINvCs1234_1a1fKe616263_E", "a::f::<{*\"abc\"}>", Some("a"));
+        check("_RINvCs1234_1a1fKRe616263_E", "a::f::<\"abc\">", Some("a"));
+        check("_RINvCs1234_1a1fKRh7b_E", "a::f::<{&123}>", Some("a"));
+        check("_RINvCs1234_1a1fKQAh1_h2_EE", "a::f::<{&mut [1, 2]}>", Some("a"));
+        check("_RINvCs1234_1a1fKRAh1_h2_EE", "a::f::<{&[1, 2]}>", Some("a"));
+        check("_RINvCs1234_1a1fKTh1_b0_EE", "a::f::<{(1, false)}>", Some("a"));
+        check(
+            "_RINvCs1234_1a1fKVNtC3foo3BarS1sRe616263_2chc78_EE",
+            "a::f::<{foo::Bar { s: \"abc\", ch: 'x' }}>",
+            Some("a"),
+        );
+        check("_RINvCs1234_1a1fKVNtC3foo3BarUE", "a::f::<{foo::Bar}>", Some("a"));
+        check("_RINvCs1234_1a1fKc2202_E", "a::f::<'∂'>", Some("a"));
+        // A value over `u64` stays in the hex it was written in.
+        check("_RINvCs1234_1a1fKoff00ff00ff00ff00ff_E", "a::f::<0xff00ff00ff00ff00ff>", Some("a"));
         check("_RINvCs1234_1a1fFlEuE", "a::f::<fn(i32)>", Some("a"));
         check("_RINvCs1234_1a1fFKCEmE", "a::f::<extern \"C\" fn() -> u32>", Some("a"));
+        // A splat marker on a function argument type.
+        check("_RMNvCsiksvdpJ6Jnj_14splat_mangling4mainINtB0_4TypeFwThmEEuE", "<splat_mangling::main::Type<fn(#[splat] (u8, u32))>>", Some("splat_mangling"));
+        check("_RMs2_NvCsiksvdpJ6Jnj_14splat_mangling4mainINtB3_4TypePFwTmaEEuE", "<splat_mangling::main::Type<*const fn(#[splat] (u32, i8))>>", Some("splat_mangling"));
         // A binder names its lifetimes and prints them: `for<'a> fn(&'a u8)`.
         check("_RINvC1a1fFG_RL0_hEuE", "a::f::<for<'a> fn(&'a u8)>", Some("a"));
         // Each bound lifetime gets its own name (`'a` outermost; De Bruijn index 1,
@@ -835,6 +1041,30 @@ mod tests {
         // A length that overflows stays mangled.
         check("_RNvCs1234_18446744073709551615x3foo", "_RNvCs1234_18446744073709551615x3foo", None);
         check("_ZN18446744073709551615xE", "_ZN18446744073709551615xE", None);
+    }
+
+    /// A nested item's numeric suffix (`.0`, `.0.0`) is part of its name:
+    /// `THREAD_INFO.0` and `THREAD_INFO.1` are different symbols, not one.
+    /// Decoration suffixes (`.cold`, `.llvm.123`) still name the same item.
+    #[test]
+    fn v0_nested_item_suffix() {
+        // From rustc-demangle's `demangle_extra_suffix`.
+        check(
+            "_RNvNtNtNtNtCs92dm3009vxr_4rand4rngs7adapter9reseeding4fork23FORK_HANDLER_REGISTERED.0.0",
+            "rand::rngs::adapter::reseeding::fork::FORK_HANDLER_REGISTERED.0.0",
+            Some("rand"),
+        );
+        check(
+            "_RNvNtNtNtNtCs92dm3009vxr_4rand4rngs7adapter9reseeding4fork23FORK_HANDLER_REGISTERED.1",
+            "rand::rngs::adapter::reseeding::fork::FORK_HANDLER_REGISTERED.1",
+            Some("rand"),
+        );
+        // An instantiating crate comes before the suffix; it is not printed.
+        check("_RNvCs1234_1a3fooCs5678_1b.0", "a::foo.0", Some("a"));
+        // The parts of one function (LLVM's `.cold`/`.warm`, ThinLTO's
+        // `.llvm.123`) stay together: one item, one row in `forge size`.
+        check("_RNvCs1234_1a3foo.cold", "a::foo", Some("a"));
+        check("_RNvCs1234_1a3foo.llvm.12345", "a::foo", Some("a"));
     }
 
     /// Each tuple repeats the previous one twice through backreferences:

@@ -75,6 +75,7 @@ fn parse_section(spec: &str, data: &str) -> Result<SectionSpec, ObjectError> {
         "zerofill" => macho::S_ZEROFILL,
         "cstring_literals" => macho::S_CSTRING_LITERALS,
         "mod_init_funcs" => macho::S_MOD_INIT_FUNC_POINTERS,
+        "interposing" => macho::S_INTERPOSING,
         t if t.starts_with("thread_local") => {
             return Err(err(format!("section type `{t}` is not supported for statics (use #[thread_local])")));
         }
@@ -176,7 +177,7 @@ pub(crate) fn write(
                 RelocTarget::LibCall(call) => {
                     runtime_names.insert(call.symbol_name(), None);
                 }
-                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 => {}
+                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 | RelocTarget::WasmTlsBase | RelocTarget::WasmCppException => {}
             }
         }
     }
@@ -338,7 +339,15 @@ pub(crate) fn write(
             scope,
             weak,
             section: SymbolSection::Undefined,
-            flags: SymbolFlags::None,
+            // `#[used]`: ld64 keeps an atom that nothing references under
+            // `-dead_strip` only when its symbol says so (LLVM sets the same
+            // bit). The symbol is a definition, so a weak one is a weak
+            // definition.
+            flags: if d.used {
+                SymbolFlags::MachO { n_desc: macho::N_NO_DEAD_STRIP | if weak { macho::N_WEAK_DEF } else { 0 } }
+            } else {
+                SymbolFlags::None
+            },
         });
         if let Some(k) = keys[i] {
             by_key.insert(k, i);
@@ -622,7 +631,7 @@ pub(crate) fn write(
                     })
                 })
             }
-            RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 => {
+            RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 | RelocTarget::WasmTlsBase | RelocTarget::WasmCppException => {
                 unreachable!("Wasm relocation target in Mach-O writer")
             }
         }
@@ -1052,9 +1061,13 @@ fn patch_macho_eh_frame(
                 let vmaddr = u64::from_le_bytes(bytes[spos + 32..spos + 40].try_into().unwrap());
                 let fileoff = u32::from_le_bytes(bytes[spos + 48..spos + 52].try_into().unwrap()) as usize;
                 if seg_name == b"__TEXT" {
+                    // A #[link_section] can name one of these sections too:
+                    // the writer creates __text before every named section
+                    // and the tables after all of them, so take the first
+                    // __text and the last table.
                     match sect_name {
-                        b"__text" => text_vmaddr = Some(vmaddr),
-                        b"__text_cold" => cold_vmaddr = Some(vmaddr),
+                        b"__text" if text_vmaddr.is_none() => text_vmaddr = Some(vmaddr),
+                        b"__text_cold" if cold_vmaddr.is_none() => cold_vmaddr = Some(vmaddr),
                         b"__gcc_except_tab" => et_vmaddr = Some(vmaddr),
                         b"__eh_frame" => eh_loc = Some((vmaddr, fileoff)),
                         _ => {}
@@ -1210,6 +1223,19 @@ block0(v0: i64):
         assert_eq!(relocs[0].0, 0);
         let object::RelocationTarget::Symbol(target) = relocs[0].1.target() else { panic!("{:?}", relocs[0].1) };
         assert_eq!(obj.symbol_by_index(target).unwrap().name(), Ok("_f"));
+    }
+
+    /// The DYLD interposing tuples (`__DATA,__interpose,interposing`):
+    /// pairs of function pointers dyld swaps when the image is loaded.
+    #[test]
+    fn link_section_interposing_sections_get_their_type() {
+        let bytes = sectioned("__DATA,__interpose,interposing", true).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name("__interpose").unwrap();
+        assert_eq!(sec.segment_name().unwrap(), Some("__DATA"));
+        let object::SectionFlags::MachO { flags } = sec.flags() else { panic!("{:?}", sec.flags()) };
+        assert_eq!(flags, macho::S_INTERPOSING);
+        assert_eq!(sec.relocations().count(), 1);
     }
 
     #[test]
@@ -1477,6 +1503,33 @@ block0(v0: i64):
         let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         assert!(obj.symbols().any(|s| s.name() == Ok("l___forge_alloc.7")));
+    }
+
+    #[test]
+    fn used_statics_are_not_dead_stripped() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+data @kept local rodata align 1 = "x" used
+data @weak_kept weak rodata align 1 = "w" used
+data @plain local rodata align 1 = "y"
+"#,
+        )
+        .unwrap();
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let n_desc = |name: &str| match obj.symbols().find(|s| s.name() == Ok(name)).unwrap().flags() {
+            object::SymbolFlags::MachO { n_desc } => n_desc,
+            f => panic!("{f:?}"),
+        };
+        // `ld -dead_strip` keeps an atom only when its symbol says so, and a
+        // weak `#[used]` static keeps its weak definition bits too.
+        assert_ne!(n_desc("_kept") & macho::N_NO_DEAD_STRIP, 0);
+        assert_eq!(
+            n_desc("_weak_kept") & (macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF),
+            macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF
+        );
+        assert_eq!(n_desc("_plain") & macho::N_NO_DEAD_STRIP, 0);
     }
 
     // The names of the constants of a module with a path string, a
@@ -1908,6 +1961,52 @@ block0:
         }
         assert_eq!(fde_pcs, vec![text_addr, text_addr + 16, cold_addr]);
         assert_eq!(fde_lsdas, vec![et_addr]);
+    }
+
+    /// A `#[link_section]` may name a section the writer also emits. The
+    /// __eh_frame fixups must use the writer's __text, not the namesake.
+    #[test]
+    fn eh_frame_uses_the_writers_text_section() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("cfi_fn", Default::default(), Linkage::Export);
+        let d = m.declare_data("dup", Linkage::Local, DataKind::ReadOnly);
+        m.decls.define_data(d, 8, vec![1; 8], vec![]);
+        m.decls.datas[d.index()].section = Some("__TEXT,__text,regular,pure_instructions+some_instructions".into());
+        let cf = CompiledFunction {
+            code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3],
+            align: 4,
+            unwind: UnwindInfo::DwarfCfi(vec![0x0e, 0x10]),
+            ..Default::default()
+        };
+        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &[(f, cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let texts: Vec<_> = obj
+            .sections()
+            .filter(|s| s.name() == Ok("__text") && s.segment_name().unwrap() == Some("__TEXT"))
+            .collect();
+        assert_eq!(texts.len(), 2, "the static asks for a second __text section");
+        let eh = obj.section_by_name("__eh_frame").unwrap();
+        let eh_addr = eh.address();
+        let eh_data = eh.data().unwrap();
+        let mut at = 0;
+        while at + 16 <= eh_data.len() {
+            let len = u32::from_le_bytes(eh_data[at..at + 4].try_into().unwrap()) as usize;
+            let id = u32::from_le_bytes(eh_data[at + 4..at + 8].try_into().unwrap());
+            if id != 0 {
+                // The FDE pc_begin is DW_EH_PE_pcrel: field address + value.
+                let field = at + 8;
+                let rel = i64::from_le_bytes(eh_data[field..field + 8].try_into().unwrap());
+                assert_eq!(
+                    (eh_addr + field as u64).wrapping_add(rel as u64),
+                    texts[0].address(),
+                    "the FDE must name the function in the writer`s __text"
+                );
+                return;
+            }
+            at += 4 + len;
+        }
+        panic!("no FDE in __eh_frame");
     }
 
     #[test]

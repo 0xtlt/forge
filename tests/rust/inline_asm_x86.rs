@@ -305,30 +305,14 @@ mod x86 {
     }
 
     fn hw_has_avx2() -> bool {
-        let (ecx1, ebx7, xcr0): (u32, u32, u32);
-        unsafe {
-            asm!(
-                "push rbx",
-                "mov eax, 1",
-                "cpuid",
-                "mov {ecx1:e}, ecx",
-                "mov eax, 7",
-                "xor ecx, ecx",
-                "cpuid",
-                "mov {ebx7:e}, ebx",
-                "pop rbx",
-                ecx1 = lateout(reg) ecx1,
-                ebx7 = lateout(reg) ebx7,
-                out("eax") _,
-                out("ecx") _,
-                out("edx") _,
-                options(nomem),
-            );
-        }
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        let ecx1 = __cpuid(1).ecx;
+        let ebx7 = __cpuid_count(7, 0).ebx;
         // OSXSAVE (ECX bit 27), AVX (ECX bit 28), and AVX2 (leaf 7 EBX bit 5).
         if (ecx1 & (1 << 27)) == 0 || (ecx1 & (1 << 28)) == 0 || (ebx7 & (1 << 5)) == 0 {
             return false;
         }
+        let xcr0: u32;
         unsafe {
             asm!(
                 "xgetbv",

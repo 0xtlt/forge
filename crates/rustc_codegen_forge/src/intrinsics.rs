@@ -200,7 +200,8 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         }
         sym::size_of_val | sym::align_of_val => {
             args!(fx, args => (ptr));
-            let layout = fx.layout_of(generic_args.type_at(0));
+            // The call is what needs the layout: a type too big for the target is reported there.
+            let layout = fx.spanned_layout_of(generic_args.type_at(0), source_info.span);
             let meta =
                 if let BackendRepr::ScalarPair { .. } = ptr.layout().backend_repr { Some(ptr.load_scalar_pair(fx).1) } else { None };
             let (size, align) = crate::base::size_and_align_of(fx, layout, meta);
@@ -532,9 +533,33 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 finish(fx, target);
                 return Ok(());
             };
+            if matches!(
+                intrinsic,
+                sym::atomic_xadd
+                    | sym::atomic_xsub
+                    | sym::atomic_and
+                    | sym::atomic_nand
+                    | sym::atomic_or
+                    | sym::atomic_xor
+            ) {
+                let rhs_ty = generic_args.type_at(1);
+                let rhs_ok = match elem_ty.kind() {
+                    ty::RawPtr(..) => matches!(rhs_ty.kind(), ty::Uint(ty::UintTy::Usize)),
+                    _ => rhs_ty == elem_ty,
+                };
+                if !rhs_ok {
+                    emit_invalid_monomorphization(
+                        fx,
+                        source_info.span,
+                        intrinsic,
+                        format_args!("expected basic integer or pointer type, found `{elem_ty}`"),
+                    );
+                    finish(fx, target);
+                    return Ok(());
+                }
+            }
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
-            let layout = val.layout();
             let v = val.load_scalar(fx);
             if ty == Type::I128 {
                 let old = wide_atomic_rmw(fx, intrinsic, p, v);
@@ -556,7 +581,6 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 _ => AtomicRmwOp::Umin,
             };
             let old = fx.bcx.atomic_rmw(op, atomic_order(generic_args, generic_args.len() - 1), p, v);
-            let _ = layout;
             ret.write_cvalue(fx, CValue::by_val(old, elem_layout));
         }
         sym::atomic_cxchg | sym::atomic_cxchgweak => {
@@ -579,7 +603,13 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let (exp, new) = (wide_slot(fx), wide_slot(fx));
                 fx.bcx.store(MemFlags::NOTRAP, t, exp, 0);
                 fx.bcx.store(MemFlags::NOTRAP, n, new, 0);
-                wide_atomic_cas(fx, p, exp, new);
+                // No libatomic on x86-64 (rustc links none, macOS has none):
+                // `core::arch::x86_64::cmpxchg16b` is the instruction.
+                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+                    crate::asm::sysv_compare_exchange_128(fx, p, exp, new);
+                } else {
+                    wide_atomic_cas(fx, p, exp, new);
+                }
                 fx.bcx.load(Type::I128, MemFlags::NOTRAP, exp, 0)
             } else {
                 fx.bcx.atomic_cas(cas_order(atomic_order(generic_args, 1), atomic_order(generic_args, 2)), p, t, n)
@@ -717,6 +747,22 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 fx.bcx.switch_to_block(caught);
                 let e = fx.bcx.landingpad();
                 let ptr = fx.ptr_ty();
+                // On wasm32 the pad receives every exception, and only
+                // Rust's are for `catch_fn`: the pseudo-op gives the
+                // address of one and throws any other again (the
+                // embedder's, which has none). That one unwinds to what
+                // is around this call, as it goes past LLVM's `catch` of
+                // the tag.
+                let e = if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+                    let id = fx.mcx.lib_func(forge_ir::wasm_intrinsic::CATCH, &[ptr], &[ptr]);
+                    fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+                    let call = fx.bcx.call(id, &[e], &[ptr]);
+                    let address = fx.bcx.func.first_result(call);
+                    crate::base::invoke_after_call(fx, true);
+                    address
+                } else {
+                    e
+                };
                 let sig2 = forge_ir::Signature::new(&[ptr, ptr], &[]);
                 let sig2 = fx.bcx.func.import_signature(sig2);
                 fx.bcx.call_indirect(sig2, catch_fn, &[data, e]);
@@ -751,10 +797,20 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             fx.bcx.store(MemFlags::default(), after, list, 0);
             ret.write_cvalue(fx, CValue::by_ref(Pointer::new(next), arg));
         }
+        sym::va_arg if crate::abi::va_list_kind(fx.tcx) == Some(crate::abi::VaListKind::SysV64) => {
+            args!(fx, args => (list));
+            let list = list.load_scalar(fx);
+            let arg = ret.layout();
+            let addr = crate::abi::sysv64_va_arg(fx, list, arg, source_info.span);
+            ret.write_cvalue(fx, CValue::by_ref(Pointer::new(addr), arg));
+        }
         // rustc supplies the native semantics for va_copy and va_end in
         // their ordinary Rust bodies (independent copy and no-op).
         sym::va_arg => {
-            fx.tcx.dcx().span_fatal(source_info.span, "C-variadic functions are not supported by rustc_codegen_forge");
+            fx.tcx.dcx().span_fatal(
+                source_info.span,
+                format!("reading C-variadic arguments is not supported by rustc_codegen_forge for `{}`", fx.tcx.sess.target.llvm_target),
+            );
         }
         _ => {
             let def = fx.tcx.intrinsic(instance.def_id()).unwrap();
@@ -839,17 +895,24 @@ fn atomic_ty<'tcx>(
     layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
     source_info: mir::SourceInfo,
 ) -> Option<Type> {
-    let valid_kind = match layout.ty.kind() {
-        ty::Int(_) | ty::Uint(_) => true,
-        ty::RawPtr(..) => matches!(layout.backend_repr, BackendRepr::Scalar(_)),
-        _ => false,
+    let (valid_kind, expected_desc) = match intrinsic {
+        sym::atomic_max | sym::atomic_min => (matches!(layout.ty.kind(), ty::Int(_)), "basic integer type"),
+        sym::atomic_umax | sym::atomic_umin => (matches!(layout.ty.kind(), ty::Uint(_)), "basic integer type"),
+        _ => (
+            match layout.ty.kind() {
+                ty::Int(_) | ty::Uint(_) => true,
+                ty::RawPtr(..) => matches!(layout.backend_repr, BackendRepr::Scalar(_)),
+                _ => false,
+            },
+            "basic integer or pointer type",
+        ),
     };
     if !valid_kind {
         emit_invalid_monomorphization(
             fx,
             source_info.span,
             intrinsic,
-            format_args!("expected basic integer or pointer type, found `{}`", layout.ty),
+            format_args!("expected {expected_desc}, found `{}`", layout.ty),
         );
         return None;
     }
@@ -866,7 +929,7 @@ fn atomic_ty<'tcx>(
                 fx,
                 source_info.span,
                 intrinsic,
-                format_args!("expected basic integer or pointer type, found `{}`", layout.ty),
+                format_args!("expected {expected_desc}, found `{}`", layout.ty),
             );
             None
         }
@@ -1230,6 +1293,11 @@ fn codegen_float_intrinsic<'tcx>(
             // fmadd Rd, Rn, Rm, Ra
             let name = format!("__forge_a64_raw_{:08x}_Dnma_{ty}{ty}{ty}{ty}", if f32 { 0x1F00_0000 } else { 0x1F40_0000 });
             fx.lib_call(&name, &[ty; 3], &[ty], &vals)[0]
+        }
+        "fma" | "fmuladd" if crate::simd::has_x86_feature(fx, "fma") => {
+            let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+            let name = if f32 { "__forge_x86_vfmadd_ss" } else { "__forge_x86_vfmadd_sd" };
+            fx.lib_call(name, &[ty; 3], &[ty], &vals)[0]
         }
         // Fusing is optional: a `fma` call costs more than both operations.
         "fmuladd" => {

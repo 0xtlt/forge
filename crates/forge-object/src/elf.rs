@@ -43,11 +43,13 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
     }
 }
 
-/// The section type the linker and loader expect of the `.init_array`
-/// family, as LLVM gives it.
+/// The section type the linker and loader expect of a `.note*` section or
+/// the `.init_array` family, as LLVM gives it.
 fn elf_array_type(name: &str) -> Option<u32> {
     let is = |base: &str| name == base || name.strip_prefix(base).is_some_and(|rest| rest.starts_with('.'));
-    if is(".init_array") {
+    if name.starts_with(".note") {
+        Some(elf::SHT_NOTE)
+    } else if is(".init_array") {
         Some(elf::SHT_INIT_ARRAY)
     } else if is(".fini_array") {
         Some(elf::SHT_FINI_ARRAY)
@@ -106,6 +108,30 @@ pub(crate) fn write(
         }
         let rep = fcanon[k] as usize;
         if rep != k && d.linkage == Linkage::Local {
+            // A reference to a private function must not become a reference
+            // to a global symbol another shared object can interpose at load
+            // time (calls to an exported function go through the PLT). When
+            // the representative is exported, keep a local symbol at the same
+            // address, as the linker's ICF does; otherwise the
+            // representative's symbol is private too and can be reused.
+            if decls.func(funcs[rep].0).linkage == Linkage::Export {
+                let raw_name = crate::parse_symbol_name(&d.name).0;
+                let sym = obj.add_symbol(Symbol {
+                    name: raw_name.as_bytes().to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Text,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                });
+                syms.funcs[id.index()] = Some(sym);
+                obj.set_symbol_data(sym, func_sec[rep], func_off[rep], cf.code.len() as u64);
+                func_sec.push(func_sec[rep]);
+                func_off.push(func_off[rep]);
+                continue;
+            }
             // Folded: references go to the representative.
             syms.funcs[id.index()] = syms.funcs[funcs[rep].0.index()];
             func_sec.push(func_sec[rep]);
@@ -1015,7 +1041,12 @@ fn eh_frame<'a>(
         let len = (data.len() - start - 4) as u32;
         data[start..start + 4].copy_from_slice(&len.to_le_bytes());
     }
-    let sec = obj.add_section(Vec::new(), b".eh_frame".to_vec(), SectionKind::ReadOnlyData);
+    // The x86-64 psABI types `.eh_frame` as `SHT_X86_64_UNWIND` (as LLVM and
+    // `object`'s own `StandardSection::EhFrame` do); GNU as still uses
+    // `SHT_PROGBITS`, and AArch64 has no such type, so it keeps that.
+    let kind = if x86 { SectionKind::Elf(elf::SHT_X86_64_UNWIND) } else { SectionKind::ReadOnlyData };
+    let sec = obj.add_section(Vec::new(), b".eh_frame".to_vec(), kind);
+    obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_ALLOC) };
     obj.set_section_data(sec, data, 8);
     let prel32 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_PC32 } else { elf::R_AARCH64_PREL32 } };
     let abs64 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 } };
@@ -1244,6 +1275,64 @@ block0(v0: i64):
         // One FDE per emitted function: a CIE, then two FDEs.
         let eh = obj.section_by_name(".eh_frame").unwrap();
         assert_eq!(eh.relocations().count(), 2);
+    }
+
+    /// A local function folded into an exported one keeps its own local
+    /// symbol: references to a private function must not become references to
+    /// a global symbol another shared object can interpose at load time.
+    #[test]
+    fn a_folded_local_function_keeps_a_local_symbol() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+func @exp(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+func @loc(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @caller(i64) -> i64 local {
+block0(v0: i64):
+  r = call @loc(v0)
+  return r
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let leaf = || CompiledFunction {
+            code: code(&[0xD65F_03C0]),
+            relocs: vec![],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 1,
+            lsda: Vec::new(),
+            lines: Vec::new(),
+            cold: false,
+        };
+        let caller = CompiledFunction {
+            code: code(&[0x9400_0000, 0xD65F_03C0]),
+            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(func("loc")), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 2,
+            lsda: Vec::new(),
+            lines: Vec::new(),
+            cold: false,
+        };
+        let funcs = vec![(func("exp"), leaf()), (func("loc"), leaf()), (func("caller"), caller)];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n));
+        let loc = sym("loc").expect("the folded local function keeps a symbol");
+        assert_eq!(loc.scope(), object::SymbolScope::Compilation, "a private function must stay locally bound");
+        let text = obj.section_by_name(".text.caller").unwrap();
+        let (_, r) = text.relocations().next().unwrap();
+        let object::RelocationTarget::Symbol(t) = r.target() else { panic!("{r:?}") };
+        assert_eq!(obj.symbol_by_index(t).unwrap().name(), Ok("loc"));
     }
 
     #[test]
@@ -1572,6 +1661,20 @@ block0(v0: i64):
         }
     }
 
+    /// A `#[link_section = ".note..."]` static is an ELF note: the linker
+    /// only gathers `SHT_NOTE` sections into a `PT_NOTE` segment.
+    #[test]
+    fn note_sections_get_their_type() {
+        let e = object::Endianness::Little;
+        for (name, sh_type) in [(".note.forge", elf::SHT_NOTE), (".note", elf::SHT_NOTE), (".notes", elf::SHT_NOTE), (".nota", elf::SHT_PROGBITS)] {
+            let bytes = sectioned(name, "rodata", false);
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let header = obj.section_by_name(name).unwrap().elf_section_header();
+            assert_eq!(header.sh_type(e), sh_type, "{name}");
+            assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC), "{name}");
+        }
+    }
+
     /// Every ELF object says its code needs no executable stack: without an
     /// empty, flag-less `.note.GNU-stack`, GNU linkers assume it does and
     /// mark the whole program's stack executable (`PT_GNU_STACK` RWX).
@@ -1821,6 +1924,28 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         assert!(strip(&fdes[1].2).is_empty());
         // w: stp x29, x30, [sp, #-16]! / mov x29, sp
         assert_eq!(strip(&fdes[2].2), [0x41, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x41, 0x0c, 29, 16]);
+    }
+
+    /// The x86-64 psABI types `.eh_frame` as `SHT_X86_64_UNWIND` (LLVM does
+    /// the same); AArch64 has no such type and keeps `SHT_PROGBITS`.
+    #[test]
+    fn eh_frame_has_the_target_unwind_type() {
+        let e = object::Endianness::Little;
+        let m = forge_ir::parse::parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+        for (target, x86) in [("x86_64-unknown-linux-gnu", true), ("aarch64-unknown-linux-gnu", false)] {
+            let triple = Triple::parse(target).unwrap();
+            let body = if x86 { vec![0xC3] } else { code(&[0xD65F_03C0]) };
+            let funcs = [(m.decls.func_by_name("f").unwrap(), CompiledFunction { code: body, align: 4, ..Default::default() })];
+            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let hdr = obj.section_by_name(".eh_frame").unwrap().elf_section_header();
+            let want = if x86 { elf::SHT_X86_64_UNWIND } else { elf::SHT_PROGBITS };
+            assert_eq!(hdr.sh_type(e), want, "{target}");
+            assert_eq!(hdr.sh_flags(e), u64::from(elf::SHF_ALLOC), "{target}");
+            assert_eq!(hdr.sh_addralign(e), 8, "{target}");
+            assert_eq!(hdr.sh_link(e), 0, "{target}");
+            assert_eq!(hdr.sh_info(e), 0, "{target}");
+        }
     }
 
     /// A function with landing pads: LSDA section, "zPLR" CIE, personality slot.

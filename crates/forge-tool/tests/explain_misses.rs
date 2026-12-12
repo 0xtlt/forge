@@ -55,6 +55,9 @@ impl Sandbox {
         // `FORGE_STORE_INCREMENTAL=1` session is stored (as in
         // `relocatable_workspace.rs`).
         cmd.env_remove("CI");
+        // Rustflags of the user's Cargo config would be in every build but
+        // those that set `RUSTFLAGS`, and then explain a miss too.
+        cmd.env("RUSTFLAGS", "");
         cmd.args(args).current_dir(cwd);
         match std::env::var_os("FORGE_BACKEND") {
             Some(plugin) => drop(cmd.env("FORGE_BACKEND", plugin)),
@@ -170,6 +173,12 @@ fn misses_are_explained_by_the_input_that_differs() {
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("usage: forge store explain"), "{out:?}");
     }
     assert_eq!(s.explain(&[]).status.code(), Some(2));
+    // No package, or an empty version: the usage, not a report on nothing.
+    for spec in ["", "base@", "@0.1.0", "@"] {
+        let out = s.explain(&[spec]);
+        assert_eq!(out.status.code(), Some(2), "{spec:?}: {out:?}");
+        assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).starts_with("usage: forge store explain"), "{spec:?}: {out:?}");
+    }
 }
 
 /// Without the option nothing is recorded, and `forge store explain` says
