@@ -464,6 +464,35 @@ impl<'a> Lower<'a> {
         None
     }
 
+    /// `y ^ (m & (x ^ y))`, the masked merge (`subtle`'s constant-time
+    /// `conditional_select`, `a ^ (mask & (a ^ b))`), the operands of `inst`
+    /// (a `vbxor`), of the AND and of the inner XOR in any order, with the
+    /// AND and the inner XOR fusable: the AND, the inner XOR and `(m, x, y)`.
+    /// Bit for bit it is `x` where `m` is set and `y` where it is clear:
+    /// one `bsl` (or `bit` / `bif`) instead of `eor` + `and` + `eor`.
+    fn xor_as_bsl(&self, inst: Inst, a: Value, b: Value) -> Option<(Inst, Inst, Value, Value, Value)> {
+        let r = |v: Value| self.f.resolve(v);
+        for (y, t) in [(a, b), (b, a)] {
+            let Some(d_and) = self.fusable(t, inst) else { continue };
+            let InstData::VBinary { op: BinaryOp::Band, args: [p, q], .. } = *self.f.inst(d_and) else { continue };
+            for (s, m) in [(p, q), (q, p)] {
+                let Some(d_xor) = self.fusable(s, d_and) else { continue };
+                let InstData::VBinary { op: BinaryOp::Bxor, args: [u, w], .. } = *self.f.inst(d_xor) else { continue };
+                let x = if r(u) == r(y) {
+                    w
+                } else if r(w) == r(y) {
+                    u
+                } else {
+                    continue;
+                };
+                if r(x) != r(y) {
+                    return Some((d_and, d_xor, m, x, y));
+                }
+            }
+        }
+        None
+    }
+
     /// `eor`s of carry-less products (`b ^ (pmull(..) ^ pmull2(..))`, one
     /// step of a CRC or GHASH fold): each multiplication right before the
     /// `eor` that takes its product, which that `eor` overwrites. Apple
@@ -851,6 +880,20 @@ impl<'a> Lower<'a> {
         let size = esize(shape);
         let rd = self.vreg(res);
         if op == Bxor && self.lower_mul_eor(inst, a, b, rd) {
+            return Ok(());
+        }
+        if op == Bxor
+            && let Some((d_and, d_xor, m, x, y)) = self.xor_as_bsl(inst, a, b)
+        {
+            self.fuse(d_and);
+            self.fuse(d_xor);
+            // Both XORs read `y`; `bsl` reads it once.
+            self.consume(y);
+            let hint = self.bsl_hint(Some(m), x, y);
+            let mr = self.reg(m);
+            let xr = self.reg(x);
+            let yr = self.reg(y);
+            self.emit(MInst::VecBsl { rd, mask: mr, a: xr, b: yr, hint });
             return Ok(());
         }
         if op == Iadd && size >= 1 && !shape.is_float() && self.lower_long_add(inst, shape, a, b, rd) {

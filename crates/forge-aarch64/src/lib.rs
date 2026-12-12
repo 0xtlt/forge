@@ -203,6 +203,173 @@ mod bitwise_select_tests {
         let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = vband.i8x16 m, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, t1\n  return r\n}\n";
         assert_eq!(ops(src).1, 0, "{src}");
     }
+
+    /// The code words of `src`'s function.
+    fn words(src: &str) -> Vec<u32> {
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+    }
+
+    /// `eor` (16B) words of `words`.
+    fn eors(words: &[u32]) -> usize {
+        words.iter().filter(|&&w| w & 0xffe0_fc00 == 0x6e20_1c00).count()
+    }
+
+    /// Runs `words` (16B `and`/`bic`/`orr`/`orn`/`eor`/`bsl`/`bit`/`bif`,
+    /// then `ret`) on `v`: v0 at `ret`.
+    fn run(words: &[u32], mut v: [u128; 32]) -> u128 {
+        for &w in words {
+            if w == 0xd65f_03c0 {
+                return v[0];
+            }
+            let (d, n, m) = ((w & 31) as usize, ((w >> 5) & 31) as usize, ((w >> 16) & 31) as usize);
+            let (vd, vn, vm) = (v[d], v[n], v[m]);
+            v[d] = match w & 0xffe0_fc00 {
+                0x4e20_1c00 => vn & vm,
+                0x4e60_1c00 => vn & !vm,
+                0x4ea0_1c00 => vn | vm,
+                0x4ee0_1c00 => vn | !vm,
+                0x6e20_1c00 => vn ^ vm,
+                0x6e60_1c00 => (vd & vn) | (!vd & vm),
+                0x6ea0_1c00 => (vn & vm) | (vd & !vm),
+                0x6ee0_1c00 => (vd & vm) | (vn & !vm),
+                _ => panic!("unexpected word {w:08x} in {words:08x?}"),
+            };
+        }
+        panic!("no ret in {words:08x?}")
+    }
+
+    #[test]
+    fn xor_masked_merge_is_one_bsl() {
+        const RET: u32 = 0xd65f_03c0;
+        // `y ^ (m & (x ^ y))` (`subtle`'s `conditional_select`) is `x` where
+        // `m` is set and `y` elsewhere: one select, and the result is that
+        // merge for whichever parameter the mask, `x` and `y` come in.
+        let (mv, xv, yv) = (0x00ff_f0f0_1234_5678_9abc_def0_0f0f_ff00u128, 0x1111_2222_3333_4444_5555_6666_7777_8888u128, 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_9999u128);
+        for (params, d, a, r) in [
+            ("m: v128, x: v128, y: v128", "vbxor.i8x16 x, y", "vband.i8x16 m, d", "vbxor.i8x16 y, a"),
+            ("m: v128, x: v128, y: v128", "vbxor.i32x4 y, x", "vband.i64x2 d, m", "vbxor.i8x16 a, y"),
+            ("x: v128, y: v128, m: v128", "vbxor.i8x16 y, x", "vband.i8x16 d, m", "vbxor.i8x16 a, y"),
+            ("y: v128, x: v128, m: v128", "vbxor.i8x16 x, y", "vband.i8x16 m, d", "vbxor.i16x8 y, a"),
+            ("y: v128, m: v128, x: v128", "vbxor.i8x16 y, x", "vband.i8x16 m, d", "vbxor.i8x16 a, y"),
+        ] {
+            let src = format!(
+                "func @f(v128, v128, v128) -> v128 export {{\nblock0({params}):\n  d = {d}\n  a = {a}\n  r = {r}\n  return r\n}}\n"
+            );
+            let w = words(&src);
+            assert_eq!(ops(&src), (0, 1), "{src}");
+            assert_eq!(eors(&w), 0, "{src}");
+            let mut regs = [0u128; 32];
+            for (k, name) in params.split(", ").map(|p| &p[..1]).enumerate() {
+                regs[k] = match name {
+                    "m" => mv,
+                    "x" => xv,
+                    _ => yv,
+                };
+            }
+            assert_eq!(run(&w, regs), (xv & mv) | (yv & !mv), "{src}\n{w:08x?}");
+        }
+        // With the mask in v0 the result is clang's (-O2) for the same NEON
+        // source, `bsl.16b v0, v1, v2`.
+        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, x: v128, y: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 y, a\n  return r\n}\n";
+        assert_eq!(words(src), [0x6e62_1c20, RET]);
+    }
+
+    #[test]
+    fn xor_masked_merge_with_a_shared_part_stays() {
+        // The inner XOR, or the AND, also read elsewhere: no select, and
+        // the shared value is still computed.
+        for extra in ["vbxor.i8x16 r, d", "vbxor.i8x16 r, a"] {
+            let src = format!(
+                "func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, x: v128, y: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 y, a\n  s = {extra}\n  return s\n}}\n"
+            );
+            let w = words(&src);
+            assert_eq!(ops(&src).1, 0, "{src}");
+            assert!(eors(&w) >= 3, "{src}");
+        }
+        // The outer XOR reads neither side of the inner one: not a merge.
+        let src = "func @f(v128, v128, v128, v128) -> v128 export {\nblock0(m: v128, x: v128, y: v128, z: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 z, a\n  return r\n}\n";
+        assert_eq!(ops(src).1, 0, "{src}");
+        assert_eq!(eors(&words(src)), 2, "{src}");
+    }
+}
+
+#[cfg(test)]
+mod link_register_tests {
+    use super::*;
+
+    /// `stp x29, x30, [sp...]` (`load` false) or `ldp x29, x30, [sp...]`,
+    /// any offset and indexing: the frame record.
+    fn fp_lr_pair(w: u32, load: bool) -> bool {
+        w & 0x7fff == 0x7bfd && (w >> 24) & 0xfe == 0xa8 && (w >> 22) & 1 == u32::from(load)
+    }
+
+    fn words(src: &str) -> Vec<u32> {
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+    }
+
+    /// Words that write x30 as a data register: 64-bit loads (`ldr`, `ldp`
+    /// first or second register) and data processing with Rd = 30.
+    fn lr_defs(w: &[u32]) -> usize {
+        w.iter()
+            .filter(|&&w| {
+                let ldr = w & 0xffc0_0000 == 0xf940_0000 && w & 31 == 30;
+                let ldp = w & 0xfe40_0000 == 0xa840_0000 && (w & 31 == 30 || (w >> 10) & 31 == 30) && w & 31 != 29;
+                let dp = matches!((w >> 25) & 15, 5 | 13) && w & 31 == 30 || (w >> 26) & 7 == 4 && w & 31 == 30;
+                ldr || ldp || dp
+            })
+            .count()
+    }
+
+    /// Loads `n` words from `p`, then stores them to `q` in the opposite
+    /// order: all `n` are live at once.
+    fn reversed_copy(n: usize) -> String {
+        let mut s = String::from("func @f(i64, i64) export {\nblock0(p: i64, q: i64):\n");
+        for i in 0..n {
+            s += &format!("  v{i} = load.i64 p+{}\n", 8 * i);
+        }
+        for i in (0..n).rev() {
+            s += &format!("  v{i}x = imul v{i}, v{i}\n  store v{i}x, q+{}\n", 8 * (n - 1 - i));
+        }
+        s + "  return\n}\n"
+    }
+
+    #[test]
+    fn lr_holds_a_value_under_pressure_and_the_frame_record_keeps_it() {
+        let w = words(&reversed_copy(29));
+        assert!(lr_defs(&w) > 0, "x30 unused under pressure: {w:08x?}");
+        assert!(w.iter().any(|&w| fp_lr_pair(w, false)), "no frame record: {w:08x?}");
+        assert!(w.iter().any(|&w| fp_lr_pair(w, true)), "x30 not restored: {w:08x?}");
+    }
+
+    #[test]
+    fn a_leaf_with_free_registers_leaves_lr_and_the_frame_alone() {
+        let w = words(&reversed_copy(8));
+        assert_eq!(lr_defs(&w), 0, "{w:08x?}");
+        assert!(!w.iter().any(|&w| fp_lr_pair(w, false) || fp_lr_pair(w, true)), "frame in a small leaf: {w:08x?}");
+        assert_eq!(*w.last().unwrap(), 0xd65f_03c0);
+    }
+
+    #[test]
+    fn lr_is_the_last_allocatable_register() {
+        for x18 in [false, true] {
+            let env = regs::reg_env(x18);
+            assert_eq!(env.allocatable[0].last(), Some(&regs::LR));
+            assert!(!env.callee_saved.contains(regs::LR));
+            assert!(regs::caller_saved(x18).contains(regs::LR));
+        }
+        assert!(regs::is_ra_preg(regs::LR));
+        assert!(!regs::is_ra_preg(regs::FP));
+    }
 }
 
 #[cfg(test)]
