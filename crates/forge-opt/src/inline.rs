@@ -3429,6 +3429,22 @@ fn should_inline(
             _ => 1000,
         });
     }
+    if level == OptLevel::O3 && !wasm32 && !hot_caller && !resolved_callback
+        && crate::options().inline_threshold.is_none() && !cd.is_leaf()
+    {
+        // A call outside a hot path costs little next to the loop it enters.
+        // Don't copy the loop and its nested calls into several callers.
+        // Constant pruning and the partial fast path still get a chance below.
+        if !single_site && cd.has_loop {
+            threshold = threshold.min(O3_THRESHOLD);
+        }
+        // Even moving a unique body can be expensive in a large state
+        // machine: its temporaries enlarge the frame and extend live ranges
+        // across calls. Keep the usual single-site budget for small wrappers.
+        if single_site && caller_orig_size >= BIG_CALLER && cd.slot_bytes >= LOOP_COND_SLOT_BYTES {
+            threshold = threshold.min(O3_FEW_NOLOOP_THRESHOLD);
+        }
+    }
     if loop_depth > 0 {
         if level == OptLevel::O1 {
             threshold += threshold / 4;
@@ -9251,6 +9267,56 @@ block1:
         let kept = (0..16).filter(|k| calls(&opt, &format!("u{k}"), "hl")).count();
         assert_eq!(kept, 0, "O1 16-site #[inline] leaf within O1_HINT_LEAF_MAX_TOTAL (160) must still inline:\n{opt}");
         check_run(&orig, &opt, "u0", &[5, 2]);
+    }
+
+    #[test]
+    fn o3_shares_expensive_loops_and_keeps_large_frames_out_of_big_callers() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let body = chain("v", "acc", "i", 74);
+        let pre = chain("p", "x", "y", 90);
+        let heavy = chain("h", "x", "y", 120);
+        let src = format!(r#"
+decl @sink(i64) import nounwind
+func @decode(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, n: i64):
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+{body}
+  call @sink(v74)
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(v74, next), block2
+block2:
+  return v74
+}}
+func @stack_heavy(i64, i64) -> i64 local {{
+  ss0 = slot 256 align 8
+block0(x: i64, y: i64):
+  buf = stack_addr ss0
+  call @sink(buf)
+{heavy}
+  return h120
+}}
+func @big(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{pre}
+  a = call @stack_heavy(p90, y)
+  r = call @decode(a, y)
+  return r
+}}
+func @other(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @decode(y, x)
+  return r
+}}"#);
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        assert!(calls(&m, "big", "stack_heavy"));
+        assert!(calls(&m, "big", "decode") && calls(&m, "other", "decode"));
     }
 
     #[test]
