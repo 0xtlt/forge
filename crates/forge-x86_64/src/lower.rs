@@ -361,12 +361,16 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
-        // No `zmm` register and no `EVEX` instruction without AVX512F.
-        if f.uses_v512() && !self.c.features.avx512f {
-            return Err(CodegenError::Unsupported("512-bit vectors (v512) require the `avx512f` target feature on x86-64".into()));
-        }
-        if f.uses_v256() && !self.c.avx {
-            return Err(CodegenError::Unsupported("256-bit vectors (v256) require the `avx` target feature on x86-64".into()));
+        // No `zmm` register and no `EVEX` instruction without AVX512F. (One
+        // walk answers both widths, and none is needed when both are allowed.)
+        if !self.c.features.avx512f || !self.c.avx {
+            let (v256, v512) = f.vector_widths();
+            if v512 && !self.c.features.avx512f {
+                return Err(CodegenError::Unsupported("512-bit vectors (v512) require the `avx512f` target feature on x86-64".into()));
+            }
+            if v256 && !self.c.avx {
+                return Err(CodegenError::Unsupported("256-bit vectors (v256) require the `avx` target feature on x86-64".into()));
+            }
         }
         let c = &mut *self.c;
         let nv = f.values.len();

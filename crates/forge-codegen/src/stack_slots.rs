@@ -303,7 +303,7 @@ pub fn color_stack_slots(
 
     // Step 2: Inspect all uses to finalize `escaped` and record per-instruction
     // memory accesses for active slots.
-    let mut inst_touches: Vec<SmallVec<[SlotTouch; 2]>> = Vec::new();
+    let mut inst_touches: Vec<SmallVec<[SlotTouch; 2]>> = Vec::with_capacity(order.iter().map(|&b| f.block_insts(b).len()).sum());
     let mut block_touch_range: Vec<(u32, u32)> = vec![(0, 0); f.blocks.len()];
     let mut block_invoking_idx: Vec<u32> = vec![u32::MAX; f.blocks.len()];
 
