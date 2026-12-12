@@ -166,3 +166,43 @@ fn palignr_of_a_value_with_itself_by_whole_dwords_is_pshufd() {
         assert!(pshufd(&code).is_empty() && palignr(&code) == 1, "k {k}: {code:02x?}");
     }
 }
+
+#[test]
+fn avx2_broadcast_insert_extract_and_alu_fold_memory_operands() {
+    // 1. VConcat(load.v128 p, load.v128 p) -> vbroadcasti128 (0F38 5A, ModRM < 0xC0).
+    let bcast_mem = compile(&format!(
+        "func @t(i64, i64) export {AVX2} {{\nblock0(p: i64, q: i64):\n  a = load.v128 p\n  w = vconcat a, a\n  store w, q\n  return\n}}\n"
+    ));
+    let v = vex_insts(&bcast_mem);
+    assert_eq!(v.iter().filter(|v| v.map == 2 && v.op == 0x5A && v.l && v.modrm < 0xC0).count(), 1, "{bcast_mem:02x?}");
+
+    // 2. VConcat(load.v128 @sym, load.v128 @sym) -> RIP-relative vbroadcasti128.
+    let bcast_sym_ir = format!(
+        "data @k local rodata align 16 = \"0123456789abcdef\"\n\
+         func @t(i64) export {AVX2} {{\nblock0(q: i64):\n  p = symbol_addr @k\n  a = load.v128 p\n  w = vconcat a, a\n  store w, q\n  return\n}}\n"
+    );
+    let bcast_sym = compile(&bcast_sym_ir);
+    let v = vex_insts(&bcast_sym);
+    assert_eq!(v.iter().filter(|v| v.map == 2 && v.op == 0x5A && v.l && v.modrm < 0xC0).count(), 1, "{bcast_sym:02x?}");
+
+    // 3. VConcat(lo, load.v128 p+16) -> vinserti128 ymm, ymm, [mem], 1 (0F3A 38, ModRM < 0xC0).
+    let ins_mem = compile(&format!(
+        "func @t(i64, i64) export {AVX2} {{\nblock0(p: i64, q: i64):\n  a = load.v128 p\n  b = load.v128 p+16\n  w = vconcat a, b\n  store w, q\n  return\n}}\n"
+    ));
+    let v = vex_insts(&ins_mem);
+    assert_eq!(v.iter().filter(|v| v.map == 3 && v.op == 0x38 && v.l && v.modrm < 0xC0).count(), 1, "{ins_mem:02x?}");
+
+    // 4. store(vhalf.hi(v256), q) -> vextracti128 [mem], ymm, 1 (0F3A 39, ModRM < 0xC0).
+    let ext_store = compile(&format!(
+        "func @t(i64, i64) export {AVX2} {{\nblock0(p: i64, q: i64):\n  w = load.v256 p\n  h = vhalf.hi w\n  store h, q\n  return\n}}\n"
+    ));
+    let v = vex_insts(&ext_store);
+    assert_eq!(v.iter().filter(|v| v.map == 3 && v.op == 0x39 && v.l && v.modrm < 0xC0).count(), 1, "{ext_store:02x?}");
+
+    // 5. 256-bit VEX binary ALU with memory operand -> vpaddq ymm, ymm, [mem] (0F D4, L=1, ModRM < 0xC0).
+    let alu_mem = compile(&format!(
+        "func @t(i64, i64) export {AVX2} {{\nblock0(p: i64, q: i64):\n  a = load.v256 p\n  b = load.v256 p+32\n  s = viadd.i64x4 a, b\n  store s, q\n  return\n}}\n"
+    ));
+    let v = vex_insts(&alu_mem);
+    assert_eq!(v.iter().filter(|v| v.map == 1 && v.op == 0xD4 && v.l && v.modrm < 0xC0).count(), 1, "{alu_mem:02x?}");
+}

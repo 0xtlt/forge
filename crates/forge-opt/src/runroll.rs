@@ -379,10 +379,11 @@ fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: 
     out
 }
 
-/// At each group test an aligned ascending IV is still a multiple of
-/// `span`. Thus `(end - iv) mod 2^w < span` exactly when end and iv
-/// have the same bits above the group boundary. Compute those bits of
-/// end once on entry, including when the counter will wrap.
+/// For any power-of-two group `span`, `(end - iv) mod 2^w < span` is
+/// equivalent to `iv == limit` where `limit = start + ((end - start) & !(span - 1))`
+/// (reducing to `end & !(span - 1)` when `start` is a constant multiple of
+/// `span`). Computing `limit` once before the loop replaces the per-trip
+/// subtraction and `>= span` compare with a single `!= limit`.
 fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128) -> Option<Value> {
     if !span.is_power_of_two() || ty.bits() > 64 {
         return None;
@@ -394,15 +395,22 @@ fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128) -> Option<Val
         return None;
     }
     let InstData::Jump { dest } = *f.inst(f.terminator(pre)?) else { return None };
-    let (_, start) = iconst_of(f, f.list(dest.args)[p.iv])?;
-    if start & (span - 1) != 0 {
-        return None;
-    }
-    let (ki, kv) = make_const(f, ty, mask(ty, !(span - 1)))?;
-    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [p.end, kv] }, ty);
+    let start_val = f.resolve(f.list(dest.args)[p.iv]);
     let at = f.end_insert_pos(pre);
-    f.blocks[pre.index()].insts.splice(at..at, [ki, ai]);
-    Some(av)
+    if let Some((_, start)) = iconst_of(f, start_val)
+        && start & (span - 1) == 0
+    {
+        let (ki, kv) = make_const(f, ty, mask(ty, !(span - 1)))?;
+        let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [p.end, kv] }, ty);
+        f.blocks[pre.index()].insts.splice(at..at, [ki, ai]);
+        return Some(av);
+    }
+    let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [p.end, start_val] }, ty);
+    let (ki, kv) = make_const(f, ty, mask(ty, !(span - 1)))?;
+    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [dv, kv] }, ty);
+    let (li, lv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [start_val, av] }, ty);
+    f.blocks[pre.index()].insts.splice(at..at, [di, ki, ai, li]);
+    Some(lv)
 }
 
 fn apply(f: &mut Function, p: &Plan, regs: usize) {
@@ -695,7 +703,7 @@ block1(i: i8, acc: i64):
         let top = format!("{prefix}  more = icmp ne i, end\n  brif more, block2, block3(acc)\nblock2:\n{body}  jump block1(next, sum)\n{exit}");
         let bottom = format!("{prefix}{body}  more = icmp ne next, end\n  brif more, block1(next, sum), block3(sum)\n{exit}");
         for src in [top, bottom] {
-            for (start, step, align) in [(248, 2, true), (250, 2, false), (240, 3, false)] {
+            for (start, step, align) in [(248, 2, true), (250, 2, true), (240, 3, false)] {
                 let src = src.replace("iconst.i8 248", &format!("iconst.i8 {start}"))
                     .replace("step = iconst.i8 2", &format!("step = iconst.i8 {step}"));
                 let orig = forge_ir::parse::parse_module(&src).unwrap();
@@ -782,5 +790,41 @@ block3:
         assert_eq!(guard_distance(Type::I128, 1 << 61), None);
         assert_eq!(guard_distance(Type::I128, (-(1i128 << 61)) as u128), None);
         assert_eq!(guard_distance(Type::I128, 1 << 60), Some((false, 1 << 62)));
+    }
+
+    #[test]
+    fn runtime_start_pointer_uses_aligned_limit() {
+        let orig = forge_ir::parse::parse_module(r#"
+func @sum(i64, i64) -> i64 export {
+block0(start: i64, end: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(start, zero)
+block1(p: i64, acc: i64):
+  more = icmp ne p, end
+  brif more, block2, block3
+block2:
+  next = iadd p, one
+  acc2 = iadd acc, p
+  jump block1(next, acc2)
+block3:
+  return acc
+}"#).unwrap();
+        let (m, changed) = unroll(&orig);
+        assert!(changed);
+        let f = m.body(m.decls.func_by_name("sum").unwrap()).unwrap();
+        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+        // Aligned limit computes `start + ((end - start) & !3)` once before the loop
+        // and exits the unrolled loop with a direct `icmp ne`, no per-trip `isub`.
+        assert!(ir.contains("band") && !ir.contains("icmp uge"), "{ir}");
+        for start in [0u64, 1, 7, 1003, u64::MAX - 9] {
+            for len in 0u64..=18 {
+                let end = start.wrapping_add(len);
+                let args = [Val::u64(start), Val::u64(end)];
+                let a = Interpreter::new(&orig).call("sum", &args).unwrap();
+                let b = Interpreter::new(&m).call("sum", &args).unwrap();
+                assert_eq!(a, b, "start={start:#x} len={len}");
+            }
+        }
     }
 }

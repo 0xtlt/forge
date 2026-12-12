@@ -350,11 +350,6 @@ pub(crate) fn loop_operands(f: &mut Function) -> bool {
         while k < f.blocks[b.index()].insts.len() {
             let i = f.blocks[b.index()].insts[k];
             k += 1;
-            let InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } = *f.inst(i) else { continue };
-            let ty = f.value_type(f.first_result(i));
-            if !ty.is_int() {
-                continue;
-            }
             let tag = l as u32 + 1;
             let inv = |f: &Function, iblock: &[Block], made: &[u32], v: Value| -> bool {
                 match f.value_def(v) {
@@ -369,6 +364,70 @@ pub(crate) fn loop_operands(f: &mut Function) -> bool {
                     ValueDef::Alias(_) => false,
                 }
             };
+            // `(var + inv) << c` -> `(var << c) + (inv << c)` inside a loop
+            // when `var + inv` has one use: LICM hoists `inv << c` (and any
+            // outer invariant base addition), while CSE shares `var << c`.
+            if let InstData::Binary { op: BinaryOp::Ishl, args: [sum, sh] } = *f.inst(i)
+                && let Some(c) = f.iconst_value(sh)
+            {
+                let ty = f.value_type(f.first_result(i));
+                if ty.is_int()
+                    && (1..u64::from(ty.bits())).contains(&(c as u64))
+                    && uses[sum.index()] == 1
+                    && let Some(si) = f.value_inst(sum)
+                    && iblock[si.index()] == b
+                    && let InstData::Binary { op: BinaryOp::Iadd, args: [x0, x1] } = *f.inst(si)
+                    && f.value_type(sum) == ty
+                {
+                    let i0 = inv(f, &iblock, &made, x0);
+                    let i1 = inv(f, &iblock, &made, x1);
+                    if i0 != i1 {
+                        let (v_arg, inv_arg) = if i1 { (x0, x1) } else { (x1, x0) };
+                        if f.iconst_value(inv_arg).is_none() {
+                            let sh_for_si = match f.value_inst(sh) {
+                                Some(shi) if iblock[shi.index()] == b => {
+                                    let insts = &f.blocks[b.index()].insts;
+                                    let sp = insts.iter().position(|&z| z == shi).unwrap();
+                                    let sip = insts.iter().position(|&z| z == si).unwrap();
+                                    if sp > sip {
+                                        let (ni, nv) = crate::util::make1(f, *f.inst(shi), ty);
+                                        f.blocks[b.index()].insts.insert(sip, ni);
+                                        k += 1;
+                                        iblock.push(b);
+                                        uses.push(1);
+                                        made.push(tag);
+                                        nv
+                                    } else {
+                                        uses[sh.index()] += 1;
+                                        sh
+                                    }
+                                }
+                                _ => {
+                                    uses[sh.index()] += 1;
+                                    sh
+                                }
+                            };
+                            *f.inst_mut(si) = InstData::Binary { op: BinaryOp::Ishl, args: [inv_arg, sh_for_si] };
+                            made[sum.index()] = tag;
+                            let (vi, vv) = crate::util::make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [v_arg, sh] }, ty);
+                            let ipos = f.blocks[b.index()].insts.iter().position(|&z| z == i).unwrap();
+                            f.blocks[b.index()].insts.insert(ipos, vi);
+                            k += 1;
+                            iblock.push(b);
+                            uses.push(1);
+                            made.push(0);
+                            *f.inst_mut(i) = InstData::Binary { op: BinaryOp::Iadd, args: [vv, sum] };
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } = *f.inst(i) else { continue };
+            let ty = f.value_type(f.first_result(i));
+            if !ty.is_int() {
+                continue;
+            }
             let (p, c) = match (inv(f, &iblock, &made, a0), inv(f, &iblock, &made, a1)) {
                 (false, true) => (a0, a1),
                 (true, false) => (a1, a0),
@@ -1030,5 +1089,62 @@ block3:
         // Another constant: no `x + c` to share.
         let other = src.replace("d = iconst.i64 3", "d = iconst.i64 4");
         assert_eq!(regrouped(&other, "pair", &WRAPPING), (4, 4));
+    }
+
+    #[test]
+    fn loop_invariant_add_distributes_across_shift_left() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        let src = r#"
+func @dist(i64, i64, i64) -> i64 export {
+block0(base: i64, inv: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(j: i64, acc: i64):
+  go = icmp ult j, n
+  brif go, block2, block3
+block2:
+  sum = iadd j, inv
+  c4 = iconst.i64 4
+  off = ishl sum, c4
+  p = iadd base, off
+  acc2 = bxor acc, p
+  one = iconst.i64 1
+  j2 = iadd j, one
+  jump block1(j2, acc2)
+block3:
+  return acc
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("dist").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["reassoc", "licm", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let b2 = f.layout[2];
+        // `inv << 4` is hoisted out of the loop body (`block2`), leaving only `j << 4` inside.
+        let shifts_in_loop = f.block_insts(b2).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
+        assert_eq!(shifts_in_loop, 1, "{f}");
+        let total_shifts = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
+        assert_eq!(total_shifts, 2, "expected hoisted inv<<4 and in-loop j<<4:\n{f}");
+        for &a in &WRAPPING {
+            for &b in &[0u64, 1, 7, u64::MAX - 3] {
+                for n in [0u64, 1, 5] {
+                    let args = [Val::u64(a), Val::u64(b), Val::u64(n)];
+                    check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+                }
+            }
+        }
+        // Multi-use `sum = j + inv` must not distribute.
+        let shared_src = src.replace("acc2 = bxor acc, p", "t1 = bxor acc, p\n  acc2 = bxor t1, sum");
+        let mut m2 = forge_ir::parse::parse_module(&shared_src).unwrap();
+        let id2 = m2.decls.func_by_name("dist").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["reassoc"], m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
+        let f2 = m2.body(id2).unwrap();
+        let total2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
+        assert_eq!(total2, 1, "multi-use sum must not distribute:\n{f2}");
     }
 }

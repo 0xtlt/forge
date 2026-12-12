@@ -7467,8 +7467,9 @@ block3:
 fn loop_entered_behind_a_copy_of_its_test_rotates() {
     use forge_interp::Val;
     // if a < b { while a < b { s += a; a += 1 } }; return s, with the
-    // guard comparing what the header compares (`@f`), or not quite: `ule`
-    // (`@g`), the operands swapped (`@h`).
+    // guard comparing what the header compares (`@f`), or equivalent swapped
+    // (`@h`: `ugt v1, v0`), or not quite: `ule` (`@g`), wrong order (`@k`:
+    // `ult v1, v0`).
     let f = r#"
 func @f(i64, i64) -> i64 export {
 block0(v0: i64, v1: i64):
@@ -7489,18 +7490,25 @@ block4(v10: i64):
   return v10
 }
 "#;
-    let src = format!("{f}{}{}", f.replace("@f", "@g").replace("v3 = icmp ult", "v3 = icmp ule"), f.replace("@f", "@h").replace("v3 = icmp ult v0, v1", "v3 = icmp ugt v1, v0"));
+    let src = format!(
+        "{f}{}{}{}",
+        f.replace("@f", "@g").replace("v3 = icmp ult", "v3 = icmp ule"),
+        f.replace("@f", "@h").replace("v3 = icmp ult v0, v1", "v3 = icmp ugt v1, v0"),
+        f.replace("@f", "@k").replace("v3 = icmp ult v0, v1", "v3 = icmp ult v1, v0"),
+    );
     let m = passes(&src, &["rotate"]);
-    let t = text(&m, "f");
-    assert!(t.contains("(v4: i64, v5: i64):\n  jump block"), "{t}");
-    assert_eq!(count(&t, "icmp ult v9, v1"), 1, "{t}");
-    for g in ["g", "h"] {
+    for r in ["f", "h"] {
+        let t = text(&m, r);
+        assert!(t.contains("(v4: i64, v5: i64):\n  jump block"), "{r}:\n{t}");
+        assert_eq!(count(&t, "icmp ult v9, v1"), 1, "{r}:\n{t}");
+    }
+    for g in ["g", "k"] {
         let g = text(&m, g);
         assert!(g.contains("(v4: i64, v5: i64):\n  v6 = icmp ult v4, v1"), "{g}");
     }
     let runs: Vec<(&str, Vec<Val>)> = [(0u64, 0u64), (0, 5), (3, 10), (10, 3), (7, 7)]
         .iter()
-        .flat_map(|&(a, b)| ["f", "g", "h"].map(|n| (n, vec![Val::u64(a), Val::u64(b)])))
+        .flat_map(|&(a, b)| ["f", "g", "h", "k"].map(|n| (n, vec![Val::u64(a), Val::u64(b)])))
         .collect();
     check_runs(&src, &m, &runs);
     opt(&src, OptLevel::O3, &runs);

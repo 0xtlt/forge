@@ -1209,7 +1209,11 @@ impl State<'_> {
         match self.query_constant(f, IntCC::Ule, base, limit, at) {
             Some(false) => self.add_rel(IntCC::Ult, v, source, at),
             Some(true) => self.add_rel(IntCC::Ult, source, v, at),
+            None if self.query_constant(f, IntCC::Ult, v, k, at) == Some(true) => {
+                self.add_rel(IntCC::Ult, v, source, at);
+            }
             None if self.add_no_overflow(f, base, k, false, at)
+                || self.query_constant(f, IntCC::Uge, v, k, at) == Some(true)
                 || crate::instcombine::umax_upto(f, base, 0, 2) <= limit =>
             {
                 self.add_rel(IntCC::Ult, source, v, at);
@@ -1381,9 +1385,11 @@ impl State<'_> {
         if let Some((base, k)) = unsigned_offset(f, y)
             && self.query_base(f, IntCC::Ule, x, unsigned_source(f, base), cur) == Some(true)
         {
-            // If base + k does not wrap, base < base + k.
+            // If base + k does not wrap (equivalently base <= MAX - k or y >= k),
+            // then base < base + k = y.
             let limit = mask(f.value_type(y), u128::MAX) - k;
             return self.query_constant(f, IntCC::Ule, base, limit, cur) == Some(true)
+                || self.query_constant(f, IntCC::Uge, y, k, cur) == Some(true)
                 || self.add_no_overflow(f, base, k, false, cur)
                 || crate::instcombine::umax_upto(f, base, 0, 2) <= limit;
         }
@@ -5543,6 +5549,53 @@ block5:
                 let b = run_outcome(&m, id2, &args, 500);
                 check_refines(&a, &b).unwrap_or_else(|e| panic!("{level:?} f({p}): {e}\n{m}"));
             }
+        }
+    }
+
+    #[test]
+    fn offset_order_proves_non_wrapping_and_wrapping_bounds() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // When `y = base + 3`, `y >=u 3` proves `base + 3` did not wrap (`base <u y`),
+        // so `y <=u len` implies `base <u len`. On the else arm (`y <u 3`), `base + 3`
+        // wrapped (`y <u base`), so `base <u y` must fold to false, not true.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(base: i64, len: i64):
+  k = iconst.i64 3
+  y = iadd base, k
+  nowrap = icmp uge y, k
+  brif nowrap, block1, block4
+block1:
+  in_len = icmp ule y, len
+  brif in_len, block2, block3
+block2:
+  chk = icmp ult base, len
+  r = uext.i64 chk
+  return r
+block3:
+  z = iconst.i64 0
+  return z
+block4:
+  wrapped_chk = icmp ult base, y
+  r2 = uext.i64 wrapped_chk
+  return r2
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("icmp ult"), "both derived checks should fold:\n{ir}");
+        for (base, len) in [(0u64, 5), (2, 5), (3, 5), (u64::MAX - 2, u64::MAX), (u64::MAX - 1, 10), (u64::MAX, 0)] {
+            let args = [Val::u64(base), Val::u64(len)];
+            let a = run_outcome(&orig, id, &args, 500);
+            let b = run_outcome(&m, id, &args, 500);
+            check_refines(&a, &b).unwrap_or_else(|e| panic!("f({base:#x}, {len:#x}): {e}\n{ir}"));
         }
     }
 }

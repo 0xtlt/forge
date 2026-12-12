@@ -176,3 +176,41 @@ block_slow:
         assert_eq!(cf.code.last().copied(), Some(RET), "{triple}: post-prologue slow path fell off the end: {:02x?}", cf.code);
     }
 }
+
+#[test]
+fn early_return_folds_deferred_zero_and_skips_empty_guard_trampoline() {
+    // `block_pre` only initializes an accumulator `acc = 0` live across `@slow`
+    // and jumps into `block_body`; both `block_body` and `block_early` share the
+    // return block `block_ret` that adds `acc + n`. On the early-return path,
+    // `acc = 0` is sunk into `deferred`, `block_ret` folds `0 + n` to `n`, and
+    // `block_pre` (empty after sinking) forwards straight to `prologue_label`
+    // with no trampoline `jmp` in the pre-prologue prefix.
+    let ir = r#"
+decl @slow(i64) -> i64 import
+func @f(i64) -> i64 export {
+block0(n: i64):
+  two = iconst.i64 2
+  small = icmp ult n, two
+  z = iconst.i64 0
+  brif small, block_ret(n, z), block_pre
+block_pre:
+  jump block_body(n, z)
+block_body(x: i64, acc: i64):
+  r = call @slow(x)
+  s = iadd acc, r
+  jump block_ret(x, s)
+block_ret(v: i64, a: i64):
+  out = iadd v, a
+  return out
+}
+"#;
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+        let (_, _, cf) = compile(ir, triple);
+        let po = prologue_offset(triple, &cf);
+        assert!(po > 0, "{triple}: expected shrink-wrapping: {:02x?}", cf.code);
+        assert_eq!(cf.code[po as usize], PUSH_RBP, "{triple}: expected push rbp at {po}");
+        let pre = &cf.code[..po as usize];
+        assert!(pre.contains(&RET), "{triple}: missing pre-prologue ret: {pre:02x?}");
+        assert!(!pre.contains(&0xEB), "{triple}: unexpected trampoline jmp in pre-prologue: {pre:02x?}");
+    }
+}
