@@ -137,6 +137,9 @@ pub struct EmitCtx {
     /// Calls, TLS sequences and explicit traps, in emission order. Branch
     /// relaxation remaps these offsets along with the protected calls.
     unwind_barriers: Vec<u32>,
+    /// The offsets of the calls, in emission order (remapped as
+    /// `unwind_barriers`): `align_loops` leaves loops that call at 16 bytes.
+    call_offs: Vec<u32>,
     /// Aligned inline `asm!` blocks: (offset of the `align - 1` NOP bytes
     /// reserved before the code, alignment, code length). Relaxation and
     /// loop alignment move these offsets like the others.
@@ -357,6 +360,7 @@ struct Emitter<'a> {
     pool: &'a mut Vec<Literal>,
     pool_fix: &'a mut Vec<(u32, u32)>,
     unwind_barriers: &'a mut Vec<u32>,
+    call_offs: &'a mut Vec<u32>,
     asm_pads: &'a mut Vec<(u32, u32, u32)>,
     frame: &'a Frame,
     slot_off: &'a [u64],
@@ -468,6 +472,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool, &mut ec.scratch_u32);
     // `env` has `xmm16..xmm31` exactly when the function allocates them.
     build_ra_func(lc, ec, env.allocatable[1].contains(&crate::regs::simd(16)))?;
+    // The SSE scratch register (`Frame::xscratch`) is never allocated and
+    // holds a whole vector: vector cycles go through it, as float ones do.
+    ec.regalloc.set_vector_scratch(true);
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     ec.ra_out.edits.retain(|e| e.from != e.to);
     apply_allocations(lc, &ec.ra_out);
@@ -551,10 +558,12 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
-    } else if ec.code.len() < 16 && ec.value_tables.fixups.is_empty() && loop_align <= 16 {
-        // Align tiny functions to the next power of two (4, 8, or 16) so they
-        // never straddle a 16B/32B/64B fetch boundary.
-        align = (ec.code.len() as u32).next_power_of_two().clamp(4, 16).max(loop_align);
+    } else if ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && loop_align <= 64 {
+        // Align small functions to the next power of two of their size (4
+        // to 64 bytes) so they never straddle a 16B/32B fetch block or a
+        // 64B cache and op-cache line: a hot small function (a recursive
+        // one, a callee in a loop) then fetches from one line.
+        align = (ec.code.len() as u32).next_power_of_two().clamp(4, 64).max(loop_align);
     }
     ec.value_tables.append(&mut ec.code);
     // Landing pads: the call-site table (the pool after the code is never
@@ -804,6 +813,7 @@ fn emit_once(
     ec.pool_fix.clear();
     ec.value_tables.clear();
     ec.unwind_barriers.clear();
+    ec.call_offs.clear();
     ec.asm_pads.clear();
     ec.lines.clear();
     ec.label_off.clear();
@@ -832,6 +842,7 @@ fn emit_once(
         pool: &mut ec.pool,
         pool_fix: &mut ec.pool_fix,
         unwind_barriers: &mut ec.unwind_barriers,
+        call_offs: &mut ec.call_offs,
         asm_pads: &mut ec.asm_pads,
         frame,
         slot_off,
@@ -1104,7 +1115,7 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
     }
-    for at in &mut ec.unwind_barriers {
+    for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
     }
     for p in &mut ec.asm_pads {
@@ -1223,7 +1234,7 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
     }
-    for at in &mut ec.unwind_barriers {
+    for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
     }
     for p in &mut ec.asm_pads {
@@ -1302,10 +1313,10 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
 }
 
 /// Aligns genuine non-cold loop headers after branch relaxation: tight loops
-/// (<= 32B) to 32 bytes so the entire loop fits in a single fetch/op-cache
-/// window, and larger loops to 16 bytes. Returns the largest alignment
-/// actually applied (0, 16, or 32) so the function alignment preserves those
-/// offsets at runtime.
+/// (<= 32B) without calls to 32 bytes so the entire loop fits in a single
+/// fetch/op-cache window, and other loops to 16 bytes. Returns the largest
+/// alignment actually applied (0, 16, or 32) so the function alignment
+/// preserves those offsets at runtime.
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
     if lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
         return 0;
@@ -1383,7 +1394,16 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     }
 
     let n = merged.len();
-    let mut want: Vec<u32> = merged.iter().map(|&(t, end)| if end - t <= 32 { 32 } else { 16 }).collect();
+    // A loop that makes a call leaves its fetch window on every iteration,
+    // so fitting the body in one window gains nothing, while the padding
+    // runs on each entry (once per call when the function recurses). Such
+    // a loop gets the 16-byte header alignment of larger loops.
+    let calls = &ec.call_offs;
+    let calls_in = |t: u32, end: u32| {
+        let i = calls.partition_point(|&at| at < t);
+        calls.get(i).is_some_and(|&at| at < end)
+    };
+    let mut want: Vec<u32> = merged.iter().map(|&(t, end)| if end - t <= 32 && !calls_in(t, end) { 32 } else { 16 }).collect();
     let mut pads = vec![0u32; n];
     let mut prefix = vec![0u32; n + 1];
     let mut downgraded = vec![false; n];
@@ -1491,7 +1511,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
     }
-    for at in &mut ec.unwind_barriers {
+    for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
     }
     for p in &mut ec.asm_pads {
@@ -2551,15 +2571,19 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let canary_bytes = if canary.is_some() { 8 } else { 0 };
     let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
     let realign = if max_align > 16 { max_align } else { 0 };
-    // A function that calls nothing (tail calls aside) needs no frame
-    // record on ELF, where the CFI describes rsp-based frames: it pushes
-    // what it saves and addresses its slots from rsp, like LLVM's leaf
-    // functions. Mach-O keeps the record (compact unwind, Apple's frame
-    // pointer convention), Win64 its SEH frames; over-aligned slots and
-    // the stack protector keep theirs too, and so does a frame of a page
-    // or more (see `fp` below) or one whose slots are reached in fewer
-    // bytes from rbp (see `rsp_only`).
-    let leaf = !(lc.has_calls
+    // A function the frame-pointer policy lets go without its frame record
+    // (a leaf by default, any function under rustc's `may-omit`) needs none
+    // on ELF, where the CFI describes rsp-based frames: it pushes what it
+    // saves and addresses its slots from rsp, like LLVM's functions without
+    // a frame pointer. The rsp of its body is the one of every call it
+    // makes, which the CFI also describes for unwinding through them.
+    // Mach-O keeps the record (compact unwind, Apple's frame pointer
+    // convention), Win64 its SEH frames; over-aligned slots, the stack
+    // protector and inline asm that uses the stack keep theirs too, and so
+    // does a frame of a page or more (see `fp` below) or one whose slots
+    // are reached in fewer bytes from rbp (see `rsp_only`).
+    let leaf = lc.frame_pointers.may_omit(lc.has_calls)
+        && !(lc.asm_stack
         || win64
         || lc.win64
         || darwin
@@ -2694,10 +2718,10 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let fp = needs_frame && (!rsp_only || align_up_u64(off, 16) >= leaf_max);
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
     // callee-saved pushes. Without the record, the return address and the
-    // pushes take `8 + 8 * saved` bytes: stack slots still get a 16-byte
-    // aligned rsp, a leaf without slots moves no rsp at all.
+    // pushes take `8 + 8 * saved` bytes: stack slots and calls still get a
+    // 16-byte aligned rsp, a leaf without slots moves no rsp at all.
     let mut locals = align_up_u64(off, 16);
-    if needs_frame && (if fp { saved.len() % 2 == 1 } else { off > 0 && saved.len() % 2 == 0 }) {
+    if needs_frame && (if fp { saved.len() % 2 == 1 } else { (off > 0 || lc.has_calls) && saved.len() % 2 == 0 }) {
         locals += 8;
     }
     if locals > X86_FRAME_MAX {
@@ -4423,6 +4447,7 @@ impl Emitter<'_> {
         if !nounwind {
             self.unwind_barriers.push(start);
         }
+        self.call_offs.push(start);
         self.last_call = (start, self.pos() - start);
     }
 
@@ -4597,7 +4622,16 @@ impl Emitter<'_> {
         }
         if fr.locals > 0 {
             debug_assert!(fr.locals < u64::from(STACK_PROBE_PAGE));
-            self.grp1_ri(5, Sz::Q, RSPH, fr.locals as i32);
+            if fr.locals == 8 {
+                // One slot (often only the call alignment) is a `push`:
+                // `sub rsp` after pushes costs a stack-engine sync and puts
+                // an ALU result on the path of every later rsp access (the
+                // call's return address, the pops), which deep recursion
+                // pays on each level. The pushed value is never read.
+                self.push(hw(RAX));
+            } else {
+                self.grp1_ri(5, Sz::Q, RSPH, fr.locals as i32);
+            }
             self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa + fr.locals as u32)));
             // Stack-clash protection: at most `STACK_PROBE_MAX_UNPROBED`
             // bytes below the last push stay untouched.
@@ -4773,11 +4807,10 @@ impl Emitter<'_> {
             self.xscratch_mask = None;
         }
         // The scratch location of a parallel move: r11, or the selected SSE
-        // scratch register for floats (a cycle of loop-carried floats then
-        // costs a `movaps` on the back edge, not a trip through a general
-        // register and back).
-        // 128-bit cycles go through a spill slot, never the scratch.
-        let fscratch = class == RegClass::Float;
+        // scratch register for floats and vectors (a cycle of loop-carried
+        // floats or vectors then costs a register move on the back edge,
+        // not a trip through a general register or a spill slot and back).
+        let fscratch = class != RegClass::Int;
         let scratch = if fscratch { xmm(self.frame.xscratch) } else { R11 };
         let reg_of = |l: Loc| match l {
             Loc::Reg(p) => Some(p),
@@ -7297,6 +7330,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         pool: &mut pool,
         pool_fix: &mut pool_fix,
         unwind_barriers: &mut Vec::new(),
+        call_offs: &mut Vec::new(),
         asm_pads: &mut Vec::new(),
         frame: &frame,
         slot_off: &[],
@@ -7871,6 +7905,32 @@ mod tests {
         assert_eq!(run(Some(100), 0), 0);
         assert_eq!(run(Some(100), 1), 0);
         assert!(run(Some(100), 1000) >= 16);
+    }
+
+    #[test]
+    fn align_loops_gives_loops_with_calls_sixteen_bytes() {
+        // A 13-byte loop at offset 3 (`call; inc; cmp; jne`): 32-byte
+        // aligned as a tight loop, 16-byte aligned once the call counts.
+        let run = |call_at: Option<u32>| -> (u32, u32) {
+            let mut lc = LowerCtx::default();
+            let mut ec = EmitCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0];
+            ec.forward = vec![0];
+            ec.loop_header_of = vec![0];
+            ec.label_off = vec![3];
+            ec.code = vec![0x31, 0xc0, 0x90, 0xe8, 0, 0, 0, 0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00];
+            ec.fixups.push(Fixup { at: 15, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8 });
+            ec.call_offs = call_at.into_iter().collect();
+            let align = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            if let Some(&at) = ec.call_offs.first() {
+                assert_eq!(at, ec.label_off[0], "the call moves with the loop");
+            }
+            (align, ec.label_off[0])
+        };
+        assert_eq!(run(None), (32, 32));
+        assert_eq!(run(Some(3)), (16, 16));
     }
 
     #[test]

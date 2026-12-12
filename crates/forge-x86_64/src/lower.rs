@@ -108,6 +108,11 @@ pub struct LowerCtx {
     pub consts256: Vec<[u64; 4]>,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
+    /// Which functions keep their `rbp` frame record.
+    pub frame_pointers: forge_codegen::FramePointers,
+    /// An inline asm block uses the stack or names the frame pointer: the
+    /// function keeps its frame record.
+    pub asm_stack: bool,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
@@ -478,6 +483,7 @@ impl<'a> Lower<'a> {
         c.outgoing_align = 16;
         c.volatile_imm_store = false;
         c.has_calls = false;
+        c.asm_stack = false;
         c.has_v256_call_ret = false;
         c.has_v512_call_ret = false;
         c.consts512.clear();

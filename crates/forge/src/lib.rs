@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use forge_codegen as codegen;
-pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, TlsOptions, Triple};
+pub use forge_codegen::{CodegenError, CompiledFunction, FramePointers, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
 pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
@@ -61,6 +61,8 @@ pub struct CompileOptions {
     pub inline_policy: InlinePolicy,
     /// ELF thread-local models the output allows (the default, general dynamic, is always valid).
     pub tls: TlsOptions,
+    /// Which functions keep a frame record (rustc's frame-pointer policy).
+    pub frame_pointers: FramePointers,
     /// Static relocation model (`-Crelocation-model=static`): relocated
     /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
     pub static_reloc: bool,
@@ -103,6 +105,7 @@ impl Default for CompileOptions {
             inline_policy: InlinePolicy::Default,
             system_alloc: None,
             tls: TlsOptions::default(),
+            frame_pointers: FramePointers::default(),
             static_reloc: false,
             no_unique_section_names: false,
             fold_identical: true,
@@ -134,6 +137,11 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
 
 /// [`lookup_isa`] for an output whose thread-locals may use the models `tls` allows.
 pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn TargetIsa>, Error> {
+    lookup_isa_with(triple, tls, FramePointers::default())
+}
+
+/// [`lookup_isa_with_tls`] with the output's frame-pointer policy.
+pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePointers) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
     // One arm per supported (architecture, OS) pair: a target without its
@@ -141,7 +149,7 @@ pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn Targ
     // another platform's conventions.
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_tls(t, tls)),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_options(t, tls, frame_pointers)),
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
@@ -224,7 +232,7 @@ pub fn compile_module_hooked(
     opts: &CompileOptions,
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
-    let isa = lookup_isa_with_tls(&opts.triple, opts.tls)?;
+    let isa = lookup_isa_with(&opts.triple, opts.tls, opts.frame_pointers)?;
     // `FORGE_TIME=1`: the wall time of each phase, to stderr.
     let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
     let mut clock = std::time::Instant::now();
@@ -735,6 +743,7 @@ block7:
                     private_statics: Vec::new(),
                     inline_policy: Default::default(),
                     tls: Default::default(),
+                    frame_pointers: Default::default(),
                     static_reloc: false,
                     no_unique_section_names: false,
                     fold_identical: true,

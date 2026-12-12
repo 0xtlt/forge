@@ -833,20 +833,31 @@ block3:
   return acc
 }",
     );
-    assert_eq!(tight.align, 32, "tight loop function should be 32-byte aligned");
-    assert_eq!(larger.align, 16, "larger 16B-aligned loop function should be 16-byte aligned");
+    // A function of at most 64 bytes is aligned to its size's power of two
+    // (one fetch block or line); the loops add their own alignment.
+    let small = |len: usize| if len <= 64 { (len as u32).next_power_of_two().clamp(16, 64) } else { 16 };
+    assert_eq!(tight.align, small(tight.code.len()).max(32), "tight loop function should be 32-byte aligned");
+    assert_eq!(larger.align, small(larger.code.len()), "larger 16B-aligned loop function should be 16-byte aligned");
+    for cf in [&tight, &larger] {
+        assert!(cf.code.len() > 64 || cf.code.len() as u32 <= cf.align, "a small function fits its alignment: {} bytes, align {}", cf.code.len(), cf.align);
+    }
 
     // Verify the backward branch target in each compiled loop is aligned.
-    let backedge_target = |code: &[u8]| -> usize {
-        for (i, w) in code.windows(2).enumerate() {
-            if matches!(w[0], 0x70..=0x7f | 0xeb) && (w[1] as i8) < 0 {
-                return (i as isize + 2 + (w[1] as i8) as isize) as usize;
-            }
-        }
-        panic!("no backward short branch found in {:02x?}", code);
+    // The back edge is the last short backward branch that lands in the
+    // code (an earlier match can be the bytes of an immediate): returns the
+    // loop's header and end.
+    let back_edge = |code: &[u8]| -> (usize, usize) {
+        code.windows(2)
+            .enumerate()
+            .filter(|(_, w)| matches!(w[0], 0x70..=0x7f | 0xeb) && (w[1] as i8) < 0)
+            .filter_map(|(i, w)| (i + 2).checked_sub((w[1] as i8).unsigned_abs() as usize).map(|hdr| (hdr, i + 2)))
+            .next_back()
+            .unwrap_or_else(|| panic!("no backward short branch found in {:02x?}", code))
     };
-    assert_eq!(backedge_target(&tight.code) % 32, 0, "tight loop header must be 32B-aligned: {:02x?}", tight.code);
-    assert_eq!(backedge_target(&larger.code) % 16, 0, "larger loop header must be 16B-aligned: {:02x?}", larger.code);
+    assert_eq!(back_edge(&tight.code).0 % 32, 0, "tight loop header must be 32B-aligned: {:02x?}", tight.code);
+    let (larger_hdr, larger_end) = back_edge(&larger.code);
+    assert_eq!(larger_hdr % 16, 0, "larger loop header must be 16B-aligned: {:02x?}", larger.code);
+    assert!(larger_end - larger_hdr > 32, "a loop of more than 32 bytes: {:02x?}", larger.code);
 
     let tight_expected = |n: u64, seed: u64| {
         let mut acc = seed;
@@ -1010,7 +1021,8 @@ block4:
   return s
 }",
     );
-    assert_eq!(shared_exit.align, 16, "loop-free function must not get 32B align");
+    let small = (shared_exit.code.len() as u32).next_power_of_two().clamp(16, 64);
+    assert_eq!(shared_exit.align, if shared_exit.code.len() <= 64 { small } else { 16 }, "loop-free function gets only its size's alignment");
     assert!(!has_nop(&shared_exit.code), "unexpected NOPs in loop-free function: {:02x?}", shared_exit.code);
 }
 
