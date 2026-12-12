@@ -159,6 +159,24 @@ pub(crate) fn write(
     let amd64 = triple.arch == Arch::X86_64;
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
+    // `object` names a weak symbol's default `.weak.<name>.<anchor>`, where
+    // the anchor is an arbitrary symbol of this object. Two objects defining
+    // the same weak function would then name different defaults, and lld
+    // reports their weak externals as duplicate definitions instead of
+    // selecting one COMDAT. A fixed absolute anchor gives every object the
+    // same default name.
+    if triple.is_msvc() && funcs.iter().any(|(id, _)| decls.func(*id).linkage == Linkage::Weak) {
+        obj.add_symbol(Symbol {
+            name: b".weak.default".to_vec(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope: SymbolScope::Linkage,
+            weak: false,
+            section: SymbolSection::Absolute,
+            flags: SymbolFlags::None,
+        });
+    }
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
     let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, amd64 && opts.fold_identical, &fold_tags);
@@ -517,6 +535,15 @@ pub(crate) fn write(
         let d = decls.func(*id);
         if fcanon[k] != k as u32 { continue; }
         let fsym = syms.funcs[id.index()].unwrap();
+        // A weak function's symbol is a weak external: a relocation against
+        // it binds to the strong definition that overrides the weak body, so
+        // its unwind and EH records would describe the wrong code. Name the
+        // section holding the body, with the body's offset as the addend.
+        let (csym, coff) = if obj.symbol(fsym).weak {
+            (obj.section_symbol(placements[k].0), placements[k].1 as i64)
+        } else {
+            (fsym, 0)
+        };
         let leader = text_leader[k];
         let record = match cf.unwind {
             UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => Some(Cow::Borrowed(record.as_slice())),
@@ -627,8 +654,8 @@ pub(crate) fn write(
             let xsym = obj.section_symbol(xsec);
             if let UnwindInfo::WindowsX64 { code_len, ref ranges, .. } = cf.unwind {
                 let at = obj.append_section_data(psec, &[0; 12], 4);
-                nb(&mut obj, psec, at, fsym, 0)?;
-                nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
+                nb(&mut obj, psec, at, csym, coff)?;
+                nb(&mut obj, psec, at + 4, csym, coff + i64::from(code_len))?;
                 nb(&mut obj, psec, at + 8, xsym, xoff as i64)?;
                 // One entry per further range; ranges with the same record
                 // share it.
@@ -662,8 +689,8 @@ pub(crate) fn write(
                         }
                     };
                     let at = obj.append_section_data(psec, &[0; 12], 4);
-                    nb(&mut obj, psec, at, fsym, i64::from(r.start))?;
-                    nb(&mut obj, psec, at + 4, fsym, i64::from(r.end))?;
+                    nb(&mut obj, psec, at, csym, coff + i64::from(r.start))?;
+                    nb(&mut obj, psec, at + 4, csym, coff + i64::from(r.end))?;
                     nb(&mut obj, psec, at + 8, xsym, roff as i64)?;
                 }
                 if let Some(info) = cxx {
@@ -675,7 +702,7 @@ pub(crate) fn write(
                     for (off, target) in relocs {
                         let (symbol, addend) = match target {
                             Rva::Xdata(to) => (xsym, (base + to) as i64),
-                            Rva::Code(to) => (fsym, i64::from(to)),
+                            Rva::Code(to) => (csym, coff + i64::from(to)),
                             Rva::Data(t) => (syms.data(&mut obj, t), section_addends[t.index()]),
                         };
                         nb(&mut obj, xsec, base + off, symbol, addend)?;
@@ -701,8 +728,16 @@ pub(crate) fn write(
         for f in &dbg.funcs {
             let (Some(&k), Some(sym)) = (at.get(&f.func), syms.funcs[f.func.index()]) else { continue };
             let linkage = decls.func(f.func).linkage;
+            // As for unwind records, a weak external would name the
+            // overriding function; a weak body's records name its section.
+            let (sym, addend) = if obj.symbol(sym).weak {
+                (obj.section_symbol(placements[k].0), placements[k].1 as i64)
+            } else {
+                (sym, 0)
+            };
             cv.push(crate::codeview::CvFunc {
                 sym,
+                addend,
                 size: funcs[k].1.code.len() as u32,
                 func: f,
                 rows: &funcs[k].1.lines,
@@ -1877,17 +1912,24 @@ block0(v0: i64):
                         (off, typ, obj.symbol_by_index(s).unwrap().name().unwrap().to_string())
                     })
                     .collect();
-                let name = relocs[0].2.clone();
+                // A weak function's records name its section symbol: the
+                // function symbol itself is a weak external that a strong
+                // definition overrides.
+                let sym_name = relocs[0].2.clone();
+                let name = sym_name.strip_prefix(".text$").unwrap_or(&sym_name).to_string();
+                if name == "w" {
+                    assert_eq!(sym_name, ".text$w", "{target}");
+                }
                 // The code offset and section follow the type index, and
                 // start the line table.
                 let lines = subs[1].1 as u64;
                 assert_eq!(
                     relocs,
                     [
-                        (8 + 4 + 32, secrel, name.clone()),
-                        (8 + 4 + 36, section, name.clone()),
-                        (lines, secrel, name.clone()),
-                        (lines + 4, section, name.clone()),
+                        (8 + 4 + 32, secrel, sym_name.clone()),
+                        (8 + 4 + 36, section, sym_name.clone()),
+                        (lines, secrel, sym_name.clone()),
+                        (lines + 4, section, sym_name.clone()),
                     ],
                     "{target}"
                 );
@@ -2334,5 +2376,128 @@ block0(v0: i64):
         let object::SectionFlags::Coff { characteristics } = section.flags() else { panic!() };
         assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, "the data keeps its discardable COMDAT");
         assert!(!obj.symbol_by_name("strong_data").unwrap().is_weak());
+    }
+
+    /// `rust-lld` from this toolchain, if the host has one.
+    fn rust_lld() -> Option<std::path::PathBuf> {
+        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let lib = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("lib").join("rustlib");
+        for entry in std::fs::read_dir(lib).ok()?.flatten() {
+            let lld = entry.path().join("bin").join("rust-lld");
+            if lld.is_file() {
+                return Some(lld);
+            }
+        }
+        None
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Links COFF objects with `rust-lld -flavor link`, returning the image.
+    fn link(name: &str, objects: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+        let lld = rust_lld().ok_or("rust-lld is not available")?;
+        let dir = TempDir(std::env::temp_dir().join(format!("forge-coff-link-{}-{name}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let out = dir.0.join("out.exe");
+        let mut cmd = std::process::Command::new(lld);
+        cmd.args(["-flavor", "link", "/entry:wf", "/subsystem:console"]).arg(format!("/out:{}", out.display()));
+        for (i, bytes) in objects.iter().enumerate() {
+            let path = dir.0.join(format!("{i}.o"));
+            std::fs::write(&path, bytes).unwrap();
+            cmd.arg(path);
+        }
+        let result = cmd.output().unwrap();
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+        }
+        Ok(std::fs::read(out).unwrap())
+    }
+
+    /// An MSVC COFF object with a weak `wf` with unwind records, next to a
+    /// strong function `other` that anchors `wf`'s weak default symbol.
+    fn weak_function_object(other: &str) -> Vec<u8> {
+        let mut m = forge_ir::Module::new();
+        let w = m.declare_func("wf", Default::default(), Linkage::Weak);
+        let s = m.declare_func(other, Default::default(), Linkage::Export);
+        let body = CompiledFunction {
+            code: vec![0x90, 0xc3],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 2, ranges: vec![], cxx: None },
+            ..Default::default()
+        };
+        let t = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        write(&t, &m.decls, &[(w, body.clone()), (s, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap()
+    }
+
+    /// The `RUNTIME_FUNCTION` start addresses of a linked image.
+    fn runtime_functions(image: &[u8]) -> Vec<u32> {
+        let obj = object::File::parse(image).unwrap();
+        let data = obj.section_by_name(".pdata").map(|s| s.data().unwrap().to_vec()).unwrap_or_default();
+        data.chunks(12).map(|e| u32::from_le_bytes(e[..4].try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn weak_functions_of_two_objects_link_to_one_runtime_function() {
+        if rust_lld().is_none() {
+            return;
+        }
+        // Different neighbours: without a fixed weak default anchor the two
+        // objects name `wf`'s default symbol differently, and lld reports a
+        // duplicate definition of `wf`.
+        let image = link("weak-weak", &[weak_function_object("a"), weak_function_object("b")])
+            .expect("two weak definitions must link");
+        assert_eq!(runtime_functions(&image).len(), 1);
+    }
+
+    #[test]
+    fn a_strong_definition_overrides_a_weak_function_without_duplicate_unwind() {
+        let mut m = forge_ir::Module::new();
+        let w = m.declare_func("wf", Default::default(), Linkage::Weak);
+        let s = m.declare_func("a", Default::default(), Linkage::Export);
+        let body = CompiledFunction {
+            code: vec![0x90, 0xc3],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 2, ranges: vec![], cxx: None },
+            ..Default::default()
+        };
+        let t = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let opts = ObjectOptions { unwind_info: true, ..Default::default() };
+        let weak = write(&t, &m.decls, &[(w, body.clone()), (s, body.clone())], &opts).unwrap();
+        // The weak body's unwind entry names its section, not the weak
+        // external: a strong definition of `wf` elsewhere would otherwise
+        // make both entries point at the same code.
+        let obj = object::File::parse(&*weak).unwrap();
+        let targets: Vec<String> = obj
+            .sections()
+            .filter(|s| s.name() == Ok(".pdata"))
+            .flat_map(|s| {
+                s.relocations()
+                    .filter_map(|(_, r)| {
+                        let object::RelocationTarget::Symbol(sym) = r.target() else { return None };
+                        obj.symbol_by_index(sym).ok().and_then(|s| s.name().ok()).map(str::to_string)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(targets.iter().any(|t| t == ".text$wf"), "{targets:?}");
+        assert!(!targets.iter().any(|t| t == "wf"), "{targets:?}");
+
+        if rust_lld().is_none() {
+            return;
+        }
+        let mut m = forge_ir::Module::new();
+        let w = m.declare_func("wf", Default::default(), Linkage::Export);
+        let s = m.declare_func("b", Default::default(), Linkage::Export);
+        let strong = write(&t, &m.decls, &[(w, body.clone()), (s, body)], &opts).unwrap();
+        let image = link("strong-weak", &[weak, strong]).expect("a strong definition must override a weak one");
+        let entries = runtime_functions(&image);
+        assert_eq!(entries.len(), 1, "{entries:?}");
     }
 }
