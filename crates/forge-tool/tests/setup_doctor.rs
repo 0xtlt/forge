@@ -1046,23 +1046,33 @@ fn stable_toolchain_works_without_nightly_and_scopes_rustc_bootstrap() {
     assert!(line(&doc, "pass", "plugin").contains("built for this rustc"), "{}", doc.stdout);
     assert!(doc.stdout.ends_with("Forge works (0 warnings).\n"), "{}", doc.stdout);
 
-    let build = f.forge(&["build", "--no-store"], &[]);
-    assert_eq!(build.code, 0, "{}{}", build.stdout, build.stderr);
-    assert!(warnings(&build).is_empty(), "{}", build.stderr);
     let installed = f.home().join("backend").join(PLUGIN);
-    // cargo itself and build.rs never see RUSTC_BOOTSTRAP.
-    assert!(build.stdout.contains(&format!("cargo bootstrap=unset toolchain=1.100.1-{HOST} backend={}", installed.display())), "{}", build.stdout);
-    assert!(build.stdout.contains("build_rs bootstrap=unset rustc=rustc 1.100.1"), "{}", build.stdout);
-    // `--print cfg` probe and proc-macro (LLVM) never see RUSTC_BOOTSTRAP.
-    assert!(build.stdout.contains("rustc bootstrap=unset --print cfg"), "{}", build.stdout);
-    assert!(build.stdout.contains("rustc bootstrap=unset --crate-name pm "), "{}", build.stdout);
-    // Target crate compiled with Forge sees RUSTC_BOOTSTRAP=1 AND -Zcodegen-backend.
-    assert!(
-        build.stdout.contains("rustc bootstrap=1 --crate-name demo ")
-            && build.stdout.contains(&format!("-Zcodegen-backend={}", installed.display())),
-        "{}",
-        build.stdout
-    );
+    let backend = format!("-Zcodegen-backend={}", installed.display());
+    // With `--no-host-macros` the proc-macro is LLVM's; by default it is
+    // Forge's where Forge compiles host code (macOS and glibc Linux).
+    let host_macros = cfg!(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")));
+    for no_host_macros in [true, false] {
+        let args: &[&str] = if no_host_macros { &["build", "--no-store", "--no-host-macros"] } else { &["build", "--no-store"] };
+        let build = f.forge(args, &[]);
+        assert_eq!(build.code, 0, "{}{}", build.stdout, build.stderr);
+        assert!(warnings(&build).is_empty(), "{}", build.stderr);
+        // cargo itself and build.rs never see RUSTC_BOOTSTRAP.
+        assert!(build.stdout.contains(&format!("cargo bootstrap=unset toolchain=1.100.1-{HOST} backend={}", installed.display())), "{}", build.stdout);
+        assert!(build.stdout.contains("build_rs bootstrap=unset rustc=rustc 1.100.1"), "{}", build.stdout);
+        // `--print cfg` probe never sees RUSTC_BOOTSTRAP.
+        assert!(build.stdout.contains("rustc bootstrap=unset --print cfg"), "{}", build.stdout);
+        // A proc-macro LLVM compiles never sees RUSTC_BOOTSTRAP; one Forge
+        // compiles sees it with -Zcodegen-backend, as target code does.
+        let pm = build.stdout.lines().find(|l| l.contains("--crate-name pm ")).unwrap_or_default();
+        if no_host_macros || !host_macros {
+            assert!(pm.starts_with("rustc bootstrap=unset ") && !pm.contains(&backend), "{args:?}: {}", build.stdout);
+        } else {
+            assert!(pm.starts_with("rustc bootstrap=1 ") && pm.contains(&backend), "{args:?}: {}", build.stdout);
+        }
+        // Target crate compiled with Forge sees RUSTC_BOOTSTRAP=1 AND -Zcodegen-backend.
+        let demo = build.stdout.lines().find(|l| l.contains("--crate-name demo ")).unwrap_or_default();
+        assert!(demo.starts_with("rustc bootstrap=1 ") && demo.contains(&backend), "{args:?}: {}", build.stdout);
+    }
 }
 
 /// Dual-plugin installation (`1.100.1` + `nightly-2026-11-13`): Forge selects

@@ -39,7 +39,8 @@ pub(crate) const PLUGIN: &str = "librustc_codegen_forge.so";
 pub(crate) const PLUGIN: &str = "rustc_codegen_forge.dll";
 
 /// Can Forge compile the host's proc-macros (`--host-macros`) here: the
-/// shared libraries rustc loads into itself.
+/// shared libraries rustc loads into itself. Where it can, it does unless
+/// told not to (see [`host_macros`]).
 const HOST_MACRO_HOST: bool = cfg!(any(
     all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
@@ -109,9 +110,11 @@ pub struct CargoArgs {
     pub llvm: bool,
     pub unwind: bool,
     pub no_store: bool,
-    /// `--host-macros`: compile proc-macros and host libraries with Forge
-    /// too (also `FORGE_HOST_MACROS=1`).
-    pub host_macros: bool,
+    /// `--host-macros` (`Some(true)`) or `--no-host-macros` (`Some(false)`),
+    /// the last one given: whether Forge compiles proc-macros and host
+    /// libraries too. `None` leaves it to `FORGE_HOST_MACROS`, then to the
+    /// default (see [`host_macros`]).
+    pub host_macros: Option<bool>,
     /// `--no-llvm-fallback`: fail instead of compiling target code with
     /// LLVM (also `FORGE_NO_LLVM_FALLBACK=1`).
     pub no_llvm_fallback: bool,
@@ -233,7 +236,8 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--llvm" => out.llvm = true,
             "--unwind" => out.unwind = true,
             "--no-store" => out.no_store = true,
-            "--host-macros" => out.host_macros = true,
+            "--host-macros" => out.host_macros = Some(true),
+            "--no-host-macros" => out.host_macros = Some(false),
             "--no-llvm-fallback" => out.no_llvm_fallback = true,
             "--explain-misses" => out.explain_misses = true,
             "--power" => {
@@ -2606,6 +2610,23 @@ fn backend_failure(krate: &str, reason: &str) -> String {
     }
 }
 
+/// Whether Forge compiles the proc-macros and host libraries of a build
+/// (see `wrapper.rs`, "Host code"), and whether that was asked for rather
+/// than the default: `(on, asked)`. The last of `--host-macros` and
+/// `--no-host-macros` decides; without either, `FORGE_HOST_MACROS` (`env`):
+/// `0`, `false`, `no` or `off` (any case) turn it off, any other value
+/// that is not empty turns it on. Without either, it is on: it only
+/// changes anything where [`HOST_MACRO_HOST`] holds.
+fn host_macros(parsed: &CargoArgs, env: Option<&str>) -> (bool, bool) {
+    if let Some(on) = parsed.host_macros {
+        return (on, true);
+    }
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => (!["0", "false", "no", "off"].iter().any(|off| v.eq_ignore_ascii_case(off)), true),
+        None => (true, false),
+    }
+}
+
 /// `--no-llvm-fallback` (or `FORGE_NO_LLVM_FALLBACK=1`): the build fails
 /// rather than compile target code with LLVM.
 fn no_llvm_fallback(parsed: &CargoArgs) -> bool {
@@ -3595,7 +3616,7 @@ fn profile_dir_name(profile: &str) -> Option<&str> {
 
 const FP_SCAN_CACHE_FILE: &str = ".forge-fp-scan";
 #[cfg(unix)]
-const FP_SCAN_CACHE_MAGIC: &[u8; 5] = b"FFPS\x01";
+const FP_SCAN_CACHE_MAGIC: &[u8; 5] = b"FFPS\x02";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -3702,7 +3723,6 @@ struct WatchedUnit {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 struct FpScanCache {
-    flags: u8,
     non_forge_lib_hashes: Vec<u64>,
     dirs: Vec<WatchedDir>,
     units: Vec<WatchedUnit>,
@@ -3713,7 +3733,6 @@ impl FpScanCache {
     fn encode(&self) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(self.dirs.len() * 96 + self.units.len() * 80 + 64);
         out.extend_from_slice(FP_SCAN_CACHE_MAGIC);
-        out.push(self.flags);
         out.extend_from_slice(&u32::try_from(self.non_forge_lib_hashes.len()).ok()?.to_le_bytes());
         for &h in &self.non_forge_lib_hashes {
             out.extend_from_slice(&h.to_le_bytes());
@@ -3768,7 +3787,6 @@ impl FpScanCache {
             *pos += 8;
             Some(u64::from_le_bytes(s))
         };
-        let flags = take_u8(&mut pos)?;
         let lib_count = take_u32(&mut pos)? as usize;
         let mut non_forge_lib_hashes = Vec::with_capacity(lib_count.min(1024));
         for _ in 0..lib_count {
@@ -3806,7 +3824,7 @@ impl FpScanCache {
         if pos != bytes.len() {
             return None;
         }
-        Some(Self { flags, non_forge_lib_hashes, dirs, units })
+        Some(Self { non_forge_lib_hashes, dirs, units })
     }
 }
 
@@ -3840,10 +3858,6 @@ enum ScanOutcome {
     CacheHit,
     CleanWritten,
     NeedsPostBuildRefresh,
-}
-
-fn fp_scan_flags(include_host_macros: bool, host_macros_only: bool) -> u8 {
-    (include_host_macros as u8) | ((host_macros_only as u8) << 1)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4060,13 +4074,10 @@ fn discover_units_in_fp_dir(
 }
 
 #[cfg(unix)]
-fn try_fp_scan_cache(profile_dir: &Path, flags: u8, scan_started: SystemTime) -> bool {
+fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
     let cache_path = profile_dir.join(FP_SCAN_CACHE_FILE);
     let Ok(raw) = fs::read(&cache_path) else { return false };
     let Some(mut cache) = FpScanCache::decode(&raw) else { return false };
-    if cache.flags != flags {
-        return false;
-    }
 
     let mut path_buf = PathBuf::with_capacity(profile_dir.as_os_str().len() + 96);
     let mut changed_fp_dirs: HashSet<usize> = HashSet::new();
@@ -4201,7 +4212,7 @@ fn try_fp_scan_cache(profile_dir: &Path, flags: u8, scan_started: SystemTime) ->
 }
 
 #[cfg(not(unix))]
-fn try_fp_scan_cache(_profile_dir: &Path, _flags: u8, _scan_started: SystemTime) -> bool {
+fn try_fp_scan_cache(_profile_dir: &Path, _scan_started: SystemTime) -> bool {
     false
 }
 
@@ -4246,31 +4257,28 @@ fn classify_unit(u: &DiscoveredUnit, classic_depfiles: &HashMap<(bool, String), 
 /// Invalidates Cargo fingerprints for target codegen units in `profile_dir`
 /// that were built by plain `cargo` (LLVM, lacking any of `forge`'s
 /// configuration ids in their recorded dep-info: see `wrapper::ConfigScope`),
-/// while preserving check-only `.rmeta` units, build scripts, proc-macros
-/// (unless `include_host_macros`), and host-only dependencies so
-/// `cargo check` ↔ `forge check` and `cargo check` ↔ `forge build` never
-/// thrash. A unit `forge` compiled is cargo's to compile again: it depends
-/// on the configuration id of its scope.
-fn invalidate_plain_cargo_units(profile_dir: &Path, include_host_macros: bool, host_macros_only: bool) -> ScanOutcome {
-    scan_plain_cargo_units(profile_dir, include_host_macros, host_macros_only, true)
+/// while preserving check-only `.rmeta` units and host code (build scripts,
+/// proc-macros and the libraries only they link) so `cargo check` ↔
+/// `forge check` and `cargo check` ↔ `forge build` never thrash. Host code
+/// plain cargo compiled is LLVM's, which a Forge build takes as it is
+/// whether or not it compiles host code itself (`--host-macros`): rustc
+/// loads it, and the program is the same. A unit `forge` compiled is
+/// cargo's to compile again: it depends on the configuration id of its
+/// scope.
+fn invalidate_plain_cargo_units(profile_dir: &Path) -> ScanOutcome {
+    scan_plain_cargo_units(profile_dir, true)
 }
 
-fn refresh_plain_cargo_scan_cache(profile_dir: &Path, include_host_macros: bool, host_macros_only: bool) {
-    let _ = scan_plain_cargo_units(profile_dir, include_host_macros, host_macros_only, false);
+fn refresh_plain_cargo_scan_cache(profile_dir: &Path) {
+    let _ = scan_plain_cargo_units(profile_dir, false);
 }
 
-fn scan_plain_cargo_units(
-    profile_dir: &Path,
-    include_host_macros: bool,
-    host_macros_only: bool,
-    invalidate: bool,
-) -> ScanOutcome {
+fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
     if !profile_dir.is_dir() {
         return ScanOutcome::NeedsPostBuildRefresh;
     }
     let scan_started = SystemTime::now();
-    let flags = fp_scan_flags(include_host_macros, host_macros_only);
-    if try_fp_scan_cache(profile_dir, flags, scan_started) {
+    if try_fp_scan_cache(profile_dir, scan_started) {
         return ScanOutcome::CacheHit;
     }
 
@@ -4450,7 +4458,6 @@ fn scan_plain_cargo_units(
                 .collect();
             if let Some(watched_units) = watched_units {
                 let cache = FpScanCache {
-                    flags,
                     non_forge_lib_hashes,
                     dirs: watched_dirs,
                     units: watched_units,
@@ -4488,8 +4495,7 @@ fn scan_plain_cargo_units(
                 has_non_forge_lib = true;
                 has_non_forge_candidate = true;
             }
-            UnitClass::TargetCodegen if !host_macros_only => has_non_forge_candidate = true,
-            UnitClass::ProcMacro if include_host_macros => has_non_forge_candidate = true,
+            UnitClass::TargetCodegen => has_non_forge_candidate = true,
             _ => {}
         }
     }
@@ -4505,12 +4511,7 @@ fn scan_plain_cargo_units(
             if u.has_forge_dep {
                 continue;
             }
-            let should_invalidate = match classes[i] {
-                Some(UnitClass::TargetCodegen) => !host_macros_only,
-                Some(UnitClass::ProcMacro) => include_host_macros,
-                _ => false,
-            };
-            if should_invalidate {
+            if classes[i] == Some(UnitClass::TargetCodegen) {
                 invalidated_any = true;
                 if invalidate {
                     invalidate_unit(u);
@@ -4627,24 +4628,16 @@ fn scan_plain_cargo_units(
             continue;
         }
         let should_invalidate = match classes[i] {
-            Some(UnitClass::CheckOnly) | Some(UnitClass::BuildScript) | None => false,
-            Some(UnitClass::ProcMacro) => include_host_macros,
-            Some(UnitClass::TargetCodegen) => !host_macros_only,
+            Some(UnitClass::CheckOnly | UnitClass::BuildScript | UnitClass::ProcMacro) | None => false,
+            Some(UnitClass::TargetCodegen) => true,
             Some(UnitClass::Lib) => {
                 let profile = metas[i].as_ref().map(|m| m.profile);
-                let is_pm_host_lib = proc_macro_reachable.contains(&i) && !build_script_reachable.contains(&i);
                 let is_host_only = !target_reachable.contains(&i)
                     && !profile.is_some_and(|p| target_profiles.contains(&p))
                     && (profile.is_some_and(|p| build_script_profiles.contains(&p))
                         || build_script_reachable.contains(&i)
                         || proc_macro_reachable.contains(&i));
-                if host_macros_only {
-                    is_pm_host_lib
-                } else if include_host_macros {
-                    !is_host_only || is_pm_host_lib
-                } else {
-                    !is_host_only
-                }
+                !is_host_only
             }
         };
         if should_invalidate {
@@ -4676,21 +4669,20 @@ fn invalidate_plain_cargo_fingerprints(
     project_dir: &Path,
     tc: &Toolchain,
     targets: &[String],
-    include_host_macros: bool,
-) -> Vec<(PathBuf, bool, bool)> {
+) -> Vec<PathBuf> {
     // Cargo refuses the profile name: it builds nothing to invalidate.
     let Some(prof) = profile_dir_name(&parsed.profile) else {
         return Vec::new();
     };
     let build_dir = resolve_build_dir(parsed, cwd, project_dir, tc);
     let mut refresh = Vec::new();
-    let mut run_one = |dir: PathBuf, inc_host: bool, host_only: bool| {
-        if invalidate_plain_cargo_units(&dir, inc_host, host_only) != ScanOutcome::CacheHit {
-            refresh.push((dir, inc_host, host_only));
+    let mut run_one = |dir: PathBuf| {
+        if invalidate_plain_cargo_units(&dir) != ScanOutcome::CacheHit {
+            refresh.push(dir);
         }
     };
     if targets.is_empty() {
-        run_one(build_dir.join(prof), include_host_macros, false);
+        run_one(build_dir.join(prof));
         return refresh;
     }
     for t in targets {
@@ -4700,11 +4692,8 @@ fn invalidate_plain_cargo_fingerprints(
             Some(OsString::from(t))
         };
         if let Some(triple_dir) = triple_dir {
-            run_one(build_dir.join(triple_dir).join(prof), false, false);
+            run_one(build_dir.join(triple_dir).join(prof));
         }
-    }
-    if include_host_macros {
-        run_one(build_dir.join(prof), true, true);
     }
     refresh
 }
@@ -4842,11 +4831,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cmd.env("__FORGE_NO_LLD", mode);
     }
     cmd.env_remove("__FORGE_CROSS");
-    // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
-    // libraries through Forge too (see `wrapper.rs`, "Host code"). The
-    // wrapper is told with `__FORGE_HOST_MACROS`; the variable itself is
-    // the front-end's, and the plugin never sees it.
-    let host_macros = parsed.host_macros || std::env::var("FORGE_HOST_MACROS").is_ok_and(|v| !v.is_empty() && v != "0");
+    // Proc-macros and host libraries through Forge too (see `wrapper.rs`,
+    // "Host code"), unless `--no-host-macros` or `FORGE_HOST_MACROS=0`
+    // says otherwise. The wrapper is told with `__FORGE_HOST_MACROS`; the
+    // variable itself is the front-end's, and the plugin never sees it.
+    let (host_macros, host_macros_asked) = host_macros(parsed, std::env::var("FORGE_HOST_MACROS").ok().as_deref());
     cmd.env_remove("FORGE_HOST_MACROS").env_remove("__FORGE_HOST_MACROS");
     // `--no-llvm-fallback` / `FORGE_NO_LLVM_FALLBACK=1`: the wrapper is told
     // with `__FORGE_NO_LLVM_FALLBACK`. Target code this build would give to
@@ -5010,24 +4999,20 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 let state = (store_root.clone(), rustc_id.clone(), backend_id);
                 cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(&state.0, &state.1, &state.2));
                 host_state = Some(state);
-            } else if host_macros {
-                note("--host-macros needs an Apple Arm64 or Linux (glibc, Arm64/x64) host: proc-macros and host libraries are compiled with LLVM");
+            } else if host_macros && host_macros_asked {
+                note("--host-macros needs a macOS or Linux (glibc) Arm64/x64 host: proc-macros and host libraries are compiled with LLVM");
             }
             // Invalidate any plain-Cargo LLVM target codegen fingerprints in
             // this profile directory so Forge compiles target units instead of
-            // silently reusing LLVM artifacts, without touching `check` `.rmeta`,
-            // build scripts, or host proc-macro fingerprints. Not for a check:
-            // it needs none of the target code LLVM made, and the next plain
+            // silently reusing LLVM artifacts, without touching `check` `.rmeta`
+            // or host code (build scripts, proc-macros and their libraries):
+            // up to date, plain cargo's LLVM host code is as good as Forge's,
+            // and compiling it again here would only have the next `cargo
+            // check` (rust-analyzer) compile it again too. Not for a check: it
+            // needs none of the target code LLVM made, and the next plain
             // `cargo build` would only compile it again.
             if generates_code && (!elsewhere || temp_target.is_none()) {
-                refresh_after_build = invalidate_plain_cargo_fingerprints(
-                    parsed,
-                    &cwd,
-                    &dir,
-                    &tc,
-                    &targets,
-                    host_state.is_some(),
-                );
+                refresh_after_build = invalidate_plain_cargo_fingerprints(parsed, &cwd, &dir, &tc, &targets);
             }
             if let Some(doc_flags) = doc_flags {
                 // Doc tests another backend compiles link the libraries'
@@ -5334,7 +5319,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 // whoever compiled it; a build that fails on one names the
                 // option.
                 "hostnote" if failed => eprintln!(
-                    "forge: note: a proc-macro panicked while compiling `{}`; with --host-macros the Forge backend compiled the proc-macros it can load ({}). If the panic is not the macro's own, build without the option to compare.",
+                    "forge: note: a proc-macro panicked while compiling `{}`; the Forge backend compiled the proc-macros it can load ({}). If the panic is not the macro's own, build with --no-host-macros to compare.",
                     f[1], f[4]
                 ),
                 _ => continue,
@@ -5343,8 +5328,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
     }
     if status.as_ref().is_ok_and(|s| s.success()) {
-        for (profile_dir, inc_host, host_only) in refresh_after_build {
-            refresh_plain_cargo_scan_cache(&profile_dir, inc_host, host_only);
+        for profile_dir in refresh_after_build {
+            refresh_plain_cargo_scan_cache(&profile_dir);
         }
     }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
@@ -7745,13 +7730,42 @@ mod tests {
     }
 
     #[test]
+    fn host_macros_are_on_unless_turned_off() {
+        let host_macros = |args: &str, env: Option<&str>| host_macros(&parse(args), env);
+        // The default: on, and not asked for (no note where it cannot be).
+        assert_eq!(host_macros("build", None), (true, false));
+        assert_eq!(host_macros("build", Some("")), (true, false));
+        assert_eq!(host_macros("build", Some("  ")), (true, false));
+        for off in ["0", "false", "FALSE", "no", "No", "off", "OFF", " 0 "] {
+            assert_eq!(host_macros("build", Some(off)), (false, true), "{off:?}");
+        }
+        // Any other value turns it on, as it did when it was opt-in.
+        for on in ["1", "true", "yes", "on", "ON", "2"] {
+            assert_eq!(host_macros("build", Some(on)), (true, true), "{on:?}");
+        }
+        // A flag wins over the variable, and the last flag over the first.
+        assert_eq!(host_macros("build --no-host-macros", None), (false, true));
+        assert_eq!(host_macros("build --no-host-macros", Some("1")), (false, true));
+        assert_eq!(host_macros("build --host-macros", Some("0")), (true, true));
+        assert_eq!(host_macros("build --no-host-macros --host-macros", Some("off")), (true, true));
+        assert_eq!(host_macros("build --host-macros --no-host-macros", Some("on")), (false, true));
+    }
+
+    #[test]
     fn forge_flags_are_removed_and_the_rest_is_cargo_s() {
         let a = parse("build --release --llvm -p foo --features a,b");
         assert_eq!(a.cargo, ["build", "--release", "-p", "foo", "--features", "a,b"]);
-        assert!(a.llvm && !a.unwind && !a.host_macros && a.profile == "release");
+        assert!(a.llvm && !a.unwind && a.host_macros.is_none() && a.profile == "release");
         let a = parse("build --host-macros --release -- --host-macros");
         assert_eq!(a.cargo, ["build", "--release", "--", "--host-macros"]);
-        assert!(a.host_macros && !a.no_llvm_fallback);
+        assert!(a.host_macros == Some(true) && !a.no_llvm_fallback);
+        let a = parse("build --no-host-macros --release -- --host-macros");
+        assert_eq!(a.cargo, ["build", "--release", "--", "--host-macros"]);
+        assert_eq!(a.host_macros, Some(false));
+        // The last one wins.
+        assert_eq!(parse("build --no-host-macros --host-macros").host_macros, Some(true));
+        assert_eq!(parse("build --host-macros -p foo --no-host-macros").host_macros, Some(false));
+        assert_eq!(parse("test -p foo -- --no-host-macros").host_macros, None, "arguments after -- belong to the test binary");
         assert_eq!(a.subcommand.as_deref(), Some("build"));
         let a = parse("test --no-llvm-fallback -p foo -- --no-llvm-fallback");
         assert_eq!(a.cargo, ["test", "-p", "foo", "--", "--no-llvm-fallback"]);
@@ -7916,11 +7930,11 @@ mod tests {
             &[("other", b"bin"), ("other.d", b"")],
         );
 
-        invalidate_plain_cargo_units(&fg, false, false);
+        invalidate_plain_cargo_units(&fg);
         assert!(bs.exists(), "build script must stay intact");
         assert!(bs_dep.exists(), "renamed build script dep must stay intact");
-        assert!(pm.exists(), "proc-macro must stay intact without --host-macros");
-        assert!(pm_dep.exists(), "proc-macro dep must stay intact without --host-macros");
+        assert!(pm.exists(), "proc-macro must stay intact");
+        assert!(pm_dep.exists() && pm_dep_dep.exists(), "proc-macro dep hash+dep must stay intact");
         assert!(check_lib.exists(), "check-only .rmeta unit must stay intact");
         assert!(target_bin_forge.exists(), "forge-built unit must stay intact");
         assert!(!target_lib_cargo.exists() && !target_lib_dep.exists(), "plain-cargo target lib hash+dep must be invalidated");
@@ -7931,29 +7945,23 @@ mod tests {
         #[cfg(unix)]
         {
             std::thread::sleep(Duration::from_millis(25));
-            assert_eq!(invalidate_plain_cargo_units(&fg, false, false), ScanOutcome::CleanWritten);
+            assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CleanWritten);
             assert!(fg.join(FP_SCAN_CACHE_FILE).is_file());
-            assert_eq!(invalidate_plain_cargo_units(&fg, false, false), ScanOutcome::CacheHit);
+            assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CacheHit);
 
             // Editing a single Forge-built unit hits the incremental cache path.
             fs::write(&target_bin_forge_dep, b"main.rs\0__FORGE_CONFIG_ID\0cafebabe").unwrap();
             std::thread::sleep(Duration::from_millis(25));
-            assert_eq!(invalidate_plain_cargo_units(&fg, false, false), ScanOutcome::CacheHit);
+            assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CacheHit);
             assert!(target_bin_forge.exists());
 
             // Switching to plain-cargo on that unit misses the cache and invalidates it.
             fs::write(&target_bin_forge_dep, b"main.rs").unwrap();
             std::thread::sleep(Duration::from_millis(25));
-            assert_eq!(invalidate_plain_cargo_units(&fg, false, false), ScanOutcome::NeedsPostBuildRefresh);
+            assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::NeedsPostBuildRefresh);
             assert!(!target_bin_forge.exists() && !target_bin_forge_dep.exists());
         }
 
-        // With `--host-macros`, proc-macro and its host lib are invalidated while build script stays intact.
-        invalidate_plain_cargo_units(&fg, true, false);
-        assert!(bs.exists(), "build script stays intact even with --host-macros");
-        assert!(bs_dep.exists(), "renamed build script dep stays intact even with --host-macros");
-        assert!(!pm.exists(), "proc-macro invalidated with --host-macros");
-        assert!(!pm_dep.exists() && !pm_dep_dep.exists(), "proc-macro dep hash+dep invalidated with --host-macros");
 
         // 2. Classic layout (`.fingerprint/<pkg>-<hash>/` + `deps/`).
         let cl = dir.join("cl/debug");
@@ -7995,7 +8003,7 @@ mod tests {
             b"main.rs",
             &["app-cccccccccccccccc.d", "app-cccccccccccccccc"],
         );
-        invalidate_plain_cargo_units(&cl, false, false);
+        invalidate_plain_cargo_units(&cl);
         assert!(cl_pm.exists(), "classic proc-macro must stay intact");
         assert!(cl_check.exists(), "classic check-only .rmeta must stay intact");
         assert!(!cl_bin.exists() && !cl_bin_dep.exists(), "classic plain-cargo bin hash+dep must be invalidated");
@@ -8007,7 +8015,7 @@ mod tests {
     fn invalidate_plain_cargo_units_leaves_every_unit_forge_recorded_to_cargo() {
         // The units of a Forge build, each with the configuration id of its
         // scope: cargo compiles them again when that id changes. Nothing
-        // here is plain cargo's, even the proc-macro `--host-macros` asks for.
+        // here is plain cargo's.
         let dir = store::test_dir("invalidate-fingerprints-scopes");
         let profile = dir.join("debug");
         let add = |pkg: &str, hash: &str, stem: &str, scope: Option<ConfigScope>, files: &[(&str, &[u8])]| -> PathBuf {
@@ -8036,18 +8044,19 @@ mod tests {
             add("mylib", "5555555555555555", "lib-mylib", Some(ConfigScope::Target), &[("libmylib-5.rlib", b"rlib")]),
             add("app", "6666666666666666", "bin-app", Some(ConfigScope::Target), &[("app", b"bin")]),
         ];
-        for (include_host_macros, host_macros_only) in [(false, false), (true, false), (true, true)] {
-            invalidate_plain_cargo_units(&profile, include_host_macros, host_macros_only);
-            for unit in &units {
-                assert!(unit.exists(), "{} ({include_host_macros}, {host_macros_only})", unit.display());
-            }
+        invalidate_plain_cargo_units(&profile);
+        for unit in &units {
+            assert!(unit.exists(), "{}", unit.display());
         }
-        // The same proc-macro from plain cargo is `--host-macros`'s to
-        // compile again, and a plain bin is always Forge's.
+        // The same proc-macro from plain cargo is LLVM's, and stays: a Forge
+        // build takes it as it is, whether or not it compiles host code
+        // itself (`--host-macros`), so that `cargo check` (rust-analyzer)
+        // does not compile it again after every build. A plain bin is
+        // always Forge's to compile.
         let plain_pm = add("pm", "7777777777777777", "lib-pm", None, proc_macro);
         let plain_bin = add("app", "8888888888888888", "bin-app", None, &[("app", b"bin")]);
-        invalidate_plain_cargo_units(&profile, true, false);
-        assert!(!plain_pm.exists() && !plain_bin.exists());
+        invalidate_plain_cargo_units(&profile);
+        assert!(plain_pm.exists() && !plain_bin.exists());
         for unit in &units {
             assert!(unit.exists(), "{}", unit.display());
         }

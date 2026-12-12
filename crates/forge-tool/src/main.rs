@@ -3,7 +3,7 @@
 //! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
 //!
 //! ```text
-//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--host-macros]
+//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--no-host-macros]
 //!             [--no-llvm-fallback] [--power auto|eco|max]
 //! forge <any other cargo command>    # passed to cargo unchanged
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
@@ -121,9 +121,11 @@ fn usage_text() -> &'static str {
          \x20     --explain-misses  record what went into the key of each unit stored or reused, and end\n\
          \x20                  with why units were compiled instead of taken from the store (also\n\
          \x20                  FORGE_EXPLAIN_MISSES=1; off by default, and then free)\n\
-         \x20     --host-macros  compile proc-macros and host libraries with Forge too (macOS\n\
-         \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
-         \x20                  load goes back to LLVM)\n\
+         \x20     --no-host-macros  compile proc-macros and host libraries with LLVM (also\n\
+         \x20                  FORGE_HOST_MACROS=0). By default Forge compiles them too on macOS and\n\
+         \x20                  Linux glibc hosts, and one that rustc cannot load, or that crashes it,\n\
+         \x20                  goes back to LLVM by itself; --host-macros turns it on again (the last\n\
+         \x20                  flag wins, and a flag wins over FORGE_HOST_MACROS)\n\
          \x20     --no-llvm-fallback  fail instead of compiling target code with LLVM (also\n\
          \x20                  FORGE_NO_LLVM_FALLBACK=1; for CI and release gates)\n\
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves up to\n\

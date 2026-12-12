@@ -3,7 +3,7 @@
 # linux/arm64 container (FORGE_LINUX_ARCH=amd64: linux/amd64), build
 # librustc_codegen_forge.so and forge with the pinned nightly, run
 # `forge setup` and `forge doctor`, then build, run and test a crate with
-# the Forge backend (and its proc-macros with --host-macros). The
+# the Forge backend (its proc-macros too, as by default). The
 # container and its volumes are removed at the end, whatever happens.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)

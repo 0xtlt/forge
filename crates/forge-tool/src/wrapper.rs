@@ -5,8 +5,9 @@
 //!
 //! 1. picks the backend: Forge for target code (`-C panic=abort`, not a
 //!    proc-macro), LLVM for what runs inside the compiler or needs unwinding
-//!    (with `FORGE_HOST_MACROS`, Forge for proc-macros and the host
-//!    libraries too: see "Host code" below);
+//!    (on macOS and glibc Linux hosts, unless `--no-host-macros` or
+//!    `FORGE_HOST_MACROS=0`, Forge for proc-macros and the host libraries
+//!    too: see "Host code" below);
 //! 2. computes a key from everything that determines the output;
 //! 3. on a hit, clones the outputs from the store into `--out-dir` and
 //!    replays rustc's messages; on a miss, runs rustc and stores the result.
@@ -70,12 +71,14 @@
 //!   package's directory itself ([`Invocation::loads_manifest_reader`]): the
 //!   files it read are in no dep-info.
 //!
-//! ## Host code (`FORGE_HOST_MACROS`, opt-in)
+//! ## Host code (`__FORGE_HOST_MACROS`, on by default)
 //!
 //! A proc-macro is code rustc loads and runs while it compiles another
 //! crate, so a bad one does not fail where it was compiled. With the
-//! option, Forge compiles the proc-macros and the libraries of the host
-//! side ([`Invocation::host_code`]), and the wrapper keeps, next to each
+//! option (the front-end's default on macOS and glibc Linux hosts; off
+//! with `--no-host-macros` or `FORGE_HOST_MACROS=0`), Forge compiles the
+//! proc-macros and the libraries of the host side
+//! ([`Invocation::host_code`]), and the wrapper keeps, next to each
 //! such artifact, a record of the unit and of what it links
 //! ([`HostRecord`]). When rustc then fails on a crate that can load such a
 //! proc-macro, three failures make one a suspect ([`note_host_failure`]):
@@ -97,6 +100,11 @@
 //!
 //! A panic or an error of the proc-macro is its own behavior, and what
 //! rustc says of it goes to the user as it is.
+//!
+//! Target code the backend itself fails on is still compiled with LLVM
+//! within the same call ([`retries_inline`]), unless the failure is one a
+//! proc-macro of Forge's may have caused: that one takes the two builds
+//! above.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -260,8 +268,9 @@ pub struct Ctx {
     pub cross: bool,
     /// Host triple reported by `rustc -vV` (defaults to [`HOST_TARGET`]).
     pub host: String,
-    /// `FORGE_HOST_MACROS`: proc-macros and host libraries go through Forge
-    /// too (see the module doc).
+    /// `__FORGE_HOST_MACROS` (the front-end's default where it can, see
+    /// `front::host_macros`): proc-macros and host libraries go through
+    /// Forge too (see the module doc).
     pub host_macros: bool,
     /// Value for `-Zthreads`, if the front-end wants the parallel frontend.
     pub threads: Option<String>,
@@ -892,7 +901,7 @@ impl<'a> Invocation<'a> {
     /// Target code goes through Forge ([`Invocation::target_code`]);
     /// proc-macros (dylibs loaded by rustc) stay on LLVM, and so does the
     /// host code of a `panic = "abort"` build (build scripts, proc-macro
-    /// dependencies). With `FORGE_HOST_MACROS`, [`Invocation::host_code`]
+    /// dependencies). With `__FORGE_HOST_MACROS`, [`Invocation::host_code`]
     /// goes through Forge.
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
         ctx.backend.is_some()
@@ -4111,11 +4120,11 @@ impl HostRecord {
         dir.join(".forge-host").join(lib)
     }
 
-    /// What Forge wrote: the dylib rustc loads, or the library the
-    /// proc-macro links. Host code is compiled for this machine, and the
-    /// option is only for macOS hosts.
+    /// What Forge wrote: the shared library rustc loads (`.dylib` on
+    /// macOS, `.so` on Linux), or the library the proc-macro links. Host
+    /// code is compiled for this machine.
     fn artifact(&self) -> PathBuf {
-        self.dir.join(format!("{}.{}", self.lib, if self.proc_macro { "dylib" } else { "rlib" }))
+        self.dir.join(format!("{}.{}", self.lib, if self.proc_macro { std::env::consts::DLL_EXTENSION } else { "rlib" }))
     }
 
     /// The record's text: a head of tab-separated fields (the format's
@@ -4327,10 +4336,14 @@ fn unloadable_crates(stderr: &str) -> Vec<(String, String)> {
     found
 }
 
-/// The signals of a process that crashed (macOS numbers: the option is for
-/// macOS hosts): SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGKILL (what the kernel
-/// does to a process that runs code its signature does not cover), SIGBUS,
-/// SIGSEGV, SIGSYS. Not the signals somebody sends to stop a build.
+/// The signals of a process that crashed, with this host's numbers (SIGBUS
+/// and SIGSYS are 10 and 12 on macOS, 7 and 31 on Linux): SIGILL, SIGTRAP,
+/// SIGABRT, SIGFPE, SIGKILL (what the macOS kernel does to a process that
+/// runs code its signature does not cover), SIGBUS, SIGSEGV, SIGSYS. Not
+/// the signals somebody sends to stop a build.
+#[cfg(unix)]
+const CRASH_SIGNALS: [i32; 8] = [libc::SIGILL, libc::SIGTRAP, libc::SIGABRT, libc::SIGFPE, libc::SIGKILL, libc::SIGBUS, libc::SIGSEGV, libc::SIGSYS];
+#[cfg(not(unix))]
 const CRASH_SIGNALS: [i32; 8] = [4, 5, 6, 8, 9, 10, 11, 12];
 
 /// Did rustc die, or lose its mind, while it could still be running a
@@ -4514,10 +4527,26 @@ pub(crate) const LLVM_RETRY: &str = "llvm-retry";
 
 /// If the backend fails on a unit it compiles, LLVM compiles it within
 /// the same call ([`retry_with_llvm`]) rather than the front-end running
-/// cargo again. Not with `--no-llvm-fallback`, nor with `--host-macros`,
-/// whose failures the front-end sorts out over two builds.
+/// cargo again. Not with `--no-llvm-fallback`, nor for the host code that
+/// Forge compiles with the option on (its record must say who compiled
+/// it, and its failures the front-end sorts out over two builds); target
+/// code that may have failed because of a proc-macro of Forge's is left to
+/// those two builds too ([`host_may_be_to_blame`]).
 fn retries_inline(ctx: &Ctx, inv: &Invocation, uses_forge: bool) -> bool {
-    uses_forge && !refuses_llvm(ctx, inv) && !ctx.host_macros
+    uses_forge && !refuses_llvm(ctx, inv) && !(ctx.host_macros && inv.host_code(ctx))
+}
+
+/// rustc failed on a unit in a way a proc-macro of Forge's may have caused
+/// ([`note_host_failure`]): it could not load one, or crashed before macro
+/// expansion was over with one to load. LLVM generating the unit's code
+/// would load the same proc-macros, so no inline retry for that: the
+/// proc-macros go back to LLVM first.
+fn host_may_be_to_blame(ctx: &Ctx, inv: &Invocation, exit: Exit, stderr: &[u8], started: SystemTime) -> bool {
+    if !ctx.host_macros {
+        return false;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    (crashed_expanding(inv, exit, &text, started) || !unloadable_crates(&text).is_empty()) && !host_macros_in_reach(inv).is_empty()
 }
 
 /// A rustc command, as [`run_rustc`] ran it, to run again.
@@ -4556,6 +4585,7 @@ fn after_failure(
         // LLVM cannot link a unit whose libraries left their native code
         // to the link: the front-end runs cargo again with whole libraries.
         && !inv.llvm_link_needs_whole_libraries(true)
+        && !host_may_be_to_blame(ctx, inv, exit, stderr, started)
         && let Some(reason) = backend_failure_reason(exit.code, stderr)
     {
         // Before the retry, as without it: the next builds, and the other
@@ -8458,9 +8488,23 @@ mod tests {
         assert_eq!((code, calls.as_str()), (101, "0\n"));
         assert!(!c.marker(&strict).exists());
         assert_eq!(c.log(), "refused\tfoo\t0\t0\tforge failed to compile foo.abc-cgu.0: unsupported\n");
-        // Nor with `--host-macros`, whose failures take two builds to sort out.
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_macros_keep_the_inline_retry_for_target_code() {
+        let c = RetryCase::new("llvm-retry-host");
         let host = Ctx { host_macros: true, ..c.f.ctx.clone() };
-        assert!(!retries_inline(&host, &parse_invocation(&c.f.cmdline()).unwrap(), true));
+        // Target code the backend fails on: LLVM compiles it within the
+        // same call, as without the option.
+        let (code, calls) = c.compile(&host, &c.script(UNSUPPORTED, "meta"));
+        assert_eq!((code, calls.as_str()), (0, "0\n1\n"), "{}", c.log());
+        assert!(c.log().starts_with(&format!("{LLVM_RETRY}\tfoo\t")), "{}", c.log());
+        // Not host code: its record must say who compiled it, and its
+        // failures take two builds to sort out.
+        let mac = c.f.cmdline().replace("-C panic=abort ", "").replace("--crate-type lib", "--crate-type proc-macro");
+        let mac = parse_invocation(&mac).unwrap();
+        assert!(mac.host_code(&host) && retries_inline(&c.f.ctx, &mac, true) && !retries_inline(&host, &mac, true));
     }
 
     #[cfg(unix)]
@@ -9256,7 +9300,7 @@ mod tests {
     /// is there, and the unit is done.
     fn host_unit(f: &Fixture, inv: &Invocation<'_>) {
         fs::create_dir_all(inv.out_dir).unwrap();
-        let ext = if inv.crate_types.contains(&"proc-macro") { "dylib" } else { "rlib" };
+        let ext = if inv.crate_types.contains(&"proc-macro") { std::env::consts::DLL_EXTENSION } else { "rlib" };
         fs::write(inv.out_dir.join(format!("lib{}.{ext}", inv.output_stem())), inv.crate_name).unwrap();
         let marker = inv.uses_forge(&f.ctx).then(|| llvm_only_marker(&f.ctx, inv)).filter(|m| !m.exists());
         host_unit_done(&f.ctx, inv, marker.as_deref());
@@ -9337,8 +9381,9 @@ mod tests {
         // A crate that names one, and can find the other through a
         // dependency (`-L dependency=`).
         let user = format!(
-            "{} --extern uno={t}/release/build/one/out/libone-1.dylib -L dependency={t}/release/build/two/out",
-            f.cmdline().replace("--crate-name foo", "--crate-name user")
+            "{} --extern uno={t}/release/build/one/out/libone-1.{} -L dependency={t}/release/build/two/out",
+            f.cmdline().replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
         );
         let user = parse_invocation(&user).unwrap();
         fs::create_dir_all(user.out_dir).unwrap();
@@ -9364,6 +9409,15 @@ mod tests {
         assert!(!crash_to_confirm(&f.ctx, &user, FAILED, b"", before));
         assert!(!crash_to_confirm(&f.ctx, &shared, KILLED, b"", before));
         assert!(!crash_to_confirm(&Ctx { host_macros: false, ..f.ctx.clone() }, &user, KILLED, b"", before));
+        // Such failures are not the backend's to retry inline with LLVM:
+        // the same proc-macros would be loaded again.
+        let off = Ctx { host_macros: false, ..f.ctx.clone() };
+        let unloadable = b"error[E0463]: can't find crate for `uno`\n";
+        assert!(host_may_be_to_blame(&f.ctx, &user, KILLED, b"", before) && host_may_be_to_blame(&f.ctx, &user, FAILED, unloadable, before));
+        assert!(!host_may_be_to_blame(&off, &user, KILLED, b"", before) && !host_may_be_to_blame(&f.ctx, &shared, KILLED, b"", before));
+        let expanded = b"{\"$message_type\":\"artifact\",\"artifact\":\"user.d\",\"emit\":\"dep-info\"}\n";
+        assert!(!host_may_be_to_blame(&f.ctx, &user, KILLED, expanded, before), "a crash after macro expansion is the backend's");
+        assert!(!host_may_be_to_blame(&f.ctx, &user, FAILED, b"forge failed to compile user.cgu.0: unsupported\n", before));
 
         // rustc names the proc-macro it cannot load, by the name the crate
         // gives it: that one goes back, with the libraries it links.
@@ -9446,12 +9500,26 @@ mod tests {
         let four = host_cmdline(&f, "four", "proc-macro", &[]);
         let four = parse_invocation(&four).unwrap();
         host_unit(&f, &four);
-        let dylib = four.out_dir.join("libfour-1.dylib");
+        let dylib = four.out_dir.join(format!("libfour-1.{}", std::env::consts::DLL_EXTENSION));
         assert!(HostRecord::of_artifact(&dylib).is_some());
         fs::write(&dylib, "compiled by LLVM since").unwrap();
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
+    }
+
+    /// The crash signals are this host's: SIGBUS and SIGSYS are not the
+    /// same numbers on macOS and Linux, and SIGUSR1 / SIGUSR2 are no crash.
+    #[cfg(unix)]
+    #[test]
+    fn crash_signals_are_the_host_s() {
+        let crashed = |signal| crashed_expanding(&parse_invocation(&Fixture::new("crash-signals").cmdline()).unwrap(), Exit { code: None, signal: Some(signal) }, "", SystemTime::now());
+        for signal in [libc::SIGILL, libc::SIGTRAP, libc::SIGABRT, libc::SIGFPE, libc::SIGKILL, libc::SIGBUS, libc::SIGSEGV, libc::SIGSYS] {
+            assert!(crashed(signal), "{signal}");
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2, libc::SIGPIPE] {
+            assert!(!crashed(signal), "{signal}");
+        }
     }
 
     /// A host record reads back with the stamp of every platform: Unix's
@@ -9502,7 +9570,7 @@ mod tests {
         let cmdline = host_cmdline(&f, "five", "proc-macro", &[]);
         let inv = parse_invocation(&cmdline).unwrap();
         host_unit(&f, &inv);
-        let artifact = inv.out_dir.join(format!("lib{}.dylib", inv.output_stem()));
+        let artifact = inv.out_dir.join(format!("lib{}.{}", inv.output_stem(), std::env::consts::DLL_EXTENSION));
         assert!(HostRecord::of_artifact(&artifact).is_some());
         let before = fs::metadata(&artifact).unwrap();
         let mut bytes = fs::read(&artifact).unwrap();
@@ -9531,7 +9599,11 @@ mod tests {
         let mac = host_cmdline(&f, "mac", "proc-macro", &[]);
         let mac = parse_invocation(&mac).unwrap();
         host_unit(&f, &mac);
-        let user = format!("{} --extern mac={t}/release/build/mac/out/libmac-1.dylib", f.cmdline().replace("--crate-name foo", "--crate-name user"));
+        let user = format!(
+            "{} --extern mac={t}/release/build/mac/out/libmac-1.{}",
+            f.cmdline().replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
+        );
         let user = parse_invocation(&user).unwrap();
         fs::create_dir_all(user.out_dir).unwrap();
         let target = f.cmdline();
