@@ -1964,6 +1964,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if ty.is_float() {
+            if let Some((max, x, y)) = select_min_max(f, cond, a, b) {
+                self.lower_select_min_max(inst, ty, rd, max, x, y);
+                return Ok(());
+            }
             let rn = self.reg(a);
             let rm = self.reg(b);
             let cc = self.lower_cond(cond, inst);
@@ -1986,6 +1990,43 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// `rd = x min y` (`max`: `x max y`) with SSE semantics, from a select
+    /// [`select_min_max`] recognized: `x < y ? x : y` (`x > y ? x : y`).
+    /// The operands swap only when that cannot change the result: neither
+    /// is a NaN, and one is not a zero.
+    fn lower_select_min_max(&mut self, inst: Inst, ty: Type, rd: Reg, max: bool, x: Value, y: Value) {
+        let f = self.f;
+        let o = match (ty == Type::F32, max) {
+            (true, false) => sse::MINSS,
+            (true, true) => sse::MAXSS,
+            (false, false) => sse::MINSD,
+            (false, true) => sse::MAXSD,
+        };
+        let nonzero = |p: u8| p & (F_NOT_POS_ZERO | F_NOT_NEG_ZERO) == F_NOT_POS_ZERO | F_NOT_NEG_ZERO;
+        let (px, py) = (self.fprop(x), self.fprop(y));
+        let comm = px & py & F_NON_NAN != 0 && (nonzero(px) || nonzero(py));
+        let pairs: &[(Value, Value)] = if comm { &[(x, y), (y, x)] } else { &[(x, y)] };
+        for &(reg_v, mem_v) in pairs {
+            if let Some((bits, size)) = self.fconst_bits(mem_v).filter(|&(bits, _)| bits != 0) {
+                self.consume(mem_v);
+                let rn = self.reg(reg_v);
+                self.emit(MInst::VAluPool { op: o, rd, rn, bits, size });
+                return;
+            }
+        }
+        for &(reg_v, mem_v) in pairs {
+            if self.fusable(mem_v, inst).is_some_and(|d| matches!(f.inst(d), InstData::Load { ty: lty, .. } if *lty == ty)) {
+                let rn = self.reg(reg_v);
+                let mem = self.mem_operand(mem_v, inst, ty).unwrap();
+                self.emit(MInst::VAluMem { op: o, rd, rn, mem });
+                return;
+            }
+        }
+        let rn = self.reg(x);
+        let rm = self.reg(y);
+        self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
     }
 
     // ------------------------------------------------------------- calls

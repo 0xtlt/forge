@@ -592,3 +592,193 @@ fn main() {
     assert!(calls.is_empty(), "calls to the fallback body at -O0: {calls:#?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `f32::clamp` / `f64::clamp`, the hand-written selects they become
+/// (`if x < y { x } else { y }` and the like), and the oscillator loop of
+/// #1248 give LLVM's bits at every level, natively and, on an Apple silicon
+/// Mac, as x86-64 under Rosetta 2 (where they are `minss`/`maxss`): NaNs of
+/// either sign with their payloads (a signaling one included) come back
+/// unchanged, `(-0.0).clamp(0.0, 1.0)` is `-0.0`, and bounds out of order or
+/// NaN panic with the same message.
+#[test]
+fn float_clamp_and_min_max_selects_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("float-clamp");
+    let src = dir.join("float_clamp.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+#[inline(never)]
+fn clamp32(x: f32, lo: f32, hi: f32) -> f32 {
+    x.clamp(lo, hi)
+}
+#[inline(never)]
+fn clamp64(x: f64, lo: f64, hi: f64) -> f64 {
+    x.clamp(lo, hi)
+}
+#[inline(never)]
+fn cutoff(x: f32) -> f32 {
+    x.clamp(20.0, 48_000.0 * 0.45)
+}
+#[inline(never)]
+fn unit(x: f64) -> f64 {
+    x.clamp(0.0, 1.0)
+}
+#[inline(never)]
+fn zeros(x: f32) -> f32 {
+    x.clamp(-0.0, 0.0)
+}
+#[inline(never)] fn lt_xy32(x: f32, y: f32) -> f32 { if x < y { x } else { y } }
+#[inline(never)] fn lt_yx32(x: f32, y: f32) -> f32 { if x < y { y } else { x } }
+#[inline(never)] fn gt_xy32(x: f32, y: f32) -> f32 { if x > y { x } else { y } }
+#[inline(never)] fn gt_yx32(x: f32, y: f32) -> f32 { if x > y { y } else { x } }
+#[inline(never)] fn le_xy32(x: f32, y: f32) -> f32 { if x <= y { x } else { y } }
+#[inline(never)] fn ge_yx32(x: f32, y: f32) -> f32 { if x >= y { y } else { x } }
+#[inline(never)] fn lt_xy64(x: f64, y: f64) -> f64 { if x < y { x } else { y } }
+#[inline(never)] fn lt_yx64(x: f64, y: f64) -> f64 { if x < y { y } else { x } }
+#[inline(never)] fn gt_xy64(x: f64, y: f64) -> f64 { if x > y { x } else { y } }
+#[inline(never)] fn gt_yx64(x: f64, y: f64) -> f64 { if x > y { y } else { x } }
+#[inline(never)] fn le_xy64(x: f64, y: f64) -> f64 { if x <= y { x } else { y } }
+#[inline(never)] fn ge_yx64(x: f64, y: f64) -> f64 { if x >= y { y } else { x } }
+
+const SR: f32 = 48_000.0;
+
+pub struct Voice { phase: [f32; 2], ic1: [f32; 2], ic2: [f32; 2], env: f32 }
+
+fn blep(t: f32, dt: f32) -> f32 {
+    if t < dt { let t = t / dt; t + t - t * t - 1.0 }
+    else if t > 1.0 - dt { let t = (t - 1.0) / dt; t * t + t + t + 1.0 }
+    else { 0.0 }
+}
+
+#[inline(never)]
+pub fn voice(v: &mut Voice, freqs: [f32; 2], cutoff: f32, k: f32, out: &mut [f32]) {
+    for o in out.iter_mut() {
+        v.env -= v.env * 1e-4;
+        let env = v.env;
+        let mut s = [0.0f32; 2];
+        for ((p, f), (x, (ic1, ic2))) in
+            v.phase.iter_mut().zip(freqs).zip(s.iter_mut().zip(v.ic1.iter_mut().zip(v.ic2.iter_mut())))
+        {
+            let dt = f / SR;
+            let saw = 2.0 * *p - 1.0 - blep(*p, dt);
+            *p = (*p + dt).fract();
+            let fc = (cutoff * (1.0 + env * 4.0)).clamp(20.0, SR * 0.45);
+            let g = (std::f32::consts::PI * fc / SR).tan();
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            let (a2, a3) = (g * a1, g * g * a1);
+            let v3 = saw - *ic2;
+            let v1 = a1 * *ic1 + a2 * v3;
+            let v2 = *ic2 + a2 * *ic1 + a3 * v3;
+            *ic1 = 2.0 * v1 - *ic1;
+            *ic2 = 2.0 * v2 - *ic2;
+            *x = v2;
+        }
+        *o += s[0] * 0.7 + s[1] * 0.3;
+    }
+}
+
+fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    match std::panic::catch_unwind(f) {
+        Ok(()) => "no panic".into(),
+        Err(e) => e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default(),
+    }
+}
+
+fn main() {
+    let g32: Vec<f32> = [0.0f32, -0.0, 1.0, -1.0, 0.5, 20.0, 19.999998, 21600.0, 21600.002, 3.4e38, -2.5, 1e-45, -1e-45,
+        f32::MIN_POSITIVE, f32::INFINITY, f32::NEG_INFINITY]
+        .into_iter()
+        .chain([0x7fc0_0000u32, 0xffc0_0000, 0x7fc0_1234, 0x7f80_0001, 0xff80_0042].map(f32::from_bits))
+        .collect();
+    let g64: Vec<f64> = [0.0f64, -0.0, 1.0, -1.0, 0.5, 20.0, 1e300, -2.5, 5e-324, -5e-324, f64::MIN_POSITIVE,
+        f64::INFINITY, f64::NEG_INFINITY]
+        .into_iter()
+        .chain([0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0000, 0x7ff8_0000_0000_1234, 0x7ff0_0000_0000_0001].map(f64::from_bits))
+        .collect();
+    let b32 = [(20.0f32, 21600.0f32), (0.0, 1.0), (-0.0, 0.0), (0.0, -0.0), (-0.0, -0.0), (1.0, 1.0),
+        (f32::NEG_INFINITY, f32::INFINITY), (-1.0, 0.0)];
+    let b64 = [(20.0f64, 21600.0f64), (0.0, 1.0), (-0.0, 0.0), (0.0, -0.0), (1.0, 1.0), (f64::NEG_INFINITY, f64::INFINITY)];
+    for &x in &g32 {
+        let mut line = format!("{:08x}:", x.to_bits());
+        for &(lo, hi) in &b32 {
+            line += &format!(" {:08x}", clamp32(black_box(x), black_box(lo), black_box(hi)).to_bits());
+        }
+        line += &format!(" | {:08x} {:08x}", cutoff(black_box(x)).to_bits(), zeros(black_box(x)).to_bits());
+        for &y in &g32 {
+            let (x, y) = (black_box(x), black_box(y));
+            line += &format!(" {:x},{:x},{:x},{:x},{:x},{:x}", lt_xy32(x, y).to_bits(), lt_yx32(x, y).to_bits(),
+                gt_xy32(x, y).to_bits(), gt_yx32(x, y).to_bits(), le_xy32(x, y).to_bits(), ge_yx32(x, y).to_bits());
+        }
+        println!("{line}");
+    }
+    for &x in &g64 {
+        let mut line = format!("{:016x}:", x.to_bits());
+        for &(lo, hi) in &b64 {
+            line += &format!(" {:016x}", clamp64(black_box(x), black_box(lo), black_box(hi)).to_bits());
+        }
+        line += &format!(" | {:016x}", unit(black_box(x)).to_bits());
+        for &y in &g64 {
+            let (x, y) = (black_box(x), black_box(y));
+            line += &format!(" {:x},{:x},{:x},{:x},{:x},{:x}", lt_xy64(x, y).to_bits(), lt_yx64(x, y).to_bits(),
+                gt_xy64(x, y).to_bits(), gt_yx64(x, y).to_bits(), le_xy64(x, y).to_bits(), ge_yx64(x, y).to_bits());
+        }
+        println!("{line}");
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    for (lo, hi) in [(1.0f32, 0.0f32), (f32::NAN, 1.0), (0.0, f32::NAN), (0.0, -1.0)] {
+        println!("clamp32({lo}, {hi}): {}", panics(move || { black_box(clamp32(black_box(0.5), black_box(lo), black_box(hi))); }));
+    }
+    for (lo, hi) in [(1.0f64, 0.0f64), (f64::NAN, 1.0), (0.0, f64::NAN)] {
+        println!("clamp64({lo}, {hi}): {}", panics(move || { black_box(clamp64(black_box(0.5), black_box(lo), black_box(hi))); }));
+    }
+    let mut v = Voice { phase: [0.1, 0.7], ic1: [0.0; 2], ic2: [0.0; 2], env: 1.0 };
+    let mut out = vec![0.0f32; 512];
+    for _ in 0..4 {
+        voice(black_box(&mut v), black_box([220.0, 330.5]), black_box(1200.0), black_box(0.5), black_box(&mut out));
+    }
+    let sum: u64 = out.iter().map(|x| u64::from(x.to_bits())).fold(0, |a, b| a.wrapping_mul(31).wrapping_add(b));
+    println!("voice: {sum:x} {:x} {:x}", v.ic1[0].to_bits(), v.ic2[1].to_bits());
+}
+"#,
+    )
+    .unwrap();
+    let host = rustc().arg("-vV").output().unwrap();
+    let host = String::from_utf8_lossy(&host.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned)).unwrap();
+    let mut targets = vec![host];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        targets.push("x86_64-apple-darwin".into());
+    }
+    for target in &targets {
+        for opt in ["0", "1", "2", "3"] {
+            let run = |forge: bool| {
+                let exe = dir.join(format!("{}-{target}-{opt}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+                let mut cmd = rustc();
+                if forge {
+                    cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+                }
+                let out = cmd
+                    .args(["--edition=2021", &format!("-Copt-level={opt}"), "--target", target])
+                    .arg(&src)
+                    .arg("-o")
+                    .arg(&exe)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "forge: {forge}, {target} -O{opt}:\n{}", String::from_utf8_lossy(&out.stderr));
+                let out = Command::new(&exe).output().unwrap();
+                assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let (llvm, forge) = (run(false), run(true));
+            assert!(llvm.contains("min > max, or either was NaN"), "{target} -O{opt}: {llvm}");
+            assert!(llvm.contains("voice: "), "{target} -O{opt}: {llvm}");
+            for (l, f) in llvm.lines().zip(forge.lines()) {
+                assert_eq!(f, l, "{target} -O{opt}");
+            }
+            assert_eq!(forge.lines().count(), llvm.lines().count(), "{target} -O{opt}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

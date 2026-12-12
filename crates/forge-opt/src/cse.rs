@@ -2367,6 +2367,13 @@ struct Reaching<'a> {
     ty: Type,
     /// Joins gone through (`None`: being looked at).
     joins: SmallVec<[(Block, Loc, Option<Reached>); 8]>,
+    /// What the end of a block was found to hold, when that assumed nothing
+    /// of a join still being looked at: the arms of a diamond reach the
+    /// blocks above its branch once each, and so do the two edges of a
+    /// `brif c, J(a), J(b)` (an `if`/`else` that only picks a value).
+    /// Without it, each diamond on the way doubled the blocks walked.
+    ends: SmallVec<[(Block, Loc, Reached); 8]>,
+    /// Blocks scanned (a block found in `ends` again is not).
     blocks: usize,
     shared: &'a mut JoinCx,
 }
@@ -2396,6 +2403,17 @@ impl Reaching<'_> {
     }
 
     fn block_end(&mut self, b: Block, l: Loc, depth: u32) -> Option<Reached> {
+        if let Some(&(.., r)) = self.ends.iter().find(|e| e.0 == b && e.1 == l) {
+            return Some(r);
+        }
+        let r = self.block_end_scan(b, l, depth)?;
+        if r.1 == CLOSED {
+            self.ends.push((b, l, r));
+        }
+        Some(r)
+    }
+
+    fn block_end_scan(&mut self, b: Block, l: Loc, depth: u32) -> Option<Reached> {
         self.blocks += 1;
         if self.blocks > MAX_REACH_BLOCKS || depth > MAX_REACH_DEPTH {
             return None;
@@ -2662,7 +2680,7 @@ fn join_loads(
     let can_add = edges.iter().all(|&(_, t, _)| matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }));
     let mut added = 0;
     for (l, ty) in wanted {
-        let mut search = Reaching { f, cx, alias, cfg, dt, npreds, start: b, want: l, ty, joins: SmallVec::new(), blocks: 0, shared };
+        let mut search = Reaching { f, cx, alias, cfg, dt, npreds, start: b, want: l, ty, joins: SmallVec::new(), ends: SmallVec::new(), blocks: 0, shared };
         let mut vals: SmallVec<[Reach; 6]> = SmallVec::with_capacity(edges.len());
         let mut all_ok = true;
         for &(p, t, e) in &edges {
@@ -4534,6 +4552,125 @@ block5:
             );
             assert_eq!(loads_after_cse(&body, &JOIN_CASES), loads, "{latch}");
         }
+    }
+
+    /// A loop over an iterator kept in a stack slot (`zip` before SROA):
+    /// the header loads the end, which only the preheader stores. The way
+    /// back from the latch crosses a three-way `if`/`else` chain whose arms
+    /// all go up through the same blocks, then `selects` branches that only
+    /// pick a value (`brif c, J(a), J(b)`, a clamp before if-conversion).
+    /// Every path reaches the blocks above them; the end is still known
+    /// (the unroller then counts the trips, #1248). A store to the end in
+    /// one arm keeps the load.
+    #[test]
+    fn join_load_reaches_through_diamonds_that_share_their_blocks() {
+        for selects in 0..4 {
+            for (arm, loads) in [("", 0), ("store j, s+8", 1)] {
+                let mut sel = String::new();
+                for k in 0..selects {
+                    let n = 20 + k;
+                    sel += &format!(
+                        "  c{k} = icmp ult x, w{k}\n  brif c{k}, block{n}(x), block{n}(w{k})\nblock{n}(w{}: i64):\n",
+                        k + 1
+                    );
+                }
+                let body = format!(
+                    r#"
+func @f(i64, i64, i64, i64) -> i64 local {{
+  ss0 = slot 16 align 8
+block0(p: i64, q: i64, c: i64, x: i64):
+  s = stack_addr ss0
+  zero = iconst.i64 0
+  three = iconst.i64 3
+  store zero, s
+  store three, s+8
+  jump block1(zero)
+block1(acc: i64):
+  i = load.i64 s
+  e = load.i64 s+8
+  m = icmp ult i, e
+  brif m, block2, block13
+block2:
+  one = iconst.i64 1
+  j = iadd i, one
+  store j, s
+  jump block3
+block3:
+  a3 = iadd acc, j
+  jump block4
+block4:
+  a4 = imul a3, three
+  jump block5
+block5:
+  a5 = bxor a4, x
+  jump block6
+block6:
+  a6 = iadd a5, c
+  t6 = icmp ult a6, x
+  brif t6, block7, block8
+block7:
+  {arm}
+  jump block11(a6)
+block8:
+  t8 = icmp ult c, a6
+  brif t8, block9, block10
+block9:
+  jump block11(c)
+block10:
+  jump block11(zero)
+block11(w0: i64):
+{sel}  t = iadd acc, w{selects}
+  jump block1(t)
+block13:
+  return acc
+}}
+"#
+                );
+                assert_eq!(loads_after_cse(&body, &JOIN_CASES), loads, "{selects} selects, arm `{arm}`");
+            }
+        }
+    }
+
+    /// A block reached inside an open loop header must not be cached for
+    /// another join: caching an open result would drop the loop-entry value
+    /// (`c`) and forward the side-arm value (`x`) across `block6`.
+    #[test]
+    fn join_load_cache_does_not_leak_open_loop_header_result() {
+        let body = r#"
+func @f(i64, i64, i64, i64) -> i64 local {
+block0(p: i64, q: i64, c: i64, x: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  store three, p+48
+  store c, p+16
+  is_zero = icmp eq c, zero
+  brif is_zero, block5, block1
+block1:
+  is_one = icmp eq c, one
+  brif is_one, block3, block2
+block2:
+  f0 = load.i64 p+48
+  fuel = isub f0, one
+  store fuel, p+48
+  more = icmp sgt fuel, zero
+  brif more, block1, block4
+block3:
+  jump block6
+block5:
+  store x, p+16
+  jump block4
+block4:
+  jump block6
+block6:
+  e = load.i64 p+16
+  return e
+}
+"#;
+        // `c` and `x` reach `block6` on different arms, so `e` stays a load
+        // (alongside the loop counter load in `block2`) and interpreter output
+        // matches before and after CSE across all `JOIN_CASES`.
+        assert_eq!(loads_after_cse(body, &JOIN_CASES), 2);
     }
 
     #[test]
