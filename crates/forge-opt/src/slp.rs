@@ -1348,8 +1348,11 @@ fn slp_stores(f: &mut Function) -> bool {
             o0.is_some() && s[1..].iter().all(|&i| op(i) == o0)
         });
         if !seeds.is_empty() {
-            let insts = f.block_insts(b);
-            seeds.retain(|s| !passed_to_call(f, insts, s));
+            let handed = handed_to_calls(f, b);
+            if !handed.is_empty() {
+                let pos: FxHashMap<Inst, usize> = f.block_insts(b).iter().enumerate().map(|(k, &i)| (i, k)).collect();
+                seeds.retain(|s| !passed_to_call(f, &handed, &pos, s));
+            }
         }
         if seeds.is_empty() {
             continue;
@@ -1405,13 +1408,26 @@ fn slp_stores(f: &mut Function) -> bool {
 /// built for `Hasher::write` (`v0 = k0 ^ c0`, `v2 = k0 ^ c2`, ...: one
 /// splat and one `xor` per pair of words) paid that wait on the four words
 /// the callee starts with, for every hashed key.
-fn passed_to_call(f: &Function, insts: &[Inst], seed: &[Inst]) -> bool {
+fn passed_to_call(f: &Function, handed: &FxHashMap<Base, usize>, pos: &FxHashMap<Inst, usize>, seed: &[Inst]) -> bool {
     let InstData::Store { addr, offset, .. } = *f.inst(seed[0]) else { unreachable!() };
     let base = decompose(f, addr, i64::from(offset)).0;
-    let Some(last) = insts.iter().rposition(|i| seed.contains(i)) else { return false };
-    insts[last + 1..].iter().any(|&i| {
-        f.inst(i).is_call() && f.inst_args(i).iter().any(|&a| f.value_type(a).is_int() && decompose(f, a, 0).0 == base)
-    })
+    let Some(&call) = handed.get(&base) else { return false };
+    seed.iter().all(|&i| pos[&i] < call)
+}
+
+/// For each object handed to a call in `b`, the position of the last such call.
+fn handed_to_calls(f: &Function, b: Block) -> FxHashMap<Base, usize> {
+    let mut out = FxHashMap::default();
+    for (k, &i) in f.block_insts(b).iter().enumerate() {
+        if f.inst(i).is_call() {
+            for a in f.inst_args(i) {
+                if f.value_type(a).is_int() {
+                    out.insert(decompose(f, a, 0).0, k);
+                }
+            }
+        }
+    }
+    out
 }
 
 // -------------------------------------------------- division / root seeds
