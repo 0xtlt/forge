@@ -368,6 +368,18 @@ pub fn compile_module_hooked(
             Some(layout)
         }
     };
+    // The backend sees individual bodies, not the module's inline policy.
+    // Preserve stricter per-crate settings imported by LTO.
+    let size = match opts.inline_policy {
+        InlinePolicy::Size => ir::OptSize::Size,
+        InlinePolicy::MinSize => ir::OptSize::MinSize,
+        _ => ir::OptSize::None,
+    };
+    if size != ir::OptSize::None {
+        for f in module.bodies.iter_mut().flatten() {
+            f.opt_size = f.opt_size.max(size);
+        }
+    }
     lap("prepare");
     let started = phase_start();
     let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref())?;

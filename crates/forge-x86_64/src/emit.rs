@@ -99,6 +99,7 @@ enum FixKind {
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
+    short_tables: bool,
     seh_record: Vec<u8>,
     /// End byte offset of the prologue described by `cfi_rows`.
     prologue_end: u32,
@@ -388,6 +389,7 @@ struct Emitter<'a> {
     lines: &'a mut Vec<(u32, u64)>,
     remat_def: &'a [u32],
     table_values: &'a [u64],
+    short_tables: bool,
     /// The words of each `MInst::VConst512`.
     consts512: &'a [[u64; 8]],
     /// The words of each `MInst::VexAluPool256` literal.
@@ -598,7 +600,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         compact_unwind(&frame, prologue_off)
     };
     // Also at least the alignment of every `asm!` block (`place_aligned_asm`).
-    let mut align = loop_align.max(16);
+    // Size builds need only the alignment of the data and inline assembly
+    // in the function. The object writer also honors explicit function alignment.
+    let mut align = loop_align.max(if lc.opt_size { 4 } else { 16 });
     if !ec.pool.is_empty() {
         align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0xCC));
         for &(at, idx) in ec.pool_fix.iter() {
@@ -606,12 +610,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
-    } else if ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
+    } else if !lc.opt_size && ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
         // Align small functions to the next power of two of their size (4
         // to 64 bytes) so they never straddle a 16B/32B fetch block or a
         // 64B cache and op-cache line: a hot small function (a recursive
         // one, a callee in a loop) then fetches from one line.
         align = (ec.code.len() as u32).next_power_of_two().clamp(4, 64).max(loop_align);
+    }
+    if !ec.value_tables.fixups.is_empty() {
+        align = align.max(ValueTables::ALIGN as u32);
     }
     ec.value_tables.append(&mut ec.code);
     if !ec.jt_tables.is_empty() {
@@ -625,8 +632,14 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             for k in start..start + len {
                 let dst = ec.forward[lc.jt_targets[k as usize] as usize];
                 let target = ec.label_off[dst as usize];
-                let rel = (target as i64 - base as i64) as i32;
-                ec.code.extend_from_slice(&rel.to_le_bytes());
+                let rel = target as i64 - base as i64;
+                if ec.short_tables {
+                    let off = i16::try_from(rel)
+                        .map_err(|_| CodegenError::Invalid("jump table entry out of reach".into()))?;
+                    ec.code.extend_from_slice(&off.to_le_bytes());
+                } else {
+                    ec.code.extend_from_slice(&(rel as i32).to_le_bytes());
+                }
             }
         }
     }
@@ -800,7 +813,27 @@ fn emit_relaxed(
     darwin: bool,
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<(u32, EmittedCallSites, u32)> {
-    let (num_insts, mut call_sites, num_branches) = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+    // Try half-width jump tables. Before relaxation the entire function is
+    // an upper bound on every table displacement, except for up to 31 bytes
+    // of padding per loop header. Inline asm already reserved its padding.
+    // Re-emit only oversized dispatchers, before any fixups are applied.
+    ec.short_tables = !lc.jt_targets.is_empty();
+    let mut emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+    if ec.short_tables {
+        let headers = ec.loop_header_of.iter().filter(|&&l| l != NONE).count();
+        // Tables are emitted after the code and value tables; every target
+        // is in the code before them.
+        let bound = ec.code.len()
+            + ec.value_tables.bytes.len()
+            + ValueTables::ALIGN
+            + 2 * lc.jt_targets.len()
+            + 31 * headers;
+        if bound > i16::MAX as usize {
+            ec.short_tables = false;
+            emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+        }
+    }
+    let (num_insts, mut call_sites, num_branches) = emitted;
     thread_jumps(ec);
     if !relax_env().0 {
         relax(ec, &mut call_sites);
@@ -900,6 +933,7 @@ fn emit_once(
         lines: &mut ec.lines,
         remat_def: &ec.remat_def,
         table_values: &lc.table_values,
+        short_tables: ec.short_tables,
         consts512: &lc.consts512,
         consts256: &lc.consts256,
         value_tables: &mut ec.value_tables,
@@ -1397,7 +1431,7 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
 /// alignment actually applied (0, 16, or 32) so the function alignment
 /// preserves those offsets at runtime.
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
-    if lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
+    if lc.opt_size || lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
         return 0;
     }
     let pgo_hot_loop = |loop_id: u32| -> bool {
@@ -7077,8 +7111,9 @@ impl Emitter<'_> {
                 let (i, t) = (h(idx), h(tmp));
                 // lea r11, [rip + table] (patched when table is emitted after code)
                 let at = enc::rm(self.code, 0, true, 0x8D, R11H, Mem::rip(), false);
-                // movsxd tmp, dword [r11 + idx*4]; add tmp, r11; jmp tmp
-                enc::rm(self.code, 0, true, 0x63, t, Mem { base: R11H, index: i, shift: 2, disp: 0 }, false);
+                // Sign-extend into tmp, keeping a live index intact.
+                let (opcode, shift) = if self.short_tables { (0x0fbf, 1) } else { (0x63, 2) };
+                enc::rm(self.code, 0, true, opcode, t, Mem { base: R11H, index: i, shift, disp: 0 }, false);
                 self.grp1_rr(0, Sz::Q, t, R11H);
                 enc::rr(self.code, 0, false, 0xFF, 4, t, 0);
                 self.jt_tables.push((at as u32, start, len));
@@ -7692,6 +7727,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         lines: &mut lines,
         remat_def: &[],
         table_values: &[],
+        short_tables: false,
         consts512: &[],
         consts256: &[],
         value_tables: &mut ValueTables::default(),

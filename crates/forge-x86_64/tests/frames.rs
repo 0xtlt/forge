@@ -21,6 +21,18 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
 }
 
+#[test]
+fn size_policy_skips_optional_function_and_loop_padding() {
+    let ir = leaf_loop(4, None);
+    let speed = compile(&ir, LINUX);
+    for policy in ["s", "z"] {
+        let sized = compile(&ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n")), LINUX);
+        assert_eq!(sized.align, 4);
+        assert!(sized.code.len() <= speed.code.len());
+    }
+    assert!(speed.align >= 16);
+}
+
 /// `n` values live around a loop that calls nothing, besides the counter
 /// and the bound, then three ways out: a tail call and two returns. With a
 /// `slot` of that many bytes, stored to on entry and read on the way out.
