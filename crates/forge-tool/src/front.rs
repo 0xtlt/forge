@@ -2939,7 +2939,10 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     if kind == Kind::Plain {
         // Nothing to accelerate: this is exactly `cargo <args>`.
         // (With every argument as given: `--llvm` may mean something to a
-        // third-party subcommand.)
+        // third-party subcommand. Cargo's own commands reject the flags
+        // `forge` reads, and they compile nothing.)
+        let builtin = parsed.subcommand.as_deref().is_some_and(|sub| PLAIN_BUILTINS.contains(&sub));
+        let args = if builtin { without_forge_flags(args) } else { args.to_vec() };
         let cargo_bin = pass_through_cargo();
         if !parsed.quiet && non_proxy_cargo(&cargo_bin) {
             let dir = invocation_dir(&parsed);
@@ -2956,7 +2959,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         if let Some(log) = timings_log {
             cmd.env(crate::timings::ENV, log);
         }
-        return finish(cmd.args(args).status());
+        return finish(cmd.args(&args).status());
     }
     if parsed.subcommand.as_deref() == Some("install") {
         // `install --path`: the project's release build, and a copy.
@@ -2974,6 +2977,29 @@ const PLAIN_BUILTINS: &[&str] = &[
     "login", "logout", "metadata", "new", "owner", "pkgid", "read-manifest", "remove", "report", "search", "tree",
     "uninstall", "update", "vendor", "verify-project", "version", "yank",
 ];
+
+/// `args` without the flags `parse_cargo_args` takes for `forge` (`--llvm`,
+/// `--power eco`, ...), up to a `--`.
+fn without_forge_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        match a {
+            "--" => {
+                out.extend(args[i - 1..].iter().cloned());
+                break;
+            }
+            "--llvm" | "--unwind" | "--no-store" | "--host-macros" | "--no-host-macros" | "--no-llvm-fallback"
+            | "--explain-misses" => {}
+            "--power" => i += 1,
+            _ if a.starts_with("--power=") => {}
+            _ => out.push(a.to_string()),
+        }
+    }
+    out
+}
 
 /// Prefix of raw `forge` arguments up to the subcommand token, without
 /// consuming Forge flags or touching anything after the subcommand.
