@@ -5421,21 +5421,24 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         // changes (see `compilation_config`).
         cmd.env("__FORGE_RELOCATE", "1");
     }
+    let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
+    let mut cached_ws_root: Option<Option<PathBuf>> = None;
+    let mut resolve_ws_root = || cached_ws_root.get_or_insert_with(|| workspace_root(&start)).clone();
     let mut seeded_markers = Vec::new();
-    if relocate && !parsed.no_store {
-        let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
-        if let Some(root) = workspace_root(&start) {
-            let builds = matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t"));
-            let chosen = ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"].iter().any(|v| std::env::var_os(v).is_some());
-            if builds && !chosen && cold_target(parsed, &cwd, &root) {
-                cmd.env("__FORGE_COLD_TARGET", "1");
-                seeded_markers = seeded_markers_to_clear(parsed, &cwd, &root);
-            }
-            if !crate::wrapper::rustc_bootstrap_disabled() {
-                cmd.env("__FORGE_ALLOW_UNSTABLE_REMAP", "1");
-            }
-            cmd.env("__FORGE_WORKSPACE_ROOT", root);
+    if relocate
+        && !parsed.no_store
+        && let Some(root) = resolve_ws_root()
+    {
+        let builds = matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t"));
+        let chosen = ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"].iter().any(|v| std::env::var_os(v).is_some());
+        if builds && !chosen && cold_target(parsed, &cwd, &root) {
+            cmd.env("__FORGE_COLD_TARGET", "1");
+            seeded_markers = seeded_markers_to_clear(parsed, &cwd, &root);
         }
+        if !crate::wrapper::rustc_bootstrap_disabled() {
+            cmd.env("__FORGE_ALLOW_UNSTABLE_REMAP", "1");
+        }
+        cmd.env("__FORGE_WORKSPACE_ROOT", root);
     }
     // rustc's parallel frontend. Measured on cold release builds:
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
@@ -5461,7 +5464,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if asked || broken {
         cmd.env_remove("__FORGE_ADAPTIVE_THREADS");
     } else {
-        cmd.env("__FORGE_ADAPTIVE_THREADS", "1");
+        let effective_cores = Host.cores().min(jobs.count);
+        let large_workspace = effective_cores <= power::LOW_CORE_LIMIT
+            && resolve_ws_root().is_some_and(|root| {
+                power::lockfile_has_at_least(&root.join("Cargo.lock"), power::LARGE_WORKSPACE_PACKAGES)
+            });
+        cmd.env("__FORGE_ADAPTIVE_THREADS", power::adaptive_threads_env(effective_cores, large_workspace));
     }
     // Every build of the machine shares its cores. A number of jobs the user
     // asked for is theirs to have, if it is more than the mode's.

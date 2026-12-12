@@ -1,9 +1,10 @@
 //! On a stable toolchain, rustc's parallel frontend (`-Zthreads`) is for the
 //! units the Forge backend compiles: they get `RUSTC_BOOTSTRAP=1` for
-//! `-Zcodegen-backend` already. Crates with less than 150 kB of source keep
-//! one thread there too. LLVM's units, checks and `RUSTC_BOOTSTRAP=-1`
-//! builds never get the option, and `--llvm` never gets `RUSTC_BOOTSTRAP=1`.
-//! A rustc without the parallel frontend builds with one thread.
+//! `-Zcodegen-backend` already. Small crates (less than 150 kB of source, or
+//! 1 MB on 1-4 core hosts) keep one thread there too. LLVM's units, checks and
+//! `RUSTC_BOOTSTRAP=-1` builds never get the option, and `--llvm` never gets
+//! `RUSTC_BOOTSTRAP=1`. A rustc without the parallel frontend builds with one
+//! thread.
 //!
 //! Needs a stable toolchain and the plugin built for it:
 //! `FORGE_STABLE_TOOLCHAIN` (say `1.100.1`, as rustup names it) and
@@ -28,8 +29,8 @@ fn stable() -> Option<(PathBuf, PathBuf)> {
     Some((plugin, rustc))
 }
 
-/// `app` (an executable with a build script) -> `big` (more than 150 kB
-/// of source) and `small`. The `rustc` in front of the toolchain's notes,
+/// `app` (an executable with a build script) -> `big` (more than 1 MB of
+/// source) and `small`. The `rustc` in front of the toolchain's notes,
 /// for each crate, the backend, `RUSTC_BOOTSTRAP`, `-Zthreads` and what it
 /// emits; and the front-end's probe of the parallel frontend. With
 /// `NO_PARALLEL_FRONTEND` set, it refuses `-Zthreads` as a rustc without
@@ -50,8 +51,11 @@ impl Sandbox {
             fs::write(root.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}")).unwrap();
             fs::write(root.join("src").join(file), text).unwrap();
         };
-        let big: String = (0..3000).map(|i| format!("pub fn f{i}(x: u64) -> u64 {{ x.wrapping_mul({i}).rotate_left({}) ^ {i} }}\n", i % 63)).collect();
-        assert!(big.len() > 150_000);
+        let mut big: String = (0..200).map(|i| format!("pub fn f{i}(x: u64) -> u64 {{ x.wrapping_mul({i}).rotate_left({}) ^ {i} }}\n", i % 63)).collect();
+        big.push_str("// ");
+        big.extend(std::iter::repeat_n('a', 1_050_000));
+        big.push('\n');
+        assert!(big.len() > 1_000_000);
         package("big", "", "lib.rs", &big);
         package("small", "", "lib.rs", "pub fn s() -> u64 { 1 }\n");
         package("app", "big = { path = \"../big\" }\nsmall = { path = \"../small\" }\n", "main.rs", "fn main() { println!(\"{}\", big::f7(small::s())); }\n");
