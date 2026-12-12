@@ -18,7 +18,8 @@
 //! * Under `InlinePolicy::Size`/`MinSize` (`-Copt-level=s`/`z`, at O2),
 //!   callees shared by more than `SIZE_FEW_SITES` call sites have a
 //!   threshold about the size of their call (`SIZE_THRESHOLD`,
-//!   `MIN_SIZE_THRESHOLD`).
+//!   `MIN_SIZE_THRESHOLD`), and a callee with one call site moves in up to
+//!   `SIZE_SINGLE_SITE_THRESHOLD` only.
 //! * At O3, a call site estimated to run in at most one call of its
 //!   function out of eight (`rare_blocks`) gets the O2 threshold.
 //! * At O3, large callers have tighter limits outside loops (`BIG_CALLER`).
@@ -2131,7 +2132,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.
-    let (_, late) = crate::pipeline_indices_sized(level, size, m.decls.ptr_32);
+    let (_, late) = crate::pipeline_indices_sized(level, size);
     let decls = &m.decls;
     let t0 = Instant::now();
     let solved = if no_attrs { None } else { crate::fnattr::solve_module(&m.bodies, decls) };
@@ -2214,7 +2215,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             clean &= !attrs_mask;
         }
         if lv != level || fsize != size {
-            let (_, late) = crate::pipeline_indices_sized(lv, fsize, cx.decls.ptr_32);
+            let (_, late) = crate::pipeline_indices_sized(lv, fsize);
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
         } else {
             crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
@@ -2789,7 +2790,7 @@ fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
 /// resulting IR, declarations, and the summaries visible to this caller.
 /// Recheck the summaries actually queried by the previous evaluation.
 fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
-    let (early, _) = crate::pipeline_indices_sized(cx.level, size, cx.decls.ptr_32);
+    let (early, _) = crate::pipeline_indices_sized(cx.level, size);
     let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
     if body.pgo_entry_count.is_some() || !body.pgo_block_counts.is_empty() {
         return run(body);
@@ -2868,6 +2869,16 @@ const RARE_SINGLE_CALLER_SLOTS: u32 = 256;
 const RARE_SINGLE_CALLEE_SLOTS: u32 = 64;
 const RARE_SINGLE_THRESHOLD: usize = 90;
 const RARE_SINGLE_HEAVY_THRESHOLD: usize = O2_THRESHOLD;
+/// The same arm in a dispatcher that a loop or a recursion runs (a
+/// protobuf `merge_field`, called once per field of a message) keeps its
+/// straight-line callees, which an interpreter's opcodes are, and takes
+/// a callee with a loop of its own only up to this cost: the call is paid
+/// once per run of that loop, and the arm runs in at most one call of the
+/// dispatcher out of 16. whatsapp-rust's `SyncActionValue::merge_field`
+/// (66 arms, each decoding a nested message in a loop) took 66,620 bytes
+/// with every decoder moved in, against 5,660 for LLVM, which keeps them
+/// out of line.
+const RARE_SINGLE_HOT_LOOP: usize = RARE_SINGLE_THRESHOLD;
 /// Inside a loop at O2/O3, a rare branch (`rare_blocks` tier >= 2, static
 /// frequency <= 1/8) keeps heavy helpers out of line so their frames, loops,
 /// and register pressure do not bloat the enclosing hot loop.
@@ -2904,6 +2915,16 @@ const SIZE_THRESHOLD: usize = 20;
 /// threshold, 134,226 at 6 and 135,782 at 10 (4 sites at 10: 1,164,282 and
 /// 140,223).
 const MIN_SIZE_THRESHOLD: usize = 6;
+/// Under `-Copt-level=s` and `z`, a local callee with one call site moves
+/// into its caller up to this cost, instead of the 1,000 of O2 and O3.
+/// The body moves and the call goes, but a large body taken into an async
+/// state machine or a retry loop does not come out as small as it was:
+/// whatsapp-rust's demo (fat LTO, 15 crates at `s` or `z`) had 10,764,275
+/// bytes of `.text` with moves up to 1,000, 10,739,763 up to 400,
+/// 10,691,699 up to 250 and 10,567,987 up to 120, its `z` storage crate
+/// and Diesel 671 kB, then 462 kB. 80 and 45 took 2 and 3 kB more `.text`
+/// out but grew the stripped binary by 6 and 30 kB.
+const SIZE_SINGLE_SITE_THRESHOLD: usize = 120;
 
 /// The blocks of `f` that run in at most one call of `f` out of
 /// `1 << RARE_SHIFT`, by a static estimate: every `switch` (a `match` on
@@ -3404,6 +3425,7 @@ fn should_inline(
     if single_site {
         threshold = threshold.max(match level {
             OptLevel::O1 => 250,
+            _ if caller_size > 0 => SIZE_SINGLE_SITE_THRESHOLD,
             _ => 1000,
         });
     }
@@ -4572,18 +4594,25 @@ fn inline_into(
                     if d.inline != InlineHint::Always {
                         if single {
                             if rtier >= 3
-                                && !hot_fn
                                 && crate::options().inline_threshold.is_none()
                                 && (size >= BIG_CALLER || caller_slot_bytes >= RARE_SINGLE_CALLER_SLOTS)
                                 && let Some((cost, partial)) = choice
                                 && let Some(dn) = done[callee.index()].get()
                             {
-                                let heavy = cost > O3_THRESHOLD
-                                    || dn.has_loop
-                                    || dn.slot_bytes >= RARE_SINGLE_CALLEE_SLOTS
-                                    || (!dn.is_leaf() && cost > O2_THRESHOLD);
+                                // A dispatcher that a loop or a recursion runs keeps
+                                // its straight-line arms (see `RARE_SINGLE_HOT_LOOP`).
+                                let heavy = if hot_fn {
+                                    dn.has_loop && cost > RARE_SINGLE_HOT_LOOP
+                                } else {
+                                    cost > O3_THRESHOLD
+                                        || dn.has_loop
+                                        || dn.slot_bytes >= RARE_SINGLE_CALLEE_SLOTS
+                                        || (!dn.is_leaf() && cost > O2_THRESHOLD)
+                                };
                                 if heavy {
-                                    let base_limit = if dn.slot_bytes >= RARE_SINGLE_CALLEE_SLOTS || dn.has_loop {
+                                    let base_limit = if hot_fn {
+                                        RARE_SINGLE_HOT_LOOP
+                                    } else if dn.slot_bytes >= RARE_SINGLE_CALLEE_SLOTS || dn.has_loop {
                                         RARE_SINGLE_HEAVY_THRESHOLD
                                     } else {
                                         RARE_SINGLE_THRESHOLD
@@ -9155,6 +9184,54 @@ block1:
         check_run(&orig, &full, "serve", &[7, 8]);
     }
 
+    /// The same router with arms that each call a decoder with a loop of
+    /// its own (a protobuf `merge_field` and its nested messages, see
+    /// `RARE_SINGLE_HOT_LOOP`): the decoders stay out of line, so the
+    /// router keeps no loop, while a small looping decoder still moves in.
+    #[test]
+    fn hot_fn_wide_dispatcher_keeps_looping_single_site_arms_out_of_line() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let pre = chain("p", "x", "y", 90);
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        for k in 0..16 {
+            // Arm 15: a scanner of cost ~25, under `RARE_SINGLE_HOT_LOOP`.
+            let links = if k == 15 { 8 } else { 50 + k % 3 * 7 };
+            let body = chain("v", "acc", "i", links);
+            src += &format!(
+                "func @dec_{k}(i64, i64) -> i64 local {{\nblock0(x: i64, n: i64):\n  c = iconst.i64 {}\n  x0 = bxor x, c\n  jump block1(x0, n)\nblock1(acc: i64, i: i64):\n{body}  one = iconst.i64 1\n  i2 = isub i, one\n  brif i2, block1(v{links}, i2), block2\nblock2:\n  call @sink(acc)\n  return acc\n}}\n",
+                k + 1
+            );
+        }
+        let mut cases = Vec::new();
+        let mut arms = String::new();
+        for k in 0..16 {
+            cases.push(format!("{k}: block{}", k + 1));
+            writeln!(arms, "block{}:\n  r{k} = call @dec_{k}(p90, y)\n  return r{k}", k + 1).unwrap();
+        }
+        src += &format!(
+            "func @route(i64, i64, i64) -> i64 export {{\nblock0(tag: i64, x: i64, y: i64):\n{pre}  switch tag, block17 [{}]\n{arms}block17:\n  return p90\n}}\n",
+            cases.join(", ")
+        );
+        src += "func @serve(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  one = iconst.i64 1\n  sixteen = iconst.i64 15\n  jump block1(x, n)\nblock1(acc: i64, i: i64):\n  tag = band i, sixteen\n  r = call @route(tag, acc, i)\n  i2 = isub i, one\n  brif i2, block1(r, i2), block2\nblock2:\n  return r\n}\n";
+        for k in 0..6 {
+            src += &format!("func @other{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @route(x, y, x)\n  return r\n}}\n");
+        }
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut full = orig.clone();
+        crate::optimize_module(&mut full, OptLevel::O3);
+        verify_module(&full).unwrap();
+        let route = full.body(full.decls.func_by_name("route").unwrap()).unwrap();
+        let out_of_line = direct_callees(route).filter(|&g| full.decls.func(g).name != "sink").count();
+        assert!(out_of_line >= 15, "looping single-site arm decoders must stay out of line ({out_of_line} calls left):\n{full}");
+        assert!(!calls(&full, "route", "dec_15"), "a small looping decoder should still move in:\n{full}");
+        for tag in [0, 7, 15, 99] {
+            check_run(&orig, &full, "route", &[tag, 11, 3]);
+        }
+    }
+
     #[test]
     fn o1_many_sites_keeps_hint_leaf_budget() {
         let hb = chain("v", "x", "y", 44);
@@ -9947,6 +10024,40 @@ block0(v: i64):
         assert!(!run(InlinePolicy::Default), "default early O2 should inline mid");
         assert!(run(InlinePolicy::Size), "Size early O2 must keep mid out of line");
         assert!(run(InlinePolicy::MinSize), "MinSize early O2 must keep mid out of line");
+    }
+
+    /// A local callee with one call site moves into its caller up to 1,000
+    /// at O2, and up to `SIZE_SINGLE_SITE_THRESHOLD` under `-Copt-level=s`
+    /// and `z`, still well above their shared-callee thresholds.
+    #[test]
+    fn size_levels_cap_single_site_moves() {
+        let body = |n: usize| {
+            let mut body = String::new();
+            for i in 0..n {
+                let _ = writeln!(body, "  x{} = imul x{i}, x{i}", i + 1);
+            }
+            body
+        };
+        let big = SIZE_SINGLE_SITE_THRESHOLD + 40;
+        let small = SIZE_SINGLE_SITE_THRESHOLD / 2;
+        let src = format!(
+            "func @big(i64) -> i64 local {{\nblock0(x0: i64):\n{}  return x{big}\n}}\nfunc @small(i64) -> i64 local {{\nblock0(x0: i64):\n{}  return x{small}\n}}\nfunc @a(i64) -> i64 export {{\nblock0(v: i64):\n  r = call @big(v)\n  s = call @small(r)\n  return s\n}}\n",
+            body(big),
+            body(small)
+        );
+        let run = |policy: InlinePolicy| {
+            let mut m = parse_module(&src).unwrap();
+            let mut captured = String::new();
+            crate::optimize_module_early_with_policy(&mut m, OptLevel::O2, policy, &mut |mid| {
+                let a = mid.decls.func_by_name("a").unwrap();
+                captured = forge_ir::print::function_to_string(mid.body(a).unwrap(), Some(&mid.decls));
+            });
+            (captured.contains("call @big"), captured.contains("call @small"))
+        };
+        assert_eq!(run(InlinePolicy::Default), (false, false), "O2 moves both single-site callees");
+        for policy in [InlinePolicy::Size, InlinePolicy::MinSize] {
+            assert_eq!(run(policy), (true, false), "{policy:?} keeps only the callee above the single-site cap");
+        }
     }
 
     #[test]

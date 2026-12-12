@@ -26,7 +26,7 @@ callees never pay for it). `optimize_function` runs both phases.
 | O0 | none (identity) | – | – |
 | O1 | `alwaysinline`; threshold 16 (28 for leaf callees), 55 (95 for leaf and single-call `#[inline]` helpers), 250 for single-call-site local callees, +25% in loops, +4 per constant argument | `ro_args cfg_simplify sroa instcombine cse memcpyopt dse dce tre cfg_simplify compact` | `ro_args licm instcombine loop_loads cse memcpyopt dse ifconv eqprop jump_thread dce cfg_simplify loop_idiom rotate promote dce cfg_simplify slice_cmp small_copy fsched chain_resumes layout compact` (`fsched` only reorders blocks at O1: no sinking) |
 | O2 | threshold 45 (×2 `inlinehint`, ≥1000 for single-call-site local, +50% in loops, +4 per constant argument) | `ro_args cfg_simplify loop_fill sroa instcombine cse memcpyopt dse heap2stack eqprop dce deadloop peel tagphi tagsplit heapfwd jump_thread cfg_simplify rewalk instcombine cse dce tre cfg_simplify compact` | `ro_args licm coiv modiv instcombine loop_loads cse memcpyopt dse heap2stack heapfwd jump_thread loop_unswitch ifconv dce cfg_simplify loop_idiom loop_vectorize slp instcombine carry_store dce jump_thread branch_dup rotate promote hoist bump sink dce chain_resumes cfg_simplify heap2stack slice_cmp small_copy reassoc fsched append_copy field_cursor pgo_switch_peel switch_branches merge_ends merge_tails tail_dup layout compact` |
-| O2, size (`-Copt-level=s` / `z`) | as O2, threshold 20 / 6 (`InlinePolicy::Size` / `MinSize`) | as O2 without `peel tagsplit branch_dup slice_cmp small_copy` | as O2 without `peel tagsplit loop_unswitch branch_dup slice_cmp small_copy tail_dup` (the vectorizers too on wasm32) |
+| O2, size (`-Copt-level=s` / `z`) | as O2, threshold 20 / 6 (`InlinePolicy::Size` / `MinSize`), ≥120 for single-call-site local | as O2 without `peel tagsplit branch_dup slice_cmp small_copy` | as O2 without `peel tagsplit loop_unswitch branch_dup slice_cmp small_copy tail_dup loop_vectorize slp` |
 | O3 | as O2, threshold 110 | as O2 | `ro_args licm coiv modiv unroll cfg_simplify sroa instcombine cse memcpyopt dse heap2stack heapfwd jump_thread loop_unswitch ifconv dce cfg_simplify loop_idiom loop_vectorize runroll sroa instcombine loop_loads range_version carry_store cse memcpyopt dse heapfwd slp dce slp_pairs jump_thread branch_dup rotate promote hoist bump sink dce chain_resumes cfg_simplify heap2stack slice_cmp small_copy reassoc fsched append_copy field_cursor pgo_switch_peel switch_branches merge_ends merge_tails tail_dup layout compact` |
 
 The vectorizers run after if-conversion (single-block bodies) and full
@@ -103,7 +103,12 @@ since (passes are deterministic, so this is exact).
   enum tests, or in an arm of a wide `match`) takes callees up to the O2
   threshold only (45, ×2 `inlinehint`, +4 per constant argument);
   `alwaysinline`, single-call-site and dropped-result callees are
-  exempt. synbench `__text` −1.5%, realworld −0.9%; cycles −0.16% /
+  exempt. In an arm of a wide `match` (1/16 or less) of a caller past 150,
+  a single-call-site callee is held to 90 (45 with a loop or a large
+  frame) when it is heavy; when a loop or a recursion runs the caller,
+  only a callee with a loop of its own above 90 is (a protobuf
+  `merge_field` keeps its nested decoders out of line, an interpreter
+  keeps its straight-line opcodes). synbench `__text` −1.5%, realworld −0.9%; cycles −0.16% /
   +0.23% (median of paired runs), instructions −0.17% / +0.14%; 3.7%
   less optimizer time on syn. (Dividing at `brif` as well, cutoff 1/4:
   −3.7% `__text` and +0.65% instructions; a 1/16 cutoff: −1.0%.)

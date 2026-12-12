@@ -279,6 +279,17 @@ fn size_levels_leave_out_the_code_duplicating_passes() {
     for skipped in crate::SIZE_SKIPPED {
         assert!(crate::pipeline(OptLevel::O2).contains(skipped), "{skipped}");
     }
+    // `-Copt-level=s`/`z` run no vectorizer, on every target; speed keeps them.
+    let names = |plan: &[usize]| plan.iter().map(|&i| crate::PASSES[i].name).collect::<Vec<_>>();
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let (early, late) = crate::pipeline_indices_sized(level, 0);
+        assert!(names(early).iter().chain(&names(late)).any(|n| crate::VECTORIZERS.contains(n)), "{level:?}");
+        for size_level in [1, 2] {
+            let (early, late) = crate::pipeline_indices_sized(level, size_level);
+            let all: Vec<_> = names(early).into_iter().chain(names(late)).collect();
+            assert!(all.iter().all(|n| !crate::VECTORIZERS.contains(n) && !crate::SIZE_SKIPPED.contains(n)), "{level:?} {size_level}: {all:?}");
+        }
+    }
 }
 
 #[test]
