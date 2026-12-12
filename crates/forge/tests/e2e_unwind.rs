@@ -1061,3 +1061,37 @@ fn msvc_cleanup_funclets_copy_the_panic_path_they_share() {
         }
     }
 }
+
+/// A weak function defined in two objects links once, and a strong
+/// definition overrides both, with the platform's linker (`link.exe` for
+/// the MSVC target in CI). On MSVC a weak function is a weak external, and
+/// each object names its default the same, so the weak externals agree.
+#[test]
+fn weak_functions_link_across_objects() {
+    require_cc!();
+    let module = |ret: i64, caller: &str| {
+        format!(
+            "func @wf() -> i64 weak {{\nblock0:\n  v = iconst.i64 {ret}\n  return v\n}}\n\
+             func @{caller}() -> i64 export {{\nblock0:\n  r = call @wf()\n  return r\n}}\n"
+        )
+    };
+    let objects = || {
+        let o = forge::OptLevel::O0;
+        vec![common::compile_ir(&module(1, "call_a"), o), common::compile_ir(&module(3, "call_b"), o)]
+    };
+    let driver = |strong: &str| {
+        format!(
+            "#include <stdio.h>\n#include <stdint.h>\nint64_t call_a(void);\nint64_t call_b(void);\n{strong}\n\
+             int main(void) {{\n  printf(\"%lld %lld\\n\", (long long)call_a(), (long long)call_b());\n  return 0;\n}}\n"
+        )
+    };
+    let out = common::link_objects("weak-weak", objects(), &driver(""), "c").run(&[]);
+    assert!(out == "1 1\n" || out == "3 3\n", "one weak body for both callers: {out}");
+    // MinGW weak functions are COMDATs: GNU ld does not resolve a strong
+    // reference against a weak external definition (binutils PR9687).
+    if common::test_triple() == "x86_64-pc-windows-gnu" {
+        return;
+    }
+    let out = common::link_objects("strong-weak", objects(), &driver("int64_t wf(void) { return 2; }"), "c").run(&[]);
+    assert_eq!(out, "2 2\n", "the strong definition overrides the weak ones");
+}
