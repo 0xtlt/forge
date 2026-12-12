@@ -433,6 +433,8 @@ pub mod sse {
     pub const BROADCASTF128: SseOp = p(0x0F381A);
     pub const VTESTPS: SseOp = p(0x0F380E);
     pub const VTESTPD: SseOp = p(0x0F380F);
+    /// SSE4.1 `ptest` (`vptest` with VEX): `ZF = (a & b) == 0`, `CF = (!a & b) == 0`.
+    pub const PTEST: SseOp = p(0x0F3817);
     pub const PXOR: SseOp = p(0x0FEF);
     pub const PAND: SseOp = p(0x0FDB);
     pub const PANDN: SseOp = p(0x0FDF);
@@ -759,7 +761,9 @@ pub enum MInst {
     /// AVX 4-operand variable blend (`vblendvps`/`vblendvpd`, `is4`):
     /// `rd = sign(mask) ? rm : rn`.
     VexBlendv { op: SseOp, wide: bool, rd: Reg, rn: Reg, rm: Reg, mask: Reg },
-    /// AVX sign-bit test (`vtestps`/`vtestpd`): sets `ZF` and `CF`.
+    /// AVX sign-bit test (`vtestps`/`vtestpd`), or the test of all bits
+    /// (`ptest`/`vptest`): sets `ZF` and `CF`. A 128-bit `ptest` has the
+    /// legacy SSE4.1 encoding in a function without AVX.
     VTest { op: SseOp, wide: bool, rn: Reg, rm: Reg },
     /// AVX memory broadcast (`vbroadcastss`/`sd`/`f128`): `rd = broadcast([mem])`.
     VexBroadcastMem { op: SseOp, wide: bool, rd: Reg, mem: AMode },

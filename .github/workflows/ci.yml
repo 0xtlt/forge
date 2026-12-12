@@ -247,6 +247,11 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_simd_transcendental.sh
 
+      - name: Test SIMD byte multiplies, min/max selects, bsl and zero tests
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_simd_select_mul_test.sh
+
       - name: tests/run_wasm_tail.sh
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}

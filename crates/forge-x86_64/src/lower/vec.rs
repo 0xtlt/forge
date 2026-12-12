@@ -1,8 +1,8 @@
 //! Lowering of the 128-bit vector instructions to SSE (up to SSE4.2).
 //!
 //! Operations SSE has no instruction for (64-bit multiplies and min/max,
-//! per-lane variable shifts, 8-bit shifts and multiplies, unsigned
-//! conversions, `round`, ...) are done lane by lane: the operands are
+//! per-lane variable shifts, 8-bit shifts, unsigned conversions, `round`,
+//! ...) are done lane by lane: the operands are
 //! stored to scratch stack slots, each lane goes through the scalar
 //! lowering, and the result is loaded back.
 
@@ -1475,6 +1475,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         match op {
+            BinaryOp::Imul if self.c.avx2 && shape == VecShape::I8x32 => {
+                self.mul_bytes(rd, rn, rm, true);
+                return Ok(());
+            }
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // Rust min/max per lane in 256-bit YMM registers (AVX1-safe: FP bitwise ops).
                 let (o, cmp) = match (op == BinaryOp::Fmin, f32s) {
@@ -1556,6 +1560,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         match op {
+            BinaryOp::Imul if shape == VecShape::I8x16 => self.mul_bytes(rd, rn, rm, false),
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // Rust min/max per lane: t1 = op(a, b), t2 = op(b, a) differ
                 // only for NaNs and zeros of opposite signs.
@@ -1599,6 +1604,36 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Byte multiply (`i8x16`, or `i8x32` with `wide`), which x86 has no
+    /// instruction for, as two word multiplies: the low byte of a word
+    /// product is the product of the words' low bytes, so `pmullw(a, b) &
+    /// 0x00ff` holds the even bytes' products, and `pmullw(a >> 8, b &
+    /// 0xff00)` holds the odd bytes' products in its high bytes, over zero
+    /// low bytes. Six instructions and a constant instead of sixteen scalar
+    /// multiplies through the stack.
+    fn mul_bytes(&mut self, rd: Reg, rn: Reg, rm: Reg, wide: bool) {
+        const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+        let (mask, even, low, a_odd, b_odd, odd) =
+            (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        if wide {
+            self.emit(MInst::VConst256 { rd: mask, bits: [LOW_BYTES; 4] });
+            self.emit(MInst::VexAlu256 { op: sse::PMULLW, rd: even, rn, rm });
+            self.emit(MInst::VexAlu256 { op: sse::PAND, rd: low, rn: even, rm: mask });
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: a_odd, rn, amt: 8 });
+            self.emit(MInst::VexAlu256 { op: sse::PANDN, rd: b_odd, rn: mask, rm });
+            self.emit(MInst::VexAlu256 { op: sse::PMULLW, rd: odd, rn: a_odd, rm: b_odd });
+            self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: low, rm: odd });
+        } else {
+            self.emit(MInst::VConst { rd: mask, bits: [LOW_BYTES; 2] });
+            self.emit(MInst::VAlu { op: sse::PMULLW, comm: true, rd: even, rn, rm });
+            self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: low, rn: even, rm: mask });
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: a_odd, rn, amt: 8 });
+            self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: b_odd, rn: mask, rm });
+            self.emit(MInst::VAlu { op: sse::PMULLW, comm: true, rd: odd, rn: a_odd, rm: b_odd });
+            self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: low, rm: odd });
+        }
     }
 
     /// Lane-by-lane fallback through scratch stack slots: for every lane,
@@ -1855,5 +1890,73 @@ mod tests {
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
         let insts = f256("  r = vimul.i64x4 a, b");
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
+    }
+
+    #[test]
+    fn byte_multiply_is_two_pmullw() {
+        // The even and the odd bytes, never lane by lane.
+        for insts in [f128("  r = vimul.i8x16 a, b"), f128("  r = vimul.i8x16 a, a"), f256("  r = vimul.i8x32 a, b")] {
+            assert_eq!(count(&insts, sse::PMULLW), 2, "{insts:#?}");
+            assert_eq!((count(&insts, sse::PAND), count(&insts, sse::PANDN), count(&insts, sse::POR)), (1, 1, 1), "{insts:#?}");
+            assert!(!scalarized(&insts), "{insts:#?}");
+        }
+        // Without AVX2 a 256-bit multiply is two of the 128-bit ones.
+        let m = forge_ir::parse::parse_module(
+            "func @f(v256, v256) -> v256 export target_features \"avx\" {\nblock0(a: v256, b: v256):\n  r = vimul.i8x32 a, b\n  return r\n}\n",
+        )
+        .unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = LowerCtx { avx: true, ymm: true, ..Default::default() };
+        Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert_eq!(count(&c.insts, sse::PMULLW), 4, "{:#?}", c.insts);
+        assert!(!scalarized(&c.insts), "{:#?}", c.insts);
+    }
+
+    /// The `ptest`s of `insts` (`(wide, count)`), and whether any vector
+    /// lane still reaches a general register.
+    fn ptests(insts: &[MInst]) -> (usize, usize, bool) {
+        let n = |w: bool| insts.iter().filter(|i| matches!(i, MInst::VTest { op: sse::PTEST, wide, .. } if *wide == w)).count();
+        let lanes = insts.iter().any(|i| matches!(i, MInst::XmmToGpr { .. } | MInst::VExtr { .. } | MInst::VHalfHi { .. }));
+        (n(false), n(true), lanes)
+    }
+
+    /// A function of `params` testing `x == 0` (`cmp` empty: `brif x`, so
+    /// `x != 0`) after `body`.
+    fn zero_test(params: &str, features: &str, body: &str, cmp: &str) -> Vec<MInst> {
+        let names: Vec<&str> = ["a", "b"][..params.split(',').count()].to_vec();
+        let test = if cmp.is_empty() {
+            "  brif x, block1, block2\nblock1:\n  one = iconst.i32 1\n  return one\nblock2:\n  zero = iconst.i32 0\n  return zero\n".to_string()
+        } else {
+            format!("  z = iconst.{} 0\n  c = icmp {cmp} x, z\n  r = uext.i32 c\n  return r\n", if body.contains("vreduce_umax.i8") { "i8" } else { "i64" })
+        };
+        let args: Vec<String> = params.split(',').map(str::trim).zip(&names).map(|(t, n)| format!("{n}: {t}")).collect();
+        lower(&format!("func @f({params}) -> i32 export{features} {{\nblock0({}):\n{body}\n{test}}}\n", args.join(", ")))
+    }
+
+    #[test]
+    fn zero_tests_of_all_bits_are_ptest() {
+        let lanes = "  l0 = extractlane.i64x2 v, 0\n  l1 = extractlane.i64x2 v, 1\n  x = bor l1, l0";
+        for cmp in ["eq", "ne", ""] {
+            // `_mm_testz_si128(a, b)`, `_mm_testc_si128(a, b)`, a plain vector.
+            for pre in ["  v = vband.i64x2 a, b", "  n = vbnot.i64x2 a\n  v = vband.i64x2 b, n", "  v = vbxor.i32x4 a, b"] {
+                let insts = zero_test("v128, v128", "", &format!("{pre}\n{lanes}"), cmp);
+                assert_eq!(ptests(&insts), (1, 0, false), "{pre} {cmp}\n{insts:#?}");
+                // `ptest` does the AND (and the NOT) itself.
+                assert_eq!(count(&insts, sse::PAND) + count(&insts, sse::PXOR) + count(&insts, sse::PANDN), usize::from(pre.contains("vbxor")), "{insts:#?}");
+            }
+            // `simd_reduce_any`.
+            let insts = zero_test("v128", "", "  x = vreduce_umax.i8x16 a", cmp);
+            assert_eq!(ptests(&insts), (1, 0, false), "{cmp}\n{insts:#?}");
+            // `_mm256_testz_si256(v, v)` as the AVX2 memchr loop has it: the
+            // halves ORed, then the lanes.
+            let insts = zero_test("v256", " target_features \"avx2\"", &format!("  lo = vhalf.lo a\n  hi = vhalf.hi a\n  v = vbor.i64x2 hi, lo\n{lanes}"), cmp);
+            assert_eq!(ptests(&insts), (0, 1, false), "{cmp}\n{insts:#?}");
+            assert_eq!(count(&insts, sse::POR), 0, "{insts:#?}");
+        }
+        // Not every bit: two lanes of one vector and one of another.
+        let insts = zero_test("v128, v128", "", "  l0 = extractlane.i64x2 a, 0\n  l1 = extractlane.i64x2 b, 1\n  x = bor l0, l1", "eq");
+        assert_eq!(ptests(&insts).0, 0, "{insts:#?}");
+        let insts = zero_test("v128", "", "  l0 = extractlane.i64x2 a, 1\n  l1 = extractlane.i64x2 a, 1\n  x = bor l0, l1", "eq");
+        assert_eq!(ptests(&insts).0, 0, "{insts:#?}");
     }
 }

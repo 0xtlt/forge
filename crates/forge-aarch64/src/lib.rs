@@ -166,6 +166,46 @@ pub(crate) fn no_tail_calls() -> bool {
 }
 
 #[cfg(test)]
+mod bitwise_select_tests {
+    use super::*;
+
+    /// The vector `and`/`bic`/`orr` and `bsl`/`bit`/`bif` (16B) of the code
+    /// of `src`'s function, without optimization.
+    fn ops(src: &str) -> (usize, usize) {
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let words: Vec<u32> = code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        // `mov` (`orr` of one register) is a copy, not logic.
+        let mov = |w: u32| w & 0xffe0_fc00 == 0x4ea0_1c00 && (w >> 16) & 31 == (w >> 5) & 31;
+        let logic = words.iter().filter(|&&w| matches!(w & 0xffe0_fc00, 0x4e20_1c00 | 0x4e60_1c00 | 0x4ea0_1c00) && !mov(w)).count();
+        let select = words.iter().filter(|&&w| matches!(w & 0xffe0_fc00, 0x6e60_1c00 | 0x6ea0_1c00 | 0x6ee0_1c00)).count();
+        (logic, select)
+    }
+
+    #[test]
+    fn and_or_select_is_one_bsl() {
+        // `vbslq_u8` as stdarch writes it (no instcombine at -O0), and the
+        // other operand orders.
+        for (t1, t2, or) in [
+            ("vband.i8x16 m, a", "vband.i8x16 b, n", "vbor.i8x16 t1, t2"),
+            ("vband.i32x4 a, m", "vband.i32x4 n, b", "vbor.i32x4 t2, t1"),
+            ("vband.i64x2 m, a", "vband.i16x8 n, b", "vbor.i8x16 t2, t1"),
+        ] {
+            let src = format!(
+                "func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = {t1}\n  t2 = {t2}\n  r = {or}\n  return r\n}}\n"
+            );
+            assert_eq!(ops(&src), (0, 1), "{src}");
+        }
+        // An AND that lives on keeps the three instructions.
+        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = vband.i8x16 m, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, t1\n  return r\n}\n";
+        assert_eq!(ops(src).1, 0, "{src}");
+    }
+}
+
+#[cfg(test)]
 mod wide_vector_tests {
     use super::*;
 

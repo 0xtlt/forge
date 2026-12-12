@@ -355,6 +355,35 @@ fn select_cases() -> Vec<Case> {
             v.push(vcase(format!("m = vicmp.{s} {cc} a, a\n  r = vselect m, a, a"), None));
         }
     }
+    for s in INT_SHAPES {
+        // The compare's operands swapped, an inverted mask, and a blend
+        // written with ANDs (`_mm_or_si128(_mm_and_si128(m, a),
+        // _mm_andnot_si128(m, b))`): min/max too.
+        for cc in IntCC::ALL {
+            let cc = cc.name();
+            v.push(vcase(format!("m = vicmp.{s} {cc} b, a\n  r = vselect m, a, b"), None));
+            v.push(vcase(format!("m = vicmp.{s} {cc} a, b\n  n = vbnot.{s} m\n  r = vselect n, a, b"), None));
+            v.push(vcase(
+                format!("m = vicmp.{s} {cc} a, b\n  n = vbnot.{s} m\n  t1 = vband.{s} m, a\n  t2 = vband.{s} n, b\n  r = vbor.{s} t1, t2"),
+                None,
+            ));
+        }
+    }
+    // `(m & x) | (!m & y)` (`vbslq_*`), the mask any bit pattern: `bsl`.
+    for (t1, t2, or) in [
+        ("vband.i8x16 c, a", "vband.i8x16 b, n", "vbor.i8x16 t1, t2"),
+        ("vband.i32x4 a, c", "vband.i32x4 n, b", "vbor.i32x4 t2, t1"),
+        ("vband.i64x2 c, a", "vband.i16x8 n, b", "vbor.i8x16 t2, t1"),
+    ] {
+        v.push(vcase(format!("n = vbnot.i8x16 c\n  t1 = {t1}\n  t2 = {t2}\n  r = {or}"), None));
+    }
+    // ... with an AND, the mask or its inverse living on.
+    for live in ["t1", "c", "n"] {
+        v.push(vcase(
+            format!("n = vbnot.i8x16 c\n  t1 = vband.i8x16 c, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, {live}"),
+            None,
+        ));
+    }
     for s in FLOAT_SHAPES {
         for cc in ["ne", "uno", "lt", "ord"] {
             v.push(vcase(format!("m = vfcmp.{s} {cc} a, b\n  r = vselect m, a, b"), Some(s)));
@@ -675,6 +704,37 @@ fn vec_select() {
 fn vec_reductions() {
     require_cc!();
     run_cases("vec_reduce", &reduce_cases());
+}
+
+/// Tests of all 128 bits against zero (`ptest` on x86-64):
+/// `_mm_testz_si128(a, b)`, `_mm_testc_si128(a, b)` and the zero test of a
+/// vector as instcombine leaves them, as a value and as a branch, and
+/// `simd_reduce_any`; on every pair of vectors that are zero, one bit at
+/// either end of either lane, all ones or alternating bits.
+#[test]
+fn vec_zero_tests() {
+    require_cc!();
+    let lanes = "l0 = extractlane.i64x2 v, 0\n  l1 = extractlane.i64x2 v, 1\n  x = bor l0, l1";
+    let mut cases = Vec::new();
+    for pre in ["v = vband.i64x2 a, b", "n = vbnot.i64x2 a\n  v = vband.i64x2 n, b", "n = vbnot.i8x16 b\n  v = vband.i32x4 a, n", "v = vbxor.i8x16 a, b"] {
+        for cc in ["eq", "ne"] {
+            cases.push(scase(format!("{pre}\n  {lanes}\n  z = iconst.i64 0\n  r = icmp {cc} x, z"), Type::I8));
+        }
+        cases.push(scase(
+            format!("{pre}\n  {lanes}\n  brif x, block1, block2\nblock1:\n  one = iconst.i64 1\n  return one\nblock2:\n  r = iconst.i64 2"),
+            Type::I64,
+        ));
+    }
+    for s in INT_SHAPES {
+        let t = s.lane_ty();
+        for cc in ["eq", "ne"] {
+            cases.push(scase(format!("m = vreduce_umax.{s} a\n  z = iconst.{t} 0\n  r = icmp {cc} m, z"), Type::I8));
+        }
+    }
+    let alt = 0x5555_5555_5555_5555_5555_5555_5555_5555u128;
+    let vs = [0, 1, 1 << 63, 1 << 64, 1 << 127, u128::MAX, alt, !alt, !1, !(1 << 127), 0x80 << 56];
+    let ins: Vec<[u128; 3]> = vs.iter().flat_map(|&a| vs.iter().map(move |&b| [a, b, !a])).collect();
+    run_cases_with("vec_zero_tests", &cases, &ins);
 }
 
 #[test]
