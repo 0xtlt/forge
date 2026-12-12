@@ -7,6 +7,8 @@
 //! - Editing one workspace crate recompiles that crate only.
 //! - What a unit does depend on still compiles it again: `--llvm`,
 //!   `--unwind`, `--no-host-macros`, the plugin's settings, plain `cargo`.
+//! - A build for this machine and a cross build (`--target`) share the
+//!   host code cargo compiles for both, as plain cargo's do.
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
@@ -530,4 +532,77 @@ fn rustdocflags_of_a_cargo_config_do_not_set_test_apart_from_build() {
     let out = sb.forge(&["test"], Some(&plugin), &[]);
     assert!(dependencies_in(&recompiled("forge test", &out)).is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_nothing_recompiled("forge build after forge test", &sb.forge(&["build"], Some(&plugin), &[]));
+}
+
+/// A target of another architecture whose standard library this toolchain
+/// has, for a cross build from this host: `None` without one.
+fn installed_cross_target() -> Option<&'static str> {
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "x86_64-apple-darwin",
+        ("macos", "x86_64") => "aarch64-apple-darwin",
+        ("linux", "x86_64") => "aarch64-unknown-linux-gnu",
+        ("linux", "aarch64") => "x86_64-unknown-linux-gnu",
+        _ => return None,
+    };
+    let out = Command::new(toolchain_rustc()).args(["--print", "sysroot"]).output().ok()?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    sysroot.join("lib/rustlib").join(target).join("lib").is_dir().then_some(target)
+}
+
+/// A build for this machine and a cross build in one target directory
+/// compile what plain cargo's do: the units they share (the proc-macro,
+/// the build script and their libraries, which cargo compiles for this
+/// machine in both) stay up to date, and a switch compiles nothing once
+/// each has run. An edit of the proc-macro's library compiles it, the
+/// proc-macro and its user again, once. (Only libraries for the other
+/// machine: no linking for it.)
+#[test]
+fn native_and_cross_builds_share_host_code_as_plain_cargo_does() {
+    let Some(plugin) = find_matching_backend() else { return };
+    let Some(cross) = installed_cross_target() else { return };
+    // Cargo shares the units of the host code between the two builds of a
+    // release profile; in a dev profile, a cross build has host code of
+    // its own (with debuginfo, unlike the build-override default of a
+    // build for this machine), and the switch compiles it once.
+    let profiles = [
+        ("cross-release", "", "release"),
+        ("cross-release-abort", "[profile.release]\npanic = \"abort\"\n", "release"),
+        ("cross-dev", "", "dev"),
+    ];
+    for (name, manifest, profile) in profiles {
+        let sb = Sandbox::new(name, manifest);
+        let plain_dir = sb.0.join("plain");
+        let plain_dir = plain_dir.to_str().unwrap();
+        let native = ["build", "--lib", "--profile", profile];
+        let other = ["build", "--lib", "--profile", profile, "--target", cross];
+        let forge = |args: &[&str]| sb.forge(args, Some(&plugin), &[]);
+        let plain = |args: &[&str]| sb.cargo(&[args, &["--target-dir", plain_dir]].concat());
+        // Each command as plain cargo compiles it, then as forge does.
+        let step = |what: &str, args: &[&str]| {
+            let expected = recompiled(&format!("{name}: cargo {what}"), &plain(args));
+            let out = forge(args);
+            assert_eq!(recompiled(&format!("{name}: forge {what}"), &out), expected, "{name}: forge {what}:\n{}", String::from_utf8_lossy(&out.stderr));
+        };
+        recompiled(&format!("{name}: cargo build"), &plain(&native));
+        recompiled(&format!("{name}: forge build"), &forge(&native));
+        step("build --target", &other);
+        for round in 0..2 {
+            for args in [&native[..], &other] {
+                assert_nothing_recompiled(&format!("{name}, round {round}: forge {}", args.join(" ")), &forge(args));
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(sb.0.join("deps/pm_helper/src/lib.rs"), "pub fn literal() -> &'static str { \"43u64\" }\n").unwrap();
+        step("build after the edit", &native);
+        step("build --target after the edit", &other);
+        for args in [&native[..], &other] {
+            assert_nothing_recompiled(&format!("{name}, after the edit: forge {}", args.join(" ")), &forge(args));
+        }
+        // The program has the proc-macro's new code.
+        recompiled(&format!("{name}: forge build of the program"), &forge(&["build", "--profile", profile]));
+        let dir = if profile == "dev" { "debug" } else { profile };
+        let run = Command::new(sb.0.join("proj/target").join(dir).join("leaf")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello-8 151", "{name}");
+    }
 }

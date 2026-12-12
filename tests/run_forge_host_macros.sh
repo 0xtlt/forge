@@ -572,11 +572,28 @@ if $HOME/.cargo/bin/rustup target list --installed --toolchain $TOOLCHAIN 2>/dev
   }
   check "cross: the target's objects are the target's" "$X_FORMAT" "$(objects $W/target/$X/release util)"
   check "cross: the host library's objects are this machine's" "$HOST_FORMAT" "$(objects $W/target/release helper)"
-  # (Not the unit of a build for this machine: a cross build sets
-  # FORGE_LAZY_LIBS=0, which is in the keys and the configuration ids of
-  # host code too, with the option off as well.)
-  [ "$(ls $T/trace1 | grep '^mac-')" = "$(ls $T/tracex | grep '^mac-')" ] || echo "note  cross: the proc-macro's key is not the one of a build for this machine"
+  # (Not the key of the first build for this machine: that one built `app`,
+  # whose libraries are without native code until a link needs it
+  # (FORGE_LAZY_LIBS), the host library too; this one publishes `util`'s
+  # rlib, and keeps it. The proc-macro links that library.)
+  [ "$(ls $T/trace1 | grep '^mac-')" = "$(ls $T/tracex | grep '^mac-')" ] || echo "note  cross: the proc-macro's key is not the one of the first build for this machine (another selection)"
   check "cross: the build script stays on LLVM" "llvm" "$(backend_of $T/tracex build_script_build)"
+  # The same selection for this machine, in the same target directory:
+  # cargo compiles the proc-macro, the build script and the library they
+  # link for this machine in both builds, and they stay up to date, as
+  # plain cargo's do.
+  $CARGO build -q --release --target $X -p util --target-dir $T/refx 2>/dev/null
+  plain=$($CARGO build --release -p util --target-dir $T/refx 2>&1)
+  log=$($FORGE build --release -p util 2>&1); st=$?
+  check "cross, then for this machine: the build succeeds" 0 $st
+  check "cross, then for this machine: what plain cargo compiles" "$(units "$plain")" "$(units "$log")"
+  lacks "cross, then for this machine: the proc-macro is up to date" "mac" "$(units "$log")"
+  for round in 1 2; do
+    log=$($FORGE build --release --target $X -p util 2>&1)
+    check "switch $round: the cross build compiles nothing" "" "$(units "$log")"
+    log=$($FORGE build --release -p util 2>&1)
+    check "switch $round: the build for this machine compiles nothing" "" "$(units "$log")"
+  done
   log=$($FORGE build --release --no-host-macros --target $X -p util 2>&1); st=$?
   check "cross, option off: the build succeeds" 0 $st
   check "cross, option off: no host unit is Forge's" "" "$(forge_host target/release)"
