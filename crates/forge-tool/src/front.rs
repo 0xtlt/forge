@@ -8331,7 +8331,7 @@ mod tests {
         };
         for classic in [false, true] {
             let profile = dir.join(if classic { "cl/debug" } else { "fg/debug" });
-            let mut units: Vec<_> = (0..count)
+            let units: Vec<_> = (0..count)
                 .map(|i| {
                     let (hash, dep) = add(&profile, classic, i, &format!("{:016x}", 0x1000 + i), kind(i));
                     (hash, dep, kind(i))
@@ -8343,6 +8343,7 @@ mod tests {
 
             #[cfg(unix)]
             {
+                let mut units = units;
                 std::thread::sleep(Duration::from_millis(25));
                 assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
                 assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
