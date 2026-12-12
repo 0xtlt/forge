@@ -116,6 +116,8 @@ type RelationFacts = SmallVec<[(IntCC, Block); 2]>;
 type UpperBounds = SmallVec<[(IntCC, Value, Block); 2]>;
 type ConstantFacts = SmallVec<[(IntCC, u128, Block); 2]>;
 const MAX_UPPER_BOUNDS: usize = 6;
+/// Operations deep [`State::derived_range`] looks through.
+const DERIVED_DEPTH: u32 = 4;
 
 /// The bit patterns satisfying `x cc k` form one inclusive, possibly
 /// wrapping range. Signed order starts at the sign bit, and `ne` starts
@@ -621,7 +623,7 @@ impl State<'_> {
             _ => None,
         };
         if facts.is_none() && truth.is_none() && tight.is_none() && turned.is_none() {
-            return None;
+            return self.query_derived(f, cc, x, k, cur);
         }
         let yes = comparison_range(cc, k, max);
         let no = comparison_range(cc.inverse(), k, max);
@@ -667,7 +669,115 @@ impl State<'_> {
                 }
             }
         }
+        self.query_derived(f, cc, x, k, cur)
+    }
+    /// `x cc k` from the bounds [`Self::derived_range`] gives `x`, when `x`
+    /// is computed from values with facts.
+    fn query_derived(&self, f: &Function, cc: IntCC, x: Value, k: u128, cur: Block) -> Option<bool> {
+        let x = f.resolve(x);
+        if self.const_rel.is_empty() || !matches!(f.value_inst_data(x), Some(InstData::Binary { .. } | InstData::Unary { op: UnaryOp::Uext, .. })) {
+            return None;
+        }
+        let max = mask(f.value_type(x), u128::MAX);
+        let range = self.derived_range(f, x, cur, DERIVED_DEPTH);
+        if range == (0, max) {
+            return None;
+        }
+        for (cc, result) in [(cc, false), (cc.inverse(), true)] {
+            if !comparison_range(cc, k, max).is_some_and(|r| ranges_overlap(range, r, max)) {
+                return Some(result);
+            }
+        }
         None
+    }
+    /// Unsigned bounds `[lo, hi]`, `lo <= hi`, of `x` wherever `cur` runs:
+    /// those of the dominating facts on `x`, narrowed by those of the
+    /// operands `x` is computed from where the operation provably does not
+    /// wrap. Under `j < 8` and `i < 5`, `8 * i + j` is in `[0, 39]`, so the
+    /// bounds check `8 * i + j < 40` of a flattened `[[u64; 8]; 5]` holds;
+    /// and `2 * j + 1 < 16` holds too. Without facts or bounds, `[0, MAX]`.
+    fn derived_range(&self, f: &Function, x: Value, cur: Block, depth: u32) -> (u128, u128) {
+        let x = f.resolve(x);
+        let ty = f.value_type(x);
+        let max = mask(ty, u128::MAX);
+        if !ty.is_int() {
+            return (0, max);
+        }
+        if let Some((_, k)) = iconst_of(f, x) {
+            return (k, k);
+        }
+        let (mut lo, mut hi) = (0, self.tight_umax(f, x).unwrap_or(max));
+        if self.const_rel_bloom & condition_bit(x) != 0
+            && let Some(facts) = self.const_rel.get(&x)
+        {
+            for &(known, bound, blk) in facts {
+                // A range that wraps bounds nothing here.
+                if self.dominates(blk, cur)
+                    && let Some((a, b)) = comparison_range(known, bound, max)
+                    && a <= b
+                {
+                    (lo, hi) = (lo.max(a), hi.min(b));
+                }
+            }
+        }
+        // Facts that contradict each other: code that never runs.
+        if lo > hi {
+            return (0, max);
+        }
+        if depth == 0 {
+            return (lo, hi);
+        }
+        let sub = |v: Value| self.derived_range(f, v, cur, depth - 1);
+        let constant = |v: Value| iconst_of(f, v).map(|(_, c)| c);
+        let derived = match f.value_inst_data(x) {
+            Some(&InstData::Binary { op, args: [a, b] }) => match op {
+                BinaryOp::Iadd => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    ah.checked_add(bh).filter(|&h| h <= max).map(|h| (al + bl, h))
+                }
+                BinaryOp::Isub => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    (al >= bh).then(|| (al - bh, ah - bl))
+                }
+                BinaryOp::Imul => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    ah.checked_mul(bh).filter(|&h| h <= max).map(|h| (al * bl, h))
+                }
+                BinaryOp::Ishl => constant(b).filter(|&c| c < ty.bits() as u128).and_then(|c| {
+                    let (al, ah) = sub(a);
+                    ah.checked_mul(1 << c).filter(|&h| h <= max).map(|h| (al << c, h))
+                }),
+                BinaryOp::Ushr => constant(b).filter(|&c| c < ty.bits() as u128).map(|c| {
+                    let (al, ah) = sub(a);
+                    (al >> c, ah >> c)
+                }),
+                BinaryOp::Udiv => constant(b).filter(|&c| c != 0).map(|c| {
+                    let (al, ah) = sub(a);
+                    (al / c, ah / c)
+                }),
+                BinaryOp::Urem => constant(b).filter(|&c| c != 0).map(|c| {
+                    let (al, ah) = sub(a);
+                    if ah < c { (al, ah) } else { (0, c - 1) }
+                }),
+                BinaryOp::Band => Some((0, sub(a).1.min(sub(b).1))),
+                BinaryOp::Umin => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    Some((al.min(bl), ah.min(bh)))
+                }
+                BinaryOp::Umax => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    Some((al.max(bl), ah.max(bh)))
+                }
+                _ => None,
+            },
+            // A narrower value, zero-extended: the same bounds.
+            Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => Some(sub(arg)),
+            _ => None,
+        };
+        match derived {
+            Some((a, b)) if lo.max(a) <= hi.min(b) => (lo.max(a), hi.min(b)),
+            _ => (lo, hi),
+        }
     }
     /// True if `x + k` (k > 0) provably does not overflow, in the unsigned
     /// range (`signed == false`) or the signed range.
@@ -4361,6 +4471,124 @@ block3(v9: i8, v10: i8):
 
     /// A range turned by a constant is the range of the sum: what
     /// `query_constant` concludes about `y + c` from a fact on `y`.
+    /// Runs CSE on `@f` of `src`, checks it against the original on every
+    /// pair of `args`, and returns the comparisons left.
+    fn compares_after_cse(src: &str, args: &[i64]) -> usize {
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        let mut after = before.clone();
+        let id = after.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &before.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap_or_else(|e| panic!("{e}\n{}", after.body(id).unwrap()));
+        for &i in args {
+            for &j in args {
+                let args = [Val::i64(i), Val::i64(j)];
+                assert_eq!(run_outcome(&before, id, &args, 1000).result.unwrap(), run_outcome(&after, id, &args, 1000).result.unwrap(), "{i} {j}\n{}", after.body(id).unwrap());
+            }
+        }
+        let f = after.body(id).unwrap();
+        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Icmp { .. })).count()
+    }
+
+    const BOUND_ARGS: [i64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 39, 40, -1, i64::MIN, 1 << 61];
+
+    #[test]
+    fn bounds_of_values_computed_from_bounded_ones_decide_comparisons() {
+        // Under `i < 5` and `j < 8`: `8 * i + j < 40`, `2 * j < 16`,
+        // `2 * j + 1 < 16`, `8 * i + j <s 40`, `i * j < 29` and
+        // `(8 * i + j) / 8 < 5` hold. `8 * i + j < 39`, `i << 62 < 8`
+        // (which wraps) and `j - 4 < 8` (which wraps below 4) do not fold.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(i: i64, j: i64):
+  five = iconst.i64 5
+  a = icmp ult i, five
+  brif a, block1, block3
+block1:
+  eight = iconst.i64 8
+  b = icmp ult j, eight
+  brif b, block2, block3
+block2:
+  one = iconst.i64 1
+  three = iconst.i64 3
+  r = ishl i, three
+  s = iadd j, r
+  forty = iconst.i64 40
+  c1 = icmp ult s, forty
+  t = ishl j, one
+  sixteen = iconst.i64 16
+  c2 = icmp ugt sixteen, t
+  t1 = iadd one, t
+  c3 = icmp ugt sixteen, t1
+  c4 = icmp slt s, forty
+  m = imul i, j
+  k29 = iconst.i64 29
+  c5 = icmp ult m, k29
+  u = udiv s, eight
+  c6 = icmp ult u, five
+  k39 = iconst.i64 39
+  n1 = icmp ult s, k39
+  k62 = iconst.i64 62
+  w = ishl i, k62
+  n2 = icmp ult w, eight
+  four = iconst.i64 4
+  d = isub j, four
+  n3 = icmp ult d, eight
+  x1 = uext.i64 c1
+  x2 = uext.i64 c2
+  x3 = uext.i64 c3
+  x4 = uext.i64 c4
+  x5 = uext.i64 c5
+  x6 = uext.i64 c6
+  y1 = uext.i64 n1
+  y2 = uext.i64 n2
+  y3 = uext.i64 n3
+  s1 = ishl x2, one
+  s2 = ishl x3, three
+  s3 = ishl y1, four
+  s4 = ishl y2, five
+  s5 = imul y3, k39
+  o1 = iadd x1, s1
+  o2 = iadd o1, s2
+  o3 = iadd o2, s3
+  o4 = iadd o3, s4
+  o5 = iadd o4, s5
+  o6 = iadd o5, x4
+  o7 = iadd o6, x5
+  o8 = iadd o7, x6
+  return o8
+block3:
+  z = iconst.i64 100
+  return z
+}
+"#;
+        assert_eq!(compares_after_cse(src, &BOUND_ARGS), 5);
+        // A signed fact bounds nothing unsigned: `i <s 5` holds for `i = -1`.
+        // Only the two comparisons of `j` alone fold.
+        assert_eq!(compares_after_cse(&src.replace("a = icmp ult i, five", "a = icmp slt i, five"), &BOUND_ARGS), 9);
+        // A fact only one path into the comparison has.
+        let join = r#"
+func @f(i64, i64) -> i64 export {
+block0(i: i64, j: i64):
+  eight = iconst.i64 8
+  b = icmp ult j, eight
+  brif b, block1, block2
+block1:
+  jump block3
+block2:
+  jump block3
+block3:
+  one = iconst.i64 1
+  t = ishl j, one
+  sixteen = iconst.i64 16
+  c = icmp ult t, sixteen
+  x = uext.i64 c
+  return x
+}
+"#;
+        assert_eq!(compares_after_cse(join, &BOUND_ARGS), 2);
+    }
+
     #[test]
     fn a_comparison_range_turned_by_a_constant_is_the_range_of_the_sum() {
         let bounds = [0, 1, 15, 16, 127, 128, 129, 240, 254, 255];

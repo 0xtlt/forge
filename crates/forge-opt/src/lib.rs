@@ -56,6 +56,7 @@ pub mod magic;
 mod merge_funcs;
 pub mod memcpyopt;
 pub mod peel;
+pub mod polyiv;
 pub mod pgo;
 pub mod pgo_split;
 pub mod rewalk;
@@ -187,6 +188,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "loop_loads", run: loop_loads::run },
     Pass { name: "carry_store", run: carry::run },
     Pass { name: "range_version", run: rangever::run },
+    Pass { name: "poly_iv", run: polyiv::run },
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "bump", run: bump::run },
     Pass { name: "append_copy", run: append_copy::run },
@@ -324,7 +326,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "carry_store" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
+            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" | "poly_iv" => Self::Loop,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -536,6 +538,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
+            // After the loop passes, which want the counters as they were.
+            "poly_iv",
             "hoist",
             "bump",
             "sink",
@@ -613,6 +617,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
+            // After the loop passes, which want the counters as they were.
+            "poly_iv",
             "hoist",
             "bump",
             "sink",
@@ -744,7 +750,7 @@ pub(crate) fn options() -> &'static Options {
                 is_heapfwd: name == "heapfwd",
                 dirties_slots: !matches!(
                     name,
-                    "ro_args" | "dse" | "fsched" | "reassoc"
+                    "ro_args" | "dse" | "fsched" | "reassoc" | "poly_iv"
                         | "layout" | "compact" | "coiv" | "modiv" | "hoist" | "sink"
                         | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
                 ),
@@ -757,7 +763,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_mem: !matches!(
                     name,
-                    "ro_args" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
+                    "ro_args" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
@@ -765,7 +771,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_heap: !matches!(
                     name,
-                    "ro_args" | "dse" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
+                    "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
@@ -779,7 +785,7 @@ pub(crate) fn options() -> &'static Options {
                 cfg_preserving: matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
-                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv"
+                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "poly_iv"
                         | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm"
                 ),
