@@ -3438,6 +3438,12 @@ fn should_inline(
         if !single_site && cd.has_loop {
             threshold = threshold.min(O3_THRESHOLD);
         }
+        // Once a non-leaf helper is shared beyond the few-site budget,
+        // copying its nested calls into non-hot callers rarely pays for
+        // itself without a constant argument to specialize on.
+        if nonwrapper && info.call_sites[callee.index()] > O3_FEW_SITES && nconst_args == 0 {
+            threshold = threshold.min(O2_THRESHOLD);
+        }
         // Even moving a unique body can be expensive in a large state
         // machine: its temporaries enlarge the frame and extend live ranges
         // across calls. Keep the usual single-site budget for small wrappers.
@@ -4850,7 +4856,11 @@ fn inline_into(
                     let d = decls.func(callee);
                     let dn = done[callee.index()].get();
                     let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && caller_size == 0) {
-                        if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
+                        if !decls.ptr_32 && orig_size >= BIG_CALLER && nconst == 0
+                            && dn.is_some_and(|dn| !dn.is_leaf())
+                        {
+                            REPEAT_NOLOOP_COST
+                        } else if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
                             MANY_SITES_O3_NONLEAF_HINT_THRESHOLD
                         } else {
                             MANY_SITES_O3_THRESHOLD
