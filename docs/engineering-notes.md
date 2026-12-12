@@ -851,10 +851,15 @@ fingerprints are those of LLVM-compiled host code, and no extra file is
 read or written.
 
 The option is in cargo's fingerprints and in the keys of the units it
-routes, and nowhere else: turning it on or off compiles the host code again
-(or takes it from the store, which keeps both) with what depends on it, and
-the target code that uses no proc-macro is the same unit either way. The
-program is the same file with and without it (checked on the two below).
+routes, and nowhere else: turning it on or off compiles again the host code
+a Forge build compiled (or takes it from the store, which keeps both) with
+what depends on it, and the target code that uses no proc-macro is the same
+unit either way. The program is the same file with and without it (checked
+on the two below). Host code plain cargo compiled (rust-analyzer's `cargo
+check`, a `cargo build`) is LLVM's, and a Forge build keeps it as long as
+it is up to date, with the option on or off: compiling it again with Forge
+would only have the next `cargo check` compile it again with LLVM, and so
+on (see "Plain cargo in the same target directory" below).
 
 Cold `forge build --release -j4` on an M4 Pro, minimum of 6 interleaved
 runs, wall / CPU: realworld (serde's derive) 2.41 s / 10.30 s without,
@@ -931,6 +936,45 @@ it, each time the user goes from one command to the other.
 
 After upgrading from a version without this dependency, run `forge clean`
 once in an existing target directory to enable configuration tracking.
+
+**Plain cargo in the same target directory.** rust-analyzer runs `cargo
+check` in the project's `target/`, and a `cargo build` by hand lands there
+too. Cargo does not see the wrapper, so a unit cargo compiled and the same
+unit `forge` compiled are one unit to it, with one fingerprint, and the two
+share what they can:
+
+* target code plain cargo compiled is LLVM's: a Forge build compiles it
+  again (the front-end removes the fingerprints of such units, which it
+  finds by the configuration id they lack), and the next `cargo build`
+  compiles it again with LLVM;
+* metadata (`check`), build scripts, and proc-macros with the libraries
+  only host code links are as good whoever compiled them: a `forge` command
+  keeps those cargo compiled as long as they are up to date, whether or not
+  it compiles host code with Forge itself (`--host-macros`, the default
+  where it can). rustc loads an LLVM proc-macro as well as Forge's, and the
+  program is the same;
+* the other way, the units a `forge` command compiled depend on its
+  configuration id, which plain cargo does not have: the first `cargo
+  check` after a `forge build` compiles that host code again, once, and
+  from there both keep cargo's.
+
+So `cargo check` and `forge build` (or `forge check`) take turns without
+compiling anything after the first round, in either order and with
+`--host-macros` on or off (`tests/shared_target_fingerprint.rs`,
+`tests/run_forge_host_macros.sh`). Before `forge` kept cargo's host code
+with the option on, each turn compiled every proc-macro, its libraries and
+the crates that use them again (34 units, 4 to 5 s for `cargo check` and as
+much for `forge build` on a program with nine proc-macros). With
+rust-analyzer at work, the proc-macros of a dev build are therefore mostly
+cargo's: the option pays in the builds rust-analyzer does not share, such
+as cold and release builds, and for a proc-macro just edited, until the
+next `cargo check`.
+
+A library that both a proc-macro and the target code use is a case of its
+own, with plain cargo alone too: a build compiles it with the target's
+debuginfo, for both, and a check without, so `cargo check` and `cargo
+build` each have their copy of it and of the proc-macro. Each command
+keeps its own, and switching compiles nothing either.
 
 **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's
 output:

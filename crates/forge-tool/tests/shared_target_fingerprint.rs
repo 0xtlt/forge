@@ -4,7 +4,9 @@
 //! - `forge build` -> `cargo build` rebuilds target units cleanly with LLVM.
 //! - `cargo check` <-> `forge check` performs 0 rebuilds.
 //! - `cargo check` (rust-analyzer) <-> `forge build` preserves build scripts
-//!   and proc-macros with 0 rebuilds.
+//!   and proc-macros with 0 rebuilds, whoever compiled the proc-macros: a
+//!   `forge build` keeps cargo's, and after one `cargo check` the reverse
+//!   order settles too.
 #![cfg(unix)]
 
 use std::fs;
@@ -445,6 +447,53 @@ fn cargo_check_and_forge_build_share_build_scripts_and_proc_macros() {
     assert!(!fb2_err.contains("Compiling build_helper"), "build-dep rebuilt on cargo->forge switch:\n{fb2_err}");
     assert_eq!(sb.build_script_runs(), 1, "build.rs re-ran on cargo->forge switch:\n{fb2_err}");
     assert_ne!(fs::read(sb.binary_path("target/debug/app")).unwrap(), llvm_bytes);
+}
+
+/// The other order, with Forge's proc-macros (the default where it can) and
+/// with `--no-host-macros`: a cold `forge build` first, then rust-analyzer.
+/// Plain `cargo check` compiles again, once, the host code Forge's build
+/// compiled (it depends on Forge's configuration, which cargo does not
+/// know); `forge build` then keeps cargo's, and from there no switch
+/// compiles anything.
+#[test]
+fn forge_build_then_cargo_check_settle_after_one_round() {
+    let Some(plugin) = find_matching_backend() else { return };
+    for extra in [&[][..], &["--no-host-macros"]] {
+        let sb = Sandbox::new_workspace(if extra.is_empty() { "fb-first" } else { "fb-first-no-host" });
+        let forge = |cmd: &str| {
+            let args: Vec<&str> = [cmd, "-p", "app", "--no-store", "--offline"].iter().chain(extra).copied().collect();
+            let out = sb.forge(&args, Some(&plugin), &[]);
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{args:?}:\n{err}");
+            err
+        };
+        let cargo_check = || {
+            let out = sb.cargo(&["check", "-p", "app", "--offline"], &[]);
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{err}");
+            err
+        };
+        let compiled = |err: &str| err.contains("Compiling") || err.contains("Checking");
+
+        forge("build");
+        cargo_check();
+        let fb = forge("build");
+        for host in ["pm", "pm_helper", "build_helper"] {
+            assert!(!fb.contains(&format!("Compiling {host} ")), "{extra:?}: `{host}` is cargo's host code, and was compiled again:\n{fb}");
+        }
+        let runs = sb.build_script_runs();
+        for round in 0..2 {
+            let cc = cargo_check();
+            assert!(!compiled(&cc), "{extra:?}: round {round}: cargo check after forge build:\n{cc}");
+            let fb = forge("build");
+            assert!(!compiled(&fb), "{extra:?}: round {round}: forge build after cargo check:\n{fb}");
+            let fc = forge("check");
+            assert!(!compiled(&fc), "{extra:?}: round {round}: forge check after forge build:\n{fc}");
+        }
+        assert_eq!(sb.build_script_runs(), runs, "{extra:?}: build.rs ran again during the check <-> build loop");
+        let out = Command::new(sb.binary_path("target/debug/app")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello 127");
+    }
 }
 
 #[test]
