@@ -137,10 +137,19 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
             // copy in the argument position, which is what LLVM lowers
             // `byval` to on this target; the caller makes the copy. A `v128`
             // is passed the same way.
-            if let Some(forge_ir::ArgPurpose::ByVal { size, align }) = params.get(i).map(|p| p.purpose)
-                && (ty != Type::PTR || !align.is_power_of_two() || size == 0)
-            {
-                return Err(CodegenError::Abi("invalid byval parameter".into()));
+            if let Some(forge_ir::ArgPurpose::ByVal { size, align }) = params.get(i).map(|p| p.purpose) {
+                if ty != Type::PTR || !align.is_power_of_two() || size == 0 {
+                    return Err(CodegenError::Abi("invalid byval parameter".into()));
+                }
+                // The copy lives in an ordinary frame slot, and a Win64 frame
+                // keeps 16-byte stack alignment: `emit` caps slot alignment
+                // there, so a more-aligned object would get an under-aligned
+                // pointer. Refuse it rather than hand the callee one.
+                if align > 16 {
+                    return Err(CodegenError::Abi(format!(
+                        "invalid byval parameter: alignment {align} exceeds the Win64 stack slot alignment"
+                    )));
+                }
             }
             let loc = match (ty, position) {
                 (Type::I128, 0..=2) => ArgLoc::RegPair(WIN_ARGS[position], WIN_ARGS[position + 1]),
@@ -385,5 +394,31 @@ mod tests {
         sig.call_conv = forge_ir::CallConv::Win64;
         assert!(uses_win64(&sig, false));
         assert_eq!(classify(&sig, &[], false).unwrap().stack_size, 32);
+    }
+
+    /// A Win64 byval aggregate is copied to an ordinary frame slot, whose
+    /// alignment `emit` caps at 16 bytes: a more-aligned object would get an
+    /// under-aligned pointer, so classification refuses it. System V places
+    /// the object itself and keeps the full alignment.
+    #[test]
+    fn win64_byval_rejects_alignment_over_16() {
+        let byval = |align| forge_ir::AbiParam {
+            ty: Type::PTR,
+            ext: forge_ir::ArgExt::None,
+            purpose: forge_ir::ArgPurpose::ByVal { size: 32, align },
+        };
+        let mut sig = Signature::new(&[Type::PTR], &[]);
+        for align in [8, 16, 32, 64] {
+            sig.params[0] = byval(align);
+            match classify(&sig, &[], true) {
+                Ok(_) => assert!(align <= 16, "align {align} must be rejected on Win64"),
+                Err(e) => assert!(
+                    align > 16 && e.to_string().contains(&format!("alignment {align} exceeds the Win64 stack slot alignment")),
+                    "align {align}: {e}"
+                ),
+            }
+        }
+        sig.params[0] = byval(64);
+        assert_eq!(classify(&sig, &[], false).unwrap().stack_align, 64);
     }
 }
