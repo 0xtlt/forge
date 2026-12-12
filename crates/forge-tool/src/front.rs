@@ -2793,8 +2793,12 @@ fn collect_target_after_build(parsed: &CargoArgs, cwd: &Path, project_dir: &Path
     }
     let Some(root) = workspace_root(project_dir) else { return };
     let Some(target) = resolved_target_dir(parsed, cwd, &root) else { return };
-    // Never a directory that holds the project or the store.
-    if root.starts_with(&target) || store_root.starts_with(&target) || !crate::target_gc::auto_gc_due(&target) {
+    // Never a directory that holds the project or the store (after
+    // resolving symbolic links: a path prefix is not containment).
+    if crate::target_gc::path_within(&root, &target)
+        || crate::target_gc::path_within(store_root, &target)
+        || !crate::target_gc::auto_gc_due(&target)
+    {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
@@ -6319,14 +6323,24 @@ pub fn target_cmd(args: &[String]) -> i32 {
 
 fn target_gc_cmd(args: &[String]) -> i32 {
     const USAGE: &str = "usage: forge target gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] [--dry-run]";
-    let root = match target_gc_dir() {
+    let auto = args == ["--auto"];
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let store_root = Store::resolve_root(&cwd).path;
+    let root = match target_gc_checked(
+        auto,
+        &cwd,
+        &store_root,
+        var("FORGE_TARGET_DIR").map(PathBuf::from),
+        var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from),
+    ) {
         Ok(root) => root,
         Err(why) => {
             eprintln!("forge target gc: {why}");
             return 1;
         }
     };
-    if args == ["--auto"] {
+    if auto {
         let max = match crate::target_gc::load_target_max_size() {
             Ok(Some(max)) => max,
             Ok(None) => return 0,
@@ -6381,16 +6395,6 @@ fn target_gc_cmd(args: &[String]) -> i32 {
             }
         }
     }
-    // The store may live inside the target directory: never collect it.
-    let store_root = Store::resolve_root(&std::env::current_dir().unwrap_or_default()).path;
-    if store_root.starts_with(&root) {
-        eprintln!(
-            "forge target gc: the store at {} is inside {}; move one of them first",
-            store_root.display(),
-            root.display()
-        );
-        return 1;
-    }
     match crate::target_gc::gc(&root, &policy) {
         Ok(crate::target_gc::GcOutcome::Collected(r)) => {
             for problem in &r.problems {
@@ -6417,24 +6421,52 @@ fn target_gc_cmd(args: &[String]) -> i32 {
     }
 }
 
-/// The target directory `forge target gc` works on: the one `FORGE_TARGET_DIR`
-/// names (how a background collection is told the exact directory a build
-/// used), or the project's. Never a directory that holds the project.
-fn target_gc_dir() -> Result<PathBuf, String> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-    let root = workspace_root(&cwd);
-    let target = if let Some(dir) = var("FORGE_TARGET_DIR") {
-        PathBuf::from(dir)
-    } else {
-        let root = root.as_ref().ok_or_else(|| format!("no Cargo.toml above {}", cwd.display()))?;
-        let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
-        env.map_or_else(|| root.join("target"), |dir| cwd.join(dir))
+/// The checked target directory of one `forge target gc` invocation:
+/// [`target_gc_dir_from`], then the store check that every invocation (manual
+/// or `--auto`) goes through.
+fn target_gc_checked(
+    auto: bool,
+    cwd: &Path,
+    store_root: &Path,
+    forge_target_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let root = workspace_root(cwd);
+    let target = target_gc_dir_from(auto, forge_target_dir, cargo_target_dir, cwd, root.as_deref())?;
+    match target_gc_refusal(&target, store_root) {
+        Some(why) => Err(why),
+        None => Ok(target),
+    }
+}
+
+/// [`target_gc_checked`] from explicit environment values: `forge_target_dir`
+/// is honoured only for the automatic invocation.
+fn target_gc_dir_from(
+    auto: bool,
+    forge_target_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
+    cwd: &Path,
+    root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let target = match (auto, forge_target_dir) {
+        (true, Some(dir)) => cwd.join(dir),
+        _ => match cargo_target_dir {
+            Some(dir) => cwd.join(dir),
+            None => root.ok_or_else(|| format!("no Cargo.toml above {}", cwd.display()))?.join("target"),
+        },
     };
-    if root.is_some_and(|root| root.starts_with(&target)) {
+    if root.is_some_and(|root| crate::target_gc::path_within(root, &target)) {
         return Err(format!("{} holds the project; refusing to prune it", target.display()));
     }
     Ok(target)
+}
+
+/// Why a collection must not run on `target`, if it must not: the store may
+/// live inside it. Both paths are compared after resolving symbolic links.
+fn target_gc_refusal(target: &Path, store_root: &Path) -> Option<String> {
+    crate::target_gc::path_within(store_root, target).then(|| {
+        format!("the store at {} is inside {}; move one of them first", store_root.display(), target.display())
+    })
 }
 
 fn sanitize_slot(name: &str) -> Option<String> {
@@ -6954,6 +6986,64 @@ mod tests {
         }
         assert!(!cache.exists());
         assert!(!auto_gc_due(&roots), "the second build starts one");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_manual_target_gc_ignores_the_auto_target_override() {
+        let cwd = Path::new("/tmp/forge-target-gc-project");
+        let root = Path::new("/tmp/forge-target-gc-project");
+        let overridden = PathBuf::from("/elsewhere/target");
+        assert_eq!(
+            target_gc_dir_from(true, Some(overridden.clone()), None, cwd, Some(root)).unwrap(),
+            overridden,
+            "the automatic invocation is told the build's target directory"
+        );
+        assert_eq!(
+            target_gc_dir_from(false, Some(overridden), None, cwd, Some(root)).unwrap(),
+            root.join("target"),
+            "a manual invocation honoured FORGE_TARGET_DIR"
+        );
+        assert_eq!(
+            target_gc_dir_from(false, None, Some(PathBuf::from("custom")), cwd, Some(root)).unwrap(),
+            cwd.join("custom"),
+            "CARGO_TARGET_DIR is still the project's own choice"
+        );
+    }
+
+    #[test]
+    fn the_auto_path_checks_the_store_location() {
+        let dir = store::test_dir("target-gc-auto-store");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+        let target = dir.join("target");
+        let store = target.join("store");
+        fs::create_dir_all(&store).unwrap();
+        // The automatic invocation is the one FORGE_TARGET_DIR points: it
+        // must not skip the store check on its way out.
+        let err = target_gc_checked(true, &dir, &store, Some(target.clone()), None).unwrap_err();
+        assert!(err.contains("inside"), "{err}");
+        // Nor does the manual invocation.
+        let err = target_gc_checked(false, &dir, &store, None, None).unwrap_err();
+        assert!(err.contains("inside"), "{err}");
+        // A store outside the target is fine.
+        let outside = dir.join("store");
+        fs::create_dir_all(&outside).unwrap();
+        assert_eq!(target_gc_checked(true, &dir, &outside, Some(target.clone()), None).unwrap(), target);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_target_that_holds_the_store_is_refused_after_resolving_paths() {
+        let dir = store::test_dir("target-gc-store-inside");
+        let target = dir.join("target");
+        let store = target.join("store");
+        fs::create_dir_all(&store).unwrap();
+        let refusal = target_gc_refusal(&target, &store).expect("the store inside the target was not refused");
+        assert!(refusal.contains("inside"), "{refusal}");
+        // `..` is resolved before the comparison: lexically it is outside.
+        let roundabout = dir.join("target").join("..").join("target").join("store");
+        assert!(target_gc_refusal(&target, &roundabout).is_some());
+        assert!(target_gc_refusal(&target, &dir.join("elsewhere")).is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 
