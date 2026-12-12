@@ -1,7 +1,7 @@
 //! On a stable toolchain, rustc's parallel frontend (`-Zthreads`) is for the
 //! units the Forge backend compiles: they get `RUSTC_BOOTSTRAP=1` for
-//! `-Zcodegen-backend` already. Small crates (less than 150 kB of source, or
-//! 1 MB on 1-4 core hosts) keep one thread there too. LLVM's units, checks and
+//! `-Zcodegen-backend` already. Small crates (less than 150 kB of source)
+//! keep one thread there too. LLVM's units, checks and
 //! `RUSTC_BOOTSTRAP=-1` builds never get the option, and `--llvm` never gets
 //! `RUSTC_BOOTSTRAP=1`. A rustc without the parallel frontend builds with one
 //! thread.
