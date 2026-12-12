@@ -409,7 +409,8 @@ forge dist: demo 1.2.3 (profile release) -> /work/demo/dist
 * **The package** is the current one, `--package`, or the only workspace
   member with a binary. Its name, version, binaries (`--bin` picks some) and
   its `README*` / `LICENSE*` / `COPYING*` files (the workspace's when it has
-  none) are found with `cargo metadata`.
+  none, and the `readme` / `license-file` the manifest names) are found with
+  `cargo metadata`.
 * **Artifacts**: `<name>-<version>-<triple>.tar.gz`, `.zip` for Windows, and
   the bare `<bin>-<version>-<triple>.wasm` for WebAssembly (`--format
   tar.gz|zip|none` decides otherwise). The binaries are copies stripped with
