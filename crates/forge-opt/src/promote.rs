@@ -219,6 +219,10 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
                     cands.push((base, off, ty));
                 }
             }
+            // Nothing to check: the facts would not be asked for.
+            if cands.is_empty() {
+                continue;
+            }
             let a = alias.get_or_insert_with(|| AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
             let mut plans = cands.into_iter().filter_map(|(base, off, ty)| check(f, cx, cfg, dt, li, l, &in_loop, ph, &mem, &iblock, a, base, off, ty, keep_stores));
             let Some(plan) = plans.next() else { continue };
