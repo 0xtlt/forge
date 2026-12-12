@@ -30,7 +30,8 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    licm(f, cx)
+    let regrouped = cx.level >= crate::OptLevel::O2 && crate::reassoc::loop_operands(f);
+    licm(f, cx) | regrouped
 }
 
 fn hoistable(f: &Function, d: &InstData) -> bool {
