@@ -188,6 +188,7 @@ fn build_scripts_and_small_crates_get_one_frontend_thread() {
         ("small", "", "--crate-name small small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
         ("medium", "", "--crate-name medium medium/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
         ("large", "", "--crate-name large large/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("primary_med", "CARGO_PRIMARY_PACKAGE=1", "--crate-name primary_med medium/src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
         ("large_bin", "CARGO_BIN_NAME=large_bin", "--crate-name large_bin large_bin/src/main.rs --crate-type bin --emit=dep-info,link"),
         ("p", "CARGO_PRIMARY_PACKAGE=1", "--crate-name p src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
         ("own", "", "--crate-name own small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow -Zthreads=3"),
@@ -211,33 +212,32 @@ fn build_scripts_and_small_crates_get_one_frontend_thread() {
         })
     };
     let n = (max > 1).then(|| max.to_string());
-    let med_n = (cores > 4).then(|| n.clone()).flatten();
     let three = Some("3".to_string());
     assert_eq!(
         threads(&[("FORGE_POWER", "max")]),
-        [("script", None), ("small", None), ("medium", med_n), ("large", n.clone()), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
+        [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
     );
-    // Capping concurrency to <= 4 jobs uses the 1 MB low-core threshold: the
-    // 200 kB crate gets one thread while the 1.1 MB crate keeps parallel threads.
+    // Small graphs (< 40 Cargo.lock packages) keep the 150 kB threshold even
+    // at <= 4 jobs so single-crate critical-path libraries keep parallel threads.
     assert_eq!(
         threads(&[("FORGE_POWER", "max"), ("FORGE_JOBS", "4")]),
-        [("script", None), ("small", None), ("medium", None), ("large", n.clone()), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
+        [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
     );
-    // When a <= 4 core workspace also has >= 40 packages in Cargo.lock, even
-    // 1 MB+ library dependencies drop to one thread so Cargo's -j saturates
-    // the machine without parallel-frontend CPU bloat, while a 1 MB+ final
-    // binary compiling alone at the end keeps parallel threads.
+    // When a <= 4 core workspace also has >= 40 packages in Cargo.lock,
+    // transitive library dependencies drop to one thread so Cargo's -j
+    // saturates the machine without parallel-frontend CPU bloat, while large
+    // (>= 150 kB) primary packages and final binaries keep parallel threads.
     let lock: String = (0..40).map(|i| format!("[[package]]\nname = \"p{i}\"\nversion = \"0.1.0\"\n\n")).collect();
     std::fs::write(f.0.join("project/Cargo.lock"), &lock).unwrap();
     assert_eq!(
         threads(&[("FORGE_POWER", "max"), ("FORGE_JOBS", "4")]),
-        [("script", None), ("small", None), ("medium", None), ("large", None), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
+        [("script", None), ("small", None), ("medium", None), ("large", None), ("primary_med", n.clone()), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
     );
     if cores > 4 {
         // Hosts with > 4 effective cores ignore the low-core Cargo.lock cap.
         assert_eq!(
             threads(&[("FORGE_POWER", "max")]),
-            [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("large_bin", n), ("p", None), ("own", three.clone())]
+            [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("large_bin", n), ("p", None), ("own", three.clone())]
         );
     }
     let _ = std::fs::remove_file(f.0.join("project/Cargo.lock"));
@@ -245,10 +245,10 @@ fn build_scripts_and_small_crates_get_one_frontend_thread() {
     let two = Some("2".to_string());
     assert_eq!(
         threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "2")]),
-        [("script", two.clone()), ("small", two.clone()), ("medium", two.clone()), ("large", two.clone()), ("large_bin", two.clone()), ("p", two), ("own", three.clone())]
+        [("script", two.clone()), ("small", two.clone()), ("medium", two.clone()), ("large", two.clone()), ("primary_med", two.clone()), ("large_bin", two.clone()), ("p", two), ("own", three.clone())]
     );
     // One thread for every unit: none says so.
-    let none: [(&str, Option<String>); 7] = [("script", None), ("small", None), ("medium", None), ("large", None), ("large_bin", None), ("p", None), ("own", three)];
+    let none: [(&str, Option<String>); 8] = [("script", None), ("small", None), ("medium", None), ("large", None), ("primary_med", None), ("large_bin", None), ("p", None), ("own", three)];
     assert_eq!(threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "1")]), none);
     assert_eq!(threads(&[("FORGE_POWER", "eco")]), none);
 }

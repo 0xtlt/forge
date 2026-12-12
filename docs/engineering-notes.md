@@ -499,18 +499,18 @@ only run the compilers that way, not your programs.
 * `FORGE_VERBOSE=1` prints what was chosen.
 
 Build scripts, and crates whose root file's directory holds less than
-150 kB of `.rs` files (or less than 1 MB when the build has at most 4
-effective cores; when a 1-4 core build also has at least 40 packages in
-`Cargo.lock`, Cargo already saturates all cores across concurrent crates, so
-libraries, dependencies, tests, and standalone targets all take one thread),
-get one thread whatever the mode, unless `FORGE_THREADS` is set. Standalone
-files in `examples/`, `tests/`, `benches/`, and `src/bin/` count only their
-own file, matching `<stem>/` module directory, and `common` helper rather than
-unrelated sibling targets. Optimized non-test, non-standalone final artifacts
-(such as a `--release` `src/main.rs` binary or `cdylib`, which compile alone
-at the end of a build or during an edit-rebuild loop and often expand
-proc-macros into thousands of lines), as well as large (`>= 1 MB`) non-test
-final artifacts, keep the build's frontend threads. The parallel frontend
+150 kB of `.rs` files (and on 1-4 core builds with at least 40 packages in
+`Cargo.lock`, non-primary transitive dependencies, proc-macros, tests, and
+standalone targets, where Cargo already saturates all cores across concurrent
+crates), get one thread whatever the mode, unless `FORGE_THREADS` is set.
+Standalone files in `examples/`, `tests/`, `benches/`, and `src/bin/` count
+only their own file, matching `<stem>/` module directory, and `common` helper
+rather than unrelated sibling targets. Optimized non-test, non-standalone
+final artifacts (such as a `--release` `src/main.rs` binary or `cdylib`, which
+compile alone at the end of a build or during an edit-rebuild loop and often
+expand proc-macros into thousands of lines), as well as non-test,
+non-standalone primary packages and final artifacts with at least 150 kB of
+source, keep the build's frontend threads. The parallel frontend
 costs CPU on every unit it is
 on (about 10% with no second thread to run, half as much again with them)
 and only pays on a crate large enough to keep its threads busy. On six

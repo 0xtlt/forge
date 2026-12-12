@@ -9,14 +9,14 @@
 //!
 //! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
 //! `build.jobs` replace the first, `FORGE_THREADS` the second. Build scripts
-//! and small crates (less than 150 kB of source on hosts with more than 4
-//! effective cores, or 1 MB on 1-4 core hosts; on 1-4 core hosts with 40 or
-//! more packages in `Cargo.lock`, only large or optimized final artifacts keep
-//! parallel threads) get one thread whatever the mode, unless `FORGE_THREADS`
-//! is set (`wrapper::one_frontend_thread`). On a stable toolchain only the
-//! units the Forge backend compiles get `-Zthreads` (`front::ThreadsScope`).
-//! The machine's budget, which every `forge` build shares, is in
-//! `scheduler.rs`.
+//! and small crates (less than 150 kB of source; on 1-4 core hosts with 40 or
+//! more packages in `Cargo.lock`, transitive dependencies, tests, proc-macros,
+//! and standalone targets also drop to one thread while primary packages and
+//! final artifacts keep parallel threads) get one thread whatever the mode,
+//! unless `FORGE_THREADS` is set (`wrapper::one_frontend_thread`). On a stable
+//! toolchain only the units the Forge backend compiles get `-Zthreads`
+//! (`front::ThreadsScope`). The machine's budget, which every `forge` build
+//! shares, is in `scheduler.rs`.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -26,40 +26,26 @@ use std::process::Command;
 const RESERVED_CORES: usize = 4;
 const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
 
-/// Source bytes of `.rs` files below which a crate gets one front-end thread
-/// on hosts with more than [`LOW_CORE_LIMIT`] effective cores.
+/// Source bytes of `.rs` files below which a crate gets one front-end thread.
 pub const SMALL_CRATE_SOURCE: u64 = 150_000;
 
-/// Source bytes of `.rs` files below which a crate gets one front-end thread
-/// on 1-4 core hosts (such as 3-4 vCPU CI runners) where Cargo's `-j` already
-/// saturates all cores across concurrent crates, so only giant critical-path
-/// bottlenecks (`syn`, `tokio`, `regex-automata`, etc.) pay back the CPU tax
-/// of rustc's parallel frontend.
-pub const SMALL_CRATE_SOURCE_LOW_CORES: u64 = 1_000_000;
-
-/// Effective core count at or below which low-core adaptive thread limits
-/// apply.
+/// Effective core count at or below which low-core large-workspace adaptive
+/// thread limits apply.
 pub const LOW_CORE_LIMIT: usize = 4;
 
 /// Number of `[[package]]` entries in `Cargo.lock` at or above which a 1-4
-/// core build already has enough concurrent crates for Cargo's `-j` to
-/// saturate every core, so parallel frontend threads only pay off on a large
-/// or optimized final artifact compiling alone.
+/// core build already has enough concurrent dependencies for Cargo's `-j` to
+/// saturate every core, so transitive dependencies take one thread while
+/// primary packages and final artifacts keep parallel frontend threads.
 pub const LARGE_WORKSPACE_PACKAGES: usize = 40;
-
-/// Adaptive small-crate `.rs` source threshold for a build whose effective
-/// concurrency (`available_parallelism.min(jobs)`) is `effective_cores`.
-pub const fn small_crate_source(effective_cores: usize) -> u64 {
-    if effective_cores <= LOW_CORE_LIMIT { SMALL_CRATE_SOURCE_LOW_CORES } else { SMALL_CRATE_SOURCE }
-}
 
 /// Wire encoding of `__FORGE_ADAPTIVE_THREADS` passed from the front-end to
 /// the rustc wrapper.
 pub fn adaptive_threads_env(effective_cores: usize, large_workspace: bool) -> String {
     if effective_cores <= LOW_CORE_LIMIT && large_workspace {
-        format!("final:{SMALL_CRATE_SOURCE_LOW_CORES}")
+        format!("final:{SMALL_CRATE_SOURCE}")
     } else {
-        small_crate_source(effective_cores).to_string()
+        SMALL_CRATE_SOURCE.to_string()
     }
 }
 
@@ -823,12 +809,10 @@ mod tests {
     #[test]
     fn small_crate_threshold_scales_with_effective_cores() {
         for cores in 1..=LOW_CORE_LIMIT {
-            assert_eq!(small_crate_source(cores), SMALL_CRATE_SOURCE_LOW_CORES, "cores={cores}");
-            assert_eq!(adaptive_threads_env(cores, false), SMALL_CRATE_SOURCE_LOW_CORES.to_string(), "cores={cores}");
-            assert_eq!(adaptive_threads_env(cores, true), format!("final:{SMALL_CRATE_SOURCE_LOW_CORES}"), "cores={cores}");
+            assert_eq!(adaptive_threads_env(cores, false), SMALL_CRATE_SOURCE.to_string(), "cores={cores}");
+            assert_eq!(adaptive_threads_env(cores, true), format!("final:{SMALL_CRATE_SOURCE}"), "cores={cores}");
         }
         for cores in [LOW_CORE_LIMIT + 1, 6, 8, 14, 16, 64] {
-            assert_eq!(small_crate_source(cores), SMALL_CRATE_SOURCE, "cores={cores}");
             assert_eq!(adaptive_threads_env(cores, false), SMALL_CRATE_SOURCE.to_string(), "cores={cores}");
             assert_eq!(adaptive_threads_env(cores, true), SMALL_CRATE_SOURCE.to_string(), "cores={cores}");
         }

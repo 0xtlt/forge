@@ -6939,10 +6939,11 @@ pub enum AdaptiveThreads {
     /// (except optimized non-test, non-standalone final artifacts).
     MinBytes(u64),
     /// On 1-4 core hosts building a large workspace (`Cargo.lock` >= 40
-    /// packages), Cargo already saturates all cores across concurrent crates:
-    /// give one thread to libraries, dependencies, tests, and standalone
-    /// targets, keeping parallel threads only for non-test, non-standalone
-    /// final artifacts that are optimized or have at least `limit` bytes.
+    /// packages), Cargo already saturates all cores across concurrent
+    /// transitive dependencies: give one thread to non-primary dependencies,
+    /// proc-macros, tests, and standalone targets, keeping parallel threads
+    /// for non-test, non-standalone primary packages and final artifacts that
+    /// are optimized or have at least `limit` bytes.
     FinalOnly(u64),
 }
 
@@ -6954,9 +6955,9 @@ fn parse_adaptive_threads(val: Option<&str>) -> Option<AdaptiveThreads> {
     if let Some(rest) = val.strip_prefix("final:") {
         let limit = match rest.trim().parse::<u64>() {
             Ok(0) => return None,
-            Ok(1) => crate::power::SMALL_CRATE_SOURCE_LOW_CORES,
+            Ok(1) => SMALL_CRATE_SOURCE,
             Ok(n) => n,
-            Err(_) => crate::power::SMALL_CRATE_SOURCE_LOW_CORES,
+            Err(_) => SMALL_CRATE_SOURCE,
         };
         return Some(AdaptiveThreads::FinalOnly(limit));
     }
@@ -7000,22 +7001,31 @@ fn is_standalone_sibling_target(root: &Path) -> bool {
 /// units get one thread:
 ///
 /// * build scripts, a few hundred lines that are mostly linked;
-/// * crates with less than `small_crate_limit` of source (150 kB on >4 core
-///   hosts, 1 MB on 1-4 core hosts), unless the unit is an optimized non-test,
-///   non-standalone final artifact (such as a `--release` `src/main.rs` binary
-///   or `cdylib`, which runs alone at the end of a build or during an
-///   incremental rebuild and may expand proc-macros like `serde_derive` into
-///   thousands of lines of code).
+/// * crates with less than `small_crate_limit` of source (150 kB), unless the
+///   unit is an optimized non-test, non-standalone final artifact (such as a
+///   `--release` `src/main.rs` binary or `cdylib`, which runs alone at the end
+///   of a build or during an incremental rebuild and may expand proc-macros
+///   like `serde_derive` into thousands of lines of code);
+/// * under [`AdaptiveThreads::FinalOnly`] (1-4 core hosts with 40+ packages in
+///   `Cargo.lock`), transitive dependencies, proc-macros, tests, and
+///   standalone targets also get one thread, while non-test, non-standalone
+///   primary packages (`CARGO_PRIMARY_PACKAGE`) and final artifacts keep
+///   parallel threads when they meet the size or optimization criteria.
 ///
 /// Standalone files in `examples/`, `tests/`, `benches/`, and `src/bin/` only
 /// count their own file, matching `<stem>/` module directory, and `common`
 /// helper instead of summing every unrelated sibling target in that directory.
 ///
 /// Every other unit keeps the build's threads. The answer depends on the
-/// unit's flags, sources, and the machine's fixed core budget only, never on
-/// transient load: the number of threads is in the unit's key in the store,
-/// and outputs differ with it.
-fn one_frontend_thread(inv: &Invocation, has_cargo_bin_name: bool, policy: AdaptiveThreads) -> bool {
+/// unit's flags, sources, effective core budget, and lockfile package count,
+/// never on transient load: the number of threads is in the unit's key in the
+/// store, and outputs differ with it.
+fn one_frontend_thread(
+    inv: &Invocation,
+    has_cargo_bin_name: bool,
+    is_primary_package: bool,
+    policy: AdaptiveThreads,
+) -> bool {
     if inv.is_build_script(has_cargo_bin_name) {
         return true;
     }
@@ -7030,7 +7040,9 @@ fn one_frontend_thread(inv: &Invocation, has_cargo_bin_name: bool, policy: Adapt
     }
     match policy {
         AdaptiveThreads::FinalOnly(limit) => {
-            if !single_final {
+            let primary_or_final =
+                !inv.is_test && !standalone && !inv.is_proc_macro() && (single_final || is_primary_package);
+            if !primary_or_final {
                 return true;
             }
             root_path.parent().is_some_and(|dir| !dir.as_os_str().is_empty() && small_source(dir, limit))
@@ -7081,17 +7093,19 @@ fn small_standalone_target(root: &Path, limit: u64) -> bool {
             return false;
         }
     }
-    let common_dir = parent.join("common");
-    if common_dir.is_dir() && walk_small_source(&common_dir, &mut left, &mut entries).is_none() {
-        return false;
-    }
-    let common_file = parent.join("common.rs");
-    if root.file_stem().and_then(|s| s.to_str()) != Some("common")
-        && let Ok(cmd) = fs::metadata(&common_file)
-        && cmd.is_file()
-        && left.checked_sub(cmd.len()).filter(|&l| l > 0).is_none()
-    {
-        return false;
+    let is_common_stem = root.file_stem().and_then(|s| s.to_str()) == Some("common");
+    if !is_common_stem {
+        let common_dir = parent.join("common");
+        if common_dir.is_dir() && walk_small_source(&common_dir, &mut left, &mut entries).is_none() {
+            return false;
+        }
+        let common_file = parent.join("common.rs");
+        if let Ok(cmd) = fs::metadata(&common_file)
+            && cmd.is_file()
+            && left.checked_sub(cmd.len()).filter(|&l| l > 0).is_none()
+        {
+            return false;
+        }
     }
     true
 }
@@ -7207,7 +7221,12 @@ fn run_unit(
         || (!clippy
             && base_threads.is_some()
             && ctx.adaptive_threads.is_some_and(|policy| {
-                one_frontend_thread(inv, std::env::var_os("CARGO_BIN_NAME").is_some(), policy)
+                one_frontend_thread(
+                    inv,
+                    std::env::var_os("CARGO_BIN_NAME").is_some(),
+                    std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
+                    policy,
+                )
             }))
     {
         &None
@@ -7633,7 +7652,7 @@ mod tests {
         };
         let unit = |root: &str, bin_name: bool| {
             let args = ["--crate-name", "c", root, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_deps];
-            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE))
+            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name, false, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE))
         };
         let small = src("small", &[("src/lib.rs", 40_000), ("src/a/b.rs", 60_000), ("README.md", 400_000), ("src/data.bin", 400_000)]);
         assert!(unit(&small, false));
@@ -7642,31 +7661,29 @@ mod tests {
         assert!(!unit(&large, false));
         let exact = src("exact", &[("src/lib.rs", SMALL_CRATE_SOURCE as usize)]);
         assert!(!unit(&exact, false));
-        // Low-core threshold (1 MB) keeps medium crates on one thread while
-        // still giving parallel frontend threads to 1 MB+ crates.
+        // FinalOnly (large workspace on 1-4 core host): transitive library
+        // dependencies, proc-macros, and test harnesses drop to one thread;
+        // primary non-test library packages (>= 150 kB) and large or optimized
+        // non-test, non-standalone final binaries keep parallel threads.
         let med_inv = Invocation::parse([
             "--crate-name", "large", &large, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_deps,
         ]).expect("a compilation");
-        assert!(one_frontend_thread(&med_inv, false, AdaptiveThreads::MinBytes(crate::power::SMALL_CRATE_SOURCE_LOW_CORES)));
-        let huge = src("huge", &[("src/lib.rs", crate::power::SMALL_CRATE_SOURCE_LOW_CORES as usize)]);
-        let huge_inv = Invocation::parse([
-            "--crate-name", "huge", &huge, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_deps,
+        let final_only = AdaptiveThreads::FinalOnly(SMALL_CRATE_SOURCE);
+        assert!(one_frontend_thread(&med_inv, false, false, final_only));
+        assert!(!one_frontend_thread(&med_inv, false, true, final_only));
+        let pm_inv = Invocation::parse([
+            "--crate-name", "large", &large, "--crate-type", "proc-macro", "--emit=dep-info,link", "--out-dir", &out_deps,
         ]).expect("a compilation");
-        assert!(!one_frontend_thread(&huge_inv, false, AdaptiveThreads::MinBytes(crate::power::SMALL_CRATE_SOURCE_LOW_CORES)));
-        // FinalOnly (large workspace on 1-4 core host): even 1 MB+ libraries
-        // and test harnesses drop to one thread; only large or optimized
-        // non-test, non-standalone final binaries keep parallel threads.
-        let final_only = AdaptiveThreads::FinalOnly(crate::power::SMALL_CRATE_SOURCE_LOW_CORES);
-        assert!(one_frontend_thread(&huge_inv, false, final_only));
-        let huge_bin = src("huge_bin", &[("src/main.rs", crate::power::SMALL_CRATE_SOURCE_LOW_CORES as usize)]);
-        let huge_bin_inv = Invocation::parse([
-            "--crate-name", "huge_bin", &huge_bin, "--crate-type", "bin", "--emit=dep-info,link", "--out-dir", &out_deps,
+        assert!(one_frontend_thread(&pm_inv, false, true, final_only));
+        let large_bin = src("large_bin", &[("src/main.rs", SMALL_CRATE_SOURCE as usize)]);
+        let large_bin_inv = Invocation::parse([
+            "--crate-name", "large_bin", &large_bin, "--crate-type", "bin", "--emit=dep-info,link", "--out-dir", &out_deps,
         ]).expect("a compilation");
-        assert!(!one_frontend_thread(&huge_bin_inv, true, final_only));
-        let huge_bin_test = Invocation::parse([
-            "--crate-name", "huge_bin", &huge_bin, "--crate-type", "bin", "--emit=dep-info,link", "--test", "--out-dir", &out_deps,
+        assert!(!one_frontend_thread(&large_bin_inv, true, false, final_only));
+        let large_bin_test = Invocation::parse([
+            "--crate-name", "large_bin", &large_bin, "--crate-type", "bin", "--emit=dep-info,link", "--test", "--out-dir", &out_deps,
         ]).expect("a compilation");
-        assert!(one_frontend_thread(&huge_bin_test, true, final_only));
+        assert!(one_frontend_thread(&large_bin_test, true, true, final_only));
         // More entries than a crate has: it cannot tell, so no.
         let files: Vec<(String, usize)> = (0..2_001).map(|i| (format!("src/m{i}.txt"), 1)).collect();
         let many = src("many", &files.iter().map(|(f, b)| (f.as_str(), *b)).collect::<Vec<_>>());
@@ -7678,12 +7695,13 @@ mod tests {
         let build_rs = dir.join("large").join("build.rs").to_string_lossy().into_owned();
         let script = |bin_name: bool| {
             let args = ["--crate-name", "build_script_build", &build_rs, "--crate-type", "bin", "--emit=dep-info,link", "--out-dir", &out_build];
-            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE))
+            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name, false, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE))
         };
         assert!(script(false));
         assert!(!script(true));
         // Standalone targets in `examples/`, `tests/`, `benches/`, `src/bin/`
-        // ignore unrelated sibling `.rs` files in the same directory.
+        // ignore unrelated sibling `.rs` files in the same directory, and
+        // `tests/common.rs` does not double-count `tests/common/`.
         let _ = src("multi", &[
             ("src/lib.rs", 1_000),
             ("examples/btn.rs", 2_000),
@@ -7692,7 +7710,8 @@ mod tests {
             ("examples/big_ex.rs", 10_000),
             ("examples/big_ex/sub.rs", 150_000),
             ("tests/t1.rs", 2_000),
-            ("tests/common/mod.rs", 4_000),
+            ("tests/common.rs", 2_000),
+            ("tests/common/mod.rs", 80_000),
             ("tests/t_big1.rs", 120_000),
             ("tests/t_big2.rs", 120_000),
             ("benches/b1.rs", 2_000),
@@ -7703,16 +7722,18 @@ mod tests {
         let ex_btn = dir.join("multi/examples/btn.rs").to_string_lossy().into_owned();
         let ex_big = dir.join("multi/examples/big_ex.rs").to_string_lossy().into_owned();
         let test_t1 = dir.join("multi/tests/t1.rs").to_string_lossy().into_owned();
+        let test_common = dir.join("multi/tests/common.rs").to_string_lossy().into_owned();
         let bench_b1 = dir.join("multi/benches/b1.rs").to_string_lossy().into_owned();
         let bin_tool = dir.join("multi/src/bin/tool.rs").to_string_lossy().into_owned();
         let bin_unit = |root: &str, extra: &[&str]| {
             let mut a = vec!["--crate-name", "u", root, "--crate-type", "bin", "--emit=dep-info,link", "--out-dir", &out_deps];
             a.extend_from_slice(extra);
-            one_frontend_thread(&Invocation::parse(a).expect("a compilation"), true, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE))
+            one_frontend_thread(&Invocation::parse(a).expect("a compilation"), true, false, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE))
         };
         assert!(bin_unit(&ex_btn, &["-C", "opt-level=3"]));
         assert!(!bin_unit(&ex_big, &[]));
         assert!(bin_unit(&test_t1, &["--test"]));
+        assert!(bin_unit(&test_common, &["--test"]));
         assert!(bin_unit(&bench_b1, &["-C", "opt-level=3"]));
         assert!(bin_unit(&bin_tool, &["-C", "opt-level=3"]));
         // Optimized final binaries (`src/main.rs` at `-C opt-level=2/3/s/z`)
