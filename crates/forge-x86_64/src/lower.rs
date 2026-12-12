@@ -159,6 +159,8 @@ pub struct LowerCtx {
     pub(crate) loop_pgo: Vec<u64>,
     /// Function PGO entry count (`None` without PGO).
     pub(crate) pgo_entry_count: Option<u64>,
+    /// Skip optional fetch alignment in size-optimized functions.
+    pub(crate) opt_size: bool,
     /// Per-IR-block PGO execution counts (`empty` without PGO).
     pub(crate) pgo_block_counts: Vec<u64>,
     /// Whether the function supplied a preferred emission order (`emit_order`).
@@ -458,6 +460,7 @@ impl<'a> Lower<'a> {
         c.loop_parent.clear();
         c.loop_pgo.clear();
         c.pgo_entry_count = f.pgo_entry_count;
+        c.opt_size = f.opt_size != forge_ir::OptSize::None;
         c.pgo_block_counts.clear();
         if !f.pgo_block_counts.is_empty() {
             c.pgo_block_counts.extend_from_slice(&f.pgo_block_counts);
