@@ -201,7 +201,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("fmov d1, #0.125", enc_fmov_imm(FSize::D, 1, fp_imm8(0.125f64.to_bits(), FSize::D).unwrap()));
     c("fmov s1, #31.0", enc_fmov_imm(FSize::S, 1, fp_imm8(31.0f32.to_bits() as u64, FSize::S).unwrap()));
     assert!(fp_imm8(0.1f64.to_bits(), FSize::D).is_none() && fp_imm8(0, FSize::D).is_none());
-    c("movi d1, #0", enc_movi_zero(1));
+    c("movi v1.2d, #0", enc_movi_zero(1));
     c("fmov s1, w2", enc_mov_to_fpu(FSize::S, 1, 2));
     c("fmov d1, x2", enc_mov_to_fpu(FSize::D, 1, 2));
     c("fmov w1, s2", enc_mov_from_fpu(FSize::S, 1, 2));

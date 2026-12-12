@@ -489,6 +489,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         }
     }
     machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
+    if fold_lsr_pow2_cmp(lc, &ec.dce_uses) {
+        machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
+    }
+    reuse_branch_compare(lc, &mut ec.dce_uses);
     if sched::enabled() && !lc.loop_of.is_empty() {
         // Blocks of a loop that are not cold (the lowering's own blocks,
         // such as edge moves, are left alone).
@@ -555,6 +559,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || ec.forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id),
     );
     place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
+    sink_spill_stores_for_pairing(lc, &frame, &mut ec.ra_out.edits);
+    sink_zero_offset_load_for_writeback(lc, &ec.ra_out.edits);
     let shrink = shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.selects, &ec.live_blocks);
     let total_labels = shrink.as_ref().map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
     if ec.forward.len() < total_labels {
@@ -2079,6 +2085,11 @@ fn flags_dead_at(code: &[u8], at: u32, ret_leaves: bool, jump: impl Fn(u32) -> O
             if w & 0x1fe0_0000 == 0x1ac0_0000 || w & 0x1f00_0000 == 0x1b00_0000 {
                 continue;
             }
+            // Scalar floating-point compare (`fcmp` / `fcmpe`): writes all
+            // four NZCV flags and reads none.
+            if w & 0xff20_fc07 == 0x1e20_2000 && (w >> 22) & 3 != 2 {
+                return true;
+            }
             // Vector and other SIMD instructions, not scalar floating point
             // (`fcmp`, `fccmp`, `fcsel`) nor branches, system instructions.
             if w & 0x0e00_0000 == 0x0e00_0000 && w & 0x5f20_0000 != 0x1e20_0000 {
@@ -3432,6 +3443,72 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
     rd.as_vreg()
 }
 
+/// Fold single-use `lsr dst, src, #k; cmp dst, #(1 << m); b.lo/b.hs` into
+/// `tst src, #~((1 << (k + m)) - 1); b.eq/b.ne` when `k + m < width`.
+///
+/// Only fires when `cmp` is the sole use of `dst`, so `machine_dce` drops the
+/// `lsr` completely and `tst` + `b.eq/b.ne` remain adjacent for macro-fusion.
+fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &[u32]) -> bool {
+    if uses.len() != lc.vreg_class.len() {
+        return false;
+    }
+    let mut changed = false;
+    for mb in &lc.mblocks {
+        if mb.end - mb.start < 3 {
+            continue;
+        }
+        let br_idx = mb.end as usize - 1;
+        let cmp_idx = mb.end as usize - 2;
+        let lsr_idx = mb.end as usize - 3;
+        let MInst::CondBr { kind: CondBrKind::Cond(cc @ (Cond::Lo | Cond::Hs)), taken, not_taken } = lc.insts[br_idx] else {
+            continue;
+        };
+        let MInst::AluRRImm12 { op: AluOp::Subs, sz, rd, rn: cmp_rn, imm, lsl12 } = lc.insts[cmp_idx] else {
+            continue;
+        };
+        if rd != zr() {
+            continue;
+        }
+        let Some(cmp_v) = cmp_rn.as_vreg() else {
+            continue;
+        };
+        if uses[cmp_v.index()] != 1 {
+            continue;
+        }
+        let c = if lsl12 { u64::from(imm) << 12 } else { u64::from(imm) };
+        if !c.is_power_of_two() {
+            continue;
+        }
+        let m = c.trailing_zeros();
+        let width: u32 = match sz {
+            Size::W => 32,
+            Size::X => 64,
+        };
+        let MInst::Bfm { signed: false, sz: lsr_sz, rd: lsr_rd, rn: src, immr: k, imms } = lc.insts[lsr_idx] else {
+            continue;
+        };
+        if lsr_sz != sz || lsr_rd != cmp_rn || !src.is_virtual() || u32::from(imms) != width - 1 || k == 0 {
+            continue;
+        }
+        let total = u32::from(k) + m;
+        if total >= width {
+            continue;
+        }
+        let mask = match sz {
+            Size::X => !((1u64 << total) - 1),
+            Size::W => u64::from(!((1u32 << total) - 1)),
+        };
+        let Some(bits) = logical_imm(mask, width) else {
+            continue;
+        };
+        lc.insts[cmp_idx] = MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn: src, bits };
+        let new_cc = if cc == Cond::Lo { Cond::Eq } else { Cond::Ne };
+        lc.insts[br_idx] = MInst::CondBr { kind: CondBrKind::Cond(new_cc), taken, not_taken };
+        changed = true;
+    }
+    changed
+}
+
 /// Removes pure instructions whose virtual-register result is never used
 /// (e.g. a constant materialized at its definition whose uses in later
 /// blocks were all folded into immediates).
@@ -3508,6 +3585,183 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
     }
     lc.insts.truncate(w as usize);
     forge_codegen::lines::compact_locs(&mut lc.inst_locs, dead, w as usize);
+}
+
+/// Reuse the result of a block-ending compare (`subs`/`adds`/`ands` with
+/// `rd == xzr`) when dominated single-predecessor successor(s) recompute the
+/// same `sub`/`add`/`and` on the same virtual operands. Writing the compare's
+/// result into a fresh vreg and replacing the duplicate ALU op(s) with a
+/// coalescable `mov` eliminates the duplicate instruction(s) at zero cost.
+///
+/// Guarded so live-register pressure never increases: only fires when BOTH
+/// conditional successors match (saving >= 2 instructions) or at least one
+/// source operand has no other uses (so the result replaces the dying source).
+fn reuse_branch_compare(lc: &mut LowerCtx, uses: &mut Vec<u32>) {
+    let nb = lc.num_mblock_ids as usize;
+    if lc.mblocks.len() < 2 || nb == 0 || uses.len() != lc.vreg_class.len() {
+        return;
+    }
+    let mut id_to_mb = vec![NONE; nb];
+    let mut preds = vec![0u32; nb];
+    preds[lc.mblocks[0].id as usize] = 1; // function entry
+    let mut succs = smallvec::SmallVec::<[u32; 4]>::new();
+    for (li, mb) in lc.mblocks.iter().enumerate() {
+        id_to_mb[mb.id as usize] = li as u32;
+        if mb.end > mb.start {
+            term_succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut succs);
+            for &s in &succs {
+                if (s as usize) < nb {
+                    preds[s as usize] += 1;
+                }
+            }
+        }
+    }
+
+    #[derive(Copy, Clone)]
+    enum CmpKind {
+        Imm12 { op: AluOp, sz: Size, rn: Reg, imm: u16, lsl12: bool },
+        Rrr { op: AluOp, sz: Size, rn: Reg, rm: Reg },
+        ImmLogic { sz: Size, rn: Reg, bits: u16 },
+    }
+
+    let match_inst = |mi: &MInst, kind: CmpKind| -> Option<Reg> {
+        match (kind, *mi) {
+            (
+                CmpKind::Imm12 { op, sz, rn, imm, lsl12 },
+                MInst::AluRRImm12 { op: sop, sz: ssz, rd, rn: srn, imm: simm, lsl12: slsl12 },
+            ) if sop == op && ssz == sz && srn == rn && simm == imm && slsl12 == lsl12 && rd.is_virtual() => Some(rd),
+            (
+                CmpKind::Rrr { op, sz, rn, rm },
+                MInst::AluRRR { op: sop, sz: ssz, rd, rn: srn, rm: srm },
+            ) if sop == op && ssz == sz && rd.is_virtual()
+                && ((srn == rn && srm == rm) || (matches!(op, AluOp::Add | AluOp::And) && srn == rm && srm == rn)) =>
+            {
+                Some(rd)
+            }
+            (
+                CmpKind::ImmLogic { sz, rn, bits },
+                MInst::AluRRImmLogic { op: AluOp::And, sz: ssz, rd, rn: srn, bits: sbits },
+            ) if ssz == sz && srn == rn && sbits == bits && rd.is_virtual() => Some(rd),
+            _ => None,
+        }
+    };
+
+    let infos = std::mem::take(&mut lc.call_infos);
+    for li in 0..lc.mblocks.len() {
+        let mb_id = lc.mblocks[li].id;
+        let mb_start = lc.mblocks[li].start;
+        let mb_end = lc.mblocks[li].end;
+        if mb_end - mb_start < 2 {
+            continue;
+        }
+        // Preserve 2-instruction multi-predecessor test blocks so `copyable_test`
+        // can duplicate the pure compare into incoming jumps instead of forcing
+        // an extra branch.
+        if mb_end - mb_start == 2 && preds[mb_id as usize] >= 2 {
+            continue;
+        }
+        let br_idx = mb_end as usize - 1;
+        let cmp_idx = mb_end as usize - 2;
+        let MInst::CondBr { kind: CondBrKind::Cond(_), taken, not_taken } = lc.insts[br_idx] else {
+            continue;
+        };
+        if taken == not_taken {
+            continue;
+        }
+        let kind = match lc.insts[cmp_idx] {
+            MInst::AluRRImm12 { op: AluOp::Subs, sz, rd, rn, imm, lsl12 } if rd == zr() && rn.is_virtual() => {
+                CmpKind::Imm12 { op: AluOp::Sub, sz, rn, imm, lsl12 }
+            }
+            MInst::AluRRImm12 { op: AluOp::Adds, sz, rd, rn, imm, lsl12 } if rd == zr() && rn.is_virtual() => {
+                CmpKind::Imm12 { op: AluOp::Add, sz, rn, imm, lsl12 }
+            }
+            MInst::AluRRR { op: op @ (AluOp::Subs | AluOp::Adds | AluOp::Ands), sz, rd, rn, rm }
+                if rd == zr() && rn.is_virtual() && rm.is_virtual() =>
+            {
+                let non_flag = match op {
+                    AluOp::Subs => AluOp::Sub,
+                    AluOp::Adds => AluOp::Add,
+                    AluOp::Ands => AluOp::And,
+                    _ => unreachable!(),
+                };
+                CmpKind::Rrr { op: non_flag, sz, rn, rm }
+            }
+            MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd, rn, bits } if rd == zr() && rn.is_virtual() => {
+                CmpKind::ImmLogic { sz, rn, bits }
+            }
+            _ => continue,
+        };
+
+        let (rn, rm) = match kind {
+            CmpKind::Imm12 { rn, .. } | CmpKind::ImmLogic { rn, .. } => (rn, None),
+            CmpKind::Rrr { rn, rm, .. } => (rn, Some(rm)),
+        };
+
+        let scan_succ = |succ_id: u32, out: &mut smallvec::SmallVec<[(usize, Reg); 4]>| {
+            let sid = succ_id as usize;
+            if succ_id == mb_id || sid >= nb || preds[sid] != 1 {
+                return;
+            }
+            let sli = id_to_mb[sid];
+            if sli == NONE {
+                return;
+            }
+            let smb = &lc.mblocks[sli as usize];
+            let s0 = smb.start as usize;
+            for (off, mi) in lc.insts[s0..smb.end as usize].iter().enumerate() {
+                if let Some(dst) = match_inst(mi, kind) {
+                    out.push((s0 + off, dst));
+                }
+                let mut redefs = false;
+                mi.visit_operands_ref(&infos, |r, k| {
+                    if k != OperandKind::Use && (r == rn || rm == Some(r)) {
+                        redefs = true;
+                    }
+                });
+                if redefs {
+                    break;
+                }
+            }
+        };
+
+        let mut matches_taken = smallvec::SmallVec::<[(usize, Reg); 4]>::new();
+        let mut matches_nt = smallvec::SmallVec::<[(usize, Reg); 4]>::new();
+        scan_succ(taken, &mut matches_taken);
+        scan_succ(not_taken, &mut matches_nt);
+        let total = (matches_taken.len() + matches_nt.len()) as u32;
+        if total == 0 {
+            continue;
+        }
+        let both_arms = !matches_taken.is_empty() && !matches_nt.is_empty();
+        let kills_src = match rm {
+            None => uses[rn.as_vreg().unwrap().index()] == 1 + total,
+            Some(rm) if rm == rn => uses[rn.as_vreg().unwrap().index()] == 2 * (1 + total),
+            Some(rm) => {
+                uses[rn.as_vreg().unwrap().index()] == 1 + total || uses[rm.as_vreg().unwrap().index()] == 1 + total
+            }
+        };
+        if !both_arms && !kills_src {
+            continue;
+        }
+
+        let res = Reg::vreg(forge_codegen::VReg(lc.vreg_class.len() as u32));
+        lc.vreg_class.push(RegClass::Int);
+        uses.push(total);
+        match &mut lc.insts[cmp_idx] {
+            MInst::AluRRImm12 { rd, .. } | MInst::AluRRR { rd, .. } | MInst::AluRRImmLogic { rd, .. } => {
+                *rd = res;
+            }
+            _ => unreachable!(),
+        }
+        for &(idx, dst) in matches_taken.iter().chain(matches_nt.iter()) {
+            lc.insts[idx] = MInst::Mov { rd: dst, rm: res };
+        }
+        uses[rn.as_vreg().unwrap().index()] -= total;
+        if let Some(rm) = rm {
+            uses[rm.as_vreg().unwrap().index()] -= total;
+        }
+    }
+    lc.call_infos = infos;
 }
 
 fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
@@ -5425,6 +5679,303 @@ fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
     edits.retain(|e| e.from != e.to);
 }
 
+fn loc_touches_spill_slot(loc: Loc, class: RegClass, slot: u32) -> bool {
+    match loc {
+        Loc::Stack(s) => s == slot || (class == RegClass::Vector && s + 1 == slot),
+        _ => false,
+    }
+}
+
+fn spill_pair_direct(frame: &Frame, lo_slot: u32) -> bool {
+    let off = (frame.spill_base + 8 * lo_slot) as i64;
+    if (0..=504).contains(&off) {
+        return true;
+    }
+    if frame.needs_frame && frame.realign == 0 {
+        let d = frame.locals as i64 + frame.cs_size as i64 - off;
+        return (1..=512).contains(&d);
+    }
+    false
+}
+
+fn edits_pair_compatible(a: &Edit, b: &Edit, frame: &Frame) -> bool {
+    if a.class == RegClass::Vector || b.class == RegClass::Vector {
+        return false;
+    }
+    let (ra, s, rb, t) = match (a.from, a.to, b.from, b.to) {
+        (Loc::Stack(s), Loc::Reg(ra), Loc::Stack(t), Loc::Reg(rb)) if ra != rb => (ra, s, rb, t),
+        (Loc::Reg(ra), Loc::Stack(s), Loc::Reg(rb), Loc::Stack(t)) => (ra, s, rb, t),
+        _ => return false,
+    };
+    if is_fpr(ra) != is_fpr(rb) || ra.0 >= 64 || rb.0 >= 64 {
+        return false;
+    }
+    let Some(lo) = (if s + 1 == t { Some(s) } else if t + 1 == s { Some(t) } else { None }) else {
+        return false;
+    };
+    spill_pair_direct(frame, lo)
+}
+
+/// Sink spill-store allocator edits within the same basic block down to a
+/// neighbouring-slot spill store so `pair_edits` emits a single `stp`.
+///
+/// Only pairs `(lo, lo + 1)` when the function also reloads `(lo, lo + 1)` as
+/// a paired `ldp`: eliminating `str`+`str` -> `ldp` narrow-to-wide forwarding
+/// stalls while avoiding `stp` -> single-`ldr` partial forwards or overlapping
+/// adjacent `ldp` pairs.
+fn sink_spill_stores_for_pairing(lc: &LowerCtx, frame: &Frame, edits: &mut [Edit]) {
+    const WINDOW: u32 = 16;
+    if edits.len() < 4 {
+        return;
+    }
+    let mut paired_reloads = Vec::<u32>::new();
+    let mut r = 0;
+    while r + 1 < edits.len() {
+        let a = edits[r];
+        let b = edits[r + 1];
+        if a.gap == b.gap
+            && let (Loc::Stack(s), Loc::Reg(_), Loc::Stack(t), Loc::Reg(_)) = (a.from, a.to, b.from, b.to)
+            && edits_pair_compatible(&a, &b, frame)
+        {
+            paired_reloads.push(s.min(t));
+            r += 2;
+        } else {
+            r += 1;
+        }
+    }
+    if paired_reloads.is_empty() {
+        return;
+    }
+    paired_reloads.sort_unstable();
+    paired_reloads.dedup();
+    let mut paired = Vec::<bool>::new();
+    for mb in &lc.mblocks {
+        if mb.end <= mb.start {
+            continue;
+        }
+        let lo = edits.partition_point(|e| e.gap < mb.start);
+        let hi = edits.partition_point(|e| e.gap < mb.end);
+        let n = hi - lo;
+        if n < 2 {
+            continue;
+        }
+        let blk = &mut edits[lo..hi];
+        paired.clear();
+        paired.resize(n, false);
+        let mut k = 0;
+        while k + 1 < n {
+            if blk[k].gap == blk[k + 1].gap && edits_pair_compatible(&blk[k], &blk[k + 1], frame) {
+                paired[k] = true;
+                paired[k + 1] = true;
+                k += 2;
+            } else {
+                k += 1;
+            }
+        }
+        let mut i = 0;
+        while i < n {
+            if paired[i] {
+                i += 1;
+                continue;
+            }
+            let e1 = blk[i];
+            let (Loc::Reg(r1), Loc::Stack(s1)) = (e1.from, e1.to) else {
+                i += 1;
+                continue;
+            };
+            if e1.class == RegClass::Vector || r1.0 >= 64 {
+                i += 1;
+                continue;
+            }
+            let g1 = e1.gap;
+            let mut checked_inst = g1;
+            let mut found = None;
+            for j in i + 1..n {
+                let ej = blk[j];
+                let g2 = ej.gap;
+                if g2 - g1 > WINDOW {
+                    break;
+                }
+                let mut blocked = false;
+                while checked_inst < g2 {
+                    let mi = &lc.insts[checked_inst as usize];
+                    if mi.is_call()
+                        || crate::lower::mem_effect(mi) == 2
+                        || matches!(
+                            mi,
+                            MInst::Ret { .. }
+                                | MInst::TailCall { .. }
+                                | MInst::TailCallInd { .. }
+                                | MInst::Jump { .. }
+                                | MInst::Invoke { .. }
+                                | MInst::CondBr { .. }
+                                | MInst::CmpBr3 { .. }
+                                | MInst::JumpTable { .. }
+                                | MInst::Trap { .. }
+                                | MInst::Raw { .. }
+                                | MInst::AluRRR { op: AluOp::Udiv | AluOp::Sdiv, .. }
+                                | MInst::CompilerBarrier
+                        )
+                    {
+                        blocked = true;
+                        break;
+                    }
+                    if mi.clobbers(&lc.call_infos).is_some_and(|c| c.contains(r1)) {
+                        blocked = true;
+                        break;
+                    }
+                    mi.visit_operands_ref(&lc.call_infos, |r, kind| {
+                        if kind != OperandKind::Use && r.to_preg() == r1 {
+                            blocked = true;
+                        }
+                    });
+                    if blocked {
+                        break;
+                    }
+                    checked_inst += 1;
+                }
+                if blocked {
+                    break;
+                }
+                if !paired[j]
+                    && let (Loc::Reg(r2), Loc::Stack(s2)) = (ej.from, ej.to)
+                    && ej.class != RegClass::Vector
+                    && is_fpr(r1) == is_fpr(r2)
+                    && r2.0 < 64
+                    && (s1 + 1 == s2 || s2 + 1 == s1)
+                    && paired_reloads.binary_search(&s1.min(s2)).is_ok()
+                    && spill_pair_direct(frame, s1.min(s2))
+                {
+                    found = Some((j, g2));
+                    break;
+                }
+                // Check if ej interferes with sinking e1 past it.
+                if ej.to == Loc::Reg(r1)
+                    || loc_touches_spill_slot(ej.from, ej.class, s1)
+                    || loc_touches_spill_slot(ej.to, ej.class, s1)
+                {
+                    break;
+                }
+            }
+            if let Some((j, g2)) = found {
+                blk[i..j].rotate_left(1);
+                blk[j - 1].gap = g2;
+                paired[i..j].rotate_left(1);
+                paired[j - 1] = true;
+                paired[j] = true;
+                // Do not increment `i`: old `i + 1` is now at `i`.
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Sink an offset-0 load past immediately following sibling loads from the same
+/// base register when doing so lets it absorb a later `add/sub base, base, #k`
+/// into a post-index load (`[base], #k`) without adding an AGU dependency onto
+/// the sibling loads.
+fn sink_zero_offset_load_for_writeback(lc: &mut LowerCtx, edits: &[Edit]) {
+    let has_locs = lc.inst_locs.len() == lc.insts.len();
+    for mb in &lc.mblocks {
+        let mut i = mb.start;
+        while i + 2 < mb.end {
+            let first = lc.insts[i as usize];
+            let (base, rd1, rd2) = match first {
+                MInst::Load { rd, mem: AMode::RegOff { rn, off: 0 }, .. } if is_ra_preg(rn.to_preg()) && rd != rn => {
+                    (rn, rd, zr())
+                }
+                MInst::LoadPair { rd1, rd2, mem: AMode::RegOff { rn, off: 0 }, .. }
+                    if is_ra_preg(rn.to_preg()) && rd1 != rn && rd2 != rn && rd1 != rd2 =>
+                {
+                    (rn, rd1, rd2)
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let ek = edits.partition_point(|e| e.gap <= i);
+            let mut last = i;
+            for k in i + 1..mb.end.min(i + 8) {
+                if edits.get(ek).is_some_and(|e| e.gap <= k) {
+                    break;
+                }
+                let ok_sibling = match lc.insts[k as usize] {
+                    MInst::Load { rd, mem: AMode::RegOff { rn, off }, .. } => {
+                        rn == base && off != 0 && rd != base && rd != rd1 && (rd2 == zr() || rd != rd2)
+                    }
+                    MInst::LoadPair { rd1: a, rd2: b, mem: AMode::RegOff { rn, off }, .. } => {
+                        rn == base
+                            && off != 0
+                            && a != base
+                            && b != base
+                            && a != rd1
+                            && b != rd1
+                            && (rd2 == zr() || (a != rd2 && b != rd2))
+                    }
+                    _ => false,
+                };
+                if ok_sibling {
+                    last = k;
+                } else {
+                    break;
+                }
+            }
+            if last > i {
+                // Check if `base` is untouched after `last` up to a matching `base_increment`.
+                let mut can_absorb = false;
+                for j in last + 1..mb.end.min(last + 1 + MULTI_POST_INDEX_WINDOW) {
+                    if edits.get(ek).is_some_and(|e| e.gap <= j) {
+                        break;
+                    }
+                    let mut other = lc.insts[j as usize];
+                    if let Some((rn, k)) = base_increment(other)
+                        && rn == base
+                        && writeback_word(first, base, false, k).is_some()
+                    {
+                        can_absorb = true;
+                        break;
+                    }
+                    if other.is_call()
+                        || matches!(
+                            other,
+                            MInst::Ret { .. }
+                                | MInst::TailCall { .. }
+                                | MInst::TailCallInd { .. }
+                                | MInst::Jump { .. }
+                                | MInst::Invoke { .. }
+                                | MInst::CondBr { .. }
+                                | MInst::CmpBr3 { .. }
+                                | MInst::JumpTable { .. }
+                                | MInst::Trap { .. }
+                                | MInst::Raw { .. }
+                                | MInst::AluRRR { op: AluOp::Udiv | AluOp::Sdiv, .. }
+                                | MInst::CompilerBarrier
+                        )
+                    {
+                        break;
+                    }
+                    let mut touches = false;
+                    other.visit_operands(&lc.call_infos, &mut |r, _| touches |= *r == base);
+                    if touches {
+                        break;
+                    }
+                }
+                if can_absorb {
+                    lc.insts[i as usize..=last as usize].rotate_left(1);
+                    if has_locs {
+                        lc.inst_locs[i as usize..=last as usize].rotate_left(1);
+                    }
+                    i = last + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 /// Look for a kill of `r` before its next use. `edits` starts immediately
 /// after the definition or copy being checked, possibly part-way through a
 /// gap. Successors may read any live-out. Calls and returns have ABI uses.
@@ -5523,6 +6074,9 @@ fn const_arg_forward(
 
 /// Window searched after a load/store for the increment of its base.
 const POST_INDEX_WINDOW: u32 = 4;
+/// Wider window for offset-0 post-index writeback when the base register is
+/// untouched between the access and its increment.
+const MULTI_POST_INDEX_WINDOW: u32 = 28;
 
 /// Fuse an access with an increment of its base before or after it, when
 /// the access is at the old address (post-index) or at the new one
@@ -5548,7 +6102,13 @@ fn writeback_at(lc: &LowerCtx, edits: &[Edit], ek: usize, i: u32, end: u32, allo
         | MInst::StorePair { mem: AMode::RegOff { off, .. }, .. } => off,
         _ => 0,
     };
-    let window = if first_off == 0 { POST_INDEX_WINDOW } else { 1 };
+    let window = if !bump_first && first_off == 0 {
+        MULTI_POST_INDEX_WINDOW
+    } else if first_off == 0 {
+        POST_INDEX_WINDOW
+    } else {
+        1
+    };
     for j in i + 1..end.min(i + 1 + window) {
         if edits.get(ek).is_some_and(|e| e.gap <= j) { break; }
         let mut other = lc.insts[j as usize];
@@ -8805,6 +9365,12 @@ mod ccmp_guard_tests {
         assert!(flags_dead_at(&code(&[0xf940_0009, 0xf100_053f]), 0, true, none));
         assert!(flags_dead_at(&code(&[0x9100_0400, RET]), 0, true, none));
         assert!(flags_dead_at(&code(&[0xf240_001f]), 0, true, none));
+        // `fcmp` / `fcmpe` (reg and #0.0) overwrite NZCV without reading it.
+        assert!(flags_dead_at(&code(&[enc_fcmp(FSize::D, 25, 20)]), 0, true, none));
+        assert!(flags_dead_at(&code(&[enc_fcmp(FSize::S, 0, 0) | 8]), 0, true, none));
+        assert!(flags_dead_at(&code(&[enc_fcmp(FSize::D, 0, 1) | 0x10]), 0, true, none));
+        // `fccmp` reads NZCV, so flags are NOT dead.
+        assert!(!flags_dead_at(&code(&[0x1e73_b722, enc_fcmp(FSize::D, 0, 1)]), 0, true, none));
         // cinc / b.eq / adc / fcsel read them; the end or `b` nowhere: no.
         for w in [0x9a80_1400, 0x5400_0000, 0x9a02_0020, 0x1e62_0c20] {
             assert!(!flags_dead_at(&code(&[0x9100_0400, w]), 0, true, none), "{w:08x}");
@@ -9403,5 +9969,208 @@ block2(res: i64):
         let fr = layout_frame(&lc, &mut ec, &f, &decls).unwrap();
         assert_eq!(ec.slot_off[0], ec.slot_off[1]);
         assert_eq!(fr.locals, 64);
+    }
+}
+
+#[cfg(test)]
+mod peephole_pairing_tests {
+    use super::*;
+    use forge_codegen::{PRegSet, VReg};
+
+    fn vr(id: u32) -> Reg {
+        Reg::vreg(VReg(id))
+    }
+
+    fn make_frame() -> Frame {
+        Frame {
+            ms: false,
+            probe_page: 16384,
+            varargs_home: 0,
+            needs_frame: true,
+            pairs: Vec::new(),
+            cs_size: 0,
+            locals: 128,
+            realign: 0,
+            spill_base: 0,
+        }
+    }
+
+    #[test]
+    fn reuse_branch_compare_fuses_both_arms_and_respects_pressure() {
+        // Both successors compute `sub %dst, %0, #1` after `cmp %0, #1; b.hi`:
+        // should rewrite `cmp` into `subs %res, %0, #1` and replace both `sub`s with `mov`.
+        let mut lc = LowerCtx::default();
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: PRegSet::EMPTY });
+        lc.vreg_class = vec![RegClass::Int; 3];
+        lc.num_mblock_ids = 3;
+        lc.insts = vec![
+            MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: vr(0), imm: 1, lsl12: false },
+            MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: 1, not_taken: 2 },
+            MInst::AluRRImm12 { op: AluOp::Sub, sz: Size::X, rd: vr(1), rn: vr(0), imm: 1, lsl12: false },
+            MInst::Ret { info: 0 },
+            MInst::AluRRImm12 { op: AluOp::Sub, sz: Size::X, rd: vr(2), rn: vr(0), imm: 1, lsl12: false },
+            MInst::Ret { info: 0 },
+        ];
+        lc.mblocks = vec![
+            crate::lower::MBlock { id: 0, start: 0, end: 2, params: (0, 0), args: (0, 0) },
+            crate::lower::MBlock { id: 1, start: 2, end: 4, params: (0, 0), args: (0, 0) },
+            crate::lower::MBlock { id: 2, start: 4, end: 6, params: (0, 0), args: (0, 0) },
+        ];
+        let mut uses = vec![3, 0, 0];
+        reuse_branch_compare(&mut lc, &mut uses);
+        assert!(matches!(lc.insts[0], MInst::AluRRImm12 { op: AluOp::Subs, rd, .. } if rd == vr(3)));
+        assert_eq!(lc.insts[2], MInst::Mov { rd: vr(1), rm: vr(3) });
+        assert_eq!(lc.insts[4], MInst::Mov { rd: vr(2), rm: vr(3) });
+        assert_eq!(uses[0], 1);
+        assert_eq!(uses[3], 2);
+
+        // Single successor match when `%0` has another use: must NOT fire (keeps register pressure).
+        let mut lc2 = LowerCtx::default();
+        lc2.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: PRegSet::EMPTY });
+        lc2.vreg_class = vec![RegClass::Int; 3];
+        lc2.num_mblock_ids = 3;
+        lc2.insts = vec![
+            MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: vr(0), imm: 1, lsl12: false },
+            MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: 1, not_taken: 2 },
+            MInst::AluRRImm12 { op: AluOp::Sub, sz: Size::X, rd: vr(1), rn: vr(0), imm: 1, lsl12: false },
+            MInst::Ret { info: 0 },
+            MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: vr(2), rn: vr(0), imm: 5, lsl12: false },
+            MInst::Ret { info: 0 },
+        ];
+        lc2.mblocks = lc.mblocks.clone();
+        let mut uses2 = vec![3, 0, 0];
+        reuse_branch_compare(&mut lc2, &mut uses2);
+        assert!(matches!(lc2.insts[0], MInst::AluRRImm12 { rd, .. } if rd == zr()));
+
+        // Shared 2-instruction test block (preds >= 2, e.g. loop header): must NOT fire so
+        // `copyable_test` can duplicate the compare into incoming jumps.
+        let mut lc3 = LowerCtx::default();
+        lc3.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: PRegSet::EMPTY });
+        lc3.vreg_class = vec![RegClass::Int; 3];
+        lc3.num_mblock_ids = 3;
+        lc3.insts = vec![
+            MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: vr(0), imm: 1, lsl12: false },
+            MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: 1, not_taken: 2 },
+            MInst::AluRRImm12 { op: AluOp::Sub, sz: Size::X, rd: vr(1), rn: vr(0), imm: 1, lsl12: false },
+            MInst::Jump { target: 0 }, // back-edge gives block 0 preds == 2
+            MInst::Ret { info: 0 },
+        ];
+        lc3.mblocks = vec![
+            crate::lower::MBlock { id: 0, start: 0, end: 2, params: (0, 0), args: (0, 0) },
+            crate::lower::MBlock { id: 1, start: 2, end: 4, params: (0, 0), args: (0, 0) },
+            crate::lower::MBlock { id: 2, start: 4, end: 5, params: (0, 0), args: (0, 0) },
+        ];
+        let mut uses3 = vec![2, 0, 0];
+        reuse_branch_compare(&mut lc3, &mut uses3);
+        assert!(matches!(lc3.insts[0], MInst::AluRRImm12 { rd, .. } if rd == zr()));
+    }
+
+    #[test]
+    fn fold_lsr_pow2_cmp_eliminates_single_use_shift_only() {
+        let mut lc = LowerCtx::default();
+        lc.vreg_class = vec![RegClass::Int; 2];
+        lc.num_mblock_ids = 3;
+        lc.insts = vec![
+            MInst::Bfm { signed: false, sz: Size::X, rd: vr(1), rn: vr(0), immr: 7, imms: 63 },
+            MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: vr(1), imm: 128, lsl12: false },
+            MInst::CondBr { kind: CondBrKind::Cond(Cond::Lo), taken: 1, not_taken: 2 },
+        ];
+        lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 3, params: (0, 0), args: (0, 0) }];
+
+        // Multi-use shift: must NOT fire (keeps `cmp`+`b.lo` macro-fused).
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &[1, 2]));
+        assert!(matches!(lc.insts[1], MInst::AluRRImm12 { op: AluOp::Subs, .. }));
+
+        // Single-use shift: rewrites to `tst %0, #~0x3fff; b.eq` so `machine_dce` drops `lsr`.
+        assert!(fold_lsr_pow2_cmp(&mut lc, &[1, 1]));
+        assert_eq!(
+            lc.insts[1],
+            MInst::AluRRImmLogic {
+                op: AluOp::Ands,
+                sz: Size::X,
+                rd: zr(),
+                rn: vr(0),
+                bits: logical_imm(!0x3fffu64, 64).unwrap(),
+            }
+        );
+        assert_eq!(lc.insts[2], MInst::CondBr { kind: CondBrKind::Cond(Cond::Eq), taken: 1, not_taken: 2 });
+    }
+
+    #[test]
+    fn sink_spill_stores_pairs_matching_ldp_reloads_only_and_blocks_on_clobber() {
+        let fr = make_frame();
+        let mut lc = LowerCtx::default();
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: PRegSet::EMPTY });
+        lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 4, params: (0, 0), args: (0, 0) }];
+        lc.insts = vec![
+            MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(3), rn: xr(3), imm: 1, lsl12: false },
+            MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(4), rn: xr(4), imm: 1, lsl12: false },
+            MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(5), rn: xr(5), imm: 1, lsl12: false },
+            MInst::Ret { info: 0 },
+        ];
+        // Without a matching paired reload of (slot 2, slot 3), stores stay unpaired.
+        let mut edits_no_ldp = vec![
+            Edit { gap: 0, from: Loc::Reg(x(1)), to: Loc::Stack(2), class: RegClass::Int },
+            Edit { gap: 2, from: Loc::Reg(x(2)), to: Loc::Stack(3), class: RegClass::Int },
+            Edit { gap: 3, from: Loc::Stack(2), to: Loc::Reg(x(6)), class: RegClass::Int },
+        ];
+        sink_spill_stores_for_pairing(&lc, &fr, &mut edits_no_ldp);
+        assert_eq!(edits_no_ldp[0].gap, 0);
+        assert_eq!(edits_no_ldp[1].gap, 2);
+
+        // With a matching paired reload (slot 2, slot 3) at gap 3, slot 2 sinks to gap 2.
+        let mut edits = vec![
+            Edit { gap: 0, from: Loc::Reg(x(1)), to: Loc::Stack(2), class: RegClass::Int },
+            Edit { gap: 2, from: Loc::Reg(x(2)), to: Loc::Stack(3), class: RegClass::Int },
+            Edit { gap: 3, from: Loc::Stack(2), to: Loc::Reg(x(6)), class: RegClass::Int },
+            Edit { gap: 3, from: Loc::Stack(3), to: Loc::Reg(x(7)), class: RegClass::Int },
+        ];
+        sink_spill_stores_for_pairing(&lc, &fr, &mut edits);
+        assert_eq!(edits[0].gap, 2);
+        assert_eq!(edits[1].gap, 2);
+
+        // If instruction 1 writes x1, sinking must NOT happen even with a matching `ldp`.
+        lc.insts[1] = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(1), rn: xr(1), imm: 1, lsl12: false };
+        let mut edits2 = vec![
+            Edit { gap: 0, from: Loc::Reg(x(1)), to: Loc::Stack(2), class: RegClass::Int },
+            Edit { gap: 2, from: Loc::Reg(x(2)), to: Loc::Stack(3), class: RegClass::Int },
+            Edit { gap: 3, from: Loc::Stack(2), to: Loc::Reg(x(6)), class: RegClass::Int },
+            Edit { gap: 3, from: Loc::Stack(3), to: Loc::Reg(x(7)), class: RegClass::Int },
+        ];
+        sink_spill_stores_for_pairing(&lc, &fr, &mut edits2);
+        assert_eq!(edits2[0].gap, 0);
+        assert_eq!(edits2[1].gap, 2);
+
+        // Multi-cycle integer divider (`udiv`/`sdiv`) also blocks sinking.
+        lc.insts[1] = MInst::AluRRR { op: AluOp::Udiv, sz: Size::X, rd: xr(4), rn: xr(4), rm: xr(5) };
+        let mut edits3 = vec![
+            Edit { gap: 0, from: Loc::Reg(x(1)), to: Loc::Stack(2), class: RegClass::Int },
+            Edit { gap: 2, from: Loc::Reg(x(2)), to: Loc::Stack(3), class: RegClass::Int },
+            Edit { gap: 3, from: Loc::Stack(2), to: Loc::Reg(x(6)), class: RegClass::Int },
+            Edit { gap: 3, from: Loc::Stack(3), to: Loc::Reg(x(7)), class: RegClass::Int },
+        ];
+        sink_spill_stores_for_pairing(&lc, &fr, &mut edits3);
+        assert_eq!(edits3[0].gap, 0);
+        assert_eq!(edits3[1].gap, 2);
+    }
+
+    #[test]
+    fn sink_zero_offset_load_enables_parallel_post_index_writeback() {
+        let mut lc = LowerCtx::default();
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: PRegSet::EMPTY });
+        lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 6, params: (0, 0), args: (0, 0) }];
+        lc.insts = vec![
+            MInst::Load { op: LoadOp::U8, rd: xr(4), mem: AMode::RegOff { rn: xr(12), off: 0 } },
+            MInst::Load { op: LoadOp::U8, rd: xr(3), mem: AMode::RegOff { rn: xr(12), off: 1 } },
+            MInst::Load { op: LoadOp::U8, rd: xr(2), mem: AMode::RegOff { rn: xr(12), off: 2 } },
+            MInst::Load { op: LoadOp::U8, rd: xr(1), mem: AMode::RegOff { rn: xr(12), off: 3 } },
+            MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(12), rn: xr(12), imm: 4, lsl12: false },
+            MInst::Ret { info: 0 },
+        ];
+        sink_zero_offset_load_for_writeback(&mut lc, &[]);
+        // Offset-0 load rotated to index 3; `writeback_at` at index 3 absorbs index 4 (`add x12, #4`).
+        assert_eq!(lc.insts[3], MInst::Load { op: LoadOp::U8, rd: xr(4), mem: AMode::RegOff { rn: xr(12), off: 0 } });
+        let wb = writeback_at(&lc, &[], 0, 3, 6, true);
+        assert_eq!(wb, Some((4, enc_ldst_simm9(ldst_base_load(LoadOp::U8), 4, 12, 4) | 0x400, false)));
     }
 }
