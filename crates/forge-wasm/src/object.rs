@@ -12,19 +12,21 @@ use crate::encode::{
 };
 
 // Linking section v2 constants (WebAssembly Tool Conventions).
-const LINKING_VERSION: u32 = 2;
+pub(crate) const LINKING_VERSION: u32 = 2;
 const WASM_SEGMENT_INFO: u8 = 5;
 const WASM_INIT_FUNCS: u8 = 6;
-const WASM_SYMBOL_TABLE: u8 = 8;
+pub(crate) const WASM_SYMBOL_TABLE: u8 = 8;
 
 const SYMTAB_FUNCTION: u8 = 0;
 const SYMTAB_DATA: u8 = 1;
 const SYMTAB_GLOBAL: u8 = 2;
+/// A tag (`exception-handling`), `SYMTAB_EVENT` in older LLVMs.
+pub(crate) const SYMTAB_TAG: u8 = 4;
 const SYMTAB_TABLE: u8 = 5;
 
-const WASM_SYM_BINDING_WEAK: u32 = 0x01;
-const WASM_SYM_BINDING_LOCAL: u32 = 0x02;
-const WASM_SYM_VISIBILITY_HIDDEN: u32 = 0x04;
+pub(crate) const WASM_SYM_BINDING_WEAK: u32 = 0x01;
+pub(crate) const WASM_SYM_BINDING_LOCAL: u32 = 0x02;
+pub(crate) const WASM_SYM_VISIBILITY_HIDDEN: u32 = 0x04;
 const WASM_SYM_UNDEFINED: u32 = 0x10;
 const WASM_SYM_EXPLICIT_NAME: u32 = 0x40;
 const WASM_SYM_NO_STRIP: u32 = 0x80;
@@ -35,6 +37,10 @@ const WASM_SYM_TLS: u32 = 0x100;
 /// The segment is thread-local data: `wasm-ld` gathers these into the
 /// block each thread gets a copy of (`__wasm_init_tls`).
 const WASM_SEG_FLAG_TLS: u32 = 2;
+
+/// `WASM_SEGMENT_INFO` flag: keep the segment even when nothing references it
+/// (`#[used]` statics).
+const WASM_SEG_FLAG_RETAIN: u32 = 4;
 
 #[inline]
 fn raw_symbol_name(name: &str) -> &str {
@@ -111,6 +117,7 @@ const R_WASM_MEMORY_ADDR_SLEB: u8 = 4;
 const R_WASM_MEMORY_ADDR_I32: u8 = 5;
 const R_WASM_TYPE_INDEX_LEB: u8 = 6;
 const R_WASM_GLOBAL_INDEX_LEB: u8 = 7;
+const R_WASM_TAG_INDEX_LEB: u8 = 10;
 const R_WASM_TABLE_NUMBER_LEB: u8 = 20;
 const R_WASM_MEMORY_ADDR_TLS_SLEB: u8 = 21;
 
@@ -121,6 +128,7 @@ enum SymEntry {
     DataUndefined { flags: u32, name: String },
     Global { flags: u32, wasm_index: u32 },
     Table { flags: u32, wasm_index: u32 },
+    Tag { flags: u32, wasm_index: u32 },
 }
 
 #[derive(Copy, Clone)]
@@ -248,8 +256,16 @@ pub fn write(
     let atomics = decls.wasm_features.contains(WasmFeatures::ATOMICS);
     let thread_local = |did: DataId| atomics && decls.data(did).kind == DataKind::ThreadLocal;
     let mut uses_tls_base = false;
-    // The optional features any function's code uses.
+    // The `__cpp_exception` tag, which a `catch`, a `throw` or the address
+    // of a caught exception names.
+    let mut uses_cpp_exception = false;
+    // The optional features any function's code uses. A module compiled
+    // for unwinding declares `exception-handling` whatever its code holds,
+    // as LLVM's objects do.
     let mut features_used = if atomics { WasmFeatures::ATOMICS } else { WasmFeatures::empty() };
+    if decls.unwind {
+        features_used.insert(WasmFeatures::EXCEPTION_HANDLING);
+    }
     let mut uses_umulhi64 = false;
     let mut ref_funcs: Vec<FuncId> = Vec::new();
     let mut ref_funcs_seen: FxHashMap<FuncId, ()> = FxHashMap::default();
@@ -307,6 +323,7 @@ pub fn write(
                 RelocTarget::WasmType(_) => {}
                 RelocTarget::WasmUmulhi64 => uses_umulhi64 = true,
                 RelocTarget::WasmTlsBase => uses_tls_base = true,
+                RelocTarget::WasmCppException => uses_cpp_exception = true,
             }
         }
     }
@@ -386,6 +403,11 @@ pub fn write(
         libcall_wasm_idx.insert(lc, widx);
         imported_funcs.push(("env", lc.symbol_name(), tidx));
     }
+
+    // The type of the `__cpp_exception` tag: one `i32`, the address of
+    // the `_Unwind_Exception`.
+    let cpp_exception_type =
+        uses_cpp_exception.then(|| intern_type(WasmFuncType { params: vec![ValType::I32], results: Vec::new() }));
 
     let num_imported_funcs = imported_funcs.len() as u32;
     let mut defined_func_types: Vec<u32> = Vec::with_capacity(funcs.len());
@@ -523,7 +545,9 @@ pub fn write(
         segs.push(SegInfo {
             name: seg_name,
             p2align: align.trailing_zeros(),
-            flags: if tls { WASM_SEG_FLAG_TLS } else { 0 },
+            // A `#[used]` static has no IR reference but must survive
+            // `wasm-ld --gc-sections`, which keeps retained segments.
+            flags: if tls { WASM_SEG_FLAG_TLS } else { 0 } | if d.used { WASM_SEG_FLAG_RETAIN } else { 0 },
             vaddr: cur_vaddr,
             data_id: did,
         });
@@ -689,6 +713,17 @@ pub fn write(
         None
     };
 
+    // The tag `__cpp_exception`: imported, as in LLVM's objects. Whatever
+    // throws defines it (std's `unwind` on `wasm32-unknown-unknown`,
+    // `libunwind` on WASI). Its name is the import's.
+    let cpp_exception_sym_idx = if uses_cpp_exception {
+        let sidx = syms.len() as u32;
+        syms.push(SymEntry::Tag { flags: WASM_SYM_UNDEFINED, wasm_index: 0 });
+        Some(sidx)
+    } else {
+        None
+    };
+
     // What the table and a runtime-library call name for a function.
     let table_func = |fid: FuncId| match thunk_of.get(&fid) {
         Some(&t) => (thunk_sym_idx[t], thunk_wasm_idx[t]),
@@ -715,6 +750,7 @@ pub fn write(
         + usize::from(uses_stack_pointer)
         + usize::from(uses_tls_base)
         + usize::from(uses_indirect_table)
+        + usize::from(cpp_exception_type.is_some())
         + imported_funcs.len();
     let mut import_payload = Vec::new();
     uleb32(&mut import_payload, num_imports as u32);
@@ -750,6 +786,14 @@ pub fn write(
         import_payload.push(0x70); // funcref
         import_payload.push(0x00); // limits: min only
         uleb32(&mut import_payload, (addr_taken_funcs.len() as u32) + 1);
+    }
+
+    if let Some(tidx) = cpp_exception_type {
+        write_str(&mut import_payload, "env");
+        write_str(&mut import_payload, "__cpp_exception");
+        import_payload.push(0x04); // tag
+        import_payload.push(0x00); // attribute: exception
+        uleb32(&mut import_payload, tidx);
     }
 
     for (module, name, tidx) in imported_funcs {
@@ -917,6 +961,19 @@ pub fn write(
                         patch_uleb32_padded5(&mut code_payload, abs_off, 0);
                         code_relocs.push(WasmReloc {
                             kind: R_WASM_TABLE_NUMBER_LEB,
+                            offset: abs_off as u32,
+                            index: sidx,
+                            addend: None,
+                        });
+                    }
+                    RelocKind::WasmTagIndexLeb => {
+                        let RelocTarget::WasmCppException = r.target else {
+                            return Err(format!("unexpected tag reloc target {:?}", r.target));
+                        };
+                        let sidx = cpp_exception_sym_idx.ok_or_else(|| "missing __cpp_exception symbol".to_string())?;
+                        patch_uleb32_padded5(&mut code_payload, abs_off, 0);
+                        code_relocs.push(WasmReloc {
+                            kind: R_WASM_TAG_INDEX_LEB,
                             offset: abs_off as u32,
                             index: sidx,
                             addend: None,
@@ -1096,6 +1153,11 @@ pub fn write(
                     uleb32(&mut symtab, *flags);
                     uleb32(&mut symtab, *wasm_index);
                 }
+                SymEntry::Tag { flags, wasm_index } => {
+                    symtab.push(SYMTAB_TAG);
+                    uleb32(&mut symtab, *flags);
+                    uleb32(&mut symtab, *wasm_index);
+                }
             }
         }
         linking.push(WASM_SYMBOL_TABLE);
@@ -1253,8 +1315,8 @@ fn sret_thunk(decl: &forge_ir::FuncDecl) -> Result<(Vec<u8>, usize), String> {
                 store(&mut body, op::I64_STORE, false, 3, off + 8);
             }
             forge_ir::Type::V128 => store(&mut body, op::FD_V128_STORE as u8, true, 4, off),
-            forge_ir::Type::V256 => {
-                return Err("256-bit vectors (v256) are not supported on wasm32".into());
+            forge_ir::Type::V256 | forge_ir::Type::V512 => {
+                return Err("256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into());
             }
         }
     }

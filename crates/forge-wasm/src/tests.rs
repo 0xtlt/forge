@@ -2846,6 +2846,273 @@ block0(d: i32):
 }
 
 #[test]
+fn simd128_imports_are_the_instructions() {
+    use crate::encode::op;
+    use forge_codegen::UnwindInfo;
+    use forge_ir::WasmFeatures;
+    use forge_ir::wasm_intrinsic::{WASM_INTRINSIC_PREFIX, WASM_INTRINSICS, WasmIntrinsicKind, lookup};
+
+    let table: [(&str, u32, &[u8], usize, bool); 12] = [
+        ("v128_any_true", op::FD_V128_ANY_TRUE, &[0xFD, 0x53], 1, true),
+        ("i8x16_all_true", op::FD_I8X16_ALL_TRUE, &[0xFD, 0x63], 1, true),
+        ("i8x16_avgr_u", op::FD_I8X16_AVGR_U, &[0xFD, 0x7B], 2, false),
+        ("i16x8_extadd_pairwise_i8x16_s", op::FD_I16X8_EXTADD_PAIRWISE_I8X16_S, &[0xFD, 0x7C], 1, false),
+        ("i16x8_extadd_pairwise_i8x16_u", op::FD_I16X8_EXTADD_PAIRWISE_I8X16_U, &[0xFD, 0x7D], 1, false),
+        ("i32x4_extadd_pairwise_i16x8_s", op::FD_I32X4_EXTADD_PAIRWISE_I16X8_S, &[0xFD, 0x7E], 1, false),
+        ("i32x4_extadd_pairwise_i16x8_u", op::FD_I32X4_EXTADD_PAIRWISE_I16X8_U, &[0xFD, 0x7F], 1, false),
+        ("i16x8_all_true", op::FD_I16X8_ALL_TRUE, &[0xFD, 0x83, 0x01], 1, true),
+        ("i16x8_avgr_u", op::FD_I16X8_AVGR_U, &[0xFD, 0x9B, 0x01], 2, false),
+        ("i32x4_all_true", op::FD_I32X4_ALL_TRUE, &[0xFD, 0xA3, 0x01], 1, true),
+        ("i32x4_dot_i16x8_s", op::FD_I32X4_DOT_I16X8_S, &[0xFD, 0xBA, 0x01], 2, false),
+        ("i64x2_all_true", op::FD_I64X2_ALL_TRUE, &[0xFD, 0xC3, 0x01], 1, true),
+    ];
+    let registered = WASM_INTRINSICS.iter().filter(|i| matches!(i.kind, WasmIntrinsicKind::Simd128 { .. })).count();
+    assert_eq!(registered, table.len());
+
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    for (name, opcode, bytes, arity, ret_i32) in table {
+        let symbol = format!("{WASM_INTRINSIC_PREFIX}{name}");
+        assert_eq!(
+            lookup(&symbol).unwrap().kind,
+            WasmIntrinsicKind::Simd128 { opcode, arity: arity as u8, ret_i32 },
+            "{name}",
+        );
+        let ret = if ret_i32 { "i32" } else { "v128" };
+        let tys = vec!["v128"; arity].join(", ");
+        let params: Vec<String> = (0..arity).map(|k| format!("a{k}: v128")).collect();
+        let args: Vec<String> = (0..arity).map(|k| format!("a{k}")).collect();
+        let ir = format!(
+            "ptr32\ndecl @{symbol}({tys}) -> {ret} import\nfunc @f({tys}) -> {ret} export {{\nblock0({}):\n  r = call @{symbol}({})\n  return r\n}}\n",
+            params.join(", "),
+            args.join(", "),
+        );
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cf = crate::lower::compile_function(&m.decls, m.body(id).unwrap()).unwrap();
+
+        let mut expected = vec![0x00];
+        for k in 0..arity {
+            expected.extend([0x20, k as u8]);
+        }
+        expected.extend_from_slice(bytes);
+        expected.push(0x0B);
+        assert_eq!(cf.code, expected, "{name}");
+        assert!(cf.relocs.is_empty(), "{name}");
+
+        let UnwindInfo::Wasm { features_used, .. } = cf.unwind else { panic!("not a wasm function") };
+        assert_eq!(features_used, WasmFeatures::SIMD128.bits(), "{name}");
+        let obj = object::write(&triple, &m.decls, &[(id, cf)], None).unwrap();
+        let parsed = validate_wasm_object(&obj);
+        assert_eq!(parsed.features.iter().filter(|f| *f == "+simd128").count(), 1, "{name}");
+        assert!(!parsed.features.iter().any(|f| f == "+relaxed-simd"), "{name}");
+        assert!(!contains(&obj, symbol.as_bytes()), "{name}");
+    }
+}
+
+/// The relaxed SIMD pseudo-ops (`__forge_wasm_<name>`): the instruction of
+/// each, its encoding spelled out and its number of `v128` operands.
+const RELAXED_SIMD: [(&str, u32, [u8; 3], usize); 20] = {
+    use crate::encode::op;
+    [
+        ("relaxed_swizzle", op::FD_I8X16_RELAXED_SWIZZLE, [0xFD, 0x80, 0x02], 2),
+        ("relaxed_trunc_f32x4_s", op::FD_I32X4_RELAXED_TRUNC_F32X4_S, [0xFD, 0x81, 0x02], 1),
+        ("relaxed_trunc_f32x4_u", op::FD_I32X4_RELAXED_TRUNC_F32X4_U, [0xFD, 0x82, 0x02], 1),
+        ("relaxed_trunc_f64x2_s_zero", op::FD_I32X4_RELAXED_TRUNC_F64X2_S_ZERO, [0xFD, 0x83, 0x02], 1),
+        ("relaxed_trunc_f64x2_u_zero", op::FD_I32X4_RELAXED_TRUNC_F64X2_U_ZERO, [0xFD, 0x84, 0x02], 1),
+        ("relaxed_madd_f32x4", op::FD_F32X4_RELAXED_MADD, [0xFD, 0x85, 0x02], 3),
+        ("relaxed_nmadd_f32x4", op::FD_F32X4_RELAXED_NMADD, [0xFD, 0x86, 0x02], 3),
+        ("relaxed_madd_f64x2", op::FD_F64X2_RELAXED_MADD, [0xFD, 0x87, 0x02], 3),
+        ("relaxed_nmadd_f64x2", op::FD_F64X2_RELAXED_NMADD, [0xFD, 0x88, 0x02], 3),
+        ("relaxed_laneselect_i8x16", op::FD_I8X16_RELAXED_LANESELECT, [0xFD, 0x89, 0x02], 3),
+        ("relaxed_laneselect_i16x8", op::FD_I16X8_RELAXED_LANESELECT, [0xFD, 0x8A, 0x02], 3),
+        ("relaxed_laneselect_i32x4", op::FD_I32X4_RELAXED_LANESELECT, [0xFD, 0x8B, 0x02], 3),
+        ("relaxed_laneselect_i64x2", op::FD_I64X2_RELAXED_LANESELECT, [0xFD, 0x8C, 0x02], 3),
+        ("relaxed_min_f32x4", op::FD_F32X4_RELAXED_MIN, [0xFD, 0x8D, 0x02], 2),
+        ("relaxed_max_f32x4", op::FD_F32X4_RELAXED_MAX, [0xFD, 0x8E, 0x02], 2),
+        ("relaxed_min_f64x2", op::FD_F64X2_RELAXED_MIN, [0xFD, 0x8F, 0x02], 2),
+        ("relaxed_max_f64x2", op::FD_F64X2_RELAXED_MAX, [0xFD, 0x90, 0x02], 2),
+        ("relaxed_q15mulr_s", op::FD_I16X8_RELAXED_Q15MULR_S, [0xFD, 0x91, 0x02], 2),
+        ("relaxed_dot_i8x16_i7x16_s", op::FD_I16X8_RELAXED_DOT_I8X16_I7X16_S, [0xFD, 0x92, 0x02], 2),
+        ("relaxed_dot_i8x16_i7x16_add_s", op::FD_I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S, [0xFD, 0x93, 0x02], 3),
+    ]
+};
+
+#[test]
+fn relaxed_simd_imports_are_the_instructions() {
+    use forge_codegen::UnwindInfo;
+    use forge_ir::WasmFeatures;
+    use forge_ir::wasm_intrinsic::{WASM_INTRINSIC_PREFIX, WASM_INTRINSICS, WasmIntrinsicKind, lookup};
+
+    // Every relaxed SIMD pseudo-op of the registry is in the table.
+    let registered = WASM_INTRINSICS.iter().filter(|i| matches!(i.kind, WasmIntrinsicKind::RelaxedSimd { .. })).count();
+    assert_eq!(registered, RELAXED_SIMD.len());
+
+    let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
+    for (i, (name, opcode, bytes, arity)) in RELAXED_SIMD.into_iter().enumerate() {
+        // The registry, the opcode constant and the bytes agree: opcode
+        // `0x100 + i`, a two-byte ULEB after the `0xFD` prefix.
+        let symbol = format!("{WASM_INTRINSIC_PREFIX}{name}");
+        assert_eq!(opcode, 0x100 + i as u32, "{name}");
+        assert_eq!(lookup(&symbol).unwrap().kind, WasmIntrinsicKind::RelaxedSimd { opcode, arity: arity as u8 }, "{name}");
+        let mut encoded = vec![0xFD];
+        uleb32(&mut encoded, opcode);
+        assert_eq!(encoded, bytes, "{name}");
+
+        let tys = vec!["v128"; arity].join(", ");
+        let params: Vec<String> = (0..arity).map(|k| format!("a{k}: v128")).collect();
+        let args: Vec<String> = (0..arity).map(|k| format!("a{k}")).collect();
+        let ir = format!(
+            "ptr32\ndecl @{symbol}({tys}) -> v128 import\nfunc @f({tys}) -> v128 export {{\nblock0({}):\n  r = call @{symbol}({})\n  return r\n}}\n",
+            params.join(", "),
+            args.join(", "),
+        );
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cf = crate::lower::compile_function(&m.decls, m.body(id).unwrap()).unwrap();
+
+        // No local and no call: the operands in order, the instruction, `end`.
+        let mut expected = vec![0x00];
+        for k in 0..arity {
+            expected.extend([0x20, k as u8]);
+        }
+        expected.extend(bytes);
+        expected.push(0x0B);
+        assert_eq!(cf.code, expected, "{name}");
+        assert!(cf.relocs.is_empty(), "{name}");
+
+        // The function reports `relaxed-simd` and the `simd128` it implies,
+        // and the object declares both.
+        let UnwindInfo::Wasm { features_used, .. } = cf.unwind else { panic!("not a wasm function") };
+        assert_eq!(features_used, (WasmFeatures::SIMD128 | WasmFeatures::RELAXED_SIMD).bits(), "{name}");
+        let obj = object::write(&triple, &m.decls, &[(id, cf)], None).unwrap();
+        let parsed = validate_wasm_object(&obj);
+        for feature in ["+simd128", "+relaxed-simd"] {
+            assert_eq!(parsed.features.iter().filter(|f| *f == feature).count(), 1, "{name}: {feature}");
+        }
+        assert!(parsed.code_relocs.is_empty(), "{name}");
+        assert!(!contains(&obj, symbol.as_bytes()), "{name}: the pseudo-op is not an import of the object");
+    }
+}
+
+#[test]
+fn relaxed_simd_operands_keep_their_order_and_shape() {
+    use forge_codegen::UnwindInfo;
+    use forge_ir::WasmFeatures;
+
+    // `madd(c, a, b)`: `local.get 2; local.get 0; local.get 1;
+    // f32x4.relaxed_madd`, then an ordinary SIMD128 instruction on the result.
+    let cf = lowered(
+        "decl @__forge_wasm_relaxed_madd_f32x4(v128, v128, v128) -> v128 import\n\
+         func @f(v128, v128, v128) -> v128 export {\nblock0(a: v128, b: v128, c: v128):\n  \
+         m = call @__forge_wasm_relaxed_madd_f32x4(c, a, b)\n  r = vbxor.i8x16 m, a\n  return r\n}\n",
+    );
+    assert!(contains(&cf.code, &[0x20, 0x02, 0x20, 0x00, 0x20, 0x01, 0xFD, 0x85, 0x02]), "{:02x?}", cf.code);
+    let UnwindInfo::Wasm { features_used, .. } = cf.unwind else { panic!("not a wasm function") };
+    assert_eq!(features_used, (WasmFeatures::SIMD128 | WasmFeatures::RELAXED_SIMD).bits());
+
+    // SIMD128 code without a relaxed instruction does not report the feature.
+    let plain = lowered("func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  r = vbxor.i8x16 a, b\n  return r\n}\n");
+    let UnwindInfo::Wasm { features_used, .. } = plain.unwind else { panic!("not a wasm function") };
+    assert_eq!(features_used, WasmFeatures::SIMD128.bits());
+
+    // A declaration that is not the instruction's `(v128, ...) -> v128`
+    // is an error, not an invalid module.
+    for decl in [
+        "decl @__forge_wasm_relaxed_madd_f32x4(v128, v128) -> v128 import\nfunc @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  r = call @__forge_wasm_relaxed_madd_f32x4(a, b)\n  return r\n}\n",
+        "decl @__forge_wasm_relaxed_trunc_f32x4_s(i64) -> v128 import\nfunc @f(i64) -> v128 export {\nblock0(a: i64):\n  r = call @__forge_wasm_relaxed_trunc_f32x4_s(a)\n  return r\n}\n",
+        "decl @__forge_wasm_relaxed_trunc_f32x4_s(v128) -> i64 import\nfunc @f(v128) -> i64 export {\nblock0(a: v128):\n  r = call @__forge_wasm_relaxed_trunc_f32x4_s(a)\n  return r\n}\n",
+        "decl @__forge_wasm_relaxed_trunc_f32x4_s(v128) import\nfunc @f(v128) export {\nblock0(a: v128):\n  call @__forge_wasm_relaxed_trunc_f32x4_s(a)\n  return\n}\n",
+    ] {
+        let m = forge_ir::parse::parse_module(&format!("ptr32\n{decl}")).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let err = crate::lower::compile_function(&m.decls, m.bodies.iter().flatten().next().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("relaxed SIMD instruction 0xFD 0x10"), "{err}");
+    }
+}
+
+/// Every relaxed SIMD instruction executed on inputs for which the
+/// specification leaves engines no choice (indices below 16, in-range
+/// conversions, exact products and sums, no NaN and no signed zero, whole
+/// lane masks, 7-bit second dot operands).
+#[test]
+fn runtime_relaxed_simd() {
+    use std::fmt::Write;
+
+    // One export per instruction: operands at `p`, `p+16`, `p+32`, result
+    // at `p+48`.
+    let mut ir = String::new();
+    for (name, _, _, arity) in RELAXED_SIMD {
+        let tys = vec!["v128"; arity].join(", ");
+        writeln!(ir, "decl @__forge_wasm_{name}({tys}) -> v128 import").unwrap();
+        writeln!(ir, "func @{name}(i32) export {{\nblock0(p: i32):").unwrap();
+        for k in 0..arity {
+            writeln!(ir, "  a{k} = load.v128 p+{}", 16 * k).unwrap();
+        }
+        let args: Vec<String> = (0..arity).map(|k| format!("a{k}")).collect();
+        writeln!(ir, "  r = call @__forge_wasm_{name}({})\n  store r, p+48\n  return\n}}", args.join(", ")).unwrap();
+    }
+    run_in_node("relaxed-simd", &ir, r#"
+        const P = 1024 * 40;
+        const bytes = new Uint8Array(e.memory.buffer);
+        const call = (name, ...operands) => {
+            operands.forEach((o, k) => bytes.set(new Uint8Array(o.buffer), P + 16 * k));
+            e[name](P);
+            return bytes.slice(P + 48, P + 64).buffer;
+        };
+        const check = (name, operands, expected) =>
+            assert.deepEqual(new expected.constructor(call(name, ...operands)), expected, name);
+        const i8 = (...v) => Int8Array.from(v), i16 = (...v) => Int16Array.from(v), i32 = (...v) => Int32Array.from(v);
+        const u32 = (...v) => Uint32Array.from(v), i64 = (...v) => BigInt64Array.from(v);
+        const f32 = (...v) => Float32Array.from(v), f64 = (...v) => Float64Array.from(v);
+
+        const a8 = i8(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
+        const s8 = i8(3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 15);
+        check("relaxed_swizzle", [a8, s8], s8.map(k => a8[k]));
+
+        check("relaxed_trunc_f32x4_s", [f32(-1.5, 2.75, -100000.5, 16777216)], i32(-1, 2, -100000, 16777216));
+        check("relaxed_trunc_f32x4_u", [f32(0.5, 1.99, 3000000000, 255.5)], u32(0, 1, 3000000000, 255));
+        check("relaxed_trunc_f64x2_s_zero", [f64(-123456.789, 2147483647)], i32(-123456, 2147483647, 0, 0));
+        check("relaxed_trunc_f64x2_u_zero", [f64(4000000000.75, 7.9)], u32(4000000000, 7, 0, 0));
+
+        // a * b + c and -(a * b) + c, exact whether fused or not.
+        const [fa, fb, fc] = [f32(1.5, -2, 0.25, 3), f32(4, 8, -16, 0.5), f32(0.125, 1, 2, -1)];
+        check("relaxed_madd_f32x4", [fa, fb, fc], f32(6.125, -15, -2, 0.5));
+        check("relaxed_nmadd_f32x4", [fa, fb, fc], f32(-5.875, 17, 6, -2.5));
+        const [da, db, dc] = [f64(1.5, -3), f64(2.25, 7), f64(10, 0.5)];
+        check("relaxed_madd_f64x2", [da, db, dc], f64(13.375, -20.5));
+        check("relaxed_nmadd_f64x2", [da, db, dc], f64(6.625, 21.5));
+
+        // (a, b, mask): a where the mask is set.
+        const b8 = a8.map(x => x + 100);
+        check("relaxed_laneselect_i8x16", [a8, b8, i8(-1, 0, 0, -1, -1, -1, 0, 0, 0, -1, 0, -1, -1, 0, -1, 0)],
+            i8(16, 117, 118, 19, 20, 21, 122, 123, 124, 25, 126, 27, 28, 129, 30, 131));
+        check("relaxed_laneselect_i16x8", [i16(1, 2, 3, 4, 5, 6, 7, 8), i16(-1, -2, -3, -4, -5, -6, -7, -8), i16(-1, 0, 0, -1, 0, -1, -1, 0)],
+            i16(1, -2, -3, 4, -5, 6, 7, -8));
+        check("relaxed_laneselect_i32x4", [i32(10, 20, 30, 40), i32(-10, -20, -30, -40), i32(0, -1, -1, 0)], i32(-10, 20, 30, -40));
+        check("relaxed_laneselect_i64x2", [i64(1n, 2n), i64(-1n, -2n), i64(0n, -1n)], i64(-1n, 2n));
+
+        const [ma, mb] = [f32(1, -2, 3.5, -0.5), f32(2, -3, 3.25, 0.5)];
+        check("relaxed_min_f32x4", [ma, mb], f32(1, -3, 3.25, -0.5));
+        check("relaxed_max_f32x4", [ma, mb], f32(2, -2, 3.5, 0.5));
+        check("relaxed_min_f64x2", [f64(1.5, -7), f64(-1.5, 9)], f64(-1.5, -7));
+        check("relaxed_max_f64x2", [f64(1.5, -7), f64(-1.5, 9)], f64(1.5, 9));
+
+        const [qa, qb] = [i16(16384, -16384, 32767, 1000, -32768, 12345, -1, 0), i16(16384, 8192, 32767, -2000, 32767, -23456, 1, 77)];
+        check("relaxed_q15mulr_s", [qa, qb], qa.map((x, k) => (x * qb[k] + 0x4000) >> 15));
+
+        // The second operand of a dot product holds 7-bit lanes.
+        const x8 = i8(-128, 127, -1, 5, 100, -100, 64, 3, 0, -7, 127, 127, -128, -128, 9, -9);
+        const y8 = i8(127, 127, 1, 0, 99, 98, 2, 126, 55, 11, 127, 126, 127, 1, 7, 8);
+        const pairs = Array.from({ length: 8 }, (_, k) => x8[2 * k] * y8[2 * k] + x8[2 * k + 1] * y8[2 * k + 1]);
+        check("relaxed_dot_i8x16_i7x16_s", [x8, y8], Int16Array.from(pairs));
+        const acc = i32(1000000, -1, 2147483647, -2147483648);
+        check("relaxed_dot_i8x16_i7x16_add_s", [x8, y8, acc], acc.map((c, k) => pairs[2 * k] + pairs[2 * k + 1] + c));
+    "#);
+}
+
+#[test]
 fn runtime_folded_addr_base_not_deferred_into_sibling_arm() {
     let ir = r#"
 func @hidden_base(i32, i32, i32) -> i32 export {
@@ -3751,6 +4018,76 @@ block0:
 }
 
 #[test]
+fn used_data_segment_is_retained_through_gc_sections() {
+    use std::process::Command;
+
+    // A `#[used]` static has no IR reference, so only the object's segment
+    // metadata can keep it: `wasm-ld --gc-sections` drops an unreferenced
+    // data segment unless WASM_SEGMENT_INFO flags it WASM_SEG_FLAG_RETAIN
+    // (LLVM sets it for SHF_GNU_RETAIN sections).
+    let ir = r#"ptr32
+data @kept local rodata align 1 = "USEDMARKER" used
+data @dropped local rodata align 1 = "DROPMARKER"
+func @entry() -> i32 export {
+block0:
+  v = iconst.i32 0
+  return v
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let obj = compile_wasm_module(&m);
+
+    // WASM_SEGMENT_INFO lists the used segment with RETAIN, the other with no flags.
+    let (_, linking) = custom_section_payloads(&obj).into_iter().find(|(name, _)| name == "linking").unwrap();
+    let mut j = 0;
+    assert_eq!(read_uleb(&linking, &mut j), 2);
+    let mut seg_flags = Vec::new();
+    while j < linking.len() {
+        let sub = linking[j];
+        j += 1;
+        let sublen = read_uleb(&linking, &mut j) as usize;
+        let subend = j + sublen;
+        if sub == 5 {
+            let count = read_uleb(&linking, &mut j);
+            for _ in 0..count {
+                let nlen = read_uleb(&linking, &mut j) as usize;
+                let name = std::str::from_utf8(&linking[j..j + nlen]).unwrap().to_string();
+                j += nlen;
+                let _p2align = read_uleb(&linking, &mut j);
+                let flags = read_uleb(&linking, &mut j);
+                seg_flags.push((name, flags));
+            }
+        }
+        j = subend;
+    }
+    let flags_of = |want: &str| seg_flags.iter().find(|(n, _)| n == want).map(|&(_, f)| f);
+    assert_eq!(flags_of(".rodata.kept"), Some(4), "used segment must be retained: {seg_flags:?}");
+    assert_eq!(flags_of(".rodata.dropped"), Some(0), "unused segment must carry no flags: {seg_flags:?}");
+
+    // The linked module keeps the used bytes and drops the unused ones.
+    let Some(rust_lld) = runtime_linker() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-used-gc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let obj_path = tmp.join("module.o");
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(&obj_path, obj).unwrap();
+    let link = Command::new(rust_lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export=entry", "--gc-sections"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    let linked = std::fs::read(&wasm_path).unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    let contains = |needle: &str| linked.windows(needle.len()).any(|w| w == needle.as_bytes());
+    assert!(contains("USEDMARKER"), "a #[used] static was dropped by --gc-sections");
+    assert!(!contains("DROPMARKER"), "an unused static was kept by --gc-sections");
+}
+
+#[test]
 fn link_section_rejects_relocs_reserved_names_and_tls() {
     let triple = Triple::parse("wasm32-unknown-unknown").unwrap();
 
@@ -4576,6 +4913,32 @@ fn v256_functions_return_unsupported() {
     }
     let err = lower_sig(&Signature::new(&[Type::V256], &[])).unwrap_err();
     assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)));
+}
+
+#[test]
+fn v512_functions_return_unsupported() {
+    let srcs = [
+        "ptr32\nfunc @v512_param(v512) -> v512 export {\nblock0(v0: v512):\n  return v0\n}\n",
+        "ptr32\nfunc @v512_concat(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+        "ptr32\nfunc @v512_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x16 v0\n  v2 = viadd.i32x16 v1, v1\n  v3 = extractlane.i32x16 v2, 15\n  return v3\n}\n",
+        "ptr32\nfunc @v512_mask(i8) -> i64 export {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
+        "ptr32\nfunc @v512_mem(i32) export {\nblock0(p: i32):\n  v0 = load.v512 p\n  store v0, p\n  return\n}\n",
+    ];
+    let target = isa(Triple::parse("wasm32-unknown-unknown").unwrap());
+    let mut ctx = CodegenContext::default();
+    for src in srcs {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        match target.compile_function(&m.decls, f, &mut ctx) {
+            Err(forge_codegen::CodegenError::Unsupported(why)) => assert!(why.contains("v512"), "{why}"),
+            other => panic!("expected Unsupported, got {other:?}\n{src}"),
+        }
+    }
+    for sig in [Signature::new(&[Type::V512], &[]), Signature::new(&[], &[Type::V512])] {
+        let err = lower_sig(&sig).unwrap_err();
+        assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)));
+    }
 }
 
 /// `(priority, function name)` of every WASM_INIT_FUNCS entry of an object.
@@ -5751,4 +6114,1794 @@ block0:
         assert.equal(e.notify(W, 3), 0);
         "#,
     );
+}
+
+// ------------------------------------------------------------------ tail calls
+
+/// What the calls of a compiled function are, by the opcode before each
+/// relocated index: `(call, return_call, call_indirect, return_call_indirect)`.
+fn call_ops(cf: &forge_codegen::CompiledFunction) -> (usize, usize, usize, usize) {
+    use forge_codegen::RelocKind;
+    let mut n = (0, 0, 0, 0);
+    for r in &cf.relocs {
+        let opcode = cf.code[r.offset as usize - 1];
+        match (r.kind, opcode) {
+            (RelocKind::WasmFunctionIndexLeb, 0x10) => n.0 += 1,
+            (RelocKind::WasmFunctionIndexLeb, 0x12) => n.1 += 1,
+            (RelocKind::WasmTypeIndexLeb, 0x11) => n.2 += 1,
+            (RelocKind::WasmTypeIndexLeb, 0x13) => n.3 += 1,
+            (RelocKind::WasmFunctionIndexLeb | RelocKind::WasmTypeIndexLeb, other) => panic!("index after opcode {other:#04x}"),
+            _ => {}
+        }
+    }
+    n
+}
+
+fn uses_tail_call(cf: &forge_codegen::CompiledFunction) -> bool {
+    let forge_codegen::UnwindInfo::Wasm { features_used, .. } = cf.unwind else { panic!("not a wasm function") };
+    features_used & forge_ir::WasmFeatures::TAIL_CALL.bits() != 0
+}
+
+fn uses_stack_pointer(cf: &forge_codegen::CompiledFunction) -> bool {
+    let forge_codegen::UnwindInfo::Wasm { uses_stack_pointer, .. } = cf.unwind else { panic!("not a wasm function") };
+    uses_stack_pointer
+}
+
+/// The function `name` of `ir`, compiled with (`tail`) or without the
+/// module's `tail-call` feature.
+fn tail_compiled(ir: &str, name: &str, tail: bool) -> Result<forge_codegen::CompiledFunction, forge_codegen::CodegenError> {
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{}{ir}", if tail { "wasm_tail_call\n" } else { "" })).unwrap();
+    forge_ir::verify::verify_module(&m).expect("IR verification failed");
+    assert_eq!(m.decls.wasm_features.contains(forge_ir::WasmFeatures::TAIL_CALL), tail);
+    crate::lower::compile_function(&m.decls, m.body(m.decls.func_by_name(name).unwrap()).unwrap())
+}
+
+/// Every row of the ABI table of `LowerCx::tail_target`, for the calls in
+/// tail position that nothing marks.
+const TAIL_ABI_IR: &str = r#"
+decl @g(i32) -> i32 import
+decl @g8(i32) -> i8 import
+decl @sink(i32) import
+decl @wide(i64) -> i128 import
+decl @ext_pair(i32) -> i32, i64 import
+decl @printf(i32, ...) -> i32 import
+decl @host(i32) -> i32 import wasmimport "env" "host"
+decl @__forge_wasm_memory_grow(i32) -> i32 import
+func @pair(i32) -> i32, i64 local {
+block0(x: i32):
+  y = uext.i64 x
+  return x, y
+}
+func @direct(i32) -> i32 export {
+block0(x: i32):
+  r = call @g(x)
+  return r
+}
+func @void(i32) export {
+block0(x: i32):
+  call @sink(x)
+  return
+}
+func @sret(i64) -> i128 export {
+block0(x: i64):
+  r = call @wide(x)
+  return r
+}
+func @multi(i32) -> i32, i64 local {
+block0(x: i32):
+  a, b = call @pair(x)
+  return a, b
+}
+func @sret_to_multi(i32) -> i32, i64 export {
+block0(x: i32):
+  a, b = call @pair(x)
+  return a, b
+}
+func @multi_to_sret(i32) -> i32, i64 local {
+block0(x: i32):
+  a, b = call @ext_pair(x)
+  return a, b
+}
+func @variadic(i32) -> i32 export {
+block0(x: i32):
+  r = call @printf(x)
+  return r
+}
+func @swapped(i32) -> i64, i32 local {
+block0(x: i32):
+  a, b = call @pair(x)
+  return b, a
+}
+func @not_returned(i32) -> i32 export {
+block0(x: i32):
+  r = call @g(x)
+  return x
+}
+func @used_after(i32) -> i32 export {
+block0(x: i32):
+  r = call @g(x)
+  one = iconst.i32 1
+  s = iadd r, one
+  return s
+}
+func @narrow(i32) -> i8 sext export {
+block0(x: i32):
+  r = call @g8(x)
+  return r
+}
+func @import_by_name(i32) -> i32 export {
+block0(x: i32):
+  r = call @host(x)
+  return r
+}
+func @pseudo_op(i32) -> i32 export {
+block0(x: i32):
+  r = call @__forge_wasm_memory_grow(x)
+  return r
+}
+func @through_table(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(f: i32, x: i32):
+  r = call_indirect sig0, f(x)
+  return r
+}
+func @through_join(i32) -> i32 export {
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  a = call @g(x)
+  jump block3(a)
+block2:
+  b = call @direct(x)
+  jump block3(b)
+block3(r: i32):
+  return r
+}
+func @framed(i32) -> i32 export {
+  ss0 = slot 16 align 4
+block0(x: i32):
+  p = stack_addr ss0
+  store x, p
+  r = call @g(p)
+  return r
+}
+func @framed_wide(i64) -> i64 export {
+block0(x: i64):
+  w = call @wide(x)
+  lo = trunc.i64 w
+  r = call @g64(lo)
+  return r
+}
+decl @g64(i64) -> i64 import
+"#;
+
+#[test]
+fn calls_in_tail_position_are_return_calls_where_the_abi_allows() {
+    let ops = |name: &str| {
+        let cf = tail_compiled(TAIL_ABI_IR, name, true).unwrap();
+        // `+tail-call` is recorded exactly when a `return_call` is emitted.
+        let n = call_ops(&cf);
+        assert_eq!(uses_tail_call(&cf), n.1 + n.3 != 0, "{name}");
+        // Without the feature nothing changes.
+        let plain = tail_compiled(TAIL_ABI_IR, name, false).unwrap();
+        let p = call_ops(&plain);
+        assert_eq!((p.1, p.3, uses_tail_call(&plain)), (0, 0, false), "{name}");
+        assert_eq!(p.0 + p.2, n.0 + n.1 + n.2 + n.3, "{name}");
+        (n, cf)
+    };
+    // result -> result, no result -> no result.
+    assert_eq!(ops("direct").0, (0, 1, 0, 0));
+    assert_eq!(ops("void").0, (0, 1, 0, 0));
+    // sret -> sret: the caller's own hidden pointer is the callee's, and
+    // the scratch a plain call would return into is not allocated.
+    let (n, sret) = ops("sret");
+    assert_eq!(n, (0, 1, 0, 0));
+    assert!(!uses_stack_pointer(&sret));
+    assert!(uses_stack_pointer(&tail_compiled(TAIL_ABI_IR, "sret", false).unwrap()));
+    assert!(contains(&sret.code, &[0x20, 0x00, 0x20, 0x01, 0x12]), "{:02x?}", sret.code);
+    // operand stack -> operand stack.
+    assert_eq!(ops("multi").0, (0, 1, 0, 0));
+    // sret -> operand stack: the callee's sret thunk, by its table slot.
+    let (n, thunk) = ops("sret_to_multi");
+    assert_eq!(n, (0, 0, 0, 1));
+    assert!(thunk.relocs.iter().any(|r| r.kind == forge_codegen::RelocKind::WasmTableIndexSleb));
+    // operand stack -> sret, C-variadic callee: plain calls.
+    assert_eq!(ops("multi_to_sret").0, (1, 0, 0, 0));
+    assert_eq!(ops("variadic").0, (1, 0, 0, 0));
+    // Not the `return` of exactly the call's results.
+    assert_eq!(ops("swapped").0, (1, 0, 0, 0));
+    assert_eq!(ops("not_returned").0, (1, 0, 0, 0));
+    assert_eq!(ops("used_after").0, (1, 0, 0, 0));
+    // The caller extends its narrow result, the callee does not.
+    assert_eq!(ops("narrow").0, (1, 0, 0, 0));
+    // An import by its WebAssembly name and a pseudo-op are not candidates.
+    assert_eq!(ops("import_by_name").0, (1, 0, 0, 0));
+    assert_eq!(ops("pseudo_op").0, (0, 0, 0, 0));
+    assert_eq!(ops("through_table").0, (0, 0, 0, 1));
+    // The results reach the `return` through a jump to a block that only
+    // returns them.
+    assert_eq!(ops("through_join").0, (0, 2, 0, 0));
+    // A frame (a slot, the scratch of another call): plain calls, and the
+    // frame is freed after them.
+    let (n, framed) = ops("framed");
+    assert_eq!(n, (1, 0, 0, 0));
+    assert!(uses_stack_pointer(&framed));
+    assert_eq!(ops("framed_wide").0, (2, 0, 0, 0));
+}
+
+/// `become` as the frontend writes it: the marker returns the address of
+/// the callee, which the call in tail position goes through.
+const MUSTTAIL_IR: &str = r#"
+decl @__forge_wasm_musttail(i32) -> i32 import nounwind
+decl @g(i32) -> i32 import
+decl @wide(i64) -> i128 import
+decl @ext_pair(i32) -> i32, i64 import
+decl @printf(i32, ...) -> i32 import
+decl @host(i32) -> i32 import wasmimport "env" "host"
+decl @__forge_wasm_memory_grow(i32) -> i32 import
+func @pair(i32) -> i32, i64 local {
+block0(x: i32):
+  y = uext.i64 x
+  return x, y
+}
+func @direct(i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(x: i32):
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @framed(i32) -> i32 export {
+  sig0 = (i32) -> i32
+  ss0 = slot 64 align 8
+block0(x: i32):
+  s = stack_addr ss0
+  store x, s
+  y = call @g(s)
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(y)
+  return r
+}
+func @sret(i64) -> i128 export {
+  sig0 = (i64) -> i128
+block0(x: i64):
+  a = symbol_addr @wide
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @multi(i32) -> i32, i64 local {
+  sig0 = (i32) -> i32, i64
+block0(x: i32):
+  a = symbol_addr @pair
+  p = call @__forge_wasm_musttail(a)
+  u, v = call_indirect sig0, p(x)
+  return u, v
+}
+func @sret_to_multi(i32) -> i32, i64 export {
+  sig0 = (i32) -> i32, i64
+block0(x: i32):
+  a = symbol_addr @pair
+  p = call @__forge_wasm_musttail(a)
+  u, v = call_indirect sig0, p(x)
+  return u, v
+}
+func @through_table(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(f: i32, x: i32):
+  p = call @__forge_wasm_musttail(f)
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @loaded(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(t: i32, x: i32):
+  f = load.i32 t
+  p = call @__forge_wasm_musttail(f)
+  store x, t
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @other_signature(i32) -> i32 export {
+  sig0 = (i32, i32) -> i32
+block0(x: i32):
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x, x)
+  return r
+}
+func @import_by_name(i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(x: i32):
+  a = symbol_addr @host
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x)
+  return r
+}
+func @through_join(i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(x)
+  jump block3(r)
+block2:
+  jump block3(x)
+block3(v: i32):
+  return v
+}
+func @unread(i32) -> i32 export {
+block0(x: i32):
+  a = symbol_addr @g
+  p = call @__forge_wasm_musttail(a)
+  r = call @g(x)
+  return r
+}
+"#;
+
+#[test]
+fn marked_tail_calls_are_guaranteed_return_calls() {
+    for tail in [false, true] {
+        let ops = |name: &str| {
+            let cf = tail_compiled(MUSTTAIL_IR, name, tail).unwrap();
+            let n = call_ops(&cf);
+            assert_eq!(uses_tail_call(&cf), n.1 + n.3 != 0, "{name}");
+            (n, cf)
+        };
+        let table_slots = |cf: &forge_codegen::CompiledFunction| {
+            cf.relocs.iter().filter(|r| r.kind == forge_codegen::RelocKind::WasmTableIndexSleb).count()
+        };
+        // The marker is honored whatever the module's features (it is
+        // only written where `tail-call` is enabled): a `return_call` of
+        // the function the address names, whose address is never taken.
+        let (n, direct) = ops("direct");
+        assert_eq!(n, (0, 1, 0, 0));
+        assert_eq!(table_slots(&direct), 0);
+        // With a frame: freed (`global.set`) right before the `return_call`,
+        // the arguments on the operand stack.
+        let (n, framed) = ops("framed");
+        assert_eq!(n, (1, 1, 0, 0));
+        let at = framed.code.iter().position(|&b| b == 0x12).unwrap();
+        assert_eq!(framed.code[at - 6], 0x24, "{:02x?}", framed.code);
+        assert_eq!(framed.code.windows(2).filter(|w| w[1] == 0x24 && w[0] != 0x41).count(), 2, "{:02x?}", framed.code);
+        // sret -> sret, operand stack -> operand stack.
+        let (n, sret) = ops("sret");
+        assert_eq!(n, (0, 1, 0, 0));
+        assert!(!uses_stack_pointer(&sret));
+        assert_eq!(ops("multi").0, (0, 1, 0, 0));
+        // sret -> operand stack: the sret thunk in the callee's table slot.
+        let (n, thunk) = ops("sret_to_multi");
+        assert_eq!(n, (0, 0, 0, 1));
+        assert_eq!(table_slots(&thunk), 1);
+        // An address that names no function: `return_call_indirect`.
+        assert_eq!(ops("through_table").0, (0, 0, 0, 1));
+        // The address is read where the marker is, before the store.
+        let (n, loaded) = ops("loaded");
+        assert_eq!(n, (0, 0, 0, 1));
+        let (load, store) = (loaded.code.iter().position(|&b| b == 0x28).unwrap(), loaded.code.iter().position(|&b| b == 0x36).unwrap());
+        assert!(load < store, "{:02x?}", loaded.code);
+        // Called with another signature than its declaration: by its address.
+        let (n, other) = ops("other_signature");
+        assert_eq!(n, (0, 0, 0, 1));
+        assert_eq!(table_slots(&other), 1);
+        // An import by its WebAssembly name is a function like another.
+        assert_eq!(ops("import_by_name").0, (0, 1, 0, 0));
+        assert_eq!(ops("through_join").0, (0, 1, 0, 0));
+        // A marker nothing reads marks no call: the call after it is an
+        // ordinary one (a tail call only with the feature).
+        let (n, unread) = ops("unread");
+        assert_eq!(n, if tail { (0, 1, 0, 0) } else { (1, 0, 0, 0) });
+        assert_eq!(table_slots(&unread), 1);
+    }
+}
+
+#[test]
+fn a_marked_tail_call_that_cannot_be_one_is_an_error() {
+    let refused = |body: &str, decl: &str, why: &str| {
+        let ir = format!(
+            "decl @__forge_wasm_musttail(i32) -> i32 import nounwind\n\
+             decl @g(i32) -> i32 import\n\
+             decl @ext_pair(i32) -> i32, i64 import\n\
+             decl @printf(i32, ...) -> i32 import\n\
+             decl @__forge_wasm_memory_grow(i32) -> i32 import\n\
+             func @f{decl} {{\n{body}}}\n"
+        );
+        for tail in [false, true] {
+            match tail_compiled(&ir, "f", tail) {
+                Err(forge_codegen::CodegenError::Unsupported(e)) => {
+                    assert!(e.starts_with("f: guaranteed tail call could not be honored: "), "{e}");
+                    assert!(e.contains(why), "{e}");
+                }
+                other => panic!("{body}: {:?}", other.map(|cf| cf.code)),
+            }
+        }
+    };
+    let marked = "  a = symbol_addr @g\n  p = call @__forge_wasm_musttail(a)\n";
+    // The call is not followed by the `return` of exactly its results.
+    for tail in [
+        "  r = call_indirect sig0, p(x)\n  one = iconst.i32 1\n  s = iadd r, one\n  return s\n",
+        "  r = call_indirect sig0, p(x)\n  return x\n",
+        "  r = call_indirect sig0, p(x)\n  s = call @g(r)\n  return s\n",
+        "  r = call_indirect sig0, p(x)\n  jump block1(r)\nblock1(v: i32):\n  s = call @g(v)\n  return s\n",
+        "  r = call_indirect sig0, p(x)\n  jump block1\nblock1:\n  return r\n",
+    ] {
+        refused(&format!("  sig0 = (i32) -> i32\nblock0(x: i32):\n{marked}{tail}"), "(i32) -> i32 export", "not followed by the return of its results");
+    }
+    // The address goes elsewhere than to its call.
+    for tail in [
+        "  r = call @g(p)\n  return r\n",
+        "  r = call_indirect sig0, p(p)\n  return r\n",
+        "  jump block1(p)\nblock1(q: i32):\n  r = call_indirect sig0, q(x)\n  return r\n",
+    ] {
+        refused(&format!("  sig0 = (i32) -> i32\nblock0(x: i32):\n{marked}{tail}"), "(i32) -> i32 export", "read by more than its call");
+    }
+    // operand stack -> sret.
+    refused(
+        "  sig0 = (i32) -> i32, i64\nblock0(x: i32):\n  a = symbol_addr @ext_pair\n  p = call @__forge_wasm_musttail(a)\n  u, v = call_indirect sig0, p(x)\n  return u, v\n",
+        "(i32) -> i32, i64 local",
+        "through a hidden pointer",
+    );
+    refused(
+        "  sig0 = (i32) -> i32, i64\nblock0(f: i32, x: i32):\n  p = call @__forge_wasm_musttail(f)\n  u, v = call_indirect sig0, p(x)\n  return u, v\n",
+        "(i32, i32) -> i32, i64 local",
+        "through a hidden pointer",
+    );
+    // A C-variadic callee, a C-variadic caller.
+    refused(
+        "  sig0 = (i32, ...) -> i32\nblock0(x: i32):\n  a = symbol_addr @printf\n  p = call @__forge_wasm_musttail(a)\n  r = call_indirect sig0, p(x, x)\n  return r\n",
+        "(i32) -> i32 export",
+        "C-variadic",
+    );
+    refused(
+        &format!("  sig0 = (i32) -> i32\nblock0(x: i32):\n{marked}  r = call_indirect sig0, p(x)\n  return r\n"),
+        "(i32, ...) -> i32 export",
+        "C-variadic",
+    );
+    // Results the caller does not return as they are.
+    refused(
+        &format!("  sig0 = (i32) -> i8\nblock0(x: i32):\n{marked}  r = call_indirect sig0, p(x)\n  return r\n"),
+        "(i32) -> i8 sext export",
+        "does not return what the caller returns",
+    );
+    // A pseudo-op is no function.
+    refused(
+        "  sig0 = (i32) -> i32\nblock0(x: i32):\n  a = symbol_addr @__forge_wasm_memory_grow\n  p = call @__forge_wasm_musttail(a)\n  r = call_indirect sig0, p(x)\n  return r\n",
+        "(i32) -> i32 export",
+        "pseudo-op",
+    );
+    // The marker itself is `(ptr) -> ptr`.
+    let bad = "decl @__forge_wasm_musttail() import nounwind\nfunc @f() export {\nblock0:\n  call @__forge_wasm_musttail()\n  return\n}\n";
+    assert!(matches!(tail_compiled(bad, "f", true), Err(forge_codegen::CodegenError::Invalid(_))));
+}
+
+#[test]
+fn tail_call_is_a_target_feature_only_of_objects_that_hold_one() {
+    let features = |ir: &str| {
+        let m = forge_ir::parse::parse_module(&format!("ptr32\n{ir}")).unwrap();
+        validate_wasm_object(&compile_wasm_module(&m)).features
+    };
+    let has = |f: &[String]| f.iter().any(|f| f == "+tail-call");
+    let plain = "decl @g(i32) -> i32 import\nfunc @f(i32) -> i32 export {\nblock0(x: i32):\n  r = call @g(x)\n  return r\n}\n";
+    let no_tail = "decl @g(i32) -> i32 import\nfunc @f(i32) -> i32 export {\nblock0(x: i32):\n  r = call @g(x)\n  return x\n}\n";
+    assert!(!has(&features(plain)));
+    assert!(has(&features(&format!("wasm_tail_call\n{plain}"))));
+    // Enabled, but no call is in tail position: not declared.
+    assert!(!has(&features(&format!("wasm_tail_call\n{no_tail}"))));
+    // A marked call in a module without the feature (merged from one with
+    // it): declared, since the `return_call` is there.
+    let marked = "decl @__forge_wasm_musttail(i32) -> i32 import nounwind\ndecl @g(i32) -> i32 import\n\
+                  func @f(i32) -> i32 export {\n  sig0 = (i32) -> i32\nblock0(x: i32):\n  a = symbol_addr @g\n  p = call @__forge_wasm_musttail(a)\n  r = call_indirect sig0, p(x)\n  return r\n}\n";
+    let f = features(marked);
+    assert!(has(&f), "{f:?}");
+    // The marker is no import of the object.
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{marked}")).unwrap();
+    assert!(!contains(&compile_wasm_module(&m), b"__forge_wasm_musttail"));
+}
+
+#[test]
+fn an_invoking_call_is_never_a_tail_call() {
+    let ir = "decl @g(i32) -> i32 import\n\
+              func @f(i32) -> i32 export {\nblock0(x: i32):\n  r = call @g(x)\n  invoke block1(r), unwind block2\nblock1(v: i32):\n  return v\nblock2:\n  e = landingpad\n  trap 1\n}\n";
+    let cf = tail_compiled(ir, "f", true).unwrap();
+    assert_eq!(call_ops(&cf), (1, 0, 0, 0));
+    assert!(!uses_tail_call(&cf));
+}
+
+#[test]
+fn runtime_tail_calls_keep_the_stack_flat() {
+    // Mutual recursion ten million deep: each `return_call` replaces its
+    // caller, with or without a frame, through a function, a table slot or
+    // an sret thunk. `__stack_pointer` is back where it was after each.
+    let ir = r#"
+wasm_tail_call
+decl @__forge_wasm_musttail(i32) -> i32 import nounwind
+func @even(i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(n: i32):
+  brif n, block1, block2
+block1:
+  one = iconst.i32 1
+  m = isub n, one
+  a = symbol_addr @odd
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(m)
+  return r
+block2:
+  t = iconst.i32 1
+  return t
+}
+func @odd(i32) -> i32 local {
+  sig0 = (i32) -> i32
+  ss0 = slot 64 align 8
+block0(n: i32):
+  brif n, block1, block2
+block1:
+  s = stack_addr ss0
+  store n, s+60
+  k = call @touch(s)
+  one = iconst.i32 1
+  m = isub k, one
+  a = symbol_addr @even
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(m)
+  return r
+block2:
+  f = iconst.i32 0
+  return f
+}
+func @touch(i32) -> i32 local noinline {
+block0(s: i32):
+  n = load.i32 s+60
+  return n
+}
+func @count(i32, i64) -> i64 export {
+block0(n: i32, acc: i64):
+  brif n, block1, block2
+block1:
+  one = iconst.i32 1
+  m = isub n, one
+  w = uext.i64 n
+  sum = iadd acc, w
+  r = call @count(m, sum)
+  return r
+block2:
+  return acc
+}
+func @pair(i32, i64) -> i64, i64 local {
+block0(n: i32, acc: i64):
+  brif n, block1, block2
+block1:
+  one = iconst.i32 1
+  m = isub n, one
+  w = uext.i64 n
+  sum = iadd acc, w
+  a, b = call @pair(m, sum)
+  return a, b
+block2:
+  z = iconst.i64 7
+  return acc, z
+}
+func @pair_sum(i32) -> i64, i64 export {
+block0(n: i32):
+  z = iconst.i64 0
+  a, b = call @pair(n, z)
+  return a, b
+}
+func @via_slot(i32, i32) -> i32 export {
+  sig0 = (i32) -> i32
+block0(f: i32, n: i32):
+  p = call @__forge_wasm_musttail(f)
+  r = call_indirect sig0, p(n)
+  return r
+}
+func @even_addr() -> i32 export {
+block0:
+  a = symbol_addr @even
+  return a
+}
+"#;
+    run_in_node(
+        "tail-calls",
+        ir,
+        r#"
+        const sp = e.__stack_pointer.value;
+        assert.equal(e.even(10000000), 1);
+        assert.equal(e.even(10000001), 0);
+        assert.equal(e.__stack_pointer.value, sp);
+        assert.equal(e.count(10000001, 0n), 50000015000001n);
+        const out = sp - 64;
+        e.pair_sum(out, 3000000);
+        assert.equal(memory.getBigInt64(out, true), 4500001500000n);
+        assert.equal(memory.getBigInt64(out + 8, true), 7n);
+        assert.equal(e.via_slot(e.even_addr(), 9000001), 0);
+        assert.equal(e.__stack_pointer.value, sp);
+    "#,
+    );
+}
+
+#[test]
+fn runtime_vector_minmax_quiets_a_signaling_nan() {
+    // Both operands NaN: the result is a NaN with the quiet bit set (the
+    // reference `float_minmax_bits` quiets the first NaN), never the
+    // signaling input as it was.
+    let ir = r#"
+func @min_f32() -> i32 export {
+block0:
+  x = iconst.i32 2139095041
+  a = bitcast.f32 x
+  y = iconst.i32 2143289346
+  b = bitcast.f32 y
+  va = splat.f32x4 a
+  vb = splat.f32x4 b
+  m = vfmin.f32x4 va, vb
+  lane = extractlane.f32x4 m, 0
+  bits = bitcast.i32 lane
+  return bits
+}
+func @max_f64() -> i64 export {
+block0:
+  x = iconst.i64 9218868437227405313
+  a = bitcast.f64 x
+  y = iconst.i64 9221120237041090562
+  b = bitcast.f64 y
+  va = splat.f64x2 a
+  vb = splat.f64x2 b
+  m = vfmax.f64x2 va, vb
+  lane = extractlane.f64x2 m, 0
+  bits = bitcast.i64 lane
+  return bits
+}
+"#;
+    run_in_node("v128-minmax-snan", ir, r#"
+        const r32 = e.min_f32();
+        assert.equal(r32 & 0x7fc00000, 0x7fc00000);
+        const r64 = e.max_f64();
+        assert.equal(r64 & 0x7ff8000000000000n, 0x7ff8000000000000n);
+    "#);
+}
+
+#[test]
+fn runtime_scalar_minmax_quiets_a_signaling_nan() {
+    // The scalar form of the vector test above: the selects keep the first of
+    // two NaNs, and it must come back quiet, as `float_minmax_bits` has it.
+    let ir = r#"
+func @min_f32() -> i32 export {
+block0:
+  x = iconst.i32 2139095041
+  a = bitcast.f32 x
+  y = iconst.i32 2143289346
+  b = bitcast.f32 y
+  m = fmin a, b
+  bits = bitcast.i32 m
+  return bits
+}
+func @max_f64() -> i64 export {
+block0:
+  x = iconst.i64 9218868437227405313
+  a = bitcast.f64 x
+  y = iconst.i64 9221120237041090562
+  b = bitcast.f64 y
+  m = fmax a, b
+  bits = bitcast.i64 m
+  return bits
+}
+"#;
+    run_in_node("scalar-minmax-snan", ir, r#"
+        const r32 = e.min_f32();
+        assert.equal(r32 & 0x7fc00000, 0x7fc00000);
+        const r64 = e.max_f64();
+        assert.equal(r64 & 0x7ff8000000000000n, 0x7ff8000000000000n);
+    "#);
+}
+
+// ------------------------------------------------------------------ unwinding
+
+/// The object of `ir` compiled for unwinding with `exception-handling`
+/// (other module flags, as `wasm_tail_call`, start `ir`).
+fn unwinding_object(ir: &str) -> Vec<u8> {
+    let m = forge_ir::parse::parse_module(&format!("ptr32\nunwind\nwasm_exception_handling\n{ir}")).unwrap();
+    let obj = compile_wasm_module(&m);
+    validate_wasm_object(&obj);
+    obj
+}
+
+/// The flags `node` needs to run `try_table` and `exnref`: none since V8
+/// enables them, `--experimental-wasm-exnref` before. `None` when this
+/// `node` has neither (older than Node 22): the runtime tests are skipped.
+fn node_exnref_flags() -> Option<&'static [&'static str]> {
+    // One function: `block (try_table (catch_all 0))`.
+    const PROBE: &str = "process.exit(WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,13,1,11,0,2,64,31,64,1,2,0,11,11,11]))?0:1)";
+    const FLAGS: [&[&str]; 2] = [&[], &["--experimental-wasm-exnref"]];
+    static FOUND: std::sync::OnceLock<Option<&'static [&'static str]>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        FLAGS.into_iter().find(|flags| {
+            std::process::Command::new("node").args(*flags).args(["-e", PROBE]).output().is_ok_and(|run| run.status.success())
+        })
+    })
+}
+
+/// [`run_in_node`] for a module compiled for unwinding: the
+/// `__cpp_exception` tag is the import `env.__cpp_exception`, which `js`
+/// reaches as `tag` (to throw and to read what the module throws), and
+/// `__stack_pointer` is exported as `e.__stack_pointer`.
+fn run_unwinding_in_node(name: &str, ir: &str, js: &str) {
+    use std::process::Command;
+
+    let obj = unwinding_object(ir);
+    let Some(lld) = runtime_linker() else { return };
+    let Some(node_flags) = node_exnref_flags() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-{name}-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let obj_path = tmp.join("module.o");
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(&obj_path, obj).unwrap();
+    let link = Command::new(lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export-all", "--export-memory", "--export-table", "--allow-undefined", "--export=__stack_pointer"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .unwrap();
+    if !link.status.success() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+        panic!("rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    }
+    let js = format!(
+        r#"const assert = require("node:assert/strict");
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+        const tag = new WebAssembly.Tag({{ parameters: ["i32"] }});
+        const host = {{}};
+        const e = new WebAssembly.Instance(mod, {{ env: new Proxy({{ __cpp_exception: tag }}, {{
+            get: (env, name) => env[name] ?? ((...args) => host[name](...args)),
+        }}) }}).exports;
+        const memory = new DataView(e.memory.buffer);
+        const sp = () => e.__stack_pointer.value;
+        {js}"#
+    );
+    let run = Command::new("node").args(node_flags).args(["-e", &js]).arg(&wasm_path).output().unwrap();
+    if std::env::var_os("FORGE_KEEP_WASM").is_none() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+    assert!(run.status.success(), "node failed ({}): {}", wasm_path.display(), String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn runtime_cleanups_run_and_catches_stop_the_unwinding() {
+    run_unwinding_in_node(
+        "unwind-basic",
+        r#"
+decl @__forge_wasm_throw(i32, i32) import
+decl @_Unwind_Resume(i32) import
+data @log export bss align 4 zero 4
+func @thrower(i32) export {
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  z = iconst.i32 0
+  call @__forge_wasm_throw(z, x)
+  trap 1
+block2:
+  return
+}
+func @cleanup(i32) -> i32 export {
+block0(x: i32):
+  call @thrower(x)
+  invoke block1, unwind block2
+block1:
+  one = iconst.i32 1
+  return one
+block2:
+  e = landingpad
+  p = symbol_addr @log
+  old = load.i32 p
+  ten = iconst.i32 10
+  new = iadd old, ten
+  store new, p
+  call @_Unwind_Resume(e)
+  trap 1
+}
+func @catcher(i32) -> i32 export {
+block0(x: i32):
+  r = call @cleanup(x)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  return e
+}
+"#,
+        r#"
+        const log = () => memory.getInt32(e.log.value, true);
+        const base = sp();
+        assert.equal(e.catcher(0), 1);
+        assert.equal(log(), 0);
+        assert.equal(e.catcher(77), 77);
+        assert.equal(log(), 10);
+        assert.equal(sp(), base);
+        assert.throws(() => e.cleanup(5), err => err instanceof WebAssembly.Exception && err.is(tag) && err.getArg(tag, 0) === 5);
+        assert.equal(log(), 20);
+        "#,
+    );
+}
+
+/// What every unwinding test throws with: `@thrower(x)` throws the address
+/// `x` unless it is 0, `@host(x)` is the embedder's.
+const THROWER_IR: &str = r#"
+decl @__forge_wasm_throw(i32, i32) import
+decl @_Unwind_Resume(i32) import
+decl @host(i32) import
+data @log export bss align 4 zero 4
+func @thrower(i32) export {
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  z = iconst.i32 0
+  call @__forge_wasm_throw(z, x)
+  trap 1
+block2:
+  return
+}
+func @note(i32) local {
+block0(x: i32):
+  p = symbol_addr @log
+  old = load.i32 p
+  ten = iconst.i32 10
+  shifted = imul old, ten
+  new = iadd shifted, x
+  store new, p
+  return
+}
+"#;
+
+/// A landing pad starts with the frame of its function: whatever the
+/// frames the exception unwound, with a frame of its own or without.
+#[test]
+fn runtime_landing_pads_restore_the_stack_pointer() {
+    run_unwinding_in_node(
+        "unwind-sp",
+        &format!(
+            r#"{THROWER_IR}
+func @deep(i32, i32) -> i32 export {{
+  ss0 = slot 256 align 16
+block0(x: i32, depth: i32):
+  s = stack_addr ss0
+  store depth, s
+  brif depth, block1, block2
+block1:
+  m = iconst.i32 -1
+  d = iadd depth, m
+  r = call @deep(x, d)
+  v = load.i32 s
+  r2 = iadd r, v
+  return r2
+block2:
+  call @thrower(x)
+  z = iconst.i32 0
+  return z
+}}
+func @frameless(i32, i32) -> i32 export {{
+block0(x: i32, depth: i32):
+  r = call @deep(x, depth)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  return e
+}}
+func @framed(i32, i32) -> i32 export {{
+  ss0 = slot 64 align 8
+block0(x: i32, depth: i32):
+  s = stack_addr ss0
+  store x, s
+  r = call @deep(x, depth)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  s2 = stack_addr ss0
+  kept = load.i32 s2
+  both = iadd e, kept
+  return both
+}}
+func @cleans(i32, i32) -> i32 export {{
+  ss0 = slot 48 align 8
+block0(x: i32, depth: i32):
+  s = stack_addr ss0
+  store depth, s
+  r = call @deep(x, depth)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  s2 = stack_addr ss0
+  kept = load.i32 s2
+  call @note(kept)
+  call @_Unwind_Resume(e)
+  trap 1
+}}
+func @outer(i32, i32) -> i32 export {{
+block0(x: i32, depth: i32):
+  r = call @cleans(x, depth)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  return e
+}}
+"#
+        ),
+        r#"
+        const log = () => memory.getInt32(e.log.value, true);
+        const base = sp();
+        assert.equal(e.frameless(0, 10), 55);
+        assert.equal(e.framed(0, 10), 55);
+        for (let i = 0; i < 2000; i++) {
+            assert.equal(e.frameless(7, 100), 7);
+            assert.equal(sp(), base);
+            assert.equal(e.framed(9, 100), 18);
+            assert.equal(sp(), base);
+        }
+        // The cleanup reads its own frame, then the exception goes on.
+        assert.equal(e.outer(3, 4), 3);
+        assert.equal(log(), 4);
+        assert.equal(sp(), base);
+        assert.equal(e.outer(0, 4), 10);
+        assert.equal(sp(), base);
+        "#,
+    );
+}
+
+/// An exception that is not of the `__cpp_exception` tag (the embedder's)
+/// runs the cleanups and passes the catches, which only take the tag; a pad
+/// that reads the address and may resume does both.
+#[test]
+fn runtime_foreign_exceptions_run_cleanups_and_pass_catches() {
+    run_unwinding_in_node(
+        "unwind-foreign",
+        &format!(
+            r#"{THROWER_IR}
+func @cleanup(i32) -> i32 export {{
+block0(x: i32):
+  call @host(x)
+  invoke block1, unwind block2
+block1:
+  one = iconst.i32 1
+  return one
+block2:
+  e = landingpad
+  seven = iconst.i32 7
+  call @note(seven)
+  call @_Unwind_Resume(e)
+  trap 1
+}}
+func @catches(i32) -> i32 export {{
+block0(x: i32):
+  r = call @cleanup(x)
+  invoke block1(r), unwind block2
+block1(v: i32):
+  return v
+block2:
+  e = landingpad
+  return e
+}}
+func @opaque(i32) -> i32 export {{
+block0(x: i32):
+  call @host(x)
+  invoke block1, unwind block2
+block1:
+  one = iconst.i32 1
+  return one
+block2:
+  e = landingpad
+  two = iconst.i32 2
+  return two
+}}
+func @either(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  brif foreign, block1, block2
+block1:
+  call @host(x)
+  invoke block3, unwind block4
+block2:
+  call @thrower(x)
+  invoke block3, unwind block5
+block3:
+  z = iconst.i32 0
+  return z
+block4:
+  e1 = landingpad
+  jump block6(e1)
+block5:
+  e2 = landingpad
+  jump block6(e2)
+block6(e: i32):
+  five = iconst.i32 5
+  same = icmp eq e, five
+  brif same, block7, block8
+block7:
+  return e
+block8:
+  three = iconst.i32 3
+  call @note(three)
+  call @_Unwind_Resume(e)
+  trap 1
+}}
+func @resumes_into_a_catch(i32) -> i32 export {{
+block0(x: i32):
+  call @thrower(x)
+  invoke block1, unwind block2
+block1:
+  z = iconst.i32 0
+  return z
+block2:
+  e = landingpad
+  nine = iconst.i32 9
+  call @note(nine)
+  call @_Unwind_Resume(e)
+  invoke block3, unwind block4
+block3:
+  trap 1
+block4:
+  caught = landingpad
+  return caught
+}}
+"#
+        ),
+        r#"
+        const log = () => memory.getInt32(e.log.value, true);
+        const thrown = new Error("the embedder's");
+        host.host = x => { if (x) throw thrown; };
+        const base = sp();
+        assert.equal(e.cleanup(0), 1);
+        assert.throws(() => e.cleanup(1), err => err === thrown);
+        assert.equal(log(), 7);
+        // `catch $__cpp_exception` does not take it.
+        assert.throws(() => e.catches(1), err => err === thrown);
+        assert.equal(log(), 77);
+        // A pad that does not look at the exception takes any.
+        assert.equal(e.opaque(1), 2);
+        assert.equal(e.opaque(0), 1);
+        // The address of one of the tag, read and returned or thrown again.
+        assert.equal(e.either(0, 0), 0);
+        assert.equal(e.either(5, 0), 5);
+        assert.equal(log(), 77);
+        assert.throws(() => e.either(6, 0), err => err instanceof WebAssembly.Exception && err.is(tag) && err.getArg(tag, 0) === 6);
+        assert.equal(log(), 773);
+        // One with no address goes on, as LLVM's `catch` of the tag lets it.
+        assert.throws(() => e.either(1, 1), err => err === thrown);
+        assert.equal(e.either(0, 1), 0);
+        // A cleanup inlined under a catch resumes into it.
+        assert.equal(e.resumes_into_a_catch(0), 0);
+        assert.equal(e.resumes_into_a_catch(8), 8);
+        assert.equal(log(), 7739);
+        assert.equal(e.__stack_pointer.value, base);
+        "#,
+    );
+}
+
+/// A pad that catches with the `__forge_wasm_catch` pseudo-op takes the
+/// exceptions of the tag and throws the others again: to the cleanup its
+/// call unwinds to, then out of the function, unchanged.
+#[test]
+fn runtime_catches_leave_foreign_exceptions_to_the_cleanups_around_them() {
+    run_unwinding_in_node(
+        "unwind-catch",
+        &format!(
+            r#"{THROWER_IR}
+decl @__forge_wasm_catch(i32) -> i32 import
+func @throws(i32, i32) local {{
+block0(x: i32, foreign: i32):
+  brif foreign, block1, block2
+block1:
+  call @host(x)
+  return
+block2:
+  call @thrower(x)
+  return
+}}
+func @catches(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  call @throws(x, foreign)
+  invoke block1, catch block2
+block1:
+  z = iconst.i32 0
+  return z
+block2:
+  e = landingpad
+  a = call @__forge_wasm_catch(e)
+  return a
+}}
+func @catches_under_a_cleanup(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  call @throws(x, foreign)
+  invoke block1, catch block2
+block1:
+  z = iconst.i32 0
+  return z
+block2:
+  e = landingpad
+  a = call @__forge_wasm_catch(e)
+  invoke block3, unwind block4
+block3:
+  return a
+block4:
+  outer = landingpad
+  four = iconst.i32 4
+  call @note(four)
+  call @_Unwind_Resume(outer)
+  trap 1
+}}
+func @cleanup_then_catch(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  call @throws(x, foreign)
+  invoke block1, catch block2
+block1:
+  z = iconst.i32 0
+  return z
+block2:
+  inner = landingpad
+  six = iconst.i32 6
+  call @note(six)
+  call @_Unwind_Resume(inner)
+  invoke block3, catch block4
+block3:
+  trap 1
+block4:
+  e = landingpad
+  a = call @__forge_wasm_catch(e)
+  return a
+}}
+func @chained(i32, i32) -> i32 export {{
+block0(x: i32, foreign: i32):
+  brif foreign, block1, block2
+block1:
+  call @host(x)
+  invoke block3, catch block4
+block2:
+  call @thrower(x)
+  invoke block3, catch block5
+block3:
+  z = iconst.i32 0
+  return z
+block4:
+  e1 = landingpad
+  two = iconst.i32 2
+  call @note(two)
+  jump block6(e1)
+block5:
+  e2 = landingpad
+  jump block6(e2)
+block6(e: i32):
+  a = call @__forge_wasm_catch(e)
+  return a
+}}
+"#
+        ),
+        r#"
+        const log = () => memory.getInt32(e.log.value, true);
+        const thrown = new Error("the embedder's");
+        const other = new WebAssembly.Exception(new WebAssembly.Tag({ parameters: ["i32"] }), [5]);
+        let next = thrown;
+        host.host = x => { if (x) throw next; };
+        const base = sp();
+        for (const f of [e.catches, e.catches_under_a_cleanup, e.cleanup_then_catch, e.chained]) {
+            assert.equal(f(0, 0), 0);
+            assert.equal(f(0, 1), 0);
+            assert.equal(f(9, 0), 9);
+        }
+        assert.equal(log(), 6);
+        assert.equal(e.__stack_pointer.value, base);
+        for (next of [thrown, other]) {
+            memory.setInt32(e.log.value, 0, true);
+            // Nothing around the catch: out of the function.
+            assert.throws(() => e.catches(1, 1), err => err === next);
+            assert.equal(log(), 0);
+            // The cleanup around the catch runs.
+            assert.throws(() => e.catches_under_a_cleanup(1, 1), err => err === next);
+            assert.equal(log(), 4);
+            // So does the one that resumes into the catch.
+            assert.throws(() => e.cleanup_then_catch(1, 1), err => err === next);
+            assert.equal(log(), 46);
+            // And the one that continues in it.
+            assert.throws(() => e.chained(1, 1), err => err === next);
+            assert.equal(log(), 462);
+        }
+        "#,
+    );
+}
+
+/// Values that live across an invoke in a loop reach the pad and the
+/// normal path, and an irreducible loop unwinds as a reducible one.
+#[test]
+fn runtime_invokes_in_loops_keep_their_values() {
+    run_unwinding_in_node(
+        "unwind-loops",
+        &format!(
+            r#"{THROWER_IR}
+func @looped(i32) -> i32 export {{
+block0(n: i32):
+  z = iconst.i32 0
+  jump block1(z, z)
+block1(i: i32, acc: i32):
+  more = icmp ult i, n
+  brif more, block2, block6
+block2:
+  one = iconst.i32 1
+  odd = band i, one
+  payload = imul odd, i
+  call @thrower(payload)
+  invoke block3, unwind block4
+block3:
+  one2 = iconst.i32 1
+  acc2 = iadd acc, one2
+  jump block5(acc2)
+block4:
+  e = landingpad
+  hundred = iconst.i32 100
+  scaled = imul e, hundred
+  acc3 = iadd acc, scaled
+  jump block5(acc3)
+block5(next: i32):
+  one3 = iconst.i32 1
+  i2 = iadd i, one3
+  jump block1(i2, next)
+block6:
+  return acc
+}}
+func @throw3(i32) local {{
+block0(a: i32):
+  three = iconst.i32 3
+  is3 = icmp eq a, three
+  brif is3, block1, block2
+block1:
+  z = iconst.i32 0
+  call @__forge_wasm_throw(z, a)
+  trap 1
+block2:
+  return
+}}
+func @irreducible(i32, i32) -> i32 export {{
+block0(x: i32, k: i32):
+  brif x, block1(k), block2(k)
+block1(a: i32):
+  call @throw3(a)
+  invoke block3, unwind block5
+block3:
+  brif a, block4, block6(a)
+block4:
+  m = iconst.i32 -1
+  b = iadd a, m
+  jump block2(b)
+block2(b0: i32):
+  brif b0, block7, block6(b0)
+block7:
+  m2 = iconst.i32 -1
+  a2 = iadd b0, m2
+  jump block1(a2)
+block5:
+  e = landingpad
+  thousand = iconst.i32 1000
+  r = iadd e, thousand
+  r2 = iadd r, a
+  return r2
+block6(v: i32):
+  return v
+}}
+"#
+        ),
+        r#"
+        const base = sp();
+        assert.equal(e.looped(0), 0);
+        assert.equal(e.looped(1), 1);
+        assert.equal(e.looped(6), 903);
+        assert.equal(e.looped(1001), 501 + 100 * 500 * 500);
+        assert.equal(e.irreducible(1, 10), 0);
+        assert.equal(e.irreducible(1, 3), 1006);
+        assert.equal(e.irreducible(0, 4), 1006);
+        assert.equal(e.irreducible(0, 3), 0);
+        assert.equal(e.irreducible(0, 1000), 1006);
+        assert.equal(sp(), base);
+        "#,
+    );
+}
+
+/// A function with landing pads leaves through a tail call, from its
+/// normal path and from a pad, with its frame released.
+#[test]
+fn runtime_tail_calls_leave_functions_with_landing_pads() {
+    run_unwinding_in_node(
+        "unwind-tail",
+        &format!(
+            r#"wasm_tail_call
+decl @__forge_wasm_musttail(i32) -> i32 import nounwind
+{THROWER_IR}
+func @count(i32) -> i32 local {{
+  sig0 = (i32) -> i32
+block0(n: i32):
+  brif n, block1, block2
+block1:
+  m = iconst.i32 -1
+  d = iadd n, m
+  a = symbol_addr @count
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(d)
+  return r
+block2:
+  forty = iconst.i32 40
+  return forty
+}}
+func @catch_then_tail(i32, i32) -> i32 export {{
+  sig0 = (i32) -> i32
+  ss0 = slot 32 align 8
+block0(x: i32, n: i32):
+  s = stack_addr ss0
+  store n, s
+  call @thrower(x)
+  invoke block1, unwind block2
+block1:
+  kept = load.i32 s
+  a = symbol_addr @count
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(kept)
+  return r
+block2:
+  e = landingpad
+  a2 = symbol_addr @count
+  p2 = call @__forge_wasm_musttail(a2)
+  r2 = call_indirect sig0, p2(e)
+  return r2
+}}
+"#
+        ),
+        r#"
+        const base = sp();
+        assert.equal(e.catch_then_tail(0, 3), 40);
+        assert.equal(sp(), base);
+        assert.equal(e.catch_then_tail(5, 3), 40);
+        assert.equal(sp(), base);
+        // Deeper than the engine's stack: the calls are `return_call`s.
+        assert.equal(e.catch_then_tail(0, 3000000), 40);
+        assert.equal(e.catch_then_tail(3000000, 1), 40);
+        assert.equal(sp(), base);
+        "#,
+    );
+}
+
+/// The object of a module that unwinds names the `__cpp_exception` tag as
+/// LLVM's objects do: an import of `env`, kind tag (4), attribute 0, of
+/// type `(i32)`; an undefined tag symbol (kind 4, flags 0x10, index 0);
+/// `R_WASM_TAG_INDEX_LEB` (10) at every use; and the `exception-handling`
+/// target feature. A pad that takes any exception needs no tag, and a
+/// module that does not unwind holds none of it.
+#[test]
+fn unwinding_objects_import_the_tag_as_llvm_objects_do() {
+    const TAG_INDEX_LEB: u8 = 10;
+    let catcher = r#"
+decl @may_throw(i32) import
+func @catcher(i32) -> i32 export {
+block0(x: i32):
+  call @may_throw(x)
+  invoke block1, unwind block2
+block1:
+  return x
+block2:
+  e = landingpad
+  return e
+}
+"#;
+    let import = b"\x03env\x0f__cpp_exception\x04\x00";
+    let find = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).position(|w| w == what);
+    let obj = unwinding_object(catcher);
+    let parsed = validate_wasm_object(&obj);
+    assert!(parsed.features.iter().any(|f| f == "+exception-handling"), "{:?}", parsed.features);
+    // The import, and its type: one `i32`, no result.
+    let at = find(&obj, import).expect("no tag import") + import.len();
+    let ty = obj[at] as usize;
+    assert!(find(&obj, b"\x60\x01\x7f\x00").is_some(), "no (i32) -> () type for type {ty}");
+    // One relocation, at the tag of `catch`: the padded index, and before
+    // it the clause and the `try_table` that holds it.
+    let tags: Vec<_> = parsed.code_relocs.iter().filter(|r| r.0 == TAG_INDEX_LEB).collect();
+    assert_eq!(tags.len(), 1, "{:?}", parsed.code_relocs);
+    let code = obj.iter().enumerate().position(|(i, &b)| b == 10 && parsed.section_ids.contains(&10) && section_starts(&obj).contains(&i)).unwrap();
+    let mut body = code + 1;
+    read_uleb(&obj, &mut body);
+    let site = body + tags[0].1 as usize;
+    assert_eq!(obj[site..site + 5], [0x80, 0x80, 0x80, 0x80, 0x00]);
+    assert_eq!(obj[site - 4..site], [0x1F, 0x40, 0x01, 0x00], "try_table with one `catch` clause");
+    // Its symbol: a tag, undefined, index 0, named by its import.
+    let symbol = tags[0].2 as usize;
+    assert_eq!(symbol + 1, parsed.sym_count, "the tag symbol is the last");
+    assert!(find(&obj, &[0x04, 0x10, 0x00]).is_some(), "no undefined tag symbol");
+
+    // A pad that does not look at the exception is `catch_all`: no tag.
+    let opaque = unwinding_object(&catcher.replace("return e", "return x"));
+    let parsed = validate_wasm_object(&opaque);
+    assert!(find(&opaque, b"__cpp_exception").is_none());
+    assert!(parsed.code_relocs.iter().all(|r| r.0 != TAG_INDEX_LEB));
+    assert!(parsed.features.iter().any(|f| f == "+exception-handling"));
+    assert!(find(&opaque, &[0x1F, 0x40, 0x01, 0x02, 0x00]).is_some(), "try_table with one `catch_all` clause");
+
+    // Without unwinding an invoke is its call: nothing of exceptions.
+    let m = forge_ir::parse::parse_module(&format!("ptr32\n{catcher}")).unwrap();
+    let plain = compile_wasm_module(&m);
+    let parsed = validate_wasm_object(&plain);
+    assert!(find(&plain, b"__cpp_exception").is_none());
+    assert!(parsed.code_relocs.iter().all(|r| r.0 != TAG_INDEX_LEB));
+    assert!(parsed.features.iter().all(|f| f != "+exception-handling"), "{:?}", parsed.features);
+    assert!(!plain.contains(&0x1F));
+}
+
+/// The offsets at which the sections of a wasm binary start (their ids).
+fn section_starts(bytes: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut i = 8;
+    while i < bytes.len() {
+        starts.push(i);
+        i += 1;
+        let len = read_uleb(bytes, &mut i) as usize;
+        i += len;
+    }
+    starts
+}
+
+/// Unwinding needs the feature: a module that asks to unwind without it is
+/// refused, as is a `throw`.
+#[test]
+fn unwinding_without_the_feature_is_refused() {
+    let ir = "decl @may_throw(i32) import\nfunc @f(i32) -> i32 export {\nblock0(x: i32):\n  call @may_throw(x)\n  invoke block1, unwind block2\nblock1:\n  return x\nblock2:\n  e = landingpad\n  return e\n}\n";
+    let error = lowered_with("unwind\n", ir).unwrap_err();
+    assert!(error.to_string().contains("exception-handling"), "{error}");
+    assert!(lowered_with("unwind\nwasm_exception_handling\n", ir).is_ok());
+    let throw = "decl @__forge_wasm_throw(i32, i32) import\nfunc @f(i32) export {\nblock0(x: i32):\n  z = iconst.i32 0\n  call @__forge_wasm_throw(z, x)\n  trap 1\n}\n";
+    let error = lowered_with("", throw).unwrap_err();
+    assert!(error.to_string().contains("exception-handling"), "{error}");
+    let cf = lowered_with("wasm_exception_handling\n", throw).unwrap();
+    assert_eq!(features_used(&cf), forge_ir::WasmFeatures::EXCEPTION_HANDLING);
+    // `throw` of tag 0 with a relocation for the index.
+    assert!(cf.code.windows(6).any(|w| w == [0x08, 0x80, 0x80, 0x80, 0x80, 0x00]));
+}
+
+/// Cleanups of a module with `atomics` use the threads instructions, and
+/// its object declares both features.
+#[test]
+fn unwinding_and_atomics_share_a_module() {
+    let obj = unwinding_object(
+        r#"wasm_atomics
+decl @may_throw(i32) import
+decl @_Unwind_Resume(i32) import
+data @count export bss align 4 zero 4
+func @counts(i32) -> i32 export {
+block0(x: i32):
+  call @may_throw(x)
+  invoke block1, unwind block2
+block1:
+  return x
+block2:
+  e = landingpad
+  p = symbol_addr @count
+  one = iconst.i32 1
+  old = atomic_rmw.i32 add seqcst p, one
+  call @_Unwind_Resume(e)
+  trap 1
+}
+"#,
+    );
+    let parsed = validate_wasm_object(&obj);
+    for feature in ["+atomics", "+exception-handling"] {
+        assert!(parsed.features.iter().any(|f| f == feature), "{feature}: {:?}", parsed.features);
+    }
+    // `try_table` with one `catch_all_ref`, `i32.atomic.rmw.add`, `throw_ref`.
+    assert!(obj.windows(5).any(|w| w == [0x1F, 0x40, 0x01, 0x03, 0x00]));
+    assert!(obj.windows(2).any(|w| w == [0xFE, 0x1E]));
+    assert!(obj.contains(&0x0A));
+}
+
+// ------------------------------------------------------------------ tags defined in assembly
+
+/// std's `unwind`: the tag of every Rust panic.
+const CPP_EXCEPTION_ASM: &str = ".globl __cpp_exception\n.tagtype __cpp_exception i32\n__cpp_exception:\n";
+
+/// What an object of [`crate::tag_asm::assemble`] holds: the parameters of
+/// its types, the type of each tag, and the symbols (flags, tag, name).
+#[derive(Debug, PartialEq)]
+struct TagObject {
+    types: Vec<Vec<u8>>,
+    tags: Vec<u32>,
+    symbols: Vec<(u32, u32, String)>,
+}
+
+fn tag_object(text: &str) -> TagObject {
+    let obj = crate::tag_asm::assemble(text).unwrap_or_else(|| panic!("not the assembly of tags: {text:?}"));
+    let parsed = validate_wasm_object(&obj);
+    // Types, the memory import, tags, then the two custom sections.
+    assert_eq!(parsed.section_ids, [1, 2, 13, 0, 0], "{text:?}");
+    assert_eq!(parsed.custom_names, ["linking", "target_features"], "{text:?}");
+    assert_eq!(parsed.features, ["+exception-handling"], "{text:?}");
+    let mut found = TagObject { types: Vec::new(), tags: Vec::new(), symbols: Vec::new() };
+    let mut i = 8;
+    while i < obj.len() {
+        let id = obj[i];
+        i += 1;
+        let size = read_uleb(&obj, &mut i) as usize;
+        let end = i + size;
+        match id {
+            1 => {
+                for _ in 0..read_uleb(&obj, &mut i) {
+                    assert_eq!(obj[i], 0x60);
+                    i += 1;
+                    let params = read_uleb(&obj, &mut i) as usize;
+                    found.types.push(obj[i..i + params].to_vec());
+                    i += params;
+                    assert_eq!(obj[i], 0, "a tag type has no result");
+                    i += 1;
+                }
+            }
+            2 => {
+                assert_eq!(&obj[i..end], b"\x01\x03env\x0f__linear_memory\x02\x00\x00");
+                i = end;
+            }
+            13 => {
+                for _ in 0..read_uleb(&obj, &mut i) {
+                    assert_eq!(obj[i], 0, "the attribute of an exception");
+                    i += 1;
+                    found.tags.push(read_uleb(&obj, &mut i));
+                }
+            }
+            0 if obj[i..].starts_with(b"\x07linking") => {
+                // The version, then one subsection: the symbol table.
+                i += 8;
+                assert_eq!(obj[i..i + 2], [2, 8]);
+                i += 2;
+                let size = read_uleb(&obj, &mut i) as usize;
+                assert_eq!(i + size, end);
+                for _ in 0..read_uleb(&obj, &mut i) {
+                    assert_eq!(obj[i], 4, "SYMTAB_TAG");
+                    i += 1;
+                    let flags = read_uleb(&obj, &mut i);
+                    let tag = read_uleb(&obj, &mut i);
+                    let name = read_uleb(&obj, &mut i) as usize;
+                    found.symbols.push((flags, tag, String::from_utf8(obj[i..i + name].to_vec()).unwrap()));
+                    i += name;
+                }
+            }
+            _ => i = end,
+        }
+        assert_eq!(i, end, "section {id} of {text:?}");
+    }
+    assert_eq!(found.tags.len(), found.symbols.len());
+    found
+}
+
+/// The sizes of `obj` (of its sections, and of the subsections of
+/// `linking`) in as few bytes as they take: LLVM pads each to five.
+fn unpadded_sizes(obj: &[u8]) -> Vec<u8> {
+    let mut out = obj[..8].to_vec();
+    let mut i = 8;
+    while i < obj.len() {
+        let id = obj[i];
+        i += 1;
+        let size = read_uleb(obj, &mut i) as usize;
+        let mut payload = obj[i..i + size].to_vec();
+        if id == 0 && payload.starts_with(b"\x07linking") {
+            payload.truncate(9);
+            let mut j = i + 9;
+            while j < i + size {
+                payload.push(obj[j]);
+                j += 1;
+                let sub = read_uleb(obj, &mut j) as usize;
+                uleb32(&mut payload, sub as u32);
+                payload.extend_from_slice(&obj[j..j + sub]);
+                j += sub;
+            }
+        }
+        i += size;
+        out.push(id);
+        uleb32(&mut out, payload.len() as u32);
+        out.extend_from_slice(&payload);
+    }
+    out
+}
+
+/// The tag of std's `unwind` is assembled as LLVM assembles it.
+#[test]
+fn tag_assembly_is_the_object_llvm_assembles() {
+    // `clang -target wasm32-unknown-unknown -c` (LLVM 21) of the same text.
+    let llvm: &[u8] = b"\0asm\x01\0\0\0\
+        \x01\x85\x80\x80\x80\0\x01\x60\x01\x7f\0\
+        \x02\x98\x80\x80\x80\0\x01\x03env\x0f__linear_memory\x02\0\0\
+        \x0d\x83\x80\x80\x80\0\x01\0\0\
+        \0\xa3\x80\x80\x80\0\x07linking\x02\x08\x94\x80\x80\x80\0\x01\x04\0\0\x0f__cpp_exception";
+    let obj = crate::tag_asm::assemble(CPP_EXCEPTION_ASM).unwrap();
+    let mut want = unpadded_sizes(llvm);
+    // What LLVM's assembler leaves out: a tag section is exception handling.
+    want.extend_from_slice(b"\0\x25\x0ftarget_features\x01+\x12exception-handling");
+    assert_eq!(obj, want);
+
+    // One tag of type `(i32)`, and its symbol: defined (its name follows,
+    // no `WASM_SYM_UNDEFINED`) and global.
+    assert_eq!(
+        tag_object(CPP_EXCEPTION_ASM),
+        TagObject { types: vec![vec![0x7F]], tags: vec![0], symbols: vec![(0, 0, "__cpp_exception".to_string())] }
+    );
+    // As `global_asm!` joins its lines, and as the driver joins the blocks.
+    assert_eq!(crate::tag_asm::assemble(&format!("{CPP_EXCEPTION_ASM}\n\n")).unwrap(), obj);
+}
+
+/// The binding and the visibility of a tag are the flags LLVM gives it.
+#[test]
+fn tag_assembly_symbol_flags() {
+    const WEAK: u32 = 1;
+    const LOCAL: u32 = 2;
+    const HIDDEN: u32 = 4;
+    for (directives, flags) in [
+        (".globl t", 0),
+        (".global t", 0),
+        ("", LOCAL),
+        (".weak t", WEAK),
+        (".globl t\n.weak t", WEAK),
+        (".globl t\n.hidden t", HIDDEN),
+        (".hidden t", LOCAL | HIDDEN),
+        (".weak t\n.hidden t", WEAK | HIDDEN),
+    ] {
+        let found = tag_object(&format!("{directives}\n.tagtype t i32\nt:\n"));
+        assert_eq!(found.symbols, [(flags, 0, "t".to_string())], "{directives:?}");
+        // Whatever the order of the statements.
+        assert_eq!(tag_object(&format!("t:\n.tagtype t i32\n{directives}\n")), found, "{directives:?}");
+    }
+}
+
+#[test]
+fn tag_assembly_of_several_tags_and_types() {
+    // A type is written once; a tag may have any number of parameters.
+    let found = tag_object(
+        ".globl a\n.tagtype a i32, i64\na:\n.globl b\n.tagtype b f32,f64,v128\nb:\n.tagtype c i32, i64\nc:\n.tagtype d\nd:\n",
+    );
+    assert_eq!(found.types, [vec![0x7F, 0x7E], vec![0x7D, 0x7C, 0x7B], vec![]]);
+    assert_eq!(found.tags, [0, 1, 0, 2]);
+    assert_eq!(
+        found.symbols,
+        [(0, 0, "a".to_string()), (0, 1, "b".to_string()), (2, 2, "c".to_string()), (2, 3, "d".to_string())]
+    );
+
+    // A symbol is numbered where it is first bound or defined, not where
+    // its type is given.
+    let found = tag_object(".tagtype b i64\n.tagtype a i32\na:\nb:\n");
+    assert_eq!(found.types, [vec![0x7F], vec![0x7E]]);
+    assert_eq!(found.symbols, [(2, 0, "a".to_string()), (2, 1, "b".to_string())]);
+    let found = tag_object(".globl b, a\n.tagtype a i32\na:\n.tagtype b i32\nb:\n");
+    assert_eq!((found.types, found.tags), (vec![vec![0x7F]], vec![0, 0]));
+    assert_eq!(found.symbols, [(0, 0, "b".to_string()), (0, 1, "a".to_string())]);
+
+    // Reference types, and the last `.tagtype` of a name.
+    assert_eq!(tag_object(".tagtype r externref, funcref, exnref\nr:\n").types, [vec![0x6F, 0x70, 0x69]]);
+    assert_eq!(tag_object(".tagtype a i32\n.tagtype a i64\na:\n").types, [vec![0x7E]]);
+}
+
+#[test]
+fn tag_assembly_comments_and_layout() {
+    let obj = crate::tag_asm::assemble(".globl a\n.tagtype a i32, i64\na:\n").unwrap();
+    for text in [
+        "# c\n  .globl a # x\n// y\n\n.tagtype a i32, i64 // z\na: # w\n",
+        "\t.globl\ta\r\n\t.tagtype\ta\ti32 ,\ti64\r\na :\r\n",
+        ".globl a; .tagtype a i32,i64; a:",
+        ".tagtype a i32,i64\na: .globl a\n",
+        ".text\n.globl a\n.tagtype a i32, i64\na:\n",
+        ".section .text.a,\"\",@\n.globl a\n.tagtype a i32, i64\na:\n",
+        ".section\t.text, \"\", @\n.globl a\n.tagtype a i32, i64\na:\n",
+    ] {
+        assert_eq!(crate::tag_asm::assemble(text).as_ref(), Some(&obj), "{text:?}");
+    }
+}
+
+/// Anything but the definition of tags is left to an assembler.
+#[test]
+fn tag_assembly_leaves_everything_else_to_the_assembler() {
+    for text in [
+        "",
+        "# nothing\n",
+        // A function, data, an instruction.
+        ".globl f\n.type f,@function\nf:\n.functype f () -> ()\nend_function\n",
+        ".globl a\n.tagtype a i32\na:\nnop\n",
+        ".globl a\n.tagtype a i32\na:\n.int32 0\n",
+        ".globl a\n.tagtype a i32\na:\n.globl d\nd:\n",
+        ".globl a\n.tagtype a i32\na:\n.size a, 4\n",
+        ".globl a\n.type a,@object\n.tagtype a i32\na:\n",
+        ".section .data.a,\"\",@\n.globl a\n.tagtype a i32\na:\n",
+        ".section .custom_section.x,\"\",@\n.globl a\n.tagtype a i32\na:\n",
+        ".section .text.a,\"G\",@,a,comdat\n.globl a\n.tagtype a i32\na:\n",
+        ".file \"a.rs\"\n.globl a\n.tagtype a i32\na:\n",
+        "\t.intel_syntax noprefix\n.globl a\n.tagtype a i32\na:\n",
+        // A tag of another object: a type or a binding, and no label.
+        ".globl a\n.tagtype a i32\n",
+        ".tagtype a i32\n",
+        ".globl a\n.tagtype a i32\na:\n.globl b\n",
+        ".globl a\n.tagtype a i32\na:\n.tagtype b i32\n",
+        // What an assembler refuses, or reads otherwise.
+        ".globl a\n.tagtype a i32\na:\na:\n",
+        ".globl a\n.tagtype a i31\na:\n",
+        ".globl a\n.tagtype a i32 i64\na:\n",
+        ".globl a\n.tagtype a i32,\na:\n",
+        ".globl a\n.tagtype a, i32\na:\n",
+        ".globl a\n.tagtype\na:\n",
+        ".globl\n.tagtype a i32\na:\n",
+        ".globl a,\n.tagtype a i32\na:\n",
+        ".globl a /* b */\n.tagtype a i32\na:\n",
+        ".globl \"a\"\n.tagtype \"a\" i32\n\"a\":\n",
+        ".globl .La\n.tagtype .La i32\n.La:\n",
+        ".globl a@b\n.tagtype a@b i32\na@b:\n",
+        ".globl a\n.tagtype a i32\na = 1\n",
+        ".GLOBL a\n.tagtype a i32\na:\n",
+    ] {
+        assert!(crate::tag_asm::assemble(text).is_none(), "{text:?}");
+    }
+}
+
+/// `rust-lld` resolves the tag a Forge object imports with the one the
+/// assembly defines, and the module exports it.
+#[test]
+fn runtime_linked_tag_is_the_tag_of_the_assembly() {
+    use std::process::Command;
+
+    let module = unwinding_object(
+        r#"
+decl @__forge_wasm_throw(i32, i32) import
+func @thrower(i32) export {
+block0(x: i32):
+  z = iconst.i32 0
+  call @__forge_wasm_throw(z, x)
+  trap 1
+}
+func @catcher(i32) -> i32 export {
+block0(x: i32):
+  call @thrower(x)
+  invoke block1, unwind block2
+block1:
+  return x
+block2:
+  e = landingpad
+  return e
+}
+"#,
+    );
+    let tag = crate::tag_asm::assemble(CPP_EXCEPTION_ASM).unwrap();
+    let Some(lld) = runtime_linker() else { return };
+    let Some(node_flags) = node_exnref_flags() else { return };
+    let tmp = std::env::temp_dir().join(format!("forge-wasm-tag-asm-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let wasm_path = tmp.join("module.wasm");
+    std::fs::write(tmp.join("module.o"), module).unwrap();
+    std::fs::write(tmp.join("tag.o"), tag).unwrap();
+    // No `--allow-undefined`: the tag must come from `tag.o`.
+    let link = Command::new(lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export=thrower", "--export=catcher", "--export=__cpp_exception"])
+        .arg(tmp.join("module.o"))
+        .arg(tmp.join("tag.o"))
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .unwrap();
+    if !link.status.success() {
+        std::fs::remove_dir_all(&tmp).unwrap();
+        panic!("rust-lld failed: {}", String::from_utf8_lossy(&link.stderr));
+    }
+    let js = r#"const assert = require("node:assert/strict");
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+        assert.deepEqual(WebAssembly.Module.imports(mod), []);
+        const e = new WebAssembly.Instance(mod, {}).exports;
+        const tag = e.__cpp_exception;
+        assert.ok(tag instanceof WebAssembly.Tag);
+        assert.equal(e.catcher(41), 41);
+        assert.throws(() => e.thrower(7), err => err instanceof WebAssembly.Exception && err.is(tag) && err.getArg(tag, 0) === 7);"#;
+    let run = Command::new("node").args(node_flags).args(["-e", js]).arg(&wasm_path).output().unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    assert!(run.status.success(), "node failed: {}", String::from_utf8_lossy(&run.stderr));
 }

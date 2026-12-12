@@ -1399,7 +1399,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
@@ -1559,7 +1559,7 @@ pub(crate) fn write_as_with_digest(
     use std::fmt::Write as _;
     use std::io::Write as _;
     let level_tag = format_opt_level(level, opt_size);
-    let text_mode = crate::env_flag("FORGE_LTO_TEXT");
+    let text_mode = text_sidecar_fits(crate::env_flag("FORGE_LTO_TEXT"), module, private, asm_syms);
     let mut id = String::new();
     let tmp = path.with_extension(format!("forge-lto.tmp{}", std::process::id()));
     if text_mode {
@@ -1762,6 +1762,33 @@ fn is_mangled(name: &str) -> bool {
 fn sym_at(s: &str) -> &str {
     let end = s.bytes().position(|c| matches!(c, b' ' | b'\t' | b'\n' | b'(' | b')' | b',' | b'+' | b'-' | b'\r')).unwrap_or(s.len());
     &s[..end]
+}
+
+/// Whether the text sidecar cannot carry `name` back: it writes one name per
+/// line and [`sym_at`] stops at a delimiter, so a name holding one reads back
+/// shorter (or empty). An empty name has no text form either.
+fn text_name_unrepresentable(name: &str) -> bool {
+    name.is_empty() || name.contains([' ', '\t', '\n', '(', ')', ',', '+', '-', '\r'])
+}
+
+/// Whether the text sidecar can carry the module back: `FORGE_LTO_TEXT` asks
+/// for text, but it writes names unquoted, one per line, and the text reader
+/// stops a name at a delimiter. A module with such a name takes the binary
+/// sidecar instead of a file the reader cannot read back.
+fn text_sidecar_fits(
+    text: bool,
+    module: &ir::Module,
+    private: &[String],
+    asm_syms: &[String],
+) -> bool {
+    text && module
+        .decls
+        .funcs
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(module.decls.datas.iter().map(|d| d.name.as_str()))
+        .chain(private.iter().chain(asm_syms).map(String::as_str))
+        .all(|n| !text_name_unrepresentable(n))
 }
 
 fn intern<'a>(table: &mut rustc_hash::FxHashMap<&'a str, u32>, syms: &mut Vec<Sym>, name: &'a str) -> u32 {
@@ -2840,6 +2867,93 @@ fn sidecar_roundtrips_opt_size_in_wire_text_deferred_and_pruned() {
         assert!(parse_header(&format!("{MAGIC_WIRE} 0 0 {bad}")).is_none(), "{bad}");
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_text_sidecar_is_not_written_for_a_symbol_name_it_cannot_read_back() {
+    // A name from assembly or a C export can hold anything; the text format
+    // writes it unquoted after `@` and ends it at the first delimiter.
+    for name in [
+        "asm(tab)", "x)", "a b", "a-b", "a+b", "a,b", "a\tb", "a\nb", "a\rb", "a ",
+    ] {
+        assert!(text_name_unrepresentable(name), "{name}");
+        let cut = sym_at(name);
+        assert!(
+            cut.len() < name.len() && cut != name,
+            "{name}: the text reader reads {cut:?}"
+        );
+    }
+    for name in ["_RNvC6_123foo3barE", "_RNvNtC3std3mem1x", "x_1", "main"] {
+        assert!(!text_name_unrepresentable(name), "{name}");
+        assert_eq!(sym_at(name), name);
+    }
+    let mut m =
+        ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n")
+            .unwrap();
+    assert!(text_sidecar_fits(true, &m, &[], &[]));
+    assert!(
+        !text_sidecar_fits(false, &m, &[], &[]),
+        "text must be asked for"
+    );
+    assert!(
+        !text_sidecar_fits(true, &m, &["a b".to_string()], &[]),
+        "a header name"
+    );
+    assert!(
+        !text_sidecar_fits(true, &m, &[], &["a-b".to_string()]),
+        "an asm name"
+    );
+    m.decls.funcs[0].name = "a(b".to_string();
+    assert!(
+        !text_sidecar_fits(true, &m, &[], &[]),
+        "a name in the module body"
+    );
+
+    // What the text writer would write for "a b": the header keeps the name,
+    // but the reader of the body stops it at the space, so the module comes
+    // back with a different symbol.
+    let bad = "a b".to_string();
+    let text = format!(
+        "{MAGIC} 1 0 2\n{bad}\nfunc @{bad}(i64) -> i64 export {{\nblock0(v0: i64):\n  return v0\n}}\n"
+    );
+    let s = scan_text(Path::new("text.forge-lto"), text, false).unwrap();
+    assert_eq!(s.private, std::slice::from_ref(&bad));
+    assert_ne!(
+        s.syms[s.funcs[0].sym as usize].hash,
+        name_hash(&bad),
+        "the text body cut the name"
+    );
+
+    // `FORGE_LTO_TEXT` is the process environment, which a test cannot set
+    // without racing every other test: the same write with the text sidecar
+    // taken must still produce a sidecar that reads the name back whole.
+    let dir = std::env::temp_dir().join(format!("forge-lto-text-sym-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("liba.forge-lto");
+    let m =
+        ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n")
+            .unwrap();
+    let (id, digest) = write_as_with_digest(
+        &path,
+        &m,
+        std::slice::from_ref(&bad),
+        &[],
+        2,
+        ir::OptSize::None,
+        Some("aarch64-apple-darwin"),
+        true,
+    )
+    .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let header = std::str::from_utf8(bytes.split(|&b| b == b'\n').next().unwrap()).unwrap();
+    assert!(header.starts_with(MAGIC_WIRE), "{header}");
+    assert_eq!(id.len(), 32);
+    assert!(digest.is_some(), "the binary sidecar publishes its digest");
+    let s = scan(&path, true).unwrap();
+    assert_eq!(s.private, [bad], "the name reads back whole");
+    assert!(s.into_module().is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

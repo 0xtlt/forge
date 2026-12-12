@@ -117,6 +117,7 @@ pub fn stack_addr_escapes_to_tail_call(
 
                 match *f.inst(inst) {
                     InstData::StackAddr { .. }
+                    | InstData::Lifetime { .. }
                     | InstData::Iconst { .. }
                     | InstData::Fconst { .. }
                     | InstData::Vconst { .. }

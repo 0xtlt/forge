@@ -60,6 +60,16 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
     let mut matches = Vec::new();
     let mut uses = None;
     for (_, i) in f.layout_insts() {
+        if let InstData::Unary { op: UnaryOp::Bitcast, ty: Type::V128, arg } = *f.inst(i) {
+            // The two words of an `i128` (a `u128` read from bytes and
+            // handed to a vector intrinsic).
+            if let Some(words) = joined_words(f, arg)
+                && let Some((loads, addr, offset, flags)) = wide_load(f, &words, Type::I64)
+            {
+                matches.push((i, loads, addr, offset, flags));
+            }
+            continue;
+        }
         let InstData::InsertLane { shape, .. } = *f.inst(i) else { continue };
         let count = match shape {
             VecShape::I32x4 => 4,
@@ -120,8 +130,9 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
     true
 }
 
-/// A splat supplies the one lane the inserts leave alone. Collect the
-/// intermediate vectors so the caller can check that their construction dies.
+/// A splat, or one more insert, supplies the one lane the inserts leave
+/// alone. Collect the intermediate vectors so the caller can check that
+/// their construction dies.
 fn inserted_lanes(f: &Function, mut i: Inst, shape: VecShape, count: usize) -> Option<([Value; 4], SmallVec<[Value; 3]>)> {
     let mut lanes = [Value::INVALID; 4];
     let mut bases = SmallVec::new();
@@ -136,12 +147,35 @@ fn inserted_lanes(f: &Function, mut i: Inst, shape: VecShape, count: usize) -> O
         i = f.value_inst(base)?;
         bases.push(base);
     }
-    let InstData::Splat { shape: sh, arg } = *f.inst(i) else { return None };
-    if sh != shape {
-        return None;
-    }
-    *lanes[..count].iter_mut().find(|v| !v.is_valid())? = arg;
+    let missing = lanes[..count].iter().position(|v| !v.is_valid())?;
+    lanes[missing] = match *f.inst(i) {
+        InstData::Splat { shape: sh, arg } if sh == shape => arg,
+        // Every lane inserted (a slot filled word by word and promoted):
+        // nothing of the vector underneath is left.
+        InstData::InsertLane { shape: sh, lane, args: [_, value] } if sh == shape && lane as usize == missing => value,
+        _ => return None,
+    };
     Some((lanes, bases))
+}
+
+/// The words of an `i128` assembled as `uext(lo) | uext(hi) << 64`, low
+/// word first.
+fn joined_words(f: &Function, v: Value) -> Option<[Value; 2]> {
+    let word = |v: Value| match *f.value_inst_data(f.resolve(v))? {
+        InstData::Unary { op: UnaryOp::Uext, ty: Type::I128, arg } if f.value_type(arg) == Type::I64 => Some(f.resolve(arg)),
+        _ => None,
+    };
+    let InstData::Binary { op: BinaryOp::Bor, args } = *f.value_inst_data(f.resolve(v))? else { return None };
+    for (lo, hi) in [(args[0], args[1]), (args[1], args[0])] {
+        if let Some(lo) = word(lo)
+            && let Some(&InstData::Binary { op: BinaryOp::Ishl, args: [x, n] }) = f.value_inst_data(f.resolve(hi))
+            && iconst_of(f, n).map(|c| c.1) == Some(64)
+            && let Some(hi) = word(x)
+        {
+            return Some([lo, hi]);
+        }
+    }
+    None
 }
 
 fn lane_load(f: &Function, v: Value, ty: Type) -> Option<(Inst, MemFlags, Value, i32)> {

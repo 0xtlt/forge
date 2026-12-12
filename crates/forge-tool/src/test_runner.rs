@@ -127,6 +127,58 @@ fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
     text.parse().map_err(|_| format!("{flag}: `{text}` is not a number"))
 }
 
+/// Cargo lets short options cluster: `-qv` is `-q -v`, and the value of one
+/// that takes a value ends the cluster (`-qp app` and `-qpapp` are
+/// `-q -p app`). A cluster is expanded only when it starts with a flag this
+/// parser reads (`-q`, `-v`, `-r`, `-h`): one that starts with an option that
+/// takes a value (`-pfoo`) is already read as it is, and an unknown one is
+/// Cargo's to reject.
+fn expand_short_options(args: &[String]) -> Vec<String> {
+    const FLAGS: &[char] = &['q', 'v', 'r', 'h'];
+    const VALUES: &[char] = &['j', 'p', 'F', 'm', 'Z', 'C'];
+    let mut out = Vec::with_capacity(args.len());
+    let mut rest = args;
+    while let Some((arg, tail)) = rest.split_first() {
+        rest = tail;
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(tail.iter().cloned());
+            break;
+        }
+        let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty() && !arg.starts_with("--")) else {
+            out.push(arg.clone());
+            continue;
+        };
+        let chars: Vec<char> = cluster.chars().collect();
+        // Only a real cluster, and only one that starts with a flag.
+        let mut known = chars.len() > 1 && FLAGS.contains(&chars[0]);
+        let mut parts = Vec::new();
+        for (k, &c) in chars.iter().enumerate() {
+            if FLAGS.contains(&c) {
+                parts.push(format!("-{c}"));
+            } else if VALUES.contains(&c) {
+                parts.push(format!("-{c}"));
+                let rest: String = chars[k + 1..].iter().collect();
+                // Cargo drops the `=` between a short option and its value.
+                let value = rest.strip_prefix('=').unwrap_or(&rest);
+                if !value.is_empty() || rest.starts_with('=') {
+                    parts.push(value.to_string());
+                }
+                break;
+            } else {
+                known = false;
+                break;
+            }
+        }
+        if known {
+            out.extend(parts);
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
 /// Splits `forge <args>` (a `test --fast` command line) into what the
 /// runner, cargo and the test binaries get.
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -151,6 +203,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         doc: false,
         help: false,
     };
+    // Cargo clusters short options (`-qv`, `-qp app`): read them as the
+    // separate arguments they stand for, up to `--`.
+    let expanded = expand_short_options(args);
+    let args = expanded.as_slice();
     let mut subcommand = false;
     let mut i = 0;
     while i < args.len() {
@@ -171,6 +227,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
             }
         };
+        if attached.is_some()
+            && matches!(flag, "--fast" | "--fail-fast" | "--no-fail-fast" | "--ignored" | "--include-ignored" | "--list" | "--no-capture" | "--nocapture" | "-h" | "--help")
+        {
+            return Err(format!("{flag} does not take a value"));
+        }
         match flag {
             "--fast" => {}
             "-j" | "--test-threads" => o.jobs = Some(number(flag, &value()?)?),
@@ -226,6 +287,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 args.get(i - 1).cloned().ok_or_else(|| format!("{flag} needs a value"))
             }
         };
+        if attached.is_some() && matches!(flag, "--exact" | "--ignored" | "--include-ignored" | "--list" | "--nocapture" | "--no-capture" | "--show-output" | "-q" | "--quiet") {
+            return Err(format!("{flag} does not take a value"));
+        }
         match flag {
             "--exact" => o.exact = true,
             "--skip" => o.skips.push(value()?),
@@ -1369,7 +1433,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if child::interrupted() {
-        return child::INTERRUPTED_CODE;
+        return child::interrupted_code();
     }
     if discovery_failed {
         return 101;
@@ -1437,7 +1501,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if child::interrupted() {
-        child::INTERRUPTED_CODE
+        child::interrupted_code()
     } else if tally.failed > 0 {
         FAILED_CODE
     } else {
@@ -1497,10 +1561,73 @@ mod tests {
     }
 
     #[test]
+    fn clustered_short_options_mean_what_they_mean_in_cargo() {
+        // `cargo build -qp app` is `cargo build -q -p app` (checked against
+        // Cargo: it reports the package spec error for both forms). This
+        // parser used to pass `-qp` to Cargo but take `app` for a test name.
+        // Table: argv after `test --fast` -> Cargo's argv, filters, test threads.
+        type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str], Option<usize>);
+        let table: &[Case] = &[
+            (&["-qv"], &["test", "-q", "-v"], &[], None),
+            (&["-qr"], &["test", "-q", "-r"], &[], None),
+            (&["-qp", "app"], &["test", "-q", "-p", "app"], &[], None),
+            (&["-qpapp"], &["test", "-q", "-p", "app"], &[], None),
+            (&["-qF", "serde", "adds"], &["test", "-q", "-F", "serde"], &["adds"], None),
+            (&["-qm", "../app/Cargo.toml"], &["test", "-q", "-m", "../app/Cargo.toml"], &[], None),
+            // The value of one that takes a value ends the cluster, and -j is
+            // this runner's (test threads), like a leading -j4.
+            (&["-qj4"], &["test", "-q"], &[], Some(4)),
+            (&["-qj", "4"], &["test", "-q"], &[], Some(4)),
+            (&["-qj=4"], &["test", "-q"], &[], Some(4)),
+            (&["-qp=app"], &["test", "-q", "-p", "app"], &[], None),
+            (&["-qF=serde"], &["test", "-q", "-F", "serde"], &[], None),
+            // A cluster that starts with one that takes a value is its value.
+            (&["-papp"], &["test", "-papp"], &[], None),
+            (&["-pqv"], &["test", "-pqv"], &[], None),
+            // Unknown short options stay Cargo's to reject, as they are.
+            (&["-qx"], &["test", "-qx"], &[], None),
+        ];
+        for (argv, cargo, filters, jobs) in table {
+            let mut list = vec!["test", "--fast"];
+            list.extend_from_slice(argv);
+            let o = options(&list);
+            let got_cargo: Vec<&str> = o.cargo.iter().map(String::as_str).collect();
+            let got_filters: Vec<&str> = o.filters.iter().map(String::as_str).collect();
+            assert_eq!((got_cargo.as_slice(), got_filters.as_slice(), o.jobs), (*cargo, *filters, *jobs), "{argv:?}");
+        }
+        // A cluster that ends in an option taking a value needs one.
+        for bad in [&["-qj"][..], &["-qF"]] {
+            let mut list = vec!["test", "--fast"];
+            list.extend_from_slice(bad);
+            assert!(parse(&args(&list)).is_err(), "{bad:?}");
+        }
+        // `--` ends the expansion: what follows is the harness's, as written.
+        assert_eq!(expand_short_options(&args(&["-qv", "--", "-qv"])), ["-q", "-v", "--", "-qv"]);
+        assert_eq!(expand_short_options(&args(&["-q", "-", "-pfoo"])), ["-q", "-", "-pfoo"]);
+    }
+
+    #[test]
     fn out_of_range_durations_are_command_line_errors() {
         for flag in ["--timeout", "--slow"] {
             assert!(parse(&args(&["test", "--fast", flag, "1e30"])).is_err());
         }
+    }
+
+    #[test]
+    fn boolean_options_reject_attached_values() {
+        for option in [
+            "--fast=false", "--fail-fast=false", "--no-fail-fast=false", "--ignored=false", "--include-ignored=false", "--list=false", "--no-capture=false", "--nocapture=false", "--help=false",
+        ] {
+            assert!(parse(&args(&["test", "--fast", option])).is_err(), "{option}");
+        }
+        // After `--` the same options are still parsed here, for the harness.
+        for option in ["--exact=false", "--ignored=false", "--include-ignored=false", "--list=false", "--nocapture=false", "--show-output=false", "-q=false"] {
+            assert!(parse(&args(&["test", "--fast", "--", option])).is_err(), "{option}");
+        }
+        // Options that take a value still accept one after `=`.
+        let o = options(&["test", "--fast", "--retries=2", "--filter=adds", "--", "--skip=slow", "--test-threads=3"]);
+        assert_eq!((o.retries, o.jobs), (2, Some(3)));
+        assert_eq!((o.filters, o.skips), (args(&["adds"]), args(&["slow"])));
     }
 
     #[test]
