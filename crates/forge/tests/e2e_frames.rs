@@ -372,3 +372,233 @@ fn leaf_frames_unwind_at_every_instruction() {
         assert_eq!(out.trim(), "stepped, 0 bad, first at -1", "{tag}: {out}");
     }
 }
+
+/// Functions with a frame record (`push rbp; mov rbp, rsp`): calls with
+/// values in callee-saved registers, stack arguments in and out, a
+/// realigned frame, a frame over a page, Win64 frames (`rsi`, `rdi` and
+/// `xmm6..15` saved, one realigned), left by returns (one shared
+/// epilogue), a tail call and an indirect tail call.
+const RECORD_IR: &str = r#"
+decl @fr_g(i64) -> i64 import
+decl @fr_h(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 import
+func @fr_calls(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(n: i64, sel: i64, a2: i64, a3: i64, a4: i64, a5: i64, s6: i64, s7: i64):
+  c1 = call @fr_g(a2)
+  t1 = iadd c1, a3
+  t2 = bxor t1, s6
+  c2 = call @fr_g(t2)
+  u = iadd c2, s7
+  w = bxor u, a4
+  k1 = iconst.i64 1
+  e1 = icmp eq sel, k1
+  brif e1, block1, block2
+block1:
+  t = call @fr_g(w)
+  return t
+block2:
+  k2 = iconst.i64 2
+  e2 = icmp eq sel, k2
+  brif e2, block3, block4
+block3:
+  r = iadd w, a5
+  return r
+block4:
+  r2 = bxor w, n
+  return r2
+}
+func @fr_out(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  one = iconst.i64 1
+  a = iadd x, one
+  b = iadd y, one
+  r = call @fr_h(x, y, a, b, x, y, a, b)
+  s = iadd r, x
+  return s
+}
+func @fr_align(i64, i64) -> i64 export {
+  ss0 = slot 64 align 64
+block0(x: i64, y: i64):
+  p = stack_addr ss0
+  store x, p
+  c = call @fr_g(y)
+  v = load.i64 p
+  m = iconst.i64 63
+  al = band p, m
+  s = iadd c, v
+  r = iadd s, al
+  return r
+}
+func @fr_big(i64, i64) -> i64 export {
+  ss0 = slot 9000 align 8
+  sig0 = (i64) -> i64
+block0(f: i64, x: i64):
+  p = stack_addr ss0
+  store x, p
+  a = call_indirect sig0, f(x)
+  v = load.i64 p
+  b = iadd a, v
+  r = call_indirect sig0, f(b)
+  return r
+}
+func @fr_win(i64, i64) -> i64 win64cc export {
+block0(a: i64, b: i64):
+  r = call @fr_g(a)
+  s = iadd r, b
+  return s
+}
+func @fr_win_al(i64, i64) -> i64 win64cc export {
+  ss0 = slot 32 align 32
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  store a, p
+  r = call @fr_g(b)
+  v = load.i64 p
+  s = iadd r, v
+  return s
+}
+"#;
+
+/// Single-steps the functions of `RECORD_IR` as `STEP_C` does `st_leaf`,
+/// into what they call: at each instruction until the function returns,
+/// the unwind from the `SIGTRAP` handler must pass the interrupted
+/// instruction, then the caller's return address. An unwind that faults
+/// counts as a bad one.
+const RECORD_C: &str = r#"
+#define _GNU_SOURCE
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <ucontext.h>
+#include <unwind.h>
+typedef uint64_t u64;
+typedef int64_t i64;
+u64 fr_calls(u64, u64, u64, u64, u64, u64, u64, u64);
+u64 fr_out(u64, u64);
+u64 fr_align(u64, u64);
+u64 fr_big(u64 (*)(u64), u64);
+i64 __attribute__((ms_abi)) fr_win(i64, i64);
+i64 __attribute__((ms_abi)) fr_win_al(i64, i64);
+__attribute__((noinline)) u64 fr_g(u64 x) { return x ^ 0x1234; }
+__attribute__((noinline)) u64 fr_h(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h) {
+  return a + 2 * b + 3 * c + 5 * d + 7 * e + 11 * f + 13 * g + 17 * h;
+}
+static uintptr_t entries[6];
+static volatile uintptr_t ra;
+static volatile int inside = -1, steps, bad, first_fn = -1;
+static volatile long first_bad = -1;
+static sigjmp_buf fault;
+static volatile int armed;
+struct walk { uintptr_t ips[32]; int n; };
+static _Unwind_Reason_Code collect(struct _Unwind_Context *ctx, void *arg) {
+  struct walk *w = arg;
+  if (w->n == 32) return _URC_END_OF_STACK;
+  w->ips[w->n++] = _Unwind_GetIP(ctx);
+  return _URC_NO_REASON;
+}
+static void on_fault(int sig) {
+  if (armed) {
+    armed = 0;
+    siglongjmp(fault, 1);
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+static void on_trap(int sig, siginfo_t *si, void *ucv) {
+  (void)sig; (void)si;
+  ucontext_t *uc = ucv;
+  uintptr_t rip = uc->uc_mcontext.gregs[REG_RIP];
+  if (inside < 0) {
+    for (int k = 0; k < 6; k++) {
+      if (rip == entries[k]) inside = k;
+    }
+    if (inside < 0) return;
+    ra = *(uintptr_t *)uc->uc_mcontext.gregs[REG_RSP];
+  } else if (rip == ra) {
+    inside = -1;
+    return;
+  }
+  static struct walk w;
+  volatile int ok = 0;
+  w.n = 0;
+  if (sigsetjmp(fault, 1) == 0) {
+    armed = 1;
+    _Unwind_Backtrace(collect, &w);
+    armed = 0;
+    for (int i = 0; i < w.n; i++) {
+      if (w.ips[i] != rip) continue;
+      for (int j = i + 1; j < w.n; j++) ok |= w.ips[j] == ra;
+      break;
+    }
+  }
+  steps++;
+  if (!ok) {
+    bad++;
+    if (first_bad < 0) {
+      first_fn = inside;
+      first_bad = (long)(rip - entries[inside]);
+    }
+  }
+}
+#define STEP(e) do { \
+    __asm__ volatile("pushfq; orq $0x100, (%%rsp); popfq" ::: "memory", "cc"); \
+    sum += (u64)(e); \
+    __asm__ volatile("pushfq; andq $~0x100, (%%rsp); popfq" ::: "memory", "cc"); \
+  } while (0)
+int main(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_trap;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGTRAP, &sa, 0);
+  signal(SIGSEGV, on_fault);
+  signal(SIGBUS, on_fault);
+  entries[0] = (uintptr_t)&fr_calls;
+  entries[1] = (uintptr_t)&fr_out;
+  entries[2] = (uintptr_t)&fr_align;
+  entries[3] = (uintptr_t)&fr_big;
+  entries[4] = (uintptr_t)&fr_win;
+  entries[5] = (uintptr_t)&fr_win_al;
+  u64 sum = 0;
+  for (u64 sel = 0; sel < 3; sel++) STEP(fr_calls(3, sel, 11, 22, 33, 44, 55, 66));
+  STEP(fr_out(5, 7));
+  STEP(fr_align(5, 7));
+  STEP(fr_big(fr_g, 9));
+  STEP(fr_win(5, 7));
+  STEP(fr_win_al(5, 7));
+  u64 want = 0;
+  for (u64 sel = 0; sel < 3; sel++) {
+    u64 w = (fr_g(fr_g(11) + 22 ^ 55) + 66) ^ 33;
+    want += sel == 1 ? fr_g(w) : sel == 2 ? w + 44 : w ^ 3;
+  }
+  want += fr_h(5, 7, 6, 8, 5, 7, 6, 8) + 5;
+  want += fr_g(7) + 5;
+  want += fr_g(fr_g(9) + 9);
+  want += fr_g(5) + 7;
+  want += fr_g(7) + 5;
+  printf("%s, %s, %d bad, first at %d+%ld\n", sum == want ? "same" : "different", steps > 150 ? "stepped" : "few steps", bad, first_fn, first_bad);
+  return 0;
+}
+"#;
+
+#[test]
+fn frame_records_unwind_at_every_instruction() {
+    // The CFI of a frame with a record describes its epilogues too: an
+    // asynchronous unwind finds the caller from any instruction, also
+    // between the `pop`s, after `pop rbp`, at the `ret` and at a tail
+    // call's `jmp`, and in the code after an epilogue.
+    require_cc!();
+    let triple = common::test_triple();
+    if !(triple.starts_with("x86_64") && triple.contains("linux")) || !common::native() {
+        eprintln!("skipping: single-steps x86-64 Linux code");
+        return;
+    }
+    let levels = [(forge::OptLevel::O0, "o0"), (forge::OptLevel::O1, "o1"), (forge::OptLevel::O2, "o2"), (forge::OptLevel::O3, "o3")];
+    let outs: Vec<String> = levels
+        .iter()
+        .map(|&(opt, tag)| format!("{tag}: {}", common::run_opt(&format!("record_unwind_{tag}"), RECORD_IR, RECORD_C, opt).trim()))
+        .collect();
+    let want: Vec<String> = levels.iter().map(|(_, tag)| format!("{tag}: same, stepped, 0 bad, first at -1+-1")).collect();
+    assert_eq!(outs, want);
+}

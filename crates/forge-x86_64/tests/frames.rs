@@ -99,6 +99,12 @@ fn cfi_ops(cfi: &[u8]) -> Vec<(u8, Vec<u64>)> {
             0x0e | 0x0d => vec![uleb(&mut k)],                 // def_cfa_offset, def_cfa_register
             0x0c => vec![uleb(&mut k), uleb(&mut k)],          // def_cfa
             0x80..=0xbf => vec![uleb(&mut k)],                 // DW_CFA_offset
+            0x10 => {
+                // DW_CFA_expression: the register, then the expression's length.
+                let (reg, len) = (uleb(&mut k), uleb(&mut k));
+                k += len as usize;
+                vec![reg, len]
+            }
             _ => panic!("unexpected CFA opcode {op:#x} in {cfi:02x?}"),
         };
         ops.push((op, args));
@@ -276,18 +282,19 @@ block0(x: i64):
     }
 }
 
-/// A CFI row: its code offset, the CFA offset from rsp, and the saved
-/// registers (DWARF number, CFA offset).
-type CfiRow = (u32, u64, Vec<(u8, u64)>);
+/// A CFI row: its code offset, the CFA offset from its register, the
+/// saved registers (DWARF number, CFA offset, `u64::MAX` for an
+/// expression), and the CFA register (DWARF number: 7 rsp, 6 rbp).
+type CfiRow = (u32, u64, Vec<(u8, u64)>, u8);
 
 /// The rows the call frame instructions `cfi` set, from the CIE's
-/// `CFA = rsp + 8`.
+/// `CFA = rsp + 8`. Each `remember_state` has its `restore_state`.
 fn cfi_rows(cfi: &[u8]) -> Vec<CfiRow> {
-    let mut rows = vec![(0u32, 8u64, Vec::new())];
+    let mut rows = vec![(0u32, 8u64, Vec::new(), 7u8)];
     let mut stack = Vec::new();
     let mut pc = 0u32;
     for (op, args) in cfi_ops(cfi) {
-        let (mut cfa, mut saved) = rows.last().map(|r| (r.1, r.2.clone())).unwrap();
+        let (mut cfa, mut saved, mut reg) = rows.last().map(|r| (r.1, r.2.clone(), r.3)).unwrap();
         match op {
             0x40..=0x7f => {
                 pc += u32::from(op & 0x3f);
@@ -298,24 +305,31 @@ fn cfi_rows(cfi: &[u8]) -> Vec<CfiRow> {
                 continue;
             }
             0x0e => cfa = args[0],
+            0x0d => reg = args[0] as u8,
+            0x0c => (reg, cfa) = (args[0] as u8, args[1]),
             0x80..=0xbf => {
                 saved.retain(|&(r, _)| r != op & 0x3f);
                 saved.push((op & 0x3f, args[0] * 8));
             }
+            0x10 => {
+                saved.retain(|&(r, _)| u64::from(r) != args[0]);
+                saved.push((args[0] as u8, u64::MAX));
+            }
             0xc0..=0xff => saved.retain(|&(r, _)| r != op & 0x3f),
             0x0a => {
-                stack.push((cfa, saved.clone()));
+                stack.push((cfa, saved.clone(), reg));
                 continue;
             }
-            0x0b => (cfa, saved) = stack.pop().expect("restore_state without remember_state"),
+            0x0b => (cfa, saved, reg) = stack.pop().expect("restore_state without remember_state"),
             _ => panic!("unexpected CFA opcode {op:#x}"),
         }
         if rows.last().unwrap().0 == pc {
-            *rows.last_mut().unwrap() = (pc, cfa, saved);
+            *rows.last_mut().unwrap() = (pc, cfa, saved, reg);
         } else {
-            rows.push((pc, cfa, saved));
+            rows.push((pc, cfa, saved, reg));
         }
     }
+    assert!(stack.is_empty(), "remember_state without restore_state: {cfi:02x?}");
     rows
 }
 
@@ -338,13 +352,14 @@ fn leaf_cfi_follows_rsp(ir: &str) {
     assert_ne!(code[0], 0x55, "push rbp: {code:02x?}");
     let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("expected DWARF CFI, got {:?}", cf.unwind) };
     let rows = cfi_rows(cfi);
+    assert!(rows.iter().all(|r| r.3 == 7), "CFA from rsp: {rows:?}");
     let full = rows.iter().map(|r| r.1).max().unwrap();
     let prologue = rows.iter().find(|r| r.1 == full).unwrap().clone();
     assert!(prologue.2.len() >= 2, "{rows:?}");
     let at = |pc: u32| rows.iter().rev().find(|r| r.0 <= pc).unwrap().clone();
     let mut exits = 0;
     for w in rows.windows(2) {
-        let ((_, before, _), (pc, cfa, saved)) = (&w[0], &w[1]);
+        let ((_, before, ..), (pc, cfa, saved, _)) = (&w[0], &w[1]);
         let pc = *pc as usize;
         if cfa >= before {
             continue;
@@ -381,6 +396,134 @@ fn leaf_cfi_follows_rsp(ir: &str) {
     }
     // The tail call and a return at least: one epilogue each.
     assert!(exits >= 2, "{exits} epilogues described: {code:02x?}\n{rows:?}");
+}
+
+/// Functions with a frame record: values in callee-saved registers across
+/// calls, two stack arguments, and three ways out (a tail call and two
+/// returns); a realigned frame left by an indirect tail call; Win64 frames
+/// (`rsi`, `rdi` and `xmm6..15` saved), one realigned.
+const RECORDS: &str = r#"
+decl @g(i64) -> i64 import
+func @calls(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(n: i64, sel: i64, a2: i64, a3: i64, a4: i64, a5: i64, s6: i64, s7: i64):
+  c1 = call @g(a2)
+  t1 = iadd c1, a3
+  t2 = bxor t1, s6
+  c2 = call @g(t2)
+  u = iadd c2, s7
+  w = bxor u, a4
+  k1 = iconst.i64 1
+  e1 = icmp eq sel, k1
+  brif e1, block1, block2
+block1:
+  t = call @g(w)
+  return t
+block2:
+  k2 = iconst.i64 2
+  e2 = icmp eq sel, k2
+  brif e2, block3, block4
+block3:
+  r = iadd w, a5
+  return r
+block4:
+  r2 = bxor w, n
+  return r2
+}
+func @align(i64, i64) -> i64 export {
+  ss0 = slot 64 align 64
+  sig0 = (i64) -> i64
+block0(f: i64, x: i64):
+  p = stack_addr ss0
+  store x, p
+  a = call_indirect sig0, f(x)
+  v = load.i64 p
+  b = iadd a, v
+  r = call_indirect sig0, f(b)
+  return r
+}
+func @win(i64, i64) -> i64 win64cc export {
+block0(a: i64, b: i64):
+  r = call @g(a)
+  s = iadd r, b
+  return s
+}
+func @win_al(i64, i64) -> i64 win64cc export {
+  ss0 = slot 32 align 32
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  store a, p
+  r = call @g(b)
+  v = load.i64 p
+  s = iadd r, v
+  return s
+}
+"#;
+
+#[test]
+fn elf_frame_record_epilogues_are_described_by_the_cfi() {
+    // In the body the CFA is rbp + 16. In each epilogue a register holds
+    // the caller's value again once its `pop` (or `movups`) restores it,
+    // and the CFA is rsp + 8 from the `pop rbp` to the `ret` or the tail
+    // call's `jmp`; the code after it has the body's rules again.
+    for (name, exits, saves) in [("calls", 2, 4), ("align", 1, 1), ("win", 1, 12), ("win_al", 1, 12)] {
+        let cf = compile_named(RECORDS, LINUX, Some(name));
+        let code = &cf.code;
+        assert_eq!(code[0], 0x55, "{name}: push rbp: {code:02x?}");
+        let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{name}: expected DWARF CFI, got {:?}", cf.unwind) };
+        let rows = cfi_rows(cfi);
+        let body = rows.iter().filter(|r| r.3 == 6).max_by_key(|r| r.2.len()).unwrap().clone();
+        assert_eq!(body.1, 16, "{name}: {rows:?}");
+        assert!(body.2.contains(&(6, 16)) && body.2.len() > saves, "{name}: {rows:?}");
+        let at = |pc: usize| rows.iter().rev().find(|r| r.0 as usize <= pc).unwrap().clone();
+        let mut seen = 0;
+        for w in rows.windows(2) {
+            let (before, row) = (&w[0], &w[1]);
+            let pc = row.0 as usize;
+            if before.3 == 6 && row.3 == 6 {
+                if row.2.len() >= before.2.len() {
+                    continue;
+                }
+                // A restore: `pop r` (`rex.b` for r12..r15), or an XMM load.
+                let gone: Vec<u8> = before.2.iter().map(|s| s.0).filter(|&r| !row.2.iter().any(|s| s.0 == r)).collect();
+                assert!(row.1 == 16 && gone.len() <= 1 && row.2.len() + gone.len() == before.2.len(), "{name} at {pc:#x}: {rows:?}");
+                match gone[..] {
+                    [r] if r < 16 => {
+                        // DWARF rbx, rsi, rdi, r12..r15 to their encodings.
+                        let enc = match r {
+                            3 => 3,
+                            4 => 6,
+                            5 => 7,
+                            _ => r,
+                        };
+                        let popped = (code[pc - 1] & 7) | if code[pc - 2] == 0x41 { 8 } else { 0 };
+                        assert!(code[pc - 1] & 0xf8 == 0x58 && popped == enc, "{name}: DWARF register {r} restored at {pc:#x} after no pop of it: {code:02x?}");
+                    }
+                    [r] => assert!((23..=32).contains(&r), "{name}: register {r} restored at {pc:#x}: {rows:?}"),
+                    _ => {}
+                }
+                continue;
+            }
+            if !(before.3 == 6 && row.3 == 7) {
+                continue;
+            }
+            // `pop rbp`, then the `ret` or the tail call: `jmp rel32` or `jmp r`.
+            assert_eq!(code[pc - 1], 0x5d, "{name}: CFA from rsp at {pc:#x} after no pop rbp: {code:02x?}");
+            assert_eq!((row.1, &row.2), (8, &Vec::new()), "{name} at {pc:#x}: {rows:?}");
+            let len = match code[pc..] {
+                [0xc3, ..] => 1,
+                [0xe9, ..] => 5,
+                [0xff, m, ..] if m & 0xf8 == 0xe0 => 2,
+                [0x41, 0xff, m, ..] if m & 0xf8 == 0xe0 => 3,
+                _ => panic!("{name}: {:#x} at {pc:#x} ends no epilogue: {code:02x?}", code[pc]),
+            };
+            seen += 1;
+            if pc + len < code.len() {
+                let next = at(pc + len);
+                assert_eq!((next.1, &next.2, next.3), (16, &body.2, 6), "{name}: after the exit at {pc:#x}: {rows:?}");
+            }
+        }
+        assert!(seen >= exits, "{name}: {seen} epilogues described: {code:02x?}\n{rows:?}");
+    }
 }
 
 /// A leaf that stores to and loads from a stack slot of `size` bytes.

@@ -96,15 +96,13 @@ enum FixKind {
 #[derive(Default)]
 pub struct EmitCtx {
     seh_record: Vec<u8>,
-    /// DWARF CFI prologue instructions for frames that compact unwind cannot represent.
-    dwarf_cfi: Vec<u8>,
-    /// End byte offset of the prologue described by `dwarf_cfi` or `leaf_cfi`.
+    /// End byte offset of the prologue described by `cfi_rows`.
     prologue_end: u32,
-    /// The CFA rules of a frame without a record (see [`Frame::fp`]), at
-    /// code offsets: its prologue and each of its epilogues. Relaxation and
-    /// loop alignment move these offsets like the others; `finish` encodes
-    /// them.
-    leaf_cfi: Vec<(u32, LeafCfi)>,
+    /// The DWARF CFA rules of a frame, at code offsets: its prologue, and
+    /// on ELF each of its epilogues (Mach-O describes the prologue of the
+    /// frames compact unwind cannot represent). Relaxation and loop
+    /// alignment move these offsets like the others; `finish` encodes them.
+    cfi_rows: Vec<(u32, CfiRow)>,
     /// (offset of a call, packed source location): line-table rows.
     lines: Vec<(u32, u64)>,
     pub ra: RaFunc,
@@ -294,14 +292,21 @@ struct Frame {
     unwind_help: Option<u32>,
 }
 
-/// A change of the DWARF CFA rules of a frame without a record (see
-/// [`Frame::fp`]), at a code offset ([`EmitCtx::leaf_cfi`]).
+/// A change of the DWARF CFA rules of a frame, at a code offset
+/// ([`EmitCtx::cfi_rows`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LeafCfi {
+enum CfiRow {
     /// The CFA is rsp + this.
     CfaOffset(u32),
+    /// The CFA is rbp + the offset it had (`mov rbp, rsp`).
+    CfaRbp,
+    /// The CFA is rsp + this again (`pop rbp`).
+    CfaRsp(u32),
     /// The register (DWARF number) is saved at CFA - this.
-    Saved(u8, u32),
+    Saved(u8, u64),
+    /// The register (DWARF number) is saved at rsp + this (a realigned
+    /// frame: the CFA is no fixed distance from rsp).
+    SavedAboveRsp(u8, u32),
     /// The register (DWARF number) holds the caller's value again.
     Restored(u8),
     /// An epilogue starts: keeps the rules of the body.
@@ -328,9 +333,8 @@ struct U64ToFStub {
 
 struct Emitter<'a> {
     seh_record: &'a mut Vec<u8>,
-    dwarf_cfi: &'a mut Vec<u8>,
     prologue_end: &'a mut u32,
-    leaf_cfi: &'a mut Vec<(u32, LeafCfi)>,
+    cfi_rows: &'a mut Vec<(u32, CfiRow)>,
     insts: &'a [MInst],
     infos: &'a [CallInfo],
     asm: &'a [crate::lower::AsmBlob],
@@ -533,15 +537,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         } else {
             UnwindInfo::None
         }
-    } else if needs_dwarf_cfi(&frame) && !frame.fp {
-        UnwindInfo::DwarfCfi(encode_leaf_cfi(&ec.leaf_cfi, ec.code.len() as u32))
-    } else if needs_dwarf_cfi(&frame) {
-        // The CFI counts from the prologue's start: advance to where the
-        // prologue ended up (after a shrink-wrapped guard).
-        let mut cfi = Vec::with_capacity(ec.dwarf_cfi.len() + 5);
-        cfi_advance(&mut cfi, &mut 0, prologue_off);
-        cfi.extend_from_slice(&ec.dwarf_cfi);
-        UnwindInfo::DwarfCfi(cfi)
+    } else if needs_dwarf_cfi(&frame) || (frame.needs_frame && !darwin) {
+        UnwindInfo::DwarfCfi(encode_cfi_rows(&ec.cfi_rows, ec.code.len() as u32))
     } else {
         compact_unwind(&frame, prologue_off)
     };
@@ -767,7 +764,7 @@ fn emit_relaxed(
     }
     let min_off = if lc.win64 && frame.needs_frame && ec.seh_record.len() >= 2 {
         u32::from(ec.seh_record[1])
-    } else if !ec.dwarf_cfi.is_empty() || !ec.leaf_cfi.is_empty() {
+    } else if needs_dwarf_cfi(frame) {
         ec.prologue_end
     } else if let Some(p) = shrink {
         ec.label_off[lc.mblocks[p.post_blocks[0]].id as usize]
@@ -798,9 +795,8 @@ fn emit_once(
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<(u32, EmittedCallSites, u32)> {
     let total_labels = shrink.map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
-    ec.dwarf_cfi.clear();
     ec.prologue_end = 0;
-    ec.leaf_cfi.clear();
+    ec.cfi_rows.clear();
     ec.code.clear();
     ec.fixups.clear();
     ec.relocs.clear();
@@ -816,9 +812,8 @@ fn emit_once(
     ec.loop_header_of.resize(total_labels, NONE);
     let mut em = Emitter {
         seh_record: &mut ec.seh_record,
-        dwarf_cfi: &mut ec.dwarf_cfi,
         prologue_end: &mut ec.prologue_end,
-        leaf_cfi: &mut ec.leaf_cfi,
+        cfi_rows: &mut ec.cfi_rows,
         insts: &lc.insts,
         infos: &lc.call_infos,
         asm: &lc.asm,
@@ -1121,7 +1116,7 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
     for l in ec.lines.iter_mut() {
         map(&mut l.0);
     }
-    for r in ec.leaf_cfi.iter_mut() {
+    for r in ec.cfi_rows.iter_mut() {
         map(&mut r.0);
     }
     let code = &mut ec.code;
@@ -1240,7 +1235,7 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     for l in ec.lines.iter_mut() {
         map(&mut l.0);
     }
-    for r in ec.leaf_cfi.iter_mut() {
+    for r in ec.cfi_rows.iter_mut() {
         map(&mut r.0);
     }
     // In place: the bytes only move down.
@@ -1511,7 +1506,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     // A CFI row starts after the instruction before it: padding put at its
     // offset runs under it (the rules that hold at a loop's padding are
     // those of the code that falls into it).
-    for r in ec.leaf_cfi.iter_mut() {
+    for r in ec.cfi_rows.iter_mut() {
         let k = positions.partition_point(|&p| p < r.0);
         if k > 0 {
             r.0 += cum[k - 1];
@@ -2850,35 +2845,62 @@ fn cfi_advance(out: &mut Vec<u8>, last_pc: &mut u32, cur_pc: u32) {
     *last_pc = cur_pc;
 }
 
-/// The DWARF CFA instructions of a frame without a record: `rows` (see
-/// [`EmitCtx::leaf_cfi`]) from the function's start. A last
-/// [`LeafCfi::RestoreState`] at the end of the code describes nothing.
-fn encode_leaf_cfi(rows: &[(u32, LeafCfi)], code_len: u32) -> Vec<u8> {
+/// The DWARF CFA instructions of `rows` (see [`EmitCtx::cfi_rows`]) from
+/// the function's start. An epilogue that ends the code needs neither its
+/// [`CfiRow::RestoreState`] nor its [`CfiRow::Remember`]: both are left
+/// out, and every `remember_state` has its `restore_state`.
+fn encode_cfi_rows(rows: &[(u32, CfiRow)], code_len: u32) -> Vec<u8> {
+    let last_remember = match rows.last() {
+        Some(&(at, CfiRow::RestoreState)) if at >= code_len => rows.iter().rposition(|r| r.1 == CfiRow::Remember),
+        _ => None,
+    };
     let mut out = Vec::with_capacity(4 * rows.len());
     let mut last_pc = 0;
-    for &(at, row) in rows {
+    for (k, &(at, row)) in rows.iter().enumerate() {
         match row {
-            LeafCfi::CfaOffset(n) => {
+            CfiRow::CfaOffset(n) => {
                 cfi_advance(&mut out, &mut last_pc, at);
                 out.push(0x0e); // DW_CFA_def_cfa_offset
                 cfi_uleb(&mut out, u64::from(n));
             }
-            LeafCfi::Saved(reg, off) => {
+            CfiRow::CfaRbp => {
                 cfi_advance(&mut out, &mut last_pc, at);
-                cfi_offset(&mut out, reg, u64::from(off));
+                out.push(0x0d); // DW_CFA_def_cfa_register
+                cfi_uleb(&mut out, 6); // rbp
             }
-            LeafCfi::Restored(reg) => {
+            CfiRow::CfaRsp(n) => {
+                cfi_advance(&mut out, &mut last_pc, at);
+                out.push(0x0c); // DW_CFA_def_cfa
+                cfi_uleb(&mut out, 7); // rsp
+                cfi_uleb(&mut out, u64::from(n));
+            }
+            CfiRow::Saved(reg, off) => {
+                cfi_advance(&mut out, &mut last_pc, at);
+                cfi_offset(&mut out, reg, off);
+            }
+            CfiRow::SavedAboveRsp(reg, off) => {
+                cfi_advance(&mut out, &mut last_pc, at);
+                let mut expr = Vec::with_capacity(8);
+                expr.push(0x77); // DW_OP_breg7 (rsp)
+                cfi_sleb(&mut expr, i64::from(off));
+                out.push(0x10); // DW_CFA_expression
+                cfi_uleb(&mut out, u64::from(reg));
+                cfi_uleb(&mut out, expr.len() as u64);
+                out.extend_from_slice(&expr);
+            }
+            CfiRow::Restored(reg) => {
                 cfi_advance(&mut out, &mut last_pc, at);
                 debug_assert!(reg < 64);
                 out.push(0xc0 | reg); // DW_CFA_restore
             }
+            CfiRow::Remember if Some(k) == last_remember => {}
             // The rules of the row before: no new row is needed.
-            LeafCfi::Remember => out.push(0x0a), // DW_CFA_remember_state
-            LeafCfi::RestoreState if at < code_len => {
+            CfiRow::Remember => out.push(0x0a), // DW_CFA_remember_state
+            CfiRow::RestoreState if at < code_len => {
                 cfi_advance(&mut out, &mut last_pc, at);
                 out.push(0x0b); // DW_CFA_restore_state
             }
-            LeafCfi::RestoreState => {}
+            CfiRow::RestoreState => {}
         }
     }
     out
@@ -4459,29 +4481,23 @@ impl Emitter<'_> {
             self.leaf_prologue();
             return;
         }
-        let record_cfi = needs_dwarf_cfi(fr);
-        let mut last_pc = self.pos();
-        if record_cfi {
-            self.dwarf_cfi.clear();
-        }
+        // The DWARF CFI describes the frame on ELF, and on Mach-O the
+        // frames compact unwind cannot represent.
+        let record_cfi = !self.darwin || needs_dwarf_cfi(fr);
         self.push(RBPH);
         if record_cfi {
-            cfi_advance(self.dwarf_cfi, &mut last_pc, self.pos());
-            self.dwarf_cfi.push(0x0e); // DW_CFA_def_cfa_offset
-            cfi_uleb(self.dwarf_cfi, 16);
-            cfi_offset(self.dwarf_cfi, 6, 16); // rbp = DWARF 6
+            let at = self.pos();
+            self.cfi_rows.push((at, CfiRow::CfaOffset(16)));
+            self.cfi_rows.push((at, CfiRow::Saved(6, 16))); // rbp = DWARF 6
         }
         self.mov_rr(Sz::Q, RBPH, RSPH);
         if record_cfi {
-            cfi_advance(self.dwarf_cfi, &mut last_pc, self.pos());
-            self.dwarf_cfi.push(0x0d); // DW_CFA_def_cfa_register
-            cfi_uleb(self.dwarf_cfi, 6);
+            self.cfi_rows.push((self.pos(), CfiRow::CfaRbp));
         }
         for (j, &p) in fr.saved.iter().enumerate() {
             self.push(hw(p));
             if record_cfi {
-                cfi_advance(self.dwarf_cfi, &mut last_pc, self.pos());
-                cfi_offset(self.dwarf_cfi, dwarf_gpr(p), 16 + 8 * (j as u64 + 1));
+                self.cfi_rows.push((self.pos(), CfiRow::Saved(dwarf_gpr(p), 16 + 8 * (j as u64 + 1))));
             }
         }
         let mut n = fr.locals;
@@ -4545,21 +4561,13 @@ impl Emitter<'_> {
             // Apple's x86-64 libunwind rejects DWARF CFI register numbers > 16
             // (kMaxRegisterNumber == UNW_X86_64_RIP), so emit XMM CFI on ELF only.
             if record_cfi && !self.darwin {
-                cfi_advance(self.dwarf_cfi, &mut last_pc, self.pos());
                 let dw = 17 + reg; // xmm0..15 = DWARF 17..32
-                if fr.realign == 0 {
-                    let cfa_off = 16 + fr.locals + 8 * fr.saved.len() as u64 - u64::from(off);
-                    cfi_offset(self.dwarf_cfi, dw, cfa_off);
+                let row = if fr.realign == 0 {
+                    CfiRow::Saved(dw, 16 + fr.locals + 8 * fr.saved.len() as u64 - u64::from(off))
                 } else {
-                    // DW_CFA_expression: location is `[rsp + off]`.
-                    let mut expr = Vec::with_capacity(8);
-                    expr.push(0x77); // DW_OP_breg7 (rsp)
-                    cfi_sleb(&mut expr, i64::from(off));
-                    self.dwarf_cfi.push(0x10); // DW_CFA_expression
-                    cfi_uleb(self.dwarf_cfi, u64::from(dw));
-                    cfi_uleb(self.dwarf_cfi, expr.len() as u64);
-                    self.dwarf_cfi.extend_from_slice(&expr);
-                }
+                    CfiRow::SavedAboveRsp(dw, off)
+                };
+                self.cfi_rows.push((self.pos(), row));
             }
         }
         if record_cfi {
@@ -4569,8 +4577,7 @@ impl Emitter<'_> {
 
     /// The prologue of a frame without a record (see [`Frame::fp`]): the
     /// pushes, then the locals (less than a page), probed as [`Self::prologue`]
-    /// probes the rest of a frame below a page. Its CFI rows go to
-    /// `leaf_cfi`, as those of the epilogues do.
+    /// probes the rest of a frame below a page.
     fn leaf_prologue(&mut self) {
         let fr = self.frame;
         let mut cfa = 8u32;
@@ -4578,13 +4585,13 @@ impl Emitter<'_> {
             self.push(hw(p));
             cfa += 8;
             let at = self.pos();
-            self.leaf_cfi.push((at, LeafCfi::CfaOffset(cfa)));
-            self.leaf_cfi.push((at, LeafCfi::Saved(dwarf_gpr(p), cfa)));
+            self.cfi_rows.push((at, CfiRow::CfaOffset(cfa)));
+            self.cfi_rows.push((at, CfiRow::Saved(dwarf_gpr(p), u64::from(cfa))));
         }
         if fr.locals > 0 {
             debug_assert!(fr.locals < u64::from(STACK_PROBE_PAGE));
             self.grp1_ri(5, Sz::Q, RSPH, fr.locals as i32);
-            self.leaf_cfi.push((self.pos(), LeafCfi::CfaOffset(cfa + fr.locals as u32)));
+            self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa + fr.locals as u32)));
             // Stack-clash protection: at most `STACK_PROBE_MAX_UNPROBED`
             // bytes below the last push stay untouched.
             if fr.locals > u64::from(STACK_PROBE_MAX_UNPROBED) {
@@ -4680,29 +4687,37 @@ impl Emitter<'_> {
         }
     }
 
+    /// Undoes the prologue. On ELF the CFI describes each step (and
+    /// `end_epilogue` the code after the `ret` or the jump): each register
+    /// holds the caller's value again once restored, and the CFA moves
+    /// from rbp to rsp at `pop rbp`.
     fn epilogue(&mut self) {
         let fr = self.frame;
         if !fr.needs_frame {
             return;
         }
+        let cfi = self.epilogue_cfi();
+        if cfi {
+            self.cfi_rows.push((self.pos(), CfiRow::Remember));
+        }
         for &(reg, off) in &fr.saved_xmm {
             self.sse_m(sse::MOVUPS, reg, self.sp_mem(i64::from(off)));
+            if cfi {
+                self.cfi_rows.push((self.pos(), CfiRow::Restored(17 + reg)));
+            }
         }
         if !fr.fp {
-            // Undoes the prologue: the CFI describes each step (and
-            // `end_epilogue` the code after the `ret` or the jump).
-            self.leaf_cfi.push((self.pos(), LeafCfi::Remember));
             let mut cfa = 8 + 8 * fr.saved.len() as u32;
             if fr.locals > 0 {
                 self.grp1_ri(0, Sz::Q, RSPH, fr.locals as i32);
-                self.leaf_cfi.push((self.pos(), LeafCfi::CfaOffset(cfa)));
+                self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa)));
             }
             for &p in fr.saved.iter().rev() {
                 self.pop(hw(p));
                 cfa -= 8;
                 let at = self.pos();
-                self.leaf_cfi.push((at, LeafCfi::CfaOffset(cfa)));
-                self.leaf_cfi.push((at, LeafCfi::Restored(dwarf_gpr(p))));
+                self.cfi_rows.push((at, CfiRow::CfaOffset(cfa)));
+                self.cfi_rows.push((at, CfiRow::Restored(dwarf_gpr(p))));
             }
             return;
         }
@@ -4718,15 +4733,29 @@ impl Emitter<'_> {
         }
         for &p in fr.saved.iter().rev() {
             self.pop(hw(p));
+            if cfi {
+                self.cfi_rows.push((self.pos(), CfiRow::Restored(dwarf_gpr(p))));
+            }
         }
         self.pop(RBPH);
+        if cfi {
+            let at = self.pos();
+            self.cfi_rows.push((at, CfiRow::CfaRsp(8)));
+            self.cfi_rows.push((at, CfiRow::Restored(6)));
+        }
+    }
+
+    /// The CFI describes the epilogues: a frame on ELF (Win64 has SEH,
+    /// Mach-O compact unwind).
+    fn epilogue_cfi(&self) -> bool {
+        self.frame.needs_frame && !self.frame.win64 && !self.darwin
     }
 
     /// After the `ret` or the jump that ends an epilogue: the code after it
     /// runs in the frame again.
     fn end_epilogue(&mut self) {
-        if self.frame.needs_frame && !self.frame.fp {
-            self.leaf_cfi.push((self.pos(), LeafCfi::RestoreState));
+        if self.epilogue_cfi() {
+            self.cfi_rows.push((self.pos(), CfiRow::RestoreState));
         }
     }
 
@@ -7230,13 +7259,11 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
     let infos = [CallInfo::default()];
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();
-    let mut dwarf_cfi = Vec::new();
     let mut prologue_end = 0;
     let mut em = Emitter {
         seh_record: &mut Vec::new(),
-        dwarf_cfi: &mut dwarf_cfi,
         prologue_end: &mut prologue_end,
-        leaf_cfi: &mut Vec::new(),
+        cfi_rows: &mut Vec::new(),
         insts: std::slice::from_ref(mi),
         infos: &infos,
         asm: &[],
