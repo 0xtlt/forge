@@ -11,8 +11,8 @@
 //! (M4: 77 ms -> 49 ms for 1000 buffers of 64 KiB, against 48 ms for LLVM).
 //!
 //! Per block, for each tree of one associative and commutative integer
-//! operation (`iadd`, `band`, `bor`, `bxor`) whose inner nodes have no
-//! other use:
+//! operation (`iadd`, `band`, `bor`, `bxor`, `umin`, `umax`, `smin`,
+//! `smax`) whose inner nodes have no other use:
 //! * the *depth* of a value is the latency of the longest chain of
 //!   instructions of the block that leads to it (0 for what the block
 //!   starts with: parameters, constants, values of other blocks);
@@ -29,7 +29,12 @@
 //! trip: that leaf is there when the block starts but only after the
 //! previous trip's root, whatever depth it has here. It is added last
 //! (`((a + b) + c) + s`), so the trips wait for one addition each instead
-//! of one per leaf; the other leaves keep the order above. `runroll`'s
+//! of one per leaf; the other leaves keep the order above. So is the one
+//! leaf computed from that parameter in the trip, when no other is: the
+//! Wagner-Fischer step `c' = min(min(up + 1, c + 1), diag + cost)` waits
+//! for `c + 1` and two minimums a trip, as `min(min(up + 1, diag + cost),
+//! c + 1)` for one (M4, the `bddicken/languages` Levenshtein distance:
+//! the trip goes from 3.0 cycles to 2.1). `runroll`'s
 //! per-trip sums (`s + ((a0 + a1) + (a2 + a3))`) already add it last and
 //! keep their shape.
 //!
@@ -57,7 +62,18 @@ const MAX_LEAVES: usize = 64;
 
 fn chain_op(f: &Function, i: Inst) -> Option<(BinaryOp, [Value; 2])> {
     match *f.inst(i) {
-        InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor), args }
+        InstData::Binary {
+            op:
+                op @ (BinaryOp::Iadd
+                | BinaryOp::Band
+                | BinaryOp::Bor
+                | BinaryOp::Bxor
+                | BinaryOp::Umin
+                | BinaryOp::Umax
+                | BinaryOp::Smin
+                | BinaryOp::Smax),
+            args,
+        }
             if f.value_type(f.first_result(i)).is_int() && args.iter().all(|&a| f.iconst_value(a).is_none()) =>
         {
             Some((op, args))
@@ -282,18 +298,46 @@ fn loop_steps(f: &mut Function, two_operand_lanes: bool) -> bool {
     true
 }
 
+/// Instructions [`computed_from`] looks through.
+const MAX_FROM: u32 = 16;
+
+/// Whether `v` is computed from the block parameter `p` by instructions
+/// (looked through up to [`MAX_FROM`] of them; `false` past that).
+fn computed_from(f: &Function, v: Value, p: Value) -> bool {
+    let mut stack: SmallVec<[Value; 8]> = SmallVec::new();
+    stack.push(v);
+    let mut budget = MAX_FROM;
+    while let Some(v) = stack.pop() {
+        let v = f.resolve(v);
+        if v == p {
+            return true;
+        }
+        let Some(i) = f.value_inst(v) else { continue };
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        f.for_each_arg(i, |a| stack.push(a));
+    }
+    false
+}
+
 fn trees(f: &mut Function) -> bool {
     // Three leaves take two nodes of one operation in one block.
     let mut any = false;
     'scan: for &b in &f.layout {
-        let mut seen = [false; 4];
+        let mut seen = [false; 8];
         for &i in f.block_insts(b) {
             if let Some((op, _)) = chain_op(f, i) {
                 let k = match op {
                     BinaryOp::Iadd => 0,
                     BinaryOp::Band => 1,
                     BinaryOp::Bor => 2,
-                    _ => 3,
+                    BinaryOp::Bxor => 3,
+                    BinaryOp::Umin => 4,
+                    BinaryOp::Umax => 5,
+                    BinaryOp::Smin => 6,
+                    _ => 7,
                 };
                 if seen[k] {
                     any = true;
@@ -392,7 +436,19 @@ fn trees(f: &mut Function) -> bool {
             // `s'` goes back to) is there at the start of the block but only
             // after the previous trip's root: added last, the trips wait for
             // one addition each. Left alone when it already is.
-            let back = carried.iter().filter(|c| c.0 == root).map(|c| c.1).find(|&p| leaves.iter().filter(|l| l.1 == p).count() == 1);
+            // The leaf it arrives through is the parameter itself, or the
+            // one leaf computed from it in the trip (`m' = min(min(a, m + 1), b)`:
+            // `m + 1` joins last).
+            let back = carried.iter().filter(|c| c.0 == root).map(|c| c.1).find_map(|p| {
+                if leaves.iter().any(|l| l.1 == p) {
+                    return (leaves.iter().filter(|l| l.1 == p).count() == 1).then_some(p);
+                }
+                let mut from = leaves.iter().filter(|l| computed_from(f, l.1, p));
+                match (from.next(), from.next()) {
+                    (Some(l), None) => Some(l.1),
+                    _ => None,
+                }
+            });
             if let Some(p) = back {
                 if args.contains(&p) {
                     out.push(i);
