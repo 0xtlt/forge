@@ -492,6 +492,10 @@ pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
         CryptoOp::Sha512su0 => two(0xCEC0_8000),
         CryptoOp::Eor3 => 0xCE00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd,
         CryptoOp::Bcax => 0xCE20_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd,
+        CryptoOp::Xar(imm6) => {
+            debug_assert!(imm6 < 64);
+            0xCE80_0000 | (rm << 16) | ((u32::from(imm6) & 0x3F) << 10) | (rn << 5) | rd
+        }
     }
 }
 
