@@ -4340,7 +4340,7 @@ fn unloadable_crates(stderr: &str) -> Vec<(String, String)> {
 #[cfg(unix)]
 const CRASH_SIGNALS: [i32; 8] = [libc::SIGILL, libc::SIGTRAP, libc::SIGABRT, libc::SIGFPE, libc::SIGKILL, libc::SIGBUS, libc::SIGSEGV, libc::SIGSYS];
 #[cfg(not(unix))]
-const CRASH_SIGNALS: [i32; 0] = [];
+const CRASH_SIGNALS: [i32; 8] = [4, 5, 6, 8, 9, 10, 11, 12];
 
 /// Did rustc die, or lose its mind, while it could still be running a
 /// proc-macro? Macro expansion is over before the dep-info is written.
