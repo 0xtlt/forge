@@ -1626,6 +1626,29 @@ pub(super) fn tracks_env(name: &str) -> bool {
         && !FRONT_END_ONLY_ENV.contains(&name)
 }
 
+/// The environment variables in a unit's key: the tracked ones
+/// ([`tracks_env`]) but `FORGE_LAZY_LIBS`. The plugin reads it only for a
+/// library the wrapper defers the native code of (`__FORGE_LAZY_LIB`), and
+/// the key says that one is (`forge:deferred-native-code`); every other
+/// unit is the same whatever its value. So a build that keeps the
+/// libraries' native code (`FORGE_LAZY_LIBS=0`: one that publishes an rlib,
+/// such as `forge build -p <library>`) shares the units it changes nothing
+/// for, its proc-macros first, with one that does not. The variable stays
+/// in the target code's configuration id (`front::compilation_config`):
+/// cargo must compile again a library whose native code an earlier build
+/// deferred.
+pub(super) fn keys_env(name: &str) -> bool {
+    tracks_env(name) && name != "FORGE_LAZY_LIBS"
+}
+
+/// The part of the environment `vars` a unit's key hashes ([`keys_env`]).
+fn key_env(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+    vars.filter_map(|(k, v)| {
+        let k = k.into_string().ok().filter(|k| keys_env(k))?;
+        Some((k, v.into_string().ok()?))
+    }).collect()
+}
+
 fn file_sha(path: &Path) -> Option<String> {
     fs::read(path).ok().map(|d| hash::hex_of(&d))
 }
@@ -7015,14 +7038,7 @@ fn run_unit(
 ) -> i32 {
     let uses_forge = marker.is_some();
     let inline_retry = retries_inline(ctx, inv, uses_forge);
-    let env: BTreeMap<_, _> = if ctx.no_store {
-        BTreeMap::new()
-    } else {
-        std::env::vars_os().filter_map(|(k, v)| {
-            let k = k.into_string().ok().filter(|k| tracks_env(k))?;
-            Some((k, v.into_string().ok()?))
-        }).collect()
-    };
+    let env = if ctx.no_store { BTreeMap::new() } else { key_env(std::env::vars_os()) };
     let mut extra = Vec::new();
     // This stays in K1. rustc calls the option UNTRACKED (its own
     // incremental state survives a change), but the outputs are equivalent,
@@ -10928,6 +10944,30 @@ mod tests {
             assert!(!tracks_env(name), "{name} is in the key");
         }
         assert!(tracks_env("FORGE_OPT") && tracks_env("FORGE_LTO"));
+    }
+
+    /// `FORGE_LAZY_LIBS` reaches a key as `forge:deferred-native-code`,
+    /// for the libraries whose native code it defers: not as a variable
+    /// that would give every other unit (proc-macros first) a key per value.
+    #[test]
+    fn lazy_libs_reach_the_key_only_through_the_libraries_they_defer() {
+        assert!(tracks_env("FORGE_LAZY_LIBS") && !keys_env("FORGE_LAZY_LIBS"));
+        for name in ["FORGE_LTO", "FORGE_OPT", "FORGE_LTO_RAW", "CARGO_PKG_NAME", "OUT_DIR", "FORGE_STORE"] {
+            assert_eq!(keys_env(name), tracks_env(name), "{name}");
+        }
+        let f = Fixture::new("lazy-libs-key");
+        let cmdline = f.cmdline();
+        let inv = parse_invocation(&cmdline).unwrap();
+        let key = |lazy: Option<&str>, deferred: bool| {
+            let vars = [("FORGE_LTO", Some("auto")), ("FORGE_LAZY_LIBS", lazy), ("CARGO_PKG_VERSION", Some("1.2.3"))];
+            let env = key_env(vars.iter().filter_map(|(k, v)| Some((OsString::from(k), OsString::from((*v)?)))));
+            assert!(env.contains_key("FORGE_LTO") && !env.contains_key("FORGE_LAZY_LIBS"));
+            let extra: Vec<String> = deferred.then(|| "forge:deferred-native-code".to_string()).into_iter().collect();
+            level1_key(&f.ctx, &inv, "/reg/foo-1.2.3", &f.paths, &env, &extra, true).0
+        };
+        assert_eq!(key(None, false), key(Some("0"), false));
+        assert_eq!(key(None, false), key(Some("1"), false));
+        assert_ne!(key(None, true), key(Some("0"), false));
     }
 
     #[test]

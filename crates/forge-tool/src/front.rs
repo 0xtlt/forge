@@ -3012,6 +3012,11 @@ fn linux_gnu_no_lld_env(host: &str, rustc_version: &str, no_lld: bool) -> Option
 ///   a build that goes on with whole libraries, leaves it alone.
 /// - A unit that only writes metadata depends on what changes the paths in
 ///   it, whoever generates the code of the build.
+///
+/// `__FORGE_CROSS` (a build with `--target` for another machine) only
+/// changes the ids of the units it can give to another backend
+/// (`cross_moves`), so that a build for this machine and a cross build
+/// share their host code in one target directory, as plain cargo's do.
 fn compilation_config<'a>(
     scope: ConfigScope,
     inherited: impl Iterator<Item = (OsString, OsString)>,
@@ -3057,10 +3062,15 @@ fn compilation_config<'a>(
             vars.remove(name);
         }
     }
+    let set = |name: &str| vars.get(name).is_some_and(|v| !v.is_empty());
+    let cross = cross_moves(scope, set("__FORGE_UNWIND"), set("__FORGE_HOST_MACROS"));
     let mut h = Hasher::derive_key(context);
     for &name in settings {
         h.field(name);
-        h.field(vars.get(name).and_then(|v| v.to_str()).unwrap_or_default());
+        // Where a cross build changes nothing, it has the id of a build
+        // for this machine, which keeps the one it always had.
+        let value = vars.get(name).and_then(|v| v.to_str()).unwrap_or_default();
+        h.field(if name == "__FORGE_CROSS" && !cross { "" } else { value });
     }
     for &name in options {
         if let Some(value) = vars.get(name).and_then(|v| v.to_str()) {
@@ -3075,6 +3085,36 @@ fn compilation_config<'a>(
         }
     }
     h.hex()
+}
+
+/// Can `__FORGE_CROSS` give a unit of this scope to another backend? Does
+/// it change the scope's configuration id (`compilation_config`)?
+///
+/// Cargo compiles the proc-macros, the build scripts and the libraries
+/// they link for this machine, without `--target`, in both builds, and
+/// they are the same units. Only in an unwinding build does a cross build
+/// change their side (`wrapper::Invocation::target_code`): the libraries
+/// and build scripts are target code in a build for this machine, and host
+/// code in a cross build. The proc-macros are host code in both, and so is
+/// all that both builds of a `panic = "abort"` build have in common (target
+/// code has `-C panic=abort`, which cargo never gives host code).
+///
+/// - Host scope (LLVM's host code): a library or build script that LLVM
+///   compiled in a cross build is target code in a build for this machine,
+///   and must be compiled again by Forge.
+/// - Target scope (Forge's units): without `--host-macros`, a cross build
+///   gives the libraries back to LLVM. With the option, Forge compiles them
+///   and the proc-macros in both builds. A build script Forge compiled for
+///   this machine is the same program for a cross build (which would
+///   compile it with LLVM), and the cross build keeps it, as a Forge build
+///   keeps the host code plain cargo compiled with LLVM.
+/// - Check scope: no backend sees it.
+fn cross_moves(scope: ConfigScope, unwinds: bool, host_macros: bool) -> bool {
+    match scope {
+        ConfigScope::Target => unwinds && !host_macros,
+        ConfigScope::Host => unwinds,
+        ConfigScope::Check => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3509,8 +3549,8 @@ fn effective_env(cmd: &Command, name: &str) -> Option<OsString> {
 /// The libraries of the build `cmd` runs keep their native code
 /// (`FORGE_LAZY_LIBS=0`): something links them that cannot make it. Nothing
 /// is set when no library would be without it (`wrapper::defers_native_code`):
-/// the variable is in the configuration id and in the store's keys, and a
-/// build it changes nothing for keeps the units of the other commands.
+/// the variable is in the configuration id of target code, and a build it
+/// changes nothing for keeps the units of the other commands.
 fn keep_native_code(cmd: &mut Command) {
     let var = |name: &str| effective_env(cmd, name).and_then(|v| v.into_string().ok());
     if crate::wrapper::defers_native_code(var("FORGE_LTO").as_deref(), var("FORGE_LAZY_LIBS").as_deref()) {
@@ -7523,6 +7563,42 @@ mod tests {
         assert_eq!(key(ConfigScope::Host, &build), key(ConfigScope::Host, &check));
         assert_eq!(key(ConfigScope::Check, &build), key(ConfigScope::Check, &check));
         assert_ne!(key(ConfigScope::Target, &build), key(ConfigScope::Target, &check));
+    }
+
+    /// A build for this machine and a cross build, in one target directory:
+    /// the units they both have keep their ids where no backend changes
+    /// (`cross_moves`).
+    #[test]
+    fn native_and_cross_builds_share_the_ids_of_host_code_that_keeps_its_backend() {
+        let key = |scope, pairs: &[(&str, &str)]| compilation_config(scope, pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
+        let with = |base: &[(&'static str, &'static str)], extra: &[(&'static str, &'static str)]| [base, extra].concat();
+        let unwind = [("__FORGE_BACKEND_ID", "forge:x"), ("__FORGE_UNWIND", "1"), ("FORGE_LTO", "auto")];
+        let abort = [("__FORGE_BACKEND_ID", "forge:x"), ("FORGE_LTO", "auto")];
+        let on = [("__FORGE_HOST_MACROS", "1")];
+        let cross = [("__FORGE_CROSS", "1")];
+        // With the option, Forge compiles the proc-macros and their
+        // libraries in both builds.
+        assert_eq!(key(ConfigScope::Target, &with(&unwind, &on)), key(ConfigScope::Target, &with(&with(&unwind, &on), &cross)));
+        // Without it, a cross build gives the libraries to LLVM.
+        assert_ne!(key(ConfigScope::Target, &unwind), key(ConfigScope::Target, &with(&unwind, &cross)));
+        // LLVM's host code of an unwinding cross build (its libraries and
+        // build scripts) is target code in a build for this machine.
+        for options in [&[][..], &on] {
+            let base = with(&unwind, options);
+            assert_ne!(key(ConfigScope::Host, &base), key(ConfigScope::Host, &with(&base, &cross)), "{options:?}");
+            assert_eq!(key(ConfigScope::Check, &base), key(ConfigScope::Check, &with(&base, &cross)), "{options:?}");
+        }
+        // What both builds of a `panic = "abort"` build have is host code
+        // in both.
+        for options in [&[][..], &on] {
+            let base = with(&abort, options);
+            for scope in ConfigScope::ALL {
+                assert_eq!(key(scope, &base), key(scope, &with(&base, &cross)), "{scope:?} {options:?}");
+            }
+        }
+        // Whether the build unwinds still decides.
+        assert_ne!(key(ConfigScope::Target, &with(&unwind, &on)), key(ConfigScope::Target, &with(&abort, &on)));
+        assert_ne!(key(ConfigScope::Host, &unwind), key(ConfigScope::Host, &abort));
     }
 
     #[test]
