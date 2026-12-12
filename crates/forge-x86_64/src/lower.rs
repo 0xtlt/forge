@@ -27,8 +27,10 @@ use crate::inst::*;
 use crate::regs::*;
 
 mod asm;
+mod evex;
 mod ops;
 mod switch;
+mod v512;
 mod vec;
 
 /// A machine block produced by lowering.
@@ -60,13 +62,57 @@ pub struct AsmBlob {
     pub xmm15_out: Option<(u32, Type)>,
 }
 
+impl LowerCtx {
+    /// Records the target features of the function about to be lowered.
+    /// `ymm` is whether it holds 256-bit values in `ymm` registers, `zmm`
+    /// whether it holds 512-bit values in `zmm` registers.
+    pub fn set_features(&mut self, features: crate::X86Features, ymm: bool, zmm: bool) {
+        self.features = features;
+        self.avx = features.avx;
+        self.avx2 = features.avx2;
+        self.fma = features.fma;
+        self.vpclmulqdq = features.vpclmulqdq;
+        self.ymm = ymm;
+        self.zmm = zmm;
+    }
+}
+
 /// Reusable lowering state and output.
 #[derive(Default)]
 pub struct LowerCtx {
     pub win64: bool,
     pub msvc: bool,
+    /// Function target features enable AVX (`+avx` or higher).
+    pub avx: bool,
+    /// Function target features enable AVX2 (`+avx2` or higher).
+    pub avx2: bool,
+    /// Function target features enable FMA3 (`+fma`, or `+avx512f` which implies it).
+    pub fma: bool,
+    /// Function target features enable VPCLMULQDQ (`+vpclmulqdq`).
+    pub vpclmulqdq: bool,
+    /// Function uses 256-bit `ymm` values (`avx && func.uses_v256()`).
+    pub ymm: bool,
+    /// Function uses 512-bit `zmm` values (`avx512f && func.uses_v512()`):
+    /// every `Vector` register move and spill is 64 bytes wide.
+    pub zmm: bool,
+    /// Every target feature of the function. The `EVEX` instructions are
+    /// selected only when `features` enables them.
+    pub features: crate::X86Features,
+    /// Any call in this function returns a `v256` value in `ymm`.
+    pub has_v256_call_ret: bool,
+    /// Any call in this function returns a `v512` value in `zmm`.
+    pub has_v512_call_ret: bool,
+    /// The words of each `MInst::VConst512`.
+    pub consts512: Vec<[u64; 8]>,
+    /// The words of each `MInst::VexAluPool256` literal.
+    pub consts256: Vec<[u64; 4]>,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
+    /// Which functions keep their `rbp` frame record.
+    pub frame_pointers: forge_codegen::FramePointers,
+    /// An inline asm block uses the stack or names the frame pointer: the
+    /// function keeps its frame record.
+    pub asm_stack: bool,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
@@ -138,6 +184,9 @@ pub struct LowerCtx {
     pub outgoing_align: u32,
     pub has_calls: bool,
     pub has_stack_addr: bool,
+    /// System V variadic definition that reads its arguments: the scratch
+    /// slot holding the register save area and the initial `va_list`.
+    pub va_area: Option<u32>,
     /// A volatile store was lowered to `StoreImm`: the emitter must leave
     /// the width and order of this function's immediate stores alone.
     pub volatile_imm_store: bool,
@@ -245,9 +294,9 @@ fn int_cc(cc: IntCC) -> Cc {
 /// Register class of a value of type `ty`.
 fn class_of(ty: Type) -> RegClass {
     match ty {
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 => RegClass::Vector,
-        _ => RegClass::Int,
+        Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
     }
 }
 
@@ -262,6 +311,42 @@ pub(crate) fn copy_inst(ty: Type, rd: Reg, rn: Reg) -> MInst {
 
 fn sext_bits(v: u64, bits: u32) -> i64 {
     if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
+}
+
+/// A scalar `select (fcmp lt|gt x, y), a, b` that is exactly one
+/// `minss`/`maxss` (`minsd`/`maxsd`): `(max, rn, rm)` for `rd = rn op rm`.
+///
+/// `minss rn, rm` is `rn < rm ? rn : rm` and `maxss rn, rm` is
+/// `rn > rm ? rn : rm`, bit for bit: a NaN on either side, or two zeros,
+/// gives `rm` unchanged, as the select gives its second arm when the
+/// ordered comparison is false. So `x < y ? x : y` is `minss x, y`, and
+/// `x < y ? y : x`, which is `y > x ? y : x`, is `maxss y, x` (the same with
+/// `gt`). `f32::clamp` is two of them once if-converted (`if x < min { min }`
+/// is `maxss min, x`, then `if x > max { max }` is `minss max, x`), which
+/// keeps its NaN (`self` unchanged) and `-0.0` (`(-0.0).clamp(0.0, 1.0)` is
+/// `-0.0`) results. The condition is not read: the comparison is left to
+/// its other uses, if any.
+pub(crate) fn select_min_max(f: &Function, cond: Value, a: Value, b: Value) -> Option<(bool, Value, Value)> {
+    if !matches!(f.value_type(a), Type::F32 | Type::F64) {
+        return None;
+    }
+    let &InstData::Fcmp { cc, args: [x, y] } = f.value_inst_data(f.resolve(cond))? else { return None };
+    let lt = match cc {
+        FloatCC::Lt => true,
+        FloatCC::Gt => false,
+        _ => return None,
+    };
+    let (x, y, a, b) = (f.resolve(x), f.resolve(y), f.resolve(a), f.resolve(b));
+    if x == y {
+        return None;
+    }
+    if (a, b) == (x, y) {
+        Some((!lt, x, y))
+    } else if (a, b) == (y, x) {
+        Some((lt, y, x))
+    } else {
+        None
+    }
 }
 
 fn is_iconst_val(f: &Function, v: Value) -> bool {
@@ -283,6 +368,8 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::V128,
+        Type::V256 => LoadOp::V256,
+        Type::V512 => LoadOp::V512,
         Type::I128 => unreachable!(),
     }
 }
@@ -297,6 +384,8 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::V128,
+        Type::V256 => StoreOp::V256,
+        Type::V512 => StoreOp::V512,
         Type::I128 => unreachable!(),
     }
 }
@@ -313,6 +402,17 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
+        // No `zmm` register and no `EVEX` instruction without AVX512F. (One
+        // walk answers both widths, and none is needed when both are allowed.)
+        if !self.c.features.avx512f || !self.c.avx {
+            let (v256, v512) = f.vector_widths();
+            if v512 && !self.c.features.avx512f {
+                return Err(CodegenError::Unsupported("512-bit vectors (v512) require the `avx512f` target feature on x86-64".into()));
+            }
+            if v256 && !self.c.avx {
+                return Err(CodegenError::Unsupported("256-bit vectors (v256) require the `avx` target feature on x86-64".into()));
+            }
+        }
         let c = &mut *self.c;
         let nv = f.values.len();
         let ni = f.insts.len();
@@ -383,9 +483,24 @@ impl<'a> Lower<'a> {
         c.outgoing_align = 16;
         c.volatile_imm_store = false;
         c.has_calls = false;
+        c.asm_stack = false;
+        c.has_v256_call_ret = false;
+        c.has_v512_call_ret = false;
+        c.consts512.clear();
+        c.consts256.clear();
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
+        // Blocks are lowered before the entry parameters, so the slot of a
+        // System V variadic definition is allocated up front.
+        c.va_area = None;
+        if f.sig.variadic_from.is_some()
+            && !crate::abi::uses_win64(&f.sig, c.win64)
+            && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart))
+        {
+            c.extra_slots.push((crate::abi::VA_LIST_OFFSET as u32 + 24, 16));
+            c.va_area = Some((f.slots.len() + c.extra_slots.len() - 1) as u32);
+        }
         c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart))
             || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         c.aux.clear();
@@ -431,18 +546,25 @@ impl<'a> Lower<'a> {
         }
         c.num_mblock_ids = c.order.len() as u32;
 
-        // Uses, colors, aliases, edges.
+        // Uses, colors, aliases, edges. A color is the run of instructions
+        // between two writes to memory: a load may be read later in its own.
+        // A pure intrinsic (`vpclmulqdq`, `vpmadd52luq`, ...) is a call
+        // that reads and writes registers only.
+        let decls = self.decls;
+        let pure_call = |d: &InstData| match *d {
+            InstData::Call { callee, .. } => decls
+                .funcs
+                .get(callee.index())
+                .is_some_and(|decl| decl.linkage == Linkage::Import && crate::is_pure_x86_intrinsic(&decl.name)),
+            _ => false,
+        };
         for &b in &c.order {
             let mut color = 0u32;
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                // The AVX2 pseudo-calls lower to register operations. Loads
-                // can fold into them, including across another packed op.
-                let avx2 = matches!(*d, InstData::Call { callee, .. } if c.win64
-                    && self.decls.funcs.get(callee.index()).is_some_and(|decl|
-                        decl.linkage == Linkage::Import && decl.name.starts_with("__forge_x86_avx2_")));
-                if !avx2 && (d.writes_memory() || matches!(d, InstData::Trap { .. })) {
+                // A lifetime marker emits nothing: loads fold across it.
+                if (d.writes_memory() && !pure_call(d) && !matches!(d, InstData::Lifetime { .. })) || matches!(d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -476,7 +598,15 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                if let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
+                // A select that is a float min or max does not read its
+                // condition (see `select_min_max`).
+                let min_max = matches!(*d, InstData::Select { cond, args: [a, b] } if select_min_max(f, cond, a, b).is_some());
+                if min_max && let InstData::Select { cond, .. } = *d {
+                    let cv = f.resolve(cond).index();
+                    c.uses[cv] -= 1;
+                    c.other_uses[cv] -= 1;
+                }
+                if !min_max && let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
                     let cv = f.resolve(cond);
                     if f.value_inst(cv).is_some_and(|di| c.inst_block[di.index()] == b.0) {
                         c.non_cond_uses[cv.index()] += 1;
@@ -660,8 +790,15 @@ impl<'a> Lower<'a> {
             }
             for &inst in f.block_insts(b) {
                 // Only constants that cost a register anyway: floats and
-                // vectors (integer constants fold into immediates).
-                if matches!(f.inst(inst), InstData::Fconst { .. } | InstData::Vconst { .. }) {
+                // vectors (integer constants fold into immediates), such as
+                // a `splat` of an integer constant, the vector constant of
+                // 256 and 512 bits (lowered without its argument).
+                let constant = match *f.inst(inst) {
+                    InstData::Fconst { .. } | InstData::Vconst { .. } => true,
+                    InstData::Splat { shape, arg } => shape.lane_ty().is_int() && self.iconst(arg).is_some(),
+                    _ => false,
+                };
+                if constant {
                     self.c.hoist_to[inst.index()] = pre.0;
                     self.c.hoisted[pre.index()].push(inst);
                 }
@@ -996,6 +1133,38 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `v` in a register that the instruction reading it overwrites (the
+    /// accumulator of `vpmadd52*`, the first input of `vpternlog`). A zero
+    /// vector is materialized afresh, a zeroing idiom the CPU completes at
+    /// register renaming: from one register shared by its uses it would be
+    /// copied at each of them, and that register held across all of them.
+    fn overwritten_reg(&mut self, v: Value) -> Reg {
+        let v = self.f.resolve(v);
+        let Some(ty) = self.zero_vector(v) else { return self.reg(v) };
+        self.consume(v);
+        let r = self.new_vec();
+        match ty {
+            Type::V128 => self.emit(MInst::VConst { rd: r, bits: [0; 2] }),
+            Type::V256 => self.emit(MInst::VConst256 { rd: r, bits: [0; 4] }),
+            _ => self.const512_into(r, [0; 8]),
+        }
+        r
+    }
+
+    /// The type of `v` if it is an all-zero vector constant.
+    fn zero_vector(&self, v: Value) -> Option<Type> {
+        match *self.f.value_inst_data(self.f.resolve(v))? {
+            InstData::Vconst { bits: [0, 0] } => Some(Type::V128),
+            InstData::Splat { shape, arg } if self.iconst(arg) == Some(0) => Some(shape.vec_type()),
+            InstData::VConcat { args: [lo, hi] } => match (self.zero_vector(lo)?, self.zero_vector(hi)?) {
+                (Type::V128, Type::V128) => Some(Type::V256),
+                (Type::V256, Type::V256) => Some(Type::V512),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// `v` in a register at the current point.
     fn reg(&mut self, v: Value) -> Reg {
         let v = self.f.resolve(v);
@@ -1020,7 +1189,63 @@ impl<'a> Lower<'a> {
             self.stack_addr(r, slot, offset);
             return r;
         }
+        if let Some(wide) = self.low_half_source(v) {
+            self.c.uses[wide.index()] += 1;
+            self.consume(v);
+            return self.reg(wide);
+        }
+        if let Some((d, wide)) = self.sinkable_high_half(v) {
+            // Extracted next to its only user: the vector (live up to here
+            // anyway when its low half is read later) stands for both
+            // halves, where extracting every high half where the IR has it
+            // holds a register for each until its use.
+            self.fuse(d);
+            let rn = self.reg(wide);
+            let rd = self.vreg(v);
+            self.emit(MInst::VHalfHi { rd, rn });
+            return rd;
+        }
         self.vreg(v)
+    }
+
+    /// The `vhalf.hi` defining `v` and its 256-bit vector, when `v` has
+    /// one use, by the instruction of this block being lowered.
+    fn sinkable_high_half(&self, v: Value) -> Option<(Inst, Value)> {
+        let d = self.f.value_inst(v)?;
+        let InstData::VHalf { hi: true, arg } = *self.f.inst(d) else { return None };
+        let arg = self.f.resolve(arg);
+        (self.ty(arg) == Type::V256
+            && !self.is_half(arg)
+            && self.c.uses[v.index()] == 1
+            && self.c.inst_block[d.index()] == self.cur_block
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE)
+            .then_some((d, arg))
+    }
+
+    /// The 256-bit vector whose low half `v` is, when `v` is a `vhalf.lo`
+    /// of this block not yet lowered. The low half of a `ymm` register is
+    /// its `xmm` register, and a `v128` operand reads no more of its
+    /// register than that (the bits above are undefined in a `v128` value:
+    /// a `vhalf.lo` copies the whole register), so the operand reads the
+    /// vector's register. A copy would hold a second register where the
+    /// vector is still live.
+    fn low_half_source(&self, v: Value) -> Option<Value> {
+        let d = self.f.value_inst(v)?;
+        let InstData::VHalf { hi: false, arg } = *self.f.inst(d) else { return None };
+        let arg = self.f.resolve(arg);
+        (self.ty(arg) == Type::V256
+            && !self.is_half(arg)
+            && self.c.inst_block[d.index()] == self.cur_block
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE)
+            .then_some(arg)
+    }
+
+    /// Whether `v` is a half of a wider vector: a quarter of a 512-bit
+    /// vector is one extract from it (`fold_quarter`), not two.
+    fn is_half(&self, v: Value) -> bool {
+        matches!(self.f.value_inst_data(v), Some(InstData::VHalf { .. }))
     }
 
     /// Win64 keeps rsp fixed for SEH. Round the address inside an oversized
@@ -1065,6 +1290,12 @@ impl<'a> Lower<'a> {
                 (!flags.contains(MemFlags::VOLATILE) && self.c.inst_color[d.index()] == self.c.inst_color[user.index()]).then_some(d)
             }
             InstData::Overflow { .. } => None,
+            InstData::Call { callee, .. } => self
+                .decls
+                .funcs
+                .get(callee.index())
+                .is_some_and(|decl| decl.linkage == Linkage::Import && crate::is_pure_x86_intrinsic(&decl.name))
+                .then_some(d),
             _ => data.is_pure().then_some(d),
         }
     }
@@ -1332,20 +1563,35 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let abi = classify(&f.sig, &[], self.c.win64)?;
         let win64 = crate::abi::uses_win64(&f.sig, self.c.win64);
-        if win64 && let Some(count) = f.sig.variadic_from {
-            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(usize::from(count)) {
+        if win64 && f.sig.variadic_from.is_some() {
+            // The home area holds one 8-byte slot per argument position, and an
+            // i128 takes two: start at the first variadic position, not at the
+            // parameter index.
+            let (_, first) = crate::abi::variadic_home(&f.sig, self.c.win64)?;
+            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(first as usize) {
                 self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
             }
+        } else if let Some(slot) = self.c.va_area {
+            self.save_sysv_varargs(&abi, slot);
         }
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
+        let mismatch = || CodegenError::Invalid("entry block params do not match the signature".into());
         let mut pi = 0;
         for (k, loc) in abi.args.iter().copied().enumerate() {
+            let Some(&lo) = params.get(pi) else { return Err(mismatch()) };
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
-                ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
-                ArgLoc::RegStack(a, off) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Stack(off), params[pi + 1])], 2),
-                ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
-                l => ([(l, params[pi]), (l, params[pi])], 1),
+                ArgLoc::RegPair(..) | ArgLoc::RegStack(..) | ArgLoc::StackPair(_) => {
+                    let Some(&hi) = params.get(pi + 1) else { return Err(mismatch()) };
+                    let (first, second) = match loc {
+                        ArgLoc::RegPair(a, b) => (ArgLoc::Reg(a), ArgLoc::Reg(b)),
+                        ArgLoc::RegStack(a, off) => (ArgLoc::Reg(a), ArgLoc::Stack(off)),
+                        ArgLoc::StackPair(off) => (ArgLoc::Stack(off), ArgLoc::Stack(off + 8)),
+                        _ => unreachable!(),
+                    };
+                    ([(first, lo), (second, hi)], 2)
+                }
+                l => ([(l, lo), (l, lo)], 1),
             };
             pi += n;
             let is_sret = f.sig.params[k].purpose == ArgPurpose::StructReturn;
@@ -1357,7 +1603,7 @@ impl<'a> Lower<'a> {
                 }
                 let ty = self.ty(p);
                 let rd = if used { self.vreg(p) } else { sret.unwrap() };
-                if win64 && ty == Type::V128 {
+                if win64 && ty.is_vector() {
                     let ptr = match l {
                         ArgLoc::Reg(p) => rr(p),
                         ArgLoc::Stack(off) => {
@@ -1388,9 +1634,43 @@ impl<'a> Lower<'a> {
             }
         }
         if pi != params.len() {
-            return Err(CodegenError::Invalid("entry block params do not match the signature".into()));
+            return Err(mismatch());
         }
         Ok(())
+    }
+
+    /// System V variadic definition: spills the argument registers the
+    /// named parameters leave free to the register save area and builds
+    /// the `va_list` that `variadic_start` hands out (AMD64 ABI 3.5.7):
+    ///
+    /// ```text
+    /// slot +   0  rdi, rsi, rdx, rcx, r8, r9        (reg_save_area)
+    /// slot +  48  xmm0 .. xmm7, 16 bytes each
+    /// slot + 176  gp_offset: u32, fp_offset: u32    (va_list)
+    /// slot + 184  overflow_arg_area
+    /// slot + 192  reg_save_area
+    /// ```
+    ///
+    /// The vector registers are saved whatever `al` says: reading it would
+    /// need a branch here, and the registers always exist.
+    fn save_sysv_varargs(&mut self, abi: &crate::abi::AbiInfo, slot: u32) {
+        use crate::abi::{INT_ARGS, VA_LIST_OFFSET, VA_XMM_OFFSET};
+        let at = |off: i32| AMode::Slot { slot, off };
+        let (ni, nf) = (i32::from(abi.num_gpr), i32::from(abi.num_xmm));
+        for (i, &reg) in INT_ARGS.iter().enumerate().skip(ni as usize) {
+            self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: at(8 * i as i32) });
+        }
+        for i in nf..8 {
+            self.emit(MInst::Store { op: StoreOp::V128, rs: Reg::preg(xmm(i as u8)), mem: at(VA_XMM_OFFSET + 16 * i) });
+        }
+        self.emit(MInst::StoreImm { sz: Sz::L, imm: 8 * ni, mem: at(VA_LIST_OFFSET) });
+        self.emit(MInst::StoreImm { sz: Sz::L, imm: VA_XMM_OFFSET + 16 * nf, mem: at(VA_LIST_OFFSET + 4) });
+        let overflow = self.new_int();
+        self.emit(MInst::Lea { sz: Sz::Q, rd: overflow, mem: AMode::InArg { off: abi.stack_used.next_multiple_of(8) as i32 } });
+        self.emit(MInst::Store { op: StoreOp::Q64, rs: overflow, mem: at(VA_LIST_OFFSET + 8) });
+        let save_area = self.new_int();
+        self.emit(MInst::StackAddr { rd: save_area, slot, off: 0 });
+        self.emit(MInst::Store { op: StoreOp::Q64, rs: save_area, mem: at(VA_LIST_OFFSET + 16) });
     }
 
     // ------------------------------------------------------- terminators
@@ -1562,7 +1842,8 @@ impl<'a> Lower<'a> {
         for (p, r, ty) in moves {
             self.emit(copy_inst(ty, p, r));
         }
-        let info = self.add_info(CallInfo { uses, ..Default::default() });
+        let keeps_ymm = f.sig.returns.iter().any(|r| matches!(r.ty, Type::V256 | Type::V512));
+        let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });
         self.emit(MInst::Ret { info });
         Ok(())
     }
@@ -1661,7 +1942,7 @@ impl<'a> Lower<'a> {
         // A Win64 tail call inherits the caller's 32-byte home area. A vector
         // argument would point into a temporary in the departing frame.
         let home_size = if win64 { 32 } else { 0 };
-        if win64 && sig.params.iter().any(|p| p.ty == Type::V128) {
+        if win64 && sig.params.iter().any(|p| p.ty.is_vector()) {
             return None;
         }
         if abi.stack_size != home_size || !abi.args.iter().all(in_regs) || !abi.rets.iter().all(in_regs) {
@@ -1690,33 +1971,148 @@ impl<'a> Lower<'a> {
         self.cond_flags(cond, user)
     }
 
-    /// `brif (overflow flag)`: compute the overflow op at the branch and
-    /// branch on the flags directly, when the op's value result is not used
-    /// between the op and the branch.
+    /// `brif` or `select` on an overflow flag: compute the overflow op where
+    /// the flags are read and use them directly, when the op's value result
+    /// is not used between the op and that place.
+    ///
+    /// The flags are read where the instruction being lowered (`cur_pos`)
+    /// is emitted: `user` itself, or the `jump` that `user` (a `select`)
+    /// was sunk into, which emits it right before the jump. The op defines
+    /// its value result there too, so every instruction up to that place
+    /// is checked, not only those up to `user`: they are all emitted before
+    /// the value would be defined.
     fn fuse_overflow_flag(&mut self, cond: Value, user: Inst) -> Option<Cc> {
         let f = self.f;
         let cond = f.resolve(cond);
         let ValueDef::Result(d, 1) = f.value_def(cond) else { return None };
         let InstData::Overflow { op, args } = *f.inst(d) else { return None };
-        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[cond.index()] != 1 || self.c.fused[d.index()] {
+        let block = self.c.inst_block[d.index()];
+        if block != self.c.inst_block[user.index()] || block != self.cur_block || self.c.uses[cond.index()] != 1 || self.c.fused[d.index()] {
             return None;
         }
         let val = f.result(d, 0);
-        let insts = f.block_insts(Block(self.c.inst_block[d.index()]));
+        let insts = f.block_insts(Block(block));
         let pos = insts.iter().position(|&i| i == d)?;
-        let mut used_between = false;
-        for &i in &insts[pos + 1..] {
+        let at = self.cur_pos;
+        if at <= pos || at >= insts.len() || (insts[at] != user && !self.c.fused[user.index()]) {
+            return None;
+        }
+        for &i in &insts[pos + 1..at] {
             if i == user {
-                break;
+                continue;
             }
-            f.for_each_arg(i, |v| used_between |= f.resolve(v) == val);
-            if used_between {
+            let mut used = false;
+            f.for_each_arg(i, |v| used |= f.resolve(v) == val);
+            if used {
                 return None;
             }
         }
         self.c.fused[d.index()] = true;
         self.c.uses[cond.index()] = 0;
         Some(self.emit_overflow(d, op, args[0], args[1]))
+    }
+
+    /// Flags for `x == 0`, where `x` ORs together every bit of a vector
+    /// `v`: a `vreduce_umax` of `v` (`simd_reduce_any`), or the `bor` of the
+    /// two 64-bit lanes of a `v128` (`_mm_testz_si128` and
+    /// `_mm256_testz_si256` after instcombine). A `v128` that ORs or
+    /// `umax`es the two halves of a `v256` tests that `v256` under AVX.
+    /// Emits one `ptest` (`vptest`) and returns the condition that is true
+    /// when `x` is zero:
+    /// * `v = a & b`: `ptest a, b`, `ZF` (`testz`);
+    /// * `v = !a & b`: `ptest a, b`, `CF` (`testc`);
+    /// * else `ptest v, v`, `ZF`.
+    ///
+    /// Fuses nothing when it returns `None`.
+    fn ptest_zero(&mut self, x: Value, user: Inst) -> Option<Cc> {
+        let f = self.f;
+        let d = self.fusable(x, user)?;
+        let vec_ok = |me: &Self, v: Value| match me.ty(v) {
+            Type::V128 => true,
+            Type::V256 => me.c.avx,
+            _ => false,
+        };
+        let v = match *f.inst(d) {
+            InstData::VReduce { op: BinaryOp::Umax, shape, arg } if !shape.is_float() && vec_ok(self, arg) => {
+                self.fuse(d);
+                arg
+            }
+            InstData::Binary { op: BinaryOp::Bor, args: [p, q] } => {
+                let lane = |w: Value| match self.fusable(w, d).map(|e| (e, *f.inst(e))) {
+                    Some((e, InstData::ExtractLane { shape: VecShape::I64x2, lane, arg })) => Some((e, lane, f.resolve(arg))),
+                    _ => None,
+                };
+                let ((e0, l0, v0), (e1, l1, v1)) = (lane(p)?, lane(q)?);
+                if v0 != v1 || l0 == l1 || self.ty(v0) != Type::V128 {
+                    return None;
+                }
+                self.fuse(d);
+                self.fuse(e0);
+                self.fuse(e1);
+                // Both lanes are read by the one test.
+                self.consume(v1);
+                v0
+            }
+            _ => return None,
+        };
+        // The OR (or umax) of the halves of a v256 is zero when it is.
+        let halves = |me: &Self, v: Value| -> Option<(Inst, Inst, Inst, Value)> {
+            if !me.c.avx {
+                return None;
+            }
+            let e = me.fusable(v, user)?;
+            let InstData::VBinary { op: BinaryOp::Bor | BinaryOp::Umax, shape, args: [p, q] } = *f.inst(e) else { return None };
+            if shape.is_float() {
+                return None;
+            }
+            let half = |w: Value| match me.fusable(w, e).map(|h| (h, *f.inst(h))) {
+                Some((h, InstData::VHalf { hi, arg })) if me.ty(arg) == Type::V256 => Some((h, hi, f.resolve(arg))),
+                _ => None,
+            };
+            let ((h0, hi0, w0), (h1, hi1, w1)) = (half(p)?, half(q)?);
+            (w0 == w1 && hi0 != hi1).then_some((e, h0, h1, w0))
+        };
+        let v = match halves(self, v) {
+            Some((e, h0, h1, w)) => {
+                self.fuse(e);
+                self.fuse(h0);
+                self.fuse(h1);
+                self.consume(w);
+                w
+            }
+            None => v,
+        };
+        let wide = self.ty(v) == Type::V256;
+        let mut zero = Cc::E;
+        let (rn, rm) = match self.fusable(v, user).map(|e| (e, *f.inst(e))) {
+            Some((e, InstData::VBinary { op: BinaryOp::Band, shape, args: [p, q] })) if !shape.is_float() => {
+                self.fuse(e);
+                let not = |me: &Self, w: Value| match me.fusable(w, e).map(|n| (n, *f.inst(n))) {
+                    Some((n, InstData::VUnary { op: UnaryOp::Bnot, arg, .. })) => Some((n, arg)),
+                    _ => None,
+                };
+                let (a, b) = match (not(self, p), not(self, q)) {
+                    (Some((n, a)), _) => {
+                        self.fuse(n);
+                        zero = Cc::B;
+                        (a, q)
+                    }
+                    (None, Some((n, a))) => {
+                        self.fuse(n);
+                        zero = Cc::B;
+                        (a, p)
+                    }
+                    (None, None) => (p, q),
+                };
+                (self.reg(a), self.reg(b))
+            }
+            _ => {
+                let r = self.reg(v);
+                (r, r)
+            }
+        };
+        self.emit(MInst::VTest { op: sse::PTEST, wide, rn, rm });
+        Some(zero)
     }
 
     /// Set flags for a nonzero bitwise AND. A wide single-bit mask fits in
@@ -1852,6 +2248,12 @@ impl<'a> Lower<'a> {
         }
         // (x & y) ==/!= 0: test
         if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
+            if let Some(u) = user
+                && let Some(zero) = self.ptest_zero(a, u)
+            {
+                self.consume(b);
+                return if cc == IntCC::Eq { zero } else { zero.invert() };
+            }
             if let Some(u) = user
                 && let Some(d) = self.fusable(a, u)
                 && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
@@ -2016,6 +2418,9 @@ impl<'a> Lower<'a> {
     /// Sets flags for a select/branch condition value; returns the condition
     /// that is true when `cond` is nonzero.
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cc {
+        if let Some(zero) = self.ptest_zero(cond, user) {
+            return zero.invert();
+        }
         if let Some(d) = self.fusable(cond, user) {
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {

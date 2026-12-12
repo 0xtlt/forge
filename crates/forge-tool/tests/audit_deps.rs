@@ -515,6 +515,26 @@ fn unused_is_quiet_when_everything_is_used() {
     assert_eq!(out.code, 2);
 }
 
+#[test]
+fn unused_follows_the_lib_name_of_path_dependencies() {
+    let f = Fixture::new("unused-path-lib-name");
+    f.write("ws/Cargo.toml", "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\nshared = { path = \"shared\" }\n");
+    f.write("ws/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = { path = \"../helper\" }\nshared.workspace = true\nplain = { path = \"../plain\" }\n");
+    f.write("ws/app/src/lib.rs", "pub fn f() { gee::x(); common::y(); }\n");
+    f.write("ws/helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n[lib]\nname = \"gee\"\n");
+    f.write("ws/helper/src/lib.rs", "pub fn x() {}\n");
+    f.write("ws/shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n[lib]\nname = \"common\"\n");
+    f.write("ws/shared/src/lib.rs", "pub fn y() {}\n");
+    f.write("ws/plain/Cargo.toml", "[package]\nname = \"plain\"\nversion = \"0.1.0\"\n");
+    f.write("ws/plain/src/lib.rs", "pub fn z() {}\n");
+
+    let out = f.forge("ws/app", &["unused", "--json"], &[]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    let j = json(&out);
+    let found: Vec<&str> = j["packages"][0]["unused"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect();
+    assert_eq!(found, ["plain"]);
+}
+
 // ---------------------------------------------------------------- outdated
 
 fn index_lines(name: &str, versions: &[(&str, bool)]) -> String {
@@ -676,10 +696,67 @@ fn outdated_fetches_the_sparse_index() {
 }
 
 #[test]
+fn outdated_without_a_lock_file_uses_what_cargo_would_lock() {
+    let f = outdated_fixture("no-lock");
+    fs::remove_file(f.0.join("proj/Cargo.lock")).unwrap();
+    write_index(&f);
+    let out = f.forge("proj", &["outdated", "--offline", "--json"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let j = json(&out);
+    let rows: Vec<String> = j["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| format!("{} {} {} {}", d["name"].as_str().unwrap(), d["project"].as_str().unwrap_or("-"), d["latest"].as_str().unwrap_or("-"), d["outdated"]))
+        .collect();
+    assert_eq!(rows, ["rand 0.8.5 0.9.1 true", "serde 1.0.228 1.0.228 false", "ab 1.0.0 1.1.0 true"]);
+    assert_eq!(j["outdated_count"], 2);
+
+    let out = f.forge("proj", &["outdated", "--offline"], &[]);
+    assert!(out.stdout.contains("ab    1.0.0    ---      1.1.0    dev"), "{}", out.stdout);
+    assert!(out.stdout.contains("2 of 3 dependencies can be updated"), "{}", out.stdout);
+}
+
+#[test]
 fn outdated_reports_up_to_date_and_missing() {
     let f = outdated_fixture("missing");
     let out = f.forge("proj", &["outdated", "--offline"], &[]);
     assert_eq!(out.code, 0);
     assert!(out.stderr.contains("no index data for ab, rand, rand_core, serde"), "{}", out.stderr);
     assert!(out.stdout.contains("ok: all 0 dependencies are up to date"), "{}", out.stdout);
+}
+
+/// `--help` is output, not a diagnostic: stdout and exit 0, as for the other
+/// forge commands, whether or not another option came first.
+#[test]
+fn help_goes_to_stdout_and_exits_zero() {
+    let f = Fixture::new("help");
+    for args in [&["unused", "--help"][..], &["unused", "-h"], &["unused", "--json", "--help"], &["outdated", "--help"], &["outdated", "-h"]] {
+        let out = f.forge(".", args, &[]);
+        assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+        assert!(out.stdout.starts_with("usage: forge "), "{args:?}: {}", out.stdout);
+        assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+    }
+}
+
+#[test]
+fn outdated_reads_cargos_cache_of_the_git_index() {
+    // Before the sparse protocol, Cargo cached the index under
+    // `github.com-...`; the cache file format is the same.
+    let f = outdated_fixture("git-index-cache");
+    let cargo = "cargo-home/registry/index/github.com-1ecc6299db9ec823/.cache";
+    let rand = index_lines("rand", &[("0.8.4", false), ("0.8.5", false), ("0.9.1", false)]);
+    fs::create_dir_all(f.0.join(cargo).join("ra/nd")).unwrap();
+    fs::write(f.0.join(cargo).join("ra/nd/rand"), cargo_cache(&rand)).unwrap();
+    let out = f.forge("proj", &["outdated", "--offline", "--root-deps-only", "--json"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let j = json(&out);
+    let rows: Vec<String> = j["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| format!("{} {} {} {}", d["name"].as_str().unwrap(), d["project"].as_str().unwrap(), d["compat"].as_str().unwrap(), d["latest"].as_str().unwrap()))
+        .collect();
+    assert_eq!(rows, ["rand 0.8.4 0.8.5 0.9.1"]);
+    assert_eq!(j["outdated_count"], 1);
 }

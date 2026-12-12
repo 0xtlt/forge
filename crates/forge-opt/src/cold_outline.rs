@@ -125,7 +125,10 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
     let (_, body) = insts.split_last()?;
     let call = body[call_pos];
     let (prefix, suffix) = body.split_at(call_pos);
-    if suffix[1..].iter().any(|&i| f.inst_results(i).any(|v| outside[v.index()])) {
+    // A lifetime marker stays in the caller, where its slot is, in its
+    // place among the accesses: the region starts after any, and none may
+    // follow the call.
+    if suffix[1..].iter().any(|&i| f.inst_results(i).any(|v| outside[v.index()]) || matches!(f.inst(i), InstData::Lifetime { .. })) {
         return None;
     }
     // Earlier unwinding calls keep their unwind behavior and landing pads stay
@@ -146,7 +149,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
             _ => false,
         };
         bad_call
-            || matches!(f.inst(i), InstData::LandingPad | InstData::VariadicStart)
+            || matches!(f.inst(i), InstData::LandingPad | InstData::VariadicStart | InstData::Lifetime { .. })
             || (!matches!(f.inst(i), InstData::StackAddr { .. }) && f.inst_results(i).any(|v| outside[v.index()]))
     }).map_or(first, |i| first + i + 1);
     if insts.len() - start < MIN_INSTS {
@@ -169,7 +172,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
         for (slot, count) in local_counts {
             if count == slot_uses[slot.index()] && crate::util::stack_addr_stays_local(
                 f, b, &body[start..], slot, outside, decls,
-                |callee, k| summaries.get(callee).is_some_and(|s| s.arg_nocapture(k)),
+                |callee| summaries.get(callee),
             ) {
                 private_slots.push(slot);
             }

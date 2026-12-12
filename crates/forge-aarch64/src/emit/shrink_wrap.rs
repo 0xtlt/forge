@@ -154,6 +154,7 @@ fn rewrite_pre_inst(
         | MInst::StackAddr { .. }
         | MInst::JumpTable { .. }
         | MInst::Raw { .. }
+        | MInst::VecLdSt { .. }
         | MInst::Trap { .. } => return false,
         MInst::Load { mem, .. }
         | MInst::Store { mem, .. }
@@ -681,6 +682,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::StackAddr { .. }
             | MInst::JumpTable { .. }
             | MInst::Raw { .. }
+            | MInst::VecLdSt { .. }
             | MInst::Trap { .. } => return false,
             MInst::Load { mem: AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. }, .. }
             | MInst::Store { mem: AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. }, .. }
@@ -767,6 +769,7 @@ pub(super) fn plan(
                 | MInst::TlsAddr { .. }
                 | MInst::JumpTable { .. }
                 | MInst::Raw { .. }
+                | MInst::VecLdSt { .. }
                 | MInst::Trap { .. }
                 | MInst::Ret { .. } => return None,
                 MInst::Load { mem: AMode::Slot { .. } | AMode::OutArg { .. }, .. }

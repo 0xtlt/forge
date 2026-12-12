@@ -1,5 +1,5 @@
-//! WebAssembly 32-bit calling convention matching LLVM's `wasm32-unknown-unknown`
-//! and `wasm32-wasip1` ABI.
+//! WebAssembly 32-bit calling convention matching LLVM's `wasm32-unknown-unknown`,
+//! `wasm32-wasip1` and `wasm32-wasip2` ABI.
 
 use forge_codegen::{CodegenError, LibCall};
 use forge_ir::{FuncDecl, Linkage, Signature, Type};
@@ -44,6 +44,8 @@ pub fn abi_align(ty: Type) -> u32 {
         Type::I32 | Type::F32 => 4,
         Type::I64 | Type::F64 => 8,
         Type::I128 | Type::V128 => 16,
+        Type::V256 => 32,
+        Type::V512 => 64,
     }
 }
 
@@ -52,7 +54,8 @@ pub fn abi_align(ty: Type) -> u32 {
 pub fn val_slots(ty: Type) -> usize {
     match ty {
         Type::I128 => 2,
-        _ => 1,
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F16 | Type::F32 | Type::F64 | Type::V128 => 1,
+        Type::V256 | Type::V512 => unreachable!("256-bit and 512-bit vectors (v256, v512) are not supported on wasm32"),
     }
 }
 
@@ -66,6 +69,7 @@ pub fn ir_type_to_wasm(ty: Type) -> SmallVec<[ValType; 2]> {
         Type::F64 => smallvec![ValType::F64],
         Type::V128 => smallvec![ValType::V128],
         Type::F16 => smallvec![ValType::I32],
+        Type::V256 | Type::V512 => unreachable!("256-bit and 512-bit vectors (v256, v512) are not supported on wasm32"),
     }
 }
 
@@ -89,6 +93,12 @@ pub(crate) fn checked_align_up(val: u32, align: u32) -> Option<u32> {
 /// represents C aggregate returns and larger Rust returns with an explicit
 /// return pointer, so those signatures have no IR results to legalize.
 pub fn lower_sig(sig: &Signature) -> Result<WasmSig, CodegenError> {
+    if sig.uses_v256() {
+        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+    }
+    if sig.uses_v512() {
+        return Err(CodegenError::Unsupported("512-bit vectors (v512) are not supported on wasm32".into()));
+    }
     let total_ret_slots: usize = sig.returns.iter().map(|r| val_slots(r.ty)).sum();
     let (sret, results) = if total_ret_slots <= 1 {
         let mut r = Vec::with_capacity(total_ret_slots);
@@ -173,6 +183,7 @@ pub fn varargs_layout(arg_tys: &[Type]) -> Option<(u32, u32, SmallVec<[u32; 8]>)
             Type::F32 => (4, 4),
             Type::I64 | Type::F64 => (8, 8),
             Type::I128 | Type::V128 => (16, 16),
+            Type::V256 | Type::V512 => return None,
         };
         max_align = max_align.max(align);
         off = checked_align_up(off, align)?;

@@ -24,6 +24,7 @@
 //! storing whatever the private slot held is as good as keeping them.
 //! `forge-wasm` returns several results on the operand stack for local
 //! functions (`abi::multivalue_returns`).
+use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -50,13 +51,15 @@ fn scalar(ty: Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64)
 }
 
-/// An access through the `sret` pointer: offset, type, flags, is a store.
-type Access = (u32, Type, MemFlags, bool);
+/// An access through the `sret` pointer: offset, type, flags, is a store,
+/// instruction.
+type Access = (u32, Type, MemFlags, bool, Inst);
 /// Overlapping accesses: first byte, end, the accesses.
 type Group = (u32, u32, SmallVec<[Access; 4]>);
 
 /// The fields the `sret` parameter `p` of `f` is accessed as, if every use
-/// of it is the address of a plain load or store at a constant offset.
+/// of it is the address of a plain load or store at a constant offset, and
+/// every load reads only bytes a store wrote before it.
 ///
 /// Accesses that overlap form one field (the variants of an enum: an `i8`
 /// tag and an `i32` at offset 0, an `i64` and an `f64` payload): of their
@@ -66,6 +69,7 @@ type Group = (u32, u32, SmallVec<[Access; 4]>);
 /// masks.
 fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
     let mut accesses: SmallVec<[Access; 16]> = SmallVec::new();
+    let mut dom: Option<(DomTree, Vec<(Block, u32)>)> = None;
     for (_, i) in f.layout_insts() {
         let mut uses_p = false;
         f.for_each_arg(i, |v| uses_p |= f.resolve(v) == p);
@@ -93,7 +97,7 @@ fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
         if !scalar(ty) || !(0..=64).contains(&offset) {
             return Err("vector or far field");
         }
-        accesses.push((offset as u32, ty, flags, store));
+        accesses.push((offset as u32, ty, flags, store, i));
     }
     accesses.sort_by_key(|a| (a.0, std::cmp::Reverse(a.1.bytes())));
     // Group overlapping accesses.
@@ -139,6 +143,34 @@ fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
             }
             Type::int(size * 8).ok_or("overlapping fields")?
         };
+        // A load may only read bytes a store wrote before it: the private
+        // slot starts empty while the caller's `sret` memory may not be.
+        if acc.iter().any(|a| !a.3) {
+            let (dt, at) = dom.get_or_insert_with(|| {
+                let dt = DomTree::compute(f, &Cfg::compute(f));
+                let mut at = vec![(Block::INVALID, 0u32); f.insts.len()];
+                for &b in &f.layout {
+                    for (k, &i) in f.blocks[b.index()].insts.iter().enumerate() {
+                        at[i.index()] = (b, k as u32);
+                    }
+                }
+                (dt, at)
+            });
+            for l in acc.iter().filter(|a| !a.3) {
+                let (lb, lp) = at[l.4.index()];
+                for byte in l.0..l.0 + l.1.bytes() {
+                    let covered = acc.iter().filter(|s| s.3).any(|s| {
+                        let (sb, sp) = at[s.4.index()];
+                        s.0 <= byte
+                            && byte < s.0 + s.1.bytes()
+                            && if sb == lb { sp < lp } else { dt.dominates(sb, lb) }
+                    });
+                    if !covered {
+                        return Err("load before store");
+                    }
+                }
+            }
+        }
         // What the caller's stores may assume: what every store promised
         // for an access of exactly this field.
         let mut flags = MemFlags(u8::MAX);
@@ -630,6 +662,21 @@ block2:
     }
 
     #[test]
+    fn ptr32_sret_comparison_is_not_vacuous() {
+        // `main` passes its 32-bit stack address as the callee's `i32 sret`
+        // parameter. Before promotion it must run to completion: if the
+        // original trapped as UB, `check_refines` would accept any optimized
+        // outcome and the comparison in `promote` would prove nothing.
+        let orig = parse(&format!("{PARSE}{MAIN}"));
+        let id = orig.decls.func_by_name("main").unwrap();
+        for x in [0, 3, 9, 10, 11, 1000] {
+            let o = run_outcome(&orig, id, &[Val::i32(x)], 100_000);
+            assert!(o.result.is_ok(), "main({x}) traps before promotion: {:?}", o.result);
+        }
+        promote(&format!("{PARSE}{MAIN}"), &[0, 3, 9, 10, 11, 1000]);
+    }
+
+    #[test]
     fn pass_through_sret_is_stored_through() {
         let src = format!(
             "{PARSE}{}",
@@ -866,6 +913,43 @@ block0(v0: i32):
         if let Ok(mut m) = parse_module(&src) {
             assert!(run(&mut m).is_empty());
         }
+    }
+
+    #[test]
+    fn loads_of_unwritten_sret_bytes_keep_the_callee() {
+        // The callee reads the caller's bytes before writing them: the private
+        // slot starts empty, so promotion would change the loaded value.
+        let read_first = r#"
+ptr32
+func @read_then_write(i32 sret, i32) local noinline {
+block0(v0: i32, v1: i32):
+  v2 = load.i32 notrap v0
+  v3 = iadd v2, v1
+  store notrap v3, v0
+  return
+}
+func @main(i32) -> i32 export {
+  ss0 = slot 4 align 4
+block0(v0: i32):
+  p = stack_addr ss0
+  init = iconst.i32 100
+  store notrap init, p
+  call @read_then_write(p, v0)
+  r = load.i32 notrap stack p
+  return r
+}
+"#;
+        let mut m = parse(read_first);
+        assert!(run(&mut m).is_empty());
+        // Writing the field first is the same access set in another order: the
+        // load then reads only bytes the store wrote.
+        let write_first = read_first.replace(
+            "  v2 = load.i32 notrap v0\n  v3 = iadd v2, v1\n  store notrap v3, v0\n",
+            "  store notrap v1, v0\n  v2 = load.i32 notrap v0\n  v3 = iadd v2, v1\n  store notrap v3, v0\n",
+        );
+        let mut m = parse(&write_first);
+        let touched = run(&mut m);
+        assert!(!touched.is_empty(), "a field written before it is read still promotes");
     }
 
     #[test]

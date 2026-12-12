@@ -1662,6 +1662,38 @@ mod tests {
         Some((read.parse().unwrap(), write.parse().unwrap()))
     }
 
+    /// Runs a pool against a single-token pipe jobserver, holding the worker's
+    /// token until `Want::drop` has settled the helper so the helper is
+    /// guaranteed to be interrupted by `SIGUSR1` rather than woken by the
+    /// worker returning its token early.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn run_until_helper_interrupted(budget: &Budget) {
+        let pipe = budget.pipe.as_ref().expect("pipe jobserver");
+        let main = std::thread::current().id();
+        let worker_started = AtomicBool::new(false);
+        let used = budget.run(8, || {
+            if std::thread::current().id() == main {
+                loop {
+                    let state = pipe.shared.lock();
+                    assert!(!state.closed, "the helper closed the pipe");
+                    if worker_started.load(Ordering::SeqCst) && state.busy {
+                        break;
+                    }
+                    drop(state);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                worker_started.store(true, Ordering::SeqCst);
+                let mut state = pipe.shared.lock();
+                while !state.closed && (state.wanted > 0 || state.busy) {
+                    state = pipe.shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        });
+        assert_eq!(used, 2);
+        assert_settled(budget);
+    }
+
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     #[test]
     fn an_inherited_blocked_sigusr1_still_interrupts_the_helper() {
@@ -1678,14 +1710,7 @@ mod tests {
             // Each pool ends with the helper in a read of the empty pipe: its
             // only token is with the extra thread.
             for _ in 0..5 {
-                let next = AtomicUsize::new(0);
-                let used = budget.run(8, || {
-                    while next.fetch_add(1, Ordering::SeqCst) < 20 {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                });
-                assert_eq!(used, 2);
-                assert_settled(budget);
+                run_until_helper_interrupted(budget);
             }
             return;
         }
@@ -1715,14 +1740,7 @@ mod tests {
             let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds) })));
             assert!(budget.pipe.is_some());
             for _ in 0..5 {
-                let next = AtomicUsize::new(0);
-                let used = budget.run(8, || {
-                    while next.fetch_add(1, Ordering::SeqCst) < 20 {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                });
-                assert_eq!(used, 2);
-                assert_settled(budget);
+                run_until_helper_interrupted(budget);
             }
             // Each pool ended with the helper in a read: the handler, still
             // the one installed above, interrupted it.

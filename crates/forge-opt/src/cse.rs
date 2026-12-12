@@ -116,6 +116,8 @@ type RelationFacts = SmallVec<[(IntCC, Block); 2]>;
 type UpperBounds = SmallVec<[(IntCC, Value, Block); 2]>;
 type ConstantFacts = SmallVec<[(IntCC, u128, Block); 2]>;
 const MAX_UPPER_BOUNDS: usize = 6;
+/// Operations deep [`State::derived_range`] looks through.
+const DERIVED_DEPTH: u32 = 4;
 
 /// The bit patterns satisfying `x cc k` form one inclusive, possibly
 /// wrapping range. Signed order starts at the sign bit, and `ne` starts
@@ -306,11 +308,43 @@ pub(crate) fn compute_acyclic_umax(
             }
         }
         for &i in f.block_insts(b) {
+            let d = *f.inst(i);
+            // Only these can bound their result below its type's maximum
+            // (every other instruction is `full` below): the rest are
+            // skipped before their result is looked up.
+            if !matches!(
+                d,
+                InstData::Overflow { .. }
+                    | InstData::Iconst { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Fcmp { .. }
+                    | InstData::VBitmask { .. }
+                    | InstData::Load { .. }
+                    | InstData::Unary {
+                        op: UnaryOp::Uext | UnaryOp::Trunc | UnaryOp::Sext | UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt,
+                        ..
+                    }
+                    | InstData::Binary {
+                        op: BinaryOp::Band
+                            | BinaryOp::Umin
+                            | BinaryOp::Urem
+                            | BinaryOp::Ushr
+                            | BinaryOp::Ishl
+                            | BinaryOp::Udiv
+                            | BinaryOp::Bor
+                            | BinaryOp::Bxor
+                            | BinaryOp::Iadd
+                            | BinaryOp::Smax,
+                        ..
+                    }
+                    | InstData::Select { .. }
+            ) {
+                continue;
+            }
             let nres = f.num_results(i);
             if nres == 0 {
                 continue;
             }
-            let d = *f.inst(i);
             if let InstData::Overflow { op, args: [a, b_arg] } = d {
                 let r0 = f.result(i, 0);
                 let r1 = f.result(i, 1);
@@ -577,8 +611,19 @@ impl State<'_> {
         let facts = if self.const_rel_bloom & bit != 0 { self.const_rel.get(&x) } else { None };
         let truth = if self.fact_conditions & bit != 0 { self.fact(x, cur) } else { None };
         let tight = self.tight_umax(f, x);
-        if facts.is_none() && truth.is_none() && tight.is_none() {
-            return None;
+        // `y + c` or `c + y`, with facts on `y`.
+        let turned = match f.value_inst_data(x) {
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) => {
+                iconst_of(f, b).map(|(_, c)| (a, c)).or_else(|| iconst_of(f, a).map(|(_, c)| (b, c))).and_then(|(y, c)| {
+                    let y = f.resolve(y);
+                    let facts = if self.const_rel_bloom & condition_bit(y) != 0 { self.const_rel.get(&y) } else { None };
+                    Some((facts?, c))
+                })
+            }
+            _ => None,
+        };
+        if facts.is_none() && truth.is_none() && tight.is_none() && turned.is_none() {
+            return self.query_derived(f, cc, x, k, cur);
         }
         let yes = comparison_range(cc, k, max);
         let no = comparison_range(cc.inverse(), k, max);
@@ -601,7 +646,7 @@ impl State<'_> {
         {
             return Some(result);
         }
-        for &(known, bound, blk) in facts? {
+        for &(known, bound, blk) in facts.into_iter().flatten() {
             if self.dominates(blk, cur)
                 && let Some(range) = comparison_range(known, bound, max)
                 && let Some(result) = decide(range)
@@ -609,7 +654,130 @@ impl State<'_> {
                 return Some(result);
             }
         }
+        // The bit patterns a fact leaves to `y` are one circular range, and
+        // adding `c` turns the circle by `c`: `y + c` is in the range that
+        // starts and ends `c` further, whether or not the sum wraps. Below
+        // `len >= 256`, `len - 16` is in `[240, MAX - 16]`, so the bounds
+        // check `len - 16 < 16` of a second `&data[16..]` is false.
+        if let Some((facts, c)) = turned {
+            for &(known, bound, blk) in facts {
+                if self.dominates(blk, cur)
+                    && let Some((lo, hi)) = comparison_range(known, bound, max)
+                    && let Some(result) = decide((lo.wrapping_add(c) & max, hi.wrapping_add(c) & max))
+                {
+                    return Some(result);
+                }
+            }
+        }
+        self.query_derived(f, cc, x, k, cur)
+    }
+    /// `x cc k` from the bounds [`Self::derived_range`] gives `x`, when `x`
+    /// is computed from values with facts.
+    fn query_derived(&self, f: &Function, cc: IntCC, x: Value, k: u128, cur: Block) -> Option<bool> {
+        let x = f.resolve(x);
+        if self.const_rel.is_empty() || !matches!(f.value_inst_data(x), Some(InstData::Binary { .. } | InstData::Unary { op: UnaryOp::Uext, .. })) {
+            return None;
+        }
+        let max = mask(f.value_type(x), u128::MAX);
+        let range = self.derived_range(f, x, cur, DERIVED_DEPTH);
+        if range == (0, max) {
+            return None;
+        }
+        for (cc, result) in [(cc, false), (cc.inverse(), true)] {
+            if !comparison_range(cc, k, max).is_some_and(|r| ranges_overlap(range, r, max)) {
+                return Some(result);
+            }
+        }
         None
+    }
+    /// Unsigned bounds `[lo, hi]`, `lo <= hi`, of `x` wherever `cur` runs:
+    /// those of the dominating facts on `x`, narrowed by those of the
+    /// operands `x` is computed from where the operation provably does not
+    /// wrap. Under `j < 8` and `i < 5`, `8 * i + j` is in `[0, 39]`, so the
+    /// bounds check `8 * i + j < 40` of a flattened `[[u64; 8]; 5]` holds;
+    /// and `2 * j + 1 < 16` holds too. Without facts or bounds, `[0, MAX]`.
+    fn derived_range(&self, f: &Function, x: Value, cur: Block, depth: u32) -> (u128, u128) {
+        let x = f.resolve(x);
+        let ty = f.value_type(x);
+        let max = mask(ty, u128::MAX);
+        if !ty.is_int() {
+            return (0, max);
+        }
+        if let Some((_, k)) = iconst_of(f, x) {
+            return (k, k);
+        }
+        let (mut lo, mut hi) = (0, self.tight_umax(f, x).unwrap_or(max));
+        if self.const_rel_bloom & condition_bit(x) != 0
+            && let Some(facts) = self.const_rel.get(&x)
+        {
+            for &(known, bound, blk) in facts {
+                // A range that wraps bounds nothing here.
+                if self.dominates(blk, cur)
+                    && let Some((a, b)) = comparison_range(known, bound, max)
+                    && a <= b
+                {
+                    (lo, hi) = (lo.max(a), hi.min(b));
+                }
+            }
+        }
+        // Facts that contradict each other: code that never runs.
+        if lo > hi {
+            return (0, max);
+        }
+        if depth == 0 {
+            return (lo, hi);
+        }
+        let sub = |v: Value| self.derived_range(f, v, cur, depth - 1);
+        let constant = |v: Value| iconst_of(f, v).map(|(_, c)| c);
+        let derived = match f.value_inst_data(x) {
+            Some(&InstData::Binary { op, args: [a, b] }) => match op {
+                BinaryOp::Iadd => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    ah.checked_add(bh).filter(|&h| h <= max).map(|h| (al + bl, h))
+                }
+                BinaryOp::Isub => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    (al >= bh).then(|| (al - bh, ah - bl))
+                }
+                BinaryOp::Imul => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    ah.checked_mul(bh).filter(|&h| h <= max).map(|h| (al * bl, h))
+                }
+                BinaryOp::Ishl => constant(b).filter(|&c| c < ty.bits() as u128).and_then(|c| {
+                    let (al, ah) = sub(a);
+                    ah.checked_mul(1 << c).filter(|&h| h <= max).map(|h| (al << c, h))
+                }),
+                BinaryOp::Ushr => constant(b).filter(|&c| c < ty.bits() as u128).map(|c| {
+                    let (al, ah) = sub(a);
+                    (al >> c, ah >> c)
+                }),
+                BinaryOp::Udiv => constant(b).filter(|&c| c != 0).map(|c| {
+                    let (al, ah) = sub(a);
+                    (al / c, ah / c)
+                }),
+                BinaryOp::Urem => constant(b).filter(|&c| c != 0).map(|c| {
+                    let (al, ah) = sub(a);
+                    if ah < c { (al, ah) } else { (0, c - 1) }
+                }),
+                BinaryOp::Band => Some((0, sub(a).1.min(sub(b).1))),
+                BinaryOp::Umin => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    Some((al.min(bl), ah.min(bh)))
+                }
+                BinaryOp::Umax => {
+                    let ((al, ah), (bl, bh)) = (sub(a), sub(b));
+                    Some((al.max(bl), ah.max(bh)))
+                }
+                _ => None,
+            },
+            // A narrower value, zero-extended: the same bounds.
+            Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => Some(sub(arg)),
+            _ => None,
+        };
+        match derived {
+            Some((a, b)) if lo.max(a) <= hi.min(b) => (lo.max(a), hi.min(b)),
+            _ => (lo, hi),
+        }
     }
     /// True if `x + k` (k > 0) provably does not overflow, in the unsigned
     /// range (`signed == false`) or the signed range.
@@ -1041,7 +1209,11 @@ impl State<'_> {
         match self.query_constant(f, IntCC::Ule, base, limit, at) {
             Some(false) => self.add_rel(IntCC::Ult, v, source, at),
             Some(true) => self.add_rel(IntCC::Ult, source, v, at),
+            None if self.query_constant(f, IntCC::Ult, v, k, at) == Some(true) => {
+                self.add_rel(IntCC::Ult, v, source, at);
+            }
             None if self.add_no_overflow(f, base, k, false, at)
+                || self.query_constant(f, IntCC::Uge, v, k, at) == Some(true)
                 || crate::instcombine::umax_upto(f, base, 0, 2) <= limit =>
             {
                 self.add_rel(IntCC::Ult, source, v, at);
@@ -1213,9 +1385,11 @@ impl State<'_> {
         if let Some((base, k)) = unsigned_offset(f, y)
             && self.query_base(f, IntCC::Ule, x, unsigned_source(f, base), cur) == Some(true)
         {
-            // If base + k does not wrap, base < base + k.
+            // If base + k does not wrap (equivalently base <= MAX - k or y >= k),
+            // then base < base + k = y.
             let limit = mask(f.value_type(y), u128::MAX) - k;
             return self.query_constant(f, IntCC::Ule, base, limit, cur) == Some(true)
+                || self.query_constant(f, IntCC::Uge, y, k, cur) == Some(true)
                 || self.add_no_overflow(f, base, k, false, cur)
                 || crate::instcombine::umax_upto(f, base, 0, 2) <= limit;
         }
@@ -1831,6 +2005,12 @@ struct PredMem {
     calls: SmallVec<[Inst; 2]>,
 }
 
+#[inline]
+fn is_deferred_wide_slot(f: &Function, base: Base) -> bool {
+    crate::util::defer_wide_slots()
+        && matches!(base, Base::Slot(s) if f.slots[s.index()].size >= 32)
+}
+
 impl PredMem {
     fn scan(f: &Function, cx: &PassCtx, alias: &AliasInfo, block: Block, below_dom: bool) -> PredMem {
         let mut pm = PredMem { block, clean: false, below_dom, opaque: false, facts: SmallVec::new(), writes: SmallVec::new(), calls: SmallVec::new() };
@@ -1844,7 +2024,7 @@ impl PredMem {
                 InstData::Load { ty, flags, addr, offset } => {
                     let (base, off) = decompose(f, addr, offset as i64);
                     let l = Loc { base, off, size: ty.bytes() as u64 };
-                    if base != Base::Unknown && !flags.contains(MemFlags::VOLATILE) && !pm.facts.iter().any(|m| m.loc == l) && pm.facts.len() < 8 {
+                    if base != Base::Unknown && !is_deferred_wide_slot(f, base) && !flags.contains(MemFlags::VOLATILE) && !pm.facts.iter().any(|m| m.loc == l) && pm.facts.len() < 8 {
                         pm.facts.push(MemFact { loc: l, val: f.first_result(i), readonly: false });
                     }
                 }
@@ -1857,7 +2037,7 @@ impl PredMem {
                     } else {
                         pm.writes.push((l, i));
                     }
-                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && pm.facts.len() < 8 {
+                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && !is_deferred_wide_slot(f, base) && pm.facts.len() < 8 {
                         pm.facts.push(MemFact { loc: l, val: f.resolve(value), readonly: false });
                     }
                 }
@@ -2004,6 +2184,7 @@ fn merge_loads(
                     let l = Loc { base, off, size: ty.bytes() as u64 };
                     if !flags.contains(MemFlags::VOLATILE)
                         && matches!(base, Base::Val(_) | Base::Slot(_))
+                        && !is_deferred_wide_slot(f, base)
                         && i32::try_from(off).is_ok()
                         && !stores.iter().any(|&(s, si)| may_alias_at(alias, b, si, &s, &l))
                         && !w.iter().any(|x| x.0 == l)
@@ -2302,6 +2483,13 @@ struct Reaching<'a> {
     ty: Type,
     /// Joins gone through (`None`: being looked at).
     joins: SmallVec<[(Block, Loc, Option<Reached>); 8]>,
+    /// What the end of a block was found to hold, when that assumed nothing
+    /// of a join still being looked at: the arms of a diamond reach the
+    /// blocks above its branch once each, and so do the two edges of a
+    /// `brif c, J(a), J(b)` (an `if`/`else` that only picks a value).
+    /// Without it, each diamond on the way doubled the blocks walked.
+    ends: SmallVec<[(Block, Loc, Reached); 8]>,
+    /// Blocks scanned (a block found in `ends` again is not).
     blocks: usize,
     shared: &'a mut JoinCx,
 }
@@ -2331,6 +2519,17 @@ impl Reaching<'_> {
     }
 
     fn block_end(&mut self, b: Block, l: Loc, depth: u32) -> Option<Reached> {
+        if let Some(&(.., r)) = self.ends.iter().find(|e| e.0 == b && e.1 == l) {
+            return Some(r);
+        }
+        let r = self.block_end_scan(b, l, depth)?;
+        if r.1 == CLOSED {
+            self.ends.push((b, l, r));
+        }
+        Some(r)
+    }
+
+    fn block_end_scan(&mut self, b: Block, l: Loc, depth: u32) -> Option<Reached> {
         self.blocks += 1;
         if self.blocks > MAX_REACH_BLOCKS || depth > MAX_REACH_DEPTH {
             return None;
@@ -2566,7 +2765,7 @@ fn join_loads(
                 // The address exists on entry (any definition inside `b` must precede `i`).
                 let on_entry = match l.base {
                     Base::Val(v) => !f.value_inst(v).is_some_and(|d| block_insts[..idx].contains(&d)),
-                    Base::Slot(_) => true,
+                    Base::Slot(s) => !(crate::util::defer_wide_slots() && f.slots[s.index()].size >= 32),
                     _ => false,
                 };
                 if on_entry
@@ -2597,7 +2796,7 @@ fn join_loads(
     let can_add = edges.iter().all(|&(_, t, _)| matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }));
     let mut added = 0;
     for (l, ty) in wanted {
-        let mut search = Reaching { f, cx, alias, cfg, dt, npreds, start: b, want: l, ty, joins: SmallVec::new(), blocks: 0, shared };
+        let mut search = Reaching { f, cx, alias, cfg, dt, npreds, start: b, want: l, ty, joins: SmallVec::new(), ends: SmallVec::new(), blocks: 0, shared };
         let mut vals: SmallVec<[Reach; 6]> = SmallVec::with_capacity(edges.len());
         let mut all_ok = true;
         for &(p, t, e) in &edges {
@@ -3281,7 +3480,7 @@ fn process_block(
             InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
                 let (base, off) = decompose(f, addr, offset as i64);
                 let l = Loc { base, off, size: ty.bytes() as u64 };
-                if base == Base::Unknown {
+                if base == Base::Unknown || is_deferred_wide_slot(f, base) {
                     if dirty_out {
                         out.push(inst);
                     }
@@ -3361,7 +3560,7 @@ fn process_block(
                     if !mem.is_empty() {
                         mem.retain(|m| !may_alias_at(alias, b, inst, &m.loc, &l));
                     }
-                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown {
+                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && !is_deferred_wide_slot(f, base) {
                         push_fact(mem, MemFact { loc: l, val: value, readonly: false });
                     }
                 }
@@ -4276,6 +4475,146 @@ block3(v9: i8, v10: i8):
         }
     }
 
+    /// A range turned by a constant is the range of the sum: what
+    /// `query_constant` concludes about `y + c` from a fact on `y`.
+    /// Runs CSE on `@f` of `src`, checks it against the original on every
+    /// pair of `args`, and returns the comparisons left.
+    fn compares_after_cse(src: &str, args: &[i64]) -> usize {
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        let mut after = before.clone();
+        let id = after.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &before.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap_or_else(|e| panic!("{e}\n{}", after.body(id).unwrap()));
+        for &i in args {
+            for &j in args {
+                let args = [Val::i64(i), Val::i64(j)];
+                assert_eq!(run_outcome(&before, id, &args, 1000).result.unwrap(), run_outcome(&after, id, &args, 1000).result.unwrap(), "{i} {j}\n{}", after.body(id).unwrap());
+            }
+        }
+        let f = after.body(id).unwrap();
+        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Icmp { .. })).count()
+    }
+
+    const BOUND_ARGS: [i64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 39, 40, -1, i64::MIN, 1 << 61];
+
+    #[test]
+    fn bounds_of_values_computed_from_bounded_ones_decide_comparisons() {
+        // Under `i < 5` and `j < 8`: `8 * i + j < 40`, `2 * j < 16`,
+        // `2 * j + 1 < 16`, `8 * i + j <s 40`, `i * j < 29` and
+        // `(8 * i + j) / 8 < 5` hold. `8 * i + j < 39`, `i << 62 < 8`
+        // (which wraps) and `j - 4 < 8` (which wraps below 4) do not fold.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(i: i64, j: i64):
+  five = iconst.i64 5
+  a = icmp ult i, five
+  brif a, block1, block3
+block1:
+  eight = iconst.i64 8
+  b = icmp ult j, eight
+  brif b, block2, block3
+block2:
+  one = iconst.i64 1
+  three = iconst.i64 3
+  r = ishl i, three
+  s = iadd j, r
+  forty = iconst.i64 40
+  c1 = icmp ult s, forty
+  t = ishl j, one
+  sixteen = iconst.i64 16
+  c2 = icmp ugt sixteen, t
+  t1 = iadd one, t
+  c3 = icmp ugt sixteen, t1
+  c4 = icmp slt s, forty
+  m = imul i, j
+  k29 = iconst.i64 29
+  c5 = icmp ult m, k29
+  u = udiv s, eight
+  c6 = icmp ult u, five
+  k39 = iconst.i64 39
+  n1 = icmp ult s, k39
+  k62 = iconst.i64 62
+  w = ishl i, k62
+  n2 = icmp ult w, eight
+  four = iconst.i64 4
+  d = isub j, four
+  n3 = icmp ult d, eight
+  x1 = uext.i64 c1
+  x2 = uext.i64 c2
+  x3 = uext.i64 c3
+  x4 = uext.i64 c4
+  x5 = uext.i64 c5
+  x6 = uext.i64 c6
+  y1 = uext.i64 n1
+  y2 = uext.i64 n2
+  y3 = uext.i64 n3
+  s1 = ishl x2, one
+  s2 = ishl x3, three
+  s3 = ishl y1, four
+  s4 = ishl y2, five
+  s5 = imul y3, k39
+  o1 = iadd x1, s1
+  o2 = iadd o1, s2
+  o3 = iadd o2, s3
+  o4 = iadd o3, s4
+  o5 = iadd o4, s5
+  o6 = iadd o5, x4
+  o7 = iadd o6, x5
+  o8 = iadd o7, x6
+  return o8
+block3:
+  z = iconst.i64 100
+  return z
+}
+"#;
+        assert_eq!(compares_after_cse(src, &BOUND_ARGS), 5);
+        // A signed fact bounds nothing unsigned: `i <s 5` holds for `i = -1`.
+        // Only the two comparisons of `j` alone fold.
+        assert_eq!(compares_after_cse(&src.replace("a = icmp ult i, five", "a = icmp slt i, five"), &BOUND_ARGS), 9);
+        // A fact only one path into the comparison has.
+        let join = r#"
+func @f(i64, i64) -> i64 export {
+block0(i: i64, j: i64):
+  eight = iconst.i64 8
+  b = icmp ult j, eight
+  brif b, block1, block2
+block1:
+  jump block3
+block2:
+  jump block3
+block3:
+  one = iconst.i64 1
+  t = ishl j, one
+  sixteen = iconst.i64 16
+  c = icmp ult t, sixteen
+  x = uext.i64 c
+  return x
+}
+"#;
+        assert_eq!(compares_after_cse(join, &BOUND_ARGS), 2);
+    }
+
+    #[test]
+    fn a_comparison_range_turned_by_a_constant_is_the_range_of_the_sum() {
+        let bounds = [0, 1, 15, 16, 127, 128, 129, 240, 254, 255];
+        for &known in IntCC::ALL {
+            for a in bounds {
+                let Some((lo, hi)) = comparison_range(known, a, 255) else { continue };
+                for c in 0..=255u128 {
+                    let turned = (lo.wrapping_add(c) & 255, hi.wrapping_add(c) & 255);
+                    for &query in IntCC::ALL {
+                        for b in bounds {
+                            let Some(range) = comparison_range(query, b, 255) else { continue };
+                            let actual = (0..=255).any(|y| crate::fold::icmp(known, Type::I8, y, a) && crate::fold::icmp(query, Type::I8, (y + c) & 255, b));
+                            assert_eq!(ranges_overlap(turned, range, 255), actual, "{known:?} {a}, + {c}, {query:?} {b}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs CSE on `@f` (called by `@main` with slot addresses) and returns
     /// the loads left in it, after comparing what `@main` computes.
     fn loads_after_cse(body: &str, cases: &[[i64; 3]]) -> usize {
@@ -4447,6 +4786,125 @@ block5:
             );
             assert_eq!(loads_after_cse(&body, &JOIN_CASES), loads, "{latch}");
         }
+    }
+
+    /// A loop over an iterator kept in a stack slot (`zip` before SROA):
+    /// the header loads the end, which only the preheader stores. The way
+    /// back from the latch crosses a three-way `if`/`else` chain whose arms
+    /// all go up through the same blocks, then `selects` branches that only
+    /// pick a value (`brif c, J(a), J(b)`, a clamp before if-conversion).
+    /// Every path reaches the blocks above them; the end is still known
+    /// (the unroller then counts the trips, #1248). A store to the end in
+    /// one arm keeps the load.
+    #[test]
+    fn join_load_reaches_through_diamonds_that_share_their_blocks() {
+        for selects in 0..4 {
+            for (arm, loads) in [("", 0), ("store j, s+8", 1)] {
+                let mut sel = String::new();
+                for k in 0..selects {
+                    let n = 20 + k;
+                    sel += &format!(
+                        "  c{k} = icmp ult x, w{k}\n  brif c{k}, block{n}(x), block{n}(w{k})\nblock{n}(w{}: i64):\n",
+                        k + 1
+                    );
+                }
+                let body = format!(
+                    r#"
+func @f(i64, i64, i64, i64) -> i64 local {{
+  ss0 = slot 16 align 8
+block0(p: i64, q: i64, c: i64, x: i64):
+  s = stack_addr ss0
+  zero = iconst.i64 0
+  three = iconst.i64 3
+  store zero, s
+  store three, s+8
+  jump block1(zero)
+block1(acc: i64):
+  i = load.i64 s
+  e = load.i64 s+8
+  m = icmp ult i, e
+  brif m, block2, block13
+block2:
+  one = iconst.i64 1
+  j = iadd i, one
+  store j, s
+  jump block3
+block3:
+  a3 = iadd acc, j
+  jump block4
+block4:
+  a4 = imul a3, three
+  jump block5
+block5:
+  a5 = bxor a4, x
+  jump block6
+block6:
+  a6 = iadd a5, c
+  t6 = icmp ult a6, x
+  brif t6, block7, block8
+block7:
+  {arm}
+  jump block11(a6)
+block8:
+  t8 = icmp ult c, a6
+  brif t8, block9, block10
+block9:
+  jump block11(c)
+block10:
+  jump block11(zero)
+block11(w0: i64):
+{sel}  t = iadd acc, w{selects}
+  jump block1(t)
+block13:
+  return acc
+}}
+"#
+                );
+                assert_eq!(loads_after_cse(&body, &JOIN_CASES), loads, "{selects} selects, arm `{arm}`");
+            }
+        }
+    }
+
+    /// A block reached inside an open loop header must not be cached for
+    /// another join: caching an open result would drop the loop-entry value
+    /// (`c`) and forward the side-arm value (`x`) across `block6`.
+    #[test]
+    fn join_load_cache_does_not_leak_open_loop_header_result() {
+        let body = r#"
+func @f(i64, i64, i64, i64) -> i64 local {
+block0(p: i64, q: i64, c: i64, x: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  store three, p+48
+  store c, p+16
+  is_zero = icmp eq c, zero
+  brif is_zero, block5, block1
+block1:
+  is_one = icmp eq c, one
+  brif is_one, block3, block2
+block2:
+  f0 = load.i64 p+48
+  fuel = isub f0, one
+  store fuel, p+48
+  more = icmp sgt fuel, zero
+  brif more, block1, block4
+block3:
+  jump block6
+block5:
+  store x, p+16
+  jump block4
+block4:
+  jump block6
+block6:
+  e = load.i64 p+16
+  return e
+}
+"#;
+        // `c` and `x` reach `block6` on different arms, so `e` stays a load
+        // (alongside the loop counter load in `block2`) and interpreter output
+        // matches before and after CSE across all `JOIN_CASES`.
+        assert_eq!(loads_after_cse(body, &JOIN_CASES), 2);
     }
 
     #[test]
@@ -5091,6 +5549,53 @@ block5:
                 let b = run_outcome(&m, id2, &args, 500);
                 check_refines(&a, &b).unwrap_or_else(|e| panic!("{level:?} f({p}): {e}\n{m}"));
             }
+        }
+    }
+
+    #[test]
+    fn offset_order_proves_non_wrapping_and_wrapping_bounds() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // When `y = base + 3`, `y >=u 3` proves `base + 3` did not wrap (`base <u y`),
+        // so `y <=u len` implies `base <u len`. On the else arm (`y <u 3`), `base + 3`
+        // wrapped (`y <u base`), so `base <u y` must fold to false, not true.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(base: i64, len: i64):
+  k = iconst.i64 3
+  y = iadd base, k
+  nowrap = icmp uge y, k
+  brif nowrap, block1, block4
+block1:
+  in_len = icmp ule y, len
+  brif in_len, block2, block3
+block2:
+  chk = icmp ult base, len
+  r = uext.i64 chk
+  return r
+block3:
+  z = iconst.i64 0
+  return z
+block4:
+  wrapped_chk = icmp ult base, y
+  r2 = uext.i64 wrapped_chk
+  return r2
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("icmp ult"), "both derived checks should fold:\n{ir}");
+        for (base, len) in [(0u64, 5), (2, 5), (3, 5), (u64::MAX - 2, u64::MAX), (u64::MAX - 1, 10), (u64::MAX, 0)] {
+            let args = [Val::u64(base), Val::u64(len)];
+            let a = run_outcome(&orig, id, &args, 500);
+            let b = run_outcome(&m, id, &args, 500);
+            check_refines(&a, &b).unwrap_or_else(|e| panic!("f({base:#x}, {len:#x}): {e}\n{ir}"));
         }
     }
 }

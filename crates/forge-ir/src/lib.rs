@@ -29,13 +29,17 @@ pub mod threads;
 mod types;
 pub mod unwind;
 pub mod verify;
+mod wasm_features;
+pub mod wasm_intrinsic;
 pub(crate) mod wire;
+pub mod x86_intrinsic;
 
 pub use entity::*;
 pub use function::*;
 pub use inst::*;
 pub use module::*;
 pub use types::*;
+pub use wasm_features::WasmFeatures;
 
 #[cfg(test)]
 mod fuzz_tests;

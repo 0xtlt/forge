@@ -291,7 +291,11 @@ pub fn human(n: u64) -> String {
     }
     let mut v = n as f64 / 1024.0;
     let mut u = 0;
-    while v >= 1024.0 && u + 1 < UNITS.len() {
+    // The unit is picked before the value is rounded to the one decimal
+    // printed, so a size just under a unit boundary would show the next
+    // unit's "1024.0" (1048575 bytes read "1024.0 KiB"). Step up whenever
+    // that is what the rounded text would be.
+    while u + 1 < UNITS.len() && (v >= 1024.0 || format!("{v:.1}") == "1024.0") {
         v /= 1024.0;
         u += 1;
     }
@@ -477,7 +481,7 @@ fn parse_opts_with(toolchain: Option<&str>, args: &[String]) -> Result<Opts, Str
             "--target" => o.target = Some(value("--target")?),
             "--crates" => o.crates = true,
             "--sections" => o.sections = true,
-            "-n" | "--top" => o.top = value("-n")?.parse().map_err(|_| "-n needs a number".to_string())?,
+            "-n" | "--top" => o.top = value(key)?.parse().map_err(|_| format!("{key} needs a number"))?,
             "--filter" => o.filter = Some(value("--filter")?),
             "--diff" => o.diff = Some(value("--diff")?),
             "--save-baseline" => o.save_baseline = Some(value("--save-baseline")?),
@@ -601,7 +605,7 @@ pub fn cmd(args: &[String]) -> i32 {
 
 pub fn cmd_with_toolchain(toolchain: Option<&str>, args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!(
+        println!(
             "usage: forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections]\n\
              \x20                 [-n TOP] [--filter SUBSTR] [--diff BASELINE_OR_BIN] [--save-baseline FILE] [--json]\n\n\
              Without PATH, builds the project's binary with `forge build` and measures it.\n\
