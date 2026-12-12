@@ -15,8 +15,8 @@
 //! the build left is then copied, stripped and packed:
 //!
 //! * `<name>-<version>-<triple>.tar.gz`, or `.zip` for Windows: the binaries,
-//!   and the package's `README*` and license files, in a directory of the
-//!   archive's name;
+//!   and the package's `README*` and license files (and the readme and
+//!   license file the manifest names), in a directory of the archive's name;
 //! * for WebAssembly, the bare `<bin>-<version>-<triple>.wasm`;
 //! * `SHA256SUMS`, in the format `sha256sum -c` and `shasum -a 256 -c` read.
 //!
@@ -462,6 +462,10 @@ struct Project {
     gated_bins: BTreeSet<String>,
     /// The file names of its `cdylib`s: what a WebAssembly library ships.
     cdylibs: Vec<String>,
+    /// The readme and license file the manifest names (from cargo metadata),
+    /// checked and resolved: they need not be `README*` or `LICENSE*`, and an
+    /// inherited one is in the workspace's directory.
+    named_docs: Vec<Doc>,
     config: Config,
 }
 
@@ -535,6 +539,15 @@ impl Project {
             None => parse_config(metadata.get("metadata").unwrap_or(&Value::Null))?.unwrap_or_default(),
         };
         let workspace_root = metadata.get("workspace_root").and_then(Value::as_str).map_or_else(|| dir.clone(), PathBuf::from);
+        // Prepared here, where cargo's manifest has already resolved an
+        // inherited `readme.workspace`, so nothing reads the package's raw
+        // `readme` value: a copy of it is one cargo rejects.
+        let mut named_docs = Vec::new();
+        for key in ["readme", "license_file"] {
+            let Some(path) = package.get(key).and_then(Value::as_str) else { continue };
+            let doc = named_doc(&dir, &workspace_root, key, path)?;
+            add_doc(&mut named_docs, doc, &format!("the manifest's `{key}`"), true)?;
+        }
         let id = text("id")?;
         let build_package = (dir == workspace_root && !strs(metadata, "workspace_default_members").eq([id.as_str()])).then_some(id);
         Ok(Project {
@@ -545,6 +558,7 @@ impl Project {
             bins: bins_of(package),
             gated_bins,
             cdylibs,
+            named_docs,
             manifest,
             dir,
             config,
@@ -552,9 +566,30 @@ impl Project {
     }
 }
 
+/// Adds `doc` to `docs`, unless one of its names (also by case: one file where
+/// the archive is unpacked on macOS or Windows) is already there. `replace`
+/// says whether `doc` may take the place of one there: what the manifest
+/// names does, so that a `readme = "docs/README.md"` is the archive's
+/// `README.md` rather than a name no archive can have twice. Otherwise `what`
+/// names where it came from, in the error.
+fn add_doc(docs: &mut Vec<Doc>, doc: Doc, what: &str, replace: bool) -> Result<(), String> {
+    match docs.iter().position(|d| d.name.eq_ignore_ascii_case(&doc.name)) {
+        Some(at) if same_file(&docs[at].path, &doc.path) => Ok(()),
+        Some(at) if replace => {
+            docs[at] = doc;
+            Ok(())
+        }
+        Some(at) => Err(format!("{what}: the archives already have a file named `{}`", docs[at].name)),
+        None => {
+            docs.push(doc);
+            Ok(())
+        }
+    }
+}
+
 /// The files every archive gets besides the binaries: `README*` and the
 /// license files of the package, or of the workspace when the package has
-/// none.
+/// none. [`Plan::new`] adds the readme and license file the manifest names.
 fn find_docs(dir: &Path, workspace_root: &Path) -> Vec<Doc> {
     const GROUPS: &[&[&str]] = &[&["readme"], &["license", "licence", "copying"]];
     let files = |dir: &Path, prefixes: &[&str]| -> Vec<PathBuf> {
@@ -637,6 +672,41 @@ fn include_doc(dir: &Path, root: &Path, include: &str) -> Result<Doc, String> {
     let name = file_name(&path);
     entry_name(&name).map_err(|why| refused(&why))?;
     // The file that was checked is the file that is packed.
+    Ok(Doc { name, path: real })
+}
+
+/// The readme or license file the manifest names, as an archive entry.
+///
+/// `path` is what cargo's metadata says, from the package's directory: a
+/// subdirectory of it, or `../` into the workspace for an inherited one. It
+/// is held to the workspace root the way `include_doc` holds `include` to the
+/// package, so neither an absolute path nor a symbolic link can pack a file
+/// from outside it, and a `..` cannot leave the workspace. The checked file is
+/// the one that is packed.
+fn named_doc(dir: &Path, workspace_root: &Path, key: &str, path: &str) -> Result<Doc, String> {
+    let refused = |why: String| format!("the manifest's `{key}` = `{path}`: {why}");
+    let wrong = path.is_empty()
+        || (path.len() >= 2 && path.as_bytes()[1] == b':' && path.as_bytes()[0].is_ascii_alphabetic())
+        || path.starts_with(['/', '\\'])
+        || Path::new(path).is_absolute();
+    if wrong {
+        return Err(refused("not a path from the package's directory".into()));
+    }
+    // `..` is allowed here, unlike in `include_doc`: it is how cargo writes an
+    // inherited readme, and the resolved path below has to be in the workspace
+    // anyway, so it cannot reach any further.
+    let named = dir.join(path);
+    let real = named.canonicalize().ok().filter(|real| real.is_file()).ok_or_else(|| refused(format!("no such file in {}", dir.display())))?;
+    // Both sides resolved: a workspace root reached through a symbolic link is
+    // still the workspace.
+    let root = workspace_root.canonicalize().unwrap_or_else(|_| workspace_root.to_path_buf());
+    if !real.starts_with(&root) {
+        return Err(refused(format!("a symbolic link leads out of the workspace, to {}", real.display())));
+    }
+    // The name the manifest gives it, as `include_doc` uses the `include`:
+    // a symbolic link inside the workspace is packed under its own name.
+    let name = file_name(&named);
+    entry_name(&name).map_err(refused)?;
     Ok(Doc { name, path: real })
 }
 
@@ -778,17 +848,18 @@ impl Plan {
             (None, None) => cwd.join("dist"),
         };
         let mut docs = find_docs(&project.dir, &project.workspace_root);
+        // What cargo's metadata names, which the scan around the package does
+        // not have to find: a readme or license file of another name, in a
+        // subdirectory, or inherited from the workspace. It takes the place of
+        // a file of the scan under the same name.
+        for doc in project.named_docs.clone() {
+            add_doc(&mut docs, doc, "the manifest's readme or license file", true)?;
+        }
         if !config.include.is_empty() {
             let root = project.dir.canonicalize().map_err(|e| format!("{}: {e}", project.dir.display()))?;
             for include in &config.include {
                 let doc = include_doc(&project.dir, &root, include)?;
-                // Names that differ by their case are one file where the
-                // archive is unpacked on macOS or Windows.
-                match docs.iter().find(|d| d.name.eq_ignore_ascii_case(&doc.name)) {
-                    Some(there) if same_file(&there.path, &doc.path) => {}
-                    Some(there) => return Err(format!("metadata.forge.dist: include `{include}`: the archives already have a file named `{}`", there.name)),
-                    None => docs.push(doc),
-                }
+                add_doc(&mut docs, doc, &format!("metadata.forge.dist: include `{include}`"), false)?;
             }
         }
         let mut plan = Plan {
@@ -2269,6 +2340,55 @@ mod tests {
     }
 
     #[test]
+    fn the_manifest_s_files_stay_in_the_workspace() {
+        let dir = crate::store::test_dir("dist-named-docs-outside");
+        let _ = fs::remove_dir_all(&dir);
+        let pkg = dir.join("pkg");
+        fs::create_dir_all(pkg.join("docs")).unwrap();
+        fs::write(dir.join("secret.txt"), "outside").unwrap();
+        for file in ["README.md", "docs/INTRO.md"] {
+            fs::write(pkg.join(file), file).unwrap();
+        }
+
+        // An absolute path, of this system or another, and a `..` that leaves
+        // the package for a directory that is not the workspace.
+        let secret = dir.join("secret.txt").display().to_string();
+        for absolute in [secret.as_str(), "/etc/passwd", "\\\\server\\share\\x", "\\x", "C:\\x", "c:/x", ""] {
+            let err = named_doc(&pkg, &pkg, "readme", absolute).unwrap_err();
+            assert!(err.contains(&format!("the manifest's `readme` = `{absolute}`: not a path from the package's directory")), "{absolute}: {err}");
+        }
+        for up in ["../secret.txt", "docs/../../secret.txt", "docs\\..\\..\\secret.txt", ".."] {
+            let err = named_doc(&pkg, &pkg, "readme", up).unwrap_err();
+            assert!(err.contains("a symbolic link leads out of the workspace") || err.contains("no such file in"), "{up}: {err}");
+        }
+        assert!(named_doc(&pkg, &pkg, "readme", "missing.md").unwrap_err().contains("no such file in"));
+        assert!(named_doc(&pkg, &pkg, "readme", "docs").unwrap_err().contains("no such file in"));
+
+        // A `..` that stays in the workspace is how an inherited readme reads,
+        // and it packs.
+        fs::write(dir.join("README.md"), "workspace\n").unwrap();
+        let inherited = named_doc(&pkg, &dir, "readme", "../README.md").unwrap();
+        assert_eq!(inherited, Doc { name: "README.md".into(), path: dir.join("README.md").canonicalize().unwrap() });
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A link out of the workspace, straight or through a directory,
+            // is refused; one that stays inside it is the file it names.
+            symlink(dir.join("secret.txt"), pkg.join("NOTICE")).unwrap();
+            symlink(&dir, pkg.join("up")).unwrap();
+            symlink("docs/INTRO.md", pkg.join("MANUAL.md")).unwrap();
+            for escape in ["NOTICE", "up/secret.txt"] {
+                let err = named_doc(&pkg, &pkg, "license_file", escape).unwrap_err();
+                assert!(err.contains(&format!("the manifest's `license_file` = `{escape}`: a symbolic link leads out of the workspace")), "{err}");
+            }
+            let linked = named_doc(&pkg, &pkg, "readme", "MANUAL.md").unwrap();
+            assert_eq!(linked, Doc { name: "MANUAL.md".into(), path: pkg.canonicalize().unwrap().join("docs/INTRO.md") });
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn includes_stay_in_the_package() {
         let dir = crate::store::test_dir("dist-include");
         let _ = fs::remove_dir_all(&dir);
@@ -2343,6 +2463,33 @@ mod tests {
         with(&["docs/deep/demo"], &["--format", "none"]).unwrap();
         fs::write(pkg.join("docs/demo.EXE"), "").unwrap();
         assert!(with(&["docs/demo.EXE"], &["--targets", "linux-x64,windows-x64"]).unwrap_err().contains("archive for x86_64-pc-windows-msvc"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_manifest_s_readme_and_license_file_are_packed() {
+        let dir = crate::store::test_dir("dist-named-docs");
+        fs::write(dir.join("README.md"), "root\n").unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/INTRO.md"), "intro\n").unwrap();
+        fs::create_dir_all(dir.join("LICENSES")).unwrap();
+        fs::write(dir.join("LICENSES/MIT.txt"), "mit\n").unwrap();
+        // The manifest's readme takes the place of the readme the scan found
+        // under the same name: a package with both `README.md` and
+        // `readme = "docs/README.md"` still packs, once, with the named one.
+        fs::write(dir.join("docs/README.md"), "another\n").unwrap();
+        let readme = named_doc(&dir, &dir, "readme", "docs/README.md").unwrap();
+        assert_eq!(readme, Doc { name: "README.md".into(), path: dir.join("docs/README.md").canonicalize().unwrap() });
+        let mut project = project(&dir);
+        project.named_docs = vec![readme];
+        let replaced = plan(&[], &project).unwrap();
+        assert_eq!(replaced.docs.iter().filter(|d| d.name == "README.md").count(), 1);
+        let at = replaced.docs.iter().position(|d| d.name == "README.md").unwrap();
+        assert_eq!(replaced.docs[at].path, dir.join("docs/README.md").canonicalize().unwrap());
+        // A named file of another name is one more entry.
+        project.named_docs = vec![named_doc(&dir, &dir, "readme", "docs/INTRO.md").unwrap(), named_doc(&dir, &dir, "license_file", "LICENSES/MIT.txt").unwrap()];
+        let names: Vec<String> = plan(&[], &project).unwrap().docs.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names, ["README.md", "INTRO.md", "MIT.txt"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
