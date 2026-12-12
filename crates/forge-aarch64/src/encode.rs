@@ -536,9 +536,9 @@ pub fn enc_fmov_imm(sz: FSize, rd: u32, imm8: u8) -> u32 {
     0x1E20_1000 | (sz.ftype() << 22) | ((imm8 as u32) << 13) | rd
 }
 
-/// movi dd, #0
+/// movi vd.2d, #0 (128-bit zero idiom; clears the full Q register including d)
 pub fn enc_movi_zero(rd: u32) -> u32 {
-    0x2F00_E400 | rd
+    0x6F00_E400 | rd
 }
 
 /// fmov h/s <- w, or d <- x
