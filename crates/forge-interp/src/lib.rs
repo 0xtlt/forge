@@ -367,7 +367,7 @@ impl Memory {
     }
     pub fn slice(&self, addr: u64, len: u64) -> Result<&[u8], Trap> {
         #[cfg(debug_assertions)]
-        self.check_object(addr, len);
+        self.check_object(addr, len)?;
         let oob = Trap::OutOfBounds { addr, size: len };
         let r = self.region(addr).ok_or_else(|| oob.clone())?;
         let off = (addr & self.region_mask()) as usize;
