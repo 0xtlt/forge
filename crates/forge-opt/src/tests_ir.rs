@@ -1167,6 +1167,147 @@ fn loops_with_hot_calls_or_cold_headers_keep_their_loop() {
     assert_eq!(count(&text(&m, "coldloop"), "store"), 4);
 }
 
+/// `for ((p, f), (x, y)) in phase.iter_mut().zip(freqs).zip(a.iter().zip(b))`,
+/// before SROA: the iterators live in a stack slot that the by-value
+/// `freqs` keeps there (it is read at a variable index), and the end of
+/// the first one is loaded in the header.
+/// The body is a three-way `if`/`else` (`blep`) and `cut.clamp(20.0,
+/// 21600.0)` as rustc gives it, two branches that only pick a value. The
+/// end has to be known for the trip count: CSE finds the preheader's store
+/// through the blocks every arm goes up through (#1248), and O3 unrolls the
+/// loop.
+const UNROLL_ZIP_CLAMP: &str = r#"
+func @osc(i64, f32, f32) -> f32 export {
+  ss0 = slot 72 align 8
+block0(v: i64, cut: f32, dt: f32):
+  s = stack_addr ss0
+  eight = iconst.i64 8
+  end = iadd v, eight
+  izero = iconst.i64 0
+  two = iconst.i64 2
+  store v, s
+  store end, s+8
+  store izero, s+16
+  store two, s+24
+  store izero, s+32
+  store two, s+40
+  store dt, s+48
+  half = fconst.f32 0x3f000000
+  dt2 = fmul dt, half
+  store dt2, s+52
+  store izero, s+56
+  store two, s+64
+  zero = fconst.f32 0x0
+  jump block1(zero)
+block1(acc: f32):
+  p = load.i64 s
+  e = load.i64 s+8
+  done = icmp eq p, e
+  brif done, block11, block2
+block2:
+  four = iconst.i64 4
+  p2 = iadd p, four
+  store p2, s
+  i = load.i64 s+16
+  n = load.i64 s+24
+  more = icmp ult i, n
+  brif more, block12, block11
+block12:
+  ione = iconst.i64 1
+  i2 = iadd i, ione
+  store i2, s+16
+  sh = iconst.i64 2
+  fo = ishl i, sh
+  fa = stack_addr ss0+48
+  fp = iadd fa, fo
+  d = load.f32 fp
+  j = load.i64 s+32
+  m = load.i64 s+40
+  more2 = icmp ult j, m
+  brif more2, block13, block11
+block13:
+  j2 = iadd j, ione
+  store j2, s+32
+  h = load.i64 s+56
+  hn = load.i64 s+64
+  more3 = icmp ult h, hn
+  brif more3, block15, block11
+block15:
+  h2 = iadd h, ione
+  store h2, s+56
+  jump block14
+block14:
+  x = load.f32 p
+  one = fconst.f32 0x3f800000
+  c1 = fcmp lt x, d
+  brif c1, block3, block4
+block3:
+  t3 = fdiv x, d
+  u3 = fsub t3, one
+  jump block6(u3)
+block4:
+  hi = fsub one, d
+  c2 = fcmp gt x, hi
+  brif c2, block5, block6(zero)
+block5:
+  t5 = fsub x, one
+  u5 = fdiv t5, d
+  jump block6(u5)
+block6(bl: f32):
+  y = fadd x, d
+  z = ftrunc.f32 y
+  w = fsub y, z
+  store w, p
+  lo = fconst.f32 0x41a00000
+  top = fconst.f32 0x46a8c000
+  k1 = fcmp lt cut, lo
+  brif k1, block7(lo), block7(cut)
+block7(f1: f32):
+  k2 = fcmp gt f1, top
+  brif k2, block8(top), block8(f1)
+block8(fc: f32):
+  r = fmul bl, fc
+  a = fadd acc, r
+  jump block1(a)
+block11:
+  return acc
+}
+func @main(f32, f32) -> f32 export {
+  ss0 = slot 8 align 4
+block0(cut: f32, dt: f32):
+  s = stack_addr ss0
+  a = fconst.f32 0x3ccccccd
+  b = fconst.f32 0x3f733333
+  store a, s
+  store b, s+4
+  r = call @osc(s, cut, dt)
+  x = load.f32 s
+  y = load.f32 s+4
+  t = fadd r, x
+  u = fadd t, y
+  return u
+}
+"#;
+
+#[test]
+fn zip_loop_with_branches_that_pick_a_value_is_unrolled() {
+    let runs: Vec<(&str, Vec<Val>)> = [(1200.0f32, 0.15f32), (5.0, 0.95), (1e9, 0.5), (-0.0, 0.0), (f32::NAN, 0.25)]
+        .into_iter()
+        .map(|(cut, dt)| ("main", vec![Val::f32(cut), Val::f32(dt)]))
+        .collect();
+    let m = opt(UNROLL_ZIP_CLAMP, OptLevel::O3, &runs);
+    let id = m.decls.func_by_name("osc").unwrap();
+    let f = m.body(id).unwrap();
+    let cfg = forge_ir::analysis::Cfg::compute(f);
+    let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+    let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+    let t = text(&m, "osc");
+    assert!(li.loops.is_empty(), "the two trips are not unrolled:\n{t}");
+    assert_not(&t, "load.i64");
+    // The clamp does not depend on the element: one copy is left.
+    assert_eq!(count(&t, "fcmp gt"), 3, "{t}");
+}
+
 /// `for i in 0..3 { for j in i..4 { acc = acc * j + j } }`: unrolling the
 /// outer loop gives every inner loop constant bounds, which the next round
 /// unrolls (`tri`). An inner loop that walks a list stays a loop, so the

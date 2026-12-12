@@ -2062,3 +2062,177 @@ fn packed_u32_loads_use_widening_multiply() {
     let square = |i| (word(i) as u32 as u64).pow(2);
     run("widening-multiply", &[(&f, Run::Buffer(buffer(&[]), Some(square(0) + square(1))))]);
 }
+
+/// The `f32` / `f64` values the min/max tests run on: both zeros, NaNs of
+/// either sign (quiet, signaling and with a payload), infinities, the
+/// smallest subnormal, and ordinary values on both sides of the bounds.
+fn float_grid(f64: bool) -> Vec<u64> {
+    if f64 {
+        [0.0f64, -0.0, 1.0, -1.0, 20.0, 21600.0, 1e300, -2.5, f64::MIN_POSITIVE / 2.0, f64::INFINITY, f64::NEG_INFINITY]
+            .iter()
+            .map(|v| v.to_bits())
+            .chain([0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0001, 0x7ff0_0000_0000_0001])
+            .collect()
+    } else {
+        [0.0f32, -0.0, 1.0, -1.0, 20.0, 21600.0, 3e38, -2.5, f32::MIN_POSITIVE / 2.0, f32::INFINITY, f32::NEG_INFINITY]
+            .iter()
+            .map(|v| u64::from(v.to_bits()))
+            .chain([0x7fc0_0000, 0xffc0_0001, 0x7f80_0001])
+            .collect()
+    }
+}
+
+/// `x < y ? a : b` (`gt`, `le`, `ge` likewise) on the bits of two floats,
+/// as Rust evaluates it.
+fn float_select(f64: bool, cc: &str, x: u64, y: u64, a: u64, b: u64) -> u64 {
+    let (lt, gt, le, ge) = if f64 {
+        let (x, y) = (f64::from_bits(x), f64::from_bits(y));
+        (x < y, x > y, x <= y, x >= y)
+    } else {
+        let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+        (x < y, x > y, x <= y, x >= y)
+    };
+    let c = match cc {
+        "lt" => lt,
+        "gt" => gt,
+        "le" => le,
+        "ge" => ge,
+        _ => unreachable!(),
+    };
+    if c { a } else { b }
+}
+
+/// The IR of `f(a, b)` with `x`, `y` the floats in the low bits of `a`,
+/// `b`, then `body`, which leaves a float in `m`, returned as its bits.
+fn float_fn(f64: bool, body: &str) -> CompiledFunction {
+    let (ty, int) = if f64 { ("f64", "i64") } else { ("f32", "i32") };
+    let narrow = if f64 { "  ai = iadd a, z\n  bi = iadd b, z\n".to_string() } else { "  ai = trunc.i32 a\n  bi = trunc.i32 b\n".to_string() };
+    let widen = if f64 { "  r = iadd ri, z\n" } else { "  r = uext.i64 ri\n" };
+    compile(&format!(
+        "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n{narrow}  x = bitcast.{ty} ai\n  y = bitcast.{ty} bi\n{body}  ri = bitcast.{int} m\n{widen}  return r\n}}\n"
+    ))
+}
+
+/// `minss`/`maxss` (`0f 5d` / `0f 5f`, after an `f3` or `f2` prefix and a REX).
+fn sse_min_max(f: &CompiledFunction) -> (usize, usize) {
+    (count(&f.code, &[0x0f, 0x5d]), count(&f.code, &[0x0f, 0x5f]))
+}
+/// `ucomiss`/`ucomisd`.
+fn ucomis(f: &CompiledFunction) -> usize {
+    count(&f.code, &[0x0f, 0x2e])
+}
+
+/// A select of a strict comparison of its own two arms is `minss`/`maxss`
+/// (`minsd`/`maxsd`), with no compare and no branch: `x < y ? x : y` is
+/// `minss x, y`, which gives `y` for a NaN on either side and for two
+/// zeros, as the select does. Every arrangement of `lt`/`gt` and the arms
+/// keeps NaN payloads and the sign of zero; `le`/`ge` (equal zeros pick the
+/// other arm) stay a comparison. `f32::clamp` (two of them against
+/// constants), a condition that is also returned, one made in another block
+/// and an operand loaded from memory give the same bits as Rust.
+#[test]
+fn float_select_of_its_own_comparison_is_min_or_max() {
+    let mut funcs: Vec<(CompiledFunction, Run)> = Vec::new();
+    for f64 in [false, true] {
+        let grid = float_grid(f64);
+        for cc in ["lt", "gt", "le", "ge"] {
+            for swap in [false, true] {
+                let (a, b) = if swap { ("y", "x") } else { ("x", "y") };
+                let f = float_fn(f64, &format!("  c = fcmp {cc} x, y\n  m = select c, {a}, {b}\n"));
+                let (min, max) = sse_min_max(&f);
+                if cc == "lt" || cc == "gt" {
+                    let want_max = (cc == "gt") != swap;
+                    assert_eq!((min, max), if want_max { (0, 1) } else { (1, 0) }, "{cc} {a} {b} f64={f64}: {:02x?}", f.code);
+                    assert_eq!(ucomis(&f), 0, "{cc} {a} {b} f64={f64}: {:02x?}", f.code);
+                } else {
+                    assert_eq!((min, max), (0, 0), "{cc} {a} {b} f64={f64}: {:02x?}", f.code);
+                }
+                let mut cases = Vec::new();
+                for &x in &grid {
+                    for &y in &grid {
+                        let (va, vb) = if swap { (y, x) } else { (x, y) };
+                        cases.push((x, y, float_select(f64, cc, x, y, va, vb)));
+                    }
+                }
+                funcs.push((f, Run::Values(cases)));
+            }
+        }
+        // `x.clamp(lo, hi)`: `x < lo ? lo : x`, then `t > hi ? hi : t`.
+        let bounds: &[(f64, f64)] = &[(20.0, 21600.0), (0.0, 1.0), (-0.0, 0.0), (1.0, 1.0), (f64::NEG_INFINITY, f64::INFINITY)];
+        for &(lo, hi) in bounds {
+            let (ty, lo_bits, hi_bits) =
+                if f64 { ("f64", lo.to_bits(), hi.to_bits()) } else { ("f32", u64::from((lo as f32).to_bits()), u64::from((hi as f32).to_bits())) };
+            let f = float_fn(
+                f64,
+                &format!(
+                    "  lo = fconst.{ty} {lo_bits:#x}\n  hi = fconst.{ty} {hi_bits:#x}\n  c1 = fcmp lt x, lo\n  t = select c1, lo, x\n  c2 = fcmp gt t, hi\n  m = select c2, hi, t\n"
+                ),
+            );
+            assert_eq!(sse_min_max(&f), (1, 1), "clamp({lo}, {hi}) f64={f64}: {:02x?}", f.code);
+            assert_eq!(ucomis(&f), 0, "clamp({lo}, {hi}) f64={f64}: {:02x?}", f.code);
+            let cases = grid
+                .iter()
+                .map(|&x| {
+                    let want = if f64 {
+                        f64::from_bits(x).clamp(lo, hi).to_bits()
+                    } else {
+                        u64::from(f32::from_bits(x as u32).clamp(lo as f32, hi as f32).to_bits())
+                    };
+                    (x, 0, want)
+                })
+                .collect();
+            funcs.push((f, Run::Values(cases)));
+        }
+        // The comparison is still made for its other use.
+        let ty = if f64 { "f64" } else { "f32" };
+        let int = if f64 { "i64" } else { "i32" };
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n  ai = {n}\n  bi = {m}\n  x = bitcast.{ty} ai\n  y = bitcast.{ty} bi\n  c = fcmp gt x, y\n  m = select c, y, x\n  ri = bitcast.{int} m\n  r = {w}\n  cw = uext.i64 c\n  out = bxor r, cw\n  return out\n}}\n",
+            n = if f64 { "iadd a, z" } else { "trunc.i32 a" },
+            m = if f64 { "iadd b, z" } else { "trunc.i32 b" },
+            w = if f64 { "iadd ri, z" } else { "uext.i64 ri" },
+        ));
+        assert_eq!(sse_min_max(&f), (1, 0), "f64={f64}: {:02x?}", f.code);
+        let mut cases = Vec::new();
+        for &x in &grid {
+            for &y in &grid {
+                let gt = float_select(f64, "gt", x, y, 1, 0);
+                cases.push((x, y, float_select(f64, "gt", x, y, y, x) ^ gt));
+            }
+        }
+        funcs.push((f, Run::Values(cases)));
+        // Compared in one block, selected in another (a compare LICM hoisted).
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n  ai = {n}\n  bi = {m}\n  x = bitcast.{ty} ai\n  y = bitcast.{ty} bi\n  c = fcmp lt x, y\n  k = icmp eq a, b\n  brif k, block1, block2\nblock1:\n  return z\nblock2:\n  m = select c, y, x\n  ri = bitcast.{int} m\n  r = {w}\n  return r\n}}\n",
+            n = if f64 { "iadd a, z" } else { "trunc.i32 a" },
+            m = if f64 { "iadd b, z" } else { "trunc.i32 b" },
+            w = if f64 { "iadd ri, z" } else { "uext.i64 ri" },
+        ));
+        assert_eq!(sse_min_max(&f), (0, 1), "f64={f64}: {:02x?}", f.code);
+        assert_eq!(ucomis(&f), 0, "f64={f64}: {:02x?}", f.code);
+        let mut cases = Vec::new();
+        for &x in &grid {
+            for &y in &grid {
+                cases.push((x, y, if x == y { 0 } else { float_select(f64, "lt", x, y, y, x) }));
+            }
+        }
+        funcs.push((f, Run::Values(cases)));
+        // `x` loaded from memory: `maxss y, [p]`.
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(p: i64, b: i64):\n  z = iconst.i64 0\n  x = load.{ty} p\n  bi = {m}\n  y = bitcast.{ty} bi\n  c = fcmp lt x, y\n  m = select c, y, x\n  ri = bitcast.{int} m\n  r = {w}\n  return r\n}}\n",
+            m = if f64 { "iadd b, z" } else { "trunc.i32 b" },
+            w = if f64 { "iadd ri, z" } else { "uext.i64 ri" },
+        ));
+        assert_eq!(sse_min_max(&f), (0, 1), "f64={f64}: {:02x?}", f.code);
+        assert_eq!(ucomis(&f), 0, "f64={f64}: {:02x?}", f.code);
+        let mut cases = Vec::new();
+        for &x in &grid {
+            for &y in &grid {
+                cases.push((x, y, float_select(f64, "lt", x, y, y, x)));
+            }
+        }
+        funcs.push((f, Run::MemValues(cases)));
+    }
+    let refs: Vec<(&CompiledFunction, Run)> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
+    run("select_min_max", &refs);
+}

@@ -308,6 +308,42 @@ fn sext_bits(v: u64, bits: u32) -> i64 {
     if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
 }
 
+/// A scalar `select (fcmp lt|gt x, y), a, b` that is exactly one
+/// `minss`/`maxss` (`minsd`/`maxsd`): `(max, rn, rm)` for `rd = rn op rm`.
+///
+/// `minss rn, rm` is `rn < rm ? rn : rm` and `maxss rn, rm` is
+/// `rn > rm ? rn : rm`, bit for bit: a NaN on either side, or two zeros,
+/// gives `rm` unchanged, as the select gives its second arm when the
+/// ordered comparison is false. So `x < y ? x : y` is `minss x, y`, and
+/// `x < y ? y : x`, which is `y > x ? y : x`, is `maxss y, x` (the same with
+/// `gt`). `f32::clamp` is two of them once if-converted (`if x < min { min }`
+/// is `maxss min, x`, then `if x > max { max }` is `minss max, x`), which
+/// keeps its NaN (`self` unchanged) and `-0.0` (`(-0.0).clamp(0.0, 1.0)` is
+/// `-0.0`) results. The condition is not read: the comparison is left to
+/// its other uses, if any.
+pub(crate) fn select_min_max(f: &Function, cond: Value, a: Value, b: Value) -> Option<(bool, Value, Value)> {
+    if !matches!(f.value_type(a), Type::F32 | Type::F64) {
+        return None;
+    }
+    let &InstData::Fcmp { cc, args: [x, y] } = f.value_inst_data(f.resolve(cond))? else { return None };
+    let lt = match cc {
+        FloatCC::Lt => true,
+        FloatCC::Gt => false,
+        _ => return None,
+    };
+    let (x, y, a, b) = (f.resolve(x), f.resolve(y), f.resolve(a), f.resolve(b));
+    if x == y {
+        return None;
+    }
+    if (a, b) == (x, y) {
+        Some((!lt, x, y))
+    } else if (a, b) == (y, x) {
+        Some((lt, y, x))
+    } else {
+        None
+    }
+}
+
 fn is_iconst_val(f: &Function, v: Value) -> bool {
     let v = f.resolve(v);
     match f.value_inst_data(v) {
@@ -556,7 +592,15 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                if let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
+                // A select that is a float min or max does not read its
+                // condition (see `select_min_max`).
+                let min_max = matches!(*d, InstData::Select { cond, args: [a, b] } if select_min_max(f, cond, a, b).is_some());
+                if min_max && let InstData::Select { cond, .. } = *d {
+                    let cv = f.resolve(cond).index();
+                    c.uses[cv] -= 1;
+                    c.other_uses[cv] -= 1;
+                }
+                if !min_max && let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
                     let cv = f.resolve(cond);
                     if f.value_inst(cv).is_some_and(|di| c.inst_block[di.index()] == b.0) {
                         c.non_cond_uses[cv.index()] += 1;
