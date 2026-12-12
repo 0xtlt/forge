@@ -299,6 +299,80 @@ mod bitwise_select_tests {
 }
 
 #[cfg(test)]
+mod link_register_tests {
+    use super::*;
+
+    /// `stp x29, x30, [sp...]` (`load` false) or `ldp x29, x30, [sp...]`,
+    /// any offset and indexing: the frame record.
+    fn fp_lr_pair(w: u32, load: bool) -> bool {
+        w & 0x7fff == 0x7bfd && (w >> 24) & 0xfe == 0xa8 && (w >> 22) & 1 == u32::from(load)
+    }
+
+    fn words(src: &str) -> Vec<u32> {
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+    }
+
+    /// Words that write x30 as a data register: 64-bit loads (`ldr`, `ldp`
+    /// first or second register) and data processing with Rd = 30.
+    fn lr_defs(w: &[u32]) -> usize {
+        w.iter()
+            .filter(|&&w| {
+                let ldr = w & 0xffc0_0000 == 0xf940_0000 && w & 31 == 30;
+                let ldp = w & 0xfe40_0000 == 0xa840_0000 && (w & 31 == 30 || (w >> 10) & 31 == 30) && w & 31 != 29;
+                let dp = matches!((w >> 25) & 15, 5 | 13) && w & 31 == 30 || (w >> 26) & 7 == 4 && w & 31 == 30;
+                ldr || ldp || dp
+            })
+            .count()
+    }
+
+    /// Loads `n` words from `p`, then stores them to `q` in the opposite
+    /// order: all `n` are live at once.
+    fn reversed_copy(n: usize) -> String {
+        let mut s = String::from("func @f(i64, i64) export {\nblock0(p: i64, q: i64):\n");
+        for i in 0..n {
+            s += &format!("  v{i} = load.i64 p+{}\n", 8 * i);
+        }
+        for i in (0..n).rev() {
+            s += &format!("  v{i}x = imul v{i}, v{i}\n  store v{i}x, q+{}\n", 8 * (n - 1 - i));
+        }
+        s + "  return\n}\n"
+    }
+
+    #[test]
+    fn lr_holds_a_value_under_pressure_and_the_frame_record_keeps_it() {
+        let w = words(&reversed_copy(29));
+        assert!(lr_defs(&w) > 0, "x30 unused under pressure: {w:08x?}");
+        assert!(w.iter().any(|&w| fp_lr_pair(w, false)), "no frame record: {w:08x?}");
+        assert!(w.iter().any(|&w| fp_lr_pair(w, true)), "x30 not restored: {w:08x?}");
+    }
+
+    #[test]
+    fn a_leaf_with_free_registers_leaves_lr_and_the_frame_alone() {
+        let w = words(&reversed_copy(8));
+        assert_eq!(lr_defs(&w), 0, "{w:08x?}");
+        assert!(!w.iter().any(|&w| fp_lr_pair(w, false) || fp_lr_pair(w, true)), "frame in a small leaf: {w:08x?}");
+        assert_eq!(*w.last().unwrap(), 0xd65f_03c0);
+    }
+
+    #[test]
+    fn lr_is_the_last_allocatable_register() {
+        for x18 in [false, true] {
+            let env = regs::reg_env(x18);
+            assert_eq!(env.allocatable[0].last(), Some(&regs::LR));
+            assert!(!env.callee_saved.contains(regs::LR));
+            assert!(regs::caller_saved(x18).contains(regs::LR));
+        }
+        assert!(regs::is_ra_preg(regs::LR));
+        assert!(!regs::is_ra_preg(regs::FP));
+    }
+}
+
+#[cfg(test)]
 mod wide_vector_tests {
     use super::*;
 
