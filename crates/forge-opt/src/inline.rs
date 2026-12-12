@@ -3434,8 +3434,9 @@ fn should_inline(
     {
         // A call outside a hot path costs little next to the loop it enters.
         // Don't copy the loop and its nested calls into several callers.
-        // Constant pruning and the partial fast path still get a chance below.
-        if !single_site && cd.has_loop {
+        // A constant argument can specialize the body (xxh3's default
+        // secret), which is worth more than the copy costs.
+        if !single_site && cd.has_loop && nconst_args == 0 {
             threshold = threshold.min(O3_THRESHOLD);
         }
         // Once a non-leaf helper is shared beyond the few-site budget,
@@ -3443,12 +3444,6 @@ fn should_inline(
         // itself without a constant argument to specialize on.
         if nonwrapper && info.call_sites[callee.index()] > O3_FEW_SITES && nconst_args == 0 {
             threshold = threshold.min(O2_THRESHOLD);
-        }
-        // Even moving a unique body can be expensive in a large state
-        // machine: its temporaries enlarge the frame and extend live ranges
-        // across calls. Keep the usual single-site budget for small wrappers.
-        if single_site && caller_orig_size >= BIG_CALLER && cd.slot_bytes >= LOOP_COND_SLOT_BYTES {
-            threshold = threshold.min(O3_FEW_NOLOOP_THRESHOLD);
         }
     }
     if loop_depth > 0 {
@@ -9280,13 +9275,12 @@ block1:
     }
 
     #[test]
-    fn o3_shares_expensive_loops_and_keeps_large_frames_out_of_big_callers() {
+    fn o3_shares_expensive_loops_without_constants() {
         if crate::options().inline_threshold.is_some() {
             return;
         }
         let body = chain("v", "acc", "i", 74);
         let pre = chain("p", "x", "y", 90);
-        let heavy = chain("h", "x", "y", 120);
         let src = format!(r#"
 decl @sink(i64) import nounwind
 func @decode(i64, i64) -> i64 local inlinehint {{
@@ -9301,32 +9295,31 @@ block1(acc: i64, i: i64):
 block2:
   return v74
 }}
-func @stack_heavy(i64, i64) -> i64 local {{
-  ss0 = slot 256 align 8
-block0(x: i64, y: i64):
-  buf = stack_addr ss0
-  call @sink(buf)
-{heavy}
-  return h120
-}}
 func @big(i64, i64) -> i64 export {{
 block0(x: i64, y: i64):
 {pre}
-  a = call @stack_heavy(p90, y)
-  r = call @decode(a, y)
+  r = call @decode(p90, y)
   return r
 }}
 func @other(i64, i64) -> i64 export {{
 block0(x: i64, y: i64):
   r = call @decode(y, x)
   return r
+}}
+func @constant(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  k = iconst.i64 7
+  r = call @decode(k, y)
+  return r
 }}"#);
-        let mut m = parse_module(&src).unwrap();
+        let orig = parse_module(&src).unwrap();
+        let mut m = orig.clone();
         verify_module(&m).unwrap();
         optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
         verify_module(&m).unwrap();
-        assert!(calls(&m, "big", "stack_heavy"));
         assert!(calls(&m, "big", "decode") && calls(&m, "other", "decode"));
+        assert!(!calls(&m, "constant", "decode"), "a constant argument should preserve loop specialization:\n{m}");
+        check_run(&orig, &m, "constant", &[5, 2]);
     }
 
     #[test]
