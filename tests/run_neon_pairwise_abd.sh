@@ -9,11 +9,12 @@ PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/forge-neon-pairwise.XXXXXX")
 trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 TARGET=${TARGET:-aarch64-apple-darwin}
+RUSTC_BIN=${RUSTC_BIN:-$([ -x "$HOME/.cargo/bin/rustc" ] && echo "$HOME/.cargo/bin/rustc" || command -v rustc)}
 for opt in ${OPTS:-0 1 2 3}; do
     for backend in llvm forge; do
         set --
         [ "$backend" = llvm ] || set -- "-Zcodegen-backend=$PLUGIN"
-        "$HOME/.cargo/bin/rustc" +$TOOLCHAIN --edition=2021 --target "$TARGET" -Copt-level="$opt" "$@" \
+        "$RUSTC_BIN" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" "$@" \
             "$ROOT/tests/rust/neon_pairwise_abd.rs" -o "$OUT/$backend-$opt"
         "$OUT/$backend-$opt" > "$OUT/$backend-$opt.txt"
     done

@@ -8,12 +8,13 @@ TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/target-tests/x86-sse2-packed}
 TARGET=${TARGET:-x86_64-apple-darwin}
+RUSTC_BIN=${RUSTC_BIN:-$([ -x "$HOME/.cargo/bin/rustc" ] && echo "$HOME/.cargo/bin/rustc" || command -v rustc)}
 . "$ROOT/tests/x86_host.sh"
 mkdir -p "$OUT"
 for opt in ${OPTS:-0 1 2 3}; do
-    "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
+    "$RUSTC_BIN" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
         "$ROOT/tests/rust/x86_sse2_packed.rs" -o "$OUT/llvm-$opt"
-    "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
+    "$RUSTC_BIN" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
         "-Zcodegen-backend=$PLUGIN" "$ROOT/tests/rust/x86_sse2_packed.rs" -o "$OUT/forge-$opt"
     "$OUT/llvm-$opt" > "$OUT/llvm-$opt.txt"
     "$OUT/forge-$opt" > "$OUT/forge-$opt.txt"

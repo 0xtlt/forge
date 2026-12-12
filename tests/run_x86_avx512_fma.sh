@@ -11,14 +11,15 @@ TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/target-tests/x86-avx512-fma}
 TARGET=${TARGET:-x86_64-apple-darwin}
+RUSTC_BIN=${RUSTC_BIN:-$([ -x "$HOME/.cargo/bin/rustc" ] && echo "$HOME/.cargo/bin/rustc" || command -v rustc)}
 . "$ROOT/tests/x86_host.sh"
 mkdir -p "$OUT"
 SRC="$ROOT/tests/rust/x86_avx512_fma.rs"
 for opt in ${OPTS:-0 1 2 3}; do
-    "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" "$SRC" -o "$OUT/llvm-$opt"
-    "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
+    "$RUSTC_BIN" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" "$SRC" -o "$OUT/llvm-$opt"
+    "$RUSTC_BIN" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
         "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-$opt"
-    FORGE_NO_V512=1 "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
+    FORGE_NO_V512=1 "$RUSTC_BIN" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" \
         "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-nov512-$opt"
     "$OUT/llvm-$opt" > "$OUT/llvm-$opt.txt"
     "$OUT/forge-$opt" > "$OUT/forge-$opt.txt"
