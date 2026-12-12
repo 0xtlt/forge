@@ -2044,14 +2044,15 @@ impl<'a> Lower<'a> {
 
     /// The register of an operand of a logic op. A narrow `and` clears the
     /// bits above the type (`known_zext_base`), so a constant operand must
-    /// be clean: a truncated wider constant shares the register of the
-    /// wider one (`alias`), whose upper bits would survive. Materialize the
-    /// masked value for every form of the `and` (plain, `bic`, shifted).
+    /// be clean: a truncated wider constant or a sign-extended narrower
+    /// constant can leave upper bits set in its register, which would
+    /// survive the `and`. Materialize the masked value for every form of
+    /// the `and` (plain, `bic`, shifted).
     fn logic_operand(&mut self, op: BinaryOp, v: Value, ty: Type) -> Reg {
         if op == BinaryOp::Band
             && ty.bits() < 32
             && let Some(c) = self.iconst(v)
-            && self.c.alias[self.f.resolve(v).index()] != NONE
+            && !matches!(self.f.value_inst_data(self.f.resolve(v)), Some(InstData::Iconst { .. }))
         {
             self.consume(v);
             return self.load_const(size_of(ty), c);

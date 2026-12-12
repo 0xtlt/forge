@@ -110,3 +110,39 @@ fn extended_constants_keep_their_extension() {
         run(&w, X64.map(|x| ([x, 0, 0, 0], model(x))));
     }
 }
+
+#[test]
+fn narrow_band_with_sext_constant_clears_upper_bits() {
+    for k in [-91i8, -86, -61] {
+        let mask = (k as i16) as u16 as u64;
+        let direct = format!(
+            "func @f(i64) -> i64 export {{
+block0(p: i64):
+  x = trunc.i16 p
+  c = iconst.i8 {k}
+  n = sext.i16 c
+  r = band x, n
+  out = uext.i64 r
+  return out
+}}"
+        );
+        let w = compile(&direct);
+        run(&w, X64.map(|p| ([p, 0, 0, 0], (p & 0xffff) & mask)));
+
+        let via_param = format!(
+            "func @f(i64) -> i64 export {{
+block0(p: i64):
+  x = trunc.i16 p
+  c = iconst.i8 {k}
+  n = sext.i16 c
+  r = band x, n
+  jump block1(r)
+block1(y: i16):
+  out = uext.i64 y
+  return out
+}}"
+        );
+        let w = compile(&via_param);
+        run(&w, X64.map(|p| ([p, 0, 0, 0], (p & 0xffff) & mask)));
+    }
+}
