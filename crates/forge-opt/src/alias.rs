@@ -3474,6 +3474,19 @@ impl AliasInfo {
         matches!(base, Base::Slot(s) if !self.captured.contains(s.index()))
     }
 
+    /// Whether nothing but this function's own values can point into slot
+    /// `s` in any of `blocks`: the slot is never captured, or the paths
+    /// that reach them never capture it. Only the accesses of those blocks
+    /// and the calls they pass its address to can then read or write it
+    /// there, another thread no more than a callee.
+    pub(crate) fn slot_unseen_in(&self, s: StackSlot, blocks: &[Block]) -> bool {
+        if !self.captured.contains(s.index()) {
+            return true;
+        }
+        let bit = self.slot_cap_bit_of(s);
+        bit != 0 && blocks.iter().all(|b| self.slot_block_cap.get(b.index()).is_some_and(|&(ent, ex)| (ent | ex) & bit == 0))
+    }
+
     /// An escaped slot that is not captured.
     #[inline]
     pub fn is_exposed(&self, base: Base) -> bool {
