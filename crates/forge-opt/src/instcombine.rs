@@ -2214,23 +2214,18 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             return c.konst(ty, offset as i64 as u128 & k).map_or(Act::Keep, Act::Replace);
         }
     }
+    // Same-base constant difference: `(base + o1) - (base + o2) => o1 - o2`,
+    // looking through `nonnull`, constant `iadd`/`isub`, `stack_addr`,
+    // `symbol_addr`, and `tls_addr` (exact in wrapping two's-complement
+    // arithmetic; folds `slice::IterMut` lengths `end - start` for both
+    // local stack arrays and `&mut` struct fields).
+    if op == Isub
+        && ty.is_int()
+        && let Some(d) = same_base_const_diff(c.f, a, b, ty)
+    {
+        return c.konst(ty, d).map_or(Act::Keep, Act::Replace);
+    }
     match (op, da, db) {
-        // Two addresses in one stack slot, or off one symbol, are apart by
-        // the difference of their offsets wherever the slot or the symbol
-        // is (the length of `slice::IterMut` over a local array, which
-        // `rewalk` leaves as `end - start`).
-        (Isub, Some(InstData::StackAddr { slot: s1, offset: o1 }), Some(InstData::StackAddr { slot: s2, offset: o2 }))
-            if s1 == s2 =>
-        {
-            let d = i64::from(o1) - i64::from(o2);
-            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
-        }
-        (Isub, Some(InstData::SymbolAddr { sym: s1, offset: o1 }), Some(InstData::SymbolAddr { sym: s2, offset: o2 }))
-            if s1 == s2 =>
-        {
-            let d = i64::from(o1) - i64::from(o2);
-            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
-        }
         (Iadd, _, Some(InstData::Unary { op: UnaryOp::Ineg, arg: y, .. })) => {
             return Act::Rewrite(InstData::Binary { op: Isub, args: [a, y] });
         }
@@ -2315,10 +2310,19 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             // unrolled slice iteration (`ptr.add(1)` is `nonnull(p + 1)`).
             if let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = da
                 && let Some(InstData::Binary { op: Iadd, args: [x, y] }) = c.def(arg)
-                && let Some(k1) = c.ic(y)
-                && let Some(v) = c.konst(ty, k.wrapping_add(k1))
             {
-                return Act::Rewrite(InstData::Binary { op: Iadd, args: [x, v] });
+                let (base, k1) = if let Some(k1) = c.ic(y) {
+                    (Some(x), k1)
+                } else if let Some(k1) = c.ic(x) {
+                    (Some(y), k1)
+                } else {
+                    (None, 0)
+                };
+                if let Some(base) = base
+                    && let Some(v) = c.konst(ty, k.wrapping_add(k1))
+                {
+                    return Act::Rewrite(InstData::Binary { op: Iadd, args: [base, v] });
+                }
             }
             if let Some(InstData::Binary { op: Isub, args: [x, y] }) = da {
                 // ((x + c) - y) - c and (x - (y + c)) + c both give
@@ -2710,6 +2714,59 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     }
 }
 
+/// If `a` and `b` are constant offsets from the same base (through `nonnull`,
+/// constant `iadd`/`isub`, `stack_addr`, `symbol_addr`, `tls_addr`), returns
+/// `a - b` masked to `ty`. Exact in wrapping two's-complement arithmetic.
+fn same_base_const_diff(f: &Function, a: Value, b: Value, ty: Type) -> Option<u128> {
+    #[derive(PartialEq, Eq)]
+    enum Base {
+        Slot(StackSlot),
+        Sym(Symbol),
+        Tls(DataId),
+        Val(Value),
+    }
+    fn split(f: &Function, mut v: Value) -> Option<(Base, u128)> {
+        let mut off = 0u128;
+        for _ in 0..16 {
+            v = f.resolve(v);
+            match f.value_inst_data(v) {
+                Some(&InstData::StackAddr { slot, offset }) => {
+                    return Some((Base::Slot(slot), off.wrapping_add(i64::from(offset) as i128 as u128)));
+                }
+                Some(&InstData::SymbolAddr { sym, offset }) => {
+                    return Some((Base::Sym(sym), off.wrapping_add(i64::from(offset) as i128 as u128)));
+                }
+                Some(&InstData::TlsAddr { data }) => return Some((Base::Tls(data), off)),
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = arg,
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                    if let Some((_, k)) = iconst_of(f, y) {
+                        off = off.wrapping_add(k);
+                        v = x;
+                    } else if let Some((_, k)) = iconst_of(f, x) {
+                        off = off.wrapping_add(k);
+                        v = y;
+                    } else {
+                        return Some((Base::Val(v), off));
+                    }
+                }
+                Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
+                    if let Some((_, k)) = iconst_of(f, y) {
+                        off = off.wrapping_sub(k);
+                        v = x;
+                    } else {
+                        return Some((Base::Val(v), off));
+                    }
+                }
+                _ => return Some((Base::Val(v), off)),
+            }
+        }
+        None
+    }
+    let (ba, oa) = split(f, a)?;
+    let (bb, ob) = split(f, b)?;
+    (ba == bb).then(|| mask(ty, oa.wrapping_sub(ob)))
+}
+
 /// If `a - b` is a known constant (`a = b + k`, `b = a + k`, both constants).
 fn const_diff(c: &Cx, a: Value, b: Value) -> Option<u128> {
     if a == b {
@@ -2719,17 +2776,7 @@ fn const_diff(c: &Cx, a: Value, b: Value) -> Option<u128> {
     if let (Some(x), Some(y)) = (c.ic(a), c.ic(b)) {
         return Some(mask(ty, x.wrapping_sub(y)));
     }
-    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) = c.def(a)
-        && x == b
-    {
-        return c.ic(k);
-    }
-    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) = c.def(b)
-        && x == a
-    {
-        return c.ic(k).map(|k| mask(ty, k.wrapping_neg()));
-    }
-    None
+    same_base_const_diff(c.f, a, b, ty)
 }
 
 fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstData>) -> Act {
@@ -3090,6 +3137,15 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         && let Some(&InstData::Binary { op: BinaryOp::Bxor, args: [x, y] }) = c.f.value_inst_data(c.f.resolve(a))
     {
         return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
+    }
+    // Same-base constant-offset equality: `(base + o1) ==/!= (base + o2)`
+    // folds to `(o1 == o2)` modulo `2^W`, unconditionally.
+    if matches!(cc, IntCC::Eq | IntCC::Ne)
+        && ty.is_int()
+        && let Some(d) = same_base_const_diff(c.f, a, b, ty)
+    {
+        let eq = d == 0;
+        return res(c, if cc == IntCC::Eq { eq } else { !eq });
     }
     // Same-slot pointer equality cancellation:
     // `(stack_addr ss+o1) + x ==/!= (stack_addr ss+o2)` => `x ==/!= (o2 - o1)`
@@ -5784,6 +5840,108 @@ block0(j: i64):
             let args = [Val::u64(j)];
             check_refines(&run_outcome(&orig, dist_id, &args, 100), &run_outcome(&m, dist_id, &args, 100)).unwrap();
             check_refines(&run_outcome(&orig, shared_id, &args, 100), &run_outcome(&m, shared_id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn same_base_const_diff_folds_isub_and_eq_through_nonnull() {
+        use forge_interp::{check_refines, run_outcome};
+
+        let src = r#"
+func @diff_nonnull(i64) -> i64 export {
+block0(p: i64):
+  nn0 = nonnull.i64 p
+  c8 = iconst.i64 8
+  c16 = iconst.i64 16
+  a = iadd nn0, c8
+  nn1 = nonnull.i64 a
+  b = iadd c16, nn0
+  r = isub b, nn1
+  return r
+}
+func @eq_nonnull(i64) -> i8 export {
+block0(p: i64):
+  c8 = iconst.i64 8
+  a = iadd p, c8
+  nn = nonnull.i64 a
+  b = iadd c8, p
+  r = icmp eq b, nn
+  return r
+}
+func @wrap32(i32) -> i32 export {
+block0(p: i32):
+  cm2 = iconst.i32 -2
+  c2 = iconst.i32 2
+  a = iadd p, cm2
+  b = iadd p, c2
+  r = isub a, b
+  return r
+}
+func @dyn_cancel(i64, i64) -> i64 export {
+block0(p: i64, x: i64):
+  a = iadd p, x
+  r = isub a, p
+  return r
+}
+func @distinct_bases(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  c8 = iconst.i64 8
+  c16 = iconst.i64 16
+  a = iadd p, c16
+  b = iadd q, c8
+  r = isub a, b
+  return r
+}
+func @distinct_slots() -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0:
+  a = stack_addr ss0+8
+  b = stack_addr ss1+4
+  r = isub a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for name in ["diff_nonnull", "eq_nonnull", "wrap32", "dyn_cancel", "distinct_bases", "distinct_slots"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+
+        let ir_of = |name: &str| {
+            let id = m.decls.func_by_name(name).unwrap();
+            forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls))
+        };
+        let diff_ir = ir_of("diff_nonnull");
+        assert!(diff_ir.contains("iconst.i64 8") && !diff_ir.contains("isub"), "{diff_ir}");
+        let eq_ir = ir_of("eq_nonnull");
+        assert!(eq_ir.contains("iconst.i8 1") && !eq_ir.contains("icmp"), "{eq_ir}");
+        let wrap_ir = ir_of("wrap32");
+        assert!(!wrap_ir.contains("isub"), "{wrap_ir}");
+        let dyn_ir = ir_of("dyn_cancel");
+        assert!(!dyn_ir.contains("isub") && !dyn_ir.contains("iadd"), "dynamic (p + x) - p must still fold to x:\n{dyn_ir}");
+        let dist_ir = ir_of("distinct_bases");
+        assert!(dist_ir.contains("isub"), "distinct bases must not fold:\n{dist_ir}");
+        let slots_ir = ir_of("distinct_slots");
+        assert!(slots_ir.contains("isub"), "distinct stack slots must not fold:\n{slots_ir}");
+
+        let diff_id = m.decls.func_by_name("diff_nonnull").unwrap();
+        let eq_id = m.decls.func_by_name("eq_nonnull").unwrap();
+        let wrap_id = m.decls.func_by_name("wrap32").unwrap();
+        let dyn_id = m.decls.func_by_name("dyn_cancel").unwrap();
+        for p in [1u64, 8, 0x1000, u64::MAX - 8, u64::MAX] {
+            let args = [Val::u64(p)];
+            check_refines(&run_outcome(&orig, diff_id, &args, 100), &run_outcome(&m, diff_id, &args, 100)).unwrap();
+            check_refines(&run_outcome(&orig, eq_id, &args, 100), &run_outcome(&m, eq_id, &args, 100)).unwrap();
+            let dargs = [Val::u64(p), Val::u64(p.wrapping_mul(3))];
+            check_refines(&run_outcome(&orig, dyn_id, &dargs, 100), &run_outcome(&m, dyn_id, &dargs, 100)).unwrap();
+        }
+        for p in [0u32, 1, 2, 0x7fff_ffff, u32::MAX - 1, u32::MAX] {
+            let args = [Val::new(Type::I32, u128::from(p))];
+            check_refines(&run_outcome(&orig, wrap_id, &args, 100), &run_outcome(&m, wrap_id, &args, 100)).unwrap();
         }
     }
 }
