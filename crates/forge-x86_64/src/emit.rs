@@ -1634,8 +1634,11 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::EvexToGpr { .. }
         | MInst::EvexK { .. }
         | MInst::VConcat { .. }
+        | MInst::VConcatMem { .. }
         | MInst::VHalfHi { .. }
+        | MInst::VHalfHiStore { .. }
         | MInst::VexAlu256 { .. }
+        | MInst::VexAluMem256 { .. }
         | MInst::VexAluImm256 { .. }
         | MInst::VexUn256 { .. }
         | MInst::VexUnImm256 { .. }
@@ -2413,6 +2416,12 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::StoreImm { mem, .. }
         | MInst::Prefetch { mem, .. }
         | MInst::VAluMem { mem, .. }
+        | MInst::VConcatMem { mem, .. }
+        | MInst::VHalfHiStore { mem, .. }
+        | MInst::VexAluMem256 { mem, .. }
+        | MInst::VexBroadcastMem { mem, .. }
+        | MInst::VexMaskLoad { mem, .. }
+        | MInst::VexMaskStore { mem, .. }
         | MInst::EvexTernMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::AluMemImm { mem, .. }
@@ -3601,8 +3610,11 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::EvexTernMem { .. }
         | MInst::EvexCmpVec { .. }
         | MInst::VConcat { .. }
+        | MInst::VConcatMem { .. }
         | MInst::VHalfHi { .. }
+        | MInst::VHalfHiStore { .. }
         | MInst::VexAlu256 { .. }
+        | MInst::VexAluMem256 { .. }
         | MInst::VexAluImm256 { .. }
         | MInst::VexUn256 { .. }
         | MInst::VexUnImm256 { .. }
@@ -3615,6 +3627,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VexAluPool256 { .. }
         | MInst::VTest { wide: true, .. }
         | MInst::VexBroadcastMem { wide: true, .. }
+        | MInst::VexBroadcastSym { wide: true, .. }
         | MInst::VexMaskLoad { wide: true, .. }
         | MInst::VexMaskStore { wide: true, .. }
         | MInst::Fma { kind: FmaKind::Ps256 | FmaKind::Pd256, .. } => true,
@@ -5962,14 +5975,31 @@ impl Emitter<'_> {
                 enc::vex_rr(self.code, VexMap::Of3a, VexPp::P66, false, true, opc, h(rd), h(lo), h(hi));
                 self.b(1);
             }
+            MInst::VConcatMem { rd, lo, mem } => {
+                let m = self.amode(mem);
+                let opc = if self.frame.avx2 { 0x38 } else { 0x18 };
+                enc::vex_rm(self.code, VexMap::Of3a, VexPp::P66, false, true, opc, h(rd), h(lo), m);
+                self.b(1);
+            }
             MInst::VHalfHi { rd, rn } => {
                 let opc = if self.frame.avx2 { 0x39 } else { 0x19 };
                 enc::vex_rr(self.code, VexMap::Of3a, VexPp::P66, false, true, opc, h(rn), 0, h(rd));
                 self.b(1);
             }
+            MInst::VHalfHiStore { rn, mem } => {
+                let m = self.amode(mem);
+                let opc = if self.frame.avx2 { 0x39 } else { 0x19 };
+                enc::vex_rm(self.code, VexMap::Of3a, VexPp::P66, false, true, opc, h(rn), 0, m);
+                self.b(1);
+            }
             MInst::VexAlu256 { op, rd, rn, rm } => {
                 let (map, pp, w, opc) = op.to_vex().expect("VexAlu256 op has VEX map");
                 enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm));
+            }
+            MInst::VexAluMem256 { op, rd, rn, mem } => {
+                let m = self.amode(mem);
+                let (map, pp, w, opc) = op.to_vex().expect("VexAluMem256 op has VEX map");
+                enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), h(rn), m);
             }
             MInst::VexAluImm256 { op: sse::VPBLENDD, rd, rn, rm, imm } if up(rd) || up(rn) || up(rm) => {
                 self.blend_upper(rd.to_preg(), rn.to_preg(), rm.to_preg(), imm);
@@ -6023,6 +6053,11 @@ impl Emitter<'_> {
                 let m = self.amode(mem);
                 let (map, pp, w, opc) = op.to_vex().expect("VexBroadcastMem op has VEX map");
                 enc::vex_rm(self.code, map, pp, w, wide, opc, h(rd), 0, m);
+            }
+            MInst::VexBroadcastSym { op, wide, rd, target, offset } => {
+                let (map, pp, w, opc) = op.to_vex().expect("VexBroadcastSym op has VEX map");
+                let at = enc::vex_rm(self.code, map, pp, w, wide, opc, h(rd), 0, Mem::rip());
+                self.reloc(at, RelocKind::X86PcRel32, target, i64::from(offset));
             }
             MInst::VexMaskLoad { pd, wide, rd, mask, mem } => {
                 let m = self.amode(mem);

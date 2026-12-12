@@ -2248,3 +2248,58 @@ fn float_select_of_its_own_comparison_is_min_or_max() {
     let refs: Vec<(&CompiledFunction, Run)> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
     run("select_min_max", &refs);
 }
+
+#[test]
+fn masked_i64_load_narrows_and_sym_stack_amodes_fold() {
+    // 1. Load(I64) & {0xff, 0xffff, 0xffff_ffff, 0x7} narrows to narrow load
+    // without a 64-bit load (`48 8b`).
+    let f8 = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, _b: i64):\n  x = load.i64 p\n  m = iconst.i64 255\n  r = band x, m\n  return r\n}\n",
+    );
+    let f16 = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, _b: i64):\n  x = load.i64 p\n  m = iconst.i64 65535\n  r = band x, m\n  return r\n}\n",
+    );
+    let f32 = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, _b: i64):\n  x = load.i64 p\n  m = iconst.i64 4294967295\n  r = band x, m\n  return r\n}\n",
+    );
+    let f7 = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, _b: i64):\n  x = load.i64 p\n  m = iconst.i64 7\n  r = band x, m\n  return r\n}\n",
+    );
+    assert_eq!(count(&f8.code, &[0x48, 0x8b]), 0, "f8: {:02x?}", f8.code);
+    assert_eq!(movzx(&f8), 1, "f8: {:02x?}", f8.code);
+    assert_eq!(count(&f16.code, &[0x48, 0x8b]), 0, "f16: {:02x?}", f16.code);
+    assert_eq!(count(&f16.code, &[0x0f, 0xb7]), 1, "f16: {:02x?}", f16.code);
+    assert_eq!(count(&f32.code, &[0x48, 0x8b]), 0, "f32: {:02x?}", f32.code);
+    assert_eq!(count(&f7.code, &[0x48, 0x8b]), 0, "f7: {:02x?}", f7.code);
+
+    // 2. Symmetric StackAddr as second operand (`iadd idx, stack_addr`) folds into addressing mode.
+    let f_slot = compile(
+        "func @f(i64, i64) -> i64 export {\n  ss0 = slot 64 align 8\nblock0(i: i64, v: i64):\n  m = iconst.i64 56\n  off = band i, m\n  s = stack_addr ss0\n  store v, s\n  p = iadd off, s\n  r = load.i64 p\n  return r\n}\n",
+    );
+    // No `lea` needed just to compute `stack_addr` when folded into the load amode.
+    assert_eq!(count(&f_slot.code, &[0x48, 0x8d]), 0, "f_slot: {:02x?}", f_slot.code);
+
+    // 3. Local non-GOT symbol load on ELF/Darwin uses RIP-relative LoadSymbol (no `lea`).
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+        let ir = "data @g local rodata align 8 = \"01234567\"\n\
+                  func @f() -> i64 export {\nblock0:\n  p = symbol_addr @g\n  r = load.i64 p\n  return r\n}\n";
+        let module = forge_ir::parse::parse_module(ir).unwrap();
+        let (_, body) = module.defined_funcs().next().unwrap();
+        let isa = forge_x86_64::isa(Triple::parse(triple).unwrap());
+        let cf = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap();
+        assert_eq!(cf.relocs.len(), 1, "{triple}: {:02x?}", cf.code);
+        assert_eq!(count(&cf.code, &[0x48, 0x8d]), 0, "{triple}: expected RIP-relative mov, not lea: {:02x?}", cf.code);
+    }
+
+    let word_val = 0x1234_5678_9abc_def5u64;
+    run(
+        "masked_load_and_amode_fold",
+        &[
+            (&f8, Run::MemValues(vec![(word_val, 0, word_val & 0xff), (0, 0, 0)])),
+            (&f16, Run::MemValues(vec![(word_val, 0, word_val & 0xffff), (u64::MAX, 0, 0xffff)])),
+            (&f32, Run::MemValues(vec![(word_val, 0, word_val & 0xffff_ffff), (u64::MAX, 0, 0xffff_ffff)])),
+            (&f7, Run::MemValues(vec![(word_val, 0, word_val & 7), (0xff, 0, 7)])),
+            (&f_slot, Run::Values(vec![(0, 0xdead_beef, 0xdead_beef)])),
+        ],
+    );
+}

@@ -24,14 +24,39 @@ impl<'a> Lower<'a> {
         match *f.inst(inst) {
             InstData::Vconst { bits } => self.emit(MInst::VConst { rd, bits }),
             InstData::VConcat { args: [lo, hi] } => {
+                let (rlo, rhi) = (f.resolve(lo), f.resolve(hi));
                 if let (Some(InstData::Vconst { bits: lo_bits }), Some(InstData::Vconst { bits: hi_bits })) = (
-                    f.value_inst_data(f.resolve(lo)),
-                    f.value_inst_data(f.resolve(hi)),
+                    f.value_inst_data(rlo),
+                    f.value_inst_data(rhi),
                 ) {
                     let bits = [lo_bits[0], lo_bits[1], hi_bits[0], hi_bits[1]];
                     self.consume(lo);
                     self.consume(hi);
                     self.emit(MInst::VConst256 { rd, bits });
+                } else if self.c.avx
+                    && rlo == rhi
+                    && let Some(d) = f.value_inst(rlo)
+                    && self.c.inst_block[d.index()] == self.c.inst_block[inst.index()]
+                    && self.c.uses[rlo.index()] == 2
+                    && !self.c.fused[d.index()]
+                    && self.c.hoist_to[d.index()] == NONE
+                    && let InstData::Load { ty: Type::V128, flags, addr, offset } = *f.inst(d)
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && self.c.inst_color[d.index()] == self.c.inst_color[inst.index()]
+                {
+                    // `vconcat(load.v128(p), load.v128(p))` -> one `vbroadcasti128`/`vbroadcastf128`.
+                    self.fuse(d);
+                    let op = if self.c.avx2 { sse::VBROADCASTI128 } else { sse::BROADCASTF128 };
+                    if let Some(&InstData::SymbolAddr { sym, offset: base }) = f.value_inst_data(f.resolve(addr))
+                        && let Some(off) = offset.checked_add(base)
+                        && let (target, false) = self.symbol_target(sym)?
+                    {
+                        self.consume(addr);
+                        self.emit(MInst::VexBroadcastSym { op, wide: true, rd, target, offset: off });
+                    } else {
+                        let mem = self.amode(addr, i64::from(offset), d);
+                        self.emit(MInst::VexBroadcastMem { op, wide: true, rd, mem });
+                    }
                 } else if let Some((a, a_hi, b, b_hi)) = self.halves_of_wide(lo, hi) {
                     // `vconcat(vhalf.hi a, vhalf.? b)`: one `vperm2i128`
                     // picks both halves, where extracting a high half takes
@@ -46,6 +71,12 @@ impl<'a> Lower<'a> {
                     let op = if self.c.avx2 { sse::VPERM2I128 } else { sse::PERM2F128 };
                     let imm = u8::from(a_hi) | ((2 + u8::from(b_hi)) << 4);
                     self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
+                } else if self.c.avx
+                    && rlo != rhi
+                    && let Some(mem) = self.mem_operand(hi, inst, Type::V128)
+                {
+                    let lo = self.reg(lo);
+                    self.emit(MInst::VConcatMem { rd, lo, mem });
                 } else {
                     let lo = self.reg(lo);
                     let hi = self.reg(hi);
@@ -1409,6 +1440,28 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if let Some(o) = self.native_vbinary256(op, shape) {
+            let comm = match op {
+                BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Imul
+                | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => true,
+                BinaryOp::Fadd | BinaryOp::Fmul => {
+                    self.decls.commute_float_nans
+                        || self.is_known_non_nan_vec(args[0], shape)
+                        || self.is_known_non_nan_vec(args[1], shape)
+                }
+                _ => false,
+            };
+            if let Some(mem) = self.mem_operand(args[1], inst, Type::V256) {
+                let rn = self.reg(args[0]);
+                self.emit(MInst::VexAluMem256 { op: o, rd, rn, mem });
+                return Ok(());
+            }
+            if comm && let Some(mem) = self.mem_operand(args[0], inst, Type::V256) {
+                let rn = self.reg(args[1]);
+                self.emit(MInst::VexAluMem256 { op: o, rd, rn, mem });
+                return Ok(());
+            }
+        }
         let rn = self.reg(args[0]);
         let rm = self.reg(args[1]);
         self.vbinary256(op, shape, rd, rn, rm)
@@ -1513,10 +1566,10 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    pub(super) fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+    fn native_vbinary256(&self, op: BinaryOp, shape: VecShape) -> Option<SseOp> {
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x8;
-        let native = match op {
+        match op {
             BinaryOp::Band => Some(if self.c.avx2 { sse::PAND } else { sse::ANDPS }),
             BinaryOp::Bor => Some(if self.c.avx2 { sse::POR } else { sse::ORPS }),
             BinaryOp::Bxor => Some(if self.c.avx2 { sse::PXOR } else { sse::XORPS }),
@@ -1533,8 +1586,12 @@ impl<'a> Lower<'a> {
             BinaryOp::Umin if self.c.avx2 && s < 3 => Some([sse::PMINUB, sse::PMINUW, sse::PMINUD][s]),
             BinaryOp::Umax if self.c.avx2 && s < 3 => Some([sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s]),
             _ => None,
-        };
-        if let Some(o) = native {
+        }
+    }
+
+    pub(super) fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+        let f32s = shape == VecShape::F32x8;
+        if let Some(o) = self.native_vbinary256(op, shape) {
             self.emit(MInst::VexAlu256 { op: o, rd, rn, rm });
             return Ok(());
         }

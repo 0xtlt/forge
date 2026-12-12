@@ -1853,6 +1853,9 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
         }
         return Act::Keep;
     }
+    if op == UToF && from.is_int() && umax_of(c.f, arg, 0) <= fold::signed_max_bits(from) {
+        return Act::Rewrite(InstData::Unary { op: SToF, ty, arg });
+    }
     let Some(inner) = c.def(arg) else { return Act::Keep };
     match (op, inner) {
         (Ineg, InstData::Unary { op: Ineg, arg: y, .. })
@@ -2532,6 +2535,25 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 }
                 if op == Ushr && umax_of(c.f, a, 0) >> amt == 0 {
                     return zero(c);
+                }
+            }
+            // `(x + c0) << amt` -> `(x << amt) + (c0 << amt)` when `x + c0`
+            // has one use: keeps the constant offset on the outside so
+            // addressing modes fold it into a displacement, nested shifts
+            // combine (`((j << 1) + 1) << 3` -> `(j << 4) + 8`), and CSE
+            // shares `x << amt` across sibling accesses.
+            if op == Ishl
+                && c.single_use(a)
+                && let Some(InstData::Binary { op: Iadd, args: [x0, x1] }) = da
+                && let Some((x, c0)) = c.ic(x1).map(|k0| (x0, k0)).or_else(|| c.ic(x0).map(|k0| (x1, k0)))
+            {
+                let sc = c0.wrapping_shl(amt as u32) & all;
+                if sc == 0 {
+                    return Act::Rewrite(InstData::Binary { op: Ishl, args: [x, b] });
+                }
+                if let Some(shifted_c) = c.konst(ty, sc) {
+                    let sx = c.bin(Ishl, x, b);
+                    return Act::Rewrite(InstData::Binary { op: Iadd, args: [sx, shifted_c] });
                 }
             }
             if op == Sshr
@@ -5677,6 +5699,91 @@ block0(v0: v128, v1: v128):
         for bits in [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 0u128, u128::MAX] {
             let args = [Val::new(Type::V128, bits), Val::new(Type::V128, !bits)];
             check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn utof_narrows_to_stof_when_sign_bit_is_clear() {
+        use forge_interp::{check_refines, run_outcome};
+
+        let src = r#"
+func @narrow(i64) -> f64 export {
+block0(x: i64):
+  m = iconst.i64 2147483647
+  y = band x, m
+  r = utof.f64 y
+  return r
+}
+func @keep(i64) -> f64 export {
+block0(x: i64):
+  r = utof.f64 x
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for name in ["narrow", "keep"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let narrow_id = m.decls.func_by_name("narrow").unwrap();
+        let keep_id = m.decls.func_by_name("keep").unwrap();
+        let narrow_ir = forge_ir::print::function_to_string(m.body(narrow_id).unwrap(), Some(&m.decls));
+        let keep_ir = forge_ir::print::function_to_string(m.body(keep_id).unwrap(), Some(&m.decls));
+        assert!(narrow_ir.contains("stof.f64") && !narrow_ir.contains("utof.f64"), "{narrow_ir}");
+        assert!(keep_ir.contains("utof.f64"), "{keep_ir}");
+        for x in [0u64, 1, 0x7fff_ffff, 0x8000_0000, u64::MAX] {
+            let args = [Val::u64(x)];
+            check_refines(&run_outcome(&orig, narrow_id, &args, 100), &run_outcome(&m, narrow_id, &args, 100)).unwrap();
+            check_refines(&run_outcome(&orig, keep_id, &args, 100), &run_outcome(&m, keep_id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn single_use_add_const_distributes_across_shift_left() {
+        use forge_interp::{check_refines, run_outcome};
+
+        let src = r#"
+func @dist(i64) -> i64 export {
+block0(j: i64):
+  c1 = iconst.i64 1
+  c3 = iconst.i64 3
+  a = ishl j, c1
+  b = iadd a, c1
+  r = ishl b, c3
+  return r
+}
+func @shared(i64) -> i64 export {
+block0(j: i64):
+  c1 = iconst.i64 1
+  c3 = iconst.i64 3
+  b = iadd j, c1
+  s = ishl b, c3
+  r = bxor s, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for name in ["dist", "shared"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let dist_id = m.decls.func_by_name("dist").unwrap();
+        let shared_id = m.decls.func_by_name("shared").unwrap();
+        let dist_ir = forge_ir::print::function_to_string(m.body(dist_id).unwrap(), Some(&m.decls));
+        let shared_ir = forge_ir::print::function_to_string(m.body(shared_id).unwrap(), Some(&m.decls));
+        assert!(dist_ir.contains("iconst.i64 4") && dist_ir.contains("iconst.i64 8"), "{dist_ir}");
+        assert!(!shared_ir.contains("iconst.i64 8"), "multi-use add must not distribute:\n{shared_ir}");
+        for j in [0u64, 1, 7, u64::MAX >> 4, u64::MAX] {
+            let args = [Val::u64(j)];
+            check_refines(&run_outcome(&orig, dist_id, &args, 100), &run_outcome(&m, dist_id, &args, 100)).unwrap();
+            check_refines(&run_outcome(&orig, shared_id, &args, 100), &run_outcome(&m, shared_id, &args, 100)).unwrap();
         }
     }
 }

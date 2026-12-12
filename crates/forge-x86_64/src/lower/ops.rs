@@ -77,6 +77,15 @@ impl<'a> Lower<'a> {
                     self.consume(addr);
                     let rs = self.reg(value);
                     self.emit(MInst::TlsStore { rs, target: RelocTarget::Data(data), offset });
+                } else if self.c.avx
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && ty == Type::V128
+                    && let Some((d, wide)) = self.sinkable_high_half(self.f.resolve(value))
+                {
+                    self.fuse(d);
+                    let rn = self.reg(wide);
+                    let mem = self.amode(addr, offset as i64, inst);
+                    self.emit(MInst::VHalfHiStore { rn, mem });
                 } else {
                     let rs = self.reg(value);
                     let mem = self.amode(addr, offset as i64, inst);
@@ -327,12 +336,12 @@ impl<'a> Lower<'a> {
 
     fn lower_load(&mut self, rd: Reg, ty: Type, addr: Value, offset: i32, inst: Inst) -> R<()> {
         let op = load_op(ty);
-        // A Win64 symbol address is RIP-relative. Fold it directly into the
-        // load, including an atomic acquire load of an import or heap handle.
-        if self.c.win64 && let Some(&InstData::SymbolAddr { sym, offset: base }) = self.f.value_inst_data(self.f.resolve(addr))
+        // Any non-GOT symbol address is RIP-relative (`[rip + sym + offset]`):
+        // fold it directly into the load instead of emitting a separate `lea`.
+        if let Some(&InstData::SymbolAddr { sym, offset: base }) = self.f.value_inst_data(self.f.resolve(addr))
             && let Some(offset) = offset.checked_add(base)
+            && let (target, false) = self.symbol_target(sym)?
         {
-            let (target, _) = self.symbol_target(sym)?;
             self.consume(addr);
             self.emit(MInst::LoadSymbol { op, rd, target, offset });
         } else if self.foldable_tls_addr(addr, inst)
@@ -650,6 +659,9 @@ impl<'a> Lower<'a> {
         if let Some((slot, off)) = self.frame_slot(base, disp) {
             self.consume(base);
             AMode::SlotIndex { slot, off, index: self.reg(index), shift }
+        } else if shift == 0 && let Some((slot, off)) = self.frame_slot(index, disp) {
+            self.consume(index);
+            AMode::SlotIndex { slot, off, index: self.reg(base), shift: 0 }
         } else {
             AMode::Index { base: self.reg(base), index: self.reg(index), shift, disp }
         }
@@ -1198,6 +1210,15 @@ impl<'a> Lower<'a> {
                     // Zero-extending masks.
                     if op == BinaryOp::Band && matches!(c, 0xff | 0xffff | 0xffff_ffff) && c != ty.mask() {
                         self.consume(b);
+                        if ty == Type::I64 && let Some(mem) = self.mem_operand(a, inst, Type::I64) {
+                            let lop = match c {
+                                0xff => LoadOp::U8,
+                                0xffff => LoadOp::U16,
+                                _ => LoadOp::U32,
+                            };
+                            self.emit(MInst::Load { op: lop, rd, mem });
+                            return Ok(());
+                        }
                         let rn = self.reg(a);
                         let from = Sz::from_bits(64 - c.leading_zeros());
                         self.emit(MInst::Ext { signed: false, from, to: Sz::L, rd, rn });
@@ -1207,6 +1228,12 @@ impl<'a> Lower<'a> {
                     if let Some(imm) = if dword_mask { Some(c as i32) } else { self.imm(b) } {
                         let sz = if dword_mask { Sz::L } else { sz };
                         self.consume(b);
+                        if dword_mask && let Some(mem) = self.mem_operand(a, inst, Type::I64) {
+                            let tmp = self.new_int();
+                            self.emit(MInst::Load { op: LoadOp::U32, rd: tmp, mem });
+                            self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd, rn: tmp, imm });
+                            return Ok(());
+                        }
                         // x + c with x = y + (z << k): one lea.
                         if op == BinaryOp::Iadd
                             && bits >= 32

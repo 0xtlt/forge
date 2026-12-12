@@ -178,7 +178,25 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
             ValueDef::Result(i, _) => f.block_insts(v).contains(&i),
             ValueDef::Alias(_) => false,
         };
-        f.list(dest.args).get(iv).is_some_and(|&x| from_v(f.resolve(x)))
+        let from_guard = |x: Value| {
+            let mut vph = None;
+            for &p in cfg.preds(v) {
+                if p != v {
+                    if vph.is_some() {
+                        return false;
+                    }
+                    vph = Some(p);
+                }
+            }
+            let Some(vph) = vph else { return false };
+            let &[g] = cfg.preds(vph) else { return false };
+            matches!(f.value_def(x), ValueDef::Result(i, _) if f.block_insts(g).contains(&i))
+                && cfg.preds(h).contains(&g)
+        };
+        f.list(dest.args).get(iv).is_some_and(|&x| {
+            let x = f.resolve(x);
+            from_v(x) || from_guard(x)
+        })
             && f.block_insts(v).iter().any(|&i| match *f.inst(i) {
                 InstData::Load { ty, .. } => ty == Type::V128,
                 InstData::Store { value, .. } => f.value_type(value) == Type::V128,
@@ -3161,9 +3179,13 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     let cont = push(f, &mut em.vb_insts, InstData::Icmp { cc: IntCC::Ne, args: [next_iv[plan.iv], ind_end[plan.iv]] }, Type::I8);
     let mut loop_args: Vec<Value> = Vec::new();
     let mut init_args: Vec<Value> = Vec::new();
+    let mut iv_loop_pos: Option<usize> = None;
     for (k, pk) in plan.params.iter().enumerate() {
         match pk {
             ParamKind::Ind { .. } => {
+                if k == plan.iv {
+                    iv_loop_pos = Some(init_args.len());
+                }
                 loop_args.push(next_iv[k]);
                 init_args.push(em.gparams[k]);
             }
@@ -3180,6 +3202,189 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     let else_dest = f.block_call(mid, &[]);
     let bi = f.make_inst(InstData::Brif { cond: cont, then_dest, else_dest }, &[]);
     em.vb_insts.push(bi);
+
+    // Promote a single-base indexed vector loop (`[base + iv * esz]`) to a
+    // direct pointer IV (`ptr += vw * esz; ptr != ptr_end`) when `K * esz`
+    // provably cannot wrap the pointer width, avoiding scaled SIB addressing
+    // in the hot vector loop.
+    if plan.params.iter().filter(|pk| matches!(pk, ParamKind::Ind { .. })).count() == 1
+        && step == 1
+        && ivt == f.ptr_ty()
+        && let Some(iv_pos) = iv_loop_pos
+        && let Some(iv_next_inst) = f.value_inst(next_iv[plan.iv])
+        && let Some(cont_inst) = f.value_inst(cont)
+    {
+        let iv_param = em.vparams[plan.iv];
+        let iv_next = next_iv[plan.iv];
+        let in_vb = |v: Value| -> bool {
+            let v = f.resolve(v);
+            match f.value_def(v) {
+                ValueDef::Param(b, _) => b == vb,
+                ValueDef::Result(di, _) => em.vb_insts.contains(&di),
+                ValueDef::Alias(_) => false,
+            }
+        };
+        let mut scale_shifts: SmallVec<[(Inst, Value, u32); 4]> = SmallVec::new();
+        let mut addr_insts: SmallVec<[(Inst, Value, Value, u32); 4]> = SmallVec::new();
+        let mut ok = true;
+        for &inst in &em.vb_insts {
+            if inst == iv_next_inst || inst == cont_inst || inst == bi {
+                continue;
+            }
+            let mut uses_iv = false;
+            let mut uses_next = false;
+            f.for_each_arg(inst, |a| {
+                let a = f.resolve(a);
+                if a == iv_param { uses_iv = true; }
+                if a == iv_next { uses_next = true; }
+            });
+            if uses_next {
+                ok = false;
+                break;
+            }
+            if !uses_iv {
+                continue;
+            }
+            match *f.inst(inst) {
+                InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(f.first_result(inst)) == ivt => {
+                    let (ra, rb) = (f.resolve(a), f.resolve(b));
+                    let other = if ra == iv_param && rb != iv_param {
+                        rb
+                    } else if rb == iv_param && ra != iv_param {
+                        ra
+                    } else {
+                        ok = false;
+                        break;
+                    };
+                    if in_vb(other) {
+                        ok = false;
+                        break;
+                    }
+                    addr_insts.push((inst, f.first_result(inst), other, 0));
+                }
+                InstData::Binary { op: BinaryOp::Ishl, args: [a, b] }
+                    if f.resolve(a) == iv_param
+                        && f.value_type(f.first_result(inst)) == ivt
+                        && let Some((_, s)) = iconst_of(f, b)
+                        && (1..=3).contains(&s) =>
+                {
+                    scale_shifts.push((inst, f.first_result(inst), s as u32));
+                }
+                InstData::Binary { op: BinaryOp::Imul, args: [a, b] }
+                    if f.value_type(f.first_result(inst)) == ivt =>
+                {
+                    let (ra, rb) = (f.resolve(a), f.resolve(b));
+                    let k = if ra == iv_param { iconst_of(f, rb) } else if rb == iv_param { iconst_of(f, ra) } else { None };
+                    if let Some((_, c)) = k && c.is_power_of_two() && (1..=3).contains(&c.trailing_zeros()) {
+                        scale_shifts.push((inst, f.first_result(inst), c.trailing_zeros()));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !scale_shifts.is_empty() {
+            for &inst in &em.vb_insts {
+                if inst == iv_next_inst || inst == cont_inst || inst == bi {
+                    continue;
+                }
+                let mut matched_scale: Option<(Value, u32)> = None;
+                let mut multi = false;
+                f.for_each_arg(inst, |a| {
+                    let a = f.resolve(a);
+                    if let Some(&(_, sv, sh)) = scale_shifts.iter().find(|&&(_, sv, _)| sv == a) {
+                        if matched_scale.is_some() { multi = true; }
+                        matched_scale = Some((sv, sh));
+                    }
+                });
+                if multi {
+                    ok = false;
+                    break;
+                }
+                let Some((sv, sh)) = matched_scale else { continue };
+                match *f.inst(inst) {
+                    InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(f.first_result(inst)) == ivt => {
+                        let (ra, rb) = (f.resolve(a), f.resolve(b));
+                        let other = if ra == sv { rb } else { ra };
+                        if in_vb(other) {
+                            ok = false;
+                            break;
+                        }
+                        addr_insts.push((inst, f.first_result(inst), other, sh));
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok
+            && let Some(&(_, _, base, shift)) = addr_insts.first()
+            && addr_insts.iter().all(|&(_, _, b, sh)| b == base && sh == shift)
+        {
+            let esz = 1u128 << shift;
+            let ptr_max = mask(ivt, u128::MAX);
+            let no_wrap = if shift == 0 {
+                true
+            } else {
+                let bound_ok = match plan.cc {
+                    IntCC::Ult => true,
+                    IntCC::Ne => iconst_of(f, p0).is_some_and(|(_, c)| c == 0),
+                    _ => false,
+                };
+                bound_ok && crate::instcombine::umax_upto(f, n, 0, 4) <= ptr_max / esz
+            };
+            if no_wrap {
+                let p0_zero = iconst_of(f, p0).is_some_and(|(_, c)| c == 0);
+                let (ptr_init, ptr_end) = if shift == 0 {
+                    let init = if p0_zero {
+                        base
+                    } else {
+                        push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Iadd, args: [base, p0] }, ivt)
+                    };
+                    let end = push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Iadd, args: [base, ind_end[plan.iv]] }, ivt);
+                    (init, end)
+                } else {
+                    let sh = konst(f, &mut em.vph_insts, ivt, shift as u128);
+                    let init = if p0_zero {
+                        base
+                    } else {
+                        let off0 = push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Ishl, args: [p0, sh] }, ivt);
+                        push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Iadd, args: [base, off0] }, ivt)
+                    };
+                    let off_end = push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Ishl, args: [ind_end[plan.iv], sh] }, ivt);
+                    let end = push(f, &mut em.vph_insts, InstData::Binary { op: BinaryOp::Iadd, args: [base, off_end] }, ivt);
+                    (init, end)
+                };
+                init_args[iv_pos] = ptr_init;
+                let addr_vals: SmallVec<[Value; 4]> = addr_insts.iter().map(|&(_, av, _, _)| av).collect();
+                let dead_insts: SmallVec<[Inst; 8]> = addr_insts
+                    .iter()
+                    .map(|&(ai, _, _, _)| ai)
+                    .chain(scale_shifts.iter().map(|&(si, _, _)| si))
+                    .collect();
+                for &inst in &em.vb_insts {
+                    if dead_insts.contains(&inst) {
+                        continue;
+                    }
+                    f.map_args(inst, |v| if addr_vals.contains(&v) { iv_param } else { v });
+                }
+                em.vb_insts.retain(|i| !dead_insts.contains(i));
+                let pos_next = em.vb_insts.iter().position(|&i| i == iv_next_inst).unwrap();
+                let (inc_i, new_inc) = make_const(f, ivt, mask(ivt, (vw as u128) << shift)).expect("scalar constant");
+                em.vb_insts.insert(pos_next, inc_i);
+                *f.inst_mut(iv_next_inst) = InstData::Binary { op: BinaryOp::Iadd, args: [iv_param, new_inc] };
+                *f.inst_mut(cont_inst) = InstData::Icmp { cc: IntCC::Ne, args: [iv_next, ptr_end] };
+                next_iv[plan.iv] = ind_end[plan.iv];
+            }
+        }
+    }
 
     // ---- middle block: reduce, re-enter the scalar loop.
     let mut mid_insts: Vec<Inst> = Vec::new();
@@ -6115,6 +6320,88 @@ block0(skip: i64):
         let f = m.body(k).unwrap();
         for (_, i) in f.layout_insts() {
             assert!(wasm_simd_ok(f.inst(i)), "{:?} does not lower on wasm32:\n{f}", f.inst(i));
+        }
+    }
+
+    #[test]
+    fn single_base_indexed_loop_promotes_to_pointer_iv_when_safe() {
+        let bounded = format!(
+            r#"
+data @mem local rodata align 16 = "{data}"
+func @sum_bounded(i64, i64) -> i32 export {{
+block0(base: i64, n_raw: i64):
+  mask = iconst.i64 255
+  n = band n_raw, mask
+  zero = iconst.i64 0
+  z32 = iconst.i32 0
+  jump block1(zero, z32)
+block1(i: i64, acc: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  p = iadd base, off
+  x = load.i32 notrap p
+  acc2 = iadd acc, x
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, acc2)
+block3:
+  return acc
+}}
+func @sum_unbounded(i64, i64) -> i32 export {{
+block0(base: i64, n: i64):
+  zero = iconst.i64 0
+  z32 = iconst.i32 0
+  jump block1(zero, z32)
+block1(i: i64, acc: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  p = iadd base, off
+  x = load.i32 notrap p
+  acc2 = iadd acc, x
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, acc2)
+block3:
+  return acc
+}}
+func @drive(i64) -> i64 export {{
+block0(n: i64):
+  base = symbol_addr @mem
+  a = call @sum_bounded(base, n)
+  b = call @sum_unbounded(base, n)
+  wa = uext.i64 a
+  wb = uext.i64 b
+  c = iconst.i64 32
+  hi = ishl wa, c
+  r = bor hi, wb
+  return r
+}}
+"#,
+            data = fold_data(Type::I32, &fold_values(80))
+        );
+        let (original, optimized) = o3(&bounded);
+        let fb = optimized.body(optimized.decls.func_by_name("sum_bounded").unwrap()).unwrap();
+        let fu = optimized.body(optimized.decls.func_by_name("sum_unbounded").unwrap()).unwrap();
+        let vec_block_shifts = |f: &Function| -> usize {
+            f.layout
+                .iter()
+                .filter(|&&b| f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })))
+                .map(|&b| f.block_insts(b).iter().filter(|&&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count())
+                .sum()
+        };
+        assert_eq!(vec_block_shifts(fb), 0, "bounded single-base loop should use pointer IV:\n{fb}");
+        assert!(vec_block_shifts(fu) > 0, "unbounded n*4 may wrap so indexed IV must stay:\n{fu}");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in [0, 1, 3, 4, 7, 8, 15, 16, 33, 64] {
+            let args = [Val::i64(n)];
+            check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000))
+                .unwrap_or_else(|e| panic!("n={n}: {e}"));
         }
     }
 }

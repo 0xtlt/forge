@@ -431,6 +431,7 @@ pub mod sse {
     pub const BROADCASTSS: SseOp = p(0x0F3818);
     pub const BROADCASTSD: SseOp = p(0x0F3819);
     pub const BROADCASTF128: SseOp = p(0x0F381A);
+    pub const VBROADCASTI128: SseOp = p(0x0F385A);
     pub const VTESTPS: SseOp = p(0x0F380E);
     pub const VTESTPD: SseOp = p(0x0F380F);
     /// SSE4.1 `ptest` (`vptest` with VEX): `ZF = (a & b) == 0`, `CF = (!a & b) == 0`.
@@ -740,10 +741,16 @@ pub enum MInst {
     VConst256 { rd: Reg, bits: [u64; 4] },
     /// 256-bit concatenation `rd = (hi << 128) | lo` (`vinserti128`/`vinsertf128 ..., 1`).
     VConcat { rd: Reg, lo: Reg, hi: Reg },
+    /// 256-bit concatenation from memory `rd = ([mem] << 128) | lo` (`vinserti128`/`vinsertf128 rd, lo, [mem], 1`).
+    VConcatMem { rd: Reg, lo: Reg, mem: AMode },
     /// High 128-bit half `rd = rn[255:128]` (`vextracti128`/`vextractf128 ..., 1`).
     VHalfHi { rd: Reg, rn: Reg },
+    /// Store high 128-bit half `[mem] = rn[255:128]` (`vextracti128`/`vextractf128 [mem], rn, 1`).
+    VHalfHiStore { rn: Reg, mem: AMode },
     /// 256-bit non-destructive VEX 3-operand op: `rd = op(rn, rm)` (`L=1`).
     VexAlu256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg },
+    /// 256-bit non-destructive VEX 3-operand op with unaligned memory operand: `rd = op(rn, [mem])` (`L=1`).
+    VexAluMem256 { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
     /// 256-bit non-destructive VEX 3-operand op with immediate: `rd = op(rn, rm, imm)` (`L=1`).
     VexAluImm256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// 256-bit non-destructive VEX 2-operand op: `rd = op(rn)` (`L=1`).
@@ -765,8 +772,10 @@ pub enum MInst {
     /// (`ptest`/`vptest`): sets `ZF` and `CF`. A 128-bit `ptest` has the
     /// legacy SSE4.1 encoding in a function without AVX.
     VTest { op: SseOp, wide: bool, rn: Reg, rm: Reg },
-    /// AVX memory broadcast (`vbroadcastss`/`sd`/`f128`): `rd = broadcast([mem])`.
+    /// AVX memory broadcast (`vbroadcastss`/`sd`/`f128`/`i128`): `rd = broadcast([mem])`.
     VexBroadcastMem { op: SseOp, wide: bool, rd: Reg, mem: AMode },
+    /// AVX RIP-relative symbol broadcast (`vbroadcastss`/`sd`/`f128`/`i128`): `rd = broadcast([rip + target + offset])`.
+    VexBroadcastSym { op: SseOp, wide: bool, rd: Reg, target: RelocTarget, offset: i32 },
     /// AVX masked float load (`vmaskmovps`/`pd`): `rd = maskload([mem], mask)`.
     VexMaskLoad { pd: bool, wide: bool, rd: Reg, mask: Reg, mem: AMode },
     /// AVX masked float store (`vmaskmovps`/`pd`): `maskstore([mem], mask, rs)`.
@@ -977,6 +986,7 @@ impl MInst {
             | MInst::VConst256 { rd, .. }
             | MInst::VConst512 { rd, .. }
             | MInst::LoadSymbol { rd, .. }
+            | MInst::VexBroadcastSym { rd, .. }
             | MInst::LoadFs { rd, .. }
             | MInst::TlsLoad { rd, .. }
             | MInst::SymbolAddr { rd, .. }
@@ -1075,8 +1085,19 @@ impl MInst {
                 v(rd, Def);
                 v(rn, Use)
             }
-            MInst::AluMem { rd, rn, mem, .. } | MInst::VAluMem { rd, rn, mem, .. } => {
+            MInst::AluMem { rd, rn, mem, .. }
+            | MInst::VAluMem { rd, rn, mem, .. }
+            | MInst::VexAluMem256 { rd, rn, mem, .. } => {
                 v(rd, Def);
+                v(rn, Use);
+                amode(mem, &mut v)
+            }
+            MInst::VConcatMem { rd, lo, mem } => {
+                v(rd, Def);
+                v(lo, Use);
+                amode(mem, &mut v)
+            }
+            MInst::VHalfHiStore { rn, mem } => {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
@@ -1344,8 +1365,11 @@ impl MInst {
                 | MInst::EvexMaskLoad { .. }
                 | MInst::EvexMaskStore { .. }
                 | MInst::VConcat { .. }
+                | MInst::VConcatMem { .. }
                 | MInst::VHalfHi { .. }
+                | MInst::VHalfHiStore { .. }
                 | MInst::VexAlu256 { .. }
+                | MInst::VexAluMem256 { .. }
                 | MInst::VexAluImm256 { .. }
                 | MInst::VexUn256 { .. }
                 | MInst::VexUnImm256 { .. }
@@ -1354,6 +1378,7 @@ impl MInst {
                 | MInst::VexBlendv { .. }
                 | MInst::VexMovmsk256 { .. }
                 | MInst::VexBroadcastMem { .. }
+                | MInst::VexBroadcastSym { .. }
                 | MInst::VexMaskLoad { .. }
                 | MInst::VexMaskStore { .. }
                 | MInst::Fma { .. }
