@@ -1347,6 +1347,10 @@ fn slp_stores(f: &mut Function) -> bool {
             let o0 = op(s[0]);
             o0.is_some() && s[1..].iter().all(|&i| op(i) == o0)
         });
+        if !seeds.is_empty() {
+            let insts = f.block_insts(b);
+            seeds.retain(|s| !passed_to_call(f, insts, s));
+        }
         if seeds.is_empty() {
             continue;
         }
@@ -1389,6 +1393,25 @@ fn slp_stores(f: &mut Function) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Whether the object the stores `seed` write to is handed to a call after
+/// them in their block. Callees read a struct they are given field by
+/// field, and x86-64 cores forward a scalar store to a scalar load of the
+/// same address almost for free (Zen 4: a dependency chain through an
+/// 8-byte store and load takes 0.2 ns a trip), while a word loaded from a
+/// 16-byte store waits for the vector to be forwarded (0.9 ns a trip more
+/// than the same chain in registers, from either half). A `SipHash` state
+/// built for `Hasher::write` (`v0 = k0 ^ c0`, `v2 = k0 ^ c2`, ...: one
+/// splat and one `xor` per pair of words) paid that wait on the four words
+/// the callee starts with, for every hashed key.
+fn passed_to_call(f: &Function, insts: &[Inst], seed: &[Inst]) -> bool {
+    let InstData::Store { addr, offset, .. } = *f.inst(seed[0]) else { unreachable!() };
+    let base = decompose(f, addr, i64::from(offset)).0;
+    let Some(last) = insts.iter().rposition(|i| seed.contains(i)) else { return false };
+    insts[last + 1..].iter().any(|&i| {
+        f.inst(i).is_call() && f.inst_args(i).iter().any(|&a| f.value_type(a).is_int() && decompose(f, a, 0).0 == base)
+    })
 }
 
 // -------------------------------------------------- division / root seeds
@@ -2219,6 +2242,63 @@ block0(n: i64):
   return t5
 }
 "#;
+
+    /// A `SipHash` state built in a slot: `v0 = k0 ^ c0` and `v2 = k0 ^ c2`
+    /// side by side (one splat and one xor as a vector), then `v1`, `v3`.
+    const SIP_STATE: &str = r#"
+decl @write(i64) import nounwind
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 8 align 8
+block0(k0: i64, k1: i64):
+  s = stack_addr ss0
+  c0 = iconst.i64 0x736f6d6570736575
+  c1 = iconst.i64 0x646f72616e646f6d
+  c2 = iconst.i64 0x6c7967656e657261
+  c3 = iconst.i64 0x7465646279746573
+  v0 = bxor k0, c0
+  v2 = bxor k0, c2
+  v1 = bxor k1, c1
+  v3 = bxor k1, c3
+  store v0, s
+  store v2, s+8
+  store v1, s+16
+  store v3, s+24
+TAIL
+}
+"#;
+
+    #[test]
+    fn stores_handed_to_a_call_stay_scalar() {
+        for (tail, packed) in [
+            // Handed to a callee, which reads the words one by one.
+            ("  call @write(s)\n  r = load.i64 s\n  return r", 0),
+            // Another object handed to the callee.
+            ("  t = stack_addr ss1\n  call @write(t)\n  r = load.v128 s+16\n  x = extractlane.i64x2 r, 1\n  return x", 2),
+            // Read back as vectors: the vector stores forward to them.
+            ("  r = load.v128 s+16\n  x = extractlane.i64x2 r, 1\n  return x", 2),
+        ] {
+            let orig = parse_module(&SIP_STATE.replace("TAIL", tail)).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let decls = m.decls.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = crate::PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            let vstores = f
+                .layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128))
+                .count();
+            assert_eq!(vstores, packed, "{tail}\n{f}");
+            if !tail.contains("call") {
+                for (a, b) in [(0, 0), (1, -1), (0x0123_4567_89ab_cdef, 42)] {
+                    check_refines(&run_outcome(&orig, id, &[Val::i64(a), Val::i64(b)], 100), &run_outcome(&m, id, &[Val::i64(a), Val::i64(b)], 100)).unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn halves_stored_side_by_side_pair_into_one_avx2_operation() {
