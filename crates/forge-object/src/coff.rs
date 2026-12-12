@@ -181,9 +181,12 @@ pub(crate) fn write(
         let kind = if l == Linkage::Weak { ComdatKind::Any } else { ComdatKind::NoDuplicates };
         obj.add_comdat(Comdat { kind, symbol, sections });
     };
-    let own_section = |l: Linkage| fine || l == Linkage::Weak;
+    // Without function sections, definitions share the standard section
+    // (`.text`, `.data`, ...), as LLVM without /Gy; weak definitions keep
+    // their COMDAT section so the linker still binds one copy.
+    let own_section = |l: Linkage| (fine && opts.function_sections) || l == Linkage::Weak;
 
-    let groups = if amd64 && fine { retention_groups(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
+    let groups = if amd64 && fine && opts.function_sections { retention_groups(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
     let mut text_by_group = rustc_hash::FxHashMap::default();
     let mut text_leader = Vec::with_capacity(funcs.len());
     let mut shared_cold_text: Option<SectionId> = None;
@@ -226,7 +229,7 @@ pub(crate) fn write(
             }
         }
         let cold = cf.cold || (decls.whole_program && (d.cold || d.noreturn));
-        let pack = amd64 && fine && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local;
+        let pack = amd64 && fine && opts.function_sections && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local;
         let key = pack.then(|| (groups[k], cold));
         let leader = key.map_or(k, |key| *text_by_group.entry(key).or_insert(k));
         text_leader.push(leader);
@@ -1690,6 +1693,70 @@ block0(v0: i64):
         let pdata = relocs(".pdata");
         assert_eq!(pdata.iter().map(|(o, t, _)| (*o, *t)).collect::<Vec<_>>(), [(0, pe::IMAGE_REL_ARM64_ADDR32NB), (4, pe::IMAGE_REL_ARM64_ADDR32NB)]);
         assert_eq!(pdata[0].2, "f");
+    }
+
+    /// `-Zfunction-sections=no`: functions share one `.text`, as with
+    /// LLVM and `/Gy` off; symbols point into it and relocation addends
+    /// move with them.
+    #[test]
+    fn function_sections_disabled_shares_text() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+data @named local rodata align 8 = "12345678"
+data @__forge_alloc.0 local rodata align 4 = "abcd"
+func @a(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+func @b(i64) -> i64 hidden {
+block0(v0: i64):
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let anon = RelocTarget::Data(d.data_by_name("__forge_alloc.0").unwrap());
+        let cf = |code: &[u8], relocs| CompiledFunction { code: code.to_vec(), relocs, align: 4, ..Default::default() };
+        let funcs = [
+            (
+                func("a"),
+                cf(
+                    &[0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3],
+                    vec![Reloc { offset: 3, kind: K::X86PcRel32, target: anon, addend: 0 }],
+                ),
+            ),
+            (func("b"), cf(&[0x31, 0xC0, 0xC3], vec![])),
+        ];
+        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let emit = |function_sections| {
+            write(&triple, d, &funcs, &ObjectOptions { function_sections, ..Default::default() }).unwrap()
+        };
+        let texts = |bytes: &[u8]| {
+            let obj = object::File::parse(bytes).unwrap();
+            obj.sections().filter(|s| s.name() == Ok(".text")).count()
+        };
+        // One `.text` section per function by default, one for all without.
+        assert_eq!(texts(&emit(true)), 2);
+        let bytes = emit(false);
+        assert_eq!(texts(&bytes), 1);
+        let obj = object::File::parse(&*bytes).unwrap();
+        let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n)).unwrap();
+        assert_eq!((sym("a").address(), sym("b").address()), (0, 8));
+        let text = obj.section_by_name(".text").unwrap();
+        assert_eq!(text.data().unwrap().len(), 11);
+        // The lea of `a` names the anonymous constant at .rdata offset 8 by
+        // the section symbol; that offset is the relocation addend, which
+        // COFF keeps in the instruction field (8: the section offset, -4 and
+        // +4 for the REL32 field ending its instruction).
+        let (off, reloc) = text.relocations().next().unwrap();
+        assert_eq!(off, 3);
+        let RF::Coff { typ } = reloc.flags() else { panic!() };
+        assert_eq!(typ, pe::IMAGE_REL_AMD64_REL32);
+        let object::RelocationTarget::Symbol(target) = reloc.target() else { panic!() };
+        assert_eq!(obj.symbol_by_index(target).unwrap().kind(), object::SymbolKind::Section);
+        assert_eq!(&text.data().unwrap()[3..7], &8u32.to_le_bytes());
     }
 
     #[test]

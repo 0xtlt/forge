@@ -366,6 +366,7 @@ pub fn compile_module_hooked(
         fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical,
         static_reloc: opts.static_reloc,
         no_unique_section_names: opts.no_unique_section_names,
+        function_sections: opts.function_sections,
     };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
