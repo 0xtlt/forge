@@ -7006,14 +7006,17 @@ fn run_unit(
     // ([`one_frontend_thread`]) depends only on the unit, never on the
     // machine's load, so that a unit keeps its key from build to build.
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
-    let threads = if ctx.adaptive_threads && one_frontend_thread(inv, std::env::var_os("CARGO_BIN_NAME").is_some()) {
-        &None
-    } else if uses_forge || !codegen {
-        &ctx.threads
-    } else {
-        &ctx.llvm_threads
-    };
     let clippy = is_clippy_driver(&compiler[0]);
+    let base_threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
+    let threads = if !clippy
+        && base_threads.is_some()
+        && ctx.adaptive_threads
+        && one_frontend_thread(inv, std::env::var_os("CARGO_BIN_NAME").is_some())
+    {
+        &None
+    } else {
+        base_threads
+    };
     // Clippy is not tested with the parallel frontend.
     if let Some(n) = threads.as_deref().filter(|_| !clippy).and_then(|n| frontend_threads_arg(n, expanded)) {
         extra.push(n);
@@ -7413,19 +7416,27 @@ mod tests {
 
     #[test]
     fn build_scripts_and_small_crates_get_one_frontend_thread() {
-        let dir = std::env::temp_dir().join(format!("forge-wrapper-small-crate-test-{}", std::process::id()));
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = Guard(std::env::temp_dir().join(format!("forge-wrapper-small-crate-test-{}", std::process::id())));
+        let dir = &guard.0;
+        let out_deps = dir.join("t").join("deps").to_string_lossy().into_owned();
+        let out_build = dir.join("t").join("build").to_string_lossy().into_owned();
         let src = |name: &str, files: &[(&str, usize)]| {
             for (file, bytes) in files {
                 let path = dir.join(name).join(file);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, vec![b' '; *bytes]).unwrap();
             }
-            dir.join(name).join("src/lib.rs").to_string_lossy().into_owned()
+            dir.join(name).join("src").join("lib.rs").to_string_lossy().into_owned()
         };
         let unit = |root: &str, bin_name: bool| {
-            let args = format!("--crate-name c {root} --crate-type lib --emit=dep-info,metadata,link --out-dir /t/deps");
-            let args: Vec<&str> = args.split_whitespace().collect();
-            one_frontend_thread(&Invocation::parse(args.iter().copied()).expect("a compilation"), bin_name)
+            let args = ["--crate-name", "c", root, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_deps];
+            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name)
         };
         let small = src("small", &[("src/lib.rs", 40_000), ("src/a/b.rs", 60_000), ("README.md", 400_000), ("src/data.bin", 400_000)]);
         assert!(unit(&small, false));
@@ -7440,16 +7451,15 @@ mod tests {
         assert!(!unit(&many, false));
         // A root at the top of a package, or one that is not there.
         assert!(!unit("lib.rs", false));
-        assert!(!unit(&dir.join("missing/src/lib.rs").to_string_lossy(), false));
+        assert!(!unit(&dir.join("missing").join("src").join("lib.rs").to_string_lossy(), false));
         // Build scripts, whatever their size; a binary is not one.
+        let build_rs = dir.join("large").join("build.rs").to_string_lossy().into_owned();
         let script = |bin_name: bool| {
-            let args = format!("--crate-name build_script_build {} --crate-type bin --emit=dep-info,link --out-dir /t/build", large.replace("src/lib.rs", "build.rs"));
-            let args: Vec<&str> = args.split_whitespace().collect();
-            one_frontend_thread(&Invocation::parse(args.iter().copied()).expect("a compilation"), bin_name)
+            let args = ["--crate-name", "build_script_build", &build_rs, "--crate-type", "bin", "--emit=dep-info,link", "--out-dir", &out_build];
+            one_frontend_thread(&Invocation::parse(args).expect("a compilation"), bin_name)
         };
         assert!(script(false));
         assert!(!script(true));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
