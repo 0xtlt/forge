@@ -175,6 +175,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 |---|---|
 | [CLI reference](docs/cli.md) | Every command and flag: Cargo commands, built-in tools, store, setup, IR tools |
 | [Docker](docs/docker.md) | `forge docker init / build / prepare / cook`, BuildKit caches, static `scratch` and `distroless` images |
+| [CI](docs/ci.md) | Cold builds vs Cargo, caching the store between runs, GitHub Actions recipes, recommended settings |
 | [Cross-compilation](docs/cross-compilation.md) | The supported targets, zero-setup musl, Windows, WebAssembly, Apple and Android, `forge dist` / `forge cross` |
 | [Security](docs/security.md) | Store integrity and permissions, backend trust checks, stack protector, `forge audit` |
 | [Architecture](docs/architecture.md) | Crate map, the compilation pipeline, whole-program LTO, environment variables |
