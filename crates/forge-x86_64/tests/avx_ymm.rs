@@ -628,3 +628,293 @@ block0(src: i64):
         assert_eq!(vzero_after_teb, 1, "expected exactly 1 vzeroupper before ret:\n{asm}");
     }
 }
+
+#[test]
+fn avx2_int_hotset_emits_single_vex_ymm_and_gates_on_avx2() {
+    let ir = r#"
+decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import
+decl @__forge_x86_vpmaddubsw_256(v256, v256) -> v256 import
+decl @__forge_x86_vpermd_256(v256, v256) -> v256 import
+decl @__forge_x86_vpermq_256_147(v256) -> v256 import
+decl @__forge_x86_vperm2i128_256_33(v256, v256) -> v256 import
+decl @__forge_x86_vpsllvd_256(v256, v256) -> v256 import
+decl @__forge_x86_vpalignr_256_4(v256, v256) -> v256 import
+decl @__forge_x86_vpblendd_256_90(v256, v256) -> v256 import
+decl @__forge_x86_vpmovsxbd_256(v128) -> v256 import
+decl @__forge_x86_vptestz_256(v256, v256) -> i32 import
+decl @__forge_x86_vpaddusb_256(v256, v256) -> v256 import
+decl @__forge_x86_vinserti128_256_1(v256, v128) -> v256 import
+func @hotset(v256, v256, v128, i32) -> i32 export target_features "avx2" {
+block0(a: v256, b: v256, x128: v128, s: i32):
+  z128 = vconst 0, 0
+  zero = vconcat z128, z128
+  ones128 = vconst 0xffffffffffffffff, 0xffffffffffffffff
+  ones = vconcat ones128, ones128
+  sp = splat.i32x8 s
+  add_v = viadd.i32x8 a, b
+  not_a = vbxor.i32x8 a, ones
+  andn_v = vband.i32x8 not_a, add_v
+  shuf = call @__forge_x86_vpshufb_256(andn_v, b)
+  madd = call @__forge_x86_vpmaddubsw_256(shuf, sp)
+  permd = call @__forge_x86_vpermd_256(madd, b)
+  permq = call @__forge_x86_vpermq_256_147(permd)
+  p2 = call @__forge_x86_vperm2i128_256_33(permq, a)
+  vshl = call @__forge_x86_vpsllvd_256(p2, sp)
+  al = call @__forge_x86_vpalignr_256_4(vshl, b)
+  bld = call @__forge_x86_vpblendd_256_90(al, a)
+  ext = call @__forge_x86_vpmovsxbd_256(x128)
+  sat = call @__forge_x86_vpaddusb_256(bld, ext)
+  ins = call @__forge_x86_vinserti128_256_1(sat, x128)
+  neg_ins = vineg.i8x32 ins
+  lt0 = vicmp.i8x32 slt ins, zero
+  abs_v = vselect lt0, neg_ins, ins
+  min_v = vsmin.i8x32 abs_v, b
+  eq_v = vicmp.i8x32 eq min_v, a
+  blv = vselect eq_v, min_v, a
+  bm = vbitmask.i8x32 eq_v
+  pt = call @__forge_x86_vptestz_256(blv, min_v)
+  out = iadd bm, pt
+  return out
+}
+"#;
+    for (tag, triple) in [("sysv-p2c", "x86_64-unknown-linux-gnu"), ("win64-p2c", "x86_64-pc-windows-msvc")] {
+        let cf = compile(triple, ir).unwrap_or_else(|e| panic!("{triple}: {e:?}"));
+        assert!(count_vzeroupper(&cf.code) >= 1, "{triple}: expected vzeroupper before scalar ret");
+        if let Some(asm) = disasm_x86_64(tag, &cf.code) {
+            assert!(!asm.contains("<bad>"), "{triple}: invalid encoding:\n{asm}");
+            for mnem in [
+                "vpbroadcastd",
+                "vpaddd",
+                "vpandn",
+                "vpshufb",
+                "vpmaddubsw",
+                "vpermd",
+                "vpermq",
+                "vperm2i128",
+                "vpsllvd",
+                "vpalignr",
+                "vpblendd",
+                "vpmovsxbd",
+                "vpaddusb",
+                "vinserti128",
+                "vpabsb",
+                "vpminsb",
+                "vpcmpeqb",
+                "vpblendvb",
+                "vpmovmskb",
+                "vptest",
+            ] {
+                assert!(
+                    asm.lines().any(|l| l.contains(mnem) && l.contains("ymm")),
+                    "{triple}: expected single-VEX YMM `{mnem}` in:\n{asm}"
+                );
+            }
+        }
+    }
+
+    // Strict AVX2 gating: an `+avx`-only function using generic v256 integer ops
+    // must NEVER emit AVX2-only YMM instructions (`vpaddd ymm`, `vpcmpeqb ymm`,
+    // `vpand ymm`, `vpmovmskb r32, ymm`, `vpbroadcastd ymm`).
+    let avx1_only = r#"
+func @avx1_int(v256, v256, i32) -> i32 export target_features "avx" {
+block0(a: v256, b: v256, s: i32):
+  sp = splat.i32x8 s
+  sum = viadd.i32x8 a, b
+  x = vbxor.i32x8 sum, sp
+  m = vicmp.i8x32 eq x, b
+  sel = vselect m, x, a
+  bm = vbitmask.i8x32 m
+  lane = extractlane.i32x8 sel, 5
+  r = iadd bm, lane
+  return r
+}
+"#;
+    let cf = compile("x86_64-unknown-linux-gnu", avx1_only).unwrap();
+    if let Some(asm) = disasm_x86_64("avx1-only-no-avx2", &cf.code) {
+        assert!(!asm.contains("<bad>"), "invalid encoding:\n{asm}");
+        for forbidden in ["vpaddd", "vpand", "vpor", "vpxor", "vpcmpeqb", "vpmovmskb", "vpbroadcast", "vextracti128", "vinserti128"] {
+            assert!(
+                !asm.lines().any(|l| l.contains(forbidden) && l.contains("ymm")),
+                "AVX1-only function emitted AVX2 instruction `{forbidden}` on ymm:\n{asm}"
+            );
+        }
+    }
+
+    // And an AVX2-only backend intrinsic MUST fail cleanly with Unsupported under `+avx` only.
+    let avx2_under_avx1 = r#"
+decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import
+func @bad_avx1(v256, v256) -> v256 export target_features "avx" {
+block0(a: v256, b: v256):
+  r = call @__forge_x86_vpshufb_256(a, b)
+  return r
+}
+"#;
+    let err = compile("x86_64-unknown-linux-gnu", avx2_under_avx1).unwrap_err();
+    assert!(matches!(err, CodegenError::Unsupported(_)), "expected Unsupported under +avx only, got {err:?}");
+}
+
+#[test]
+fn fma3_strict_feature_gating_and_fneg_fusion() {
+    let cases = [
+        (
+            "fma-ss",
+            r#"
+decl @__forge_x86_vfmadd_ss(f32, f32, f32) -> f32 import
+func @f(f32, f32, f32) -> f32 export{feat} {
+block0(a: f32, b: f32, c: f32):
+  r = call @__forge_x86_vfmadd_ss(a, b, c)
+  return r
+}
+"#,
+            "vfmadd",
+        ),
+        (
+            "fma-sd-fneg",
+            r#"
+decl @__forge_x86_vfmadd_sd(f64, f64, f64) -> f64 import
+func @f(f64, f64, f64) -> f64 export{feat} {
+block0(a: f64, b: f64, c: f64):
+  nc = fneg.f64 c
+  r = call @__forge_x86_vfmadd_sd(a, b, nc)
+  return r
+}
+"#,
+            "vfmsub",
+        ),
+        (
+            "fma-ps-128-fnmadd",
+            r#"
+decl @__forge_x86_vfmadd_ps_128(v128, v128, v128) -> v128 import
+func @f(v128, v128, v128) -> v128 export{feat} {
+block0(a: v128, b: v128, c: v128):
+  na = vfneg.f32x4 a
+  r = call @__forge_x86_vfmadd_ps_128(na, b, c)
+  return r
+}
+"#,
+            "vfnmadd",
+        ),
+        (
+            "fma-pd-256-fnmsub",
+            r#"
+decl @__forge_x86_vfmadd_pd_256(v256, v256, v256) -> v256 import
+func @f(v256, v256, v256) -> v256 export{feat} {
+block0(a: v256, b: v256, c: v256):
+  na = vfneg.f64x4 a
+  nc = vfneg.f64x4 c
+  r = call @__forge_x86_vfmadd_pd_256(na, b, nc)
+  return r
+}
+"#,
+            "vfnmsub",
+        ),
+    ];
+
+    for (tag, tmpl, want_mnem) in cases {
+        for bad_feat in ["", " target_features \"avx\"", " target_features \"avx2\""] {
+            let ir = tmpl.replace("{feat}", bad_feat);
+            let err = compile("x86_64-unknown-linux-gnu", &ir).unwrap_err();
+            assert!(
+                matches!(err, CodegenError::Unsupported(_)),
+                "{tag} with `{bad_feat}` must fail with Unsupported, got {err:?}"
+            );
+        }
+        let ok_ir = tmpl.replace("{feat}", " target_features \"fma\"");
+        let cf = compile("x86_64-unknown-linux-gnu", &ok_ir)
+            .unwrap_or_else(|e| panic!("{tag} with +fma failed: {e:?}"));
+        if let Some(asm) = disasm_x86_64(tag, &cf.code) {
+            assert!(!asm.contains("<bad>"), "{tag}: invalid instruction:\n{asm}");
+            assert!(asm.contains(want_mnem), "{tag}: expected `{want_mnem}` in:\n{asm}");
+        }
+    }
+}
+
+#[test]
+fn fma3_preserves_live_inputs_across_result() {
+    // All three inputs remain live after the FMA, forcing either a non-clobbering
+    // 132/213/231 form or an explicit vmovaps copy before the FMA.
+    let ir = r#"
+decl @__forge_x86_vfmadd_ps_256(v256, v256, v256) -> v256 import
+func @preserve(v256, v256, v256) -> v256 export target_features "fma" {
+block0(a: v256, b: v256, c: v256):
+  r = call @__forge_x86_vfmadd_ps_256(a, b, c)
+  s1 = vfadd.f32x8 r, a
+  s2 = vfadd.f32x8 s1, b
+  s3 = vfadd.f32x8 s2, c
+  return s3
+}
+"#;
+    let cf = compile("x86_64-unknown-linux-gnu", ir).unwrap();
+    if let Some(asm) = disasm_x86_64("fma3-preserve-live", &cf.code) {
+        assert!(!asm.contains("<bad>"), "invalid instruction:\n{asm}");
+        assert!(asm.contains("vfmadd"), "expected vfmadd in:\n{asm}");
+        assert!(asm.contains("vmovaps"), "expected vmovaps copy when all 3 inputs stay live:\n{asm}");
+    }
+}
+
+#[test]
+fn avx1_only_float_ops_emit_zero_avx2_instructions() {
+    let ir = r#"
+decl @__forge_x86_unpcklpd_256(v256, v256) -> v256 import
+decl @__forge_x86_unpckhpd_256(v256, v256) -> v256 import
+decl @__forge_x86_blendps_256_85(v256, v256) -> v256 import
+decl @__forge_x86_blendvps_256(v256, v256, v256) -> v256 import
+decl @__forge_x86_vtestz_ps_256(v256, v256) -> i32 import
+decl @__forge_x86_cvtps2pd_256(v128) -> v256 import
+decl @__forge_x86_cvtpd2ps_256(v256) -> v128 import
+decl @__forge_x86_maskload_ps_256(i64, v256) -> v256 import
+decl @__forge_x86_maskstore_ps_256(i64, v256, v256) import
+
+func @avx1_float_suite(v256, v256, v128, i64, f32) -> i32 export target_features "avx" {
+block0(a: v256, b: v256, c128: v128, ptr: i64, s: f32):
+  sp = splat.f32x8 s
+  mn = vfmin.f32x8 a, b
+  mx = vfmax.f32x8 mn, sp
+  fl = vfloor.f32x8 mx
+  cmp = vfcmp.f32x8 lt fl, b
+  bl = call @__forge_x86_blendvps_256(a, b, cmp)
+  ld = call @__forge_x86_maskload_ps_256(ptr, cmp)
+  add = vfadd.f32x8 bl, ld
+  sub = vfsub.f32x8 bl, ld
+  as_ps = call @__forge_x86_blendps_256_85(add, sub)
+  call @__forge_x86_maskstore_ps_256(ptr, cmp, as_ps)
+  lo = call @__forge_x86_unpcklpd_256(a, b)
+  hi = call @__forge_x86_unpckhpd_256(a, b)
+  hd = vfadd.f64x4 lo, hi
+  w = call @__forge_x86_cvtps2pd_256(c128)
+  hd2 = vfadd.f64x4 hd, w
+  n128 = call @__forge_x86_cvtpd2ps_256(hd2)
+  nm = vbitmask.f32x4 n128
+  m = vbitmask.f32x8 as_ps
+  t = call @__forge_x86_vtestz_ps_256(as_ps, cmp)
+  r0 = iadd.i32 m, t
+  res = iadd.i32 r0, nm
+  return res
+}
+"#;
+    let cf = compile("x86_64-unknown-linux-gnu", ir).unwrap();
+    if let Some(asm) = disasm_x86_64("avx1-float-suite", &cf.code) {
+        assert!(!asm.contains("<bad>"), "invalid instruction:\n{asm}");
+        for expected in [
+            "vminps",
+            "vmaxps",
+            "vroundps",
+            "vcmpltps",
+            "vblendvps",
+            "vmaskmovps",
+            "vaddsubps",
+            "vhaddpd",
+            "vcvtps2pd",
+            "vcvtpd2ps",
+            "vmovmskps",
+            "vtestps",
+            "vinsertf128",
+        ] {
+            assert!(asm.contains(expected), "expected AVX1 `{expected}` in:\n{asm}");
+        }
+        // Must NOT emit AVX2-only integer 256-bit instructions or register-source vbroadcastss.
+        for forbidden in ["vpand\tymm", "vpor\tymm", "vpxor\tymm", "vinserti128", "vbroadcastss\tymm"] {
+            assert!(!asm.contains(forbidden), "forbidden AVX2 op `{forbidden}` in AVX1 function:\n{asm}");
+        }
+    }
+}

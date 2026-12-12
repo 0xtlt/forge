@@ -20,6 +20,16 @@
 //!   `call(sret, byref)`) always interfere.
 //! * The stack-protector canary slot, zero-sized slots, and slots unreferenced
 //!   in the IR layout are never merged with any other slot.
+//! * An escaped slot with [`InstData::Lifetime`] markers (a *scoped* slot,
+//!   from MIR `StorageLive`/`StorageDead`) is live from its
+//!   `lifetime_start`, or any use of it, up to its `lifetime_end`, instead
+//!   of from its `StackAddr` on: the IR may not touch a dead slot through
+//!   any pointer. Its `StackAddr` (which passes hoist and share) starts
+//!   nothing, and a direct access or use of its address outside the
+//!   markers starts its lifetime again there. Of a non-escaping slot only
+//!   the `lifetime_start` counts: nothing reads what the slot held before
+//!   it (as after a full overwrite, which partial stores never are); its
+//!   exact liveness does the rest, and its `lifetime_end` adds nothing.
 
 use forge_ir::analysis::{Cfg, reverse_postorder};
 use forge_ir::*;
@@ -61,15 +71,41 @@ const ORIG_UNSEEN: u32 = u32::MAX;
 const ORIG_NON_SLOT: u32 = u32::MAX - 1;
 const ORIG_MULTI: u32 = u32::MAX - 2;
 
+/// What an instruction does to a slot it touches.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum TouchKind {
+    /// A load, store, memop or call of the slot's memory (see the flags).
+    #[default]
+    Access,
+    /// The `StackAddr` that takes its address.
+    Addr,
+    /// Any other use of its address: it escapes there.
+    Use,
+    /// `lifetime_start`.
+    Start,
+    /// `lifetime_end`.
+    End,
+}
+
 #[derive(Copy, Clone, Debug, Default)]
 struct SlotTouch {
     slot: u32,
+    kind: TouchKind,
     read: bool,
     write: bool,
     full_kill: bool,
     /// Constant byte range `[start, end)` written directly to `slot` (for
     /// intra-block full-coverage detection of slots with `size <= 64`).
     write_range: Option<(u8, u8)>,
+}
+
+impl SlotTouch {
+    fn new(slot: u32, kind: TouchKind) -> Self {
+        SlotTouch { slot, kind, ..Default::default() }
+    }
+    fn access(slot: u32, read: bool, write: bool) -> Self {
+        SlotTouch { slot, read, write, ..Default::default() }
+    }
 }
 
 fn abi_nocapture_param(sig: &Signature, idx: usize) -> Option<ArgPurpose> {
@@ -146,12 +182,23 @@ pub fn color_stack_slots(
     // Fixed-point provenance propagation across blocks (usually 1-2 rounds).
     let cfg = Cfg::compute(f);
     let rpo = reverse_postorder(f, &cfg);
-    let order: &[Block] = if rpo.len() == f.layout.len() { &rpo } else { &f.layout };
+    let in_rpo = rpo.len() == f.layout.len();
+    let order: &[Block] = if in_rpo { &rpo } else { &f.layout };
 
+    // In reverse postorder, a function without a retreating edge (no loop)
+    // sees every predecessor of a block, and so (SSA) every definition,
+    // before the uses: the first round reaches the fixed point and a second
+    // one would only confirm it. Debug builds still run it, and check.
+    let mut visited = vec![false; if in_rpo { f.blocks.len() } else { 0 }];
+    let mut acyclic = false;
     let mut prov_settled = false;
-    for _round in 0..8 {
+    for round in 0..8 {
         let mut changed = false;
+        let mut retreats = false;
         for &b in order {
+            if round == 0 && in_rpo {
+                visited[b.index()] = true;
+            }
             for &inst in f.block_insts(b) {
                 let d = *f.inst(inst);
                 match d {
@@ -248,6 +295,9 @@ pub fn color_stack_slots(
             }
             if let Some(term) = f.terminator(b) {
                 f.for_each_dest(term, |dest| {
+                    if round == 0 && in_rpo && visited[dest.block.index()] {
+                        retreats = true;
+                    }
                     let params = f.block_params(dest.block);
                     for (&arg, &param) in f.list(dest.args).iter().zip(params) {
                         let a = origin[f.resolve(arg).index()];
@@ -259,7 +309,11 @@ pub fn color_stack_slots(
                 });
             }
         }
-        if !changed {
+        debug_assert!(!(round == 1 && acyclic && changed), "stack slot provenance of loop-free {} moved after one round", f.name);
+        if round == 0 {
+            acyclic = in_rpo && !retreats;
+        }
+        if !changed || (acyclic && !cfg!(debug_assertions)) {
             prov_settled = true;
             break;
         }
@@ -285,10 +339,11 @@ pub fn color_stack_slots(
 
     // Step 2: Inspect all uses to finalize `escaped` and record per-instruction
     // memory accesses for active slots.
-    let mut inst_touches: Vec<SmallVec<[SlotTouch; 2]>> = Vec::new();
+    let mut inst_touches: Vec<SmallVec<[SlotTouch; 2]>> = Vec::with_capacity(order.iter().map(|&b| f.block_insts(b).len()).sum());
     let mut block_touch_range: Vec<(u32, u32)> = vec![(0, 0); f.blocks.len()];
     let mut block_invoking_idx: Vec<u32> = vec![u32::MAX; f.blocks.len()];
 
+    let mut scoped = vec![false; nslots];
     let orig_of = |v: Value, origin: &[u32]| -> Option<u32> {
         let o = origin[f.resolve(v).index()];
         (o < nslots as u32).then_some(o)
@@ -302,6 +357,15 @@ pub fn color_stack_slots(
                 block_invoking_idx[b.index()] = idx as u32;
             }
             let mut touches: SmallVec<[SlotTouch; 2]> = SmallVec::new();
+            // A use of a slot's address other than an access through it:
+            // the slot escapes, and it is in use there.
+            macro_rules! esc {
+                ($s:expr) => {{
+                    let s = $s;
+                    escaped[s as usize] = true;
+                    touches.push(SlotTouch::new(s, TouchKind::Use));
+                }};
+            }
             let d = *f.inst(inst);
             match d {
                 InstData::StackAddr { slot, .. } => {
@@ -309,17 +373,30 @@ pub fn color_stack_slots(
                     // escaped (checked below using `escaped[]`).
                     let s = slot.0;
                     if (s as usize) < nslots && slot_to_act[s as usize] != u32::MAX {
-                        touches.push(SlotTouch { slot: s, read: false, write: false, full_kill: false, write_range: None });
+                        touches.push(SlotTouch::new(s, TouchKind::Addr));
+                    }
+                }
+                InstData::Lifetime { kind, slot } => {
+                    let s = slot.0;
+                    if (s as usize) < nslots {
+                        scoped[s as usize] = true;
+                        touches.push(SlotTouch::new(
+                            s,
+                            match kind {
+                                LifetimeKind::Start => TouchKind::Start,
+                                LifetimeKind::End => TouchKind::End,
+                            },
+                        ));
                     }
                 }
                 InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
                     if let Some(s) = orig_of(addr, &origin) {
-                        touches.push(SlotTouch { slot: s, read: true, write: false, full_kill: false, write_range: None });
+                        touches.push(SlotTouch::access(s, true, false));
                     }
                 }
                 InstData::Store { value, addr, offset, .. } => {
                     if let Some(sv) = orig_of(value, &origin) {
-                        escaped[sv as usize] = true;
+                        esc!(sv);
                     }
                     if let Some(s) = orig_of(addr, &origin) {
                         let vbytes = f.value_type(f.resolve(value)).bytes();
@@ -337,46 +414,46 @@ pub fn color_stack_slots(
                             }
                             _ => (false, None),
                         };
-                        touches.push(SlotTouch { slot: s, read: false, write: true, full_kill, write_range });
+                        touches.push(SlotTouch { full_kill, write_range, ..SlotTouch::access(s, false, true) });
                     }
                 }
                 InstData::AtomicStore { value, addr, .. } => {
                     if let Some(sv) = orig_of(value, &origin) {
-                        escaped[sv as usize] = true;
+                        esc!(sv);
                     }
                     if let Some(s) = orig_of(addr, &origin) {
-                        touches.push(SlotTouch { slot: s, read: false, write: true, full_kill: false, write_range: None });
+                        touches.push(SlotTouch::access(s, false, true));
                     }
                 }
                 InstData::AtomicRmw { addr, value, .. } => {
                     if let Some(sv) = orig_of(value, &origin) {
-                        escaped[sv as usize] = true;
+                        esc!(sv);
                     }
                     if let Some(s) = orig_of(addr, &origin) {
-                        touches.push(SlotTouch { slot: s, read: true, write: true, full_kill: false, write_range: None });
+                        touches.push(SlotTouch::access(s, true, true));
                     }
                 }
                 InstData::AtomicCas { addr, expected, replacement, .. } => {
                     if let Some(sv) = orig_of(expected, &origin) {
-                        escaped[sv as usize] = true;
+                        esc!(sv);
                     }
                     if let Some(sv) = orig_of(replacement, &origin) {
-                        escaped[sv as usize] = true;
+                        esc!(sv);
                     }
                     if let Some(s) = orig_of(addr, &origin) {
-                        touches.push(SlotTouch { slot: s, read: true, write: true, full_kill: false, write_range: None });
+                        touches.push(SlotTouch::access(s, true, true));
                     }
                 }
                 InstData::MemOp { kind, args: [dst, src, len] } => {
                     if let Some(sl) = orig_of(len, &origin) {
-                        escaped[sl as usize] = true;
+                        esc!(sl);
                     }
                     if kind == MemOpKind::Set {
                         if let Some(ss) = orig_of(src, &origin) {
-                            escaped[ss as usize] = true;
+                            esc!(ss);
                         }
                     } else if let Some(ss) = orig_of(src, &origin) {
-                        touches.push(SlotTouch { slot: ss, read: true, write: false, full_kill: false, write_range: None });
+                        touches.push(SlotTouch::access(ss, true, false));
                     }
                     if let Some(sd) = orig_of(dst, &origin) {
                         let ssz = slot_size[sd as usize];
@@ -393,7 +470,7 @@ pub fn color_stack_slots(
                             }
                             _ => (false, None),
                         };
-                        touches.push(SlotTouch { slot: sd, read: false, write: true, full_kill, write_range });
+                        touches.push(SlotTouch { full_kill, write_range, ..SlotTouch::access(sd, false, true) });
                     }
                 }
                 InstData::Call { callee, args } => {
@@ -406,18 +483,18 @@ pub fn color_stack_slots(
                                 let same_elsewhere = arg_list.iter().enumerate().any(|(j, &other)| j != k && orig_of(other, &origin) == Some(s));
                                 // StructReturn storage may be larger than the returned value and
                                 // unwritten bytes preserve caller contents, so it is never a full kill.
-                                touches.push(SlotTouch { slot: s, read: same_elsewhere, write: true, full_kill: false, write_range: None });
+                                touches.push(SlotTouch::access(s, same_elsewhere, true));
                             }
                             Some(ArgPurpose::ByRef) => {
-                                touches.push(SlotTouch { slot: s, read: true, write: true, full_kill: false, write_range: None });
+                                touches.push(SlotTouch::access(s, true, true));
                             }
-                            _ => escaped[s as usize] = true,
+                            _ => esc!(s),
                         }
                     }
                 }
                 InstData::CallIndirect { sig, callee, args } => {
                     if let Some(sc) = orig_of(callee, &origin) {
-                        escaped[sc as usize] = true;
+                        esc!(sc);
                     }
                     let sig_data = &f.sigs[sig.index()];
                     let arg_list = f.list(args);
@@ -428,12 +505,12 @@ pub fn color_stack_slots(
                                 let same_elsewhere = arg_list.iter().enumerate().any(|(j, &other)| j != k && orig_of(other, &origin) == Some(s));
                                 // StructReturn storage may be larger than the returned value and
                                 // unwritten bytes preserve caller contents, so it is never a full kill.
-                                touches.push(SlotTouch { slot: s, read: same_elsewhere, write: true, full_kill: false, write_range: None });
+                                touches.push(SlotTouch::access(s, same_elsewhere, true));
                             }
                             Some(ArgPurpose::ByRef) => {
-                                touches.push(SlotTouch { slot: s, read: true, write: true, full_kill: false, write_range: None });
+                                touches.push(SlotTouch::access(s, true, true));
                             }
-                            _ => escaped[s as usize] = true,
+                            _ => esc!(s),
                         }
                     }
                 }
@@ -444,18 +521,18 @@ pub fn color_stack_slots(
                 | InstData::Invoke { .. } => {}
                 InstData::Brif { cond, .. } => {
                     if let Some(s) = orig_of(cond, &origin) {
-                        escaped[s as usize] = true;
+                        esc!(s);
                     }
                 }
                 InstData::Switch { arg, .. } => {
                     if let Some(s) = orig_of(arg, &origin) {
-                        escaped[s as usize] = true;
+                        esc!(s);
                     }
                 }
                 _ => {
                     f.for_each_arg(inst, |a| {
                         if let Some(s) = orig_of(a, &origin) {
-                            escaped[s as usize] = true;
+                            esc!(s);
                         }
                     });
                 }
@@ -469,6 +546,7 @@ pub fn color_stack_slots(
     let nb = f.blocks.len();
     let w = na.div_ceil(64);
     let set_bit = |bits: &mut [u64], a: usize| bits[a / 64] |= 1u64 << (a % 64);
+    let clear_bit = |bits: &mut [u64], a: usize| bits[a / 64] &= !(1u64 << (a % 64));
     let has_bit = |bits: &[u64], a: usize| (bits[a / 64] >> (a % 64)) & 1 != 0;
 
     let mut escaped_mask = vec![0u64; w];
@@ -478,28 +556,42 @@ pub fn color_stack_slots(
         }
     }
 
-    // Per-block summaries:
+    // Per-block summaries (a `lifetime_start` of a non-escaping slot counts
+    // as a full overwrite that touches nothing):
     // - `touch_gen`: slots accessed in `b` (for escaped slots: `StackAddr` or
-    //   any access; for non-escaping slots: any read or write).
+    //   any access; for non-escaping slots: any read or write). For escaped
+    //   scoped slots: `lifetime_start` or any use, after their last
+    //   `lifetime_end` in `b`.
+    // - `touch_kill`: escaped scoped slots whose last event in `b` is a
+    //   `lifetime_end`.
     // - `read_gen`: non-escaping slots read (or partially accessed) before a full kill.
     // - `full_kill`: non-escaping slots provably overwritten in full before any read
     //   and before `invoking_call(b)`.
     // - `first_kill_pos`: instruction index within `b` of the first write of a
     //   `full_kill` slot (used during the intra-block backward walk).
     let mut touch_gen = vec![0u64; nb * w];
+    let mut touch_kill = vec![0u64; nb * w];
     let mut read_gen = vec![0u64; nb * w];
     let mut full_kill = vec![0u64; nb * w];
     let mut block_first_kill: Vec<SmallVec<[(u32, u32); 4]>> = vec![SmallVec::new(); nb];
+    // Per slot, within the current block: the bytes its stores cover so far
+    // and where its first write is. `written` lists the slots that have
+    // them set, so a block resets only those (a function of hundreds of
+    // slots has thousands of blocks that write one or two).
     let mut byte_mask = vec![0u64; na];
     let mut first_write_idx = vec![u32::MAX; na];
+    let mut written: Vec<u32> = Vec::new();
 
     for &b in order {
         let bi = b.index();
         let (ts, te) = block_touch_range[bi];
         let inv_idx = block_invoking_idx[bi];
-        byte_mask.fill(0);
-        first_write_idx.fill(u32::MAX);
+        for ai in written.drain(..) {
+            byte_mask[ai as usize] = 0;
+            first_write_idx[ai as usize] = u32::MAX;
+        }
         let tg = &mut touch_gen[bi * w..(bi + 1) * w];
+        let tk = &mut touch_kill[bi * w..(bi + 1) * w];
         let rg = &mut read_gen[bi * w..(bi + 1) * w];
         let fk = &mut full_kill[bi * w..(bi + 1) * w];
 
@@ -511,13 +603,36 @@ pub fn color_stack_slots(
                     continue;
                 }
                 let is_esc = escaped[t.slot as usize];
+                if is_esc && scoped[t.slot as usize] {
+                    // Live from `lifetime_start` or any use (not from its
+                    // `StackAddr`) to `lifetime_end`.
+                    match t.kind {
+                        TouchKind::Addr => {}
+                        TouchKind::End => {
+                            clear_bit(tg, ai);
+                            set_bit(tk, ai);
+                        }
+                        _ => set_bit(tg, ai),
+                    }
+                    continue;
+                }
                 if is_esc {
                     // Escaped slot starts being live at StackAddr or any access.
                     set_bit(tg, ai);
                     continue;
                 }
+                if t.kind == TouchKind::Start {
+                    // The contents are new: nothing reads what was there
+                    // before, as after a full overwrite (but no access).
+                    if !has_bit(fk, ai) && !has_bit(rg, ai) {
+                        set_bit(fk, ai);
+                        block_first_kill[bi].push((ai as u32, rel as u32));
+                    }
+                    continue;
+                }
                 if !t.read && !t.write {
-                    // Pure StackAddr of a non-escaping slot does not touch memory.
+                    // Pure StackAddr of a non-escaping slot does not touch
+                    // memory, nor does its `lifetime_end`.
                     continue;
                 }
                 set_bit(tg, ai);
@@ -531,6 +646,7 @@ pub fn color_stack_slots(
                 if t.write && before_invoke {
                     if first_write_idx[ai] == u32::MAX {
                         first_write_idx[ai] = rel as u32;
+                        written.push(ai as u32);
                     }
                     let mut killed = t.full_kill;
                     if !killed
@@ -564,11 +680,21 @@ pub fn color_stack_slots(
             touched_out[bi * w + k] = touch_gen[bi * w + k];
         }
     }
+    // A round looks again only at the blocks a predecessor of which changed
+    // since their last visit: any other one would compute what it has. The
+    // rounds are those of a visit of every block (same sets after each, as
+    // many of them), without walking thousands of blocks again for the few
+    // that still move.
+    let mut dirty = vec![true; nb];
     let mut fwd_settled = false;
     for _ in 0..32 {
         let mut changed = false;
         for &b in order {
             let bi = b.index();
+            if !std::mem::take(&mut dirty[bi]) {
+                continue;
+            }
+            let mut out_changed = false;
             for k in 0..w {
                 let mut tin = touched_in[bi * w + k];
                 for &p in cfg.preds(b) {
@@ -578,10 +704,16 @@ pub fn color_stack_slots(
                     touched_in[bi * w + k] = tin;
                     changed = true;
                 }
-                let tout = tin | touch_gen[bi * w + k];
+                let tout = touch_gen[bi * w + k] | (tin & !touch_kill[bi * w + k]);
                 if tout != touched_out[bi * w + k] {
                     touched_out[bi * w + k] = tout;
-                    changed = true;
+                    out_changed = true;
+                }
+            }
+            if out_changed {
+                changed = true;
+                for &s in cfg.succs(b) {
+                    dirty[s.index()] = true;
                 }
             }
         }
@@ -602,11 +734,18 @@ pub fn color_stack_slots(
             read_in[bi * w + k] = read_gen[bi * w + k];
         }
     }
+    // As above, the other way: a block is looked at again when one of its
+    // successors changed.
+    dirty.fill(true);
     let mut settled = false;
     for _ in 0..32 {
         let mut changed = false;
         for &b in order.iter().rev() {
             let bi = b.index();
+            if !std::mem::take(&mut dirty[bi]) {
+                continue;
+            }
+            let mut in_changed = false;
             for k in 0..w {
                 let mut rout = 0u64;
                 for &s in cfg.succs(b) {
@@ -615,7 +754,13 @@ pub fn color_stack_slots(
                 let rin = read_gen[bi * w + k] | (rout & !full_kill[bi * w + k]);
                 if rin != read_in[bi * w + k] {
                     read_in[bi * w + k] = rin;
-                    changed = true;
+                    in_changed = true;
+                }
+            }
+            if in_changed {
+                changed = true;
+                for &p in cfg.preds(b) {
+                    dirty[p.index()] = true;
                 }
             }
         }
@@ -654,7 +799,13 @@ pub fn color_stack_slots(
                 if ai == u32::MAX as usize {
                     continue;
                 }
-                if escaped[t.slot as usize] || t.read || t.write {
+                if escaped[t.slot as usize] && scoped[t.slot as usize] {
+                    match t.kind {
+                        TouchKind::Addr => {}
+                        TouchKind::End => clear_bit(&mut cur_touched, ai),
+                        _ => set_bit(&mut cur_touched, ai),
+                    }
+                } else if escaped[t.slot as usize] || t.read || t.write {
                     set_bit(&mut cur_touched, ai);
                 }
             }
@@ -669,6 +820,11 @@ pub fn color_stack_slots(
             }
         }
         let inv_idx = block_invoking_idx[bi];
+        // The block's first kills by position, met from the last one on the
+        // way back (rather than all of them looked at for each instruction).
+        block_first_kill[bi].sort_unstable_by_key(|&(_, kill_rel)| kill_rel);
+        let kills = &block_first_kill[bi];
+        let mut kc = kills.len();
 
         for rel in (0..ninst).rev() {
             let touches = &inst_touches[ts as usize + rel];
@@ -691,6 +847,11 @@ pub fn color_stack_slots(
                 }
                 let is_esc = escaped[t.slot as usize];
                 if !is_esc && !t.read && !t.write {
+                    continue;
+                }
+                // A scoped slot is not in use at its `StackAddr`, nor at
+                // its `lifetime_end` (live until then anyway).
+                if is_esc && scoped[t.slot as usize] && matches!(t.kind, TouchKind::Addr | TouchKind::End) {
                     continue;
                 }
                 if !inst_slots.contains(&ai) {
@@ -719,14 +880,17 @@ pub fn color_stack_slots(
                 if ai == u32::MAX as usize || escaped[t.slot as usize] {
                     continue;
                 }
-                if t.write && !t.read && t.full_kill && before_invoke {
+                if (t.write && !t.read && t.full_kill && before_invoke) || t.kind == TouchKind::Start {
                     live_read[ai / 64] &= !(1u64 << (ai % 64));
                 }
             }
-            for &(ai, kill_rel) in &block_first_kill[bi] {
-                if kill_rel == rel as u32 {
-                    live_read[ai as usize / 64] &= !(1u64 << (ai as usize % 64));
-                }
+            while kc > 0 && kills[kc - 1].1 > rel as u32 {
+                kc -= 1;
+            }
+            while kc > 0 && kills[kc - 1].1 == rel as u32 {
+                let ai = kills[kc - 1].0 as usize;
+                live_read[ai / 64] &= !(1u64 << (ai % 64));
+                kc -= 1;
             }
             for t in touches {
                 let ai = slot_to_act[t.slot as usize] as usize;
@@ -1261,5 +1425,388 @@ mod tests {
 
         let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
         assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    /// The dataflow rounds look again only at the blocks next to one that
+    /// changed. Here the blocks are walked in layout order (an unreachable
+    /// block keeps the reverse postorder from covering the layout), against
+    /// the flow, so the sets take a round per block to cross the chain and
+    /// then go around the loop: `a` is live across it and keeps apart from
+    /// `b`; `c`, written once `a` is read for the last time, shares with one
+    /// of them.
+    #[test]
+    fn dirty_block_rounds_carry_liveness_through_a_reversed_chain_and_a_loop() {
+        let mut f = Function::new("reversed_loop", Signature::new(&[Type::I64], &[Type::I64]));
+        let s_a = f.create_stack_slot(8, 8);
+        let s_b = f.create_stack_slot(8, 8);
+        let s_c = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let n = b.append_block_param(entry, Type::I64);
+        let dead = b.create_block();
+        let chain: Vec<Block> = (0..12).map(|_| b.create_block()).collect();
+        let header = b.create_block();
+        let i = b.append_block_param(header, Type::I64);
+        let body = b.create_block();
+        let exit = b.create_block();
+
+        b.switch_to_block(entry);
+        let p_a = b.stack_addr(s_a, 0);
+        let k7 = b.iconst(Type::I64, 7);
+        b.store(MemFlags::trusted(), k7, p_a, 0);
+        b.jump(chain[11], &[]);
+
+        b.switch_to_block(dead);
+        let zero = b.iconst(Type::I64, 0);
+        b.ret(&[zero]);
+
+        for k in (1..12).rev() {
+            b.switch_to_block(chain[k]);
+            b.jump(chain[k - 1], &[]);
+        }
+        b.switch_to_block(chain[0]);
+        let z = b.iconst(Type::I64, 0);
+        b.jump(header, &[z]);
+
+        b.switch_to_block(header);
+        let more = b.icmp(IntCC::Ult, i, n);
+        b.brif(more, body, &[], exit, &[]);
+
+        b.switch_to_block(body);
+        let p_b = b.stack_addr(s_b, 0);
+        b.store(MemFlags::trusted(), i, p_b, 0);
+        let v_b = b.load(Type::I64, MemFlags::trusted(), p_b, 0);
+        let one = b.iconst(Type::I64, 1);
+        let next = b.iadd(v_b, one);
+        b.jump(header, &[next]);
+
+        b.switch_to_block(exit);
+        let v_a = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
+        let p_c = b.stack_addr(s_c, 0);
+        b.store(MemFlags::trusted(), v_a, p_c, 0);
+        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
+        b.ret(&[v_c]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8, 8], &[8, 8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1], "a is live across the loop that uses b");
+        assert_eq!(c.groups.len(), 2, "{:?}", c.group_of);
+    }
+
+    /// The bytes a block's stores cover are counted per block: a slot that
+    /// one block overwrites in full with two halves, and the next one with
+    /// one half only, is still read there through the other half, so it
+    /// stays live from the first block into the second and keeps apart from
+    /// `b`, which lives in between.
+    #[test]
+    fn covered_bytes_of_one_block_do_not_complete_a_store_of_the_next() {
+        let mut f = Function::new("halves", Signature::new(&[], &[Type::I64]));
+        let s_a = f.create_stack_slot(8, 8);
+        let s_b = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let first = b.create_block();
+        let second = b.create_block();
+
+        b.switch_to_block(first);
+        let p_a = b.stack_addr(s_a, 0);
+        let lo = b.iconst(Type::I32, 1);
+        let hi = b.iconst(Type::I32, 2);
+        b.store(MemFlags::trusted(), lo, p_a, 0);
+        b.store(MemFlags::trusted(), hi, p_a, 4);
+        let whole = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
+        let p_b = b.stack_addr(s_b, 0);
+        b.store(MemFlags::trusted(), whole, p_b, 0);
+        let v_b = b.load(Type::I64, MemFlags::trusted(), p_b, 0);
+        b.jump(second, &[]);
+
+        b.switch_to_block(second);
+        let lo2 = b.iconst(Type::I32, 3);
+        b.store(MemFlags::trusted(), lo2, p_a, 0);
+        let again = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
+        let sum = b.iadd(again, v_b);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    /// One block that overwrites, then reads, forty slots one after the
+    /// other (half of them in two halves): the first kills are met from the
+    /// last one on the way back, and the forty share one group.
+    #[test]
+    fn many_slots_killed_in_turn_in_one_block_share_one_group() {
+        let n = 40;
+        let mut f = Function::new("in_turn", Signature::new(&[], &[Type::I64]));
+        let slots: Vec<StackSlot> = (0..n).map(|_| f.create_stack_slot(8, 8)).collect();
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let mut acc = b.iconst(Type::I64, 0);
+        for (k, &s) in slots.iter().enumerate() {
+            let p = b.stack_addr(s, 0);
+            if k % 2 == 0 {
+                let v = b.iconst(Type::I64, k as i64);
+                b.store(MemFlags::trusted(), v, p, 0);
+            } else {
+                let lo = b.iconst(Type::I32, k as i64);
+                b.store(MemFlags::trusted(), lo, p, 4);
+                b.store(MemFlags::trusted(), lo, p, 0);
+            }
+            let v = b.load(Type::I64, MemFlags::trusted(), p, 0);
+            acc = b.iadd(acc, v);
+        }
+        b.ret(&[acc]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &vec![8; n], &vec![8; n]);
+        assert_eq!(c.groups.len(), 1, "{:?}", c.group_of);
+    }
+
+    /// A function without a loop settles its pointer origins in one round
+    /// (debug builds run the second one and check it changes nothing): a
+    /// pointer to `a` merged with itself at a join stays `a`'s and lets `a`
+    /// share with `c`, while a join of pointers to `b` and `d` lets both
+    /// escape: written through the join, they stay live to the end and
+    /// keep apart from `e`, used after it.
+    #[test]
+    fn loop_free_pointer_origins_settle_in_one_round() {
+        let mut f = Function::new("diamonds", Signature::new(&[Type::I64], &[Type::I64]));
+        let s_a = f.create_stack_slot(8, 8);
+        let s_b = f.create_stack_slot(8, 8);
+        let s_c = f.create_stack_slot(8, 8);
+        let s_d = f.create_stack_slot(8, 8);
+        let s_e = f.create_stack_slot(8, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let x = b.append_block_param(entry, Type::I64);
+        let left = b.create_block();
+        let right = b.create_block();
+        let join = b.create_block();
+        let q = b.append_block_param(join, Type::I64);
+        let left2 = b.create_block();
+        let right2 = b.create_block();
+        let join2 = b.create_block();
+        let r = b.append_block_param(join2, Type::I64);
+
+        b.switch_to_block(entry);
+        let p_a = b.stack_addr(s_a, 0);
+        b.brif(x, left, &[], right, &[]);
+        b.switch_to_block(left);
+        b.jump(join, &[p_a]);
+        b.switch_to_block(right);
+        b.jump(join, &[p_a]);
+
+        b.switch_to_block(join);
+        b.store(MemFlags::trusted(), x, q, 0);
+        let v_a = b.load(Type::I64, MemFlags::trusted(), q, 0);
+        let p_c = b.stack_addr(s_c, 0);
+        b.store(MemFlags::trusted(), v_a, p_c, 0);
+        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
+        b.brif(v_c, left2, &[], right2, &[]);
+
+        b.switch_to_block(left2);
+        let p_b = b.stack_addr(s_b, 0);
+        b.jump(join2, &[p_b]);
+        b.switch_to_block(right2);
+        let p_d = b.stack_addr(s_d, 0);
+        b.jump(join2, &[p_d]);
+
+        b.switch_to_block(join2);
+        b.store(MemFlags::trusted(), v_c, r, 0);
+        let p_e = b.stack_addr(s_e, 0);
+        b.store(MemFlags::trusted(), x, p_e, 0);
+        let v_e = b.load(Type::I64, MemFlags::trusted(), p_e, 0);
+        let v_r = b.load(Type::I64, MemFlags::trusted(), r, 0);
+        let sum = b.iadd(v_e, v_r);
+        b.ret(&[sum]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[8; 5], &[8; 5]);
+        assert_eq!(c.group_of[0], c.group_of[2], "a and c are live one after the other");
+        assert_ne!(c.group_of[1], c.group_of[4], "b escapes and is live where e is");
+        assert_ne!(c.group_of[3], c.group_of[4], "d escapes and is live where e is");
+    }
+
+    /// `ext_capture(p)` keeps `p`: the slot escapes.
+    fn capture_decls() -> (ModuleDecls, FuncId) {
+        let mut decls = ModuleDecls::default();
+        let ext = decls.declare_func("ext_capture", Signature::new(&[Type::I64], &[]), Linkage::Import);
+        (decls, ext)
+    }
+
+    /// Two escaped 64-byte slots, each filled and handed to `ext_capture`;
+    /// their addresses are made up front (as `licm` and `hoist` leave
+    /// them). `scopes(b, s0, s1, phase)` adds markers: phase 0 before the
+    /// first slot's use, 1 between the uses, 2 after the second's.
+    fn two_escaped_uses(scopes: impl Fn(&mut FunctionBuilder, StackSlot, StackSlot, u32)) -> (Function, ModuleDecls) {
+        let (decls, ext) = capture_decls();
+        let mut f = Function::new("scoped", Signature::new(&[], &[]));
+        let s0 = f.create_stack_slot(64, 8);
+        let s1 = f.create_stack_slot(64, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let p0 = b.stack_addr(s0, 0);
+        let p1 = b.stack_addr(s1, 0);
+        let c = b.iconst(Type::I64, 7);
+        scopes(&mut b, s0, s1, 0);
+        b.store(MemFlags::trusted(), c, p0, 0);
+        b.call(ext, &[p0], &[]);
+        scopes(&mut b, s0, s1, 1);
+        b.store(MemFlags::trusted(), c, p1, 0);
+        b.call(ext, &[p1], &[]);
+        scopes(&mut b, s0, s1, 2);
+        b.ret(&[]);
+        (f, decls)
+    }
+
+    #[test]
+    fn escaped_slots_in_disjoint_scopes_share() {
+        let (f, decls) = two_escaped_uses(|b, s0, s1, phase| match phase {
+            0 => b.lifetime(LifetimeKind::Start, s0),
+            1 => {
+                b.lifetime(LifetimeKind::End, s0);
+                b.lifetime(LifetimeKind::Start, s1);
+            }
+            _ => b.lifetime(LifetimeKind::End, s1),
+        });
+        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
+        assert_eq!(c.group_of[0], c.group_of[1], "s0 ends before s1 starts");
+    }
+
+    #[test]
+    fn escaped_slots_without_markers_or_in_overlapping_scopes_do_not_share() {
+        let (f, decls) = two_escaped_uses(|_, _, _, _| {});
+        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1], "an unscoped escaped slot lives on");
+        let (f, decls) = two_escaped_uses(|b, s0, s1, phase| match phase {
+            0 => {
+                b.lifetime(LifetimeKind::Start, s0);
+                b.lifetime(LifetimeKind::Start, s1);
+            }
+            1 => {}
+            _ => {
+                b.lifetime(LifetimeKind::End, s1);
+                b.lifetime(LifetimeKind::End, s0);
+            }
+        });
+        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1], "nested scopes");
+        // Only the second slot is scoped: the first one, escaped, lives on.
+        let (f, decls) = two_escaped_uses(|b, _, s1, phase| match phase {
+            1 => b.lifetime(LifetimeKind::Start, s1),
+            2 => b.lifetime(LifetimeKind::End, s1),
+            _ => {}
+        });
+        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1], "s0 has no end");
+    }
+
+    #[test]
+    fn access_after_the_end_of_a_scope_keeps_the_slot_live() {
+        // A pass that moved an access past the end (or a scope without a
+        // start) only makes the slot live again from that access.
+        let (decls, ext) = capture_decls();
+        let mut f = Function::new("late", Signature::new(&[], &[Type::I64]));
+        let s0 = f.create_stack_slot(64, 8);
+        let s1 = f.create_stack_slot(64, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let p0 = b.stack_addr(s0, 0);
+        let p1 = b.stack_addr(s1, 0);
+        let c = b.iconst(Type::I64, 7);
+        b.lifetime(LifetimeKind::Start, s0);
+        b.store(MemFlags::trusted(), c, p0, 0);
+        b.call(ext, &[p0], &[]);
+        b.lifetime(LifetimeKind::End, s0);
+        b.lifetime(LifetimeKind::Start, s1);
+        b.store(MemFlags::trusted(), c, p1, 0);
+        b.call(ext, &[p1], &[]);
+        let late = b.load(Type::I64, MemFlags::trusted(), p0, 0);
+        b.lifetime(LifetimeKind::End, s1);
+        b.ret(&[late]);
+        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
+        assert_ne!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn scopes_inside_a_loop_share() {
+        // The shape of two inlined calls in a loop body: each slot lives
+        // from its start to its end on every turn, not around the loop.
+        let (decls, ext) = capture_decls();
+        let mut f = Function::new("loop_scopes", Signature::new(&[Type::I64], &[]));
+        let s0 = f.create_stack_slot(64, 8);
+        let s1 = f.create_stack_slot(64, 8);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let n = b.append_block_param(entry, Type::I64);
+        let header = b.create_block();
+        let exit = b.create_block();
+        b.switch_to_block(entry);
+        let p0 = b.stack_addr(s0, 0);
+        let p1 = b.stack_addr(s1, 0);
+        b.jump(header, &[]);
+        b.switch_to_block(header);
+        b.lifetime(LifetimeKind::Start, s0);
+        b.store(MemFlags::trusted(), n, p0, 0);
+        b.call(ext, &[p0], &[]);
+        b.lifetime(LifetimeKind::End, s0);
+        b.lifetime(LifetimeKind::Start, s1);
+        b.store(MemFlags::trusted(), n, p1, 8);
+        b.call(ext, &[p1], &[]);
+        b.lifetime(LifetimeKind::End, s1);
+        b.brif(n, header, &[], exit, &[]);
+        b.switch_to_block(exit);
+        b.ret(&[]);
+        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
+        assert_eq!(c.group_of[0], c.group_of[1]);
+    }
+
+    #[test]
+    fn a_start_ends_what_a_nonescaping_slot_held_on_the_last_turn() {
+        // Partial stores never kill a slot's contents: without the starts,
+        // what each slot holds is read on the next turn as far as the
+        // reads can tell, and both slots stay live around the loop.
+        for scoped in [false, true] {
+            let mut f = Function::new("partial", Signature::new(&[Type::I64], &[Type::I64]));
+            let s0 = f.create_stack_slot(16, 8);
+            let s1 = f.create_stack_slot(16, 8);
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let n = b.append_block_param(entry, Type::I64);
+            let header = b.create_block();
+            let acc = b.append_block_param(header, Type::I64);
+            let exit = b.create_block();
+            b.switch_to_block(entry);
+            let p0 = b.stack_addr(s0, 0);
+            let p1 = b.stack_addr(s1, 0);
+            b.jump(header, &[n]);
+            b.switch_to_block(header);
+            if scoped {
+                b.lifetime(LifetimeKind::Start, s0);
+            }
+            b.store(MemFlags::trusted(), acc, p0, 0);
+            let x = b.load(Type::I64, MemFlags::trusted(), p0, 0);
+            if scoped {
+                b.lifetime(LifetimeKind::End, s0);
+                b.lifetime(LifetimeKind::Start, s1);
+            }
+            b.store(MemFlags::trusted(), x, p1, 8);
+            let y = b.load(Type::I64, MemFlags::trusted(), p1, 8);
+            if scoped {
+                b.lifetime(LifetimeKind::End, s1);
+            }
+            b.brif(y, header, &[y], exit, &[]);
+            b.switch_to_block(exit);
+            b.ret(&[y]);
+            let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[8, 8]);
+            assert_eq!(c.group_of[0] == c.group_of[1], scoped, "scoped: {scoped}");
+        }
     }
 }

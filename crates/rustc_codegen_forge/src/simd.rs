@@ -19,6 +19,8 @@ use rustc_span::{Span, Spanned, Symbol};
 use crate::base::{FunctionCx, codegen_operand};
 use crate::place::{CPlace, CValue, Pointer};
 
+mod avx512;
+
 /// IR type used for packed in-body copies of a SIMD vector (stack-to-stack /
 /// `CValue::load_scalar`). Cross-function ABI lowering lives in `crate::abi`.
 pub(crate) fn simd_copy_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Type {
@@ -28,6 +30,8 @@ pub(crate) fn simd_copy_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Ty
         4 => Type::I32,
         8 => Type::F64,
         16 => Type::V128,
+        32 if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => Type::V256,
+        64 if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => Type::V512,
         n => tcx.dcx().fatal(format!(
             "rustc_codegen_forge: {n}-byte SIMD vectors ({}) are not supported yet",
             layout.ty
@@ -213,6 +217,157 @@ fn wasm_memory_index<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>
     }
 }
 
+/// The `__forge_wasm_*` import (`forge_ir::wasm_intrinsic`) of a baseline
+/// WebAssembly SIMD128 LLVM intrinsic (`llvm.wasm.*`, the `link_name`s of
+/// `core::arch::wasm32` functions without a target-independent IR op): the
+/// wasm backend emits the instruction in place of calls to it, with the
+/// operands in the order of the LLVM intrinsic's.
+pub(crate) fn wasm_simd128_import(llvm_name: &str) -> Option<&'static str> {
+    Some(match llvm_name.strip_prefix("llvm.wasm.")? {
+        "anytrue.v16i8" => "__forge_wasm_v128_any_true",
+        "alltrue.v16i8" => "__forge_wasm_i8x16_all_true",
+        "alltrue.v8i16" => "__forge_wasm_i16x8_all_true",
+        "alltrue.v4i32" => "__forge_wasm_i32x4_all_true",
+        "alltrue.v2i64" => "__forge_wasm_i64x2_all_true",
+        "dot" => "__forge_wasm_i32x4_dot_i16x8_s",
+        "avgr.unsigned.v16i8" => "__forge_wasm_i8x16_avgr_u",
+        "avgr.unsigned.v8i16" => "__forge_wasm_i16x8_avgr_u",
+        "extadd.pairwise.signed.v8i16" => "__forge_wasm_i16x8_extadd_pairwise_i8x16_s",
+        "extadd.pairwise.unsigned.v8i16" => "__forge_wasm_i16x8_extadd_pairwise_i8x16_u",
+        "extadd.pairwise.signed.v4i32" => "__forge_wasm_i32x4_extadd_pairwise_i16x8_s",
+        "extadd.pairwise.unsigned.v4i32" => "__forge_wasm_i32x4_extadd_pairwise_i16x8_u",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_simd128_imports_are_the_registered_instructions() {
+    use forge_ir::wasm_intrinsic::{WasmIntrinsicKind, lookup};
+
+    let table = [
+        ("llvm.wasm.anytrue.v16i8", 0x53, 1, true),
+        ("llvm.wasm.alltrue.v16i8", 0x63, 1, true),
+        ("llvm.wasm.avgr.unsigned.v16i8", 0x7B, 2, false),
+        ("llvm.wasm.extadd.pairwise.signed.v8i16", 0x7C, 1, false),
+        ("llvm.wasm.extadd.pairwise.unsigned.v8i16", 0x7D, 1, false),
+        ("llvm.wasm.extadd.pairwise.signed.v4i32", 0x7E, 1, false),
+        ("llvm.wasm.extadd.pairwise.unsigned.v4i32", 0x7F, 1, false),
+        ("llvm.wasm.alltrue.v8i16", 0x83, 1, true),
+        ("llvm.wasm.avgr.unsigned.v8i16", 0x9B, 2, false),
+        ("llvm.wasm.alltrue.v4i32", 0xA3, 1, true),
+        ("llvm.wasm.dot", 0xBA, 2, false),
+        ("llvm.wasm.alltrue.v2i64", 0xC3, 1, true),
+    ];
+    for (llvm, opcode, arity, ret_i32) in table {
+        let import = wasm_simd128_import(llvm).unwrap_or_else(|| panic!("`{llvm}` has no import"));
+        let intrinsic = lookup(import).unwrap_or_else(|| panic!("`{import}` is not registered"));
+        assert_eq!(intrinsic.kind, WasmIntrinsicKind::Simd128 { opcode, arity, ret_i32 }, "{llvm}");
+        assert!(intrinsic.pure, "{llvm}");
+    }
+    let registered = forge_ir::wasm_intrinsic::WASM_INTRINSICS
+        .iter()
+        .filter(|i| matches!(i.kind, WasmIntrinsicKind::Simd128 { .. }))
+        .count();
+    assert_eq!(registered, table.len());
+    for other in [
+        "llvm.wasm.bitmask.v16i8",
+        "llvm.wasm.bitselect.v16i8",
+        "llvm.wasm.swizzle",
+        "llvm.wasm.q15mulr.sat.signed",
+        "llvm.wasm.relaxed.swizzle",
+        "llvm.wasm.memory.size.i32",
+        "llvm.wasm.",
+    ] {
+        assert_eq!(wasm_simd128_import(other), None, "{other}");
+    }
+}
+
+/// The `__forge_wasm_*` import (`forge_ir::wasm_intrinsic`) of an LLVM
+/// relaxed SIMD intrinsic (`llvm.wasm.relaxed.*`, the `link_name`s of
+/// `core::arch::wasm32`'s `*_relaxed_*` functions): the wasm backend emits
+/// the instruction in place of calls to it, with the operands in the order
+/// of the LLVM intrinsic's.
+pub(crate) fn wasm_relaxed_simd_import(llvm_name: &str) -> Option<&'static str> {
+    Some(match llvm_name.strip_prefix("llvm.wasm.relaxed.")? {
+        "swizzle" => "__forge_wasm_relaxed_swizzle",
+        "trunc.signed" => "__forge_wasm_relaxed_trunc_f32x4_s",
+        "trunc.unsigned" => "__forge_wasm_relaxed_trunc_f32x4_u",
+        "trunc.signed.zero" => "__forge_wasm_relaxed_trunc_f64x2_s_zero",
+        "trunc.unsigned.zero" => "__forge_wasm_relaxed_trunc_f64x2_u_zero",
+        "madd.v4f32" => "__forge_wasm_relaxed_madd_f32x4",
+        "nmadd.v4f32" => "__forge_wasm_relaxed_nmadd_f32x4",
+        "madd.v2f64" => "__forge_wasm_relaxed_madd_f64x2",
+        "nmadd.v2f64" => "__forge_wasm_relaxed_nmadd_f64x2",
+        "laneselect.v16i8" => "__forge_wasm_relaxed_laneselect_i8x16",
+        "laneselect.v8i16" => "__forge_wasm_relaxed_laneselect_i16x8",
+        "laneselect.v4i32" => "__forge_wasm_relaxed_laneselect_i32x4",
+        "laneselect.v2i64" => "__forge_wasm_relaxed_laneselect_i64x2",
+        "min.v4f32" => "__forge_wasm_relaxed_min_f32x4",
+        "max.v4f32" => "__forge_wasm_relaxed_max_f32x4",
+        "min.v2f64" => "__forge_wasm_relaxed_min_f64x2",
+        "max.v2f64" => "__forge_wasm_relaxed_max_f64x2",
+        "q15mulr.signed" => "__forge_wasm_relaxed_q15mulr_s",
+        "dot.i8x16.i7x16.signed" => "__forge_wasm_relaxed_dot_i8x16_i7x16_s",
+        "dot.i8x16.i7x16.add.signed" => "__forge_wasm_relaxed_dot_i8x16_i7x16_add_s",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_relaxed_simd_imports_are_the_registered_instructions() {
+    use forge_ir::wasm_intrinsic::{WasmIntrinsicKind, lookup};
+
+    // Every `llvm.wasm.relaxed.*` of `core::arch::wasm32`, with the opcode
+    // (`0xFD` prefix) and the number of operands of its instruction.
+    let table = [
+        ("llvm.wasm.relaxed.swizzle", 0x100, 2),
+        ("llvm.wasm.relaxed.trunc.signed", 0x101, 1),
+        ("llvm.wasm.relaxed.trunc.unsigned", 0x102, 1),
+        ("llvm.wasm.relaxed.trunc.signed.zero", 0x103, 1),
+        ("llvm.wasm.relaxed.trunc.unsigned.zero", 0x104, 1),
+        ("llvm.wasm.relaxed.madd.v4f32", 0x105, 3),
+        ("llvm.wasm.relaxed.nmadd.v4f32", 0x106, 3),
+        ("llvm.wasm.relaxed.madd.v2f64", 0x107, 3),
+        ("llvm.wasm.relaxed.nmadd.v2f64", 0x108, 3),
+        ("llvm.wasm.relaxed.laneselect.v16i8", 0x109, 3),
+        ("llvm.wasm.relaxed.laneselect.v8i16", 0x10A, 3),
+        ("llvm.wasm.relaxed.laneselect.v4i32", 0x10B, 3),
+        ("llvm.wasm.relaxed.laneselect.v2i64", 0x10C, 3),
+        ("llvm.wasm.relaxed.min.v4f32", 0x10D, 2),
+        ("llvm.wasm.relaxed.max.v4f32", 0x10E, 2),
+        ("llvm.wasm.relaxed.min.v2f64", 0x10F, 2),
+        ("llvm.wasm.relaxed.max.v2f64", 0x110, 2),
+        ("llvm.wasm.relaxed.q15mulr.signed", 0x111, 2),
+        ("llvm.wasm.relaxed.dot.i8x16.i7x16.signed", 0x112, 2),
+        ("llvm.wasm.relaxed.dot.i8x16.i7x16.add.signed", 0x113, 3),
+    ];
+    for (llvm, opcode, arity) in table {
+        let import = wasm_relaxed_simd_import(llvm).unwrap_or_else(|| panic!("`{llvm}` has no import"));
+        let intrinsic = lookup(import).unwrap_or_else(|| panic!("`{import}` is not registered"));
+        assert_eq!(intrinsic.kind, WasmIntrinsicKind::RelaxedSimd { opcode, arity }, "{llvm}");
+        assert!(intrinsic.pure, "{llvm}");
+    }
+    // The registry holds no relaxed SIMD instruction the frontend cannot name.
+    let registered = forge_ir::wasm_intrinsic::WASM_INTRINSICS
+        .iter()
+        .filter(|i| matches!(i.kind, WasmIntrinsicKind::RelaxedSimd { .. }))
+        .count();
+    assert_eq!(registered, table.len());
+    for other in [
+        "llvm.wasm.relaxed.madd",
+        "llvm.wasm.relaxed.madd.v8f32",
+        "llvm.wasm.relaxed.laneselect.v4f32",
+        "llvm.wasm.relaxed.",
+        "llvm.wasm.swizzle",
+        "llvm.wasm.memory.size.i32",
+        "relaxed.swizzle",
+    ] {
+        assert_eq!(wasm_relaxed_simd_import(other), None, "{other}");
+    }
+}
+
 /// A SIMD type that maps onto (the low half of) one `v128` register.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VecTy {
@@ -269,6 +424,187 @@ fn wide_vector_simd_enabled() -> bool {
     *ON.get_or_init(|| !crate::env_flag("FORGE_NO_WIDE_SIMD"))
 }
 
+/// `FORGE_NO_V256=1` disables native 256-bit `Type::V256` emission inside
+/// function bodies and falls back to 128-bit chunks (for A/B parity checks),
+/// while keeping `Type::V256` at ABI boundaries where the C/SysV/Win64 ABI
+/// requires `ymm`.
+pub(crate) fn v256_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::env_flag("FORGE_NO_V256"))
+}
+
+/// Whether the current x86-64 function enables AVX (or a feature implying AVX).
+pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    is_x86_64(fx)
+        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+            )
+        })
+}
+
+/// Whether the current x86-64 function enables AVX2 (or a feature implying AVX2).
+pub(crate) fn fn_has_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    is_x86_64(fx)
+        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+            matches!(f.as_str(), "avx2" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+        })
+}
+
+/// Whether the current x86-64 function enables VPCLMULQDQ, the 256-bit
+/// `VEX`-encoded carry-less multiply (the feature implies AVX, not AVX2).
+pub(crate) fn fn_has_vpclmulqdq(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    is_x86_64(fx) && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "vpclmulqdq")
+}
+
+/// Whether the current function may emit `Type::V256` IR instructions.
+pub(crate) fn v256_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    v256_allowed() && fn_has_avx(fx)
+}
+
+/// Whether the current function may emit AVX2-only 256-bit integer `VEX.256` ops.
+pub(crate) fn v256_avx2_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    v256_allowed() && fn_has_avx2(fx)
+}
+
+/// `FORGE_NO_V512=1` disables native 512-bit `Type::V512` emission inside
+/// function bodies, which keep the 128- and 256-bit lowering they had
+/// before (for A/B parity checks), while keeping `Type::V512` at ABI
+/// boundaries where the SysV and Win64 conventions put an `__m512` in a
+/// `zmm` register.
+pub(crate) fn v512_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::env_flag("FORGE_NO_V512"))
+}
+
+/// Whether the current x86-64 function enables AVX512F (every other
+/// AVX-512 feature implies it).
+pub(crate) fn fn_has_avx512f(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    is_x86_64(fx)
+        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi")
+        })
+}
+
+/// Whether the current function may emit `Type::V512` IR instructions.
+pub(crate) fn v512_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    v512_allowed() && fn_has_avx512f(fx)
+}
+
+/// Maps a primitive scalar lane type onto its 256-bit `VecShape` for AVX2 splats.
+pub(crate) fn v256_splat_shape(ty: Ty<'_>) -> Option<VecShape> {
+    Some(match ty.kind() {
+        ty::Int(ty::IntTy::I8) | ty::Uint(ty::UintTy::U8) => VecShape::I8x32,
+        ty::Int(ty::IntTy::I16) | ty::Uint(ty::UintTy::U16) => VecShape::I16x16,
+        ty::Int(ty::IntTy::I32) | ty::Uint(ty::UintTy::U32) => VecShape::I32x8,
+        ty::Int(ty::IntTy::I64) | ty::Uint(ty::UintTy::U64) => VecShape::I64x4,
+        ty::Float(ty::FloatTy::F32) => VecShape::F32x8,
+        ty::Float(ty::FloatTy::F64) => VecShape::F64x4,
+        _ => return None,
+    })
+}
+
+/// Maps a primitive scalar lane type onto its 512-bit `VecShape` for AVX-512 splats.
+pub(crate) fn v512_splat_shape(ty: Ty<'_>) -> Option<VecShape> {
+    v256_splat_shape(ty)?.wider()
+}
+
+fn wide_shape_from_lane(lane: Type) -> Option<VecShape> {
+    Some(match lane {
+        Type::I8 => VecShape::I8x32,
+        Type::I16 => VecShape::I16x16,
+        Type::I32 => VecShape::I32x8,
+        Type::I64 => VecShape::I64x4,
+        Type::F32 => VecShape::F32x8,
+        Type::F64 => VecShape::F64x4,
+        _ => return None,
+    })
+}
+
+/// A 32-byte SIMD type that maps onto one `v256` register.
+fn v256_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
+    if !ty.is_simd() {
+        return None;
+    }
+    let (count, lane_ty) = ty.simd_size_and_type(fx.tcx);
+    if !matches!(lane_ty.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+        return None;
+    }
+    let lane = fx.layout_of(lane_ty);
+    let bytes = fx.layout_of(ty).size.bytes();
+    if bytes != 32 || count * lane.size.bytes() != 32 {
+        return None;
+    }
+    let BackendRepr::Scalar(s) = lane.backend_repr else { return None };
+    let shape = wide_shape_from_lane(fx.scalar_ty(s))?;
+    Some(VecTy { shape, count, bytes: 32, signed: is_signed(lane_ty) })
+}
+
+/// A 64-byte SIMD type that maps onto one `v512` register.
+fn v512_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
+    if !ty.is_simd() {
+        return None;
+    }
+    let (count, lane_ty) = ty.simd_size_and_type(fx.tcx);
+    if !matches!(lane_ty.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+        return None;
+    }
+    let lane = fx.layout_of(lane_ty);
+    let bytes = fx.layout_of(ty).size.bytes();
+    if bytes != 64 || count * lane.size.bytes() != 64 {
+        return None;
+    }
+    let BackendRepr::Scalar(s) = lane.backend_repr else { return None };
+    let shape = VecShape::with_lane(fx.scalar_ty(s), 512)?;
+    Some(VecTy { shape, count, bytes: 64, signed: is_signed(lane_ty) })
+}
+
+fn load_v512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>) -> Value {
+    if let Some(val) = v.try_scalar()
+        && fx.bcx.ty(val) == Type::V512
+    {
+        return val;
+    }
+    mem(fx, v).load(fx, Type::V512, MemFlags::default())
+}
+
+fn store_v512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, v: Value) {
+    ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+}
+
+/// A 64-byte constant as one `v512`: two `vconst256_bytes` halves.
+pub(crate) fn vconst512_bytes(fx: &mut FunctionCx<'_, '_, '_>, bytes: [u8; 64]) -> Value {
+    let lo = vconst256_bytes(fx, bytes[..32].try_into().unwrap());
+    let hi = vconst256_bytes(fx, bytes[32..].try_into().unwrap());
+    fx.bcx.vconcat(lo, hi)
+}
+
+fn load_v256<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>) -> Value {
+    if let Some(val) = v.try_scalar()
+        && fx.bcx.ty(val) == Type::V256
+    {
+        return val;
+    }
+    mem(fx, v).load(fx, Type::V256, MemFlags::default())
+}
+
+fn store_v256<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, v: Value) {
+    ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+}
+
+pub(crate) fn vconst256_bytes(fx: &mut FunctionCx<'_, '_, '_>, bytes: [u8; 32]) -> Value {
+    let lo = u128::from_le_bytes(bytes[0..16].try_into().unwrap());
+    let hi = u128::from_le_bytes(bytes[16..32].try_into().unwrap());
+    let vlo = fx.bcx.vconst(lo);
+    let vhi = fx.bcx.vconst(hi);
+    fx.bcx.vconcat(vlo, vhi)
+}
+
+fn is_const_zero<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>, len: u64) -> bool {
+    const_operand_bytes(fx, op, len).is_some_and(|b| b.iter().all(|&x| x == 0))
+}
+
 /// `FORGE_SIMD_LOG=1` reports every SIMD intrinsic call that is emulated lane
 /// by lane (to find the ones worth a vector lowering).
 fn log_emulated<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, name: &str, args: &[Spanned<Operand<'tcx>>]) {
@@ -317,11 +653,37 @@ fn store_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, vals
     finish_dest(fx, d);
 }
 
+fn widen_shape(shape: VecShape) -> VecShape {
+    match shape {
+        VecShape::I8x16 => VecShape::I8x32,
+        VecShape::I16x8 => VecShape::I16x16,
+        VecShape::I32x4 => VecShape::I32x8,
+        VecShape::I64x2 => VecShape::I64x4,
+        VecShape::F32x4 => VecShape::F32x8,
+        VecShape::F64x2 => VecShape::F64x4,
+        s => s,
+    }
+}
+
+fn x86_fma_128(fx: &mut FunctionCx<'_, '_, '_>, shape: VecShape, a: Value, b: Value, c: Value) -> Value {
+    let name = if shape == VecShape::F32x4 { "__forge_x86_vfmadd_ps_128" } else { "__forge_x86_vfmadd_pd_128" };
+    fx.lib_call(name, &[Type::V128; 3], &[Type::V128], &[a, b, c])[0]
+}
+
+fn x86_fma_256(fx: &mut FunctionCx<'_, '_, '_>, shape: VecShape, a: Value, b: Value, c: Value) -> Value {
+    let name = if shape == VecShape::F32x4 || shape == VecShape::F32x8 {
+        "__forge_x86_vfmadd_ps_256"
+    } else {
+        "__forge_x86_vfmadd_pd_256"
+    };
+    fx.lib_call(name, &[Type::V256; 3], &[Type::V256], &[a, b, c])[0]
+}
+
 fn is_x86_64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
 }
 
-fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
+pub(crate) fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     is_x86_64(fx)
         && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
 }
@@ -336,8 +698,16 @@ fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
 
 fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     !is_wasm32(fx)
-        || fx.mcx.module.decls.wasm_simd
+        || fx.mcx.module.decls.wasm_simd()
         || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128")
+}
+
+/// Whether the function may use relaxed SIMD: the crate's target features
+/// (`-Ctarget-feature=+relaxed-simd`, `-Ctarget-cpu=bleeding-edge`) or its
+/// own `#[target_feature(enable = "relaxed-simd")]`.
+fn wasm_relaxed_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::RELAXED_SIMD)
+        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "relaxed-simd")
 }
 
 fn wasm_supports_vbinary(op: BinaryOp, shape: VecShape) -> bool {
@@ -650,7 +1020,7 @@ fn wasm_simd_ops_compile_and_reject_unsupported() {
 
     let mut m = Module::new();
     m.decls.ptr_32 = true;
-    m.decls.wasm_simd = true;
+    m.decls.wasm_features.insert(forge_ir::WasmFeatures::SIMD128);
     for shape in [VecShape::I8x16, VecShape::I16x8, VecShape::I32x4] {
         for (add, signed) in [(false, false), (false, true), (true, false), (true, true)] {
             let name = format!("sat_{}_{add}_{signed}", shape.name());
@@ -698,7 +1068,7 @@ fn wasm_simd_ops_compile_and_reject_unsupported() {
     let compile_one = |ret_ty: Type, build: &dyn Fn(&mut FunctionBuilder<'_>, Value, Value) -> Value| {
         let mut m = Module::new();
         m.decls.ptr_32 = true;
-        m.decls.wasm_simd = true;
+        m.decls.wasm_features.insert(forge_ir::WasmFeatures::SIMD128);
         let sig = Signature::new(&[Type::V128, Type::V128], &[ret_ty]);
         let id = m.declare_func("bad", sig.clone(), Linkage::Export);
         let mut f = Function::new_with_ptr("bad", sig, true);
@@ -738,31 +1108,1376 @@ fn wasm_simd_ops_compile_and_reject_unsupported() {
     assert!(compile_one(Type::V128, &|bcx, a, b| bcx.vicmp(IntCC::Ult, VecShape::I64x2, a, b)).unwrap_err().to_string().contains("unsupported"));
 }
 
-/// Wide operations are legal inside an AVX2 function or when the
-/// compilation explicitly targets AVX2. The default executable stays portable.
-fn win_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    let sess = fx.tcx.sess;
-    if !crate::is_win64(&sess.target) { return false }
-    if fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "avx2") { return true }
-    let mut enabled = false;
-    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-    if sess.opts.cg.target_cpu.as_deref() == Some("native") {
-        enabled = std::is_x86_feature_detected!("avx2");
-    }
-    for flag in sess.opts.cg.target_feature.split(',') {
-        match flag {
-            "+avx2" => enabled = true,
-            "-avx2" | "-avx" => enabled = false,
-            _ => {}
+/// Native 256-bit `Type::V256` lowering for portable `simd_*` intrinsics when
+/// AVX/AVX2 is enabled on the current x86-64 function (and `FORGE_NO_V256` is
+/// not set). Returns `false` to fall back to 128-bit chunks or lane-by-lane
+/// emulation (`try_v256_shuffle` may evaluate pure operands before falling
+/// back, which DCE removes if unused).
+fn try_v256_vector_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    n: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let ret_ty = ret.layout().ty;
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let const_lane = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize, count: u64| -> Option<u8> {
+        let c = args[i].node.constant()?;
+        let cv = fx.monomorphize(c.const_);
+        let v = cv.try_eval_scalar_int(fx.tcx, fx.typing_env())?;
+        let idx = v.to_bits(v.size()) as u64;
+        (idx < count).then_some(idx as u8)
+    };
+    match n {
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            let (Some(vt), Some(rt)) = (v256_ty(fx, arg_ty(fx, 0)), v256_ty(fx, ret_ty)) else { return false };
+            if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
+                return false;
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let m = if vt.shape.is_float() {
+                let cc = match n {
+                    "simd_eq" => FloatCC::Eq,
+                    "simd_ne" => FloatCC::Ne,
+                    "simd_lt" => FloatCC::Lt,
+                    "simd_le" => FloatCC::Le,
+                    "simd_gt" => FloatCC::Gt,
+                    _ => FloatCC::Ge,
+                };
+                fx.bcx.vfcmp(cc, vt.shape, a, b)
+            } else {
+                let cc = match (n, vt.signed) {
+                    ("simd_eq", _) => IntCC::Eq,
+                    ("simd_ne", _) => IntCC::Ne,
+                    ("simd_lt", true) => IntCC::Slt,
+                    ("simd_lt", false) => IntCC::Ult,
+                    ("simd_le", true) => IntCC::Sle,
+                    ("simd_le", false) => IntCC::Ule,
+                    ("simd_gt", true) => IntCC::Sgt,
+                    ("simd_gt", false) => IntCC::Ugt,
+                    (_, true) => IntCC::Sge,
+                    (_, false) => IntCC::Uge,
+                };
+                fx.bcx.vicmp(cc, vt.shape, a, b)
+            };
+            store_v256(fx, ret, m);
         }
+        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_and" | "simd_or" | "simd_xor" | "simd_shl"
+        | "simd_shr" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            if v256_ty(fx, arg_ty(fx, 1)) != Some(vt) || v256_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let bop = match (n, vt.shape.is_float()) {
+                ("simd_add", true) => BinaryOp::Fadd,
+                ("simd_sub", true) => BinaryOp::Fsub,
+                ("simd_mul", true) => BinaryOp::Fmul,
+                ("simd_div", true) => BinaryOp::Fdiv,
+                ("simd_add", false) => BinaryOp::Iadd,
+                ("simd_sub", false) => BinaryOp::Isub,
+                ("simd_mul", false) => BinaryOp::Imul,
+                ("simd_and", false) => BinaryOp::Band,
+                ("simd_or", false) => BinaryOp::Bor,
+                ("simd_xor", false) => BinaryOp::Bxor,
+                ("simd_shl", false) => BinaryOp::Ishl,
+                ("simd_shr", false) if vt.signed => BinaryOp::Sshr,
+                ("simd_shr", false) => BinaryOp::Ushr,
+                _ => return false,
+            };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let v = fx.bcx.vbinary(bop, vt.shape, a, b);
+            store_v256(fx, ret, v);
+        }
+        "simd_neg" | "simd_fabs" | "simd_fsqrt" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            let uop = match (n, vt.shape.is_float()) {
+                ("simd_neg", true) => UnaryOp::Fneg,
+                ("simd_neg", false) => UnaryOp::Ineg,
+                ("simd_fabs", true) => UnaryOp::Fabs,
+                ("simd_fsqrt", true) => UnaryOp::Sqrt,
+                _ => return false,
+            };
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let v = fx.bcx.vunary(uop, vt.shape, a);
+            store_v256(fx, ret, v);
+        }
+        "simd_saturating_add" | "simd_saturating_sub" => {
+            if !v256_avx2_enabled(fx) {
+                return false;
+            }
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            if v256_ty(fx, arg_ty(fx, 1)) != Some(vt) || v256_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let name = match (n == "simd_saturating_add", vt.signed, vt.shape) {
+                (true, true, VecShape::I8x32) => "__forge_x86_vpaddsb_256",
+                (true, true, VecShape::I16x16) => "__forge_x86_vpaddsw_256",
+                (true, false, VecShape::I8x32) => "__forge_x86_vpaddusb_256",
+                (true, false, VecShape::I16x16) => "__forge_x86_vpaddusw_256",
+                (false, true, VecShape::I8x32) => "__forge_x86_vpsubsb_256",
+                (false, true, VecShape::I16x16) => "__forge_x86_vpsubsw_256",
+                (false, false, VecShape::I8x32) => "__forge_x86_vpsubusb_256",
+                (false, false, VecShape::I16x16) => "__forge_x86_vpsubusw_256",
+                _ => return false,
+            };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let r = fx.lib_call(name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
+        }
+        "simd_select" => {
+            let (Some(mt), Some(vt)) = (v256_ty(fx, arg_ty(fx, 0)), v256_ty(fx, arg_ty(fx, 1))) else { return false };
+            if mt.count != vt.count || mt.shape.lane_bits() != vt.shape.lane_bits() || v256_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let (m, x, y) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (m, a, b) = (load_v256(fx, m), load_v256(fx, x), load_v256(fx, y));
+            let v = if vt.shape.is_float() {
+                let name = if vt.shape == VecShape::F32x8 { "__forge_x86_blendvps_256" } else { "__forge_x86_blendvpd_256" };
+                // `vblendvp* dst, src1, src2, mask` selects src2 when mask sign bit is 1, src1 when 0.
+                fx.lib_call(name, &[Type::V256; 3], &[Type::V256], &[b, a, m])[0]
+            } else {
+                fx.bcx.vselect(m, a, b)
+            };
+            store_v256(fx, ret, v);
+        }
+        "simd_splat" => {
+            let Some(rt) = v256_ty(fx, ret_ty) else { return false };
+            let x = op(fx, 0);
+            let e = x.load_scalar(fx);
+            let v = fx.bcx.splat(rt.shape, e);
+            store_v256(fx, ret, v);
+        }
+        "simd_bitmask" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
+            let rty = fx.scalar_ty(s);
+            if !rty.is_int() || u64::from(rty.bits()) < vt.count {
+                return false;
+            }
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let m = fx.bcx.vbitmask(vt.shape, a);
+            let m = fx.bcx.int_cast(m, rty, false);
+            ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
+        }
+        "simd_extract" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let v = fx.bcx.extract_lane(vt.shape, a, lane);
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
+        "simd_insert" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
+            let (x, e) = (op(fx, 0), op(fx, 2));
+            let a = load_v256(fx, x);
+            let e = e.load_scalar(fx);
+            let v = fx.bcx.insert_lane(vt.shape, a, lane, e);
+            store_v256(fx, ret, v);
+        }
+        "simd_cast" | "simd_as" => {
+            let in_ty = arg_ty(fx, 0);
+            // 32B -> 32B same-width integer bit-preserving cast.
+            if let (Some(vt), Some(rt)) = (v256_ty(fx, in_ty), v256_ty(fx, ret_ty))
+                && !vt.shape.is_float()
+                && !rt.shape.is_float()
+                && vt.count == rt.count
+                && vt.shape.lane_bits() == rt.shape.lane_bits()
+            {
+                let x = op(fx, 0);
+                let a = load_v256(fx, x);
+                store_v256(fx, ret, a);
+                return true;
+            }
+            // 4B/8B/16B -> 32B integer sign/zero extension (vpmovsx* / vpmovzx*).
+            if v256_avx2_enabled(fx)
+                && let Some(rt) = v256_ty(fx, ret_ty)
+                && !rt.shape.is_float()
+                && in_ty.is_simd()
+            {
+                let (in_count, in_lane_ty) = in_ty.simd_size_and_type(fx.tcx);
+                let in_bytes = fx.layout_of(in_ty).size.bytes();
+                let in_lane_bits = fx.layout_of(in_lane_ty).size.bits() as u32;
+                let in_is_int = matches!(in_lane_ty.kind(), ty::Int(_) | ty::Uint(_));
+                if in_is_int && in_count == rt.count && matches!(in_bytes, 4 | 8 | 16) {
+                    let signed = is_signed(in_lane_ty);
+                    let helper = match (signed, in_lane_bits, rt.shape.lane_bits()) {
+                        (true, 8, 16) => Some("__forge_x86_vpmovsxbw_256"),
+                        (true, 8, 32) => Some("__forge_x86_vpmovsxbd_256"),
+                        (true, 8, 64) => Some("__forge_x86_vpmovsxbq_256"),
+                        (true, 16, 32) => Some("__forge_x86_vpmovsxwd_256"),
+                        (true, 16, 64) => Some("__forge_x86_vpmovsxwq_256"),
+                        (true, 32, 64) => Some("__forge_x86_vpmovsxdq_256"),
+                        (false, 8, 16) => Some("__forge_x86_vpmovzxbw_256"),
+                        (false, 8, 32) => Some("__forge_x86_vpmovzxbd_256"),
+                        (false, 8, 64) => Some("__forge_x86_vpmovzxbq_256"),
+                        (false, 16, 32) => Some("__forge_x86_vpmovzxwd_256"),
+                        (false, 16, 64) => Some("__forge_x86_vpmovzxwq_256"),
+                        (false, 32, 64) => Some("__forge_x86_vpmovzxdq_256"),
+                        _ => None,
+                    };
+                    if let Some(helper) = helper {
+                        let x = op(fx, 0);
+                        let src128 = if let Some(vt) = vec_ty(fx, in_ty) {
+                            load_v(fx, x, vt)
+                        } else {
+                            // 4-byte SIMD input (`i8x4`/`u8x4`): load low 32 bits into xmm.
+                            let w = mem(fx, x).load(fx, Type::I32, MemFlags::default());
+                            fx.bcx.splat(VecShape::I32x4, w)
+                        };
+                        let r = fx.lib_call(helper, &[Type::V128], &[Type::V256], &[src128])[0];
+                        store_v256(fx, ret, r);
+                        return true;
+                    }
+                }
+            }
+            // 32B -> 16B half-width integer truncation (e.g. `i64x4 -> i32x4`).
+            if let (Some(vt), Some(rt)) = (v256_ty(fx, in_ty), vec_ty(fx, ret_ty))
+                && !vt.shape.is_float()
+                && !rt.shape.is_float()
+                && rt.bytes == 16
+                && rt.count == vt.count
+                && rt.shape.lane_bits() * 2 == vt.shape.lane_bits()
+            {
+                let (lb, sb) = ((rt.shape.lane_bits() / 8) as u8, (vt.shape.lane_bits() / 8) as u8);
+                let half_lanes = 8 / lb;
+                let mut idx = [0u8; 16];
+                for i in 0..16u8 {
+                    let (lane, byte) = (i / lb, i % lb);
+                    idx[i as usize] = if i < 8 {
+                        lane * sb + byte
+                    } else {
+                        16 + (lane - half_lanes) * sb + byte
+                    };
+                }
+                let x = op(fx, 0);
+                let a = load_v256(fx, x);
+                let lo = fx.bcx.vhalf(false, a);
+                let hi = fx.bcx.vhalf(true, a);
+                let v = fx.bcx.shuffle(lo, hi, idx);
+                store_v(fx, ret, v, rt);
+                return true;
+            }
+            return false;
+        }
+        "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor" | "simd_reduce_any" | "simd_reduce_all"
+        | "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_min" | "simd_reduce_max" => {
+            let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            if vt.shape.is_float() {
+                return false;
+            }
+            let half = vt.shape.half();
+            let bop = match n {
+                "simd_reduce_or" => BinaryOp::Bor,
+                "simd_reduce_and" => BinaryOp::Band,
+                "simd_reduce_xor" => BinaryOp::Bxor,
+                "simd_reduce_any" => BinaryOp::Umax,
+                "simd_reduce_all" => BinaryOp::Umin,
+                "simd_reduce_add_unordered" | "simd_reduce_add_ordered" => BinaryOp::Iadd,
+                "simd_reduce_min" => if vt.signed { BinaryOp::Smin } else { BinaryOp::Umin },
+                _ => if vt.signed { BinaryOp::Smax } else { BinaryOp::Umax },
+            };
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let lo = fx.bcx.vhalf(false, a);
+            let hi = fx.bcx.vhalf(true, a);
+            let comb = fx.bcx.vbinary(bop, half, lo, hi);
+            let mut r = if matches!(n, "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor") {
+                let mut acc = fx.bcx.extract_lane(half, comb, 0);
+                for lane in 1..half.lanes() {
+                    let elem = fx.bcx.extract_lane(half, comb, lane as u8);
+                    acc = fx.bcx.binary(bop, acc, elem);
+                }
+                acc
+            } else {
+                fx.bcx.vreduce(bop, half, comb)
+            };
+            if n == "simd_reduce_add_ordered" {
+                let init = op(fx, 1).load_scalar(fx);
+                r = fx.bcx.binary(BinaryOp::Iadd, init, r);
+            }
+            if n == "simd_reduce_any" || n == "simd_reduce_all" {
+                let z = fx.bcx.iconst(half.lane_ty(), 0);
+                r = fx.bcx.icmp(IntCC::Ne, r, z);
+            }
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        "simd_shuffle" => {
+            return try_v256_shuffle(fx, args, ret);
+        }
+        _ => return false,
     }
-    enabled
+    true
 }
 
-fn avx2_binary<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &str, a: CValue<'tcx>, b: CValue<'tcx>, ret: CPlace<'tcx>) {
-    let (a, b) = (load_chunks(fx, a, 2), load_chunks(fx, b, 2));
-    let values = fx.lib_call(op, &[Type::V128; 4], &[Type::V128; 2], &[a[0], a[1], b[0], b[1]]);
-    store_chunks(fx, ret, &values);
+/// The generic lane-wise `simd_*` intrinsics on 64-byte vectors as one
+/// `v512` operation each, in a function with AVX512F. The backend picks the
+/// `zmm` instruction, or runs the operation on two 256-bit halves when the
+/// instruction needs a feature the function lacks; either way the lanes get
+/// what the 128-bit chunked lowering gives them, so `FORGE_NO_V512=1` does
+/// not change program output. Returns false (having emitted nothing) for
+/// anything else, which then takes the chunked path.
+fn try_v512_vector_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    n: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let ret_ty = ret.layout().ty;
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let const_lane = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize, count: u64| -> Option<u8> {
+        let c = args[i].node.constant()?;
+        let cv = fx.monomorphize(c.const_);
+        let v = cv.try_eval_scalar_int(fx.tcx, fx.typing_env())?;
+        let idx = v.to_bits(v.size()) as u64;
+        (idx < count).then_some(idx as u8)
+    };
+    match n {
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            let (Some(vt), Some(rt)) = (v512_ty(fx, arg_ty(fx, 0)), v512_ty(fx, ret_ty)) else { return false };
+            if v512_ty(fx, arg_ty(fx, 1)) != Some(vt)
+                || rt.count != vt.count
+                || rt.shape.lane_bits() != vt.shape.lane_bits()
+                || rt.shape.is_float()
+            {
+                return false;
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v512(fx, x), load_v512(fx, y));
+            let m = if vt.shape.is_float() {
+                let cc = match n {
+                    "simd_eq" => FloatCC::Eq,
+                    "simd_ne" => FloatCC::Ne,
+                    "simd_lt" => FloatCC::Lt,
+                    "simd_le" => FloatCC::Le,
+                    "simd_gt" => FloatCC::Gt,
+                    _ => FloatCC::Ge,
+                };
+                fx.bcx.vfcmp(cc, vt.shape, a, b)
+            } else {
+                let cc = match (n, vt.signed) {
+                    ("simd_eq", _) => IntCC::Eq,
+                    ("simd_ne", _) => IntCC::Ne,
+                    ("simd_lt", true) => IntCC::Slt,
+                    ("simd_lt", false) => IntCC::Ult,
+                    ("simd_le", true) => IntCC::Sle,
+                    ("simd_le", false) => IntCC::Ule,
+                    ("simd_gt", true) => IntCC::Sgt,
+                    ("simd_gt", false) => IntCC::Ugt,
+                    (_, true) => IntCC::Sge,
+                    (_, false) => IntCC::Uge,
+                };
+                fx.bcx.vicmp(cc, vt.shape, a, b)
+            };
+            store_v512(fx, ret, m);
+        }
+        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_fmin" | "simd_fmax" | "simd_minimum_number_nsz"
+        | "simd_maximum_number_nsz" | "simd_and" | "simd_or" | "simd_xor" | "simd_shl" | "simd_shr" => {
+            let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
+            if v512_ty(fx, arg_ty(fx, 1)) != Some(vt) || v512_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let bop = match (n, vt.shape.is_float()) {
+                ("simd_add", true) => BinaryOp::Fadd,
+                ("simd_sub", true) => BinaryOp::Fsub,
+                ("simd_mul", true) => BinaryOp::Fmul,
+                ("simd_div", true) => BinaryOp::Fdiv,
+                ("simd_fmin" | "simd_minimum_number_nsz", true) => BinaryOp::Fmin,
+                ("simd_fmax" | "simd_maximum_number_nsz", true) => BinaryOp::Fmax,
+                ("simd_add", false) => BinaryOp::Iadd,
+                ("simd_sub", false) => BinaryOp::Isub,
+                ("simd_mul", false) => BinaryOp::Imul,
+                ("simd_and", false) => BinaryOp::Band,
+                ("simd_or", false) => BinaryOp::Bor,
+                ("simd_xor", false) => BinaryOp::Bxor,
+                ("simd_shl", false) => BinaryOp::Ishl,
+                ("simd_shr", false) if vt.signed => BinaryOp::Sshr,
+                ("simd_shr", false) => BinaryOp::Ushr,
+                _ => return false,
+            };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v512(fx, x), load_v512(fx, y));
+            let v = fx.bcx.vbinary(bop, vt.shape, a, b);
+            store_v512(fx, ret, v);
+        }
+        "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_trunc" | "simd_round_ties_even" => {
+            let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
+            if v512_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
+            let uop = match (n, vt.shape.is_float()) {
+                ("simd_neg", true) => UnaryOp::Fneg,
+                ("simd_neg", false) => UnaryOp::Ineg,
+                ("simd_fabs", true) => UnaryOp::Fabs,
+                ("simd_fsqrt", true) => UnaryOp::Sqrt,
+                ("simd_ceil", true) => UnaryOp::Ceil,
+                ("simd_floor", true) => UnaryOp::Floor,
+                ("simd_trunc", true) => UnaryOp::FTrunc,
+                ("simd_round_ties_even", true) => UnaryOp::Nearest,
+                _ => return false,
+            };
+            let x = op(fx, 0);
+            let a = load_v512(fx, x);
+            let v = fx.bcx.vunary(uop, vt.shape, a);
+            store_v512(fx, ret, v);
+        }
+        "simd_select" => {
+            let (Some(mt), Some(vt)) = (v512_ty(fx, arg_ty(fx, 0)), v512_ty(fx, arg_ty(fx, 1))) else { return false };
+            if mt.shape.is_float()
+                || mt.count != vt.count
+                || mt.shape.lane_bits() != vt.shape.lane_bits()
+                || v512_ty(fx, arg_ty(fx, 2)) != Some(vt)
+                || v512_ty(fx, ret_ty) != Some(vt)
+            {
+                return false;
+            }
+            // Every mask lane is all ones or zero, so the bitwise select is the lane select.
+            let (m, x, y) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (m, a, b) = (load_v512(fx, m), load_v512(fx, x), load_v512(fx, y));
+            let v = fx.bcx.vselect(m, a, b);
+            store_v512(fx, ret, v);
+        }
+        "simd_splat" => {
+            let Some(rt) = v512_ty(fx, ret_ty) else { return false };
+            let x = op(fx, 0);
+            let e = x.load_scalar(fx);
+            if fx.bcx.ty(e) != rt.shape.lane_ty() {
+                return false;
+            }
+            let v = fx.bcx.splat(rt.shape, e);
+            store_v512(fx, ret, v);
+        }
+        "simd_bitmask" => {
+            let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
+            let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
+            let rty = fx.scalar_ty(s);
+            if !rty.is_int() || u64::from(rty.bits()) < vt.count {
+                return false;
+            }
+            let x = op(fx, 0);
+            let a = load_v512(fx, x);
+            let m = fx.bcx.vbitmask(vt.shape, a);
+            let m = fx.bcx.int_cast(m, rty, false);
+            ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
+        }
+        "simd_extract" => {
+            let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
+            let x = op(fx, 0);
+            let a = load_v512(fx, x);
+            let v = fx.bcx.extract_lane(vt.shape, a, lane);
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
+        "simd_insert" => {
+            let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
+            let (x, e) = (op(fx, 0), op(fx, 2));
+            let a = load_v512(fx, x);
+            let e = e.load_scalar(fx);
+            if fx.bcx.ty(e) != vt.shape.lane_ty() {
+                return false;
+            }
+            let v = fx.bcx.insert_lane(vt.shape, a, lane, e);
+            store_v512(fx, ret, v);
+        }
+        "simd_cast" | "simd_as" => {
+            let (Some(vt), Some(rt)) = (v512_ty(fx, arg_ty(fx, 0)), v512_ty(fx, ret_ty)) else { return false };
+            if vt.count != rt.count || vt.shape.lane_bits() != rt.shape.lane_bits() {
+                return false;
+            }
+            let x = op(fx, 0);
+            let a = load_v512(fx, x);
+            let v = match (vt.shape.is_float(), rt.shape.is_float()) {
+                // Same-width integers: the bits as they are.
+                (false, false) => a,
+                // Integers to floats of the same width, rounded to nearest.
+                (false, true) => fx.bcx.vunary(if vt.signed { UnaryOp::SToF } else { UnaryOp::UToF }, rt.shape, a),
+                _ => return false,
+            };
+            store_v512(fx, ret, v);
+        }
+        "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor" | "simd_reduce_any" | "simd_reduce_all"
+        | "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_min" | "simd_reduce_max" => {
+            let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
+            if vt.shape.is_float() {
+                return false;
+            }
+            let bop = match n {
+                "simd_reduce_or" => BinaryOp::Bor,
+                "simd_reduce_and" => BinaryOp::Band,
+                "simd_reduce_xor" => BinaryOp::Bxor,
+                "simd_reduce_any" => BinaryOp::Umax,
+                "simd_reduce_all" => BinaryOp::Umin,
+                "simd_reduce_add_unordered" | "simd_reduce_add_ordered" => BinaryOp::Iadd,
+                "simd_reduce_min" => if vt.signed { BinaryOp::Smin } else { BinaryOp::Umin },
+                _ => if vt.signed { BinaryOp::Smax } else { BinaryOp::Umax },
+            };
+            // The integer operations are associative and commutative: fold
+            // the halves down to 128 bits, then the lanes.
+            let x = op(fx, 0);
+            let a = load_v512(fx, x);
+            let (lo, hi) = (fx.bcx.vhalf(false, a), fx.bcx.vhalf(true, a));
+            let s256 = vt.shape.narrower().expect("512-bit shape");
+            let c256 = fx.bcx.vbinary(bop, s256, lo, hi);
+            let half = vt.shape.half();
+            let (lo, hi) = (fx.bcx.vhalf(false, c256), fx.bcx.vhalf(true, c256));
+            let comb = fx.bcx.vbinary(bop, half, lo, hi);
+            let mut r = if matches!(n, "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor") {
+                let mut acc = fx.bcx.extract_lane(half, comb, 0);
+                for lane in 1..half.lanes() {
+                    let elem = fx.bcx.extract_lane(half, comb, lane as u8);
+                    acc = fx.bcx.binary(bop, acc, elem);
+                }
+                acc
+            } else {
+                fx.bcx.vreduce(bop, half, comb)
+            };
+            if n == "simd_reduce_add_ordered" {
+                let init = op(fx, 1).load_scalar(fx);
+                r = fx.bcx.binary(BinaryOp::Iadd, init, r);
+            }
+            if n == "simd_reduce_any" || n == "simd_reduce_all" {
+                let z = fx.bcx.iconst(half.lane_ty(), 0);
+                r = fx.bcx.icmp(IntCC::Ne, r, z);
+            }
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        "simd_shuffle" => return avx512::try_v512_shuffle(fx, args, ret),
+        _ => return false,
+    }
+    true
+}
+
+/// Lowers 256-bit `simd_shuffle` patterns (and 16B->4B contiguous prefix used by
+/// `_mm256_cvtepi8_epi64`) directly to single AVX2 VEX instructions where
+/// possible, with `VConcat`/`VHalf` fallback.
+fn try_v256_shuffle<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let in_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+    let in_ty1 = fx.monomorphize(args[1].node.ty(fx.mir, fx.tcx));
+    let ret_ty = ret.layout().ty;
+    if !in_ty.is_simd() || !ret_ty.is_simd() || in_ty != in_ty1 {
+        return false;
+    }
+    let (in_count, in_lane) = in_ty.simd_size_and_type(fx.tcx);
+    let (out_count, out_lane) = ret_ty.simd_size_and_type(fx.tcx);
+    if in_lane != out_lane {
+        return false;
+    }
+    let lb = fx.layout_of(in_lane).size.bytes();
+    let in_bytes = fx.layout_of(in_ty).size.bytes();
+    let out_bytes = fx.layout_of(ret_ty).size.bytes();
+    if in_count * lb != in_bytes || out_count * lb != out_bytes {
+        return false;
+    }
+    // 16B -> 4B contiguous prefix (`i8x16 -> i8x4` for `_mm256_cvtepi8_epi64`/`_mm256_cvtepu8_epi64`).
+    if in_bytes == 16 && out_bytes == 4 {
+        let Some(bytes) = const_operand_bytes(fx, &args[2].node, out_count * 4) else {
+            return false;
+        };
+        let mut ok = true;
+        let mut from_b = false;
+        for i in 0..out_count {
+            let Ok(k) = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]) else {
+                return false;
+            };
+            let k = k as u64;
+            if i == 0 {
+                if k == 0 {
+                    from_b = false;
+                } else if k == in_count {
+                    from_b = true;
+                } else {
+                    ok = false;
+                    break;
+                }
+            } else if k != (if from_b { in_count } else { 0 }) + i {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+            let src = if from_b { y } else { x };
+            let w = mem(fx, src).load(fx, Type::I32, MemFlags::default());
+            let d = dest(fx, ret);
+            d.ptr.store(fx, w, MemFlags::default());
+            finish_dest(fx, d);
+            return true;
+        }
+        return false;
+    }
+    if !matches!((in_bytes, out_bytes), (32, 32) | (32, 16) | (16, 32)) {
+        return false;
+    }
+    let Some(bytes) = const_operand_bytes(fx, &args[2].node, out_count * 4) else {
+        return false;
+    };
+    if out_bytes == 32 && matches!(in_lane.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+        let mut indices = Vec::with_capacity(out_count as usize);
+        let mut ok = true;
+        for i in 0..out_count {
+            let Ok(k) = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]) else {
+                ok = false;
+                break;
+            };
+            indices.push(k as u32);
+        }
+        if ok {
+            let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+            if try_avx_float_shuffle_256(fx, x, y, &indices, ret) {
+                return true;
+            }
+        }
+    }
+    let mut bidx = Vec::with_capacity(out_bytes as usize);
+    for i in 0..out_count {
+        let Ok(k) = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]) else {
+            return false;
+        };
+        let k = k as u64;
+        if k >= 2 * in_count {
+            return false;
+        }
+        let base = if k < in_count { k * lb } else { in_bytes + (k - in_count) * lb };
+        for b in 0..lb {
+            bidx.push((base + b) as u8);
+        }
+    }
+    let a_zero = is_const_zero(fx, &args[0].node, in_bytes);
+    let b_zero = is_const_zero(fx, &args[1].node, in_bytes);
+    let avx2 = v256_avx2_enabled(fx);
+    let contiguous = |slice: &[u8], start: u8| slice.iter().enumerate().all(|(i, &b)| b == start + i as u8);
+
+    // Case 1: 32B -> 16B (extract 128-bit half or 128-bit shuffle of halves).
+    if in_bytes == 32 && out_bytes == 16 {
+        let Some(rt) = vec_ty(fx, ret_ty) else { return false };
+        let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+        if contiguous(&bidx, 0) {
+            let a = load_v256(fx, x);
+            let r = fx.bcx.vhalf(false, a);
+            store_v(fx, ret, r, rt);
+            return true;
+        }
+        if contiguous(&bidx, 16) {
+            let a = load_v256(fx, x);
+            let r = fx.bcx.vhalf(true, a);
+            store_v(fx, ret, r, rt);
+            return true;
+        }
+        if contiguous(&bidx, 32) {
+            let b = load_v256(fx, y);
+            let r = fx.bcx.vhalf(false, b);
+            store_v(fx, ret, r, rt);
+            return true;
+        }
+        if contiguous(&bidx, 48) {
+            let b = load_v256(fx, y);
+            let r = fx.bcx.vhalf(true, b);
+            store_v(fx, ret, r, rt);
+            return true;
+        }
+        // Fallback: up to 2 source halves -> 128-bit shuffle.
+        let mut srcs: smallvec::SmallVec<[u8; 2]> = smallvec::SmallVec::new();
+        let mut idx = [0u8; 16];
+        for (i, &bi) in bidx.iter().enumerate() {
+            let half = bi / 16;
+            let pos = match srcs.iter().position(|&h| h == half) {
+                Some(p) => p,
+                None if srcs.len() < 2 => {
+                    srcs.push(half);
+                    srcs.len() - 1
+                }
+                None => return false,
+            };
+            idx[i] = (pos as u8) * 16 + (bi % 16);
+        }
+        let get_half = |fx: &mut FunctionCx<'_, '_, 'tcx>, h: u8| -> Value {
+            let v = if h < 2 { load_v256(fx, x) } else { load_v256(fx, y) };
+            fx.bcx.vhalf((h & 1) != 0, v)
+        };
+        let s0 = get_half(fx, srcs[0]);
+        let s1 = srcs.get(1).map_or(s0, |&h| get_half(fx, h));
+        let r = fx.bcx.shuffle(s0, s1, idx);
+        store_v(fx, ret, r, rt);
+        return true;
+    }
+
+    // Case 2: 16B -> 32B (vconcat, vpbroadcastb/w/d/q, or 2x 128-bit shuffle + vconcat).
+    if in_bytes == 16 && out_bytes == 32 {
+        let Some(vt) = vec_ty(fx, in_ty) else { return false };
+        let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+        // Direct 128-bit half concat (`_mm256_broadcastsi128_si256`, `_mm256_zextsi128_si256`, `_mm256_set_m128i`, `_mm256_castsi128_si256`).
+        let half_src = |slice: &[u8]| -> Option<u8> {
+            if contiguous(slice, 0) {
+                Some(0)
+            } else if contiguous(slice, 16) {
+                Some(1)
+            } else if a_zero && slice.iter().all(|&b| b < 16) {
+                Some(0)
+            } else if b_zero && slice.iter().all(|&b| b >= 16) {
+                Some(1)
+            } else {
+                None
+            }
+        };
+        if let (Some(h0), Some(h1)) = (half_src(&bidx[0..16]), half_src(&bidx[16..32])) {
+            let lo = if h0 == 0 { load_v(fx, x, vt) } else { load_v(fx, y, vt) };
+            let hi = if h1 == h0 {
+                lo
+            } else if h1 == 0 {
+                load_v(fx, x, vt)
+            } else {
+                load_v(fx, y, vt)
+            };
+            let r = fx.bcx.vconcat(lo, hi);
+            store_v256(fx, ret, r);
+            return true;
+        }
+        // AVX2 lane-0 broadcast from xmm (`_mm256_broadcastb/w/d/q_epi*`).
+        if avx2 {
+            for (elem_w, helper) in [
+                (1usize, "__forge_x86_vpbroadcastb_256"),
+                (2, "__forge_x86_vpbroadcastw_256"),
+                (4, "__forge_x86_vpbroadcastd_256"),
+                (8, "__forge_x86_vpbroadcastq_256"),
+            ] {
+                for (src_off, use_b) in [(0u8, false), (16u8, true)] {
+                    if bidx.iter().enumerate().all(|(i, &b)| b == src_off + (i % elem_w) as u8) {
+                        let s = load_v(fx, if use_b { y } else { x }, vt);
+                        let r = fx.lib_call(helper, &[Type::V128], &[Type::V256], &[s])[0];
+                        store_v256(fx, ret, r);
+                        return true;
+                    }
+                }
+            }
+        }
+        // Fallback: 2x 128-bit shuffle + vconcat.
+        let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+        let lo_idx: [u8; 16] = bidx[0..16].try_into().unwrap();
+        let hi_idx: [u8; 16] = bidx[16..32].try_into().unwrap();
+        let lo = fx.bcx.shuffle(a, b, lo_idx);
+        let hi = if hi_idx == lo_idx { lo } else { fx.bcx.shuffle(a, b, hi_idx) };
+        let r = fx.bcx.vconcat(lo, hi);
+        store_v256(fx, ret, r);
+        return true;
+    }
+
+    // Case 3: 32B + 32B -> 32B.
+    let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+
+    // Identity: all from `a` or all from `b`.
+    if contiguous(&bidx, 0) {
+        let a = load_v256(fx, x);
+        store_v256(fx, ret, a);
+        return true;
+    }
+    if contiguous(&bidx, 32) {
+        let b = load_v256(fx, y);
+        store_v256(fx, ret, b);
+        return true;
+    }
+
+    if avx2 {
+        // 1. vinserti128 (`_mm256_inserti128_si256`): one half unchanged from one input,
+        // other half is the low 128 bits of the other input.
+        if contiguous(&bidx[0..16], 32) && contiguous(&bidx[16..32], 16) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let b_lo = fx.bcx.vhalf(false, b);
+            let r = fx.lib_call("__forge_x86_vinserti128_256_0", &[Type::V256, Type::V128], &[Type::V256], &[a, b_lo])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+        if contiguous(&bidx[0..16], 0) && contiguous(&bidx[16..32], 32) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let b_lo = fx.bcx.vhalf(false, b);
+            let r = fx.lib_call("__forge_x86_vinserti128_256_1", &[Type::V256, Type::V128], &[Type::V256], &[a, b_lo])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+        if contiguous(&bidx[0..16], 0) && contiguous(&bidx[16..32], 48) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let a_lo = fx.bcx.vhalf(false, a);
+            let r = fx.lib_call("__forge_x86_vinserti128_256_0", &[Type::V256, Type::V128], &[Type::V256], &[b, a_lo])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+        if contiguous(&bidx[0..16], 32) && contiguous(&bidx[16..32], 0) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let a_lo = fx.bcx.vhalf(false, a);
+            let r = fx.lib_call("__forge_x86_vinserti128_256_1", &[Type::V256, Type::V128], &[Type::V256], &[b, a_lo])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+
+        // 2. vperm2i128 (`_mm256_permute2x128_si256`): each 128-bit output half is an
+        // intact 128-bit half of `a` or `b`, or zero (from a constant-zero operand).
+        let lane128_code = |slice: &[u8]| -> Option<u8> {
+            if a_zero && slice.iter().all(|&b| b < 32) {
+                return Some(8);
+            }
+            if b_zero && slice.iter().all(|&b| b >= 32) {
+                return Some(8);
+            }
+            (0..4u8).find(|&code| contiguous(slice, code * 16))
+        };
+        if let (Some(c0), Some(c1)) = (lane128_code(&bidx[0..16]), lane128_code(&bidx[16..32])) {
+            let imm = c0 | (c1 << 4);
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let name = format!("__forge_x86_vperm2i128_256_{imm}");
+            let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
+            return true;
+        }
+
+        // 3. In-lane byte shifts (`vpslldq`, `vpsrldq`) when one operand is constant zero.
+        for (is_z, z_lo, z_hi, src_off, src_op) in [(a_zero, 0u8, 32u8, 32u8, y), (b_zero, 32u8, 64u8, 0u8, x)] {
+            if !is_z {
+                continue;
+            }
+            // All zero -> return zero vector.
+            if bidx.iter().all(|&b| (z_lo..z_hi).contains(&b)) {
+                let z = vconst256_bytes(fx, [0u8; 32]);
+                store_v256(fx, ret, z);
+                return true;
+            }
+            for k in 1..16usize {
+                // vpslldq by k: in each 128-bit half, [0..k] from zero, [k..16] from src[0..16-k].
+                let is_shl = [0usize, 16].iter().all(|&h| {
+                    (0..k).all(|i| (z_lo..z_hi).contains(&bidx[h + i]))
+                        && (k..16).all(|i| bidx[h + i] == src_off + (h + i - k) as u8)
+                });
+                if is_shl {
+                    let s = load_v256(fx, src_op);
+                    let name = format!("__forge_x86_vpslldq_256_{k}");
+                    let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+                // vpsrldq by k: in each 128-bit half, [0..16-k] from src[k..16], [16-k..16] from zero.
+                let is_shr = [0usize, 16].iter().all(|&h| {
+                    (0..16 - k).all(|i| bidx[h + i] == src_off + (h + i + k) as u8)
+                        && (16 - k..16).all(|i| (z_lo..z_hi).contains(&bidx[h + i]))
+                });
+                if is_shr {
+                    let s = load_v256(fx, src_op);
+                    let name = format!("__forge_x86_vpsrldq_256_{k}");
+                    let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+            }
+        }
+
+        // 4. In-lane align right (`vpalignr`): concatenate (hi:lo) per 128-bit lane, shift right k bytes.
+        for &(hi_off, lo_off, swap_hi_lo) in &[
+            (32u8, 0u8, true),  // hi = b, lo = a (matches `_mm256_alignr_epi8`!)
+            (0u8, 32u8, false), // hi = a, lo = b
+            (0u8, 0u8, false),  // hi = a, lo = a
+            (32u8, 32u8, true), // hi = b, lo = b
+        ] {
+            for k in 1..16usize {
+                let matches = [0usize, 16].iter().all(|&h| {
+                    (0..16).all(|i| {
+                        let expected = if i < 16 - k {
+                            lo_off + (h + i + k) as u8
+                        } else {
+                            hi_off + (h + i + k - 16) as u8
+                        };
+                        bidx[h + i] == expected
+                    })
+                });
+                if matches {
+                    let (hi_v, lo_v) = match (hi_off, lo_off) {
+                        (32, 0) => (load_v256(fx, y), load_v256(fx, x)),
+                        (0, 32) => (load_v256(fx, x), load_v256(fx, y)),
+                        (0, 0) => {
+                            let a = load_v256(fx, x);
+                            (a, a)
+                        }
+                        _ => {
+                            let b = load_v256(fx, y);
+                            (b, b)
+                        }
+                    };
+                    let _ = swap_hi_lo;
+                    let name = format!("__forge_x86_vpalignr_256_{k}");
+                    let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[hi_v, lo_v])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+            }
+        }
+
+        // 5. In-lane unpacks (`vpunpck{l,h}{bw,wd,dq,qdq}`).
+        let unpacks: &[(usize, bool, &str)] = &[
+            (1, false, "__forge_x86_vpunpcklbw_256"),
+            (2, false, "__forge_x86_vpunpcklwd_256"),
+            (4, false, "__forge_x86_vpunpckldq_256"),
+            (8, false, "__forge_x86_vpunpcklqdq_256"),
+            (1, true, "__forge_x86_vpunpckhbw_256"),
+            (2, true, "__forge_x86_vpunpckhwd_256"),
+            (4, true, "__forge_x86_vpunpckhdq_256"),
+            (8, true, "__forge_x86_vpunpckhqdq_256"),
+        ];
+        for &(ew, high, helper) in unpacks {
+            let off = if high { 8usize } else { 0 };
+            for &(s0_off, s1_off) in &[(0u8, 32u8), (32u8, 0u8), (0u8, 0u8), (32u8, 32u8)] {
+                let matches = [0usize, 16].iter().all(|&h| {
+                    (0..16 / ew).all(|e| {
+                        let base = if e % 2 == 0 { s0_off } else { s1_off };
+                        let src_elem = e / 2;
+                        (0..ew).all(|b| bidx[h + e * ew + b] == base + (h + off + src_elem * ew + b) as u8)
+                    })
+                });
+                if matches {
+                    let (v0, v1) = match (s0_off, s1_off) {
+                        (0, 32) => (load_v256(fx, x), load_v256(fx, y)),
+                        (32, 0) => (load_v256(fx, y), load_v256(fx, x)),
+                        (0, 0) => {
+                            let a = load_v256(fx, x);
+                            (a, a)
+                        }
+                        _ => {
+                            let b = load_v256(fx, y);
+                            (b, b)
+                        }
+                    };
+                    let r = fx.lib_call(helper, &[Type::V256, Type::V256], &[Type::V256], &[v0, v1])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+            }
+        }
+
+        // 6. Dword blend (`vpblendd`): each dword d in 0..8 comes from a[d] or b[d].
+        {
+            let mut imm = 0u8;
+            let mut ok = true;
+            for d in 0..8usize {
+                if contiguous(&bidx[d * 4..d * 4 + 4], (d * 4) as u8) {
+                    // bit = 0 (a)
+                } else if contiguous(&bidx[d * 4..d * 4 + 4], 32 + (d * 4) as u8) {
+                    imm |= 1 << d;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let name = format!("__forge_x86_vpblendd_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+        }
+
+        // 7. Word blend (`vpblendw`): both 128-bit halves pick the same a/b per word w in 0..8.
+        {
+            let mut imm = 0u8;
+            let mut ok = true;
+            for w in 0..8usize {
+                let lo_a = contiguous(&bidx[w * 2..w * 2 + 2], (w * 2) as u8);
+                let hi_a = contiguous(&bidx[16 + w * 2..16 + w * 2 + 2], 16 + (w * 2) as u8);
+                let lo_b = contiguous(&bidx[w * 2..w * 2 + 2], 32 + (w * 2) as u8);
+                let hi_b = contiguous(&bidx[16 + w * 2..16 + w * 2 + 2], 48 + (w * 2) as u8);
+                if lo_a && hi_a {
+                    // bit = 0
+                } else if lo_b && hi_b {
+                    imm |= 1 << w;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let name = format!("__forge_x86_vpblendw_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+        }
+
+        // Single-source patterns (all bytes come from `a` or all from `b`).
+        let single_src = if bidx.iter().all(|&b| b < 32) {
+            Some((0u8, x))
+        } else if bidx.iter().all(|&b| b >= 32) {
+            Some((32u8, y))
+        } else {
+            None
+        };
+        if let Some((src_off, src_op)) = single_src {
+            let rel: [u8; 32] = std::array::from_fn(|i| bidx[i] - src_off);
+
+            // 8. Cross-lane 4x64 permute (`vpermq`).
+            if (0..4usize).all(|q| rel[q * 8] % 8 == 0 && contiguous(&rel[q * 8..q * 8 + 8], rel[q * 8])) {
+                let imm = (0..4usize).fold(0u8, |acc, q| acc | ((rel[q * 8] / 8) << (2 * q)));
+                let s = load_v256(fx, src_op);
+                let name = format!("__forge_x86_vpermq_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+
+            // 9. In-lane dword shuffle (`vpshufd`).
+            if (0..4usize).all(|d| {
+                rel[d * 4] < 16
+                    && rel[d * 4] % 4 == 0
+                    && contiguous(&rel[d * 4..d * 4 + 4], rel[d * 4])
+                    && contiguous(&rel[16 + d * 4..16 + d * 4 + 4], rel[d * 4] + 16)
+            }) {
+                let imm = (0..4usize).fold(0u8, |acc, d| acc | ((rel[d * 4] / 4) << (2 * d)));
+                let s = load_v256(fx, src_op);
+                let name = format!("__forge_x86_vpshufd_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+
+            // 10. In-lane low/high word shuffles (`vpshuflw`, `vpshufhw`).
+            if contiguous(&rel[8..16], 8)
+                && contiguous(&rel[24..32], 24)
+                && (0..4usize).all(|w| {
+                    rel[w * 2] < 8
+                        && rel[w * 2] % 2 == 0
+                        && contiguous(&rel[w * 2..w * 2 + 2], rel[w * 2])
+                        && contiguous(&rel[16 + w * 2..16 + w * 2 + 2], rel[w * 2] + 16)
+                })
+            {
+                let imm = (0..4usize).fold(0u8, |acc, w| acc | ((rel[w * 2] / 2) << (2 * w)));
+                let s = load_v256(fx, src_op);
+                let name = format!("__forge_x86_vpshuflw_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+            if contiguous(&rel[0..8], 0)
+                && contiguous(&rel[16..24], 16)
+                && (0..4usize).all(|w| {
+                    let b = rel[8 + w * 2];
+                    (8..16).contains(&b)
+                        && b % 2 == 0
+                        && contiguous(&rel[8 + w * 2..8 + w * 2 + 2], b)
+                        && contiguous(&rel[24 + w * 2..24 + w * 2 + 2], b + 16)
+                })
+            {
+                let imm = (0..4usize).fold(0u8, |acc, w| acc | (((rel[8 + w * 2] - 8) / 2) << (2 * w)));
+                let s = load_v256(fx, src_op);
+                let name = format!("__forge_x86_vpshufhw_256_{imm}");
+                let r = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+
+            // 11. Lane-0 broadcast from 256-bit source (`vpbroadcastb/w/d/q`).
+            for (elem_w, helper) in [
+                (1usize, "__forge_x86_vpbroadcastb_256"),
+                (2, "__forge_x86_vpbroadcastw_256"),
+                (4, "__forge_x86_vpbroadcastd_256"),
+                (8, "__forge_x86_vpbroadcastq_256"),
+            ] {
+                if rel.iter().enumerate().all(|(i, &b)| b == (i % elem_w) as u8) {
+                    let s = load_v256(fx, src_op);
+                    let lo = fx.bcx.vhalf(false, s);
+                    let r = fx.lib_call(helper, &[Type::V128], &[Type::V256], &[lo])[0];
+                    store_v256(fx, ret, r);
+                    return true;
+                }
+            }
+
+            // 12. Arbitrary cross-lane 8x32 permute (`vpermd`).
+            if (0..8usize).all(|d| rel[d * 4] % 4 == 0 && contiguous(&rel[d * 4..d * 4 + 4], rel[d * 4])) {
+                let mut idx_bytes = [0u8; 32];
+                for d in 0..8usize {
+                    let lane = (rel[d * 4] / 4) as u32;
+                    idx_bytes[d * 4..d * 4 + 4].copy_from_slice(&lane.to_le_bytes());
+                }
+                let s = load_v256(fx, src_op);
+                let idx_v = vconst256_bytes(fx, idx_bytes);
+                let r = fx.lib_call("__forge_x86_vpermd_256", &[Type::V256, Type::V256], &[Type::V256], &[s, idx_v])[0];
+                store_v256(fx, ret, r);
+                return true;
+            }
+        }
+
+        // 13. General in-lane 1- or 2-source byte shuffle (`vpshufb` [+ `vpshufb` + `vpor`]).
+        let in_lane = (0..16usize).all(|i| bidx[i] < 16 || (32..48).contains(&bidx[i]))
+            && (16..32usize).all(|i| (16..32).contains(&bidx[i]) || bidx[i] >= 48);
+        if in_lane {
+            let mut ma = [0x80u8; 32];
+            let mut mb = [0x80u8; 32];
+            let mut uses_a = false;
+            let mut uses_b = false;
+            for i in 0..32usize {
+                let bi = bidx[i];
+                if bi < 32 {
+                    if !a_zero {
+                        ma[i] = bi & 15;
+                        uses_a = true;
+                    }
+                } else if !b_zero {
+                    mb[i] = (bi - 32) & 15;
+                    uses_b = true;
+                }
+            }
+            let r = match (uses_a, uses_b) {
+                (false, false) => vconst256_bytes(fx, [0u8; 32]),
+                (true, false) => {
+                    let a = load_v256(fx, x);
+                    let m = vconst256_bytes(fx, ma);
+                    fx.lib_call("__forge_x86_vpshufb_256", &[Type::V256, Type::V256], &[Type::V256], &[a, m])[0]
+                }
+                (false, true) => {
+                    let b = load_v256(fx, y);
+                    let m = vconst256_bytes(fx, mb);
+                    fx.lib_call("__forge_x86_vpshufb_256", &[Type::V256, Type::V256], &[Type::V256], &[b, m])[0]
+                }
+                (true, true) => {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    let m_a = vconst256_bytes(fx, ma);
+                    let m_b = vconst256_bytes(fx, mb);
+                    let ta = fx.lib_call("__forge_x86_vpshufb_256", &[Type::V256, Type::V256], &[Type::V256], &[a, m_a])[0];
+                    let tb = fx.lib_call("__forge_x86_vpshufb_256", &[Type::V256, Type::V256], &[Type::V256], &[b, m_b])[0];
+                    fx.bcx.vbinary(BinaryOp::Bor, VecShape::I8x32, ta, tb)
+                }
+            };
+            store_v256(fx, ret, r);
+            return true;
+        }
+    }
+
+    // 14. Fallback (AVX1-only or cross-lane byte/word shuffle): split into 128-bit halves
+    // via `VHalf`, perform 128-bit `Shuffle` per half, and recombine via `VConcat`.
+    let mut plan: [([u8; 2], [u8; 16]); 2] = [([0, 0], [0; 16]); 2];
+    for h in 0..2usize {
+        let mut srcs: smallvec::SmallVec<[u8; 2]> = smallvec::SmallVec::new();
+        let mut idx = [0u8; 16];
+        for i in 0..16usize {
+            let bi = bidx[h * 16 + i];
+            let sh = bi / 16;
+            let pos = match srcs.iter().position(|&s| s == sh) {
+                Some(p) => p,
+                None if srcs.len() < 2 => {
+                    srcs.push(sh);
+                    srcs.len() - 1
+                }
+                None => return false,
+            };
+            idx[i] = (pos as u8) * 16 + (bi % 16);
+        }
+        let s0 = srcs[0];
+        let s1 = srcs.get(1).copied().unwrap_or(s0);
+        plan[h] = ([s0, s1], idx);
+    }
+    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+    let mut halves: [Option<Value>; 4] = [None; 4];
+    let mut get = |fx: &mut FunctionCx<'_, '_, 'tcx>, h: u8| -> Value {
+        if let Some(v) = halves[h as usize] {
+            return v;
+        }
+        let v = fx.bcx.vhalf((h & 1) != 0, if h < 2 { a } else { b });
+        halves[h as usize] = Some(v);
+        v
+    };
+    let r_lo = {
+        let ([p, q], idx) = plan[0];
+        let (vp, vq) = (get(fx, p), get(fx, q));
+        fx.bcx.shuffle(vp, vq, idx)
+    };
+    let r_hi = {
+        let ([p, q], idx) = plan[1];
+        let (vp, vq) = (get(fx, p), get(fx, q));
+        fx.bcx.shuffle(vp, vq, idx)
+    };
+    let r = fx.bcx.vconcat(r_lo, r_hi);
+    store_v256(fx, ret, r);
+    true
+}
+
+/// Lowers AVX 256-bit float shuffles (and `vperm2f128` / `vbroadcastf128`) directly to native YMM instructions.
+fn try_avx_float_shuffle_256<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    x: CValue<'tcx>,
+    y: CValue<'tcx>,
+    indices: &[u32],
+    ret: CPlace<'tcx>,
+) -> bool {
+    if !v256_enabled(fx) || ret.layout().size.bytes() != 32 {
+        return false;
+    }
+    let in_bytes = x.layout().size.bytes();
+    let (in_count, in_lane_ty) = x.layout().ty.simd_size_and_type(fx.tcx);
+    let (out_count, out_lane_ty) = ret.layout().ty.simd_size_and_type(fx.tcx);
+    if in_lane_ty != out_lane_ty || indices.len() != out_count as usize {
+        return false;
+    }
+    // 128-bit broadcast into 256-bit (`_mm256_broadcast_ps` / `_mm256_broadcast_pd`): [0..n, 0..n].
+    if in_bytes == 16 && out_count == 2 * in_count {
+        let half = in_count as usize;
+        if indices[..half].iter().enumerate().all(|(i, &k)| k as usize == i)
+            && indices[half..].iter().enumerate().all(|(i, &k)| k as usize == i)
+        {
+            let v = if let Some(s) = x.try_scalar() {
+                fx.bcx.vconcat(s, s)
+            } else {
+                let p = mem(fx, x).get_addr(fx);
+                fx.lib_call("__forge_x86_broadcastf128_256", &[fx.ptr_ty()], &[Type::V256], &[p])[0]
+            };
+            store_v256(fx, ret, v);
+            return true;
+        }
+        return false;
+    }
+    if in_bytes != 32 || in_count != out_count {
+        return false;
+    }
+    let n = out_count as usize;
+    let half = n / 2;
+    // Check 128-bit lane permute (`vperm2f128`): each 128-bit output half is an intact 128-bit input half.
+    let intact_half = |slice: &[u32]| -> Option<u8> {
+        let first = slice[0] as usize;
+        if !first.is_multiple_of(half) || first / half >= 4 {
+            return None;
+        }
+        slice.iter().enumerate().all(|(i, &k)| k as usize == first + i).then_some((first / half) as u8)
+    };
+    if let (Some(p), Some(q)) = (intact_half(&indices[..half]), intact_half(&indices[half..])) {
+        let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+        let name = format!("__forge_x86_perm2f128_256_{}", p | (q << 4));
+        let v = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+        store_v256(fx, ret, v);
+        return true;
+    }
+    let is_f32 = matches!(in_lane_ty.kind(), ty::Float(ty::FloatTy::F32));
+    let is_f64 = matches!(in_lane_ty.kind(), ty::Float(ty::FloatTy::F64));
+    if !is_f32 && !is_f64 {
+        return false;
+    }
+    if is_f32 && n == 8 {
+        let idx: [u32; 8] = indices.try_into().unwrap();
+        if idx == [0, 8, 1, 9, 4, 12, 5, 13] {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let v = fx.lib_call("__forge_x86_unpcklps_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, v);
+            return true;
+        }
+        if idx == [2, 10, 3, 11, 6, 14, 7, 15] {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let v = fx.lib_call("__forge_x86_unpckhps_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, v);
+            return true;
+        }
+        let all_a = idx.iter().all(|&k| k < 8);
+        let all_b = idx.iter().all(|&k| (8..16).contains(&k));
+        if all_a || all_b {
+            let rel: [u32; 8] = idx.map(|k| k & 7);
+            if rel == [0, 0, 2, 2, 4, 4, 6, 6] {
+                let s = load_v256(fx, if all_a { x } else { y });
+                let v = fx.lib_call("__forge_x86_movsldup_256", &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, v);
+                return true;
+            }
+            if rel == [1, 1, 3, 3, 5, 5, 7, 7] {
+                let s = load_v256(fx, if all_a { x } else { y });
+                let v = fx.lib_call("__forge_x86_movshdup_256", &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, v);
+                return true;
+            }
+            if rel[..4].iter().all(|&k| k < 4) && (0..4).all(|k| rel[4 + k] == rel[k] + 4) {
+                let imm = rel[0] | (rel[1] << 2) | (rel[2] << 4) | (rel[3] << 6);
+                let s = load_v256(fx, if all_a { x } else { y });
+                let name = format!("__forge_x86_permilps_256_{imm}");
+                let v = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, v);
+                return true;
+            }
+        }
+        if idx.iter().enumerate().all(|(i, &k)| k as usize == i || k as usize == 8 + i) {
+            let imm: u8 = idx.iter().enumerate().fold(0, |m, (i, &k)| m | (u8::from(k >= 8) << i));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let name = format!("__forge_x86_blendps_256_{imm}");
+            let v = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, v);
+            return true;
+        }
+        if idx[0] < 4
+            && idx[1] < 4
+            && (8..12).contains(&idx[2])
+            && (8..12).contains(&idx[3])
+            && (0..4).all(|k| idx[4 + k] == idx[k] + 4)
+        {
+            let imm = idx[0] | (idx[1] << 2) | ((idx[2] - 8) << 4) | ((idx[3] - 8) << 6);
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let name = format!("__forge_x86_shufps_256_{imm}");
+            let v = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, v);
+            return true;
+        }
+    }
+    if is_f64 && n == 4 {
+        let idx: [u32; 4] = indices.try_into().unwrap();
+        if idx == [0, 4, 2, 6] {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let v = fx.lib_call("__forge_x86_unpcklpd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, v);
+            return true;
+        }
+        if idx == [1, 5, 3, 7] {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let v = fx.lib_call("__forge_x86_unpckhpd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, v);
+            return true;
+        }
+        let all_a = idx.iter().all(|&k| k < 4);
+        let all_b = idx.iter().all(|&k| (4..8).contains(&k));
+        if all_a || all_b {
+            let rel: [u32; 4] = idx.map(|k| k & 3);
+            if rel == [0, 0, 2, 2] {
+                let s = load_v256(fx, if all_a { x } else { y });
+                let v = fx.lib_call("__forge_x86_movddup_256", &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, v);
+                return true;
+            }
+            if rel[0] < 2 && rel[1] < 2 && (2..4).contains(&rel[2]) && (2..4).contains(&rel[3]) {
+                let imm = rel[0] | (rel[1] << 1) | ((rel[2] - 2) << 2) | ((rel[3] - 2) << 3);
+                let s = load_v256(fx, if all_a { x } else { y });
+                let name = format!("__forge_x86_permilpd_256_{imm}");
+                let v = fx.lib_call(&name, &[Type::V256], &[Type::V256], &[s])[0];
+                store_v256(fx, ret, v);
+                return true;
+            }
+        }
+        if idx.iter().enumerate().all(|(i, &k)| k as usize == i || k as usize == 4 + i) {
+            let imm: u8 = idx.iter().enumerate().fold(0, |m, (i, &k)| m | (u8::from(k >= 4) << i));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let name = format!("__forge_x86_blendpd_256_{imm}");
+            let v = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, v);
+            return true;
+        }
+        if idx[0] < 2 && (4..6).contains(&idx[1]) && (2..4).contains(&idx[2]) && (6..8).contains(&idx[3]) {
+            let imm = idx[0] | ((idx[1] - 4) << 1) | ((idx[2] - 2) << 2) | ((idx[3] - 6) << 3);
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let name = format!("__forge_x86_shufpd_256_{imm}");
+            let v = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, v);
+            return true;
+        }
+    }
+    false
 }
 
 /// Lane-wise operations on vectors of several 16-byte chunks: one `v128` operation
@@ -773,6 +2488,7 @@ fn avx2_binary<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &str, a: CValue<'tcx
 fn try_wide_vector_intrinsic<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     n: &str,
+    generic_args: crate::intrinsics::GenericArgs<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
@@ -798,6 +2514,12 @@ fn try_wide_vector_intrinsic<'tcx>(
                     return false;
                 }
                 let (x, y) = (op(fx, 0), op(fx, 1));
+                if k == 2 && has_x86_feature(fx, "avx") {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    let m = fx.bcx.vfcmp(cc, widen_shape(vt.shape), a, b);
+                    store_v256(fx, ret, m);
+                    return true;
+                }
                 let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
                 let m: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vfcmp(cc, vt.shape, a[h], b[h])).collect();
                 store_chunks(fx, ret, &m);
@@ -818,17 +2540,14 @@ fn try_wide_vector_intrinsic<'tcx>(
                     return false;
                 }
                 let (x, y) = (op(fx, 0), op(fx, 1));
-                if n == "simd_eq" && k == 2 && win_avx2(fx) {
-                    let name = format!("__forge_x86_avx2_eq{}", vt.shape.lane_bits());
-                    avx2_binary(fx, &name, x, y, ret);
-                    return true;
-                }
                 let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
                 let m: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vicmp(cc, vt.shape, a[h], b[h])).collect();
                 store_chunks(fx, ret, &m);
             }
         }
-        "simd_add" | "simd_sub" | "simd_and" | "simd_or" | "simd_xor" | "simd_shl" | "simd_shr" => {
+        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_fmin" | "simd_fmax"
+        | "simd_minimum_number_nsz" | "simd_maximum_number_nsz"
+        | "simd_and" | "simd_or" | "simd_xor" | "simd_shl" | "simd_shr" => {
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
             if wide_ty(fx, arg_ty(fx, 1)) != Some((vt, k)) || wide_ty(fx, ret_ty) != Some((vt, k)) {
                 return false;
@@ -836,6 +2555,10 @@ fn try_wide_vector_intrinsic<'tcx>(
             let bop = match (n, vt.shape.is_float()) {
                 ("simd_add", true) => BinaryOp::Fadd,
                 ("simd_sub", true) => BinaryOp::Fsub,
+                ("simd_mul", true) => BinaryOp::Fmul,
+                ("simd_div", true) => BinaryOp::Fdiv,
+                ("simd_fmin" | "simd_minimum_number_nsz", true) => BinaryOp::Fmin,
+                ("simd_fmax" | "simd_maximum_number_nsz", true) => BinaryOp::Fmax,
                 ("simd_add", false) => BinaryOp::Iadd,
                 ("simd_sub", false) => BinaryOp::Isub,
                 ("simd_and", false) => BinaryOp::Band,
@@ -849,22 +2572,53 @@ fn try_wide_vector_intrinsic<'tcx>(
             if is_wasm32(fx) && !wasm_supports_vbinary(bop, vt.shape) {
                 return false;
             }
-            let (x, y) = (op(fx, 0), op(fx, 1));
-            if k == 2 && !vt.shape.is_float() && win_avx2(fx) {
-                let code = match n {
-                    "simd_and" => Some("and".to_owned()), "simd_or" => Some("or".to_owned()),
-                    "simd_xor" => Some("xor".to_owned()),
-                    "simd_add" | "simd_sub" => Some(format!("{}{}", &n[5..], vt.shape.lane_bits())),
-                    _ => None,
-                };
-                if let Some(code) = code {
-                    avx2_binary(fx, &format!("__forge_x86_avx2_{code}"), x, y, ret);
-                    return true;
-                }
+            if vt.shape.is_float() && k == 2 && has_x86_feature(fx, "avx") {
+                let (x, y) = (op(fx, 0), op(fx, 1));
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let v = fx.bcx.vbinary(bop, widen_shape(vt.shape), a, b);
+                store_v256(fx, ret, v);
+                return true;
             }
+            if matches!(n, "simd_mul" | "simd_div" | "simd_fmin" | "simd_fmax" | "simd_minimum_number_nsz" | "simd_maximum_number_nsz")
+                && !vt.shape.is_float()
+            {
+                return false;
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
             let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
             let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vbinary(bop, vt.shape, a[h], b[h])).collect();
             store_chunks(fx, ret, &v);
+        }
+        "simd_select" => {
+            let (Some((mt, mk)), Some((vt, k))) = (wide_ty(fx, arg_ty(fx, 0)), wide_ty(fx, arg_ty(fx, 1))) else {
+                return false;
+            };
+            if mk != k || mt.count != vt.count || mt.shape.lane_bits() != vt.shape.lane_bits() || wide_ty(fx, ret_ty) != Some((vt, k)) {
+                return false;
+            }
+            let (m, x, y) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (mc, a, b) = (load_chunks(fx, m, k), load_chunks(fx, x, k), load_chunks(fx, y, k));
+            let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vselect(mc[h], a[h], b[h])).collect();
+            store_chunks(fx, ret, &v);
+        }
+        "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_trunc" | "simd_round_ties_even" => {
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            if !vt.shape.is_float() || k != 2 || !v256_enabled(fx) {
+                return false;
+            }
+            let uop = match n {
+                "simd_neg" => UnaryOp::Fneg,
+                "simd_fabs" => UnaryOp::Fabs,
+                "simd_fsqrt" => UnaryOp::Sqrt,
+                "simd_ceil" => UnaryOp::Ceil,
+                "simd_floor" => UnaryOp::Floor,
+                "simd_trunc" => UnaryOp::FTrunc,
+                _ => UnaryOp::Nearest,
+            };
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let v = fx.bcx.vunary(uop, widen_shape(vt.shape), a);
+            store_v256(fx, ret, v);
         }
         "simd_saturating_add" | "simd_saturating_sub" => {
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
@@ -876,7 +2630,33 @@ fn try_wide_vector_intrinsic<'tcx>(
         }
         "simd_fma" => {
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
-            if !vt.shape.is_float() || !is_aarch64(fx) {
+            if !vt.shape.is_float() {
+                return false;
+            }
+            if v256_allowed() && has_x86_feature(fx, "fma") {
+                let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+                if k == 2 {
+                    let (a, b, c) = (load_v256(fx, x), load_v256(fx, y), load_v256(fx, z));
+                    let v = x86_fma_256(fx, vt.shape, a, b, c);
+                    store_v256(fx, ret, v);
+                    return true;
+                }
+                if k.is_multiple_of(2) {
+                    let (px, py, pz) = (mem(fx, x), mem(fx, y), mem(fx, z));
+                    let d = dest(fx, ret);
+                    for off in (0..k as i64 * 16).step_by(32) {
+                        let a = px.offset_i64(fx, off).load(fx, Type::V256, MemFlags::default());
+                        let b = py.offset_i64(fx, off).load(fx, Type::V256, MemFlags::default());
+                        let c = pz.offset_i64(fx, off).load(fx, Type::V256, MemFlags::default());
+                        let v = x86_fma_256(fx, vt.shape, a, b, c);
+                        d.ptr.offset_i64(fx, off).store(fx, v, MemFlags::default());
+                    }
+                    finish_dest(fx, d);
+                    return true;
+                }
+                return false;
+            }
+            if !is_aarch64(fx) {
                 return false;
             }
             let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
@@ -884,7 +2664,72 @@ fn try_wide_vector_intrinsic<'tcx>(
             let v: Vec<Value> = (0..k as usize).map(|h| fused_multiply_add(fx, vt.shape, a[h], b[h], c[h])).collect();
             store_chunks(fx, ret, &v);
         }
-        "simd_shuffle" => {
+        "simd_relaxed_fma" => {
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            if !vt.shape.is_float() || k != 2 || !v256_allowed() {
+                return false;
+            }
+            if has_x86_feature(fx, "fma") {
+                let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+                let (a, b, c) = (load_v256(fx, x), load_v256(fx, y), load_v256(fx, z));
+                let v = x86_fma_256(fx, vt.shape, a, b, c);
+                store_v256(fx, ret, v);
+                return true;
+            }
+            if has_x86_feature(fx, "avx") {
+                let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+                let (a, b, c) = (load_v256(fx, x), load_v256(fx, y), load_v256(fx, z));
+                let ws = widen_shape(vt.shape);
+                let m = fx.bcx.vbinary(BinaryOp::Fmul, ws, a, b);
+                let v = fx.bcx.vbinary(BinaryOp::Fadd, ws, m, c);
+                store_v256(fx, ret, v);
+                return true;
+            }
+            return false;
+        }
+        "simd_cast" | "simd_as" => {
+            if !v256_enabled(fx) {
+                return false;
+            }
+            let in_ty = arg_ty(fx, 0);
+            let (in_count, in_lane) = in_ty.simd_size_and_type(fx.tcx);
+            let (out_count, out_lane) = ret_ty.simd_size_and_type(fx.tcx);
+            if in_count != out_count {
+                return false;
+            }
+            match (in_count, in_lane.kind(), out_lane.kind()) {
+                // i32x8 -> f32x8 (`vcvtdq2ps`)
+                (8, ty::Int(ty::IntTy::I32), ty::Float(ty::FloatTy::F32)) => {
+                    let x = op(fx, 0);
+                    let a = load_v256(fx, x);
+                    let v = fx.bcx.vunary(UnaryOp::SToF, VecShape::F32x8, a);
+                    store_v256(fx, ret, v);
+                }
+                // i32x4 -> f64x4 (`vcvtdq2pd`)
+                (4, ty::Int(ty::IntTy::I32), ty::Float(ty::FloatTy::F64)) => {
+                    let x = op(fx, 0);
+                    let a = x.load_scalar(fx);
+                    let v = fx.lib_call("__forge_x86_cvtdq2pd_256", &[Type::V128], &[Type::V256], &[a])[0];
+                    store_v256(fx, ret, v);
+                }
+                // f32x4 -> f64x4 (`vcvtps2pd`)
+                (4, ty::Float(ty::FloatTy::F32), ty::Float(ty::FloatTy::F64)) => {
+                    let x = op(fx, 0);
+                    let a = x.load_scalar(fx);
+                    let v = fx.lib_call("__forge_x86_cvtps2pd_256", &[Type::V128], &[Type::V256], &[a])[0];
+                    store_v256(fx, ret, v);
+                }
+                // f64x4 -> f32x4 (`vcvtpd2ps`)
+                (4, ty::Float(ty::FloatTy::F64), ty::Float(ty::FloatTy::F32)) => {
+                    let x = op(fx, 0);
+                    let a = load_v256(fx, x);
+                    let v = fx.lib_call("__forge_x86_cvtpd2ps_256", &[Type::V256], &[Type::V128], &[a])[0];
+                    ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+                }
+                _ => return false,
+            }
+        }
+        "simd_shuffle" | "simd_shuffle_const_generic" => {
             // Each 16-byte chunk of the result picks its bytes from at most
             // two 16-byte chunks of the operands: one two-input byte shuffle
             // (`_mm256_alignr_epi8`, `_mm256_permute2x128_si256`, wide
@@ -896,21 +2741,73 @@ fn try_wide_vector_intrinsic<'tcx>(
             if (k < 2 && rk < 2) || rt.shape != vt.shape || chunks(fx, arg_ty(fx, 1)) != Some((vt, k)) {
                 return false;
             }
-            let lb = (vt.shape.lane_bits() / 8) as u64;
             let total = rt.count * rk;
-            let Some(bytes) = const_operand_bytes(fx, &args[2].node, total * 4) else {
-                return false;
+            let indices: Vec<u32> = if n == "simd_shuffle_const_generic" {
+                let Some(idx) = shuffle_const_generic_indices(generic_args) else { return false };
+                if idx.len() != total as usize {
+                    return false;
+                }
+                idx
+            } else {
+                let Some(bytes) = const_operand_bytes(fx, &args[2].node, total * 4) else {
+                    return false;
+                };
+                let mut out = Vec::with_capacity(total as usize);
+                for lane in 0..total as usize {
+                    let Ok(kk) = read_target_uint(fx.tcx.data_layout.endian, &bytes[lane * 4..lane * 4 + 4]) else {
+                        return false;
+                    };
+                    out.push(kk as u32);
+                }
+                out
             };
+            if rk == 2 && v256_enabled(fx) {
+                let (x, y) = (op(fx, 0), op(fx, 1));
+                if try_avx_float_shuffle_256(fx, x, y, &indices, ret) {
+                    return true;
+                }
+                // Re-use `x`, `y` below for the 128-bit chunk fallback.
+                let lb = (vt.shape.lane_bits() / 8) as u64;
+                let mut plan: Vec<([usize; 2], [u8; 16])> = Vec::with_capacity(rk as usize);
+                for h in 0..rk {
+                    let mut srcs: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+                    let mut idx = [0u8; 16];
+                    for i in 0..rt.count {
+                        let lane = (h * rt.count + i) as usize;
+                        let kk = u64::from(indices[lane]);
+                        if kk >= 2 * vt.count * k {
+                            return false;
+                        }
+                        let (c, o) = ((kk * lb / 16) as usize, kk * lb % 16);
+                        let sidx = match srcs.iter().position(|&x| x == c) {
+                            Some(p) => p,
+                            None if srcs.len() < 2 => {
+                                srcs.push(c);
+                                srcs.len() - 1
+                            }
+                            None => return false,
+                        };
+                        for b in 0..lb {
+                            idx[(i * lb + b) as usize] = (sidx as u64 * 16 + o + b) as u8;
+                        }
+                    }
+                    let first = srcs[0];
+                    plan.push(([first, srcs.get(1).copied().unwrap_or(first)], idx));
+                }
+                let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
+                let all: Vec<Value> = a.into_iter().chain(b).collect();
+                let v: Vec<Value> = plan.iter().map(|&([p, q], idx)| fx.bcx.shuffle(all[p], all[q], idx)).collect();
+                store_chunks(fx, ret, &v);
+                return true;
+            }
+            let lb = (vt.shape.lane_bits() / 8) as u64;
             let mut plan: Vec<([usize; 2], [u8; 16])> = Vec::with_capacity(rk as usize);
             for h in 0..rk {
                 let mut srcs: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
                 let mut idx = [0u8; 16];
                 for i in 0..rt.count {
                     let lane = (h * rt.count + i) as usize;
-                    let Ok(kk) = read_target_uint(fx.tcx.data_layout.endian, &bytes[lane * 4..lane * 4 + 4]) else {
-                        return false;
-                    };
-                    let kk = kk as u64;
+                    let kk = u64::from(indices[lane]);
                     if kk >= 2 * vt.count * k {
                         return false;
                     }
@@ -940,6 +2837,11 @@ fn try_wide_vector_intrinsic<'tcx>(
             let Some((rt, k)) = wide_ty(fx, ret_ty) else { return false };
             let x = op(fx, 0);
             let e = x.load_scalar(fx);
+            if k == 2 && rt.shape.is_float() && has_x86_feature(fx, "avx") {
+                let v = fx.bcx.splat(widen_shape(rt.shape), e);
+                store_v256(fx, ret, v);
+                return true;
+            }
             let v = fx.bcx.splat(rt.shape, e);
             store_chunks(fx, ret, &vec![v; k as usize]);
         }
@@ -952,10 +2854,10 @@ fn try_wide_vector_intrinsic<'tcx>(
                 return false;
             }
             let x = op(fx, 0);
-            if vt.shape == VecShape::I8x16 && k == 2 && win_avx2(fx) {
-                let halves = load_chunks(fx, x, 2);
-                let mask = fx.lib_call("__forge_x86_avx2_mask8", &[Type::V128; 2], &[Type::I32], &halves)[0];
-                let m = fx.bcx.int_cast(mask, rty, false);
+            if k == 2 && matches!(vt.shape, VecShape::F32x4 | VecShape::I32x4 | VecShape::F64x2 | VecShape::I64x2) && v256_enabled(fx) {
+                let v = load_v256(fx, x);
+                let m = fx.bcx.vbitmask(widen_shape(vt.shape), v);
+                let m = fx.bcx.int_cast(m, rty, false);
                 ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
                 return true;
             }
@@ -985,6 +2887,7 @@ fn try_wide_vector_intrinsic<'tcx>(
 fn try_vector_intrinsic<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     n: &str,
+    generic_args: crate::intrinsics::GenericArgs<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
@@ -994,7 +2897,16 @@ fn try_vector_intrinsic<'tcx>(
     if args.is_empty() {
         return false;
     }
-    if wide_vector_simd_enabled() && try_wide_vector_intrinsic(fx, n, args, ret) {
+    if avx512::try_evex_generic(fx, n, args, ret) {
+        return true;
+    }
+    if v512_enabled(fx) && try_v512_vector_intrinsic(fx, n, args, ret) {
+        return true;
+    }
+    if v256_enabled(fx) && try_v256_vector_intrinsic(fx, n, args, ret) {
+        return true;
+    }
+    if wide_vector_simd_enabled() && try_wide_vector_intrinsic(fx, n, generic_args, args, ret) {
         return true;
     }
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
@@ -1073,26 +2985,34 @@ fn try_vector_intrinsic<'tcx>(
             let v = sat(fx, a, b);
             store_v(fx, ret, v, vt);
         }
-        "simd_fma" if is_aarch64(fx) => {
+        "simd_fma" if is_aarch64(fx) || has_x86_feature(fx, "fma") => {
             let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
             if !vt.shape.is_float() {
                 return false;
             }
             let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let (a, b, c) = (load_v(fx, x, vt), load_v(fx, y, vt), load_v(fx, z, vt));
-            let v = fused_multiply_add(fx, vt.shape, a, b, c);
+            let v = if is_aarch64(fx) {
+                fused_multiply_add(fx, vt.shape, a, b, c)
+            } else {
+                x86_fma_128(fx, vt.shape, a, b, c)
+            };
             store_v(fx, ret, v, vt);
         }
         "simd_relaxed_fma" => {
-            // Fusing is optional for the relaxed form; mul + add is a valid result.
+            // Fusing is optional for the relaxed form; use native FMA when available, else mul + add.
             let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
             if !vt.shape.is_float() {
                 return false;
             }
             let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
             let (a, b, c) = (load_v(fx, x, vt), load_v(fx, y, vt), load_v(fx, z, vt));
-            let m = fx.bcx.vbinary(BinaryOp::Fmul, vt.shape, a, b);
-            let v = fx.bcx.vbinary(BinaryOp::Fadd, vt.shape, m, c);
+            let v = if has_x86_feature(fx, "fma") {
+                x86_fma_128(fx, vt.shape, a, b, c)
+            } else {
+                let m = fx.bcx.vbinary(BinaryOp::Fmul, vt.shape, a, b);
+                fx.bcx.vbinary(BinaryOp::Fadd, vt.shape, m, c)
+            };
             store_v(fx, ret, v, vt);
         }
         "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_shl" | "simd_shr" | "simd_and" | "simd_or"
@@ -1273,19 +3193,29 @@ fn try_vector_intrinsic<'tcx>(
             let v = fx.bcx.vselect(m, a, b);
             store_v(fx, ret, v, vt);
         }
-        "simd_shuffle" => {
+        "simd_shuffle" | "simd_shuffle_const_generic" => {
             let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
             if rt.shape != vt.shape {
                 return false;
             }
-            let Some(bytes) = const_operand_bytes(fx, &args[2].node, rt.count * 4) else {
-                return false;
+            let indices: Vec<u32> = if n == "simd_shuffle_const_generic" {
+                let Some(idx) = shuffle_const_generic_indices(generic_args) else { return false };
+                if idx.len() != rt.count as usize {
+                    return false;
+                }
+                idx
+            } else {
+                let Some(bytes) = const_operand_bytes(fx, &args[2].node, rt.count * 4) else {
+                    return false;
+                };
+                (0..rt.count as usize)
+                    .map(|i| read_target_uint(fx.tcx.data_layout.endian, &bytes[i * 4..i * 4 + 4]).unwrap() as u32)
+                    .collect()
             };
             let lb = (vt.shape.lane_bits() / 8) as u64;
             let mut idx = [0u8; 16];
             for i in 0..rt.count {
-                let k = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]).unwrap()
-                    as u64;
+                let k = u64::from(indices[i as usize]);
                 let base = if k < vt.count { k * lb } else { 16 + (k - vt.count) * lb };
                 for b in 0..lb {
                     idx[(i * lb + b) as usize] = (base + b) as u8;
@@ -1904,7 +3834,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             }
         }
     }
-    if try_vector_intrinsic(fx, n, args, ret) {
+    if try_vector_intrinsic(fx, n, generic_args, args, ret) {
         return;
     }
     log_emulated(fx, n, args);
@@ -2366,6 +4296,43 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let base_ptr = ptr.load_scalar(fx);
             let ml = lanes(fx, mask.layout().ty);
             let l = lanes(fx, ret.layout().ty);
+            if has_x86_feature(fx, "avx")
+                && matches!(l.ty, Type::F32 | Type::F64)
+                && ml.ty.bits() == l.ty.bits()
+                && matches!(ret.layout().size.bytes(), 16 | 32)
+            {
+                let wide = ret.layout().size.bytes() == 32;
+                let pd = l.ty == Type::F64;
+                let vty = if wide { Type::V256 } else { Type::V128 };
+                let m = if wide { load_v256(fx, mask) } else { mask.load_scalar(fx) };
+                let name = match (pd, wide) {
+                    (false, false) => "__forge_x86_maskload_ps_128",
+                    (true, false) => "__forge_x86_maskload_pd_128",
+                    (false, true) => "__forge_x86_maskload_ps_256",
+                    (true, true) => "__forge_x86_maskload_pd_256",
+                };
+                let loaded = fx.lib_call(name, &[fx.ptr_ty(), vty], &[vty], &[base_ptr, m])[0];
+                let zero_default = const_operand_bytes(fx, &args[2].node, ret.layout().size.bytes())
+                    .is_some_and(|b| b.iter().all(|&byte| byte == 0));
+                let result = if zero_default {
+                    loaded
+                } else {
+                    let def = if wide { load_v256(fx, default) } else { default.load_scalar(fx) };
+                    let blend = match (pd, wide) {
+                        (false, false) => "__forge_x86_blendvps_128",
+                        (true, false) => "__forge_x86_blendvpd_128",
+                        (false, true) => "__forge_x86_blendvps_256",
+                        (true, true) => "__forge_x86_blendvpd_256",
+                    };
+                    fx.lib_call(blend, &[vty; 3], &[vty], &[def, loaded, m])[0]
+                };
+                if wide {
+                    store_v256(fx, ret, result);
+                } else {
+                    ret.write_cvalue(fx, CValue::by_val(result, ret.layout()));
+                }
+                return;
+            }
             let (pm, pd) = (mem(fx, mask), mem(fx, default));
             let flags = simd_align_flags(generic_args, 3);
             let elem_size = l.layout.size.bytes();
@@ -2404,6 +4371,28 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             let base_ptr = ptr.load_scalar(fx);
             let ml = lanes(fx, mask.layout().ty);
             let l = lanes(fx, val.layout().ty);
+            if has_x86_feature(fx, "avx")
+                && matches!(l.ty, Type::F32 | Type::F64)
+                && ml.ty.bits() == l.ty.bits()
+                && matches!(val.layout().size.bytes(), 16 | 32)
+            {
+                let wide = val.layout().size.bytes() == 32;
+                let pd = l.ty == Type::F64;
+                let vty = if wide { Type::V256 } else { Type::V128 };
+                let (m, v) = if wide {
+                    (load_v256(fx, mask), load_v256(fx, val))
+                } else {
+                    (mask.load_scalar(fx), val.load_scalar(fx))
+                };
+                let name = match (pd, wide) {
+                    (false, false) => "__forge_x86_maskstore_ps_128",
+                    (true, false) => "__forge_x86_maskstore_pd_128",
+                    (false, true) => "__forge_x86_maskstore_ps_256",
+                    (true, true) => "__forge_x86_maskstore_pd_256",
+                };
+                fx.lib_call(name, &[fx.ptr_ty(), vty, vty], &[], &[base_ptr, m, v]);
+                return;
+            }
             let (pm, pv) = (mem(fx, mask), mem(fx, val));
             let flags = simd_align_flags(generic_args, 3);
             let elem_size = l.layout.size.bytes();
@@ -2570,6 +4559,200 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         let params = vec![Type::I32; values.len()];
         let r = fx.lib_call(lib, &params, &[Type::I32], &values)[0];
         ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
+    // `core::arch::wasm32::memory_atomic_{wait32,wait64,notify}` (std's
+    // futex on a threaded wasm32): imports the wasm backend lowers to the
+    // instructions. They block and wake threads: opaque calls to every
+    // pass, never folded and never moved.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+        && let Some((lib, params)) = match name {
+            "llvm.wasm.memory.atomic.wait32" => Some((crate::WASM_MEMORY_ATOMIC_WAIT32, &[Type::I32, Type::I32, Type::I64][..])),
+            "llvm.wasm.memory.atomic.wait64" => Some((crate::WASM_MEMORY_ATOMIC_WAIT64, &[Type::I32, Type::I64, Type::I64][..])),
+            "llvm.wasm.memory.atomic.notify" => Some((crate::WASM_MEMORY_ATOMIC_NOTIFY, &[Type::I32, Type::I32][..])),
+            _ => None,
+        }
+    {
+        if args.len() != params.len() {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` takes {} arguments", params.len()));
+        }
+        // The instructions only exist with `atomics` (the stdarch
+        // functions enable it): the module that holds one has the feature.
+        fx.mcx.module.decls.wasm_features.insert(forge_ir::WasmFeatures::ATOMICS);
+        let values: Vec<_> = (0..args.len()).map(|i| op(fx, i).load_scalar(fx)).collect();
+        let r = fx.lib_call(lib, params, &[Type::I32], &values)[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
+    // `llvm.wasm.throw(tag, exception)` (std's `_Unwind_RaiseException` on
+    // wasm32): the `throw` instruction of tag 0, `__cpp_exception`, which
+    // the wasm backend emits in place of the call. Control leaves for
+    // whatever catches, a landing pad of this function included.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 && name == "llvm.wasm.throw" {
+        if args.len() != 2 {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` takes 2 arguments"));
+        }
+        if !fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::EXCEPTION_HANDLING) {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` needs -Ctarget-feature=+exception-handling on wasm32"));
+        }
+        let values: Vec<_> = (0..args.len()).map(|i| op(fx, i).load_scalar(fx)).collect();
+        let ptr = fx.ptr_ty();
+        let id = fx.mcx.lib_func(forge_ir::wasm_intrinsic::THROW, &[Type::I32, ptr], &[]);
+        fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+        fx.bcx.call(id, &values, &[]);
+        crate::base::invoke_after_call(fx, true);
+        return;
+    }
+    // `core::arch::wasm32`'s baseline SIMD128 intrinsics that map onto
+    // target-independent Forge IR ops: bitmask, bitselect, swizzle, and
+    // saturating rounding Q15 multiply.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+        let whole = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| vec_ty(fx, ty).filter(|vt| vt.bytes == 16);
+        let require_simd = |fx: &FunctionCx<'_, '_, 'tcx>| {
+            if !wasm_simd_enabled(fx) {
+                fx.tcx.dcx().span_fatal(span, format!("`{name}` requires the `simd128` target feature"));
+            }
+        };
+        match name {
+            "llvm.wasm.bitmask.v16i8"
+            | "llvm.wasm.bitmask.v8i16"
+            | "llvm.wasm.bitmask.v4i32"
+            | "llvm.wasm.bitmask.v2i64" => {
+                require_simd(fx);
+                let shape = match name {
+                    "llvm.wasm.bitmask.v16i8" => VecShape::I8x16,
+                    "llvm.wasm.bitmask.v8i16" => VecShape::I16x8,
+                    "llvm.wasm.bitmask.v4i32" => VecShape::I32x4,
+                    _ => VecShape::I64x2,
+                };
+                let (Some(vt), BackendRepr::Scalar(s)) = (
+                    (args.len() == 1).then(|| whole(fx, fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx)))).flatten(),
+                    ret.layout().backend_repr,
+                ) else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` takes one 128-bit vector and returns an integer"));
+                };
+                let rty = fx.scalar_ty(s);
+                if !rty.is_int() {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` takes one 128-bit vector and returns an integer"));
+                }
+                let x = op(fx, 0);
+                let v = load_v(fx, x, vt);
+                let m = fx.bcx.vbitmask(shape, v);
+                let m = fx.bcx.int_cast(m, rty, false);
+                ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
+                return;
+            }
+            "llvm.wasm.bitselect.v16i8" => {
+                require_simd(fx);
+                let operands: Option<Vec<VecTy>> =
+                    args.iter().map(|a| whole(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx)))).collect();
+                let (Some(operands), Some(rt)) = (operands.filter(|o| o.len() == 3), whole(fx, ret.layout().ty)) else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` takes 3 128-bit vectors and returns one"));
+                };
+                let (x0, x1, x2) = (op(fx, 0), op(fx, 1), op(fx, 2));
+                let (v1, v2, c) = (load_v(fx, x0, operands[0]), load_v(fx, x1, operands[1]), load_v(fx, x2, operands[2]));
+                // `llvm.wasm.bitselect(v1, v2, c)` = `(v1 & c) | (v2 & !c)`;
+                // Forge IR `vselect(mask, a, b)` = `(mask & a) | (!mask & b)`.
+                let r = fx.bcx.vselect(c, v1, v2);
+                store_v(fx, ret, r, rt);
+                return;
+            }
+            "llvm.wasm.swizzle" | "llvm.wasm.q15mulr.sat.signed" => {
+                require_simd(fx);
+                let (bop, shape) = if name == "llvm.wasm.swizzle" {
+                    (BinaryOp::Swizzle, VecShape::I8x16)
+                } else {
+                    (BinaryOp::Sqrdmulh, VecShape::I16x8)
+                };
+                let operands: Option<Vec<VecTy>> =
+                    args.iter().map(|a| whole(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx)))).collect();
+                let (Some(operands), Some(rt)) = (operands.filter(|o| o.len() == 2), whole(fx, ret.layout().ty)) else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` takes 2 128-bit vectors and returns one"));
+                };
+                let (x0, x1) = (op(fx, 0), op(fx, 1));
+                let (a, b) = (load_v(fx, x0, operands[0]), load_v(fx, x1, operands[1]));
+                let r = fx.bcx.vbinary(bop, shape, a, b);
+                store_v(fx, ret, r, rt);
+                return;
+            }
+            _ => {}
+        }
+        // `core::arch::wasm32`'s remaining baseline SIMD128 intrinsics: each
+        // lowers in `forge-wasm` to a single `0xFD` instruction.
+        if let Some(lib) = wasm_simd128_import(name) {
+            require_simd(fx);
+            let (arity, ret_i32) = match forge_ir::wasm_intrinsic::lookup(lib).map(|i| i.kind) {
+                Some(forge_ir::wasm_intrinsic::WasmIntrinsicKind::Simd128 { arity, ret_i32, .. }) => {
+                    (usize::from(arity), ret_i32)
+                }
+                _ => crate::place::bug(format_args!("`{lib}` is not a SIMD128 instruction")),
+            };
+            let operands: Option<Vec<VecTy>> =
+                args.iter().map(|a| whole(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx)))).collect();
+            let Some(operands) = operands.filter(|o| o.len() == arity) else {
+                fx.tcx.dcx().span_fatal(span, format!("`{name}` takes {arity} 128-bit vectors"));
+            };
+            let values: Vec<Value> = operands
+                .iter()
+                .enumerate()
+                .map(|(i, &vt)| {
+                    let x = op(fx, i);
+                    load_v(fx, x, vt)
+                })
+                .collect();
+            if ret_i32 {
+                let BackendRepr::Scalar(s) = ret.layout().backend_repr else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` returns a scalar integer"));
+                };
+                let rty = fx.scalar_ty(s);
+                if !rty.is_int() {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` returns a scalar integer"));
+                }
+                let r = fx.lib_call(lib, &vec![Type::V128; arity], &[Type::I32], &values)[0];
+                let r = fx.bcx.int_cast(r, rty, false);
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            } else {
+                let Some(rt) = whole(fx, ret.layout().ty) else {
+                    fx.tcx.dcx().span_fatal(span, format!("`{name}` returns a 128-bit vector"));
+                };
+                let r = fx.lib_call(lib, &vec![Type::V128; arity], &[Type::V128], &values)[0];
+                store_v(fx, ret, r, rt);
+            }
+            return;
+        }
+    }
+    // `core::arch::wasm32`'s relaxed SIMD (`f32x4_relaxed_madd`, ...): each
+    // intrinsic is one instruction of whole `v128`s, which the wasm backend
+    // emits in place of the import, operands in the order of the call. Its
+    // result is the engine's where the specification leaves a choice, so
+    // it is an opaque value here: nothing is folded or emulated.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+        && let Some(lib) = wasm_relaxed_simd_import(name)
+    {
+        // LLVM cannot select the instruction without the feature either.
+        if !wasm_relaxed_simd_enabled(fx) {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` requires the `relaxed-simd` target feature"));
+        }
+        let arity = match forge_ir::wasm_intrinsic::lookup(lib).map(|i| i.kind) {
+            Some(forge_ir::wasm_intrinsic::WasmIntrinsicKind::RelaxedSimd { arity, .. }) => usize::from(arity),
+            _ => crate::place::bug(format_args!("`{lib}` is not a relaxed SIMD instruction")),
+        };
+        let whole = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| vec_ty(fx, ty).filter(|vt| vt.bytes == 16);
+        let operands: Option<Vec<VecTy>> =
+            args.iter().map(|a| whole(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx)))).collect();
+        let (Some(operands), Some(rt)) = (operands.filter(|o| o.len() == arity), whole(fx, ret.layout().ty)) else {
+            fx.tcx.dcx().span_fatal(span, format!("`{name}` takes {arity} 128-bit vectors and returns one"));
+        };
+        let values: Vec<Value> = operands
+            .iter()
+            .enumerate()
+            .map(|(i, &vt)| {
+                let x = op(fx, i);
+                load_v(fx, x, vt)
+            })
+            .collect();
+        let r = fx.lib_call(lib, &vec![Type::V128; arity], &[Type::V128], &values)[0];
+        store_v(fx, ret, r, rt);
         return;
     }
     // x86: spin-loop hint and fences.
@@ -3363,18 +5546,39 @@ enum CpuidReg {
     Edx,
 }
 
-/// Optional extra feature group enabled via the internal test-only
-/// `FORGE_X86_EXPOSE` switch (off by default).
+/// Feature group exposed at run time by `codegen_cpuid` and `std_detect`
+/// masking. Every group is exposed by default; `FORGE_X86_EXPOSE` (see
+/// [`x86_expose`] and `docs/x86-64-cpu-features.md`) narrows them for A/B
+/// tests and rollback.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum X86ExposeGroup {
     /// Always exposed (x86-64 baseline + Phase 1).
     Always,
-    /// Exposed when `FORGE_X86_EXPOSE` includes `avx` (alongside XSAVE/OSXSAVE).
+    /// Exposed when AVX (and XSAVE/OSXSAVE) are enabled (on by default).
+    /// F16C is here: its `VEX` conversions need the AVX state and nothing
+    /// more (rustc's `f16c` implies `avx`), and `std_detect` reports it from
+    /// its CPUID bit alone, as `codegen_cpuid` keeps it.
     Avx,
-    /// Exposed when `FORGE_X86_EXPOSE` includes `avx2`.
+    /// Exposed when AVX2 is enabled (on by default).
     Avx2,
-    /// Exposed when `FORGE_X86_EXPOSE` includes `fma`.
+    /// Exposed when FMA is enabled (on by default).
     Fma,
+    /// Scalar and 128-bit extensions whose every `core::arch` intrinsic Forge
+    /// lowers, and which need no register state beyond SSE: CMPXCHG16B,
+    /// MOVBE, RDRAND, RDSEED, ADX, ERMSB and GFNI. On by default;
+    /// `FORGE_X86_EXPOSE` without `ext` masks them.
+    Ext,
+    /// VAES and AVX-VNNI: `VEX.256` extensions (rustc's `vaes` and `avxvnni`
+    /// imply `avx2`) whose every intrinsic Forge lowers. Exposed when both
+    /// `ext` and `avx2` are.
+    ExtAvx2,
+    /// AVX-512 F, DQ, IFMA, BW and VL, exposed together or not at all (a
+    /// crate that checks one of them runs code that uses the others). On by
+    /// default, behind the OS gate of [`build_masked_cpuid`];
+    /// `FORGE_X86_EXPOSE` without `avx512` (e.g. `avx,avx2,fma,ext`) masks
+    /// it. The prebuilt `std_detect` applies the same `XCR0` test. AVX512CD
+    /// stays masked for now, so `x86-64-v4` code is not selected at run time.
+    Avx512,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -3382,13 +5586,24 @@ struct X86Expose {
     avx: bool,
     avx2: bool,
     fma: bool,
+    avx512: bool,
+    ext: bool,
 }
 
 impl X86Expose {
-    const DEFAULT: Self = Self { avx: false, avx2: false, fma: false };
+    /// Phase 1 baseline only (AVX/AVX2/FMA, the extensions and AVX-512 masked).
+    const PHASE1: Self = Self { avx: false, avx2: false, fma: false, avx512: false, ext: false };
+    /// Default exposure: AVX (with F16C and VPCLMULQDQ, its 256-bit
+    /// carry-less multiply), AVX2, FMA, XSAVE/OSXSAVE, the extensions
+    /// (CMPXCHG16B, MOVBE, RDRAND, RDSEED, ADX, ERMSB, GFNI, VAES and
+    /// AVX-VNNI) and the AVX-512 group (F, DQ, IFMA, BW and VL, where the OS
+    /// saves their state) unmasked while AVX-512
+    /// CD/VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ/BF16/FP16, SHA-512/SM3/SM4 and the
+    /// rest stay masked.
+    const DEFAULT: Self = Self { avx: true, avx2: true, fma: true, avx512: true, ext: true };
 
     fn parse(raw: &str) -> Self {
-        let mut out = Self::DEFAULT;
+        let mut out = Self::PHASE1;
         for token in raw.split(',').map(str::trim) {
             if token.eq_ignore_ascii_case("avx") {
                 out.avx = true;
@@ -3398,6 +5613,14 @@ impl X86Expose {
             } else if token.eq_ignore_ascii_case("fma") {
                 out.avx = true;
                 out.fma = true;
+            } else if token.eq_ignore_ascii_case("avx512") {
+                // AVX512F implies AVX2, FMA and F16C (in the AVX group).
+                out.avx = true;
+                out.avx2 = true;
+                out.fma = true;
+                out.avx512 = true;
+            } else if token.eq_ignore_ascii_case("ext") {
+                out.ext = true;
             }
         }
         out
@@ -3409,12 +5632,20 @@ impl X86Expose {
             X86ExposeGroup::Avx => self.avx,
             X86ExposeGroup::Avx2 => self.avx2,
             X86ExposeGroup::Fma => self.fma,
+            X86ExposeGroup::Ext => self.ext,
+            X86ExposeGroup::ExtAvx2 => self.ext && self.avx2,
+            X86ExposeGroup::Avx512 => self.avx512,
         }
     }
 }
 
-/// Internal test-only switch (`FORGE_X86_EXPOSE=avx,avx2,fma`, off by default)
-/// allowing Phase 2 tests to exercise AVX/AVX2/FMA codegen before global unmasking.
+/// Runtime CPUID exposure policy: AVX, AVX2, FMA, XSAVE/OSXSAVE, the
+/// extensions and the AVX-512 group are unmasked by default. Setting
+/// `FORGE_X86_EXPOSE` to a comma-separated list of `avx`, `avx2`, `fma`,
+/// `avx512` and `ext` exposes those groups only, on top of Phase 1:
+/// `FORGE_X86_EXPOSE=avx,avx2,fma,ext` masks AVX-512 again,
+/// `FORGE_X86_EXPOSE=avx,avx2,fma,avx512` the extensions, and
+/// `FORGE_X86_EXPOSE=none` keeps Phase 1 only.
 fn x86_expose() -> X86Expose {
     static EXPOSE: std::sync::OnceLock<X86Expose> = std::sync::OnceLock::new();
     *EXPOSE.get_or_init(|| {
@@ -3472,7 +5703,7 @@ const X86_KEPT: &[X86KeptFeature] = &[
     kept(7, 0, CpuidReg::Ebx, 29, Some("sha"), X86ExposeGroup::Always),
     // Leaf 0x8000_0001 ECX (Phase 1 exposed).
     kept(0x8000_0001, 0, CpuidReg::Ecx, 5, Some("lzcnt"), X86ExposeGroup::Always),
-    // Phase 2 test-only opt-in (`FORGE_X86_EXPOSE=avx,avx2,fma`, off by default).
+    // Phase 2 exposed by default (AVX, AVX2, FMA, XSAVE/OSXSAVE).
     kept(1, 0, CpuidReg::Ecx, 12, Some("fma"), X86ExposeGroup::Fma),
     kept(1, 0, CpuidReg::Ecx, 26, Some("xsave"), X86ExposeGroup::Avx),
     kept(1, 0, CpuidReg::Ecx, 27, None, X86ExposeGroup::Avx), // osxsave
@@ -3481,6 +5712,51 @@ const X86_KEPT: &[X86KeptFeature] = &[
     kept(0x0d, 1, CpuidReg::Eax, 1, Some("xsavec"), X86ExposeGroup::Avx),
     kept(0x0d, 1, CpuidReg::Eax, 3, Some("xsaves"), X86ExposeGroup::Avx),
     kept(7, 0, CpuidReg::Ebx, 5, Some("avx2"), X86ExposeGroup::Avx2),
+    // VPCLMULQDQ unlocks one instruction without AVX-512: the `VEX.256` form,
+    // which needs the AVX state and nothing of AVX2. Its `EVEX` forms also
+    // need AVX512F or AVX512VL (the AVX-512 group below).
+    kept(7, 0, CpuidReg::Ecx, 10, Some("vpclmulqdq"), X86ExposeGroup::Avx),
+    // F16C: `vcvtph2ps`/`vcvtps2ph` (`_mm{,256}_cvtph_ps`, `_mm{,256}_cvtps_ph`),
+    // `VEX` instructions that need the AVX state only. Kept with AVX and with
+    // no `XCR0` test, as `std_detect` reports it, so that raw CPUID and
+    // `is_x86_feature_detected!("f16c")` agree whatever AVX-512 state the OS
+    // saves.
+    kept(1, 0, CpuidReg::Ecx, 29, Some("f16c"), X86ExposeGroup::Avx),
+    // Extensions exposed by default (`FORGE_X86_EXPOSE` without `ext` masks
+    // them). Every `core::arch` intrinsic and instruction of theirs is lowered:
+    // * CMPXCHG16B: `core::arch::x86_64::cmpxchg16b` (`lock cmpxchg16b`, see
+    //   `sysv_compare_exchange_128` and `win64_compare_exchange_128`) and
+    //   inline assembly (`portable-atomic`);
+    // * MOVBE and ERMSB: no intrinsics; inline assembly (`movbe`, `rep movsb`)
+    //   goes to the assembler as written;
+    // * RDRAND, RDSEED: `_rdrand{16,32,64}_step`, `_rdseed{16,32,64}_step`
+    //   (`llvm.x86.rdrand.*`, `llvm.x86.rdseed.*`: the instruction);
+    // * ADX: `_addcarryx_u{32,64}` (`llvm.x86.addcarry.*`, as `_addcarry_*`);
+    // * GFNI: `vgf2p8mulb`, `vgf2p8affineqb`, `vgf2p8affineinvqb` at 128, 256
+    //   and 512 bits (`codegen_x86_gfni`, exact); the 512-bit and masked forms
+    //   are reached only with AVX-512 F/BW/VL, which the AVX-512 group gates;
+    // * VAES: `vaesenc`, `vaesenclast`, `vaesdec`, `vaesdeclast` at 256 and
+    //   512 bits (`codegen_x86_aes`: AES-NI per 128-bit lane);
+    // * AVX-VNNI: `vpdpbusd[s]`, `vpdpwssd[s]` at 128 and 256 bits
+    //   (`codegen_x86_vnni`, exact).
+    kept(1, 0, CpuidReg::Ecx, 13, Some("cmpxchg16b"), X86ExposeGroup::Ext),
+    kept(1, 0, CpuidReg::Ecx, 22, Some("movbe"), X86ExposeGroup::Ext),
+    kept(1, 0, CpuidReg::Ecx, 30, Some("rdrand"), X86ExposeGroup::Ext),
+    kept(7, 0, CpuidReg::Ebx, 9, Some("ermsb"), X86ExposeGroup::Ext),
+    kept(7, 0, CpuidReg::Ebx, 18, Some("rdseed"), X86ExposeGroup::Ext),
+    kept(7, 0, CpuidReg::Ebx, 19, Some("adx"), X86ExposeGroup::Ext),
+    kept(7, 0, CpuidReg::Ecx, 8, Some("gfni"), X86ExposeGroup::Ext),
+    kept(7, 0, CpuidReg::Ecx, 9, Some("vaes"), X86ExposeGroup::ExtAvx2),
+    kept(7, 1, CpuidReg::Eax, 4, Some("avxvnni"), X86ExposeGroup::ExtAvx2),
+    // Exposed by default where the OS saves the opmask and ZMM state
+    // (`build_masked_cpuid`); `FORGE_X86_EXPOSE` without `avx512` masks them.
+    // CD, VBMI, VBMI2, VNNI, BITALG, VPOPCNTDQ, BF16 and FP16 stay masked
+    // either way.
+    kept(7, 0, CpuidReg::Ebx, 16, Some("avx512f"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 17, Some("avx512dq"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 21, Some("avx512ifma"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 30, Some("avx512bw"), X86ExposeGroup::Avx512),
+    kept(7, 0, CpuidReg::Ebx, 31, Some("avx512vl"), X86ExposeGroup::Avx512),
 ];
 
 /// Computes the CPUID keep bitmask for `(leaf, subleaf, reg)` from [`X86_KEPT`].
@@ -3502,16 +5778,26 @@ const fn x86_cpuid_keep_mask_for(leaf: u32, subleaf: u32, reg: CpuidReg, expose:
 /// register out): the `cpuid` instruction, so vendor, family and cache data
 /// are the CPU's. The feature bits are another matter: code behind run-time
 /// detection (`is_x86_feature_detected!`, memchr's dispatch) is compiled by
-/// Forge, which exposes only 128-bit and scalar extensions lowered natively
-/// (see `codegen_x86_intrinsic_call`), while hiding wider/unimplemented
-/// features as a hypervisor masks them:
+/// Forge, which exposes only the extensions whose every intrinsic it lowers
+/// (see `codegen_x86_intrinsic_call` and [`X86_KEPT`]), while hiding the
+/// others as a hypervisor masks them:
 ///
-/// * leaf 1: `ecx` keeps SSE3, PCLMULQDQ, SSSE3, SSE4.1, SSE4.2, POPCNT, and
-///   AES-NI (FMA, XSAVE/OSXSAVE, AVX, F16C, RDRAND, ... are hidden; `edx`,
-///   the x86-64 baseline, is untouched);
-/// * leaf 7: subleaf 0 `ebx` keeps BMI1, BMI2, and SHA-NI (AVX2, AVX-512*,
-///   VAES, VPCLMULQDQ, GFNI, subleaf 1+ SHA-512/SM3/SM4, ... are hidden);
+/// * leaf 1: `ecx` keeps SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1,
+///   SSE4.2, MOVBE, POPCNT, AES-NI, XSAVE, OSXSAVE, AVX, F16C and RDRAND
+///   (`edx`, the x86-64 baseline, is untouched);
+/// * leaf 7: subleaf 0 `eax` (the last subleaf) is at most 1, `ebx` keeps
+///   BMI1, AVX2, BMI2, ERMSB, RDSEED, ADX, SHA-NI and AVX-512 F, DQ, IFMA,
+///   BW and VL, `ecx` keeps GFNI, VAES and VPCLMULQDQ, and `edx` is zero;
+///   subleaf 1 `eax` keeps AVX-VNNI (AVX-512 CD, VBMI, ..., SHA-512, SM3,
+///   SM4, AMX, APX, ... remain hidden); subleaves 2 and up are zero;
 /// * leaf 0x8000_0001: `ecx` keeps LZCNT only.
+///
+/// AVX-512 F, DQ, IFMA, BW and VL are kept only where the OS saves their
+/// state (OSXSAVE and `XCR0 & 0xE6 == 0xE6`, see [`build_masked_cpuid`]),
+/// and not at all with `FORGE_X86_EXPOSE` without `avx512`. Like the
+/// hardware, and like `std_detect` for F16C, GFNI and VAES, the other bits do
+/// not depend on `XCR0`: code that needs the AVX state checks it (as
+/// `std_detect` does for AVX, AVX2, FMA and AVX-VNNI).
 ///
 /// Returns false, having written nothing, for another operand shape.
 pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &[mir::InlineAsmOperand<'tcx>]) -> bool {
@@ -3551,38 +5837,235 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
     }
     let leaf = codegen_operand(fx, leaf).load_scalar(fx);
     let sub = codegen_operand(fx, sub).load_scalar(fx);
-    let r = fx.lib_call("__forge_x86_cpuid", &[Type::I32, Type::I32], &[Type::I64, Type::I64], &[leaf, sub]);
-    let k32 = fx.bcx.iconst(Type::I64, 32);
-    let (hi0, hi1) = (fx.bcx.ushr(r[0], k32), fx.bcx.ushr(r[1], k32));
-    let [eax, ebx, ecx, edx] = [r[0], hi0, r[1], hi1].map(|v| fx.bcx.int_cast(v, Type::I32, false));
-    let is = |fx: &mut FunctionCx<'_, '_, 'tcx>, k: u32| {
-        let c = fx.bcx.iconst(Type::I32, k as i64);
-        fx.bcx.icmp(IntCC::Eq, leaf, c)
-    };
-    let (is1, is7, isx) = (is(fx, 1), is(fx, 7), is(fx, 0x8000_0001));
-    let zero = fx.bcx.iconst(Type::I32, 0);
-    let is_sub0 = fx.bcx.icmp(IntCC::Eq, sub, zero);
-    let is7_sub0 = fx.bcx.band(is7, is_sub0);
-    let keep = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: Value, bits: u32| {
-        let m = fx.bcx.iconst(Type::I32, bits as i64);
-        fx.bcx.band(v, m)
-    };
     let expose = x86_expose();
-    let leaf1_ecx = keep(fx, ecx, x86_cpuid_keep_mask_for(1, 0, CpuidReg::Ecx, expose));
-    let leaf7_sub0_ebx = keep(fx, ebx, x86_cpuid_keep_mask_for(7, 0, CpuidReg::Ebx, expose));
-    let ext1_ecx = keep(fx, ecx, x86_cpuid_keep_mask_for(0x8000_0001, 0, CpuidReg::Ecx, expose));
-    let ecx = fx.bcx.select(is7, zero, ecx);
-    let ecx = fx.bcx.select(isx, ext1_ecx, ecx);
-    let ecx = fx.bcx.select(is1, leaf1_ecx, ecx);
-    let eax = fx.bcx.select(is7, zero, eax);
-    let ebx = fx.bcx.select(is7, zero, ebx);
-    let ebx = fx.bcx.select(is7_sub0, leaf7_sub0_ebx, ebx);
-    let edx = fx.bcx.select(is7, zero, edx);
+    let cpuid = fx.mcx.lib_func("__forge_x86_cpuid", &[Type::I32, Type::I32], &[Type::I64, Type::I64]);
+    // `xgetbv` only matters (and is only declared) for the AVX-512 gate.
+    let xgetbv = expose.avx512.then(|| fx.mcx.lib_func("__forge_x86_xgetbv", &[Type::I32], &[Type::I64]));
+    let [eax, ebx, ecx, edx] = build_masked_cpuid(&mut fx.bcx, cpuid, xgetbv, leaf, sub, expose);
     for (v, place) in [eax, ebx, ecx, edx].into_iter().zip(outs) {
         if let Some(place) = place {
             let p = crate::base::codegen_place(fx, place);
             p.write_cvalue(fx, CValue::by_val(v, p.layout()));
         }
+    }
+    true
+}
+
+/// The `XCR0` state AVX-512 needs the OS to save: SSE, AVX, the opmask
+/// registers, the upper halves of `zmm0..15` and `zmm16..31` (bits 1, 2, 5,
+/// 6 and 7).
+const XCR0_AVX512: i64 = 0xE6;
+
+/// `cpuid(leaf, sub)` (`cpuid` the `__forge_x86_cpuid` pseudo-op) with the
+/// feature bits of [`X86_KEPT`] that `expose` hides cleared: `[eax, ebx,
+/// ecx, edx]`. Leaf 7 subleaf 0 `eax` (the last subleaf) is at most 1, and
+/// 0 when subleaf 1 has no exposed bit; subleaf 1 keeps its exposed bits;
+/// subleaves 2 and up are all zero.
+///
+/// With the AVX-512 group exposed, its bits (leaf 7 F, DQ, IFMA, BW, VL)
+/// are kept only if the OS saves the state they need: `cpuid(1).ecx` has
+/// OSXSAVE (bit 27) and `xgetbv(0) & 0xE6 == 0xE6`. `xgetbv` (`#UD` without
+/// OSXSAVE) sits in a block of its own, reached only when OSXSAVE is set,
+/// and only for the leaves with a bit of the group. Without the AVX-512
+/// group (`xgetbv` is `None`) this is straight-line code.
+fn build_masked_cpuid(
+    b: &mut forge_ir::builder::FunctionBuilder<'_>,
+    cpuid: forge_ir::FuncId,
+    xgetbv: Option<forge_ir::FuncId>,
+    leaf: Value,
+    sub: Value,
+    expose: X86Expose,
+) -> [Value; 4] {
+    const REGS: [CpuidReg; 4] = [CpuidReg::Eax, CpuidReg::Ebx, CpuidReg::Ecx, CpuidReg::Edx];
+    let call = b.call(cpuid, &[leaf, sub], &[Type::I64, Type::I64]);
+    let r: Vec<Value> = b.func.inst_results(call).collect();
+    let k32 = b.iconst(Type::I64, 32);
+    let (hi0, hi1) = (b.ushr(r[0], k32), b.ushr(r[1], k32));
+    let [eax, ebx, ecx, edx] = [r[0], hi0, r[1], hi1].map(|v| b.int_cast(v, Type::I32, false));
+    let is1 = b.icmp_imm(IntCC::Eq, leaf, 1);
+    let is7 = b.icmp_imm(IntCC::Eq, leaf, 7);
+    let isx = b.icmp_imm(IntCC::Eq, leaf, 0x8000_0001);
+    let is_sub0 = b.icmp_imm(IntCC::Eq, sub, 0);
+    let is7_sub0 = b.band(is7, is_sub0);
+    let is_sub1 = b.icmp_imm(IntCC::Eq, sub, 1);
+    let is7_sub1 = b.band(is7, is_sub1);
+    let without = X86Expose { avx512: false, ..expose };
+    // The leaves with a bit of the AVX-512 group: the ones the OS gate reads
+    // `XCR0` for.
+    let gated = [(is1, 1, 0), (is7_sub0, 7, 0), (is7_sub1, 7, 1), (isx, 0x8000_0001, 0)]
+        .into_iter()
+        .filter(|&(_, leaf, sub)| {
+            REGS.iter().any(|&reg| x86_cpuid_keep_mask_for(leaf, sub, reg, expose) != x86_cpuid_keep_mask_for(leaf, sub, reg, without))
+        })
+        .map(|(is, ..)| is)
+        .collect::<Vec<_>>();
+    // Whether the OS saves the AVX-512 state: a block parameter of the
+    // join, false on every path that skips `xgetbv`.
+    let os_avx512 = match xgetbv {
+        Some(xgetbv) if expose.avx512 && !gated.is_empty() => {
+            let gate = b.create_block();
+            let read = b.create_block();
+            let join = b.create_block();
+            let ok = b.append_block_param(join, Type::I8);
+            let need = gated[1..].iter().fold(gated[0], |acc, &is| b.bor(acc, is));
+            let no = b.iconst(Type::I8, 0);
+            b.brif(need, gate, &[], join, &[no]);
+            b.seal_block(gate);
+            b.switch_to_block(gate);
+            let (one, zero) = (b.iconst(Type::I32, 1), b.iconst(Type::I32, 0));
+            let c1 = b.call(cpuid, &[one, zero], &[Type::I64, Type::I64]);
+            let ecx1 = b.func.result(c1, 1);
+            let osxsave = b.band_imm(ecx1, 1 << 27);
+            let osxsave = b.icmp_imm(IntCC::Ne, osxsave, 0);
+            let no = b.iconst(Type::I8, 0);
+            b.brif(osxsave, read, &[], join, &[no]);
+            b.seal_block(read);
+            b.switch_to_block(read);
+            let x = b.call(xgetbv, &[zero], &[Type::I64]);
+            let xcr0 = b.func.result(x, 0);
+            let state = b.band_imm(xcr0, XCR0_AVX512);
+            let saved = b.icmp_imm(IntCC::Eq, state, XCR0_AVX512);
+            b.jump(join, &[saved]);
+            b.seal_block(join);
+            b.switch_to_block(join);
+            Some(ok)
+        }
+        _ => None,
+    };
+    let keep = |b: &mut forge_ir::builder::FunctionBuilder<'_>, v: Value, leaf: u32, subleaf: u32, reg: CpuidReg| {
+        let mask = x86_cpuid_keep_mask_for(leaf, subleaf, reg, expose);
+        let without_mask = x86_cpuid_keep_mask_for(leaf, subleaf, reg, without);
+        let with_mask = b.band_imm(v, i64::from(mask));
+        match os_avx512 {
+            Some(ok) if mask != without_mask => {
+                let without_mask = b.band_imm(v, i64::from(without_mask));
+                b.select(ok, with_mask, without_mask)
+            }
+            _ => with_mask,
+        }
+    };
+    let leaf1_ecx = keep(b, ecx, 1, 0, CpuidReg::Ecx);
+    let leaf7_sub0_ebx = keep(b, ebx, 7, 0, CpuidReg::Ebx);
+    let leaf7_sub0_ecx = keep(b, ecx, 7, 0, CpuidReg::Ecx);
+    let leaf7_sub1_eax = keep(b, eax, 7, 1, CpuidReg::Eax);
+    let leaf7_sub1_ebx = keep(b, ebx, 7, 1, CpuidReg::Ebx);
+    let leaf7_sub1_ecx = keep(b, ecx, 7, 1, CpuidReg::Ecx);
+    let leaf7_sub1_edx = keep(b, edx, 7, 1, CpuidReg::Edx);
+    let ext1_ecx = keep(b, ecx, 0x8000_0001, 0, CpuidReg::Ecx);
+    let zero = b.iconst(Type::I32, 0);
+    // Leaf 7 subleaf 0 `eax`, the last subleaf: 1 at most, as subleaves 2
+    // and up are all zero, and 0 when subleaf 1 is too.
+    let leaf7_sub0_eax = if REGS.iter().any(|&reg| x86_cpuid_keep_mask_for(7, 1, reg, expose) != 0) {
+        let one = b.iconst(Type::I32, 1);
+        let more = b.icmp_imm(IntCC::Ugt, eax, 1);
+        b.select(more, one, eax)
+    } else {
+        zero
+    };
+    let ecx = b.select(is7, zero, ecx);
+    let ecx = b.select(is7_sub1, leaf7_sub1_ecx, ecx);
+    let ecx = b.select(is7_sub0, leaf7_sub0_ecx, ecx);
+    let ecx = b.select(isx, ext1_ecx, ecx);
+    let ecx = b.select(is1, leaf1_ecx, ecx);
+    let eax = b.select(is7, zero, eax);
+    let eax = b.select(is7_sub1, leaf7_sub1_eax, eax);
+    let eax = b.select(is7_sub0, leaf7_sub0_eax, eax);
+    let ebx = b.select(is7, zero, ebx);
+    let ebx = b.select(is7_sub1, leaf7_sub1_ebx, ebx);
+    let ebx = b.select(is7_sub0, leaf7_sub0_ebx, ebx);
+    let edx = b.select(is7, zero, edx);
+    let edx = b.select(is7_sub1, leaf7_sub1_edx, edx);
+    [eax, ebx, ecx, edx]
+}
+
+/// Inline `asm!("xgetbv", in("ecx") xcr, lateout("eax") lo, lateout("edx") hi)`:
+/// lowers directly to `__forge_x86_xgetbv` (`RawCall` kind 1). Does not mask
+/// `XCR0` so callers sizing XSAVE areas observe the true OS-enabled state
+/// (CPUID masking already hides the AVX-512 features outside the exposed
+/// group, AMX and APX).
+///
+/// Returns false, having written nothing, for another operand shape.
+pub(crate) fn codegen_xgetbv<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &[mir::InlineAsmOperand<'tcx>]) -> bool {
+    use mir::InlineAsmOperand as Op;
+    use rustc_target::asm::{InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg};
+    let mut in_ecx: Option<&Operand<'tcx>> = None;
+    let mut out_eax: Option<Option<mir::Place<'tcx>>> = None;
+    let mut out_edx: Option<Option<mir::Place<'tcx>>> = None;
+    let mut out_ecx: Option<mir::Place<'tcx>> = None;
+    for op in operands {
+        match op {
+            Op::In { reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::cx)), value } => {
+                if in_ecx.is_some() {
+                    return false;
+                }
+                in_ecx = Some(value);
+            }
+            Op::InOut {
+                reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::cx)),
+                in_value,
+                out_place,
+                ..
+            } => {
+                if in_ecx.is_some() || out_ecx.is_some() {
+                    return false;
+                }
+                in_ecx = Some(in_value);
+                out_ecx = *out_place;
+            }
+            Op::Out { reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)), place, .. } => {
+                if out_eax.is_some() {
+                    return false;
+                }
+                out_eax = Some(*place);
+            }
+            Op::Out { reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::dx)), place, .. } => {
+                if out_edx.is_some() {
+                    return false;
+                }
+                out_edx = Some(*place);
+            }
+            _ => return false,
+        }
+    }
+    let Some(xcr_op) = in_ecx else { return false };
+    let is_u32_or_u64 = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| matches!(fx.layout_of(fx.monomorphize(ty)).size.bytes(), 4 | 8);
+    if !is_u32_or_u64(fx, xcr_op.ty(fx.mir, fx.tcx))
+        || out_eax.flatten().is_some_and(|p| !is_u32_or_u64(fx, p.ty(fx.mir, fx.tcx).ty))
+        || out_edx.flatten().is_some_and(|p| !is_u32_or_u64(fx, p.ty(fx.mir, fx.tcx).ty))
+        || out_ecx.is_some_and(|p| !is_u32_or_u64(fx, p.ty(fx.mir, fx.tcx).ty))
+    {
+        return false;
+    }
+    let xcr_val = codegen_operand(fx, xcr_op);
+    let xcr_raw = xcr_val.load_scalar(fx);
+    let xcr = if fx.bcx.ty(xcr_raw) == Type::I32 {
+        xcr_raw
+    } else {
+        fx.bcx.int_cast(xcr_raw, Type::I32, false)
+    };
+    let r = fx.lib_call("__forge_x86_xgetbv", &[Type::I32], &[Type::I64], &[xcr])[0];
+    let write_u32 = |fx: &mut FunctionCx<'_, '_, 'tcx>, place: mir::Place<'tcx>, v32: Value| {
+        let p = crate::base::codegen_place(fx, place);
+        let v = if p.layout().size.bytes() == 8 {
+            fx.bcx.int_cast(v32, Type::I64, false)
+        } else {
+            v32
+        };
+        p.write_cvalue(fx, CValue::by_val(v, p.layout()));
+    };
+    if let Some(place) = out_eax.flatten() {
+        let lo = fx.bcx.int_cast(r, Type::I32, false);
+        write_u32(fx, place, lo);
+    }
+    if let Some(place) = out_edx.flatten() {
+        let k32 = fx.bcx.iconst(Type::I64, 32);
+        let hi64 = fx.bcx.ushr(r, k32);
+        let hi = fx.bcx.int_cast(hi64, Type::I32, false);
+        write_u32(fx, place, hi);
+    }
+    if let Some(place) = out_ecx {
+        let p = crate::base::codegen_place(fx, place);
+        p.write_cvalue(fx, xcr_val);
     }
     true
 }
@@ -3643,15 +6126,99 @@ fn x86_std_detect_kept_mask<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>, detect_mo
     Some(mask)
 }
 
+/// Lowers `core::core_arch::simd::{simd_imin,simd_imax}` directly in AVX2
+/// callers so `_mm256_{min,max}_ep{i,u}{8,16,32}` emit native `vpmin*`/`vpmax*`
+/// instead of calling a non-AVX2 monomorphized helper.
+pub(crate) fn codegen_x86_avx2_helper_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    instance: rustc_middle::ty::Instance<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret_place: CPlace<'tcx>,
+    exit: crate::abi::CallExit,
+) -> bool {
+    // The cheap tests first: this runs for every call of an item, and the
+    // target features of the caller are a list of interned names to read.
+    if args.len() != 2 {
+        return false;
+    }
+    let did = instance.def_id();
+    if did.is_local() || fx.tcx.crate_name(did.krate).as_str() != "core" {
+        return false;
+    }
+    let Some(name) = fx.tcx.opt_item_name(did) else { return false };
+    let is_min = match name.as_str() {
+        "simd_imin" => true,
+        "simd_imax" => false,
+        _ => return false,
+    };
+    if !(v256_avx2_enabled(fx) || v512_enabled(fx)) {
+        return false;
+    }
+    let parent = fx.tcx.parent(did);
+    if fx.tcx.def_path(parent).to_string_no_crate_verbose() != "::core_arch::simd" {
+        return false;
+    }
+    let ret_ty = ret_place.layout().ty;
+    // 64-byte vectors in a function with AVX512F: `vpmin*` / `vpmax*` on
+    // every lane width (the backend splits byte and word lanes without BW).
+    let v512 = if v512_enabled(fx) { v512_ty(fx, ret_ty) } else { None };
+    let Some(vt) = v512.or_else(|| if v256_avx2_enabled(fx) { v256_ty(fx, ret_ty) } else { None }) else { return false };
+    if vt.shape.is_float() {
+        return false;
+    }
+    let a_ty = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+    let b_ty = fx.monomorphize(args[1].node.ty(fx.mir, fx.tcx));
+    if a_ty != ret_ty || b_ty != ret_ty {
+        return false;
+    }
+    let x = codegen_operand(fx, &args[0].node);
+    let y = codegen_operand(fx, &args[1].node);
+    if v512.is_some() {
+        let (a, b) = (load_v512(fx, x), load_v512(fx, y));
+        let op = match (is_min, vt.signed) {
+            (true, true) => BinaryOp::Smin,
+            (true, false) => BinaryOp::Umin,
+            (false, true) => BinaryOp::Smax,
+            (false, false) => BinaryOp::Umax,
+        };
+        let r = fx.bcx.vbinary(op, vt.shape, a, b);
+        store_v512(fx, ret_place, r);
+        exit.finish(fx);
+        return true;
+    }
+    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+    let r = if matches!(vt.shape, VecShape::I8x32 | VecShape::I16x16 | VecShape::I32x8) {
+        let op = match (is_min, vt.signed) {
+            (true, true) => BinaryOp::Smin,
+            (true, false) => BinaryOp::Umin,
+            (false, true) => BinaryOp::Smax,
+            (false, false) => BinaryOp::Umax,
+        };
+        fx.bcx.vbinary(op, vt.shape, a, b)
+    } else {
+        let cc = match (is_min, vt.signed) {
+            (true, true) => IntCC::Slt,
+            (true, false) => IntCC::Ult,
+            (false, true) => IntCC::Sgt,
+            (false, false) => IntCC::Ugt,
+        };
+        let m = fx.bcx.vicmp(cc, vt.shape, a, b);
+        fx.bcx.vselect(m, a, b)
+    };
+    store_v256(fx, ret_place, r);
+    exit.finish(fx);
+    true
+}
+
 /// Masks `std::is_x86_feature_detected!` against prebuilt `libstd` so runtime dispatch matches `codegen_cpuid`.
 pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     instance: rustc_middle::ty::Instance<'tcx>,
     args: &[Spanned<Operand<'tcx>>],
     ret_place: CPlace<'tcx>,
-    target: Option<forge_ir::Block>,
+    exit: crate::abi::CallExit,
 ) -> bool {
-    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || crate::is_win64(&fx.tcx.sess.target) {
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 {
         return false;
     }
     let did = instance.def_id();
@@ -3661,10 +6228,7 @@ pub(crate) fn codegen_x86_std_detect_call<'tcx>(
     let finish_false = |fx: &mut FunctionCx<'_, '_, 'tcx>| {
         let z = fx.bcx.iconst(Type::I8, 0);
         ret_place.write_cvalue(fx, CValue::by_val(z, ret_place.layout()));
-        match target {
-            Some(t) => fx.bcx.jump(t, &[]),
-            None => fx.bcx.trap(1),
-        }
+        exit.finish(fx);
     };
     let parent = fx.tcx.parent(did);
     let parent_path = fx.tcx.def_path(parent).to_string_no_crate_verbose();
@@ -3802,6 +6366,12 @@ fn gf2p8_affine(fx: &mut FunctionCx<'_, '_, '_>, x: Value, m: Value, imm: Value)
 
 /// GFNI (`vgf2p8mulb`, `vgf2p8affineqb` and `vgf2p8affineinvqb` of every
 /// width): each 64-bit lane is computed eight bytes at a time.
+/// The GFNI intrinsics [`codegen_x86_gfni`] lowers (all of them).
+fn x86_gfni_form(rest: &str) -> bool {
+    let Some((op, width)) = rest.split_once('.') else { return false };
+    matches!(op, "vgf2p8mulb" | "vgf2p8affineqb" | "vgf2p8affineinvqb") && matches!(width, "128" | "256" | "512")
+}
+
 fn codegen_x86_gfni<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     rest: &str,
@@ -3812,13 +6382,13 @@ fn codegen_x86_gfni<'tcx>(
         Mul,
         Affine { inverse: bool },
     }
-    let op = match rest {
-        "vgf2p8mulb.128" | "vgf2p8mulb.256" | "vgf2p8mulb.512" => GfniOp::Mul,
-        "vgf2p8affineqb.128" | "vgf2p8affineqb.256" | "vgf2p8affineqb.512" => GfniOp::Affine { inverse: false },
-        "vgf2p8affineinvqb.128" | "vgf2p8affineinvqb.256" | "vgf2p8affineinvqb.512" => {
-            GfniOp::Affine { inverse: true }
-        }
-        _ => return false,
+    if !x86_gfni_form(rest) {
+        return false;
+    }
+    let op = if rest.starts_with("vgf2p8mulb.") {
+        GfniOp::Mul
+    } else {
+        GfniOp::Affine { inverse: rest.starts_with("vgf2p8affineinvqb.") }
     };
     let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
     let (px, py) = (mem(fx, x), mem(fx, y));
@@ -3881,17 +6451,12 @@ fn codegen_x86_gfni<'tcx>(
 /// words) of dword `i` of `a` and `b`, with the signedness of each operand
 /// given by `form`. The `s` forms saturate the exact sum to a signed dword,
 /// or to an unsigned one when both operands are unsigned.
-fn codegen_x86_vnni<'tcx>(
-    fx: &mut FunctionCx<'_, '_, 'tcx>,
-    form: &str,
-    args: &[Spanned<Operand<'tcx>>],
-    ret: CPlace<'tcx>,
-) -> bool {
-    let Some((op, width)) = form.split_once('.') else {
-        return false;
-    };
-    if !matches!(width, "128" | "256" | "512")
-        || !matches!(
+/// The VNNI dot products [`codegen_x86_vnni`] lowers: `form` is the name
+/// after `avx512.vpdp` or `avx2.vpdp`.
+fn x86_vnni_form(form: &str) -> bool {
+    let Some((op, width)) = form.split_once('.') else { return false };
+    matches!(width, "128" | "256" | "512")
+        && matches!(
             op,
             "busd"
                 | "busds"
@@ -3910,9 +6475,17 @@ fn codegen_x86_vnni<'tcx>(
                 | "wuud"
                 | "wuuds"
         )
-    {
+}
+
+fn codegen_x86_vnni<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    form: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let Some((op, _)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
         return false;
-    }
+    };
     let f = op.as_bytes();
     let (elem, per) = if f[0] == b'w' { (Type::I16, 2) } else { (Type::I8, 4) };
     let (a_signed, b_signed) = (f[1] == b's', f[2] == b's');
@@ -4101,6 +6674,23 @@ fn codegen_x86_avx_ne_convert<'tcx>(
 /// AVX512-BF16: `cvtne2ps2bf16` (the bf16 of the second operand in the low
 /// half of the result, of the first in the high half), `cvtneps2bf16` (the
 /// 128-bit form is merge-masked and zeroes the upper half) and `dpbf16ps`.
+/// The AVX512-BF16 intrinsics [`codegen_x86_avx512_bf16`] lowers: `form`
+/// is the name after `avx512bf16.`.
+fn x86_bf16_form(form: &str) -> bool {
+    matches!(
+        form,
+        "dpbf16ps.128"
+            | "dpbf16ps.256"
+            | "dpbf16ps.512"
+            | "cvtne2ps2bf16.128"
+            | "cvtne2ps2bf16.256"
+            | "cvtne2ps2bf16.512"
+            | "mask.cvtneps2bf16.128"
+            | "cvtneps2bf16.256"
+            | "cvtneps2bf16.512"
+    )
+}
+
 fn codegen_x86_avx512_bf16<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     form: &str,
@@ -4112,12 +6702,15 @@ fn codegen_x86_avx512_bf16<'tcx>(
         CvtNe2,
         CvtNe { masked: bool },
     }
-    let op = match form {
-        "dpbf16ps.128" | "dpbf16ps.256" | "dpbf16ps.512" => Bf16Op::DotProduct,
-        "cvtne2ps2bf16.128" | "cvtne2ps2bf16.256" | "cvtne2ps2bf16.512" => Bf16Op::CvtNe2,
-        "mask.cvtneps2bf16.128" => Bf16Op::CvtNe { masked: true },
-        "cvtneps2bf16.256" | "cvtneps2bf16.512" => Bf16Op::CvtNe { masked: false },
-        _ => return false,
+    if !x86_bf16_form(form) {
+        return false;
+    }
+    let op = if form.starts_with("dpbf16ps.") {
+        Bf16Op::DotProduct
+    } else if form.starts_with("cvtne2ps2bf16.") {
+        Bf16Op::CvtNe2
+    } else {
+        Bf16Op::CvtNe { masked: form.starts_with("mask.") }
     };
     let size = ret.layout().size.bytes() as i64;
     let operands: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node)).collect();
@@ -4747,7 +7340,10 @@ fn codegen_x86_sse4a<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &str, args: &[
 
 /// IFMA `vpmadd52{l,h}uq` (AVX512-IFMA and AVX-IFMA): per qword, multiply the
 /// low 52 bits of the second and third operands and add the low (`high` =
-/// false) or high 52 bits of the 104-bit product to the first operand.
+/// false) or high 52 bits of the 104-bit product to the first operand. One
+/// `EVEX` instruction where the function has AVX512IFMA (and AVX512VL
+/// below 512 bits), the exact model below otherwise (AVX-IFMA, or
+/// `FORGE_NO_V512=1`).
 fn codegen_x86_madd52<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     high: bool,
@@ -4761,6 +7357,9 @@ fn codegen_x86_madd52<'tcx>(
         "512" => 8,
         _ => crate::place::bug(format_args!("unknown vpmadd52 width {width}")),
     };
+    if avx512::codegen_madd52_native(fx, high, 64 * lanes as u32, args, ret) {
+        return;
+    }
     let ptrs: Vec<Pointer> = (0..3)
         .map(|i| {
             let v = codegen_operand(fx, &args[i].node);
@@ -5117,8 +7716,25 @@ fn x86_family_exposed(rest: &str) -> bool {
 }
 
 fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
+    // With AVX-512 exposed, every name of the exposed sub-features (F, VL,
+    // BW, DQ, IFMA, VPCLMULQDQ) is reachable. A name of a sub-feature that
+    // stays masked (CD, VBMI2, FP16, ...: [`x86_avx512_masked_feature`]) is
+    // only reachable from a function that enables that feature, which
+    // run-time detection never selects: one Forge does not lower stays an
+    // `abort()`, so that a crate with such a function still compiles.
+    if expose.avx512
+        && x86_avx512_family(rest)
+        && x86_avx512_masked_feature(rest).is_none_or(|feature| x86_cpuid_kept_feature_with(feature, expose))
+    {
+        return true;
+    }
     if rest.ends_with(".512") {
         return false;
+    }
+    // The 128- and 256-bit names of GFNI, VAES and AVX-VNNI: exposed with
+    // their feature (a 256-bit `VEX` one also needs the AVX state).
+    if let Some(feature) = x86_ext_feature(rest) {
+        return x86_cpuid_kept_feature_with(feature, expose) && (expose.avx || !rest.ends_with(".256"));
     }
     if expose.avx && rest.starts_with("avx.") {
         return true;
@@ -5129,8 +7745,12 @@ fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
     if expose.fma && rest.starts_with("fma.") {
         return true;
     }
-    // 256-bit variants of non-AVX families (e.g. VPCLMULQDQ, VAES) remain
-    // hidden behind CPUID masking.
+    // VPCLMULQDQ's `VEX.256` form is exposed with AVX.
+    if expose.avx && rest == "pclmulqdq.256" {
+        return true;
+    }
+    // 256-bit variants of other non-AVX families (e.g. VAES) remain hidden
+    // behind CPUID masking.
     if rest.ends_with(".256") {
         return false;
     }
@@ -5149,19 +7769,156 @@ fn x86_family_exposed_with(rest: &str, expose: X86Expose) -> bool {
         || rest.starts_with("bmi2.")
 }
 
+/// The extension of [`X86ExposeGroup::Ext`] or [`X86ExposeGroup::ExtAvx2`]
+/// whose functions reach the 128- or 256-bit `llvm.x86.<rest>`: GFNI, VAES
+/// (`aesni.*.256`) or AVX-VNNI (the `VEX` forms of `vpdpbusd[s]` and
+/// `vpdpwssd[s]`, which `core::arch` declares once for AVX-VNNI and
+/// AVX512-VNNI with AVX512VL).
+fn x86_ext_feature(rest: &str) -> Option<&'static str> {
+    if rest.ends_with(".512") {
+        return None;
+    }
+    if x86_gfni_form(rest) {
+        Some("gfni")
+    } else if rest.starts_with("aesni.") && rest.ends_with(".256") {
+        Some("vaes")
+    } else if rest
+        .strip_prefix("avx512.vpdp")
+        .and_then(|form| form.split_once('.'))
+        .is_some_and(|(op, width)| matches!(op, "busd" | "busds" | "wssd" | "wssds") && matches!(width, "128" | "256"))
+    {
+        Some("avxvnni")
+    } else {
+        None
+    }
+}
+
+/// Whether `llvm.x86.<rest>` belongs to the families of the AVX-512,
+/// VPCLMULQDQ, VAES and GFNI files of `core::arch` (whose link names are
+/// listed in `simd/avx512_link_names.txt`).
+fn x86_avx512_family(rest: &str) -> bool {
+    rest.starts_with("avx512")
+        || rest.ends_with(".512")
+        || rest.starts_with("vgf2p8")
+        || rest.starts_with("avx2.vpdp")
+        || rest == "pclmulqdq.256"
+        || (rest.starts_with("aesni.") && rest.ends_with(".256"))
+}
+
+/// The `std_detect` name of the CPU feature that `llvm.x86.<rest>`, a name
+/// of the AVX-512 families ([`x86_avx512_family`]), needs beyond the
+/// AVX-512 group of [`X86_KEPT`]: the feature of the `core::arch` file that
+/// declares it. `None` for the names of `avx512f.rs`, `avx512bw.rs`,
+/// `avx512dq.rs`, `avx512ifma.rs` and `vpclmulqdq.rs`.
+fn x86_avx512_masked_feature(rest: &str) -> Option<&'static str> {
+    let has = |prefixes: &[&str]| prefixes.iter().any(|p| rest.starts_with(p));
+    Some(if has(&["avx512fp16."]) || (has(&["avx512.sitofp.round.v", "avx512.uitofp.round.v"]) && rest.contains("f16.")) {
+        "avx512fp16"
+    } else if has(&["avx512bf16."]) {
+        "avx512bf16"
+    } else if has(&["avx512.conflict."]) {
+        "avx512cd"
+    } else if has(&["avx512.permvar.qi.", "avx512.vpermi2var.qi.", "avx512.pmultishift.qb."]) {
+        "avx512vbmi"
+    } else if has(&["avx512.mask.compress.", "avx512.mask.expand."])
+        && [".b.", ".w."].iter().any(|lane| rest.contains(lane))
+    {
+        "avx512vbmi2"
+    } else if has(&["avx512.vpshufbitqmb."]) {
+        "avx512bitalg"
+    } else if has(&["avx512.vp2intersect."]) {
+        "avx512vp2intersect"
+    } else if has(&["avx512.vpdp"]) {
+        "avx512vnni"
+    } else if has(&["avx2.vpdpb"]) {
+        "avxvnniint8"
+    } else if has(&["avx2.vpdpw"]) {
+        "avxvnniint16"
+    } else if has(&["vgf2p8"]) {
+        "gfni"
+    } else if has(&["aesni."]) && (rest.ends_with(".256") || rest.ends_with(".512")) {
+        "vaes"
+    } else {
+        return None;
+    })
+}
+
+/// The AES-NI or VAES operation of `llvm.x86.<rest>` that
+/// [`codegen_x86_aes`] lowers (the same in each 128-bit lane), if any.
+fn x86_aes_op(rest: &str) -> Option<&str> {
+    let op = rest.strip_prefix("aesni.")?;
+    let op = op.strip_suffix(".512").or_else(|| op.strip_suffix(".256")).or_else(|| op.strip_suffix(".128")).unwrap_or(op);
+    matches!(op, "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" | "aesimc" | "aeskeygenassist").then_some(op)
+}
+
+/// How Forge lowers an `llvm.x86.*` intrinsic of the AVX-512 families, for
+/// the test that no name of `simd/avx512_link_names.txt` can reach the
+/// `abort()` of [`codegen_x86_intrinsic_call`].
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum X86Tier {
+    /// Tier 1: one native instruction in a function with its features (and
+    /// without `FORGE_NO_V512=1`), the exact model of the instruction
+    /// otherwise.
+    Native,
+    /// Tier 2: an exact model (lane by lane, or an instruction of a family
+    /// the function enables).
+    Exact,
+    /// Tier 3: not lowered. A compile-time `span_fatal` when its feature is
+    /// exposed (`x86_family_exposed`), never an `abort()`; an unreachable
+    /// `abort()` when its feature stays masked.
+    Fatal,
+}
+
+/// The tier of `llvm.x86.<rest>` if it belongs to the AVX-512 families
+/// ([`x86_avx512_family`]), from the same predicates the lowering in
+/// [`codegen_x86_intrinsic_call`] dispatches on.
+#[cfg(test)]
+fn x86_avx512_tier(rest: &str) -> Option<X86Tier> {
+    if !x86_avx512_family(rest) {
+        return None;
+    }
+    let width = |p: &str| rest.strip_prefix(p).is_some_and(|w| matches!(w, "128" | "256" | "512"));
+    let native = width("avx512.vpmadd52l.uq.")
+        || width("avx512.vpmadd52h.uq.")
+        || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512")
+        || rest.strip_prefix("avx512.").is_some_and(avx512::is_tier1);
+    let exact = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp")).is_some_and(x86_vnni_form)
+        || rest.strip_prefix("avx512bf16.").is_some_and(x86_bf16_form)
+        || x86_gfni_form(rest)
+        || x86_aes_op(rest).is_some()
+        || avx512::is_f16c(rest)
+        || avx512::is_exact(rest);
+    Some(if native {
+        X86Tier::Native
+    } else if exact {
+        X86Tier::Exact
+    } else {
+        X86Tier::Fatal
+    })
+}
+
 /// Lowers `llvm.x86.*` intrinsics called by `core::arch`.
 ///
 /// Feature families exposed at run time by `codegen_cpuid` and
-/// `codegen_x86_std_detect_call` (baseline SSE/SSE2 plus Phase 1 SSE3, SSSE3,
-/// SSE4.1, SSE4.2, PCLMULQDQ, AES-NI, SHA-NI, and BMI1/BMI2; see `X86_KEPT`
-/// and `x86_family_exposed`) are lowered natively via `__forge_x86_*` backend
-/// pseudo-ops or IR sequences, and any unhandled intrinsic in an exposed family
-/// fails compilation with `span_fatal`.
+/// `codegen_x86_std_detect_call` (baseline SSE/SSE2, Phase 1 SSE3, SSSE3,
+/// SSE4.1, SSE4.2, PCLMULQDQ, AES-NI, SHA-NI, BMI1/BMI2, Phase 2 AVX, AVX2,
+/// FMA, F16C, 256-bit VPCLMULQDQ, the extensions RDRAND, RDSEED, ADX, GFNI,
+/// VAES and AVX-VNNI, and the AVX-512 group; see `X86_KEPT` and
+/// `x86_family_exposed`) are lowered natively via `__forge_x86_*` backend
+/// pseudo-ops or IR sequences, and any unhandled intrinsic in an exposed
+/// family fails compilation with `span_fatal`.
 ///
-/// Wider and unimplemented families hidden behind CPUID masking (AVX, AVX2,
-/// FMA, AVX-512, VAES, VPCLMULQDQ, GFNI, SHA-512, SM3/SM4, etc.) are lowered
-/// where supported and otherwise fall back to a runtime `abort()`, since
-/// run-time feature detection does not select them.
+/// Families hidden behind CPUID masking (AVX-512 CD, VBMI, VBMI2, BITALG,
+/// VP2INTERSECT, FP16, SHA-512, SM3/SM4, etc.) are lowered where supported
+/// and otherwise fall back to a runtime `abort()`, since run-time feature
+/// detection does not select them.
+///
+/// Every name of the AVX-512, VPCLMULQDQ, VAES and GFNI files of
+/// `core::arch` (`simd/avx512_link_names.txt`) is tier 1 (one native
+/// instruction, or its exact model without the features), tier 2 (an exact
+/// model) or tier 3: `span_fatal` for the exposed AVX-512 group (F, VL, BW,
+/// DQ, IFMA), VPCLMULQDQ, VAES, GFNI and AVX-VNNI, never an `abort()`.
 fn codegen_x86_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     name: &str,
@@ -5216,6 +7973,18 @@ fn codegen_x86_intrinsic_call<'tcx>(
         codegen_x86_madd52(fx, true, width, args, ret);
         return;
     }
+    // AVX-512 F16C conversions under a mask (tier 2, exact).
+    if avx512::codegen_x86_avx512_f16c(fx, rest, args, ret, span) {
+        return;
+    }
+    // AVX-512 tier 1: native `EVEX` pseudo-ops, or their exact models.
+    if avx512::codegen_x86_avx512(fx, rest, args, ret) {
+        return;
+    }
+    // AVX-512 conversions, gathers and scatters (tier 2, exact).
+    if avx512::codegen_x86_avx512_exact(fx, rest, args, ret, span) {
+        return;
+    }
     if rest.starts_with("avx512.pternlog.") {
         codegen_x86_pternlog(fx, args, ret);
         return;
@@ -5227,6 +7996,28 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let imm = const_int_operand(fx.bcx.func, control);
         let name = format!("__forge_x86_pclmulqdq_{}", imm.unwrap_or(0) & 0x11);
         let (x, y) = (op(fx, 0), op(fx, 1));
+        // One `EVEX.512` instruction in a function with VPCLMULQDQ and
+        // AVX512F; the four 128-bit multiplies below otherwise.
+        if let Some(imm) = imm
+            && rest == "pclmulqdq.512"
+            && avx512::codegen_vpclmulqdq_512(fx, imm as u8, x, y, ret)
+        {
+            return;
+        }
+        if let Some(imm) = imm
+            && rest == "pclmulqdq.256"
+            && v256_allowed()
+            && fn_has_vpclmulqdq(fx)
+        {
+            // One `VEX.256` instruction. It is its own CPUID bit, so only a
+            // function that enables `vpclmulqdq` may hold it: the two
+            // 128-bit multiplies below need PCLMULQDQ alone.
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let name = format!("__forge_x86_vpclmulqdq_256_{}", imm & 0x11);
+            let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
+            return;
+        }
         let (mut px, mut py) = (mem(fx, x), mem(fx, y));
         if imm.is_none() {
             // MIR can keep the const-generic control in a local. Select the
@@ -5289,6 +8080,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
         let (_, instruction) = rest.split_once('.').unwrap();
         let name = format!("__forge_x86_{}", instruction.replace('.', ""));
         if ret.layout().size.bytes() == 32 {
+            if v256_avx2_enabled(fx) {
+                let a = load_v256(fx, x);
+                let b = load_v(fx, count, ct);
+                let vname = format!("__forge_x86_v{}_256", instruction.replace('.', ""));
+                let r = fx.lib_call(&vname, &[Type::V256, Type::V128], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             // The AVX2 forms shift both 128-bit halves by the same count
             // (the low 64 bits of the 128-bit count operand).
             let (a, b) = (load_chunks(fx, x, 2), load_v(fx, count, ct));
@@ -5311,8 +8110,30 @@ fn codegen_x86_intrinsic_call<'tcx>(
             let Some(predicate) = predicate.filter(|p| (0..32).contains(p)) else {
                 fx.tcx.dcx().span_fatal(span, "AVX comparison predicate must be an immediate in 0..32");
             };
-            let scalar = matches!(rest, "sse.cmp.ss" | "sse2.cmp.sd");
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if has_x86_feature(fx, "avx") {
+                if rest.starts_with("avx.") {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    let op_name = if rest.contains(".ps.") { "cmpps_256" } else { "cmppd_256" };
+                    let name = format!("__forge_x86_{op_name}_{predicate}");
+                    let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                    store_v256(fx, ret, r);
+                    return;
+                }
+                let vt = vec_ty(fx, x.layout().ty).unwrap();
+                let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+                let op_name = match rest {
+                    "sse.cmp.ps" => "vcmpps_128",
+                    "sse2.cmp.pd" => "vcmppd_128",
+                    "sse.cmp.ss" => "vcmpss",
+                    _ => "vcmpsd",
+                };
+                let name = format!("__forge_x86_{op_name}_{predicate}");
+                let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+                store_v(fx, ret, r, vt);
+                return;
+            }
+            let scalar = matches!(rest, "sse.cmp.ss" | "sse2.cmp.sd");
             avx_compare(fx, x, y, predicate as u8, scalar, ret);
             return;
         }
@@ -5370,6 +8191,19 @@ fn codegen_x86_intrinsic_call<'tcx>(
         _ => None,
     };
     if let Some((helper, arity)) = half {
+        if has_x86_feature(fx, "avx") {
+            let name = format!("__forge_x86_{helper}_256");
+            let args_v: Vec<Value> = (0..arity).map(|i| { let v = op(fx, i); load_v256(fx, v) }).collect();
+            let params = vec![Type::V256; arity];
+            if helper.ends_with("pd2dq") {
+                let r = fx.lib_call(&name, &params, &[Type::V128], &args_v)[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            } else {
+                let r = fx.lib_call(&name, &params, &[Type::V256], &args_v)[0];
+                store_v256(fx, ret, r);
+            }
+            return;
+        }
         let name = format!("__forge_x86_{helper}");
         let inputs: Vec<Vec<Value>> = (0..arity).map(|i| { let v = op(fx, i); load_chunks(fx, v, 2) }).collect();
         let params = vec![Type::V128; arity];
@@ -5437,12 +8271,120 @@ fn codegen_x86_intrinsic_call<'tcx>(
         store_v(fx, ret, r, vt);
         return;
     }
+    if has_x86_feature(fx, "avx") {
+        if let Some(op_name) = match rest {
+            "avx.hadd.ps.256" => Some("haddps_256"),
+            "avx.hadd.pd.256" => Some("haddpd_256"),
+            "avx.hsub.ps.256" => Some("hsubps_256"),
+            "avx.hsub.pd.256" => Some("hsubpd_256"),
+            "avx.addsub.ps.256" => Some("addsubps_256"),
+            "avx.addsub.pd.256" => Some("addsubpd_256"),
+            _ => None,
+        } {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let r = fx.lib_call(&format!("__forge_x86_{op_name}"), &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
+            return;
+        }
+        if matches!(rest, "avx.blendv.ps.256" | "avx.blendv.pd.256") {
+            let (x, y, m) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (a, b, mask) = (load_v256(fx, x), load_v256(fx, y), load_v256(fx, m));
+            let name = if rest.contains(".ps.") { "__forge_x86_blendvps_256" } else { "__forge_x86_blendvpd_256" };
+            let r = fx.lib_call(name, &[Type::V256; 3], &[Type::V256], &[a, b, mask])[0];
+            store_v256(fx, ret, r);
+            return;
+        }
+        if matches!(rest, "avx.movmsk.ps.256" | "avx.movmsk.pd.256") {
+            let x = op(fx, 0);
+            let a = load_v256(fx, x);
+            let name = if rest.contains(".ps.") { "__forge_x86_movmskps_256" } else { "__forge_x86_movmskpd_256" };
+            let r = fx.lib_call(name, &[Type::V256], &[Type::I32], &[a])[0];
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            return;
+        }
+        if let Some((name, wide)) = match rest {
+            "avx.maskload.ps" => Some(("__forge_x86_maskload_ps_128", false)),
+            "avx.maskload.pd" => Some(("__forge_x86_maskload_pd_128", false)),
+            "avx.maskload.ps.256" => Some(("__forge_x86_maskload_ps_256", true)),
+            "avx.maskload.pd.256" => Some(("__forge_x86_maskload_pd_256", true)),
+            _ => None,
+        } {
+            let ptr = op(fx, 0).load_scalar(fx);
+            let m = op(fx, 1);
+            let vty = if wide { Type::V256 } else { Type::V128 };
+            let mv = if wide { load_v256(fx, m) } else { m.load_scalar(fx) };
+            let r = fx.lib_call(name, &[fx.ptr_ty(), vty], &[vty], &[ptr, mv])[0];
+            if wide { store_v256(fx, ret, r); } else { ret.write_cvalue(fx, CValue::by_val(r, ret.layout())); }
+            return;
+        }
+        if let Some((name, wide)) = match rest {
+            "avx.maskstore.ps" => Some(("__forge_x86_maskstore_ps_128", false)),
+            "avx.maskstore.pd" => Some(("__forge_x86_maskstore_pd_128", false)),
+            "avx.maskstore.ps.256" => Some(("__forge_x86_maskstore_ps_256", true)),
+            "avx.maskstore.pd.256" => Some(("__forge_x86_maskstore_pd_256", true)),
+            _ => None,
+        } {
+            let ptr = op(fx, 0).load_scalar(fx);
+            let (m, val) = (op(fx, 1), op(fx, 2));
+            let vty = if wide { Type::V256 } else { Type::V128 };
+            let (mv, vv) = if wide {
+                (load_v256(fx, m), load_v256(fx, val))
+            } else {
+                (m.load_scalar(fx), val.load_scalar(fx))
+            };
+            fx.lib_call(name, &[fx.ptr_ty(), vty, vty], &[], &[ptr, mv, vv]);
+            return;
+        }
+    }
+    if has_x86_feature(fx, "fma")
+        && let Some(fma_rest) = rest.strip_prefix("fma.")
+        && let Some((op_name, wide)) = match fma_rest {
+            "vfmadd.ps" => Some(("__forge_x86_vfmadd_ps_128", false)),
+            "vfmadd.pd" => Some(("__forge_x86_vfmadd_pd_128", false)),
+            "vfmsub.ps" => Some(("__forge_x86_vfmsub_ps_128", false)),
+            "vfmsub.pd" => Some(("__forge_x86_vfmsub_pd_128", false)),
+            "vfnmadd.ps" => Some(("__forge_x86_vfnmadd_ps_128", false)),
+            "vfnmadd.pd" => Some(("__forge_x86_vfnmadd_pd_128", false)),
+            "vfnmsub.ps" => Some(("__forge_x86_vfnmsub_ps_128", false)),
+            "vfnmsub.pd" => Some(("__forge_x86_vfnmsub_pd_128", false)),
+            "vfmaddsub.ps" => Some(("__forge_x86_vfmaddsub_ps_128", false)),
+            "vfmaddsub.pd" => Some(("__forge_x86_vfmaddsub_pd_128", false)),
+            "vfmsubadd.ps" => Some(("__forge_x86_vfmsubadd_ps_128", false)),
+            "vfmsubadd.pd" => Some(("__forge_x86_vfmsubadd_pd_128", false)),
+            "vfmadd.ps.256" => Some(("__forge_x86_vfmadd_ps_256", true)),
+            "vfmadd.pd.256" => Some(("__forge_x86_vfmadd_pd_256", true)),
+            "vfmsub.ps.256" => Some(("__forge_x86_vfmsub_ps_256", true)),
+            "vfmsub.pd.256" => Some(("__forge_x86_vfmsub_pd_256", true)),
+            "vfnmadd.ps.256" => Some(("__forge_x86_vfnmadd_ps_256", true)),
+            "vfnmadd.pd.256" => Some(("__forge_x86_vfnmadd_pd_256", true)),
+            "vfnmsub.ps.256" => Some(("__forge_x86_vfnmsub_ps_256", true)),
+            "vfnmsub.pd.256" => Some(("__forge_x86_vfnmsub_pd_256", true)),
+            "vfmaddsub.ps.256" => Some(("__forge_x86_vfmaddsub_ps_256", true)),
+            "vfmaddsub.pd.256" => Some(("__forge_x86_vfmaddsub_pd_256", true)),
+            "vfmsubadd.ps.256" => Some(("__forge_x86_vfmsubadd_ps_256", true)),
+            "vfmsubadd.pd.256" => Some(("__forge_x86_vfmsubadd_pd_256", true)),
+            _ => None,
+        }
+    {
+        let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+        if wide {
+            let (a, b, c) = (load_v256(fx, x), load_v256(fx, y), load_v256(fx, z));
+            let r = fx.lib_call(op_name, &[Type::V256; 3], &[Type::V256], &[a, b, c])[0];
+            store_v256(fx, ret, r);
+        } else {
+            let (a, b, c) = (x.load_scalar(fx), y.load_scalar(fx), z.load_scalar(fx));
+            let r = fx.lib_call(op_name, &[Type::V128; 3], &[Type::V128], &[a, b, c])[0];
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        return;
+    }
     let (feature, base) = rest.split_once('.').unwrap_or((rest, ""));
     let base = base.trim_end_matches(".128").trim_end_matches(".256");
     // `_mm256_zeroupper`/`_mm256_zeroall` only avoid SSE/AVX transition
     // penalties; no Rust value depends on them, so they compile to nothing.
-    // On Win64, `std_detect` reports AVX, so code guarded by it (rand_chacha,
-    // ...) reaches them at run time.
+    // `std_detect` reports AVX across all OSes, so code guarded by it
+    // (rand_chacha, ...) reaches them at run time.
     if matches!(rest, "avx.vzeroupper" | "avx.vzeroall") {
         return;
     }
@@ -5528,25 +8470,28 @@ fn codegen_x86_intrinsic_call<'tcx>(
         return;
     }
     let packed = match base {
-        "pshuf.b" => Some(("__forge_x86_pshufb", true)),
-        "pmulhu.w" => Some(("__forge_x86_pmulhuw", true)),
-        "pmulh.w" => Some(("__forge_x86_pmulhw", true)),
-        "psign.b" => Some(("__forge_x86_psignb", false)),
-        "psign.w" => Some(("__forge_x86_psignw", false)),
-        "psign.d" => Some(("__forge_x86_psignd", false)),
-        "pmadd.ub.sw" => Some(("__forge_x86_pmaddubsw", false)),
-        "pmul.hr.sw" => Some(("__forge_x86_pmulhrsw", false)),
-        "packusdw" => Some(("__forge_x86_packusdw", false)),
+        "pshuf.b" => Some("__forge_x86_pshufb"),
+        "pmulhu.w" => Some("__forge_x86_pmulhuw"),
+        "pmulh.w" => Some("__forge_x86_pmulhw"),
+        "psign.b" => Some("__forge_x86_psignb"),
+        "psign.w" => Some("__forge_x86_psignw"),
+        "psign.d" => Some("__forge_x86_psignd"),
+        "pmadd.ub.sw" => Some("__forge_x86_pmaddubsw"),
+        "pmul.hr.sw" => Some("__forge_x86_pmulhrsw"),
+        "packusdw" => Some("__forge_x86_packusdw"),
         _ => None,
     };
     if is_x86_64(fx)
-        && let Some((instruction, has_avx2)) = packed
+        && let Some(instruction) = packed
         && matches!(ret.layout().size.bytes(), 16 | 32)
     {
         // AVX2 applies these operations independently to each 128-bit half.
         let (x, y) = (op(fx, 0), op(fx, 1));
-        if has_avx2 && ret.layout().size.bytes() == 32 && win_avx2(fx) {
-            avx2_binary(fx, &format!("__forge_x86_avx2_{}", &instruction["__forge_x86_".len()..]), x, y, ret);
+        if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let vname = format!("__forge_x86_v{}_256", &instruction["__forge_x86_".len()..]);
+            let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
             return;
         }
         let arguments = &[Type::V128, Type::V128];
@@ -5569,6 +8514,13 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // result and the second the rest (AVX2 packs each half on its own).
         "packuswb" | "packsswb" | "packusdw" | "packssdw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let vname = format!("__forge_x86_v{base}_256");
+                let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let input = lanes(fx, x.layout().ty);
             let output = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5599,6 +8551,21 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // (sign fill for psrav).
         "psllv.d" | "psllv.q" | "psrlv.d" | "psrlv.q" | "psrav.d" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            let bytes = ret.layout().size.bytes();
+            if bytes == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let vname = format!("__forge_x86_v{}_256", base.replace('.', ""));
+                let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
+            if bytes == 16 && fn_has_avx2(fx) {
+                let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+                let vname = format!("__forge_x86_v{}_128", base.replace('.', ""));
+                let r = fx.lib_call(&vname, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
@@ -5643,6 +8610,12 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // r[i] = a[2i] * b[2i] + a[2i+1] * b[2i+1] (i16 lanes -> i32 lanes).
         "pmadd.wd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let r = fx.lib_call("__forge_x86_vpmaddwd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5683,6 +8656,13 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // r[i] = (a[i] + b[i] + 1) >> 1, unsigned, without overflow.
         "pavg.b" | "pavg.w" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let vname = if base == "pavg.b" { "__forge_x86_vpavgb_256" } else { "__forge_x86_vpavgw_256" };
+                let r = fx.lib_call(vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
@@ -5747,11 +8727,45 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // Horizontal add/sub (AVX2 256-bit LLVM intrinsic forms, if called directly).
+        "phadd.w" | "phadd.d" | "phadd.sw" | "phsub.w" | "phsub.d" | "phsub.sw"
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) =>
+        {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+            let vname = format!("__forge_x86_v{}_256", base.replace('.', ""));
+            let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+            store_v256(fx, ret, r);
+        }
         // Lane permutes by a run-time index vector (second operand):
         // permd/permps pick from all 8 lanes (index & 7); vpermilvar picks
         // within the result lane's own 128-bit half (ps: index & 3, pd: bit 1).
         "permd" | "permps" | "vpermilvar.ps" | "vpermilvar.pd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if base == "permd" && ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let r = fx.lib_call("__forge_x86_vpermd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
+            if has_x86_feature(fx, "avx")
+                && matches!(base, "vpermilvar.ps" | "vpermilvar.pd")
+                && (ret.layout().size.bytes() == 16 || (ret.layout().size.bytes() == 32 && v256_enabled(fx)))
+            {
+                let wide = ret.layout().size.bytes() == 32;
+                let suffix = if base.ends_with(".ps") { "ps" } else { "pd" };
+                let name = format!("__forge_x86_permilvar_{suffix}_{}", if wide { 256 } else { 128 });
+                if wide {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                    store_v256(fx, ret, r);
+                } else {
+                    let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+                    let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+                    ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                }
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let il = lanes(fx, y.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5783,9 +8797,30 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // PTEST/VTEST flags: ZF = (a & b) == 0, CF = (!a & b) == 0, over all
         // bits (ptest) or only the lanes' sign bits (vtest). testz returns ZF,
         // testc CF, testnzc !ZF && !CF.
-        "ptestnzc" | "vtestz.ps" | "vtestc.ps" | "vtestnzc.ps" | "vtestz.pd" | "vtestc.pd" | "vtestnzc.pd" => {
+        "ptestz" | "ptestc" | "ptestnzc" | "vtestz.ps" | "vtestc.ps" | "vtestnzc.ps" | "vtestz.pd" | "vtestc.pd"
+        | "vtestnzc.pd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let size = x.layout().size.bytes();
+            if matches!(base, "ptestz" | "ptestc" | "ptestnzc") && size == 32 && v256_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let vname = format!("__forge_x86_v{base}_256");
+                let r = fx.lib_call(&vname, &[Type::V256, Type::V256], &[Type::I32], &[a, b])[0];
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
+            if base.starts_with("vtest") && has_x86_feature(fx, "avx") && (size == 16 || (size == 32 && v256_enabled(fx))) {
+                let wide = size == 32;
+                let name = format!("__forge_x86_{}_{}", base.replace('.', "_"), if wide { 256 } else { 128 });
+                let r = if wide {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::I32], &[a, b])[0]
+                } else {
+                    let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+                    fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::I32], &[a, b])[0]
+                };
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return;
+            }
             let (px, py) = (mem(fx, x), mem(fx, y));
             let bits: i64 = if base.ends_with(".ps") {
                 0x8000_0000_8000_0000_u64 as i64
@@ -5808,9 +8843,9 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
             let zf = fx.bcx.icmp_imm(IntCC::Eq, and, 0);
             let cf = fx.bcx.icmp_imm(IntCC::Eq, andn, 0);
-            let flag = if base.starts_with("vtestz") {
+            let flag = if base.starts_with("vtestz") || base == "ptestz" {
                 zf
-            } else if base.starts_with("vtestc") {
+            } else if base.starts_with("vtestc") || base == "ptestc" {
                 cf
             } else {
                 let nz = fx.bcx.icmp_imm(IntCC::Ne, and, 0);
@@ -5852,6 +8887,12 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
         "psad.bw" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                let r = fx.lib_call("__forge_x86_vpsadbw_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                store_v256(fx, ret, r);
+                return;
+            }
             let l = lanes(fx, x.layout().ty);
             let rl = lanes(fx, ret.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
@@ -5925,6 +8966,11 @@ fn codegen_x86_intrinsic_call<'tcx>(
                     let name = format!("__forge_x86_mpsadbw_{}", (imm as u8) & 7);
                     let r = fx.lib_call(&name, args_ty, &[Type::V128], &[a, b])[0];
                     ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                } else if v256_avx2_enabled(fx) {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    let name = format!("__forge_x86_vmpsadbw_256_{}", (imm as u8) & 0x3f);
+                    let r = fx.lib_call(&name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                    store_v256(fx, ret, r);
                 } else {
                     let (a, b) = (load_chunks(fx, x, 2), load_chunks(fx, y, 2));
                     let v: Vec<_> = a.into_iter().zip(b).enumerate().map(|(half, (a, b))| {
@@ -5977,6 +9023,9 @@ fn codegen_x86_intrinsic_call<'tcx>(
             if bytes == 16 {
                 let v = fx.bcx.load(Type::V128, MemFlags::default(), addr, 0);
                 ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+            } else if bytes == 32 && v256_enabled(fx) {
+                let v = fx.bcx.load(Type::V256, MemFlags::default(), addr, 0);
+                store_v256(fx, ret, v);
             } else if bytes == 32 {
                 let lo = fx.bcx.load(Type::V128, MemFlags::default(), addr, 0);
                 let hi = fx.bcx.load(Type::V128, MemFlags::default(), addr, 16);
@@ -6146,6 +9195,11 @@ fn codegen_x86_intrinsic_call<'tcx>(
                     let a = x.load_scalar(fx);
                     let r = fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0];
                     ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                } else if has_x86_feature(fx, "avx") {
+                    let a = load_v256(fx, x);
+                    let name256 = format!("__forge_x86_round{suffix}_256_{}", c as u8);
+                    let r = fx.lib_call(&name256, &[Type::V256], &[Type::V256], &[a])[0];
+                    store_v256(fx, ret, r);
                 } else {
                     let a = load_chunks(fx, x, 2);
                     let v: Vec<_> = a.into_iter().map(|a| {
@@ -6270,6 +9324,11 @@ fn codegen_x86_intrinsic_call<'tcx>(
                     let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
                     let r = fx.lib_call(&name, args_ty, &[Type::V128], &[a, b])[0];
                     ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                } else if has_x86_feature(fx, "avx") {
+                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
+                    let name256 = format!("__forge_x86_dpps_256_{}", c as u8);
+                    let r = fx.lib_call(&name256, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                    store_v256(fx, ret, r);
                 } else {
                     let (a, b) = (load_chunks(fx, x, 2), load_chunks(fx, y, 2));
                     let v: Vec<_> = a.into_iter().zip(b).map(|(a, b)| {
@@ -6307,11 +9366,8 @@ fn codegen_x86_intrinsic_call<'tcx>(
         }
         // AES-NI (VAES: the same per 128-bit lane): one AES round, InvMixColumns
         // or the key-schedule assist, on state bytes in column-major order.
-        _ if feature == "aesni" && matches!(
-            base.trim_end_matches(".512"),
-            "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" | "aesimc" | "aeskeygenassist"
-        ) => {
-            codegen_x86_aes(fx, base.trim_end_matches(".512"), args, ret);
+        _ if x86_aes_op(rest).is_some() => {
+            codegen_x86_aes(fx, x86_aes_op(rest).unwrap_or_default(), args, ret);
         }
         // AVX2 gathers, (src, base, offsets, mask, scale): lane i is
         // [base + sext(offsets[i]) * scale] if the sign bit of mask[i] is set,
@@ -6406,7 +9462,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
             }
         }
         _ if x86_family_exposed(rest) => {
-            fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
+            let hint = if x86_ext_feature(rest).is_some() {
+                " (to build anyway, set FORGE_X86_EXPOSE=avx,avx2,fma,avx512: GFNI, VAES and AVX-VNNI are then masked at run time and this call is an unreachable abort())"
+            } else if x86_avx512_family(rest) {
+                " (to build anyway, set FORGE_X86_EXPOSE=avx,avx2,fma,ext: AVX-512 is then masked at run time and this call is an unreachable abort())"
+            } else {
+                ""
+            };
+            fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge{hint}"));
         }
         // Hidden behind CPUID masking: never selected at run time.
         _ => {
@@ -6636,65 +9699,146 @@ mod x86_cpuid_tests {
         x86_cpuid_kept_feature_with, x86_family_exposed_with,
     };
 
-    /// Pure reference of the masking applied by `codegen_cpuid` to `(eax, ebx, ecx, edx)`.
+    const REGS: [CpuidReg; 4] = [CpuidReg::Eax, CpuidReg::Ebx, CpuidReg::Ecx, CpuidReg::Edx];
+
+    /// Pure reference of the masking applied by `codegen_cpuid` to `(eax,
+    /// ebx, ecx, edx)`, before the OS gate of the AVX-512 group.
     fn mask_cpuid(leaf: u32, sub: u32, [eax, ebx, ecx, edx]: [u32; 4], expose: X86Expose) -> [u32; 4] {
-        match leaf {
-            1 => [eax, ebx, ecx & x86_cpuid_keep_mask_for(1, 0, CpuidReg::Ecx, expose), edx],
-            7 if sub == 0 => [0, ebx & x86_cpuid_keep_mask_for(7, 0, CpuidReg::Ebx, expose), 0, 0],
-            7 => [0, 0, 0, 0],
-            0x8000_0001 => [eax, ebx, ecx & x86_cpuid_keep_mask_for(0x8000_0001, 0, CpuidReg::Ecx, expose), edx],
+        let keep = |leaf, sub, reg| x86_cpuid_keep_mask_for(leaf, sub, reg, expose);
+        match (leaf, sub) {
+            (1, _) => [eax, ebx, ecx & keep(1, 0, CpuidReg::Ecx), edx],
+            (7, 0) => {
+                let sub1 = REGS.iter().any(|&reg| keep(7, 1, reg) != 0);
+                [if sub1 { eax.min(1) } else { 0 }, ebx & keep(7, 0, CpuidReg::Ebx), ecx & keep(7, 0, CpuidReg::Ecx), 0]
+            }
+            (7, 1) => [
+                eax & keep(7, 1, CpuidReg::Eax),
+                ebx & keep(7, 1, CpuidReg::Ebx),
+                ecx & keep(7, 1, CpuidReg::Ecx),
+                edx & keep(7, 1, CpuidReg::Edx),
+            ],
+            (7, _) => [0; 4],
+            (0x8000_0001, _) => [eax, ebx, ecx & keep(0x8000_0001, 0, CpuidReg::Ecx), edx],
             _ => [eax, ebx, ecx, edx],
         }
     }
 
+    /// The `FORGE_X86_EXPOSE` settings the tests cover: the default, each
+    /// group masked on its own, Phase 1, and partial lists.
+    fn exposes() -> Vec<(&'static str, X86Expose)> {
+        let mut out = vec![("default", X86Expose::DEFAULT), ("phase1", X86Expose::PHASE1)];
+        for raw in [
+            "none",
+            "avx,avx2,fma,ext",
+            "avx,avx2,fma,avx512",
+            "avx,avx2,fma",
+            "avx",
+            "avx2",
+            "fma",
+            "ext",
+            "avx,ext",
+            "avx2,ext",
+            "avx512",
+            "avx512,ext",
+        ] {
+            out.push((raw, X86Expose::parse(raw)));
+        }
+        out
+    }
+
     #[test]
-    fn cpuid_masks_keep_phase1_and_hide_unsupported() {
+    fn cpuid_masks_keep_default_features_and_hide_unsupported() {
         let all = [u32::MAX; 4];
         let def = X86Expose::DEFAULT;
+        let no_avx512 = X86Expose::parse("avx,avx2,fma,ext");
+        let no_ext = X86Expose::parse("avx,avx2,fma,avx512");
 
         // Leaf 0 (max leaf / vendor) and brand leaves are untouched.
         assert_eq!(mask_cpuid(0, 0, all, def), all);
         assert_eq!(mask_cpuid(0x8000_0002, 0, all, def), all);
 
-        // Leaf 1: ecx keeps SSE3 (0), PCLMULQDQ (1), SSSE3 (9), SSE4.1 (19),
-        // SSE4.2 (20), POPCNT (23), AES-NI (25); edx untouched.
+        // Leaf 1: ecx keeps SSE3 (0), PCLMULQDQ (1), SSSE3 (9), FMA (12),
+        // CMPXCHG16B (13), SSE4.1 (19), SSE4.2 (20), MOVBE (22), POPCNT (23),
+        // AES-NI (25), XSAVE (26), OSXSAVE (27), AVX (28), F16C (29) and
+        // RDRAND (30); edx untouched.
         let l1 = mask_cpuid(1, 0, all, def);
-        let expected_l1_ecx = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
-        assert_eq!(l1[0], u32::MAX);
-        assert_eq!(l1[1], u32::MAX);
-        assert_eq!(l1[2], expected_l1_ecx);
-        assert_eq!(l1[3], u32::MAX);
-        // FMA (12), XSAVE (26), OSXSAVE (27), AVX (28), F16C (29), RDRAND (30) remain masked.
-        for bit in [12u32, 26, 27, 28, 29, 30] {
+        let ext_l1 = (1 << 13) | (1 << 22) | (1 << 30);
+        let expected_l1_ecx = (1 << 0)
+            | (1 << 1)
+            | (1 << 9)
+            | (1 << 12)
+            | (1 << 19)
+            | (1 << 20)
+            | (1 << 23)
+            | (1 << 25)
+            | (1 << 26)
+            | (1 << 27)
+            | (1 << 28)
+            | (1 << 29)
+            | ext_l1;
+        assert_eq!(l1, [u32::MAX, u32::MAX, expected_l1_ecx, u32::MAX]);
+        // F16C is no AVX-512 bit: masking AVX-512 leaves leaf 1 as it is.
+        assert_eq!(mask_cpuid(1, 0, all, no_avx512), l1);
+        assert_eq!(mask_cpuid(1, 0, all, no_ext)[2], expected_l1_ecx & !ext_l1);
+        // MONITOR (3), VMX (5), SMX (6), EST (7), TM2 (8), CNXT-ID (10),
+        // SDBG (11), xTPR (14), PDCM (15), PCID (17), DCA (18), x2APIC (21),
+        // TSC-Deadline (24) and the hypervisor bit (31) remain masked.
+        for bit in [3u32, 5, 6, 7, 8, 10, 11, 14, 15, 17, 18, 21, 24, 31] {
             assert_eq!(l1[2] & (1 << bit), 0, "leaf 1 ecx bit {bit} must be masked");
         }
 
-        // Leaf 7 subleaf 0: ebx keeps BMI1 (3), BMI2 (8), SHA-NI (29); eax/ecx/edx zeroed.
+        // Leaf 7 subleaf 0: eax (the last subleaf) is 1; ebx keeps BMI1 (3),
+        // AVX2 (5), BMI2 (8), ERMSB (9), RDSEED (18), ADX (19), SHA-NI (29)
+        // and AVX-512 F (16), DQ (17), IFMA (21), BW (30), VL (31); ecx keeps
+        // GFNI (8), VAES (9) and VPCLMULQDQ (10); edx is zeroed.
         let l7_0 = mask_cpuid(7, 0, all, def);
-        let expected_l7_ebx = (1 << 3) | (1 << 8) | (1 << 29);
-        assert_eq!(l7_0, [0, expected_l7_ebx, 0, 0]);
-        // AVX2 (5), AVX-512F (16), AVX-512DQ (17), RDSEED (18), ADX (19),
-        // AVX-512IFMA (21), AVX-512CD (28), AVX-512BW (30), AVX-512VL (31) remain masked.
-        for bit in [5u32, 16, 17, 18, 19, 21, 28, 30, 31] {
+        let expected_l7_ebx = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 29);
+        let ext_l7_ebx = (1 << 9) | (1 << 18) | (1 << 19);
+        let avx512_l7_ebx = (1 << 16) | (1 << 17) | (1 << 21) | (1 << 30) | (1 << 31);
+        let ext_l7_ecx = (1 << 8) | (1 << 9);
+        assert_eq!(l7_0, [1, expected_l7_ebx | ext_l7_ebx | avx512_l7_ebx, ext_l7_ecx | (1 << 10), 0]);
+        assert_eq!(mask_cpuid(7, 0, all, no_avx512), [1, expected_l7_ebx | ext_l7_ebx, ext_l7_ecx | (1 << 10), 0]);
+        assert_eq!(mask_cpuid(7, 0, all, no_ext), [0, expected_l7_ebx | avx512_l7_ebx, 1 << 10, 0]);
+        // A CPU whose last subleaf is 0 still says so.
+        assert_eq!(mask_cpuid(7, 0, [0, u32::MAX, u32::MAX, u32::MAX], def)[0], 0);
+        // AVX512-VBMI (1), AVX512-VBMI2 (6), AVX512-VNNI (11), AVX512-BITALG
+        // (12), AVX512-VPOPCNTDQ (14), KL (23), MOVDIRI (27) and MOVDIR64B
+        // (28) remain masked.
+        for bit in [1u32, 6, 11, 12, 14, 23, 27, 28] {
+            assert_eq!(l7_0[2] & (1 << bit), 0, "leaf 7 subleaf 0 ecx bit {bit} must be masked");
+        }
+        // FSGSBASE (0), HLE (4), RTM (11), CLFLUSHOPT (23), CLWB (24),
+        // AVX-512 PF (26), ER (27) and CD (28) remain masked.
+        for bit in [0u32, 4, 11, 23, 24, 26, 27, 28] {
             assert_eq!(l7_0[1] & (1 << bit), 0, "leaf 7 subleaf 0 ebx bit {bit} must be masked");
         }
 
-        // Leaf 7 subleaf 1+ (SHA-512, SM3, SM4, AVX-VNNI, AMX, APX): completely zeroed.
-        assert_eq!(mask_cpuid(7, 1, all, def), [0, 0, 0, 0]);
-        assert_eq!(mask_cpuid(7, 2, all, def), [0, 0, 0, 0]);
+        // Leaf 7 subleaf 1: eax keeps AVX-VNNI (4) only; SHA-512 (0), SM3 (1),
+        // SM4 (2), AVX512-BF16 (5), AMX-FP16 (21), AVX-IFMA (23) and MOVRS
+        // (31), and ebx, ecx and edx (AVX-VNNI-INT8, AVX-NE-CONVERT,
+        // AVX-VNNI-INT16, APX, AVX10, ...) are masked.
+        assert_eq!(mask_cpuid(7, 1, all, def), [1 << 4, 0, 0, 0]);
+        assert_eq!(mask_cpuid(7, 1, all, no_avx512), [1 << 4, 0, 0, 0]);
+        assert_eq!(mask_cpuid(7, 1, all, no_ext), [0; 4]);
+        // Subleaves 2 and up: completely zeroed.
+        assert_eq!(mask_cpuid(7, 2, all, def), [0; 4]);
+        assert_eq!(mask_cpuid(7, 3, all, def), [0; 4]);
 
-        // Leaf 0x8000_0001: ecx keeps LZCNT (bit 5) only.
+        // Leaf 0x8000_0001: ecx keeps LZCNT (bit 5) only (LAHF-SAHF, SSE4A,
+        // XOP, TBM, ... stay masked).
         let ext1 = mask_cpuid(0x8000_0001, 0, all, def);
         assert_eq!(ext1, [u32::MAX, u32::MAX, 1 << 5, u32::MAX]);
     }
 
+    /// Raw CPUID and `std_detect` masking derive from the same table: under
+    /// every `FORGE_X86_EXPOSE` setting, a bit is kept by `codegen_cpuid`
+    /// exactly when `is_x86_feature_detected!` of its feature is let through
+    /// (before the AVX-512 OS gate, which `std_detect` applies itself).
     #[test]
     fn std_detect_kept_features_match_cpuid_masks() {
         use std::collections::HashSet;
 
         let all = [u32::MAX; 4];
-        let def = X86Expose::DEFAULT;
-        let phase2 = X86Expose::parse("avx,avx2,fma");
         let mut seen_bits = HashSet::new();
         let mut seen_names = HashSet::new();
 
@@ -6708,148 +9852,309 @@ mod x86_cpuid_tests {
             if let Some(name) = entry.feature {
                 assert!(seen_names.insert(name), "duplicate feature `{name}` in X86_KEPT");
             }
-
-            let reg_idx = match entry.reg {
-                CpuidReg::Eax => 0,
-                CpuidReg::Ebx => 1,
-                CpuidReg::Ecx => 2,
-                CpuidReg::Edx => 3,
-            };
+            let reg_idx = entry.reg as usize;
             let bit_mask = 1u32 << entry.bit;
-            let is_always = entry.group == X86ExposeGroup::Always;
-
-            if let Some(name) = entry.feature {
-                assert_eq!(
-                    x86_cpuid_kept_feature_with(name, def),
-                    is_always,
-                    "default std_detect disagreement for `{name}`"
-                );
-                assert!(
-                    x86_cpuid_kept_feature_with(name, phase2),
-                    "phase2 std_detect should keep `{name}`"
-                );
-            }
-
-            // Verify round-trip agreement with masked CPUID registers.
+            // Leaf 1 edx and leaf 0xd pass through untouched.
             let is_masked_reg = matches!(
                 (entry.leaf, entry.subleaf, entry.reg),
-                (1, 0, CpuidReg::Ecx) | (7, 0, CpuidReg::Ebx) | (0x8000_0001, 0, CpuidReg::Ecx)
+                (1, 0, CpuidReg::Ecx) | (7, 0, CpuidReg::Ebx) | (7, 0, CpuidReg::Ecx) | (7, 1, _) | (0x8000_0001, 0, CpuidReg::Ecx)
             );
-            if is_masked_reg {
-                let def_reg = mask_cpuid(entry.leaf, entry.subleaf, all, def)[reg_idx];
-                assert_eq!(
-                    def_reg & bit_mask != 0,
-                    is_always,
-                    "default CPUID mask disagreement for {:?}",
-                    entry
-                );
-                let p2_reg = mask_cpuid(entry.leaf, entry.subleaf, all, phase2)[reg_idx];
-                assert_ne!(
-                    p2_reg & bit_mask,
-                    0,
-                    "phase2 CPUID mask should expose {:?}",
-                    entry
-                );
+            for (raw, expose) in exposes() {
+                let kept = expose.includes(entry.group);
+                if let Some(name) = entry.feature {
+                    assert_eq!(x86_cpuid_kept_feature_with(name, expose), kept, "std_detect `{name}` with `{raw}`");
+                }
+                if is_masked_reg {
+                    let reg = mask_cpuid(entry.leaf, entry.subleaf, all, expose)[reg_idx];
+                    assert_eq!(reg & bit_mask != 0, kept, "CPUID mask for {entry:?} with `{raw}`");
+                }
             }
+            assert!(X86Expose::DEFAULT.includes(entry.group), "every group is exposed by default: {entry:?}");
+            assert_eq!(X86Expose::PHASE1.includes(entry.group), entry.group == X86ExposeGroup::Always, "{entry:?}");
         }
 
-        for masked in [
+        for enabled in [
             "avx",
             "avx2",
-            "avx512f",
-            "avx512bw",
-            "avx512dq",
-            "avx512vl",
-            "vaes",
-            "vpclmulqdq",
-            "gfni",
-            "sha512",
-            "sm3",
-            "sm4",
             "fma",
-            "f16c",
-            "rdrand",
-            "rdseed",
             "xsave",
             "xsaveopt",
             "xsavec",
             "xsaves",
+            "vpclmulqdq",
+            "f16c",
+            "cmpxchg16b",
+            "movbe",
+            "rdrand",
+            "rdseed",
+            "adx",
+            "ermsb",
+            "gfni",
+            "vaes",
+            "avxvnni",
+            "avx512f",
+            "avx512bw",
+            "avx512dq",
+            "avx512vl",
+            "avx512ifma",
         ] {
-            assert!(!x86_cpuid_kept_feature_with(masked, def), "{masked} should stay masked by default");
+            assert!(x86_cpuid_kept_feature_with(enabled, X86Expose::DEFAULT), "{enabled} should be exposed by default");
+        }
+        // Every other `std_detect` feature of the toolchain: an instruction
+        // Forge does not lower (CLFLUSHOPT, RTM, TBM, KL, AMX, ...), a
+        // feature of the AVX-512 or AVX10 families beyond the group, or one
+        // whose results are only partly defined (SSE4A).
+        for masked in [
+            "sse4a",
+            "tbm",
+            "xop",
+            "rtm",
+            "clflushopt",
+            "movdiri",
+            "movdir64b",
+            "movrs",
+            "kl",
+            "widekl",
+            "sha512",
+            "sm3",
+            "sm4",
+            "avxifma",
+            "avxneconvert",
+            "avxvnniint8",
+            "avxvnniint16",
+            "avx512cd",
+            "avx512er",
+            "avx512pf",
+            "avx512vbmi",
+            "avx512vbmi2",
+            "avx512vnni",
+            "avx512bitalg",
+            "avx512vpopcntdq",
+            "avx512bf16",
+            "avx512fp16",
+            "avx512vp2intersect",
+            "amx_tile",
+            "amx_int8",
+            "amx_bf16",
+            "amx_fp16",
+            "amx_complex",
+            "amx_avx512",
+            "amx_fp8",
+            "amx_movrs",
+            "apxf",
+            "avx10_1",
+            "avx10_2",
+        ] {
+            assert!(!x86_cpuid_kept_feature_with(masked, X86Expose::DEFAULT), "{masked} should stay masked by default");
         }
     }
 
     #[test]
     fn forge_x86_expose_toggles_avx_avx2_fma_cleanly() {
         let all = [u32::MAX; 4];
-        let def = X86Expose::DEFAULT;
-        assert_eq!(X86Expose::parse(""), def);
-        assert_eq!(X86Expose::parse("unknown,bogus"), def);
+        let phase1 = X86Expose::PHASE1;
+        assert_eq!(X86Expose::parse(""), phase1);
+        assert_eq!(X86Expose::parse("none"), phase1);
+        assert_eq!(X86Expose::parse("unknown,bogus"), phase1);
 
+        // The default without AVX-512 and the extensions.
         let expose = X86Expose::parse("avx,avx2,fma");
+        assert_eq!(expose, X86Expose { avx512: false, ext: false, ..X86Expose::DEFAULT });
         assert_eq!(X86Expose::parse(" AVX , avx2 , Fma "), expose);
 
-        let def_l1 = mask_cpuid(1, 0, all, def)[2];
+        let p1_l1 = mask_cpuid(1, 0, all, phase1)[2];
         let exp_l1 = mask_cpuid(1, 0, all, expose)[2];
-        assert_eq!(exp_l1 ^ def_l1, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28));
-        // F16C (29) and RDRAND (30) stay masked.
-        assert_eq!(exp_l1 & ((1 << 29) | (1 << 30)), 0);
+        // FMA (12), XSAVE (26), OSXSAVE (27), AVX (28) and F16C (29).
+        let avx_l1 = (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+        assert_eq!(exp_l1 ^ p1_l1, (1 << 12) | avx_l1);
+        // CMPXCHG16B (13), MOVBE (22) and RDRAND (30) are extensions.
+        assert_eq!(exp_l1 & ((1 << 13) | (1 << 22) | (1 << 30)), 0);
 
-        let def_l7 = mask_cpuid(7, 0, all, def)[1];
+        let p1_l7 = mask_cpuid(7, 0, all, phase1)[1];
         let exp_l7 = mask_cpuid(7, 0, all, expose)[1];
-        assert_eq!(exp_l7 ^ def_l7, 1 << 5);
+        assert_eq!(exp_l7 ^ p1_l7, 1 << 5);
         // AVX-512 bits stay masked.
         for bit in [16u32, 17, 21, 28, 30, 31] {
             assert_eq!(exp_l7 & (1 << bit), 0, "leaf 7 ebx bit {bit} must stay masked");
         }
-
-        for enabled in ["avx", "avx2", "fma", "xsave", "xsaveopt", "xsavec", "xsaves"] {
-            assert!(x86_cpuid_kept_feature_with(enabled, expose), "{enabled} should be exposed");
-        }
-        for still_masked in [
-            "f16c",
-            "avx512f",
-            "avx512bw",
-            "avx512dq",
-            "avx512vl",
-            "avx512cd",
-            "vaes",
-            "vpclmulqdq",
-            "gfni",
-            "sha512",
-            "sm3",
-            "sm4",
-        ] {
-            assert!(!x86_cpuid_kept_feature_with(still_masked, expose), "{still_masked} must stay masked");
-        }
+        // VPCLMULQDQ follows AVX: its 256-bit form needs the AVX state only.
+        assert_eq!(mask_cpuid(7, 0, all, phase1)[2], 0);
+        assert_eq!(mask_cpuid(7, 0, all, expose)[2], 1 << 10);
+        assert!(!x86_cpuid_kept_feature_with("vpclmulqdq", phase1));
 
         // Individual opt-ins toggle their own family; avx2 and fma imply avx.
         let avx_only = X86Expose::parse("avx");
-        assert_eq!(mask_cpuid(1, 0, all, avx_only)[2] ^ def_l1, (1 << 26) | (1 << 27) | (1 << 28));
-        assert_eq!(mask_cpuid(7, 0, all, avx_only)[1], def_l7);
+        assert_eq!(mask_cpuid(1, 0, all, avx_only)[2] ^ p1_l1, avx_l1);
+        assert_eq!(mask_cpuid(7, 0, all, avx_only)[1], p1_l7);
+        assert_eq!(mask_cpuid(7, 0, all, avx_only)[2], 1 << 10);
+        assert!(x86_cpuid_kept_feature_with("vpclmulqdq", avx_only));
         assert!(x86_cpuid_kept_feature_with("avx", avx_only));
+        assert!(x86_cpuid_kept_feature_with("f16c", avx_only));
+        assert!(!x86_cpuid_kept_feature_with("f16c", phase1));
         assert!(!x86_cpuid_kept_feature_with("avx2", avx_only));
         assert!(!x86_cpuid_kept_feature_with("fma", avx_only));
 
         let avx2_opt = X86Expose::parse("avx2");
         assert!(avx2_opt.avx && avx2_opt.avx2 && !avx2_opt.fma);
-        assert_eq!(mask_cpuid(1, 0, all, avx2_opt)[2] ^ def_l1, (1 << 26) | (1 << 27) | (1 << 28));
-        assert_eq!(mask_cpuid(7, 0, all, avx2_opt)[1] ^ def_l7, 1 << 5);
+        assert_eq!(mask_cpuid(1, 0, all, avx2_opt)[2] ^ p1_l1, avx_l1);
+        assert_eq!(mask_cpuid(7, 0, all, avx2_opt)[1] ^ p1_l7, 1 << 5);
         assert!(x86_cpuid_kept_feature_with("avx", avx2_opt));
         assert!(x86_cpuid_kept_feature_with("avx2", avx2_opt));
         assert!(!x86_cpuid_kept_feature_with("fma", avx2_opt));
 
         let fma_opt = X86Expose::parse("fma");
         assert!(fma_opt.avx && fma_opt.fma && !fma_opt.avx2);
-        assert_eq!(mask_cpuid(1, 0, all, fma_opt)[2] ^ def_l1, (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28));
-        assert_eq!(mask_cpuid(7, 0, all, fma_opt)[1], def_l7);
+        assert_eq!(mask_cpuid(1, 0, all, fma_opt)[2] ^ p1_l1, (1 << 12) | avx_l1);
+        assert_eq!(mask_cpuid(7, 0, all, fma_opt)[1], p1_l7);
         assert!(x86_cpuid_kept_feature_with("avx", fma_opt));
         assert!(x86_cpuid_kept_feature_with("fma", fma_opt));
         assert!(!x86_cpuid_kept_feature_with("avx2", fma_opt));
     }
 
+    /// The AVX-512 group (AVX512F, DQ, IFMA, BW and VL, with AVX, AVX2 and
+    /// FMA, which AVX512F implies) is exposed by default, together and
+    /// nothing else; `FORGE_X86_EXPOSE=avx,avx2,fma,ext` masks it again.
     #[test]
-    fn x86_family_exposed_guards_phase1_and_allows_hidden_abort() {
+    fn forge_x86_expose_avx512_group_is_on_by_default() {
+        let all = [u32::MAX; 4];
+        let def = X86Expose::DEFAULT;
+        assert!(def.avx && def.avx2 && def.fma && def.avx512 && def.ext);
+        assert_eq!(def, X86Expose::parse("avx512,ext"));
+        assert_eq!(def, X86Expose::parse("avx,avx2,fma,avx512,ext"));
+        let rollback = X86Expose::parse("avx,avx2,fma,ext");
+        assert!(!rollback.avx512 && rollback.ext);
+
+        let group_l7 = (1u32 << 16) | (1 << 17) | (1 << 21) | (1 << 30) | (1 << 31);
+        assert_eq!(mask_cpuid(1, 0, all, def), mask_cpuid(1, 0, all, rollback), "leaf 1 (F16C, ...) unchanged");
+        assert_eq!(mask_cpuid(7, 0, all, def)[1] ^ mask_cpuid(7, 0, all, rollback)[1], group_l7);
+        assert_eq!(
+            mask_cpuid(7, 0, all, def)[2],
+            mask_cpuid(7, 0, all, rollback)[2],
+            "leaf 7 ecx (VBMI, VAES, GFNI, ...) unchanged"
+        );
+        assert_eq!(mask_cpuid(7, 1, all, def), mask_cpuid(7, 1, all, rollback), "leaf 7 subleaf 1 unchanged");
+        // CD (28) stays masked.
+        assert_eq!(mask_cpuid(7, 0, all, def)[1] & (1 << 28), 0, "leaf 7 ebx bit 28");
+        for f in ["avx512f", "avx512dq", "avx512ifma", "avx512bw", "avx512vl"] {
+            assert!(x86_cpuid_kept_feature_with(f, def), "{f} by default");
+            assert!(!x86_cpuid_kept_feature_with(f, rollback), "{f} with FORGE_X86_EXPOSE=avx,avx2,fma,ext");
+        }
+        assert!(x86_cpuid_kept_feature_with("f16c", rollback), "F16C does not depend on AVX-512");
+        for f in ["avx512cd", "avx512vbmi", "avx512vbmi2", "avx512vnni", "avx512bitalg", "avx512vpopcntdq"] {
+            assert!(!x86_cpuid_kept_feature_with(f, def), "{f} stays masked by default");
+        }
+
+        // No intrinsic of an exposed AVX-512 feature may lower to `abort()`.
+        for name in [
+            "avx512.mask.add.ps.512",
+            "avx512.pshuf.b.512",
+            "avx512.pternlog.d.128",
+            "avx512.vpmadd52l.uq.512",
+            "avx512.cvttsd2usi64",
+            "pclmulqdq.512",
+            "vgf2p8affineqb.512",
+            "aesni.aesenc.512",
+        ] {
+            assert!(x86_family_exposed_with(name, def), "`{name}` is exposed by default");
+            assert!(!x86_family_exposed_with(name, rollback), "`{name}` is hidden with FORGE_X86_EXPOSE=avx,avx2,fma,ext");
+        }
+        // One of a feature that stays masked is never selected: no compile
+        // error for a crate with a function that enables it.
+        for name in [
+            "avx512.conflict.d.512",
+            "avx512.permvar.qi.512",
+            "avx512.mask.compress.b.512",
+            "avx512.vpshufbitqmb.512",
+            "avx512.vp2intersect.d.512",
+            "avx512.vpdpbusd.512",
+            "avx512fp16.vcvtsh2si64",
+            "avx512.sitofp.round.v8f16.v8i64",
+        ] {
+            assert!(!x86_family_exposed_with(name, def), "`{name}` stays hidden by default");
+            assert!(!x86_family_exposed_with(name, rollback), "`{name}` stays hidden with FORGE_X86_EXPOSE=avx,avx2,fma,ext");
+        }
+        assert!(x86_family_exposed_with("avx2.pshuf.b", def));
+    }
+
+    /// CMPXCHG16B, MOVBE, RDRAND, RDSEED, ADX, ERMSB and GFNI (and VAES and
+    /// AVX-VNNI, with AVX2) are exposed by default;
+    /// `FORGE_X86_EXPOSE=avx,avx2,fma,avx512` masks them again.
+    #[test]
+    fn forge_x86_expose_ext_group_is_on_by_default() {
+        let all = [u32::MAX; 4];
+        let def = X86Expose::DEFAULT;
+        let no_ext = X86Expose::parse("avx,avx2,fma,avx512");
+        assert_eq!(no_ext, X86Expose { ext: false, ..def });
+        let ext_only = X86Expose::parse("ext");
+        assert_eq!(ext_only, X86Expose { ext: true, ..X86Expose::PHASE1 });
+        let ext_avx2 = X86Expose::parse("avx2,ext");
+
+        assert_eq!(mask_cpuid(1, 0, all, def)[2] ^ mask_cpuid(1, 0, all, no_ext)[2], (1 << 13) | (1 << 22) | (1 << 30));
+        assert_eq!(mask_cpuid(7, 0, all, def)[1] ^ mask_cpuid(7, 0, all, no_ext)[1], (1 << 9) | (1 << 18) | (1 << 19));
+        assert_eq!(mask_cpuid(7, 0, all, def)[2] ^ mask_cpuid(7, 0, all, no_ext)[2], (1 << 8) | (1 << 9));
+        assert_eq!(mask_cpuid(7, 1, all, def)[0] ^ mask_cpuid(7, 1, all, no_ext)[0], 1 << 4);
+        assert_eq!((mask_cpuid(7, 0, all, def)[0], mask_cpuid(7, 0, all, no_ext)[0]), (1, 0), "last subleaf");
+        // Without AVX2, VAES and AVX-VNNI stay masked: their `VEX.256` forms
+        // need it (rustc's `vaes` and `avxvnni` imply `avx2`).
+        assert_eq!(mask_cpuid(7, 0, all, ext_only)[2], 1 << 8);
+        assert_eq!(mask_cpuid(7, 1, all, ext_only), [0; 4]);
+        assert_eq!(mask_cpuid(7, 0, all, ext_only)[0], 0);
+        assert_eq!(mask_cpuid(7, 0, all, ext_avx2)[2], (1 << 8) | (1 << 9) | (1 << 10));
+        assert_eq!(mask_cpuid(7, 1, all, ext_avx2), [1 << 4, 0, 0, 0]);
+
+        for f in ["cmpxchg16b", "movbe", "rdrand", "rdseed", "adx", "ermsb", "gfni"] {
+            assert!(x86_cpuid_kept_feature_with(f, def), "{f} by default");
+            assert!(x86_cpuid_kept_feature_with(f, ext_only), "{f} with FORGE_X86_EXPOSE=ext");
+            assert!(!x86_cpuid_kept_feature_with(f, no_ext), "{f} with FORGE_X86_EXPOSE=avx,avx2,fma,avx512");
+        }
+        for f in ["vaes", "avxvnni"] {
+            assert!(x86_cpuid_kept_feature_with(f, def), "{f} by default");
+            assert!(x86_cpuid_kept_feature_with(f, ext_avx2), "{f} with FORGE_X86_EXPOSE=avx2,ext");
+            assert!(!x86_cpuid_kept_feature_with(f, ext_only), "{f} with FORGE_X86_EXPOSE=ext");
+            assert!(!x86_cpuid_kept_feature_with(f, no_ext), "{f} with FORGE_X86_EXPOSE=avx,avx2,fma,avx512");
+        }
+
+        // Every 128- and 256-bit GFNI, VAES and AVX-VNNI name is exposed by
+        // default (a missing lowering is a compile error, never an `abort()`).
+        let ext_names = [
+            "vgf2p8affineinvqb.128",
+            "vgf2p8affineinvqb.256",
+            "vgf2p8affineqb.128",
+            "vgf2p8affineqb.256",
+            "vgf2p8mulb.128",
+            "vgf2p8mulb.256",
+            "aesni.aesdec.256",
+            "aesni.aesdeclast.256",
+            "aesni.aesenc.256",
+            "aesni.aesenclast.256",
+            "avx512.vpdpbusd.128",
+            "avx512.vpdpbusd.256",
+            "avx512.vpdpbusds.128",
+            "avx512.vpdpbusds.256",
+            "avx512.vpdpwssd.128",
+            "avx512.vpdpwssd.256",
+            "avx512.vpdpwssds.128",
+            "avx512.vpdpwssds.256",
+        ];
+        for name in ext_names {
+            assert!(x86_family_exposed_with(name, def), "`{name}` is exposed by default");
+            assert!(x86_family_exposed_with(name, ext_avx2), "`{name}` is exposed with FORGE_X86_EXPOSE=avx2,ext");
+            assert!(!x86_family_exposed_with(name, no_ext), "`{name}` is hidden with FORGE_X86_EXPOSE=avx,avx2,fma,avx512");
+        }
+        // The SSE forms of GFNI need nothing more.
+        assert!(x86_family_exposed_with("vgf2p8mulb.128", ext_only));
+        assert!(!x86_family_exposed_with("vgf2p8mulb.256", ext_only));
+        assert!(!x86_family_exposed_with("aesni.aesenc.256", ext_only));
+        assert!(!x86_family_exposed_with("avx512.vpdpbusd.128", ext_only));
+        // The 512-bit names need the AVX-512 group too.
+        for name in ["vgf2p8mulb.512", "aesni.aesenc.512"] {
+            assert!(x86_family_exposed_with(name, def), "`{name}`");
+            assert!(!x86_family_exposed_with(name, ext_avx2), "`{name}` without AVX-512");
+        }
+    }
+
+    #[test]
+    fn x86_family_exposed_guards_phase2_and_allows_hidden_abort() {
         for exposed in [
             "sse.add.ps",
             "sse2.pause",
@@ -6867,41 +10172,62 @@ mod x86_cpuid_tests {
             "sha256rnds2",
             "bmi.bextr.32",
             "bmi2.pdep.64",
+            "avx.hadd.ps.256",
+            "avx2.pshuf.b",
+            "fma.vfmadd.ps",
+            "fma.vfmadd.ps.256",
+            "pclmulqdq.256",
+            "avx512.mask.add.ps.512",
+            "pclmulqdq.512",
+            "aesni.aesenc.256",
+            "vgf2p8affineqb.128",
+            "avx512.vpdpbusd.256",
         ] {
             assert!(
                 x86_family_exposed_with(exposed, X86Expose::DEFAULT),
-                "`{exposed}` should be treated as exposed"
+                "`{exposed}` should be treated as exposed by default"
             );
         }
         for hidden in [
-            "avx.hadd.ps.256",
-            "avx2.pshuf.b",
-            "avx512.mask.add.ps.512",
-            "fma.vfmadd.ps",
-            "pclmulqdq.256",
-            "pclmulqdq.512",
-            "aesni.aesenc.256",
-            "aesni.aesenc.512",
+            "avx512.conflict.d.512",
+            "avx512.permvar.qi.512",
+            "avx512fp16.add.ph.512",
             "sha512msg1",
             "vsha512msg1",
             "sm3msg1",
             "vsm3msg1",
             "vsm4key4",
             "vaesdec",
-            "vgf2p8affineqb.128",
-            "vcvtps2ph.128",
             "sse4a.extrq",
+            "clflushopt",
+            "xbegin",
+            "tbm.bextri.u32",
         ] {
             assert!(
                 !x86_family_exposed_with(hidden, X86Expose::DEFAULT),
                 "`{hidden}` should remain hidden"
             );
         }
+        // F16C is exposed with AVX, and its `VEX` conversions
+        // (`vcvtps2ph.128`, `vcvtps2ph.256`) are lowered before the fallback
+        // that consults `x86_family_exposed`, as are RDRAND and RDSEED
+        // (`rdrand.*`, `rdseed.*`) and ADX (`addcarry.*`), so they are in
+        // neither list.
 
-        // FORGE_X86_EXPOSE exposes matching avx/avx2/fma families to span_fatal
-        // while keeping AVX-512, VPCLMULQDQ, VAES, and F16C hidden.
+        // Narrowing via FORGE_X86_EXPOSE restricts avx/avx2/fma/avx512 exposure cleanly.
+        let rollback = X86Expose::parse("avx,avx2,fma,ext");
+        assert!(!x86_family_exposed_with("avx512.mask.add.ps.512", rollback));
+        assert!(!x86_family_exposed_with("pclmulqdq.512", rollback));
+        assert!(x86_family_exposed_with("pclmulqdq.256", rollback));
+        assert!(!x86_family_exposed_with("avx.hadd.ps.256", X86Expose::PHASE1));
+        assert!(!x86_family_exposed_with("avx2.pshuf.b", X86Expose::PHASE1));
+        assert!(!x86_family_exposed_with("fma.vfmadd.ps", X86Expose::PHASE1));
+        assert!(!x86_family_exposed_with("pclmulqdq.256", X86Expose::PHASE1));
+        assert!(!x86_family_exposed_with("vgf2p8affineqb.128", X86Expose::PHASE1));
+
         let avx_only = X86Expose::parse("avx");
         assert!(x86_family_exposed_with("avx.hadd.ps.256", avx_only));
+        assert!(x86_family_exposed_with("pclmulqdq.256", avx_only));
         assert!(!x86_family_exposed_with("avx2.pshuf.b", avx_only));
         assert!(!x86_family_exposed_with("fma.vfmadd.ps", avx_only));
 
@@ -6909,23 +10235,6 @@ mod x86_cpuid_tests {
         assert!(x86_family_exposed_with("avx.hadd.ps.256", avx2));
         assert!(x86_family_exposed_with("avx2.pshuf.b", avx2));
         assert!(!x86_family_exposed_with("fma.vfmadd.ps", avx2));
-
-        let all = X86Expose::parse("avx,avx2,fma");
-        assert!(x86_family_exposed_with("avx.hadd.ps.256", all));
-        assert!(x86_family_exposed_with("avx2.pshuf.b", all));
-        assert!(x86_family_exposed_with("fma.vfmadd.ps", all));
-        assert!(x86_family_exposed_with("fma.vfmadd.ps.256", all));
-        for still_hidden in [
-            "avx512.mask.add.ps.512",
-            "pclmulqdq.256",
-            "pclmulqdq.512",
-            "aesni.aesenc.256",
-            "aesni.aesenc.512",
-            "vcvtps2ph.128",
-            "vcvtps2ph.256",
-        ] {
-            assert!(!x86_family_exposed_with(still_hidden, all), "`{still_hidden}` must stay hidden");
-        }
     }
 
     /// Direct end-to-end execution test of x86-64 `codegen_cpuid` masking and
@@ -7033,7 +10342,11 @@ mod x86_cpuid_tests {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            let run = Command::new(&bin).args(&run_args).output().unwrap();
+            let mut run_cmd = Command::new(&bin);
+            run_cmd.args(&run_args);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            run_cmd.env("ROSETTA_ADVERTISE_AVX", "1");
+            let run = run_cmd.output().unwrap();
             assert!(
                 run.status.success(),
                 "binary -O{opt} failed:\nstdout: {}\nstderr: {}",
@@ -7043,5 +10356,383 @@ mod x86_cpuid_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod x86_avx512_tier_tests {
+    use super::{X86Expose, X86Tier, x86_avx512_masked_feature, x86_avx512_tier, x86_cpuid_kept_feature_with, x86_family_exposed_with};
+
+    /// The AVX-512, VPCLMULQDQ, VAES and GFNI link names of `core::arch`.
+    const LINK_NAMES: &str = include_str!("simd/avx512_link_names.txt");
+
+    fn link_names() -> Vec<&'static str> {
+        LINK_NAMES.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+    }
+
+    /// Every link name is tier 1, 2 or 3. By default, one of an exposed
+    /// feature (F, VL, BW, DQ, IFMA, VPCLMULQDQ, GFNI, VAES) is exposed, so
+    /// that the dispatcher's fallback for it is `span_fatal`, never an
+    /// `abort()`, and the names of the extensions exposed by default (GFNI,
+    /// VAES, and the AVX-VNNI forms that `avx512vnni.rs` declares) are all
+    /// lowered; a tier 3 one of a feature that stays masked (CD, VBMI, FP16,
+    /// ...) is not exposed, so that a crate with a function that enables that
+    /// feature, which run-time detection never selects, still compiles.
+    #[test]
+    fn every_avx512_link_name_is_classified() {
+        let names = link_names();
+        assert_eq!(names.len(), 761);
+        assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
+        let def = X86Expose::DEFAULT;
+        let rollback = X86Expose::parse("avx,avx2,fma");
+        let mut counts = [0usize; 3];
+        let (mut masked, mut fatal, mut ext) = (0, 0, 0);
+        for name in &names {
+            let Some(tier) = x86_avx512_tier(name) else { panic!("`llvm.x86.{name}` is not classified") };
+            counts[tier as usize] += 1;
+            match x86_avx512_masked_feature(name) {
+                None => {
+                    assert!(x86_family_exposed_with(name, def), "`llvm.x86.{name}` falls back to `abort()` by default");
+                    fatal += usize::from(tier == X86Tier::Fatal);
+                }
+                Some(feature) if x86_cpuid_kept_feature_with(feature, def) => {
+                    // GFNI and VAES: every name is lowered (no `span_fatal`).
+                    ext += 1;
+                    assert!(matches!(feature, "gfni" | "vaes"), "`llvm.x86.{name}`: {feature} is exposed");
+                    assert!(x86_family_exposed_with(name, def), "`llvm.x86.{name}` ({feature}) falls back to `abort()` by default");
+                    assert_ne!(tier, X86Tier::Fatal, "`llvm.x86.{name}` ({feature}) is exposed but not lowered");
+                }
+                Some(feature) => {
+                    masked += 1;
+                    // Exposed all the same: the AVX-VNNI forms (declared
+                    // once with AVX512-VNNI) and the `avx2.` names of
+                    // AVX-VNNI-INT8/INT16, all lowered.
+                    let exposed = x86_family_exposed_with(name, def);
+                    assert!(
+                        !(exposed && tier == X86Tier::Fatal),
+                        "`llvm.x86.{name}` ({feature}) is a compile error by default"
+                    );
+                    ext += usize::from(exposed && super::x86_ext_feature(name) == Some("avxvnni"));
+                }
+            }
+            if name.ends_with(".512") || name.starts_with("avx512") {
+                assert!(!x86_family_exposed_with(name, rollback), "`llvm.x86.{name}` is exposed with avx,avx2,fma");
+            }
+        }
+        // A new tier 1 or 2 lowering moves names here; keep the counts exact
+        // so that a change of tier is deliberate.
+        assert_eq!(counts, [TIER1, TIER2, TIER3], "[tier 1, tier 2, tier 3]");
+        assert_eq!(masked, MASKED, "names of the features that stay masked");
+        assert_eq!(fatal, FATAL, "tier 3 names of exposed features (`span_fatal`)");
+        assert_eq!(ext, EXT, "names of GFNI, VAES and AVX-VNNI (exposed by default, all lowered)");
+
+        for (name, tier) in [
+            ("avx512.vpmadd52l.uq.512", X86Tier::Native),
+            ("avx512.vpmadd52h.uq.128", X86Tier::Native),
+            ("pclmulqdq.512", X86Tier::Native),
+            ("avx512.max.ps.512", X86Tier::Native),
+            ("avx512.min.pd.512", X86Tier::Native),
+            ("avx512.vpermilvar.pd.512", X86Tier::Native),
+            ("avx512.rcp14.ps.128", X86Tier::Native),
+            ("avx512.rsqrt14.pd.512", X86Tier::Native),
+            ("avx512.mask.rndscale.ps.512", X86Tier::Native),
+            ("avx512.mask.rndscale.pd.128", X86Tier::Native),
+            // AVX512-VBMI stays masked, but its intrinsics are lowered: code
+            // that reaches them anyway (a dispatcher forced to its AVX-512
+            // level) runs instead of calling `abort()`.
+            ("avx512.permvar.qi.512", X86Tier::Native),
+            ("avx512.vpermi2var.qi.256", X86Tier::Native),
+            ("avx512.pmultishift.qb.128", X86Tier::Native),
+            ("avx512.mask.cvtps2dq.512", X86Tier::Exact),
+            ("avx512.mask.cvttpd2uqq.256", X86Tier::Exact),
+            ("avx512.mask.cvtpd2ps", X86Tier::Exact),
+            ("avx512.mask.cvtuqq2ps.128", X86Tier::Exact),
+            ("avx512.uitofp.round.v8f32.v8i64", X86Tier::Exact),
+            ("avx512.gather.qpi.512", X86Tier::Exact),
+            ("avx512.gather3siv2.df", X86Tier::Exact),
+            ("avx512.scatter.dps.512", X86Tier::Exact),
+            ("avx512.scatterdiv8.si", X86Tier::Exact),
+            ("avx512.mask.vcvtph2ps.512", X86Tier::Exact),
+            ("avx512.mask.vcvtps2ph.256", X86Tier::Exact),
+            ("avx512.mask.rndscale.ss", X86Tier::Exact),
+            ("avx512.mask.rndscale.sd", X86Tier::Exact),
+            ("avx512.vpdpbusd.512", X86Tier::Exact),
+            ("avx2.vpdpbusd.256", X86Tier::Exact),
+            ("vgf2p8affineqb.512", X86Tier::Exact),
+            ("aesni.aesenc.512", X86Tier::Exact),
+            ("avx512.conflict.d.512", X86Tier::Fatal),
+            ("avx512.sitofp.round.v8f16.v8i64", X86Tier::Fatal),
+            ("avx512.mask.cvtss2sd.round", X86Tier::Fatal),
+            ("avx512.rcp14.ss", X86Tier::Fatal),
+            ("avx512fp16.mask.rndscale.ph.512", X86Tier::Fatal),
+        ] {
+            assert_eq!(x86_avx512_tier(name), Some(tier), "{name}");
+        }
+        for name in ["sse2.pause", "avx2.pshuf.b", "pclmulqdq", "vcvtps2ph.128", "aesni.aesenc"] {
+            assert_eq!(x86_avx512_tier(name), None, "{name}");
+        }
+    }
+
+    const TIER1: usize = 183;
+    const TIER2: usize = 175;
+    const TIER3: usize = 403;
+    /// Names of the features that stay masked, the 8 AVX-VNNI forms that
+    /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.
+    const MASKED: usize = 257;
+    /// Names exposed with the extensions: GFNI (9), VAES (8) and AVX-VNNI (8).
+    const EXT: usize = 25;
+    const FATAL: usize = 200;
+
+    /// The fixture matches the `core::arch` sources of the toolchain it
+    /// names. Skipped when that toolchain or its `rust-src` is absent.
+    #[test]
+    fn avx512_link_names_match_the_sysroot() {
+        let rustc = |arg: &str| {
+            let out = std::process::Command::new("rustc").arg(arg).output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let Some(version) = rustc("-V") else { return };
+        let version = version.trim_start_matches("rustc ");
+        if !LINK_NAMES.lines().take_while(|l| l.starts_with('#')).any(|l| l.contains(version)) {
+            eprintln!("skipped: the fixture is not for {version}");
+            return;
+        }
+        let Some(sysroot) = rustc("--print=sysroot") else { return };
+        let src = std::path::Path::new(&sysroot).join("lib/rustlib/src/rust/library/stdarch/crates/core_arch/src");
+        let mut found = std::collections::BTreeSet::new();
+        for dir in ["x86", "x86_64"] {
+            let Ok(entries) = std::fs::read_dir(src.join(dir)) else {
+                eprintln!("skipped: no rust-src at {}", src.display());
+                return;
+            };
+            for entry in entries.flatten() {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if !(file.starts_with("avx512") || (dir == "x86" && matches!(file.as_str(), "vpclmulqdq.rs" | "vaes.rs" | "gfni.rs"))) {
+                    continue;
+                }
+                // The feature a name needs beyond the AVX-512 group is its file's.
+                let want = match file.trim_end_matches(".rs") {
+                    "avx512f" | "avx512bw" | "avx512dq" | "avx512ifma" | "vpclmulqdq" => None,
+                    stem => Some(stem),
+                };
+                let text = std::fs::read_to_string(entry.path()).unwrap();
+                for part in text.split("link_name = \"llvm.x86.").skip(1) {
+                    let name = part.split('"').next().unwrap().to_owned();
+                    let got = x86_avx512_masked_feature(&name);
+                    assert!(
+                        got == want || (want == Some("avx512vnni") && matches!(got, Some("avxvnniint8" | "avxvnniint16"))),
+                        "`llvm.x86.{name}` of {dir}/{file} needs {want:?}, classified {got:?}"
+                    );
+                    found.insert(name);
+                }
+            }
+        }
+        let fixture: std::collections::BTreeSet<String> = link_names().into_iter().map(str::to_owned).collect();
+        assert_eq!(found, fixture, "regenerate simd/avx512_link_names.txt");
+    }
+}
+
+#[cfg(test)]
+mod x86_cpuid_gate_tests {
+    use std::cell::Cell;
+
+    use forge_interp::{Interpreter, Val};
+    use forge_ir::builder::{FunctionBuilder, SsaState};
+    use forge_ir::{Function, Linkage, Module, Signature, Type};
+
+    use super::{
+        CpuidReg, X86_KEPT, X86Expose, X86ExposeGroup, build_masked_cpuid, x86_cpuid_keep_mask_for, x86_cpuid_kept_feature_with,
+    };
+
+    const CPUID: &str = "__forge_x86_cpuid";
+    const XGETBV: &str = "__forge_x86_xgetbv";
+
+    /// `masked(leaf, sub) -> (eax, ebx, ecx, edx)`, the body `codegen_cpuid`
+    /// builds for `expose`.
+    fn masked_cpuid_module(expose: X86Expose) -> Module {
+        let mut m = Module::new();
+        let cpuid = m.declare_func(CPUID, Signature::new(&[Type::I32, Type::I32], &[Type::I64, Type::I64]), Linkage::Import);
+        let xgetbv = m.declare_func(XGETBV, Signature::new(&[Type::I32], &[Type::I64]), Linkage::Import);
+        let sig = Signature::new(&[Type::I32, Type::I32], &[Type::I32; 4]);
+        let id = m.declare_func("masked", sig.clone(), Linkage::Export);
+        let mut f = Function::new("masked", sig);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let leaf = b.append_block_param(entry, Type::I32);
+        let sub = b.append_block_param(entry, Type::I32);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let regs = build_masked_cpuid(&mut b, cpuid, expose.avx512.then_some(xgetbv), leaf, sub, expose);
+        b.ret(&regs);
+        b.seal_all_blocks();
+        b.finalize();
+        m.define_func(id, f);
+        forge_ir::verify::verify_module(&m).unwrap();
+        m
+    }
+
+    /// A CPU with every feature bit set (OSXSAVE as given) whose `XCR0` is
+    /// `xcr0`: the masked registers of `(leaf, sub)` and how many times
+    /// `xgetbv` ran.
+    fn run(m: &Module, leaf: u32, sub: u32, osxsave: bool, xcr0: u64) -> ([u32; 4], usize) {
+        let xgetbvs = Cell::new(0);
+        let mut interp = Interpreter::new(m);
+        interp.register_host(CPUID, |_, args| {
+            let leaf = args[0].as_u64() as u32;
+            let mut ecx = u32::MAX;
+            if leaf == 1 && !osxsave {
+                ecx &= !(1 << 27);
+            }
+            let all = u64::from(u32::MAX);
+            Ok(vec![Val::i64((all | all << 32) as i64), Val::i64((u64::from(ecx) | all << 32) as i64)])
+        });
+        interp.register_host(XGETBV, |_, args| {
+            assert_eq!(args[0].as_u64() as u32, 0, "xgetbv reads XCR0");
+            xgetbvs.set(xgetbvs.get() + 1);
+            Ok(vec![Val::i64(xcr0 as i64)])
+        });
+        let out = interp.call("masked", &[Val::i32(leaf as i32), Val::i32(sub as i32)]).unwrap();
+        let regs = [0, 1, 2, 3].map(|i| out[i].as_u64() as u32);
+        drop(interp);
+        (regs, xgetbvs.get())
+    }
+
+    /// The registers a CPU with every feature bit set reports through the
+    /// masks of `expose`.
+    fn expected(leaf: u32, sub: u32, osxsave: bool, expose: X86Expose) -> [u32; 4] {
+        let ecx = if leaf == 1 && !osxsave { !(1 << 27) } else { u32::MAX };
+        let keep = |leaf, sub, reg| x86_cpuid_keep_mask_for(leaf, sub, reg, expose);
+        // Leaf 7 subleaf 0 `eax`: the last subleaf, 1 at most.
+        let last_subleaf = u32::from(REGS.iter().any(|&reg| keep(7, 1, reg) != 0));
+        match (leaf, sub) {
+            (1, _) => [u32::MAX, u32::MAX, ecx & keep(1, 0, CpuidReg::Ecx), u32::MAX],
+            (7, 0) => [last_subleaf, keep(7, 0, CpuidReg::Ebx), keep(7, 0, CpuidReg::Ecx), 0],
+            (7, 1) => REGS.map(|reg| keep(7, 1, reg)),
+            (7, _) => [0; 4],
+            (0x8000_0001, _) => [u32::MAX, u32::MAX, keep(0x8000_0001, 0, CpuidReg::Ecx), u32::MAX],
+            _ => [u32::MAX; 4],
+        }
+    }
+
+    const REGS: [CpuidReg; 4] = [CpuidReg::Eax, CpuidReg::Ebx, CpuidReg::Ecx, CpuidReg::Edx];
+    const LEAVES: [(u32, u32); 7] = [(0, 0), (1, 0), (7, 0), (7, 1), (7, 2), (0x8000_0001, 0), (0xd, 1)];
+    const AVX512F: u32 = 1 << 16;
+    const F16C: u32 = 1 << 29;
+
+    /// By default, AVX-512 bits are kept only when the OS saves the opmask
+    /// and `zmm` state, and `xgetbv` never runs without OSXSAVE, nor for a
+    /// leaf without such a bit (all but leaf 7 subleaf 0). F16C, a `VEX`
+    /// extension, does not depend on that state.
+    #[test]
+    fn avx512_bits_need_osxsave_and_xcr0_state() {
+        let opt = X86Expose::DEFAULT;
+        assert!(opt.avx512);
+        let without = X86Expose { avx512: false, ..opt };
+        let m = masked_cpuid_module(opt);
+        for (osxsave, xcr0, os_saves) in [
+            (false, 0xE7, false),
+            (true, 0xE7, true),
+            (true, 0xFF, true),
+            (true, 0x07, false),
+            (true, 0xE3, false),
+            (true, 0x66, false),
+        ] {
+            for (leaf, sub) in LEAVES {
+                let (regs, xgetbvs) = run(&m, leaf, sub, osxsave, xcr0);
+                let gated = leaf == 7 && sub == 0;
+                assert_eq!(xgetbvs, usize::from(gated && osxsave), "xgetbv runs (leaf {leaf:#x}.{sub}, osxsave {osxsave})");
+                let want = expected(leaf, sub, osxsave, if os_saves { opt } else { without });
+                assert_eq!(regs, want, "leaf {leaf:#x}.{sub}, osxsave {osxsave}, xcr0 {xcr0:#x}");
+            }
+            assert_eq!(run(&m, 7, 0, osxsave, xcr0).0[1] & AVX512F != 0, os_saves, "AVX512F, xcr0 {xcr0:#x}");
+            assert_ne!(run(&m, 1, 0, osxsave, xcr0).0[2] & F16C, 0, "F16C, xcr0 {xcr0:#x}");
+        }
+
+        // `xgetbv` sits in a block of its own, behind the OSXSAVE branch.
+        let ir = m.to_string();
+        let blocks: Vec<&str> = ir.split("\nblock").collect();
+        let with_xgetbv: Vec<&&str> = blocks.iter().filter(|b| b.contains(&format!("call @{XGETBV}("))).collect();
+        assert_eq!(with_xgetbv.len(), 1, "{ir}");
+        assert!(!blocks[1].contains(&format!("call @{XGETBV}(")), "xgetbv in the entry block:\n{ir}");
+    }
+
+    /// Without the AVX-512 group (`FORGE_X86_EXPOSE=avx,avx2,fma,ext`,
+    /// `none`, ...) the masking is straight-line code that never reads
+    /// `XCR0`, and AVX-512 stays masked whatever the OS saves; F16C follows
+    /// AVX.
+    #[test]
+    fn rollback_expose_never_reads_xcr0() {
+        for expose in [
+            X86Expose::PHASE1,
+            X86Expose::parse("avx,avx2,fma,ext"),
+            X86Expose::parse("avx,avx2,fma"),
+            X86Expose::parse("ext"),
+            X86Expose::parse("none"),
+        ] {
+            assert!(!expose.avx512);
+            let m = masked_cpuid_module(expose);
+            let ir = m.to_string();
+            assert!(!ir.contains(&format!("call @{XGETBV}(")), "{ir}");
+            assert_eq!(ir.matches("\nblock").count(), 1, "one block:\n{ir}");
+            for (leaf, sub) in LEAVES {
+                for osxsave in [false, true] {
+                    let (regs, xgetbvs) = run(&m, leaf, sub, osxsave, 0xFF);
+                    assert_eq!(xgetbvs, 0);
+                    assert_eq!(regs, expected(leaf, sub, osxsave, expose), "leaf {leaf:#x}.{sub}");
+                }
+            }
+            assert_eq!(run(&m, 7, 0, true, 0xFF).0[1] & AVX512F, 0);
+            assert_eq!(run(&m, 1, 0, true, 0xFF).0[2] & F16C != 0, expose.avx);
+        }
+    }
+
+    /// On a CPU with every feature bit, the CPUID that `codegen_cpuid`
+    /// builds keeps the bit of a feature of [`X86_KEPT`] exactly when Forge
+    /// lets `is_x86_feature_detected!` of it through, under every
+    /// `FORGE_X86_EXPOSE` setting, with the AVX-512 group also gated on the
+    /// OS state as `std_detect` gates it. With `XCR0 = 0x07` (the AVX state
+    /// but not the AVX-512 one, as on a hybrid Intel core) F16C, the
+    /// extensions and AVX-VNNI stay visible.
+    #[test]
+    fn raw_cpuid_matches_std_detect_whatever_the_os_saves() {
+        let settings = [
+            ("default", X86Expose::DEFAULT),
+            ("none", X86Expose::parse("none")),
+            ("avx", X86Expose::parse("avx")),
+            ("avx,avx2,fma", X86Expose::parse("avx,avx2,fma")),
+            ("avx,avx2,fma,ext", X86Expose::parse("avx,avx2,fma,ext")),
+            ("avx,avx2,fma,avx512", X86Expose::parse("avx,avx2,fma,avx512")),
+            ("ext", X86Expose::parse("ext")),
+            ("avx2,ext", X86Expose::parse("avx2,ext")),
+        ];
+        for (raw, expose) in settings {
+            let m = masked_cpuid_module(expose);
+            for xcr0 in [0x07u64, 0xE7] {
+                let os_avx512 = xcr0 & 0xE6 == 0xE6;
+                for entry in X86_KEPT {
+                    // Leaf 1 `edx` (the baseline) and leaf 0xd (XSAVE sizes)
+                    // pass through untouched.
+                    let Some(name) = entry.feature else { continue };
+                    if entry.leaf == 0xd || (entry.leaf, entry.reg) == (1, CpuidReg::Edx) {
+                        continue;
+                    }
+                    let regs = run(&m, entry.leaf, entry.subleaf, true, xcr0).0;
+                    let raw_bit = regs[entry.reg as usize] & (1 << entry.bit) != 0;
+                    let detected =
+                        x86_cpuid_kept_feature_with(name, expose) && (entry.group != X86ExposeGroup::Avx512 || os_avx512);
+                    assert_eq!(raw_bit, detected, "`{name}` with FORGE_X86_EXPOSE={raw}, xcr0 {xcr0:#x}");
+                }
+            }
+        }
+        let m = masked_cpuid_module(X86Expose::DEFAULT);
+        let (l1, l7_0, l7_1) = (run(&m, 1, 0, true, 0x07).0, run(&m, 7, 0, true, 0x07).0, run(&m, 7, 1, true, 0x07).0);
+        // F16C (29), CMPXCHG16B (13), MOVBE (22), RDRAND (30).
+        assert_eq!(l1[2] & ((1 << 29) | (1 << 13) | (1 << 22) | (1 << 30)), (1 << 29) | (1 << 13) | (1 << 22) | (1 << 30));
+        // ADX (19), RDSEED (18), ERMSB (9); GFNI (8), VAES (9); AVX-VNNI (4).
+        assert_eq!(l7_0[1] & ((1 << 19) | (1 << 18) | (1 << 9)), (1 << 19) | (1 << 18) | (1 << 9));
+        assert_eq!(l7_0[2] & ((1 << 8) | (1 << 9)), (1 << 8) | (1 << 9));
+        assert_eq!((l7_0[0], l7_1[0]), (1, 1 << 4));
+        assert_eq!(l7_0[1] & AVX512F, 0);
     }
 }

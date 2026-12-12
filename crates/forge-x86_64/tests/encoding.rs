@@ -542,10 +542,6 @@ fn cases() -> Vec<Case> {
     t.c(testmi(L, mb(rsp, 8), 0x10000), "test dword ptr [rsp + 8], 0x10000");
     t.c(testmi(Q, mb(r12, -8), -2), "test qword ptr [r12 - 8], -2");
 
-    let avxmem = |opcode, mem| MInst::Avx2Mem { opcode, lo: x(9), hi: None, left: [x(3), x(2)], mem };
-    t.c(avxmem(0x174, mb(rax, 0)), "vinserti128 ymm9, ymm3, xmm2, 1; vpcmpeqb ymm9, ymm9, ymmword ptr [rax]; vzeroupper");
-    t.c(avxmem(0x229, mx(r12, r14, 2, 16)), "vinserti128 ymm9, ymm3, xmm2, 1; vpcmpeqq ymm9, ymm9, ymmword ptr [r12 + r14*4 + 16]; vzeroupper");
-
     let testi = |sz, rn, imm| MInst::TestImm { sz, rn, imm };
     t.c(testi(Q, rcx, 0x100), "test rcx, 0x100");
     t.c(testi(Q, r12, -2), "test r12, -2");
@@ -822,6 +818,18 @@ fn cases() -> Vec<Case> {
     t.c(MInst::Mul1 { signed: false, sz: Q, rm: rdi }, "mul rdi");
     t.c(MInst::Mul1 { signed: true, sz: L, rm: rbx }, "imul ebx");
     t.c(MInst::Mul1 { signed: false, sz: Q, rm: r15 }, "mul r15");
+    // 8-bit mul/div use F6 /n (a different instruction than F7 /n) and need
+    // a REX prefix for spl/bpl/sil/dil; a word operand needs the 0x66 prefix.
+    t.c(MInst::Div { signed: false, sz: B, rm: rcx }, "div cl");
+    t.c(MInst::Div { signed: true, sz: B, rm: rax }, "idiv al");
+    t.c(MInst::Div { signed: false, sz: B, rm: rsp }, "div spl");
+    t.c(MInst::Div { signed: true, sz: B, rm: r9 }, "idiv r9b");
+    t.c(MInst::Div { signed: false, sz: W, rm: rdx }, "div dx");
+    t.c(MInst::Div { signed: true, sz: W, rm: r10 }, "idiv r10w");
+    t.c(MInst::Mul1 { signed: false, sz: B, rm: rbx }, "mul bl");
+    t.c(MInst::Mul1 { signed: true, sz: B, rm: rsi }, "imul sil");
+    t.c(MInst::Mul1 { signed: false, sz: W, rm: rax }, "mul ax");
+    t.c(MInst::Mul1 { signed: true, sz: W, rm: r9 }, "imul r9w");
 
     let bit = |op, sz, rd, rn| MInst::Bit { op, sz, rd, rn };
     t.c(bit(BitOp::Popcnt, Q, rax, rcx), "popcnt rax, rcx");
@@ -1086,10 +1094,10 @@ fn cases() -> Vec<Case> {
     t.c(MInst::VUn { op: MOVDDUP, rd: x(11), rn: x(13) }, "movddup xmm11, xmm13");
     t.c(MInst::VExtrHiF64 { rd: x(0), rn: x(0) }, "unpckhpd xmm0, xmm0");
     t.c(MInst::VExtrHiF64 { rd: x(13), rn: x(13) }, "unpckhpd xmm13, xmm13");
-    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(0) }, "movhlps xmm4, xmm0");
-    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(13) }, "movhlps xmm4, xmm13");
-    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(0) }, "movhlps xmm12, xmm0");
-    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(13) }, "movhlps xmm12, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(0) }, "xorps xmm4, xmm4; movhlps xmm4, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(13) }, "xorps xmm4, xmm4; movhlps xmm4, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(0) }, "xorps xmm12, xmm12; movhlps xmm12, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(13) }, "xorps xmm12, xmm12; movhlps xmm12, xmm13");
     let vuni: &[(SseOp, &str)] = &[
         (PSHUFD, "pshufd"),
         (PSHUFLW, "pshuflw"),
@@ -1704,6 +1712,12 @@ fn cases() -> Vec<Case> {
     t.c(double(true, Q, r9, r9, rdi, None), "shld r9, rdi, cl");
     t.c(double(false, Q, rcx, rax, rdi, None), "mov r11, rax; shrd r11, rdi, cl; mov rcx, r11");
     t.c(double(true, Q, rsi, rdx, rsi, None), "mov r11, rdx; shld r11, rsi, cl; mov rsi, r11");
+    // 16-bit forms carry the 0x66 operand-size prefix, in both the immediate
+    // and the cl forms and through the conflict scratch.
+    t.c(double(true, W, rax, rcx, rdx, Some(5)), "mov eax, ecx; shld ax, dx, 5");
+    t.c(double(false, W, r8, r9, r10, Some(7)), "mov r8d, r9d; shrd r8w, r10w, 7");
+    t.c(double(true, W, r12, r12, r13, None), "shld r12w, r13w, cl");
+    t.c(double(false, W, rcx, rax, rdi, None), "mov r11d, eax; shrd r11w, di, cl; mov rcx, r11");
 
     alt_cases(&mut t);
     t.0
@@ -2456,7 +2470,7 @@ fn memory_and_packed_forms_match_the_assembler() {
     let mut t = Table::default();
     let [rax, rcx, rbx, rbp, rdi, rsp] = [0, 1, 3, 5, 7, 4].map(g);
     let [r8, r12, r13] = [8, 12, 13].map(g);
-    let [x0, x1, x2, x3, x4, x5] = [0, 1, 2, 3, 4, 5].map(x);
+    let [x0, x1, x5] = [0, 1, 5].map(x);
     let mems = [(mb(r12, 8), "[r12 + 8]"), (mb(rbp, -8), "[rbp - 8]"), (mx(rcx, r8, 2, 4), "[rcx + r8*4 + 4]")];
     let ptr = |sz: Sz| match sz {
         Sz::B => "byte ptr",
@@ -2527,27 +2541,6 @@ fn memory_and_packed_forms_match_the_assembler() {
     for (rd, rtext) in [(rax, "rax"), (rdi, "rdi"), (r8, "r8"), (r12, "r12"), (r13, "r13")] {
         for disp in [0, 40, -8, 0x7fff_ffff] {
             t.c(MInst::LoadFs { rd, disp }, format!("mov {rtext}, qword ptr fs:[{disp:#x}]"));
-        }
-    }
-
-    // Avx2Binary: the YMM packing of both 128-bit halves, the operation, the
-    // high half when it is used, and vzeroupper.
-    for (opcode, name) in [(0x1feu16, "vpaddd"), (0x1ef, "vpxor"), (0x200, "vpshufb")] {
-        for (hi, extract) in [(None, ""), (Some(x4), "vextracti128 xmm4, ymm3, 1; ")] {
-            t.c(
-                MInst::Avx2Binary { opcode, lo: x3, hi, args: [x0, x1, x2, x5] },
-                format!("vinserti128 ymm15, ymm0, xmm1, 1; vinserti128 ymm3, ymm2, xmm5, 1; {name} ymm3, ymm15, ymm3; {extract}vzeroupper"),
-            );
-        }
-    }
-
-    // Avx2Mask
-    for (lo, hi, ltext, htext) in [(x2, x4, "ymm2", "xmm4"), (x0, x1, "ymm0", "xmm1")] {
-        for (rd, rtext) in [(rax, "eax"), (r8, "r8d")] {
-            t.c(
-                MInst::Avx2Mask { rd, lo, hi },
-                format!("vinserti128 ymm15, {ltext}, {htext}, 1; vpmovmskb {rtext}, ymm15; vzeroupper"),
-            );
         }
     }
 
@@ -2702,8 +2695,110 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VexAlu256 { op: sse::XORPS, rd: x(11), rn: x(12), rm: x(13) }, false, true, "vxorps ymm11, ymm12, ymm13");
     push(MInst::VexAlu256 { op: sse::PADDD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpaddd ymm8, ymm9, ymm10");
     push(MInst::VexAlu256 { op: sse::PMULLD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpmulld ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PADDSB, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpaddsb ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PADDSW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpaddsw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PADDUSB, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpaddusb ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PADDUSW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpaddusw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PSUBSB, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsubsb ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PSUBSW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsubsw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PSUBUSB, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsubusb ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PSUBUSW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsubusw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PAVGB, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpavgb ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PAVGW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpavgw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PSIGNB, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsignb ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PSIGNW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsignw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PSIGND, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsignd ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PMULHW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpmulhw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PMULHUW, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpmulhuw ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PMULHRSW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpmulhrsw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PMULUDQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpmuludq ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PMULDQ, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpmuldq ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PMADDWD, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpmaddwd ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PMADDUBSW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpmaddubsw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PSADBW, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsadbw ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PHADDW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vphaddw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PHADDD, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vphaddd ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PHADDSW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vphaddsw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PHSUBW, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vphsubw ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PHSUBD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vphsubd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PHSUBSW, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vphsubsw ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::VPSLLVD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsllvd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::VPSLLVQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsllvq ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::VPSRLVD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsrlvd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::VPSRLVQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsrlvq ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::VPSRAVD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsravd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PSHUFB, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpshufb ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PACKSSWB, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpacksswb ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PACKSSDW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpackssdw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PACKUSWB, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpackuswb ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PACKUSDW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpackusdw ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PUNPCKLBW, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpunpcklbw ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PUNPCKLWD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpunpcklwd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PUNPCKLDQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpunpckldq ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PUNPCKLQDQ, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpunpcklqdq ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PUNPCKHBW, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpunpckhbw ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PUNPCKHWD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpunpckhwd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PUNPCKHDQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpunpckhdq ymm1, ymm2, ymm3");
+    push(MInst::VexAlu256 { op: sse::PUNPCKHQDQ, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpunpckhqdq ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::VPERMD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpermd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::PSLLD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpslld ymm8, ymm9, xmm10");
+    push(MInst::VexAlu256 { op: sse::PSRLQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsrlq ymm1, ymm2, xmm3");
+    push(MInst::VexAlu256 { op: sse::PSRAW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsraw ymm8, ymm9, xmm10");
+    push(MInst::VexAluImm256 { op: sse::PALIGNR, rd: x(8), rn: x(9), rm: x(10), imm: 5 }, true, true, "vpalignr ymm8, ymm9, ymm10, 5");
+    push(MInst::VexAluImm256 { op: sse::PBLENDW, rd: x(1), rn: x(2), rm: x(3), imm: 0xAA }, true, true, "vpblendw ymm1, ymm2, ymm3, 0xAA");
+    push(MInst::VexAluImm256 { op: sse::VPBLENDD, rd: x(8), rn: x(9), rm: x(10), imm: 0x55 }, true, true, "vpblendd ymm8, ymm9, ymm10, 0x55");
+    push(MInst::VexAluImm256 { op: sse::VPERM2I128, rd: x(8), rn: x(9), rm: x(10), imm: 0x31 }, true, true, "vperm2i128 ymm8, ymm9, ymm10, 0x31");
+    push(MInst::VexAluImm256 { op: sse::MPSADBW, rd: x(1), rn: x(2), rm: x(3), imm: 0x15 }, true, true, "vmpsadbw ymm1, ymm2, ymm3, 0x15");
+    // VPCLMULQDQ (`VEX.256.66.0F3A.WIG 44 /r ib`): every qword selector, low and extended registers.
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(1), rn: x(2), rm: x(3), imm: 0x00 }, true, true, "vpclmulqdq ymm1, ymm2, ymm3, 0x00");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(8), rn: x(9), rm: x(10), imm: 0x01 }, true, true, "vpclmulqdq ymm8, ymm9, ymm10, 0x01");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(0), rn: x(14), rm: x(7), imm: 0x10 }, true, true, "vpclmulqdq ymm0, ymm14, ymm7, 0x10");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(13), rn: x(4), rm: x(12), imm: 0x11 }, true, true, "vpclmulqdq ymm13, ymm4, ymm12, 0x11");
+    push(MInst::VexAluImm256 { op: sse::VINSERTI128, rd: x(8), rn: x(9), rm: x(10), imm: 0 }, true, true, "vinserti128 ymm8, ymm9, xmm10, 0");
+    push(MInst::VexAluImm256 { op: sse::VINSERTI128, rd: x(8), rn: x(9), rm: x(10), imm: 1 }, true, true, "vinserti128 ymm8, ymm9, xmm10, 1");
     push(MInst::VexUn256 { op: sse::SQRTPS, rd: x(8), rn: x(9) }, false, true, "vsqrtps ymm8, ymm9");
     push(MInst::VexUn256 { op: sse::SQRTPD, rd: x(0), rn: x(1) }, false, true, "vsqrtpd ymm0, ymm1");
+    push(MInst::VexUn256 { op: sse::PABSB, rd: x(8), rn: x(9) }, true, true, "vpabsb ymm8, ymm9");
+    push(MInst::VexUn256 { op: sse::PABSW, rd: x(1), rn: x(2) }, true, true, "vpabsw ymm1, ymm2");
+    push(MInst::VexUn256 { op: sse::PABSD, rd: x(8), rn: x(9) }, true, true, "vpabsd ymm8, ymm9");
+    push(MInst::VexUn256 { op: sse::VPBROADCASTB, rd: x(8), rn: x(9) }, true, true, "vpbroadcastb ymm8, xmm9");
+    push(MInst::VexUn256 { op: sse::VPBROADCASTW, rd: x(1), rn: x(2) }, true, true, "vpbroadcastw ymm1, xmm2");
+    push(MInst::VexUn256 { op: sse::VPBROADCASTD, rd: x(8), rn: x(9) }, true, true, "vpbroadcastd ymm8, xmm9");
+    push(MInst::VexUn256 { op: sse::VPBROADCASTQ, rd: x(1), rn: x(2) }, true, true, "vpbroadcastq ymm1, xmm2");
+    push(MInst::VexUn256 { op: sse::PMOVSXBW, rd: x(8), rn: x(9) }, true, true, "vpmovsxbw ymm8, xmm9");
+    push(MInst::VexUn256 { op: sse::PMOVSXBD, rd: x(1), rn: x(2) }, true, true, "vpmovsxbd ymm1, xmm2");
+    push(MInst::VexUn256 { op: sse::PMOVSXBQ, rd: x(8), rn: x(9) }, true, true, "vpmovsxbq ymm8, xmm9");
+    push(MInst::VexUn256 { op: sse::PMOVSXWD, rd: x(1), rn: x(2) }, true, true, "vpmovsxwd ymm1, xmm2");
+    push(MInst::VexUn256 { op: sse::PMOVSXWQ, rd: x(8), rn: x(9) }, true, true, "vpmovsxwq ymm8, xmm9");
+    push(MInst::VexUn256 { op: sse::PMOVSXDQ, rd: x(1), rn: x(2) }, true, true, "vpmovsxdq ymm1, xmm2");
+    push(MInst::VexUn256 { op: sse::PMOVZXBW, rd: x(8), rn: x(9) }, true, true, "vpmovzxbw ymm8, xmm9");
+    push(MInst::VexUn256 { op: sse::PMOVZXBD, rd: x(1), rn: x(2) }, true, true, "vpmovzxbd ymm1, xmm2");
+    push(MInst::VexUn256 { op: sse::PMOVZXBQ, rd: x(8), rn: x(9) }, true, true, "vpmovzxbq ymm8, xmm9");
+    push(MInst::VexUn256 { op: sse::PMOVZXWD, rd: x(1), rn: x(2) }, true, true, "vpmovzxwd ymm1, xmm2");
+    push(MInst::VexUn256 { op: sse::PMOVZXWQ, rd: x(8), rn: x(9) }, true, true, "vpmovzxwq ymm8, xmm9");
+    push(MInst::VexUn256 { op: sse::PMOVZXDQ, rd: x(1), rn: x(2) }, true, true, "vpmovzxdq ymm1, xmm2");
+    push(MInst::VexUnImm256 { op: sse::PSHUFD, rd: x(8), rn: x(9), imm: 0xB1 }, true, true, "vpshufd ymm8, ymm9, 0xB1");
+    push(MInst::VexUnImm256 { op: sse::PSHUFHW, rd: x(1), rn: x(2), imm: 0x4E }, true, true, "vpshufhw ymm1, ymm2, 0x4E");
+    push(MInst::VexUnImm256 { op: sse::PSHUFLW, rd: x(8), rn: x(9), imm: 0x1B }, true, true, "vpshuflw ymm8, ymm9, 0x1B");
+    push(MInst::VexUnImm256 { op: sse::VPERMQ, rd: x(8), rn: x(9), imm: 0xD8 }, true, true, "vpermq ymm8, ymm9, 0xD8");
+    push(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 6, rd: x(8), rn: x(9), amt: 3 }, true, true, "vpsllw ymm8, ymm9, 3");
+    push(MInst::VexShiftImm256 { op: sse::PSHIFTD, ext: 2, rd: x(1), rn: x(2), amt: 7 }, true, true, "vpsrld ymm1, ymm2, 7");
+    push(MInst::VexShiftImm256 { op: sse::PSHIFTD, ext: 4, rd: x(8), rn: x(9), amt: 5 }, true, true, "vpsrad ymm8, ymm9, 5");
+    push(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 6, rd: x(1), rn: x(2), amt: 11 }, true, true, "vpsllq ymm1, ymm2, 11");
+    push(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, rd: x(8), rn: x(9), amt: 4 }, true, true, "vpslldq ymm8, ymm9, 4");
+    push(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 3, rd: x(1), rn: x(2), amt: 6 }, true, true, "vpsrldq ymm1, ymm2, 6");
+    push(MInst::VexBlendv256 { op: sse::VPBLENDVB, rd: x(8), rn: x(9), rm: x(10), mask: x(11) }, true, true, "vpblendvb ymm8, ymm9, ymm10, ymm11");
+    push(MInst::VexMovmsk256 { op: sse::PMOVMSKB, rd: r10, rn: x(8) }, true, true, "vpmovmskb r10d, ymm8");
+    push(MInst::VexMovmsk256 { op: sse::MOVMSKPS, rd: rax, rn: x(1) }, false, true, "vmovmskps eax, ymm1");
+    push(MInst::VexMovmsk256 { op: sse::MOVMSKPD, rd: r8, rn: x(9) }, false, true, "vmovmskpd r8d, ymm9");
+    push(MInst::VexPtest256 { cc: Cc::E, rd: rax, rn: x(8), rm: x(9) }, false, true, "vptest ymm8, ymm9; sete al; movzx eax, al");
+    push(MInst::VexPtest256 { cc: Cc::B, rd: r8, rn: x(1), rm: x(2) }, false, true, "vptest ymm1, ymm2; setb r8b; movzx r8d, r8b");
+    push(MInst::VexPtest256 { cc: Cc::A, rd: r10, rn: x(8), rm: x(9) }, false, true, "vptest ymm8, ymm9; seta r10b; movzx r10d, r10b");
+    push(MInst::VAlu { op: sse::VPSLLVD, comm: false, rd: x(8), rn: x(9), rm: x(10) }, true, false, "vpsllvd xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::VPSLLVQ, comm: false, rd: x(1), rn: x(2), rm: x(3) }, true, false, "vpsllvq xmm1, xmm2, xmm3");
+    push(MInst::VAlu { op: sse::VPSRLVD, comm: false, rd: x(8), rn: x(9), rm: x(10) }, true, false, "vpsrlvd xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::VPSRLVQ, comm: false, rd: x(1), rn: x(2), rm: x(3) }, true, false, "vpsrlvq xmm1, xmm2, xmm3");
+    push(MInst::VAlu { op: sse::VPSRAVD, comm: false, rd: x(8), rn: x(9), rm: x(10) }, true, false, "vpsravd xmm8, xmm9, xmm10");
 
     // VEX.128 re-encoded SSE ops (non-destructive 3-operand VEX.128, VMI shifts, scalar ops, etc.)
     push(MInst::VAlu { op: sse::ADDSS, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vaddss xmm8, xmm9, xmm10");
@@ -2767,4 +2862,245 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::Sha256Rnds2 { rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha256rnds2 xmm8, xmm9, xmm0");
 
     check_bytes("avx-ymm-vex128", &cases);
+}
+
+#[test]
+fn avx_float_and_fma3_encodings_match_clang() {
+    let ams = amodes();
+    let xm = |k: usize| x((k % 15) as u8);
+    let yn = |r: Reg| format!("ymm{}", hwn(r));
+    let xn = |r: Reg| format!("xmm{}", hwn(r));
+
+    let mut cases: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut push = |mi: MInst, avx2: bool, ymm: bool, asm: &str| {
+        let got = encode_inst_avx(&mi, false, avx2, ymm).unwrap();
+        cases.push((got, asm.to_string()));
+    };
+
+    // --------------------------------------------------------- FMA3 (132 / 213 / 231 / distinct-dst)
+    let fma_ops = [
+        (FmaOp::Fmadd, "vfmadd"),
+        (FmaOp::Fmsub, "vfmsub"),
+        (FmaOp::Fnmadd, "vfnmadd"),
+        (FmaOp::Fnmsub, "vfnmsub"),
+        (FmaOp::Fmaddsub, "vfmaddsub"),
+        (FmaOp::Fmsubadd, "vfmsubadd"),
+    ];
+    let fma_kinds = [
+        (FmaKind::Ss, "ss", false, true),
+        (FmaKind::Sd, "sd", false, true),
+        (FmaKind::Ps128, "ps", false, false),
+        (FmaKind::Pd128, "pd", false, false),
+        (FmaKind::Ps256, "ps", true, false),
+        (FmaKind::Pd256, "pd", true, false),
+    ];
+    for (op, op_name) in fma_ops {
+        for (kind, suf, wide, scalar) in fma_kinds {
+            if scalar && matches!(op, FmaOp::Fmaddsub | FmaOp::Fmsubadd) {
+                continue;
+            }
+            let rname = |r: Reg| if wide { yn(r) } else { xn(r) };
+            for (d, a, b, c) in [
+                // d == c -> 231 (low and high regs)
+                (x(0), x(1), x(2), x(0)),
+                (x(8), x(9), x(10), x(8)),
+                // d == b -> 213
+                (x(1), x(2), x(1), x(3)),
+                (x(11), x(12), x(11), x(13)),
+                // d == a -> 132
+                (x(4), x(4), x(5), x(6)),
+                (x(14), x(14), x(8), x(9)),
+                // d distinct from a, b, c -> vmovaps d, c; 231 d, a, b
+                (x(0), x(1), x(2), x(3)),
+                (x(8), x(9), x(10), x(11)),
+            ] {
+                let asm = if d == c {
+                    format!("{op_name}231{suf} {}, {}, {}", rname(d), rname(a), rname(b))
+                } else if d == b {
+                    format!("{op_name}213{suf} {}, {}, {}", rname(d), rname(a), rname(c))
+                } else if d == a {
+                    format!("{op_name}132{suf} {}, {}, {}", rname(d), rname(c), rname(b))
+                } else {
+                    format!(
+                        "vmovaps {}, {}; {op_name}231{suf} {}, {}, {}",
+                        rname(d),
+                        rname(c),
+                        rname(d),
+                        rname(a),
+                        rname(b)
+                    )
+                };
+                push(MInst::Fma { op, kind, rd: d, ra: a, rb: b, rc: c }, false, wide, &asm);
+            }
+        }
+    }
+
+    // --------------------------------------------------------- AVX 256-bit float binary & unary
+    for (op, mnem) in [
+        (sse::ADDPS, "vaddps"),
+        (sse::ADDPD, "vaddpd"),
+        (sse::SUBPS, "vsubps"),
+        (sse::SUBPD, "vsubpd"),
+        (sse::MULPS, "vmulps"),
+        (sse::MULPD, "vmulpd"),
+        (sse::DIVPS, "vdivps"),
+        (sse::DIVPD, "vdivpd"),
+        (sse::MINPS, "vminps"),
+        (sse::MINPD, "vminpd"),
+        (sse::MAXPS, "vmaxps"),
+        (sse::MAXPD, "vmaxpd"),
+        (sse::HADDPS, "vhaddps"),
+        (sse::HADDPD, "vhaddpd"),
+        (sse::HSUBPS, "vhsubps"),
+        (sse::HSUBPD, "vhsubpd"),
+        (sse::ADDSUBPS, "vaddsubps"),
+        (sse::ADDSUBPD, "vaddsubpd"),
+        (sse::UNPCKLPS, "vunpcklps"),
+        (sse::UNPCKHPS, "vunpckhps"),
+        (sse::UNPCKLPD, "vunpcklpd"),
+        (sse::UNPCKHPD, "vunpckhpd"),
+        (sse::PERMILPS_VAR, "vpermilps"),
+        (sse::PERMILPD_VAR, "vpermilpd"),
+    ] {
+        push(MInst::VexAlu256 { op, rd: x(0), rn: x(1), rm: x(2) }, false, true, &format!("{mnem} ymm0, ymm1, ymm2"));
+        push(MInst::VexAlu256 { op, rd: x(8), rn: x(9), rm: x(10) }, false, true, &format!("{mnem} ymm8, ymm9, ymm10"));
+    }
+
+    for (op, mnem) in [
+        (sse::SQRTPS, "vsqrtps"),
+        (sse::SQRTPD, "vsqrtpd"),
+        (sse::RCPPS, "vrcpps"),
+        (sse::RSQRTPS, "vrsqrtps"),
+        (sse::MOVSLDUP, "vmovsldup"),
+        (sse::MOVSHDUP, "vmovshdup"),
+        (sse::MOVDDUP, "vmovddup"),
+        (sse::CVTDQ2PS, "vcvtdq2ps"),
+        (sse::CVTPS2DQ, "vcvtps2dq"),
+        (sse::CVTTPS2DQ, "vcvttps2dq"),
+    ] {
+        push(MInst::VexUn256 { op, rd: x(0), rn: x(1) }, false, true, &format!("{mnem} ymm0, ymm1"));
+        push(MInst::VexUn256 { op, rd: x(12), rn: x(13) }, false, true, &format!("{mnem} ymm12, ymm13"));
+    }
+
+    // Width-changing float conversions (128 <-> 256)
+    for (op, mnem, dst_y, src_y) in [
+        (sse::CVTDQ2PD, "vcvtdq2pd", true, false),
+        (sse::CVTPS2PD, "vcvtps2pd", true, false),
+        (sse::CVTPD2DQ, "vcvtpd2dq", false, true),
+        (sse::CVTTPD2DQ, "vcvttpd2dq", false, true),
+        (sse::CVTPD2PS, "vcvtpd2ps", false, true),
+    ] {
+        let d0 = if dst_y { "ymm0" } else { "xmm0" };
+        let s1 = if src_y { "ymm1" } else { "xmm1" };
+        let d8 = if dst_y { "ymm8" } else { "xmm8" };
+        let s10 = if src_y { "ymm10" } else { "xmm10" };
+        push(MInst::VexUn256 { op, rd: x(0), rn: x(1) }, false, true, &format!("{mnem} {d0}, {s1}"));
+        push(MInst::VexUn256 { op, rd: x(8), rn: x(10) }, false, true, &format!("{mnem} {d8}, {s10}"));
+    }
+
+    // AVX2 register-source broadcasts
+    push(MInst::VexUn256 { op: sse::BROADCASTSS, rd: x(0), rn: x(1) }, true, true, "vbroadcastss ymm0, xmm1");
+    push(MInst::VexUn256 { op: sse::BROADCASTSS, rd: x(8), rn: x(11) }, true, true, "vbroadcastss ymm8, xmm11");
+    push(MInst::VexUn256 { op: sse::BROADCASTSD, rd: x(0), rn: x(1) }, true, true, "vbroadcastsd ymm0, xmm1");
+    push(MInst::VexUn256 { op: sse::BROADCASTSD, rd: x(9), rn: x(12) }, true, true, "vbroadcastsd ymm9, xmm12");
+
+    // vcmpps / vcmppd across ALL 32 AVX predicate immediates (0..31)
+    for imm in 0..32u8 {
+        let (rd, rn, rm) = (x(imm % 15), x(8 + (imm % 7)), x(imm % 8));
+        push(
+            MInst::VexAluImm256 { op: sse::CMPPS, rd, rn, rm, imm },
+            false,
+            true,
+            &format!("vcmpps {}, {}, {}, {imm}", yn(rd), yn(rn), yn(rm)),
+        );
+        push(
+            MInst::VexAluImm256 { op: sse::CMPPD, rd, rn, rm, imm },
+            false,
+            true,
+            &format!("vcmppd {}, {}, {}, {imm}", yn(rd), yn(rn), yn(rm)),
+        );
+    }
+    // 3-byte VEX vcmpps/vcmppd with high rm (>= 8)
+    push(MInst::VexAluImm256 { op: sse::CMPPS, rd: x(8), rn: x(9), rm: x(10), imm: 1 }, false, true, "vcmpps ymm8, ymm9, ymm10, 1");
+    push(MInst::VexAluImm256 { op: sse::CMPPD, rd: x(11), rn: x(12), rm: x(13), imm: 29 }, false, true, "vcmppd ymm11, ymm12, ymm13, 29");
+    // 128-bit vcmp* with predicates >= 8
+    push(MInst::VAluImm { op: sse::CMPPS, rd: x(8), rn: x(9), rm: x(10), imm: 17 }, false, false, "vcmpps xmm8, xmm9, xmm10, 17");
+    push(MInst::VAluImm { op: sse::CMPPD, rd: x(8), rn: x(9), rm: x(10), imm: 29 }, false, false, "vcmppd xmm8, xmm9, xmm10, 29");
+    push(MInst::VAluImm { op: sse::CMPSS, rd: x(8), rn: x(9), rm: x(10), imm: 24 }, false, false, "vcmpss xmm8, xmm9, xmm10, 24");
+    push(MInst::VAluImm { op: sse::CMPSD, rd: x(8), rn: x(9), rm: x(10), imm: 31 }, false, false, "vcmpsd xmm8, xmm9, xmm10, 31");
+
+    // VexAluImm256: vdpps, vblendps, vblendpd, vshufps, vshufpd, vperm2f128
+    for (op, mnem, imm) in [
+        (sse::DPPS, "vdpps", 0xF1),
+        (sse::BLENDPS, "vblendps", 0x55),
+        (sse::BLENDPD, "vblendpd", 0x0A),
+        (sse::SHUFPS, "vshufps", 0xE4),
+        (sse::SHUFPD, "vshufpd", 0x05),
+        (sse::PERM2F128, "vperm2f128", 0x21),
+    ] {
+        push(MInst::VexAluImm256 { op, rd: x(0), rn: x(1), rm: x(2), imm }, false, true, &format!("{mnem} ymm0, ymm1, ymm2, {imm}"));
+        push(MInst::VexAluImm256 { op, rd: x(8), rn: x(9), rm: x(10), imm }, false, true, &format!("{mnem} ymm8, ymm9, ymm10, {imm}"));
+    }
+
+    // VexUnImm256 & 128-bit permilps/pd: vroundps, vroundpd, vpermilps, vpermilpd
+    for (op, mnem, imm) in [
+        (sse::ROUNDPS, "vroundps", 9),
+        (sse::ROUNDPD, "vroundpd", 10),
+        (sse::PERMILPS_IMM, "vpermilps", 0x1B),
+        (sse::PERMILPD_IMM, "vpermilpd", 0x05),
+    ] {
+        push(MInst::VexUnImm256 { op, rd: x(0), rn: x(1), imm }, false, true, &format!("{mnem} ymm0, ymm1, {imm}"));
+        push(MInst::VexUnImm256 { op, rd: x(10), rn: x(11), imm }, false, true, &format!("{mnem} ymm10, ymm11, {imm}"));
+    }
+    push(MInst::VUnImm { op: sse::PERMILPS_IMM, rd: x(8), rn: x(9), imm: 0x39 }, false, false, "vpermilps xmm8, xmm9, 0x39");
+    push(MInst::VUnImm { op: sse::PERMILPD_IMM, rd: x(8), rn: x(9), imm: 0x01 }, false, false, "vpermilpd xmm8, xmm9, 1");
+    push(MInst::VAlu { op: sse::PERMILPS_VAR, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpermilps xmm8, xmm9, xmm10");
+    push(MInst::VAlu { op: sse::PERMILPD_VAR, comm: false, rd: x(8), rn: x(9), rm: x(10) }, false, false, "vpermilpd xmm8, xmm9, xmm10");
+
+    // VexBlendv (is4, 128-bit and 256-bit)
+    push(MInst::VexBlendv { op: sse::BLENDVPS, wide: false, rd: x(0), rn: x(1), rm: x(2), mask: x(3) }, false, false, "vblendvps xmm0, xmm1, xmm2, xmm3");
+    push(MInst::VexBlendv { op: sse::BLENDVPS, wide: false, rd: x(8), rn: x(9), rm: x(10), mask: x(11) }, false, false, "vblendvps xmm8, xmm9, xmm10, xmm11");
+    push(MInst::VexBlendv { op: sse::BLENDVPD, wide: false, rd: x(8), rn: x(9), rm: x(10), mask: x(14) }, false, false, "vblendvpd xmm8, xmm9, xmm10, xmm14");
+    push(MInst::VexBlendv { op: sse::BLENDVPS, wide: true, rd: x(0), rn: x(1), rm: x(2), mask: x(3) }, false, true, "vblendvps ymm0, ymm1, ymm2, ymm3");
+    push(MInst::VexBlendv { op: sse::BLENDVPS, wide: true, rd: x(8), rn: x(9), rm: x(10), mask: x(11) }, false, true, "vblendvps ymm8, ymm9, ymm10, ymm11");
+    push(MInst::VexBlendv { op: sse::BLENDVPD, wide: true, rd: x(12), rn: x(13), rm: x(14), mask: x(8) }, false, true, "vblendvpd ymm12, ymm13, ymm14, ymm8");
+
+    // VTest (128-bit and 256-bit)
+    push(MInst::VTest { op: sse::VTESTPS, wide: false, rn: x(0), rm: x(1) }, false, false, "vtestps xmm0, xmm1");
+    push(MInst::VTest { op: sse::VTESTPS, wide: false, rn: x(8), rm: x(9) }, false, false, "vtestps xmm8, xmm9");
+    push(MInst::VTest { op: sse::VTESTPD, wide: false, rn: x(10), rm: x(11) }, false, false, "vtestpd xmm10, xmm11");
+    push(MInst::VTest { op: sse::VTESTPS, wide: true, rn: x(0), rm: x(1) }, false, true, "vtestps ymm0, ymm1");
+    push(MInst::VTest { op: sse::VTESTPS, wide: true, rn: x(8), rm: x(9) }, false, true, "vtestps ymm8, ymm9");
+    push(MInst::VTest { op: sse::VTESTPD, wide: true, rn: x(12), rm: x(13) }, false, true, "vtestpd ymm12, ymm13");
+
+    // VexMovmsk256
+    push(MInst::VexMovmsk256 { op: sse::MOVMSKPS, rd: g(0), rn: x(0) }, false, true, "vmovmskps eax, ymm0");
+    push(MInst::VexMovmsk256 { op: sse::MOVMSKPS, rd: g(8), rn: x(11) }, false, true, "vmovmskps r8d, ymm11");
+    push(MInst::VexMovmsk256 { op: sse::MOVMSKPD, rd: g(1), rn: x(2) }, false, true, "vmovmskpd ecx, ymm2");
+    push(MInst::VexMovmsk256 { op: sse::MOVMSKPD, rd: g(12), rn: x(14) }, false, true, "vmovmskpd r12d, ymm14");
+
+    // VexBroadcastMem (AVX1 memory broadcasts across SIB / r12 / r13 / rsp / rbp / disp8 / disp32)
+    for (k, &(mem, text)) in ams.iter().enumerate() {
+        let r = xm(k);
+        push(MInst::VexBroadcastMem { op: sse::BROADCASTSS, wide: false, rd: r, mem }, false, false, &format!("vbroadcastss {}, dword ptr {text}", xn(r)));
+        push(MInst::VexBroadcastMem { op: sse::BROADCASTSS, wide: true, rd: r, mem }, false, true, &format!("vbroadcastss {}, dword ptr {text}", yn(r)));
+        push(MInst::VexBroadcastMem { op: sse::BROADCASTSD, wide: true, rd: r, mem }, false, true, &format!("vbroadcastsd {}, qword ptr {text}", yn(r)));
+        push(MInst::VexBroadcastMem { op: sse::BROADCASTF128, wide: true, rd: r, mem }, false, true, &format!("vbroadcastf128 {}, xmmword ptr {text}", yn(r)));
+    }
+
+    // VexMaskLoad & VexMaskStore (128-bit & 256-bit, ps & pd, across all addressing modes)
+    for (k, &(mem, text)) in ams.iter().enumerate() {
+        let r = xm(k);
+        let m = xm(k + 5);
+        push(MInst::VexMaskLoad { pd: false, wide: false, rd: r, mask: m, mem }, false, false, &format!("vmaskmovps {}, {}, xmmword ptr {text}", xn(r), xn(m)));
+        push(MInst::VexMaskLoad { pd: true, wide: false, rd: r, mask: m, mem }, false, false, &format!("vmaskmovpd {}, {}, xmmword ptr {text}", xn(r), xn(m)));
+        push(MInst::VexMaskLoad { pd: false, wide: true, rd: r, mask: m, mem }, false, true, &format!("vmaskmovps {}, {}, ymmword ptr {text}", yn(r), yn(m)));
+        push(MInst::VexMaskLoad { pd: true, wide: true, rd: r, mask: m, mem }, false, true, &format!("vmaskmovpd {}, {}, ymmword ptr {text}", yn(r), yn(m)));
+        push(MInst::VexMaskStore { pd: false, wide: false, rs: r, mask: m, mem }, false, false, &format!("vmaskmovps xmmword ptr {text}, {}, {}", xn(m), xn(r)));
+        push(MInst::VexMaskStore { pd: true, wide: false, rs: r, mask: m, mem }, false, false, &format!("vmaskmovpd xmmword ptr {text}, {}, {}", xn(m), xn(r)));
+        push(MInst::VexMaskStore { pd: false, wide: true, rs: r, mask: m, mem }, false, true, &format!("vmaskmovps ymmword ptr {text}, {}, {}", yn(m), yn(r)));
+        push(MInst::VexMaskStore { pd: true, wide: true, rs: r, mask: m, mem }, false, true, &format!("vmaskmovpd ymmword ptr {text}, {}, {}", yn(m), yn(r)));
+    }
+
+    check_bytes("avx-float-fma3", &cases);
 }

@@ -67,9 +67,10 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if escaped.count() == f.slots.len() {
         return false;
     }
+    let defer_wide = crate::util::defer_wide_slots();
     let slot_of = |f: &Function, v: Value| {
         let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
-        (s.is_valid() && !escaped.contains(s.index())).then_some(s)
+        (s.is_valid() && !escaped.contains(s.index()) && !(defer_wide && f.slots[s.index()].size >= 32)).then_some(s)
     };
     // Verify at least one candidate block actually loads from a non-escaped slot
     // before building incoming edges and terminator-to-block mapping.

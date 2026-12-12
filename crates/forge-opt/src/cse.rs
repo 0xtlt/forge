@@ -577,7 +577,18 @@ impl State<'_> {
         let facts = if self.const_rel_bloom & bit != 0 { self.const_rel.get(&x) } else { None };
         let truth = if self.fact_conditions & bit != 0 { self.fact(x, cur) } else { None };
         let tight = self.tight_umax(f, x);
-        if facts.is_none() && truth.is_none() && tight.is_none() {
+        // `y + c` or `c + y`, with facts on `y`.
+        let turned = match f.value_inst_data(x) {
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) => {
+                iconst_of(f, b).map(|(_, c)| (a, c)).or_else(|| iconst_of(f, a).map(|(_, c)| (b, c))).and_then(|(y, c)| {
+                    let y = f.resolve(y);
+                    let facts = if self.const_rel_bloom & condition_bit(y) != 0 { self.const_rel.get(&y) } else { None };
+                    Some((facts?, c))
+                })
+            }
+            _ => None,
+        };
+        if facts.is_none() && truth.is_none() && tight.is_none() && turned.is_none() {
             return None;
         }
         let yes = comparison_range(cc, k, max);
@@ -601,12 +612,27 @@ impl State<'_> {
         {
             return Some(result);
         }
-        for &(known, bound, blk) in facts? {
+        for &(known, bound, blk) in facts.into_iter().flatten() {
             if self.dominates(blk, cur)
                 && let Some(range) = comparison_range(known, bound, max)
                 && let Some(result) = decide(range)
             {
                 return Some(result);
+            }
+        }
+        // The bit patterns a fact leaves to `y` are one circular range, and
+        // adding `c` turns the circle by `c`: `y + c` is in the range that
+        // starts and ends `c` further, whether or not the sum wraps. Below
+        // `len >= 256`, `len - 16` is in `[240, MAX - 16]`, so the bounds
+        // check `len - 16 < 16` of a second `&data[16..]` is false.
+        if let Some((facts, c)) = turned {
+            for &(known, bound, blk) in facts {
+                if self.dominates(blk, cur)
+                    && let Some((lo, hi)) = comparison_range(known, bound, max)
+                    && let Some(result) = decide((lo.wrapping_add(c) & max, hi.wrapping_add(c) & max))
+                {
+                    return Some(result);
+                }
             }
         }
         None
@@ -1831,6 +1857,12 @@ struct PredMem {
     calls: SmallVec<[Inst; 2]>,
 }
 
+#[inline]
+fn is_deferred_wide_slot(f: &Function, base: Base) -> bool {
+    crate::util::defer_wide_slots()
+        && matches!(base, Base::Slot(s) if f.slots[s.index()].size >= 32)
+}
+
 impl PredMem {
     fn scan(f: &Function, cx: &PassCtx, alias: &AliasInfo, block: Block, below_dom: bool) -> PredMem {
         let mut pm = PredMem { block, clean: false, below_dom, opaque: false, facts: SmallVec::new(), writes: SmallVec::new(), calls: SmallVec::new() };
@@ -1844,7 +1876,7 @@ impl PredMem {
                 InstData::Load { ty, flags, addr, offset } => {
                     let (base, off) = decompose(f, addr, offset as i64);
                     let l = Loc { base, off, size: ty.bytes() as u64 };
-                    if base != Base::Unknown && !flags.contains(MemFlags::VOLATILE) && !pm.facts.iter().any(|m| m.loc == l) && pm.facts.len() < 8 {
+                    if base != Base::Unknown && !is_deferred_wide_slot(f, base) && !flags.contains(MemFlags::VOLATILE) && !pm.facts.iter().any(|m| m.loc == l) && pm.facts.len() < 8 {
                         pm.facts.push(MemFact { loc: l, val: f.first_result(i), readonly: false });
                     }
                 }
@@ -1857,7 +1889,7 @@ impl PredMem {
                     } else {
                         pm.writes.push((l, i));
                     }
-                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && pm.facts.len() < 8 {
+                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && !is_deferred_wide_slot(f, base) && pm.facts.len() < 8 {
                         pm.facts.push(MemFact { loc: l, val: f.resolve(value), readonly: false });
                     }
                 }
@@ -2004,6 +2036,7 @@ fn merge_loads(
                     let l = Loc { base, off, size: ty.bytes() as u64 };
                     if !flags.contains(MemFlags::VOLATILE)
                         && matches!(base, Base::Val(_) | Base::Slot(_))
+                        && !is_deferred_wide_slot(f, base)
                         && i32::try_from(off).is_ok()
                         && !stores.iter().any(|&(s, si)| may_alias_at(alias, b, si, &s, &l))
                         && !w.iter().any(|x| x.0 == l)
@@ -2566,7 +2599,7 @@ fn join_loads(
                 // The address exists on entry (any definition inside `b` must precede `i`).
                 let on_entry = match l.base {
                     Base::Val(v) => !f.value_inst(v).is_some_and(|d| block_insts[..idx].contains(&d)),
-                    Base::Slot(_) => true,
+                    Base::Slot(s) => !(crate::util::defer_wide_slots() && f.slots[s.index()].size >= 32),
                     _ => false,
                 };
                 if on_entry
@@ -3281,7 +3314,7 @@ fn process_block(
             InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
                 let (base, off) = decompose(f, addr, offset as i64);
                 let l = Loc { base, off, size: ty.bytes() as u64 };
-                if base == Base::Unknown {
+                if base == Base::Unknown || is_deferred_wide_slot(f, base) {
                     if dirty_out {
                         out.push(inst);
                     }
@@ -3361,7 +3394,7 @@ fn process_block(
                     if !mem.is_empty() {
                         mem.retain(|m| !may_alias_at(alias, b, inst, &m.loc, &l));
                     }
-                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown {
+                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && !is_deferred_wide_slot(f, base) {
                         push_fact(mem, MemFact { loc: l, val: value, readonly: false });
                     }
                 }
@@ -4273,6 +4306,28 @@ block3(v9: i8, v10: i8):
         for k in [0, 1 << 127, u128::MAX] {
             assert!(!ranges_overlap(comparison_range(IntCC::Eq, k, u128::MAX).unwrap(),
                 comparison_range(IntCC::Ne, k, u128::MAX).unwrap(), u128::MAX));
+        }
+    }
+
+    /// A range turned by a constant is the range of the sum: what
+    /// `query_constant` concludes about `y + c` from a fact on `y`.
+    #[test]
+    fn a_comparison_range_turned_by_a_constant_is_the_range_of_the_sum() {
+        let bounds = [0, 1, 15, 16, 127, 128, 129, 240, 254, 255];
+        for &known in IntCC::ALL {
+            for a in bounds {
+                let Some((lo, hi)) = comparison_range(known, a, 255) else { continue };
+                for c in 0..=255u128 {
+                    let turned = (lo.wrapping_add(c) & 255, hi.wrapping_add(c) & 255);
+                    for &query in IntCC::ALL {
+                        for b in bounds {
+                            let Some(range) = comparison_range(query, b, 255) else { continue };
+                            let actual = (0..=255).any(|y| crate::fold::icmp(known, Type::I8, y, a) && crate::fold::icmp(query, Type::I8, (y + c) & 255, b));
+                            assert_eq!(ranges_overlap(turned, range, 255), actual, "{known:?} {a}, + {c}, {query:?} {b}");
+                        }
+                    }
+                }
+            }
         }
     }
 
