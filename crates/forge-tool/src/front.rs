@@ -2534,8 +2534,9 @@ const THREADS_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `Some(true)` if `rustc` compiles an empty library with `-Zthreads=2`
 /// (and `RUSTC_BOOTSTRAP=1`) without a word on stderr, `Some(false)` if it
-/// fails or says anything, `None` if it could not be run or is not done
-/// within `timeout`.
+/// rejects or warns about `-Zthreads` / `-Z` on stable, `None` if it could
+/// not be run, was killed by a signal, timed out, or failed/warned for an
+/// unrelated reason (so transient failures never poison the cache).
 fn probe_parallel_frontend(rustc: &Path, timeout: Duration) -> Option<bool> {
     let out = crate::private_tmp::PrivateDir::new("threads-probe").ok()?;
     let child = Command::new(rustc)
@@ -2543,6 +2544,10 @@ fn probe_parallel_frontend(rustc: &Path, timeout: Duration) -> Option<bool> {
         .arg(out.path())
         .arg("-")
         .env("RUSTC_BOOTSTRAP", "1")
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("RUSTC_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -2569,8 +2574,17 @@ fn probe_parallel_frontend(rustc: &Path, timeout: Duration) -> Option<bool> {
             Err(_) => return None,
         }
     };
+    status.code()?;
     let said = said.join().unwrap_or_default();
-    Some(status.success() && said.iter().all(u8::is_ascii_whitespace))
+    if status.success() && said.iter().all(u8::is_ascii_whitespace) {
+        return Some(true);
+    }
+    let text = String::from_utf8_lossy(&said);
+    if text.contains("threads") || text.contains("only accepted on the nightly compiler") || text.contains("unknown unstable option") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// The line that says a crate is compiled with LLVM because the Forge
@@ -7348,15 +7362,19 @@ mod tests {
         // What the probe runs: an empty library, `-Zthreads=2`, `RUSTC_BOOTSTRAP=1`.
         let quiet = rustc(
             "quiet",
-            r#"[ "$RUSTC_BOOTSTRAP" = 1 ] && [ "$1" = -Zthreads=2 ] && [ "$(cat)" = "" ] || { echo "unexpected: $RUSTC_BOOTSTRAP $*" >&2; exit 1; }"#,
+            r#"[ "$RUSTC_BOOTSTRAP" = 1 ] && [ "$1" = -Zthreads=2 ] && [ "$(cat)" = "" ] && [ -z "${MAKEFLAGS:-}${MFLAGS:-}${CARGO_MAKEFLAGS:-}${RUSTC_LOG:-}" ] || { echo "unexpected: $RUSTC_BOOTSTRAP $*" >&2; exit 1; }"#,
         );
         let refuses = rustc("refuses", "echo 'error: the option `Z` is only accepted on the nightly compiler' >&2; exit 1");
         let warns = rustc("warns", "echo 'warning: -Zthreads has no effect: this rustc has no parallel frontend' >&2");
+        let transient = rustc("transient", "echo 'warning: failed to connect to jobserver: bad file descriptor' >&2");
+        let killed = rustc("killed", "kill -9 $$");
         let hangs = rustc("hangs", "exec sleep 30");
         let second = Duration::from_secs(10);
         assert_eq!(probe_parallel_frontend(&quiet, second), Some(true));
         assert_eq!(probe_parallel_frontend(&refuses, second), Some(false));
         assert_eq!(probe_parallel_frontend(&warns, second), Some(false));
+        assert_eq!(probe_parallel_frontend(&transient, second), None);
+        assert_eq!(probe_parallel_frontend(&killed, second), None);
         assert_eq!(probe_parallel_frontend(&dir.join("missing"), second), None);
         let started = Instant::now();
         assert_eq!(probe_parallel_frontend(&hangs, Duration::from_millis(200)), None);

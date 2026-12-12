@@ -246,3 +246,22 @@ fn forge_threads_sets_every_forge_unit_on_stable() {
         assert!(line.contains(" threads=none "), "{calls}");
     }
 }
+
+#[test]
+fn makeflags_jobserver_does_not_poison_the_stable_probe() {
+    let Some(stable) = stable() else { return };
+    let sb = Sandbox::new("makeflags", stable);
+    let out = sb.forge(
+        &["build"],
+        &[("MAKEFLAGS", " -j4 --jobserver-auth=99,100"), ("MFLAGS", "-j4"), ("CARGO_MAKEFLAGS", "--jobserver-auth=99,100")],
+    );
+    sb.built(&out);
+    let home = sb.dir.join("home/cache");
+    let kept: Vec<String> = fs::read_dir(&home)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("rustc-threads-"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(fs::read_to_string(home.join(&kept[0])).unwrap(), "1");
+}
