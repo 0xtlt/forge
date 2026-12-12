@@ -4631,6 +4631,48 @@ block13:
         }
     }
 
+    /// A block reached inside an open loop header must not be cached for
+    /// another join: caching an open result would drop the loop-entry value
+    /// (`c`) and forward the side-arm value (`x`) across `block6`.
+    #[test]
+    fn join_load_cache_does_not_leak_open_loop_header_result() {
+        let body = r#"
+func @f(i64, i64, i64, i64) -> i64 local {
+block0(p: i64, q: i64, c: i64, x: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  store three, p+48
+  store c, p+16
+  is_zero = icmp eq c, zero
+  brif is_zero, block5, block1
+block1:
+  is_one = icmp eq c, one
+  brif is_one, block3, block2
+block2:
+  f0 = load.i64 p+48
+  fuel = isub f0, one
+  store fuel, p+48
+  more = icmp sgt fuel, zero
+  brif more, block1, block4
+block3:
+  jump block6
+block5:
+  store x, p+16
+  jump block4
+block4:
+  jump block6
+block6:
+  e = load.i64 p+16
+  return e
+}
+"#;
+        // `c` and `x` reach `block6` on different arms, so `e` stays a load
+        // (alongside the loop counter load in `block2`) and interpreter output
+        // matches before and after CSE across all `JOIN_CASES`.
+        assert_eq!(loads_after_cse(body, &JOIN_CASES), 2);
+    }
+
     #[test]
     fn join_load_after_a_loop_does_not_take_a_value_of_an_earlier_round() {
         // `old` is stored, then the header makes another `i`: at the exit
