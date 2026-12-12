@@ -6155,7 +6155,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
+                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | export DIR | import DIR | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
             );
             println!("       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)");
             println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
@@ -6181,6 +6181,37 @@ pub fn store_cmd(args: &[String]) -> i32 {
     let root = resolved.path;
     let open = || Store::open(&root).map_err(|e| eprintln!("forge: cannot open the store at {}: {e}", root.display()));
     match args.first().map(String::as_str) {
+        Some("export") => {
+            let [_, dir] = args else {
+                eprintln!("usage: forge store export DIR");
+                return 2;
+            };
+            let Ok(store) = open() else { return 1 };
+            match store.export(Path::new(dir)) {
+                Ok(r) => println!("exported {} units and {} files ({}) to {dir}", r.units, r.blobs, human(r.bytes)),
+                Err(e) => {
+                    eprintln!("forge: cannot export the store to {dir}: {e}");
+                    return 1;
+                }
+            }
+        }
+        Some("import") => {
+            let [_, dir] = args else {
+                eprintln!("usage: forge store import DIR");
+                return 2;
+            };
+            let Ok(store) = open() else { return 1 };
+            match store.import(Path::new(dir)) {
+                Ok(r) => println!(
+                    "imported {} units and {} files ({}); {} units and {} files were already here",
+                    r.units, r.blobs, human(r.bytes), r.units_present, r.blobs_present
+                ),
+                Err(e) => {
+                    eprintln!("forge: cannot import {dir} into the store: {e}");
+                    return 1;
+                }
+            }
+        }
         Some("path") => println!("{}", root.display()),
         Some("explain") => {
             let usage = format!("usage: forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
@@ -6434,7 +6465,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
 
         }
         Some(other) => {
-            eprintln!("forge store: unknown command `{other}` (status, gc, verify, explain, path, config, s3)");
+            eprintln!("forge store: unknown command `{other}` (status, gc, verify, explain, export, import, path, config, s3)");
             return 2;
         }
     }

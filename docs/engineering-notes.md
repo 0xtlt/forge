@@ -1202,7 +1202,12 @@ or truncated file is a miss, never an error. A final link's manifest
 carries a `final-link` line; a manifest without one, as forge 0.1.10 and
 earlier wrote them all, counts as a library. Those versions read a marked
 manifest as damaged: a miss, which their `gc` drops and their `store
-verify` quarantines.
+verify` quarantines. `forge store export DIR` writes
+every complete unit and the files it names to a bundle (a plain directory
+tree), and `forge store import DIR` merges one back, verifying every file
+against its BLAKE3 name: this is how units travel between machines, the
+transport a distributed build needs. Incremental sessions, whole-program
+objects and the C/C++ cache are not in a bundle.
 
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all
