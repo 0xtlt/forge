@@ -18,8 +18,9 @@
 //! * Under `InlinePolicy::Size`/`MinSize` (`-Copt-level=s`/`z`, at O2),
 //!   callees shared by more than `SIZE_FEW_SITES` call sites have a
 //!   threshold about the size of their call (`SIZE_THRESHOLD`,
-//!   `MIN_SIZE_THRESHOLD`), and a callee with one call site moves in up to
-//!   `SIZE_SINGLE_SITE_THRESHOLD` only.
+//!   `MIN_SIZE_THRESHOLD`), and on native targets a callee with one call site
+//!   moves in up to `SIZE_SINGLE_SITE_THRESHOLD` only (wasm32 keeps the O2
+//!   single-site budget).
 //! * At O3, a call site estimated to run in at most one call of its
 //!   function out of eight (`rare_blocks`) gets the O2 threshold.
 //! * At O3, large callers have tighter limits outside loops (`BIG_CALLER`).
@@ -2915,15 +2916,23 @@ const SIZE_THRESHOLD: usize = 20;
 /// threshold, 134,226 at 6 and 135,782 at 10 (4 sites at 10: 1,164,282 and
 /// 140,223).
 const MIN_SIZE_THRESHOLD: usize = 6;
-/// Under `-Copt-level=s` and `z`, a local callee with one call site moves
-/// into its caller up to this cost, instead of the 1,000 of O2 and O3.
-/// The body moves and the call goes, but a large body taken into an async
-/// state machine or a retry loop does not come out as small as it was:
-/// whatsapp-rust's demo (fat LTO, 15 crates at `s` or `z`) had 10,764,275
-/// bytes of `.text` with moves up to 1,000, 10,739,763 up to 400,
-/// 10,691,699 up to 250 and 10,567,987 up to 120, its `z` storage crate
+/// Under `-Copt-level=s` and `z` on native targets, a local callee with one
+/// call site moves into its caller up to this cost, instead of the 1,000 of
+/// O2 and O3.
+/// The body moves and the call goes, but on fixed-register ISAs a large body
+/// taken into an async state machine or a retry loop does not come out as
+/// small as it was: whatsapp-rust's demo (fat LTO, 15 crates at `s` or `z`)
+/// had 10,764,275 bytes of `.text` with moves up to 1,000, 10,739,763 up to
+/// 400, 10,691,699 up to 250 and 10,567,987 up to 120, its `z` storage crate
 /// and Diesel 671 kB, then 462 kB. 80 and 45 took 2 and 3 kB more `.text`
 /// out but grew the stripped binary by 6 and 30 kB.
+///
+/// On wasm32 (`ptr_32`), locals are virtual (no register spills, callee-save
+/// prologues, or stack-offset encoding cliffs), while leaving single-site
+/// local bodies out of line keeps extra shadow-stack `sret` frames and blocks
+/// cross-function dead-branch pruning (for example `JsonUnexpected::fmt`
+/// inlining `Unexpected::fmt` and dropping ~24 kB of `core::num::flt2dec` and
+/// float tables on `serde_json` Wasm LTO builds).
 const SIZE_SINGLE_SITE_THRESHOLD: usize = 120;
 
 /// The blocks of `f` that run in at most one call of `f` out of
@@ -3425,7 +3434,7 @@ fn should_inline(
     if single_site {
         threshold = threshold.max(match level {
             OptLevel::O1 => 250,
-            _ if caller_size > 0 => SIZE_SINGLE_SITE_THRESHOLD,
+            _ if caller_size > 0 && !wasm32 => SIZE_SINGLE_SITE_THRESHOLD,
             _ => 1000,
         });
     }
@@ -10164,6 +10173,72 @@ block0(v: i64):
         assert_eq!(run(InlinePolicy::Default), (false, false), "O2 moves both single-site callees");
         for policy in [InlinePolicy::Size, InlinePolicy::MinSize] {
             assert_eq!(run(policy), (true, false), "{policy:?} keeps only the callee above the single-site cap");
+        }
+    }
+
+    /// On wasm32 (`ptr32`), `-Copt-level=s` and `z` keep the O2 single-site
+    /// budget instead of `SIZE_SINGLE_SITE_THRESHOLD`: moving a single-site
+    /// local body into its caller has no register-spill cost on wasm and lets
+    /// outer tag checks prune dead branches (such as `JsonUnexpected::fmt`
+    /// inlining `Unexpected::fmt` and dropping `core::num::flt2dec`).
+    #[test]
+    fn wasm_size_levels_inline_single_site_for_dead_branch_pruning() {
+        let mut work = String::new();
+        let n = SIZE_SINGLE_SITE_THRESHOLD + 40;
+        for i in 0..n {
+            let _ = writeln!(work, "  x{} = imul x{i}, x{i}", i + 1);
+        }
+        let src = format!(
+            r#"ptr32
+decl @float_fmt(i32) -> i32 import
+decl @fast_float_fmt(i32) -> i32 import
+func @format_unexpected(i32, i32) -> i32 local {{
+block0(tag: i32, x0: i32):
+  zero = iconst.i32 0
+  is_float = icmp eq tag, zero
+  brif is_float, block1, block2
+block1:
+  f = call @float_fmt(x0)
+  return f
+block2:
+{work}  r = iadd x{n}, tag
+  return r
+}}
+func @format_json_unexpected(i32, i32) -> i32 export {{
+block0(tag: i32, x: i32):
+  zero = iconst.i32 0
+  is_float = icmp eq tag, zero
+  brif is_float, block1, block2
+block1:
+  f = call @fast_float_fmt(x)
+  return f
+block2:
+  r = call @format_unexpected(tag, x)
+  return r
+}}
+"#
+        );
+        for policy in [InlinePolicy::Size, InlinePolicy::MinSize] {
+            let mut m = parse_module(&src).unwrap();
+            m.decls.whole_program = true;
+            verify_module(&m).unwrap();
+            crate::optimize_module_hooked_for_target(&mut m, OptLevel::O2, None, "wasm32-wasip1", policy);
+            verify_module(&m).unwrap();
+            let caller = m.decls.func_by_name("format_json_unexpected").unwrap();
+            let text = forge_ir::print::function_to_string(m.body(caller).unwrap(), Some(&m.decls));
+            assert!(
+                !text.contains("call @format_unexpected"),
+                "wasm32 {policy:?} must inline single-site @format_unexpected:\n{text}"
+            );
+            assert!(
+                !text.contains("call @float_fmt"),
+                "wasm32 {policy:?} must prune unreachable @float_fmt after inlining:\n{text}"
+            );
+            let callee = m.decls.func_by_name("format_unexpected").unwrap();
+            assert!(
+                m.body(callee).is_none(),
+                "wasm32 {policy:?} must remove dead single-site @format_unexpected"
+            );
         }
     }
 
