@@ -80,11 +80,6 @@ fn jit_call(w: &[u32], args: [u64; 4]) -> u64 {
     common::guards::Jit::new(w).call(args)
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn jit_call(_: &[u32], _: [u64; 4]) -> u64 {
-    0
-}
-
 #[test]
 fn u16_from_le_bytes_needs_no_uxth() {
     let ir = r#"
@@ -190,6 +185,7 @@ block2:
 }
 "#;
     let wm = compile(ir_mixed);
+    assert!(!wm.is_empty());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let byte: u8 = 0xfe;
@@ -599,6 +595,7 @@ block0(a: i64, b: i64):
 }
 "#;
     let wc = compile(ir_csel_zero);
+    assert!(!wc.is_empty());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         assert_eq!(jit_call(&wc, [42, 42, 0, 0]), 0);
