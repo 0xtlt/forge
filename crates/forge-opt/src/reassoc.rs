@@ -323,10 +323,32 @@ pub(crate) fn loop_operands(f: &mut Function, x86_64: bool) -> bool {
     if li.loops.is_empty() {
         return false;
     }
+    let resolved = crate::util::pipe_operands_resolved(f);
+    let is_iadd = |v: Value| {
+        let v = if resolved { v } else { f.resolve(v) };
+        matches!(f.value_inst_data(v), Some(InstData::Binary { op: BinaryOp::Iadd, .. }))
+    };
+    let has_candidate = li.loops.iter().any(|l| {
+        l.blocks.iter().any(|&b| {
+            f.block_insts(b).iter().any(|&i| match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } => is_iadd(a0) || is_iadd(a1),
+                InstData::Binary { op: BinaryOp::Ishl, args: [sum, sh] } => {
+                    let sh = if resolved { sh } else { f.resolve(sh) };
+                    f.iconst_value(sh).is_some() && is_iadd(sum)
+                }
+                _ => false,
+            })
+        })
+    });
+    if !has_candidate {
+        return false;
+    }
     let block_loop = li.block_loop.clone();
     let loop_blocks: Vec<Vec<Block>> = li.loops.iter().map(|l| l.blocks.clone()).collect();
     drop(ana);
-    f.resolve_all_aliases();
+    if !resolved {
+        f.resolve_all_aliases();
+    }
     let mut iblock = crate::util::inst_blocks(f);
     let mut uses = f.use_counts();
     // Sums this pass made of invariants only (still in the loop until LICM),

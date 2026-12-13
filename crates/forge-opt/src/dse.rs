@@ -154,45 +154,49 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         }
         // Only writes to globally unread, non-escaping slots (or private slots at exits) could be dead.
         if let Some(alias) = AliasInfo::try_shared(f, !merged) {
-            let exit_hit = !exit_slots.is_empty()
-                && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))))
-                && may_have_dead_exit_write(f, cx, |s| alias.is_private(Base::Slot(s)), |v| alias.private_slot_of(f, v));
             let multi_priv = f.layout.len() >= 2
                 && f.slots.len() <= 512
                 && written_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))));
-            if !exit_hit && !multi_priv {
-                if written_slots.iter().all(|s| alias.escaped.contains(s)) {
-                    return merged;
-                }
-                let read = read_slots(f, &alias.slot_of);
-                if written_slots.iter().all(|s| alias.escaped.contains(s) || read.contains(s)) {
-                    return merged;
+            if !multi_priv {
+                let exit_hit = !exit_slots.is_empty()
+                    && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))))
+                    && may_have_dead_exit_write(f, cx, |s| alias.is_private(Base::Slot(s)), |v| alias.private_slot_of(f, v));
+                if !exit_hit {
+                    if written_slots.iter().all(|s| alias.escaped.contains(s)) {
+                        return merged;
+                    }
+                    let read = read_slots(f, &alias.slot_of);
+                    if written_slots.iter().all(|s| alias.escaped.contains(s) || read.contains(s)) {
+                        return merged;
+                    }
                 }
             }
         } else {
             let (escaped, slot_of) = AliasInfo::slots(f);
             // Without the capture facts every slot may be private, and a read
             // is only seen through an address `slot_of` knows.
-            let exit_hit = !exit_slots.is_empty()
-                && may_have_dead_exit_write(f, cx, |_| true, |v| match slot_of.get(f.resolve(v).index()) {
-                    Some(&s) if s.is_valid() => Ok(Some(s)),
-                    _ => Ok(None),
-                });
             let multi_priv = f.layout.len() >= 2
                 && f.slots.len() <= 512
                 && written_slots.iter().any(|s| !escaped.contains(s));
-            if !exit_hit && !multi_priv {
-                if written_slots.iter().all(|s| escaped.contains(s)) {
-                    return merged;
-                }
-                let read = read_slots(f, &slot_of);
-                if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
-                    return merged;
+            if !multi_priv {
+                let exit_hit = !exit_slots.is_empty()
+                    && may_have_dead_exit_write(f, cx, |_| true, |v| match slot_of.get(f.resolve(v).index()) {
+                        Some(&s) if s.is_valid() => Ok(Some(s)),
+                        _ => Ok(None),
+                    });
+                if !exit_hit {
+                    if written_slots.iter().all(|s| escaped.contains(s)) {
+                        return merged;
+                    }
+                    let read = read_slots(f, &slot_of);
+                    if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
+                        return merged;
+                    }
                 }
             }
         }
     }
-    dse(f, cx, !merged) | merged
+    dse(f, cx, !merged, need_full) | merged
 }
 
 /// `x = load p+k; ...; store x, p+k`: the store writes what is already
@@ -464,7 +468,8 @@ fn merge_half_stores(f: &mut Function) -> bool {
 }
 
 /// `untouched`: the pass has not changed the function so far.
-fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
+/// `need_intra`: the pre-scan found a potential intra-block overwrite (or cap).
+fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> bool {
     let ana = crate::util::analyses_rpo(f);
     let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, untouched);
     let nslots = f.slots.len();
@@ -483,88 +488,198 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     // Cross-block backward liveness for private stack slots: a write to a
     // private slot is dead if no path from it can read the slot before it is
     // fully overwritten, its lifetime ends, or the function exits.
+    // Precompute per-block (gen, kill) transfer functions in a single pass so
+    // the backward fixpoint runs purely on flat bitset words without re-walking
+    // instructions or cloning BitSets. Also track which blocks can actually
+    // contain a dead write when `!need_intra`, so clean blocks are skipped.
+    let words = nslots.div_ceil(64);
     let do_liveness = nslots > 0 && nslots <= 512 && f.layout.len() >= 2
         && (0..nslots).any(|si| alias.is_private(Base::Slot(StackSlot::new(si))));
-    let live_out_all: Vec<BitSet> = if do_liveness {
+    let nb = f.blocks.len();
+    let mut must_visit = BitSet::new(nb);
+    let mut needs_live_out_w: Vec<u64> = Vec::new();
+    let live_out_words: Vec<u64> = if do_liveness {
         let cfg = &ana.cfg;
         let rpo = ana.rpo();
-        let nb = f.blocks.len();
-        let mut live_in: Vec<BitSet> = vec![BitSet::new(nslots); nb];
-        let mut live_out: Vec<BitSet> = vec![BitSet::new(nslots); nb];
-        let mut tmp = BitSet::new(nslots);
-        let mut converged = false;
-        for _ in 0..64 {
-            let mut fp_changed = false;
-            for &b in rpo.iter().rev() {
-                tmp.clear();
-                for &succ in cfg.succs(b) {
-                    tmp.union_with(&live_in[succ.index()]);
-                }
-                live_out[b.index()] = tmp.clone();
-                for &i in f.block_insts(b).iter().rev() {
-                    match *f.inst(i) {
-                        InstData::Lifetime { kind: LifetimeKind::End | LifetimeKind::Start, slot } => {
-                            if alias.is_private(Base::Slot(slot)) {
-                                tmp.remove(slot.index());
-                            }
-                        }
-                        InstData::Store { flags, value, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
-                            let l = loc(f, addr, offset as i64, f.value_type(value).bytes() as u64);
-                            if let Some(s) = private_slot(&l)
-                                && l.off == 0
-                                && l.size >= f.slots[s.index()].size as u64
-                            {
-                                tmp.remove(s.index());
-                            }
-                        }
-                        InstData::MemOp { kind, args: [dst, src, len] } => {
-                            let size = memop_size(f, len);
-                            let ld = loc(f, dst, 0, size);
-                            if let Some(s) = private_slot(&ld)
-                                && ld.off == 0
-                                && size != u64::MAX
-                                && size >= f.slots[s.index()].size as u64
-                            {
-                                tmp.remove(s.index());
-                            }
-                            if kind != MemOpKind::Set {
-                                let ls = loc(f, src, 0, size);
-                                mark_read(f, &alias, &ls, &mut tmp, nslots);
-                            }
-                        }
-                        InstData::Load { ty, addr, offset, .. } => {
-                            let l = loc(f, addr, offset as i64, ty.bytes() as u64);
-                            mark_read(f, &alias, &l, &mut tmp, nslots);
-                        }
-                        InstData::AtomicLoad { addr, ty, .. }
-                        | InstData::AtomicRmw { addr, ty, .. }
-                        | InstData::AtomicCas { addr, ty, .. } => {
-                            let l = loc(f, addr, 0, ty.bytes() as u64);
-                            mark_read(f, &alias, &l, &mut tmp, nslots);
-                        }
-                        InstData::Call { .. } | InstData::CallIndirect { .. } => {
-                            f.for_each_arg(i, |a| {
-                                mark_slot(alias.private_slot_of(f, a), &mut tmp, nslots);
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                if tmp != live_in[b.index()] {
-                    live_in[b.index()] = tmp.clone();
-                    fp_changed = true;
+        let total = nb * words;
+        let mut gen_w = vec![0u64; total];
+        let mut kill_w = vec![0u64; total];
+        if !need_intra {
+            needs_live_out_w = vec![0u64; total];
+        }
+        let last_mask = if nslots % 64 == 0 { u64::MAX } else { (1u64 << (nslots % 64)) - 1 };
+
+        let mark_gen_slot = |slot: Result<Option<StackSlot>, ()>, g: &mut [u64], k: &mut [u64]| match slot {
+            Ok(Some(s)) => {
+                let idx = s.index();
+                let (w, bit) = (idx / 64, 1u64 << (idx % 64));
+                g[w] |= bit;
+                k[w] &= !bit;
+            }
+            Ok(None) => {}
+            Err(()) => {
+                for (wi, (gw, kw)) in g.iter_mut().zip(k.iter_mut()).enumerate() {
+                    *gw = if wi + 1 == words { last_mask } else { u64::MAX };
+                    *kw = 0;
                 }
             }
-            if !fp_changed {
-                converged = true;
-                break;
+        };
+        let mark_gen_read = |l: &Loc, g: &mut [u64], k: &mut [u64]| {
+            let slot = match l.base {
+                Base::Slot(s) => Ok(Some(s)),
+                Base::Unknown => Err(()),
+                Base::Val(v) => alias.private_slot_of(f, v),
+                _ => Ok(None),
+            };
+            mark_gen_slot(slot, g, k);
+        };
+        let mark_kill_slot = |idx: usize, g: &mut [u64], k: &mut [u64]| {
+            let (w, bit) = (idx / 64, 1u64 << (idx % 64));
+            g[w] &= !bit;
+            k[w] |= bit;
+        };
+
+        for &b in rpo {
+            let bi = b.index();
+            let base = bi * words;
+            let g = &mut gen_w[base..base + words];
+            let k = &mut kill_w[base..base + words];
+            let nl = if !need_intra { Some(&mut needs_live_out_w[base..base + words]) } else { None };
+            let mut nl = nl;
+            for &i in f.block_insts(b).iter().rev() {
+                match *f.inst(i) {
+                    InstData::Lifetime { kind: LifetimeKind::End | LifetimeKind::Start, slot } => {
+                        if alias.is_private(Base::Slot(slot)) {
+                            mark_kill_slot(slot.index(), g, k);
+                        }
+                    }
+                    InstData::Store { flags, value, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                        let l = loc(f, addr, offset as i64, f.value_type(value).bytes() as u64);
+                        if let Some(nl_s) = nl.as_deref_mut() {
+                            if local_slot(&l).is_some_and(|s| !read.contains(s.index())) {
+                                must_visit.insert(bi);
+                            }
+                            if let Some(s) = private_slot(&l) {
+                                let idx = s.index();
+                                let (w, bit) = (idx / 64, 1u64 << (idx % 64));
+                                if k[w] & bit != 0 {
+                                    must_visit.insert(bi);
+                                } else if g[w] & bit == 0 {
+                                    nl_s[w] |= bit;
+                                }
+                            }
+                        }
+                        if let Some(s) = private_slot(&l)
+                            && l.off == 0
+                            && l.size >= f.slots[s.index()].size as u64
+                        {
+                            mark_kill_slot(s.index(), g, k);
+                        }
+                    }
+                    InstData::MemOp { kind, args: [dst, src, len] } => {
+                        let size = memop_size(f, len);
+                        let ld = loc(f, dst, 0, size);
+                        if let Some(nl_s) = nl.as_deref_mut() {
+                            if local_slot(&ld).is_some_and(|s| !read.contains(s.index())) {
+                                must_visit.insert(bi);
+                            }
+                            if let Some(s) = private_slot(&ld) {
+                                let idx = s.index();
+                                let (w, bit) = (idx / 64, 1u64 << (idx % 64));
+                                if k[w] & bit != 0 {
+                                    must_visit.insert(bi);
+                                } else if g[w] & bit == 0 {
+                                    nl_s[w] |= bit;
+                                }
+                            }
+                        }
+                        if let Some(s) = private_slot(&ld)
+                            && ld.off == 0
+                            && size != u64::MAX
+                            && size >= f.slots[s.index()].size as u64
+                        {
+                            mark_kill_slot(s.index(), g, k);
+                        }
+                        if kind != MemOpKind::Set {
+                            let ls = loc(f, src, 0, size);
+                            mark_gen_read(&ls, g, k);
+                        }
+                    }
+                    InstData::Load { ty, addr, offset, .. } => {
+                        let l = loc(f, addr, offset as i64, ty.bytes() as u64);
+                        mark_gen_read(&l, g, k);
+                    }
+                    InstData::AtomicLoad { addr, ty, .. }
+                    | InstData::AtomicRmw { addr, ty, .. }
+                    | InstData::AtomicCas { addr, ty, .. } => {
+                        let l = loc(f, addr, 0, ty.bytes() as u64);
+                        mark_gen_read(&l, g, k);
+                    }
+                    InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                        f.for_each_arg(i, |a| {
+                            mark_gen_slot(alias.private_slot_of(f, a), g, k);
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut live_in = vec![0u64; total];
+        let mut live_out = vec![0u64; total];
+        let mut converged = false;
+        if words == 1 {
+            for _ in 0..64 {
+                let mut fp_changed = false;
+                for &b in rpo.iter().rev() {
+                    let bi = b.index();
+                    let mut out = 0u64;
+                    for &succ in cfg.succs(b) {
+                        out |= live_in[succ.index()];
+                    }
+                    live_out[bi] = out;
+                    let new_in = (out & !kill_w[bi]) | gen_w[bi];
+                    if new_in != live_in[bi] {
+                        live_in[bi] = new_in;
+                        fp_changed = true;
+                    }
+                }
+                if !fp_changed {
+                    converged = true;
+                    break;
+                }
+            }
+        } else {
+            for _ in 0..64 {
+                let mut fp_changed = false;
+                for &b in rpo.iter().rev() {
+                    let base = b.index() * words;
+                    let succs = cfg.succs(b);
+                    for w in 0..words {
+                        let mut out = 0u64;
+                        for &succ in succs {
+                            out |= live_in[succ.index() * words + w];
+                        }
+                        live_out[base + w] = out;
+                        let new_in = (out & !kill_w[base + w]) | gen_w[base + w];
+                        if new_in != live_in[base + w] {
+                            live_in[base + w] = new_in;
+                            fp_changed = true;
+                        }
+                    }
+                }
+                if !fp_changed {
+                    converged = true;
+                    break;
+                }
             }
         }
         if converged { live_out } else { Vec::new() }
     } else {
         Vec::new()
     };
-    let do_liveness = !live_out_all.is_empty();
+    let do_liveness = !live_out_words.is_empty();
+    let skip_clean_blocks = !need_intra && do_liveness && ana.rpo().len() == f.layout.len();
     drop(ana);
 
     let mut changed = false;
@@ -572,14 +687,28 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     let mut read_after = BitSet::new(nslots);
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
+        if skip_clean_blocks && !must_visit.contains(b.index()) {
+            let base = b.index() * words;
+            let has_dead_priv = (0..words).any(|w| (needs_live_out_w[base + w] & !live_out_words[base + w]) != 0);
+            if !has_dead_priv {
+                continue;
+            }
+        }
         killed.clear();
         let insts = f.block_insts(b);
         let exit_dead = matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
         let has_liveness = do_liveness || exit_dead;
+        read_after.clear();
         if do_liveness {
-            read_after = live_out_all[b.index()].clone();
-        } else {
-            read_after.clear();
+            let base = b.index() * words;
+            for wi in 0..words {
+                let mut bits = live_out_words[base + wi];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    read_after.insert(wi * 64 + tz);
+                    bits &= bits - 1;
+                }
+            }
         }
         let mut dead: SmallVec<[Inst; 4]> = SmallVec::new();
         let invoking = f.invoking_call(b);

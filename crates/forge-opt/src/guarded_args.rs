@@ -69,6 +69,21 @@ pub fn run(f: &mut Function, _: &PassCtx) -> bool {
     if candidates.is_empty() {
         return false;
     }
+    // Quick precheck before computing dominance, incoming edges, and use counts:
+    // at least one block `join != h` must end in `Jump` to a candidate `(h, tag)`
+    // passing one of `join`'s own parameters as `tag`.
+    let has_join_edge = f.layout.iter().any(|&b| {
+        let Some(t) = f.terminator(b) else { return false };
+        let InstData::Jump { dest } = *f.inst(t) else { return false };
+        candidates.iter().any(|&(h, tag, _)| {
+            dest.block == h
+                && b != h
+                && matches!(f.value_def(f.list(dest.args)[tag]), ValueDef::Param(join, _) if join == b)
+        })
+    });
+    if !has_join_edge {
+        return false;
+    }
     let ana = analyses_dom(f);
     let dt = ana.dt();
     let incoming = incoming_edges(f);

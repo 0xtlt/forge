@@ -119,9 +119,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     let mut guarded = false;
     let mut unstored: Vec<Block> = Vec::new();
-    for _ in 0..MAX_PROMOTIONS {
-        match promote_one(f, cx) {
-            Some((g, u)) => {
+    let mut remaining = MAX_PROMOTIONS;
+    while remaining > 0 {
+        match promote_one(f, cx, remaining) {
+            Some((applied, g, u)) => {
+                remaining = remaining.saturating_sub(applied);
                 guarded |= g;
                 unstored.extend(u);
             }
@@ -178,9 +180,17 @@ struct Plan {
     reloads: SmallVec<[Inst; 2]>,
 }
 
-/// Promotes one location, if any: whether its loop was guarded, and the
-/// loop's blocks if one of its exits was reached without a store.
-fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
+struct LoopScan {
+    ph: Block,
+    in_loop: BitSet,
+    latches: SmallVec<[Block; 2]>,
+    mem: Vec<Inst>,
+    unwinds: bool,
+}
+
+/// Promotes non-aliasing locations across one or more independent loops in a
+/// single analysis pass, returning `(applied_count, guarded, unstored_blocks)`.
+fn promote_one(f: &mut Function, cx: &PassCtx, max_apply: usize) -> Option<(usize, bool, Vec<Block>)> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     if li.loops.is_empty() {
@@ -188,21 +198,64 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
     }
     let mut alias: Option<AliasInfo> = None;
     let iblock = inst_blocks(f);
-    let mut in_loop = BitSet::new(f.blocks.len());
+    // Scan each loop's preheader and memory instructions at most once across
+    // both `keep_stores` passes.
+    let mut scans: Vec<Option<Option<LoopScan>>> = (0..li.loops.len()).map(|_| None).collect();
+    let mut total_applied = 0usize;
+    let mut unstored_all: Vec<Block> = Vec::new();
+    let mut touched_loops = BitSet::new(li.loops.len());
+    let mut touched_blocks = BitSet::new(f.blocks.len());
+    let mut touched_headers: SmallVec<[Block; 8]> = SmallVec::new();
     // Innermost loops first: what they store on exit is then in the loop
     // around them, which may promote it again. With the stores kept,
     // outermost first: the value threaded through the outer loop is that
     // of its inner loops too, where a promotion of its own would carry a
     // twin of it.
     for keep_stores in [false, true] {
+        // After promoting any store-moving loop in the first pass, let the
+        // next `promote_one` round refresh analyses before trying `keep_stores`.
+        if keep_stores && total_applied > 0 {
+            break;
+        }
         for k in 0..li.loops.len() {
-            let l = &li.loops[if keep_stores { k } else { li.loops.len() - 1 - k }];
-            in_loop.clear();
-            for &b in &l.blocks {
-                in_loop.insert(b.index());
+            if total_applied >= max_apply {
+                break;
             }
-            let Some(ph) = preheader(f, cfg, l, &in_loop) else { continue };
-            let Some((mem, unwinds)) = memory_insts(f, cx, l, &in_loop) else { continue };
+            let li_idx = if keep_stores { k } else { li.loops.len() - 1 - k };
+            if touched_loops.contains(li_idx) {
+                continue;
+            }
+            let l = &li.loops[li_idx];
+            // If an earlier promoted loop in this round dominates this loop,
+            // values replaced in that loop could appear in this one; defer to
+            // the next round with fresh analyses.
+            if touched_headers.iter().any(|&dh| dt.dominates(dh, l.header)) {
+                continue;
+            }
+            let scan = scans[li_idx].get_or_insert_with(|| {
+                let mut in_loop = BitSet::new(f.blocks.len());
+                for &b in &l.blocks {
+                    in_loop.insert(b.index());
+                }
+                let ph = preheader(f, cfg, l, &in_loop)?;
+                let (mem, unwinds) = memory_insts(f, cx, l, &in_loop)?;
+                let latches: SmallVec<[Block; 2]> = cfg
+                    .preds(l.header)
+                    .iter()
+                    .copied()
+                    .filter(|p| in_loop.contains(p.index()))
+                    .collect();
+                Some(LoopScan { ph, in_loop, latches, mem, unwinds })
+            });
+            let Some(scan) = scan.as_ref() else { continue };
+            let ph = scan.ph;
+            if touched_blocks.contains(ph.index()) || l.blocks.iter().any(|&b| touched_blocks.contains(b.index())) {
+                continue;
+            }
+            let in_loop = &scan.in_loop;
+            let latches = &scan.latches;
+            let mem = &scan.mem;
+            let unwinds = scan.unwinds;
             // An unwind edge would leave without the store on exit unless
             // every unwinding call is a rare/cold non-dominating side call
             // where we write the register value back immediately before the
@@ -210,8 +263,8 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
             // x86-64, any non-cold/non-rare call) would cost what the loads
             // save. Cold/rare calls stay out of the hot loop and split
             // registers only in the cold tail.
-            let on_every_turn = |i: Inst| cfg.preds(l.header).iter().any(|&p| in_loop.contains(p.index()) && dt.dominates(iblock[i.index()], p));
-            let is_cold_call = |i: Inst| is_rare_side_call(f, cx, cfg, l, &in_loop, &iblock, i, on_every_turn(i), true);
+            let on_every_turn = |i: Inst| latches.iter().any(|&p| dt.dominates(iblock[i.index()], p));
+            let is_cold_call = |i: Inst| is_rare_side_call(f, cx, cfg, l, in_loop, &iblock, i, on_every_turn(i), true);
             let has_non_rare_unwind = unwinds
                 && mem.iter().any(|&i| {
                     let ib = iblock[i.index()];
@@ -240,7 +293,7 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
             // (with `keep_stores` and a cold call like `RawVec::grow_one`) hot
             // stack-slot loads whose only loop writes come from that cold call.
             let mut cands: SmallVec<[(Base, i64, Type); 4]> = SmallVec::new();
-            for &i in &mem {
+            for &i in mem {
                 let (flags, ty, addr, offset) = match *f.inst(i) {
                     InstData::Store { flags, value, addr, offset } => (flags, f.value_type(value), addr, offset),
                     InstData::Load { flags, ty, addr, offset } if has_cold_call && !f.blocks[iblock[i.index()].index()].cold => {
@@ -254,7 +307,7 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
                 let (base, off) = decompose(f, addr, i64::from(offset));
                 let is_store = matches!(f.inst(i), InstData::Store { .. });
                 let invariant = match base {
-                    Base::Val(v) if is_store => defined_outside(f, &iblock, v, &in_loop),
+                    Base::Val(v) if is_store => defined_outside(f, &iblock, v, in_loop),
                     Base::Slot(_) => true,
                     Base::Sym(_) if is_store => true,
                     _ => false,
@@ -267,21 +320,99 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
             if cands.is_empty() {
                 continue;
             }
+            let mut rpo_blocks: SmallVec<[Block; 16]> = l.blocks.iter().copied().filter(|b| dt.is_reachable(*b)).collect();
+            rpo_blocks.sort_unstable_by_key(|b| dt.rpo_index[b.index()]);
+            let mem_locs: SmallVec<[Option<(Loc, Type)>; 16]> = mem.iter().map(|&i| mem_loc(f, i)).collect();
             let a = alias.get_or_insert_with(|| AliasInfo::compute_with_lower_bounds_rpo(f, &dt.rpo, cx));
-            let mut plans = cands.into_iter().filter_map(|(base, off, ty)| check(f, cx, cfg, dt, li, l, &in_loop, ph, &mem, &iblock, a, base, off, ty, keep_stores));
-            let Some(plan) = plans.next() else { continue };
-            // Each value kept is a register for the whole loop, next to
-            // the stores that still run: past a few, they only spill.
-            if keep_stores && plans.count() >= MAX_KEPT {
+            let has_invoke_reload = |f: &Function, plan: &Plan| {
+                plan.reloads.iter().any(|&c| invoke_normal_of(f, c, iblock[c.index()]).is_some())
+            };
+            let rem = max_apply - total_applied;
+            let mut plans: SmallVec<[Plan; 4]> = SmallVec::new();
+            let mut too_many = false;
+            for (base, off, ty) in cands {
+                let Some(plan) = check(f, cx, cfg, dt, li, l, in_loop, &rpo_blocks, latches, ph, mem, &mem_locs, &iblock, a, base, off, ty, keep_stores) else {
+                    continue;
+                };
+                plans.push(plan);
+                if keep_stores {
+                    // Each value kept is a register for the whole loop, next to
+                    // the stores that still run: past a few, they only spill.
+                    if plans.len() > MAX_KEPT {
+                        too_many = true;
+                        break;
+                    }
+                } else {
+                    let last = plans.last().unwrap();
+                    if plans.len() >= rem || last.guard || has_invoke_reload(f, last) {
+                        break;
+                    }
+                }
+            }
+            if too_many || plans.is_empty() {
                 continue;
             }
-            let ph = if plan.guard { guard(f, l, ph) } else { ph };
-            let unstored = if plan.unstored_exit { l.blocks.clone() } else { Vec::new() };
-            apply(f, cfg, dt, l, &in_loop, ph, &plan);
-            return Some((plan.guard, unstored));
+            let first = &plans[0];
+            if first.guard || has_invoke_reload(f, first) {
+                // Guarding or splitting an invoke edge mutates the loop's own
+                // CFG; if we already applied promotions to earlier loops, defer
+                // this loop to the next round, otherwise apply it and return.
+                if total_applied > 0 {
+                    continue;
+                }
+                let plan = plans.into_iter().next().unwrap();
+                let ph = if plan.guard { guard(f, l, ph) } else { ph };
+                let unstored = if plan.unstored_exit { l.blocks.clone() } else { Vec::new() };
+                apply(f, cfg, &rpo_blocks, l, in_loop, ph, &plan);
+                return Some((1, plan.guard, unstored));
+            }
+            let mut loop_applied = 0usize;
+            let mut loop_unstored = false;
+            for plan in plans {
+                if total_applied + loop_applied >= max_apply || plan.guard || has_invoke_reload(f, &plan) {
+                    break;
+                }
+                loop_unstored |= plan.unstored_exit;
+                apply(f, cfg, &rpo_blocks, l, in_loop, ph, &plan);
+                loop_applied += 1;
+            }
+            if loop_applied > 0 {
+                total_applied += loop_applied;
+                if loop_unstored {
+                    unstored_all.extend_from_slice(&l.blocks);
+                }
+                touched_headers.push(l.header);
+                touched_blocks.insert(ph.index());
+                for &b in &l.blocks {
+                    touched_blocks.insert(b.index());
+                    if !keep_stores {
+                        for &s in cfg.succs(b) {
+                            if !in_loop.contains(s.index()) {
+                                touched_blocks.insert(s.index());
+                            }
+                        }
+                    }
+                }
+                // Mark this loop and its enclosing ancestors (and any child
+                // loops when `keep_stores` runs outermost-first) so they wait
+                // for a fresh analysis pass.
+                touched_loops.insert(li_idx);
+                let mut parent = l.parent;
+                while let Some(pi) = parent {
+                    touched_loops.insert(pi as usize);
+                    parent = li.loops[pi as usize].parent;
+                }
+                if keep_stores {
+                    for (ci, child) in li.loops.iter().enumerate() {
+                        if in_loop.contains(child.header.index()) {
+                            touched_loops.insert(ci);
+                        }
+                    }
+                }
+            }
         }
     }
-    None
+    (total_applied > 0).then_some((total_applied, false, unstored_all))
 }
 
 /// The loop's only predecessor outside it, if it ends in a jump to the
@@ -452,8 +583,11 @@ fn check(
     li: &LoopInfo,
     l: &Loop,
     in_loop: &BitSet,
+    blocks: &[Block],
+    latches: &[Block],
     ph: Block,
     mem: &[Inst],
+    mem_locs: &[Option<(Loc, Type)>],
     iblock: &[Block],
     a: &AliasInfo,
     base: Base,
@@ -470,8 +604,8 @@ fn check(
     let mut any_store = false;
     // What else may write the location, with the stores kept.
     let mut clobbers: SmallVec<[Inst; 4]> = SmallVec::new();
-    for &i in mem {
-        if let Some((l2, t2)) = mem_loc(f, i) {
+    for (&i, &ml) in mem.iter().zip(mem_locs) {
+        if let Some((l2, t2)) = ml {
             if l2 == target && t2 == ty {
                 let (InstData::Load { flags, .. } | InstData::Store { flags, .. }) = *f.inst(i) else { unreachable!() };
                 // A `readonly` load promises nothing writes the location.
@@ -538,14 +672,13 @@ fn check(
     // Which loads may read the value from before the loop, and whether each
     // exit is behind a store: the value "since the header" is the entry
     // value until a store, iterated over the loop's edges.
-    let blocks: SmallVec<[Block; 16]> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
     let is_access = |i: Inst| accesses.contains(&i);
-    let mut out_init: FxHashMap<Block, bool> = blocks.iter().map(|&b| (b, false)).collect();
+    let mut out_init = BitSet::new(f.blocks.len());
     let mut load_init = false;
     loop {
         let mut grew = false;
-        for &b in &blocks {
-            let mut init = b == l.header || cfg.preds(b).iter().any(|p| in_loop.contains(p.index()) && out_init[p]);
+        for &b in blocks {
+            let mut init = b == l.header || cfg.preds(b).iter().any(|p| in_loop.contains(p.index()) && out_init.contains(p.index()));
             for &i in f.block_insts(b) {
                 if !is_access(i) {
                     continue;
@@ -555,8 +688,7 @@ fn check(
                     _ => init = false,
                 }
             }
-            if init && !out_init[&b] {
-                out_init.insert(b, true);
+            if init && out_init.insert(b.index()) {
                 grew = true;
             }
         }
@@ -565,7 +697,6 @@ fn check(
         }
     }
     let allow_eq_triangle = matches!(base, Base::Slot(_));
-    let latches: SmallVec<[Block; 2]> = cfg.preds(l.header).iter().copied().filter(|p| in_loop.contains(p.index())).collect();
     if keep_stores
         && cx.decls.x86_64
         && !allow_eq_triangle
@@ -596,7 +727,7 @@ fn check(
         if !clobbers.is_empty() {
             let init_before = |target_inst: Inst| -> bool {
                 let tb = iblock[target_inst.index()];
-                let mut init = tb == l.header || cfg.preds(tb).iter().any(|p| in_loop.contains(p.index()) && out_init[p]);
+                let mut init = tb == l.header || cfg.preds(tb).iter().any(|p| in_loop.contains(p.index()) && out_init.contains(p.index()));
                 for &i in f.block_insts(tb) {
                     if i == target_inst {
                         return init;
@@ -645,7 +776,7 @@ fn check(
                 load_flags = MemFlags(store_flags.0 & (MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0 | MemFlags::STACK.0));
             }
         }
-    } else if !clobbers.is_empty() && !stored_before_read(f, cfg, in_loop, &blocks, &accesses, &clobbers) {
+    } else if !clobbers.is_empty() && !stored_before_read(f, cfg, in_loop, blocks, &accesses, &clobbers) {
         for &c in &clobbers {
             let cb = iblock[c.index()];
             let on_every = latches.iter().any(|&lat| dt.dominates(cb, lat));
@@ -662,7 +793,7 @@ fn check(
                 unreloadable.push(c);
             }
         }
-        if !stored_before_read_with_reloads(f, cfg, in_loop, &blocks, &accesses, &reloads, &unreloadable) {
+        if !stored_before_read_with_reloads(f, cfg, in_loop, blocks, &accesses, &reloads, &unreloadable) {
             return None;
         }
         if !reloads.is_empty() {
@@ -711,7 +842,7 @@ fn check(
     // slot during the loop ([`AliasInfo::slot_unseen_in`]). A call of the
     // loop would keep the value in a callee-saved register or a spill, as
     // with the stores kept below.
-    let unstored_exit = !keep_stores && exiting.iter().any(|e| out_init[e]);
+    let unstored_exit = !keep_stores && exiting.iter().any(|e| out_init.contains(e.index()));
     if unstored_exit {
         let Base::Slot(s) = base else { return None };
         let calls = mem.iter().any(|&i| {
@@ -798,11 +929,11 @@ fn stored_before_read_with_reloads(
     if clobbers.is_empty() {
         return true;
     }
-    let mut out: FxHashMap<Block, bool> = blocks.iter().map(|&b| (b, false)).collect();
+    let mut out = BitSet::new(f.blocks.len());
     loop {
         let mut grew = false;
         for &b in blocks {
-            let mut dirty = cfg.preds(b).iter().any(|p| in_loop.contains(p.index()) && out[p]);
+            let mut dirty = cfg.preds(b).iter().any(|p| in_loop.contains(p.index()) && out.contains(p.index()));
             for &i in f.block_insts(b) {
                 if clobbers.contains(&i) {
                     dirty = true;
@@ -816,8 +947,7 @@ fn stored_before_read_with_reloads(
                     }
                 }
             }
-            if dirty && !out[&b] {
-                out.insert(b, true);
+            if dirty && out.insert(b.index()) {
                 grew = true;
             }
         }
@@ -833,11 +963,11 @@ fn stored_before_read(f: &Function, cfg: &Cfg, in_loop: &BitSet, blocks: &[Block
     }
     // Whether a block may end with the location written by a clobber since
     // its last store.
-    let mut out: FxHashMap<Block, bool> = blocks.iter().map(|&b| (b, false)).collect();
+    let mut out = BitSet::new(f.blocks.len());
     loop {
         let mut grew = false;
         for &b in blocks {
-            let mut dirty = cfg.preds(b).iter().any(|p| in_loop.contains(p.index()) && out[p]);
+            let mut dirty = cfg.preds(b).iter().any(|p| in_loop.contains(p.index()) && out.contains(p.index()));
             for &i in f.block_insts(b) {
                 if clobbers.contains(&i) {
                     dirty = true;
@@ -849,8 +979,7 @@ fn stored_before_read(f: &Function, cfg: &Cfg, in_loop: &BitSet, blocks: &[Block
                     }
                 }
             }
-            if dirty && !out[&b] {
-                out.insert(b, true);
+            if dirty && out.insert(b.index()) {
                 grew = true;
             }
         }
@@ -990,7 +1119,7 @@ fn guard(f: &mut Function, l: &Loop, ph: Block) -> Block {
     q
 }
 
-fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, ph: Block, plan: &Plan) {
+fn apply(f: &mut Function, cfg: &Cfg, blocks: &[Block], l: &Loop, in_loop: &BitSet, ph: Block, plan: &Plan) {
     let ty = plan.ty;
     let ptr = f.ptr_ty();
     // The address, in the preheader.
@@ -1039,7 +1168,6 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
     let t = f.terminator(ph).unwrap();
     append_edge_arg(f, t, 0, init);
     // The value at the start and end of each block.
-    let blocks: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
     let mut out: FxHashMap<Block, Value> = FxHashMap::default();
     let mut joins: Vec<Block> = vec![h];
     let mut dead: Vec<Inst> = Vec::new();
@@ -1063,13 +1191,13 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
         .collect();
     let mut invoke_reload_targets: SmallVec<[Block; 2]> = SmallVec::new();
     let mut split_invoke_reloads: SmallVec<[(Block, Block, Block, Value); 2]> = SmallVec::new();
-    for &blk in &blocks {
-        let insts = f.block_insts(blk);
+    for &b in blocks {
+        let insts = f.block_insts(b);
         if insts.len() >= 2 && invoke_reload_calls.contains(&insts[insts.len() - 2]) {
             let term = insts[insts.len() - 1];
             if let InstData::Invoke { normal, unwind, catch } = *f.inst(term) {
                 let nb = normal.block;
-                if nb != h && cfg.preds(nb) == [blk] {
+                if nb != h && cfg.preds(nb) == [b] {
                     invoke_reload_targets.push(nb);
                 } else {
                     let n_blk = f.create_block();
@@ -1080,14 +1208,14 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
                     f.append_inst(n_blk, j);
                     let new_normal = f.block_call(n_blk, &[]);
                     *f.inst_mut(term) = InstData::Invoke { normal: new_normal, unwind, catch };
-                    let at = f.layout.iter().position(|&o| o == blk).map_or(f.layout.len(), |p| p + 1);
+                    let at = f.layout.iter().position(|&o| o == b).map_or(f.layout.len(), |p| p + 1);
                     f.layout.insert(at, n_blk);
-                    split_invoke_reloads.push((blk, nb, n_blk, rv));
+                    split_invoke_reloads.push((b, nb, n_blk, rv));
                 }
             }
         }
     }
-    for &b in &blocks {
+    for &b in blocks {
         let mut cur = if b == h {
             hp
         } else {
@@ -1214,7 +1342,7 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
         f.layout.insert(at, n);
         new_blocks = true;
     }
-    for &b in &blocks {
+    for &b in blocks {
         f.blocks[b.index()].insts.retain(|i| !dead.contains(i));
     }
     // The loads' results are aliases of the promoted value now. Passes hand
