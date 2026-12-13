@@ -579,7 +579,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     let mut no_pool = false;
     // Jump tables that need entries wider than a byte: (start, width level).
     let mut jt_wide: Vec<(u32, u8)> = Vec::new();
-    ec.has_barrier = lc.insts.iter().any(|mi| matches!(mi, MInst::CompilerBarrier));
+    ec.has_barrier = lc.insts.iter().any(|mi| matches!(mi, MInst::CompilerBarrier | MInst::Raw { .. }));
     loop {
         ec.code.clear();
         ec.fixups.clear();
