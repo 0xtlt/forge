@@ -244,6 +244,26 @@ fn may_omit_frame_pointers_drop_the_record_of_functions_with_calls() {
 }
 
 #[test]
+fn single_slot_supplies_call_alignment() {
+    let ir = r#"
+decl @use(i64) import
+func @slot(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p
+  call @use(p)
+  r = load.i64 p
+  return r
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    // The return address and the slot already make a 16-byte frame.
+    assert_eq!(prologue_cfa(&cf), (vec![16], 0));
+    assert_eq!(cf.code[0], 0x50); // push rax
+}
+
+#[test]
 fn frame_pointer_policies_follow_rustc() {
     // Non-leaf (the default, and Darwin's policy): the record in functions
     // with calls only. Always: in leaves too.
@@ -786,6 +806,15 @@ block0(x: i64):
     let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
     assert!(cfi_ops(cfi).contains(&(0x0c, vec![6, 136])));
     assert!(fixed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]));
+
+    // Keeping x live over the call saves a GPR. Both LEAs now fit
+    // with a 128-byte bias: -128 on entry and +120 on exit.
+    let live = ir.replace("return sum", "r = iadd sum, x\n  return r");
+    let cf = compile_fp(&live, FramePointers::MayOmit);
+    assert!(cf.code.starts_with(&[0x55, 0x48, 0x8d, 0x6c, 0x24, 0x80]), "{:02x?}", cf.code);
+    assert_eq!(count(&cf.code, &[0x48, 0x8d, 0x65, 0x78]), 1);
+    let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
+    assert!(cfi_ops(cfi).contains(&(0x0c, vec![6, 144])));
 }
 
 #[test]

@@ -2813,6 +2813,11 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     }
     // 0: bottom window, 1: middle, 2: top window.
     let align_up_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
+    // A pushed word can supply half of the final 16-byte alignment.
+    // Account for it before rounding in optional-record ELF frames.
+    let aligned_locals = |size: u64, skew: u64| {
+        if leaf { align_up_u64(size + skew, 16) - skew } else { align_up_u64(size, 16) + skew }
+    };
     let mut place = vec![1u8; items.len()];
     // The frame size as estimated from the sizes (alignment gaps may make
     // it larger).
@@ -2828,7 +2833,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         // The top window loses the callee-saved pushes and the padding
         // that aligns the frame (alignment gaps may push the last items
         // out).
-        let pad = align_up_u64(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
+        let pad = aligned_locals(est, 8 * (saved.len() as u64 % 2)) - est;
         let fill = |mut top_cap: i64, place: &mut [u8]| {
             let mut bot_cap: i64 = 128 - outgoing as i64;
             for &i in &order {
@@ -2943,10 +2948,8 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     // callee-saved pushes. Without the record, the return address and the
     // pushes take `8 + 8 * saved` bytes: stack slots and calls still get a
     // 16-byte aligned rsp, a leaf without slots moves no rsp at all.
-    let mut locals = align_up_u64(off, 16);
-    if needs_frame && (if fp { saved.len() % 2 == 1 } else { (off > 0 || lc.has_calls) && saved.len() % 2 == 0 }) {
-        locals += 8;
-    }
+    let odd = if fp { saved.len() % 2 == 1 } else { (off > 0 || lc.has_calls) && saved.len() % 2 == 0 };
+    let locals = aligned_locals(off, if needs_frame && odd { 8 } else { 0 });
     if locals > X86_FRAME_MAX {
         let can_address = |o: i64| -> bool {
             let from_rsp = o >= 0 && o <= X86_FRAME_MAX as i64;
@@ -3066,7 +3069,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
 /// so both signs of disp8 reach slots. Keep the setup/teardown LEAs and
 /// incoming stack arguments within disp8 too.
 fn frame_bias(insts: &[MInst], no_saves: bool) -> (i32, u64) {
-    let mut bias = 120;
+    // The prologue can encode -128; for the epilogue to encode the
+    // reverse displacement there must be at least one saved GPR.
+    let mut bias = if no_saves { 120 } else { 128 };
     // Two more bytes for LEA instead of MOV, up to two for the CFA offset.
     let mut cost = 4;
     for mi in insts {
