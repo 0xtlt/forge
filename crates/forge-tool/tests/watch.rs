@@ -300,8 +300,12 @@ fn changes_made_while_stopping_do_not_restart_twice() {
 #[test]
 fn a_step_that_ends_takes_its_children_with_it() {
     let project = Project::new("left");
-    // (Without an init to reap it, what was killed is a zombie.)
-    let seen = "pid=$(cat log); if kill -0 $pid 2> /dev/null && ! grep -q ') Z ' /proc/$pid/stat 2> /dev/null; then echo running; else echo gone; fi > seen";
+    // Single read of `/proc/$pid/stat` on Linux (and `ps` elsewhere) so a
+    // zombie reaped by init mid-check cannot make `! grep` report `running`.
+    #[cfg(target_os = "linux")]
+    let seen = "pid=$(cat log); stat=$(cat \"/proc/$pid/stat\" 2>/dev/null); rest=${stat##*) }; state=${rest%% *}; case \"$stat:$state\" in :*|*:Z|*:X) echo gone ;; *) echo running ;; esac > seen";
+    #[cfg(not(target_os = "linux"))]
+    let seen = "pid=$(cat log); state=$(ps -o state= -p \"$pid\" 2>/dev/null | tr -d '[:space:]'); case \"$state\" in ''|Z*) echo gone ;; *) echo running ;; esac > seen";
     let (code, _, stderr) = project.watch(&["--once", "-s", "sleep 300 & echo $! > log", "-s", seen]).finish();
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(fs::read_to_string(project.0.join("seen")).unwrap(), "gone\n", "{stderr}");
