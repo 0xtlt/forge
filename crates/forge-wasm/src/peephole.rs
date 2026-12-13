@@ -1824,472 +1824,539 @@ fn encoded_inst_len(inst: &WInst) -> usize {
 
 /// Pass 1: Local straight-line algebraic, bitwidth, and local-access peepholes.
 fn pass_local_peepholes(instrs: &mut Vec<WInst>) -> bool {
-    let mut changed = false;
-    let mut out = Vec::with_capacity(instrs.len());
     let n = instrs.len();
+    let mut changed = false;
+    let mut out: Vec<WInst> = Vec::new();
+
+    macro_rules! ensure_out {
+        ($pos:expr) => {
+            if !changed {
+                out = Vec::with_capacity(n);
+                for slot in &mut instrs[..$pos] {
+                    out.push(std::mem::replace(slot, WInst::Nop));
+                }
+                changed = true;
+            }
+        };
+    }
+
     let mut i = 0;
     while i < n {
-        // Drop `nop`.
-        if instrs[i] == WInst::Nop {
-            changed = true;
-            i += 1;
-            continue;
-        }
-        // Constant folding for non-trapping integer conversions & unary/binary ops.
-        if i + 1 < n
-            && let WInst::I32Const(v) = instrs[i]
-        {
-            match instrs[i + 1] {
-                WInst::Plain(op::I64_EXTEND_I32_U) => {
-                    out.push(WInst::I64Const(i64::from(v as u32)));
-                    changed = true;
-                    i += 2;
-                    continue;
-                }
-                WInst::Plain(op::I64_EXTEND_I32_S) => {
-                    out.push(WInst::I64Const(i64::from(v)));
-                    changed = true;
-                    i += 2;
-                    continue;
-                }
-                WInst::Plain(op::I32_EQZ) => {
-                    out.push(WInst::I32Const(i32::from(v == 0)));
-                    changed = true;
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if i + 1 < n
-            && let WInst::I64Const(v) = instrs[i]
-        {
-            match instrs[i + 1] {
-                WInst::Plain(op::I32_WRAP_I64) => {
-                    out.push(WInst::I32Const(v as i32));
-                    changed = true;
-                    i += 2;
-                    continue;
-                }
-                WInst::Plain(op::I64_EQZ) => {
-                    out.push(WInst::I32Const(i32::from(v == 0)));
-                    changed = true;
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if i + 2 < n
-            && let (WInst::I32Const(a), WInst::I32Const(b), WInst::Plain(opc)) = (&instrs[i], &instrs[i + 1], &instrs[i + 2])
-        {
-            let folded = match *opc {
-                op::I32_ADD => Some(a.wrapping_add(*b)),
-                op::I32_SUB => Some(a.wrapping_sub(*b)),
-                op::I32_MUL => Some(a.wrapping_mul(*b)),
-                op::I32_AND => Some(a & b),
-                op::I32_OR => Some(a | b),
-                op::I32_XOR => Some(a ^ b),
-                op::I32_SHL => Some(a.wrapping_shl(*b as u32)),
-                op::I32_SHR_U => Some((*a as u32).wrapping_shr(*b as u32) as i32),
-                op::I32_SHR_S => Some(a.wrapping_shr(*b as u32)),
-                op::I32_EQ => Some(i32::from(a == b)),
-                op::I32_NE => Some(i32::from(a != b)),
-                op::I32_LT_S => Some(i32::from(a < b)),
-                op::I32_LT_U => Some(i32::from((*a as u32) < (*b as u32))),
-                op::I32_GT_S => Some(i32::from(a > b)),
-                op::I32_GT_U => Some(i32::from((*a as u32) > (*b as u32))),
-                op::I32_LE_S => Some(i32::from(a <= b)),
-                op::I32_LE_U => Some(i32::from((*a as u32) <= (*b as u32))),
-                op::I32_GE_S => Some(i32::from(a >= b)),
-                op::I32_GE_U => Some(i32::from((*a as u32) >= (*b as u32))),
-                _ => None,
-            };
-            if let Some(res) = folded {
-                out.push(WInst::I32Const(res));
-                changed = true;
-                i += 3;
+        match instrs[i] {
+            // Drop `nop`.
+            WInst::Nop => {
+                ensure_out!(i);
+                i += 1;
                 continue;
             }
-        }
-        if i + 2 < n
-            && let (WInst::I64Const(a), WInst::I64Const(b), WInst::Plain(opc)) = (&instrs[i], &instrs[i + 1], &instrs[i + 2])
-        {
-            let folded_i64 = match *opc {
-                op::I64_ADD => Some(a.wrapping_add(*b)),
-                op::I64_SUB => Some(a.wrapping_sub(*b)),
-                op::I64_MUL => Some(a.wrapping_mul(*b)),
-                op::I64_AND => Some(a & b),
-                op::I64_OR => Some(a | b),
-                op::I64_XOR => Some(a ^ b),
-                op::I64_SHL => Some(a.wrapping_shl(*b as u32)),
-                op::I64_SHR_U => Some((*a as u64).wrapping_shr(*b as u32) as i64),
-                op::I64_SHR_S => Some(a.wrapping_shr(*b as u32)),
-                _ => None,
-            };
-            if let Some(res) = folded_i64 {
-                out.push(WInst::I64Const(res));
-                changed = true;
-                i += 3;
-                continue;
-            }
-            let folded_cmp = match *opc {
-                op::I64_EQ => Some(i32::from(a == b)),
-                op::I64_NE => Some(i32::from(a != b)),
-                op::I64_LT_S => Some(i32::from(a < b)),
-                op::I64_LT_U => Some(i32::from((*a as u64) < (*b as u64))),
-                op::I64_GT_S => Some(i32::from(a > b)),
-                op::I64_GT_U => Some(i32::from((*a as u64) > (*b as u64))),
-                op::I64_LE_S => Some(i32::from(a <= b)),
-                op::I64_LE_U => Some(i32::from((*a as u64) <= (*b as u64))),
-                op::I64_GE_S => Some(i32::from(a >= b)),
-                op::I64_GE_U => Some(i32::from((*a as u64) >= (*b as u64))),
-                _ => None,
-            };
-            if let Some(res) = folded_cmp {
-                out.push(WInst::I32Const(res));
-                changed = true;
-                i += 3;
-                continue;
-            }
-        }
-        // `i32.const k1; i32.add; i32.const k2; i32.add` -> `i32.const (k1 + k2); i32.add`.
-        if i + 3 < n
-            && let (WInst::I32Const(k1), WInst::Plain(op::I32_ADD), WInst::I32Const(k2), WInst::Plain(op::I32_ADD)) =
-                (&instrs[i], &instrs[i + 1], &instrs[i + 2], &instrs[i + 3])
-        {
-            let sum = k1.wrapping_add(*k2);
-            if sum != 0 {
-                out.push(WInst::I32Const(sum));
-                out.push(WInst::Plain(op::I32_ADD));
-            }
-            changed = true;
-            i += 4;
-            continue;
-        }
-        // `i64.const 32; i64.shr_u; i32.wrap_i64; i64.extend_i32_u` -> `i64.const 32; i64.shr_u`
-        // Valid for any unsigned right shift by `32 <= (k & 63) < 64`: upper 32 bits are already zero.
-        if i + 3 < n
-            && let WInst::I64Const(k) = instrs[i]
-            && (k as u64 & 63) >= 32
-            && instrs[i + 1] == WInst::Plain(op::I64_SHR_U)
-            && instrs[i + 2] == WInst::Plain(op::I32_WRAP_I64)
-            && instrs[i + 3] == WInst::Plain(op::I64_EXTEND_I32_U)
-        {
-            out.push(WInst::I64Const(k));
-            out.push(WInst::Plain(op::I64_SHR_U));
-            changed = true;
-            i += 4;
-            continue;
-        }
-        // `i64.const 32; i64.shr_u; i64.const 32; i64.shl; i64.const 0xFFFF_FFFF; i64.or`
-        // -> `i64.const 0xFFFF_FFFF; i64.or` (clearing low 32 bits before ORing all 1s is a no-op).
-        if i + 5 < n
-            && instrs[i] == WInst::I64Const(32)
-            && instrs[i + 1] == WInst::Plain(op::I64_SHR_U)
-            && instrs[i + 2] == WInst::I64Const(32)
-            && instrs[i + 3] == WInst::Plain(op::I64_SHL)
-            && instrs[i + 4] == WInst::I64Const(0xFFFF_FFFF)
-            && instrs[i + 5] == WInst::Plain(op::I64_OR)
-        {
-            out.push(WInst::I64Const(0xFFFF_FFFF));
-            out.push(WInst::Plain(op::I64_OR));
-            changed = true;
-            i += 6;
-            continue;
-        }
-        // `i32.const 0; i32.eq` -> `i32.eqz`; `i64.const 0; i64.eq` -> `i64.eqz`.
-        if i + 1 < n && instrs[i] == WInst::I32Const(0) && instrs[i + 1] == WInst::Plain(op::I32_EQ) {
-            out.push(WInst::Plain(op::I32_EQZ));
-            changed = true;
-            i += 2;
-            continue;
-        }
-        if i + 1 < n && instrs[i] == WInst::I64Const(0) && instrs[i + 1] == WInst::Plain(op::I64_EQ) {
-            out.push(WInst::Plain(op::I64_EQZ));
-            changed = true;
-            i += 2;
-            continue;
-        }
-        // `i64.const 0; i64.ne` (3 bytes) -> `i64.eqz; i32.eqz` (2 bytes, also enables further `eqz` folding).
-        if i + 1 < n && instrs[i] == WInst::I64Const(0) && instrs[i + 1] == WInst::Plain(op::I64_NE) {
-            out.push(WInst::Plain(op::I64_EQZ));
-            out.push(WInst::Plain(op::I32_EQZ));
-            changed = true;
-            i += 2;
-            continue;
-        }
-        // Commutative zero-on-left: `const 0; local.get x; eq/add/or/xor`.
-        if i + 2 < n
-            && instrs[i] == WInst::I32Const(0)
-            && let WInst::LocalGet(x) = instrs[i + 1]
-        {
-            match instrs[i + 2] {
-                WInst::Plain(op::I32_EQ) => {
-                    out.push(WInst::LocalGet(x));
-                    out.push(WInst::Plain(op::I32_EQZ));
-                    changed = true;
-                    i += 3;
-                    continue;
+            WInst::I32Const(v) => {
+                // Constant folding for non-trapping integer conversions & unary/binary ops.
+                if i + 1 < n {
+                    match instrs[i + 1] {
+                        WInst::Plain(op::I64_EXTEND_I32_U) => {
+                            ensure_out!(i);
+                            out.push(WInst::I64Const(i64::from(v as u32)));
+                            i += 2;
+                            continue;
+                        }
+                        WInst::Plain(op::I64_EXTEND_I32_S) => {
+                            ensure_out!(i);
+                            out.push(WInst::I64Const(i64::from(v)));
+                            i += 2;
+                            continue;
+                        }
+                        WInst::Plain(op::I32_EQZ) => {
+                            ensure_out!(i);
+                            out.push(WInst::I32Const(i32::from(v == 0)));
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-                WInst::Plain(op::I32_ADD | op::I32_OR | op::I32_XOR) => {
-                    out.push(WInst::LocalGet(x));
-                    changed = true;
-                    i += 3;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if i + 2 < n
-            && instrs[i] == WInst::I64Const(0)
-            && let WInst::LocalGet(x) = instrs[i + 1]
-        {
-            match instrs[i + 2] {
-                WInst::Plain(op::I64_EQ) => {
-                    out.push(WInst::LocalGet(x));
-                    out.push(WInst::Plain(op::I64_EQZ));
-                    changed = true;
-                    i += 3;
-                    continue;
-                }
-                WInst::Plain(op::I64_ADD | op::I64_OR | op::I64_XOR) => {
-                    out.push(WInst::LocalGet(x));
-                    changed = true;
-                    i += 3;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        // Narrow unsigned load + negative offset `k in [-255, 0]` (resp. `[-65535, 0]`):
-        // Since `u in [0, 255]`, `u + k in [-255, 255]`, whose only multiple of 256 is 0.
-        // Thus `((u + k) & 255) == 0` iff `(u + k) == 0`, so `i32.const 255; i32.and`
-        // before `i32.eqz`/`if`/`br_if` is redundant!
-        // Pattern A (direct): `load8_u; i32.const k; i32.add; i32.const 255; i32.and; eqz/if/br_if`
-        if i + 5 < n
-            && let WInst::Load { opc: lop @ (op::I32_LOAD8_U | op::I32_LOAD16_U), .. } = instrs[i]
-            && let WInst::I32Const(k) = instrs[i + 1]
-            && instrs[i + 2] == WInst::Plain(op::I32_ADD)
-            && let WInst::I32Const(mask) = instrs[i + 3]
-            && instrs[i + 4] == WInst::Plain(op::I32_AND)
-            && matches!(instrs[i + 5], WInst::Plain(op::I32_EQZ) | WInst::If(_) | WInst::BrIf(_))
-            && ((lop == op::I32_LOAD8_U && (-255..=0).contains(&k) && mask == 255)
-                || (lop == op::I32_LOAD16_U && (-65535..=0).contains(&k) && mask == 65535))
-        {
-            out.push(instrs[i].clone());
-            out.push(instrs[i + 1].clone());
-            out.push(instrs[i + 2].clone());
-            changed = true;
-            i += 5;
-            continue;
-        }
-        // Pattern B (with store8/store16 + local.tee):
-        // `load8_u; i32.const k; i32.add; local.tee x; store8; local.get x; i32.const 255; i32.and; eqz/if/br_if`
-        if i + 8 < n
-            && let WInst::Load { opc: lop @ (op::I32_LOAD8_U | op::I32_LOAD16_U), .. } = instrs[i]
-            && let WInst::I32Const(k) = instrs[i + 1]
-            && instrs[i + 2] == WInst::Plain(op::I32_ADD)
-            && let WInst::LocalTee(x) = instrs[i + 3]
-            && matches!(instrs[i + 4], WInst::Store { .. })
-            && instrs[i + 5] == WInst::LocalGet(x)
-            && let WInst::I32Const(mask) = instrs[i + 6]
-            && instrs[i + 7] == WInst::Plain(op::I32_AND)
-            && matches!(instrs[i + 8], WInst::Plain(op::I32_EQZ) | WInst::If(_) | WInst::BrIf(_))
-            && ((lop == op::I32_LOAD8_U && (-255..=0).contains(&k) && mask == 255)
-                || (lop == op::I32_LOAD16_U && (-65535..=0).contains(&k) && mask == 65535))
-        {
-            out.extend_from_slice(&instrs[i..i + 6]);
-            changed = true;
-            i += 8;
-            continue;
-        }
-        // Pattern C (commutative const-on-left with store + local.tee):
-        // `i32.const k; local.get p; load8_u; i32.add; local.tee x; store; local.get x; i32.const 255; i32.and; eqz/if/br_if`
-        if i + 9 < n
-            && let WInst::I32Const(k) = instrs[i]
-            && matches!(instrs[i + 1], WInst::LocalGet(_))
-            && let WInst::Load { opc: lop @ (op::I32_LOAD8_U | op::I32_LOAD16_U), .. } = instrs[i + 2]
-            && instrs[i + 3] == WInst::Plain(op::I32_ADD)
-            && let WInst::LocalTee(x) = instrs[i + 4]
-            && matches!(instrs[i + 5], WInst::Store { .. })
-            && instrs[i + 6] == WInst::LocalGet(x)
-            && let WInst::I32Const(mask) = instrs[i + 7]
-            && instrs[i + 8] == WInst::Plain(op::I32_AND)
-            && matches!(instrs[i + 9], WInst::Plain(op::I32_EQZ) | WInst::If(_) | WInst::BrIf(_))
-            && ((lop == op::I32_LOAD8_U && (-255..=0).contains(&k) && mask == 255)
-                || (lop == op::I32_LOAD16_U && (-65535..=0).contains(&k) && mask == 65535))
-        {
-            out.extend_from_slice(&instrs[i..i + 7]);
-            changed = true;
-            i += 9;
-            continue;
-        }
-        // `i32.const 0; i32.ne; br_if/if` -> `br_if/if`.
-        if i + 2 < n
-            && instrs[i] == WInst::I32Const(0)
-            && instrs[i + 1] == WInst::Plain(op::I32_NE)
-            && matches!(instrs[i + 2], WInst::BrIf(_) | WInst::If(_))
-        {
-            changed = true;
-            i += 2;
-            continue;
-        }
-        // Integer comparison followed by `i32.eqz` -> inverted integer comparison!
-        // (Sound for all integer comparisons; never applied to floats due to NaN.)
-        if i + 1 < n
-            && let WInst::Plain(opc @ (op::I32_EQ..=op::I32_GE_U | op::I64_EQ..=op::I64_GE_U)) = instrs[i]
-            && instrs[i + 1] == WInst::Plain(op::I32_EQZ)
-            && let Some(inv) = inverse_cmp_inst(&WInst::Plain(opc))
-        {
-            out.extend(inv);
-            changed = true;
-            i += 2;
-            continue;
-        }
-        // Integer comparison / `eqz` (known 0/1) followed by `i32.const 1; i32.xor` or `i32.const 1; i32.and`.
-        if i + 2 < n
-            && let WInst::Plain(opc @ (op::I32_EQ..=op::I32_GE_U | op::I64_EQ..=op::I64_GE_U)) = instrs[i]
-            && instrs[i + 1] == WInst::I32Const(1)
-        {
-            match instrs[i + 2] {
-                WInst::Plain(op::I32_XOR | op::I32_NE) => {
-                    if let Some(inv) = inverse_cmp_inst(&WInst::Plain(opc)) {
-                        out.extend(inv);
-                        changed = true;
+                if i + 2 < n
+                    && let (WInst::I32Const(b), WInst::Plain(opc)) = (&instrs[i + 1], &instrs[i + 2])
+                {
+                    let a = v;
+                    let folded = match *opc {
+                        op::I32_ADD => Some(a.wrapping_add(*b)),
+                        op::I32_SUB => Some(a.wrapping_sub(*b)),
+                        op::I32_MUL => Some(a.wrapping_mul(*b)),
+                        op::I32_AND => Some(a & b),
+                        op::I32_OR => Some(a | b),
+                        op::I32_XOR => Some(a ^ b),
+                        op::I32_SHL => Some(a.wrapping_shl(*b as u32)),
+                        op::I32_SHR_U => Some((a as u32).wrapping_shr(*b as u32) as i32),
+                        op::I32_SHR_S => Some(a.wrapping_shr(*b as u32)),
+                        op::I32_EQ => Some(i32::from(a == *b)),
+                        op::I32_NE => Some(i32::from(a != *b)),
+                        op::I32_LT_S => Some(i32::from(a < *b)),
+                        op::I32_LT_U => Some(i32::from((a as u32) < (*b as u32))),
+                        op::I32_GT_S => Some(i32::from(a > *b)),
+                        op::I32_GT_U => Some(i32::from((a as u32) > (*b as u32))),
+                        op::I32_LE_S => Some(i32::from(a <= *b)),
+                        op::I32_LE_U => Some(i32::from((a as u32) <= (*b as u32))),
+                        op::I32_GE_S => Some(i32::from(a >= *b)),
+                        op::I32_GE_U => Some(i32::from((a as u32) >= (*b as u32))),
+                        _ => None,
+                    };
+                    if let Some(res) = folded {
+                        ensure_out!(i);
+                        out.push(WInst::I32Const(res));
                         i += 3;
                         continue;
                     }
                 }
-                WInst::Plain(op::I32_AND | op::I32_EQ) => {
-                    out.push(WInst::Plain(opc));
-                    changed = true;
+                // `i32.const k1; i32.add; i32.const k2; i32.add` -> `i32.const (k1 + k2); i32.add`.
+                if i + 3 < n
+                    && matches!(instrs[i + 1], WInst::Plain(op::I32_ADD))
+                    && let WInst::I32Const(k2) = instrs[i + 2]
+                    && matches!(instrs[i + 3], WInst::Plain(op::I32_ADD))
+                {
+                    ensure_out!(i);
+                    let sum = v.wrapping_add(k2);
+                    if sum != 0 {
+                        out.push(WInst::I32Const(sum));
+                        out.push(WInst::Plain(op::I32_ADD));
+                    }
+                    i += 4;
+                    continue;
+                }
+                // `i32.const 0; i32.eq` -> `i32.eqz`.
+                if v == 0 && i + 1 < n && matches!(instrs[i + 1], WInst::Plain(op::I32_EQ)) {
+                    ensure_out!(i);
+                    out.push(WInst::Plain(op::I32_EQZ));
+                    i += 2;
+                    continue;
+                }
+                // Commutative zero-on-left: `const 0; local.get x; eq/add/or/xor`.
+                if v == 0
+                    && i + 2 < n
+                    && let WInst::LocalGet(x) = instrs[i + 1]
+                {
+                    match instrs[i + 2] {
+                        WInst::Plain(op::I32_EQ) => {
+                            ensure_out!(i);
+                            out.push(WInst::LocalGet(x));
+                            out.push(WInst::Plain(op::I32_EQZ));
+                            i += 3;
+                            continue;
+                        }
+                        WInst::Plain(op::I32_ADD | op::I32_OR | op::I32_XOR) => {
+                            ensure_out!(i);
+                            out.push(WInst::LocalGet(x));
+                            i += 3;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                // Pattern C (commutative const-on-left with store + local.tee):
+                // `i32.const k; local.get p; load8_u; i32.add; local.tee x; store; local.get x; i32.const 255; i32.and; eqz/if/br_if`
+                if i + 9 < n
+                    && matches!(instrs[i + 1], WInst::LocalGet(_))
+                    && let WInst::Load { opc: lop @ (op::I32_LOAD8_U | op::I32_LOAD16_U), .. } = instrs[i + 2]
+                    && matches!(instrs[i + 3], WInst::Plain(op::I32_ADD))
+                    && let WInst::LocalTee(x) = instrs[i + 4]
+                    && matches!(instrs[i + 5], WInst::Store { .. })
+                    && matches!(instrs[i + 6], WInst::LocalGet(y) if y == x)
+                    && let WInst::I32Const(mask) = instrs[i + 7]
+                    && matches!(instrs[i + 8], WInst::Plain(op::I32_AND))
+                    && matches!(instrs[i + 9], WInst::Plain(op::I32_EQZ) | WInst::If(_) | WInst::BrIf(_))
+                    && ((lop == op::I32_LOAD8_U && (-255..=0).contains(&v) && mask == 255)
+                        || (lop == op::I32_LOAD16_U && (-65535..=0).contains(&v) && mask == 65535))
+                {
+                    ensure_out!(i);
+                    for slot in &mut instrs[i..i + 7] {
+                        out.push(std::mem::replace(slot, WInst::Nop));
+                    }
+                    i += 9;
+                    continue;
+                }
+                // `i32.const 0; i32.ne; br_if/if` -> `br_if/if`.
+                if v == 0
+                    && i + 2 < n
+                    && matches!(instrs[i + 1], WInst::Plain(op::I32_NE))
+                    && matches!(instrs[i + 2], WInst::BrIf(_) | WInst::If(_))
+                {
+                    ensure_out!(i);
+                    i += 2;
+                    continue;
+                }
+                // `<pure V1>; <pure V2>; <pure C>; i32.eqz; select` -> `<pure V2>; <pure V1>; <pure C>; select`.
+                if i + 4 < n
+                    && is_pure_push(&instrs[i + 1])
+                    && is_pure_push(&instrs[i + 2])
+                    && matches!(instrs[i + 3], WInst::Plain(op::I32_EQZ))
+                    && matches!(instrs[i + 4], WInst::Select)
+                {
+                    ensure_out!(i);
+                    out.push(std::mem::replace(&mut instrs[i + 1], WInst::Nop));
+                    out.push(WInst::I32Const(v));
+                    out.push(std::mem::replace(&mut instrs[i + 2], WInst::Nop));
+                    out.push(WInst::Select);
+                    i += 5;
+                    continue;
+                }
+                // `i32.const 0; br_if d` -> drop both; `i32.const nonzero; br_if d` -> `br d`.
+                if i + 1 < n
+                    && let WInst::BrIf(d) = instrs[i + 1]
+                {
+                    ensure_out!(i);
+                    if v != 0 {
+                        out.push(WInst::Br(d));
+                    }
+                    i += 2;
+                    continue;
+                }
+                // Identity ops with 0: `i32.const 0; i32.add/sub/or/xor`.
+                if v == 0
+                    && i + 1 < n
+                    && matches!(instrs[i + 1], WInst::Plain(op::I32_ADD | op::I32_SUB | op::I32_OR | op::I32_XOR))
+                {
+                    ensure_out!(i);
+                    i += 2;
+                    continue;
+                }
+                // Pure push followed by `drop`.
+                if i + 1 < n && matches!(instrs[i + 1], WInst::Drop) {
+                    ensure_out!(i);
+                    i += 2;
+                    continue;
+                }
+            }
+            WInst::I64Const(v) => {
+                if i + 1 < n {
+                    match instrs[i + 1] {
+                        WInst::Plain(op::I32_WRAP_I64) => {
+                            ensure_out!(i);
+                            out.push(WInst::I32Const(v as i32));
+                            i += 2;
+                            continue;
+                        }
+                        WInst::Plain(op::I64_EQZ) => {
+                            ensure_out!(i);
+                            out.push(WInst::I32Const(i32::from(v == 0)));
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if i + 2 < n
+                    && let (WInst::I64Const(b), WInst::Plain(opc)) = (&instrs[i + 1], &instrs[i + 2])
+                {
+                    let a = v;
+                    let folded_i64 = match *opc {
+                        op::I64_ADD => Some(a.wrapping_add(*b)),
+                        op::I64_SUB => Some(a.wrapping_sub(*b)),
+                        op::I64_MUL => Some(a.wrapping_mul(*b)),
+                        op::I64_AND => Some(a & b),
+                        op::I64_OR => Some(a | b),
+                        op::I64_XOR => Some(a ^ b),
+                        op::I64_SHL => Some(a.wrapping_shl(*b as u32)),
+                        op::I64_SHR_U => Some((a as u64).wrapping_shr(*b as u32) as i64),
+                        op::I64_SHR_S => Some(a.wrapping_shr(*b as u32)),
+                        _ => None,
+                    };
+                    if let Some(res) = folded_i64 {
+                        ensure_out!(i);
+                        out.push(WInst::I64Const(res));
+                        i += 3;
+                        continue;
+                    }
+                    let folded_cmp = match *opc {
+                        op::I64_EQ => Some(i32::from(a == *b)),
+                        op::I64_NE => Some(i32::from(a != *b)),
+                        op::I64_LT_S => Some(i32::from(a < *b)),
+                        op::I64_LT_U => Some(i32::from((a as u64) < (*b as u64))),
+                        op::I64_GT_S => Some(i32::from(a > *b)),
+                        op::I64_GT_U => Some(i32::from((a as u64) > (*b as u64))),
+                        op::I64_LE_S => Some(i32::from(a <= *b)),
+                        op::I64_LE_U => Some(i32::from((a as u64) <= (*b as u64))),
+                        op::I64_GE_S => Some(i32::from(a >= *b)),
+                        op::I64_GE_U => Some(i32::from((a as u64) >= (*b as u64))),
+                        _ => None,
+                    };
+                    if let Some(res) = folded_cmp {
+                        ensure_out!(i);
+                        out.push(WInst::I32Const(res));
+                        i += 3;
+                        continue;
+                    }
+                }
+                // `i64.const 32; i64.shr_u; i32.wrap_i64; i64.extend_i32_u` -> `i64.const 32; i64.shr_u`
+                // Valid for any unsigned right shift by `32 <= (k & 63) < 64`: upper 32 bits are already zero.
+                if i + 3 < n
+                    && (v as u64 & 63) >= 32
+                    && matches!(instrs[i + 1], WInst::Plain(op::I64_SHR_U))
+                    && matches!(instrs[i + 2], WInst::Plain(op::I32_WRAP_I64))
+                    && matches!(instrs[i + 3], WInst::Plain(op::I64_EXTEND_I32_U))
+                {
+                    ensure_out!(i);
+                    out.push(WInst::I64Const(v));
+                    out.push(WInst::Plain(op::I64_SHR_U));
+                    i += 4;
+                    continue;
+                }
+                // `i64.const 32; i64.shr_u; i64.const 32; i64.shl; i64.const 0xFFFF_FFFF; i64.or`
+                // -> `i64.const 0xFFFF_FFFF; i64.or` (clearing low 32 bits before ORing all 1s is a no-op).
+                if v == 32
+                    && i + 5 < n
+                    && matches!(instrs[i + 1], WInst::Plain(op::I64_SHR_U))
+                    && matches!(instrs[i + 2], WInst::I64Const(32))
+                    && matches!(instrs[i + 3], WInst::Plain(op::I64_SHL))
+                    && matches!(instrs[i + 4], WInst::I64Const(0xFFFF_FFFF))
+                    && matches!(instrs[i + 5], WInst::Plain(op::I64_OR))
+                {
+                    ensure_out!(i);
+                    out.push(WInst::I64Const(0xFFFF_FFFF));
+                    out.push(WInst::Plain(op::I64_OR));
+                    i += 6;
+                    continue;
+                }
+                // `i64.const 0; i64.eq` -> `i64.eqz`.
+                if v == 0 && i + 1 < n && matches!(instrs[i + 1], WInst::Plain(op::I64_EQ)) {
+                    ensure_out!(i);
+                    out.push(WInst::Plain(op::I64_EQZ));
+                    i += 2;
+                    continue;
+                }
+                // `i64.const 0; i64.ne` (3 bytes) -> `i64.eqz; i32.eqz` (2 bytes, also enables further `eqz` folding).
+                if v == 0 && i + 1 < n && matches!(instrs[i + 1], WInst::Plain(op::I64_NE)) {
+                    ensure_out!(i);
+                    out.push(WInst::Plain(op::I64_EQZ));
+                    out.push(WInst::Plain(op::I32_EQZ));
+                    i += 2;
+                    continue;
+                }
+                // Commutative zero-on-left: `const 0; local.get x; eq/add/or/xor`.
+                if v == 0
+                    && i + 2 < n
+                    && let WInst::LocalGet(x) = instrs[i + 1]
+                {
+                    match instrs[i + 2] {
+                        WInst::Plain(op::I64_EQ) => {
+                            ensure_out!(i);
+                            out.push(WInst::LocalGet(x));
+                            out.push(WInst::Plain(op::I64_EQZ));
+                            i += 3;
+                            continue;
+                        }
+                        WInst::Plain(op::I64_ADD | op::I64_OR | op::I64_XOR) => {
+                            ensure_out!(i);
+                            out.push(WInst::LocalGet(x));
+                            i += 3;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                // `<pure V1>; <pure V2>; <pure C>; i32.eqz; select` -> `<pure V2>; <pure V1>; <pure C>; select`.
+                if i + 4 < n
+                    && is_pure_push(&instrs[i + 1])
+                    && is_pure_push(&instrs[i + 2])
+                    && matches!(instrs[i + 3], WInst::Plain(op::I32_EQZ))
+                    && matches!(instrs[i + 4], WInst::Select)
+                {
+                    ensure_out!(i);
+                    out.push(std::mem::replace(&mut instrs[i + 1], WInst::Nop));
+                    out.push(WInst::I64Const(v));
+                    out.push(std::mem::replace(&mut instrs[i + 2], WInst::Nop));
+                    out.push(WInst::Select);
+                    i += 5;
+                    continue;
+                }
+                // Identity ops with 0: `i64.const 0; i64.add/sub/or/xor`.
+                if v == 0
+                    && i + 1 < n
+                    && matches!(instrs[i + 1], WInst::Plain(op::I64_ADD | op::I64_SUB | op::I64_OR | op::I64_XOR))
+                {
+                    ensure_out!(i);
+                    i += 2;
+                    continue;
+                }
+                // Pure push followed by `drop`.
+                if i + 1 < n && matches!(instrs[i + 1], WInst::Drop) {
+                    ensure_out!(i);
+                    i += 2;
+                    continue;
+                }
+            }
+            WInst::Load { opc: lop @ (op::I32_LOAD8_U | op::I32_LOAD16_U), .. } => {
+                // Pattern A (direct): `load8_u; i32.const k; i32.add; i32.const 255; i32.and; eqz/if/br_if`
+                if i + 5 < n
+                    && let WInst::I32Const(k) = instrs[i + 1]
+                    && matches!(instrs[i + 2], WInst::Plain(op::I32_ADD))
+                    && let WInst::I32Const(mask) = instrs[i + 3]
+                    && matches!(instrs[i + 4], WInst::Plain(op::I32_AND))
+                    && matches!(instrs[i + 5], WInst::Plain(op::I32_EQZ) | WInst::If(_) | WInst::BrIf(_))
+                    && ((lop == op::I32_LOAD8_U && (-255..=0).contains(&k) && mask == 255)
+                        || (lop == op::I32_LOAD16_U && (-65535..=0).contains(&k) && mask == 65535))
+                {
+                    ensure_out!(i);
+                    out.push(std::mem::replace(&mut instrs[i], WInst::Nop));
+                    out.push(WInst::I32Const(k));
+                    out.push(WInst::Plain(op::I32_ADD));
+                    i += 5;
+                    continue;
+                }
+                // Pattern B (with store8/store16 + local.tee):
+                // `load8_u; i32.const k; i32.add; local.tee x; store8; local.get x; i32.const 255; i32.and; eqz/if/br_if`
+                if i + 8 < n
+                    && let WInst::I32Const(k) = instrs[i + 1]
+                    && matches!(instrs[i + 2], WInst::Plain(op::I32_ADD))
+                    && let WInst::LocalTee(x) = instrs[i + 3]
+                    && matches!(instrs[i + 4], WInst::Store { .. })
+                    && matches!(instrs[i + 5], WInst::LocalGet(y) if y == x)
+                    && let WInst::I32Const(mask) = instrs[i + 6]
+                    && matches!(instrs[i + 7], WInst::Plain(op::I32_AND))
+                    && matches!(instrs[i + 8], WInst::Plain(op::I32_EQZ) | WInst::If(_) | WInst::BrIf(_))
+                    && ((lop == op::I32_LOAD8_U && (-255..=0).contains(&k) && mask == 255)
+                        || (lop == op::I32_LOAD16_U && (-65535..=0).contains(&k) && mask == 65535))
+                {
+                    ensure_out!(i);
+                    for slot in &mut instrs[i..i + 6] {
+                        out.push(std::mem::replace(slot, WInst::Nop));
+                    }
+                    i += 8;
+                    continue;
+                }
+                // Redundant narrow masks on already-zero-extended loads.
+                if i + 2 < n
+                    && matches!(instrs[i + 2], WInst::Plain(op::I32_AND))
+                    && ((lop == op::I32_LOAD8_U && matches!(instrs[i + 1], WInst::I32Const(0xFF)))
+                        || (lop == op::I32_LOAD16_U && matches!(instrs[i + 1], WInst::I32Const(0xFFFF))))
+                {
+                    ensure_out!(i);
+                    out.push(std::mem::replace(&mut instrs[i], WInst::Nop));
                     i += 3;
                     continue;
                 }
-                _ => {}
             }
-        }
-        // `<pure V1>; <pure V2>; <pure C>; i32.eqz; select` -> `<pure V2>; <pure V1>; <pure C>; select`.
-        if i + 4 < n
-            && is_pure_push(&instrs[i])
-            && is_pure_push(&instrs[i + 1])
-            && is_pure_push(&instrs[i + 2])
-            && instrs[i + 3] == WInst::Plain(op::I32_EQZ)
-            && instrs[i + 4] == WInst::Select
-        {
-            out.push(instrs[i + 1].clone());
-            out.push(instrs[i].clone());
-            out.push(instrs[i + 2].clone());
-            out.push(WInst::Select);
-            changed = true;
-            i += 5;
-            continue;
-        }
-        // `i32.const 0; br_if d` -> drop both; `i32.const nonzero; br_if d` -> `br d`.
-        if i + 1 < n
-            && let WInst::I32Const(c) = instrs[i]
-            && let WInst::BrIf(d) = instrs[i + 1]
-        {
-            if c != 0 {
-                out.push(WInst::Br(d));
-            }
-            changed = true;
-            i += 2;
-            continue;
-        }
-        // `i32.eqz; i32.eqz; br_if/if` -> `br_if/if`.
-        if i + 2 < n
-            && instrs[i] == WInst::Plain(op::I32_EQZ)
-            && instrs[i + 1] == WInst::Plain(op::I32_EQZ)
-            && matches!(instrs[i + 2], WInst::BrIf(_) | WInst::If(_))
-        {
-            changed = true;
-            i += 2;
-            continue;
-        }
-        // Redundant narrow masks on already-zero-extended loads/comparisons.
-        if i + 2 < n
-            && let WInst::Load { opc: op::I32_LOAD8_U, .. } = instrs[i]
-            && instrs[i + 1] == WInst::I32Const(0xFF)
-            && instrs[i + 2] == WInst::Plain(op::I32_AND)
-        {
-            out.push(instrs[i].clone());
-            changed = true;
-            i += 3;
-            continue;
-        }
-        if i + 2 < n
-            && let WInst::Load { opc: op::I32_LOAD16_U, .. } = instrs[i]
-            && instrs[i + 1] == WInst::I32Const(0xFFFF)
-            && instrs[i + 2] == WInst::Plain(op::I32_AND)
-        {
-            out.push(instrs[i].clone());
-            changed = true;
-            i += 3;
-            continue;
-        }
-        // Identity ops with 0: `i32.const 0; i32.add/sub/or/xor`.
-        if i + 1 < n
-            && instrs[i] == WInst::I32Const(0)
-            && matches!(instrs[i + 1], WInst::Plain(op::I32_ADD | op::I32_SUB | op::I32_OR | op::I32_XOR))
-        {
-            changed = true;
-            i += 2;
-            continue;
-        }
-        if i + 1 < n
-            && instrs[i] == WInst::I64Const(0)
-            && matches!(instrs[i + 1], WInst::Plain(op::I64_ADD | op::I64_SUB | op::I64_OR | op::I64_XOR))
-        {
-            changed = true;
-            i += 2;
-            continue;
-        }
-        // Pure push followed by `drop`.
-        if i + 1 < n && is_pure_push(&instrs[i]) && instrs[i + 1] == WInst::Drop {
-            changed = true;
-            i += 2;
-            continue;
-        }
-        // Local-access peepholes against the last emitted instruction.
-        if let Some(prev) = out.last_mut() {
-            match (&*prev, &instrs[i]) {
-                (WInst::LocalSet(a), WInst::LocalGet(b)) if a == b => {
-                    *prev = WInst::LocalTee(*a);
-                    changed = true;
-                    i += 1;
-                    continue;
+            WInst::Plain(opc) => {
+                // Integer comparison followed by `i32.eqz` -> inverted integer comparison!
+                // (Sound for all integer comparisons; never applied to floats due to NaN.)
+                if matches!(opc, op::I32_EQ..=op::I32_GE_U | op::I64_EQ..=op::I64_GE_U) {
+                    if i + 1 < n
+                        && matches!(instrs[i + 1], WInst::Plain(op::I32_EQZ))
+                        && let Some(inv) = inverse_cmp_inst(&WInst::Plain(opc))
+                    {
+                        ensure_out!(i);
+                        out.extend(inv);
+                        i += 2;
+                        continue;
+                    }
+                    // Integer comparison / `eqz` (known 0/1) followed by `i32.const 1; i32.xor` or `i32.const 1; i32.and`.
+                    if i + 2 < n && matches!(instrs[i + 1], WInst::I32Const(1)) {
+                        match instrs[i + 2] {
+                            WInst::Plain(op::I32_XOR | op::I32_NE) => {
+                                if let Some(inv) = inverse_cmp_inst(&WInst::Plain(opc)) {
+                                    ensure_out!(i);
+                                    out.extend(inv);
+                                    i += 3;
+                                    continue;
+                                }
+                            }
+                            WInst::Plain(op::I32_AND | op::I32_EQ) => {
+                                ensure_out!(i);
+                                out.push(WInst::Plain(opc));
+                                i += 3;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                (WInst::LocalTee(a), WInst::LocalSet(b)) if a == b => {
-                    *prev = WInst::LocalSet(*a);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                (WInst::LocalGet(a), WInst::LocalSet(b)) if a == b => {
-                    out.pop();
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                (WInst::LocalGet(a), WInst::LocalTee(b)) if a == b => {
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                (WInst::Plain(op::I32_EQZ), WInst::Plain(op::I32_EQZ))
-                    if matches!(instrs.get(i + 1), Some(WInst::BrIf(_) | WInst::If(_))) =>
+                // `i32.eqz; i32.eqz; br_if/if` -> `br_if/if`.
+                if opc == op::I32_EQZ
+                    && i + 2 < n
+                    && matches!(instrs[i + 1], WInst::Plain(op::I32_EQZ))
+                    && matches!(instrs[i + 2], WInst::BrIf(_) | WInst::If(_))
                 {
-                    out.pop();
-                    changed = true;
-                    i += 1;
+                    ensure_out!(i);
+                    i += 2;
                     continue;
                 }
-                _ => {}
+            }
+            WInst::LocalGet(_) | WInst::F32Const(_) | WInst::F64Const(_) => {
+                // `<pure V1>; <pure V2>; <pure C>; i32.eqz; select` -> `<pure V2>; <pure V1>; <pure C>; select`.
+                if i + 4 < n
+                    && is_pure_push(&instrs[i + 1])
+                    && is_pure_push(&instrs[i + 2])
+                    && matches!(instrs[i + 3], WInst::Plain(op::I32_EQZ))
+                    && matches!(instrs[i + 4], WInst::Select)
+                {
+                    ensure_out!(i);
+                    out.push(std::mem::replace(&mut instrs[i + 1], WInst::Nop));
+                    out.push(std::mem::replace(&mut instrs[i], WInst::Nop));
+                    out.push(std::mem::replace(&mut instrs[i + 2], WInst::Nop));
+                    out.push(WInst::Select);
+                    i += 5;
+                    continue;
+                }
+                // Pure push followed by `drop`.
+                if i + 1 < n && matches!(instrs[i + 1], WInst::Drop) {
+                    ensure_out!(i);
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
+        // Local-access peepholes against the last emitted instruction.
+        if matches!(
+            instrs[i],
+            WInst::LocalGet(_) | WInst::LocalSet(_) | WInst::LocalTee(_) | WInst::Plain(op::I32_EQZ)
+        ) {
+            let prev_opt = if changed {
+                out.last()
+            } else if i > 0 {
+                Some(&instrs[i - 1])
+            } else {
+                None
+            };
+            if let Some(prev) = prev_opt {
+                match (prev, &instrs[i]) {
+                    (&WInst::LocalSet(a), &WInst::LocalGet(b)) if a == b => {
+                        ensure_out!(i);
+                        *out.last_mut().unwrap() = WInst::LocalTee(a);
+                        i += 1;
+                        continue;
+                    }
+                    (&WInst::LocalTee(a), &WInst::LocalSet(b)) if a == b => {
+                        ensure_out!(i);
+                        *out.last_mut().unwrap() = WInst::LocalSet(a);
+                        i += 1;
+                        continue;
+                    }
+                    (&WInst::LocalGet(a), &WInst::LocalSet(b)) if a == b => {
+                        ensure_out!(i);
+                        out.pop();
+                        i += 1;
+                        continue;
+                    }
+                    (&WInst::LocalGet(a), &WInst::LocalTee(b)) if a == b => {
+                        ensure_out!(i);
+                        i += 1;
+                        continue;
+                    }
+                    (&WInst::Plain(op::I32_EQZ), &WInst::Plain(op::I32_EQZ))
+                        if matches!(instrs.get(i + 1), Some(WInst::BrIf(_) | WInst::If(_))) =>
+                    {
+                        ensure_out!(i);
+                        out.pop();
+                        i += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
         }
-        out.push(instrs[i].clone());
+        if changed {
+            out.push(std::mem::replace(&mut instrs[i], WInst::Nop));
+        }
         i += 1;
     }
     if changed {
@@ -2537,7 +2604,8 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                 _ => {}
             }
         }
-        // Remove innermost unused `block` first so indices stay simple.
+        // Remove unused `block`s inside-out in a single pass.
+        let mut any_removed = false;
         for i in (0..n).rev() {
             if let WInst::Block(bt) = instrs[i]
                 && !used[i]
@@ -2545,22 +2613,27 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                 let end_i = ctl.end_of[i];
                 let safe_typed = bt == BlockTy::Void
                     || end_i == i + 1
-                    || !is_unconditional_exit(&instrs[end_i - 1])
+                    || (!matches!(instrs[end_i - 1], WInst::Nop) && !is_unconditional_exit(&instrs[end_i - 1]))
                     || end_i + 1 == n
                     || matches!(instrs[end_i + 1], WInst::End | WInst::Else);
                 if safe_typed {
                     adjust_escaping_branches(instrs, i + 1, end_i, -1);
-                    instrs.remove(end_i);
-                    instrs.remove(i);
-                    return true;
+                    instrs[end_i] = WInst::Nop;
+                    instrs[i] = WInst::Nop;
+                    any_removed = true;
                 }
             }
+        }
+        if any_removed {
+            instrs.retain(|w| !matches!(w, WInst::Nop));
+            return true;
         }
     }
 
     // 3a2. Strip dead instructions immediately after an unconditional exit up to
     // the enclosing `else` or `end`.
     {
+        let mut any_dead = false;
         let mut i = 0;
         while i + 1 < n {
             if is_unconditional_exit(&instrs[i])
@@ -2583,11 +2656,19 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                     k += 1;
                 }
                 if k > i + 1 {
-                    instrs.drain(i + 1..k);
-                    return true;
+                    for slot in &mut instrs[i + 1..k] {
+                        *slot = WInst::Nop;
+                    }
+                    any_dead = true;
+                    i = k;
+                    continue;
                 }
             }
             i += 1;
+        }
+        if any_dead {
+            instrs.retain(|w| !matches!(w, WInst::Nop));
+            return true;
         }
     }
 
@@ -2630,6 +2711,8 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
     // whose `end` is followed by `br`/`return`/`unreachable`, never targeting an `if`).
     {
         let mut stack: Vec<usize> = Vec::new();
+        let mut changed_3b = false;
+        let mut inserted_nop = false;
         for i in 0..n {
             match &instrs[i] {
                 WInst::Block(_) | WInst::Loop(_) | WInst::If(_) => stack.push(i),
@@ -2646,23 +2729,25 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                         let falls_through = !is_loop
                             && (d == 0 || target_void)
                             && i + d + 1 < n
-                            && (1..=d + 1).all(|k| instrs[i + k] == WInst::End);
+                            && (1..=d + 1).all(|k| matches!(instrs[i + k], WInst::End));
                         if falls_through {
-                            instrs.remove(i);
-                            return true;
+                            instrs[i] = WInst::Nop;
+                            changed_3b = true;
+                            inserted_nop = true;
+                            continue;
                         }
                         // Branch threading: `br d` -> void `block` -> `end` -> `br d2` / `return` / `unreachable`.
-                        if instrs[target_open] == WInst::Block(BlockTy::Void) {
+                        if matches!(instrs[target_open], WInst::Block(BlockTy::Void)) {
                             let end_i = ctl.end_of[target_open];
                             if end_i + 1 < n {
                                 match instrs[end_i + 1] {
                                     WInst::Return if func_results == 0 => {
                                         instrs[i] = WInst::Return;
-                                        return true;
+                                        changed_3b = true;
                                     }
                                     WInst::Unreachable => {
                                         instrs[i] = WInst::Unreachable;
-                                        return true;
+                                        changed_3b = true;
                                     }
                                     WInst::Br(d2) => {
                                         let new_d = d + 1 + d2 as usize;
@@ -2672,7 +2757,7 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                                                 && matches!(instrs[outer_open], WInst::Block(BlockTy::Void) | WInst::Loop(BlockTy::Void))
                                             {
                                                 instrs[i] = WInst::Br(new_d as u32);
-                                                return true;
+                                                changed_3b = true;
                                             }
                                         }
                                     }
@@ -2686,7 +2771,7 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                     let d = *d as usize;
                     if d < stack.len() {
                         let target_open = stack[stack.len() - 1 - d];
-                        if instrs[target_open] == WInst::Block(BlockTy::Void) {
+                        if matches!(instrs[target_open], WInst::Block(BlockTy::Void)) {
                             let end_i = ctl.end_of[target_open];
                             if end_i + 1 < n
                                 && let WInst::Br(d2) = instrs[end_i + 1]
@@ -2696,7 +2781,7 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                                     let outer_open = stack[stack.len() - 1 - new_d];
                                     if matches!(instrs[outer_open], WInst::Block(BlockTy::Void) | WInst::Loop(BlockTy::Void)) {
                                         instrs[i] = WInst::BrIf(new_d as u32);
-                                        return true;
+                                        changed_3b = true;
                                     }
                                 }
                             }
@@ -2706,16 +2791,22 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                 _ => {}
             }
         }
+        if changed_3b {
+            if inserted_nop {
+                instrs.retain(|w| !matches!(w, WInst::Nop));
+            }
+            return true;
+        }
     }
 
     // 3c. `if` simplifications & tail-merging (walk inside-out so nested `if`s collapse completely).
-    // Only snapshot the open control stack at `If(Void)` instructions (not every instruction).
-    let heights = compute_inst_heights(instrs, func_arities, func_results);
+    // Only snapshot the open control stack at `If(Void)` instructions (not every instruction),
+    // and compute stack heights lazily only when a tail-merging candidate actually matches.
     let mut if_entries: Vec<(usize, SmallVec<[usize; 16]>)> = Vec::new();
     {
         let mut st: SmallVec<[usize; 16]> = SmallVec::new();
         for (i, inst) in instrs.iter().enumerate() {
-            if *inst == WInst::If(BlockTy::Void) {
+            if matches!(*inst, WInst::If(BlockTy::Void)) {
                 if_entries.push((i, st.clone()));
             }
             match inst {
@@ -2727,6 +2818,10 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
             }
         }
     }
+    if if_entries.is_empty() {
+        return false;
+    }
+    let mut heights_cache: Option<Option<Vec<(usize, usize, bool)>>> = None;
 
     for &(i, ref st) in if_entries.iter().rev() {
         let end_i = ctl.end_of[i];
@@ -2761,7 +2856,7 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
         if else_i == usize::MAX
             && end_i == i + 2
             && func_results == 0
-            && instrs[i + 1] == WInst::Return
+            && matches!(instrs[i + 1], WInst::Return)
         {
             let func_depth = st.len() as u32;
             instrs.splice(i..=end_i, [WInst::BrIf(func_depth)]);
@@ -2804,10 +2899,13 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                     if len_t <= body_len
                         && instrs[end_i - 1 - len_t..end_i - 1] == *tail_after
                         && is_stack_balanced(tail_after, func_arities, arity)
-                        && heights.as_ref().is_some_and(|hs| {
-                            let (h, base, unr) = hs[end_i - 1 - len_t];
-                            unr || h == base
-                        })
+                        && heights_cache
+                            .get_or_insert_with(|| compute_inst_heights(instrs, func_arities, func_results))
+                            .as_ref()
+                            .is_some_and(|hs| {
+                                let (h, base, unr) = hs[end_i - 1 - len_t];
+                                unr || h == base
+                            })
                     {
                         // Remove `<T>; <exit_in>` from the end of the `if` body.
                         instrs.drain(end_i - 1 - len_t..end_i);
@@ -2857,12 +2955,16 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                     let mut best_t = None;
                     for len_t in (0..=max_match).rev() {
                         let tail = &instrs[end_i - 1 - len_t..end_i - 1];
-                        let arms_balanced = heights.as_ref().is_some_and(|hs| {
-                            let (ha, ba, ua) = hs[else_i - 1 - len_t];
-                            let (hb, bb, ub) = hs[end_i - 1 - len_t];
-                            (ua || ha == ba) && (ub || hb == bb)
-                        });
-                        if arms_balanced && is_stack_balanced(tail, func_arities, arity) {
+                        if is_stack_balanced(tail, func_arities, arity)
+                            && heights_cache
+                                .get_or_insert_with(|| compute_inst_heights(instrs, func_arities, func_results))
+                                .as_ref()
+                                .is_some_and(|hs| {
+                                    let (ha, ba, ua) = hs[else_i - 1 - len_t];
+                                    let (hb, bb, ub) = hs[end_i - 1 - len_t];
+                                    (ua || ha == ba) && (ub || hb == bb)
+                                })
+                        {
                             best_t = Some(len_t);
                             break;
                         }
@@ -3427,7 +3529,7 @@ fn encode_locals_and_code(locals: &[ValType], code: &[u8]) -> Vec<u8> {
 /// destination local `d_a` is read by a later push `P_b` (`b > a`) and all
 /// `d_*` are distinct. This exposes adjacent copies (`local.get x; local.set y`)
 /// for `locals::compact` coalescing and constant propagation after inlining.
-fn pass_flatten_parallel_sets(instrs: &mut Vec<WInst>) -> bool {
+fn pass_flatten_parallel_sets(instrs: &mut [WInst]) -> bool {
     let is_pure_val_push = |w: &WInst| {
         matches!(
             w,
@@ -3441,6 +3543,7 @@ fn pass_flatten_parallel_sets(instrs: &mut Vec<WInst>) -> bool {
     let reads_local = |w: &WInst, x: u32| matches!(*w, WInst::LocalGet(y) if y == x);
 
     let n = instrs.len();
+    let mut changed = false;
     let mut i = 0;
     while i < n {
         if !matches!(instrs[i], WInst::LocalSet(_)) {
@@ -3467,7 +3570,7 @@ fn pass_flatten_parallel_sets(instrs: &mut Vec<WInst>) -> bool {
         // Try the largest `total_sets` in `(m + 1).min(k)` down to `2` that is
         // dependency-free.
         let max_sets = (m + 1).min(k);
-        let mut applied = false;
+        let mut applied_sets = 0usize;
         for total_sets in (2..=max_sets).rev() {
             let used_pushes = total_sets.min(m);
             let push_start = i - used_pushes;
@@ -3501,29 +3604,33 @@ fn pass_flatten_parallel_sets(instrs: &mut Vec<WInst>) -> bool {
             if !ok {
                 continue;
             }
-            let mut rep: Vec<WInst> = Vec::with_capacity(used_pushes + total_sets);
+            let mut rep: SmallVec<[WInst; 16]> = SmallVec::with_capacity(used_pushes + total_sets);
             if has_leading_unknown {
                 rep.push(WInst::LocalSet(dsts[0]));
-                for (idx, p) in pushes.iter().enumerate() {
-                    rep.push(p.clone());
+                for idx in 0..used_pushes {
+                    rep.push(std::mem::replace(&mut instrs[push_start + idx], WInst::Nop));
                     rep.push(WInst::LocalSet(dsts[idx + 1]));
                 }
             } else {
-                for (idx, p) in pushes.iter().enumerate() {
-                    rep.push(p.clone());
+                for idx in 0..used_pushes {
+                    rep.push(std::mem::replace(&mut instrs[push_start + idx], WInst::Nop));
                     rep.push(WInst::LocalSet(dsts[idx]));
                 }
             }
-            instrs.splice(push_start..i + total_sets, rep);
-            applied = true;
+            for (dst, src) in instrs[push_start..i + total_sets].iter_mut().zip(rep) {
+                *dst = src;
+            }
+            applied_sets = total_sets;
+            changed = true;
             break;
         }
-        if applied {
-            return true;
+        if applied_sets > 0 {
+            i += applied_sets;
+        } else {
+            i += k;
         }
-        i += k;
     }
-    false
+    changed
 }
 
 /// Pass 1b: Group & chain consecutive constant `local.set`s (and duplicate
@@ -3531,9 +3638,21 @@ fn pass_flatten_parallel_sets(instrs: &mut Vec<WInst>) -> bool {
 /// `const C; local.set A; ...; const C; local.set B` -> `const C; local.tee A; local.set B`.
 fn pass_const_set_chains(instrs: &mut Vec<WInst>) -> bool {
     let n = instrs.len();
-    let mut out = Vec::with_capacity(n);
+    let mut out: Vec<WInst> = Vec::new();
     let mut changed = false;
     let mut i = 0;
+
+    macro_rules! ensure_out {
+        ($pos:expr) => {
+            if !changed {
+                out = Vec::with_capacity(n);
+                for slot in &mut instrs[..$pos] {
+                    out.push(std::mem::replace(slot, WInst::Nop));
+                }
+                changed = true;
+            }
+        };
+    }
 
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum ConstKey {
@@ -3543,75 +3662,80 @@ fn pass_const_set_chains(instrs: &mut Vec<WInst>) -> bool {
 
     while i < n {
         // Check for a run of `(I32Const | I64Const); LocalSet(dst)` pairs.
-        let run_start = i;
-        let mut pairs: SmallVec<[(ConstKey, u32); 8]> = SmallVec::new();
-        while i + 1 < n {
-            let key = match instrs[i] {
-                WInst::I32Const(v) => Some(ConstKey::I32(v)),
-                WInst::I64Const(v) => Some(ConstKey::I64(v)),
-                _ => None,
-            };
-            if let (Some(k), WInst::LocalSet(dst)) = (key, &instrs[i + 1]) {
-                // Stop before a repeated target local so we never reorder two writes to the same local.
-                if pairs.iter().any(|&(_, d)| d == *dst) {
-                    break;
-                }
-                pairs.push((k, *dst));
-                i += 2;
-            } else {
-                break;
-            }
-        }
-        if pairs.len() >= 2 {
-            let mut has_dup = false;
-            for a in 0..pairs.len() {
-                if pairs[a + 1..].iter().any(|&(k, _)| k == pairs[a].0) {
-                    has_dup = true;
-                    break;
-                }
-            }
-            if has_dup {
-                let mut emitted = [false; 64];
-                let mut emitted_dyn: Vec<bool> = Vec::new();
-                let is_emitted = |idx: usize, e: &[bool; 64], ed: &[bool]| {
-                    if idx < 64 { e[idx] } else { ed[idx - 64] }
+        if i + 1 < n
+            && matches!(instrs[i], WInst::I32Const(_) | WInst::I64Const(_))
+            && matches!(instrs[i + 1], WInst::LocalSet(_))
+        {
+            let run_start = i;
+            let mut pairs: SmallVec<[(ConstKey, u32); 8]> = SmallVec::new();
+            while i + 1 < n {
+                let key = match instrs[i] {
+                    WInst::I32Const(v) => Some(ConstKey::I32(v)),
+                    WInst::I64Const(v) => Some(ConstKey::I64(v)),
+                    _ => None,
                 };
-                if pairs.len() > 64 {
-                    emitted_dyn.resize(pairs.len() - 64, false);
+                if let (Some(k), WInst::LocalSet(dst)) = (key, &instrs[i + 1]) {
+                    // Stop before a repeated target local so we never reorder two writes to the same local.
+                    if pairs.iter().any(|&(_, d)| d == *dst) {
+                        break;
+                    }
+                    pairs.push((k, *dst));
+                    i += 2;
+                } else {
+                    break;
                 }
-                for a in 0..pairs.len() {
-                    if is_emitted(a, &emitted, &emitted_dyn) {
-                        continue;
-                    }
-                    let key = pairs[a].0;
-                    let mut dsts: SmallVec<[u32; 8]> = SmallVec::new();
-                    for b in a..pairs.len() {
-                        if !is_emitted(b, &emitted, &emitted_dyn) && pairs[b].0 == key {
-                            if b < 64 {
-                                emitted[b] = true;
-                            } else {
-                                emitted_dyn[b - 64] = true;
-                            }
-                            dsts.push(pairs[b].1);
-                        }
-                    }
-                    match key {
-                        ConstKey::I32(v) => out.push(WInst::I32Const(v)),
-                        ConstKey::I64(v) => out.push(WInst::I64Const(v)),
-                    }
-                    for &d in &dsts[..dsts.len() - 1] {
-                        out.push(WInst::LocalTee(d));
-                    }
-                    out.push(WInst::LocalSet(*dsts.last().unwrap()));
-                }
-                changed = true;
-                continue;
             }
-            out.extend_from_slice(&instrs[run_start..i]);
-            continue;
-        }
-        if i > run_start {
-            out.extend_from_slice(&instrs[run_start..i]);
+            if pairs.len() >= 2 {
+                let mut has_dup = false;
+                for a in 0..pairs.len() {
+                    if pairs[a + 1..].iter().any(|&(k, _)| k == pairs[a].0) {
+                        has_dup = true;
+                        break;
+                    }
+                }
+                if has_dup {
+                    ensure_out!(run_start);
+                    let mut emitted = [false; 64];
+                    let mut emitted_dyn: Vec<bool> = Vec::new();
+                    let is_emitted = |idx: usize, e: &[bool; 64], ed: &[bool]| {
+                        if idx < 64 { e[idx] } else { ed[idx - 64] }
+                    };
+                    if pairs.len() > 64 {
+                        emitted_dyn.resize(pairs.len() - 64, false);
+                    }
+                    for a in 0..pairs.len() {
+                        if is_emitted(a, &emitted, &emitted_dyn) {
+                            continue;
+                        }
+                        let key = pairs[a].0;
+                        let mut dsts: SmallVec<[u32; 8]> = SmallVec::new();
+                        for b in a..pairs.len() {
+                            if !is_emitted(b, &emitted, &emitted_dyn) && pairs[b].0 == key {
+                                if b < 64 {
+                                    emitted[b] = true;
+                                } else {
+                                    emitted_dyn[b - 64] = true;
+                                }
+                                dsts.push(pairs[b].1);
+                            }
+                        }
+                        match key {
+                            ConstKey::I32(v) => out.push(WInst::I32Const(v)),
+                            ConstKey::I64(v) => out.push(WInst::I64Const(v)),
+                        }
+                        for &d in &dsts[..dsts.len() - 1] {
+                            out.push(WInst::LocalTee(d));
+                        }
+                        out.push(WInst::LocalSet(*dsts.last().unwrap()));
+                    }
+                    continue;
+                }
+            }
+            if changed {
+                for slot in &mut instrs[run_start..i] {
+                    out.push(std::mem::replace(slot, WInst::Nop));
+                }
+            }
             continue;
         }
         // Adjacent identical `local.get A; local.set B; local.get A; local.set C`
@@ -3624,14 +3748,17 @@ fn pass_const_set_chains(instrs: &mut Vec<WInst>) -> bool {
             && a1 != c
             && b != c
         {
-            out.push(WInst::LocalGet(*a1));
-            out.push(WInst::LocalTee(*b));
-            out.push(WInst::LocalSet(*c));
-            changed = true;
+            let (a1, b, c) = (*a1, *b, *c);
+            ensure_out!(i);
+            out.push(WInst::LocalGet(a1));
+            out.push(WInst::LocalTee(b));
+            out.push(WInst::LocalSet(c));
             i += 4;
             continue;
         }
-        out.push(instrs[i].clone());
+        if changed {
+            out.push(std::mem::replace(&mut instrs[i], WInst::Nop));
+        }
         i += 1;
     }
     if changed {
@@ -3671,6 +3798,13 @@ fn pass_forward_dataflow(
         Copy(u32),
     }
 
+    #[derive(Clone)]
+    struct DState {
+        vals: Vec<LVal>,
+        /// Conservative bitset of locals `src` that may appear in `LVal::Copy(src)`.
+        copy_srcs: [u64; 8],
+    }
+
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum FrameKind {
         Block,
@@ -3680,24 +3814,29 @@ fn pass_forward_dataflow(
 
     struct Frame {
         kind: FrameKind,
-        saved_at_if: Option<Vec<LVal>>,
-        exit_state: Option<Vec<LVal>>,
+        saved_at_if: Option<DState>,
+        exit_state: Option<DState>,
         has_else: bool,
     }
 
-    let invalidate = |st: &mut [LVal], x: u32| {
-        st[x as usize] = LVal::Unknown;
-        for v in st.iter_mut() {
-            if *v == LVal::Copy(x) {
-                *v = LVal::Unknown;
+    let invalidate = |st: &mut DState, x: u32| {
+        let xu = x as usize;
+        st.vals[xu] = LVal::Unknown;
+        let bit = 1u64 << (xu & 63);
+        if st.copy_srcs[xu >> 6] & bit != 0 {
+            st.copy_srcs[xu >> 6] &= !bit;
+            for v in st.vals.iter_mut() {
+                if *v == LVal::Copy(x) {
+                    *v = LVal::Unknown;
+                }
             }
         }
     };
 
-    let set_local = |st: &mut [LVal], dst: u32, raw: LVal| {
+    let set_local = |st: &mut DState, dst: u32, raw: LVal| {
         let resolved = match raw {
             LVal::Copy(src) if src == dst => return,
-            LVal::Copy(src) => match st[src as usize] {
+            LVal::Copy(src) => match st.vals[src as usize] {
                 LVal::I32(k) => LVal::I32(k),
                 LVal::I64(k) => LVal::I64(k),
                 LVal::Copy(root) if root != dst => LVal::Copy(root),
@@ -3705,24 +3844,38 @@ fn pass_forward_dataflow(
             },
             other => other,
         };
-        for v in st.iter_mut() {
-            if *v == LVal::Copy(dst) {
-                *v = LVal::Unknown;
+        let du = dst as usize;
+        let bit = 1u64 << (du & 63);
+        if st.copy_srcs[du >> 6] & bit != 0 {
+            st.copy_srcs[du >> 6] &= !bit;
+            for v in st.vals.iter_mut() {
+                if *v == LVal::Copy(dst) {
+                    *v = LVal::Unknown;
+                }
             }
         }
-        st[dst as usize] = resolved;
+        if let LVal::Copy(src) = resolved {
+            let su = src as usize;
+            st.copy_srcs[su >> 6] |= 1u64 << (su & 63);
+        }
+        st.vals[du] = resolved;
     };
 
-    let join = |acc: &mut Option<Vec<LVal>>, incoming: &Option<Vec<LVal>>| {
+    let join = |acc: &mut Option<DState>, incoming: &Option<DState>| {
         let Some(inc) = incoming else { return };
         match acc {
             None => *acc = Some(inc.clone()),
             Some(a) => {
-                for (x, &y) in a.iter_mut().zip(inc.iter()) {
+                let mut new_srcs = [0u64; 8];
+                for (x, &y) in a.vals.iter_mut().zip(inc.vals.iter()) {
                     if *x != y {
                         *x = LVal::Unknown;
+                    } else if let LVal::Copy(src) = *x {
+                        let su = src as usize;
+                        new_srcs[su >> 6] |= 1u64 << (su & 63);
                     }
                 }
+                a.copy_srcs = new_srcs;
             }
         }
     };
@@ -3737,7 +3890,7 @@ fn pass_forward_dataflow(
         };
     }
 
-    let mut state: Option<Vec<LVal>> = Some(init);
+    let mut state: Option<DState> = Some(DState { vals: init, copy_srcs: [0; 8] });
     let mut frames: Vec<Frame> = Vec::new();
     // Immediately preceding known value on top of the stack:
     // `(Some(idx), val)` when pushed by a single removable const/get at `idx`,
@@ -3760,12 +3913,32 @@ fn pass_forward_dataflow(
                 prev_push = None;
                 if let Some(ref mut st) = state {
                     let end_i = ctl.end_of[i];
+                    let mut written = [0u64; 8];
+                    let mut any_written = false;
                     for inst in &instrs[i + 1..end_i] {
-                        if let WInst::LocalSet(x) | WInst::LocalTee(x) = *inst
-                            && (x as usize) < total
-                        {
-                            invalidate(st, x);
+                        if let WInst::LocalSet(x) | WInst::LocalTee(x) = *inst {
+                            let xu = x as usize;
+                            if xu < total {
+                                written[xu >> 6] |= 1u64 << (xu & 63);
+                                any_written = true;
+                            }
                         }
+                    }
+                    if any_written {
+                        let mut new_srcs = [0u64; 8];
+                        for (idx, v) in st.vals.iter_mut().enumerate() {
+                            if (written[idx >> 6] >> (idx & 63)) & 1 != 0 {
+                                *v = LVal::Unknown;
+                            } else if let LVal::Copy(src) = *v {
+                                let su = src as usize;
+                                if (written[su >> 6] >> (su & 63)) & 1 != 0 {
+                                    *v = LVal::Unknown;
+                                } else {
+                                    new_srcs[su >> 6] |= 1u64 << (su & 63);
+                                }
+                            }
+                        }
+                        st.copy_srcs = new_srcs;
                     }
                 }
                 frames.push(Frame {
@@ -3869,7 +4042,7 @@ fn pass_forward_dataflow(
                 if let Some(ref st) = state
                     && (x as usize) < total
                 {
-                    match st[x as usize] {
+                    match st.vals[x as usize] {
                         LVal::I32(k) if (-64..=63).contains(&k) => {
                             instrs[i] = WInst::I32Const(k);
                             prev_push = Some((Some(i), LVal::I32(k)));
@@ -3907,11 +4080,11 @@ fn pass_forward_dataflow(
                     && (x as usize) < total
                 {
                     if let Some((p_idx, p_val)) = pushed {
-                        let already_same = match (st[x as usize], p_val) {
+                        let already_same = match (st.vals[x as usize], p_val) {
                             (LVal::I32(a), LVal::I32(b)) => a == b,
                             (LVal::I64(a), LVal::I64(b)) => a == b,
                             (LVal::Copy(a), LVal::Copy(b)) => a == b,
-                            (_, LVal::Copy(b)) => b == x || st[b as usize] == LVal::Copy(x),
+                            (_, LVal::Copy(b)) => b == x || st.vals[b as usize] == LVal::Copy(x),
                             _ => false,
                         };
                         if already_same && let Some(idx) = p_idx {
@@ -3933,11 +4106,11 @@ fn pass_forward_dataflow(
                     && (x as usize) < total
                 {
                     if let Some((_, p_val)) = pushed {
-                        let already_same = match (st[x as usize], p_val) {
+                        let already_same = match (st.vals[x as usize], p_val) {
                             (LVal::I32(a), LVal::I32(b)) => a == b,
                             (LVal::I64(a), LVal::I64(b)) => a == b,
                             (LVal::Copy(a), LVal::Copy(b)) => a == b,
-                            (_, LVal::Copy(b)) => b == x || st[b as usize] == LVal::Copy(x),
+                            (_, LVal::Copy(b)) => b == x || st.vals[b as usize] == LVal::Copy(x),
                             _ => false,
                         };
                         if already_same {
@@ -3947,7 +4120,7 @@ fn pass_forward_dataflow(
                             continue;
                         }
                         set_local(st, x, p_val);
-                        prev_push = Some((None, st[x as usize]));
+                        prev_push = Some((None, st.vals[x as usize]));
                     } else {
                         invalidate(st, x);
                     }
@@ -4141,6 +4314,19 @@ pub(crate) fn optimize_body(
     // Only optimize bodies whose parameters are standard scalar/vector types
     // understood by `locals::compact`.
     let (orig_locals_vec, orig_instrs_vec) = decode_body(body, type_arities)?;
+    optimize_decoded_body(body, orig_locals_vec, orig_instrs_vec, param_types, result_types, type_arities, func_arities)
+}
+
+fn optimize_decoded_body(
+    body: &[u8],
+    orig_locals_vec: Vec<ValType>,
+    orig_instrs_vec: Vec<WInst>,
+    param_types: &[ValType],
+    result_types: &[ValType],
+    type_arities: &[FuncArity],
+    func_arities: &[FuncArity],
+) -> Option<Vec<u8>> {
+    let result_count = result_types.len();
     if orig_instrs_vec.is_empty() {
         return None;
     }
@@ -4357,12 +4543,42 @@ pub(crate) fn insert_drops_before_calls(
     if !hit {
         return None;
     }
-    let (code, _, _, _, _, _) = encode_for_compact(&out);
+    // Clean up pure dropped arguments (`const; drop`, `local.get; drop`) in-place
+    // and run `locals::compact` only when peepholes removed instructions, avoiding
+    // a full `optimize_body` pass over already-optimized callers.
+    let mut peep_changed = false;
+    while pass_local_peepholes(&mut out) {
+        peep_changed = true;
+    }
+    let (code, ops, ctl, targets, cmps, zeros) = encode_for_compact(&out);
     let raw = encode_locals_and_code(&locals, &code);
     if !validate_rewritten_body(&raw, param_types, result_types, type_arities, func_arities) {
         return None;
     }
-    Some(optimize_body(&raw, param_types, result_types, type_arities, func_arities).unwrap_or(raw))
+    if peep_changed && check_body_stack_heights(&raw, result_types.len(), type_arities, func_arities, true) {
+        let mut all_types = Vec::with_capacity(param_types.len() + locals.len());
+        all_types.extend_from_slice(param_types);
+        all_types.extend_from_slice(&locals);
+        let compacted = crate::locals::compact(
+            &code,
+            &mut [],
+            &ops,
+            &ctl,
+            &targets,
+            &cmps,
+            &zeros,
+            param_types.len() as u32,
+            &all_types,
+        );
+        let cand = encode_locals_and_code(&compacted.locals, &compacted.code);
+        if cand.len() < raw.len()
+            && validate_rewritten_body(&cand, param_types, result_types, type_arities, func_arities)
+            && check_body_stack_heights(&cand, result_types.len(), type_arities, func_arities, true)
+        {
+            return Some(cand);
+        }
+    }
+    Some(raw)
 }
 
 /// Return the number of non-parameter locals declared by `body`.
@@ -4530,10 +4746,22 @@ pub(crate) fn inline_callees_into(
     if !validate_rewritten_body(&raw, caller_params, caller_results, type_arities, func_arities) {
         return None;
     }
-    let best = optimize_body(&raw, caller_params, caller_results, type_arities, func_arities).unwrap_or(raw);
-    if !validate_rewritten_body(&best, caller_params, caller_results, type_arities, func_arities) {
-        return None;
-    }
+    // `raw` was built from exact-height caller and callee bodies, and
+    // `optimize_decoded_body` validates any improved candidate before returning it.
+    let best = if check_body_stack_heights(&raw, caller_results.len(), type_arities, func_arities, true) {
+        optimize_decoded_body(
+            &raw,
+            caller_locals,
+            out,
+            caller_params,
+            caller_results,
+            type_arities,
+            func_arities,
+        )
+        .unwrap_or(raw)
+    } else {
+        raw
+    };
     let new_locs = body_local_count(&best)?;
     Some((best, new_locs))
 }
@@ -5000,5 +5228,61 @@ mod tests {
         assert!(!validate_rewritten_body(&invalid_extra_val, &[], &[ValType::I32], &[], &[]));
         let invalid_type_mismatch = encode_body(&[], &[WInst::I64Const(1)]);
         assert!(!validate_rewritten_body(&invalid_type_mismatch, &[], &[ValType::I32], &[], &[]));
+    }
+
+    #[test]
+    fn peephole_flattens_multiple_parallel_sets_in_one_pass_and_invalidates_loop_copies() {
+        // 32 independent parallel-set sites must all flatten in a single pass.
+        let mut instrs = Vec::new();
+        for k in 0..32u32 {
+            instrs.push(WInst::I32Const(k as i32));
+            instrs.push(WInst::I32Const((k + 100) as i32));
+            instrs.push(WInst::LocalSet(1));
+            instrs.push(WInst::LocalSet(0));
+            instrs.push(WInst::LocalGet(0));
+            instrs.push(WInst::LocalGet(1));
+            instrs.push(WInst::Plain(op::I32_ADD));
+            instrs.push(WInst::Drop);
+        }
+        assert!(pass_flatten_parallel_sets(&mut instrs));
+        assert!(
+            !pass_flatten_parallel_sets(&mut instrs),
+            "second pass must be a no-op once all sites flattened in one pass"
+        );
+
+        // `pass_forward_dataflow` bitmask loop invalidation must clear both
+        // directly written locals and transitive copies of written locals,
+        // while keeping loop-invariant constants intact.
+        let mut loop_instrs = vec![
+            // local 1 = local 0 (Copy(0)); local 2 = local 1 (Copy(0)); local 3 = 7 (invariant)
+            WInst::LocalGet(0),
+            WInst::LocalSet(1),
+            WInst::LocalGet(1),
+            WInst::LocalSet(2),
+            WInst::I32Const(7),
+            WInst::LocalSet(3),
+            WInst::Loop(BlockTy::Void),
+            // Reading local 2 inside the loop must NOT be folded to local 0 because local 0 is written in the loop.
+            WInst::LocalGet(2),
+            // Reading local 3 inside the loop CAN be folded to i32.const 7 (never written in the loop).
+            WInst::LocalGet(3),
+            WInst::Plain(op::I32_ADD),
+            WInst::LocalSet(0),
+            WInst::LocalGet(0),
+            WInst::I32Const(10),
+            WInst::Plain(op::I32_LT_S),
+            WInst::BrIf(0),
+            WInst::End,
+            WInst::LocalGet(0),
+        ];
+        assert!(pass_forward_dataflow(
+            &mut loop_instrs,
+            &[ValType::I32],
+            &[ValType::I32, ValType::I32, ValType::I32],
+        ));
+        // Inside the loop, `local.get 2` must stay `local.get 2`, while `local.get 3` folds to `i32.const 7`.
+        let loop_pos = loop_instrs.iter().position(|w| matches!(w, WInst::Loop(_))).unwrap();
+        assert_eq!(loop_instrs[loop_pos + 1], WInst::LocalGet(2));
+        assert_eq!(loop_instrs[loop_pos + 2], WInst::I32Const(7));
     }
 }
