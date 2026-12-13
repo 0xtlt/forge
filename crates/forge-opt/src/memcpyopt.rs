@@ -32,6 +32,9 @@
 //!   all be on the straight-line path leading to the copy (as for building
 //!   in place), and the paths that leave it early must not use `D`'s range
 //!   before they come back to the first access or leave the function.
+//!   A source written in a loop whose destination is untouched until the
+//!   copy and never kept (see `merge_renamed_slots`) merges the same way,
+//!   which collapses a lookup table filled in a loop and then copied out.
 //!   (A copy out of a slot that nothing writes moves uninitialized bytes:
 //!   it is removed.)
 //! * **Narrow copies.** A copy out of a non-escaping slot moves only the
@@ -112,6 +115,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         crate::alias::forget_shared();
     }
     changed |= has_slot_to_slot && merge_slots(f);
+    if has_slot_to_slot && merge_renamed_slots(f, cx) {
+        changed = true;
+        crate::alias::forget_shared();
+    }
     if has_slot_to_slot && push_join_copies(f) {
         changed = true;
         crate::alias::forget_shared();
@@ -1307,6 +1314,244 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     true
 }
 
+/// Copies below this size are left to slot coloring: its pieces can share a
+/// color with the destination, and renaming then moves the destination's
+/// live range backwards without removing a group, which tends to cost more
+/// frame than the copy saves. Large aggregate and table copies are where the
+/// measured saving is.
+const MERGE_RENAME_MIN: u32 = 256;
+
+/// Most exact-shape candidates one scan considers, and the block visits its
+/// reachability walks may spend. Together they bound the per-scan work on a
+/// function with hundreds of large slot copies; the rest wait for a later
+/// run of the pass.
+const MAX_RENAME_CANDIDATES: usize = 256;
+const MAX_RENAME_WORK: usize = 1 << 15;
+
+/// `(block, instruction index, copy, source slot, destination slot)`.
+type RenameCandidate = (Block, u32, Inst, StackSlot, StackSlot);
+
+/// Whole-slot copies can often use one frame slot instead of two when the
+/// source is built and then moved out: `memcpy D, S, n` where nothing
+/// accesses `D` before the copy and nothing accesses `S` after it. Unlike
+/// [`merge_scan`], the source's writers need not be on a straight line: a
+/// table or aggregate filled in a loop and copied out afterwards becomes
+/// one slot and the copy disappears. Both slots must have the same size and
+/// alignment, and neither address may be kept anywhere (stored, returned or
+/// passed to a call that is not `nocapture`): a `nocapture` call that only
+/// uses the source while it runs is fine. The copy block must not be
+/// re-entered (no CFG cycle through it): a later run would restore the
+/// destination from a source that the previous run's writes to the merged
+/// slot may have changed. Bytes the source never wrote stay indeterminate
+/// in the destination, as the copy would have left them.
+fn merge_renamed_slots(f: &mut Function, cx: &PassCtx) -> bool {
+    let mut changed = false;
+    for _ in 0..MERGE_SCANS {
+        if !merge_renamed_scan(f, cx) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// The blocks that can run after `b`, from its successors (not `b` itself).
+/// `Some(false)` when `b` can be re-entered (a cycle, self-edge included).
+/// `None` when the work budget runs out; either way the caller skips the
+/// candidate. On `Some(true)`, `seen` is exactly the reachable-after set.
+fn reachable_after(cfg: &forge_ir::analysis::Cfg, b: Block, seen: &mut [bool], work_budget: &mut usize) -> Option<bool> {
+    seen.fill(false);
+    let mut work: SmallVec<[Block; 16]> = SmallVec::new();
+    for &s in cfg.succs(b) {
+        if s == b {
+            return Some(false);
+        }
+        if !seen[s.index()] {
+            seen[s.index()] = true;
+            work.push(s);
+        }
+    }
+    while let Some(x) = work.pop() {
+        if *work_budget == 0 {
+            return None;
+        }
+        *work_budget -= 1;
+        for &s in cfg.succs(x) {
+            if s == b {
+                return Some(false);
+            }
+            if !seen[s.index()] {
+                seen[s.index()] = true;
+                work.push(s);
+            }
+        }
+    }
+    Some(true)
+}
+
+fn merge_renamed_scan(f: &mut Function, cx: &PassCtx) -> bool {
+    if f.slots.len() < 2 {
+        return false;
+    }
+    let ana = crate::util::analyses_dom(f);
+    let cfg = &ana.cfg;
+    let dt = ana.dt();
+    // The exact candidates, in layout order and once: a copy of a whole slot
+    // of equal size and alignment, at least `MERGE_RENAME_MIN` bytes.
+    let mut cands: SmallVec<[RenameCandidate; 8]> = SmallVec::new();
+    'collect: for &b in &f.layout {
+        if !dt.is_reachable(b) {
+            continue;
+        }
+        for (k, &mc) in f.block_insts(b).iter().enumerate() {
+            let InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } = *f.inst(mc) else { continue };
+            let Some(len) = const_len(f, n) else { continue };
+            let (Base::Slot(ss), 0) = decompose(f, s, 0) else { continue };
+            let (Base::Slot(sd), 0) = decompose(f, d, 0) else { continue };
+            let (ssz, sal) = (f.slots[ss.index()].size, f.slots[ss.index()].align);
+            let (dsz, dal) = (f.slots[sd.index()].size, f.slots[sd.index()].align);
+            if ss == sd || ssz < MERGE_RENAME_MIN || len != u64::from(ssz) || ssz != dsz || sal != dal {
+                continue;
+            }
+            cands.push((b, k as u32, mc, ss, sd));
+            if cands.len() == MAX_RENAME_CANDIDATES {
+                break 'collect;
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, false);
+    let ns = f.slots.len();
+    let mapped = |v| alias.private_slot_of(f, v).map(|s| s.filter(|s| s.is_valid()));
+
+    // Index slot uses once per scan: `(block, instruction)` for accesses and
+    // a flag for instructions that observe an address. Address-producing
+    // instructions are skipped; their users are indexed. Unreachable code
+    // can neither observe nor touch a slot.
+    let mut slot_uses: Vec<Vec<(Block, u32)>> = vec![Vec::new(); ns];
+    let mut observed = BitSet::new(ns);
+    let mut ambiguous = false;
+    for &ub in &f.layout {
+        if !dt.is_reachable(ub) {
+            continue;
+        }
+        for (uk, &ui) in f.block_insts(ub).iter().enumerate() {
+            let d = *f.inst(ui);
+            // Address arithmetic keeps the address; its users are indexed.
+            let arith = matches!(d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. });
+            if arith {
+                // Adding two slot addresses yields an address of neither.
+                if let InstData::Binary { args: [x, y], .. } = d
+                    && matches!(
+                        (mapped(x), mapped(y)),
+                        (Err(()), _) | (_, Err(())) | (Ok(Some(_)), Ok(Some(_)))
+                    )
+                {
+                    ambiguous = true;
+                }
+                continue;
+            }
+            // Other pure instructions cannot touch memory. `icmp` and
+            // `select` still need their slot operands checked below.
+            if d.is_pure() && !matches!(d, InstData::Icmp { .. } | InstData::Select { .. }) {
+                continue;
+            }
+            let identity = matches!(d, InstData::Icmp { .. });
+            f.for_each_arg(ui, |v| match mapped(v) {
+                Ok(Some(s)) if identity => {
+                    // `icmp eq &S, &D` is false before the merge and true
+                    // after it. (Alias facts normally capture such a slot;
+                    // this is the explicit guard.)
+                    observed.insert(s.index());
+                }
+                Ok(Some(s)) => slot_uses[s.index()].push((ub, uk as u32)),
+                Err(()) => ambiguous = true,
+                _ => {}
+            });
+        }
+    }
+    // A value the alias facts could not place may point into either slot.
+    if ambiguous {
+        return false;
+    }
+
+    let mut seen = vec![false; f.blocks.len()];
+    let mut work_budget = MAX_RENAME_WORK;
+    let mut cur: Option<Block> = None;
+    let mut cyclic = false;
+    for &(b, k, mc, ss, sd) in &cands {
+        if cur != Some(b) {
+            cur = Some(b);
+            cyclic = match reachable_after(cfg, b, &mut seen, &mut work_budget) {
+                Some(acyclic) => !acyclic,
+                None => break,
+            };
+        }
+        if cyclic {
+            continue;
+        }
+        let (si, di) = (ss.index(), sd.index());
+        let InstData::MemOp { args: [d, s, _], .. } = *f.inst(mc) else { continue };
+        if alias.private_slot_of(f, s) != Ok(Some(ss))
+            || alias.private_slot_of(f, d) != Ok(Some(sd))
+            || alias.is_captured(ss)
+            || alias.is_captured(sd)
+            || observed.contains(si)
+            || observed.contains(di)
+        {
+            continue;
+        }
+        let at = (b, k);
+        // The copy itself is the only bridge. Same-block uses before the
+        // copy are fine; the block is acyclic, so it runs once. Uses of the
+        // source at or after the copy, or in a block reachable after it,
+        // are not.
+        let after = |u: (Block, u32)| if u.0 == b { u.1 > k } else { seen[u.0.index()] };
+        if slot_uses[si].iter().any(|&u| u != at && after(u)) {
+            continue;
+        }
+        // Nothing reads or writes the destination before the copy; same-block
+        // reads after it are fine.
+        let dominated = |u: (Block, u32)| {
+            if u.0 == b {
+                u.1 > k
+            } else {
+                dt.dominates(b, u.0)
+            }
+        };
+        if slot_uses[di].iter().any(|&u| u != at && !dominated(u)) {
+            continue;
+        }
+        // Merge: the source's addresses become the destination's and the copy
+        // goes. Rename and drop markers in every block, including blocks no
+        // longer in the layout, so no reference to the zero-sized slot is
+        // left.
+        let addrs: SmallVec<[Inst; 8]> = f
+            .blocks
+            .iter()
+            .flat_map(|block| block.insts.iter().copied())
+            .filter(|&i| matches!(*f.inst(i), InstData::StackAddr { slot, .. } if slot == ss))
+            .collect();
+        for ii in addrs {
+            if let InstData::StackAddr { slot, .. } = &mut f.insts[ii.index()] {
+                *slot = sd;
+            }
+        }
+        let insts = &f.insts;
+        for block in &mut f.blocks {
+            block.insts.retain(|&x| {
+                !matches!(insts[x.index()], InstData::Lifetime { slot, .. } if slot == ss || slot == sd)
+            });
+        }
+        f.blocks[b.index()].insts.retain(|&x| x != mc);
+        f.slots[si] = StackSlotData { size: 0, align: 1 };
+        return true;
+    }
+    false
+}
+
 /// Eliminate temporary `sret` return slots copied straight into another slot:
 /// `call @f(sret = &ss, ...); memcpy(&ds + off, &ss, sizeof(ss))` becomes
 /// `call @f(sret = &ds + off, ...)` when `ss` has no other non-lifetime uses,
@@ -1648,14 +1893,371 @@ block0(byte: i8, path: i64):
 "#;
 
     fn optimize(source: &str) -> (Module, Module, bool) {
+        optimize_func(source, "fill")
+    }
+
+    fn optimize_func(source: &str, name: &str) -> (Module, Module, bool) {
         let original = parse_module(source).unwrap();
         verify_module(&original).unwrap();
         let mut optimized = original.clone();
         let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
-        let id = optimized.decls.func_by_name("fill").unwrap();
+        let id = optimized.decls.func_by_name(name).unwrap();
         let changed = crate::run_pass("memcpyopt", optimized.bodies[id.index()].as_mut().unwrap(), &cx);
         verify_module(&optimized).unwrap();
         (original, optimized, changed)
+    }
+
+    fn optimize_func_attrs(
+        source: &str,
+        name: &str,
+        setup: impl FnOnce(&Module, &crate::fnattr::Summaries),
+    ) -> (Module, Module, bool) {
+        let original = parse_module(source).unwrap();
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let table = crate::fnattr::Summaries::new(&optimized.decls);
+        setup(&optimized, &table);
+        let cx = PassCtx {
+            decls: &optimized.decls,
+            level: crate::OptLevel::O2,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+        let id = optimized.decls.func_by_name(name).unwrap();
+        let changed = crate::run_pass("memcpyopt", optimized.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&optimized).unwrap();
+        (original, optimized, changed)
+    }
+
+    const LOOP_COPY: &str = r#"
+func @loop_copy(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  five = iconst.i64 5
+  eight = iconst.i64 8
+  tmp = stack_addr ss0
+  jump block1(zero)
+block1(i: i64):
+  off = imul i, eight
+  addr = iadd tmp, off
+  store i, addr
+  next = iadd i, one
+  more = icmp ult next, five
+  brif more, block1(next), block2
+block2:
+  size = iconst.i64 256
+  dst = stack_addr ss1
+  src = stack_addr ss0
+  memcpy dst, src, size
+  a = load.i64 dst
+  b = load.i64 dst+8
+  r = iadd a, b
+  return r
+}
+func @driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @loop_copy(seed)
+  return r
+}
+"#;
+
+    fn copies(m: &Module, name: &str) -> usize {
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        f.layout_insts()
+            .filter(|&(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_slot_built_in_a_loop_and_copied_out_is_one_slot() {
+        let (original, optimized, changed) = optimize_func(LOOP_COPY, "loop_copy");
+        assert!(changed);
+        assert_eq!(copies(&optimized, "loop_copy"), 0, "the copy out of the loop-built slot goes");
+        let f = optimized.body(optimized.decls.func_by_name("loop_copy").unwrap()).unwrap();
+        assert_eq!(f.slots[0].size, 0, "the temporary slot takes no frame space");
+        assert_eq!(f.slots[1].size, 256);
+        // Every address that named the temporary now names the destination.
+        assert!(f.layout_insts().all(|(_, i)| !matches!(f.inst(i), InstData::StackAddr { slot, .. } if slot.index() == 0)));
+        let driver = original.decls.func_by_name("driver").unwrap();
+        for seed in [0i64, 1, 0x7fff_ffff] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_loop_built_slot_read_after_the_copy_stays_separate() {
+        let source = LOOP_COPY.replace(
+            "  r = iadd a, b\n  return r",
+            "  r = iadd a, b\n  old = load.i64 src\n  s = iadd r, old\n  return s",
+        );
+        let (_, optimized, _) = optimize_func(&source, "loop_copy");
+        assert_eq!(copies(&optimized, "loop_copy"), 1, "the source is live after the copy");
+    }
+
+    const CYCLIC_COPY: &str = r#"
+func @cyclic_copy(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  nine = iconst.i64 9
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  size = iconst.i64 256
+  jump block0b(zero)
+block0b(j: i64):
+  brif j, block0c, block0d
+block0c:
+  store seven, s
+  jump block0d
+block0d:
+  nnext = iadd j, one
+  nmore = icmp ult nnext, two
+  brif nmore, block0b(nnext), block1(zero)
+block1(i: i64):
+  memcpy d, s, size
+  result = load.i64 d
+  store nine, d
+  next = iadd i, one
+  more = icmp ult next, two
+  brif more, block1(next), block2(result)
+block2(last: i64):
+  return last
+}
+func @cyclic_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @cyclic_copy(seed)
+  return r
+}
+"#;
+
+    #[test]
+    fn a_copy_in_a_cycle_stays_separate() {
+        let (original, optimized, _) = optimize_func(CYCLIC_COPY, "cyclic_copy");
+        let driver = original.decls.func_by_name("cyclic_driver").unwrap();
+        for seed in [0i64, 3] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert_eq!(before.result, Ok(vec![Val::i64(7)]));
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+        assert_eq!(copies(&optimized, "cyclic_copy"), 1, "the copy runs again every turn and restores D");
+    }
+
+    const IDENTITY: &str = r#"
+func @identity(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  size = iconst.i64 256
+  store seven, s
+  memcpy d, s, size
+  same = icmp eq s, d
+  r = select same, one, zero
+  return r
+}
+func @identity_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @identity(seed)
+  return r
+}
+"#;
+
+    const SELECT_IDENTITY: &str = r#"
+func @select_identity(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  size = iconst.i64 256
+  store seven, s
+  memcpy d, s, size
+  t = icmp eq zero, zero
+  sel = select t, s, d
+  same = icmp eq sel, d
+  r = select same, one, zero
+  return r
+}
+func @select_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @select_identity(seed)
+  return r
+}
+"#;
+
+    #[test]
+    fn selecting_between_the_slots_keeps_them_separate() {
+        let (original, optimized, _) = optimize_func(SELECT_IDENTITY, "select_identity");
+        assert_eq!(copies(&optimized, "select_identity"), 1, "a selected address can be compared later");
+        let driver = original.decls.func_by_name("select_driver").unwrap();
+        let before = run_outcome(&original, driver, &[Val::i64(0)], 1000);
+        assert_eq!(before.result, Ok(vec![Val::i64(0)]));
+        check_refines(&before, &run_outcome(&optimized, driver, &[Val::i64(0)], 1000)).unwrap();
+    }
+
+    #[test]
+    fn comparing_the_slots_keeps_them_separate() {
+        let (original, optimized, _) = optimize_func(IDENTITY, "identity");
+        assert_eq!(copies(&optimized, "identity"), 1, "merging would change the addresses' identity");
+        let driver = original.decls.func_by_name("identity_driver").unwrap();
+        let before = run_outcome(&original, driver, &[Val::i64(0)], 1000);
+        assert_eq!(before.result, Ok(vec![Val::i64(0)]));
+        check_refines(&before, &run_outcome(&optimized, driver, &[Val::i64(0)], 1000)).unwrap();
+    }
+
+    const NOCAPTURE: &str = r#"
+func @touch(i64) -> i64 local {
+block0(p: i64):
+  x = load.i64 p
+  return x
+}
+func @nocap(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  size = iconst.i64 256
+  store seven, s
+  touched = call @touch(s)
+  memcpy d, s, size
+  a = load.i64 d
+  return a
+}
+func @nocap_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @nocap(seed)
+  return r
+}
+"#;
+
+    #[test]
+    fn only_a_nocapture_call_leaves_the_source_unkept() {
+        let (original, optimized, _) = optimize_func_attrs(NOCAPTURE, "nocap", |m, table| {
+            let touch = m.decls.func_by_name("touch").unwrap();
+            table.set(
+                touch,
+                crate::fnattr::Summary {
+                    no_write: true,
+                    nocapture: 1,
+                    readonly: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        assert_eq!(copies(&optimized, "nocap"), 0, "the source's address is not kept by the call");
+        let driver = original.decls.func_by_name("nocap_driver").unwrap();
+        for seed in [0i64, 2] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert_eq!(before.result, Ok(vec![Val::i64(7)]));
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+        let (_, opaque, _) = optimize_func(NOCAPTURE, "nocap");
+        assert_eq!(copies(&opaque, "nocap"), 1, "an opaque call may keep the address");
+    }
+
+    #[test]
+    fn lifetime_markers_do_not_block_the_merge() {
+        let source = LOOP_COPY
+            .replace("  tmp = stack_addr ss0", "  lifetime_start ss0\n  tmp = stack_addr ss0")
+            .replace("  dst = stack_addr ss1", "  lifetime_start ss1\n  dst = stack_addr ss1")
+            .replace("  r = iadd a, b", "  lifetime_end ss0\n  lifetime_end ss1\n  r = iadd a, b");
+        let (original, optimized, _) = optimize_func(&source, "loop_copy");
+        assert_eq!(copies(&optimized, "loop_copy"), 0);
+        let driver = original.decls.func_by_name("driver").unwrap();
+        for seed in [0i64, 1] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
+
+    const VOLATILE_COPY: &str = r#"
+func @volatile_copy(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  size = iconst.i64 256
+  store volatile seven, s
+  atomic_store seqcst seven, s
+  memcpy d, s, size
+  a = load.i64 d
+  return a
+}
+func @volatile_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @volatile_copy(seed)
+  return r
+}
+"#;
+
+    #[test]
+    fn volatile_and_atomic_writes_before_the_copy_still_merge() {
+        let (original, optimized, _) = optimize_func(VOLATILE_COPY, "volatile_copy");
+        assert_eq!(copies(&optimized, "volatile_copy"), 0);
+        let driver = original.decls.func_by_name("volatile_driver").unwrap();
+        let before = run_outcome(&original, driver, &[Val::i64(0)], 1000);
+        assert_eq!(before.result, Ok(vec![Val::i64(7)]));
+        check_refines(&before, &run_outcome(&optimized, driver, &[Val::i64(0)], 1000)).unwrap();
+    }
+
+    #[test]
+    fn unreachable_uses_do_not_block_the_merge() {
+        let source = LOOP_COPY.replace(
+            "  return r\n}\nfunc @driver",
+            "  return r\nblock9:\n  dead_s = load.i64 src\n  dead_d = load.i64 dst\n  jump block9\n}\nfunc @driver",
+        );
+        let (original, optimized, _) = optimize_func(&source, "loop_copy");
+        assert_eq!(copies(&optimized, "loop_copy"), 0);
+        let driver = original.decls.func_by_name("driver").unwrap();
+        let args = [Val::i64(1)];
+        let before = run_outcome(&original, driver, &args, 1000);
+        assert!(before.result.is_ok());
+        check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+    }
+
+    #[test]
+    fn a_small_loop_built_copy_is_left_to_slot_coloring() {
+        let source = LOOP_COPY
+            .replace("slot 256", "slot 128")
+            .replace("iconst.i64 256", "iconst.i64 128");
+        let (_, optimized, _) = optimize_func(&source, "loop_copy");
+        let f = optimized.body(optimized.decls.func_by_name("loop_copy").unwrap()).unwrap();
+        assert_eq!(f.slots[0].size, 128, "the temporary keeps its slot below the threshold");
+        assert_eq!(copies(&optimized, "loop_copy"), 1);
+    }
+
+    #[test]
+    fn a_destination_read_before_the_copy_stays_separate() {
+        let source = LOOP_COPY.replace(
+            "  dst = stack_addr ss1\n",
+            "  dst = stack_addr ss1\n  early = load.i64 dst\n",
+        );
+        let (_, optimized, _) = optimize_func(&source, "loop_copy");
+        assert_eq!(copies(&optimized, "loop_copy"), 1, "the destination is live before the copy");
     }
 
     #[test]
