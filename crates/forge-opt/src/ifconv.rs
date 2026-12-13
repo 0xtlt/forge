@@ -174,7 +174,15 @@ const MAX_SELECTS: usize = 3;
 /// If `b` is a candidate side block, returns its jump target and whether it is
 /// shared with other predecessors (`npreds[b] > 1`, meaning it must be cloned
 /// rather than moved into `h`).
-fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block, entry: Block, an: &mut Option<Analyses>) -> Option<(BlockCall, bool)> {
+fn side_block(
+    f: &Function,
+    b: Block,
+    npreds: &[u32],
+    h: Block,
+    entry: Block,
+    an: &mut Option<Analyses>,
+    uses_cache: &mut Option<Vec<u32>>,
+) -> Option<(BlockCall, bool)> {
     let np = npreds[b.index()];
     if np == 0 || f.blocks[b.index()].cold || b == h || b == entry {
         return None;
@@ -201,27 +209,34 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block, entry: Block, an
         if !all_pure && !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i)) {
             return None;
         }
-        let mut defs: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(b));
+        let mut defs: SmallVec<[Value; 8]> = SmallVec::new();
+        for &p in f.block_params(b) {
+            let r = f.resolve(p);
+            if !defs.contains(&r) {
+                defs.push(r);
+            }
+        }
         for &i in body {
-            defs.extend(f.inst_results(i));
+            for r in f.inst_results(i) {
+                let r = f.resolve(r);
+                if !defs.contains(&r) {
+                    defs.push(r);
+                }
+            }
         }
         if !defs.is_empty() {
-            for &ob in &f.layout {
-                if ob == b {
-                    continue;
-                }
-                for &oi in f.block_insts(ob) {
-                    let mut escaped = false;
-                    f.for_each_arg(oi, |v| {
-                        let r = f.resolve(v);
-                        if defs.contains(&r) {
-                            escaped = true;
-                        }
-                    });
-                    if escaped {
-                        return None;
+            let uses = uses_cache.get_or_insert_with(|| use_counts(f));
+            let mut internal: SmallVec<[u32; 8]> = smallvec::smallvec![0; defs.len()];
+            for &i in insts {
+                f.for_each_arg(i, |v| {
+                    let r = f.resolve(v);
+                    if let Some(pos) = defs.iter().position(|&d| d == r) {
+                        internal[pos] += 1;
                     }
-                }
+                });
+            }
+            if defs.iter().enumerate().any(|(idx, &d)| uses[d.index()] > internal[idx]) {
+                return None;
             }
         }
         return Some((dest, true));
@@ -425,6 +440,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>) -> bool {
     }
     let mut changed = false;
     let mut an: Option<Analyses> = None;
+    let mut uses_cache: Option<Vec<u32>> = None;
     for bi in 0..f.layout.len() {
         let h = f.layout[bi];
         if only.is_some_and(|s| !s.contains(h.index())) {
@@ -461,6 +477,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>) -> bool {
             npreds[tb.index()] -= 1;
             changed = true;
             an = None;
+            uses_cache = None;
             continue;
         }
         if tb == entry || eb == entry {
@@ -517,10 +534,11 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>) -> bool {
             f.append_inst(h, r);
             changed = true;
             an = None;
+            uses_cache = None;
             continue;
         }
-        let ts = side_block(f, tb, &npreds, h, entry, &mut an);
-        let es = side_block(f, eb, &npreds, h, entry, &mut an);
+        let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses_cache);
+        let es = side_block(f, eb, &npreds, h, entry, &mut an, &mut uses_cache);
         // (join, then-side info, else-side info)
         // Each side is `Option<(Block, BlockCall /* jump dest */, bool /* shared */)>`.
         let (join, t_side, e_side) = match (ts, es) {
@@ -630,6 +648,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>) -> bool {
         npreds[join.index()] = (npreds[join.index()] as i32 + join_delta).max(0) as u32;
         changed = true;
         an = None;
+        uses_cache = None;
     }
     if changed {
         remove_unreachable_blocks(f);

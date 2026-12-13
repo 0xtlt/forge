@@ -975,6 +975,9 @@ pub(crate) struct Toolchain {
     /// Directory where this toolchain was resolved, used when a launcher or
     /// shim needs to be queried again (such as `--print sysroot`).
     dir: Option<PathBuf>,
+    /// Cached result of `direct_toolchain_binary(&self.rustc).is_some()`.
+    /// `None` in synthetic test fixtures (computed on demand).
+    direct_rustc: Option<bool>,
 }
 
 impl Toolchain {
@@ -983,18 +986,31 @@ impl Toolchain {
         &self.cargo
     }
 
+    fn is_direct_rustc(&self) -> bool {
+        self.direct_rustc.unwrap_or_else(|| direct_toolchain_binary(&self.rustc).is_some())
+    }
+
     fn new(cargo: PathBuf, rustc: PathBuf, source: Source) -> Option<Toolchain> {
         Toolchain::new_in(cargo, rustc, source, None)
     }
 
     fn new_in(cargo: PathBuf, rustc: PathBuf, source: Source, dir: Option<&Path>) -> Option<Toolchain> {
-        let version = rustc_version_in(&rustc, dir)?;
-        cargo_works_in(&cargo, dir).then_some(Toolchain {
+        let rustc_direct = direct_toolchain_binary(&rustc);
+        let version = tool_version_with_direct(&rustc, dir, "rustc", |v| v.contains("host: "), rustc_direct.as_ref())?;
+        // When `cargo` canonicalizes into the same sysroot as a direct `rustc`,
+        // reuse the already-scanned sysroot driver list instead of walking
+        // `sysroot/{lib,bin}` a second time.
+        let rustc_sysroot = rustc_direct
+            .as_ref()
+            .and_then(|(canon, drivers)| Some((canon.parent()?.parent()?, drivers.as_slice())));
+        let cargo_direct = direct_toolchain_binary_with_drivers(&cargo, rustc_sysroot);
+        tool_version_with_direct(&cargo, dir, "cargo", |v| v.starts_with("cargo "), cargo_direct.as_ref()).map(|_| Toolchain {
             cargo,
             rustc,
             version,
             source,
             dir: dir.map(Path::to_path_buf),
+            direct_rustc: Some(rustc_direct.is_some()),
         })
     }
 
@@ -1303,13 +1319,20 @@ fn sysroot_drivers(sysroot: &Path) -> Vec<String> {
 /// version-manager shim) whose `-vV` output depends solely on the binary and
 /// its toolchain sysroot.
 fn direct_toolchain_binary(tool: &Path) -> Option<(PathBuf, Vec<String>)> {
+    direct_toolchain_binary_with_drivers(tool, None)
+}
+
+fn direct_toolchain_binary_with_drivers(tool: &Path, known_sysroot: Option<(&Path, &[String])>) -> Option<(PathBuf, Vec<String>)> {
     let canon = tool.canonicalize().ok()?;
     if is_rustup_proxy(tool) || is_known_shim_path(tool) || is_known_shim_path(&canon) || is_script_file(&canon) {
         return None;
     }
     let bin = canon.parent()?;
     let sysroot = bin.parent()?;
-    let drivers = sysroot_drivers(sysroot);
+    let drivers = match known_sysroot {
+        Some((ks, d)) if ks == sysroot => d.to_vec(),
+        _ => sysroot_drivers(sysroot),
+    };
     let has_rustlib = sysroot.join("lib").join("rustlib").is_dir() || sysroot.join("lib64").join("rustlib").is_dir();
     let under_toolchains = sysroot.parent().and_then(Path::file_name) == Some(OsStr::new("toolchains"));
     if drivers.is_empty() && !has_rustlib && !under_toolchains {
@@ -1481,10 +1504,21 @@ fn write_cache_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 /// What `<tool> -vV` prints when executed in `dir` (if `dir` is a directory),
 /// if it is `valid`.
 fn tool_version_in(tool: &Path, dir: Option<&Path>, name: &str, valid: fn(&str) -> bool) -> Option<String> {
+    let direct = direct_toolchain_binary(tool);
+    tool_version_with_direct(tool, dir, name, valid, direct.as_ref())
+}
+
+fn tool_version_with_direct(
+    tool: &Path,
+    dir: Option<&Path>,
+    name: &str,
+    valid: fn(&str) -> bool,
+    direct: Option<&(PathBuf, Vec<String>)>,
+) -> Option<String> {
     // `rustc -vV` costs ~20 ms: remember it per direct toolchain binary.
     // Proxies, shims, and wrapper scripts return `None` from `tool_cache` and
     // are always queried live in `dir`.
-    let cache = tool_cache(tool, name);
+    let cache = direct.and_then(|(canon, drivers)| tool_cache_from_direct(canon, drivers, name));
     if let Some(cache) = &cache
         && let Ok(v) = fs::read_to_string(cache)
         && valid(&v)
@@ -1511,7 +1545,7 @@ fn tool_version_in(tool: &Path, dir: Option<&Path>, name: &str, valid: fn(&str) 
 /// scripts) move to the `v3` domain so builds cannot hit entries that an older
 /// Forge release may have stored under a stale `tool_cache` version.
 fn compute_rustc_id(tc: &Toolchain) -> String {
-    let domain = if direct_toolchain_binary(&tc.rustc).is_some() {
+    let domain = if tc.is_direct_rustc() {
         "forge store v2 rustc id"
     } else {
         "forge store v3 rustc id"
@@ -1528,10 +1562,15 @@ fn compute_rustc_id(tc: &Toolchain) -> String {
 /// binary renamed over this one can have the same length and time (written in
 /// the same clock tick): its inode, change time, and sysroot driver names tell
 /// them apart.
+#[cfg(all(test, unix))]
 fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
     let (canon, drivers) = direct_toolchain_binary(tool)?;
+    tool_cache_from_direct(&canon, &drivers, name)
+}
+
+fn tool_cache_from_direct(canon: &Path, drivers: &[String], name: &str) -> Option<PathBuf> {
     let mut h = Hasher::derive_key("forge store v3 tool version");
-    tool_file_identity(&canon, &mut h)?;
+    tool_file_identity(canon, &mut h)?;
     for driver in drivers {
         h.field(driver);
     }
@@ -5474,7 +5513,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
 
     let rustc_id = compute_rustc_id(&tc);
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
-    if direct_toolchain_binary(&tc.rustc).is_none() {
+    if !tc.is_direct_rustc() {
         let mut vh = Hasher::derive_key("forge store v3 rustc version");
         vh.field(&tc.version);
         cmd.env("__FORGE_RUSTC_UNDIRECT_DIR", &cwd);
@@ -7802,7 +7841,7 @@ mod tests {
         assert_eq!(Marker::parse(&marker.to_text()), marker);
         assert_eq!(Marker::parse(version), Marker { version: version.into(), toolchain: None });
         assert_eq!(Marker::parse(&format!("{version}toolchain:\n")).toolchain, None);
-        let tc = |version: &str| Toolchain { cargo: PathBuf::new(), rustc: PathBuf::new(), version: version.into(), source: Source::Nightly, dir: None };
+        let tc = |version: &str| Toolchain { cargo: PathBuf::new(), rustc: PathBuf::new(), version: version.into(), source: Source::Nightly, dir: None, direct_rustc: None };
         assert!(marker.built_for(&tc(version)));
         assert!(!marker.built_for(&tc(&version.replace("8eb778d04094", "6181cc4f077f"))));
     }
@@ -7837,7 +7876,7 @@ mod tests {
         let home = store::test_dir("nightly-date");
         let dir = home.join("toolchains").join(format!("nightly-{HOST_TARGET}"));
         fs::create_dir_all(dir.join("lib/rustlib")).unwrap();
-        let tc = Toolchain { cargo: PathBuf::new(), rustc: dir.join("bin/rustc"), version: String::new(), source: Source::Nightly, dir: None };
+        let tc = Toolchain { cargo: PathBuf::new(), rustc: dir.join("bin/rustc"), version: String::new(), source: Source::Nightly, dir: None, direct_rustc: None };
         assert_eq!(tc.pinned_name().as_deref(), Some("nightly"));
         fs::write(dir.join("lib/rustlib/multirust-channel-manifest.toml"), "manifest-version = \"2\"\ndate = \"2026-11-29\"\n").unwrap();
         assert_eq!(tc.pinned_name().as_deref(), Some("nightly-2026-11-29"));
@@ -9080,7 +9119,7 @@ mod tests {
         let version = |host: &str| format!("rustc 1.102.0-nightly (8eb778d04 2026-11-12)\nhost: {host}\nrelease: 1.102.0-nightly\n");
         let marker = Marker { version: version("x86_64-apple-darwin"), toolchain: None };
         fs::write(version_marker(&plugin), marker.to_text()).unwrap();
-        let tc = |host: &str| Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: version(host), source: Source::Nightly, dir: None };
+        let tc = |host: &str| Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: version(host), source: Source::Nightly, dir: None, direct_rustc: None };
         assert_eq!(plugin_mismatch(&plugin, &tc("x86_64-apple-darwin")), None);
         let why = plugin_mismatch(&plugin, &tc("aarch64-apple-darwin")).unwrap();
         assert!(why.ends_with("on x86_64-apple-darwin, not on aarch64-apple-darwin"), "{why}");
@@ -9095,6 +9134,7 @@ mod tests {
             version: "host: aarch64-apple-darwin\nrelease: 1.102.0-nightly\n".into(),
             source: Source::Nightly,
             dir: None,
+            direct_rustc: None,
         };
         // No rust-src in that toolchain.
         assert!(build_std_args(&parse("build --release"), &tc, &[], false).is_err());
@@ -9153,6 +9193,7 @@ mod tests {
             version: String::new(),
             source: Source::Nightly,
             dir: None,
+            direct_rustc: None,
         };
         assert_eq!(workspace_rlib_selection(&tc, &dir, &[], true, &[], RlibRoots::Library), Some(false));
         fs::remove_dir_all(dir).unwrap();
@@ -9672,15 +9713,15 @@ mod tests {
             threads_probe_cache(&shim_script, &v_a).unwrap(),
             threads_probe_cache(&shim_script, &v_b).unwrap()
         );
-        let tc_a = Toolchain { cargo: PathBuf::new(), rustc: shim_script.clone(), version: v_a.clone(), source: Source::ForgeCargo, dir: None };
-        let tc_b = Toolchain { cargo: PathBuf::new(), rustc: shim_script.clone(), version: v_b.clone(), source: Source::ForgeCargo, dir: None };
+        let tc_a = Toolchain { cargo: PathBuf::new(), rustc: shim_script.clone(), version: v_a.clone(), source: Source::ForgeCargo, dir: None, direct_rustc: None };
+        let tc_b = Toolchain { cargo: PathBuf::new(), rustc: shim_script.clone(), version: v_b.clone(), source: Source::ForgeCargo, dir: None, direct_rustc: None };
         assert_ne!(compute_rustc_id(&tc_a), compute_rustc_id(&tc_b));
         let mut legacy_id = Hasher::derive_key("forge store v2 rustc id");
         legacy_id.field(&tc_a.version);
         legacy_id.field(tc_a.rustc.as_os_str().as_encoded_bytes());
         assert_ne!(compute_rustc_id(&tc_a), legacy_id.hex());
 
-        let tc_direct = Toolchain { cargo: PathBuf::new(), rustc: direct_rustc.clone(), version: v_b, source: Source::Project, dir: None };
+        let tc_direct = Toolchain { cargo: PathBuf::new(), rustc: direct_rustc.clone(), version: v_b, source: Source::Project, dir: None, direct_rustc: None };
         let mut direct_v2 = Hasher::derive_key("forge store v2 rustc id");
         direct_v2.field(&tc_direct.version);
         direct_v2.field(tc_direct.rustc.as_os_str().as_encoded_bytes());

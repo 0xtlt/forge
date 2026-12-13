@@ -264,16 +264,22 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
                     InstData::Store { addr, offset, value, .. } => {
-                        writes.push((crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), b, i));
+                        if !opaque && writes.len() <= 64 {
+                            writes.push((crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), b, i));
+                        }
                     }
                     InstData::MemOp { args: [d, _, n], .. } => {
-                        let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
-                        writes.push((crate::alias::loc(f, d, 0, len), b, i));
+                        if !opaque && writes.len() <= 64 {
+                            let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
+                            writes.push((crate::alias::loc(f, d, 0, len), b, i));
+                        }
                     }
                     // A lifetime marker clobbers its slot, and only it.
                     InstData::Lifetime { slot, .. } => {
-                        let size = u64::from(f.slots[slot.index()].size);
-                        writes.push((crate::alias::Loc { base: crate::alias::Base::Slot(slot), off: 0, size }, b, i));
+                        if !opaque && writes.len() <= 64 {
+                            let size = u64::from(f.slots[slot.index()].size);
+                            writes.push((crate::alias::Loc { base: crate::alias::Base::Slot(slot), off: 0, size }, b, i));
+                        }
                     }
                     ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) => {
                         has_call = true;
@@ -298,7 +304,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         }
-        let blocks: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
+        let mut blocks: SmallVec<[Block; 16]> = l.blocks.iter().copied().filter(|b| dt.is_reachable(*b)).collect();
+        blocks.sort_unstable_by_key(|b| dt.rpo_index[b.index()]);
         compute_must_exec(f, cx, &blocks, &mut block_pos, &mut must_exec);
         // A `readonly notrap` load cannot fault where it is, which may be
         // only because a test before it found its pointer valid (a vtable
@@ -340,7 +347,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         let mut dispatch_arms = Vec::new();
         for &block in &l.blocks {
             if let Some(term) = f.terminator(block)
-                && matches!(f.inst(term), InstData::Switch { .. })
+                && let InstData::Switch { table, .. } = *f.inst(term)
+                && f.switches[table.index()].cases.len() >= 3
             {
                 let mut successors = f.successors(block);
                 successors.sort_unstable();

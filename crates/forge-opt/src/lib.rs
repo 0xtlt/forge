@@ -238,6 +238,7 @@ enum Requirement {
     HasRoArgs,
     HasUnwind,
     HasLoopOrStore,
+    HasLoopAndStore,
     HasFpHeavy,
     BlockLayout,
 }
@@ -330,8 +331,9 @@ impl Requirement {
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
-            "deadloop" | "peel" | "licm" | "loop_loads" | "carry_store" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "merge_steps" | "modiv" | "poly_iv" => Self::Loop,
+            "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
+            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
+            "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -350,7 +352,7 @@ impl Requirement {
     fn quick_reject(self, f: &Function, cx: &PassCtx) -> bool {
         match self {
             Self::StackSlotLoop => f.slots.is_empty() || f.layout.len() < 2,
-            Self::Loop => f.layout.len() < 2,
+            Self::Loop | Self::HasLoopAndStore => f.layout.len() < 2,
             Self::HasRoArgs => f.ro_args.is_empty(),
             Self::HasUnwind => !cx.decls.unwind,
             _ => false,
@@ -371,6 +373,7 @@ impl Requirement {
                 | Self::HasRoArgs
                 | Self::HasUnwind
                 | Self::HasLoopOrStore
+                | Self::HasLoopAndStore
                 | Self::HasFpHeavy
         )
     }
@@ -394,6 +397,7 @@ impl Requirement {
             Self::HasRoArgs => !f.ro_args.is_empty() && flags.unwrap().has(FuncFlags::LOAD),
             Self::HasUnwind => cx.decls.unwind && flags.unwrap().has(FuncFlags::INVOKE),
             Self::HasLoopOrStore => flags.unwrap().has(FuncFlags::LOOP | FuncFlags::STORE),
+            Self::HasLoopAndStore => flags.unwrap().has_all(FuncFlags::LOOP | FuncFlags::STORE),
             Self::HasFpHeavy => flags.unwrap().has(FuncFlags::FP_HEAVY),
             // Layout clears a previously set emission order even when the
             // entry is the only remaining block.

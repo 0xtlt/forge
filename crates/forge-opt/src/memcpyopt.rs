@@ -55,26 +55,37 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Each transformation starts from a copy with a known, nonzero length.
     let mut has_copy = false;
     let mut has_slot_to_slot = false;
+    let mut has_sret_call = false;
     let has_slots = !f.slots.is_empty();
     for &b in &f.layout {
         for &i in f.block_insts(b) {
-            if let InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } = *f.inst(i)
-                && const_len(f, n).is_some()
-            {
-                has_copy = true;
-                if !has_slots {
-                    break;
+            match *f.inst(i) {
+                InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } => {
+                    if const_len(f, n).is_some() {
+                        has_copy = true;
+                        if !has_slots {
+                            break;
+                        }
+                        if !has_slot_to_slot
+                            && let (Base::Slot(ss), _) = decompose(f, s, 0)
+                            && let (Base::Slot(sd), _) = decompose(f, d, 0)
+                            && ss != sd
+                        {
+                            has_slot_to_slot = true;
+                        }
+                    }
                 }
-                if !has_slot_to_slot
-                    && let (Base::Slot(ss), _) = decompose(f, s, 0)
-                    && let (Base::Slot(sd), _) = decompose(f, d, 0)
-                    && ss != sd
+                InstData::Call { callee, .. }
+                    if has_slots
+                        && !has_sret_call
+                        && cx.decls.func(callee).sig.params.iter().any(|p| p.purpose == ArgPurpose::StructReturn) =>
                 {
-                    has_slot_to_slot = true;
+                    has_sret_call = true;
                 }
+                _ => {}
             }
         }
-        if has_copy && (!has_slots || has_slot_to_slot) {
+        if has_copy && (!has_slots || (has_slot_to_slot && has_sret_call)) {
             break;
         }
     }
@@ -96,7 +107,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     // Call-slot (`sret`) elision and slot merging first: forwarding would turn
     // reads of the final destination into reads of the temporary and keep it alive.
-    let mut changed = has_slot_to_slot && elide_call_slots(f, cx);
+    let mut changed = has_slot_to_slot && has_sret_call && elide_call_slots(f, cx);
     if changed {
         crate::alias::forget_shared();
     }
@@ -104,7 +115,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if has_slot_to_slot && push_join_copies(f) {
         changed = true;
         crate::alias::forget_shared();
-        if elide_call_slots(f, cx) {
+        if has_sret_call && elide_call_slots(f, cx) {
             crate::alias::forget_shared();
         }
     }
@@ -144,7 +155,45 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// to `J`) if at least one predecessor ends with the reverse copy
 /// `memcpy(S, D, len)` (eliminating both copies via `forward` + `dse`), or
 /// nearly all predecessors end with a forwardable copy into `S`.
+fn block_head_slot_copy(f: &Function, j: Block) -> Option<(usize, Inst)> {
+    for (idx, &i) in f.block_insts(j).iter().enumerate() {
+        match *f.inst(i) {
+            InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::Vconst { .. }
+            | InstData::StackAddr { .. }
+            | InstData::SymbolAddr { .. }
+            | InstData::TlsAddr { .. }
+            | InstData::Unary { .. }
+            | InstData::Icmp { .. }
+            | InstData::Fcmp { .. }
+            | InstData::Select { .. } => {}
+            InstData::Binary { op, .. } if !matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) => {}
+            InstData::MemOp { kind: MemOpKind::Copy, args: [dv, sv, nv] } => {
+                let len = const_len(f, nv)?;
+                if len < 16 {
+                    return None;
+                }
+                let (Base::Slot(sd), _) = decompose(f, dv, 0) else { return None };
+                let (Base::Slot(ss), _) = decompose(f, sv, 0) else { return None };
+                return (sd != ss).then_some((idx, i));
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
 fn push_join_copies(f: &mut Function) -> bool {
+    // Needs at least two predecessors jumping into a join block.
+    if f.layout.len() < 3 {
+        return false;
+    }
+    // Quick check without building CFG: is there any non-entry block whose
+    // leading memory op is a >= 16-byte slot-to-slot copy?
+    if !f.layout.iter().skip(1).any(|&j| block_head_slot_copy(f, j).is_some()) {
+        return false;
+    }
     let mut changed = false;
     for _ in 0..4 {
         let cfg = forge_ir::analysis::Cfg::compute(f);
@@ -164,39 +213,11 @@ fn push_join_copies(f: &mut Function) -> bool {
             }) {
                 continue;
             }
-            // Find the first copy in `j` preceded only by pure non-memory insts.
-            let mut copy_idx = None;
-            for (idx, &i) in f.block_insts(j).iter().enumerate() {
-                match *f.inst(i) {
-                    InstData::Iconst { .. }
-                    | InstData::Fconst { .. }
-                    | InstData::Vconst { .. }
-                    | InstData::StackAddr { .. }
-                    | InstData::SymbolAddr { .. }
-                    | InstData::TlsAddr { .. }
-                    | InstData::Unary { .. }
-                    | InstData::Icmp { .. }
-                    | InstData::Fcmp { .. }
-                    | InstData::Select { .. } => {}
-                    InstData::Binary { op, .. } if !matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) => {}
-                    InstData::MemOp { kind: MemOpKind::Copy, .. } => {
-                        copy_idx = Some((idx, i));
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-            let Some((cidx, ci)) = copy_idx else { continue };
+            let Some((cidx, ci)) = block_head_slot_copy(f, j) else { continue };
             let InstData::MemOp { kind: MemOpKind::Copy, args: [dv, sv, nv] } = *f.inst(ci) else { continue };
             let Some(len) = const_len(f, nv) else { continue };
-            if len < 16 {
-                continue;
-            }
             let (Base::Slot(sd), doff) = decompose(f, dv, 0) else { continue };
             let (Base::Slot(ss), soff) = decompose(f, sv, 0) else { continue };
-            if sd == ss {
-                continue;
-            }
             let (Ok(doff32), Ok(soff32)) = (i32::try_from(doff), i32::try_from(soff)) else { continue };
             let dl = Loc { base: Base::Slot(sd), off: doff, size: len };
             let sl = Loc { base: Base::Slot(ss), off: soff, size: len };

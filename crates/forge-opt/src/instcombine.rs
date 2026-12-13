@@ -138,6 +138,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     // pre-passes apply, eliminating 3 full-function walks.
     let mut resolved = crate::util::pipe_operands_resolved(f);
     let mut has_v128_cand = false;
+    let mut has_bor = false;
     let mut has_bor64 = false;
     let mut has_rem = false;
     let mut has_non_entry_int_param = false;
@@ -151,6 +152,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                      resolved: bool,
                      check_pre: bool,
                      has_v128_cand: &mut bool,
+                     has_bor: &mut bool,
                      has_bor64: &mut bool,
                      has_rem: &mut bool,
                      has_non_entry_int_param: &mut bool,
@@ -187,6 +189,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     | InstData::StackAddr { .. }
                     | InstData::SymbolAddr { .. }
                     | InstData::TlsAddr { .. }
+                    | InstData::Lifetime { .. }
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::Fence { .. }
@@ -211,8 +214,11 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     InstData::Binary { op, args: [a, b2] } => {
                         if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
                             *has_rem = true;
-                        } else if check_pre && run_vecload && op == BinaryOp::Bor && !*has_bor64 && f.value_type(a) == Type::I64 {
-                            *has_bor64 = true;
+                        } else if check_pre && op == BinaryOp::Bor {
+                            *has_bor = true;
+                            if run_vecload && !*has_bor64 && f.value_type(a) == Type::I64 {
+                                *has_bor64 = true;
+                            }
                         }
                         bump!(a);
                         bump!(b2);
@@ -302,6 +308,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         resolved,
         true,
         &mut has_v128_cand,
+        &mut has_bor,
         &mut has_bor64,
         &mut has_rem,
         &mut has_non_entry_int_param,
@@ -320,7 +327,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     if has_non_entry_int_param && fold_ord_params(f) {
         pre_changed = true;
     }
-    if has_non_entry_int_param && simplify_dead_param_bitfields(f) {
+    if has_non_entry_int_param && has_bor && simplify_dead_param_bitfields(f) {
         pre_changed = true;
     }
     // A vtable or a callee known through a join: only looked for where an
@@ -354,13 +361,13 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         pre_changed = true;
     }
     if pre_changed {
-        let (mut d1, mut d2, mut d3, mut d4) = (false, false, false, false);
-        scan_uses(f, &mut sc, resolved, false, &mut d1, &mut d2, &mut has_rem, &mut d3, &mut d4);
+        let (mut d0, mut d1, mut d2, mut d3, mut d4) = (false, false, false, false, false);
+        scan_uses(f, &mut sc, resolved, false, &mut d0, &mut d1, &mut d2, &mut has_rem, &mut d3, &mut d4);
     }
     if has_rem && simplify_remainder_tests(f) {
         changed = true;
-        let (mut d1, mut d2, mut d3, mut d4, mut d5) = (false, false, false, false, false);
-        scan_uses(f, &mut sc, false, false, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5);
+        let (mut d0, mut d1, mut d2, mut d3, mut d4, mut d5) = (false, false, false, false, false, false);
+        scan_uses(f, &mut sc, false, false, &mut d0, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5);
     }
     if !sc.memcmp_calls.is_empty() {
         finish_memcmp_use_sets(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq, &mut sc.memcmp_sign);
@@ -384,6 +391,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                 | InstData::StackAddr { .. }
                 | InstData::SymbolAddr { .. }
                 | InstData::TlsAddr { .. }
+                | InstData::Lifetime { .. }
                 | InstData::Trap { .. }
                 | InstData::LandingPad
                 | InstData::Fence { .. }
