@@ -2343,3 +2343,44 @@ fn zero_store_merge_does_not_cross_avx_memory_ops() {
         ],
     );
 }
+
+#[test]
+fn scaled_mul_3_5_9_times_pow2_lowers_to_lea_without_imul() {
+    let has_imul_imm = |f: &CompiledFunction| {
+        // `imul r, r/m, imm8` (0x6b) or `imul r, r/m, imm32` (0x69) or `imul r, r/m` (0x0f 0xaf).
+        f.code.contains(&0x6b) || f.code.contains(&0x69) || count(&f.code, &[0x0f, 0xaf]) > 0
+    };
+    let mut compiled = Vec::new();
+    for k in [6u64, 10, 12, 18, 20, 24, 36, 40, 72] {
+        let addr_f = compile(&format!(
+            "func @addr_{k}(i64, i64) -> i64 export {{\nblock0(base: i64, idx: i64):\n  c = iconst.i64 {k}\n  off = imul idx, c\n  p = iadd base, off\n  return p\n}}\n"
+        ));
+        let mul_f = compile(&format!(
+            "func @mul_{k}(i64, i64) -> i64 export {{\nblock0(x: i64, _y: i64):\n  c = iconst.i64 {k}\n  r = imul x, c\n  return r\n}}\n"
+        ));
+        assert!(!has_imul_imm(&addr_f), "base + idx * {k} should use lea + SIB instead of imul: {:02x?}", addr_f.code);
+        assert!(!has_imul_imm(&mul_f), "x * {k} should use lea + shl instead of imul: {:02x?}", mul_f.code);
+        compiled.push((k, addr_f, mul_f));
+    }
+    let mut cases: Vec<(&CompiledFunction, Run)> = Vec::new();
+    for (k, addr_f, mul_f) in &compiled {
+        cases.push((
+            addr_f,
+            Run::Values(vec![
+                (1000, 0, 1000),
+                (1000, 7, 1000 + 7 * k),
+                (0x1000_0000, 12345, 0x1000_0000 + 12345 * k),
+            ]),
+        ));
+        cases.push((
+            mul_f,
+            Run::Values(vec![
+                (0, 0, 0),
+                (1, 0, *k),
+                (13, 0, 13 * k),
+                (u64::MAX, 0, u64::MAX.wrapping_mul(*k)),
+            ]),
+        ));
+    }
+    run("scaled-mul-359-pow2", &cases);
+}

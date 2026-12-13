@@ -16,8 +16,9 @@
 //!
 //! A location `(base, offset, type)` with an address made outside the loop
 //! is promoted when:
-//! * the loop has one preheader (ending in a jump to the header), and no
-//!   unwinding call, `invoke`, atomic or fence;
+//! * the loop has one preheader (ending in a jump to the header), no atomic
+//!   or fence, and any unwinding call or `invoke` (with an outside-loop unwind
+//!   pad) keeps stores in place so unwind paths observe up-to-date memory;
 //! * every access of the loop that may touch the location's bytes is a
 //!   plain (not volatile) load or store of exactly that location and type,
 //!   and no call of the loop may read or write it ([`AliasInfo`]);
@@ -26,7 +27,8 @@
 //!   would have written: never to memory the loop only reads, nor when the
 //!   loop leaves before its first store), or the location is in a stack
 //!   slot that nothing outside this function can point into before or
-//!   during the loop, and the loop makes no call: a store on an exit that
+//!   during the loop, and the loop makes no non-cold call (or no call on
+//!   targets without cold-call exemption): a store on an exit that
 //!   no store reached writes back the value loaded in the preheader, which
 //!   no one else can read or write in between. A branch that only stored
 //!   (`if p { count += 1 }` on a `count` that `println!` borrows after the
@@ -193,12 +195,27 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
                 in_loop.insert(b.index());
             }
             let Some(ph) = preheader(f, cfg, l, &in_loop) else { continue };
-            let Some((mem, unwinds)) = memory_insts(f, cx, l) else { continue };
+            let Some((mem, unwinds)) = memory_insts(f, cx, l, &in_loop) else { continue };
             // An unwind edge would leave without the store on exit; with
-            // the stores kept, a call on every turn (on x86-64, any call)
-            // would cost what the loads save.
+            // the stores kept, a non-cold call on every turn (on x86-64, any
+            // non-cold call) would cost what the loads save. Cold calls stay
+            // out of the hot loop and split registers only in the cold tail.
+            let is_cold_call = |i: Inst| {
+                f.blocks[iblock[i.index()].index()].cold
+                    || matches!(f.inst(i), InstData::Call { callee, .. } if {
+                        let d = cx.decls.func(*callee);
+                        d.cold || d.noreturn
+                    })
+            };
             let on_every_turn = |i: Inst| cfg.preds(l.header).iter().any(|&p| in_loop.contains(p.index()) && dt.dominates(iblock[i.index()], p));
-            if (unwinds && !keep_stores) || (keep_stores && mem.iter().any(|&i| matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. }) && (cx.decls.x86_64 || on_every_turn(i)))) {
+            if (unwinds && !keep_stores)
+                || (keep_stores
+                    && mem.iter().any(|&i| {
+                        matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })
+                            && !is_cold_call(i)
+                            && (cx.decls.x86_64 || on_every_turn(i))
+                    }))
+            {
                 continue;
             }
             // Candidates: the locations stored with an address made outside.
@@ -258,9 +275,13 @@ fn preheader(f: &Function, cfg: &Cfg, l: &Loop, in_loop: &BitSet) -> Option<Bloc
 
 /// The loop's loads, stores, copies and calls, and whether one of its
 /// calls may unwind, or `None` if something in it rules out promotion
-/// altogether: an `invoke`, an atomic or a fence (other threads may read
-/// or write the location in between), another memory access.
-fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop) -> Option<(Vec<Inst>, bool)> {
+/// altogether: an `invoke` whose unwind pad is inside the loop, an atomic or
+/// a fence (other threads may read or write the location in between), or
+/// another memory access. An `invoke` whose unwind edge leaves the loop sets
+/// `unwinds = true`, which skips store-moving promotion (`keep_stores = false`)
+/// while still allowing load-only promotion (`keep_stores = true`) because
+/// memory remains up to date at every point.
+fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop, in_loop: &BitSet) -> Option<(Vec<Inst>, bool)> {
     let mut mem = Vec::new();
     let mut unwinds = false;
     for &b in &l.blocks {
@@ -271,7 +292,12 @@ fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop) -> Option<(Vec<Inst>, bool
                     unwinds |= cx.call_may_unwind(f, i);
                     mem.push(i);
                 }
-                InstData::Invoke { .. } => return None,
+                InstData::Invoke { unwind, .. } => {
+                    if in_loop.contains(unwind.block.index()) {
+                        return None;
+                    }
+                    unwinds = true;
+                }
                 ref d if d.reads_memory() || d.writes_memory() => return None,
                 _ => {}
             }
@@ -429,7 +455,14 @@ fn check(
     let unstored_exit = !keep_stores && exiting.iter().any(|e| out_init[e]);
     if unstored_exit {
         let Base::Slot(s) = base else { return None };
-        let calls = mem.iter().any(|&i| matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. }));
+        let calls = mem.iter().any(|&i| {
+            matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })
+                && !f.blocks[iblock[i.index()].index()].cold
+                && !matches!(f.inst(i), InstData::Call { callee, .. } if {
+                    let d = cx.decls.func(*callee);
+                    d.cold || d.noreturn
+                })
+        });
         if calls || !a.slot_unseen_in(s, &l.blocks) {
             return None;
         }
@@ -1477,5 +1510,55 @@ block5:
             let (t, changed) = promote(&format!("{}{MAIN}", body(n)), &[0, 3]);
             assert_eq!(changed, kept, "{n} fields\n{t}");
         }
+    }
+
+    #[test]
+    fn cold_call_and_invoke_promote_with_keep_stores_on_x86_64() {
+        let src = r#"
+unwind
+decl @grow(i64) import cold
+decl @cleanup() import cold
+func @f(i64, i64) local {
+  deref_args 0 24
+  noalias_args 0
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2)
+block1(v3: i64):
+  v4 = icmp ult v3, v1
+  brif v4, block2, block6
+block2:
+  v5 = load.i64 v0+16
+  v6 = load.i64 v0
+  v7 = icmp eq v5, v6
+  brif v7, block3, block4
+block3: cold
+  call @grow(v0)
+  invoke block4, unwind block5
+block4:
+  v8 = iconst.i64 1
+  v9 = iadd v5, v8
+  store v9, v0+16
+  v10 = iadd v3, v8
+  jump block1(v10)
+block5: cold
+  v11 = landingpad
+  call @cleanup()
+  trap 1
+block6:
+  return
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let changed = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(changed, "cold call + invoke should promote v0+16 with keep_stores on x86-64:\n{}", m.body(id).unwrap());
+        let t = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(stores_kept(&t), (2, 1), "expected 1 preheader load of v0+16, 1 loop load of v0, and 1 kept store:\n{t}");
+        assert!(!t.lines().any(|l| l.contains("load.i64") && l.contains("v0+16") && !l.contains("notrap")), "loop load of v0+16 must be eliminated:\n{t}");
     }
 }

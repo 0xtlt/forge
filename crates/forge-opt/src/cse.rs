@@ -1516,23 +1516,21 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         let mut loads = 0usize;
         let mut has_store = false;
         let mut math_calls = 0usize;
-        let mut has_fp_env = false;
         for &i in insts {
             match *f.inst(i) {
                 InstData::Load { .. } => loads += 1,
                 InstData::Store { .. } => has_store = true,
-                InstData::Call { callee, .. } => {
-                    if is_pure_math_libcall(cx.decls, callee) {
-                        math_calls += 1;
-                    } else if is_fp_env_or_errno_call(cx.decls, callee) {
-                        has_fp_env = true;
-                    }
+                InstData::Call { callee, .. } if is_pure_math_libcall(cx.decls, callee) => {
+                    math_calls += 1;
                 }
                 _ => {}
             }
         }
         let has_loads = loads >= 2 || (loads == 1 && has_store);
-        let has_math_calls = math_calls >= 2 && !has_fp_env;
+        let has_math_calls = math_calls >= 2
+            && !insts.iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Call { callee, .. } if is_fp_env_or_errno_call(cx.decls, callee))
+            });
         let alias = if has_loads { Some(AliasInfo::shared_recycled(f, &[entry], cx, !removed)) } else { None };
         let mut tables = TABLES.try_with(|t| std::mem::take(&mut *t.borrow_mut())).unwrap_or_default();
         tables.pure.reserve((live / 2).min(2048));
@@ -1615,7 +1613,6 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let mut load_block = Block::INVALID;
     let mut has_store = false;
     let mut math_calls = 0usize;
-    let mut has_fp_env = false;
     let mut live = 0usize;
     for &b in &dt.rpo {
         let insts = f.block_insts(b);
@@ -1631,12 +1628,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                 InstData::Store { .. } => {
                     has_store = true;
                 }
-                InstData::Call { callee, .. } => {
-                    if is_pure_math_libcall(cx.decls, callee) {
-                        math_calls += 1;
-                    } else if is_fp_env_or_errno_call(cx.decls, callee) {
-                        has_fp_env = true;
-                    }
+                InstData::Call { callee, .. } if is_pure_math_libcall(cx.decls, callee) => {
+                    math_calls += 1;
                 }
                 _ => {}
             }
@@ -1646,7 +1639,12 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     let has_loads = loads >= 2 || (loads == 1 && (has_store || cfg.preds(load_block).contains(&load_block)));
-    let has_math_calls = math_calls >= 2 && !has_fp_env;
+    let has_math_calls = math_calls >= 2
+        && !dt.rpo.iter().any(|&b| {
+            f.block_insts(b).iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Call { callee, .. } if is_fp_env_or_errno_call(cx.decls, callee))
+            })
+        });
     let mut subtree_has_load = tables.subtree_has_load;
     subtree_has_load.clear();
     if has_loads {

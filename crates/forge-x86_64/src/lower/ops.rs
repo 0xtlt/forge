@@ -724,6 +724,39 @@ impl<'a> Lower<'a> {
                 }
                 return Some(self.indexed_amode(base, index, shift, disp));
             }
+            // Fold `base + idx * ((3|5|9) << s)` for `s in 1..=3` (e.g. 6, 10, 12,
+            // 18, 20, 24, 36, 40, 72) into a 1-cycle `lea (idx, idx, m-1), tmp`
+            // plus free SIB scale `<< s` in `[base + tmp*2^s + disp]`.
+            if self.ty(scaled) == Type::I64
+                && let Some(di) = self.fusable(scaled, d)
+                && let InstData::Binary { op: BinaryOp::Imul, args: [a, b] } = *self.f.inst(di)
+            {
+                let (index, scale) = if self.iconst(a).is_some() { (b, a) } else { (a, b) };
+                if self.iconst(index).is_none()
+                    && let Some(k) = self.iconst(scale)
+                    && k > 0
+                {
+                    let shift = k.trailing_zeros();
+                    let odd = k >> shift;
+                    if (1..=3).contains(&shift) && matches!(odd, 3 | 5 | 9) {
+                        self.fuse(di);
+                        self.consume(scale);
+                        let idx_r = self.reg(index);
+                        let tmp = self.new_int();
+                        let m_shift = (odd - 1).trailing_zeros() as u8;
+                        self.emit(MInst::Lea {
+                            sz: Sz::Q,
+                            rd: tmp,
+                            mem: AMode::Index { base: idx_r, index: idx_r, shift: m_shift, disp: 0 },
+                        });
+                        if let Some((slot, off)) = self.frame_slot(base, disp) {
+                            self.consume(base);
+                            return Some(AMode::SlotIndex { slot, off, index: tmp, shift: shift as u8 });
+                        }
+                        return Some(AMode::Index { base: self.reg(base), index: tmp, shift: shift as u8, disp });
+                    }
+                }
+            }
         }
         None
     }
@@ -1331,6 +1364,19 @@ impl<'a> Lower<'a> {
                             let shift = (c - 1).trailing_zeros() as u8;
                             self.emit(MInst::Lea { sz, rd, mem: AMode::Index { base: rn, index: rn, shift, disp: 0 } });
                             return Ok(());
+                        }
+                        if bits >= 32 && c > 0 {
+                            let tz = c.trailing_zeros();
+                            let odd = c >> tz;
+                            if (1..=3).contains(&tz) && matches!(odd, 3 | 5 | 9) {
+                                self.consume(y);
+                                let rn = self.reg(x);
+                                let tmp = self.new_int();
+                                let m_shift = (odd - 1).trailing_zeros() as u8;
+                                self.emit(MInst::Lea { sz, rd: tmp, mem: AMode::Index { base: rn, index: rn, shift: m_shift, disp: 0 } });
+                                self.emit(MInst::ShiftImm { op: ShOp::Shl, sz, rd, rn: tmp, amt: tz as u8 });
+                                return Ok(());
+                            }
                         }
                         if let Some(imm) = self.imm(y) {
                             self.consume(y);
