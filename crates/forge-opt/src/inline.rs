@@ -1329,6 +1329,13 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
     optimize_module_staged(m, level, after_inline, false, InlinePolicy::Default)
 }
 
+/// Bound the two pipeline stages by both body count and instruction count.
+/// The call graph scan and code generation share the same worker pool, so a
+/// small module can use a few workers without starting a full pool for it.
+fn pipeline_threads(bodies: usize, insts: usize) -> usize {
+    forge_ir::threads::limit().min(bodies / 4 + 1).min(insts / 600 + 1)
+}
+
 /// [`optimize_module_hooked`] under `policy`; with `stop_after_hook`, returns once
 /// `after_inline` has seen the module: the late pipeline is left to
 /// whoever compiles the module the hook wrote (its bodies stay marked
@@ -1871,8 +1878,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         });
     };
 
-    let threads = forge_ir::threads::limit().min(todo.len() / 4 + 1);
-    if threads <= 1 || total_size < 20_000 {
+    let threads = pipeline_threads(todo.len(), total_size);
+    if threads <= 1 {
         // Sequential: process in dependency order.
         let mut deps = deps;
         let mut q: VecDeque<FuncId> = todo.iter().copied().filter(|f| deps[f.index()] == 0).collect();
@@ -2182,7 +2189,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     });
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
-    let threads = forge_ir::threads::limit().min(bodies.len() / 4 + 1);
+    let threads = pipeline_threads(bodies.len(), total);
     // Every summary is final now.
     let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: None });
     let cx = PassCtx { decls, level, attrs };
@@ -2228,7 +2235,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             c.record_function(fid, k, f);
         }
     };
-    if threads <= 1 || total < 20_000 {
+    if threads <= 1 {
         for (fid, b) in bodies {
             finish(fid, b);
         }
@@ -6160,6 +6167,45 @@ mod tests {
     use forge_ir::{parse::parse_module, verify::verify_module};
 
     use super::*;
+
+    #[test]
+    fn small_module_matches_serial_pipeline() {
+        // The worker budget is process-wide. Exercise both schedules in
+        // fresh processes without inheriting Cargo's jobserver.
+        const CHILD: &str = "FORGE_TEST_SMALL_MODULE";
+        let Ok(budget) = std::env::var(CHILD) else {
+            let digest = |threads: &str| {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "inline::tests::small_module_matches_serial_pipeline", "--nocapture"])
+                    .env_remove("CARGO_MAKEFLAGS")
+                    .env_remove("MAKEFLAGS")
+                    .env_remove("MFLAGS")
+                    .env("FORGE_CODEGEN_THREADS", threads)
+                    .env(CHILD, threads)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                stdout.lines().find(|line| line.starts_with("digest ")).unwrap().to_owned()
+            };
+            assert_eq!(digest("1"), digest("3"));
+            return;
+        };
+
+        // Independent callees become ready together. Their callers must
+        // see the same optimized bodies and summaries in either order.
+        let mut src = String::new();
+        for i in 0..256 {
+            writeln!(src, "func @f{i}(i64) -> i64 local {{\nblock0(x: i64):\n  c = iconst.i64 {i}\n  y = iadd x, c\n  return y\n}}").unwrap();
+            writeln!(src, "func @g{i}(i64) -> i64 export {{\nblock0(x: i64):\n  y = call @f{i}(x)\n  z = imul y, x\n  return z\n}}").unwrap();
+        }
+        let mut m = parse_module(&src).unwrap();
+        let size = m.bodies.iter().flatten().map(|b| b.insts.len()).sum();
+        assert_eq!(pipeline_threads(512, size), budget.parse::<usize>().unwrap());
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+        println!("digest {:?}", forge_ir::body_cache::module_digest(&m, ()).unwrap());
+    }
 
     #[test]
     fn early_cache_preserves_the_late_pipelines_clean_mask() {
