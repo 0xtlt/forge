@@ -1225,6 +1225,13 @@ fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<Stri
 /// length and time (written in the same clock tick): its inode and change
 /// time tell them apart.
 fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    tool_cache_in(tool, name, &cwd, &|k| std::env::var_os(k))
+}
+
+/// [`tool_cache`] for the working directory `cwd` and the environment `env`
+/// (the seam the tests use).
+fn tool_cache_in(tool: &Path, name: &str, cwd: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let md = fs::metadata(tool).ok()?;
     let mut h = Hasher::derive_key("forge store v2 tool version");
     h.field(tool.as_os_str().as_encoded_bytes());
@@ -1234,7 +1241,45 @@ fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt;
         h.field(format!("{} {} {}.{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()));
     }
+    resolution_context(&mut h, cwd, env);
     Some(store::forge_home().join("cache").join(format!("{name}-{}", &h.hex()[..24])))
+}
+
+/// What besides the file itself decides which toolchain answers `<tool> -vV`
+/// when `tool` is not the compiler but a dispatcher that re-resolves the
+/// toolchain on every invocation: a rustup proxy, a shim manager's shim
+/// (mise, asdf) or a wrapper script. Its answer is a function of these
+/// inputs, so they belong in the key alongside the file's identity: the file
+/// never changes, yet it answers for the toolchain of the day, and a cache
+/// keyed on the file alone mistakes one toolchain for another. For a real
+/// toolchain binary the answers cannot depend on them, so the extra inputs
+/// only ever cost one more small cache file per project, never a wrong
+/// answer.
+fn resolution_context(h: &mut Hasher, cwd: &Path, env: &dyn Fn(&str) -> Option<OsString>) {
+    // rustup: `RUSTUP_TOOLCHAIN` wins over every file.
+    h.field(env("RUSTUP_TOOLCHAIN").unwrap_or_default().as_encoded_bytes());
+    // The nearest file of each kind a walk up from `cwd` finds; the content
+    // is what the dispatcher reads, not the path.
+    const KINDS: [&str; 5] = ["rust-toolchain", "rust-toolchain.toml", ".tool-versions", "mise.toml", ".mise.toml"];
+    let mut found: HashMap<&str, Option<Vec<u8>>> = KINDS.iter().map(|k| (*k, None)).collect();
+    let mut seen = 0;
+    for dir in cwd.ancestors() {
+        for kind in KINDS {
+            if found[kind].is_none() && let Ok(content) = fs::read(dir.join(kind)) {
+                found.insert(kind, Some(content));
+                seen += 1;
+            }
+        }
+        if seen == KINDS.len() {
+            break;
+        }
+    }
+    for kind in KINDS {
+        h.field(kind);
+        h.field(found[kind].as_deref().unwrap_or(b"<none>"));
+    }
+    // rustup's default toolchain and directory overrides.
+    h.field(fs::read(rustup_home().join("settings.toml")).unwrap_or_default());
 }
 
 /// The toolchain file rustup would obey in `dir`, and what it asks for.
@@ -9198,6 +9243,47 @@ mod tests {
         fs::rename(&other, &rustc).unwrap();
         fs::File::options().write(true).open(&rustc).unwrap().set_modified(time).unwrap();
         assert!(rustc_version(&rustc).unwrap().contains("bbbbbbbbb"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A dispatcher (rustup proxy, mise/asdf shim) answers `-vV` for the
+    /// toolchain the resolution inputs select, not for the file it is: the
+    /// file's key must change when those inputs do, or a store artifact of
+    /// the wrong rustc version is restored (#1292).
+    #[cfg(unix)]
+    #[test]
+    fn a_dispatching_tools_cache_key_follows_the_resolution_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::store::test_dir("tool-version-resolution-context");
+        let _ = fs::remove_dir_all(&dir);
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let tool = dir.join("rustc");
+        fs::write(&tool, "#!/bin/sh\nprintf 'rustc 1.0.0\nhost: x\n'\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let no_env = &|_: &str| None;
+        let key = || tool_cache_in(&tool, "rustc", &project, no_env).unwrap();
+        fs::write(project.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"a\"\n").unwrap();
+        let a = key();
+        // The file never changes: the toolchain file alone decides.
+        fs::write(project.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"b\"\n").unwrap();
+        let b = key();
+        assert_ne!(a, b);
+        // Unchanged inputs, unchanged key.
+        assert_eq!(b, key());
+        // `RUSTUP_TOOLCHAIN` wins over every file in rustup's resolution, so
+        // it is a key input of its own either way.
+        let with_env = &|k: &str| (k == "RUSTUP_TOOLCHAIN").then(|| OsString::from("a"));
+        assert_ne!(b, tool_cache_in(&tool, "rustc", &project, with_env).unwrap());
+        // A nested directory resolves to its own nearest file.
+        let nested = project.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(b, tool_cache_in(&tool, "rustc", &nested, no_env).unwrap());
+        fs::write(nested.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"c\"\n").unwrap();
+        assert_ne!(b, tool_cache_in(&tool, "rustc", &nested, no_env).unwrap());
+        // And the shim managers' files count too.
+        fs::write(project.join(".tool-versions"), "rust a\n").unwrap();
+        assert_ne!(b, key());
         let _ = fs::remove_dir_all(dir);
     }
 

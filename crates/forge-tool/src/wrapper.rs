@@ -2556,6 +2556,12 @@ fn key_with_items(
     items: Option<&mut Vec<explain::Item>>,
 ) -> (String, bool, Option<&'static str>) {
     let mut h = Hasher::derive_key("forge store v2 unit");
+    // Key epoch 1: a toolchain that resolved through a rustup proxy or a
+    // shim manager's shim could be misidentified before the resolution
+    // inputs joined `rustc -vV`'s cache key, and artifacts compiled by one
+    // rustc then entered the store under another's id. Nothing tells those
+    // entries from good ones, so keys move to an epoch none of them have.
+    h.field("epoch 1");
     let mut complete = true;
     let mut uncacheable = None;
     let mut hash_inputs = |h: &mut Hasher, digest: Option<String>| {
@@ -9244,7 +9250,7 @@ mod tests {
         assert_eq!(inv.externs[0].spec, "priv:dep");
         assert_eq!(inv.dep_dirs, ["/deps"]);
         let (digest, complete, uncacheable) = key(&inv);
-        assert_eq!(digest, "45f43425d6eb22aaea5ddb6d5dd682ab4ca8db93e7e6f448d1f1965aa2a6e7b8");
+        assert_eq!(digest, "a1440cc50a027fd0f796736bdd0d52c2009efe7cae354c4e44b7b4bb441c4795");
         assert!(!complete && uncacheable.is_none());
         argv[2] = "--crate-type=rlib,lib";
         assert_ne!(key(&Invocation::parse(argv).unwrap()).0, digest);

@@ -1323,7 +1323,12 @@ about it:
   host and for the target. Four rustc start-ups, 80–90 ms, before anything
   is compiled. The wrapper keeps the answers in `$FORGE_HOME/cache` (they
   depend on the compiler, the arguments and the files they name, and the
-  `RUST*` environment; `FORGE_NO_PROBE_CACHE=1` asks rustc every time).
+  `RUST*` environment; and when the compiler is not rustup's or a real
+  toolchain's binary but a dispatcher of some kind — a proxy or a shim —
+  on what decides its answer: `RUSTUP_TOOLCHAIN`, the nearest
+  `rust-toolchain.toml`, `.tool-versions` and `mise.toml` of the working
+  directory, and rustup's `settings.toml`. `FORGE_NO_PROBE_CACHE=1` asks
+  rustc every time).
   A one-file project in a new target directory, with an empty store:
   0.20 → 0.11 s.
 * A link step on macOS starts three more processes than the linker: rustc
