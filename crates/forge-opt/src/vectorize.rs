@@ -27,6 +27,8 @@
 //!   lane 0, lanes are lane 0 + k * stride). Loop-invariant scalars are
 //!   splatted before the vector loop. All vector values have lanes of one
 //!   width `W`; `VF = 128 / W`, interleaved by 2 (`UF`) when the body is small.
+//!   At O3 on x86-64, small two-input floating point transforms can take
+//!   eight parts, completing each store before starting the next part.
 //!   On x86-64 and wasm32 with SIMD128, load-only loops can widen pairs of
 //!   unsigned 32-bit samples for 64-bit reductions, including widening products.
 //! * A sum may be wider than what it adds (`r + uext(x)`, `r + sext(x)`,
@@ -114,6 +116,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         widen_loads: (cx.decls.x86_64 || cx.decls.wasm_simd()) && o3,
         wide_uf: !f.ptr_32 && o3,
         quick_uf2: cx.decls.x86_64,
+        stream_stores: cx.decls.x86_64 && o3,
         max_uf: !f.ptr_32 && !cx.decls.x86_64 && o3,
         psadbw_widen: cx.decls.x86_64,
     };
@@ -139,6 +142,8 @@ struct Target {
     /// ... except those whose reductions all take one cycle a step
     /// ([`quick_reduction`]), which keep two parts a trip.
     quick_uf2: bool,
+    /// Schedule small floating point transforms one vector at a time.
+    stream_stores: bool,
     /// Loops that only reduce are interleaved by [`MAX_UF`] when the 32
     /// vector registers of AArch64 hold every part.
     max_uf: bool,
@@ -211,7 +216,7 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
-    vectorize_loops(f, Target { widen_loads: false, wide_uf: false, quick_uf2: false, max_uf: false, psadbw_widen: false }).0
+    vectorize_loops(f, Target { widen_loads: false, wide_uf: false, quick_uf2: false, stream_stores: false, max_uf: false, psadbw_widen: false }).0
 }
 
 /// Vectorizes what it can; returns whether it did, and whether one of the
@@ -569,7 +574,7 @@ struct Plan {
     bound: Value,
     cc: IntCC,
     kinds: FxHashMap<Value, Kind>,
-    /// Loop instructions (header then body, terminators excluded).
+    /// Loop instructions in emission order, terminators excluded.
     body: Vec<Inst>,
     in_loop: FxHashMap<Inst, ()>,
     /// Pairs of accesses `(store, other)` needing a runtime disjointness check.
@@ -578,6 +583,8 @@ struct Plan {
     /// Elements per scalar iteration (1 = unit stride; power of two > 1 = grouped contiguous stride `group * w/8`).
     group: u32,
     uf: u32,
+    /// Emit the whole body for each part, with loads first.
+    part_major: bool,
     /// Reversed loads (see `Analyzer::rev`).
     rev: Vec<Inst>,
     /// Side exits the vector iterations must not take.
@@ -1394,7 +1401,7 @@ pub(crate) fn const_addr_diff(
 }
 
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
-    let Target { widen_loads, wide_uf, quick_uf2, max_uf, psadbw_widen } = target;
+    let Target { widen_loads, wide_uf, quick_uf2, stream_stores, max_uf, psadbw_widen } = target;
     let (&h, &b) = (chain.first()?, chain.last()?);
     if chain.len() > MAX_CHAIN {
         return None;
@@ -1729,7 +1736,34 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         && nred > 0
         && rev.is_empty()
         && !kinds.values().any(|&kind| kind == Kind::PackedDwords);
-    let uf = if wide && max_uf && live(MAX_UF) <= MAX_UF_REGS {
+    // For a small two-input transform, group the two loads with their
+    // arithmetic and store. This spaces out loads and stores on Zen 4 and
+    // keeps just one part live. Eight parts amortize the backedge while
+    // adding at most 112 bytes to each displacement. Keep the two-part
+    // loop when this would need a long displacement or the loop has a
+    // constant bound (a candidate for full unrolling).
+    let mut part_major = stream_stores
+        && nred == 0
+        && rev.is_empty()
+        && matches!(accesses.as_slice(), [(_, false), (_, false), (_, true)])
+        && an.nvec <= 4
+        && iconst_of(f, bound).is_none()
+        && accesses.iter().all(|&(i, _)| match *f.inst(i) {
+            InstData::Load { offset, .. } | InstData::Store { offset, .. } => {
+                offset >= i8::MIN as i32 && offset <= i8::MAX as i32 - 16 * (MAX_UF as i32 - 1)
+            }
+            _ => false,
+        })
+        && kinds.iter().all(|(&v, k)| match k {
+            Kind::Uni { .. } => true,
+            Kind::Vec => matches!(
+                f.value_inst_data(v),
+                Some(InstData::Load { ty: Type::F32 | Type::F64, .. }
+                    | InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. })
+            ),
+            _ => false,
+        });
+    let mut uf = if part_major || (wide && max_uf && live(MAX_UF) <= MAX_UF_REGS) {
         MAX_UF as u32
     } else if wide && live(WIDE_UF) <= WIDE_UF_REGS {
         WIDE_UF as u32
@@ -1754,7 +1788,6 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         };
         fits?;
     }
-    let min_len = 16u64 * uf as u64;
     let entry_args: Option<SmallVec<[Value; 8]>> = match entries[..] {
         [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
         _ => None,
@@ -1807,7 +1840,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     // Same address in every iteration: no cross-lane overlap.
                     continue;
                 }
-                if diff.unsigned_abs() < min_len {
+                if part_major && diff.unsigned_abs() < 16 * uf as u64 {
+                    // A shorter vector loop may still fit between the ranges.
+                    part_major = false;
+                    uf = 2;
+                }
+                if diff.unsigned_abs() < 16 * uf as u64 {
                     // `[s0, s0 + len)` and `[s0 + diff, s0 + diff + len)` with
                     // `len >= 16 * uf` always overlap: a runtime check would
                     // fail on every entry and leave a dead vector loop.
@@ -1838,7 +1876,14 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             return None;
         }
     }
-    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None, exit, widen, psadbw_widen };
+    if part_major {
+        // Both loads precede the only store. Their addresses are uniform
+        // expressions emitted on demand by uni, independent of vector ops.
+        body.retain(|&i| matches!(f.inst(i), InstData::Store { .. })
+            || (f.num_results(i) == 1 && kinds.get(&f.first_result(i)) == Some(&Kind::Vec)));
+        body.sort_by_key(|&i| !matches!(f.inst(i), InstData::Load { .. }));
+    }
+    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, part_major, rev, guards, grouped: None, exit, widen, psadbw_widen };
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -2327,6 +2372,7 @@ fn analyze_grouped(
         w,
         group: g,
         uf,
+        part_major: false,
         rev: Vec::new(),
         guards,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
@@ -2538,14 +2584,38 @@ impl Emitter<'_> {
         v
     }
 
+    fn emit_body(&mut self, f: &mut Function, range: std::ops::Range<u32>) {
+        for &i in &self.plan.body {
+            match *f.inst(i) {
+                InstData::Store { flags, value, addr, offset } => {
+                    let a = self.uni(f, addr, Ctx::Body);
+                    let flags = flags.widened();
+                    for u in range.clone() {
+                        let v = self.vec(f, value, u);
+                        let si = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: offset + 16 * u as i32 }, &[]);
+                        self.vb_insts.push(si);
+                    }
+                }
+                _ => {
+                    if f.num_results(i) == 1 {
+                        let r = f.first_result(i);
+                        if matches!(self.plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask | Kind::PackedDwords)) {
+                            self.emit_vec_inst(f, i, range.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Emits the vector form of a body instruction classified `Vec`/`Mask`.
-    fn emit_vec_inst(&mut self, f: &mut Function, i: Inst) {
+    fn emit_vec_inst(&mut self, f: &mut Function, i: Inst, range: std::ops::Range<u32>) {
         let r = f.first_result(i);
         let ty = f.value_type(r);
         let uf = self.uf;
-        let mut parts = [Value::INVALID; MAX_UF];
+        let mut parts = if range.start == 0 { [Value::INVALID; MAX_UF] } else { self.vecs[&r] };
         let d = *f.inst(i);
-        for u in 0..uf {
+        for u in range {
             let nv = match d {
                 InstData::Load { ty: lt, flags, addr, offset } => {
                     let a = self.uni(f, addr, Ctx::Body);
@@ -3084,28 +3154,12 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 em.vb_insts.push(si);
             }
         }
-    } else {
-        for &i in &plan.body {
-            match *f.inst(i) {
-                InstData::Store { flags, value, addr, offset } => {
-                    let a = em.uni(f, addr, Ctx::Body);
-                    let flags = flags.widened();
-                    for u in 0..uf {
-                        let v = em.vec(f, value, u);
-                        let si = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: offset + 16 * u as i32 }, &[]);
-                        em.vb_insts.push(si);
-                    }
-                }
-                _ => {
-                    if f.num_results(i) == 1 {
-                        let r = f.first_result(i);
-                        if matches!(plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask | Kind::PackedDwords)) {
-                            em.emit_vec_inst(f, i);
-                        }
-                    }
-                }
-            }
+    } else if plan.part_major {
+        for u in 0..uf {
+            em.emit_body(f, u..u + 1);
         }
+    } else {
+        em.emit_body(f, 0..uf);
     }
     // Reductions.
     let mut vacc_next: Vec<[Value; MAX_UF]> = vec![[Value::INVALID; MAX_UF]; hparams.len()];
@@ -6266,6 +6320,57 @@ block0(skip: i64, n: i64):
             for n in FOLD_LENS {
                 let args = [Val::i64(skip), Val::i64(n)];
                 check_refines(&run_outcome(original, driver, &args, 100_000), &run_outcome(optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn x86_streams_small_float_updates_one_vector_at_a_time() {
+        for (elem, ty) in [(Elem::F32, Type::F32), (Elem::F64, Type::F64)] {
+            let lane = elem.ty();
+            let source = LOOP
+                .replace("zero 192", &format!("= \"{}\"", mem_data(elem, &default_mem())))
+                .replace("local {", "export {")
+                .replace("shift = iconst.i64 2", &format!("shift = iconst.i64 {}", elem.shift()))
+                .replace(
+                    "x = load.i32 aligned from\n  seven = iconst.i32 7\n  y = iadd x, seven",
+                    &format!("x = load.{lane} from\n  p = fmul x, x\n  old = load.{lane} to\n  y = fadd old, p"),
+                );
+            let (original, optimized) = o3_x86(&source);
+            let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+            // The wide body starts both loads before the multiply and
+            // finishes each store before the next pair of loads.
+            let schedule = |&b: &Block| -> String {
+                f.block_insts(b).iter().filter_map(|&i| match *f.inst(i) {
+                    InstData::Load { ty: Type::V128, .. } => Some('L'),
+                    InstData::VBinary { op: BinaryOp::Fmul, .. } => Some('M'),
+                    InstData::VBinary { op: BinaryOp::Fadd, .. } => Some('A'),
+                    InstData::Store { value, .. } if f.value_type(value) == Type::V128 => Some('S'),
+                    _ => None,
+                }).collect()
+            };
+            assert!(f.layout.iter().any(|b| schedule(b) == "LLMAS".repeat(MAX_UF)), "{f}");
+            assert_eq!(kernel_loads(&optimized, ty), (2 * (MAX_UF + 1), 2));
+            // A fixed 64-byte separation rules out a 128-byte iteration
+            // but still allows the original two-vector loop.
+            let shifted = source.replace("to = iadd dst, offset", "gap = iconst.i64 64\n  to = iadd from, gap");
+            let mut narrow = parse_module(&shifted).unwrap();
+            narrow.decls.x86_64 = true;
+            let k = narrow.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &narrow.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(crate::run_pass("loop_vectorize", narrow.bodies[k.index()].as_mut().unwrap(), &cx));
+            verify_module(&narrow).unwrap();
+            assert_eq!(kernel_loads(&narrow, ty), (4, 2));
+
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for disp in [0, ty.bytes() as i64, 64, 384] {
+                for n in 0..=41 {
+                    let args = [Val::i64(disp), Val::i64(n)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000))
+                        .unwrap_or_else(|e| panic!("{lane} {args:?}: {e}"));
+                }
             }
         }
     }
