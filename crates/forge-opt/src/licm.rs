@@ -30,7 +30,7 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let regrouped = cx.level >= crate::OptLevel::O2 && crate::reassoc::loop_operands(f);
+    let regrouped = cx.level >= crate::OptLevel::O2 && crate::reassoc::loop_operands(f, cx.decls.x86_64);
     licm(f, cx) | regrouped
 }
 

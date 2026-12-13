@@ -314,7 +314,7 @@ fn loop_steps(f: &mut Function, two_operand_lanes: bool) -> bool {
 /// Only an inner addition with no other use is regrouped: the loop never
 /// computes more than it did. Integer addition wraps, so every grouping
 /// gives the same bits.
-pub(crate) fn loop_operands(f: &mut Function) -> bool {
+pub(crate) fn loop_operands(f: &mut Function, x86_64: bool) -> bool {
     if !crate::util::may_have_loops(f) {
         return false;
     }
@@ -497,6 +497,27 @@ pub(crate) fn loop_operands(f: &mut Function) -> bool {
                     });
                     let Some((n, e, x, y)) = found else { continue };
                     if n > at {
+                        // On x86-64, `(x + y) + imm32` already lowers to a single
+                        // `lea imm32(%x, %y)`, so hoisting `x + imm32` upward saves
+                        // no instruction while extending its live range across the
+                        // loop body (and risking backedge interference when loads
+                        // using `x` fold past `at`). On any target, never hoist
+                        // `x + c` across a remaining direct use of `x`.
+                        if x86_64 && f.iconst_value(c).is_some_and(|v| i32::try_from(v).is_ok()) {
+                            continue;
+                        }
+                        let x_used_between = insts[at + 1..n].iter().any(|&mid| {
+                            let mut used = false;
+                            f.for_each_arg(mid, |a| {
+                                if f.resolve(a) == x {
+                                    used = true;
+                                }
+                            });
+                            used
+                        });
+                        if x_used_between {
+                            continue;
+                        }
                         // Up to the outer addition, from what is there.
                         let e = f.blocks[b.index()].insts.remove(n);
                         f.blocks[b.index()].insts.insert(at, e);
@@ -1392,5 +1413,44 @@ block3:
             .unwrap();
         assert!(first_add > load_positions[1] && first_add < load_positions[2], "pair add should be placed right after a1, before a2:
 {f}");
+    }
+
+    #[test]
+    fn loop_operands_does_not_hoist_imm32_step_on_x86_64_or_across_use() {
+        let src = r#"
+func @pair(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, b, zero)
+block1(x: i64, y: i64, acc: i64):
+  go = icmp ult x, n
+  brif go, block2, block3
+block2:
+  t = iadd x, y
+  c = iconst.i64 1
+  u = iadd t, c
+  acc2 = bxor acc, u
+  d = iconst.i64 1
+  x3 = iadd x, d
+  y2 = iadd y, a
+  jump block1(x3, y2, acc2)
+block3:
+  return acc
+}
+"#;
+        // On x86-64, `(x + y) + 1` lowers to a single `lea`, so `x + 1` must
+        // not be hoisted above `acc2`.
+        let mut m = parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("pair").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(!loop_operands(f, true), "unexpected x86-64 hoist:\n{f}");
+
+        // On any target, never hoist `x + c` across a remaining direct use of `x`.
+        let with_use = src.replace("acc2 = bxor acc, u", "acc1 = bxor acc, u\n  acc2 = bxor acc1, x");
+        let mut m2 = parse_module(&with_use).unwrap();
+        let id2 = m2.decls.func_by_name("pair").unwrap();
+        let f2 = m2.bodies[id2.index()].as_mut().unwrap();
+        assert!(!loop_operands(f2, false), "hoisted across direct use of x:\n{f2}");
     }
 }

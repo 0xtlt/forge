@@ -115,6 +115,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         wide_uf: !f.ptr_32 && o3,
         quick_uf2: cx.decls.x86_64,
         max_uf: !f.ptr_32 && !cx.decls.x86_64 && o3,
+        psadbw_widen: cx.decls.x86_64,
     };
     let (vectorized, counted) = vectorize_loops(f, target);
     // A vector loop with a known trip count (`for i in 0..64` over a block)
@@ -141,6 +142,9 @@ struct Target {
     /// Loops that only reduce are interleaved by [`MAX_UF`] when the 32
     /// vector registers of AArch64 hold every part.
     max_uf: bool,
+    /// Unsigned byte widening sums into 32/64-bit lanes widen to 64-bit lanes
+    /// so x86-64 lowers the 3-step byte sum to a single SSE2 `psadbw`.
+    psadbw_widen: bool,
 }
 
 /// x86-64 adds (or ands, ors, xors) vectors in a cycle: two accumulators
@@ -207,7 +211,7 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
-    vectorize_loops(f, Target { widen_loads: false, wide_uf: false, quick_uf2: false, max_uf: false }).0
+    vectorize_loops(f, Target { widen_loads: false, wide_uf: false, quick_uf2: false, max_uf: false, psadbw_widen: false }).0
 }
 
 /// Vectorizes what it can; returns whether it did, and whether one of the
@@ -584,6 +588,8 @@ struct Plan {
     exit: Option<(Block, SmallVec<[ExitArg; 4]>)>,
     /// By header param: the sum is wider than what it adds (see [`Widen`]).
     widen: Vec<Option<Widen>>,
+    /// Emit 3-step `u8 -> u64` unsigned widening sums for SSE2 `psadbw`.
+    psadbw_widen: bool,
 }
 
 /// A sum of extended values, `r' = r + ext(src)` (or `r - ext(src)`): the
@@ -1388,7 +1394,7 @@ pub(crate) fn const_addr_diff(
 }
 
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
-    let Target { widen_loads, wide_uf, quick_uf2, max_uf } = target;
+    let Target { widen_loads, wide_uf, quick_uf2, max_uf, psadbw_widen } = target;
     let (&h, &b) = (chain.first()?, chain.last()?);
     if chain.len() > MAX_CHAIN {
         return None;
@@ -1662,7 +1668,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     an.set_width(f.value_type(wd.src))?;
                     an.vec_operand(wd.src, 0)?;
                     widen[k] = Some(wd);
-                    nwiden = nwiden.max(2 + (sum.bits() / f.value_type(wd.src).bits()).trailing_zeros() as usize);
+                    let steps = if psadbw_widen && !wd.signed && f.value_type(wd.src) == Type::I8 && matches!(sum, Type::I32 | Type::I64) {
+                        0
+                    } else {
+                        (sum.bits() / f.value_type(wd.src).bits()).trailing_zeros() as usize
+                    };
+                    nwiden = nwiden.max(2 + steps);
                 } else {
                     an.set_width(sum)?;
                     an.vec_operand(x, 0)?;
@@ -1827,7 +1838,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             return None;
         }
     }
-    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None, exit, widen };
+    let plan = Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, group: 1, uf, rev, guards, grouped: None, exit, widen, psadbw_widen };
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -2321,6 +2332,7 @@ fn analyze_grouped(
         grouped: Some(GroupPlan { exprs, stores: gstores }),
         exit: None,
         widen,
+        psadbw_widen: false,
     };
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -3117,7 +3129,13 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                     vxs[u as usize] = match plan.widen[k] {
                         Some(wd) => {
                             let narrow = em.vec(f, wd.src, u);
-                            em.widen_pairs(f, narrow, f.value_type(wd.src), t, wd.signed)
+                            let from = f.value_type(wd.src);
+                            let to = if em.plan.psadbw_widen && !wd.signed && from == Type::I8 && t == Type::I32 {
+                                Type::I64
+                            } else {
+                                t
+                            };
+                            em.widen_pairs(f, narrow, from, to, wd.signed)
                         }
                         None => em.vec(f, input, u),
                     };
@@ -6012,6 +6030,28 @@ block0(skip: i64, n: i64):
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn x86_64_u8_to_u32_widening_sum_widens_to_i64_lanes_and_refines() {
+        for (op, init) in [("iadd", 0u64), ("iadd", u32::MAX as u64 - 100), ("isub", 77)] {
+            let source = widen_kernel(Type::I8, Type::I32, "uext", op, init, false);
+            let original = parse_module(&source).unwrap();
+            verify_module(&original).unwrap();
+            let mut optimized = original.clone();
+            optimized.decls.x86_64 = true;
+            let k = optimized.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O3, attrs: None };
+            let changed = run(optimized.bodies[k.index()].as_mut().unwrap(), &cx);
+            assert!(changed, "{source}");
+            verify_module(&optimized).unwrap();
+            let ops = vector_ops(&optimized);
+            assert!(
+                ops.iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Ushr, shape: VecShape::I64x2, .. })),
+                "expected 3-step u8->u64 widening for psadbw:\n{ops:?}"
+            );
+            check_widen(&original, &optimized, (Type::I8, Type::I32, "uext"), op, init);
         }
     }
 

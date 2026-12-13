@@ -1669,6 +1669,37 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
                         Some(k) => Some(k != 0),
                         None => (known_nonzero(c.f, c.decls, v) || compare_at(c.f, sc, v, 0) == Some(!on_true)).then_some(true),
                     };
+                    let fold_arm = |c: &mut Cx, arm: Value| -> Act {
+                        // If `cond` (the select) and `sc` (its compare) become dead,
+                        // count how many uses of `arm` vanish with them so a single-use
+                        // `iadd`/`isub` arm folds straight to `icmp ne`.
+                        let mut dead_uses = 0u32;
+                        let rarm = c.f.resolve(arm);
+                        if c.single_use(cond) {
+                            if c.f.resolve(x) == rarm {
+                                dead_uses += 1;
+                            }
+                            if c.f.resolve(y) == rarm {
+                                dead_uses += 1;
+                            }
+                            if c.single_use(sc)
+                                && let Some(si) = c.f.value_inst(sc)
+                            {
+                                c.f.for_each_arg(si, |a| {
+                                    if c.f.resolve(a) == rarm {
+                                        dead_uses += 1;
+                                    }
+                                });
+                            }
+                        }
+                        let rem = c.uses.get(rarm.index()).copied().unwrap_or(0).saturating_sub(dead_uses);
+                        if rem == 0
+                            && let Some(ne) = fold_brif_add_sub(c, arm)
+                        {
+                            return Act::Rewrite(InstData::Brif { cond: ne, then_dest, else_dest });
+                        }
+                        Act::Rewrite(InstData::Brif { cond: arm, then_dest, else_dest })
+                    };
                     match (truth(c, x, true), truth(c, y, false)) {
                         (Some(p), Some(q)) if p != q => {
                             let (t, e) = if p { (then_dest, else_dest) } else { (else_dest, then_dest) };
@@ -1678,38 +1709,47 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
                         (Some(false), Some(false)) => Act::Rewrite(InstData::Jump { dest: else_dest }),
                         // `(sc ? nonzero : y) != 0` when `y == 0 => !sc` is just `y != 0`
                         // (clamped/niche enum tags like `(tag - 3 > 2) ? 1 : tag - 3`).
-                        (Some(true), None) if compare_at(c.f, sc, y, 0) == Some(false) => {
-                            Act::Rewrite(InstData::Brif { cond: y, then_dest, else_dest })
-                        }
-                        (None, Some(true)) if compare_at(c.f, sc, x, 0) == Some(true) => {
-                            Act::Rewrite(InstData::Brif { cond: x, then_dest, else_dest })
-                        }
+                        (Some(true), None) if compare_at(c.f, sc, y, 0) == Some(false) => fold_arm(c, y),
+                        (None, Some(true)) if compare_at(c.f, sc, x, 0) == Some(true) => fold_arm(c, x),
                         _ => Act::Keep,
                     }
                 }
-                Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) if c.ty(cond).is_int() && c.ty(cond).bits() <= 64 => {
-                    if let Some(k) = c.ic(y)
-                        && let Some(neg) = c.konst(c.ty(cond), mask(c.ty(cond), k.wrapping_neg()))
-                    {
-                        let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, neg] }, Type::I8);
-                        Act::Rewrite(InstData::Brif { cond: ne, then_dest, else_dest })
-                    } else if let Some(k) = c.ic(x)
-                        && let Some(neg) = c.konst(c.ty(cond), mask(c.ty(cond), k.wrapping_neg()))
-                    {
-                        let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [y, neg] }, Type::I8);
+                Some(InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }) if c.single_use(cond) => {
+                    if let Some(ne) = fold_brif_add_sub(c, cond) {
                         Act::Rewrite(InstData::Brif { cond: ne, then_dest, else_dest })
                     } else {
                         Act::Keep
                     }
                 }
-                Some(InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) if c.ty(cond).is_int() && c.ty(cond).bits() <= 64 => {
-                    let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8);
-                    Act::Rewrite(InstData::Brif { cond: ne, then_dest, else_dest })
-                }
                 _ => Act::Keep,
             }
         }
         _ => Act::Keep,
+    }
+}
+
+fn fold_brif_add_sub(c: &mut Cx, cond: Value) -> Option<Value> {
+    if !c.ty(cond).is_int() || c.ty(cond).bits() > 64 {
+        return None;
+    }
+    match c.def(cond) {
+        Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+            if let Some(k) = c.ic(y)
+                && let Some(neg) = c.konst(c.ty(cond), mask(c.ty(cond), k.wrapping_neg()))
+            {
+                Some(c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, neg] }, Type::I8))
+            } else if let Some(k) = c.ic(x)
+                && let Some(neg) = c.konst(c.ty(cond), mask(c.ty(cond), k.wrapping_neg()))
+            {
+                Some(c.ins(InstData::Icmp { cc: IntCC::Ne, args: [y, neg] }, Type::I8))
+            } else {
+                None
+            }
+        }
+        Some(InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
+            Some(c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8))
+        }
+        _ => None,
     }
 }
 
@@ -6950,5 +6990,33 @@ block0(old: i64, val: i32):
                 forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn brif_multi_use_iadd_keeps_direct_branch_on_result() {
+        let src = r#"
+func @countdown(i64, i64) -> i64 export {
+block0(ptr: i64, x: i64):
+  km1 = iconst.i64 -1
+  dec = iadd x, km1
+  store notrap dec, ptr
+  brif dec, block1, block2
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r0 = iconst.i64 0
+  return r0
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("countdown").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
+        assert!(!ir.contains("icmp ne"), "multi-use decrement should keep direct brif for flag reuse:\n{ir}");
     }
 }

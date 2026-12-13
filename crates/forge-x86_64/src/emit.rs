@@ -78,6 +78,9 @@ struct Fixup {
     /// `call_sink`-sunk blocks and non-branch fixups.
     src_block: u32,
     kind: FixKind,
+    /// Byte length of an immediately preceding macro-fusable flag-setting
+    /// instruction (for Jcc fixups; 0 otherwise).
+    fuse_len: u8,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -115,6 +118,7 @@ pub struct EmitCtx {
     /// Natural loop index for which each block label is an eligible emitted
     /// loop header (`NONE` otherwise).
     loop_header_of: Vec<u32>,
+    label_falls_in: Vec<bool>,
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
     code: Vec<u8>,
@@ -446,6 +450,7 @@ struct Emitter<'a> {
     in_pre_prologue: bool,
     /// Natural loop index for each emitted loop header label (`NONE` otherwise).
     loop_header_of: &'a mut [u32],
+    label_falls_in: &'a mut [bool],
     /// Innermost natural loop for each IR block (`NONE` outside loops).
     loop_of: &'a [u32],
     /// Enclosing parent loop for each natural loop (`NONE` for outermost).
@@ -460,6 +465,9 @@ struct Emitter<'a> {
     allow_cold_stubs: bool,
     /// See [`EmitCtx::entry_tests`].
     entry_tests: &'a [u32],
+    /// Code range `[start, end)` of the last macro-fusable flag-setting instruction.
+    last_fuse_start: u32,
+    last_fuse_end: u32,
 }
 
 /// Shortest epilogue (bytes, `ret` included) kept in one copy: the returns
@@ -877,6 +885,8 @@ fn emit_once(
     ec.label_off.resize(total_labels, NONE);
     ec.loop_header_of.clear();
     ec.loop_header_of.resize(total_labels, NONE);
+    ec.label_falls_in.clear();
+    ec.label_falls_in.resize(total_labels, false);
     let mut em = Emitter {
         seh_record: &mut ec.seh_record,
         prologue_end: &mut ec.prologue_end,
@@ -925,6 +935,7 @@ fn emit_once(
         setcc_zeroed: false,
         in_pre_prologue: false,
         loop_header_of: &mut ec.loop_header_of,
+        label_falls_in: &mut ec.label_falls_in,
         loop_of: &lc.loop_of,
         loop_parent: &lc.loop_parent,
         u64tof_stubs: Vec::new(),
@@ -932,6 +943,8 @@ fn emit_once(
         ftoint_stubs: Vec::new(),
         allow_cold_stubs: true,
         entry_tests: &ec.entry_tests,
+        last_fuse_start: NONE,
+        last_fuse_end: NONE,
     };
     emit_body(
         &mut em,
@@ -1397,7 +1410,14 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let hdr_cnt = lc.loop_pgo.get(loop_id as usize).copied().unwrap_or(0);
         hdr_cnt >= 16 || (hdr_cnt >= 4 && hdr_cnt >= entry_cnt.saturating_mul(2))
     };
-    let mut headers: Vec<(u32, u32)> = Vec::new();
+    struct LoopHeader {
+        target: u32,
+        end: u32,
+        /// `[fuse_start, jcc_end)` range of a conditional backedge targeting `target`.
+        jcc_span: Option<(u32, u32)>,
+        nested_fallthrough: bool,
+    }
+    let mut headers: Vec<LoopHeader> = Vec::new();
     for fx in &ec.fixups {
         if fx.jt_base != NONE || fx.label == NONE || fx.src_block == NONE {
             continue;
@@ -1412,18 +1432,37 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
             continue;
         }
         let end = fx.at + if fx.kind == FixKind::Rel8 { 1 } else { 4 };
-        headers.push((target, end));
+        let jcc_start = match fx.kind {
+            FixKind::Rel8 if fx.at >= 1 && (0x70..=0x7F).contains(&ec.code[fx.at as usize - 1]) => Some(fx.at - 1),
+            FixKind::Jcc32 if fx.at >= 2 => Some(fx.at - 2),
+            _ => None,
+        };
+        let jcc_span = jcc_start.map(|js| (js.saturating_sub(u32::from(fx.fuse_len)).max(target), end));
+        let nested_fallthrough =
+            lc.loop_parent.get(loop_id as usize).copied().unwrap_or(NONE) != NONE
+                && ec.label_falls_in.get(lbl as usize).copied().unwrap_or(false);
+        headers.push(LoopHeader { target, end, jcc_span, nested_fallthrough });
     }
     if headers.is_empty() {
         return 0;
     }
-    headers.sort_unstable_by_key(|&(t, _)| t);
+    headers.sort_unstable_by_key(|h| h.target);
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(headers.len());
-    for (t, end) in headers {
-        if let Some(last) = merged.last_mut() && last.0 == t {
-            last.1 = last.1.max(end);
+    let mut jcc_backedges: Vec<Option<(u32, u32)>> = Vec::with_capacity(headers.len());
+    let mut header_falls_in: Vec<bool> = Vec::with_capacity(headers.len());
+    for h in headers {
+        if let Some(last) = merged.last_mut() && last.0 == h.target {
+            last.1 = last.1.max(h.end);
+            let slot = jcc_backedges.last_mut().unwrap();
+            if slot.is_none() {
+                *slot = h.jcc_span;
+            }
+            let fslot = header_falls_in.last_mut().unwrap();
+            *fslot |= h.nested_fallthrough;
         } else {
-            merged.push((t, end));
+            merged.push((h.target, h.end));
+            jcc_backedges.push(h.jcc_span);
+            header_falls_in.push(h.nested_fallthrough);
         }
     }
 
@@ -1469,8 +1508,41 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let i = calls.partition_point(|&at| at < t);
         calls.get(i).is_some_and(|&at| at < end)
     };
-    let mut want: Vec<u32> = merged.iter().map(|&(t, end)| if end - t <= 32 && !calls_in(t, end) { 32 } else { 16 }).collect();
+    let mut want: Vec<u32> = Vec::with_capacity(n);
+    let mut phase: Vec<u32> = vec![0u32; n];
+    for (i, &(t, end)) in merged.iter().enumerate() {
+        if end - t <= 32 && !calls_in(t, end) {
+            want.push(32);
+        } else {
+            let mut w = 16;
+            // Avoid landing a 16-byte-aligned loop's conditional backedge (and
+            // its fused compare/test) across or ending on a 32-byte boundary
+            // (Intel JCC erratum / Zen 2-3 macro-fusion and Op Cache split).
+            // When one mod-32 parity is hazardous and the other is clean, pin
+            // the header to the clean mod-32 parity and bump function align to 32.
+            if t > 0
+                && let Some((js, je)) = jcc_backedges[i]
+                && js >= t
+                && je > js
+            {
+                let (rs, re) = (js - t, je - t);
+                let hazard = |r: u32| -> bool {
+                    let a = rs + r;
+                    let b = re + r;
+                    (b & 31) == 0 || (a >> 5) != ((b - 1) >> 5)
+                };
+                let haz0 = hazard(0);
+                let haz16 = hazard(16);
+                if haz0 != haz16 {
+                    w = 32;
+                    phase[i] = if haz0 { 16 } else { 0 };
+                }
+            }
+            want.push(w);
+        }
+    }
     let mut pads = vec![0u32; n];
+    let mut eff_want = vec![0u32; n];
     let mut prefix = vec![0u32; n + 1];
     let mut downgraded = vec![false; n];
     let mut iter = 0u32;
@@ -1478,13 +1550,24 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let mut total = 0u32;
         prefix[0] = 0;
         for i in 0..n {
-            let w = want[i];
+            let mut w = want[i];
             let t = merged[i].0 + total;
-            let pad = if w == 0 || t == 0 {
+            let mut pad = if w == 0 || t == 0 {
                 0
             } else {
-                (w - (t & (w - 1))) & (w - 1)
+                let rem = t & (w - 1);
+                let target_rem = phase[i] & (w - 1);
+                (target_rem + w - rem) & (w - 1)
             };
+            // Match `.p2align 5, , 15` on fallthrough loop entries: emitting
+            // 16..31 bytes (2-3 NOPs) on a hot fallthrough entry path (such as
+            // an inner loop inside an outer loop) costs more retired NOPs than
+            // aligning to 16 bytes.
+            if w == 32 && phase[i] == 0 && header_falls_in[i] && pad > 15 {
+                w = 16;
+                pad = (16 - (t & 15)) & 15;
+            }
+            eff_want[i] = w;
             pads[i] = pad;
             total += pad;
             prefix[i + 1] = total;
@@ -1539,7 +1622,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     let mut positions: Vec<u32> = Vec::new();
     let mut cum: Vec<u32> = Vec::new();
     for i in 0..n {
-        let w = want[i];
+        let w = eff_want[i];
         if w != 0 && !(merged[i].0 == 0 && final_len < 16) {
             max_align = max_align.max(w);
         }
@@ -3580,6 +3663,7 @@ fn emit_body(
         }
         let block_start = em.code.len() as u32;
         let falls_in = !em.no_fallthrough();
+        em.label_falls_in[mb.id as usize] = falls_in;
         label_off[mb.id as usize] = block_start;
         em.bound[mb.id as usize] = block_start;
         if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
@@ -5305,13 +5389,16 @@ impl Emitter<'_> {
     /// The displacement field of a branch to `label` (or to the offset
     /// `target`), resolved once the code is laid out.
     fn branch_field(&mut self, label: u32, target: u32, ord: u32, kind: FixKind) {
+        self.branch_field_fused(label, target, ord, kind, 0);
+    }
+    fn branch_field_fused(&mut self, label: u32, target: u32, ord: u32, kind: FixKind, fuse_len: u8) {
         let at = self.pos();
         if kind == FixKind::Rel8 {
             self.b(0);
         } else {
             enc::imm32(self.code, 0);
         }
-        self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, src_block: self.cur_src_block, kind });
+        self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, src_block: self.cur_src_block, kind, fuse_len });
     }
     /// The ordinal of the branch being emitted (NONE when it is a
     /// backward one), and whether it is a forward branch to emit short.
@@ -5374,14 +5461,20 @@ impl Emitter<'_> {
         let t = self.bound[dst as usize];
         let eff = if self.is_bound_jmp(t) { NONE } else { t };
         let (ord, short) = self.branch_ord(eff);
-        let near = eff != NONE && eff as i64 - (self.pos() as i64 + 2) >= -128;
+        let jcc_pos = self.pos();
+        let fuse_len = if self.last_fuse_end == jcc_pos {
+            (jcc_pos - self.last_fuse_start).min(15) as u8
+        } else {
+            0
+        };
+        let near = eff != NONE && eff as i64 - (jcc_pos as i64 + 2) >= -128;
         if near || short {
             self.b(0x70 + cc.enc());
-            self.branch_field(dst, NONE, ord, FixKind::Rel8);
+            self.branch_field_fused(dst, NONE, ord, FixKind::Rel8, fuse_len);
         } else {
             self.b(0x0F);
             self.b(0x80 + cc.enc());
-            self.branch_field(dst, NONE, ord, FixKind::Jcc32);
+            self.branch_field_fused(dst, NONE, ord, FixKind::Jcc32, fuse_len);
         }
     }
 
@@ -5599,6 +5692,7 @@ impl Emitter<'_> {
 
     #[allow(clippy::only_used_in_recursion)]
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
+        let inst_start = self.pos();
         self.num_insts += 1;
         let h = |r: Reg| hw(r.to_preg());
         // The full register number, for `EVEX`: xmm16-xmm31 too.
@@ -7013,6 +7107,22 @@ impl Emitter<'_> {
             }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
         }
+        if matches!(
+            *mi,
+            MInst::Cmp { .. }
+                | MInst::CmpImm { .. }
+                | MInst::CmpMem { .. }
+                | MInst::CmpMemImm { .. }
+                | MInst::Test { .. }
+                | MInst::TestImm { .. }
+                | MInst::Alu { op: AluOp::Add | AluOp::Sub | AluOp::And, .. }
+                | MInst::AluImm { op: AluOp::Add | AluOp::Sub | AluOp::And, .. }
+                | MInst::AluMem { op: AluOp::Add | AluOp::Sub | AluOp::And, .. }
+        ) && self.pos() > inst_start
+        {
+            self.last_fuse_start = inst_start;
+            self.last_fuse_end = self.pos();
+        }
         Ok(())
     }
 
@@ -7617,6 +7727,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         setcc_zeroed: false,
         in_pre_prologue: false,
         loop_header_of: &mut [],
+        label_falls_in: &mut [],
         loop_of: &[],
         loop_parent: &[],
         u64tof_stubs: Vec::new(),
@@ -7624,6 +7735,8 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         ftoint_stubs: Vec::new(),
         allow_cold_stubs: false,
         entry_tests: &[],
+        last_fuse_start: NONE,
+        last_fuse_end: NONE,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)
@@ -8054,7 +8167,7 @@ mod tests {
             // 10 bytes of body + 2-byte `jne hdr` (12B loop <= 32B -> want 32).
             ec.code.extend_from_slice(&[0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00]);
             let at = ec.code.len() as u32 - 1;
-            ec.fixups.push(Fixup { at, label: i, target: NONE, jt_base: NONE, ord: NONE, src_block: i, kind: FixKind::Rel8 });
+            ec.fixups.push(Fixup { at, label: i, target: NONE, jt_base: NONE, ord: NONE, src_block: i, kind: FixKind::Rel8, fuse_len: 0 });
         }
         let align = align_loops(&lc, &mut ec, &mut [], 0);
         assert_eq!(align, 32);
@@ -8079,8 +8192,8 @@ mod tests {
             ec.code[hdr_off as usize + 8] = 0x75; // jne rel8 backedge
             ec.code[hdr_off as usize + 9] = 0x00;
             ec.label_off = vec![hdr_off, end_off];
-            ec.fixups.push(Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 });
-            ec.fixups.push(Fixup { at: hdr_off + 9, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8 });
+            ec.fixups.push(Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 });
+            ec.fixups.push(Fixup { at: hdr_off + 9, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
             let a = align_loops(&lc, &mut ec, &mut [], 0);
             resolve(&mut ec).unwrap();
             (a, ec.label_off[0])
@@ -8117,11 +8230,11 @@ mod tests {
             0xE9, 0, 0, 0, 0, // 19: L2: jmp L_hdr
         ];
         ec.fixups = vec![
-            Fixup { at: 2, label: 2, target: NONE, jt_base: NONE, ord: 0, src_block: NONE, kind: FixKind::Jcc32 },
-            Fixup { at: 7, label: 2, target: NONE, jt_base: NONE, ord: 1, src_block: NONE, kind: FixKind::Jmp32 },
-            Fixup { at: 13, label: 2, target: NONE, jt_base: NONE, ord: 2, src_block: 0, kind: FixKind::Jmp32 },
-            Fixup { at: 18, label: 3, target: NONE, jt_base: NONE, ord: 3, src_block: NONE, kind: FixKind::Rel8 },
-            Fixup { at: 20, label: 1, target: NONE, jt_base: NONE, ord: 4, src_block: NONE, kind: FixKind::Jmp32 },
+            Fixup { at: 2, label: 2, target: NONE, jt_base: NONE, ord: 0, src_block: NONE, kind: FixKind::Jcc32, fuse_len: 0 },
+            Fixup { at: 7, label: 2, target: NONE, jt_base: NONE, ord: 1, src_block: NONE, kind: FixKind::Jmp32, fuse_len: 0 },
+            Fixup { at: 13, label: 2, target: NONE, jt_base: NONE, ord: 2, src_block: 0, kind: FixKind::Jmp32, fuse_len: 0 },
+            Fixup { at: 18, label: 3, target: NONE, jt_base: NONE, ord: 3, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+            Fixup { at: 20, label: 1, target: NONE, jt_base: NONE, ord: 4, src_block: NONE, kind: FixKind::Jmp32, fuse_len: 0 },
         ];
         assert!(thread_jumps(&mut ec));
         // Every branch to L1 now targets L_hdr (label 1) directly.
@@ -8160,6 +8273,7 @@ mod tests {
                     ord: 0,
                     src_block: 0,
                     kind: FixKind::Rel8,
+                    fuse_len: 0,
                 }],
                 ..Default::default()
             };
@@ -8184,7 +8298,7 @@ mod tests {
             ec.loop_header_of = vec![0];
             ec.label_off = vec![3];
             ec.code = vec![0x31, 0xc0, 0x90, 0xe8, 0, 0, 0, 0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00];
-            ec.fixups.push(Fixup { at: 15, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8 });
+            ec.fixups.push(Fixup { at: 15, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
             ec.call_offs = call_at.into_iter().collect();
             let align = align_loops(&lc, &mut ec, &mut [], 0);
             resolve(&mut ec).unwrap();
@@ -8215,9 +8329,9 @@ mod tests {
                 0xC3, // 7: L_end: ret
             ],
             fixups: vec![
-                Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 },
-                Fixup { at: 3, label: 3, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 },
-                Fixup { at: 5, label: 2, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 },
+                Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+                Fixup { at: 3, label: 3, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+                Fixup { at: 5, label: 2, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
             ],
             ..Default::default()
         };
@@ -8486,5 +8600,58 @@ mod tests {
         f2.create_stack_slot(u32::MAX, 1);
         let mut ec2 = EmitCtx::default();
         assert!(layout_frame(&lc, &mut ec2, &env, &f2, &decls, false).is_err());
+    }
+
+    #[test]
+    fn align_loops_avoids_32b_jcc_boundary_crossing_on_16b_loop() {
+        // 34-byte loop (> 32B -> normally 16B aligned) whose fused `cmp` (3B at +29)
+        // + `jne` (2B at +32) crosses byte +32 when the header is at 0 mod 32,
+        // but sits cleanly inside [32, 64) when the header is at 16 mod 32.
+        let mut lc = LowerCtx::default();
+        let mut ec = EmitCtx::default();
+        lc.loop_parent = vec![NONE];
+        lc.loop_of = vec![0];
+        ec.forward = vec![0];
+        ec.loop_header_of = vec![0];
+        ec.label_falls_in = vec![false];
+        let mut code = vec![0x90u8; 2];
+        let hdr = code.len() as u32;
+        ec.label_off = vec![hdr];
+        code.extend(std::iter::repeat_n(0x90u8, 29));
+        code.extend_from_slice(&[0x49, 0x3b, 0x1f]);
+        code.extend_from_slice(&[0x75, 0x00]);
+        let at = code.len() as u32 - 1;
+        ec.code = code;
+        ec.fixups.push(Fixup { at, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 3 });
+        let align = align_loops(&lc, &mut ec, &mut [], 0);
+        resolve(&mut ec).unwrap();
+        assert_eq!(align, 32);
+        assert_eq!(ec.label_off[0] % 32, 16, "header should pick clean 16 mod 32 parity");
+    }
+
+    #[test]
+    fn align_loops_caps_fallthrough_32b_padding_for_nested_loops_only() {
+        let run = |nested: bool| -> (u32, u32) {
+            let mut lc = LowerCtx::default();
+            let mut ec = EmitCtx::default();
+            lc.loop_parent = if nested { vec![NONE, 0] } else { vec![NONE, NONE] };
+            lc.loop_of = vec![1];
+            ec.forward = vec![0];
+            ec.loop_header_of = vec![1];
+            ec.label_falls_in = vec![true];
+            let mut code = vec![0x90u8; 8];
+            let hdr = code.len() as u32;
+            ec.label_off = vec![hdr];
+            code.extend(std::iter::repeat_n(0x90u8, 20));
+            code.extend_from_slice(&[0x75, 0x00]);
+            let at = code.len() as u32 - 1;
+            ec.code = code;
+            ec.fixups.push(Fixup { at, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
+            let align = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            (align, ec.label_off[0])
+        };
+        assert_eq!(run(true), (16, 16), "nested fallthrough loop caps padding at 15B");
+        assert_eq!(run(false), (32, 32), "top-level loop keeps full 32B alignment");
     }
 }

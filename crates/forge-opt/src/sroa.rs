@@ -328,7 +328,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
         if !has_wide_memop && !su.memops.is_empty() {
             has_wide_memop = su.memops.iter().any(|&(m, _)| {
                 matches!(*f.inst(m), InstData::MemOp { args: [_, _, len], .. }
-                    if iconst_of(f, len).is_some_and(|(_, k)| k as u64 > MAX_MEMOP_EXPAND))
+                    if iconst_of(f, len).is_some_and(|(_, k)| k as u64 > 64))
             });
         }
     }
@@ -389,7 +389,42 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
             for (mi, &(m, mb)) in su.memops.iter().enumerate() {
                 let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(m) else { continue };
                 let Some((_, k)) = iconst_of(f, len) else { continue };
-                if (k as u64) <= MAX_MEMOP_EXPAND {
+                let len_u64 = k as u64;
+                if len_u64 <= MAX_MEMOP_EXPAND {
+                    // A large (> 64 B) scalar-only slot with > 8 distinct fields
+                    // copied to/from external memory inside a loop would expand
+                    // vector memcpy into scalar loads/stores and turn all fields
+                    // into loop-carried GPR phis that spill heavily.
+                    if len_u64 > 64
+                        && matches!(kind, MemOpKind::Copy | MemOpKind::Move)
+                        && !a.v256_slots.contains(si)
+                        && !su.accesses.iter().any(|x| x.ty.is_vector())
+                    {
+                        let both_promotable = [dst, src].into_iter().all(|v| {
+                            a.derived_of::<RESOLVED>(f, v)
+                                .is_some_and(|(ds, _)| !a.slots[ds.index()].bad)
+                        });
+                        if !both_promotable
+                            && loops
+                                .get_or_insert_with(|| crate::util::analyses_loops(f))
+                                .li()
+                                .block_loop[mb.index()]
+                                .is_some()
+                        {
+                            let mut offs: SmallVec<[i64; 16]> = SmallVec::new();
+                            for acc in &su.accesses {
+                                if !offs.contains(&acc.off) {
+                                    offs.push(acc.off);
+                                    if offs.len() > 8 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if offs.len() > 8 {
+                                drop_ops.push((si, mi));
+                            }
+                        }
+                    }
                     continue;
                 }
                 let ok = match kind {
@@ -4939,5 +4974,57 @@ block3:
             let args = [Val::i32(lo as i32), Val::i8(hi as i8), Val::i8(0)];
             check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
         }
+    }
+
+    #[test]
+    fn keeps_large_scalar_loop_copy_to_external_memory_in_slot() {
+        // An 80-byte (10 x i64) scalar slot copied to an external pointer inside
+        // a loop should keep its `memcpy` rather than expanding into 10 scalar
+        // loads/stores and 10 loop-carried block parameters.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 80 align 8
+block0(dst: i64, n: i64):
+  p = stack_addr ss0
+  c0 = iconst.i64 0
+  c1 = iconst.i64 1
+  c80 = iconst.i64 80
+  store notrap c0, p
+  store notrap c1, p+8
+  store notrap c0, p+16
+  store notrap c1, p+24
+  store notrap c0, p+32
+  store notrap c1, p+40
+  store notrap c0, p+48
+  store notrap c1, p+56
+  store notrap c0, p+64
+  store notrap c1, p+72
+  jump block1(c0)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  memcpy dst, p, c80
+  a = load.i64 notrap p
+  b = load.i64 notrap p+8
+  store notrap b, p
+  store notrap a, p+8
+  i2 = iadd i, c1
+  jump block1(i2)
+block3:
+  r = load.i64 notrap p
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        let f = after.body(id).unwrap();
+        assert!(has_memop(f), "expected 80-byte external loop memcpy to remain unexpanded:\n{f}");
+        assert!(f.block_params(f.layout[1]).len() <= 2, "expected loop header not to gain 10 scalar params:\n{f}");
     }
 }
