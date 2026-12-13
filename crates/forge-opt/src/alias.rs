@@ -3786,16 +3786,30 @@ impl AliasInfo {
         }
     }
 
+    /// Whether the current module defines a libc `errno` accessor itself
+    /// (e.g. a Rust libc crate implementing `__errno_location` over a local
+    /// TLS symbol), in which case module-local data/TLS symbols may back
+    /// `errno`.
+    fn module_defines_errno(decls: &ModuleDecls) -> bool {
+        const ERRNO_FUNCS: [&str; 5] = ["__errno_location", "__error", "_errno", "___errno", "__errno"];
+        ERRNO_FUNCS
+            .iter()
+            .any(|name| decls.func_by_name(name).is_some_and(|id| decls.func(id).linkage.is_definition()))
+    }
+
     /// Whether `l` is proven not to alias libc's thread-local `errno` (`errnomem`):
     /// a local stack slot (or pointer cleanly derived from one), a fresh
     /// allocation, a pointer cleanly derived from a `noalias` parameter, an
     /// access whose span lies strictly inside a `deref_args`/`ro_args`
     /// `noalias` parameter or local stack slot, or a non-imported module
-    /// data/code symbol.
+    /// data/code symbol (when the module does not define `errno` itself).
     fn cannot_be_errno(&self, f: &Function, cx: &crate::PassCtx, l: &Loc) -> bool {
         match l.base {
             Base::Slot(_) | Base::Sym(Symbol::Func(_)) => true,
             Base::Sym(Symbol::Data(id)) | Base::Tls(id) => {
+                if Self::module_defines_errno(cx.decls) {
+                    return false;
+                }
                 let d = cx.decls.data(id);
                 matches!(d.linkage, Linkage::Local | Linkage::Hidden)
                     || (d.linkage == Linkage::Export && d.name != "errno")
@@ -6108,6 +6122,53 @@ block2:
             })
             .collect();
         assert!(a2.call_may_write(f2, &cx2, tanf2, &loads2[1]), "out-of-bounds dynamic offset may alias errno");
+
+        // Negative: when the module itself defines `__errno_location`, a local
+        // TLS/data symbol in the same module may back `errno`, so pure math
+        // libcalls must conservatively treat it as clobbered.
+        let libc_src = r#"
+data @ERRNO local tls align 4 zero 4
+decl @logf(f32) -> f32 import nounwind
+func @__errno_location() -> i64 export {
+block0:
+  g = tls_addr @ERRNO
+  return g
+}
+func @f(f32) -> i32 export {
+block0(x: f32):
+  ep = tls_addr @ERRNO
+  z = iconst.i32 0
+  store.i32 z, ep
+  _ = call @logf(x)
+  r = load.i32 ep
+  return r
+}
+"#;
+        let m3 = forge_ir::parse::parse_module(libc_src).unwrap();
+        let f3 = m3.body(m3.decls.func_by_name("f").unwrap()).unwrap();
+        let sums3 = crate::fnattr::Summaries::new(&m3.decls);
+        let cx3 = crate::PassCtx {
+            decls: &m3.decls,
+            level: crate::OptLevel::O3,
+            attrs: Some(crate::fnattr::AttrView { table: &sums3, hidden: None }),
+        };
+        let a3 = AliasInfo::compute_cx(f3, &cx3);
+        let b0_3 = f3.entry_block().unwrap();
+        let logf3 = f3
+            .block_insts(b0_3)
+            .iter()
+            .copied()
+            .find(|&i| matches!(*f3.inst(i), InstData::Call { callee, .. } if m3.decls.func(callee).name == "logf"))
+            .unwrap();
+        let load3 = f3
+            .block_insts(b0_3)
+            .iter()
+            .find_map(|&i| match *f3.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f3, addr, i64::from(offset), u64::from(ty.bytes()))),
+                _ => None,
+            })
+            .unwrap();
+        assert!(a3.call_may_write(f3, &cx3, logf3, &load3), "module-defined errno TLS symbol must stay clobbered across logf");
 
         // Negative: non-nounwind import is not a pure math libcall.
         let unw = format!("unwind\n{}", src.replace("decl @tanf(f32) -> f32 import nounwind", "decl @tanf(f32) -> f32 import"));
