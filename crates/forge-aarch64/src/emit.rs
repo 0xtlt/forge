@@ -1984,12 +1984,16 @@ fn ccmp_guards() -> bool {
     *V.get_or_init(|| !std::env::var("FORGE_NO_CCMP_GUARD").is_ok_and(|v| v != "0"))
 }
 
-/// The `ccmp` / `ccmn` (condition and NZCV zero) that compares what `w`
+/// The `ccmp` / `ccmn` / `fccmp` (condition and NZCV zero) that compares what `w`
 /// does: a `cmp` / `cmn` of two registers, or of a register and a constant
-/// below 32.
+/// below 32, or a scalar `fcmp` of two registers.
 fn ccmp_of(w: u32) -> Option<u32> {
     let (sf, rn) = (w & 0x8000_0000, w & 0x3e0);
-    if w & 0x7fe0_fc1f == 0x6b00_001f {
+    if w & 0xffa0_fc1f == 0x1e20_2000 {
+        // FCMP Sn, Sm or Dn, Dm. Keep the precision and register fields.
+        // FCCMP has no #0.0 form. FCMPE would require FCCMPE.
+        Some(0x1e20_0400 | (w & 0x005f_03e0))
+    } else if w & 0x7fe0_fc1f == 0x6b00_001f {
         Some(0x7a40_0000 | sf | (w & 0x1f_0000) | rn)
     } else if w & 0x7fe0_fc1f == 0x2b00_001f {
         Some(0x3a40_0000 | sf | (w & 0x1f_0000) | rn)
@@ -9836,6 +9840,14 @@ mod ccmp_guard_tests {
         assert_eq!(ccmp_of(0xeb01_081f), None); // cmp x0, x1, lsl #2
         assert_eq!(ccmp_of(0xf100_07ff), None); // cmp sp, #1
         assert_eq!(ccmp_of(0xf940_0009), None); // ldr x9, [x0]
+    }
+
+    #[test]
+    fn only_register_float_compares_become_conditional() {
+        assert_eq!(ccmp_of(enc_fcmp(FSize::D, 25, 19)), Some(0x1e73_0720));
+        assert_eq!(ccmp_of(enc_fcmp(FSize::S, 1, 2)), Some(0x1e22_0420));
+        assert_eq!(ccmp_of(enc_fcmp(FSize::D, 1, 0) | 8), None); // fcmp d1, #0.0
+        assert_eq!(ccmp_of(enc_fcmp(FSize::S, 1, 2) | 16), None); // fcmpe s1, s2
     }
 
     #[test]
