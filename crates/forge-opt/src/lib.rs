@@ -60,6 +60,8 @@ pub mod polyiv;
 pub mod pgo;
 pub mod pgo_split;
 mod prefix_lut;
+mod guarded_args;
+mod merge_steps;
 pub mod rewalk;
 pub mod promote;
 pub mod reassoc;
@@ -164,6 +166,8 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slice_cmp", run: slicecmp::run },
     Pass { name: "small_copy", run: smallcopy::run },
     Pass { name: "peel", run: peel::run },
+    Pass { name: "guarded_args", run: guarded_args::run },
+    Pass { name: "merge_steps", run: merge_steps::run },
     Pass { name: "rewalk", run: rewalk::run },
     Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
@@ -327,7 +331,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "carry_store" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "field_cursor" | "rewalk" | "modiv" | "poly_iv" => Self::Loop,
+            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "merge_steps" | "modiv" | "poly_iv" => Self::Loop,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -624,6 +628,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "hoist",
             "bump",
             "sink",
+            "guarded_args",
+            "merge_steps",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
