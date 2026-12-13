@@ -181,6 +181,9 @@ pub struct EmitCtx {
     /// `blr`, `blraa`, `br`...): unlike the calls Forge emits (ABI calls, TLS
     /// calls), it may enter local code ([`calls_local_code`]).
     raw_branch_reg: bool,
+    /// True if the function contains any `MInst::CompilerBarrier` (volatile or
+    /// relaxed atomic access): disables post-emission `pair_adjacent_ldst`.
+    has_barrier: bool,
     /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
     /// copy others jump into, 3 = not comparable (fixup, relocation).
     word_state: Vec<u8>,
@@ -576,6 +579,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     let mut no_pool = false;
     // Jump tables that need entries wider than a byte: (start, width level).
     let mut jt_wide: Vec<(u32, u8)> = Vec::new();
+    ec.has_barrier = lc.insts.iter().any(|mi| matches!(mi, MInst::CompilerBarrier | MInst::Raw { .. }));
     loop {
         ec.code.clear();
         ec.fixups.clear();
@@ -1592,6 +1596,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             removed += fuse_ccmp_guards(ec, &mut state);
         }
     }
+    removed += pair_adjacent_ldst(ec, &mut merges, &mut state);
     removed += fuse_pre_index(ec, &mut merges, &mut state);
     ec.word_state = state;
     ec.merges = merges;
@@ -2614,6 +2619,228 @@ fn pre_index_word(w: u32, rn: u32, k: i32) -> Option<u32> {
         _ => return None,
     };
     pair_fits(i64::from(k), size).then(|| w | 1 << 23 | ((k / size as i32) as u32 & 0x7f) << 15)
+}
+
+/// Decodes an unsigned-scaled-offset `ldr` / `str` of 4, 8, or 16 bytes
+/// (W/S/X/D/Q) into `(load, fp, log2, rt, rn, byte_offset)`.
+fn decode_uimm_ldst(w: u32) -> Option<(bool, bool, u32, u32, u32, u32)> {
+    if w & 0x3b00_0000 != 0x3900_0000 {
+        return None;
+    }
+    let size_bits = w >> 30;
+    let fp = (w >> 26) & 1 != 0;
+    let opc = (w >> 22) & 3;
+    let (load, log2) = match (fp, size_bits, opc) {
+        (false, 2, 0) => (false, 2), // str w
+        (false, 2, 1) => (true, 2),  // ldr w
+        (false, 3, 0) => (false, 3), // str x
+        (false, 3, 1) => (true, 3),  // ldr x
+        (true, 2, 0) => (false, 2),  // str s
+        (true, 2, 1) => (true, 2),   // ldr s
+        (true, 3, 0) => (false, 3),  // str d
+        (true, 3, 1) => (true, 3),   // ldr d
+        (true, 0, 2) => (false, 4),  // str q
+        (true, 0, 3) => (true, 4),   // ldr q
+        _ => return None,
+    };
+    let rt = w & 31;
+    let rn = (w >> 5) & 31;
+    let off = ((w >> 10) & 0xfff) << log2;
+    Some((load, fp, log2, rt, rn, off))
+}
+
+/// True if `w` is a store that could alias `[rn + lo, rn + hi)` (for
+/// store-to-load forwarding safety when pairing two loads into `ldp`).
+fn store_may_overlap(w: u32, rn: u32, lo: u32, hi: u32) -> bool {
+    // Unsigned scaled offset store (`str` / `strb` / `strh`)
+    if w & 0x3b00_0000 == 0x3900_0000 {
+        let fp = (w >> 26) & 1 != 0;
+        let opc = (w >> 22) & 3;
+        let is_store = if fp && (w >> 30) == 0 { opc == 2 } else { opc == 0 };
+        if !is_store {
+            return false;
+        }
+        let s_rn = (w >> 5) & 31;
+        if s_rn != rn {
+            return false;
+        }
+        let log2 = if fp && (w >> 30) == 0 { 4 } else { w >> 30 };
+        let s_lo = ((w >> 10) & 0xfff) << log2;
+        let s_hi = s_lo + (1u32 << log2);
+        return s_lo < hi && lo < s_hi;
+    }
+    // Pair store (`stp`, any addressing mode: signed, pre, post)
+    if w & 0x3a40_0000 == 0x2800_0000 {
+        let s_rn = (w >> 5) & 31;
+        if s_rn != rn {
+            return false;
+        }
+        let fp = (w >> 26) & 1 != 0;
+        let opc = w >> 30;
+        let log2 = match (opc, fp) {
+            (0, _) => 2,
+            (1, true) => 3,
+            (2, false) => 3,
+            (2, true) => 4,
+            _ => return true,
+        };
+        let imm7 = (((w >> 15) & 0x7f) as i32) << 25 >> 25;
+        let s_lo = imm7 << log2;
+        let s_hi = s_lo + (2i32 << log2);
+        return s_lo < hi as i32 && (lo as i32) < s_hi;
+    }
+    // Unscaled / pre / post / register-offset store (`stur`/`str` reg/wb)
+    if w & 0x3b20_0000 == 0x3800_0000 {
+        let fp = (w >> 26) & 1 != 0;
+        let opc = (w >> 22) & 3;
+        let is_store = if fp && (w >> 30) == 0 { opc == 2 } else { opc == 0 };
+        return is_store && ((w >> 5) & 31) == rn;
+    }
+    // SIMD structure store (`st1`..`st4`) or store-release/exclusive/atomic
+    if w & 0x0a00_0000 == 0x0800_0000 {
+        // Loads have bit 22 == 1 in load-exclusive / load-acquire / ld1;
+        // conservatively flag any remaining store-class encoding.
+        return (w & (1 << 22)) == 0;
+    }
+    false
+}
+
+/// Pair adjacent unsigned-offset `ldr`+`ldr` -> `ldp` and `str`+`str` -> `stp`
+/// on the emitted code (e.g. accesses across distinct stack slots laid out
+/// adjacently, or an allocator spill/reload next to a stack-slot access).
+/// Skips functions with `MInst::CompilerBarrier` (volatile/atomic) and
+/// respects store-to-load forwarding by not fusing loads right after an
+/// overlapping store to the same base register.
+fn pair_adjacent_ldst(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &mut Vec<u8>) -> u32 {
+    if ec.has_barrier || ec.code.len() < 8 || ec.code.len() % 4 != 0 {
+        return 0;
+    }
+    let word = |code: &[u8], at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+    let epi_bytes = 4 * ec.win_epilogue_words as u32;
+    let in_win_epi = |at: u32| epi_bytes > 0 && ec.win_epilogues.iter().any(|&e| at >= e && at < e + epi_bytes);
+    merges.clear();
+    let mut ready = false;
+    let mut at = 0usize;
+    while at + 8 <= ec.code.len() {
+        let w1 = word(&ec.code, at);
+        let w2 = word(&ec.code, at + 4);
+        let Some((load1, fp1, log2_1, rt1, rn1, off1)) = decode_uimm_ldst(w1) else {
+            at += 4;
+            continue;
+        };
+        let Some((load2, fp2, log2_2, rt2, rn2, off2)) = decode_uimm_ldst(w2) else {
+            at += 8;
+            continue;
+        };
+        let bytes = 1u32 << log2_1;
+        if load1 != load2 || fp1 != fp2 || log2_1 != log2_2 || rn1 != rn2 {
+            at += 4;
+            continue;
+        }
+        let (lo, r1, r2) = if off1 + bytes == off2 {
+            (off1, rt1, rt2)
+        } else if off2 + bytes == off1 {
+            (off2, rt2, rt1)
+        } else {
+            at += 4;
+            continue;
+        };
+        if !pair_fits(i64::from(lo), i64::from(bytes)) {
+            at += 4;
+            continue;
+        }
+        if load1 {
+            if r1 == r2 || (!fp1 && (r1 == 31 || r2 == 31)) {
+                at += 4;
+                continue;
+            }
+            // First load writing the base register changes the second load's address.
+            if !fp1 && rt1 == rn1 && rn1 != 31 {
+                at += 4;
+                continue;
+            }
+        } else if bytes == 16 {
+            // Avoid widening two 16-byte `str q` stores into a 32-byte `stp q`,
+            // which stalls partial 16-byte `ldr q` store-to-load forwarding and
+            // can split 64-byte cache lines.
+            at += 4;
+            continue;
+        }
+        if in_win_epi(at as u32) || in_win_epi(at as u32 + 4) {
+            at += 4;
+            continue;
+        }
+        if !ready {
+            ready = true;
+            state.clear();
+            state.resize(ec.code.len() / 4, 0);
+            for f in ec.fixups.iter() {
+                if matches!(f.kind, FixKind::Gone) {
+                    continue;
+                }
+                state[f.at as usize / 4] |= 3;
+                let t = match f.kind {
+                    FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
+                    _ => ec.label_off[ec.forward[f.label as usize] as usize],
+                };
+                if t != NONE && (t as usize) < ec.code.len() {
+                    state[t as usize / 4] |= 4;
+                }
+            }
+            for r in ec.relocs.iter() {
+                state[r.offset as usize / 4] |= 3;
+            }
+            for &(_, pad, _) in ec.call_sites.iter() {
+                let t = ec.label_off[ec.forward[pad as usize] as usize];
+                if t != NONE && (t as usize) < ec.code.len() {
+                    state[t as usize / 4] |= 4;
+                }
+            }
+        }
+        if state[at / 4] & 3 != 0 || state[at / 4 + 1] != 0 {
+            at += 4;
+            continue;
+        }
+        // Store-to-load forwarding guard: do not widen `ldr+ldr` to `ldp`
+        // right after a store to the same base whose range overlaps.
+        if load1 {
+            let mut stlf = false;
+            let mut p = at;
+            for _ in 0..8 {
+                if p < 4 || state[p / 4] & 4 != 0 || starts_run(&ec.code, p as u32) {
+                    break;
+                }
+                p -= 4;
+                let wp = word(&ec.code, p);
+                if wp & 0xfc00_0000 == 0x9400_0000 || wp & 0xffff_fc1f == 0xd63f_0000 {
+                    break;
+                }
+                if store_may_overlap(wp, rn1, lo, lo + 2 * bytes) {
+                    stlf = true;
+                    break;
+                }
+            }
+            if stlf {
+                at += 4;
+                continue;
+            }
+        }
+        let paired = enc_pair(load1, fp1, log2_1, 2, r1, r2, rn1, lo as i32);
+        ec.code[at..at + 4].copy_from_slice(&paired.to_le_bytes());
+        let p = at as u32 + 4;
+        merges.push((p, p + 4, p, p));
+        at += 8;
+    }
+    if merges.is_empty() {
+        return 0;
+    }
+    for s in state.iter_mut() {
+        *s = 0;
+    }
+    for m in merges.iter() {
+        state[m.0 as usize / 4] = 1;
+    }
+    remove_code(ec, merges, state)
 }
 
 /// Tail merging can make every entry of a jump table lead to the same
@@ -5309,8 +5536,20 @@ fn emit_body(
                     }
                     let mi = s.inst();
                     em.track_flags(&mi);
-                    em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
-                    em.cp_after(&mi);
+                    if let MInst::CSel { op: CselOp::Csel, sz, rd, rn, rm, .. } = mi
+                        && rd != zr()
+                        && let (Some(v1), Some(v2)) = (em.constants.get(rn.to_preg()), em.constants.get(rm.to_preg()))
+                        && {
+                            let mask = if sz == Size::W { 0xffff_ffff } else { u64::MAX };
+                            (v1 & mask) == (v2 & mask) && const_cost(v1 & mask, sz) <= 1
+                        }
+                    {
+                        let mask = if sz == Size::W { 0xffff_ffff } else { u64::MAX };
+                        em.int_const(hw(rd.to_preg()), v1 & mask, sz);
+                    } else {
+                        em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
+                        em.cp_after(&mi);
+                    }
                 }
             }
             let mi = lc.insts[i as usize];
@@ -5450,6 +5689,39 @@ fn emit_body(
                     em.copy(rd.to_preg(), rn.to_preg());
                 }
                 MInst::LoadConst { sz, rd, value } => em.int_const(hw(rd.to_preg()), value, sz),
+                MInst::Bfm { signed, sz, rd, rn, immr, imms } => {
+                    if rd != zr()
+                        && let Some(val) = em.constants.get(rn.to_preg())
+                        && let Some(res) = eval_bfm_const(signed, sz, val, immr, imms)
+                        && const_cost(res, sz) <= 1
+                    {
+                        em.int_const(hw(rd.to_preg()), res, sz);
+                    } else {
+                        em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
+                        em.cp_after(&mi);
+                    }
+                }
+                MInst::CSel { op, sz, cond, rd, rn, rm } => {
+                    let mask = if sz == Size::W { 0xffff_ffff } else { u64::MAX };
+                    let c1 = em.constants.get(rn.to_preg()).map(|v| v & mask);
+                    let c2 = em.constants.get(rm.to_preg()).map(|v| v & mask);
+                    if op == CselOp::Csel
+                        && rd != zr()
+                        && let (Some(v1), Some(v2)) = (c1, c2)
+                        && v1 == v2
+                        && const_cost(v1, sz) <= 1
+                    {
+                        em.int_const(hw(rd.to_preg()), v1, sz);
+                    } else if op == CselOp::Csel && rd != zr() && rn == rm && sz == Size::X {
+                        em.copy(rd.to_preg(), rn.to_preg());
+                    } else {
+                        let rn = if c1 == Some(0) { zr() } else { rn };
+                        let rm = if c2 == Some(0) { zr() } else { rm };
+                        let mi2 = MInst::CSel { op, sz, cond, rd, rn, rm };
+                        em.emit_inst(&mi2, next, forward, &lc.jt_targets)?;
+                        em.cp_after(&mi2);
+                    }
+                }
                 MInst::CondBr { kind, taken, not_taken } => {
                     let folded = match kind {
                         CondBrKind::Zero(r, sz) => em.constants.get(r.to_preg()).map(|v| {
@@ -5556,20 +5828,108 @@ fn emit_body(
     Ok(min_off)
 }
 
-/// Integer results whose destination is independent of their inputs. Each of
-/// these instructions reads its inputs before writing the result, even when
-/// the new destination doubles as an input (e.g. the base of a load).
-fn copyable_result(mi: &mut MInst) -> Option<&mut Reg> {
-    match mi {
-        MInst::AluRRR { rd, .. } | MInst::AluRRRShift { rd, .. } | MInst::AluRRRExt { rd, .. }
-        | MInst::AluRRImm12 { rd, .. } | MInst::AluRRImmLogic { rd, .. } | MInst::AluRRRR { rd, .. }
-        | MInst::BitRR { rd, .. } | MInst::Bfm { rd, .. } | MInst::Extr { rd, .. }
-        | MInst::LoadConst { rd, .. } | MInst::Mov { rd, .. } | MInst::CSel { rd, .. }
-        | MInst::Load { rd, .. } | MInst::StackAddr { rd, .. } | MInst::SymbolAddr { rd, .. }
-        | MInst::MovFromFpu { rd, .. } | MInst::FpuToInt { rd, .. }
-        | MInst::VecGetHi { rd, .. } | MInst::VecUmov { rd, .. } => Some(rd),
-        MInst::LoadAcquire { rt, .. } => Some(rt),
-        _ => None,
+/// Evaluates `UBFM`/`SBFM` on a known constant input `val`.
+fn eval_bfm_const(signed: bool, sz: Size, val: u64, immr: u8, imms: u8) -> Option<u64> {
+    let w = sz.bits();
+    let r = u32::from(immr);
+    let s = u32::from(imms);
+    if r >= w || s >= w {
+        return None;
+    }
+    let mask = if w == 32 { 0xffff_ffff } else { u64::MAX };
+    let src = val & mask;
+    let res = if s >= r {
+        let width = s - r + 1;
+        let field = (src >> r) & if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+        if signed {
+            if width == 64 { field } else { (((field << (64 - width)) as i64) >> (64 - width)) as u64 & mask }
+        } else {
+            field
+        }
+    } else {
+        let width = s + 1;
+        let shift = w - r;
+        let field = src & ((1u64 << width) - 1);
+        let ext = if signed {
+            (((field << (64 - width)) as i64) >> (64 - width)) as u64
+        } else {
+            field
+        };
+        ext.wrapping_shl(shift) & mask
+    };
+    Some(res)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyKind {
+    Int,
+    Float,
+    Vector,
+}
+
+/// Destination register of `mi` that writes `src` and can be redirected to `dst`
+/// without changing semantics (inputs are all read before the result is written).
+fn copyable_result_for(mi: &mut MInst, src: PReg, dst: PReg, kind: CopyKind) -> Option<&mut Reg> {
+    match kind {
+        CopyKind::Int => match mi {
+            MInst::AluRRR { rd, .. } | MInst::AluRRRShift { rd, .. } | MInst::AluRRRExt { rd, .. }
+            | MInst::AluRRImm12 { rd, .. } | MInst::AluRRImmLogic { rd, .. } | MInst::AluRRRR { rd, .. }
+            | MInst::BitRR { rd, .. } | MInst::Bfm { rd, .. } | MInst::Extr { rd, .. }
+            | MInst::LoadConst { rd, .. } | MInst::Mov { rd, .. } | MInst::CSel { rd, .. }
+            | MInst::Load { rd, .. } | MInst::StackAddr { rd, .. } | MInst::SymbolAddr { rd, .. }
+            | MInst::MovFromFpu { rd, .. } | MInst::FpuToInt { rd, .. }
+            | MInst::VecGetHi { rd, .. } | MInst::VecUmov { rd, .. } => (rd.to_preg() == src).then_some(rd),
+            MInst::LoadAcquire { rt, .. } => (rt.to_preg() == src).then_some(rt),
+            MInst::LoadPair { op: LoadOp::U32 | LoadOp::X64, rd1, rd2, .. } => {
+                if rd1.to_preg() == src && rd2.to_preg() != src && rd2.to_preg() != dst {
+                    Some(rd1)
+                } else if rd2.to_preg() == src && rd1.to_preg() != src && rd1.to_preg() != dst {
+                    Some(rd2)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        CopyKind::Float => match mi {
+            MInst::FpuRR { rd, .. } | MInst::FpuRRR { rd, .. } | MInst::FpuCsel { rd, .. }
+            | MInst::FpuLoadConst { rd, .. } | MInst::FMov { rd, .. } | MInst::IntToFpu { rd, .. }
+            | MInst::MovToFpu { rd, .. }
+            | MInst::Load { op: LoadOp::F16 | LoadOp::F32 | LoadOp::F64, rd, .. } => {
+                (rd.to_preg() == src).then_some(rd)
+            }
+            MInst::LoadPair { op: LoadOp::F32 | LoadOp::F64, rd1, rd2, .. } => {
+                if rd1.to_preg() == src && rd2.to_preg() != src && rd2.to_preg() != dst {
+                    Some(rd1)
+                } else if rd2.to_preg() == src && rd1.to_preg() != src && rd1.to_preg() != dst {
+                    Some(rd2)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        CopyKind::Vector => match mi {
+            MInst::FpuRR { rd, .. } | MInst::FpuRRR { rd, .. } | MInst::FpuCsel { rd, .. }
+            | MInst::FpuLoadConst { rd, .. } | MInst::FMov { rd, .. } | MInst::IntToFpu { rd, .. }
+            | MInst::MovToFpu { rd, .. }
+            | MInst::VecRRR { rd, .. } | MInst::VecRR { rd, .. } | MInst::VecReduce { rd, .. }
+            | MInst::VecShiftImm { rd, .. } | MInst::VecExt { rd, .. } | MInst::VecDupGpr { rd, .. }
+            | MInst::VecDupElem { rd, .. } | MInst::VecFmulElem { rd, .. } | MInst::VecMull { rd, .. }
+            | MInst::VecEorMul { rd, .. } | MInst::VecLoadConst { rd, .. } | MInst::VecLd1r { rd, .. }
+            | MInst::VecLane0 { rd, .. } | MInst::VecAddv { rd, .. } | MInst::VecCnt { rd, .. }
+            | MInst::VMov { rd, .. } | MInst::Load { rd, .. } => (rd.to_preg() == src).then_some(rd),
+            MInst::LoadPair { op: LoadOp::F32 | LoadOp::F64 | LoadOp::Q128, rd1, rd2, .. } => {
+                if rd1.to_preg() == src && rd2.to_preg() != src && rd2.to_preg() != dst {
+                    Some(rd1)
+                } else if rd2.to_preg() == src && rd1.to_preg() != src && rd1.to_preg() != dst {
+                    Some(rd2)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
     }
 }
 
@@ -5582,14 +5942,19 @@ enum AllocSite {
 /// Find the definition of `src` that can write `dst` directly. Nothing
 /// between it and the copy may read or write either register.
 fn copy_producer(
-    recent: impl Iterator<Item = AllocSite>, lc: &LowerCtx, edits: &[Edit], src: PReg, dst: PReg,
+    recent: impl Iterator<Item = AllocSite>, lc: &LowerCtx, edits: &[Edit], src: PReg, dst: PReg, kind: CopyKind,
 ) -> Option<AllocSite> {
     let touches = |r| r == src || r == dst;
+    let edit_ok = |c: RegClass| match kind {
+        CopyKind::Int => c == RegClass::Int,
+        CopyKind::Float => c == RegClass::Float,
+        CopyKind::Vector => c == RegClass::Vector,
+    };
     for site in recent {
         match site {
             AllocSite::Inst(j) => {
                 let mut mi = lc.insts[j];
-                if copyable_result(&mut mi).is_some_and(|r| r.to_preg() == src) {
+                if copyable_result_for(&mut mi, src, dst, kind).is_some() {
                     return Some(site);
                 }
                 if mi.is_call() || matches!(mi, MInst::Raw { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Jump { .. }
@@ -5602,7 +5967,7 @@ fn copy_producer(
             }
             AllocSite::Edit(j) => {
                 let e = edits[j];
-                if e.class == RegClass::Int && e.to == Loc::Reg(src) { return Some(site); }
+                if edit_ok(e.class) && e.to == Loc::Reg(src) { return Some(site); }
                 if e.from.read_reg().is_some_and(touches) || matches!(e.to, Loc::Reg(r) if touches(r)) { break; }
             }
         }
@@ -5610,11 +5975,10 @@ fn copy_producer(
     None
 }
 
-/// Coalesce a physical definition and a copy across up to seven unrelated
+/// Coalesce a physical definition and a copy across up to 16 unrelated
 /// instructions or allocator edits. Keep instruction indices intact for
 /// rematerialization and branch fixups. A self-copy emits no code.
 fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
-    let int = |r: PReg| is_ra_preg(r) && !is_fpr(r);
     const WINDOW: usize = 16;
     let mut recent_buf = [AllocSite::Inst(0); WINDOW];
     let mut k = 0usize;
@@ -5634,31 +5998,42 @@ fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
             for site in (first..k).map(AllocSite::Edit).chain(std::iter::once(AllocSite::Inst(i as usize))) {
                 let copy = match site {
                     AllocSite::Inst(j) => match lc.insts[j] {
-                        MInst::Mov { rd, rm } => Some((rd.to_preg(), rm.to_preg())),
-                        MInst::FMov { rd, rn } | MInst::VMov { rd, rn } if rd == rn => continue,
+                        MInst::Mov { rd, rm } => Some((rd.to_preg(), rm.to_preg(), CopyKind::Int)),
+                        MInst::FMov { rd, rn } => Some((rd.to_preg(), rn.to_preg(), CopyKind::Float)),
+                        MInst::VMov { rd, rn } => Some((rd.to_preg(), rn.to_preg(), CopyKind::Vector)),
                         _ => None,
                     },
                     AllocSite::Edit(j) => match edits[j] {
-                        Edit { to: Loc::Reg(d), from: Loc::Reg(s), class: RegClass::Int, .. } => Some((d, s)),
+                        Edit { to: Loc::Reg(d), from: Loc::Reg(s), class: RegClass::Int, .. } => Some((d, s, CopyKind::Int)),
+                        Edit { to: Loc::Reg(d), from: Loc::Reg(s), class: RegClass::Float, .. } => Some((d, s, CopyKind::Float)),
+                        Edit { to: Loc::Reg(d), from: Loc::Reg(s), class: RegClass::Vector, .. } => Some((d, s, CopyKind::Vector)),
                         _ => None,
                     },
                 };
-                if let Some((d, s)) = copy {
+                if let Some((d, s, kind)) = copy {
                     if d == s { continue; }
-                    if int(d) && int(s) {
+                    let valid = is_ra_preg(d) && is_ra_preg(s) && match kind {
+                        CopyKind::Int => !is_fpr(d) && !is_fpr(s),
+                        CopyKind::Float | CopyKind::Vector => is_fpr(d) && is_fpr(s),
+                    };
+                    if valid {
                         let rev_iter = (0..r_len).rev().map(|o| recent_buf[(r_head + o) % WINDOW]);
-                        if let Some(producer) = copy_producer(rev_iter, lc, edits, s, d) {
+                        if let Some(producer) = copy_producer(rev_iter, lc, edits, s, d, kind) {
                             let (start, rest) = match site {
                                 AllocSite::Inst(_) => (i + 1, &edits[k..]),
                                 AllocSite::Edit(j) => (i, &edits[j + 1..]),
                             };
                             if overwritten_before_read(lc, rest, start, mb.end.min(start.saturating_add(32)), s) {
                                 match producer {
-                                    AllocSite::Inst(j) => *copyable_result(&mut lc.insts[j]).unwrap() = Reg::preg(d),
+                                    AllocSite::Inst(j) => *copyable_result_for(&mut lc.insts[j], s, d, kind).unwrap() = Reg::preg(d),
                                     AllocSite::Edit(j) => edits[j].to = Loc::Reg(d),
                                 }
                                 match site {
-                                    AllocSite::Inst(j) => lc.insts[j] = MInst::Mov { rd: Reg::preg(d), rm: Reg::preg(d) },
+                                    AllocSite::Inst(j) => lc.insts[j] = match kind {
+                                        CopyKind::Int => MInst::Mov { rd: Reg::preg(d), rm: Reg::preg(d) },
+                                        CopyKind::Float => MInst::FMov { rd: Reg::preg(d), rn: Reg::preg(d) },
+                                        CopyKind::Vector => MInst::VMov { rd: Reg::preg(d), rn: Reg::preg(d) },
+                                    },
                                     AllocSite::Edit(j) => edits[j].from = Loc::Reg(d),
                                 }
                                 continue;
@@ -5679,56 +6054,132 @@ fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
     edits.retain(|e| e.from != e.to);
 }
 
-fn loc_touches_spill_slot(loc: Loc, class: RegClass, slot: u32) -> bool {
-    match loc {
-        Loc::Stack(s) => s == slot || (class == RegClass::Vector && s + 1 == slot),
-        _ => false,
+fn loc_overlap(a: Loc, ca: RegClass, b: Loc, cb: RegClass) -> bool {
+    match (a, b) {
+        (Loc::Reg(r1), Loc::Reg(r2)) => r1 == r2,
+        (Loc::Stack(s1), Loc::Stack(s2)) => {
+            let n1 = if ca == RegClass::Vector { 2 } else { 1 };
+            let n2 = if cb == RegClass::Vector { 2 } else { 1 };
+            s1 < s2 + n2 && s2 < s1 + n1
+        }
+        (Loc::Scratch, Loc::Scratch) => true,
+        _ => {
+            if let (Some(r1), Loc::Reg(r2)) = (a.read_reg(), b) {
+                r1 == r2
+            } else if let (Loc::Reg(r1), Some(r2)) = (a, b.read_reg()) {
+                r1 == r2
+            } else {
+                false
+            }
+        }
     }
 }
 
-fn spill_pair_direct(frame: &Frame, lo_slot: u32) -> bool {
+fn edits_conflict(a: &Edit, b: &Edit) -> bool {
+    a.from.uses_scratch()
+        || a.to.uses_scratch()
+        || b.from.uses_scratch()
+        || b.to.uses_scratch()
+        || loc_overlap(a.from, a.class, b.to, b.class)
+        || loc_overlap(a.to, a.class, b.from, b.class)
+        || loc_overlap(a.to, a.class, b.to, b.class)
+}
+
+fn spill_pair_direct(frame: &Frame, lo_slot: u32, size: i64) -> bool {
     let off = (frame.spill_base + 8 * lo_slot) as i64;
-    if (0..=504).contains(&off) {
+    if off % size != 0 {
+        return false;
+    }
+    if off >= 0 && pair_fits(off, size) {
         return true;
     }
     if frame.needs_frame && frame.realign == 0 {
         let d = frame.locals as i64 + frame.cs_size as i64 - off;
-        return (1..=512).contains(&d);
+        return d % size == 0 && (1..=64 * size).contains(&d);
     }
     false
 }
 
 fn edits_pair_compatible(a: &Edit, b: &Edit, frame: &Frame) -> bool {
-    if a.class == RegClass::Vector || b.class == RegClass::Vector {
-        return false;
-    }
-    let (ra, s, rb, t) = match (a.from, a.to, b.from, b.to) {
-        (Loc::Stack(s), Loc::Reg(ra), Loc::Stack(t), Loc::Reg(rb)) if ra != rb => (ra, s, rb, t),
-        (Loc::Reg(ra), Loc::Stack(s), Loc::Reg(rb), Loc::Stack(t)) => (ra, s, rb, t),
+    let vec = match (a.class == RegClass::Vector, b.class == RegClass::Vector) {
+        (true, true) => true,
+        (false, false) => false,
         _ => return false,
     };
-    if is_fpr(ra) != is_fpr(rb) || ra.0 >= 64 || rb.0 >= 64 {
+    let (ra, s, rb, t) = match (a.from, a.to, b.from, b.to) {
+        (Loc::Stack(s), Loc::Reg(ra), Loc::Stack(t), Loc::Reg(rb)) if ra != rb => (ra, s, rb, t),
+        (Loc::Reg(ra), Loc::Stack(s), Loc::Reg(rb), Loc::Stack(t)) if !vec => (ra, s, rb, t),
+        _ => return false,
+    };
+    if is_fpr(ra) != is_fpr(rb) || (vec && !is_fpr(ra)) || ra.0 >= 64 || rb.0 >= 64 {
         return false;
     }
-    let Some(lo) = (if s + 1 == t { Some(s) } else if t + 1 == s { Some(t) } else { None }) else {
+    let step = if vec { 2 } else { 1 };
+    let size = if vec { 16 } else { 8 };
+    let Some(lo) = (if s + step == t { Some(s) } else if t + step == s { Some(t) } else { None }) else {
         return false;
     };
-    spill_pair_direct(frame, lo)
+    spill_pair_direct(frame, lo, size)
+}
+
+/// Reorder non-conflicting edits within the same gap so compatible adjacent-slot
+/// spill stores or reloads sit side by side for `pair_edits` (`stp` / `ldp`).
+fn reorder_gap_edits_for_pairing(edits: &mut [Edit], frame: &Frame) {
+    let mut g0 = 0;
+    while g0 < edits.len() {
+        let gap = edits[g0].gap;
+        let mut g1 = g0 + 1;
+        while g1 < edits.len() && edits[g1].gap == gap {
+            g1 += 1;
+        }
+        if g1 - g0 >= 3 {
+            let mut i = g0;
+            while i + 1 < g1 {
+                if edits_pair_compatible(&edits[i], &edits[i + 1], frame) {
+                    i += 2;
+                    continue;
+                }
+                let is_spill_or_reload = matches!(
+                    (edits[i].from, edits[i].to),
+                    (Loc::Stack(_), Loc::Reg(_)) | (Loc::Reg(_), Loc::Stack(_))
+                );
+                if is_spill_or_reload {
+                    let mut partner = None;
+                    for j in i + 2..g1 {
+                        if edits_pair_compatible(&edits[i], &edits[j], frame)
+                            && (i + 1..j).all(|k| !edits_conflict(&edits[j], &edits[k]))
+                        {
+                            partner = Some(j);
+                            break;
+                        }
+                    }
+                    if let Some(j) = partner {
+                        edits[i + 1..=j].rotate_right(1);
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+        g0 = g1;
+    }
 }
 
 /// Sink spill-store allocator edits within the same basic block down to a
 /// neighbouring-slot spill store so `pair_edits` emits a single `stp`.
 ///
-/// Only pairs `(lo, lo + 1)` when the function also reloads `(lo, lo + 1)` as
-/// a paired `ldp`: eliminating `str`+`str` -> `ldp` narrow-to-wide forwarding
+/// Only pairs `(lo, lo + step)` when the function also reloads `(lo, lo + step)`
+/// as a paired `ldp`: eliminating `str`+`str` -> `ldp` narrow-to-wide forwarding
 /// stalls while avoiding `stp` -> single-`ldr` partial forwards or overlapping
 /// adjacent `ldp` pairs.
 fn sink_spill_stores_for_pairing(lc: &LowerCtx, frame: &Frame, edits: &mut [Edit]) {
+    reorder_gap_edits_for_pairing(edits, frame);
     const WINDOW: u32 = 16;
     if edits.len() < 4 {
         return;
     }
-    let mut paired_reloads = Vec::<u32>::new();
+    let mut paired_reloads = Vec::<(u32, bool)>::new();
     let mut r = 0;
     while r + 1 < edits.len() {
         let a = edits[r];
@@ -5737,7 +6188,7 @@ fn sink_spill_stores_for_pairing(lc: &LowerCtx, frame: &Frame, edits: &mut [Edit
             && let (Loc::Stack(s), Loc::Reg(_), Loc::Stack(t), Loc::Reg(_)) = (a.from, a.to, b.from, b.to)
             && edits_pair_compatible(&a, &b, frame)
         {
-            paired_reloads.push(s.min(t));
+            paired_reloads.push((s.min(t), a.class == RegClass::Vector));
             r += 2;
         } else {
             r += 1;
@@ -5783,10 +6234,13 @@ fn sink_spill_stores_for_pairing(lc: &LowerCtx, frame: &Frame, edits: &mut [Edit
                 i += 1;
                 continue;
             };
-            if e1.class == RegClass::Vector || r1.0 >= 64 {
+            let is_vec = e1.class == RegClass::Vector;
+            if r1.0 >= 64 || (is_vec && !is_fpr(r1)) {
                 i += 1;
                 continue;
             }
+            let step = if is_vec { 2 } else { 1 };
+            let size = if is_vec { 16 } else { 8 };
             let g1 = e1.gap;
             let mut checked_inst = g1;
             let mut found = None;
@@ -5839,20 +6293,20 @@ fn sink_spill_stores_for_pairing(lc: &LowerCtx, frame: &Frame, edits: &mut [Edit
                 }
                 if !paired[j]
                     && let (Loc::Reg(r2), Loc::Stack(s2)) = (ej.from, ej.to)
-                    && ej.class != RegClass::Vector
+                    && (ej.class == RegClass::Vector) == is_vec
                     && is_fpr(r1) == is_fpr(r2)
                     && r2.0 < 64
-                    && (s1 + 1 == s2 || s2 + 1 == s1)
-                    && paired_reloads.binary_search(&s1.min(s2)).is_ok()
-                    && spill_pair_direct(frame, s1.min(s2))
+                    && (s1 + step == s2 || s2 + step == s1)
+                    && paired_reloads.binary_search(&(s1.min(s2), is_vec)).is_ok()
+                    && spill_pair_direct(frame, s1.min(s2), size)
                 {
                     found = Some((j, g2));
                     break;
                 }
                 // Check if ej interferes with sinking e1 past it.
                 if ej.to == Loc::Reg(r1)
-                    || loc_touches_spill_slot(ej.from, ej.class, s1)
-                    || loc_touches_spill_slot(ej.to, ej.class, s1)
+                    || loc_overlap(ej.from, ej.class, e1.to, e1.class)
+                    || loc_overlap(ej.to, ej.class, e1.to, e1.class)
                 {
                     break;
                 }
@@ -5990,7 +6444,11 @@ fn overwritten_before_read(lc: &LowerCtx, edits: &[Edit], start: u32, end: u32, 
             k += 1;
         }
         let mi = &lc.insts[j as usize];
-        if matches!(*mi, MInst::Mov { rd, rm } if rd == rm) { continue; }
+        if matches!(*mi, MInst::Mov { rd, rm } if rd == rm)
+            || matches!(*mi, MInst::FMov { rd, rn } | MInst::VMov { rd, rn } if rd == rn)
+        {
+            continue;
+        }
         let (mut used, mut def) = (false, false);
         mi.visit_operands_ref(&lc.call_infos, |x, kind| {
             if x.to_preg() == r {
@@ -6761,28 +7219,36 @@ impl Emitter<'_> {
 
     /// Two consecutive allocator moves one `ldp` / `stp` does: two reloads
     /// into different registers of one bank, or two stores, from or to two
-    /// neighbouring 8-byte spill slots. Returns (load, first and second
-    /// register, offset of the first slot from sp).
-    fn edit_pair(&self, a: &forge_codegen::Edit, b: &forge_codegen::Edit) -> Option<(bool, PReg, PReg, i64)> {
-        if a.class == RegClass::Vector || b.class == RegClass::Vector {
-            return None;
-        }
-        let (load, ra, s, rb, t) = match (a.from, a.to, b.from, b.to) {
-            (Loc::Stack(s), Loc::Reg(ra), Loc::Stack(t), Loc::Reg(rb)) if ra != rb => (true, ra, s, rb, t),
-            (Loc::Reg(ra), Loc::Stack(s), Loc::Reg(rb), Loc::Stack(t)) => (false, ra, s, rb, t),
+    /// neighbouring 8-byte (scalar) or 16-byte (vector) spill slots. Returns
+    /// `(load, first and second register, offset of the first slot from sp, size)`.
+    fn edit_pair(&self, a: &forge_codegen::Edit, b: &forge_codegen::Edit) -> Option<(bool, PReg, PReg, i64, i64)> {
+        let vec = match (a.class == RegClass::Vector, b.class == RegClass::Vector) {
+            (true, true) => true,
+            (false, false) => false,
             _ => return None,
         };
-        if is_fpr(ra) != is_fpr(rb) || ra.0 >= 64 || rb.0 >= 64 {
+        let (load, ra, s, rb, t) = match (a.from, a.to, b.from, b.to) {
+            (Loc::Stack(s), Loc::Reg(ra), Loc::Stack(t), Loc::Reg(rb)) if ra != rb => (true, ra, s, rb, t),
+            (Loc::Reg(ra), Loc::Stack(s), Loc::Reg(rb), Loc::Stack(t)) if !vec => (false, ra, s, rb, t),
+            _ => return None,
+        };
+        if is_fpr(ra) != is_fpr(rb) || (vec && !is_fpr(ra)) || ra.0 >= 64 || rb.0 >= 64 {
             return None;
         }
-        let (lo, r1, r2) = if s + 1 == t {
+        let step = if vec { 2 } else { 1 };
+        let size = if vec { 16 } else { 8 };
+        let (lo, r1, r2) = if s + step == t {
             (s, ra, rb)
-        } else if t + 1 == s {
+        } else if t + step == s {
             (t, rb, ra)
         } else {
             return None;
         };
-        Some((load, r1, r2, self.spill_off(lo)))
+        let off = self.spill_off(lo);
+        if off % size != 0 {
+            return None;
+        }
+        Some((load, r1, r2, off, size))
     }
 
     /// `sp + off` is out of the reach of a pair of `size`-byte registers,
@@ -6949,8 +7415,20 @@ impl Emitter<'_> {
                         }
                     }
                 }
+                MInst::Load { mem: AMode::Symbol { .. }, .. } | MInst::Store { mem: AMode::Symbol { .. }, .. } => break,
                 MInst::Store { .. } => {}
-                MInst::SymbolAddr { .. } | MInst::StackAddr { .. } | MInst::MemInline { .. } | MInst::Raw { .. } => break,
+                MInst::StackAddr { slot, off, .. } => {
+                    let o = self.slot_off[slot as usize] as i64 + off;
+                    if o.unsigned_abs() >= (1 << 24) {
+                        break;
+                    }
+                }
+                MInst::SymbolAddr { offset, .. } => {
+                    if offset.unsigned_abs() >= (1 << 24) {
+                        break;
+                    }
+                }
+                MInst::MemInline { .. } | MInst::Raw { .. } => break,
                 _ if crate::lower::mem_effect(&mi) == 2 => break,
                 _ => {}
             }
@@ -6973,25 +7451,27 @@ impl Emitter<'_> {
     /// `gap[k + 1]` at once (see [`Emitter::edit_pair`]); `gap` holds the
     /// moves of one gap.
     fn pair_edits(&mut self, gap: &[forge_codegen::Edit], k: usize) -> Option<u32> {
-        let (load, r1, r2, off) = self.edit_pair(&gap[k], &gap[k + 1])?;
+        let (load, r1, r2, off, size) = self.edit_pair(&gap[k], &gap[k + 1])?;
+        let log2 = if size == 16 { 4 } else { 3 };
         // From sp, or from x29 for a slot at the top of a large frame, or
         // from x16 (not while it is the scratch location of these moves).
-        let (base, off) = if (0..=504).contains(&off) {
+        let (base, off) = if off >= 0 && pair_fits(off, size) {
             (31, off)
         } else {
             match self.fp_dist(off) {
-                Some(d) if (1..=512).contains(&d) => (29, -d),
+                Some(d) if d % size == 0 && (1..=64 * size).contains(&d) => (29, -d),
                 _ => {
                     let scratch = gap.iter().any(|e| e.from.uses_scratch() || e.to.uses_scratch());
-                    let d = self.far_disp(31, off, 8, |em, b| {
+                    let d = self.far_disp(31, off, size, |em, b| {
                         if scratch {
                             return 0;
                         }
                         let (mut n, mut j) = (0, k + 2);
                         while j + 1 < gap.len() {
-                            if let Some((_, _, _, o)) = em.edit_pair(&gap[j], &gap[j + 1])
-                                && em.is_far(o, 8)
-                                && pair_fits(o - b, 8)
+                            if let Some((_, _, _, o, sz)) = em.edit_pair(&gap[j], &gap[j + 1])
+                                && sz == size
+                                && em.is_far(o, size)
+                                && pair_fits(o - b, size)
                             {
                                 n += 1;
                                 j += 2;
@@ -7009,7 +7489,7 @@ impl Emitter<'_> {
             self.cp_def(r1);
             self.cp_def(r2);
         }
-        Some(enc_ldp_stp(load, is_fpr(r1), 2, hw(r1), hw(r2), base, off as i32))
+        Some(enc_pair(load, is_fpr(r1), log2, 2, hw(r1), hw(r2), base, off as i32))
     }
 
     /// Emits an allocator move; `vec` moves a 128-bit vector value.
@@ -10172,5 +10652,123 @@ mod peephole_pairing_tests {
         assert_eq!(lc.insts[3], MInst::Load { op: LoadOp::U8, rd: xr(4), mem: AMode::RegOff { rn: xr(12), off: 0 } });
         let wb = writeback_at(&lc, &[], 0, 3, 6, true);
         assert_eq!(wb, Some((4, enc_ldst_simm9(ldst_base_load(LoadOp::U8), 4, 12, 4) | 0x400, false)));
+    }
+
+    #[test]
+    fn eval_bfm_const_handles_ubfx_sbfx_and_shifts() {
+        // ubfx w, #8, #8 on 0x1234 -> 0x12
+        assert_eq!(eval_bfm_const(false, Size::W, 0x1234, 8, 15), Some(0x12));
+        // sbfx w, #0, #8 on 0x80 -> 0xffff_ff80
+        assert_eq!(eval_bfm_const(true, Size::W, 0x80, 0, 7), Some(0xffff_ff80));
+        // sbfx x, #0, #8 on 0x80 -> -128i64 as u64
+        assert_eq!(eval_bfm_const(true, Size::X, 0x80, 0, 7), Some((-128i64) as u64));
+        // lsl x, #4 (immr = 60, imms = 59) on 0x12 -> 0x120
+        assert_eq!(eval_bfm_const(false, Size::X, 0x12, 60, 59), Some(0x120));
+    }
+
+    #[test]
+    fn reorder_gap_edits_pairs_non_adjacent_and_respects_conflicts_and_q128_rules() {
+        let fr = make_frame();
+        // Non-adjacent int reloads of slots 0 and 1 separated by an independent reload of slot 4.
+        let mut edits = vec![
+            Edit { gap: 1, from: Loc::Stack(0), to: Loc::Reg(x(1)), class: RegClass::Int },
+            Edit { gap: 1, from: Loc::Stack(4), to: Loc::Reg(x(3)), class: RegClass::Int },
+            Edit { gap: 1, from: Loc::Stack(1), to: Loc::Reg(x(2)), class: RegClass::Int },
+        ];
+        reorder_gap_edits_for_pairing(&mut edits, &fr);
+        assert_eq!(edits[0].from, Loc::Stack(0));
+        assert_eq!(edits[1].from, Loc::Stack(1));
+        assert_eq!(edits[2].from, Loc::Stack(4));
+
+        // Conflicting intervening edit writing slot 1 must block reordering.
+        let mut conflict = vec![
+            Edit { gap: 1, from: Loc::Stack(0), to: Loc::Reg(x(1)), class: RegClass::Int },
+            Edit { gap: 1, from: Loc::Reg(x(5)), to: Loc::Stack(1), class: RegClass::Int },
+            Edit { gap: 1, from: Loc::Stack(1), to: Loc::Reg(x(2)), class: RegClass::Int },
+        ];
+        reorder_gap_edits_for_pairing(&mut conflict, &fr);
+        assert_eq!(conflict[1].to, Loc::Stack(1));
+
+        // Q128 vector reloads pair (slots 0 and 2), while Q128 vector stores stay unpaired.
+        let mut vec_reloads = vec![
+            Edit { gap: 2, from: Loc::Stack(0), to: Loc::Reg(v(1)), class: RegClass::Vector },
+            Edit { gap: 2, from: Loc::Stack(4), to: Loc::Reg(v(3)), class: RegClass::Vector },
+            Edit { gap: 2, from: Loc::Stack(2), to: Loc::Reg(v(2)), class: RegClass::Vector },
+        ];
+        reorder_gap_edits_for_pairing(&mut vec_reloads, &fr);
+        assert_eq!(vec_reloads[0].from, Loc::Stack(0));
+        assert_eq!(vec_reloads[1].from, Loc::Stack(2));
+
+        assert!(!edits_pair_compatible(
+            &Edit { gap: 2, from: Loc::Reg(v(1)), to: Loc::Stack(0), class: RegClass::Vector },
+            &Edit { gap: 2, from: Loc::Reg(v(2)), to: Loc::Stack(2), class: RegClass::Vector },
+            &fr,
+        ));
+    }
+
+    #[test]
+    fn fold_result_copies_handles_fp_vector_and_load_pair() {
+        let mut lc = LowerCtx::default();
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: PRegSet::EMPTY });
+        lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 3, params: (0, 0), args: (0, 0) }];
+        lc.insts = vec![
+            MInst::FpuRR { op: FpuOp1::Neg, sz: FSize::D, rd: Reg::preg(v(5)), rn: Reg::preg(v(1)) },
+            MInst::LoadPair { op: LoadOp::X64, rd1: xr(4), rd2: xr(5), mem: AMode::RegOff { rn: xr(0), off: 0 } },
+            MInst::Ret { info: 0 },
+        ];
+        let mut edits = vec![
+            Edit { gap: 1, from: Loc::Reg(v(5)), to: Loc::Reg(v(0)), class: RegClass::Float },
+            Edit { gap: 2, from: Loc::Reg(x(4)), to: Loc::Reg(x(1)), class: RegClass::Int },
+        ];
+        fold_result_copies(&mut lc, &mut edits);
+        assert!(edits.is_empty(), "expected both FP and LoadPair result copies to fold: {edits:?}");
+        assert_eq!(lc.insts[0], MInst::FpuRR { op: FpuOp1::Neg, sz: FSize::D, rd: Reg::preg(v(0)), rn: Reg::preg(v(1)) });
+        assert_eq!(
+            lc.insts[1],
+            MInst::LoadPair { op: LoadOp::X64, rd1: xr(1), rd2: xr(5), mem: AMode::RegOff { rn: xr(0), off: 0 } }
+        );
+    }
+
+    #[test]
+    fn pair_adjacent_ldst_pairs_safe_and_guards_q128_store_barrier_base_clobber_and_stlf() {
+        let run = |words: &[u32], has_barrier: bool| -> Vec<u32> {
+            let mut ec = EmitCtx { has_barrier, ..Default::default() };
+            for &w in words {
+                ec.code.extend_from_slice(&w.to_le_bytes());
+            }
+            let mut merges = Vec::new();
+            let mut state = Vec::new();
+            pair_adjacent_ldst(&mut ec, &mut merges, &mut state);
+            ec.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+        };
+        let ldr_x = |rt: u32, rn: u32, off: u32| enc_ldst_uimm(ldst_base_load(LoadOp::X64), rt, rn, off / 8);
+        let str_x = |rt: u32, rn: u32, off: u32| enc_ldst_uimm(ldst_base_store(StoreOp::X64), rt, rn, off / 8);
+        let ldr_q = |rt: u32, rn: u32, off: u32| enc_ldst_uimm(ldst_base_load(LoadOp::Q128), rt, rn, off / 16);
+        let str_q = |rt: u32, rn: u32, off: u32| enc_ldst_uimm(ldst_base_store(StoreOp::Q128), rt, rn, off / 16);
+
+        // Adjacent X loads and X stores pair into ldp/stp.
+        let out = run(&[ldr_x(1, 0, 0), ldr_x(2, 0, 8), str_x(1, 3, 16), str_x(2, 3, 24)], false);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], enc_pair(true, false, 3, 2, 1, 2, 0, 0));
+        assert_eq!(out[1], enc_pair(false, false, 3, 2, 1, 2, 3, 16));
+
+        // Q128 loads pair into ldp q, while Q128 stores stay unpaired str q.
+        let out_q = run(&[ldr_q(1, 0, 0), ldr_q(2, 0, 16), str_q(1, 3, 0), str_q(2, 3, 16)], false);
+        assert_eq!(out_q.len(), 3);
+        assert_eq!(out_q[0], enc_pair(true, true, 4, 2, 1, 2, 0, 0));
+        assert_eq!(out_q[1], str_q(1, 3, 0));
+        assert_eq!(out_q[2], str_q(2, 3, 16));
+
+        // CompilerBarrier disables post-emission pairing.
+        let out_bar = run(&[ldr_x(1, 0, 0), ldr_x(2, 0, 8)], true);
+        assert_eq!(out_bar.len(), 2);
+
+        // Base-clobbering first load must not pair.
+        let out_clob = run(&[ldr_x(0, 0, 0), ldr_x(2, 0, 8)], false);
+        assert_eq!(out_clob.len(), 2);
+
+        // Overlapping preceding store to same base blocks ldr+ldr -> ldp (STLF guard).
+        let out_stlf = run(&[str_x(5, 0, 0), ldr_x(1, 0, 0), ldr_x(2, 0, 8)], false);
+        assert_eq!(out_stlf.len(), 3);
     }
 }

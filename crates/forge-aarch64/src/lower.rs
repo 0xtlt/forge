@@ -68,6 +68,12 @@ pub struct LowerCtx {
     /// `sub w, x, #(256 - k)` so unsigned range checks `x - m < bound`
     /// avoid `uxtb`.
     range_sub: Vec<bool>,
+    /// Per inst: sign-extending load op when every use of a narrow non-volatile
+    /// integer load is a `Sext` of the same width class (see `find_sext_loads`).
+    sext_load: Vec<Option<LoadOp>>,
+    /// Per inst: non-cold `Iadd`/`Isub(base, imm12)` or `SymbolAddr` whose uses
+    /// are all in cold blocks and rematerialized at those uses (see `plan_sink_cold`).
+    sink_cold: Vec<bool>,
     /// Nonzero for a scalar compare all of whose uses are in its own block
     /// and set the flags from the compare itself (see
     /// `find_flag_only_compares`); zero for every other value.
@@ -350,6 +356,10 @@ impl<'a> Lower<'a> {
         c.hoist_to.resize(ni, NONE);
         c.range_sub.clear();
         c.range_sub.resize(ni, false);
+        c.sext_load.clear();
+        c.sext_load.resize(ni, None);
+        c.sink_cold.clear();
+        c.sink_cold.resize(ni, false);
         c.block_hoist.clear();
         c.block_hoist.resize(nb, NONE);
         c.loop_of.clear();
@@ -568,6 +578,8 @@ impl<'a> Lower<'a> {
         }
         self.plan_constant_hoisting();
 
+        self.find_sext_loads();
+
         self.c.range_facts.clear();
         self.c.range_checks.clear();
         self.c.range_live = false;
@@ -608,6 +620,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        self.plan_sink_cold(entry);
 
         // Lower blocks.
         self.c.range_live = !self.c.range_facts.is_empty();
@@ -781,6 +794,324 @@ impl<'a> Lower<'a> {
         while let Some(v) = work.pop() {
             if let Some(&InstData::VIcmp { args, .. }) = f.value_inst_data(v) {
                 for a in args { mark(a, &mut self.c.high_vector, &mut work); }
+            }
+        }
+    }
+
+    /// Finds non-volatile narrow integer loads (`i8`, `i16`, `i32`) whose every
+    /// use across the function is a `Sext` of the same width class (either all
+    /// to `i64`, or all to `<= 32` bits). Marks the load to emit a sign-extending
+    /// load (`ldrsb`/`ldrsh`/`ldrsw`) and aliases each `Sext` to the load result.
+    fn find_sext_loads(&mut self) {
+        let f = self.f;
+        let nv = f.values.len();
+        // 0 = not candidate, 1 = candidate (no sext yet), 2 = <=32b sext only,
+        // 3 = 64b sext only, 4 = disqualified.
+        let mut cand = vec![0u8; nv];
+        let mut any = false;
+        for &b in &self.c.order {
+            for &inst in f.block_insts(b) {
+                if let InstData::Load { ty: Type::I8 | Type::I16 | Type::I32, flags, .. } = *f.inst(inst)
+                    && !flags.contains(MemFlags::VOLATILE)
+                {
+                    let r = f.first_result(inst);
+                    if self.c.uses[r.index()] > 0 && self.c.alias[r.index()] == NONE {
+                        cand[r.index()] = 1;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        for &a in &self.c.alias {
+            if a != NONE && cand[a as usize] != 0 {
+                cand[a as usize] = 4;
+            }
+        }
+        for &b in &self.c.order {
+            let insts = f.block_insts(b);
+            for &inst in insts {
+                match *f.inst(inst) {
+                    InstData::Unary { op: UnaryOp::Sext, ty, arg } => {
+                        let ra = f.resolve(arg);
+                        let st = cand[ra.index()];
+                        if st != 0 && st != 4 {
+                            let cls = if ty == Type::I64 { 3 } else { 2 };
+                            if st == 1 {
+                                cand[ra.index()] = cls;
+                            } else if st != cls {
+                                cand[ra.index()] = 4;
+                            }
+                        }
+                    }
+                    _ => {
+                        f.for_each_arg(inst, |v| {
+                            let rv = f.resolve(v);
+                            if cand[rv.index()] != 0 {
+                                cand[rv.index()] = 4;
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(&t) = insts.last() {
+                f.for_each_dest(t, |bc| {
+                    for &a in f.list(bc.args) {
+                        let rv = f.resolve(a);
+                        if cand[rv.index()] != 0 {
+                            cand[rv.index()] = 4;
+                        }
+                    }
+                });
+            }
+        }
+        let mut promoted = false;
+        for &b in &self.c.order {
+            for &inst in f.block_insts(b) {
+                if let InstData::Load { ty, .. } = *f.inst(inst) {
+                    let r = f.first_result(inst);
+                    let lop = match (ty, cand[r.index()]) {
+                        (Type::I8, 2) => Some(LoadOp::S8W),
+                        (Type::I8, 3) => Some(LoadOp::S8X),
+                        (Type::I16, 2) => Some(LoadOp::S16W),
+                        (Type::I16, 3) => Some(LoadOp::S16X),
+                        (Type::I32, 3) => Some(LoadOp::S32),
+                        _ => None,
+                    };
+                    if let Some(lop) = lop {
+                        self.c.sext_load[inst.index()] = Some(lop);
+                        promoted = true;
+                    }
+                }
+            }
+        }
+        if !promoted {
+            return;
+        }
+        for &b in &self.c.order {
+            for &inst in f.block_insts(b) {
+                if let InstData::Unary { op: UnaryOp::Sext, arg, .. } = *f.inst(inst) {
+                    let ra = f.resolve(arg);
+                    if matches!(cand[ra.index()], 2 | 3) {
+                        let r = f.first_result(inst);
+                        self.c.alias[r.index()] = ra.0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Follows zero-cost `UnaryOp::NonNull` identity aliases to the underlying value.
+    #[inline]
+    pub(super) fn strip_nonnull(&self, mut v: Value) -> Value {
+        loop {
+            v = self.f.resolve(v);
+            if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = self.f.value_inst_data(v) {
+                v = arg;
+            } else {
+                return v;
+            }
+        }
+    }
+
+    /// Decomposes a 64-bit `Iadd`/`Isub` of a register and an `imm12` constant
+    /// into `(resolved_base, is_add, magnitude)`.
+    pub(super) fn sink_addsub_parts(&self, op: BinaryOp, args: [Value; 2]) -> Option<(Value, bool, u64)> {
+        let (base, cval, is_add) = match op {
+            BinaryOp::Iadd => {
+                if self.iconst(args[1]).is_some() && self.iconst(args[0]).is_none() {
+                    (args[0], args[1], true)
+                } else if self.iconst(args[0]).is_some() && self.iconst(args[1]).is_none() {
+                    (args[1], args[0], true)
+                } else {
+                    return None;
+                }
+            }
+            BinaryOp::Isub if self.iconst(args[1]).is_some() && self.iconst(args[0]).is_none() => {
+                (args[0], args[1], false)
+            }
+            _ => return None,
+        };
+        let cv = self.iconst(cval)? as i64;
+        let (pos, mag) = if cv >= 0 { (is_add, cv as u64) } else { (!is_add, cv.unsigned_abs()) };
+        imm12(mag)?;
+        Some((self.f.resolve(base), pos, mag))
+    }
+
+    /// Sinks `SymbolAddr` and `Iadd`/`Isub(base, imm12)` defined in non-cold
+    /// blocks whose uses are all inside cold blocks (including blocks calling
+    /// `cold`/`noreturn` functions such as `RawVec::grow_one` or trapping), or
+    /// single-use non-loop `Iadd`/`Isub` across a loop into a different non-loop
+    /// block, so they do not occupy callee-saved registers across hot loops.
+    fn plan_sink_cold(&mut self, entry: Block) {
+        let f = self.f;
+        let nb = f.blocks.len();
+        let mut is_cold = vec![false; nb];
+        let mut has_cold = false;
+        for &b in &self.c.order {
+            if b == entry {
+                continue;
+            }
+            let cold = f.blocks[b.index()].cold
+                || f.block_insts(b).iter().any(|&i| match *f.inst(i) {
+                    InstData::Call { callee, .. } => {
+                        if let Some(lc) = forge_codegen::legalize::func_id_libcall(callee) {
+                            lc.noreturn()
+                        } else {
+                            let d = self.decls.func(callee);
+                            d.cold || d.noreturn
+                        }
+                    }
+                    InstData::Trap { .. } => true,
+                    _ => false,
+                });
+            if cold {
+                is_cold[b.index()] = true;
+                has_cold = true;
+            }
+        }
+        let has_loops = !self.c.loop_of.is_empty();
+        if !has_cold && !has_loops {
+            return;
+        }
+        let nv = f.values.len();
+        let mut cold_inst_uses = vec![0u32; nv];
+        let mut call_arg_uses = vec![0u32; nv];
+        let mut non_cold_uses = vec![0u32; nv];
+        let mut edge_uses = vec![0u32; nv];
+        let mut sole_use_block = vec![NONE; nv];
+        let mut aliased_target = vec![false; nv];
+        for (vi, &a) in self.c.alias.iter().enumerate() {
+            if a != NONE
+                && !matches!(f.value_inst_data(Value(vi as u32)), Some(InstData::Unary { op: UnaryOp::NonNull, .. }))
+            {
+                aliased_target[a as usize] = true;
+            }
+        }
+        for &b in &self.c.order {
+            let cold = is_cold[b.index()];
+            let insts = f.block_insts(b);
+            for &inst in insts {
+                // `NonNull` is a zero-cost identity alias: attribute real uses
+                // through `strip_nonnull` directly to the underlying value.
+                if matches!(*f.inst(inst), InstData::Unary { op: UnaryOp::NonNull, .. }) {
+                    continue;
+                }
+                if !cold {
+                    match *f.inst(inst) {
+                        InstData::Call { args, .. } | InstData::CallIndirect { args, .. } => {
+                            for &v in f.list(args) {
+                                call_arg_uses[self.strip_nonnull(v).index()] += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                f.for_each_arg(inst, |v| {
+                    let rv = self.strip_nonnull(v);
+                    if cold {
+                        cold_inst_uses[rv.index()] += 1;
+                    } else {
+                        non_cold_uses[rv.index()] += 1;
+                    }
+                    let slot = &mut sole_use_block[rv.index()];
+                    if *slot == NONE {
+                        *slot = b.0;
+                    } else if *slot != b.0 {
+                        *slot = NONE - 1;
+                    }
+                });
+            }
+            if let Some(&t) = insts.last() {
+                f.for_each_dest(t, |bc| {
+                    for &a in f.list(bc.args) {
+                        let rv = self.strip_nonnull(a);
+                        edge_uses[rv.index()] += 1;
+                    }
+                });
+            }
+        }
+        for k in 0..self.c.order.len() {
+            let b = self.c.order[k];
+            if is_cold[b.index()] {
+                continue;
+            }
+            let def_loop = self.c.loop_of.get(b.index()).copied().unwrap_or(NONE);
+            for &inst in f.block_insts(b) {
+                if self.c.hoist_to[inst.index()] != NONE {
+                    continue;
+                }
+                match *f.inst(inst) {
+                    InstData::SymbolAddr { sym, offset } => {
+                        let r = f.first_result(inst);
+                        let u = cold_inst_uses[r.index()] + non_cold_uses[r.index()];
+                        if u == 0
+                            || u > 4
+                            || cold_inst_uses[r.index()] != u
+                            || edge_uses[r.index()] != 0
+                            || aliased_target[r.index()]
+                            || self.c.alias[r.index()] != NONE
+                        {
+                            continue;
+                        }
+                        if matches!(sym, Symbol::Data(id) if self.decls.data(id).kind == DataKind::ThreadLocal) {
+                            continue;
+                        }
+                        if self.platform == Platform::Windows && !(-(1 << 20)..(1 << 20)).contains(&(offset as i64)) {
+                            continue;
+                        }
+                        self.c.sink_cold[inst.index()] = true;
+                    }
+                    InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args } => {
+                        let r = f.first_result(inst);
+                        let u = cold_inst_uses[r.index()] + non_cold_uses[r.index()];
+                        if self.ty(r) != Type::I64
+                            || u == 0
+                            || u > 8
+                            || edge_uses[r.index()] != 0
+                            || aliased_target[r.index()]
+                            || self.c.alias[r.index()] != NONE
+                        {
+                            continue;
+                        }
+                        // Sink if every use is in a cold block, or (in a function with
+                        // loops, defined outside a loop) at <= 2 call-argument sites
+                        // where `add x_arg, x_base, #imm12` avoids occupying a
+                        // callee-saved register across the loop.
+                        let all_cold = cold_inst_uses[r.index()] == u;
+                        let loop_cold_call_arg = !all_cold
+                            && has_loops
+                            && def_loop == NONE
+                            && call_arg_uses[r.index()] <= 2
+                            && cold_inst_uses[r.index()] + call_arg_uses[r.index()] == u
+                            && sole_use_block[r.index()] != b.0;
+                        let post_loop_single = !all_cold
+                            && !loop_cold_call_arg
+                            && has_loops
+                            && u == 1
+                            && def_loop == NONE
+                            && sole_use_block[r.index()] < nb as u32
+                            && sole_use_block[r.index()] != b.0
+                            && self.c.loop_of.get(sole_use_block[r.index()] as usize).copied().unwrap_or(NONE) == NONE;
+                        if !all_cold && !loop_cold_call_arg && !post_loop_single {
+                            continue;
+                        }
+                        let Some((base, _, _)) = self.sink_addsub_parts(op, args) else { continue };
+                        let base_root = self.strip_nonnull(base);
+                        let base_hot = matches!(f.value_def(base_root), ValueDef::Param(pb, _) if pb == entry)
+                            || non_cold_uses[base_root.index()] >= 2;
+                        if !base_hot || f.value_inst(base_root).is_some_and(|bd| self.c.sink_cold[bd.index()]) {
+                            continue;
+                        }
+                        let cval = if f.resolve(args[0]) == base { args[1] } else { args[0] };
+                        self.c.sink_cold[inst.index()] = true;
+                        let cu = &mut self.c.uses[f.resolve(cval).index()];
+                        *cu = cu.saturating_sub(1);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1148,6 +1479,37 @@ impl<'a> Lower<'a> {
             self.emit(MInst::StackAddr { rd: r, slot: slot.0, off: offset as i64 });
             return r;
         }
+        // Values defined in non-cold code whose uses are all in cold blocks
+        // (e.g. struct-field pointers `&mut self.vec` for cold grow paths, or
+        // cold panic symbol addresses): rematerialize here so they don't tie up
+        // callee-saved registers across hot loops.
+        let orig = self.strip_nonnull(v);
+        if let Some(d) = self.f.value_inst(orig)
+            && self.c.sink_cold[d.index()]
+        {
+            match *self.f.inst(d) {
+                InstData::SymbolAddr { sym, offset } => {
+                    self.consume(v);
+                    let (target, got) = self.symbol_target(sym).expect("validated by plan_sink_cold");
+                    let r = self.new_int();
+                    self.emit(MInst::SymbolAddr { rd: r, target, offset: offset as i64, got });
+                    return r;
+                }
+                InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args } => {
+                    if let Some((base, pos, mag)) = self.sink_addsub_parts(op, args)
+                        && let Some((imm, lsl12)) = imm12(mag)
+                    {
+                        self.consume(v);
+                        let rn = self.reg(base);
+                        let r = self.new_int();
+                        let aop = if pos { AluOp::Add } else { AluOp::Sub };
+                        self.emit(MInst::AluRRImm12 { op: aop, sz: Size::X, rd: r, rn, imm, lsl12 });
+                        return r;
+                    }
+                }
+                _ => {}
+            }
+        }
         self.vreg(v)
     }
 
@@ -1266,7 +1628,7 @@ impl<'a> Lower<'a> {
         }
         match self.f.value_def(v) {
             ValueDef::Result(i, n) => match self.f.inst(i) {
-                InstData::Load { ty, .. } => ty.is_int(),
+                InstData::Load { ty, .. } => ty.is_int() && self.c.sext_load[i.index()].is_none(),
                 InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
                 InstData::Unary { op: UnaryOp::Uext, .. } => true,
                 InstData::Iconst { .. } => true,
@@ -1274,7 +1636,8 @@ impl<'a> Lower<'a> {
                     n == 1 || (ty == Type::I32 && !matches!(op, OverflowOp::Smul | OverflowOp::Umul))
                 }
                 InstData::Select { .. } => ty == Type::I32,
-                InstData::Binary { op: BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax, .. } => ty == Type::I32,
+                InstData::Binary { op: BinaryOp::Smin | BinaryOp::Smax, .. } => ty == Type::I32,
+                InstData::Binary { op: BinaryOp::Umin | BinaryOp::Umax, .. } => ty.bits() <= 32,
                 InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
                 // umov / fmov w, s / reductions zero the upper bits.
                 InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => !shape.is_float(),
@@ -1428,7 +1791,12 @@ impl<'a> Lower<'a> {
         for k in 0..self.c.order.len() {
             let b = self.c.order[k];
             for &inst in f.block_insts(b) {
-                let InstData::Icmp { cc, args: [d, kv] } = *f.inst(inst) else { continue };
+                let InstData::Icmp { cc, args: [a, b] } = *f.inst(inst) else { continue };
+                let (cc, d, kv) = if self.iconst(a).is_some() && self.iconst(b).is_none() {
+                    (cc.swap(), b, a)
+                } else {
+                    (cc, a, b)
+                };
                 if self.ty(d).bits() != 8 {
                     continue;
                 }
@@ -1484,7 +1852,12 @@ impl<'a> Lower<'a> {
             if then_dest.block == else_dest.block {
                 continue;
             }
-            let Some(&InstData::Icmp { cc, args: [d, k] }) = f.value_inst_data(f.resolve(cond)) else { continue };
+            let Some(&InstData::Icmp { cc, args: [lhs, rhs] }) = f.value_inst_data(f.resolve(cond)) else { continue };
+            let (cc, d, k) = if self.iconst(lhs).is_some() && self.iconst(rhs).is_none() {
+                (cc.swap(), rhs, lhs)
+            } else {
+                (cc, lhs, rhs)
+            };
             let ty = self.ty(d);
             if !ty.is_int() || ty.bits() >= 32 {
                 continue;
@@ -1840,10 +2213,10 @@ impl<'a> Lower<'a> {
             return top;
         }
         let b = ty.bits();
-        if b < 64 && (if full { self.known_zext_base(v) } else { b < 32 && self.known_zext32_at(v, 3) }) {
-            return b.min(top);
-        }
         let mut known = top;
+        if b < 64 && (if full { self.known_zext_base(v) } else { b < 32 && self.known_zext32_at(v, 3) }) {
+            known = known.min(b);
+        }
         if self.c.range_live {
             known = known.min(self.range_width(v, Block(self.cur_block), None));
         }
@@ -1853,7 +2226,7 @@ impl<'a> Lower<'a> {
         }
         let w = |x: Value| self.known_width(x, full, depth - 1);
         let r = match *f.inst(i) {
-            InstData::Load { ty: lty, .. } if lty.is_int() => lty.bits(),
+            InstData::Load { ty: lty, .. } if lty.is_int() && self.c.sext_load[i.index()].is_none() => lty.bits(),
             InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
             InstData::Overflow { .. } if n == 1 => 1,
             InstData::Iconst { ty: cty, imm } => {
@@ -1868,6 +2241,16 @@ impl<'a> Lower<'a> {
                 let from = self.ty(arg).bits();
                 if self.c.alias[v.index()] != NONE { w(arg) } else { w(arg).min(from) }
             }
+            // `Select` lowers to `csel`/`csinc` in `w` form for `<= 32` bits
+            // (avoiding narrow const-pair `csinv`/`csneg` that set upper bits).
+            InstData::Select { args: [a, b_arg], .. }
+                if b >= 32
+                    || self.iconst(a).is_none()
+                    || self.iconst(b_arg).is_none()
+                    || (self.iconst(a).unwrap() <= 1 && self.iconst(b_arg).unwrap() <= 1) =>
+            {
+                w(a).max(w(b_arg))
+            }
             InstData::Binary { op, args: [x, y] } => match op {
                 BinaryOp::Band => w(x).min(w(y)),
                 BinaryOp::Bor | BinaryOp::Bxor => w(x).max(w(y)),
@@ -1875,6 +2258,19 @@ impl<'a> Lower<'a> {
                     let m = w(x).max(w(y)) + 1;
                     if m <= b { m } else { top }
                 }
+                BinaryOp::Ishl => match self.iconst(y) {
+                    Some(k) => {
+                        let k = (k & (b as u64 - 1)) as u32;
+                        if k == 0 {
+                            w(x)
+                        } else {
+                            let reg_bits = if b <= 32 { 32 } else { 64 };
+                            let wx = if b <= 32 { self.known_width(x, false, depth - 1) } else { w(x) };
+                            if wx == 0 { 0 } else { wx.saturating_add(k).min(reg_bits).min(top) }
+                        }
+                    }
+                    _ => top,
+                },
                 BinaryOp::Ushr => match self.iconst(y) {
                     Some(k) if k & (b as u64 - 1) != 0 => {
                         let k = (k & (b as u64 - 1)) as u32;
@@ -2080,7 +2476,7 @@ impl<'a> Lower<'a> {
         for (k, &inst) in insts.iter().enumerate().rev() {
             let is_term = k + 1 == insts.len();
             if !is_term {
-                if self.c.fused[inst.index()] || self.c.hoist_to[inst.index()] != NONE {
+                if self.c.fused[inst.index()] || self.c.hoist_to[inst.index()] != NONE || self.c.sink_cold[inst.index()] {
                     continue;
                 }
                 let d = f.inst(inst);
@@ -2727,17 +3123,33 @@ impl<'a> Lower<'a> {
         if self.iconst(b) != Some(0) || self.ty(a).bits() > 64 {
             return false;
         }
-        let Some(d) = self.fusable(a, icmp) else { return false };
+        let a_res = self.f.resolve(a);
+        let Some(d) = self.f.value_inst(a_res) else { return false };
+        if self.c.inst_block[d.index()] != self.cur_block || self.c.fused[d.index()] {
+            return false;
+        }
+        let single = self.fusable(a, icmp) == Some(d);
         let InstData::Binary { op: BinaryOp::Band, args: band } = *self.f.inst(d) else { return false };
         let (x, m) = if self.iconst(band[1]).is_some() { (band[0], band[1]) } else { (band[1], band[0]) };
         let Some(mask) = self.iconst(m) else { return false };
-        if !mask.is_power_of_two() {
+        if !mask.is_power_of_two() || mask.trailing_zeros() >= self.ty(a).bits() {
             return false;
         }
-        self.fuse(d);
-        self.consume(b);
-        self.consume(m);
-        let (rn, bit) = self.bit_source(x, mask.trailing_zeros(), d);
+        if !single && self.iconst(x).is_some() {
+            return false;
+        }
+        let (rn, bit) = if single {
+            self.fuse(d);
+            self.consume(b);
+            self.consume(m);
+            self.bit_source(x, mask.trailing_zeros(), d)
+        } else {
+            self.consume(b);
+            self.consume(a);
+            let xr = self.f.resolve(x);
+            self.c.uses[xr.index()] += 1;
+            (self.reg(xr), mask.trailing_zeros() as u8)
+        };
         // 0 or 1 in the whole register, as a compare's `cset` leaves it.
         let sz = if bit >= 32 { Size::X } else { Size::W };
         self.emit(MInst::Bfm { signed: false, sz, rd, rn, immr: bit, imms: bit });
@@ -2783,25 +3195,48 @@ impl<'a> Lower<'a> {
                 match cc {
                     IntCC::Eq | IntCC::Ne => {
                         // tbz/tbnz for single-bit masks.
-                        if let Some(d) = self.fusable(a, icmp)
-                            && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
-                        {
-                            let (x, m) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
-                            if let Some(mask) = self.iconst(m)
-                                && mask.is_power_of_two()
-                            {
-                                self.fuse(d);
-                                self.consume(b);
-                                self.consume(m);
-                                let (r, bit) = self.bit_source(x, mask.trailing_zeros(), d);
-                                return CondBrKind::TestBit(r, bit, cc == IntCC::Ne);
-                            }
-                            if let Some(r) = self.var_bit(d, args) {
-                                self.consume(b);
-                                return CondBrKind::TestBit(r, 0, cc == IntCC::Ne);
-                            }
-                            if self.tst_and(cc, a, b, Some(icmp)).is_some() {
-                                return CondBrKind::Cond(int_cond(cc));
+                        if let Some(d) = self.fusable(a, icmp) {
+                            match *self.f.inst(d) {
+                                InstData::Binary { op: BinaryOp::Band, args } => {
+                                    let (x, m) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
+                                    if let Some(mask) = self.iconst(m)
+                                        && mask.is_power_of_two()
+                                    {
+                                        self.fuse(d);
+                                        self.consume(b);
+                                        self.consume(m);
+                                        let (r, bit) = self.bit_source(x, mask.trailing_zeros(), d);
+                                        return CondBrKind::TestBit(r, bit, cc == IntCC::Ne);
+                                    }
+                                    if let Some(r) = self.var_bit(d, args) {
+                                        self.consume(b);
+                                        return CondBrKind::TestBit(r, 0, cc == IntCC::Ne);
+                                    }
+                                    if self.tst_and(cc, a, b, Some(icmp)).is_some() {
+                                        return CondBrKind::Cond(int_cond(cc));
+                                    }
+                                }
+                                // `(x ^ y) ==/!= 0` is `x ==/!= y`: avoids a temp register
+                                // and enables `cmp #imm12` / `fuse_ccmp`. Keep `eor + cbz`
+                                // when one side is a non-imm12 logical immediate (2 insns).
+                                InstData::Binary { op: BinaryOp::Bxor, args: [x, y] } => {
+                                    let cmp_ok = |v: Value| match self.iconst(v) {
+                                        None => true,
+                                        Some(c) => {
+                                            let cv = if bits == 32 { (c as u32 as i32) as i64 } else { c as i64 };
+                                            imm12(cv as u64).is_some()
+                                                || (cv != i64::MIN && imm12(cv.wrapping_neg() as u64).is_some())
+                                                || logical_imm(c, sz.bits()).is_none()
+                                        }
+                                    };
+                                    if cmp_ok(x) && cmp_ok(y) {
+                                        self.fuse(d);
+                                        self.consume(b);
+                                        let c = self.emit_icmp(cc, x, y, Some(d));
+                                        return CondBrKind::Cond(c);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         if let Some(kind) = self.shared_bit_test(cc, a, Some(b)) {
@@ -2812,6 +3247,15 @@ impl<'a> Lower<'a> {
                         return if cc == IntCC::Eq { CondBrKind::Zero(r, sz) } else { CondBrKind::NotZero(r, sz) };
                     }
                     IntCC::Slt | IntCC::Sge => {
+                        if let Some(d) = self.fusable(a, icmp)
+                            && let InstData::Unary { op: UnaryOp::Sext, arg, .. } = *self.f.inst(d)
+                        {
+                            self.fuse(d);
+                            self.consume(b);
+                            let r = self.reg(arg);
+                            let fb = self.ty(arg).bits();
+                            return CondBrKind::TestBit(r, (fb - 1) as u8, cc == IntCC::Slt);
+                        }
                         self.consume(b);
                         let r = self.reg(a);
                         return CondBrKind::TestBit(r, (bits - 1) as u8, cc == IntCC::Slt);
@@ -2849,6 +3293,10 @@ impl<'a> Lower<'a> {
                 let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
                 self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: Size::W, rd: zr(), rn: r, bits: mask });
                 return CondBrKind::Cond(int_cond(cc));
+            } else if matches!(cc, IntCC::Slt | IntCC::Sge) {
+                self.consume(b);
+                let r = self.reg(a);
+                return CondBrKind::TestBit(r, (bits - 1) as u8, cc == IntCC::Slt);
             }
         }
         let c = self.emit_icmp(cc, a, b, Some(icmp));
@@ -2874,11 +3322,26 @@ impl<'a> Lower<'a> {
         if self.c.inst_block[d.index()] != self.cur_block || self.c.fused[d.index()] {
             return None;
         }
-        let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d) else { return None };
+        let (band_d, band_bits, nonzero) = match *self.f.inst(d) {
+            InstData::Binary { op: BinaryOp::Band, .. } => (d, self.ty(a).bits(), cc == IntCC::Ne),
+            InstData::Icmp { cc: icc @ (IntCC::Eq | IntCC::Ne), args } => {
+                let (lhs, rhs) = if self.iconst(args[1]) == Some(0) { (args[0], args[1]) } else { (args[1], args[0]) };
+                if self.iconst(rhs) != Some(0) {
+                    return None;
+                }
+                let lr = self.f.resolve(lhs);
+                let bd = self.f.value_inst(lr)?;
+                if self.c.inst_block[bd.index()] != self.cur_block || self.c.fused[bd.index()] {
+                    return None;
+                }
+                (bd, self.ty(lr).bits(), (cc == IntCC::Ne) == (icc == IntCC::Ne))
+            }
+            _ => return None,
+        };
+        let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(band_d) else { return None };
         let (x, m) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
         let mask = self.iconst(m)?;
-        let bits = self.ty(a).bits();
-        if !mask.is_power_of_two() || mask.trailing_zeros() >= bits || self.iconst(x).is_some() {
+        if !mask.is_power_of_two() || mask.trailing_zeros() >= band_bits || self.iconst(x).is_some() {
             return None;
         }
         if let Some(b) = b {
@@ -2888,7 +3351,7 @@ impl<'a> Lower<'a> {
         let x = self.f.resolve(x);
         self.c.uses[x.index()] += 1;
         let r = self.reg(x);
-        Some(CondBrKind::TestBit(r, mask.trailing_zeros() as u8, cc == IntCC::Ne))
+        Some(CondBrKind::TestBit(r, mask.trailing_zeros() as u8, nonzero))
     }
 
     /// Is `v > limit` (unsigned) exactly a test of v's sign bit?
@@ -2957,6 +3420,18 @@ impl<'a> Lower<'a> {
         {
             return c;
         }
+        // `(x ^ y) ==/!= 0`: `cmp x, y` (saves the `eor`).
+        if !exact
+            && matches!(cc, IntCC::Eq | IntCC::Ne)
+            && self.iconst(b) == Some(0)
+            && let Some(u) = a_user
+            && let Some(d) = self.fusable(a, u)
+            && let InstData::Binary { op: BinaryOp::Bxor, args: [x, y] } = *self.f.inst(d)
+        {
+            self.fuse(d);
+            self.consume(b);
+            return self.emit_icmp_flags(cc, x, y, Some(d), false);
+        }
         let bits = ty.bits();
         if bits >= 32 {
             let sz = size_of(ty);
@@ -2967,8 +3442,8 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz, rd: zr(), rn, imm: 0, lsl12: false });
                 return if cc == IntCC::Ugt { Cond::Lt } else { Cond::Ge };
             }
-            let rn = self.reg(a);
             if let Some(c) = self.iconst(b) {
+                let rn = self.reg(a);
                 let cv = if bits == 32 { (c as u32 as i32) as i64 } else { c as i64 };
                 if let Some((imm, lsl12)) = imm12(cv as u64) {
                     self.consume(b);
@@ -3000,23 +3475,56 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn, bits: mask });
                     return if matches!(cc, IntCC::Ugt | IntCC::Uge) { Cond::Ne } else { Cond::Eq };
                 }
+                let rm = self.reg(b);
+                self.emit(MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm });
+                return int_cond(cc);
             }
-            // Shifted / extended second operand.
+            // Shifted / extended second operand (swap if the first operand is
+            // the shifted one so the shift still folds into `cmp`).
             if let Some(u) = user
                 && let Some((rm, shift, amt)) = self.shifted_operand(b, u, ty)
             {
+                let rn = self.reg(a);
                 self.emit(MInst::AluRRRShift { op: AluOp::Subs, sz, rd: zr(), rn, rm, shift, amt });
                 return int_cond(cc);
             }
+            if !exact
+                && let Some(u) = a_user
+                && let Some((rm, shift, amt)) = self.shifted_operand(a, u, ty)
+            {
+                let rn_b = self.reg(b);
+                self.emit(MInst::AluRRRShift { op: AluOp::Subs, sz, rd: zr(), rn: rn_b, rm, shift, amt });
+                return int_cond(cc.swap());
+            }
+            let rn = self.reg(a);
             let rm = self.reg(b);
             self.emit(MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm });
             return int_cond(cc);
         }
         // Narrow: extend the first operand, use an extended-register or
-        // immediate compare for the second. A signed compare of a byte or
-        // halfword just loaded loads it sign-extended (ldrsb / ldrsh). (The
-        // compare may itself be emitted later, at the branch that uses it:
-        // nothing may write memory from the load to the end of the block.)
+        // immediate compare for the second. If the second operand is already
+        // zero-extended while the first is not (or is a fusable signed narrow
+        // load), swap operands so the `uxtb`/`uxth` folds into `cmp`'s
+        // extended-register form instead of emitting a separate `uxtb`/`uxth`.
+        let fusable_signed_load = |this: &Self, v: Value| -> bool {
+            signed
+                && user.is_some_and(|u| {
+                    this.fusable(v, u).is_some_and(|d| {
+                        matches!(*this.f.inst(d), InstData::Load { ty: Type::I8 | Type::I16, .. })
+                            && this.f.block_insts(Block::new(this.cur_block as usize)).last().is_some_and(|&t| {
+                                this.c.inst_color[t.index()] == this.c.inst_color[d.index()]
+                            })
+                    })
+                })
+        };
+        if !exact
+            && self.iconst(b).is_none()
+            && ((!signed && !self.known_zext(a) && self.known_zext(b))
+                || (signed && !fusable_signed_load(self, a) && fusable_signed_load(self, b)))
+        {
+            std::mem::swap(&mut a, &mut b);
+            cc = cc.swap();
+        }
         let ra = if !exact && self.is_range_check(cc, a, b) {
             self.reg(a)
         } else if signed

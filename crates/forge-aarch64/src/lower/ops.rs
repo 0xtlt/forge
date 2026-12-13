@@ -46,7 +46,8 @@ impl<'a> Lower<'a> {
             InstData::Load { ty, flags, addr, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
-                self.emit_access(MInst::Load { op: load_op(ty), rd, mem }, flags.contains(MemFlags::VOLATILE));
+                let op = self.c.sext_load[inst.index()].unwrap_or_else(|| load_op(ty));
+                self.emit_access(MInst::Load { op, rd, mem }, flags.contains(MemFlags::VOLATILE));
             }
             InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
@@ -318,7 +319,7 @@ impl<'a> Lower<'a> {
         self.emit_access(MInst::Load { op: LoadOp::X64, rd, mem: AMode::RegOff { rn: addr, off: 0 } }, true);
     }
 
-    fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
+    pub(super) fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
         Ok(match sym {
             Symbol::Func(id) => {
                 let l = self.decls.func(id).linkage;
@@ -519,6 +520,40 @@ impl<'a> Lower<'a> {
                     let rm = self.reg(x);
                     return AMode::RegReg { rn, rm, scaled: true };
                 }
+            }
+        }
+        let orig_addr = self.strip_nonnull(addr);
+        if let Some(d) = self.f.value_inst(orig_addr)
+            && self.c.sink_cold[d.index()]
+        {
+            match *self.f.inst(d) {
+                InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args } => {
+                    if let Some((base, pos, mag)) = self.sink_addsub_parts(op, args) {
+                        let delta = if pos { mag as i64 } else { -(mag as i64) };
+                        if let Some(InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(base).copied() {
+                            self.consume(addr);
+                            self.consume(base);
+                            return AMode::Slot { slot: slot.0, off: o as i64 + delta + offset };
+                        }
+                        self.consume(addr);
+                        let rn = self.reg(base);
+                        return AMode::RegOff { rn, off: delta.wrapping_add(offset) };
+                    }
+                }
+                InstData::SymbolAddr { sym: Symbol::Data(data), offset: o } if self.platform == Platform::Darwin => {
+                    let decl = self.decls.data(data);
+                    let off = i64::from(o) + offset;
+                    if !self.through_got(decl.linkage)
+                        && decl.kind != DataKind::ThreadLocal
+                        && decl.align >= size
+                        && off % i64::from(size) == 0
+                        && (-(1 << 23)..1 << 23).contains(&off)
+                    {
+                        self.consume(addr);
+                        return AMode::Symbol { data, off };
+                    }
+                }
+                _ => {}
             }
         }
         if let Some(d) = self.f.value_inst(addr) {
@@ -1328,6 +1363,9 @@ impl<'a> Lower<'a> {
         if is_add && self.iconst(a).is_some() && self.iconst(b).is_none() {
             std::mem::swap(&mut a, &mut b);
         }
+        if is_add && self.lower_cond_bit_or_one(inst, rd, a, b, ty) {
+            return;
+        }
         // Immediate forms.
         if let Some(c) = self.iconst(b) {
             if c == 0 && (bits != 32 || self.known_zext(a)) {
@@ -1515,6 +1553,79 @@ impl<'a> Lower<'a> {
                         return;
                     }
                 }
+                // Strength-reduce `base ± (x * c)` for small structured constants
+                // (`2^m`, `(2^k + 1) * 2^m`, `(2^k - 1) * 2^m`) into 1-2 single-cycle
+                // shifted `add`/`sub` instructions instead of `mov #c; madd/msub`.
+                if bits == sz.bits() {
+                    let full_mask = if sz == Size::X { u64::MAX } else { u32::MAX as u64 };
+                    let size = sz.bits();
+                    for (vx, vy) in [(args[0], args[1]), (args[1], args[0])] {
+                        let Some(raw_c) = self.iconst(vy) else { continue };
+                        if self.fusable(vx, d).is_some_and(|nd| matches!(*self.f.inst(nd), InstData::Unary { op: UnaryOp::Ineg, .. })) {
+                            continue;
+                        }
+                        let c = raw_c & full_mask;
+                        if c <= 2 {
+                            continue;
+                        }
+                        let single_const = !self.is_hoisted(vy) && self.c.uses[self.f.resolve(vy).index()] == 1;
+                        type AddSubMulPlan = (Option<(AluOp, u8)>, AluOp, u8);
+                        let try_mag = |mag: u64, flip_sign: bool| -> Option<AddSubMulPlan> {
+                            if mag <= 2 {
+                                return None;
+                            }
+                            let sh = mag.trailing_zeros();
+                            if sh >= size {
+                                return None;
+                            }
+                            let odd = mag >> sh;
+                            let eff_add = is_add != flip_sign;
+                            if odd == 1 {
+                                let op2 = if eff_add { AluOp::Add } else { AluOp::Sub };
+                                return Some((None, op2, sh as u8));
+                            }
+                            if !single_const {
+                                return None;
+                            }
+                            if (odd - 1).is_power_of_two() {
+                                let k = (odd - 1).trailing_zeros();
+                                if k > 0 && k < size {
+                                    let op2 = if eff_add { AluOp::Add } else { AluOp::Sub };
+                                    return Some((Some((AluOp::Add, k as u8)), op2, sh as u8));
+                                }
+                            }
+                            if odd >= 3 && odd.wrapping_add(1).is_power_of_two() {
+                                let k = odd.wrapping_add(1).trailing_zeros();
+                                if k > 0 && k < size {
+                                    // `t = x - (x << k) = -x * (2^k - 1)`, then `base ∓ (t << sh)`.
+                                    let op2 = if eff_add { AluOp::Sub } else { AluOp::Add };
+                                    return Some((Some((AluOp::Sub, k as u8)), op2, sh as u8));
+                                }
+                            }
+                            None
+                        };
+                        let plan = try_mag(c, false).or_else(|| try_mag(c.wrapping_neg() & full_mask, true));
+                        if let Some((step1, op2, sh)) = plan {
+                            self.consume(vy);
+                            let rx = self.reg(vx);
+                            let rb = self.reg(other);
+                            let rhs = match step1 {
+                                None => rx,
+                                Some((op1, k)) => {
+                                    let t = self.new_int();
+                                    self.emit(MInst::AluRRRShift { op: op1, sz, rd: t, rn: rx, rm: rx, shift: ShiftOp::Lsl, amt: k });
+                                    t
+                                }
+                            };
+                            if sh == 0 {
+                                self.emit(MInst::AluRRR { op: op2, sz, rd, rn: rb, rm: rhs });
+                            } else {
+                                self.emit(MInst::AluRRRShift { op: op2, sz, rd, rn: rb, rm: rhs, shift: ShiftOp::Lsl, amt: sh });
+                            }
+                            return;
+                        }
+                    }
+                }
                 // `base + (-i) * size` (what `ptr.sub(i)` is for an
                 // element that is not a power of two: a hash table's
                 // bucket) subtracts the product: no negation to make.
@@ -1644,7 +1755,7 @@ impl<'a> Lower<'a> {
         match *self.f.inst(i) {
             InstData::Icmp { .. } | InstData::Fcmp { .. } => Some(1),
             InstData::Overflow { .. } if result == 1 => Some(1),
-            InstData::Load { ty, .. } if ty.is_int() => Some(ty.mask()),
+            InstData::Load { ty, .. } if ty.is_int() && self.c.sext_load[i.index()].is_none() => Some(ty.mask()),
             InstData::Iconst { .. } => self.iconst(v),
             InstData::Unary { op: UnaryOp::Uext, arg, .. } => {
                 let mask = self.ty(arg).mask();
@@ -1679,6 +1790,66 @@ impl<'a> Lower<'a> {
             let rn = self.reg(x);
             let rm = self.reg(y);
             self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz, rd, rn, rm, ra: rn });
+            return true;
+        }
+        false
+    }
+
+    /// `((uext(icmp/fcmp) << k) | 1)` or `((uext(icmp/fcmp) << k) + 1)`:
+    /// `mov t, #((1 << k) | 1); csinc rd, t, zr, cond` (2 insns, 1 cycle from
+    /// flags instead of `cset; lsl; orr/add`).
+    fn lower_cond_bit_or_one(&mut self, inst: Inst, rd: Reg, a: Value, b: Value, ty: Type) -> bool {
+        let bits = ty.bits();
+        if bits < 32 {
+            return false;
+        }
+        let sz = size_of(ty);
+        for (one_v, shift_v) in [(a, b), (b, a)] {
+            if self.iconst(one_v) != Some(1) {
+                continue;
+            }
+            let Some(ds) = self.fusable(shift_v, inst) else { continue };
+            let InstData::Binary { op: BinaryOp::Ishl, args: [x, k_v] } = *self.f.inst(ds) else { continue };
+            let Some(k) = self.iconst(k_v) else { continue };
+            let k = (k & (bits as u64 - 1)) as u32;
+            if k == 0 {
+                continue;
+            }
+            let val_true = (1u64 << k) | 1;
+            if const_cost(val_true, sz) > 1 {
+                continue;
+            }
+            let (du_opt, cmp_inst) = if let Some(d1) = self.fusable(x, ds) {
+                match *self.f.inst(d1) {
+                    InstData::Icmp { .. } | InstData::Fcmp { .. } => (None, d1),
+                    InstData::Unary { op: UnaryOp::Uext, arg, .. } => {
+                        let Some(d2) = self.fusable(arg, d1) else { continue };
+                        if matches!(*self.f.inst(d2), InstData::Icmp { .. } | InstData::Fcmp { .. }) {
+                            (Some(d1), d2)
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            let cmp_data = *self.f.inst(cmp_inst);
+            self.consume(one_v);
+            self.fuse(ds);
+            self.consume(k_v);
+            if let Some(du) = du_opt {
+                self.fuse(du);
+            }
+            self.fuse(cmp_inst);
+            let t = self.load_const(sz, val_true);
+            let cond = match cmp_data {
+                InstData::Icmp { cc, args } => self.emit_icmp(cc, args[0], args[1], Some(cmp_inst)),
+                InstData::Fcmp { cc, args } => self.emit_fcmp(cc, args[0], args[1]),
+                _ => unreachable!(),
+            };
+            self.emit(MInst::CSel { op: CselOp::Csinc, sz, cond, rd, rn: t, rm: zr() });
             return true;
         }
         false
@@ -1948,6 +2119,9 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+        if op == BinaryOp::Bor && self.lower_cond_bit_or_one(inst, rd, a, b, ty) {
+            return;
         }
         if op == BinaryOp::Bxor {
             for (x, y) in [(a, b), (b, a)] {
