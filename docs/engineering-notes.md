@@ -509,7 +509,9 @@ rather than unrelated sibling targets. Optimized non-test, non-standalone
 final artifacts (such as a `--release` `src/main.rs` binary or `cdylib`, which
 compile alone at the end of a build or during an edit-rebuild loop and often
 expand proc-macros into thousands of lines), as well as non-test,
-non-standalone primary packages and final artifacts with at least 150 kB of
+non-standalone primary packages (counting 4 kB per `#[derive(...)]`
+attribute toward the 150 kB threshold so derive-heavy workspace crates keep
+parallel frontend threads) and final artifacts with at least 150 kB of
 source, keep the build's frontend threads. The parallel frontend
 costs CPU on every unit it is
 on (about 10% with no second thread to run, half as much again with them)

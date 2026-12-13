@@ -16510,10 +16510,42 @@ block0(pc: i64, acc: i64, k: i64):
   return r
 }
 "#;
-    let m = passes_at(src, &["bump"], OptLevel::O3);
-    let t = text(&m, "op_add");
-    assert!(t.contains("-8"), "load at pc+8 should be rebased to next_pc-8:
-{t}");
-    assert!(!t.contains("pc+8"), "old pc+8 load must be rewritten:
-{t}");
+    let run_bump = |src: &str, x86_64: bool| {
+        let mut m = parse(src);
+        m.decls.x86_64 = x86_64;
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: OptLevel::O3, attrs: None };
+        for b in m.bodies.iter_mut().flatten() {
+            bump::run(b, &cx);
+            forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("{e}\n{b}"));
+        }
+        text(&m, "op_add")
+    };
+    // On x86-64, hoisting `next_pc` above `pc+8` lets `add rdi, 16` update in
+    // place and rebase the load to `[rdi - 8]`.
+    let t_x86 = run_bump(src, true);
+    assert!(t_x86.contains("-8"), "x86-64: load at pc+8 should be rebased to next_pc-8:\n{t_x86}");
+    assert!(!t_x86.contains("+8"), "x86-64: old pc+8 load must be rewritten:\n{t_x86}");
+
+    // On AArch64 (`x86_64 == false`), keep `next_pc` after `pc+8` and do not
+    // rebase `pc+16` onto `next_pc`, so the backend pairs `[x0, #8]`/`[x0, #16]`
+    // into `ldp` or folds pre-indexed `ldr [x0, #16]!` without serializing the
+    // loads behind `add`.
+    let src_arm = r#"
+func @op_add(i64, i64, i64) -> i64 export {
+  sig0 = (i64, i64, i64) -> i64
+block0(pc: i64, acc: i64, k: i64):
+  imm = load.i64 notrap pc+8
+  step = iconst.i64 16
+  next_pc = iadd pc, step
+  target = load.i64 notrap pc+16
+  nacc = iadd acc, imm
+  r = call_indirect sig0, target(next_pc, nacc, k)
+  return r
+}
+"#;
+    let t_arm = run_bump(src_arm, false);
+    assert!(t_arm.contains("+8"), "aarch64: load at pc+8 should stay unrebased:\n{t_arm}");
+    assert!(t_arm.contains("+16"), "aarch64: load at pc+16 should stay unrebased for ldp pairing:\n{t_arm}");
+    assert!(!t_arm.contains("-8"), "aarch64: entry-block bump must not hoist above pc+8:\n{t_arm}");
 }

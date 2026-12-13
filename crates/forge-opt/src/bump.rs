@@ -76,8 +76,12 @@ fn has_tail_call(f: &Function) -> bool {
     })
 }
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    if !crate::util::may_have_loops(f) && !has_tail_call(f) {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    // Entry-block tail-call pointer bumping targets x86-64 (two-address ISA
+    // without `ldp` or pre-indexed loads). On AArch64, rebasing `load p+c`
+    // through `n = iadd(p, c)` breaks `[p, #8]`/`[p, #16]` `ldp` pairing and
+    // serializes loads behind `add` with negative offsets.
+    if !crate::util::may_have_loops(f) && !(cx.decls.x86_64 && has_tail_call(f)) {
         return false;
     }
     // A round ends at the first candidate that splits an edge: the
@@ -85,7 +89,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let mut seen: Vec<Value> = Vec::new();
     let mut changed = false;
     loop {
-        let (c, again) = round(f, &mut seen);
+        let (c, again) = round(f, cx, &mut seen);
         changed |= c;
         if !again {
             return changed;
@@ -107,7 +111,7 @@ fn family_edges(f: &Function, t: Inst, family: &[Value]) -> SmallVec<[usize; 2]>
     out
 }
 
-fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
+fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) {
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     // The increments passed back to a loop header for the param they are
@@ -140,11 +144,16 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
             });
         }
     }
-    // Also collect sibling tail-call increments: an entry parameter `p` passed
-    // as `p + c` in the same argument position of a tail call (`call`/`call_indirect`
-    // immediately followed by `return`). Rewriting dominated loads/stores after
-    // `n = p + c` lets `p` die at the increment and update in place.
-    if let Some(entry) = f.entry_block() {
+    // Also collect sibling tail-call increments on x86-64: an entry parameter
+    // `p` passed as `p + c` in the same argument position of a tail call
+    // (`call`/`call_indirect` immediately followed by `return`). Rewriting
+    // dominated loads/stores after `n = p + c` lets `p` die at the increment
+    // and update in place. Kept x86-64-only because on AArch64 rewriting
+    // `load p+c` to `load n` breaks `[p, #k]`/`[p, #k+8]` `ldp` pairing and
+    // hoisting `n` above earlier loads serializes them behind `add`.
+    if cx.decls.x86_64
+        && let Some(entry) = f.entry_block()
+    {
         let entry_params = f.block_params(entry);
         if !entry_params.is_empty() {
         for &b in &dt.rpo {
@@ -232,7 +241,13 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
         // pointer bump `pc.add(1)` after loading an operand from `pc`), hoisting
         // `n` above earlier rebasable load/store uses in the same block lets all
         // of them use `n - c` and kills the old pointer completely.
-        if f.entry_block() == Some(b)
+        //
+        // Restrict this hoisting to x86-64 (two-address ISA without pre-indexed
+        // loads or `ldp`): on AArch64, hoisting `add x0, x0, #c` above earlier
+        // loads serializes them behind the add with negative offsets (`ldur` /
+        // `ldp [x0, #-c]`) and breaks pre-indexed `ldr [x0, #c]!` folding.
+        if cx.decls.x86_64
+            && f.entry_block() == Some(b)
             && matches!(f.values[param.index()].def, ValueDef::Param(pb, _) if pb == b)
             && let InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b_arg] } = *f.inst(ni)
         {

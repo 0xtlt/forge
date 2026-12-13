@@ -7041,11 +7041,14 @@ fn is_standalone_sibling_target(root: &Path) -> bool {
 /// units get one thread:
 ///
 /// * build scripts, a few hundred lines that are mostly linked;
-/// * crates with less than `small_crate_limit` of source (150 kB), unless the
-///   unit is an optimized non-test, non-standalone final artifact (such as a
-///   `--release` `src/main.rs` binary or `cdylib`, which runs alone at the end
-///   of a build or during an incremental rebuild and may expand proc-macros
-///   like `serde_derive` into thousands of lines of code);
+/// * crates with less than `small_crate_limit` of source (150 kB; for
+///   non-test, non-standalone, non-proc-macro primary packages, each
+///   `#[derive(...)]` attribute adds [`DERIVE_ATTR_EXPANSION_BYTES`] to account
+///   for macro expansion), unless the unit is an optimized non-test,
+///   non-standalone final artifact (such as a `--release` `src/main.rs` binary
+///   or `cdylib`, which runs alone at the end of a build or during an
+///   incremental rebuild and may expand proc-macros like `serde_derive` into
+///   thousands of lines of code);
 /// * under [`AdaptiveThreads::FinalOnly`] (1-4 core hosts with 40+ packages in
 ///   `Cargo.lock`), transitive dependencies, proc-macros, tests, and
 ///   standalone targets also get one thread, while non-test, non-standalone
@@ -7085,29 +7088,70 @@ fn one_frontend_thread(
             if !primary_or_final {
                 return true;
             }
-            root_path.parent().is_some_and(|dir| !dir.as_os_str().is_empty() && small_source(dir, limit))
+            root_path
+                .parent()
+                .is_some_and(|dir| !dir.as_os_str().is_empty() && small_source_inner(dir, limit, is_primary_package))
         }
         AdaptiveThreads::MinBytes(limit) => {
             if standalone {
                 return small_standalone_target(root_path, limit);
             }
+            let count_derives = is_primary_package && !inv.is_test && !inv.is_proc_macro();
             // `lib.rs` at the top of a package would count the whole package.
-            root_path.parent().is_some_and(|dir| !dir.as_os_str().is_empty() && small_source(dir, limit))
+            root_path
+                .parent()
+                .is_some_and(|dir| !dir.as_os_str().is_empty() && small_source_inner(dir, limit, count_derives))
         }
     }
 }
 
-/// Recursive `.rs` byte counter shared by [`small_source`] and
-/// [`small_standalone_target`].
-fn walk_small_source(dir: &Path, left: &mut u64, entries: &mut u32) -> Option<()> {
+/// Estimated expanded-source bytes per `#[derive(...)]` attribute in a primary
+/// package whose raw `.rs` source is below `limit`. Proc-macro derives such as
+/// `Serialize`/`Deserialize` expand into hundreds of lines of generated Rust
+/// per item, so a 40-50 kB workspace crate with dozens of derives produces
+/// megabytes of compiled IR and benefits from parallel frontend threads.
+const DERIVE_ATTR_EXPANSION_BYTES: u64 = 4_096;
+
+/// Counts `#[derive(...)]` and `#[cfg_attr(..., derive(...))]` attributes in
+/// a Rust source file.
+fn count_derive_attrs(bytes: &[u8]) -> u64 {
+    let mut count = 0u64;
+    for pos in memchr::memchr_iter(b'#', bytes) {
+        let rest = &bytes[pos + 1..];
+        let rest = rest.strip_prefix(b"!").unwrap_or(rest);
+        if let Some(after_bracket) = rest.strip_prefix(b"[") {
+            let trimmed = after_bracket
+                .iter()
+                .position(|&b| !b.is_ascii_whitespace())
+                .map_or(&[][..], |i| &after_bracket[i..]);
+            if trimmed.starts_with(b"derive(")
+                || trimmed.starts_with(b"derive ")
+                || (trimmed.starts_with(b"cfg_attr(") && trimmed.windows(7).take(64).any(|w| w == b"derive("))
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Recursive `.rs` byte counter shared by [`small_source_inner`] and
+/// [`small_standalone_target`]. When `files` is `Some`, records each `.rs`
+/// file path so the caller can estimate macro expansion weight if raw bytes
+/// stay below `limit`.
+fn walk_small_source(dir: &Path, left: &mut u64, entries: &mut u32, mut files: Option<&mut Vec<PathBuf>>) -> Option<()> {
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
         *entries = entries.checked_sub(1)?;
         let kind = entry.file_type().ok()?;
+        let path = entry.path();
         if kind.is_dir() {
-            walk_small_source(&entry.path(), left, entries)?;
-        } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+            walk_small_source(&path, left, entries, files.as_deref_mut())?;
+        } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
             *left = left.checked_sub(entry.metadata().ok()?.len()).filter(|&left| left > 0)?;
+            if let Some(list) = files.as_deref_mut() {
+                list.push(path);
+            }
         }
     }
     Some(())
@@ -7129,14 +7173,14 @@ fn small_standalone_target(root: &Path, limit: u64) -> bool {
     let mut entries = 2_000u32;
     if let Some(stem) = root.file_stem() {
         let subdir = parent.join(stem);
-        if subdir.is_dir() && walk_small_source(&subdir, &mut left, &mut entries).is_none() {
+        if subdir.is_dir() && walk_small_source(&subdir, &mut left, &mut entries, None).is_none() {
             return false;
         }
     }
     let is_common_stem = root.file_stem().and_then(|s| s.to_str()) == Some("common");
     if !is_common_stem {
         let common_dir = parent.join("common");
-        if common_dir.is_dir() && walk_small_source(&common_dir, &mut left, &mut entries).is_none() {
+        if common_dir.is_dir() && walk_small_source(&common_dir, &mut left, &mut entries, None).is_none() {
             return false;
         }
         let common_file = parent.join("common.rs");
@@ -7150,13 +7194,31 @@ fn small_standalone_target(root: &Path, limit: u64) -> bool {
     true
 }
 
-/// Do the `.rs` files in `dir` and under it hold fewer than `limit` bytes?
+/// Do the `.rs` files in `dir` and under it hold fewer than `limit` bytes (plus
+/// estimated derive expansion weight when `count_derives` is true)?
 /// No if it cannot tell: a directory it cannot read, or more entries than a
 /// crate's sources have (a target directory, say), so that a large crate is
 /// never taken for a small one.
-fn small_source(dir: &Path, limit: u64) -> bool {
+fn small_source_inner(dir: &Path, limit: u64, count_derives: bool) -> bool {
     let (mut left, mut entries) = (limit, 2_000);
-    walk_small_source(dir, &mut left, &mut entries).is_some()
+    if !count_derives {
+        return walk_small_source(dir, &mut left, &mut entries, None).is_some();
+    }
+    let mut files = Vec::new();
+    if walk_small_source(dir, &mut left, &mut entries, Some(&mut files)).is_none() {
+        return false;
+    }
+    for path in files {
+        let Ok(bytes) = fs::read(&path) else {
+            return false;
+        };
+        let extra = count_derive_attrs(&bytes).saturating_mul(DERIVE_ATTR_EXPANSION_BYTES);
+        match left.checked_sub(extra).filter(|&rem| rem > 0) {
+            Some(rem) => left = rem,
+            None => return false,
+        }
+    }
+    true
 }
 
 /// The `-Zthreads` to add for the front-end's `threads`, given the unit's own
@@ -7788,6 +7850,34 @@ mod tests {
         for level in ["2", "3", "s", "z"] {
             assert!(!bin_unit(&app_main, &["-C", &format!("opt-level={level}")]), "opt-level={level}");
         }
+        // A derive-heavy primary package whose raw `.rs` bytes are under 150 kB
+        // (e.g. ~45 kB with 32 `#[derive(Serialize, Deserialize)]` items) keeps
+        // parallel frontend threads under both MinBytes and FinalOnly, while a
+        // non-primary dependency or test with the same source still gets one thread.
+        let derive_dir = dir.join("derive_heavy").join("src");
+        fs::create_dir_all(&derive_dir).unwrap();
+        let mut derive_src = String::new();
+        for i in 0..32 {
+            derive_src.push_str(&format!("#[derive(Serialize, Deserialize, Debug, Clone)]\npub struct S{i} {{ pub x: u64, pub y: String }}\n"));
+        }
+        while derive_src.len() < 40_000 {
+            derive_src.push_str("// padding line to match a medium workspace crate\n");
+        }
+        let derive_root = derive_dir.join("lib.rs");
+        fs::write(&derive_root, &derive_src).unwrap();
+        let derive_root_s = derive_root.to_string_lossy().into_owned();
+        let derive_inv = Invocation::parse([
+            "--crate-name", "derive_heavy", &derive_root_s, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_deps,
+        ]).expect("a compilation");
+        assert!(!one_frontend_thread(&derive_inv, false, true, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE)));
+        assert!(!one_frontend_thread(&derive_inv, false, true, AdaptiveThreads::FinalOnly(SMALL_CRATE_SOURCE)));
+        assert!(one_frontend_thread(&derive_inv, false, false, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE)));
+        assert!(one_frontend_thread(&derive_inv, false, false, AdaptiveThreads::FinalOnly(SMALL_CRATE_SOURCE)));
+        let derive_test_inv = Invocation::parse([
+            "--crate-name", "derive_heavy", &derive_root_s, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--test", "--out-dir", &out_deps,
+        ]).expect("a compilation");
+        assert!(one_frontend_thread(&derive_test_inv, false, true, AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE)));
+        assert!(one_frontend_thread(&derive_test_inv, false, true, AdaptiveThreads::FinalOnly(SMALL_CRATE_SOURCE)));
         assert_eq!(parse_adaptive_threads(None), None);
         assert_eq!(parse_adaptive_threads(Some("0")), None);
         assert_eq!(parse_adaptive_threads(Some("1")), Some(AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE)));
