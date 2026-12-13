@@ -15,7 +15,43 @@ fn size_of(shape: VecShape) -> u8 {
 type LaneOp<'a, 'op> = dyn FnMut(&mut Lower<'a>, Reg, Reg, Option<Reg>) -> R<()> + 'op;
 
 impl<'a> Lower<'a> {
+    /// Building a vector from a scalar and otherwise zero lanes takes
+    /// just VMOVD/Q: a VEX write also clears the upper YMM and ZMM bits.
+    fn scalar_low_lane(&self, mut v: Value, mut user: Inst) -> Option<(Sz, Value)> {
+        loop {
+            let d = self.fusable(v, user)?;
+            match *self.f.inst(d) {
+                InstData::VConcat { args: [lo, hi] } if self.zero_vector(hi).is_some() => v = lo,
+                InstData::InsertLane { shape: VecShape::I64x2, lane: 1, args: [lo, hi] } if self.iconst(hi) == Some(0) => v = lo,
+                InstData::InsertLane { shape: shape @ (VecShape::I64x2 | VecShape::I32x4), lane: 0, args: [base, x] }
+                    if self.zero_vector(base).is_some() => {
+                    if let Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) = self.f.value_inst_data(self.f.resolve(x))
+                        && self.ty(arg) == Type::I32
+                    {
+                        return Some((Sz::L, self.f.resolve(arg)));
+                    }
+                    return Some((Sz::from_bits(shape.lane_bits()), self.f.resolve(x)));
+                }
+                _ => return None,
+            }
+            user = d;
+        }
+    }
+
     pub(super) fn lower_vector(&mut self, inst: Inst) -> R<()> {
+        if self.c.avx
+            && let InstData::VConcat { args: [lo, hi] } = *self.f.inst(inst)
+            && self.zero_vector(hi).is_some()
+            && let Some((sz, scalar)) = self.scalar_low_lane(lo, inst)
+        {
+            self.c.uses[scalar.index()] += 1;
+            self.consume(lo);
+            self.consume(hi);
+            let rn = self.reg(scalar);
+            let rd = self.vreg(self.f.first_result(inst));
+            self.emit(MInst::GprToXmm { sz, rd, rn });
+            return Ok(());
+        }
         if self.is_v512_inst(inst) {
             return self.lower_vector512(inst);
         }
@@ -1993,6 +2029,52 @@ mod tests {
             "decl @__forge_x86_vpmovsxdq_256(v128) -> v256 import\ndecl @__forge_x86_vpmovzxdq_256(v128) -> v256 import\n\
              func @f(v256, v256) -> v256 export target_features \"avx2\" {{\nblock0(a: v256, b: v256):\n{body}\n  return r\n}}\n"
         ))
+    }
+
+    #[test]
+    fn loop_increment_follows_last_scaled_vector_read() {
+        let insts = lower(r#"
+func @sum(i64, i64) -> v128 export {
+block0(p: i64, n: i64):
+  zero = iconst.i64 0
+  z = vconst 0, 0
+  jump block1(zero, z)
+block1(i: i64, acc: v128):
+  step = iconst.i64 2
+  next = iadd i, step
+  scale = iconst.i64 3
+  offset = ishl i, scale
+  address = iadd p, offset
+  x = load.v128 address
+  sum = viadd.i32x4 x, acc
+  again = icmp ult next, n
+  brif again, block1(next, sum), block2
+block2:
+  return sum
+}
+"#);
+        let load = insts.iter().position(|mi| matches!(mi, MInst::Load { mem: AMode::Index { shift: 3, .. }, .. })).unwrap();
+        let inc = insts.iter().position(|mi| matches!(mi, MInst::AluImm { op: AluOp::Add, imm: 2, .. })).unwrap();
+        assert!(load < inc, "{insts:#?}");
+    }
+
+    #[test]
+    fn delayed_pointer_updates_respect_dependencies_and_locations() {
+        let [p, q, d] = [0, 1, 2].map(|i| Reg::vreg(VReg(i)));
+        let add = MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: q, rn: p, imm: 64 };
+        let read = |base| MInst::Load { op: LoadOp::V512, rd: d, mem: AMode::Base { base, disp: 0 } };
+        let jump = MInst::Jump { target: 0 };
+        let mut insts = [add, read(p), jump];
+        let mut locs = [1, 2, 3];
+        sink_vector_updates(&mut insts, &mut locs);
+        assert!(matches!(insts[1], MInst::AluImm { .. }));
+        assert_eq!(locs, [2, 1, 3]);
+
+        for barrier in [read(q), MInst::CmpImm { sz: Sz::Q, rn: p, imm: 0 }] {
+            let mut insts = [add, barrier, read(p), jump];
+            sink_vector_updates(&mut insts, &mut []);
+            assert!(matches!(insts[0], MInst::AluImm { .. }));
+        }
     }
 
     fn count(insts: &[MInst], op: SseOp) -> usize {
