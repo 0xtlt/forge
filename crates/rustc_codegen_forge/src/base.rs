@@ -1148,8 +1148,11 @@ fn mir_returns_through_cold_def<'tcx>(
     if let Some(&cached) = cache.get(&def_id) {
         return cached;
     }
+    if depth > 3 {
+        return false;
+    }
     cache.insert(def_id, false);
-    if depth > 3 || tcx.is_foreign_item(def_id) || !tcx.is_mir_available(def_id) {
+    if tcx.is_foreign_item(def_id) || !tcx.is_mir_available(def_id) {
         return false;
     }
     let mir = tcx.optimized_mir(def_id);

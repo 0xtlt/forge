@@ -2583,25 +2583,35 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             let find_add = |c: &Cx, p: Value, q: Value| -> Option<Value> {
                 let (pr, qr) = (c.f.resolve(p), c.f.resolve(q));
                 c.out.iter().rev().take(24).find_map(|&ii| {
-                    matches!(
+                    let matched = matches!(
                         *c.f.inst(ii),
                         InstData::Binary { op: BinaryOp::Iadd, args: [u, v] }
                             if (c.f.resolve(u) == pr && c.f.resolve(v) == qr)
                                 || (c.f.resolve(u) == qr && c.f.resolve(v) == pr)
-                    )
-                    .then(|| c.f.first_result(ii))
+                    );
+                    if !matched {
+                        return None;
+                    }
+                    let res = c.f.first_result(ii);
+                    (c.uses.get(res.index()).copied().unwrap_or(0) >= 1).then_some(res)
                 })
             };
-            // Single-level: `x + select(c, 0, y)` -> `select(c, x, x + y)` (and symmetric).
-            // Same op count, shortens `cmp -> cmov -> add` to `cmp -> cmov`, drops the
-            // zero register, and lets GVN/CSE reuse a dominating `x + y` (e.g. `mid =
-            // base + half` before a bounds check in binary search).
-            if c.ic(sa) == Some(0) && !matches!(c.def(sb), Some(InstData::Select { .. })) {
-                let sum = find_add(c, x, sb).unwrap_or_else(|| c.bin(Iadd, x, sb));
+            // Single-level: `x + select(c, 0, y)` -> `select(c, x, sum)` only when
+            // a live `sum = x + y` already exists in the block (`binary_search_by`:
+            // `mid = base + half; base = base + select(c, 0, half)` -> `select(c, base, mid)`).
+            // Reusing a live `sum` guarantees `uses[sum] >= 2`, which keeps this
+            // rule disjoint from conditional-accumulation (`select(c, x + y, x)`
+            // -> `x + select(c, y, 0)` when `x + y` is single-use).
+            if c.ic(sa) == Some(0)
+                && !matches!(c.def(sb), Some(InstData::Select { .. }))
+                && let Some(sum) = find_add(c, x, sb)
+            {
                 return Act::Rewrite(InstData::Select { cond: sc1, args: [x, sum] });
             }
-            if c.ic(sb) == Some(0) && !matches!(c.def(sa), Some(InstData::Select { .. })) {
-                let sum = find_add(c, x, sa).unwrap_or_else(|| c.bin(Iadd, x, sa));
+            if c.ic(sb) == Some(0)
+                && !matches!(c.def(sa), Some(InstData::Select { .. }))
+                && let Some(sum) = find_add(c, x, sa)
+            {
                 return Act::Rewrite(InstData::Select { cond: sc1, args: [sum, x] });
             }
             // Two-level: `x + select(c1, y, select(c2, 0, y))` -> `select(c1, x + y, select(c2, x, x + y))`.
@@ -4379,13 +4389,15 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
             }
             _ => None,
         };
-        if let Some(x) = other(c, ra, rb)
+        if c.single_use(ra)
+            && let Some(x) = other(c, ra, rb)
             && let Some(z) = c.konst(ty, 0)
         {
             let s2 = c.ins(InstData::Select { cond, args: [x, z] }, ty);
             return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [rb, s2] });
         }
-        if let Some(x) = other(c, rb, ra)
+        if c.single_use(rb)
+            && let Some(x) = other(c, rb, ra)
             && let Some(z) = c.konst(ty, 0)
         {
             let s2 = c.ins(InstData::Select { cond, args: [z, x] }, ty);
@@ -6700,5 +6712,68 @@ block3:
         assert!(ir_live.contains("bor "), "live high bits must keep bor:\n{ir_live}");
         let args = [Val::i32((u32::MAX - 1) as i32), Val::i32(0x1234_5600)];
         check_refines(&run_outcome(&live_ir, id_live, &args, 1000), &run_outcome(&opt_live, id_live, &args, 1000)).unwrap();
+    }
+
+    #[test]
+    fn select_conditional_add_and_distribute_reach_fixpoint() {
+        let cases = [
+            // Single-use conditional accumulation: settles in at most 1 round.
+            r#"
+func @cond_acc(i8, i64, i64) -> i64 export {
+block0(c: i8, x: i64, y: i64):
+  s = iadd x, y
+  r = select c, x, s
+  return r
+}
+"#,
+            // Single-level x + select(c, 0, y) without existing x + y: settles immediately.
+            r#"
+func @add_sel_zero(i8, i64, i64) -> i64 export {
+block0(c: i8, x: i64, y: i64):
+  z = iconst.i64 0
+  s = select c, z, y
+  r = iadd x, s
+  return r
+}
+"#,
+            // Shared midpoint reuse: settles without flipping back to conditional accumulation.
+            r#"
+func @shared_mid(i8, i64, i64) -> i64, i64 export {
+block0(c: i8, base: i64, half: i64):
+  mid = iadd base, half
+  z = iconst.i64 0
+  s = select c, z, half
+  next = iadd base, s
+  return mid, next
+}
+"#,
+            // Two-level select distribution: sum has 2 uses so settles in 1 round.
+            r#"
+func @two_level(i8, i8, i64, i64) -> i64 export {
+block0(c1: i8, c2: i8, base: i64, half: i64):
+  z = iconst.i64 0
+  s1 = select c2, z, half
+  s2 = select c1, half, s1
+  r = iadd base, s2
+  return r
+}
+"#,
+        ];
+        for src in cases {
+            let mut m = parse_module(src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.defined_funcs().next().unwrap().0;
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let mut results = [false; 6];
+            for slot in &mut results {
+                *slot = crate::run_pass("instcombine", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            }
+            verify_module(&m).unwrap();
+            assert!(
+                results[2..].iter().all(|&ch| !ch),
+                "instcombine failed to settle on:\n{src}\nresults={results:?}\nfinal:\n{}",
+                m.body(id).unwrap()
+            );
+        }
     }
 }

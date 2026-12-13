@@ -1823,7 +1823,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         } else {
             Specializes::default()
         };
-        let cold_return = if level >= OptLevel::O2 {
+        let cold_return = if (!decls.ptr_32 && level >= OptLevel::O2) || (decls.ptr_32 && level >= OptLevel::O3) {
             let is_cold_callee = |g: FuncId| {
                 let gd = decls.func(g);
                 gd.cold || gd.noreturn || done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.cold_return)
@@ -2018,7 +2018,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let mut deferred_wide = BitSet::new(nf);
     for (i, d) in done.into_iter().enumerate() {
         if let Some(d) = d.into_inner() {
-            if d.cold_return {
+            if !m.decls.ptr_32 && d.cold_return {
                 m.decls.funcs[i].cold = true;
             }
             m.bodies[i] = Some(d.body);

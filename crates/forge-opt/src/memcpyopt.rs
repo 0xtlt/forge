@@ -97,6 +97,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Call-slot (`sret`) elision and slot merging first: forwarding would turn
     // reads of the final destination into reads of the temporary and keep it alive.
     let mut changed = has_slot_to_slot && elide_call_slots(f, cx);
+    if changed {
+        crate::alias::forget_shared();
+    }
     changed |= has_slot_to_slot && merge_slots(f);
     let ana = crate::util::analyses_rpo(f);
     let shared = AliasInfo::try_shared(f, !changed);
@@ -1737,5 +1740,57 @@ block2: cold
             "unwind pad reading dst must block call-slot elision:\n{}",
             mu.body(idu).unwrap()
         );
+    }
+
+    #[test]
+    fn elide_call_slots_invalidates_shared_alias_before_merge_slots() {
+        use forge_interp::{check_refines, run_outcome, Val};
+        // Running `cse` before `memcpyopt` populates shared alias facts.
+        // After `elide_call_slots` redirects `@make` from `ss0` to `ss1`,
+        // `merge_slots` must recompute slot facts so the subsequent copy out of
+        // `ss1` into `ss2` is not wrongly deleted as an unwritten read.
+        let src = r#"
+data @gv local data align 8 zero 8
+func @make(i64 sret, i64) local {
+block0(out: i64, x: i64):
+  store x, out
+  k8 = iconst.i64 8
+  p1 = iadd out, k8
+  store x, p1
+  return
+}
+func @caller(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+  ss2 = slot 8 align 8
+block0(x: i64):
+  s0 = stack_addr ss0
+  s1 = stack_addr ss1
+  s2 = stack_addr ss2
+  call @make(s0, x)
+  n16 = iconst.i64 16
+  memcpy s1, s0, n16
+  n8 = iconst.i64 8
+  memcpy s2, s1, n8
+  a = load.i64 s2
+  gp = symbol_addr @gv
+  g = load.i64 gp
+  r = iadd a, g
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("caller").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["cse", "memcpyopt"], opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        for x in [0i64, 1, 41, -7, i64::MAX] {
+            let args = [Val::i64(x)];
+            let expected = run_outcome(&orig, id, &args, 1000);
+            let actual = run_outcome(&opt, id, &args, 1000);
+            check_refines(&expected, &actual).unwrap();
+        }
     }
 }

@@ -16,8 +16,9 @@
 //!
 //! A location `(base, offset, type)` with an address made outside the loop
 //! is promoted when:
-//! * the loop has one preheader (ending in a jump to the header), and no
-//!   unwinding call, `invoke`, atomic or fence;
+//! * the loop has one preheader (ending in a jump to the header), no atomic
+//!   or fence, and any unwinding call or `invoke` (with an outside-loop unwind
+//!   pad) keeps stores in place so unwind paths observe up-to-date memory;
 //! * every access of the loop that may touch the location's bytes is a
 //!   plain (not volatile) load or store of exactly that location and type,
 //!   and no call of the loop may read or write it ([`AliasInfo`]);
@@ -26,7 +27,8 @@
 //!   would have written: never to memory the loop only reads, nor when the
 //!   loop leaves before its first store), or the location is in a stack
 //!   slot that nothing outside this function can point into before or
-//!   during the loop, and the loop makes no call: a store on an exit that
+//!   during the loop, and the loop makes no non-cold call (or no call on
+//!   targets without cold-call exemption): a store on an exit that
 //!   no store reached writes back the value loaded in the preheader, which
 //!   no one else can read or write in between. A branch that only stored
 //!   (`if p { count += 1 }` on a `count` that `println!` borrows after the
