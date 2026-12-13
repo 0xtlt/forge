@@ -351,12 +351,14 @@ impl<'a> Lower<'a> {
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
     /// a single-use `xor` of the same width, as one `vpternlogq $0x96`
     /// (three-input parity), the form LLVM gives the fold loops of CRC
-    /// kernels. 512 bits need AVX512F, 128 and 256 bits AVX512VL too, and
-    /// none under `FORGE_NO_V512=1`. Returns false, having emitted nothing,
+    /// kernels. 512 bits need AVX512F. Narrow values need VL unless the
+    /// function already uses ZMM registers and all inputs are in registers.
+    /// Disabled under `FORGE_NO_V512=1`. Returns false, emitting nothing,
     /// otherwise.
     pub(super) fn fuse_xor3(&mut self, inst: Inst, bits: u32, args: [Value; 2], rd: Reg) -> bool {
         let f = &self.c.features;
-        if !f.avx512f || (bits != 512 && !f.avx512vl) || crate::no_v512() {
+        let widen = bits != 512 && !f.avx512vl;
+        if !f.avx512f || (widen && !self.c.zmm) || crate::no_v512() {
             return false;
         }
         for (k, other) in [(0, 1), (1, 0)] {
@@ -365,7 +367,6 @@ impl<'a> Lower<'a> {
             if shape.bits() != bits {
                 continue;
             }
-            self.fuse(d);
             // Parity takes its inputs in any order. The result may take the
             // register of either of the first two (`MInst::reuse_commutes`):
             // put there the values computed here, and a value loaded from
@@ -373,19 +374,23 @@ impl<'a> Lower<'a> {
             // not fusable, from a register of its own). In a fold loop
             // (`v = b ^ clmul(v, k, 0) ^ clmul(v, k, 0x11)`) the result then
             // takes the register of a product, and the loop moves nothing.
-            let ty = match bits {
-                128 => Type::V128,
-                256 => Type::V256,
-                _ => Type::V512,
-            };
+            let ty = vec_type(bits);
             let mut ins = [x, y, args[other]];
             let loaded = |v: Value| matches!(self.f.value_inst_data(self.f.resolve(v)), Some(InstData::Load { ty: t, .. }) if *t == ty);
             if let Some(p) = ins.iter().position(|&v| loaded(v)) {
+                if widen {
+                    continue;
+                }
                 ins[p..].rotate_left(1);
             }
-            let (ll, (ra, rb)) = (vec_len(bits), (self.reg(ins[0]), self.reg(ins[1])));
+            self.fuse(d);
+            // Parity is bitwise. If the function uses ZMM without VL, a
+            // full-register operation gives the same low bits. The upper
+            // bits are unused. Never widen a memory operand.
+            let ll = if widen { VecLen::L512 } else { vec_len(bits) };
+            let (ra, rb) = (self.reg(ins[0]), self.reg(ins[1]));
             let (r0, r2) = (self.f.resolve(ins[0]), self.f.resolve(ins[2]));
-            if r2 != r0
+            if !widen && r2 != r0
                 && r2 != self.f.resolve(ins[1])
                 && let Some(mem) = self.mem_operand(ins[2], inst, ty)
             {
@@ -1048,6 +1053,79 @@ mod tests {
         let (f, decls) = one_call("__forge_x86_maskstore_epi8_256", &[Type::PTR, Type::I32, Type::V256], &[]);
         let c = lower_with(&f, &decls, features(X86Req::BW.with(X86Req::VL))).unwrap();
         assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexMaskStore { kw: KWidth::D, ll: VecLen::L256, .. })));
+    }
+
+    fn lower_foundation(ir: &str) -> Vec<MInst> {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        lower_with(f, &m.decls, features(X86Req::F)).unwrap().insts
+    }
+
+    #[test]
+    fn shared_low_quarters_use_the_original_vector_register() {
+        let insts = lower_foundation(r#"
+func @parts(i64, i64) export target_features "avx512f" {
+block0(p: i64, q: i64):
+  x = load.v512 p
+  l = vhalf.lo x
+  a = vhalf.lo l
+  b = vhalf.hi l
+  store a, q
+  store b, q+16
+  store x, q+32
+  return
+}
+"#);
+        let src = insts.iter().find_map(|i| match *i {
+            MInst::Load { op: LoadOp::V512, rd, .. } => Some(rd),
+            _ => None,
+        }).unwrap();
+        assert!(insts.iter().any(|i| matches!(i, MInst::Store { op: StoreOp::V128, rs, .. } if *rs == src)), "{insts:#?}");
+        assert!(!insts.iter().any(|i| matches!(i, MInst::VMov { .. })), "{insts:#?}");
+    }
+
+    #[test]
+    fn narrow_parity_in_wide_functions_never_widens_a_load() {
+        let ir = r#"
+func @parity(i64, v128, v128) -> v128 export target_features "avx512f" {
+block0(p: i64, a: v128, b: v128):
+  z = load.v512 p
+  store z, p+64
+  c = vhalf.lo z
+  d = vhalf.lo c
+  x = vbxor.i32x4 a, d
+  y = vbxor.i32x4 x, b
+  return y
+}
+"#;
+        let insts = lower_foundation(ir);
+        assert!(insts.iter().any(|i| matches!(i, MInst::EvexTern { ll: VecLen::L512, imm: 0x96, .. })), "{insts:#?}");
+        let insts = lower_foundation(&ir.replace("d = vhalf.lo c", "d = load.v128 p+128"));
+        assert!(!insts.iter().any(|i| matches!(i, MInst::EvexTernMem { .. } | MInst::EvexTern { .. })), "{insts:#?}");
+    }
+
+    #[test]
+    fn scalar_in_a_zero_padded_vector_uses_one_vex_move() {
+        let ir = r#"
+func @pad(i32) -> v512 export target_features "avx512f" {
+block0(a: i32):
+  z = vconst 0, 0
+  x = uext.i64 a
+  zero = iconst.i64 0
+  l = insertlane.i64x2 z, x, 0
+  h = insertlane.i64x2 l, zero, 1
+  lo = vconcat h, z
+  hi = vconcat z, z
+  result = vconcat lo, hi
+  return result
+}
+"#;
+        let insts = lower_foundation(ir);
+        assert!(insts.iter().any(|i| matches!(i, MInst::GprToXmm { sz: Sz::L, .. })), "{insts:#?}");
+        assert!(!insts.iter().any(|i| matches!(i, MInst::VInsr { .. } | MInst::VConcat { .. } | MInst::Evex { .. })), "{insts:#?}");
+        let nonzero = lower_foundation(&ir.replace("zero = iconst.i64 0", "zero = iconst.i64 1"));
+        assert!(nonzero.iter().any(|i| matches!(i, MInst::VInsr { lane: 1, .. })), "{nonzero:#?}");
     }
 
     #[test]
