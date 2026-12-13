@@ -1223,9 +1223,32 @@ fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<Stri
 /// `tool`. (Not executable any more: the same length and time, other
 /// permissions.) Another binary renamed over this one can have the same
 /// length and time (written in the same clock tick): its inode and change
-/// time tell them apart.
+/// time tell them apart. A rustup proxy or a `PATH` shim is the same binary
+/// for every toolchain, so what selects the toolchain is keyed too.
 fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
     let md = fs::metadata(tool).ok()?;
+    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
+    let rustup_home = std::env::var_os("RUSTUP_HOME");
+    let cwd = std::env::current_dir().ok();
+    let project = cwd.as_deref().and_then(project_toolchain);
+    let project = project.as_ref().map(|(file, channel)| (file.as_path(), channel.as_str()));
+    let key = tool_cache_key(tool, &md, toolchain.as_deref(), rustup_home.as_deref(), cwd.as_deref(), project);
+    Some(store::forge_home().join("cache").join(format!("{name}-{}", &key[..24])))
+}
+
+/// The key of an answer about `tool` (`md` on disk): the binary itself, and
+/// the toolchain a proxy of it answers for. rustup's proxy is one binary for
+/// every toolchain: what it runs follows `RUSTUP_TOOLCHAIN`, `RUSTUP_HOME`'s
+/// settings and overrides, and, from `cwd`, the nearest `rust-toolchain.toml`
+/// (`project`: its path, and the channel it asks for).
+fn tool_cache_key(
+    tool: &Path,
+    md: &fs::Metadata,
+    toolchain: Option<&OsStr>,
+    rustup_home: Option<&OsStr>,
+    cwd: Option<&Path>,
+    project: Option<(&Path, &str)>,
+) -> String {
     let mut h = Hasher::derive_key("forge store v2 tool version");
     h.field(tool.as_os_str().as_encoded_bytes());
     h.field(format!("{} {:?} {:?}", md.len(), md.modified().ok(), md.permissions()));
@@ -1234,7 +1257,14 @@ fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt;
         h.field(format!("{} {} {}.{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()));
     }
-    Some(store::forge_home().join("cache").join(format!("{name}-{}", &h.hex()[..24])))
+    h.field(toolchain.unwrap_or_else(|| OsStr::new("")).as_encoded_bytes());
+    h.field(rustup_home.unwrap_or_else(|| OsStr::new("")).as_encoded_bytes());
+    h.field(cwd.map(|d| d.as_os_str().as_encoded_bytes().to_vec()).unwrap_or_default());
+    if let Some((file, channel)) = project {
+        h.field(file.as_os_str().as_encoded_bytes());
+        h.field(channel.as_bytes());
+    }
+    h.hex()
 }
 
 /// The toolchain file rustup would obey in `dir`, and what it asks for.
@@ -9198,6 +9228,33 @@ mod tests {
         fs::rename(&other, &rustc).unwrap();
         fs::File::options().write(true).open(&rustc).unwrap().set_modified(time).unwrap();
         assert!(rustc_version(&rustc).unwrap().contains("bbbbbbbbb"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A rustup proxy (or a `PATH` shim) is one binary for every toolchain:
+    /// the answer cached for one is not another's, and not the answer for
+    /// another `rust-toolchain.toml` of the same directory.
+    #[test]
+    fn a_tool_answer_is_keyed_by_the_toolchain_it_answers_for() {
+        let dir = crate::store::test_dir("tool-version-toolchain-key");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("rustc");
+        fs::write(&shim, "#!/bin/sh\n").unwrap();
+        let md = fs::metadata(&shim).unwrap();
+        let key = |toolchain: Option<&str>, cwd: &str, project: Option<(&str, &str)>| {
+            tool_cache_key(&shim, &md, toolchain.map(OsStr::new), None, Some(Path::new(cwd)), project.map(|(file, channel)| (Path::new(file), channel)))
+        };
+        let stable = key(Some("1.100.1-x86_64-unknown-linux-gnu"), "/work/a", Some(("/work/a/rust-toolchain.toml", "1.100.1")));
+        assert_eq!(
+            stable,
+            key(Some("1.100.1-x86_64-unknown-linux-gnu"), "/work/a", Some(("/work/a/rust-toolchain.toml", "1.100.1"))),
+            "the same toolchain and directory is the same answer"
+        );
+        assert_ne!(stable, key(Some("nightly-2026-11-13-x86_64-unknown-linux-gnu"), "/work/a", None), "another toolchain from RUSTUP_TOOLCHAIN");
+        assert_ne!(stable, key(None, "/work/b", None), "another directory, whose rust-toolchain.toml selects another toolchain");
+        assert_ne!(stable, key(None, "/work/a", Some(("/work/a/rust-toolchain.toml", "1.100.1"))), "the directory selector and the variable are both keyed");
+        assert_ne!(stable, key(None, "/work/a", Some(("/work/a/rust-toolchain.toml", "1.101.0"))), "the file rustup reads changed, in the same directory");
         let _ = fs::remove_dir_all(dir);
     }
 
