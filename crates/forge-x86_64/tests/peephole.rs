@@ -2594,3 +2594,30 @@ block0(p: i64, q: i64):
         (&alias, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
     ]);
 }
+
+#[test]
+fn sync_atomic_loads_end_the_copy_epoch() {
+    // Two adjacent loads copied to two adjacent words would pair. A sync
+    // load between them and the first store must keep the pair apart, so
+    // the loads cannot move below it; a relaxed load may still pair.
+    let acquire = on_buffer(
+        " l1 = load.i64 p\n l2 = load.i64 p+8\n a = atomic_load.i64 acquire p\n store l1, p+16\n store l2, p+24\n r = bxor a, z\n return r\n",
+    );
+    let seqcst = on_buffer(
+        " l1 = load.i64 p\n l2 = load.i64 p+8\n a = atomic_load.i64 seqcst p\n store l1, p+16\n store l2, p+24\n r = bxor a, z\n return r\n",
+    );
+    let relaxed = on_buffer(
+        " l1 = load.i64 p\n l2 = load.i64 p+8\n a = atomic_load.i64 relaxed p\n store l1, p+16\n store l2, p+24\n r = bxor a, z\n return r\n",
+    );
+    for f in [&acquire, &seqcst] {
+        assert_eq!(sse_stores(f), 0, "{:02x?}", f.code);
+    }
+    assert_eq!(sse_stores(&relaxed), 1, "{:02x?}", relaxed.code);
+    let (w0, w1) = (word(0), word(1));
+    let want = buffer(&[(2, w0), (3, w1)]);
+    run("sync-loads", &[
+        (&acquire, Run::Buffer(want, Some(w0))),
+        (&seqcst, Run::Buffer(want, Some(w0))),
+        (&relaxed, Run::Buffer(want, Some(w0))),
+    ]);
+}
