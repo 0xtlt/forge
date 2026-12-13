@@ -3550,141 +3550,201 @@ fn has_explicit_linker_features(args: &[(&str, &str)]) -> bool {
     codegen_options(args.iter().copied()).any(|(key, _)| key == "linker-features")
 }
 
-/// Is the link run by the linker itself rather than a C compiler driver?
-/// A driver takes `-Wl,` lists; a direct linker (`rust-lld`, `ld.lld`,
-/// `mold`, `ld.bfd`) takes the arguments separately.
-fn direct_gnu_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
-    let mut linker = None;
-    let mut flavor = None;
-    for (key, value) in codegen_options(args) {
+/// The linker settings that decide how a RELR flag must be passed.
+#[derive(Default)]
+struct RelrArgs<'a> {
+    linker: Option<&'a str>,
+    /// `-C linker-flavor`; rustc lets it override the linker's own name.
+    flavor: Option<&'a str>,
+    crt_static: bool,
+    static_link: bool,
+    /// The user named a packing option or its opt-out.
+    explicit: bool,
+    /// GNU `gold`, which has no packed-relative-relocations option.
+    gold: bool,
+}
+
+impl RelrArgs<'_> {
+    /// Whether rustc calls the linker through a C compiler driver (a
+    /// `-Wl,` list) rather than directly. Mirrors rustc's
+    /// `linker_and_flavor`: an explicit `-C linker-flavor` wins over the
+    /// linker's name. Without one, rustc infers from the linker's file stem
+    /// (`ld`, `*-ld`, `rust-lld`, `clang`, ...); for `x86_64-unknown-linux-gnu`
+    /// an unknown name keeps the target's `gnu-cc` flavor.
+    fn uses_cc(&self) -> Option<bool> {
+        if let Some(flavor) = self.flavor {
+            return match flavor {
+                "gnu" | "gnu-lld" | "ld" | "ld.lld" => Some(false),
+                "gnu-cc" | "gnu-lld-cc" | "gcc" => Some(true),
+                _ => None,
+            };
+        }
+        if let Some(linker) = self.linker {
+            return Some(linker_name_uses_cc(linker).unwrap_or(true));
+        }
+        Some(true)
+    }
+
+    fn unsupported(&self) -> bool {
+        self.gold || self.linker.is_some_and(is_gold_linker)
+    }
+}
+
+/// The name rustc's linker inference sees: the file stem (so `ld.lld` is
+/// `ld`), with a numeric version suffix removed (`clang-18` is `clang`).
+fn rustc_linker_stem(linker: &str) -> &str {
+    let stem = Path::new(linker).file_stem().and_then(OsStr::to_str).unwrap_or(linker);
+    stem.rsplit_once('-')
+        .and_then(|(lhs, rhs)| rhs.chars().all(|c| c.is_ascii_digit()).then_some(lhs))
+        .unwrap_or(stem)
+}
+
+/// Rustc's `LinkerFlavor::infer_linker_hints`, for the names it recognizes
+/// (`gcc`/`clang` drivers, `ld`/`*-ld`, and lld's names). A name it does
+/// not recognize (`mold`, custom wrappers) is left to the target's default
+/// flavor by the caller. `ld.bfd` and `ld.gold` are recognized through
+/// their `ld` file stem here; gold is rejected separately by name.
+fn linker_name_uses_cc(linker: &str) -> Option<bool> {
+    let stem = rustc_linker_stem(linker);
+    if stem == "llvm-bitcode-linker" {
+        None
+    } else if stem == "emcc"
+        || stem == "gcc"
+        || stem.ends_with("-gcc")
+        || stem == "g++"
+        || stem.ends_with("-g++")
+        || stem == "clang"
+        || stem.ends_with("-clang")
+        || stem == "clang++"
+        || stem.ends_with("-clang++")
+    {
+        Some(true)
+    } else if stem == "wasm-ld"
+        || stem.ends_with("-wasm-ld")
+        || stem == "ld.lld"
+        || stem == "lld"
+        || stem == "rust-lld"
+        || stem == "lld-link"
+        || stem == "ld"
+        || stem.ends_with("-ld")
+        || stem == "link"
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Is this path GNU `gold`? Match its actual names, not a substring:
+/// `gold`, `ld.gold`, and their target-prefixed forms.
+fn is_gold_linker(linker: &str) -> bool {
+    let name = Path::new(linker).file_name().and_then(OsStr::to_str).unwrap_or(linker).to_ascii_lowercase();
+    let name = name
+        .rsplit_once('-')
+        .and_then(|(lhs, rhs)| rhs.chars().all(|c| c.is_ascii_digit()).then_some(lhs))
+        .unwrap_or(&name);
+    name == "gold" || name == "ld.gold" || name.ends_with("-gold") || name.ends_with("-ld.gold")
+}
+
+/// Collect the flags that decide RELR support and spelling in one scan.
+fn relr_args<'a>(inv: &Invocation<'a>) -> RelrArgs<'a> {
+    let mut args = RelrArgs::default();
+    for (key, value) in codegen_options(inv.hashed.iter().copied()) {
         match key.as_ref() {
-            "linker" => linker = value,
-            "linker-flavor" => flavor = value,
+            "linker" => args.linker = value,
+            "linker-flavor" => args.flavor = value,
+            "target-feature" => {
+                for feature in value.unwrap_or_default().split(',') {
+                    match feature {
+                        "+crt-static" => args.crt_static = true,
+                        "-crt-static" => args.crt_static = false,
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
-    if let Some(linker) = linker {
-        let name = Path::new(linker)
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or(linker)
-            .to_ascii_lowercase();
-        return name == "lld"
-            || name == "mold"
-            || name == "ld"
-            || name == "rust-lld"
-            || name.starts_with("ld.")
-            || name.starts_with("ld-");
-    }
-    matches!(flavor, Some("ld" | "ld.lld" | "gnu-lld"))
-}
-
-/// Is the configured linker one that does not implement packed relative
-/// relocations? GNU `gold` has no such option; leave the link untouched
-/// rather than pass it a flag it does not know.
-fn relr_unsupported_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
-    let mut linker = None;
-    for (key, value) in codegen_options(args) {
-        if key == "linker" {
-            linker = value;
+    let mut previous = None;
+    for word in linker_args(inv.hashed.iter().copied()) {
+        for part in word.strip_prefix("-Wl,").unwrap_or(word).split([',', ' ']) {
+            note_relr_arg(&mut args, previous, part);
+            previous = Some(part);
         }
     }
-    linker.is_some_and(|linker| {
-        Path::new(linker)
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or(linker)
-            .to_ascii_lowercase()
-            .contains("gold")
-    })
+    args
 }
 
-/// Does a link argument already choose how relative relocations are packed?
-/// That includes the opt-outs (`-z nopack-relative-relocs`,
-/// `--pack-dyn-relocs=none`): the user's choice is kept, and Forge neither
-/// repeats an opt-in nor overrides an opt-out.
-fn relr_mentioned<'a>(args: impl Iterator<Item = (&'a str, &'a str)> + 'a) -> bool {
-    linker_args(args).any(|arg| {
-        arg.strip_prefix("-Wl,").unwrap_or(arg).split([',', ' ']).any(|part| {
-            matches!(part, "pack-relative-relocs" | "nopack-relative-relocs")
-                || part.starts_with("--pack-dyn-relocs")
-                || part.starts_with("pack-dyn-relocs")
-        })
-    })
-}
-
-/// Is this link static (no dynamic loader to process `DT_RELR`)? The target
-/// default of `x86_64-unknown-linux-gnu` is dynamic; `+crt-static` and an
-/// explicit `-static` / `-static-pie` ask for an output that does not load
-/// through `ld.so`.
-fn static_linux_link<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
-    let mut crt_static = false;
-    for (key, value) in codegen_options(args) {
-        if key == "target-feature" {
-            for feature in value.unwrap_or_default().split(',') {
-                match feature {
-                    "+crt-static" => crt_static = true,
-                    "-crt-static" => crt_static = false,
-                    _ => {}
-                }
-            }
-        }
+fn note_relr_arg(args: &mut RelrArgs<'_>, previous: Option<&str>, part: &str) {
+    if matches!(part, "-static" | "--static" | "-static-pie" | "--static-pie") {
+        args.static_link = true;
     }
-    crt_static
+    // `-z pack-relative-relocs`, `-z nopack-relative-relocs` and their
+    // joined forms (`-zpack-relative-relocs`, including inside `-Wl,`).
+    let z = part.strip_prefix("-z").unwrap_or(part);
+    if matches!(z, "pack-relative-relocs" | "nopack-relative-relocs")
+        || part.starts_with("--pack-dyn-relocs")
+        || part.starts_with("pack-dyn-relocs")
+    {
+        args.explicit = true;
+    }
+    // A driver's gold selection: `-fuse-ld=gold`, `--ld-path=.../ld.gold`,
+    // or the same words as separate arguments.
+    let gold = |value: &str| is_gold_linker(value);
+    if part.strip_prefix("-fuse-ld=").is_some_and(gold)
+        || part.strip_prefix("--ld-path=").is_some_and(gold)
+        || matches!(previous, Some("-fuse-ld" | "--ld-path")) && gold(part)
+    {
+        args.gold = true;
+    }
 }
 
 /// `FORGE_RELR=1`: ask the linker to pack dynamic relative relocations into
 /// `SHT_RELR` / `DT_RELR` for a dynamically linked x86-64 Linux GNU output.
 ///
 /// Only link steps of target code are changed: an rlib has no dynamic
-/// relocations, and a build script or proc-macro runs inside the compiler
-/// (rustc loads it on the build machine, whose loader may be older than the
-/// target's). `-static`, `-static-pie` and `+crt-static` outputs have no
-/// `ld.so` to read `DT_RELR`, and a user who named a packing option (or its
-/// opt-out) keeps their choice. The flag goes through rustc's `-C link-arg`
-/// like any other, with the spelling the configured linker takes: a
-/// `-Wl,` list for a C compiler driver, separate arguments for a direct
-/// linker.
-fn packed_relative_relocations(ctx: &Ctx, inv: &Invocation, extra: &mut Vec<String>) -> Option<&'static str> {
-    if !ctx.relr
-        || !inv.is_link()
-        || inv.effective_target() != "x86_64-unknown-linux-gnu"
-        || relr_unsupported_linker(inv.hashed.iter().copied())
-    {
+/// relocations, and host code is not the target program. In a cross build,
+/// units without `--target` are host code (build scripts are host programs;
+/// proc-macros are loaded by the compiler), and a native build skips build
+/// scripts and proc-macros through [`Invocation::is_build_script`] and
+/// [`Invocation::is_proc_macro`]. `-static`, `-static-pie` and
+/// `+crt-static` outputs have no `ld.so` to read `DT_RELR`, and a user who
+/// named a packing option (or its opt-out) keeps their choice. The flag goes
+/// through rustc's `-C link-arg` like any other, with the spelling the
+/// configured linker takes: a `-Wl,` list for a C compiler driver, separate
+/// arguments for a direct linker.
+fn packed_relative_relocations(
+    ctx: &Ctx,
+    inv: &Invocation,
+    has_cargo_bin_name: bool,
+    extra: &mut Vec<String>,
+) -> Option<&'static str> {
+    if !ctx.relr || !inv.is_link() {
         return None;
     }
-    // Build scripts and proc-macros run inside the compiler on the build
-    // machine: they are not the target program, and its loader may be older
-    // than the one that will run the target.
-    if inv.crate_name.starts_with("build_script_") || inv.crate_types.contains(&"proc-macro") {
+    if ctx.cross && inv.target.is_none() {
+        return None;
+    }
+    if inv.effective_target() != "x86_64-unknown-linux-gnu" {
+        return None;
+    }
+    if inv.is_build_script(has_cargo_bin_name) || inv.is_proc_macro() {
         return None;
     }
     let dynamic =
         inv.is_test || inv.crate_types.is_empty() || inv.crate_types.iter().any(|t| matches!(*t, "bin" | "cdylib" | "dylib"));
-    if !dynamic
-        || static_linux_link(inv.hashed.iter().copied())
-        || static_link_arg(inv.hashed.iter().copied())
-        || relr_mentioned(inv.hashed.iter().copied())
-    {
+    let args = relr_args(inv);
+    if !dynamic || args.crt_static || args.static_link || args.explicit || args.unsupported() {
         return None;
     }
-    if direct_gnu_linker(inv.hashed.iter().copied()) {
-        extra.push("-Clink-arg=-z".to_string());
-        extra.push("-Clink-arg=pack-relative-relocs".to_string());
-    } else {
-        extra.push("-Clink-arg=-Wl,-z,pack-relative-relocs".to_string());
+    match args.uses_cc()? {
+        true => extra.push("-Clink-arg=-Wl,-z,pack-relative-relocs".to_string()),
+        false => {
+            extra.push("-Clink-arg=-z".to_string());
+            extra.push("-Clink-arg=pack-relative-relocs".to_string());
+        }
     }
     Some("forge:linux-x86-64-relr")
-}
-
-/// An explicit `-static` / `-static-pie` among the linker arguments.
-fn static_link_arg<'a>(args: impl Iterator<Item = (&'a str, &'a str)> + 'a) -> bool {
-    linker_args(args).any(|arg| {
-        arg.strip_prefix("-Wl,")
-            .unwrap_or(arg)
-            .split([',', ' '])
-            .any(|part| matches!(part, "-static" | "--static" | "-static-pie" | "--static-pie"))
-    })
 }
 
 fn rustc_sysroot<'a>(ctx: &'a Ctx, inv: &'a Invocation, rustc: Option<&'a str>) -> Option<&'a Path> {
@@ -7464,17 +7524,15 @@ fn run_unit(
     // machine's load, so that a unit keeps its key from build to build.
     let codegen = inv.emit.iter().any(|e| !matches!(*e, "dep-info" | "metadata"));
     let clippy = is_clippy_driver(&compiler[0]);
+    // Cargo sets this for user `[[bin]]` / `[[example]]` targets, never for
+    // `build.rs`; `Invocation::is_build_script` needs it.
+    let has_cargo_bin_name = std::env::var_os("CARGO_BIN_NAME").is_some();
     let base_threads = if uses_forge || !codegen { &ctx.threads } else { &ctx.llvm_threads };
     let threads = if !ctx.can_use_frontend_threads(uses_forge)
         || (!clippy
             && base_threads.is_some()
             && ctx.adaptive_threads.is_some_and(|policy| {
-                one_frontend_thread(
-                    inv,
-                    std::env::var_os("CARGO_BIN_NAME").is_some(),
-                    std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
-                    policy,
-                )
+                one_frontend_thread(inv, has_cargo_bin_name, std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(), policy)
             }))
     {
         &None
@@ -7610,7 +7668,7 @@ fn run_unit(
         // link units never collide in the store.
         hashed_extra.push(tag.to_string());
     }
-    if let Some(tag) = packed_relative_relocations(ctx, inv, &mut extra) {
+    if let Some(tag) = packed_relative_relocations(ctx, inv, has_cargo_bin_name, &mut extra) {
         // The link output differs; key it apart from one without `DT_RELR`.
         hashed_extra.push(tag.to_string());
     }
@@ -13218,6 +13276,13 @@ mod tests {
         assert!(!run_with(&non_sysroot_o3).split_whitespace().any(|a| a.trim_matches('"') == "-Copt-level=2"));
     }
 
+    fn relr_pick(ctx: &Ctx, cmdline: &str, has_cargo_bin_name: bool) -> (Option<&'static str>, Vec<String>) {
+        let args = args(cmdline);
+        let inv = Invocation::parse(args.iter().map(String::as_str)).unwrap();
+        let mut extra = Vec::new();
+        (packed_relative_relocations(ctx, &inv, has_cargo_bin_name, &mut extra), extra)
+    }
+
     #[test]
     fn relr_is_opt_in_and_scoped_to_dynamic_x86_64_linux_gnu_links() {
         let f = Fixture::new("relr");
@@ -13231,15 +13296,10 @@ mod tests {
         let build_script = bin.replace("--crate-name foo", "--crate-name build_script_foo");
         let target = "x86_64-unknown-linux-gnu";
         let on = Ctx { relr: true, ..f.ctx.clone() };
-        let pick = |ctx: &Ctx, cmdline: &str| {
-            let a = args(cmdline);
-            let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
-            let mut extra = Vec::new();
-            (packed_relative_relocations(ctx, &inv, &mut extra), extra)
-        };
+        let cross = Ctx { cross: true, ..on.clone() };
+        let pick = |ctx: &Ctx, cmdline: &str| relr_pick(ctx, cmdline, false);
         let units = |unit: &str| format!("{unit} --target {target}");
-        let wl = vec!["-Clink-arg=-Wl,-z,pack-relative-relocs".to_string()];
-        let direct = vec!["-Clink-arg=-z".to_string(), "-Clink-arg=pack-relative-relocs".to_string()];
+        let want = |args: Vec<&str>| (Some("forge:linux-x86-64-relr"), args.into_iter().map(str::to_string).collect::<Vec<_>>());
 
         // Off by default, and no-op for a library.
         assert_eq!(pick(&f.ctx, &units(&bin)), (None, Vec::new()));
@@ -13247,12 +13307,21 @@ mod tests {
 
         // Dynamically linked target outputs.
         for unit in [&bin, &cdylib, &dylib, &test_bin] {
-            assert_eq!(pick(&on, &units(unit)), (Some("forge:linux-x86-64-relr"), wl.clone()), "{unit}");
+            assert_eq!(pick(&on, &units(unit)), want(vec!["-Clink-arg=-Wl,-z,pack-relative-relocs"]), "{unit}");
         }
         // Not code rustc loads on the build machine, and not a static output.
-        for unit in [&staticlib, &proc_macro, &build_script] {
+        for unit in [&staticlib, &proc_macro] {
             assert_eq!(pick(&on, &units(unit)), (None, Vec::new()), "{unit}");
         }
+        // `build_script_*` is a build script only when Cargo did not set
+        // `CARGO_BIN_NAME`; an ordinary binary with that name is a program.
+        assert_eq!(pick(&on, &units(&build_script)), (None, Vec::new()));
+        assert_eq!(
+            relr_pick(&on, &units(&build_script), true),
+            want(vec!["-Clink-arg=-Wl,-z,pack-relative-relocs"])
+        );
+        // A unit without `--target` in a cross build is host code.
+        assert_eq!(pick(&cross, &bin), (None, Vec::new()));
 
         // Other targets, including Linux with another C library or ABI.
         for triple in [
@@ -13280,45 +13349,87 @@ mod tests {
         // A later `-crt-static` wins, as with rustc.
         assert_eq!(
             pick(&on, &format!("{} -Ctarget-feature=+crt-static,-crt-static", units(&bin))),
-            (Some("forge:linux-x86-64-relr"), wl.clone())
+            want(vec!["-Clink-arg=-Wl,-z,pack-relative-relocs"])
         );
 
         // An explicit choice is the user's, opt-in or opt-out.
         for flag in [
             "-Clink-arg=-Wl,-z,pack-relative-relocs",
+            "-Clink-arg=-Wl,-zpack-relative-relocs",
             "-Clink-args=-Wl,-z,pack-relative-relocs",
             "-C link_arg=-Wl,-z,pack-relative-relocs",
             "-Clink-arg=-Wl,--pack-dyn-relocs=relr",
             "-Clink-arg=-Wl,-z,nopack-relative-relocs",
+            "-Clink-arg=-Wl,-znopack-relative-relocs",
+            "-Clink-arg=-znopack-relative-relocs",
+            "-Clink-args=-Wl,-znopack-relative-relocs",
             "-Clink-arg=-Wl,--pack-dyn-relocs=none",
         ] {
             assert_eq!(pick(&on, &format!("{} {flag}", units(&bin))), (None, Vec::new()), "{flag}");
         }
         assert_eq!(
             pick(&on, &format!("{} -Clink-arg=-Wl,-z,now", units(&bin))),
-            (Some("forge:linux-x86-64-relr"), wl.clone())
+            want(vec!["-Clink-arg=-Wl,-z,pack-relative-relocs"])
         );
 
-        // A direct linker takes the two arguments separately; a compiler
-        // driver takes the `-Wl,` list.
-        for linker in ["rust-lld", "/opt/llvm/bin/ld.lld", "ld.bfd", "mold"] {
+        // Rustc infers a direct linker from `ld`, `*-ld` and lld names. An
+        // unknown name keeps x86-64 Linux GNU's `gnu-cc` default; `mold`
+        // and a custom CC wrapper are drivers unless `-Clinker-flavor` says
+        // otherwise.
+        for linker in ["rust-lld", "/opt/llvm/bin/rust-lld", "/opt/llvm/bin/ld.lld", "x86_64-linux-gnu-ld", "ld.bfd"] {
+            assert_eq!(pick(&on, &format!("{} -Clinker={linker}", units(&bin))), want(vec!["-Clink-arg=-z", "-Clink-arg=pack-relative-relocs"]), "{linker}");
+        }
+        for linker in ["clang", "cc", "gcc", "x86_64-linux-gnu-gcc", "/opt/zig", "mold", "/opt/golden-wrapper"] {
+            assert_eq!(pick(&on, &format!("{} -Clinker={linker}", units(&bin))), want(vec!["-Clink-arg=-Wl,-z,pack-relative-relocs"]), "{linker}");
+        }
+        // An explicit flavor wins over the linker's name.
+        for flavor in ["ld.lld", "gnu", "gnu-lld"] {
             assert_eq!(
-                pick(&on, &format!("{} -Clinker={linker}", units(&bin))),
-                (Some("forge:linux-x86-64-relr"), direct.clone()),
-                "{linker}"
+                pick(&on, &format!("{} -Clinker=/opt/custom-wrapper -Clinker-flavor={flavor}", units(&bin))),
+                want(vec!["-Clink-arg=-z", "-Clink-arg=pack-relative-relocs"]),
+                "{flavor}"
             );
         }
-        for linker in ["clang", "cc", "gcc", "/opt/zig"] {
+        for flavor in ["gnu-cc", "gnu-lld-cc", "gcc"] {
             assert_eq!(
-                pick(&on, &format!("{} -Clinker={linker}", units(&bin))),
-                (Some("forge:linux-x86-64-relr"), wl.clone()),
-                "{linker}"
+                pick(&on, &format!("{} -Clinker=/opt/custom-wrapper -Clinker-flavor={flavor}", units(&bin))),
+                want(vec!["-Clink-arg=-Wl,-z,pack-relative-relocs"]),
+                "{flavor}"
             );
         }
-        for linker in ["ld.gold", "/opt/bin/ld.gold"] {
+        assert_eq!(
+            pick(&on, &format!("{} -Clinker=rust-lld -Clinker-flavor=gnu-cc", units(&bin))),
+            want(vec!["-Clink-arg=-Wl,-z,pack-relative-relocs"])
+        );
+        assert_eq!(
+            pick(&on, &format!("{} -Clinker=clang -Clinker-flavor=gnu", units(&bin))),
+            want(vec!["-Clink-arg=-z", "-Clink-arg=pack-relative-relocs"])
+        );
+        assert_eq!(
+            pick(&on, &format!("{} -Clinker=/opt/custom-wrapper -Clinker-flavor=ld64.lld", units(&bin))),
+            (None, Vec::new())
+        );
+
+        // Gold has no packed-relative-relocations option, however selected.
+        for linker in ["ld.gold", "/opt/bin/ld.gold", "x86_64-linux-gnu-ld.gold"] {
             assert_eq!(pick(&on, &format!("{} -Clinker={linker}", units(&bin))), (None, Vec::new()), "{linker}");
         }
-        assert_eq!(pick(&on, &format!("{} -Clinker-flavor=ld.lld", units(&bin))), (Some("forge:linux-x86-64-relr"), direct));
+        for flag in [
+            "-Clink-arg=-fuse-ld=gold",
+            "-Clink-arg=-fuse-ld=/usr/bin/ld.gold",
+            "-Clink-arg=--ld-path=/usr/bin/ld.gold",
+            "-Clink-args=-fuse-ld=gold",
+            "-Clink-arg=-fuse-ld -Clink-arg=gold",
+            "-Clink-arg=--ld-path -Clink-arg=/usr/bin/ld.gold",
+            "-Clink-arg=-Wl,--ld-path,/usr/bin/ld.gold",
+        ] {
+            assert_eq!(pick(&on, &format!("{} {flag}", units(&bin))), (None, Vec::new()), "{flag}");
+        }
+        // A `gold` substring in an unrelated path is not gold.
+        assert_eq!(
+            pick(&on, &format!("{} -Clink-arg=-Wl,-rpath,/opt/golden/lib", units(&bin))),
+            want(vec!["-Clink-arg=-Wl,-z,pack-relative-relocs"])
+        );
     }
 
     #[test]
@@ -13332,7 +13443,7 @@ mod tests {
             let inv = parse_invocation(cmdline).unwrap();
             let mut extra = Vec::new();
             let mut hashed_extra = Vec::new();
-            if let Some(tag) = packed_relative_relocations(ctx, &inv, &mut extra) {
+            if let Some(tag) = packed_relative_relocations(ctx, &inv, false, &mut extra) {
                 hashed_extra.push(tag.to_string());
             }
             level1_key(ctx, &inv, "/p", &f.paths, &f.env, &hashed_extra, true).0

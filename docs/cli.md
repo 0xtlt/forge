@@ -536,7 +536,7 @@ FORGE_RELR=1 forge build --release --target x86_64-unknown-linux-gnu
 
 Scope:
 
-- Dynamically linked x86-64 GNU/Linux target outputs only: executables, test binaries, `cdylib`s and `dylib`s. `rlib`s and `staticlib`s are untouched, and so are build scripts, proc-macros and host libraries (they run inside the compiler, on the build machine).
+- Dynamically linked x86-64 GNU/Linux target outputs only: executables, test binaries, `cdylib`s and `dylib`s. `rlib`s and `staticlib`s are untouched. So is host code: build scripts run as ordinary host programs on the build machine, proc-macros are loaded by the compiler, and host libraries are linked into them, so a cross build leaves every unit without `--target` alone.
 - `-Ctarget-feature=+crt-static`, `-static` and `-static-pie` outputs are untouched: they do not use a dynamic loader.
 - Other targets are untouched, including `x86_64-unknown-linux-musl`, `x86_64-unknown-linux-gnux32`, macOS and Windows.
 - If the link already names a RELR option (`-Wl,-z,pack-relative-relocs`, `-Wl,--pack-dyn-relocs=relr`, ...) or its opt-out (`-Wl,-z,nopack-relative-relocs`, `-Wl,--pack-dyn-relocs=none`), Forge adds nothing and keeps the user's choice.
@@ -546,7 +546,7 @@ Requirements and caveats:
 
 - **glibc 2.36 or later** on the machine that runs the program. The first glibc loader that implements `DT_RELR` is 2.36; an older loader cannot apply the packed relocations.
 - Link against a glibc 2.36 or later sysroot. Such a `libc.so.6` advertises `GLIBC_ABI_DT_RELR`, and the linker records that requirement in the executable, so an older loader refuses it with a version error rather than starting with unapplied relocations. A binary linked against an older sysroot may have `DT_RELR` without that marker: check `readelf -d` for `DT_RELR` and `readelf --version-info` for `GLIBC_ABI_DT_RELR` before shipping it.
-- **Linkers:** GNU `ld` 2.36 or later, LLVM `lld`, or `mold`. GNU `gold` does not support the option. A C compiler driver receives `-Wl,-z,pack-relative-relocs`; a direct linker (`-Clinker=rust-lld`, `ld.lld`, `mold`, `ld.bfd`) receives `-z` and `pack-relative-relocs` separately. Forge's default native Linux GNU link (rustup's `rust-lld` through the C compiler) is supported; `FORGE_NO_LLD=1` selects the system `ld`, which must then be new enough.
+- **Linkers:** one that implements `-z pack-relative-relocs`: GNU `ld` from binutils 2.38, LLVM `lld` 15 or later, or `mold`. GNU `gold` does not support the option; Forge leaves a link that selects it alone, including through `-Clinker=.../ld.gold`, `-Clink-arg=-fuse-ld=gold` or `-Clink-arg=--ld-path=.../ld.gold`. A C compiler driver receives `-Wl,-z,pack-relative-relocs`; a direct linker receives `-z` and `pack-relative-relocs` separately. Forge follows rustc's own flavor inference: `ld`, `*-ld`, `rust-lld` and `ld.lld` (whose file stem is `ld`) are direct; `cc`/`gcc`/`clang` and unknown names such as `mold` are compiler drivers. To use `mold` or a custom direct wrapper, pass `-Clinker-flavor=gnu` (or `ld.lld`) so rustc and Forge agree. Forge's default native Linux GNU link (rustup's `rust-lld` through the C compiler) is supported; `FORGE_NO_LLD=1` selects the system `ld`, which must then be new enough.
 - Static-pie or custom linker scripts that do not create `PT_DYNAMIC` are outside this option's scope.
 
 Rust nightly has no dedicated `-C` option for this, so Forge forwards the linker flag with `-C link-arg`, the same mechanism it uses for its other linker flags; it does not add a new compiler option.
