@@ -12,6 +12,12 @@ use forge_codegen::{LibCall, TlsModel};
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyBase {
+    Slot(u32),
+    Reg(Value),
+}
+
 impl<'a> Lower<'a> {
     pub(super) fn lower_inst(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
@@ -442,6 +448,29 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ helpers
 
+    /// Compare the addresses that would be selected, without consuming a
+    /// use or fusing a definition. Distinct stack_addr instructions can
+    /// name consecutive fields of the same slot.
+    fn copy_addr(&self, mut addr: Value, mut off: i32) -> (CopyBase, i32) {
+        for _ in 0..4 {
+            match self.f.value_inst_data(addr) {
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => addr = self.f.resolve(arg),
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args }) if self.ty(addr) == Type::I64 => {
+                    let (x, k) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
+                    let Some(delta) = self.iconst(k).and_then(|c| i32::try_from(c as i64).ok()) else { break };
+                    let Some(sum) = off.checked_add(delta) else { break };
+                    addr = self.f.resolve(x);
+                    off = sum;
+                }
+                _ => break,
+            }
+        }
+        match self.frame_slot(addr, off) {
+            Some((slot, off)) => (CopyBase::Slot(slot), off),
+            None => (CopyBase::Reg(addr), off),
+        }
+    }
+
     /// 8-byte loads from `[s + o]`, `[s + o + 8]` stored only to `[d + p]`,
     /// `[d + p + 8]`: one 16-byte `movups` load and store (8 bytes of code
     /// instead of 16), as a copy of 16 bytes or more is.
@@ -482,31 +511,45 @@ impl<'a> Lower<'a> {
             }
         };
         let color = |me: &Self, i: Inst| me.c.inst_color[i.index()];
-        let Some((v_last, d, _)) = store(self, last) else { return false };
+        let Some((v_last, d, o)) = store(self, last) else { return false };
+        let Some((l2, la2, lo2)) = load(self, v_last) else { return false };
+        let (dst, o2) = self.copy_addr(d, o);
+        let (src, lo2) = self.copy_addr(la2, lo2);
+        // Address arithmetic between stores has no memory effects. Never
+        // skip an access, a call or a lifetime boundary.
+        let mut prev = insts[..k].iter().rev().take(48).copied().filter(|&i| !matches!(f.inst(i),
+            InstData::StackAddr { .. } | InstData::Iconst { .. }
+            | InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. }));
+        let pair = |a: i32, b: i32, c: i32, d: i32| {
+            let delta = i64::from(c) - i64::from(a);
+            delta.abs() == 8 && i64::from(d) - i64::from(b) == delta
+        };
         // (store, load, store offset, load offset), last store first.
         let mut run: SmallVec<[(Inst, Inst, i32, i32); 8]> = SmallVec::new();
-        let mut src = None;
-        let mut j = k + 1;
-        while j > 0 && run.len() < 16 {
-            let si = insts[j - 1];
+        run.push((last, l2, o2, lo2));
+        for si in prev.clone().take(15) {
             let Some((v, sd, so)) = store(self, si) else { break };
             let Some((li, ls, lo)) = load(self, v) else { break };
-            if sd != d || *src.get_or_insert(ls) != ls {
+            let (db, so) = self.copy_addr(sd, so);
+            let (sb, lo) = self.copy_addr(ls, lo);
+            if db != dst || sb != src {
                 break;
             }
             run.push((si, li, so, lo));
-            j -= 1;
         }
         run.reverse();
         let pairs = |run: &[(Inst, Inst, i32, i32)]| {
-            let mut out: SmallVec<[(usize, bool); 8]> = SmallVec::new();
+            let mut out: SmallVec<[(usize, Option<usize>); 8]> = SmallVec::new();
             let mut i = 0;
             while i < run.len() {
-                let pair = i + 1 < run.len()
-                    && run[i].2.checked_add(8) == Some(run[i + 1].2)
-                    && run[i].3.checked_add(8) == Some(run[i + 1].3);
-                out.push((i, pair));
-                i += if pair { 2 } else { 1 };
+                if i + 1 < run.len() && pair(run[i].2, run[i].3, run[i + 1].2, run[i + 1].3) {
+                    let (low, high) = if run[i].2 < run[i + 1].2 { (i, i + 1) } else { (i + 1, i) };
+                    out.push((low, Some(high)));
+                    i += 2;
+                } else {
+                    out.push((i, None));
+                    i += 1;
+                }
             }
             out
         };
@@ -516,62 +559,62 @@ impl<'a> Lower<'a> {
                 run.remove(0);
             }
             let groups = pairs(&run);
-            if run.len() >= 2 && groups.iter().any(|g| g.1) {
-                let (s, n) = (src.unwrap(), run.len());
+            if groups.iter().any(|g| g.1.is_some()) {
                 for &(_, li, _, _) in &run {
                     self.fuse(li);
                 }
-                for &(si, ..) in &run[..n - 1] {
+                for &(si, ..) in &run[..run.len() - 1] {
                     self.c.fused[si.index()] = true;
                 }
-                for _ in 1..n {
-                    self.consume(s);
-                    self.consume(d);
-                }
-                let (so0, lo0) = (run[0].2, run[0].3);
-                let lm = self.amode(s, lo0 as i64, run[0].1);
-                let sm = self.amode(d, so0 as i64, run[0].0);
+                let address = |i: Inst| match *f.inst(i) {
+                    InstData::Store { addr, offset, .. } | InstData::Load { addr, offset, .. } => (addr, i64::from(offset)),
+                    _ => unreachable!(),
+                };
                 let mut regs: SmallVec<[Reg; 8]> = SmallVec::new();
-                for &(i, pair) in &groups {
-                    let (op, rd) = if pair { (LoadOp::V128, self.new_vec()) } else { (load_op(Type::I64), self.new_int()) };
-                    self.emit(MInst::Load { op, rd, mem: shift_amode(lm, run[i].3 - lo0) });
+                for &(i, high) in &groups {
+                    let (op, rd) = if let Some(h) = high {
+                        self.consume(address(run[h].0).0);
+                        self.consume(address(run[h].1).0);
+                        (LoadOp::V128, self.new_vec())
+                    } else {
+                        (load_op(Type::I64), self.new_int())
+                    };
+                    let (a, off) = address(run[i].1);
+                    let mem = self.amode(a, off, run[i].1);
+                    self.emit(MInst::Load { op, rd, mem });
                     regs.push(rd);
                 }
-                for (&(i, pair), &rs) in groups.iter().zip(&regs) {
-                    let op = if pair { StoreOp::V128 } else { store_op(Type::I64) };
-                    self.emit(MInst::Store { op, rs, mem: shift_amode(sm, run[i].2 - so0) });
+                for (&(i, high), &rs) in groups.iter().zip(&regs) {
+                    let op = if high.is_some() { StoreOp::V128 } else { store_op(Type::I64) };
+                    let (a, off) = address(run[i].0);
+                    let mem = self.amode(a, off, run[i].0);
+                    self.emit(MInst::Store { op, rs, mem });
                 }
                 return true;
             }
         }
         // Alternating: load, store `s1`, load (right before `last`), `last`.
-        if k < 2 || f.value_inst(v_last) != Some(insts[k - 1]) {
+        if prev.next() != Some(l2) {
             return false;
         }
-        let s1 = insts[k - 2];
+        let Some(s1) = prev.next() else { return false };
         let Some((v1, a1, o1)) = store(self, s1) else { return false };
-        let o2 = match *f.inst(last) {
-            InstData::Store { offset, .. } => offset,
-            _ => return false,
-        };
-        if a1 != d || o1.checked_add(8) != Some(o2) {
-            return false;
-        }
-        let (Some((l1, la1, lo1)), Some((l2, la2, lo2))) = (load(self, v1), load(self, v_last)) else { return false };
-        if la1 != la2 || lo1.checked_add(8) != Some(lo2) {
+        let Some((l1, la1, lo1)) = load(self, v1) else { return false };
+        let (db, do1) = self.copy_addr(a1, o1);
+        let (sb, so1) = self.copy_addr(la1, lo1);
+        if db != dst || sb != src || !pair(do1, so1, o2, lo2) {
             return false;
         }
         // The second load moves above the first store.
         if color(self, l1) + 1 != color(self, s1) || color(self, l2) != color(self, s1) {
             return false;
         }
-        let disjoint = if la2 == a1 {
-            lo2 as i64 >= o1 as i64 + 8 || lo2 as i64 + 8 <= o1 as i64
-        } else {
-            match (f.value_inst_data(la2), f.value_inst_data(a1)) {
-                (Some(&InstData::StackAddr { slot: x, .. }), Some(&InstData::StackAddr { slot: y, .. })) => x != y,
-                _ => false,
-            }
+        let disjoint = match (src, dst) {
+            _ if src == dst => lo2.abs_diff(do1) >= 8,
+            (CopyBase::Slot(_), CopyBase::Slot(_)) => true,
+            (CopyBase::Slot(_), CopyBase::Reg(v)) | (CopyBase::Reg(v), CopyBase::Slot(_)) =>
+                matches!(f.value_def(v), ValueDef::Param(b, _) if Some(b) == f.entry_block()),
+            _ => false,
         };
         if !disjoint {
             return false;
@@ -579,13 +622,13 @@ impl<'a> Lower<'a> {
         self.fuse(l1);
         self.fuse(l2);
         self.c.fused[s1.index()] = true;
-        // The second users of both addresses (the other load, the other store).
-        self.consume(la1);
-        self.consume(a1);
+        self.consume(la2);
+        self.consume(d);
         let x = self.new_vec();
-        let lm = self.amode(la1, lo1 as i64, l1);
+        let delta = if do1 < o2 { 0 } else { -8 };
+        let lm = self.amode(la1, i64::from(lo1) + delta, l1);
         self.emit(MInst::Load { op: LoadOp::V128, rd: x, mem: lm });
-        let sm = self.amode(a1, o1 as i64, s1);
+        let sm = self.amode(a1, i64::from(o1) + delta, s1);
         self.emit(MInst::Store { op: StoreOp::V128, rs: x, mem: sm });
         true
     }
@@ -3866,18 +3909,6 @@ pub(crate) fn palignr_self_dword_rotation(op: SseOp, imm: u8) -> Option<u8> {
     }
     let k = imm / 4;
     Some((0..4u8).fold(0, |sel, j| sel | (((j + k) & 3) << (2 * j))))
-}
-
-/// `m` moved `d` bytes up.
-fn shift_amode(m: AMode, d: i32) -> AMode {
-    match m {
-        AMode::Base { base, disp } => AMode::Base { base, disp: disp + d },
-        AMode::Index { base, index, shift, disp } => AMode::Index { base, index, shift, disp: disp + d },
-        AMode::Slot { slot, off } => AMode::Slot { slot, off: off + d },
-        AMode::SlotIndex { slot, off, index, shift } => AMode::SlotIndex { slot, off: off + d, index, shift },
-        AMode::OutArg { off } => AMode::OutArg { off: off + d },
-        AMode::InArg { off } => AMode::InArg { off: off + d },
-    }
 }
 
 #[cfg(test)]
