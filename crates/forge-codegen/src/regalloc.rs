@@ -1044,41 +1044,49 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
     }
     let nb = f.blocks.len();
     let ranges = block_edits(f, &out.edits);
-    let edits = std::mem::take(&mut out.edits);
+    let orig_edits = std::mem::take(&mut out.edits);
+    let mut block_edits_vec: Vec<Vec<Edit>> = (0..nb)
+        .map(|b| orig_edits[ranges[b].0 as usize..ranges[b].1 as usize].to_vec())
+        .collect();
     let w = nslots.div_ceil(64);
     let units = |s: u32, c: RegClass| (s as usize..(s + env.slot_units(c)) as usize).filter(move |&u| u < nslots);
     let get = |set: &[u64], u: usize| set[u / 64] >> (u % 64) & 1 != 0;
-    // Per block: the slots read before the block writes them, and written.
-    let mut live_in = vec![0u64; nb * w];
-    let mut defs = vec![0u64; nb * w];
+
     let mut npred = vec![0u32; nb];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); nb];
     let mut has_back = false;
-    for b in 0..nb {
+    let mut has_invoke = vec![false; nb];
+    // Per block: registers written by instructions (not edits), and vector partly-clobber set.
+    let mut inst_written = vec![PRegSet::EMPTY; nb];
+    let mut inst_partly = vec![PRegSet::EMPTY; nb];
+    for (b, blk) in f.blocks.iter().enumerate() {
         for &s in f.block_succs(b) {
             npred[s as usize] += 1;
+            preds[s as usize].push(b as u32);
             has_back |= (s as usize) <= b;
         }
-        let (u, d) = (&mut live_in[b * w..(b + 1) * w], &mut defs[b * w..(b + 1) * w]);
-        let tail = after_invoking_call(f, b).unwrap_or(u32::MAX);
-        for e in &edits[ranges[b].0 as usize..ranges[b].1 as usize] {
-            if let Loc::Stack(s) = e.from {
-                for x in units(s, e.class) {
-                    if !get(d, x) {
-                        u[x / 64] |= 1 << (x % 64);
-                    }
+        has_invoke[b] = after_invoking_call(f, b).is_some();
+        let mut wr = PRegSet::EMPTY;
+        let mut pa = PRegSet::EMPTY;
+        for i in blk.inst_start..blk.inst_end {
+            let inst = &f.insts[i as usize];
+            for o in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
+                if f.operands[o].kind != OperandKind::Use {
+                    wr.insert(out.allocs[o]);
                 }
             }
-            // (A store after an invoking call is not made on the unwind
-            // edge: the slot is not rewritten there.)
-            if let Loc::Stack(s) = e.to
-                && e.gap < tail
-            {
-                for x in units(s, e.class) {
-                    d[x / 64] |= 1 << (x % 64);
-                }
+            if inst.clobber != NO_CLOBBER {
+                wr = wr.union(f.clobbers[inst.clobber as usize]);
+                pa = env.partially_saved;
             }
         }
+        inst_written[b] = wr;
+        inst_partly[b] = pa;
     }
+
+    let mut live_in = vec![0u64; nb * w];
+    let mut defs = vec![0u64; nb * w];
+    let mut local_reads = vec![0u64; nb * w];
     let mut live = vec![0u64; w];
     let live_out = |live: &mut [u64], live_in: &[u64], b: usize| {
         live.fill(0);
@@ -1088,171 +1096,377 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
             }
         }
     };
-    loop {
-        let mut changed = false;
-        for b in (0..nb).rev() {
-            live_out(&mut live, &live_in, b);
-            for k in 0..w {
-                let v = live_in[b * w + k] | (live[k] & !defs[b * w + k]);
-                changed |= v != live_in[b * w + k];
-                live_in[b * w + k] = v;
+
+    for _round in 0..2 {
+        live_in.fill(0);
+        defs.fill(0);
+        local_reads.fill(0);
+        for b in 0..nb {
+            let u = &mut live_in[b * w..(b + 1) * w];
+            let d = &mut defs[b * w..(b + 1) * w];
+            let lr = &mut local_reads[b * w..(b + 1) * w];
+            let tail = after_invoking_call(f, b).unwrap_or(u32::MAX);
+            for e in &block_edits_vec[b] {
+                if let Loc::Stack(s) = e.from {
+                    for x in units(s, e.class) {
+                        lr[x / 64] |= 1 << (x % 64);
+                        if !get(d, x) {
+                            u[x / 64] |= 1 << (x % 64);
+                        }
+                    }
+                }
+                // (A store after an invoking call is not made on the unwind
+                // edge: the slot is not rewritten there.)
+                if let Loc::Stack(s) = e.to
+                    && e.gap < tail
+                {
+                    for x in units(s, e.class) {
+                        d[x / 64] |= 1 << (x % 64);
+                    }
+                }
             }
         }
-        if !changed || !has_back {
+        loop {
+            let mut changed = false;
+            for b in (0..nb).rev() {
+                live_out(&mut live, &live_in, b);
+                for k in 0..w {
+                    let v = live_in[b * w + k] | (live[k] & !defs[b * w + k]);
+                    changed |= v != live_in[b * w + k];
+                    live_in[b * w + k] = v;
+                }
+            }
+            if !changed || !has_back {
+                break;
+            }
+        }
+
+        let mut fronts: Vec<Vec<Edit>> = Vec::new();
+        let mut next_edits: Vec<Vec<Edit>> = vec![Vec::new(); nb];
+        let mut list: Vec<Edit> = Vec::new();
+        let mut keep: Vec<bool> = Vec::new();
+        let mut touched = vec![0u64; w];
+        let mut sunk_backward = false;
+
+        for (b, blk) in f.blocks.iter().enumerate() {
+            list.clear();
+            if let Some(fr) = fronts.get_mut(b) {
+                list.append(fr);
+            }
+            list.extend_from_slice(&block_edits_vec[b]);
+            if !list.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
+                next_edits[b].append(&mut list);
+                continue;
+            }
+            live_out(&mut live, &live_in, b);
+            touched.fill(0);
+            keep.clear();
+            keep.resize(list.len(), true);
+            let tail = after_invoking_call(f, b).unwrap_or(u32::MAX);
+            // Registers written between a point and the end of the block; the
+            // others of which a call kept only the low bits.
+            let mut written = PRegSet::EMPTY;
+            let mut partly = PRegSet::EMPTY;
+            let mut k = list.len();
+            let mut i = blk.inst_end;
+            loop {
+                // The moves after instruction `i - 1` (before `i`), last first.
+                while k > 0 && (i == blk.inst_start || list[k - 1].gap >= i) {
+                    k -= 1;
+                    let e = list[k];
+                    if let Loc::Stack(s) = e.to {
+                        if !units(s, e.class).any(|x| get(&live, x)) {
+                            keep[k] = false;
+                            continue;
+                        }
+                        if e.gap >= tail {
+                            // After an invoking call: it stays, and what was in
+                            // the slot may be read on the unwind edge.
+                            for x in units(s, e.class) {
+                                touched[x / 64] |= 1 << (x % 64);
+                            }
+                            continue;
+                        }
+                        let succs = f.block_succs(b);
+                        let reads = |t: u32| units(s, e.class).any(|x| get(&live_in[t as usize * w..], x));
+                        let own_code = |t: u32| {
+                            let tb = &f.blocks[t as usize];
+                            tb.inst_end - tb.inst_start > 1
+                                || !block_edits_vec[t as usize].is_empty()
+                                || fronts.get(t as usize).is_some_and(|fr| !fr.is_empty())
+                        };
+                        let takes = |t: u32| t != 0 && t as usize != b && npred[t as usize] == 1 && own_code(t);
+                        let bw = block_weight.get(b).copied().unwrap_or(1);
+                        let sinks_colder = succs.iter().all(|&t| !reads(t) || block_weight.get(t as usize).copied().unwrap_or(1) < bw);
+                        let pairs = |o: &Edit| {
+                            has_pairs
+                                && !sinks_colder
+                                && o.gap == e.gap
+                                && o.class != RegClass::Vector
+                                && e.class != RegClass::Vector
+                                && matches!((o.from, o.to), (Loc::Reg(_), Loc::Stack(t)) if t + 1 == s || s + 1 == t)
+                        };
+                        let block_preserves = |m: u32, r: PReg| -> bool {
+                            let mi = m as usize;
+                            if has_invoke[mi]
+                                || inst_written[mi].contains(r)
+                                || (e.class == RegClass::Vector && inst_partly[mi].contains(r))
+                                || units(s, e.class).any(|x| get(&defs[mi * w..], x) || get(&local_reads[mi * w..], x))
+                            {
+                                return false;
+                            }
+                            let edit_writes_r = |ed: &Edit| matches!(ed.to, Loc::Reg(q) if q == r);
+                            !block_edits_vec[mi].iter().any(edit_writes_r)
+                                && !fronts.get(mi).is_some_and(|fr| fr.iter().any(edit_writes_r))
+                        };
+                        // Check whether starting from single-pred block `start`, a
+                        // chain of up to 8 single-pred blocks (weight <= bw,
+                        // preserving `r` and not touching `s`) reaches a branch
+                        // with at least one successor that does not read `s`.
+                        let chain_reaches_skip = |mut cur: u32, r: PReg| -> bool {
+                            if !takes(cur) || !reads(cur) || block_weight.get(cur as usize).copied().unwrap_or(1) > bw {
+                                return false;
+                            }
+                            for _ in 0..8 {
+                                if !block_preserves(cur, r) {
+                                    return false;
+                                }
+                                let cs = f.block_succs(cur as usize);
+                                if cs.len() >= 2 {
+                                    return cs.iter().any(|&u| !reads(u));
+                                }
+                                if cs.len() == 1 {
+                                    let nxt = cs[0];
+                                    if nxt == 0
+                                        || nxt == cur
+                                        || nxt as usize == b
+                                        || npred[nxt as usize] != 1
+                                        || !reads(nxt)
+                                        || block_weight.get(nxt as usize).copied().unwrap_or(1) > bw
+                                    {
+                                        return false;
+                                    }
+                                    cur = nxt;
+                                } else {
+                                    return false;
+                                }
+                            }
+                            false
+                        };
+                        // Also check a short-circuit diamond: `b` branches to `t`
+                        // and `mid`, where `t` (2..=4 preds) is ONLY entered from `b`
+                        // and a chain of single-pred `r`/`s`-preserving blocks from
+                        // `b` whose other successors do not read `s` (e.g.,
+                        // `if a == 0 || x != y { push_new() } else { hot_backedge }`).
+                        // Since `b` strictly dominates `t` and every path `b -> t`
+                        // preserves `r`, sinking the store to `t` is sound even if `t < b`.
+                        // Look through a single-predecessor empty jump-only trampoline
+                        // block (e.g. a critical-edge block before `tail_merge`).
+                        let is_empty_trampoline = |u: u32| -> Option<u32> {
+                            let ui = u as usize;
+                            let ub = &f.blocks[ui];
+                            if u != 0
+                                && npred[ui] == 1
+                                && ub.inst_end - ub.inst_start <= 1
+                                && block_edits_vec[ui].is_empty()
+                                && !fronts.get(ui).is_some_and(|fr| !fr.is_empty())
+                                && !has_invoke[ui]
+                                && inst_written[ui].is_empty()
+                                && f.block_succs(ui).len() == 1
+                            {
+                                Some(f.block_succs(ui)[0])
+                            } else {
+                                None
+                            }
+                        };
+                        let resolve_target = |mut u: u32| -> u32 {
+                            for _ in 0..2 {
+                                if let Some(nxt) = is_empty_trampoline(u) {
+                                    u = nxt;
+                                } else {
+                                    break;
+                                }
+                            }
+                            u
+                        };
+                        let pred_origin = |mut p: u32| -> u32 {
+                            for _ in 0..2 {
+                                if is_empty_trampoline(p).is_some() {
+                                    p = preds[p as usize][0];
+                                } else {
+                                    break;
+                                }
+                            }
+                            p
+                        };
+                        let diamond_target = |r: PReg| -> Option<u32> {
+                            if has_invoke[b] || succs.len() != 2 {
+                                return None;
+                            }
+                            for &(raw_t, raw_mid0) in &[(succs[0], succs[1]), (succs[1], succs[0])] {
+                                let t = resolve_target(raw_t);
+                                let ti = t as usize;
+                                if t == 0
+                                    || ti == b
+                                    || !reads(t)
+                                    || !own_code(t)
+                                    || npred[ti] < 2
+                                    || npred[ti] > 4
+                                    || block_weight.get(ti).copied().unwrap_or(1) > bw
+                                {
+                                    continue;
+                                }
+                                // Walk single-pred chain starting at `raw_mid0` collecting
+                                // all chain nodes; verify every non-`b` pred of `t` originates
+                                // from `b` or this chain, and every off-chain succ skips `s`.
+                                let mut chain: [u32; 4] = [0; 4];
+                                let mut clen = 0usize;
+                                let mut cur = raw_mid0;
+                                let mut ok = true;
+                                let mut finished = false;
+                                while clen < 4 {
+                                    if cur == 0 || cur as usize == b || cur == t || npred[cur as usize] != 1 || !block_preserves(cur, r) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    chain[clen] = cur;
+                                    clen += 1;
+                                    let cs = f.block_succs(cur as usize);
+                                    let mut next_mid = None;
+                                    for &u in cs {
+                                        if resolve_target(u) == t {
+                                            continue;
+                                        }
+                                        if !reads(u) {
+                                            continue;
+                                        }
+                                        if next_mid.is_some() {
+                                            ok = false;
+                                            break;
+                                        }
+                                        next_mid = Some(u);
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                    match next_mid {
+                                        Some(nm) => cur = nm,
+                                        None => {
+                                            finished = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !ok || !finished || clen == 0 {
+                                    continue;
+                                }
+                                // Every predecessor of `t` (through empty trampolines) must
+                                // be `b` or in `chain[..clen]`.
+                                if preds[ti].iter().all(|&p| {
+                                    let po = pred_origin(p);
+                                    po as usize == b || chain[..clen].contains(&po)
+                                }) {
+                                    return Some(t);
+                                }
+                            }
+                            None
+                        };
+
+                        if let Loc::Reg(r) = e.from
+                            && !written.contains(r)
+                            && !(e.class == RegClass::Vector && partly.contains(r))
+                            && !units(s, e.class).any(|x| get(&touched, x))
+                            && !(k > 0 && pairs(&list[k - 1]))
+                            && !(k + 1 < list.len() && keep[k + 1] && pairs(&list[k + 1]))
+                        {
+                            // Normal single-pred sink (skip branch, single-succ chain, or
+                            // hot-loop header where one arm is strictly colder and the
+                            // hot arm chains to a skip branch).
+                            let normal_sink = (succs.len() >= 2
+                                && succs.iter().any(|&t| !reads(t))
+                                && succs.iter().all(|&t| !reads(t) || (takes(t) && (t as usize > b || block_weight.get(t as usize).copied().unwrap_or(1) <= bw))))
+                                || (succs.len() == 1 && chain_reaches_skip(succs[0], r))
+                                || (!has_invoke[b]
+                                    && succs.len() >= 2
+                                    && succs.iter().all(|&t| reads(t) && takes(t))
+                                    && succs.iter().any(|&t| block_weight.get(t as usize).copied().unwrap_or(1) < bw)
+                                    && succs.iter().all(|&t| {
+                                        block_weight.get(t as usize).copied().unwrap_or(1) < bw || chain_reaches_skip(t, r)
+                                    }));
+                            if normal_sink {
+                                keep[k] = false;
+                                for &t in succs.iter().filter(|&&t| reads(t)) {
+                                    let ti = t as usize;
+                                    if ti < b {
+                                        next_edits[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
+                                        sunk_backward = true;
+                                    } else {
+                                        if fronts.len() < nb {
+                                            fronts.resize(nb, Vec::new());
+                                        }
+                                        // Before the moves of the edge, in the order the stores had.
+                                        fronts[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Some(t) = diamond_target(r) {
+                                keep[k] = false;
+                                let ti = t as usize;
+                                if ti < b {
+                                    next_edits[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
+                                    sunk_backward = true;
+                                } else {
+                                    if fronts.len() < nb {
+                                        fronts.resize(nb, Vec::new());
+                                    }
+                                    fronts[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
+                                }
+                                continue;
+                            }
+                        }
+                        for x in units(s, e.class) {
+                            live[x / 64] &= !(1 << (x % 64));
+                            touched[x / 64] |= 1 << (x % 64);
+                        }
+                    }
+                    if let Loc::Stack(s) = e.from {
+                        for x in units(s, e.class) {
+                            live[x / 64] |= 1 << (x % 64);
+                            touched[x / 64] |= 1 << (x % 64);
+                        }
+                    }
+                    if let Loc::Reg(q) = e.to {
+                        written.insert(q);
+                    }
+                }
+                if i == blk.inst_start {
+                    break;
+                }
+                i -= 1;
+                let inst = &f.insts[i as usize];
+                for o in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
+                    if f.operands[o].kind != OperandKind::Use {
+                        written.insert(out.allocs[o]);
+                    }
+                }
+                if inst.clobber != NO_CLOBBER {
+                    written = written.union(f.clobbers[inst.clobber as usize]);
+                    partly = env.partially_saved;
+                }
+            }
+            next_edits[b].extend(list.iter().zip(&keep).filter(|(_, k)| **k).map(|(e, _)| *e));
+        }
+        block_edits_vec = next_edits;
+        if !sunk_backward {
             break;
         }
     }
-    // Stores that moved to the start of a block (a later one).
-    let mut fronts: Vec<Vec<Edit>> = Vec::new();
-    let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
-    let mut list: Vec<Edit> = Vec::new();
-    let mut keep: Vec<bool> = Vec::new();
-    let mut touched = vec![0u64; w];
-    for (b, blk) in f.blocks.iter().enumerate() {
-        list.clear();
-        if let Some(fr) = fronts.get_mut(b) {
-            list.append(fr);
-        }
-        list.extend_from_slice(&edits[ranges[b].0 as usize..ranges[b].1 as usize]);
-        if !list.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
-            kept.append(&mut list);
-            continue;
-        }
-        live_out(&mut live, &live_in, b);
-        touched.fill(0);
-        keep.clear();
-        keep.resize(list.len(), true);
-        let tail = after_invoking_call(f, b).unwrap_or(u32::MAX);
-        // Registers written between a point and the end of the block; the
-        // others of which a call kept only the low bits.
-        let mut written = PRegSet::EMPTY;
-        let mut partly = PRegSet::EMPTY;
-        let mut k = list.len();
-        let mut i = blk.inst_end;
-        loop {
-            // The moves after instruction `i - 1` (before `i`), last first.
-            while k > 0 && (i == blk.inst_start || list[k - 1].gap >= i) {
-                k -= 1;
-                let e = list[k];
-                if let Loc::Stack(s) = e.to {
-                    if !units(s, e.class).any(|x| get(&live, x)) {
-                        keep[k] = false;
-                        continue;
-                    }
-                    if e.gap >= tail {
-                        // After an invoking call: it stays, and what was in
-                        // the slot may be read on the unwind edge.
-                        for x in units(s, e.class) {
-                            touched[x / 64] |= 1 << (x % 64);
-                        }
-                        continue;
-                    }
-                    let succs = f.block_succs(b);
-                    let reads = |t: u32| units(s, e.class).any(|x| get(&live_in[t as usize * w..], x));
-                    let takes = |t: u32| {
-                        let tb = &f.blocks[t as usize];
-                        let own_code = tb.inst_end - tb.inst_start > 1
-                            || ranges[t as usize].0 != ranges[t as usize].1
-                            || fronts.get(t as usize).is_some_and(|fr| !fr.is_empty());
-                        t as usize > b && npred[t as usize] == 1 && own_code
-                    };
-                    let bw = block_weight.get(b).copied().unwrap_or(1);
-                    let sinks_colder = succs.iter().all(|&t| !reads(t) || block_weight.get(t as usize).copied().unwrap_or(1) < bw);
-                    let pairs = |o: &Edit| {
-                        has_pairs
-                            && !sinks_colder
-                            && o.gap == e.gap
-                            && o.class != RegClass::Vector
-                            && e.class != RegClass::Vector
-                            && matches!((o.from, o.to), (Loc::Reg(_), Loc::Stack(t)) if t + 1 == s || s + 1 == t)
-                    };
-                    // Also allow sinking through a single-successor chain when
-                    // a downstream branch with weight <= bw can skip the store.
-                    let can_sink_single = || -> bool {
-                        if succs.len() != 1 {
-                            return false;
-                        }
-                        let mut cur = succs[0];
-                        if !takes(cur) || !reads(cur) || block_weight.get(cur as usize).copied().unwrap_or(1) > bw {
-                            return false;
-                        }
-                        for _ in 0..8 {
-                            if units(s, e.class).any(|x| get(&defs[cur as usize * w..], x)) {
-                                return false;
-                            }
-                            let cs = f.block_succs(cur as usize);
-                            if cs.len() >= 2 {
-                                return cs.iter().any(|&u| !reads(u));
-                            }
-                            if cs.len() == 1 {
-                                let nxt = cs[0];
-                                if nxt <= cur
-                                    || npred[nxt as usize] != 1
-                                    || !reads(nxt)
-                                    || block_weight.get(nxt as usize).copied().unwrap_or(1) > bw
-                                {
-                                    return false;
-                                }
-                                cur = nxt;
-                            } else {
-                                return false;
-                            }
-                        }
-                        false
-                    };
-                    let sink_ok = (succs.len() >= 2
-                        && succs.iter().any(|&t| !reads(t))
-                        && succs.iter().all(|&t| !reads(t) || takes(t)))
-                        || can_sink_single();
-                    if let Loc::Reg(r) = e.from
-                        && !written.contains(r)
-                        && !(e.class == RegClass::Vector && partly.contains(r))
-                        && !units(s, e.class).any(|x| get(&touched, x))
-                        && !(k > 0 && pairs(&list[k - 1]))
-                        && !(k + 1 < list.len() && keep[k + 1] && pairs(&list[k + 1]))
-                        && sink_ok
-                    {
-                        keep[k] = false;
-                        for &t in succs.iter().filter(|&&t| reads(t)) {
-                            if fronts.len() < nb {
-                                fronts.resize(nb, Vec::new());
-                            }
-                            // Before the moves of the edge, in the order the stores had.
-                            fronts[t as usize].insert(0, Edit { gap: f.blocks[t as usize].inst_start, ..e });
-                        }
-                        continue;
-                    }
-                    for x in units(s, e.class) {
-                        live[x / 64] &= !(1 << (x % 64));
-                        touched[x / 64] |= 1 << (x % 64);
-                    }
-                }
-                if let Loc::Stack(s) = e.from {
-                    for x in units(s, e.class) {
-                        live[x / 64] |= 1 << (x % 64);
-                        touched[x / 64] |= 1 << (x % 64);
-                    }
-                }
-                if let Loc::Reg(q) = e.to {
-                    written.insert(q);
-                }
-            }
-            if i == blk.inst_start {
-                break;
-            }
-            i -= 1;
-            let inst = &f.insts[i as usize];
-            for o in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
-                if f.operands[o].kind != OperandKind::Use {
-                    written.insert(out.allocs[o]);
-                }
-            }
-            if inst.clobber != NO_CLOBBER {
-                written = written.union(f.clobbers[inst.clobber as usize]);
-                partly = env.partially_saved;
-            }
-        }
-        kept.extend(list.iter().zip(&keep).filter(|(_, k)| **k).map(|(e, _)| *e));
+
+    let total: usize = block_edits_vec.iter().map(Vec::len).sum();
+    let mut kept = Vec::with_capacity(total);
+    for mut v in block_edits_vec {
+        kept.append(&mut v);
     }
     out.edits = kept;
 }

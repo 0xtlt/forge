@@ -4837,10 +4837,13 @@ fn inline_into(
                                     16
                                 }
                             } else if !cold && !pad && !is_rare {
+                                let hot_caller = info.loop_called.contains(fid.index());
                                 if !dn.has_loop {
                                     if dn.is_leaf() {
                                         if d.inline == InlineHint::Hint {
                                             56
+                                        } else if dn.slot_bytes == 0 && (hot_caller || (nconst > 0 && orig_size <= 48)) {
+                                            48
                                         } else if nconst > 0 {
                                             24
                                         } else {
@@ -4851,7 +4854,10 @@ fn inline_into(
                                     } else {
                                         xlimit
                                     }
-                                } else if dn.is_leaf() && info.call_sites[callee.index()] <= 16 {
+                                } else if dn.is_leaf()
+                                    && (info.call_sites[callee.index()] <= 16
+                                        || (dn.slot_bytes == 0 && (nconst >= 1 || (hot_caller && orig_size <= 96))))
+                                {
                                     36
                                 } else {
                                     xlimit
@@ -4869,10 +4875,30 @@ fn inline_into(
                         };
                         choice = match choice {
                             Some((cost, false)) if cost > xlimit => {
-                                let plan = dn.partial.as_ref().filter(|p| p.fast_cost <= xfast);
-                                cold_tail = plan.is_none();
-                                plan.or(dn.cold_tail.as_ref().filter(|p| dn.partial.is_none() && dn.cost <= COLD_TAIL_MAX && p.fast_cost <= xfast))
-                                    .map(|p| (p.fast_cost, true))
+                                let pruned = if xoverride.is_none()
+                                    && level >= OptLevel::O3
+                                    && !decls.ptr_32
+                                    && pgo_site != PgoSite::Cold
+                                    && !cold
+                                    && !pad
+                                    && !is_rare
+                                    && !consts.is_empty()
+                                    && !dn.has_loop
+                                    && dn.slot_bytes == 0
+                                {
+                                    let left = pruned_cost(&dn.body, &consts, decls, &dn.unrolled);
+                                    (left <= xlimit.max(24)).then_some((left, false))
+                                } else {
+                                    None
+                                };
+                                if pruned.is_some() {
+                                    pruned
+                                } else {
+                                    let plan = dn.partial.as_ref().filter(|p| p.fast_cost <= xfast);
+                                    cold_tail = plan.is_none();
+                                    plan.or(dn.cold_tail.as_ref().filter(|p| dn.partial.is_none() && dn.cost <= COLD_TAIL_MAX && p.fast_cost <= xfast))
+                                        .map(|p| (p.fast_cost, true))
+                                }
                             }
                             c => c.filter(|&(cost, _)| cost <= xlimit),
                         };

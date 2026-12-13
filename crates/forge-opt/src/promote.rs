@@ -169,8 +169,12 @@ struct Plan {
     /// Some exit is reached without a store: the loop keeps branches that
     /// only stored, and now only compute the value.
     unstored_exit: bool,
-    /// Cold non-dominating clobber calls/invokes inside the loop where the
-    /// kept register value must be reloaded from memory (`keep_stores` only).
+    /// Cold/rare non-dominating calls/invokes inside the loop where the
+    /// promoted register value must be written back to memory before the call
+    /// (`!keep_stores` only).
+    writebacks: SmallVec<[Inst; 2]>,
+    /// Cold/rare non-dominating clobber calls/invokes inside the loop where
+    /// the promoted register value must be reloaded from memory after the call.
     reloads: SmallVec<[Inst; 2]>,
 }
 
@@ -199,19 +203,25 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
             }
             let Some(ph) = preheader(f, cfg, l, &in_loop) else { continue };
             let Some((mem, unwinds)) = memory_insts(f, cx, l, &in_loop) else { continue };
-            // An unwind edge would leave without the store on exit; with
-            // the stores kept, a non-cold call on every turn (on x86-64, any
-            // non-cold call) would cost what the loads save. Cold calls stay
-            // out of the hot loop and split registers only in the cold tail.
-            let is_cold_call = |i: Inst| {
-                f.blocks[iblock[i.index()].index()].cold
-                    || matches!(f.inst(i), InstData::Call { callee, .. } if {
-                        let d = cx.decls.func(*callee);
-                        d.cold || d.noreturn
-                    })
-            };
+            // An unwind edge would leave without the store on exit unless
+            // every unwinding call is a rare/cold non-dominating side call
+            // where we write the register value back immediately before the
+            // call. With the stores kept, a non-cold call on every turn (on
+            // x86-64, any non-cold/non-rare call) would cost what the loads
+            // save. Cold/rare calls stay out of the hot loop and split
+            // registers only in the cold tail.
             let on_every_turn = |i: Inst| cfg.preds(l.header).iter().any(|&p| in_loop.contains(p.index()) && dt.dominates(iblock[i.index()], p));
-            if (unwinds && !keep_stores)
+            let is_cold_call = |i: Inst| is_rare_side_call(f, cx, cfg, l, &in_loop, &iblock, i, on_every_turn(i), true);
+            let has_non_rare_unwind = unwinds
+                && mem.iter().any(|&i| {
+                    let ib = iblock[i.index()];
+                    let is_inv = invoke_normal_of(f, i, ib).is_some();
+                    (is_inv || cx.call_may_unwind(f, i))
+                        && (!is_cold_call(i)
+                            || !matches!(f.inst(i), InstData::Call { .. })
+                            || invoke_normal_of(f, i, ib).is_some_and(|nb| !in_loop.contains(nb.index())))
+                });
+            if (!keep_stores && has_non_rare_unwind)
                 || (keep_stores
                     && mem.iter().any(|&i| {
                         matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })
@@ -224,12 +234,7 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
             let has_cold_call = keep_stores
                 && mem.iter().any(|&i| {
                     let ib = iblock[i.index()];
-                    ib != l.header
-                        && !on_every_turn(i)
-                        && matches!(*f.inst(i), InstData::Call { callee, .. } if {
-                            let d = cx.decls.func(callee);
-                            f.blocks[ib.index()].cold || d.cold || d.noreturn
-                        })
+                    ib != l.header && matches!(f.inst(i), InstData::Call { .. }) && is_cold_call(i)
                 });
             // Candidates: locations stored with an address made outside, plus
             // (with `keep_stores` and a cold call like `RawVec::grow_one`) hot
@@ -328,6 +333,97 @@ fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop, in_loop: &BitSet) -> Optio
     (mem.len() <= MAX_MEM).then_some((mem, unwinds))
 }
 
+fn invoke_normal_of(f: &Function, c: Inst, cb: Block) -> Option<Block> {
+    let insts = f.block_insts(cb);
+    if insts.len() >= 2
+        && insts[insts.len() - 2] == c
+        && let InstData::Invoke { normal, .. } = *f.inst(insts[insts.len() - 1])
+    {
+        return Some(normal.block);
+    }
+    None
+}
+
+/// Whether `i` is a cold or rare non-dominating side call inside loop `l`:
+/// either in a cold block, calling a cold/noreturn callee, or in a small
+/// single-predecessor equality-guarded call triangle (e.g. `if len == cap { grow(); }`)
+/// that immediately rejoins the bypass arm of the `brif`.
+#[allow(clippy::too_many_arguments)]
+fn is_rare_side_call(
+    f: &Function,
+    cx: &PassCtx,
+    cfg: &Cfg,
+    l: &Loop,
+    in_loop: &BitSet,
+    iblock: &[Block],
+    i: Inst,
+    on_every_turn: bool,
+    allow_eq_triangle: bool,
+) -> bool {
+    let cb = iblock[i.index()];
+    if cb == l.header || on_every_turn {
+        return false;
+    }
+    if f.blocks[cb.index()].cold {
+        return true;
+    }
+    let InstData::Call { callee, .. } = *f.inst(i) else {
+        return false;
+    };
+    let d = cx.decls.func(callee);
+    if d.cold || d.noreturn {
+        return true;
+    }
+    if !allow_eq_triangle {
+        return false;
+    }
+    let preds = cfg.preds(cb);
+    if preds.len() != 1 {
+        return false;
+    }
+    let p = preds[0];
+    if !in_loop.contains(p.index()) {
+        return false;
+    }
+    let Some(pt) = f.terminator(p) else { return false };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(pt) else { return false };
+    let (join, taken_on_true) = if then_dest.block == cb && else_dest.block != cb {
+        (else_dest.block, true)
+    } else if else_dest.block == cb && then_dest.block != cb {
+        (then_dest.block, false)
+    } else {
+        return false;
+    };
+    if !in_loop.contains(join.index()) {
+        return false;
+    }
+    let rare_cond = match f.value_inst_data(f.resolve(cond)) {
+        Some(&InstData::Icmp { cc: IntCC::Eq, args: [a, b] }) => {
+            taken_on_true && iconst_of(f, a).is_none() && iconst_of(f, b).is_none()
+        }
+        Some(&InstData::Icmp { cc: IntCC::Ne, args: [a, b] }) => {
+            !taken_on_true && iconst_of(f, a).is_none() && iconst_of(f, b).is_none()
+        }
+        _ => false,
+    };
+    if !rare_cond {
+        return false;
+    }
+    let Some(ct) = f.terminator(cb) else { return false };
+    let rejoins = match *f.inst(ct) {
+        InstData::Jump { dest } => dest.block == join,
+        InstData::Invoke { normal, .. } => normal.block == join,
+        _ => false,
+    };
+    if !rejoins {
+        return false;
+    }
+    let non_const = f.block_insts(cb).iter().filter(|&&x| {
+        !matches!(f.inst(x), InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Invoke { .. })
+    }).count();
+    non_const <= 8
+}
+
 fn defined_outside(f: &Function, iblock: &[Block], v: Value, in_loop: &BitSet) -> bool {
     match f.value_def(v) {
         ValueDef::Param(b, _) => !in_loop.contains(b.index()),
@@ -421,10 +517,15 @@ fn check(
                 }
             }
             _ => {
-                if !keep_stores && (a.call_may_read(f, cx, i, &target) || a.call_may_write(f, cx, i, &target)) {
-                    return None;
-                }
-                if keep_stores && a.call_may_write(f, cx, i, &target) {
+                if !keep_stores {
+                    let ib = iblock[i.index()];
+                    let may_read = a.call_may_read(f, cx, i, &target);
+                    let may_write = a.call_may_write(f, cx, i, &target);
+                    let may_unwind = cx.call_may_unwind(f, i) || invoke_normal_of(f, i, ib).is_some();
+                    if may_read || may_write || may_unwind {
+                        clobbers.push(i);
+                    }
+                } else if a.call_may_write(f, cx, i, &target) {
                     clobbers.push(i);
                 }
             }
@@ -463,45 +564,97 @@ fn check(
             break;
         }
     }
+    let allow_eq_triangle = matches!(base, Base::Slot(_));
+    let latches: SmallVec<[Block; 2]> = cfg.preds(l.header).iter().copied().filter(|p| in_loop.contains(p.index())).collect();
+    if keep_stores
+        && cx.decls.x86_64
+        && !allow_eq_triangle
+        && mem.iter().any(|&i| {
+            let ib = iblock[i.index()];
+            let on_every = latches.iter().any(|&lat| dt.dominates(ib, lat));
+            matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })
+                && !is_rare_side_call(f, cx, cfg, l, in_loop, iblock, i, on_every, false)
+        })
+    {
+        return None;
+    }
+    let mut writebacks: SmallVec<[Inst; 2]> = SmallVec::new();
     let mut reloads: SmallVec<[Inst; 2]> = SmallVec::new();
     let mut unreloadable: SmallVec<[Inst; 4]> = SmallVec::new();
-    if !clobbers.is_empty() && !stored_before_read(f, cfg, in_loop, &blocks, &accesses, &clobbers) {
-        let latches: SmallVec<[Block; 2]> = cfg.preds(l.header).iter().copied().filter(|p| in_loop.contains(p.index())).collect();
-        let can_reload_loc = match base {
-            Base::Slot(s) => off >= 0 && off + size as i64 <= i64::from(f.slots[s.index()].size),
-            Base::Val(v) => {
-                let params = f.entry_block().map(|e| f.block_params(e)).unwrap_or(&[]);
-                f.deref_args.iter().chain(&f.ro_args).any(|&(k, n)| params.get(k as usize) == Some(&v) && off >= 0 && off + size as i64 <= i64::from(n))
+    let can_reload_loc = match base {
+        Base::Slot(s) => off >= 0 && off + size as i64 <= i64::from(f.slots[s.index()].size),
+        Base::Val(v) => {
+            let params = f.entry_block().map(|e| f.block_params(e)).unwrap_or(&[]);
+            f.deref_args.iter().chain(&f.ro_args).any(|&(k, n)| params.get(k as usize) == Some(&v) && off >= 0 && off + size as i64 <= i64::from(n))
+        }
+        _ => false,
+    };
+    if !keep_stores {
+        if !any_store {
+            return None;
+        }
+        if !clobbers.is_empty() {
+            let init_before = |target_inst: Inst| -> bool {
+                let tb = iblock[target_inst.index()];
+                let mut init = tb == l.header || cfg.preds(tb).iter().any(|p| in_loop.contains(p.index()) && out_init[p]);
+                for &i in f.block_insts(tb) {
+                    if i == target_inst {
+                        return init;
+                    }
+                    if is_access(i) && matches!(f.inst(i), InstData::Store { .. }) {
+                        init = false;
+                    }
+                }
+                init
+            };
+            for &c in &clobbers {
+                let cb = iblock[c.index()];
+                let on_every = latches.iter().any(|&lat| dt.dominates(cb, lat));
+                if !matches!(f.inst(c), InstData::Call { .. })
+                    || !is_rare_side_call(f, cx, cfg, l, in_loop, iblock, c, on_every, allow_eq_triangle)
+                    || invoke_normal_of(f, c, cb).is_some_and(|nb| !in_loop.contains(nb.index()))
+                {
+                    return None;
+                }
+                let unstored_at_call = init_before(c);
+                if unstored_at_call {
+                    let Base::Slot(s) = base else { return None };
+                    if !(off >= 0 && off + size as i64 <= i64::from(f.slots[s.index()].size) && a.slot_unseen_in(s, &l.blocks)) {
+                        return None;
+                    }
+                    load_init = true;
+                }
+                writebacks.push(c);
+                if a.call_may_write(f, cx, c, &target) {
+                    if !can_reload_loc {
+                        return None;
+                    }
+                    reloads.push(c);
+                }
             }
-            _ => false,
-        };
-        let invoke_normal_of = |c: Inst, cb: Block| -> Option<Block> {
-            let insts = f.block_insts(cb);
-            if insts.len() >= 2
-                && insts[insts.len() - 2] == c
-                && let InstData::Invoke { normal, .. } = *f.inst(insts[insts.len() - 1])
-            {
-                return Some(normal.block);
+            let has_hot_store = accesses.iter().any(|&i| {
+                let ib = iblock[i.index()];
+                matches!(f.inst(i), InstData::Store { .. })
+                    && !f.blocks[ib.index()].cold
+                    && !writebacks.iter().any(|&c| iblock[c.index()] == ib)
+            });
+            if !has_hot_store {
+                return None;
             }
-            None
-        };
+            if !any_load && (load_init || !reloads.is_empty()) {
+                load_flags = MemFlags(store_flags.0 & (MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0 | MemFlags::STACK.0));
+            }
+        }
+    } else if !clobbers.is_empty() && !stored_before_read(f, cfg, in_loop, &blocks, &accesses, &clobbers) {
         for &c in &clobbers {
             let cb = iblock[c.index()];
-            let is_cold_reloadable = keep_stores
-                && can_reload_loc
-                && cb != l.header
-                && !latches.iter().any(|&lat| dt.dominates(cb, lat))
-                && match *f.inst(c) {
-                    InstData::Call { callee, .. } => {
-                        let d = cx.decls.func(callee);
-                        let cold_ok = f.blocks[cb.index()].cold || d.cold || d.noreturn;
-                        let invoke_ok = match invoke_normal_of(c, cb) {
-                            Some(nb) => in_loop.contains(nb.index()),
-                            None => true,
-                        };
-                        cold_ok && invoke_ok
-                    }
-                    _ => false,
+            let on_every = latches.iter().any(|&lat| dt.dominates(cb, lat));
+            let is_cold_reloadable = can_reload_loc
+                && matches!(f.inst(c), InstData::Call { .. })
+                && is_rare_side_call(f, cx, cfg, l, in_loop, iblock, c, on_every, allow_eq_triangle)
+                && match invoke_normal_of(f, c, cb) {
+                    Some(nb) => in_loop.contains(nb.index()),
+                    None => true,
                 };
             if is_cold_reloadable {
                 reloads.push(c);
@@ -516,7 +669,7 @@ fn check(
             let is_reload_block = |b: Block| {
                 reloads.iter().any(|&c| {
                     let cb = iblock[c.index()];
-                    cb == b || invoke_normal_of(c, cb) == Some(b)
+                    cb == b || (invoke_normal_of(f, c, cb) == Some(b) && cfg.preds(b).len() == 1)
                 })
             };
             let has_hot_load = accesses.iter().any(|&i| {
@@ -531,8 +684,25 @@ fn check(
     } else if !any_store {
         return None;
     }
-    let exiting: SmallVec<[Block; 4]> = blocks.iter().copied().filter(|&b| f.successors(b).iter().any(|s| !in_loop.contains(s.index()))).collect();
-    if exiting.is_empty() {
+    let has_non_writeback_exit = |b: Block| -> bool {
+        let Some(t) = f.terminator(b) else { return false };
+        let insts = f.block_insts(b);
+        let skip_unwind = !keep_stores
+            && insts.len() >= 2
+            && matches!(f.inst(t), InstData::Invoke { .. })
+            && writebacks.contains(&insts[insts.len() - 2]);
+        for e in 0..num_edges(f, t) {
+            if skip_unwind && e == 1 {
+                continue;
+            }
+            if !in_loop.contains(edge(f, t, e).block.index()) {
+                return true;
+            }
+        }
+        false
+    };
+    let exiting: SmallVec<[Block; 4]> = blocks.iter().copied().filter(|&b| has_non_writeback_exit(b)).collect();
+    if exiting.is_empty() && writebacks.is_empty() {
         return None;
     }
     // An exit that a path reaches without a store gets one all the same: it
@@ -545,12 +715,10 @@ fn check(
     if unstored_exit {
         let Base::Slot(s) = base else { return None };
         let calls = mem.iter().any(|&i| {
+            let ib = iblock[i.index()];
+            let on_every = latches.iter().any(|&lat| dt.dominates(ib, lat));
             matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })
-                && !f.blocks[iblock[i.index()].index()].cold
-                && !matches!(f.inst(i), InstData::Call { callee, .. } if {
-                    let d = cx.decls.func(*callee);
-                    d.cold || d.noreturn
-                })
+                && !is_rare_side_call(f, cx, cfg, l, in_loop, iblock, i, on_every, allow_eq_triangle)
         });
         if calls || !a.slot_unseen_in(s, &l.blocks) {
             return None;
@@ -583,7 +751,7 @@ fn check(
             return None;
         }
     }
-    Some(Plan { base, off: off as i32, ty, accesses, load_init, init_notrap, load_flags, store_flags, keep_stores, guard, unstored_exit, reloads })
+    Some(Plan { base, off: off as i32, ty, accesses, load_init, init_notrap, load_flags, store_flags, keep_stores, guard, unstored_exit, writebacks, reloads })
 }
 
 /// Whether the loop, once entered, reaches one of `accesses` before it can
@@ -943,6 +1111,11 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
         let mut k = 0;
         while k < f.blocks[b.index()].insts.len() {
             let i = f.blocks[b.index()].insts[k];
+            if plan.writebacks.contains(&i) {
+                let si = f.make_inst(InstData::Store { flags: plan.store_flags, value: cur, addr, offset: plan.off }, &[]);
+                f.blocks[b.index()].insts.insert(k, si);
+                k += 1;
+            }
             if plan.reloads.contains(&i) && !invoke_reload_calls.contains(&i) && matches!(f.inst(i), InstData::Call { .. }) {
                 let (ri, rv) = make1(f, InstData::Load { ty, flags: reload_flags, addr, offset: plan.off }, ty);
                 f.blocks[b.index()].insts.insert(k + 1, ri);
@@ -997,12 +1170,24 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
     // the start of an exit only this edge enters, else in a block of its own
     // on the edge.
     let mut incoming: FxHashMap<Block, usize> = FxHashMap::default();
+    for &c in plan.writebacks.iter().chain(&plan.reloads) {
+        if let Some(b) = f.layout.iter().copied().find(|&b| f.block_insts(b).contains(&c)) {
+            f.blocks[b.index()].cold = true;
+        }
+    }
     let mut exits: Vec<(Block, Inst, usize, Block)> = Vec::new();
     for &b in f.layout.iter().filter(|_| !plan.keep_stores) {
         let Some(t) = f.terminator(b) else { continue };
+        let insts = f.block_insts(b);
+        let skip_unwind = insts.len() >= 2
+            && matches!(f.inst(t), InstData::Invoke { .. })
+            && plan.writebacks.contains(&insts[insts.len() - 2]);
         for e in 0..num_edges(f, t) {
             let x = edge(f, t, e).block;
             *incoming.entry(x).or_default() += 1;
+            if skip_unwind && e == 1 {
+                continue;
+            }
             if in_loop.contains(b.index()) && !in_loop.contains(x.index()) {
                 exits.push((b, t, e, x));
             }

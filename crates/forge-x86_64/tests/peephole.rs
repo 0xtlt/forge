@@ -826,9 +826,13 @@ block2:
   t2 = bxor acc, t1
   t3 = imul t2, k2
   t4 = iadd t3, i
+  t5 = imul t4, k1
+  t6 = bxor t5, t2
+  t7 = imul t6, k2
+  t8 = iadd t7, t3
   one = iconst.i64 1
   i1 = iadd i, one
-  jump block1(i1, t4)
+  jump block1(i1, t8)
 block3:
   return acc
 }",
@@ -868,8 +872,14 @@ block3:
     };
     let larger_expected = |n: u64, seed: u64| {
         let mut acc = seed;
+        let k1 = 0x9e37_79b9_7f4a_7c15u64;
+        let k2 = 0xbf58_476d_1ce4_e5b9u64;
         for i in 0..n {
-            acc = (acc ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(i);
+            let t2 = acc ^ i.wrapping_mul(k1);
+            let t3 = t2.wrapping_mul(k2);
+            let t4 = t3.wrapping_add(i);
+            let t6 = t4.wrapping_mul(k1) ^ t2;
+            acc = t6.wrapping_mul(k2).wrapping_add(t3);
         }
         acc
     };
@@ -2415,6 +2425,59 @@ fn deferred_scale_mul_rmw_and_add_with_carry_preserve_shift() {
                     (u64::MAX, 5, u64::MAX.wrapping_add(60).wrapping_add(1)),
                 ]),
             ),
+        ],
+    );
+}
+
+#[test]
+fn select_fcmp_zero_uses_branchless_cmp_andps() {
+    let f_gt = compile(
+        "func @f_gt(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  fa = bitcast.f64 a
+  fb = bitcast.f64 b
+  z = fconst.f64 0x0
+  c = fcmp gt fa, fb
+  r = select c, fa, z
+  out = bitcast.i64 r
+  return out
+}
+",
+    );
+    let f_le_swapped = compile(
+        "func @f_le(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  fa = bitcast.f64 a
+  fb = bitcast.f64 b
+  z = fconst.f64 0x0
+  c = fcmp le fa, fb
+  r = select c, z, fa
+  out = bitcast.i64 r
+  return out
+}
+",
+    );
+    // Branchless CMPSD + ANDPS: no conditional jumps (`0x70..=0x7f`) in either function.
+    for (name, cf) in [("f_gt", &f_gt), ("f_le", &f_le_swapped)] {
+        assert!(cf.code.windows(2).any(|w| w == [0x0f, 0xc2]), "{name} should emit cmpsd: {:02x?}", cf.code);
+        assert!(cf.code.windows(2).any(|w| w == [0x0f, 0x54]), "{name} should emit andps: {:02x?}", cf.code);
+    }
+    let vals = [0.0f64, -0.0, 1.5, -2.5, f64::NAN, f64::INFINITY];
+    let mut gt_cases = Vec::new();
+    let mut le_cases = Vec::new();
+    for &a in &vals {
+        for &b in &vals {
+            let eg = if a > b { a } else { 0.0 };
+            let el = if a <= b { 0.0 } else { a };
+            gt_cases.push((a.to_bits(), b.to_bits(), eg.to_bits()));
+            le_cases.push((a.to_bits(), b.to_bits(), el.to_bits()));
+        }
+    }
+    run(
+        "select-fcmp-zero",
+        &[
+            (&f_gt, Run::Values(gt_cases)),
+            (&f_le_swapped, Run::Values(le_cases)),
         ],
     );
 }

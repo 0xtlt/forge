@@ -13631,6 +13631,63 @@ block5:
 }
 
 #[test]
+fn append_copy_four_param_countdown_bounded_loop() {
+    let src = r#"
+func @copy4(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 24 align 8
+  ss1 = slot 24 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = stack_addr ss0
+  v5 = stack_addr ss1
+  v6 = iconst.i64 0
+  v7 = iconst.i64 1
+  v8 = iconst.i64 -1
+  v9 = iconst.i64 578437695752307201
+  store v9, v5
+  store v9, v5+8
+  v10 = iadd v5, v0
+  store v3, v4
+  store v10, v4+8
+  store v6, v4+16
+  jump block1(v2, v6, v5, v1)
+block1(cnt: i64, len: i64, cur: i64, rem: i64):
+  brif cnt, block2, block5
+block2:
+  brif rem, block3, block5
+block3:
+  cnt1 = iadd cnt, v8
+  rem1 = iadd rem, v8
+  b = load.i8 cur
+  cur1 = iadd cur, v7
+  cap = load.i64 v4
+  full = icmp eq len, cap
+  brif full, block5, block4
+block4:
+  ptr = load.i64 v4+8
+  dst = iadd ptr, len
+  store b, dst
+  len1 = iadd len, v7
+  store len1, v4+16
+  jump block1(cnt1, len1, cur1, rem1)
+block5:
+  fin = load.i64 v4+16
+  w = load.i64 v10
+  r = bxor fin, w
+  return r
+}
+"#;
+    let m = passes(src, &["append_copy"]);
+    assert_has(&text(&m, "copy4"), "memmove");
+    let mut runs = vec![];
+    for dst in [0, 1, 8] {
+        for (rem, count, cap) in [(0, 8, 8), (8, 0, 8), (8, 8, 8), (5, 8, 8), (8, 5, 8), (8, 8, 3)] {
+            runs.push(("copy4", [dst, rem, count, cap].map(Val::i64).to_vec()));
+        }
+    }
+    check_runs(src, &m, &runs);
+}
+
+#[test]
 fn reflected_crc_byte_uses_the_target_crc_or_one_nibble_table() {
     use std::fmt::Write;
 

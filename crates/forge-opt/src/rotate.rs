@@ -50,6 +50,12 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         changed = true;
     }
     for _ in 0..MAX_ROUNDS {
+        if !simplify_inclusive_range_loop(f) {
+            break;
+        }
+        changed = true;
+    }
+    for _ in 0..MAX_ROUNDS {
         if !rotate_trivial_nested_brif(f) {
             break;
         }
@@ -506,6 +512,553 @@ fn rotate_trivial_nested_brif(f: &mut Function) -> bool {
     false
 }
 
+
+/// Simplifies an inclusive-range loop (`for x in start..=end`) from two
+/// per-iteration loop checks (`exhausted` / overflow + `x > end`) into a
+/// single pre-loop `start > end` entry guard and a single `x == end` latch
+/// check with a plain wrapping `x + 1` increment.
+///
+/// Matches both unrotated (`h(x, exh): brif exh, exit, cmp; cmp: icmp x > end`)
+/// and already-rotated (`h(x): icmp x > end; latch: brif ov, exit, h(x+1)`)
+/// shapes for unsigned (`uadd_overflow`) and signed (`sadd_overflow`) integer
+/// induction variables.
+fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let ana = analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
+
+    // Helper: parse `cmp_b` as a pure comparison block testing `v_cur > end`
+    // (exiting to `exit_dest` and staying at `stay_dest`).
+    let parse_cmp_block = |f: &Function,
+                           cmp_b: Block,
+                           h: Block,
+                           in_loop: &BitSet,
+                           h_params: &[Value],
+                           exh_idx: Option<usize>|
+     -> Option<(usize, Value, bool, BlockCall, BlockCall, SmallVec<[Inst; 4]>)> {
+        let insts = f.block_insts(cmp_b);
+        let (&term, body) = insts.split_last()?;
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { return None };
+        if then_dest.block == else_dest.block {
+            return None;
+        }
+        let then_in = in_loop.contains(then_dest.block.index());
+        let else_in = in_loop.contains(else_dest.block.index());
+        if then_in == else_in {
+            return None;
+        }
+        let (stay_call, exit_call, exit_is_then) = if then_in {
+            (then_dest, else_dest, false)
+        } else {
+            (else_dest, then_dest, true)
+        };
+        if stay_call.block == h || stay_call.block == cmp_b || !f.list(stay_call.args).is_empty() {
+            return None;
+        }
+        if !f.block_params(stay_call.block).is_empty() || cfg.preds(stay_call.block) != [cmp_b] {
+            return None;
+        }
+        let cond = f.resolve(cond);
+        let ValueDef::Result(cmp_inst, 0) = f.values[cond.index()].def else { return None };
+        if !body.contains(&cmp_inst) {
+            return None;
+        }
+        // Only allow the icmp and any pure iconsts in `cmp_b`.
+        let mut local_insts: SmallVec<[Inst; 4]> = SmallVec::new();
+        for &bi in body {
+            if bi == cmp_inst || matches!(f.inst(bi), InstData::Iconst { .. }) {
+                local_insts.push(bi);
+            } else {
+                return None;
+            }
+        }
+        let InstData::Icmp { cc, args: [a0, a1] } = *f.inst(cmp_inst) else { return None };
+        let a0 = f.resolve(a0);
+        let a1 = f.resolve(a1);
+        let ty = f.value_type(a0);
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            return None;
+        }
+        // Exit condition must be strictly `v_cur > end` (unsigned or signed).
+        let (v_cur, end, signed) = match (cc, exit_is_then) {
+            (IntCC::Ult, true) | (IntCC::Uge, false) => (a1, a0, false),
+            (IntCC::Ugt, true) | (IntCC::Ule, false) => (a0, a1, false),
+            (IntCC::Slt, true) | (IntCC::Sge, false) => (a1, a0, true),
+            (IntCC::Sgt, true) | (IntCC::Sle, false) => (a0, a1, true),
+            _ => return None,
+        };
+        let cur_idx = h_params.iter().position(|&p| p == v_cur)?;
+        if exh_idx == Some(cur_idx) {
+            return None;
+        }
+        // `end` must be loop-invariant (either a constant or defined outside `in_loop`).
+        let end_inv = match f.values[end.index()].def {
+            ValueDef::Param(pb, _) => !in_loop.contains(pb.index()),
+            ValueDef::Result(di, _) => {
+                matches!(f.inst(di), InstData::Iconst { .. })
+                    || f.layout.iter().any(|&b| !in_loop.contains(b.index()) && f.block_insts(b).contains(&di))
+            }
+            ValueDef::Alias(_) => false,
+        };
+        if !end_inv {
+            return None;
+        }
+        Some((cur_idx, end, signed, stay_call, exit_call, local_insts))
+    };
+
+    for l in &li.loops {
+        let h = l.header;
+        if h == entry {
+            continue;
+        }
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &l.blocks {
+            in_loop.insert(b.index());
+        }
+        // No block other than `h` may be entered from outside the loop.
+        if l.blocks.iter().any(|&b| b != h && cfg.preds(b).iter().any(|p| !in_loop.contains(p.index()))) {
+            continue;
+        }
+        let mut entries: SmallVec<[Block; 2]> = SmallVec::new();
+        let mut latches: SmallVec<[Block; 2]> = SmallVec::new();
+        for &p in cfg.preds(h) {
+            if in_loop.contains(p.index()) {
+                latches.push(p);
+            } else {
+                entries.push(p);
+            }
+        }
+        if entries.is_empty() || latches.len() != 1 {
+            continue;
+        }
+        let latch_pred = latches[0];
+        let h_params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
+        if h_params.is_empty() {
+            continue;
+        }
+
+        // Determine Shape A (unrotated: `h` branches on `v_exh`, then `b_cmp`)
+        // or Shape B (rotated: `h` is `b_cmp`, latch branches on `v_ov`).
+        let (exh_idx, cmp_b, cur_idx, end, signed, body_b, exit_h, cmp_local_insts, latch_b, ov_inst, ov_block, back_args, exit_l_opt, skip_bridge) = {
+            let h_insts = f.block_insts(h);
+            // Try Shape A first: `h` has only `brif v_exh, exit_h, cmp_b`.
+            let shape_a = (|| {
+                let &[h_term] = h_insts else { return None };
+                let InstData::Brif { cond, then_dest, else_dest } = *f.inst(h_term) else { return None };
+                let v_exh = f.resolve(cond);
+                let exh_idx = h_params.iter().position(|&p| p == v_exh)?;
+                if f.value_type(v_exh) != Type::I8 {
+                    return None;
+                }
+                if in_loop.contains(then_dest.block.index()) || !in_loop.contains(else_dest.block.index()) {
+                    return None;
+                }
+                let cmp_b = else_dest.block;
+                if cmp_b == h || !f.list(else_dest.args).is_empty() || !f.block_params(cmp_b).is_empty() || cfg.preds(cmp_b) != [h] {
+                    return None;
+                }
+                // Every outside entry edge must pass 0 for `v_exh` (either
+                // directly `iconst.i8 0`, or a block param of a non-loop block
+                // all of whose incoming edges pass `iconst.i8 0`).
+                let is_zero_i8 = |val: Value| -> bool {
+                    let v = f.resolve(val);
+                    if iconst_of(f, v) == Some((Type::I8, 0)) {
+                        return true;
+                    }
+                    if let ValueDef::Param(pb, pk) = f.values[v.index()].def
+                        && !in_loop.contains(pb.index())
+                        && !cfg.preds(pb).is_empty()
+                    {
+                        return cfg.preds(pb).iter().all(|&pp| {
+                            let Some(pt) = f.terminator(pp) else { return false };
+                            let mut any = false;
+                            for pe in 0..num_edges(f, pt) {
+                                let pbc = edge(f, pt, pe);
+                                if pbc.block == pb {
+                                    any = true;
+                                    let Some(&pa) = f.list(pbc.args).get(pk as usize) else { return false };
+                                    if iconst_of(f, f.resolve(pa)) != Some((Type::I8, 0)) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            any
+                        });
+                    }
+                    false
+                };
+                for &ep in &entries {
+                    let et = f.terminator(ep)?;
+                    let mut saw = false;
+                    for e in 0..num_edges(f, et) {
+                        let bc = edge(f, et, e);
+                        if bc.block == h {
+                            saw = true;
+                            let arg = f.resolve(*f.list(bc.args).get(exh_idx)?);
+                            if !is_zero_i8(arg) {
+                                return None;
+                            }
+                        }
+                    }
+                    if !saw {
+                        return None;
+                    }
+                }
+                let (cur_idx, end, signed, stay_call, exit_c, local_insts) =
+                    parse_cmp_block(f, cmp_b, h, &in_loop, &h_params, Some(exh_idx))?;
+                if exit_c.block != then_dest.block {
+                    return None;
+                }
+                let ea_h: SmallVec<[Value; 8]> = f.list(then_dest.args).iter().map(|&v| f.resolve(v)).collect();
+                let ea_c: SmallVec<[Value; 8]> = f.list(exit_c.args).iter().map(|&v| f.resolve(v)).collect();
+                if ea_h != ea_c {
+                    return None;
+                }
+                if latch_pred == h || latch_pred == cmp_b {
+                    return None;
+                }
+                let lt = f.terminator(latch_pred)?;
+                let InstData::Jump { dest } = *f.inst(lt) else { return None };
+                if dest.block != h {
+                    return None;
+                }
+                let back_args: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
+                if back_args.len() != h_params.len() {
+                    return None;
+                }
+                let v_next = back_args[cur_idx];
+                let v_ov = back_args[exh_idx];
+                let ValueDef::Result(ov_inst, 0) = f.values[v_next.index()].def else { return None };
+                if !matches!(f.values[v_ov.index()].def, ValueDef::Result(i, 1) if i == ov_inst) {
+                    return None;
+                }
+                let ov_block = l.blocks.iter().copied().find(|&b| f.block_insts(b).contains(&ov_inst))?;
+                if !dt.dominates(ov_block, latch_pred) {
+                    return None;
+                }
+                Some((Some(exh_idx), cmp_b, cur_idx, end, signed, stay_call.block, then_dest, local_insts, latch_pred, ov_inst, ov_block, back_args, None, None))
+            })();
+
+            if let Some(res) = shape_a {
+                res
+            } else {
+                // Try Shape B: `h` is the `cmp` block and latch branches on `v_ov`.
+                let Some((cur_idx, end, signed, stay_call, exit_h, local_insts)) =
+                    parse_cmp_block(f, h, h, &in_loop, &h_params, None)
+                else {
+                    continue;
+                };
+                // Latch may be `brif v_ov, exit_l, h(back_args)` directly or via a
+                // single-pred jump-only bridge block `latch_pred: jump h(back_args)`.
+                let Some((latch_b, exit_l, back_args, skip_bridge, v_ov)) = (|| {
+                    let lt = f.terminator(latch_pred)?;
+                    match *f.inst(lt) {
+                        InstData::Brif { cond, then_dest, else_dest } => {
+                            if else_dest.block == h && !in_loop.contains(then_dest.block.index()) {
+                                let ba: SmallVec<[Value; 8]> = f.list(else_dest.args).iter().map(|&v| f.resolve(v)).collect();
+                                Some((latch_pred, then_dest, ba, None, f.resolve(cond)))
+                            } else {
+                                None
+                            }
+                        }
+                        InstData::Jump { dest } if dest.block == h && f.block_insts(latch_pred).len() == 1 && f.block_params(latch_pred).is_empty() && cfg.preds(latch_pred).len() == 1 => {
+                            let bp = cfg.preds(latch_pred)[0];
+                            if !in_loop.contains(bp.index()) || bp == h {
+                                return None;
+                            }
+                            let bt = f.terminator(bp)?;
+                            let InstData::Brif { cond, then_dest, else_dest } = *f.inst(bt) else { return None };
+                            if else_dest.block == latch_pred && f.list(else_dest.args).is_empty() && !in_loop.contains(then_dest.block.index()) {
+                                let ba: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
+                                Some((bp, then_dest, ba, Some(latch_pred), f.resolve(cond)))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                })() else {
+                    continue;
+                };
+                if latch_b == h || back_args.len() != h_params.len() {
+                    continue;
+                }
+                let v_next = back_args[cur_idx];
+                let ValueDef::Result(ov_inst, 0) = f.values[v_next.index()].def else { continue };
+                if !matches!(f.values[v_ov.index()].def, ValueDef::Result(i, 1) if i == ov_inst) {
+                    continue;
+                }
+                let Some(ov_block) = l.blocks.iter().copied().find(|&b| f.block_insts(b).contains(&ov_inst)) else {
+                    continue;
+                };
+                if !dt.dominates(ov_block, latch_b) {
+                    continue;
+                }
+                // `exit_l` must match `exit_h` with `h_params` substituted by `back_args`.
+                if exit_l.block != exit_h.block {
+                    continue;
+                }
+                let eh_args = f.list(exit_h.args);
+                let el_args = f.list(exit_l.args);
+                if eh_args.len() != el_args.len() {
+                    continue;
+                }
+                let sub_match = eh_args.iter().zip(el_args.iter()).all(|(&a, &b)| {
+                    let a = f.resolve(a);
+                    let b = f.resolve(b);
+                    let expected = h_params.iter().position(|&p| p == a).map_or(a, |k| back_args[k]);
+                    expected == b
+                });
+                if !sub_match {
+                    continue;
+                }
+                (None, h, cur_idx, end, signed, stay_call.block, exit_h, local_insts, latch_b, ov_inst, ov_block, back_args, Some(exit_l), skip_bridge)
+            }
+        };
+
+        // Check `ov_inst` is `uadd_overflow(v_cur, 1)` (unsigned) or `sadd_overflow(v_cur, 1)` (signed).
+        let v_cur = h_params[cur_idx];
+        let v_ty = f.value_type(v_cur);
+        let want_op = if signed { OverflowOp::Sadd } else { OverflowOp::Uadd };
+        let InstData::Overflow { op, args: [oa0, oa1] } = *f.inst(ov_inst) else { continue };
+        if op != want_op {
+            continue;
+        }
+        let oa0 = f.resolve(oa0);
+        let oa1 = f.resolve(oa1);
+        let one_val = if oa0 == v_cur && iconst_of(f, oa1) == Some((v_ty, 1)) {
+            oa1
+        } else if oa1 == v_cur && iconst_of(f, oa0) == Some((v_ty, 1)) {
+            oa0
+        } else {
+            continue;
+        };
+        let (v_next, v_ov) = {
+            let mut ov_res = f.inst_results(ov_inst);
+            (ov_res.next().unwrap(), ov_res.next().unwrap())
+        };
+
+        // `exit_h.args` must not reference `v_cur` or `v_exh`.
+        let v_exh_opt = exh_idx.map(|k| h_params[k]);
+        if f.list(exit_h.args).iter().any(|&a| {
+            let a = f.resolve(a);
+            a == v_cur || v_exh_opt == Some(a)
+        }) {
+            continue;
+        }
+
+        // Verify uses across the entire function:
+        // 1. No block outside `in_loop` directly uses any param of `h` or any local inst of `cmp_b`.
+        // 2. `v_exh` (if Shape A) is only used by `h`'s terminator.
+        // 3. `v_ov` is only used by `latch_b`'s terminator.
+        // 4. `cmp_local_insts` results are only used inside `cmp_b`.
+        // 5. Track whether `v_next` has any use other than `back_args[cur_idx]` (so we know
+        //    whether we can sink `v_cur + 1` to `latch_b`).
+        let h_term = f.terminator(h).unwrap();
+        let latch_term = f.terminator(latch_b).unwrap();
+        let bridge_term = skip_bridge.and_then(|b| f.terminator(b));
+        let mut bad = false;
+        let mut next_used_in_body = false;
+        for &b in &f.layout {
+            if !dt.is_reachable(b) {
+                continue;
+            }
+            let inside = in_loop.contains(b.index());
+            for &i in f.block_insts(b) {
+                f.for_each_arg(i, |raw| {
+                    let v = f.resolve(raw);
+                    if !inside {
+                        if h_params.contains(&v) {
+                            bad = true;
+                        }
+                        if cmp_local_insts.iter().any(|&ci| f.inst_results(ci).any(|r| r == v)) {
+                            bad = true;
+                        }
+                    } else if b != cmp_b && cmp_local_insts.iter().any(|&ci| f.inst_results(ci).any(|r| r == v)) {
+                        bad = true;
+                    }
+                    if v_exh_opt == Some(v) && i != h_term {
+                        bad = true;
+                    }
+                    if v == v_ov && i != latch_term {
+                        bad = true;
+                    }
+                    if v == v_next {
+                        let is_back_only = match skip_bridge {
+                            Some(_) => Some(i) == bridge_term,
+                            None => i == latch_term,
+                        };
+                        if !is_back_only {
+                            next_used_in_body = true;
+                        }
+                    }
+                });
+            }
+            if bad {
+                break;
+            }
+        }
+        if bad {
+            continue;
+        }
+        // In Shape A, also check `v_ov` only appears once in `latch_term` (at `exh_idx`),
+        // and in Shape B, `v_ov` does not appear in `exit_l.args` or `back_args`.
+        if let Some(ei) = exh_idx {
+            if back_args.iter().enumerate().any(|(k, &v)| k != ei && v == v_ov) {
+                continue;
+            }
+        } else {
+            if back_args.contains(&v_ov) || exit_l_opt.is_some_and(|el| f.list(el.args).iter().any(|&a| f.resolve(a) == v_ov)) {
+                continue;
+            }
+        }
+
+        // Everything verified! Perform the rewrite:
+        // Build kept param indices (all `h_params` except `exh_idx`).
+        let kept_idx: SmallVec<[usize; 8]> = (0..h_params.len()).filter(|&k| Some(k) != exh_idx).collect();
+        let kept_h_params: SmallVec<[Value; 8]> = kept_idx.iter().map(|&k| h_params[k]).collect();
+
+        // 1. Add mirroring block params to `body_b` (the new loop header).
+        let mut body_params: SmallVec<[Value; 8]> = SmallVec::with_capacity(kept_h_params.len());
+        for &hp in &kept_h_params {
+            let bp = f.append_block_param(body_b, f.value_type(hp));
+            body_params.push(bp);
+        }
+        let body_cur = body_params[kept_idx.iter().position(|&k| k == cur_idx).unwrap()];
+        let map_h_to_body = |v: Value| -> Value {
+            kept_h_params.iter().position(|&hp| hp == v).map_or(v, |k| body_params[k])
+        };
+
+        // 2. Rewrite all uses of `kept_h_params` inside `in_loop \ {h, cmp_b}` to `body_params`.
+        for &b in &l.blocks {
+            if b == h || b == cmp_b {
+                continue;
+            }
+            for k in 0..f.blocks[b.index()].insts.len() {
+                let i = f.blocks[b.index()].insts[k];
+                let mut hit = false;
+                f.for_each_arg(i, |a| hit |= kept_h_params.contains(&f.resolve(a)));
+                if hit {
+                    if f.inst(i).is_terminator() || f.inst(i).is_call() {
+                        crate::thread::clone_lists(f, i);
+                    }
+                    resolve_args(f, i);
+                    f.map_args(i, &map_h_to_body);
+                }
+            }
+        }
+
+        // 3. Rewrite outside entry edges to `h`: drop `exh_idx` if Shape A.
+        if let Some(ei) = exh_idx {
+            for &ep in &entries {
+                let et = f.terminator(ep).unwrap();
+                crate::thread::clone_lists(f, et);
+                for e in 0..num_edges(f, et) {
+                    let bc = edge(f, et, e);
+                    if bc.block == h {
+                        let new_args: SmallVec<[Value; 8]> = f
+                            .list(bc.args)
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, _)| k != ei)
+                            .map(|(_, &v)| f.resolve(v))
+                            .collect();
+                        let new_bc = f.block_call(h, &new_args);
+                        *edge_mut(f, et, e) = new_bc;
+                    }
+                }
+            }
+            f.blocks[h.index()].params.remove(ei);
+            for (k, &pv) in f.blocks[h.index()].params.iter().enumerate().skip(ei) {
+                f.values[pv.index()].def = ValueDef::Param(h, k as u16);
+            }
+        }
+
+        // 4. Rebuild `h` as the pre-loop entry guard:
+        //    `cmp_inst` (from `cmp_b`), `brif cmp_res, exit_h, body_b(kept_h_params)`.
+        let exit_h_args: SmallVec<[Value; 8]> = f.list(exit_h.args).iter().map(|&v| f.resolve(v)).collect();
+        let exit_h_call = f.block_call(exit_h.block, &exit_h_args);
+        let body_entry_call = f.block_call(body_b, &kept_h_params);
+        if cmp_b != h {
+            // Move pure `cmp_local_insts` from `cmp_b` to `h`, and rewrite `brif`.
+            let cmp_term = f.terminator(cmp_b).unwrap();
+            let InstData::Brif { cond, then_dest, .. } = *f.inst(cmp_term) else { unreachable!() };
+            let exit_is_then = !in_loop.contains(then_dest.block.index());
+            let (then_d, else_d) = if exit_is_then { (exit_h_call, body_entry_call) } else { (body_entry_call, exit_h_call) };
+            let new_br = f.make_inst(InstData::Brif { cond: f.resolve(cond), then_dest: then_d, else_dest: else_d }, &[]);
+            let mut new_h_insts: Vec<Inst> = cmp_local_insts.into_iter().collect();
+            new_h_insts.push(new_br);
+            f.blocks[h.index()].insts = new_h_insts;
+            f.blocks[cmp_b.index()].insts.clear();
+        } else {
+            let h_term = f.terminator(h).unwrap();
+            crate::thread::clone_lists(f, h_term);
+            let InstData::Brif { then_dest, .. } = *f.inst(h_term) else { unreachable!() };
+            let stay_edge = if in_loop.contains(then_dest.block.index()) { 0 } else { 1 };
+            *edge_mut(f, h_term, stay_edge) = body_entry_call;
+        }
+
+        // 5. Replace `ov_inst` with plain `iadd(body_cur, 1)` (at `ov_block` if `v_next`
+        //    is used in the body, or sunk to `latch_b` right before the backedge otherwise).
+        let (new_next, sunk_add_inst) = if next_used_in_body {
+            let (add_i, add_v) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [body_cur, one_val] }, v_ty);
+            let pos = f.blocks[ov_block.index()].insts.iter().position(|&i| i == ov_inst).unwrap();
+            f.blocks[ov_block.index()].insts[pos] = add_i;
+            // Alias `v_next` -> `add_v` everywhere.
+            f.values[v_next.index()].def = ValueDef::Alias(add_v);
+            (add_v, None)
+        } else {
+            let pos = f.blocks[ov_block.index()].insts.iter().position(|&i| i == ov_inst).unwrap();
+            f.blocks[ov_block.index()].insts.remove(pos);
+            let (one_i, one_v) = make1(f, InstData::Iconst { ty: v_ty, imm: 1 }, v_ty);
+            let (add_i, add_v) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [body_cur, one_v] }, v_ty);
+            (add_v, Some((one_i, add_i)))
+        };
+
+        // 6. Rewrite `latch_b` terminator:
+        //    `c_done = icmp eq body_cur, end`
+        //    `brif c_done, exit_l_call, body_b(new_back_args)`
+        let new_back_args: SmallVec<[Value; 8]> = kept_idx
+            .iter()
+            .map(|&k| {
+                if k == cur_idx {
+                    new_next
+                } else {
+                    map_h_to_body(back_args[k])
+                }
+            })
+            .collect();
+        let exit_l_args: SmallVec<[Value; 8]> = if let Some(el) = exit_l_opt {
+            f.list(el.args).iter().map(|&v| map_h_to_body(f.resolve(v))).collect()
+        } else {
+            exit_h_args
+                .iter()
+                .map(|&a| {
+                    h_params
+                        .iter()
+                        .position(|&p| p == a)
+                        .map_or(a, |k| map_h_to_body(back_args[k]))
+                })
+                .collect()
+        };
+        let exit_l_call = f.block_call(exit_h.block, &exit_l_args);
+        let body_back_call = f.block_call(body_b, &new_back_args);
+        let (cmp_i, cmp_v) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [body_cur, end] }, Type::I8);
+        let new_latch_br = f.make_inst(InstData::Brif { cond: cmp_v, then_dest: exit_l_call, else_dest: body_back_call }, &[]);
+        f.blocks[latch_b.index()].insts.pop();
+        if let Some((one_i, add_i)) = sunk_add_inst {
+            f.blocks[latch_b.index()].insts.push(one_i);
+            f.blocks[latch_b.index()].insts.push(add_i);
+        }
+        f.blocks[latch_b.index()].insts.push(cmp_i);
+        f.blocks[latch_b.index()].insts.push(new_latch_br);
+
+        remove_unreachable_blocks(f);
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +1112,47 @@ block6(res: i64):
         for (n, seed) in [(0u64, 0u32), (1, 0), (5, 0b10101), (8, 0)] {
             let args = [Val::u64(n), Val::i32(seed as i32)];
             check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn simplifies_inclusive_range_loop_to_single_latch_check() {
+        let orig = parse_module(
+            r#"
+func @sum_incl(i8, i8) -> i64 export {
+block0(start: i8, end: i8):
+  z8 = iconst.i8 0
+  z64 = iconst.i64 0
+  jump block1(start, z8, z64)
+block1(x: i8, exh: i8, acc: i64):
+  brif exh, block4(acc), block2
+block2:
+  gt = icmp ugt x, end
+  brif gt, block4(acc), block3
+block3:
+  x64 = uext.i64 x
+  acc1 = iadd acc, x64
+  one = iconst.i8 1
+  nx, ov = uadd_overflow x, one
+  jump block1(nx, ov, acc1)
+block4(res: i64):
+  return res
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("sum_incl").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("uadd_overflow"), "expected overflow check removed:
+{ir}");
+        for (start, end) in [(0u8, 0u8), (0, 5), (5, 3), (253, 255), (255, 255), (255, 0)] {
+            let args = [Val::i8(start as i8), Val::i8(end as i8)];
+            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
         }
     }
 }

@@ -191,12 +191,38 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block, entry: Block, an
     let all_pure = body.iter().all(|&i| f.inst(i).is_pure());
     if shared {
         // Cloning a shared side block duplicates its instructions into `h`,
-        // so keep it tiny and free of dominance-dependent loads.
+        // so keep it tiny and free of dominance-dependent loads. Also verify
+        // that none of `b`'s parameters or defined values escape `b` (e.g.
+        // when `b` is a loop header dominating `h` and `dest.block`): bypassing
+        // `b` on one edge would leave those dominating values stale.
         if non_const > MAX_SIDE_INSTS || body.len() > MAX_SIDE_INSTS + 3 {
             return None;
         }
         if !all_pure && !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i)) {
             return None;
+        }
+        let mut defs: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(b));
+        for &i in body {
+            defs.extend(f.inst_results(i));
+        }
+        if !defs.is_empty() {
+            for &ob in &f.layout {
+                if ob == b {
+                    continue;
+                }
+                for &oi in f.block_insts(ob) {
+                    let mut escaped = false;
+                    f.for_each_arg(oi, |v| {
+                        let r = f.resolve(v);
+                        if defs.contains(&r) {
+                            escaped = true;
+                        }
+                    });
+                    if escaped {
+                        return None;
+                    }
+                }
+            }
         }
         return Some((dest, true));
     }
@@ -1040,6 +1066,41 @@ block4(flag: i8):
                     check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shared_side_block_with_escaping_def_is_not_if_converted() {
+        let orig = forge_ir::parse::parse_module(
+            r#"
+func @loop_dom(i64, i64) -> i64 export {
+block0(n: i64, init: i64):
+  z = iconst.i64 0
+  jump block1(z, init)
+block1(i: i64, acc: i64):
+  one = iconst.i64 1
+  i1 = iadd i, one
+  c1 = icmp ult i, n
+  brif c1, block2, block3(acc)
+block2:
+  acc1 = iadd acc, i1
+  c2 = icmp ult i1, n
+  brif c2, block1(i1, acc1), block3(acc1)
+block3(res: i64):
+  return res
+}
+"#,
+        )
+        .unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("loop_dom").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let _ = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        for n in [0i64, 1, 2, 5] {
+            let args = [Val::i64(n), Val::i64(10)];
+            check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
         }
     }
 }

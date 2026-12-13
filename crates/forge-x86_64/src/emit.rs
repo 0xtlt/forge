@@ -338,6 +338,37 @@ struct U64ToFStub {
     loc: u64,
 }
 
+/// Out-of-line NaN slow path for `MInst::FMinMax`, emitted after the function's
+/// blocks so the hot non-NaN path has no inline NaN handler or skip jump.
+struct FMinMaxStub {
+    sz: FSz,
+    d: u8,
+    a: u8,
+    b: u8,
+    /// Index in `Emitter::fixups` of the hot `jp <stub>` branch.
+    jp_fixup: usize,
+    /// Code offset right after the non-NaN sequence where the stub returns.
+    resume_off: u32,
+    /// Source location active at the `MInst::FMinMax` site (for `.debug_line`).
+    loc: u64,
+}
+
+/// Out-of-line NaN/overflow slow path for `MInst::FToInt`, emitted after the
+/// function's blocks so the hot in-range conversion has no inline slow path.
+struct FToIntStub {
+    signed: bool,
+    isz: Sz,
+    fsz: FSz,
+    d: u8,
+    n: u8,
+    /// Index in `Emitter::fixups` of the hot branch to this stub.
+    br_fixup: usize,
+    /// Code offset right after the hot branch where the stub returns.
+    resume_off: u32,
+    /// Source location active at the `MInst::FToInt` site (for `.debug_line`).
+    loc: u64,
+}
+
 struct Emitter<'a> {
     seh_record: &'a mut Vec<u8>,
     prologue_end: &'a mut u32,
@@ -421,6 +452,10 @@ struct Emitter<'a> {
     loop_parent: &'a [u32],
     /// Deferred `MInst::U64ToF` `>= 2^63` slow-path stubs emitted after blocks.
     u64tof_stubs: Vec<U64ToFStub>,
+    /// Deferred `MInst::FMinMax` NaN slow-path stubs emitted after blocks.
+    fminmax_stubs: Vec<FMinMaxStub>,
+    /// Deferred `MInst::FToInt` NaN/overflow slow-path stubs emitted after blocks.
+    ftoint_stubs: Vec<FToIntStub>,
     /// Whether `MInst::U64ToF` emits its `>= 2^63` slow path out-of-line.
     allow_cold_stubs: bool,
     /// See [`EmitCtx::entry_tests`].
@@ -893,6 +928,8 @@ fn emit_once(
         loop_of: &lc.loop_of,
         loop_parent: &lc.loop_parent,
         u64tof_stubs: Vec::new(),
+        fminmax_stubs: Vec::new(),
+        ftoint_stubs: Vec::new(),
         allow_cold_stubs: true,
         entry_tests: &ec.entry_tests,
     };
@@ -3622,6 +3659,8 @@ fn emit_body(
     }
     em.in_pre_prologue = false;
     em.emit_u64tof_stubs(dbg);
+    em.emit_fminmax_stubs(dbg);
+    em.emit_ftoint_stubs(dbg);
     Ok(())
 }
 
@@ -5446,6 +5485,118 @@ impl Emitter<'_> {
         }
     }
 
+    fn emit_fminmax_stubs(&mut self, dbg: bool) {
+        if self.fminmax_stubs.is_empty() {
+            return;
+        }
+        self.cold = true;
+        self.cur_src_block = NONE;
+        let stubs = std::mem::take(&mut self.fminmax_stubs);
+        for stub in stubs {
+            let stub_off = self.pos();
+            self.fixups[stub.jp_fixup].target = stub_off;
+            if dbg {
+                self.row(stub.loc);
+            }
+            let (cmp, sub) = match stub.sz {
+                FSz::H => unreachable!("f16 minmax is promoted to f32"),
+                FSz::S => (sse::UCOMISS, sse::SUBSS),
+                FSz::D => (sse::UCOMISD, sse::SUBSD),
+            };
+            self.xscratch_mask = None;
+            self.sse(cmp, stub.b, stub.b);
+            self.movaps(stub.d, stub.b);
+            let done = self.jcc8(Cc::Np);
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.movaps(stub.d, stub.a);
+            self.sse(sub, stub.d, self.frame.xscratch);
+            self.bind8(done);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+        }
+    }
+
+    fn emit_ftoint_stubs(&mut self, dbg: bool) {
+        if self.ftoint_stubs.is_empty() {
+            return;
+        }
+        self.cold = true;
+        self.cur_src_block = NONE;
+        let stubs = std::mem::take(&mut self.ftoint_stubs);
+        for stub in stubs {
+            let stub_off = self.pos();
+            self.fixups[stub.br_fixup].target = stub_off;
+            if dbg {
+                self.row(stub.loc);
+            }
+            self.xscratch_mask = None;
+            self.f_to_int_slow(stub.signed, stub.isz, stub.fsz, stub.d, stub.n);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+        }
+    }
+
+    fn f_to_int_slow(&mut self, signed: bool, isz: Sz, fsz: FSz, d: u8, n: u8) {
+        let ucomis = match fsz {
+            FSz::S => sse::UCOMISS,
+            FSz::D => sse::UCOMISD,
+            FSz::H => unreachable!("f16 int conversions lower through f32"),
+        };
+        if signed {
+            self.sse(ucomis, n, n);
+            let nan = self.jcc8(Cc::P);
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.sse(ucomis, n, self.frame.xscratch);
+            let done2 = self.jcc8(Cc::Be);
+            self.mov_ri(d, if isz == Sz::Q { i64::MAX as u64 } else { i32::MAX as u64 });
+            let done3 = self.jmp8();
+            self.bind8(nan);
+            self.mov_ri(d, 0);
+            self.bind8(done2);
+            self.bind8(done3);
+        } else if isz == Sz::L {
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.sse(ucomis, n, self.frame.xscratch);
+            self.mov_ri(d, 0);
+            let done2 = self.jcc8(Cc::Be);
+            self.mov_ri(d, u32::MAX as u64);
+            self.bind8(done2);
+        } else {
+            self.sse(ucomis, n, n);
+            let zero = self.jcc8(Cc::P);
+            match fsz {
+                FSz::S => {
+                    self.mov_ri(R11H, 0xDF00_0000);
+                    self.movdq_to_xmm(false, self.frame.xscratch, R11H);
+                    self.sse(sse::ADDSS, self.frame.xscratch, n);
+                    self.movdq_from_xmm(false, self.frame.xscratch, R11H);
+                    self.test_rr(Sz::L, R11H, R11H);
+                }
+                FSz::D => {
+                    self.mov_ri(R11H, 0xC3E0_0000_0000_0000);
+                    self.movdq_to_xmm(true, self.frame.xscratch, R11H);
+                    self.sse(sse::ADDSD, self.frame.xscratch, n);
+                    self.movdq_from_xmm(true, self.frame.xscratch, R11H);
+                    self.test_rr(Sz::Q, R11H, R11H);
+                }
+                FSz::H => unreachable!("f16 int conversions lower through f32"),
+            }
+            let zero2 = self.jcc8(Cc::S);
+            self.cvttf2si(Sz::Q, fsz, d, self.frame.xscratch);
+            self.test_rr(Sz::Q, d, d);
+            let max = self.jcc8(Cc::S);
+            enc::rr(self.code, 0, true, 0x0FBA, 7, d, 0);
+            self.b(63);
+            let done2 = self.jmp8();
+            self.bind8(max);
+            self.mov_ri(d, u64::MAX);
+            let done3 = self.jmp8();
+            self.bind8(zero);
+            self.bind8(zero2);
+            self.mov_ri(d, 0);
+            self.bind8(done2);
+            self.bind8(done3);
+        }
+    }
+
     #[allow(clippy::only_used_in_recursion)]
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
         self.num_insts += 1;
@@ -6324,25 +6475,45 @@ impl Emitter<'_> {
                     (FSz::D, true) => (sse::UCOMISD, sse::MAXSD, sse::SUBSD),
                 };
                 self.sse(cmp, a, b);
-                let nan = self.jcc8(Cc::P);
-                self.movaps(self.frame.xscratch, b);
-                self.sse(op, self.frame.xscratch, a);
-                self.movaps(d, a);
-                self.sse(op, d, b);
-                self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
-                let done = self.jmp8();
-                // A NaN operand: the other one; of two NaNs the first,
-                // quieted, as the vector form and the reference do
-                // (`a - 0` is `a`, quieted if it is a NaN).
-                self.bind8(nan);
-                self.sse(cmp, b, b);
-                self.movaps(d, b);
-                let done2 = self.jcc8(Cc::Np);
-                self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
-                self.movaps(d, a);
-                self.sse(sub, d, self.frame.xscratch);
-                self.bind8(done);
-                self.bind8(done2);
+                if !self.cold && self.allow_cold_stubs && !self.in_pre_prologue {
+                    let (ord, short) = self.branch_ord(NONE);
+                    let jp_fixup = self.fixups.len();
+                    if short {
+                        self.b(0x70 + Cc::P.enc());
+                        self.branch_field(NONE, NONE, ord, FixKind::Rel8);
+                    } else {
+                        self.b(0x0F);
+                        self.b(0x80 + Cc::P.enc());
+                        self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
+                    }
+                    self.movaps(self.frame.xscratch, b);
+                    self.sse(op, self.frame.xscratch, a);
+                    self.movaps(d, a);
+                    self.sse(op, d, b);
+                    self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
+                    let resume_off = self.pos();
+                    self.fminmax_stubs.push(FMinMaxStub { sz, d, a, b, jp_fixup, resume_off, loc: self.cur_row });
+                } else {
+                    let nan = self.jcc8(Cc::P);
+                    self.movaps(self.frame.xscratch, b);
+                    self.sse(op, self.frame.xscratch, a);
+                    self.movaps(d, a);
+                    self.sse(op, d, b);
+                    self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
+                    let done = self.jmp8();
+                    // A NaN operand: the other one; of two NaNs the first,
+                    // quieted, as the vector form and the reference do
+                    // (`a - 0` is `a`, quieted if it is a NaN).
+                    self.bind8(nan);
+                    self.sse(cmp, b, b);
+                    self.movaps(d, b);
+                    let done2 = self.jcc8(Cc::Np);
+                    self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+                    self.movaps(d, a);
+                    self.sse(sub, d, self.frame.xscratch);
+                    self.bind8(done);
+                    self.bind8(done2);
+                }
             }
             MInst::FRoundAway { sz, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
@@ -6808,14 +6979,14 @@ impl Emitter<'_> {
                     self.jmp_label(gt, forward);
                 }
             }
-            MInst::JumpTable { idx, start, len } => {
-                let r = h(idx);
+            MInst::JumpTable { idx, tmp, start, len } => {
+                let (i, t) = (h(idx), h(tmp));
                 // lea r11, [rip + table] (patched when table is emitted after code)
                 let at = enc::rm(self.code, 0, true, 0x8D, R11H, Mem::rip(), false);
-                // movsxd idx, dword [r11 + idx*4]; add idx, r11; jmp idx
-                enc::rm(self.code, 0, true, 0x63, r, Mem { base: R11H, index: r, shift: 2, disp: 0 }, false);
-                self.grp1_rr(0, Sz::Q, r, R11H);
-                enc::rr(self.code, 0, false, 0xFF, 4, r, 0);
+                // movsxd tmp, dword [r11 + idx*4]; add tmp, r11; jmp tmp
+                enc::rm(self.code, 0, true, 0x63, t, Mem { base: R11H, index: i, shift: 2, disp: 0 }, false);
+                self.grp1_rr(0, Sz::Q, t, R11H);
+                enc::rr(self.code, 0, false, 0xFF, 4, t, 0);
                 self.jt_tables.push((at as u32, start, len));
                 self.dead_end = self.pos();
             }
@@ -6920,6 +7091,35 @@ impl Emitter<'_> {
 
     /// Saturating float -> int conversion with NaN -> 0 (Rust `as`).
     fn f_to_int(&mut self, signed: bool, isz: Sz, fsz: FSz, d: u8, n: u8) {
+        if !self.cold && self.allow_cold_stubs && !self.in_pre_prologue {
+            let cc = if signed {
+                self.cvttf2si(isz, fsz, d, n);
+                self.grp1_ri(7, isz, d, 1);
+                Cc::O
+            } else if isz == Sz::L {
+                self.cvttf2si(Sz::Q, fsz, d, n);
+                self.mov_rr(Sz::L, R11H, d);
+                self.grp1_rr(7, Sz::Q, R11H, d);
+                Cc::Ne
+            } else {
+                self.cvttf2si(Sz::Q, fsz, d, n);
+                self.test_rr(Sz::Q, d, d);
+                Cc::S
+            };
+            let (ord, short) = self.branch_ord(NONE);
+            let br_fixup = self.fixups.len();
+            if short {
+                self.b(0x70 + cc.enc());
+                self.branch_field(NONE, NONE, ord, FixKind::Rel8);
+            } else {
+                self.b(0x0F);
+                self.b(0x80 + cc.enc());
+                self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
+            }
+            let resume_off = self.pos();
+            self.ftoint_stubs.push(FToIntStub { signed, isz, fsz, d, n, br_fixup, resume_off, loc: self.cur_row });
+            return;
+        }
         let ucomis = match fsz {
             FSz::S => sse::UCOMISS,
             FSz::D => sse::UCOMISD,
@@ -7420,6 +7620,8 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         loop_of: &[],
         loop_parent: &[],
         u64tof_stubs: Vec::new(),
+        fminmax_stubs: Vec::new(),
+        ftoint_stubs: Vec::new(),
         allow_cold_stubs: false,
         entry_tests: &[],
     };
