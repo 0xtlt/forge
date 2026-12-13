@@ -290,6 +290,20 @@ fn tighten_loop_bound(
         v
     });
     let mut bound = umax.get(n.index()).copied().unwrap_or(full).min(full);
+    // A guard on a length also bounds a chunk count such as (len + 3) >> 2.
+    // Keep the bias unsigned. A possible wrap must give the full range before
+    // shifting, since shifting the wrapped endpoint could underestimate it.
+    let shifted = match f.value_inst_data(n) {
+        Some(&InstData::Binary { op: BinaryOp::Ushr, args: [x, shift] }) => {
+            match (affine(f, x), iconst_of(f, shift)) {
+                ((AffBase::Val(base), bias), Some((_, k))) if k < u128::from(ty.bits()) => {
+                    Some((base, mask(ty, bias as u128), k))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     let mut cur = h;
     for _ in 0..64 {
         let Some(p) = dt.idom(cur) else { break };
@@ -302,20 +316,24 @@ fn tighten_loop_bound(
             let eff = if then_dest.block == cur { gcc } else { gcc.inverse() };
             let (gx, gy) = (f.resolve(gx), f.resolve(gy));
             let mut tighten = |lhs: Value, c: IntCC, rhs: Value| {
-                if lhs != n {
+                let direct = lhs == n;
+                if !direct && !shifted.is_some_and(|(base, _, _)| lhs == base) {
                     return;
                 }
                 let Some((_, kval)) = iconst_of(f, rhs) else { return };
-                match c {
-                    IntCC::Ult if kval > 0 => bound = bound.min(kval - 1),
-                    IntCC::Ule | IntCC::Eq => bound = bound.min(kval),
-                    IntCC::Slt if (signed_stay || bound <= smax) && sext(ty, kval) > 0 => {
-                        bound = bound.min((sext(ty, kval) - 1) as u128);
-                    }
-                    IntCC::Sle if (signed_stay || bound <= smax) && sext(ty, kval) >= 0 => {
-                        bound = bound.min(sext(ty, kval) as u128);
-                    }
-                    _ => {}
+                // A signed upper bound on the input does not bound its logical shift.
+                let signed_ok = direct && (signed_stay || bound <= smax);
+                let max = match c {
+                    IntCC::Ult if kval > 0 => kval - 1,
+                    IntCC::Ule | IntCC::Eq => kval,
+                    IntCC::Slt if signed_ok && sext(ty, kval) > 0 => kval - 1,
+                    IntCC::Sle if signed_ok && sext(ty, kval) >= 0 => kval,
+                    _ => return,
+                };
+                if direct {
+                    bound = bound.min(max);
+                } else if let Some((_, bias, shift)) = shifted {
+                    bound = bound.min((max + bias).min(full) >> shift);
                 }
             };
             tighten(gx, eff, gy);
@@ -1743,6 +1761,57 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn guarded_chunk_count_preserves_partial_and_wrapping_trips() {
+        let src = r#"
+func @chunks(i8) -> i8 export {
+block0(len: i8):
+  zero = iconst.i8 0
+  limit = iconst.i8 22
+  ok = icmp ult len, limit
+  brif ok, block1, block4
+block1:
+  bias = iconst.i8 3
+  shift = iconst.i8 2
+  rounded = iadd len, bias
+  count = ushr rounded, shift
+  jump block2(zero)
+block2(i: i8):
+  more = icmp ult i, count
+  brif more, block3, block5
+block3:
+  one = iconst.i8 1
+  next = iadd i, one
+  jump block2(next)
+block4:
+  return zero
+block5:
+  return i
+}
+"#;
+        // A signed guard admits negative inputs. With the larger unsigned
+        // limit, adding the bias can wrap even though most counts are large.
+        for (source, unrolled) in [
+            (src.to_owned(), true),
+            (src.replace("ult len", "slt len"), false),
+            (src.replace("iconst.i8 22", "iconst.i8 -1"), false),
+        ] {
+            let orig = parse_module(&source).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("chunks").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(run(f, &cx), unrolled, "{source}");
+            assert_eq!(may_have_loops(f), !unrolled, "{f}");
+            verify_module(&m).unwrap();
+            for len in 0..=255 {
+                let args = [Val::new(Type::I8, len)];
+                check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn bounded_trip_count_unrolls_and_promotes_small_stack_array() {

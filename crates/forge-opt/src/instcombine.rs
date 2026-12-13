@@ -2589,6 +2589,24 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             return c.konst(ty, offset as i64 as u128 & k).map_or(Act::Keep, Act::Replace);
         }
     }
+    // Opposite scaled indices cancel in wrapping arithmetic:
+    // (base + (-i << s)) + ((i << s) + off) = base + off.
+    // Unrolling a backward walk from the end of a subslice exposes this
+    // pair when indexing from the split point.
+    if op == Iadd && cb.is_none() {
+        for (base, index) in [(a, db), (b, da)] {
+            if let Some(InstData::Binary { op: Iadd, args: [scaled, off] }) = index
+                && let Some(InstData::Binary { op: Ishl, args: [i, s] }) = c.def(scaled)
+                && let Some(InstData::Binary { op: Iadd, args: [p, back] }) = c.def(crate::unroll::strip_nonnull(c.f, base))
+                && let Some(InstData::Binary { op: Ishl, args: [neg, t] }) = c.def(back)
+                && same_value(c.f, s, t)
+                && let Some(InstData::Unary { op: UnaryOp::Ineg, arg, .. }) = c.def(neg)
+                && c.f.resolve(arg) == c.f.resolve(i)
+            {
+                return Act::Rewrite(InstData::Binary { op, args: [p, off] });
+            }
+        }
+    }
     // Same-base constant difference: `(base + o1) - (base + o2) => o1 - o2`,
     // looking through `nonnull`, constant `iadd`/`isub`, `stack_addr`,
     // `symbol_addr`, and `tls_addr` (exact in wrapping two's-complement
@@ -6391,6 +6409,46 @@ block0(x: i64):
             let args = [Val::u64(x)];
             check_refines(&run_outcome(&orig, narrow_id, &args, 100), &run_outcome(&m, narrow_id, &args, 100)).unwrap();
             check_refines(&run_outcome(&orig, keep_id, &args, 100), &run_outcome(&m, keep_id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn opposite_scaled_offsets_require_matching_indices_and_shifts() {
+        let src = r#"
+func @offset(i64, i64, i64) -> i64 export {
+block0(p: i64, i: i64, j: i64):
+  scale = iconst.i64 3
+  other = iconst.i64 2
+  off = iconst.i64 -16
+  neg = ineg.i64 i
+  back = ishl neg, scale
+  start = iadd p, back
+  base = nonnull.i64 start
+  forward = ishl i, scale
+  index = iadd forward, off
+  result = iadd base, index
+  return result
+}
+"#;
+        for (source, cancels) in [
+            (src.to_owned(), true),
+            (src.replace("ishl i, scale", "ishl j, scale"), false),
+            (src.replace("ishl i, scale", "ishl i, other"), false),
+        ] {
+            let orig = parse_module(&source).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("offset").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+            let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+            assert_eq!(!ir.contains("ishl"), cancels, "{ir}");
+            verify_module(&m).unwrap();
+            for i in [0, 1, 7, 1 << 63, u64::MAX] {
+                let args = [Val::u64(9), Val::u64(i), Val::u64(13)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
         }
     }
 
