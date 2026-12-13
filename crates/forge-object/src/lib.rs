@@ -115,6 +115,9 @@ pub fn write_object(
         BinaryFormat::MachO => macho::write(triple, decls, funcs, opts),
         BinaryFormat::Elf => elf::write(triple, decls, funcs, opts),
         BinaryFormat::Coff => coff::write(triple, decls, funcs, opts),
+        #[cfg(not(feature = "wasm"))]
+        BinaryFormat::Wasm => Err(ObjectError("WebAssembly objects: forge-object was built without its `wasm` feature".into())),
+        #[cfg(feature = "wasm")]
         BinaryFormat::Wasm => {
             let (fcanon, dcanon) = if opts.fold_identical {
                 let tags = forge_wasm::object::func_type_tags(decls, funcs).map_err(ObjectError)?;

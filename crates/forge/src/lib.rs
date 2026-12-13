@@ -12,6 +12,7 @@ pub use forge_codegen::{CodegenError, CompiledFunction, FramePointers, TargetIsa
 pub use forge_ir as ir;
 pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
+#[cfg(feature = "wasm")]
 pub use forge_wasm::features as wasm_features;
 
 /// Profile-guided optimization mode for a module compilation.
@@ -142,15 +143,22 @@ pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn Targ
 
 /// [`lookup_isa_with_tls`] with the output's frame-pointer policy.
 pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePointers) -> Result<Box<dyn TargetIsa>, Error> {
+    #[allow(unused_imports)]
     use codegen::{Arch, OperatingSystem as Os};
+    // (only the x86_64 backend takes the TLS and frame-pointer options)
+    let _ = (&tls, &frame_pointers);
     let t = Triple::parse(triple).map_err(Error)?;
     // One arm per supported (architecture, OS) pair: a target without its
     // own ABI and object-format support must be refused, not compiled with
     // another platform's conventions.
     match (t.arch, t.os) {
+        #[cfg(feature = "aarch64")]
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
+        #[cfg(feature = "x86_64")]
         (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_options(t, tls, frame_pointers)),
+        #[cfg(feature = "wasm")]
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
+        #[cfg(feature = "x86_64")]
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
                 return Err(Error(format!("target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it")));
@@ -158,6 +166,7 @@ pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePoint
             Ok(forge_x86_64::isa(t))
         }
         // Windows ARM64 is opt-in while SEH and DLL data support are incomplete.
+        #[cfg(feature = "aarch64")]
         (Arch::Aarch64, Os::Windows) if t.text.contains("msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok_and(|v| v == "1") {
                 Ok(forge_aarch64::isa(t))
