@@ -826,14 +826,22 @@ fn emit_relaxed(
     let mut emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
     if ec.short_tables {
         let headers = ec.loop_header_of.iter().filter(|&&l| l != NONE).count();
-        // Tables are emitted after the code and value tables; every target
-        // is in the code before them.
-        let bound = ec.code.len()
-            + ec.value_tables.bytes.len()
-            + ValueTables::ALIGN
-            + 2 * lc.jt_targets.len()
-            + 31 * headers;
-        if bound > i16::MAX as usize {
+        // Bound the last table's base, not its end: entries point back
+        // into the code. Include literal data and inter-table padding in
+        // the same order as final emission.
+        let mut bound = ec.code.len() + 31 * headers;
+        if let Some(align) = ec.pool.iter().map(|lit| lit.size).max() {
+            bound = bound.next_multiple_of(align as usize) + ec.pool.iter().map(|lit| lit.size as usize).sum::<usize>();
+        }
+        if !ec.value_tables.fixups.is_empty() {
+            bound = bound.next_multiple_of(ValueTables::ALIGN) + ec.value_tables.bytes.len();
+        }
+        let too_far = ec.jt_tables.iter().any(|&(_, _, len)| {
+            let base = bound.next_multiple_of(4);
+            bound = base + 2 * len as usize;
+            base > 1 << 15
+        });
+        if too_far {
             ec.short_tables = false;
             emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
         }

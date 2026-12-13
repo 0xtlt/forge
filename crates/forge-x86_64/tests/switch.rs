@@ -206,6 +206,22 @@ fn ranges_and_jump_tables() {
 }
 
 #[test]
+fn literal_pool_can_push_a_jump_table_out_of_reach() {
+    let cases: Vec<_> = (0..32).map(|k| (k, (k % 5) as usize)).collect();
+    // The adds alone fit in 32 KiB; the constants between the code and
+    // the table put the first arms outside the signed 16-bit range.
+    let mut body = String::from(" t0 = bitcast.f64 y\n");
+    for i in 1..=2150 {
+        writeln!(body, " c{i} = fconst.f64 {:#x}\n t{i} = fadd t{}, c{i}", (i as f64 + 0.25).to_bits(), i - 1).unwrap();
+    }
+    body += " v = bitcast.i64 t2150\n z1 = bxor v, v";
+    let ir = dispatch_ir(64, &cases, 5, false).replace(" z1 = bxor y, y", &body);
+    let f = compile(&ir);
+    assert!(f.code.len() > i16::MAX as usize && has_jump_table(&f));
+    run("table_after_literals", &vec![(f, vec![(0, 100), (4, 500), (31, 200), (32, 600)])]);
+}
+
+#[test]
 fn distant_switch_arms_keep_wide_offsets() {
     let cases: Vec<_> = (0..32).map(|k| (k, (k % 5) as usize)).collect();
     let mut body = String::from(" t0 = iconst.i64 17\n");
