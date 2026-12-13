@@ -3287,7 +3287,7 @@ fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstDa
     Act::Keep
 }
 
-/// `a / k` (unsigned, k not a power of two, k > 1) via multiply-high.
+/// `a / k` (unsigned, k not a power of two, k > 1) via a reciprocal.
 fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
     let ty = c.ty(a);
     let w = ty.bits();
@@ -3306,24 +3306,12 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
         let q = udiv_magic(c, x, k as u64, 32, w)?;
         return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
-    let bits = w.min(umax_bits(c.f, a));
-    // For small inputs a low multiply by a short reciprocal suffices.
-    // p >= 2^bits * k, so rounding p/k up adds less than 1/k to
-    // the quotient. Require the entire product to fit in the register.
-    let shift = bits + (128 - (k - 1).leading_zeros());
-    if shift < w {
-        let m = (1u128 << shift).div_ceil(k);
-        if ((1u128 << bits) - 1) * m < 1u128 << w && m <= i32::MAX as u128 {
-            let product = c.bin_imm(BinaryOp::Imul, a, m)?;
-            return c.bin_imm(BinaryOp::Ushr, product, shift as u128);
-        }
+    let max = umax_of(c.f, a, 0);
+    if let Some((m, shift)) = magic::low_product(k, w, max) {
+        let product = c.bin_imm(BinaryOp::Imul, a, m)?;
+        return c.bin_imm(BinaryOp::Ushr, product, shift as u128);
     }
-    udiv_magic(c, a, k as u64, w, bits)
-}
-
-fn umax_bits(f: &Function, v: Value) -> u32 {
-    let m = umax_of(f, v, 0);
-    128 - m.leading_zeros()
+    udiv_magic(c, a, k as u64, w, w.min(128 - max.leading_zeros()))
 }
 
 fn udiv_magic(c: &mut Cx, x: Value, k: u64, n: u32, input_bits: u32) -> Option<Value> {

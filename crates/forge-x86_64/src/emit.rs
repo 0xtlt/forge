@@ -6116,6 +6116,7 @@ impl Emitter<'_> {
                 match op {
                     BitOp::Popcnt => enc::rr(self.code, 0xF3, w, 0x0FB8, d, n, 0),
                     BitOp::CtzNonZero => enc::rr(self.code, 0, w, 0x0FBC, d, n, 0),
+                    BitOp::Bsr => enc::rr(self.code, 0, w, 0x0FBD, d, n, 0),
                     BitOp::ClzNonZero => {
                         enc::rr(self.code, 0, w, 0x0FBD, d, n, 0);
                         self.grp1_ri(6, Sz::L, d, bits as i32 - 1);

@@ -15,6 +15,26 @@ fn ceil_log2(d: u128) -> u32 {
     128 - (d - 1).leading_zeros()
 }
 
+/// A reciprocal small enough for a low multiply, with no product overflow.
+/// For p = 2^shift and e = m*d - p, x*m/p = x/d + x*e/(p*d).
+/// Keeping max*e < p therefore cannot round up to the next quotient.
+/// Use the actual bound: for x <= 70, division by 7 needs only 37/256.
+pub fn low_product(d: u128, width: u32, max: u128) -> Option<(u128, u32)> {
+    debug_assert!(width <= 64 && d > 1 && d < 1u128 << width && !d.is_power_of_two());
+    // e >= 1, so the first possible p is strictly greater than max.
+    for shift in 128 - max.leading_zeros()..width {
+        let p = 1u128 << shift;
+        let m = p.div_ceil(d);
+        if m > i32::MAX as u128 || max * m >= 1u128 << width {
+            break;
+        }
+        if max * (m * d - p) < p {
+            return Some((m, shift));
+        }
+    }
+    None
+}
+
 /// Finds `(m, s)` with `m < 2^n` such that `floor(x * m / 2^(n+s)) == x / d`
 /// for all `x < 2^input_bits`.
 fn find_simple(d: u128, n: u32, input_bits: u32) -> Option<(u128, u32)> {
@@ -136,6 +156,25 @@ mod tests {
         q >>= s;
         let qn = (q as u128) & ((1u128 << n) - 1);
         q + (qn >> (n - 1)) as i128
+    }
+
+    #[test]
+    fn low_product_respects_rounding_and_register_width() {
+        assert_eq!(low_product(7, 32, 70), Some((37, 8)));
+        assert_ne!(low_product(7, 32, 90), Some((37, 8))); // 90*37 >> 8 = 13, not 12
+        for d in 3..256u128 {
+            if d.is_power_of_two() {
+                continue;
+            }
+            for max in d..256 {
+                if let Some((m, shift)) = low_product(d, 8, max) {
+                    assert!(max * m <= 255);
+                    for x in 0..=max {
+                        assert_eq!((x * m) >> shift, x / d);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

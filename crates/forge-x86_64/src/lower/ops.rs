@@ -1243,6 +1243,35 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ binary
 
+    /// For x != 0, K - clz(x) = bsr(x) + (K - (width - 1)).
+    /// Rust's `leading_zeros` truncates the count of an i64 to i32 first.
+    fn bit_length(&mut self, inst: Inst, a: Value, b: Value, rd: Reg) -> Option<()> {
+        let k = self.iconst(a)?;
+        let d = self.fusable(b, inst)?;
+        let scan = match *self.f.inst(d) {
+            InstData::Unary { op: UnaryOp::Trunc, arg, .. } => self.fusable(arg, d)?,
+            _ => d,
+        };
+        let InstData::Unary { op: UnaryOp::Clz, arg, .. } = *self.f.inst(scan) else { return None };
+        let width = self.ty(arg).bits();
+        let bias = i32::try_from(k).ok()?.checked_sub(width as i32 - 1)?;
+        if !matches!(width, 32 | 64) || !self.nonzero_at(scan, arg) {
+            return None;
+        }
+        self.consume(a);
+        if d != scan {
+            self.fuse(d);
+        }
+        self.fuse(scan);
+        let rn = self.reg(arg);
+        let index = if bias == 0 { rd } else { self.new_int() };
+        self.emit(MInst::Bit { op: BitOp::Bsr, sz: op_sz(self.ty(arg)), rd: index, rn });
+        if bias != 0 {
+            self.emit(MInst::AluImm { op: AluOp::Add, sz: op_sz(self.ty(a)), flags: false, rd, rn: index, imm: bias });
+        }
+        Some(())
+    }
+
     fn lower_binary(&mut self, inst: Inst, op: BinaryOp, a: Value, b: Value) -> R<()> {
         let f = self.f;
         let ty = self.ty(a);
@@ -1271,6 +1300,9 @@ impl<'a> Lower<'a> {
         }
         match op {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
+                if op == BinaryOp::Isub && bits >= 32 && self.bit_length(inst, a, b, rd).is_some() {
+                    return Ok(());
+                }
                 if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.deferred_scale_mul(a, inst).is_none() && self.deferred_scale_mul(b, inst).is_none() && self.add_with_carry(inst, op, a, b, rd) {
                     return Ok(());
                 }

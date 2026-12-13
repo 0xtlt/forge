@@ -343,6 +343,33 @@ block2:
 }
 
 #[test]
+fn bit_length_folds_the_truncated_count_only_on_the_nonzero_edge() {
+    for (pred, fixup) in [("uge", 0), ("ult", 1)] {
+        let ir = format!(r#"
+func @length(i64) -> i32 export {{
+block0(x: i64):
+  k = iconst.i64 128
+  c = icmp {pred} x, k
+  brif c, block1, block2
+block1:
+  n = clz.i64 x
+  count = trunc.i32 n
+  bias = iconst.i32 70
+  result = isub bias, count
+  return result
+block2:
+  one = iconst.i32 1
+  return one
+}}
+"#);
+        let code = compile(&ir, LINUX).code;
+        assert_eq!(count(&code, &[0x0f, 0xbd]), 1, "{code:02x?}");
+        assert_eq!(count(&code, &[0x0f, 0x44]), fixup, "{code:02x?}");
+        assert_eq!(count(&code, &[63]), fixup, "{code:02x?}");
+    }
+}
+
+#[test]
 fn loop_is_entered_through_a_copy_of_its_test() {
     // `while i < n`: the entry runs a copy of the test at the bottom of
     // the loop and falls into the body; no jump to the test.

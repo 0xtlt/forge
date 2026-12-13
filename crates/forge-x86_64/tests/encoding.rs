@@ -840,6 +840,8 @@ fn cases() -> Vec<Case> {
     t.c(bit(BitOp::Clz, Q, r12, r12), "bsr r12, r12; mov r11d, 127; cmove r12d, r11d; xor r12d, 63");
     t.c(bit(BitOp::ClzNonZero, Q, r12, r12), "bsr r12, r12; xor r12d, 63");
     t.c(bit(BitOp::ClzNonZero, L, rdx, r9), "bsr edx, r9d; xor edx, 31");
+    t.c(bit(BitOp::Bsr, Q, r12, r9), "bsr r12, r9");
+    t.c(bit(BitOp::Bsr, L, rdx, r9), "bsr edx, r9d");
     t.c(bit(BitOp::CtzNonZero, Q, rsi, rdi), "bsf rsi, rdi");
     t.c(bit(BitOp::CtzNonZero, L, r10, rax), "bsf r10d, eax");
     t.c(bit(BitOp::Ctz, Q, rsi, rdi), "bsf rsi, rdi; mov r11d, 64; cmove esi, r11d");
