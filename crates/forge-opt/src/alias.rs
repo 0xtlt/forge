@@ -563,6 +563,11 @@ struct SpanWalk {
     joined_state: Vec<u8>,
     joined_val: Vec<Span>,
     joined_dirty: Vec<u32>,
+    /// Single-predecessor dominating unsigned upper bound `(v, max)` per block
+    /// (from `brif (icmp ult/ule/ugt/uge v, K)`).
+    guard_ub: Vec<Option<(Value, u128)>>,
+    guard_preds: Vec<u8>,
+    cur_ub: Option<(Value, u128)>,
     entry: Option<Block>,
 }
 
@@ -576,6 +581,8 @@ struct AliasScratch {
     joined_state: Vec<u8>,
     joined_val: Vec<Span>,
     joined_dirty: Vec<u32>,
+    guard_ub: Vec<Option<(Value, u128)>>,
+    guard_preds: Vec<u8>,
     slot_of: Vec<StackSlot>,
     root: Vec<u32>,
     taint: Vec<u32>,
@@ -589,6 +596,7 @@ thread_local! {
 }
 
 impl SpanWalk {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         f: &Function,
         rpo: &[Block],
@@ -597,16 +605,106 @@ impl SpanWalk {
         mut joined_state: Vec<u8>,
         mut joined_val: Vec<Span>,
         mut joined_dirty: Vec<u32>,
+        mut guard_ub: Vec<Option<(Value, u128)>>,
+        mut guard_preds: Vec<u8>,
     ) -> SpanWalk {
         let entry = rpo.first().copied();
         spans.clear();
         edges.clear();
+        guard_ub.clear();
+        guard_preds.clear();
         for &idx in &joined_dirty {
             if let Some(s) = joined_state.get_mut(idx as usize) {
                 *s = 0;
             }
         }
         joined_dirty.clear();
+        if rpo.len() > 1 {
+            guard_preds.resize(f.blocks.len(), 0);
+            guard_ub.resize(f.blocks.len(), None);
+            let mut any_guard = false;
+            let branch_ub = |cc: IntCC, x: Value, y: Value, taken: bool| -> Option<(Value, u128)> {
+                if let Some((_, k)) = iconst_of(f, y) {
+                    let max = match (cc, taken) {
+                        (IntCC::Ult, true) | (IntCC::Uge, false) if k > 0 => k - 1,
+                        (IntCC::Ule, true) | (IntCC::Ugt, false) => k,
+                        _ => return None,
+                    };
+                    Some((f.resolve(x), max))
+                } else if let Some((_, k)) = iconst_of(f, x) {
+                    let max = match (cc, taken) {
+                        (IntCC::Ugt, true) | (IntCC::Ule, false) if k > 0 => k - 1,
+                        (IntCC::Uge, true) | (IntCC::Ult, false) => k,
+                        _ => return None,
+                    };
+                    Some((f.resolve(y), max))
+                } else {
+                    None
+                }
+            };
+            for &b in rpo {
+                let Some(t) = f.terminator(b) else { continue };
+                let mut inc = |dest: Block| {
+                    let p = &mut guard_preds[dest.index()];
+                    *p = p.saturating_add(1);
+                };
+                match *f.inst(t) {
+                    InstData::Jump { dest } => inc(dest.block),
+                    InstData::Brif { cond, then_dest, else_dest } => {
+                        inc(then_dest.block);
+                        inc(else_dest.block);
+                        if then_dest.block != else_dest.block
+                            && let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond))
+                        {
+                            if Some(then_dest.block) != entry
+                                && let Some(ub) = branch_ub(cc, x, y, true)
+                            {
+                                guard_ub[then_dest.block.index()] = Some(ub);
+                                any_guard = true;
+                            }
+                            if Some(else_dest.block) != entry
+                                && let Some(ub) = branch_ub(cc, x, y, false)
+                            {
+                                guard_ub[else_dest.block.index()] = Some(ub);
+                                any_guard = true;
+                            }
+                        }
+                    }
+                    InstData::Invoke { normal, unwind, .. } => {
+                        inc(normal.block);
+                        inc(unwind.block);
+                    }
+                    InstData::Switch { table, .. } => {
+                        let sw = &f.switches[table.index()];
+                        for &(_, bc) in &sw.cases {
+                            inc(bc.block);
+                        }
+                        inc(sw.default.block);
+                    }
+                    _ => {}
+                }
+            }
+            if any_guard {
+                for &b in rpo {
+                    if guard_preds[b.index()] != 1 || Some(b) == entry {
+                        guard_ub[b.index()] = None;
+                    }
+                }
+                for &b in rpo {
+                    if let Some(ub) = guard_ub[b.index()]
+                        && let Some(t) = f.terminator(b)
+                        && let InstData::Jump { dest } = *f.inst(t)
+                        && Some(dest.block) != entry
+                        && guard_preds[dest.block.index()] == 1
+                        && guard_ub[dest.block.index()].is_none()
+                    {
+                        guard_ub[dest.block.index()] = Some(ub);
+                    }
+                }
+            } else {
+                guard_ub.clear();
+            }
+        }
         if rpo.iter().any(|&b| Self::carries(f, entry, b)) {
             edges.resize(f.blocks.len(), (0, 0));
             for &b in rpo {
@@ -637,7 +735,7 @@ impl SpanWalk {
                 joined_val.resize(f.values.len(), (Base::Unknown, 0, 0));
             }
         }
-        SpanWalk { spans, edges, joined_state, joined_val, joined_dirty, entry }
+        SpanWalk { spans, edges, joined_state, joined_val, joined_dirty, guard_ub, guard_preds, cur_ub: None, entry }
     }
 
     #[inline]
@@ -645,8 +743,29 @@ impl SpanWalk {
         Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p) == f.ptr_ty())
     }
 
-    fn bound(f: &Function, v: Value) -> Option<i64> {
+    #[inline]
+    fn umax_with_guard(f: &Function, v: Value, ub: Option<(Value, u128)>, depth: u32) -> u128 {
         let v = f.resolve(v);
+        let mut m = crate::instcombine::umax_upto(f, v, depth, 3);
+        if let Some((gv, gmax)) = ub {
+            if v == gv {
+                m = m.min(gmax);
+            } else if let Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) = f.value_inst_data(v)
+                && f.resolve(arg) == gv
+            {
+                m = m.min(gmax);
+            }
+        }
+        m
+    }
+
+    fn bound(f: &Function, v: Value, ub: Option<(Value, u128)>) -> Option<i64> {
+        let v = f.resolve(v);
+        if let Some((gv, gmax)) = ub
+            && v == gv
+        {
+            return (gmax <= max_span(f.ptr_32) as u128).then_some(gmax as i64);
+        }
         let m = match f.value_inst_data(v) {
             None
             | Some(
@@ -664,9 +783,16 @@ impl SpanWalk {
                     (Some((_, k)), _) => (y, k),
                     _ => return None,
                 };
-                crate::instcombine::umax_upto(f, x, 0, 3).checked_mul(k)?
+                Self::umax_with_guard(f, x, ub, 0).checked_mul(k)?
             }
-            _ => crate::instcombine::umax_upto(f, v, 0, 3),
+            Some(&InstData::Binary { op: BinaryOp::Ishl, args: [x, y] }) if ub.is_some() => {
+                let (_, sh) = iconst_of(f, y)?;
+                if sh >= u128::from(f.value_type(v).bits()) {
+                    return None;
+                }
+                Self::umax_with_guard(f, x, ub, 1).checked_shl(sh as u32)?
+            }
+            _ => Self::umax_with_guard(f, v, ub, 0),
         };
         (m <= max_span(f.ptr_32) as u128).then_some(m as i64)
     }
@@ -678,6 +804,7 @@ impl SpanWalk {
 
     #[inline(always)]
     fn block_start(&mut self, f: &Function, b: Block) {
+        self.cur_ub = self.guard_ub.get(b.index()).copied().flatten();
         if !self.edges.is_empty() && self.edges[b.index()].0 == self.edges[b.index()].1 && Self::carries(f, self.entry, b) {
             for &p in f.block_params(b) {
                 if self.joined_state[p.index()] == 1 {
@@ -695,9 +822,9 @@ impl SpanWalk {
                 if f.value_type(r) != f.ptr_ty() || is_iconst(f, y) || is_iconst(f, x) {
                     return;
                 }
-                let (root, m) = match (Self::bound(f, y), op) {
+                let (root, m) = match (Self::bound(f, y, self.cur_ub), op) {
                     (Some(m), _) => (x, m),
-                    (None, BinaryOp::Iadd) => match Self::bound(f, x) {
+                    (None, BinaryOp::Iadd) => match Self::bound(f, x, self.cur_ub) {
                         Some(m) => (y, m),
                         None => return,
                     },
@@ -2935,8 +3062,11 @@ impl AliasInfo {
             std::mem::take(&mut scratch.joined_state),
             std::mem::take(&mut scratch.joined_val),
             std::mem::take(&mut scratch.joined_dirty),
+            std::mem::take(&mut scratch.guard_ub),
+            std::mem::take(&mut scratch.guard_preds),
         );
         let has_span_edges = !span.edges.is_empty();
+        let has_span_block_start = has_span_edges || !span.guard_ub.is_empty();
         let mut addsub = std::mem::take(&mut scratch.addsub);
         addsub.clear();
         if !has_slots && roots.is_err() {
@@ -2944,7 +3074,7 @@ impl AliasInfo {
                 if slot_walk {
                     slots.block_start(f, b);
                 }
-                if has_span_edges {
+                if has_span_block_start {
                     span.block_start(f, b);
                 }
                 for &i in f.block_insts(b) {
@@ -2992,7 +3122,7 @@ impl AliasInfo {
                 if slot_walk {
                     slots.block_start(f, b);
                 }
-                if has_span_edges {
+                if has_span_block_start {
                     span.block_start(f, b);
                 }
                 for &i in f.block_insts(b) {
@@ -3177,7 +3307,7 @@ impl AliasInfo {
             );
         }
         let lb = if lb || crate::options().alias_lb_eager { lower_bounds(f, rpo) } else { LowerBounds::default() };
-        let SpanWalk { spans, edges: span_edges, joined_state, joined_val, joined_dirty, .. } = span;
+        let SpanWalk { spans, edges: span_edges, joined_state, joined_val, joined_dirty, guard_ub, guard_preds, .. } = span;
         scratch.taint_seen = taint_seen;
         scratch.taint_entry_cap = taint_entry_cap;
         scratch.slot_entry_cap = slot_entry_cap;
@@ -3185,6 +3315,8 @@ impl AliasInfo {
         scratch.joined_state = joined_state;
         scratch.joined_val = joined_val;
         scratch.joined_dirty = joined_dirty;
+        scratch.guard_ub = guard_ub;
+        scratch.guard_preds = guard_preds;
         scratch.addsub = addsub;
         if scratch.taint_seen.capacity() <= 1 << 16
             && scratch.addsub.capacity() <= 1 << 16
@@ -3194,6 +3326,8 @@ impl AliasInfo {
             && scratch.joined_state.capacity() <= 1 << 16
             && scratch.joined_dirty.capacity() <= 1 << 16
             && scratch.joined_val.capacity() <= 1 << 14
+            && scratch.guard_ub.capacity() <= 1 << 14
+            && scratch.guard_preds.capacity() <= 1 << 16
         {
             let _ = ALIAS_SCRATCH.try_with(|s| *s.borrow_mut() = scratch);
         }
@@ -3652,8 +3786,69 @@ impl AliasInfo {
         }
     }
 
+    /// Whether `l` is proven not to alias libc's thread-local `errno` (`errnomem`):
+    /// a local stack slot (or pointer cleanly derived from one), a fresh
+    /// allocation, a pointer cleanly derived from a `noalias` parameter, an
+    /// access whose span lies strictly inside a `deref_args`/`ro_args`
+    /// `noalias` parameter or local stack slot, or a non-imported module
+    /// data/code symbol.
+    fn cannot_be_errno(&self, f: &Function, cx: &crate::PassCtx, l: &Loc) -> bool {
+        match l.base {
+            Base::Slot(_) | Base::Sym(Symbol::Func(_)) => true,
+            Base::Sym(Symbol::Data(id)) | Base::Tls(id) => {
+                let d = cx.decls.data(id);
+                matches!(d.linkage, Linkage::Local | Linkage::Hidden)
+                    || (d.linkage == Linkage::Export && d.name != "errno")
+            }
+            Base::Val(v) => {
+                if self.fresh_of(v).is_some()
+                    || self.private_root(v) != 0
+                    || self.slot_root_of(v).is_some()
+                    || matches!(self.private_object(v), Ok(Some(_)))
+                {
+                    return true;
+                }
+                if l.size != u64::MAX
+                    && let Some(&(base, lo, hi)) = self.spans.get(&v)
+                    && let (Some(start), Some(end)) = (
+                        i128::from(lo).checked_add(i128::from(l.off)),
+                        i128::from(hi).checked_add(i128::from(l.off)).and_then(|x| x.checked_add(i128::from(l.size))),
+                    )
+                    && start >= 0
+                {
+                    match base {
+                        Base::Slot(s) => return end <= i128::from(f.slots[s.index()].size),
+                        Base::Val(p) => {
+                            if let Some(entry) = f.entry_block()
+                                && let Some(idx) = f.block_params(entry).iter().position(|&param| param == p)
+                                && f.noalias_args.contains(&(idx as u32))
+                                && f.deref_args
+                                    .iter()
+                                    .chain(&f.ro_args)
+                                    .any(|&(k, n)| k == idx as u32 && end <= i128::from(n))
+                            {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            Base::Unknown => false,
+        }
+    }
+
     /// Can the call instruction `call` write `l`, if it returns?
     pub fn call_may_write(&self, f: &Function, cx: &crate::PassCtx, call: Inst, l: &Loc) -> bool {
+        if let InstData::Call { callee, .. } = *f.inst(call) {
+            if crate::util::is_pure_math_libcall(cx.decls, callee) && self.cannot_be_errno(f, cx, l) {
+                return false;
+            }
+            if crate::util::is_pure_backend_intrinsic(cx.decls.func(callee)) {
+                return false;
+            }
+        }
         let no_write = || matches!(*f.inst(call), InstData::Call { callee, .. } if crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.no_write));
         match l.base {
             Base::Slot(s) if !self.escaped.contains(s.index()) => false,
@@ -3668,6 +3863,12 @@ impl AliasInfo {
 
     /// Can the call instruction `call` read `l`?
     pub fn call_may_read(&self, f: &Function, cx: &crate::PassCtx, call: Inst, l: &Loc) -> bool {
+        if let InstData::Call { callee, .. } = *f.inst(call)
+            && (crate::util::is_pure_math_libcall(cx.decls, callee)
+                || crate::util::is_pure_backend_intrinsic(cx.decls.func(callee)))
+        {
+            return false;
+        }
         match l.base {
             Base::Slot(s) if !self.escaped.contains(s.index()) => false,
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, false),
@@ -5776,5 +5977,207 @@ block3:
         let (taint, captured, _, call_cap, _, _) =
             TaintWalk::compute::<false>(f, &rpo, None, &root, &root_bit, Vec::new(), Vec::new(), Vec::new());
         assert!(!taint.is_empty() && captured == 0 && call_cap.is_empty(), "{captured} {call_cap:?}");
+    }
+
+    #[test]
+    fn pure_math_libcall_respects_errnomem_aliasing() {
+        let src = r#"
+data @local_g local data align 4 zero 4
+data @ext_errno import data align 4 zero 4
+decl @capture(i64) import
+decl @opaque() import
+decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @__errno_location() -> i64 import nounwind
+decl @tanf(f32) -> f32 import nounwind
+decl @logf(f32) -> f32 import nounwind
+func @f(i64, i64, i64, f32) -> f32 export {
+  deref_args 0 648
+  noalias_args 0
+  ss0 = slot 8 align 4
+block0(s: i64, raw: i64, vi: i64, x: f32):
+  sp = stack_addr ss0
+  call @capture(sp)
+  call @capture(s)
+  k8 = iconst.i64 8
+  hp = call @__rust_alloc(k8, k8)
+  call @capture(hp)
+  ep = call @__errno_location()
+  lg = symbol_addr @local_g
+  eg = symbol_addr @ext_errno
+  k16 = iconst.i64 16
+  in_bounds = icmp ult vi, k16
+  brif in_bounds, block1, block2
+block1:
+  k40 = iconst.i64 40
+  off = imul vi, k40
+  v = iadd s, off
+  stage = load.i8 v+37
+  brif stage, block3, block2
+block3:
+  a = call @tanf(x)
+  b = call @logf(a)
+  call @opaque()
+  s_direct = load.f32 s+32
+  s_idx = load.f32 v+32
+  slot_v = load.f32 sp
+  heap_v = load.f32 hp
+  local_v = load.f32 lg
+  raw_v = load.f32 raw
+  err_v = load.f32 ep
+  ext_v = load.f32 eg
+  sum0 = fadd b, s_direct
+  sum1 = fadd sum0, s_idx
+  sum2 = fadd sum1, slot_v
+  sum3 = fadd sum2, heap_v
+  sum4 = fadd sum3, local_v
+  sum5 = fadd sum4, raw_v
+  sum6 = fadd sum5, err_v
+  sum7 = fadd sum6, ext_v
+  return sum7
+block2:
+  return x
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.body(id).unwrap();
+        let sums = crate::fnattr::Summaries::new(&m.decls);
+        let cx = crate::PassCtx {
+            decls: &m.decls,
+            level: crate::OptLevel::O3,
+            attrs: Some(crate::fnattr::AttrView { table: &sums, hidden: None }),
+        };
+        let a = AliasInfo::compute_cx(f, &cx);
+        let b3 = f.layout.iter().copied().find(|&b| {
+            f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { callee, .. } if m.decls.func(callee).name == "tanf"))
+        }).unwrap();
+        let calls: Vec<Inst> = f.block_insts(b3).iter().copied().filter(|&i| matches!(f.inst(i), InstData::Call { .. })).collect();
+        let loads: Vec<Loc> = f
+            .block_insts(b3)
+            .iter()
+            .filter_map(|&i| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                _ => None,
+            })
+            .collect();
+        let (tanf_call, logf_call, opaque_call) = (calls[0], calls[1], calls[2]);
+        assert_eq!(loads.len(), 8);
+        // Identified non-errno objects: direct noalias, bounded dynamic noalias,
+        // captured stack slot, captured fresh alloc, module-local static.
+        for (idx, name) in [(0, "s+32"), (1, "v+32"), (2, "slot"), (3, "heap"), (4, "local_g")] {
+            assert!(!a.call_may_write(f, &cx, tanf_call, &loads[idx]), "tanf must not write {name}");
+            assert!(!a.call_may_read(f, &cx, tanf_call, &loads[idx]), "tanf must not read {name}");
+            assert!(!a.call_may_write(f, &cx, logf_call, &loads[idx]), "logf must not write {name}");
+            assert!(!a.call_may_read(f, &cx, logf_call, &loads[idx]), "logf must not read {name}");
+            // Opaque call after capture MUST still clobber every escaped object.
+            assert!(a.call_may_write(f, &cx, opaque_call, &loads[idx]), "opaque must clobber {name}");
+            assert!(a.call_may_read(f, &cx, opaque_call, &loads[idx]), "opaque must read {name}");
+        }
+        // Raw pointer, __errno_location() pointer, and imported data MAY alias errno.
+        for (idx, name) in [(5, "raw"), (6, "errno"), (7, "ext_errno")] {
+            assert!(a.call_may_write(f, &cx, tanf_call, &loads[idx]), "tanf may write {name}");
+            assert!(a.call_may_write(f, &cx, logf_call, &loads[idx]), "logf may write {name}");
+            // Pure math libcalls never read addressable memory.
+            assert!(!a.call_may_read(f, &cx, tanf_call, &loads[idx]), "tanf must not read {name}");
+            assert!(!a.call_may_read(f, &cx, logf_call, &loads[idx]), "logf must not read {name}");
+        }
+
+        // Negative: out-of-bounds dynamic index (`vi < 17` => `16 * 40 + 32 + 4 = 676 > 648`)
+        // on a leaked `noalias` param must stay conservative across `tanf`.
+        let oob = src.replace("k16 = iconst.i64 16", "k16 = iconst.i64 17");
+        let m2 = forge_ir::parse::parse_module(&oob).unwrap();
+        let f2 = m2.body(m2.decls.func_by_name("f").unwrap()).unwrap();
+        let sums2 = crate::fnattr::Summaries::new(&m2.decls);
+        let cx2 = crate::PassCtx {
+            decls: &m2.decls,
+            level: crate::OptLevel::O3,
+            attrs: Some(crate::fnattr::AttrView { table: &sums2, hidden: None }),
+        };
+        let a2 = AliasInfo::compute_cx(f2, &cx2);
+        let b3_2 = f2.layout.iter().copied().find(|&b| {
+            f2.block_insts(b).iter().any(|&i| matches!(*f2.inst(i), InstData::Call { callee, .. } if m2.decls.func(callee).name == "tanf"))
+        }).unwrap();
+        let tanf2 = f2.block_insts(b3_2).iter().copied().find(|&i| matches!(*f2.inst(i), InstData::Call { callee, .. } if m2.decls.func(callee).name == "tanf")).unwrap();
+        let loads2: Vec<Loc> = f2
+            .block_insts(b3_2)
+            .iter()
+            .filter_map(|&i| match *f2.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f2, addr, i64::from(offset), u64::from(ty.bytes()))),
+                _ => None,
+            })
+            .collect();
+        assert!(a2.call_may_write(f2, &cx2, tanf2, &loads2[1]), "out-of-bounds dynamic offset may alias errno");
+
+        // Negative: non-nounwind import is not a pure math libcall.
+        let unw = format!("unwind\n{}", src.replace("decl @tanf(f32) -> f32 import nounwind", "decl @tanf(f32) -> f32 import"));
+        let m3 = forge_ir::parse::parse_module(&unw).unwrap();
+        let f3 = m3.body(m3.decls.func_by_name("f").unwrap()).unwrap();
+        let cx3 = crate::PassCtx { decls: &m3.decls, level: crate::OptLevel::O3, attrs: None };
+        let a3 = AliasInfo::compute_cx(f3, &cx3);
+        let b3_3 = f3.layout.iter().copied().find(|&b| {
+            f3.block_insts(b).iter().any(|&i| matches!(*f3.inst(i), InstData::Call { callee, .. } if m3.decls.func(callee).name == "tanf"))
+        }).unwrap();
+        let tanf3 = f3.block_insts(b3_3).iter().copied().find(|&i| matches!(*f3.inst(i), InstData::Call { callee, .. } if m3.decls.func(callee).name == "tanf")).unwrap();
+        let loads3: Vec<Loc> = f3
+            .block_insts(b3_3)
+            .iter()
+            .filter_map(|&i| match *f3.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f3, addr, i64::from(offset), u64::from(ty.bytes()))),
+                _ => None,
+            })
+            .collect();
+        assert!(a3.call_may_write(f3, &cx3, tanf3, &loads3[0]));
+        assert!(a3.call_may_read(f3, &cx3, tanf3, &loads3[0]));
+    }
+
+    #[test]
+    fn span_walk_uses_single_pred_brif_upper_bound_only_when_guarded() {
+        let guarded = r#"
+func @f(i64, i64) -> i64 export {
+block0(s: i64, vi: i64):
+  k16 = iconst.i64 16
+  ok = icmp ult vi, k16
+  brif ok, block1, block2
+block1:
+  k40 = iconst.i64 40
+  off = imul vi, k40
+  v = iadd s, off
+  a = load.i32 v+32
+  b = load.i64 s+640
+  ae = uext.i64 a
+  r = iadd ae, b
+  return r
+block2:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        assert!(!first_two_alias(guarded), "vi < 16 keeps v+32 inside [s+32, s+636), disjoint from s+640");
+
+        // Negative: a second unguarded predecessor reaching block1 invalidates the guard.
+        let unguarded = r#"
+func @f(i64, i64, i8) -> i64 export {
+block0(s: i64, vi: i64, bypass: i8):
+  brif bypass, block1, block3
+block3:
+  k16 = iconst.i64 16
+  ok = icmp ult vi, k16
+  brif ok, block1, block2
+block1:
+  k40 = iconst.i64 40
+  off = imul vi, k40
+  v = iadd s, off
+  a = load.i32 v+32
+  b = load.i64 s+640
+  ae = uext.i64 a
+  r = iadd ae, b
+  return r
+block2:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        assert!(first_two_alias(unguarded), "unguarded predecessor must prevent bounded span");
     }
 }
