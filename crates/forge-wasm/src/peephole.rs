@@ -2918,7 +2918,14 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
         // With-`else` `if` tail-merging:
         // `if; <A>; <T>; <exit>; else; <B>; <T>; <exit>; end`
         // -> `if; <A>; else; <B>; end; <T>; <exit_outer>`
-        if else_i != usize::MAX && else_i > i + 1 && end_i > else_i + 1 {
+        // Never hoist when any branch in either arm targets this `if`'s label,
+        // because such a branch jumps to `end` and must skip `<T>; <exit_outer>`.
+        if else_i != usize::MAX
+            && else_i > i + 1
+            && end_i > else_i + 1
+            && !has_branch_to_enclosing(instrs, i + 1, else_i)
+            && !has_branch_to_enclosing(instrs, else_i + 1, end_i)
+        {
             let exit_a = &instrs[else_i - 1];
             let exit_b = &instrs[end_i - 1];
             if exit_a == exit_b {
@@ -4642,7 +4649,8 @@ pub(crate) type InlineCallee<'a> = (&'a [u8], &'a [ValType], &'a [ValType]);
 
 /// Inline every `call f` in `caller_body` where `f` is present in `callees`,
 /// then run the full peephole + `locals::compact` pipeline on the resulting
-/// body. Returns `Some((optimized_body, new_num_locals))`.
+/// body. Returns `Some((body, new_num_locals, optimized))`, where `optimized`
+/// is true iff `optimize_decoded_body` ran on the returned body.
 pub(crate) fn inline_callees_into(
     caller_body: &[u8],
     caller_params: &[ValType],
@@ -4650,7 +4658,7 @@ pub(crate) fn inline_callees_into(
     callees: &rustc_hash::FxHashMap<u32, InlineCallee<'_>>,
     type_arities: &[FuncArity],
     func_arities: &[FuncArity],
-) -> Option<(Vec<u8>, usize)> {
+) -> Option<(Vec<u8>, usize, bool)> {
     if !check_body_stack_heights(caller_body, caller_results.len(), type_arities, func_arities, true) {
         return None;
     }
@@ -4748,22 +4756,25 @@ pub(crate) fn inline_callees_into(
     }
     // `raw` was built from exact-height caller and callee bodies, and
     // `optimize_decoded_body` validates any improved candidate before returning it.
-    let best = if check_body_stack_heights(&raw, caller_results.len(), type_arities, func_arities, true) {
-        optimize_decoded_body(
-            &raw,
-            caller_locals,
-            out,
-            caller_params,
-            caller_results,
-            type_arities,
-            func_arities,
+    let (best, optimized) = if check_body_stack_heights(&raw, caller_results.len(), type_arities, func_arities, true) {
+        (
+            optimize_decoded_body(
+                &raw,
+                caller_locals,
+                out,
+                caller_params,
+                caller_results,
+                type_arities,
+                func_arities,
+            )
+            .unwrap_or(raw),
+            true,
         )
-        .unwrap_or(raw)
     } else {
-        raw
+        (raw, false)
     };
     let new_locs = body_local_count(&best)?;
-    Some((best, new_locs))
+    Some((best, new_locs, optimized))
 }
 
 #[cfg(test)]
@@ -5284,5 +5295,97 @@ mod tests {
         let loop_pos = loop_instrs.iter().position(|w| matches!(w, WInst::Loop(_))).unwrap();
         assert_eq!(loop_instrs[loop_pos + 1], WInst::LocalGet(2));
         assert_eq!(loop_instrs[loop_pos + 2], WInst::I32Const(7));
+    }
+
+    #[test]
+    fn peephole_if_else_tail_merge_respects_branch_to_if() {
+        // Exact body from the 24-byte PoC: `br_if 0` targets the `if`'s own label,
+        // so hoisting `i32.const 7; return` past `end` would miscompile `main(1, 1, 0)`
+        // from 3 to 7.
+        let mut then_br_if = vec![
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::LocalGet(1),
+            WInst::BrIf(0),
+            WInst::I32Const(7),
+            WInst::Return,
+            WInst::Else,
+            WInst::I32Const(7),
+            WInst::Return,
+            WInst::End,
+            WInst::I32Const(3),
+        ];
+        assert!(
+            !pass_control_flow(&mut then_br_if, &[], 1),
+            "must not hoist tail out of if/else when then-arm branches to if"
+        );
+        let raw_body = encode_body(&[], &then_br_if);
+        assert!(
+            optimize_body(&raw_body, &[ValType::I32, ValType::I32, ValType::I32], &[ValType::I32], &[], &[]).is_none(),
+            "optimize_body must not hoist i32.const 7; return past end"
+        );
+
+        // `br_if 0` inside the `else` arm targeting the `if`.
+        let mut else_br_if = vec![
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::I32Const(7),
+            WInst::Return,
+            WInst::Else,
+            WInst::LocalGet(1),
+            WInst::BrIf(0),
+            WInst::I32Const(7),
+            WInst::Return,
+            WInst::End,
+            WInst::I32Const(3),
+        ];
+        assert!(
+            !pass_control_flow(&mut else_br_if, &[], 1),
+            "must not hoist tail out of if/else when else-arm branches to if"
+        );
+
+        // `br_table` inside a nested block targeting the enclosing `if` (depth 1).
+        let mut nested_br_table = vec![
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::Block(BlockTy::Void),
+            WInst::LocalGet(1),
+            WInst::BrTable(SmallVec::from_slice(&[0]), 1),
+            WInst::End,
+            WInst::I32Const(7),
+            WInst::Return,
+            WInst::Else,
+            WInst::I32Const(7),
+            WInst::Return,
+            WInst::End,
+            WInst::I32Const(3),
+        ];
+        assert!(
+            !pass_control_flow(&mut nested_br_table, &[], 1),
+            "must not hoist tail out of if/else when nested br_table targets if"
+        );
+
+        // Positive case: when neither arm branches to the `if`, with-else tail-merging still fires.
+        let mut no_br_to_if = vec![
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::LocalGet(1),
+            WInst::Drop,
+            WInst::I32Const(7),
+            WInst::Return,
+            WInst::Else,
+            WInst::LocalGet(2),
+            WInst::Drop,
+            WInst::I32Const(7),
+            WInst::Return,
+            WInst::End,
+            WInst::I32Const(3),
+        ];
+        assert!(
+            pass_control_flow(&mut no_br_to_if, &[], 1),
+            "with-else tail-merging must still fire when no branch targets the if"
+        );
+        let end_pos = no_br_to_if.iter().position(|w| matches!(w, WInst::End)).unwrap();
+        assert_eq!(&no_br_to_if[end_pos + 1..end_pos + 3], &[WInst::I32Const(7), WInst::Return]);
     }
 }

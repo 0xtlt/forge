@@ -45,6 +45,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 type TrimRejectKey = (u32, u32, SmallVec<[(u32, u32); 4]>);
+type InlineBatchRejectKey = (u32, u32, SmallVec<[(u32, u32); 4]>);
 
 /// Per-module memoization state shared across `shrink_wasm`'s outer fixed-point
 /// loop and `fold_and_sort_funcs_in`'s inner rounds so already-converged bodies
@@ -57,6 +58,7 @@ struct ShrinkMemo {
     body_opt_done: Vec<bool>,
     rejected_trim: FxHashSet<TrimRejectKey>,
     rejected_inline: FxHashSet<(u32, u32, u32, u32)>,
+    rejected_inline_batch: FxHashSet<InlineBatchRejectKey>,
 }
 
 impl ShrinkMemo {
@@ -67,6 +69,7 @@ impl ShrinkMemo {
             body_opt_done: vec![false; n],
             rejected_trim: FxHashSet::default(),
             rejected_inline: FxHashSet::default(),
+            rejected_inline_batch: FxHashSet::default(),
         }
     }
 
@@ -682,15 +685,6 @@ fn parse_type_sigs(payload: &[u8]) -> Option<Vec<TypeSig>> {
     r.done().then_some(out)
 }
 
-fn shrink_threads() -> usize {
-    if let Some(v) = std::env::var_os("FORGE_CODEGEN_THREADS")
-        && let Ok(n) = v.to_string_lossy().parse::<usize>()
-    {
-        return n.clamp(1, 8);
-    }
-    std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8)
-}
-
 fn optimize_code_bodies(sections: &[(u8, Vec<u8>)], bodies: &mut [Vec<u8>], memo: &mut ShrinkMemo) -> Option<()> {
     let type_payload = &sections.iter().find(|(id, _)| *id == 1)?.1;
     let func_payload = &sections.iter().find(|(id, _)| *id == 3)?.1;
@@ -725,7 +719,7 @@ fn optimize_code_bodies(sections: &[(u8, Vec<u8>)], bodies: &mut [Vec<u8>], memo
     if dirty.is_empty() {
         return Some(());
     }
-    let nthreads = shrink_threads().min(dirty.len());
+    let nthreads = forge_ir::threads::limit().min(dirty.len());
     if nthreads <= 1 || dirty.len() < 4 || dirty_bytes < 16_384 {
         for d in dirty {
             let (ref params, ref results) = type_sigs[def_types[d] as usize];
@@ -745,27 +739,23 @@ fn optimize_code_bodies(sections: &[(u8, Vec<u8>)], bodies: &mut [Vec<u8>], memo
     let results: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..dirty.len()).map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bodies_ref: &[Vec<u8>] = bodies;
-    std::thread::scope(|s| {
-        for _ in 0..nthreads {
-            s.spawn(|| {
-                loop {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= dirty.len() {
-                        break;
-                    }
-                    let d = dirty[idx];
-                    let (ref params, ref results_ty) = type_sigs[def_types[d] as usize];
-                    if let Some(new_body) = crate::peephole::optimize_body(
-                        &bodies_ref[d],
-                        params,
-                        results_ty,
-                        &type_arities,
-                        &func_arities,
-                    ) {
-                        *results[idx].lock().unwrap() = Some(new_body);
-                    }
-                }
-            });
+    forge_ir::threads::run(nthreads, || {
+        loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx >= dirty.len() {
+                break;
+            }
+            let d = dirty[idx];
+            let (ref params, ref results_ty) = type_sigs[def_types[d] as usize];
+            if let Some(new_body) = crate::peephole::optimize_body(
+                &bodies_ref[d],
+                params,
+                results_ty,
+                &type_arities,
+                &func_arities,
+            ) {
+                *results[idx].lock().unwrap() = Some(new_body);
+            }
         }
     });
     for (slot, d) in results.into_iter().zip(dirty) {
@@ -1261,9 +1251,11 @@ fn fold_and_sort_funcs_in(
             let mut seen: FxHashMap<(u32, &[u8]), usize> = FxHashMap::default();
             let mut keep_order: Vec<usize> = Vec::with_capacity(nd);
             let mut def_new_idx: Vec<u32> = vec![0; nd];
+            let mut removed = vec![false; nd];
             let mut folded = false;
             for d in 0..nd {
                 if forward_to[d].is_some() {
+                    removed[d] = true;
                     folded = true;
                     continue;
                 }
@@ -1275,6 +1267,7 @@ fn fold_and_sort_funcs_in(
                     seen.entry(key).or_insert(new_d);
                 } else if let Some(&new_d) = seen.get(&key) {
                     def_new_idx[d] = num_imports + new_d as u32;
+                    removed[d] = true;
                     folded = true;
                 } else {
                     let new_d = keep_order.len();
@@ -1300,9 +1293,30 @@ fn fold_and_sort_funcs_in(
                 func_map.push(i);
             }
             func_map.extend_from_slice(&def_new_idx);
+            let old_lens: Vec<usize> = keep_order.iter().map(|&old_d| bodies[old_d].len()).collect();
+            let mut called_removed = vec![false; keep_order.len()];
+            for (new_d, &old_d) in keep_order.iter().enumerate() {
+                let mut hit = false;
+                visit_body_func_refs(&bodies[old_d], |_op, idx| {
+                    if idx >= num_imports {
+                        let td = (idx - num_imports) as usize;
+                        if td < nd && removed[td] {
+                            hit = true;
+                        }
+                    }
+                })?;
+                called_removed[new_d] = hit;
+            }
             apply_remap(&func_map, &keep_order, &mut func_types, bodies, &mut exports, &mut start_fn, &mut elems)?;
             pinned = keep_order.iter().map(|&old_d| pinned[old_d]).collect();
             memo.remap(&keep_order);
+            for new_d in 0..keep_order.len() {
+                if called_removed[new_d] {
+                    memo.bump(new_d, false);
+                } else if bodies[new_d].len() != old_lens[new_d] {
+                    memo.body_opt_done[new_d] = false;
+                }
+            }
             any_changed = true;
             outer_changed = true;
         }
@@ -1547,18 +1561,33 @@ fn fold_and_sort_funcs_in(
                 let mut caller_list: Vec<usize> = by_caller.keys().copied().collect();
                 caller_list.sort_unstable();
 
+                let make_batch_key = |caller_id: u32, caller_ver: u32, ds: &[usize]| -> InlineBatchRejectKey {
+                    let mut sig: SmallVec<[(u32, u32); 4]> =
+                        ds.iter().map(|&d| (memo.func_ids[d], memo.func_vers[d])).collect();
+                    sig.sort_unstable();
+                    (caller_id, caller_ver, sig)
+                };
+
                 let mut caller_jobs: Vec<(usize, Vec<usize>)> = Vec::with_capacity(caller_list.len());
                 let mut caller_bytes = 0usize;
                 for cd in caller_list {
                     let caller_id = memo.func_ids[cd];
                     let caller_ver = memo.func_vers[cd];
                     let mut cands = by_caller.remove(&cd).unwrap();
-                    cands.retain(|&d| {
-                        !memo
-                            .rejected_inline
+                    // Never prune `cands` before the batch fast path: a callee
+                    // rejected alone may still succeed when batch-inlined with
+                    // sibling leaves, so pruning here would break idempotency.
+                    let all_singles_rejected = cands.iter().all(|&d| {
+                        memo.rejected_inline
                             .contains(&(caller_id, caller_ver, memo.func_ids[d], memo.func_vers[d]))
                     });
-                    if !cands.is_empty() {
+                    let skip = if cands.len() == 1 {
+                        all_singles_rejected
+                    } else {
+                        all_singles_rejected
+                            && memo.rejected_inline_batch.contains(&make_batch_key(caller_id, caller_ver, &cands))
+                    };
+                    if !skip {
                         cands.sort_by_key(|&d| (bodies[d].len(), d));
                         caller_bytes += bodies[cd].len();
                         caller_jobs.push((cd, cands));
@@ -1568,8 +1597,10 @@ fn fold_and_sort_funcs_in(
                 struct CallerInlineResult {
                     cd: usize,
                     new_body: Option<Vec<u8>>,
+                    body_opt_done: bool,
                     inlined_ds: Vec<usize>,
                     rejected: Vec<(u32, u32, u32, u32)>,
+                    rejected_batch: Option<InlineBatchRejectKey>,
                     new_ver: u32,
                 }
 
@@ -1578,62 +1609,87 @@ fn fold_and_sort_funcs_in(
                     let mut cur_ver = memo.func_vers[cd];
                     let mut inlined_ds: Vec<usize> = Vec::new();
                     let mut rejected: Vec<(u32, u32, u32, u32)> = Vec::new();
+                    let mut rejected_batch: Option<InlineBatchRejectKey> = None;
                     let ctidx = func_types[cd] as usize;
                     let Some((cparams, cresults)) = sigs.get(ctidx) else {
-                        return CallerInlineResult { cd, new_body: None, inlined_ds, rejected, new_ver: cur_ver };
+                        return CallerInlineResult {
+                            cd,
+                            new_body: None,
+                            body_opt_done: false,
+                            inlined_ds,
+                            rejected,
+                            rejected_batch,
+                            new_ver: cur_ver,
+                        };
                     };
                     let Some(mut cur_locs) = crate::peephole::body_local_count(&bodies[cd]) else {
-                        return CallerInlineResult { cd, new_body: None, inlined_ds, rejected, new_ver: cur_ver };
+                        return CallerInlineResult {
+                            cd,
+                            new_body: None,
+                            body_opt_done: false,
+                            inlined_ds,
+                            rejected,
+                            rejected_batch,
+                            new_ver: cur_ver,
+                        };
                     };
 
                     let mut cur_body = bodies[cd].clone();
                     let mut caller_changed = false;
+                    let mut body_opt_done = false;
                     // Fast path: when a caller has >= 2 leaf callees that fit
                     // within the local budget together, try batch-inlining all
                     // of them in a single `optimize_body` pass first (avoids
                     // re-optimizing large callers O(k) times).
                     let mut batch_ok = false;
                     if cands.len() >= 2 {
-                        let mut batch_map: FxHashMap<u32, crate::peephole::InlineCallee<'_>> =
-                            FxHashMap::default();
-                        let mut batch_ds: Vec<usize> = Vec::new();
-                        let mut added_locs = 0usize;
-                        let mut added_body_bytes = 0usize;
-                        let mut uleb_extra_sum = 0usize;
-                        for &d in cands {
-                            let dtidx = func_types[d] as usize;
-                            let Some((dparams, dresults)) = sigs.get(dtidx) else { continue };
-                            if cparams.len() + cur_locs + added_locs + dparams.len() + callee_locs[d] > 240 {
-                                continue;
+                        let bkey = make_batch_key(caller_id, cur_ver, cands);
+                        if !memo.rejected_inline_batch.contains(&bkey) {
+                            let mut batch_map: FxHashMap<u32, crate::peephole::InlineCallee<'_>> =
+                                FxHashMap::default();
+                            let mut batch_ds: Vec<usize> = Vec::new();
+                            let mut added_locs = 0usize;
+                            let mut added_body_bytes = 0usize;
+                            let mut uleb_extra_sum = 0usize;
+                            for &d in cands {
+                                let dtidx = func_types[d] as usize;
+                                let Some((dparams, dresults)) = sigs.get(dtidx) else { continue };
+                                if cparams.len() + cur_locs + added_locs + dparams.len() + callee_locs[d] > 240 {
+                                    continue;
+                                }
+                                let f_idx = num_imports + d as u32;
+                                batch_map.insert(f_idx, (bodies[d].as_slice(), dparams.as_slice(), dresults.as_slice()));
+                                batch_ds.push(d);
+                                added_locs += dparams.len() + callee_locs[d];
+                                added_body_bytes += bodies[d].len() + 1;
+                                uleb_extra_sum += if f_idx < 128 { 0 } else if f_idx < 16384 { 1 } else { 2 };
                             }
-                            let f_idx = num_imports + d as u32;
-                            batch_map.insert(f_idx, (bodies[d].as_slice(), dparams.as_slice(), dresults.as_slice()));
-                            batch_ds.push(d);
-                            added_locs += dparams.len() + callee_locs[d];
-                            added_body_bytes += bodies[d].len() + 1;
-                            uleb_extra_sum += if f_idx < 128 { 0 } else if f_idx < 16384 { 1 } else { 2 };
-                        }
-                        if batch_ds.len() >= 2
-                            && let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
-                                &cur_body,
-                                cparams,
-                                cresults,
-                                &batch_map,
-                                t_arities,
-                                &f_arities,
-                            )
-                        {
-                            let sum_callee_locs: usize = batch_ds.iter().map(|&d| callee_locs[d]).sum();
-                            let budget = cur_body.len().saturating_sub(uleb_extra_sum) + added_body_bytes;
-                            let locs_ok = new_locs <= cur_locs + sum_callee_locs
-                                && (new_locs <= 120 || new_locs <= cur_locs);
-                            if new_body.len() < budget && locs_ok {
-                                cur_body = new_body;
-                                cur_locs = new_locs;
-                                cur_ver = cur_ver.wrapping_add(1);
-                                caller_changed = true;
-                                inlined_ds.extend_from_slice(&batch_ds);
-                                batch_ok = batch_ds.len() == cands.len();
+                            if batch_ds.len() >= 2
+                                && let Some((new_body, new_locs, optimized)) = crate::peephole::inline_callees_into(
+                                    &cur_body,
+                                    cparams,
+                                    cresults,
+                                    &batch_map,
+                                    t_arities,
+                                    &f_arities,
+                                )
+                            {
+                                let sum_callee_locs: usize = batch_ds.iter().map(|&d| callee_locs[d]).sum();
+                                let budget = cur_body.len().saturating_sub(uleb_extra_sum) + added_body_bytes;
+                                let locs_ok = new_locs <= cur_locs + sum_callee_locs
+                                    && (new_locs <= 120 || new_locs <= cur_locs);
+                                if new_body.len() < budget && locs_ok {
+                                    cur_body = new_body;
+                                    cur_locs = new_locs;
+                                    cur_ver = cur_ver.wrapping_add(1);
+                                    caller_changed = true;
+                                    body_opt_done = optimized;
+                                    inlined_ds.extend_from_slice(&batch_ds);
+                                    batch_ok = batch_ds.len() == cands.len();
+                                }
+                            }
+                            if !caller_changed {
+                                rejected_batch = Some(bkey);
                             }
                         }
                     }
@@ -1657,7 +1713,7 @@ fn fold_and_sort_funcs_in(
                             let mut one: FxHashMap<u32, crate::peephole::InlineCallee<'_>> =
                                 FxHashMap::default();
                             one.insert(f_idx, (bodies[d].as_slice(), dparams.as_slice(), dresults.as_slice()));
-                            let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
+                            let Some((new_body, new_locs, optimized)) = crate::peephole::inline_callees_into(
                                 &cur_body,
                                 cparams,
                                 cresults,
@@ -1682,6 +1738,7 @@ fn fold_and_sort_funcs_in(
                                 cur_locs = new_locs;
                                 cur_ver = cur_ver.wrapping_add(1);
                                 caller_changed = true;
+                                body_opt_done = optimized;
                                 inlined_ds.push(d);
                             } else {
                                 rejected.push(inline_key);
@@ -1691,13 +1748,15 @@ fn fold_and_sort_funcs_in(
                     CallerInlineResult {
                         cd,
                         new_body: caller_changed.then_some(cur_body),
+                        body_opt_done,
                         inlined_ds,
                         rejected,
+                        rejected_batch,
                         new_ver: cur_ver,
                     }
                 };
 
-                let nthreads = shrink_threads().min(caller_jobs.len());
+                let nthreads = forge_ir::threads::limit().min(caller_jobs.len());
                 let job_results: Vec<CallerInlineResult> = if nthreads <= 1 || caller_jobs.len() < 2 || caller_bytes < 8_192 {
                     caller_jobs.iter().map(|(cd, cands)| run_caller_job(*cd, cands)).collect()
                 } else {
@@ -1706,32 +1765,31 @@ fn fold_and_sort_funcs_in(
                     let slots: Vec<std::sync::Mutex<Option<CallerInlineResult>>> =
                         (0..caller_jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
                     let next = std::sync::atomic::AtomicUsize::new(0);
-                    std::thread::scope(|s| {
-                        for _ in 0..nthreads {
-                            s.spawn(|| {
-                                loop {
-                                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if k >= order.len() {
-                                        break;
-                                    }
-                                    let j = order[k];
-                                    let (cd, ref cands) = caller_jobs[j];
-                                    *slots[j].lock().unwrap() = Some(run_caller_job(cd, cands));
-                                }
-                            });
+                    forge_ir::threads::run(nthreads, || {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if k >= order.len() {
+                                break;
+                            }
+                            let j = order[k];
+                            let (cd, ref cands) = caller_jobs[j];
+                            *slots[j].lock().unwrap() = Some(run_caller_job(cd, cands));
                         }
                     });
                     slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
                 };
 
                 for res in job_results {
+                    if let Some(bk) = res.rejected_batch {
+                        memo.rejected_inline_batch.insert(bk);
+                    }
                     for k in res.rejected {
                         memo.rejected_inline.insert(k);
                     }
                     if let Some(nb) = res.new_body {
                         bodies[res.cd] = nb;
                         memo.func_vers[res.cd] = res.new_ver;
-                        memo.body_opt_done[res.cd] = true;
+                        memo.body_opt_done[res.cd] = res.body_opt_done;
                         for d in res.inlined_ds {
                             inlined[d] = true;
                         }
@@ -1765,7 +1823,7 @@ fn fold_and_sort_funcs_in(
                         let mut one: FxHashMap<u32, crate::peephole::InlineCallee<'_>> =
                             FxHashMap::default();
                         one.insert(f_idx, (bodies[d].as_slice(), dparams.as_slice(), dresults.as_slice()));
-                        let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
+                        let Some((new_body, new_locs, optimized)) = crate::peephole::inline_callees_into(
                             &bodies[cd],
                             cparams,
                             cresults,
@@ -1787,7 +1845,7 @@ fn fold_and_sort_funcs_in(
                         let locs_ok = new_locs <= cur_locs + callee_locs[d] && (new_locs <= 120 || new_locs <= cur_locs);
                         if new_body.len() < budget && locs_ok {
                             bodies[cd] = new_body;
-                            memo.bump(cd, true);
+                            memo.bump(cd, optimized);
                             inlined[d] = true;
                             any_inlined = true;
                             break;
@@ -1811,9 +1869,15 @@ fn fold_and_sort_funcs_in(
                         func_map.push(i);
                     }
                     func_map.extend_from_slice(&def_new_idx);
+                    let old_lens: Vec<usize> = keep_order.iter().map(|&old_d| bodies[old_d].len()).collect();
                     apply_remap(&func_map, &keep_order, &mut func_types, bodies, &mut exports, &mut start_fn, &mut elems)?;
                     pinned = keep_order.iter().map(|&old_d| pinned[old_d]).collect();
                     memo.remap(&keep_order);
+                    for (new_d, &old_len) in old_lens.iter().enumerate() {
+                        if bodies[new_d].len() != old_len {
+                            memo.body_opt_done[new_d] = false;
+                        }
+                    }
                     any_changed = true;
                     outer_changed = true;
                 }
@@ -3528,5 +3592,110 @@ mod tests {
             "all 4 single-caller chain helpers should inline"
         );
         assert_node_check(&shrunk, check);
+    }
+
+    #[test]
+    fn shrink_if_else_tail_merge_preserves_branch_to_if() {
+        // Exact 24-byte-body PoC module: `br_if 0` inside `if` targets the `if`
+        // label, so `main(1, 1, 0)` must jump to `end` and return 3 (not 7).
+        let poc: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x08, 0x01, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x08, 0x01, 0x04, 0x6d, 0x61, 0x69, 0x6e, 0x00, 0x00,
+            0x0a, 0x16, 0x01, 0x14, 0x00, 0x20, 0x00, 0x04, 0x40, 0x20,
+            0x01, 0x0d, 0x00, 0x41, 0x07, 0x0f, 0x05, 0x41, 0x07, 0x0f,
+            0x0b, 0x41, 0x03, 0x0b,
+        ];
+        let check = "if (inst.exports.main(1, 1, 0) !== 3 || inst.exports.main(1, 0, 0) !== 7 || inst.exports.main(0, 1, 0) !== 7) process.exit(2);";
+        assert_node_check(&poc, check);
+        let shrunk = shrink_wasm(&poc).unwrap();
+        assert_eq!(shrink_wasm(&shrunk).unwrap(), shrunk, "branch-to-if PoC must be idempotent");
+        assert_node_check(&shrunk, check);
+    }
+
+    #[test]
+    fn shrink_inline_memo_batch_after_single_rejection_is_idempotent() {
+        // Reproduces B1: caller `entry` (0 locals) calls two single-caller
+        // helpers `A` and `B`:
+        // - Round 1: `A` is a leaf (0 locals, uses param twice -> needs 1 local
+        //   when inlined alone into 0-local `entry`, so `locs_ok` rejects `A`
+        //   alone into `rejected_inline`). Meanwhile `B` is NOT yet a leaf
+        //   because `B` calls `C`, which inlines into `B` in Round 1.
+        // - Round 2: `B` is now a leaf too (1 local, early `return` + loop
+        //   zero-init makes `B` alone slightly exceed its single byte budget).
+        //   Together `{A, B}` share 1 local (`1 <= 0 + 0 + 1`) and `A`'s byte
+        //   savings cover `B`'s overhead so batch-inlining `{A, B}` succeeds.
+        //   Pruning `A` before the batch fast path would leave `{B}` alone,
+        //   reject it, and break `shrink_wasm(&out) == out`.
+        //
+        // Types: 0 = (i32) -> i32
+        // Funcs: 0 = import env.imp (type 0)
+        //        1 = entry (type 0, exported)
+        //        2 = A (type 0, leaf)
+        //        3 = B (type 0, calls C)
+        //        4 = C (type 0, leaf)
+        let types = vec![1, 0x60, 1, 0x7F, 1, 0x7F];
+        let imports = vec![1, 3, b'e', b'n', b'v', 3, b'i', b'm', b'p', 0x00, 0];
+        let funcs = vec![4, 0, 0, 0, 0];
+        let exports = vec![1, 5, b'e', b'n', b't', b'r', b'y', 0x00, 1];
+        // entry(x):
+        //   A(imp(x)) + (loop { ... call B(x) ... })
+        // Put `call B` inside a `loop` so `B`'s uninitialized local keeps its
+        // `i32.const 0; local.set` init on inlining, pushing `B` alone over
+        // its single byte budget while `{A, B}` batch still wins net bytes.
+        let entry = vec![
+            0, // 0 locals
+            0x20, 0, 0x10, 0, 0x10, 2, // A(imp(x))
+            0x03, 0x40, // loop (void)
+            0x20, 0, 0x10, 3, // B(x)
+            0x0D, 0, // br_if 0 (repeat while B(x) != 0)
+            0x0B, // end loop
+            0x0B,
+        ];
+        // A(a): a * a (0 locals -> needs 1 local in entry -> rejected alone by `locs_ok`).
+        let a_body = vec![0, 0x20, 0, 0x20, 0, 0x6C, 0x0B];
+        // B(x): 1 i32 local (loc 1, read before conditionally written -> needs zero-init in loop).
+        // Calls C(x) in Round 1; if C(x) != 0, returns 99 (early return forces `block` wrapper).
+        let b_body = vec![
+            1, 1, 0x7F, // 1 i32 local (loc 1)
+            0x20, 0, 0x10, 4, // C(x)
+            0x04, 0x40, // if (void)
+            0x41, 0x63, 0x0F, // i32.const -29; return
+            0x0B, // end if
+            0x20, 0, 0x04, 0x40, // if x != 0
+            0x20, 0, 0x10, 0, 0x21, 1, // loc1 = imp(x)
+            0x0B, // end if
+            0x20, 1, // return loc1
+            0x0B,
+        ];
+        // C(x): imp(x) + 1
+        let c_body = vec![0, 0x20, 0, 0x10, 0, 0x41, 1, 0x6A, 0x0B];
+
+        let m = module(&[
+            (1, types),
+            (2, imports),
+            (3, funcs),
+            (7, exports),
+            (10, code(&[entry, a_body, b_body, c_body])),
+        ]);
+        let s1 = shrink_wasm(&m).unwrap();
+        check_shrunk(&m, &s1).unwrap();
+        let s2 = shrink_wasm(&s1).unwrap();
+        assert_eq!(s2, s1, "shrink_wasm must be idempotent across batch-vs-single inline memoization");
+        assert_eq!(
+            outline(&s1).unwrap().funcs.len(),
+            1,
+            "only entry should remain after C inlines into B and batch {{A, B}} inlines into entry"
+        );
+        if let Ok(st) = std::process::Command::new("node")
+            .arg("-e")
+            .arg("for (const hex of process.argv.slice(1)) { const b = Buffer.from(hex, 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b), { env: { imp: (x) => (x - 1) | 0 } }); if (i.exports.entry(0) !== 1) process.exit(2); }")
+            .arg(m.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .arg(s1.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .status()
+        {
+            assert!(st.success(), "batch-inlined module semantics failed in Node");
+        }
     }
 }
