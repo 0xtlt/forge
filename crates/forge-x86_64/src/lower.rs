@@ -313,19 +313,6 @@ fn sext_bits(v: u64, bits: u32) -> i64 {
     if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
 }
 
-/// A scalar `select (fcmp lt|gt x, y), a, b` that is exactly one
-/// `minss`/`maxss` (`minsd`/`maxsd`): `(max, rn, rm)` for `rd = rn op rm`.
-///
-/// `minss rn, rm` is `rn < rm ? rn : rm` and `maxss rn, rm` is
-/// `rn > rm ? rn : rm`, bit for bit: a NaN on either side, or two zeros,
-/// gives `rm` unchanged, as the select gives its second arm when the
-/// ordered comparison is false. So `x < y ? x : y` is `minss x, y`, and
-/// `x < y ? y : x`, which is `y > x ? y : x`, is `maxss y, x` (the same with
-/// `gt`). `f32::clamp` is two of them once if-converted (`if x < min { min }`
-/// is `maxss min, x`, then `if x > max { max }` is `minss max, x`), which
-/// keeps its NaN (`self` unchanged) and `-0.0` (`(-0.0).clamp(0.0, 1.0)` is
-/// `-0.0`) results. The condition is not read: the comparison is left to
-/// its other uses, if any.
 /// Recognizes `select(fcmp cc x, y, val, +0.0)` or
 /// `select(fcmp cc x, y, +0.0, val)` where `x`/`y` and `val` have the same
 /// scalar float type. Returns `(lhs, rhs, sse_imm, val, zero_val)` so lowering
@@ -337,7 +324,7 @@ pub(crate) fn select_fcmp_zero(f: &Function, cond: Value, a: Value, b: Value) ->
     }
     let &InstData::Fcmp { cc, args: [x, y] } = f.value_inst_data(f.resolve(cond))? else { return None };
     let (x, y, a, b) = (f.resolve(x), f.resolve(y), f.resolve(a), f.resolve(b));
-    if f.value_type(x) != ty {
+    if a == b || f.value_type(x) != ty {
         return None;
     }
     let is_pos_zero = |v: Value| matches!(f.value_inst_data(v), Some(InstData::Fconst { bits: 0, .. }));
@@ -365,6 +352,19 @@ pub(crate) fn select_fcmp_zero(f: &Function, cond: Value, a: Value, b: Value) ->
     Some((lhs, rhs, imm, val, zv))
 }
 
+/// A scalar `select (fcmp lt|gt x, y), a, b` that is exactly one
+/// `minss`/`maxss` (`minsd`/`maxsd`): `(max, rn, rm)` for `rd = rn op rm`.
+///
+/// `minss rn, rm` is `rn < rm ? rn : rm` and `maxss rn, rm` is
+/// `rn > rm ? rn : rm`, bit for bit: a NaN on either side, or two zeros,
+/// gives `rm` unchanged, as the select gives its second arm when the
+/// ordered comparison is false. So `x < y ? x : y` is `minss x, y`, and
+/// `x < y ? y : x`, which is `y > x ? y : x`, is `maxss y, x` (the same with
+/// `gt`). `f32::clamp` is two of them once if-converted (`if x < min { min }`
+/// is `maxss min, x`, then `if x > max { max }` is `minss max, x`), which
+/// keeps its NaN (`self` unchanged) and `-0.0` (`(-0.0).clamp(0.0, 1.0)` is
+/// `-0.0`) results. The condition is not read: the comparison is left to
+/// its other uses, if any.
 pub(crate) fn select_min_max(f: &Function, cond: Value, a: Value, b: Value) -> Option<(bool, Value, Value)> {
     if !matches!(f.value_type(a), Type::F32 | Type::F64) {
         return None;

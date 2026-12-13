@@ -1013,6 +1013,7 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
             f.blocks[ov_block.index()].insts.remove(pos);
             let (one_i, one_v) = make1(f, InstData::Iconst { ty: v_ty, imm: 1 }, v_ty);
             let (add_i, add_v) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [body_cur, one_v] }, v_ty);
+            f.values[v_next.index()].def = ValueDef::Alias(add_v);
             (add_v, Some((one_i, add_i)))
         };
 
@@ -1025,7 +1026,7 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
                 if k == cur_idx {
                     new_next
                 } else {
-                    map_h_to_body(back_args[k])
+                    map_h_to_body(f.resolve(back_args[k]))
                 }
             })
             .collect();
@@ -1038,7 +1039,7 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
                     h_params
                         .iter()
                         .position(|&p| p == a)
-                        .map_or(a, |k| map_h_to_body(back_args[k]))
+                        .map_or(a, |k| map_h_to_body(f.resolve(back_args[k])))
                 })
                 .collect()
         };
@@ -1151,6 +1152,41 @@ block4(res: i64):
         let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
         assert!(!ir.contains("uadd_overflow"), "expected overflow check removed:
 {ir}");
+        for (start, end) in [(0u8, 0u8), (0, 5), (5, 3), (253, 255), (255, 255), (255, 0)] {
+            let args = [Val::i8(start as i8), Val::i8(end as i8)];
+            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn simplify_inclusive_range_loop_aliases_sunk_next_for_extra_header_param() {
+        let orig = parse_module(
+            r#"
+func @last_next(i8, i8) -> i8 export {
+block0(start: i8, end: i8):
+  z = iconst.i8 0
+  jump block1(start, z, z)
+block1(x: i8, exh: i8, last: i8):
+  brif exh, block4(last), block2
+block2:
+  gt = icmp ugt x, end
+  brif gt, block4(last), block3
+block3:
+  one = iconst.i8 1
+  nx, ov = uadd_overflow x, one
+  jump block1(nx, ov, nx)
+block4(res: i8):
+  return res
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("last_next").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
         for (start, end) in [(0u8, 0u8), (0, 5), (5, 3), (253, 255), (255, 255), (255, 0)] {
             let args = [Val::i8(start as i8), Val::i8(end as i8)];
             check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
