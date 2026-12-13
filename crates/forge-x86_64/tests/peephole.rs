@@ -2522,3 +2522,75 @@ block0(a: i64, b: i64):
     }
     run("conditional-stride", &[(&shared, Run::Values(shared_cases)), (&scaled, Run::Values(scaled_cases))]);
 }
+
+#[test]
+fn pair_copy_pairs_adjacent_loads_and_stores() {
+    // LLSS: two distinct `stack_addr`s name one slot; the pair copies into it.
+    let slot_dst = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(p: i64, q: i64):
+  a = stack_addr ss0
+  b = stack_addr ss0
+  l1 = load.i64 p
+  l2 = load.i64 p+8
+  store l1, a
+  store l2, b+8
+  r0 = load.i64 a
+  r1 = load.i64 b+8
+  r = bxor r0, r1
+  return r
+}",
+    );
+    // LSLS descending in both: same base, the first store misses the second load.
+    let same_base = on_buffer(" l1 = load.i64 p+8\n store l1, p+16\n l2 = load.i64 p\n store l2, p+8\n return z\n");
+    // LSLS descending from a stack slot into an entry parameter.
+    let slot_src = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(p: i64, q: i64):
+  z = iconst.i64 0
+  a = stack_addr ss0
+  k0 = iconst.i64 0x1111111111111111
+  k1 = iconst.i64 0x2222222222222222
+  store k0, a
+  store k1, a+8
+  l1 = load.i64 a+8
+  store l1, q+16
+  l2 = load.i64 a
+  store l2, q+8
+  return z
+}",
+    );
+    // The second load's address is an `iadd` constant, the rest offsets.
+    let mixed = on_buffer(" k = iconst.i64 8\n s = iadd p, k\n l1 = load.i64 p\n l2 = load.i64 s\n store l1, p+8\n store l2, p+16\n return z\n");
+    for f in [&slot_dst, &same_base, &slot_src, &mixed] {
+        assert_eq!(sse_stores(f), 1, "{:02x?}", f.code);
+    }
+
+    // First store overlaps the second load: the load must see the new data.
+    let overlap = on_buffer(" l1 = load.i64 p\n store l1, p+8\n l2 = load.i64 p+8\n store l2, p+16\n return z\n");
+    // Opposite directions would need the two halves swapped.
+    let reverse = on_buffer(" l1 = load.i64 p\n store l1, q2+8\n l2 = load.i64 p+8\n store l2, q2\n return z\n");
+    // A volatile access on either side.
+    let vol_load = on_buffer(" l1 = load.i64 volatile p\n store l1, p+8\n l2 = load.i64 p+8\n store l2, p+16\n return z\n");
+    let vol_store = on_buffer(" l1 = load.i64 p\n store volatile l1, p+8\n l2 = load.i64 p+8\n store l2, p+16\n return z\n");
+    // Two pointer parameters may alias.
+    let alias = on_buffer(" l1 = load.i64 p\n store l1, q+8\n l2 = load.i64 p+8\n store l2, q+16\n return z\n");
+    for f in [&overlap, &reverse, &vol_load, &vol_store, &alias] {
+        assert_eq!(sse_stores(f), 0, "{:02x?}", f.code);
+    }
+
+    let (w0, w1) = (word(0), word(1));
+    run("pair-copy", &[
+        (&slot_dst, Run::Buffer(buffer(&[]), Some(w0 ^ w1))),
+        (&same_base, Run::Buffer(buffer(&[(1, w0), (2, w1)]), Some(0))),
+        (&slot_src, Run::Buffer(buffer(&[(1, 0x1111_1111_1111_1111), (2, 0x2222_2222_2222_2222)]), Some(0))),
+        (&mixed, Run::Buffer(buffer(&[(1, w0), (2, w1)]), Some(0))),
+        (&overlap, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
+        (&reverse, Run::Buffer(buffer(&[(1, w0)]), Some(0))),
+        (&vol_load, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
+        (&vol_store, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
+        (&alias, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
+    ]);
+}
