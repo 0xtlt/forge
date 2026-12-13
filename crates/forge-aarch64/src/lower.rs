@@ -215,6 +215,7 @@ enum SwitchTest {
 enum TreeNode {
     Cond { id: u32, test: SwitchTest, taken: u32, not_taken: u32 },
     Pivot { id: u32, pivot: u64, eq: u32, lt: u32, gt: u32 },
+    JumpTable { id: u32, min: u64, span: u64, start: u32, len: u32, guard_miss: Option<u32> },
 }
 
 const NONE: u32 = u32::MAX;
@@ -3571,17 +3572,21 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Emits a binary/linear compare tree for `cases`; the first test goes
-    /// into the current (main) block, the others into auxiliary blocks.
+    /// Emits a binary/linear compare tree (with dense subrange jump tables) for
+    /// `cases`; the first test goes into the current (main) block, the others
+    /// into auxiliary blocks.
     fn switch_tree(&mut self, sel: Reg, sz: Size, ranges: &[SwitchRange], default: BlockCall) {
         let mut nodes = Vec::new();
         // With more than one leaf chain, several blocks fall back to default.
         let force = ranges.len() > 3;
         let mut ndef = 0;
-        self.tree_nodes(ranges, default, force, Some(0), NONE, &mut nodes, &mut ndef);
+        self.tree_nodes(ranges, default, force, Some(0), None, NONE, &mut nodes, &mut ndef);
+        if ndef == 0 {
+            self.discard_switch_edge(default);
+        }
         for node in nodes {
             let id = match node {
-                TreeNode::Cond { id, .. } | TreeNode::Pivot { id, .. } => id,
+                TreeNode::Cond { id, .. } | TreeNode::Pivot { id, .. } | TreeNode::JumpTable { id, .. } => id,
             };
             let saved = (id != NONE).then(|| std::mem::take(&mut self.c.cur));
             match node {
@@ -3593,12 +3598,70 @@ impl<'a> Lower<'a> {
                     self.cmp_imm(sel, pivot, sz);
                     self.emit(MInst::CmpBr3 { eq, lt, gt });
                 }
+                TreeNode::JumpTable { min, span, start, len, guard_miss, .. } => {
+                    let idx = self.switch_index(sel, sz, min);
+                    if let Some(miss) = guard_miss {
+                        let dispatch = self.new_mblock_id();
+                        self.cmp_imm(idx, span, sz);
+                        self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: miss, not_taken: dispatch });
+                        let guard_cur = if id != NONE {
+                            self.push_aux(id, (0, 0));
+                            None
+                        } else {
+                            Some(std::mem::take(&mut self.c.cur))
+                        };
+                        self.emit(MInst::JumpTable { idx, sz, start, len });
+                        self.push_aux(dispatch, (0, 0));
+                        if let Some(main_cur) = guard_cur {
+                            self.c.cur = main_cur;
+                        } else if let Some(saved) = saved {
+                            self.c.cur = saved;
+                        }
+                        continue;
+                    }
+                    self.emit(MInst::JumpTable { idx, sz, start, len });
+                }
             }
             if let Some(saved) = saved {
                 self.push_aux(id, (0, 0));
                 self.c.cur = saved;
             }
         }
+    }
+
+    fn find_dense_cluster(&self, ranges: &[SwitchRange]) -> Option<(usize, usize)> {
+        let m = ranges.len();
+        if !(MIN_JUMP_TABLE_RANGES..=512).contains(&m) {
+            return None;
+        }
+        let mut pref = SmallVec::<[u128; 64]>::with_capacity(m + 1);
+        pref.push(0);
+        for r in ranges {
+            let len = u128::from(r.hi - r.lo) + 1;
+            pref.push(pref.last().unwrap() + len);
+        }
+        let mut best: Option<(usize, usize)> = None;
+        let mut best_len = MIN_JUMP_TABLE_RANGES - 1;
+        for i in 0..m {
+            if m - i <= best_len {
+                break;
+            }
+            let lo = ranges[i].lo;
+            for j in (i + best_len + 1..=m).rev() {
+                let count = j - i;
+                let span = ranges[j - 1].hi - lo;
+                if span >= (1 << 16) {
+                    continue;
+                }
+                let n = pref[j] - pref[i];
+                if u128::from(span) < 3 * n {
+                    best = Some((i, j));
+                    best_len = count;
+                    break;
+                }
+            }
+        }
+        best
     }
 
     fn switch_test(&mut self, sel: Reg, sz: Size, test: SwitchTest) -> CondBrKind {
@@ -3620,6 +3683,7 @@ impl<'a> Lower<'a> {
         default: BlockCall,
         force: bool,
         lower_bound: Option<u64>,
+        upper_bound: Option<u64>,
         id: u32,
         nodes: &mut Vec<TreeNode>,
         ndef: &mut u32,
@@ -3650,6 +3714,59 @@ impl<'a> Lower<'a> {
             }
             return;
         }
+        if let Some((a, b)) = self.find_dense_cluster(ranges) {
+            if a == 0 && b == ranges.len() {
+                let hi = ranges[b - 1].hi;
+                let n: u128 = ranges.iter().map(|r| u128::from(r.hi - r.lo) + 1).sum();
+                let mut min = ranges[0].lo;
+                if lower_bound == Some(0) && min <= 3 && hi < (1 << 16) && u128::from(hi) < 3 * n {
+                    min = 0;
+                }
+                let span = hi - min;
+                let holes = u128::from(span) + 1 != n;
+                let in_bounds = lower_bound.is_some_and(|lb| lb >= min) && upper_bound.is_some_and(|ub| ub <= hi);
+                let guard_miss = if !in_bounds {
+                    if *ndef > 0 {
+                        self.dup_args(default);
+                    }
+                    *ndef += 1;
+                    Some(self.edge_target_ex(default, force))
+                } else {
+                    None
+                };
+                let miss = if holes {
+                    if *ndef > 0 {
+                        self.dup_args(default);
+                    }
+                    *ndef += 1;
+                    self.edge_target_ex(default, force)
+                } else {
+                    NONE
+                };
+                let start = self.c.jt_targets.len();
+                self.c.jt_targets.resize(start + span as usize + 1, miss);
+                for r in ranges {
+                    let dest = self.edge_target(r.dest);
+                    self.c.jt_targets[start + (r.lo - min) as usize..=start + (r.hi - min) as usize].fill(dest);
+                }
+                nodes.push(TreeNode::JumpTable { id, min, span, start: start as u32, len: span as u32 + 1, guard_miss });
+                return;
+            }
+            let left = self.new_mblock_id();
+            let right = self.new_mblock_id();
+            if a == 0 {
+                let hi = ranges[b - 1].hi;
+                nodes.push(TreeNode::Cond { id, test: SwitchTest::BelowEq(hi), taken: left, not_taken: right });
+                self.tree_nodes(&ranges[..b], default, force, lower_bound, Some(hi), left, nodes, ndef);
+                self.tree_nodes(&ranges[b..], default, force, hi.checked_add(1), upper_bound, right, nodes, ndef);
+            } else {
+                let lo = ranges[a].lo;
+                nodes.push(TreeNode::Cond { id, test: SwitchTest::Below(lo), taken: left, not_taken: right });
+                self.tree_nodes(&ranges[..a], default, force, lower_bound, lo.checked_sub(1), left, nodes, ndef);
+                self.tree_nodes(&ranges[a..], default, force, Some(lo), upper_bound, right, nodes, ndef);
+            }
+            return;
+        }
         let mid = ranges.len() / 2;
         let left = self.new_mblock_id();
         let right = self.new_mblock_id();
@@ -3657,12 +3774,12 @@ impl<'a> Lower<'a> {
         if pivot.lo == pivot.hi {
             let eq = self.edge_target(pivot.dest);
             nodes.push(TreeNode::Pivot { id, pivot: pivot.lo, eq, lt: left, gt: right });
-            self.tree_nodes(&ranges[..mid], default, force, lower_bound, left, nodes, ndef);
-            self.tree_nodes(&ranges[mid + 1..], default, force, pivot.hi.checked_add(1), right, nodes, ndef);
+            self.tree_nodes(&ranges[..mid], default, force, lower_bound, pivot.lo.checked_sub(1), left, nodes, ndef);
+            self.tree_nodes(&ranges[mid + 1..], default, force, pivot.hi.checked_add(1), upper_bound, right, nodes, ndef);
         } else {
             nodes.push(TreeNode::Cond { id, test: SwitchTest::Below(pivot.lo), taken: left, not_taken: right });
-            self.tree_nodes(&ranges[..mid], default, force, lower_bound, left, nodes, ndef);
-            self.tree_nodes(&ranges[mid..], default, force, Some(pivot.lo), right, nodes, ndef);
+            self.tree_nodes(&ranges[..mid], default, force, lower_bound, pivot.lo.checked_sub(1), left, nodes, ndef);
+            self.tree_nodes(&ranges[mid..], default, force, Some(pivot.lo), upper_bound, right, nodes, ndef);
         }
     }
 }

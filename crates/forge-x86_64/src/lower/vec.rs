@@ -317,12 +317,12 @@ impl<'a> Lower<'a> {
             }
             InstData::VIcmp { cc, shape, args } => {
                 if shape.bits() == 256 {
-                    let rn = self.reg(args[0]);
-                    let rm = self.reg(args[1]);
                     if self.c.avx2 {
-                        self.vicmp256(cc, shape, rd, rn, rm);
+                        self.lower_vicmp256(inst, cc, shape, args, rd);
                         return Ok(());
                     }
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
                     let (a_hi, b_hi) = (self.new_vec(), self.new_vec());
                     self.emit(MInst::VHalfHi { rd: a_hi, rn });
                     self.emit(MInst::VHalfHi { rd: b_hi, rn: rm });
@@ -352,9 +352,7 @@ impl<'a> Lower<'a> {
                 } else {
                     cc
                 };
-                let rn = self.reg(args[0]);
-                let rm = self.reg(args[1]);
-                self.vicmp(cc, shape, rd, rn, rm);
+                self.lower_vicmp128(inst, cc, shape, args, rd);
             }
             InstData::VFcmp { cc, shape, args } => {
                 let ra = self.reg(args[0]);
@@ -978,16 +976,26 @@ impl<'a> Lower<'a> {
         }
         match shape {
             VecShape::I8x16 => {
-                let (t, z) = (self.new_vec(), self.new_vec());
+                let t = self.new_vec();
                 self.emit(MInst::GprToXmm { sz: Sz::L, rd: t, rn });
-                self.emit(MInst::VConst { rd: z, bits: [0, 0] });
-                self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd, rn: t, rm: z });
+                if self.c.avx2 {
+                    self.emit(MInst::VUn { op: sse::VPBROADCASTB, rd, rn: t });
+                } else {
+                    let z = self.new_vec();
+                    self.emit(MInst::VConst { rd: z, bits: [0, 0] });
+                    self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd, rn: t, rm: z });
+                }
             }
             VecShape::I16x8 => {
-                let (t, u) = (self.new_vec(), self.new_vec());
+                let t = self.new_vec();
                 self.emit(MInst::GprToXmm { sz: Sz::L, rd: t, rn });
-                self.emit(MInst::VUnImm { op: sse::PSHUFLW, rd: u, rn: t, imm: 0 });
-                self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn: u, imm: 0 });
+                if self.c.avx2 {
+                    self.emit(MInst::VUn { op: sse::VPBROADCASTW, rd, rn: t });
+                } else {
+                    let u = self.new_vec();
+                    self.emit(MInst::VUnImm { op: sse::PSHUFLW, rd: u, rn: t, imm: 0 });
+                    self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn: u, imm: 0 });
+                }
             }
             VecShape::I32x4 => {
                 let t = self.new_vec();
@@ -1163,6 +1171,83 @@ impl<'a> Lower<'a> {
             i += lb;
         }
         [v, v]
+    }
+
+    fn lower_vicmp128(&mut self, inst: Inst, cc: IntCC, shape: VecShape, args: [Value; 2], rd: Reg) {
+        // VEX 128-bit vpcmpeq*/vpcmpgt* accept unaligned memory operands.
+        if self.c.avx {
+            let s = size_of(shape) as usize;
+            let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
+            let gt = [sse::PCMPGTB, sse::PCMPGTW, sse::PCMPGTD, sse::PCMPGTQ][s];
+            let folded = match cc {
+                IntCC::Eq | IntCC::Ne => {
+                    if let Some(mem) = self.mem_operand(args[1], inst, Type::V128) {
+                        Some((args[0], mem, eq, cc == IntCC::Ne))
+                    } else {
+                        self.mem_operand(args[0], inst, Type::V128).map(|mem| (args[1], mem, eq, cc == IntCC::Ne))
+                    }
+                }
+                IntCC::Sgt | IntCC::Sle => {
+                    self.mem_operand(args[1], inst, Type::V128).map(|mem| (args[0], mem, gt, cc == IntCC::Sle))
+                }
+                IntCC::Slt | IntCC::Sge => {
+                    self.mem_operand(args[0], inst, Type::V128).map(|mem| (args[1], mem, gt, cc == IntCC::Sge))
+                }
+                _ => None,
+            };
+            if let Some((reg_arg, mem, op, neg)) = folded {
+                let rn = self.reg(reg_arg);
+                if neg {
+                    let t = self.new_vec();
+                    self.emit(MInst::VAluMem { op, rd: t, rn, mem });
+                    self.vnot(rd, t);
+                } else {
+                    self.emit(MInst::VAluMem { op, rd, rn, mem });
+                }
+                return;
+            }
+        }
+        let rn = self.reg(args[0]);
+        let rm = self.reg(args[1]);
+        self.vicmp(cc, shape, rd, rn, rm);
+    }
+
+    fn lower_vicmp256(&mut self, inst: Inst, cc: IntCC, shape: VecShape, args: [Value; 2], rd: Reg) {
+        debug_assert!(self.c.avx2 && shape.bits() == 256);
+        let s = size_of(shape) as usize;
+        let eq = [sse::PCMPEQB, sse::PCMPEQW, sse::PCMPEQD, sse::PCMPEQQ][s];
+        let gt = [sse::PCMPGTB, sse::PCMPGTW, sse::PCMPGTD, sse::PCMPGTQ][s];
+        let folded = match cc {
+            IntCC::Eq | IntCC::Ne => {
+                if let Some(mem) = self.mem_operand(args[1], inst, Type::V256) {
+                    Some((args[0], mem, eq, cc == IntCC::Ne))
+                } else {
+                    self.mem_operand(args[0], inst, Type::V256).map(|mem| (args[1], mem, eq, cc == IntCC::Ne))
+                }
+            }
+            IntCC::Sgt | IntCC::Sle => {
+                self.mem_operand(args[1], inst, Type::V256).map(|mem| (args[0], mem, gt, cc == IntCC::Sle))
+            }
+            IntCC::Slt | IntCC::Sge => {
+                self.mem_operand(args[0], inst, Type::V256).map(|mem| (args[1], mem, gt, cc == IntCC::Sge))
+            }
+            _ => None,
+        };
+        if let Some((reg_arg, mem, op, neg)) = folded {
+            let rn = self.reg(reg_arg);
+            if neg {
+                let t = self.new_vec();
+                self.emit(MInst::VexAluMem256 { op, rd: t, rn, mem });
+                let ones = self.vconst256([u64::MAX; 4]);
+                self.emit(MInst::VexAlu256 { op: sse::PXOR, rd, rn: t, rm: ones });
+            } else {
+                self.emit(MInst::VexAluMem256 { op, rd, rn, mem });
+            }
+            return;
+        }
+        let rn = self.reg(args[0]);
+        let rm = self.reg(args[1]);
+        self.vicmp256(cc, shape, rd, rn, rm);
     }
 
     fn vicmp(&mut self, cc: IntCC, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) {

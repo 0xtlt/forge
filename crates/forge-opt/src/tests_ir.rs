@@ -11989,7 +11989,7 @@ block0(v0: i64, v1: i64):
                 let s = src("ne", cc, k, swap);
                 let m = passes(&s, &["instcombine", "dce"]);
                 check_runs(&s, &m, &runs);
-                let folds = (k == 1) == matches!(cc, "eq" | "ule" | "uge" | "sle" | "sge");
+                let folds = (k == 1) == matches!(cc, "eq" | "ule" | "uge" | "sle" | "sge") || matches!((cc, k), ("eq", 0) | ("ne", 1));
                 assert_eq!(count(&text(&m, "f"), "select") == 0, folds, "{cc} {k} {swap}\n{}", text(&m, "f"));
                 for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
                     opt(&s, level, &runs);

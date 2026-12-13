@@ -3967,10 +3967,18 @@ impl RegAllocator {
     /// its end) by its distance from the header. Without this the value
     /// that a loop reads on every turn is the first one evicted in it, and
     /// every back edge reloads it.
-    fn next_use_around(&self, it: &Interval, start: u32) -> u32 {
+    fn next_use_around(&self, it: &Interval, start: u32) -> (u32, bool) {
         let u = it.next_reg_use(&self.uses, start).unwrap_or(u32::MAX);
         let b = self.inst_block[(start / 2) as usize] as usize;
-        let mut h = self.loop_inner[b];
+        let cur_loop = self.loop_inner[b];
+        let mut used_in_cur_loop = false;
+        if cur_loop != NONE {
+            let cur_end = self.block_start.get(self.loop_end[cur_loop as usize] as usize + 1).copied().unwrap_or(u32::MAX);
+            if u < cur_end {
+                used_in_cur_loop = true;
+            }
+        }
+        let mut h = cur_loop;
         let mut back = if h != NONE { self.back_pos[b] } else { NONE };
         while h != NONE {
             let hs = self.block_start[h as usize];
@@ -3985,12 +3993,15 @@ impl RegAllocator {
                 if let Some(&x) = us[k..].iter().find(|&&x| x & 1 != 0)
                     && (x >> 1) < start
                 {
-                    return u.min(he.saturating_add((x >> 1) - hs));
+                    if h == cur_loop {
+                        used_in_cur_loop = true;
+                    }
+                    return (u.min(he.saturating_add((x >> 1) - hs)), used_in_cur_loop);
                 }
             }
             h = self.loop_parent[h as usize];
         }
-        u
+        (u, used_in_cur_loop)
     }
 
     /// Populates per-vreg hotness summaries lazily on the first spill eviction
@@ -4057,7 +4068,7 @@ impl RegAllocator {
     /// - `2`: hotter than `cur_b`, or hot loop-carried value when `cur_b` is a
     ///   non-header arm of a branching loop (avoid evicting)
     #[inline]
-    fn hot_tier(&self, v: u32, w_cur: u32, cur_b: usize, cur_loop: u32) -> u8 {
+    fn hot_tier(&self, v: u32, w_cur: u32, cur_b: usize, cur_loop: u32, used_in_cur_loop: bool) -> u8 {
         let mw = self.vreg_max_weight[v as usize];
         if self.is_remat(v) {
             return if w_cur == 0 && mw >= 4 {
@@ -4076,6 +4087,13 @@ impl RegAllocator {
         }
         if mw > w_cur {
             return 2;
+        }
+        // A value live-through `cur_loop` with no register uses anywhere inside
+        // `cur_loop` (including wrapped around its backedge) costs zero reloads
+        // inside `cur_loop` when evicted, so never protect it ahead of active
+        // inner-loop values.
+        if cur_loop != NONE && !used_in_cur_loop {
+            return 0;
         }
         // Only protect same-depth loop-carried values over local temporaries
         // when `cur_b` is a non-header block of a branching loop (e.g. a rare
@@ -4123,11 +4141,15 @@ impl RegAllocator {
             for a in self.active.iter().map(|e| e.id).chain(self.inactive.iter().map(|e| e.id)) {
                 let it = &self.intervals[a as usize];
                 if next_intersection_hinted(&it.ranges, it.scan, &cur.ranges, start, u32::MAX).is_some() {
-                    let u = self.next_use_around(it, use_from);
+                    let (u, used_in_cur_loop) = self.next_use_around(it, use_from);
                     let r = it.reg as usize;
                     use_pos[r] = use_pos[r].min(u);
                     reg_has_vreg[r] = true;
-                    let tier = self.hot_tier(it.vreg, w_cur, cur_b, cur_loop);
+                    let tier = if u == u32::MAX {
+                        0
+                    } else {
+                        self.hot_tier(it.vreg, w_cur, cur_b, cur_loop, used_in_cur_loop)
+                    };
                     if tier > reg_tier[r] {
                         reg_tier[r] = tier;
                     }
@@ -4205,7 +4227,7 @@ impl RegAllocator {
                     // Every candidate holds a hot/loop-carried value: prefer
                     // spilling `cur` when `cur` is lower-tier, in a lower-weight
                     // block, or in a non-header arm with strictly lower use weight.
-                    let cur_tier = self.hot_tier(vreg, w_cur, cur_b, cur_loop);
+                    let cur_tier = self.hot_tier(vreg, w_cur, cur_b, cur_loop, true);
                     let cur_mw = self.vreg_max_weight[vreg as usize];
                     let cur_uw = self.vreg_use_weight[vreg as usize];
                     cur_tier < 2
@@ -6906,6 +6928,76 @@ mod hotness_eviction_tests {
         assert_eq!(ra.spill_slot[a.index()], NONE, "hot value `a` should stay in register");
         assert_eq!(ra.spill_slot[b.index()], NONE, "hot value `b` should stay in register");
         assert_ne!(ra.spill_slot[c.index()], NONE, "cold-only value `c` should spill");
+    }
+
+    /// A value that is live-through an inner branching loop (used in an outer
+    /// or sibling loop, never inside the inner loop) must not receive tier-2
+    /// protection inside the inner loop and force active inner-loop temps to
+    /// spill.
+    #[test]
+    fn dormant_live_through_value_evicts_before_inner_loop_temp() {
+        let mut f = RaFunc::default();
+        let dormant = f.new_vreg(RegClass::Int);
+        let a = f.new_vreg(RegClass::Int);
+        let b = f.new_vreg(RegClass::Int);
+        let tmp = f.new_vreg(RegClass::Int);
+
+        // B0: entry defines dormant, a, b -> B1 (outer loop header).
+        f.begin_block();
+        inst(&mut f, &[(dormant.into(), Def)]);
+        inst(&mut f, &[(a.into(), Def)]);
+        inst(&mut f, &[(b.into(), Def)]);
+        f.add_succ(1);
+
+        // B1: inner branching loop header -> B2 (arm 1), B3 (arm 2), B4 (exit).
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Use)]);
+        f.add_succ(2);
+        f.add_succ(3);
+        f.add_succ(4);
+
+        // B2: inner loop arm defines short-lived `tmp` while `a`, `b`, and
+        // `dormant` are all live. Only 3 registers available: `dormant` (zero
+        // uses in B1..B3, only used in sibling loop B5) must evict instead of `tmp`.
+        f.begin_block();
+        inst(&mut f, &[(tmp.into(), Def), (a.into(), Use)]);
+        inst(&mut f, &[(b.into(), Use)]);
+        inst(&mut f, &[(tmp.into(), Use), (a.into(), Use)]);
+        f.add_succ(1);
+
+        // B3: second in-loop arm (makes loop B1 branching).
+        f.begin_block();
+        inst(&mut f, &[(b.into(), Use)]);
+        f.add_succ(1);
+
+        // B4: preheader to sibling loop (avoids critical edge B1 -> B5).
+        f.begin_block();
+        inst(&mut f, &[]);
+        f.add_succ(5);
+
+        // B5: sibling loop header (same depth, uses `dormant` heavily so
+        // `dormant` gets `mw == 4`, `uw > 8`, and `VREG_LOOP_CARRIED`).
+        f.begin_block();
+        inst(&mut f, &[(dormant.into(), Use), (dormant.into(), Use), (dormant.into(), Use)]);
+        f.add_succ(6);
+        f.add_succ(7);
+
+        // B6: sibling loop latch.
+        f.begin_block();
+        inst(&mut f, &[]);
+        f.add_succ(5);
+
+        // B7: exit
+        f.begin_block();
+        inst(&mut f, &[(a.into(), Use), (b.into(), Use), (dormant.into(), Use)]);
+
+        let mut ra = RegAllocator::new();
+        let mut out = RaOutput::default();
+        ra.run(&f, &int_env(3), &mut out).unwrap();
+
+        assert!(ra.loop_branching[1], "loop B1 must be marked branching");
+        assert_eq!(ra.spill_slot[tmp.index()], NONE, "hot inner-loop `tmp` must not spill:\n{}", ra.dump());
+        assert_ne!(ra.spill_slot[dormant.index()], NONE, "live-through `dormant` should spill in B2:\n{}", ra.dump());
     }
 }
 

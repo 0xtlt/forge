@@ -153,6 +153,8 @@ enum IvStep {
     Mul(u128),
     Ushr(u32),
     Sshr(u32),
+    /// `iv - (iv >> amt)` (halving loops such as `slice::binary_search`).
+    SubUshr(u32),
 }
 
 /// Extracts a constant induction step advancing `iv` to `arg`.
@@ -180,8 +182,17 @@ fn iv_const_step(f: &Function, iv: Value, ty: Type, arg: Value) -> Option<IvStep
         | InstData::Overflow { op: OverflowOp::Usub | OverflowOp::Ssub, args: [x, y] }
             if res_idx == 0 && strip_nonnull(f, x) == iv =>
         {
-            let s = const_expr(f, y, 0)?;
-            Some(IvStep::Add(mask(ty, s.wrapping_neg())))
+            if let Some(s) = const_expr(f, y, 0) {
+                Some(IvStep::Add(mask(ty, s.wrapping_neg())))
+            } else if let Some(&InstData::Binary { op: BinaryOp::Ushr, args: [ux, uy] }) = f.value_inst_data(f.resolve(y))
+                && strip_nonnull(f, ux) == iv
+                && let Some(s) = const_expr(f, uy, 0)
+            {
+                let amt = (s as u32) & (ty.bits() - 1);
+                (amt > 0).then_some(IvStep::SubUshr(amt))
+            } else {
+                None
+            }
         }
         InstData::Binary { op: BinaryOp::Ishl, args: [x, y] } if res_idx == 0 && strip_nonnull(f, x) == iv => {
             let s = const_expr(f, y, 0)?;
@@ -731,6 +742,10 @@ fn analyze(
                 IvStep::Mul(s) => mask(ty, x.wrapping_mul(s)),
                 IvStep::Ushr(amt) => mask(ty, x) >> amt,
                 IvStep::Sshr(amt) => mask(ty, (sext(ty, x) >> amt) as u128),
+                IvStep::SubUshr(amt) => {
+                    let m = mask(ty, x);
+                    mask(ty, m.wrapping_sub(m >> amt))
+                }
             };
         }
     } else if bias != 0 {
@@ -2054,5 +2069,46 @@ block3:
         let id = m.decls.func_by_name("f").unwrap();
         let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
         assert!(!run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+    }
+
+    /// Halving loops of the form `while size > 1 { half = size >> 1; ...; size -= half; }`
+    /// (such as `core::slice::binary_search_by` over a static table) have a
+    /// constant trip count and fully unroll at O3.
+    #[test]
+    fn unrolls_constant_halving_sub_ushr_loop() {
+        let src = r#"
+func @bsearch_steps(i64) -> i64 export {
+block0(target: i64):
+  n0 = iconst.i64 25
+  base0 = iconst.i64 0
+  jump block1(n0, base0)
+block1(size: i64, base: i64):
+  one = iconst.i64 1
+  go = icmp ugt size, one
+  brif go, block2, block3
+block2:
+  half = ushr size, one
+  mid = iadd base, half
+  le = icmp ule mid, target
+  next_base = select le, mid, base
+  next_size = isub size, half
+  jump block1(next_size, next_base)
+block3:
+  return base
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("bsearch_steps").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("ushr"), "expected halving loop to fully unroll and fold:\n{ir}");
+        for target in [0u64, 1, 7, 12, 24, 25, 100] {
+            let args = [Val::u64(target)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
     }
 }
