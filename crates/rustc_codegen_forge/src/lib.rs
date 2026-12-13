@@ -491,6 +491,31 @@ fn is_wasm_component(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && bytes[..4] == *b"\0asm" && bytes[4..8] == [0x0d, 0x00, 0x01, 0x00]
 }
 
+/// A bad cache entry is a miss. Never publish or use a result without
+/// checking it against the current link, including on a cache hit.
+#[cfg(feature = "backend")]
+fn shrink_linked_wasm(bytes: &[u8], record: Option<&lto::library::Record>) -> Result<Option<Vec<u8>>, String> {
+    use forge_wasm::shrink::{check_shrunk, shrink_wasm};
+    if let Some(out) = record.and_then(|r| r.read())
+        && out.len() < bytes.len()
+        && check_shrunk(bytes, &out).is_ok()
+    {
+        if env_flag("FORGE_TIME") {
+            eprintln!("[forge] reused shrunk wasm");
+        }
+        return Ok(Some(out));
+    }
+    let out = shrink_wasm(bytes)?;
+    if out.len() >= bytes.len() {
+        return Ok(None);
+    }
+    check_shrunk(bytes, &out).map_err(|e| format!("the result fails its check: {e}"))?;
+    if let Some(r) = record {
+        r.write(&[], &out);
+    }
+    Ok(Some(out))
+}
+
 /// Re-encode the padded LEB128s `wasm-ld` leaves in each linked module
 /// (`forge_wasm::shrink`). A module that fails to parse, or whose shrunk
 /// copy fails the structural check against it
@@ -504,17 +529,14 @@ fn shrink_wasm_outputs(sess: &Session, paths: &[std::path::PathBuf]) {
         if is_wasm_component(&bytes) {
             continue;
         }
-        match forge_wasm::shrink::shrink_wasm(&bytes) {
-            Ok(out) if out.len() < bytes.len() => {
-                if let Err(e) = forge_wasm::shrink::check_shrunk(&bytes, &out) {
-                    sess.dcx().warn(format!("rustc_codegen_forge: not shrinking {}: the result fails its check: {e}", p.display()));
-                    continue;
-                }
+        let record = lto::library::Record::for_linked_wasm(p, &bytes);
+        match shrink_linked_wasm(&bytes, record.as_ref()) {
+            Ok(Some(out)) => {
                 if let Err(e) = std::fs::write(p, out) {
                     sess.dcx().fatal(format!("rustc_codegen_forge: writing {}: {e}", p.display()));
                 }
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(e) => sess.dcx().warn(format!("rustc_codegen_forge: not shrinking {}: {e}", p.display())),
         }
     }

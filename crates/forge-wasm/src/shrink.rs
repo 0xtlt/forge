@@ -85,6 +85,32 @@ impl ShrinkMemo {
     }
 }
 
+/// Check the framing of a cached object from [`crate::object::write`].
+/// Its linking section identifies a relocatable object. The writer always
+/// ends with target_features, so even truncation at a section boundary
+/// misses the cache. The caller separately verifies the content digest.
+pub fn complete_object(bytes: &[u8]) -> bool {
+    fn check(mut r: Reader<'_>) -> Result<bool, String> {
+        let mut linking = false;
+        while !r.done() {
+            let id = r.byte()?;
+            let size = r.u32()? as usize;
+            let payload = r.take(size)?;
+            if id == 0 {
+                let mut c = Reader { b: payload, p: 0 };
+                let len = c.u32()? as usize;
+                match c.take(len)? {
+                    b"linking" => linking = c.u32()? == crate::object::LINKING_VERSION,
+                    b"target_features" => return Ok(linking && r.done() && !c.done()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+    bytes.starts_with(b"\0asm\x01\0\0\0") && check(Reader { b: bytes, p: 8 }).unwrap_or(false)
+}
+
 /// Compact a linked WebAssembly module. Returns the input unchanged when the
 /// module carries offset-dependent custom sections.
 pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {

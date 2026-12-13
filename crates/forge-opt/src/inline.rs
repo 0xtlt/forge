@@ -1667,7 +1667,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         .collect();
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
-    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || level as u8 | info.size << 4);
+    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v2", level as u8 | info.size << 4));
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
@@ -1719,7 +1719,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         } else if pre_blocked {
             0
         } else {
-            crate::early_clean_mask(level, decls.unwind && body.has_invoke(), false)
+            crate::imported_clean_mask(level, decls.unwind && body.has_invoke())
         };
         if decls.func(fid).linkage != Linkage::Weak {
             let t0 = crate::options().time.then(Instant::now);
@@ -2806,14 +2806,18 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
         cx.attrs.map_or((0u128, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
     };
     type Queries = Vec<(FuncId, (u128, bool))>;
-    if let Some((queries, saved)) = cache.restore_with_function::<Queries>(fid, key)
+    // The late pipeline skips passes known clean when the early pipeline
+    // finished. Reconstructing only a subset can rerun a pass and change
+    // instruction order on an otherwise identical rebuild.
+    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, u64)>(fid, key)
+        && clean.leading_zeros() as usize >= u64::BITS as usize - crate::PASSES.len()
         && queries.iter().all(|&(id, before)| facts(id) == before) {
         *body = saved;
-        return crate::early_clean_mask(cx.level, cx.decls.unwind && body.has_invoke(), true);
+        return clean;
     }
     let (clean, ids) = crate::fnattr::track_queries(|| run(body));
     let queries: Queries = ids.into_iter().map(|id| (id, facts(id))).collect();
-    cache.record_with_function(fid, key, &queries, body);
+    cache.record_with_function(fid, key, &(queries, clean), body);
     clean
 }
 
@@ -6156,6 +6160,41 @@ mod tests {
     use forge_ir::{parse::parse_module, verify::verify_module};
 
     use super::*;
+
+    #[test]
+    fn early_cache_preserves_the_late_pipelines_clean_mask() {
+        use forge_ir::body_cache::{FunctionCache, with_body_cache};
+
+        // Reach both the module and function thresholds for caching.
+        let mut text = String::from("func @f(i64) -> i64 export {\nblock0(v0: i64):\n");
+        for i in 1..=32 {
+            writeln!(text, "  v{i} = iadd v{}, v0", i - 1).unwrap();
+        }
+        text.push_str("  return v32\n}\n");
+        let mut m = parse_module(&text).unwrap();
+        let fid = m.decls.func_by_name("f").unwrap();
+        m.decls.whole_program = true;
+        for i in 1..512 {
+            let name = format!("other{i}");
+            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
+            m.define_func(id, Function::new(name, Signature::default()));
+        }
+        let dir = std::env::temp_dir().join(format!("forge-early-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        with_body_cache(Some(dir.join("test.bodies")), || {
+            let open = || FunctionCache::open(&m, "early", || 3u8).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            let cache = open();
+            let mut first = m.body(fid).unwrap().clone();
+            let clean = run_early(&mut first, fid, &cx, 0, Some(&cache));
+            cache.publish();
+            let cache = open();
+            assert!(dir.join("test.early").is_file());
+            let mut second = m.body(fid).unwrap().clone();
+            assert_eq!(run_early(&mut second, fid, &cx, 0, Some(&cache)), clean);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// On wasm32, 128-bit division lowers to `__udivti3(i128, i128) -> i128`
     /// while compiler_builtins defines it with an `sret` pointer: the call

@@ -1,17 +1,86 @@
-//! Rustc regenerates a local library's metadata for the current checkout.
-//! When lowering produced identical IR, reuse the backend's two outputs
-//! together. Native assembly and archive creation still run as usual.
+//! Bounded records for the backend's outputs. A local library reuses
+//! its object together with its IR sidecar. A Wasm build can also reuse
+//! an object without a sidecar, and the result of shrinking a linked
+//! module. Rustc still generates metadata and runs the linker.
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub(super) const MAX_RECORD: usize = 256 << 20;
-const OVERHEAD: usize = 32 + 32 + 32; // input digest, IR blob address, record checksum
+const ENVELOPE: usize = 32 + 32; // input digest, record checksum
+const OVERHEAD: usize = ENVELOPE + 32; // also the IR blob address for libraries
+
+/// A bounded slot for the latest backend result. The input digest and
+/// output share one checksum and one atomic rename. A concurrent build
+/// with different inputs can evict a result, but cannot supply a hit.
+pub(crate) struct Record {
+    path: PathBuf,
+    input: [u8; 32],
+}
+
+impl Record {
+    pub(crate) fn read(&self) -> Option<Vec<u8>> {
+        let mut file = File::open(&self.path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if !(ENVELOPE..=MAX_RECORD).contains(&len) {
+            return None;
+        }
+        let mut key = [0; 32];
+        file.read_exact(&mut key).ok()?;
+        if key != self.input {
+            return None;
+        }
+        let mut bytes = vec![0; len - ENVELOPE];
+        file.read_exact(&mut bytes).ok()?;
+        let mut checksum = [0; 32];
+        file.read_exact(&mut checksum).ok()?;
+        let mut hash = blake3::Hasher::new();
+        if hash.update(&key).update(&bytes).finalize().as_bytes() != &checksum {
+            return None;
+        }
+        let _ = File::options().write(true).open(&self.path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        Some(bytes)
+    }
+
+    pub(crate) fn write(&self, prefix: &[u8], bytes: &[u8]) {
+        if prefix.len().saturating_add(bytes.len()) > MAX_RECORD - ENVELOPE {
+            return;
+        }
+        let mut payload = Vec::with_capacity(32 + prefix.len() + bytes.len());
+        payload.extend_from_slice(&self.input);
+        payload.extend_from_slice(prefix);
+        payload.extend_from_slice(bytes);
+        if let Some(dir) = self.path.parent()
+            && fs::create_dir_all(dir).is_ok()
+        {
+            let _ = super::store_object(&self.path, &payload);
+        }
+    }
+
+    /// The shrinker is a pure function of the linked module. Include all
+    /// sections and the compiler identity, even when the file name is reused.
+    #[cfg(feature = "backend")]
+    pub(crate) fn for_linked_wasm(output: &Path, bytes: &[u8]) -> Option<Self> {
+        let root = super::cache_root()?;
+        let compiler = std::env::var_os("__FORGE_LTO_CACHE_ID")?;
+        Some(Self::linked_wasm(&root, output.file_name()?, compiler.as_encoded_bytes(), bytes))
+    }
+
+    #[cfg(feature = "backend")]
+    fn linked_wasm(root: &Path, name: &std::ffi::OsStr, compiler: &[u8], bytes: &[u8]) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("forge linked wasm 1");
+        hash.update(blake3::hash(compiler).as_bytes());
+        let slot = hash.clone().update(name.as_encoded_bytes()).finalize();
+        let path = root.join("wasm").join(format!("{slot}.codegen"));
+        let input = *hash.update(bytes).finalize().as_bytes();
+        Self { path, input }
+    }
+}
 
 pub(crate) struct Entry {
-    path: PathBuf,
+    record: Record,
     blobs: PathBuf,
-    input: [u8; 32],
 }
 
 impl Entry {
@@ -51,27 +120,18 @@ impl Entry {
             module,
             ("forge library outputs v4", compiler.as_encoded_bytes(), name, options, marker, private, assembly_symbols),
         )?;
-        Some(Self { path, blobs: root.parent()?.join("blobs"), input })
+        Some(Self { record: Record { path, input }, blobs: root.parent()?.join("blobs") })
+    }
+
+    /// Without an LTO sidecar the compiler inputs are the same, but the
+    /// record contains only the object. Keep these slots disjoint.
+    pub(crate) fn into_object(mut self) -> Record {
+        self.record.path.set_extension("o");
+        self.record
     }
 
     pub(crate) fn restore(&self, sidecar: &Path) -> Option<Vec<u8>> {
-        let mut file = File::open(&self.path).ok()?;
-        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        if !(OVERHEAD..=MAX_RECORD).contains(&len) {
-            return None;
-        }
-        let mut key = [0; 32];
-        file.read_exact(&mut key).ok()?;
-        if key != self.input {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(len - key.len());
-        file.take((len - key.len()) as u64).read_to_end(&mut bytes).ok()?;
-        let (payload, checksum) = bytes.split_at_checked(len - key.len() - 32)?;
-        let mut hash = blake3::Hasher::new();
-        if hash.update(&key).update(payload).finalize().as_bytes() != checksum {
-            return None;
-        }
+        let payload = self.record.read()?;
         let (digest, object) = payload.split_first_chunk::<32>()?;
         // The wrapper places the original sidecar in its BLAKE3 blob
         // store after rustc exits. If the unit was never stored or GC
@@ -94,8 +154,6 @@ impl Entry {
             let _ = fs::remove_file(tmp);
             return None;
         }
-        let _ = File::options().write(true).open(&self.path)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         Some(object.to_vec())
     }
 
@@ -123,18 +181,7 @@ impl Entry {
     }
 
     pub(crate) fn publish_with_digest(&self, digest: &[u8; 32], object: &[u8]) {
-        if object.len() > MAX_RECORD - OVERHEAD {
-            return;
-        }
-        let mut payload = Vec::with_capacity(64 + object.len());
-        payload.extend_from_slice(&self.input);
-        payload.extend_from_slice(digest);
-        payload.extend_from_slice(object);
-        if let Some(dir) = self.path.parent()
-            && fs::create_dir_all(dir).is_ok()
-        {
-            let _ = super::store_object(&self.path, &payload);
-        }
+        self.record.write(digest, object);
     }
 }
 
@@ -143,10 +190,39 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "backend")]
+    fn shrink_cache_checks_inputs_integrity_and_structure() {
+        let dir = std::env::temp_dir().join(format!("forge-shrink-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Same-length modules with padded section sizes and different
+        // function signatures. Only an exact input match may hit.
+        let a = b"\0asm\x01\0\0\0\x01\x85\0\x01\x60\x01\x7f\0";
+        let b = b"\0asm\x01\0\0\0\x01\x85\0\x01\x60\x01\x7e\0";
+        let record = |id: &[u8], bytes: &[u8]| Record::linked_wasm(&dir, "lib.wasm".as_ref(), id, bytes);
+        let entry = record(b"compiler", a);
+        let shrink = || crate::shrink_linked_wasm(a, Some(&entry)).unwrap().unwrap();
+        let out = shrink();
+        assert_eq!(entry.read().unwrap(), out);
+        assert!(record(b"compiler", b).read().is_none());
+        assert!(record(b"other", a).read().is_none());
+        let mut damaged = fs::read(&entry.path).unwrap();
+        damaged[32] ^= 1;
+        fs::write(&entry.path, damaged).unwrap();
+        assert!(entry.read().is_none());
+        assert_eq!(shrink(), out);
+        // Valid checksum but missing Type section: recompute and repair.
+        entry.write(&[], &a[..8]);
+        assert_eq!(shrink(), out);
+        assert_eq!(entry.read().unwrap(), out);
+        assert_eq!(crate::shrink_linked_wasm(&out, None).unwrap(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn restore_requires_both_outputs_from_the_expected_input() {
         let dir = std::env::temp_dir().join(format!("forge-library-cache-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let entry = Entry { path: dir.join("cache/library"), blobs: dir.join("blobs"), input: [7; 32] };
+        let entry = Entry { record: Record { path: dir.join("cache/library"), input: [7; 32] }, blobs: dir.join("blobs") };
         let sidecar = dir.join("source.forge-lto");
         fs::write(&sidecar, b"first IR").unwrap();
         entry.publish(&sidecar, b"machine code");
@@ -157,19 +233,19 @@ mod tests {
         fs::write(&blob, b"other IR").unwrap();
         assert!(entry.restore(&sidecar).is_none());
         fs::write(&blob, b"first IR").unwrap();
-        let bytes = fs::read(&entry.path).unwrap();
-        let other = Entry { path: entry.path.clone(), blobs: entry.blobs.clone(), input: [9; 32] };
+        let bytes = fs::read(&entry.record.path).unwrap();
+        let other = Entry { record: Record { path: entry.record.path.clone(), input: [9; 32] }, blobs: entry.blobs.clone() };
         assert!(other.restore(&sidecar).is_none());
         for len in [0, OVERHEAD - 1, bytes.len() - 1] {
-            fs::write(&entry.path, &bytes[..len]).unwrap();
+            fs::write(&entry.record.path, &bytes[..len]).unwrap();
             assert!(entry.restore(&sidecar).is_none());
         }
         let mut corrupt = bytes.clone();
         corrupt[36] ^= 1;
-        fs::write(&entry.path, corrupt).unwrap();
+        fs::write(&entry.record.path, corrupt).unwrap();
         assert!(entry.restore(&sidecar).is_none());
         assert!(!sidecar.exists());
-        fs::write(&entry.path, bytes).unwrap();
+        fs::write(&entry.record.path, bytes).unwrap();
         assert_eq!(entry.restore(&sidecar).unwrap(), b"machine code");
         assert_eq!(fs::read(&sidecar).unwrap(), b"first IR");
         fs::remove_dir_all(dir).unwrap();
@@ -207,9 +283,8 @@ mod tests {
         let hex = expected_hash.to_hex();
         let expected_blob = store_v2.join("blobs").join(&hex[..2]).join(hex.as_str());
         let entry = Entry {
-            path: lto_root.join("libraries/sample.library"),
+            record: Record { path: lto_root.join("libraries/sample.library"), input: [0x42; 32] },
             blobs: lto_root.parent().unwrap().join("blobs"),
-            input: [0x42; 32],
         };
         assert_eq!(entry.blob_path(&digest), expected_blob);
 
