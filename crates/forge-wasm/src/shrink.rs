@@ -102,13 +102,19 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
         let _ = dedup_types(&mut sections, &mut bodies);
     }
 
-    // Pass 3 & 4: whole-module ICF + function-index frequency sorting when
-    // every body decoded and no index-dependent custom section is present.
+    // Pass 2.5, 3, and 4: per-body peepholes + whole-module ICF/trampolines/
+    // dead-param trimming/single-caller inlining + frequency sorting, iterated
+    // to a fixed point so Pass 4 LEB shifts never break idempotency.
     if all_bodies_decoded
         && allow_func_remap
         && let Some(ref mut func_bodies) = bodies
     {
-        let _ = fold_and_sort_funcs(&mut sections, func_bodies);
+        for _ in 0..3 {
+            let _ = optimize_code_bodies(&sections, func_bodies);
+            if !fold_and_sort_funcs(&mut sections, func_bodies).unwrap_or(false) {
+                break;
+            }
+        }
     }
 
     // Re-encode Code section if bodies were modified.
@@ -576,6 +582,96 @@ fn remap_import_types(payload: &[u8], type_map: &[u32]) -> Option<Vec<u8>> {
     r.done().then_some(out)
 }
 
+fn parse_imported_func_types(payload: &[u8]) -> Option<Vec<u32>> {
+    let mut r = Reader { b: payload, p: 0 };
+    let count = r.u32().ok()?;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let mlen = r.u32().ok()? as usize;
+        r.take(mlen).ok()?;
+        let nlen = r.u32().ok()? as usize;
+        r.take(nlen).ok()?;
+        match r.byte().ok()? {
+            0x00 => out.push(r.u32().ok()?),
+            0x01 => {
+                if !matches!(r.byte().ok()?, 0x70 | 0x6F) {
+                    return None;
+                }
+                skip_limits(&mut r)?;
+            }
+            0x02 => skip_limits(&mut r)?,
+            0x03 => {
+                r.take(2).ok()?;
+            }
+            _ => return None,
+        }
+    }
+    r.done().then_some(out)
+}
+
+type TypeSig = (Vec<crate::encode::ValType>, Vec<crate::encode::ValType>);
+
+fn parse_type_sigs(payload: &[u8]) -> Option<Vec<TypeSig>> {
+    let mut r = Reader { b: payload, p: 0 };
+    let count = r.u32().ok()? as usize;
+    let mut out = Vec::with_capacity(count);
+    let parse_vt = |b: u8| match b {
+        0x7F => Some(crate::encode::ValType::I32),
+        0x7E => Some(crate::encode::ValType::I64),
+        0x7D => Some(crate::encode::ValType::F32),
+        0x7C => Some(crate::encode::ValType::F64),
+        0x7B => Some(crate::encode::ValType::V128),
+        _ => None,
+    };
+    for _ in 0..count {
+        if r.byte().ok()? != 0x60 {
+            return None;
+        }
+        let nparams = r.u32().ok()? as usize;
+        let mut params = Vec::with_capacity(nparams);
+        for _ in 0..nparams {
+            params.push(parse_vt(r.byte().ok()?)?);
+        }
+        let nresults = r.u32().ok()? as usize;
+        let mut results = Vec::with_capacity(nresults);
+        for _ in 0..nresults {
+            results.push(parse_vt(r.byte().ok()?)?);
+        }
+        out.push((params, results));
+    }
+    r.done().then_some(out)
+}
+
+fn optimize_code_bodies(sections: &[(u8, Vec<u8>)], bodies: &mut [Vec<u8>]) -> Option<()> {
+    let type_payload = &sections.iter().find(|(id, _)| *id == 1)?.1;
+    let func_payload = &sections.iter().find(|(id, _)| *id == 3)?.1;
+    let type_sigs = parse_type_sigs(type_payload)?;
+    let def_types = parse_function_section(func_payload)?;
+    if def_types.len() != bodies.len() {
+        return None;
+    }
+    let imp_types = match sections.iter().find(|(id, _)| *id == 2) {
+        Some((_, p)) => parse_imported_func_types(p)?,
+        None => Vec::new(),
+    };
+    let type_arities: Vec<crate::peephole::FuncArity> = type_sigs
+        .iter()
+        .map(|(p, r)| crate::peephole::FuncArity { params: p.len(), results: r.len() })
+        .collect();
+    let mut func_arities = Vec::with_capacity(imp_types.len() + def_types.len());
+    for &t in imp_types.iter().chain(def_types.iter()) {
+        func_arities.push(*type_arities.get(t as usize)?);
+    }
+    for (d, body) in bodies.iter_mut().enumerate() {
+        let tidx = def_types[d] as usize;
+        let (ref params, ref results) = *type_sigs.get(tidx)?;
+        if let Some(new_body) = crate::peephole::optimize_body(body, params, results, &type_arities, &func_arities) {
+            *body = new_body;
+        }
+    }
+    Some(())
+}
+
 fn count_imported_funcs(payload: &[u8]) -> Option<u32> {
     let mut r = Reader { b: payload, p: 0 };
     let count = r.u32().ok()?;
@@ -819,21 +915,23 @@ fn encode_elems(segs: &[ElemSeg]) -> Vec<u8> {
     out
 }
 
-/// Whole-module ICF, then the frequency sort. Atomic: it works on copies
-/// of `bodies` and of the sections it rewrites, and commits them together
-/// only once every step succeeded, so a module it cannot fully rewrite is
-/// left exactly as it came.
-fn fold_and_sort_funcs(sections: &mut [(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>) -> Option<()> {
+/// Whole-module ICF, dead-param trimming, single-caller inlining, and frequency
+/// sort. Atomic: it works on copies of `bodies` and of the sections it rewrites,
+/// and commits them together only once every step succeeded, so a module it
+/// cannot fully rewrite is left exactly as it came. Returns `Some(true)` when
+/// anything changed.
+fn fold_and_sort_funcs(sections: &mut [(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>) -> Option<bool> {
     if !sections_understood(sections) {
         return None;
     }
     let mut work = bodies.clone();
     let commit = fold_and_sort_funcs_in(sections, &mut work)?;
+    let changed = !commit.is_empty();
     for (pos, payload) in commit {
         sections[pos].1 = payload;
     }
     *bodies = work;
-    Some(())
+    Some(changed)
 }
 
 /// [`fold_and_sort_funcs`] on `bodies`, returning the new payloads of the
@@ -948,42 +1046,552 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
 
     let mut any_changed = false;
 
-    // Pass 3: Whole-module ICF, iterated to a fixed point: every folding round
-    // strictly shrinks the function list, so this terminates.
-    loop {
-        let nd = bodies.len();
-        let mut seen: FxHashMap<(u32, &[u8]), usize> = FxHashMap::default();
-        let mut keep_order: Vec<usize> = Vec::with_capacity(nd);
-        let mut def_new_idx: Vec<u32> = vec![0; nd];
-        let mut folded = false;
-        for d in 0..nd {
-            let key = (func_types[d], bodies[d].as_slice());
-            if pinned[d] {
-                let new_d = keep_order.len();
-                keep_order.push(d);
-                def_new_idx[d] = num_imports + new_d as u32;
-                seen.entry(key).or_insert(new_d);
-            } else if let Some(&new_d) = seen.get(&key) {
-                def_new_idx[d] = num_imports + new_d as u32;
-                folded = true;
-            } else {
-                let new_d = keep_order.len();
-                seen.insert(key, new_d);
-                keep_order.push(d);
-                def_new_idx[d] = num_imports + new_d as u32;
+    // Parse type signatures and imported function types so Pass 3 can run:
+    // - ICF + exact forwarding trampoline elimination
+    // - Trailing unused-parameter trimming (reusing existing type entries only)
+    // - Single-caller unpinned function inlining
+    let type_sigs: Option<Vec<TypeSig>> = sections
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .and_then(|(_, p)| parse_type_sigs(p));
+    let type_arities: Option<Vec<crate::peephole::FuncArity>> = type_sigs.as_ref().map(|sigs| {
+        sigs.iter()
+            .map(|(p, r)| crate::peephole::FuncArity { params: p.len(), results: r.len() })
+            .collect()
+    });
+    let imp_func_types: Vec<u32> = match sections.iter().find(|(id, _)| *id == 2) {
+        Some((_, p)) => parse_imported_func_types(p).unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let build_func_arities = |imp_types: &[u32], def_types: &[u32], t_arities: &[crate::peephole::FuncArity]| -> Option<Vec<crate::peephole::FuncArity>> {
+        let mut out = Vec::with_capacity(imp_types.len() + def_types.len());
+        for &t in imp_types.iter().chain(def_types.iter()) {
+            out.push(*t_arities.get(t as usize)?);
+        }
+        Some(out)
+    };
+
+    let sig_lookup: FxHashMap<(&[crate::encode::ValType], &[crate::encode::ValType]), u32> = type_sigs
+        .as_ref()
+        .map(|sigs| {
+            let mut m = FxHashMap::default();
+            for (idx, (p, r)) in sigs.iter().enumerate() {
+                m.entry((p.as_slice(), r.as_slice())).or_insert(idx as u32);
+            }
+            m
+        })
+        .unwrap_or_default();
+
+    // Pass 3: Whole-module ICF + trampoline elimination + trailing dead-param
+    // trimming + single-caller inlining, iterated to a fixed point.
+    for _outer_round in 0..16 {
+        let mut outer_changed = false;
+
+        // Pass 3a: ICF + exact forwarding trampoline elimination to fixed point.
+        loop {
+            let nd = bodies.len();
+            let total_funcs = num_imports as usize + nd;
+            let mut forward_to: Vec<Option<u32>> = vec![None; nd];
+            if let Some(ref sigs) = type_sigs
+                && imp_func_types.len() == num_imports as usize
+            {
+                let type_of_func = |f: u32| -> Option<u32> {
+                    let fi = f as usize;
+                    if fi < imp_func_types.len() {
+                        Some(imp_func_types[fi])
+                    } else {
+                        func_types.get(fi - imp_func_types.len()).copied()
+                    }
+                };
+                for d in 0..nd {
+                    if pinned[d] {
+                        continue;
+                    }
+                    let tidx = func_types[d];
+                    let Some((params, _)) = sigs.get(tidx as usize) else { continue };
+                    let Some(target) = crate::peephole::exact_forwarding_target(&bodies[d], params.len()) else {
+                        continue;
+                    };
+                    let self_idx = num_imports + d as u32;
+                    if (target as usize) < total_funcs && target != self_idx && type_of_func(target) == Some(tidx) {
+                        forward_to[d] = Some(target);
+                    }
+                }
+                for d in 0..nd {
+                    if let Some(mut cur) = forward_to[d] {
+                        let self_idx = num_imports + d as u32;
+                        let mut steps = 0usize;
+                        let mut cycle = false;
+                        while cur >= num_imports && steps <= nd {
+                            let cd = (cur - num_imports) as usize;
+                            if let Some(next) = forward_to[cd] {
+                                if next == self_idx || next == cur {
+                                    cycle = true;
+                                    break;
+                                }
+                                cur = next;
+                                steps += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        forward_to[d] = if cycle || steps > nd || cur == self_idx { None } else { Some(cur) };
+                    }
+                }
+            }
+
+            let mut seen: FxHashMap<(u32, &[u8]), usize> = FxHashMap::default();
+            let mut keep_order: Vec<usize> = Vec::with_capacity(nd);
+            let mut def_new_idx: Vec<u32> = vec![0; nd];
+            let mut folded = false;
+            for d in 0..nd {
+                if forward_to[d].is_some() {
+                    folded = true;
+                    continue;
+                }
+                let key = (func_types[d], bodies[d].as_slice());
+                if pinned[d] {
+                    let new_d = keep_order.len();
+                    keep_order.push(d);
+                    def_new_idx[d] = num_imports + new_d as u32;
+                    seen.entry(key).or_insert(new_d);
+                } else if let Some(&new_d) = seen.get(&key) {
+                    def_new_idx[d] = num_imports + new_d as u32;
+                    folded = true;
+                } else {
+                    let new_d = keep_order.len();
+                    seen.insert(key, new_d);
+                    keep_order.push(d);
+                    def_new_idx[d] = num_imports + new_d as u32;
+                }
+            }
+            if !folded {
+                break;
+            }
+            for d in 0..nd {
+                if let Some(target) = forward_to[d] {
+                    def_new_idx[d] = if target < num_imports {
+                        target
+                    } else {
+                        def_new_idx[(target - num_imports) as usize]
+                    };
+                }
+            }
+            let mut func_map: Vec<u32> = Vec::with_capacity(num_imports as usize + nd);
+            for i in 0..num_imports {
+                func_map.push(i);
+            }
+            func_map.extend_from_slice(&def_new_idx);
+            apply_remap(&func_map, &keep_order, &mut func_types, bodies, &mut exports, &mut start_fn, &mut elems)?;
+            pinned = keep_order.iter().map(|&old_d| pinned[old_d]).collect();
+            any_changed = true;
+            outer_changed = true;
+        }
+
+        // Pass 3b: Trailing unused-parameter trimming on unpinned direct-only
+        // defined functions whose reduced signature already exists in Section 1.
+        if let (Some(sigs), Some(t_arities)) = (&type_sigs, &type_arities)
+            && imp_func_types.len() == num_imports as usize
+        {
+            let nd = bodies.len();
+            let mut has_funcref = vec![false; nd];
+            let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); nd];
+            let mut calls_self = vec![false; nd];
+            for (cd, body) in bodies.iter().enumerate() {
+                visit_body_func_refs(body, |op, idx| {
+                    if idx >= num_imports {
+                        let td = (idx - num_imports) as usize;
+                        if td < nd {
+                            if op == 0xD2 {
+                                has_funcref[td] = true;
+                            } else if td == cd {
+                                calls_self[td] = true;
+                            } else if callers_of[td].last() != Some(&cd) {
+                                callers_of[td].push(cd);
+                            }
+                        }
+                    }
+                })?;
+            }
+            if let Some(s) = start_fn
+                && s >= num_imports
+                && ((s - num_imports) as usize) < nd
+            {
+                has_funcref[(s - num_imports) as usize] = true;
+            }
+
+            let mut trimmed_any = false;
+            for d in 0..nd {
+                if pinned[d] || has_funcref[d] || calls_self[d] || callers_of[d].is_empty() {
+                    continue;
+                }
+                let tidx = func_types[d] as usize;
+                let Some((params, results)) = sigs.get(tidx) else { continue };
+                let Some(max_k) = crate::peephole::trailing_unused_params(&bodies[d], params.len(), t_arities) else {
+                    continue;
+                };
+                if max_k == 0 {
+                    continue;
+                }
+                // Pick the largest `k` whose trimmed signature already exists in Type section.
+                let mut found = None;
+                for k in (1..=max_k).rev() {
+                    if let Some(&new_tidx) = sig_lookup.get(&(&params[..params.len() - k], results.as_slice())) {
+                        found = Some((k, new_tidx));
+                        break;
+                    }
+                }
+                let Some((drop_k, new_tidx)) = found else { continue };
+                let Some(new_callee) = crate::peephole::drop_trailing_params(&bodies[d], params.len(), drop_k, t_arities) else {
+                    continue;
+                };
+
+                // Build updated func_arities for re-optimizing callers.
+                let mut updated_def_types = func_types.clone();
+                updated_def_types[d] = new_tidx;
+                let Some(updated_arities) = build_func_arities(&imp_func_types, &updated_def_types, t_arities) else {
+                    continue;
+                };
+
+                let target_f = num_imports + d as u32;
+                let mut new_callers: Vec<(usize, Vec<u8>)> = Vec::with_capacity(callers_of[d].len());
+                let mut delta: isize = new_callee.len() as isize - bodies[d].len() as isize;
+                let mut ok = true;
+                for &cd in &callers_of[d] {
+                    let ctidx = func_types[cd] as usize;
+                    let Some((cparams, cresults)) = sigs.get(ctidx) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(new_c) = crate::peephole::insert_drops_before_calls(
+                        &bodies[cd],
+                        target_f,
+                        drop_k,
+                        cparams,
+                        cresults,
+                        t_arities,
+                        &updated_arities,
+                    ) else {
+                        ok = false;
+                        break;
+                    };
+                    delta += new_c.len() as isize - bodies[cd].len() as isize;
+                    new_callers.push((cd, new_c));
+                }
+                if !ok {
+                    continue;
+                }
+                // Credit deletion of `d` if trimming turns it into an exact forwarding trampoline.
+                let new_nparams = params.len() - drop_k;
+                if let Some(fwd_tgt) = crate::peephole::exact_forwarding_target(&new_callee, new_nparams) {
+                    let tgt_ty = if (fwd_tgt as usize) < imp_func_types.len() {
+                        Some(imp_func_types[fwd_tgt as usize])
+                    } else {
+                        func_types.get(fwd_tgt as usize - imp_func_types.len()).copied()
+                    };
+                    if fwd_tgt != target_f && tgt_ty == Some(new_tidx) {
+                        delta -= new_callee.len() as isize + 2;
+                    }
+                }
+                if delta < 0 {
+                    func_types[d] = new_tidx;
+                    bodies[d] = new_callee;
+                    for (cd, nb) in new_callers {
+                        bodies[cd] = nb;
+                    }
+                    trimmed_any = true;
+                    any_changed = true;
+                    outer_changed = true;
+                    break; // Re-run Pass 3a ICF/trampoline cleanup immediately before trimming more.
+                }
+            }
+            if trimmed_any {
+                continue;
             }
         }
-        if !folded {
+
+        // Pass 3c: Bottom-up single-caller unpinned function inlining.
+        if let (Some(sigs), Some(t_arities)) = (&type_sigs, &type_arities)
+            && imp_func_types.len() == num_imports as usize
+        {
+            let nd = bodies.len();
+            let mut direct_calls = vec![0u32; nd];
+            let mut sole_caller = vec![usize::MAX; nd];
+            let mut non_inlineable_ref = vec![false; nd];
+            for (cd, body) in bodies.iter().enumerate() {
+                visit_body_func_refs(body, |op, idx| {
+                    if idx >= num_imports {
+                        let td = (idx - num_imports) as usize;
+                        if td < nd {
+                            if op == 0x10 {
+                                direct_calls[td] = direct_calls[td].saturating_add(1);
+                                sole_caller[td] = cd;
+                            } else {
+                                non_inlineable_ref[td] = true;
+                            }
+                        }
+                    }
+                })?;
+            }
+            if let Some(s) = start_fn
+                && s >= num_imports
+                && ((s - num_imports) as usize) < nd
+            {
+                non_inlineable_ref[(s - num_imports) as usize] = true;
+            }
+
+            let has_roots = exports.is_some() || start_fn.is_some();
+            let f_arities_opt = build_func_arities(&imp_func_types, &func_types, t_arities);
+            let mut eligible = vec![false; nd];
+            let mut callee_locs = vec![0usize; nd];
+            if let Some(ref f_arities) = f_arities_opt {
+                for d in 0..nd {
+                    if pinned[d] || non_inlineable_ref[d] || direct_calls[d] != 1 || sole_caller[d] == d {
+                        continue;
+                    }
+                    let tidx = func_types[d] as usize;
+                    let Some((params, results)) = sigs.get(tidx) else { continue };
+                    let Some((clocs, cinstrs)) =
+                        crate::peephole::is_inlineable_callee(&bodies[d], results.len(), t_arities, f_arities)
+                    else {
+                        continue;
+                    };
+                    if !has_roots && (params.is_empty() || cinstrs < 3) {
+                        continue;
+                    }
+                    eligible[d] = true;
+                    callee_locs[d] = clocs;
+                }
+            }
+
+            // Restrict first pass to leaves of the single-caller DAG so we
+            // inline bottom-up and never inline a mutual recursion cycle. If no
+            // leaf can be inlined, fall back to any non-cyclic eligible callee
+            // (taking at most one per round whose caller is not also being
+            // inlined).
+            let mut is_parent_of_eligible = vec![false; nd];
+            for d in 0..nd {
+                if eligible[d] {
+                    is_parent_of_eligible[sole_caller[d]] = true;
+                }
+            }
+            let is_in_cycle = |start: usize| {
+                let mut cur = start;
+                for _ in 0..=nd {
+                    if !eligible[cur] {
+                        return false;
+                    }
+                    cur = sole_caller[cur];
+                    if cur == start {
+                        return true;
+                    }
+                }
+                true
+            };
+            let mut by_caller: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+            for d in 0..nd {
+                if eligible[d] && !is_parent_of_eligible[d] {
+                    by_caller.entry(sole_caller[d]).or_default().push(d);
+                }
+            }
+            let mut fallback_cands: Vec<usize> = Vec::new();
+            for d in 0..nd {
+                if eligible[d] && is_parent_of_eligible[d] && !is_in_cycle(d) {
+                    fallback_cands.push(d);
+                }
+            }
+
+            if (!by_caller.is_empty() || !fallback_cands.is_empty())
+                && let Some(f_arities) = f_arities_opt
+            {
+                let mut inlined = vec![false; nd];
+                let mut any_inlined = false;
+                let mut caller_list: Vec<usize> = by_caller.keys().copied().collect();
+                caller_list.sort_unstable();
+
+                for cd in caller_list {
+                    let ctidx = func_types[cd] as usize;
+                    let Some((cparams, cresults)) = sigs.get(ctidx) else { continue };
+                    let Some(mut cur_locs) = crate::peephole::body_local_count(&bodies[cd]) else {
+                        continue;
+                    };
+                    let mut cands = by_caller.remove(&cd).unwrap();
+                    cands.sort_by_key(|&d| (bodies[d].len(), d));
+
+                    let mut cur_body = bodies[cd].clone();
+                    // Fast path: when a caller has >= 2 leaf callees that fit
+                    // within the local budget together, try batch-inlining all
+                    // of them in a single `optimize_body` pass first (avoids
+                    // re-optimizing large callers O(k) times).
+                    let mut batch_ok = false;
+                    if cands.len() >= 2 {
+                        let mut batch_map: FxHashMap<u32, crate::peephole::InlineCallee<'_>> =
+                            FxHashMap::default();
+                        let mut batch_ds: Vec<usize> = Vec::new();
+                        let mut added_locs = 0usize;
+                        let mut added_body_bytes = 0usize;
+                        let mut uleb_extra_sum = 0usize;
+                        for &d in &cands {
+                            let dtidx = func_types[d] as usize;
+                            let Some((dparams, dresults)) = sigs.get(dtidx) else { continue };
+                            if cparams.len() + cur_locs + added_locs + dparams.len() + callee_locs[d] > 240 {
+                                continue;
+                            }
+                            let f_idx = num_imports + d as u32;
+                            batch_map.insert(f_idx, (bodies[d].as_slice(), dparams.as_slice(), dresults.as_slice()));
+                            batch_ds.push(d);
+                            added_locs += dparams.len() + callee_locs[d];
+                            added_body_bytes += bodies[d].len() + 1;
+                            uleb_extra_sum += if f_idx < 128 { 0 } else if f_idx < 16384 { 1 } else { 2 };
+                        }
+                        if batch_ds.len() >= 2
+                            && let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
+                                &cur_body,
+                                cparams,
+                                cresults,
+                                &batch_map,
+                                t_arities,
+                                &f_arities,
+                            )
+                        {
+                            let sum_callee_locs: usize = batch_ds.iter().map(|&d| callee_locs[d]).sum();
+                            let budget = cur_body.len().saturating_sub(uleb_extra_sum) + added_body_bytes;
+                            let locs_ok = new_locs <= cur_locs + sum_callee_locs
+                                && (new_locs <= 120 || new_locs <= cur_locs);
+                            if new_body.len() < budget && locs_ok {
+                                cur_body = new_body;
+                                cur_locs = new_locs;
+                                for &d in &batch_ds {
+                                    inlined[d] = true;
+                                }
+                                any_inlined = true;
+                                batch_ok = batch_ds.len() == cands.len();
+                            }
+                        }
+                    }
+
+                    if !batch_ok {
+                        for d in cands {
+                            if inlined[d] {
+                                continue;
+                            }
+                            let dtidx = func_types[d] as usize;
+                            let Some((dparams, dresults)) = sigs.get(dtidx) else { continue };
+                            if cparams.len() + cur_locs + dparams.len() + callee_locs[d] > 240 {
+                                continue;
+                            }
+                            let f_idx = num_imports + d as u32;
+                            let mut one: FxHashMap<u32, crate::peephole::InlineCallee<'_>> =
+                                FxHashMap::default();
+                            one.insert(f_idx, (bodies[d].as_slice(), dparams.as_slice(), dresults.as_slice()));
+                            let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
+                                &cur_body,
+                                cparams,
+                                cresults,
+                                &one,
+                                t_arities,
+                                &f_arities,
+                            ) else {
+                                continue;
+                            };
+                            let uleb_extra = if f_idx < 128 {
+                                0
+                            } else if f_idx < 16384 {
+                                1
+                            } else {
+                                2
+                            };
+                            let budget = cur_body.len().saturating_sub(uleb_extra) + bodies[d].len() + 1;
+                            let locs_ok = new_locs <= cur_locs + callee_locs[d] && (new_locs <= 120 || new_locs <= cur_locs);
+                            if new_body.len() < budget && locs_ok {
+                                cur_body = new_body;
+                                cur_locs = new_locs;
+                                inlined[d] = true;
+                                any_inlined = true;
+                            }
+                        }
+                    }
+                    if cur_body != bodies[cd] {
+                        bodies[cd] = cur_body;
+                    }
+                }
+
+                // Fallback: if no leaf inlined, try non-leaf non-cyclic candidates
+                // one at a time (inlining the first one that wins, then remapping).
+                if !any_inlined && !fallback_cands.is_empty() {
+                    fallback_cands.sort_by_key(|&d| (bodies[d].len(), d));
+                    for d in fallback_cands {
+                        let cd = sole_caller[d];
+                        let ctidx = func_types[cd] as usize;
+                        let dtidx = func_types[d] as usize;
+                        let (Some((cparams, cresults)), Some((dparams, dresults))) = (sigs.get(ctidx), sigs.get(dtidx)) else {
+                            continue;
+                        };
+                        let Some(cur_locs) = crate::peephole::body_local_count(&bodies[cd]) else {
+                            continue;
+                        };
+                        if cparams.len() + cur_locs + dparams.len() + callee_locs[d] > 240 {
+                            continue;
+                        }
+                        let f_idx = num_imports + d as u32;
+                        let mut one: FxHashMap<u32, crate::peephole::InlineCallee<'_>> =
+                            FxHashMap::default();
+                        one.insert(f_idx, (bodies[d].as_slice(), dparams.as_slice(), dresults.as_slice()));
+                        let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
+                            &bodies[cd],
+                            cparams,
+                            cresults,
+                            &one,
+                            t_arities,
+                            &f_arities,
+                        ) else {
+                            continue;
+                        };
+                        let uleb_extra = if f_idx < 128 {
+                            0
+                        } else if f_idx < 16384 {
+                            1
+                        } else {
+                            2
+                        };
+                        let budget = bodies[cd].len().saturating_sub(uleb_extra) + bodies[d].len() + 1;
+                        let locs_ok = new_locs <= cur_locs + callee_locs[d] && (new_locs <= 120 || new_locs <= cur_locs);
+                        if new_body.len() < budget && locs_ok {
+                            bodies[cd] = new_body;
+                            inlined[d] = true;
+                            any_inlined = true;
+                            break;
+                        }
+                    }
+                }
+
+                if any_inlined {
+                    let mut keep_order: Vec<usize> = Vec::with_capacity(nd);
+                    let mut def_new_idx: Vec<u32> = vec![0; nd];
+                    for d in 0..nd {
+                        if !inlined[d] {
+                            let new_d = keep_order.len();
+                            keep_order.push(d);
+                            def_new_idx[d] = num_imports + new_d as u32;
+                        }
+                    }
+                    let mut func_map: Vec<u32> = Vec::with_capacity(num_imports as usize + nd);
+                    for i in 0..num_imports {
+                        func_map.push(i);
+                    }
+                    func_map.extend_from_slice(&def_new_idx);
+                    apply_remap(&func_map, &keep_order, &mut func_types, bodies, &mut exports, &mut start_fn, &mut elems)?;
+                    pinned = keep_order.iter().map(|&old_d| pinned[old_d]).collect();
+                    any_changed = true;
+                    outer_changed = true;
+                }
+            }
+        }
+
+        if !outer_changed {
             break;
         }
-        let mut func_map: Vec<u32> = Vec::with_capacity(num_imports as usize + nd);
-        for i in 0..num_imports {
-            func_map.push(i);
-        }
-        func_map.extend_from_slice(&def_new_idx);
-        apply_remap(&func_map, &keep_order, &mut func_types, bodies, &mut exports, &mut start_fn, &mut elems)?;
-        pinned = keep_order.iter().map(|&old_d| pinned[old_d]).collect();
-        any_changed = true;
     }
 
     // Pass 4: Sort defined functions by descending call/ref frequency so the
@@ -1263,6 +1871,19 @@ fn count_func_ref(f: u32, num_imports: u32, freq: &mut [u32]) {
 /// Count `call` / `return_call` / `ref.func` references to defined functions in
 /// one decoded body.
 fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()> {
+    visit_body_func_refs(body, |_op, idx| {
+        if idx >= num_imports {
+            let d = (idx - num_imports) as usize;
+            if d < freq.len() {
+                freq[d] = freq[d].saturating_add(1);
+            }
+        }
+    })
+}
+
+/// Visit every `call` (`0x10`), `return_call` (`0x12`), and `ref.func` (`0xD2`)
+/// immediate in one decoded body.
+fn visit_body_func_refs(body: &[u8], mut cb: impl FnMut(u8, u32)) -> Option<()> {
     let mut r = Reader { b: body, p: 0 };
     let groups = r.u32().ok()?;
     for _ in 0..groups {
@@ -1307,12 +1928,7 @@ fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()
             }
             0x10 | 0x12 | 0xD2 => {
                 let idx = r.u32().ok()?;
-                if idx >= num_imports {
-                    let d = (idx - num_imports) as usize;
-                    if d < freq.len() {
-                        freq[d] = freq[d].saturating_add(1);
-                    }
-                }
+                cb(op, idx);
             }
             0x08 | 0x0C | 0x0D | 0x20..=0x26 | 0x3F | 0x40 => {
                 r.u32().ok()?;
@@ -2311,5 +2927,321 @@ mod tests {
         check_shrunk(&m, &s).unwrap();
         assert_eq!(shrink_wasm(&s).unwrap(), s, "frequency sorting must be idempotent");
         assert!(s.len() <= m.len(), "the shrinker grew the module: {} -> {} bytes", m.len(), s.len());
+    }
+
+    #[test]
+    fn shrink_trims_trailing_unused_params_and_folds_trampoline() {
+        // Type 0: (i32) -> i32, Type 1: (i32, i32, i32) -> i32.
+        // f0 (exported, type 0): calls f1(p0, 99, 100) + calls f1(p0, 7, 8)
+        // f1 (unpinned, type 1): ignores params 1 and 2, forwards to f2(p0)
+        // f2 (exported, type 0): returns p0 + 1
+        let types = vec![2, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7F];
+        let funcs = vec![3, 0, 1, 0];
+        let exports = vec![2, 1, b'e', 0, 0, 1, b'g', 0, 2];
+        // f0: local.get 0; i32.const 5; i32.const 6; call 1; local.get 0; i32.const 7; i32.const 8; call 1; i32.add; end
+        let b0 = vec![0, 0x20, 0, 0x41, 5, 0x41, 6, 0x10, 1, 0x20, 0, 0x41, 7, 0x41, 8, 0x10, 1, 0x6A, 0x0B];
+        // f1: local.get 0; call 2; end
+        let b1 = vec![0, 0x20, 0, 0x10, 2, 0x0B];
+        // f2: local.get 0; i32.const 1; i32.add; end
+        let b2 = vec![0, 0x20, 0, 0x41, 1, 0x6A, 0x0B];
+        let m = module(&[(1, types), (3, funcs), (7, exports), (10, code(&[b0, b1, b2]))]);
+        let s = shrink_wasm(&m).unwrap();
+        check_shrunk(&m, &s).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+        let out = outline(&s).unwrap();
+        // f1 should have its 2 trailing unused params trimmed and then fold directly into f2!
+        assert_eq!(out.funcs.len(), 2, "trampoline f1 should be eliminated after trimming unused params");
+        assert!(s.len() < m.len());
+        if let Ok(st) = std::process::Command::new("node")
+            .arg("-e")
+            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.e(10) !== 22 || i.exports.g(10) !== 11) process.exit(2);")
+            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .status()
+        {
+            assert!(st.success(), "trimmed module failed runtime check in Node");
+        }
+    }
+
+    #[test]
+    fn shrink_inlines_single_caller_and_preserves_loop_zero_inits() {
+        // Type 0: (i32) -> i32.
+        // f0 (exported): loops `n` times calling single-caller helper f1(i), accumulating the sum.
+        // f1 (unpinned): declares 1 i32 local `acc` (implicitly 0!), adds `acc + (param0 + 1)`,
+        // writes `acc = 999` (to test that re-entering f1 in the loop MUST reset `acc` to 0!),
+        // and returns the old `acc + param0 + 1`.
+        let types = vec![1, 0x60, 1, 0x7F, 1, 0x7F];
+        let funcs = vec![2, 0, 0];
+        let exports = vec![1, 1, b'f', 0, 0];
+        // f0: (local i32 i32) -> local 1 = sum, local 2 = i
+        // loop
+        //   local.get 2; call 1; local.get 1; i32.add; local.set 1
+        //   local.get 2; i32.const 1; i32.add; local.tee 2; local.get 0; i32.lt_u; br_if 0
+        // end; local.get 1; end
+        let b0 = vec![
+            1, 2, 0x7F,
+            0x03, 0x40,
+            0x20, 2, 0x10, 1, 0x20, 1, 0x6A, 0x21, 1,
+            0x20, 2, 0x41, 1, 0x6A, 0x22, 2, 0x20, 0, 0x49, 0x0D, 0,
+            0x0B,
+            0x20, 1, 0x0B,
+        ];
+        // f1: (local i32 i32) -> local 1 = implicitly 0! local 2 = result
+        // local.get 1; local.get 0; i32.add; i32.const 1; i32.add; local.set 2
+        // i32.const 99; local.set 1
+        // local.get 2; end
+        // Note: if inlined inside f0's loop without preserving zero-init of local 1,
+        // iteration 2 would read 99 instead of 0!
+        let b1 = vec![
+            1, 2, 0x7F,
+            0x20, 1, 0x20, 0, 0x6A, 0x41, 1, 0x6A, 0x21, 2,
+            0x41, 99, 0x21, 1,
+            0x20, 2, 0x0B,
+        ];
+        let m = module(&[(1, types), (3, funcs), (7, exports), (10, code(&[b0, b1]))]);
+        let s = shrink_wasm(&m).unwrap();
+        check_shrunk(&m, &s).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+        let out = outline(&s).unwrap();
+        assert_eq!(out.funcs.len(), 1, "single-caller f1 should inline into f0");
+        // For n = 4: i = 0,1,2,3 -> (0+1)+(1+1)+(2+1)+(3+1) = 1+2+3+4 = 10.
+        if let Ok(st) = std::process::Command::new("node")
+            .arg("-e")
+            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.f(4) !== 10 || i.exports.f(1) !== 1) process.exit(2);")
+            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .status()
+        {
+            assert!(st.success(), "inlined loop zero-init semantics failed in Node");
+        }
+    }
+
+    #[test]
+    fn shrink_does_not_inline_pinned_or_mutual_recursion() {
+        // f0 (exported) calls f1; f1 calls f2; f2 calls f1 (mutual recursion cycle!).
+        // Neither f1 nor f2 should be inlined into the other.
+        let types = vec![1, 0x60, 1, 0x7F, 1, 0x7F];
+        let funcs = vec![3, 0, 0, 0];
+        let exports = vec![1, 1, b'f', 0, 0];
+        let b0 = vec![0, 0x20, 0, 0x10, 1, 0x0B];
+        // f1: if (p0 == 0) return 0; else return f2(p0 - 1)
+        let b1 = vec![0, 0x20, 0, 0x45, 0x04, 0x40, 0x41, 0, 0x0F, 0x0B, 0x20, 0, 0x41, 1, 0x6B, 0x10, 2, 0x0B];
+        // f2: if (p0 == 0) return 1; else return f1(p0 - 1)
+        let b2 = vec![0, 0x20, 0, 0x45, 0x04, 0x40, 0x41, 1, 0x0F, 0x0B, 0x20, 0, 0x41, 1, 0x6B, 0x10, 1, 0x0B];
+        let m = module(&[(1, types), (3, funcs), (7, exports), (10, code(&[b0, b1, b2]))]);
+        let s = shrink_wasm(&m).unwrap();
+        check_shrunk(&m, &s).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+        if let Ok(st) = std::process::Command::new("node")
+            .arg("-e")
+            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.f(4) !== 0 || i.exports.f(3) !== 1) process.exit(2);")
+            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .status()
+        {
+            assert!(st.success(), "mutual recursion failed in Node");
+        }
+    }
+
+    fn assert_node_check(wasm: &[u8], js_check: &str) {
+        let hex: String = wasm.iter().map(|b| format!("{b:02x}")).collect();
+        let script = format!(
+            "const b = Buffer.from(process.argv[1], 'hex'); \
+             if (!WebAssembly.validate(b)) {{ console.error('WebAssembly.validate failed'); process.exit(1); }} \
+             const inst = new WebAssembly.Instance(new WebAssembly.Module(b)); \
+             {js_check}"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .arg(&hex)
+            .output()
+            .expect("node must be runnable");
+        assert!(
+            out.status.success(),
+            "Node check failed (status {:?}): stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    fn shrink_preserves_branches_discarding_extra_operands_poc1_poc2_poc3() {
+        // PoC 1: `block (result i32) global.get 0 i32.const 42 br 0 end`
+        // `br 0` discards `global.get 0` and yields `42`.
+        let poc1 = module(&[
+            (1, vec![1, 0x60, 0, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (6, vec![1, 0x7F, 1, 0x41, 7, 0x0B]),
+            (7, vec![1, 1, b'f', 0, 0]),
+            (10, code(&[vec![0, 0x02, 0x7F, 0x23, 0, 0x41, 42, 0x0C, 0, 0x0B, 0x0B]])),
+        ]);
+        assert_node_check(&poc1, "if (inst.exports.f() !== 42) process.exit(2);");
+        let s1 = shrink_wasm(&poc1).unwrap();
+        assert_eq!(shrink_wasm(&s1).unwrap(), s1, "PoC 1 idempotent");
+        assert_node_check(&s1, "if (inst.exports.f() !== 42) process.exit(2);");
+
+        // PoC 2: `i64.const 1 block i64.const 2 br 0 end global.set 0 i32.const 7 br 0`
+        // `br 0` discards `i64.const 2`, so `global.set 0` MUST store `1n` (not `2n`).
+        let poc2 = module(&[
+            (1, vec![1, 0x60, 0, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (6, vec![1, 0x7E, 1, 0x42, 0, 0x0B]),
+            (7, vec![2, 1, b'g', 3, 0, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[vec![
+                    0, 0x42, 1, 0x02, 0x40, 0x42, 2, 0x0C, 0, 0x0B, 0x24, 0, 0x41, 7, 0x0C, 0, 0x0B,
+                ]]),
+            ),
+        ]);
+        assert_node_check(
+            &poc2,
+            "if (inst.exports.f() !== 7 || inst.exports.g.value !== 1n) process.exit(2);",
+        );
+        let s2 = shrink_wasm(&poc2).unwrap();
+        assert_eq!(shrink_wasm(&s2).unwrap(), s2, "PoC 2 idempotent");
+        assert_node_check(
+            &s2,
+            "if (inst.exports.f() !== 7 || inst.exports.g.value !== 1n) process.exit(2);",
+        );
+
+        // PoC 3: single-caller callee whose `return` discards an extra operand on the stack.
+        let poc3 = module(&[
+            (1, vec![1, 0x60, 1, 0x7F, 1, 0x7F]),
+            (3, vec![2, 0, 0]),
+            (7, vec![1, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[
+                    vec![0, 0x20, 0, 0x10, 1, 0x41, 1, 0x6A, 0x0B],
+                    vec![0, 0x20, 0, 0x20, 0, 0x41, 3, 0x6C, 0x0F, 0x0B],
+                ]),
+            ),
+        ]);
+        assert_node_check(&poc3, "if (inst.exports.f(5) !== 16) process.exit(2);");
+        let s3 = shrink_wasm(&poc3).unwrap();
+        assert_eq!(shrink_wasm(&s3).unwrap(), s3, "PoC 3 idempotent");
+        assert_node_check(&s3, "if (inst.exports.f(5) !== 16) process.exit(2);");
+    }
+
+    #[test]
+    fn shrink_preserves_existing_branch_to_if_without_debug_panic() {
+        // Valid Wasm that ALREADY branches to an `if` label, plus an optimizable
+        // `i32.const 10; i32.const 0; i32.add` so `optimize_body` commits a rewrite.
+        let body = vec![
+            1, 1, 0x7F, // 1 i32 local (idx 2)
+            0x20, 0,    // local.get 0
+            0x04, 0x40, // if (void)
+            0x20, 1,    // local.get 1
+            0x0D, 0,    // br_if 0 (targets `if`!)
+            0x41, 10,   // i32.const 10
+            0x41, 0,    // i32.const 0
+            0x6A,       // i32.add
+            0x21, 2,    // local.set 2
+            0x0B,       // end
+            0x20, 2,    // local.get 2
+            0x0B,       // end
+        ];
+        let m = module(&[
+            (1, vec![1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (7, vec![1, 1, b'f', 0, 0]),
+            (10, code(&[body])),
+        ]);
+        let check = "if (inst.exports.f(0, 0) !== 0 || inst.exports.f(1, 1) !== 0 || inst.exports.f(1, 0) !== 10) process.exit(2);";
+        assert_node_check(&m, check);
+        let s = shrink_wasm(&m).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "branch-to-if idempotent");
+        assert_node_check(&s, check);
+    }
+
+    #[test]
+    fn shrink_preserves_br_if_br_table_nested_return_and_unreachable_excess_operands() {
+        // 1. `br_if` discarding an extra stack operand when taken.
+        let m_br_if = module(&[
+            (1, vec![1, 0x60, 1, 0x7F, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (6, vec![1, 0x7F, 1, 0x41, 0, 0x0B]),
+            (7, vec![2, 1, b'g', 3, 0, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[vec![
+                    0, 0x41, 1, 0x02, 0x7F, 0x41, 0xE3, 0x00, 0x41, 42, 0x20, 0, 0x0D, 0, 0x1A, 0x1A, 0x41, 7, 0x0B,
+                    0x24, 0, 0x0B,
+                ]]),
+            ),
+        ]);
+        let check_br_if = "if (inst.exports.f(1) !== 1 || inst.exports.g.value !== 42) process.exit(2); \
+                           if (inst.exports.f(0) !== 1 || inst.exports.g.value !== 7) process.exit(3);";
+        assert_node_check(&m_br_if, check_br_if);
+        let s_br_if = shrink_wasm(&m_br_if).unwrap();
+        assert_eq!(shrink_wasm(&s_br_if).unwrap(), s_br_if);
+        assert_node_check(&s_br_if, check_br_if);
+
+        // 2. `br_table` where one target discards an operand below an inner block.
+        let m_br_table = module(&[
+            (1, vec![1, 0x60, 1, 0x7F, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (6, vec![1, 0x7F, 1, 0x41, 0, 0x0B]),
+            (7, vec![2, 1, b'g', 3, 0, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[vec![
+                    0, 0x02, 0x40, 0x41, 11, 0x02, 0x40, 0x20, 0, 0x0E, 1, 0, 1, 0x0B, 0x24, 0, 0x41, 5, 0x0F, 0x0B,
+                    0x41, 6, 0x0B,
+                ]]),
+            ),
+        ]);
+        let check_br_table = "if (inst.exports.f(1) !== 6 || inst.exports.g.value !== 0) process.exit(2); \
+                              if (inst.exports.f(0) !== 5 || inst.exports.g.value !== 11) process.exit(3);";
+        assert_node_check(&m_br_table, check_br_table);
+        let s_br_table = shrink_wasm(&m_br_table).unwrap();
+        assert_eq!(shrink_wasm(&s_br_table).unwrap(), s_br_table);
+        assert_node_check(&s_br_table, check_br_table);
+
+        // 3. `return` inside a nested block discarding an operand pushed before the block.
+        let m_nested_ret = module(&[
+            (1, vec![1, 0x60, 1, 0x7F, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (7, vec![1, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[vec![
+                    0, 0x42, 0xFB, 0x00, 0x02, 0x40, 0x20, 0, 0x41, 10, 0x6A, 0x0F, 0x0B, 0x1A, 0x41, 0, 0x0B,
+                ]]),
+            ),
+        ]);
+        let check_nested_ret = "if (inst.exports.f(5) !== 15) process.exit(2);";
+        assert_node_check(&m_nested_ret, check_nested_ret);
+        let s_nested_ret = shrink_wasm(&m_nested_ret).unwrap();
+        assert_eq!(shrink_wasm(&s_nested_ret).unwrap(), s_nested_ret);
+        assert_node_check(&s_nested_ret, check_nested_ret);
+
+        // 4. `unreachable` with an extra operand on the stack inside an `if`
+        // (must not be corrupted by `if` tail-merging or panic-tail factoring).
+        let m_unr_extra = module(&[
+            (1, vec![2, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 0, 0]),
+            (3, vec![2, 0, 1]),
+            (7, vec![2, 1, b'f', 0, 0, 1, b'p', 0, 1]),
+            (
+                10,
+                code(&[
+                    // f(x): if (x == 0) { i32.const 1; call p; unreachable }
+                    //       if (x == 1) { i32.const 2; call p; unreachable }
+                    //       i32.const 3; call p; unreachable
+                    vec![
+                        0,
+                        0x20, 0, 0x45, 0x04, 0x40, 0x41, 1, 0x10, 1, 0x00, 0x0B,
+                        0x20, 0, 0x41, 1, 0x46, 0x04, 0x40, 0x41, 2, 0x10, 1, 0x00, 0x0B,
+                        0x41, 3, 0x10, 1, 0x00, 0x0B,
+                    ],
+                    // p(): nop
+                    vec![0, 0x01, 0x0B],
+                ]),
+            ),
+        ]);
+        assert_node_check(&m_unr_extra, "let trapped = false; try { inst.exports.f(0); } catch { trapped = true; } if (!trapped) process.exit(2);");
+        let s_unr_extra = shrink_wasm(&m_unr_extra).unwrap();
+        assert_eq!(shrink_wasm(&s_unr_extra).unwrap(), s_unr_extra);
+        assert_node_check(&s_unr_extra, "let trapped = false; try { inst.exports.f(0); } catch { trapped = true; } if (!trapped) process.exit(2);");
     }
 }
