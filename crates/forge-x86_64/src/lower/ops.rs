@@ -2260,6 +2260,29 @@ impl<'a> Lower<'a> {
         let arg_reg = |me: &mut Self, a: Value, k: usize| {
             let ty = me.ty(a);
             let ext = if k < nparams { sig.params[k].ext } else { ArgExt::None };
+            if win64
+                && k < nparams
+                && let Some(ArgPurpose::ByVal { size, align }) = sig.params.get(k).map(|p| p.purpose)
+            {
+                // The callee reads and may write a private copy, so hand it the
+                // address of one. Win64 has no byval stack slot of its own: the
+                // pointer travels in the argument position like any pointer, and
+                // the Microsoft x64 ABI requires the caller-allocated temporary
+                // to be 16-byte aligned.
+                let slot = me.scratch_slot(size, align.max(16));
+                let dst = me.new_int();
+                me.emit(MInst::Lea { sz: Sz::Q, rd: dst, mem: AMode::Slot { slot, off: 0 } });
+                let src = me.reg(a);
+                if size <= 64 {
+                    me.emit(MInst::MemInline { kind: MemKind::Copy, dst, src, len: size });
+                } else {
+                    let len = me.load_const(Sz::Q, u64::from(size));
+                    me.mem_libcall(LibCall::Memcpy, dst, src, len);
+                }
+                let ptr = me.new_int();
+                me.emit(MInst::Lea { sz: Sz::Q, rd: ptr, mem: AMode::Slot { slot, off: 0 } });
+                return ptr;
+            }
             if win64 && ty == Type::V128 {
                 let slot = me.scratch_slot(16, 16);
                 let mem = AMode::Slot { slot, off: 0 };
@@ -2312,7 +2335,11 @@ impl<'a> Lower<'a> {
                 let ty = self.ty(a);
                 let mem = AMode::OutArg { off: off as i32 };
                 let ext = if k < nparams { sig.params[k].ext } else { ArgExt::None };
+                let is_win64_byval = win64
+                    && k < nparams
+                    && matches!(sig.params[k].purpose, ArgPurpose::ByVal { .. });
                 if ty.is_int()
+                    && !is_win64_byval
                     && let Some(c) = self.iconst(a)
                     && (ty.bits() >= 32 || ext != ArgExt::Sext)
                     && c as i64 == c as i64 as i32 as i64
@@ -4949,6 +4976,135 @@ block0(s: f64, v: v128):
                 assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}` must fail without +avx, got {err:?}");
             }
         }
+    }
+
+    /// On Win64 a by-value aggregate is passed as a pointer to a private copy
+    /// in the argument position (LLVM's `byval` lowering); the caller makes
+    /// the copy instead of placing the object in the outgoing stack slot.
+    #[test]
+    fn win64_byval_aggregate_is_copied_and_passed_by_pointer() {
+        let mut decls = ModuleDecls::default();
+        let mut sig = Signature::new(&[Type::PTR, Type::I64], &[Type::I64]);
+        sig.params[0] = AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::ByVal { size: 16, align: 16 } };
+        let callee = decls.declare_func("fill", sig, forge_ir::Linkage::Import);
+        let mut f = Function::new("wrap", Signature::new(&[Type::I64], &[Type::I64]));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let p = b.append_block_param(entry, Type::I64);
+        b.switch_to_block(entry);
+        let call = b.call(callee, &[p, p], &[Type::I64]);
+        let r = b.func.result(call, 0);
+        let one = b.iconst(Type::I64, 1);
+        let s = b.iadd(r, one);
+        b.ret(&[s]);
+        b.seal_all_blocks();
+        let mut c = super::super::LowerCtx { win64: true, ..Default::default() };
+        Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        let (dst, src, len) = c
+            .insts
+            .iter()
+            .find_map(|i| match i {
+                MInst::MemInline { kind: MemKind::Copy, dst, src, len } => Some((*dst, *src, *len)),
+                _ => None,
+            })
+            .expect("the aggregate is copied");
+        assert_eq!(len, 16);
+        let mov = |preg| c.insts.iter().find_map(|i| match i { MInst::Mov { rd, rm } if *rd == rr(preg) => Some(*rm), _ => None });
+        let lea_slot = |r: Reg| {
+            c.insts.iter().any(|i| matches!(i, MInst::Lea { rd, mem: AMode::Slot { slot: 0, off: 0 }, .. } if *rd == r))
+        };
+        assert!(lea_slot(dst), "the copy target is a scratch slot: {:?}", c.insts);
+        assert!(lea_slot(mov(RCX).expect("rcx is set")), "rcx points at the copy, not at the argument: {:?}", c.insts);
+        assert_eq!(mov(RDX), Some(src), "rdx carries the second argument: {:?}", c.insts);
+    }
+
+    /// A constant pointer passed to a Win64 `byval` parameter at a stack
+    /// position (>= 4) must still be copied into a 16-byte-aligned temporary
+    /// rather than stored directly as an immediate into the outgoing slot.
+    #[test]
+    fn win64_byval_stack_arg_const_ptr_still_copies() {
+        let mut decls = ModuleDecls::default();
+        let mut sig = Signature::new(&[Type::I64, Type::I64, Type::I64, Type::I64, Type::PTR], &[Type::I64]);
+        sig.params[4] = AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::ByVal { size: 24, align: 4 } };
+        let callee = decls.declare_func("fill5", sig, forge_ir::Linkage::Import);
+        let mut f = Function::new("wrap", Signature::new(&[Type::I64], &[Type::I64]));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let p = b.append_block_param(entry, Type::I64);
+        b.switch_to_block(entry);
+        let addr = b.iconst(Type::PTR, 4096);
+        let call = b.call(callee, &[p, p, p, p, addr], &[Type::I64]);
+        let r = b.func.result(call, 0);
+        let one = b.iconst(Type::I64, 1);
+        let s = b.iadd(r, one);
+        b.ret(&[s]);
+        b.seal_all_blocks();
+        let mut c = super::super::LowerCtx { win64: true, ..Default::default() };
+        Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert_eq!(c.extra_slots, vec![(24, 16)]);
+        assert!(
+            c.insts.iter().any(|i| matches!(i, MInst::MemInline { kind: MemKind::Copy, len: 24, .. })),
+            "constant pointer byval arg must still copy: {:?}",
+            c.insts
+        );
+        assert!(
+            !c.insts.iter().any(|i| matches!(i, MInst::StoreImm { imm: 4096, mem: AMode::OutArg { off: 32 }, .. })),
+            "constant pointer must not bypass copy into outgoing stack slot: {:?}",
+            c.insts
+        );
+    }
+
+    /// Win64 requires caller-allocated temporaries for aggregate arguments
+    /// passed by pointer to be 16-byte aligned even when the aggregate's own
+    /// alignment is smaller.
+    #[test]
+    fn win64_byval_temporary_is_16_byte_aligned() {
+        let mut decls = ModuleDecls::default();
+        let mut sig = Signature::new(&[Type::PTR, Type::PTR], &[Type::I64]);
+        sig.params[0] = AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::ByVal { size: 24, align: 4 } };
+        sig.params[1] = AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::ByVal { size: 200, align: 8 } };
+        let callee = decls.declare_func("fill2", sig, forge_ir::Linkage::Import);
+        let mut f = Function::new("wrap", Signature::new(&[Type::PTR, Type::PTR], &[Type::I64]));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let p0 = b.append_block_param(entry, Type::PTR);
+        let p1 = b.append_block_param(entry, Type::PTR);
+        b.switch_to_block(entry);
+        let call = b.call(callee, &[p0, p1], &[Type::I64]);
+        let r = b.func.result(call, 0);
+        let one = b.iconst(Type::I64, 1);
+        let s = b.iadd(r, one);
+        b.ret(&[s]);
+        b.seal_all_blocks();
+        let mut c = super::super::LowerCtx { win64: true, ..Default::default() };
+        Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert_eq!(c.extra_slots, vec![(24, 16), (200, 16)]);
+    }
+
+    /// The copy lives in the caller's frame, so a sibling call cannot pass it.
+    #[test]
+    fn win64_byval_call_is_not_a_tail_call() {
+        let mut decls = ModuleDecls::default();
+        let mut sig = Signature::new(&[Type::PTR], &[Type::I64]);
+        sig.params[0] = AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::ByVal { size: 8, align: 8 } };
+        let callee = decls.declare_func("fill", sig, forge_ir::Linkage::Import);
+        let mut f = Function::new("wrap", Signature::new(&[Type::I64], &[Type::I64]));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let p = b.append_block_param(entry, Type::I64);
+        b.switch_to_block(entry);
+        let call = b.call(callee, &[p], &[Type::I64]);
+        let r = b.func.result(call, 0);
+        b.ret(&[r]);
+        b.seal_all_blocks();
+        let mut c = super::super::LowerCtx { win64: true, ..Default::default() };
+        Lower { f: &f, decls: &decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::TailCall { .. } | MInst::TailCallInd { .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Call { .. })), "{:?}", c.insts);
     }
 
     /// `palignr x, x, imm` and the `pshufd` that replaces it pick the same
