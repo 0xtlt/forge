@@ -943,7 +943,7 @@ impl<'a> Lower<'a> {
                     InstData::Fconst { .. } | InstData::Vconst { .. } => true,
                     InstData::Iconst { ty: Type::I64, imm } => {
                         let u = imm as u64;
-                        u > u32::MAX as u64 && (imm as i64) != (imm as i32 as i64)
+                        u > u32::MAX as u64 && imm != (imm as i32 as i64)
                     }
                     InstData::Splat { shape, arg } => shape.lane_ty().is_int() && self.iconst(arg).is_some(),
                     _ => false,

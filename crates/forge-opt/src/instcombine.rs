@@ -2179,10 +2179,8 @@ fn shifted_window_source(c: &Cx, w: Value, shift: u32, bits: u32, depth: u32) ->
             };
             if let Some(m) = c.ic(q) {
                 peel(p, m)?
-            } else if let Some(m) = c.ic(p) {
-                peel(q, m)?
             } else {
-                return None;
+                peel(q, c.ic(p)?)?
             }
         }
         InstData::Binary { op: BinaryOp::Ishl, args: [v, s] } => {

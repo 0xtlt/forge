@@ -529,13 +529,14 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
 
     // Helper: parse `cmp_b` as a pure comparison block testing `v_cur > end`
     // (exiting to `exit_dest` and staying at `stay_dest`).
+    type CmpBlockInfo = (usize, Value, bool, BlockCall, BlockCall, SmallVec<[Inst; 4]>);
     let parse_cmp_block = |f: &Function,
                            cmp_b: Block,
                            h: Block,
                            in_loop: &BitSet,
                            h_params: &[Value],
                            exh_idx: Option<usize>|
-     -> Option<(usize, Value, bool, BlockCall, BlockCall, SmallVec<[Inst; 4]>)> {
+     -> Option<CmpBlockInfo> {
         let insts = f.block_insts(cmp_b);
         let (&term, body) = insts.split_last()?;
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { return None };

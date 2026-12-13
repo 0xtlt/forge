@@ -555,6 +555,7 @@ impl Lower<'_> {
         self.finish_switch_guard(guard, (0, 0));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn switch_jump_table(&mut self, sel: Reg, sz: Sz, ranges: &[SwitchRange], n: u64, default: BlockCall, exhaustive: bool, zext64: bool) {
         let min = ranges[0].lo;
         let span = ranges.last().unwrap().hi - min;
