@@ -563,6 +563,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     );
     place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
     sink_spill_stores_for_pairing(lc, &frame, &mut ec.ra_out.edits);
+    hoist_spill_reloads(lc, &mut ec.ra_out.edits);
     sink_zero_offset_load_for_writeback(lc, &ec.ra_out.edits);
     let shrink = shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.selects, &ec.live_blocks);
     let total_labels = shrink.as_ref().map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
@@ -6329,6 +6330,43 @@ fn sink_spill_stores_for_pairing(lc: &LowerCtx, frame: &Frame, edits: &mut [Edit
     }
 }
 
+/// In a straight-line leaf, start independent integer reloads before
+/// the instruction that needs them. Stay within a run of pure ALU ops,
+/// never pass an allocator edit, and keep same-gap moves together.
+fn hoist_spill_reloads(lc: &LowerCtx, edits: &mut [Edit]) {
+    if lc.mblocks.len() != 1 || lc.has_calls {
+        return;
+    }
+    let mut prev = lc.mblocks[0].start;
+    for i in 0..edits.len() {
+        let Edit { gap, from: Loc::Stack(_), to: Loc::Reg(rd), class: RegClass::Int } = edits[i] else {
+            prev = edits[i].gap;
+            continue;
+        };
+        if edits.get(i + 1).is_some_and(|e| e.gap == gap) {
+            prev = gap;
+            continue;
+        }
+        let mut to = gap;
+        while to > prev && gap - to < sched::LOAD_LEAD {
+            let mi = &lc.insts[to as usize - 1];
+            if !matches!(mi, MInst::AluRRR { .. } | MInst::AluRRImm12 { .. } | MInst::AluRRImmLogic { .. }
+                | MInst::AluRRRShift { .. } | MInst::Extr { .. } | MInst::Bfm { .. } | MInst::BitRR { .. })
+            {
+                break;
+            }
+            let mut busy = false;
+            mi.visit_operands_ref(&lc.call_infos, |r, _| busy |= r.to_preg() == rd);
+            if busy {
+                break;
+            }
+            to -= 1;
+        }
+        edits[i].gap = to;
+        prev = to;
+    }
+}
+
 /// Sink an offset-0 load past immediately following sibling loads from the same
 /// base register when doing so lets it absorb a later `add/sub base, base, #k`
 /// into a post-index load (`[base], #k`) without adding an AGU dependency onto
@@ -10586,6 +10624,28 @@ mod peephole_pairing_tests {
             }
         );
         assert_eq!(lc.insts[2], MInst::CondBr { kind: CondBrKind::Cond(Cond::Eq), taken: 1, not_taken: 2 });
+    }
+
+    #[test]
+    fn reload_waits_for_the_previous_register_use_barriers_and_other_edits() {
+        let mut lc = LowerCtx::default();
+        lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 5, params: (0, 0), args: (0, 0) }];
+        let add = |rn| MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(1), rn: xr(rn), imm: 1, lsl12: false };
+        lc.insts = vec![add(1), add(2), add(1), add(1), add(2)];
+        let reload = Edit { gap: 4, from: Loc::Stack(0), to: Loc::Reg(x(2)), class: RegClass::Int };
+        let mut a = [reload];
+        hoist_spill_reloads(&lc, &mut a);
+        assert_eq!(a[0].gap, 2);
+        let mut b = [Edit { gap: 3, from: Loc::Reg(x(4)), to: Loc::Stack(0), class: RegClass::Int }, reload];
+        hoist_spill_reloads(&lc, &mut b);
+        assert_eq!(b[1].gap, 3);
+        let mut c = [reload, Edit { from: Loc::Stack(1), to: Loc::Reg(x(3)), ..reload }];
+        hoist_spill_reloads(&lc, &mut c);
+        assert_eq!([c[0].gap, c[1].gap], [4, 4]);
+        lc.insts[3] = MInst::CompilerBarrier;
+        let mut d = [reload];
+        hoist_spill_reloads(&lc, &mut d);
+        assert_eq!(d[0].gap, 4);
     }
 
     #[test]
