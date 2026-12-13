@@ -665,7 +665,7 @@ fn optimize_code_bodies(sections: &[(u8, Vec<u8>)], bodies: &mut [Vec<u8>]) -> O
     for (d, body) in bodies.iter_mut().enumerate() {
         let tidx = def_types[d] as usize;
         let (ref params, ref results) = *type_sigs.get(tidx)?;
-        if let Some(new_body) = crate::peephole::optimize_body(body, params, results.len(), &type_arities, &func_arities) {
+        if let Some(new_body) = crate::peephole::optimize_body(body, params, results, &type_arities, &func_arities) {
             *body = new_body;
         }
     }
@@ -1269,7 +1269,7 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
                         target_f,
                         drop_k,
                         cparams,
-                        cresults.len(),
+                        cresults,
                         t_arities,
                         &updated_arities,
                     ) else {
@@ -1342,22 +1342,27 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
             }
 
             let has_roots = exports.is_some() || start_fn.is_some();
+            let f_arities_opt = build_func_arities(&imp_func_types, &func_types, t_arities);
             let mut eligible = vec![false; nd];
             let mut callee_locs = vec![0usize; nd];
-            for d in 0..nd {
-                if pinned[d] || non_inlineable_ref[d] || direct_calls[d] != 1 || sole_caller[d] == d {
-                    continue;
+            if let Some(ref f_arities) = f_arities_opt {
+                for d in 0..nd {
+                    if pinned[d] || non_inlineable_ref[d] || direct_calls[d] != 1 || sole_caller[d] == d {
+                        continue;
+                    }
+                    let tidx = func_types[d] as usize;
+                    let Some((params, results)) = sigs.get(tidx) else { continue };
+                    let Some((clocs, cinstrs)) =
+                        crate::peephole::is_inlineable_callee(&bodies[d], results.len(), t_arities, f_arities)
+                    else {
+                        continue;
+                    };
+                    if !has_roots && (params.is_empty() || cinstrs < 3) {
+                        continue;
+                    }
+                    eligible[d] = true;
+                    callee_locs[d] = clocs;
                 }
-                let tidx = func_types[d] as usize;
-                let Some((params, results)) = sigs.get(tidx) else { continue };
-                let Some((clocs, cinstrs)) = crate::peephole::is_inlineable_callee(&bodies[d], results.len(), t_arities) else {
-                    continue;
-                };
-                if !has_roots && (params.is_empty() || cinstrs < 3) {
-                    continue;
-                }
-                eligible[d] = true;
-                callee_locs[d] = clocs;
             }
 
             // Restrict first pass to leaves of the single-caller DAG so we
@@ -1398,7 +1403,7 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
             }
 
             if (!by_caller.is_empty() || !fallback_cands.is_empty())
-                && let Some(f_arities) = build_func_arities(&imp_func_types, &func_types, t_arities)
+                && let Some(f_arities) = f_arities_opt
             {
                 let mut inlined = vec![false; nd];
                 let mut any_inlined = false;
@@ -1444,7 +1449,7 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
                             && let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
                                 &cur_body,
                                 cparams,
-                                cresults.len(),
+                                cresults,
                                 &batch_map,
                                 t_arities,
                                 &f_arities,
@@ -1483,7 +1488,7 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
                             let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
                                 &cur_body,
                                 cparams,
-                                cresults.len(),
+                                cresults,
                                 &one,
                                 t_arities,
                                 &f_arities,
@@ -1536,7 +1541,7 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
                         let Some((new_body, new_locs)) = crate::peephole::inline_callees_into(
                             &bodies[cd],
                             cparams,
-                            cresults.len(),
+                            cresults,
                             &one,
                             t_arities,
                             &f_arities,
@@ -3033,5 +3038,210 @@ mod tests {
         {
             assert!(st.success(), "mutual recursion failed in Node");
         }
+    }
+
+    fn assert_node_check(wasm: &[u8], js_check: &str) {
+        let hex: String = wasm.iter().map(|b| format!("{b:02x}")).collect();
+        let script = format!(
+            "const b = Buffer.from(process.argv[1], 'hex'); \
+             if (!WebAssembly.validate(b)) {{ console.error('WebAssembly.validate failed'); process.exit(1); }} \
+             const inst = new WebAssembly.Instance(new WebAssembly.Module(b)); \
+             {js_check}"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .arg(&hex)
+            .output()
+            .expect("node must be runnable");
+        assert!(
+            out.status.success(),
+            "Node check failed (status {:?}): stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    fn shrink_preserves_branches_discarding_extra_operands_poc1_poc2_poc3() {
+        // PoC 1: `block (result i32) global.get 0 i32.const 42 br 0 end`
+        // `br 0` discards `global.get 0` and yields `42`.
+        let poc1 = module(&[
+            (1, vec![1, 0x60, 0, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (6, vec![1, 0x7F, 1, 0x41, 7, 0x0B]),
+            (7, vec![1, 1, b'f', 0, 0]),
+            (10, code(&[vec![0, 0x02, 0x7F, 0x23, 0, 0x41, 42, 0x0C, 0, 0x0B, 0x0B]])),
+        ]);
+        assert_node_check(&poc1, "if (inst.exports.f() !== 42) process.exit(2);");
+        let s1 = shrink_wasm(&poc1).unwrap();
+        assert_eq!(shrink_wasm(&s1).unwrap(), s1, "PoC 1 idempotent");
+        assert_node_check(&s1, "if (inst.exports.f() !== 42) process.exit(2);");
+
+        // PoC 2: `i64.const 1 block i64.const 2 br 0 end global.set 0 i32.const 7 br 0`
+        // `br 0` discards `i64.const 2`, so `global.set 0` MUST store `1n` (not `2n`).
+        let poc2 = module(&[
+            (1, vec![1, 0x60, 0, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (6, vec![1, 0x7E, 1, 0x42, 0, 0x0B]),
+            (7, vec![2, 1, b'g', 3, 0, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[vec![
+                    0, 0x42, 1, 0x02, 0x40, 0x42, 2, 0x0C, 0, 0x0B, 0x24, 0, 0x41, 7, 0x0C, 0, 0x0B,
+                ]]),
+            ),
+        ]);
+        assert_node_check(
+            &poc2,
+            "if (inst.exports.f() !== 7 || inst.exports.g.value !== 1n) process.exit(2);",
+        );
+        let s2 = shrink_wasm(&poc2).unwrap();
+        assert_eq!(shrink_wasm(&s2).unwrap(), s2, "PoC 2 idempotent");
+        assert_node_check(
+            &s2,
+            "if (inst.exports.f() !== 7 || inst.exports.g.value !== 1n) process.exit(2);",
+        );
+
+        // PoC 3: single-caller callee whose `return` discards an extra operand on the stack.
+        let poc3 = module(&[
+            (1, vec![1, 0x60, 1, 0x7F, 1, 0x7F]),
+            (3, vec![2, 0, 0]),
+            (7, vec![1, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[
+                    vec![0, 0x20, 0, 0x10, 1, 0x41, 1, 0x6A, 0x0B],
+                    vec![0, 0x20, 0, 0x20, 0, 0x41, 3, 0x6C, 0x0F, 0x0B],
+                ]),
+            ),
+        ]);
+        assert_node_check(&poc3, "if (inst.exports.f(5) !== 16) process.exit(2);");
+        let s3 = shrink_wasm(&poc3).unwrap();
+        assert_eq!(shrink_wasm(&s3).unwrap(), s3, "PoC 3 idempotent");
+        assert_node_check(&s3, "if (inst.exports.f(5) !== 16) process.exit(2);");
+    }
+
+    #[test]
+    fn shrink_preserves_existing_branch_to_if_without_debug_panic() {
+        // Valid Wasm that ALREADY branches to an `if` label, plus an optimizable
+        // `i32.const 10; i32.const 0; i32.add` so `optimize_body` commits a rewrite.
+        let body = vec![
+            1, 1, 0x7F, // 1 i32 local (idx 2)
+            0x20, 0,    // local.get 0
+            0x04, 0x40, // if (void)
+            0x20, 1,    // local.get 1
+            0x0D, 0,    // br_if 0 (targets `if`!)
+            0x41, 10,   // i32.const 10
+            0x41, 0,    // i32.const 0
+            0x6A,       // i32.add
+            0x21, 2,    // local.set 2
+            0x0B,       // end
+            0x20, 2,    // local.get 2
+            0x0B,       // end
+        ];
+        let m = module(&[
+            (1, vec![1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (7, vec![1, 1, b'f', 0, 0]),
+            (10, code(&[body])),
+        ]);
+        let check = "if (inst.exports.f(0, 0) !== 0 || inst.exports.f(1, 1) !== 0 || inst.exports.f(1, 0) !== 10) process.exit(2);";
+        assert_node_check(&m, check);
+        let s = shrink_wasm(&m).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "branch-to-if idempotent");
+        assert_node_check(&s, check);
+    }
+
+    #[test]
+    fn shrink_preserves_br_if_br_table_nested_return_and_unreachable_excess_operands() {
+        // 1. `br_if` discarding an extra stack operand when taken.
+        let m_br_if = module(&[
+            (1, vec![1, 0x60, 1, 0x7F, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (6, vec![1, 0x7F, 1, 0x41, 0, 0x0B]),
+            (7, vec![2, 1, b'g', 3, 0, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[vec![
+                    0, 0x41, 1, 0x02, 0x7F, 0x41, 0xE3, 0x00, 0x41, 42, 0x20, 0, 0x0D, 0, 0x1A, 0x1A, 0x41, 7, 0x0B,
+                    0x24, 0, 0x0B,
+                ]]),
+            ),
+        ]);
+        let check_br_if = "if (inst.exports.f(1) !== 1 || inst.exports.g.value !== 42) process.exit(2); \
+                           if (inst.exports.f(0) !== 1 || inst.exports.g.value !== 7) process.exit(3);";
+        assert_node_check(&m_br_if, check_br_if);
+        let s_br_if = shrink_wasm(&m_br_if).unwrap();
+        assert_eq!(shrink_wasm(&s_br_if).unwrap(), s_br_if);
+        assert_node_check(&s_br_if, check_br_if);
+
+        // 2. `br_table` where one target discards an operand below an inner block.
+        let m_br_table = module(&[
+            (1, vec![1, 0x60, 1, 0x7F, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (6, vec![1, 0x7F, 1, 0x41, 0, 0x0B]),
+            (7, vec![2, 1, b'g', 3, 0, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[vec![
+                    0, 0x02, 0x40, 0x41, 11, 0x02, 0x40, 0x20, 0, 0x0E, 1, 0, 1, 0x0B, 0x24, 0, 0x41, 5, 0x0F, 0x0B,
+                    0x41, 6, 0x0B,
+                ]]),
+            ),
+        ]);
+        let check_br_table = "if (inst.exports.f(1) !== 6 || inst.exports.g.value !== 0) process.exit(2); \
+                              if (inst.exports.f(0) !== 5 || inst.exports.g.value !== 11) process.exit(3);";
+        assert_node_check(&m_br_table, check_br_table);
+        let s_br_table = shrink_wasm(&m_br_table).unwrap();
+        assert_eq!(shrink_wasm(&s_br_table).unwrap(), s_br_table);
+        assert_node_check(&s_br_table, check_br_table);
+
+        // 3. `return` inside a nested block discarding an operand pushed before the block.
+        let m_nested_ret = module(&[
+            (1, vec![1, 0x60, 1, 0x7F, 1, 0x7F]),
+            (3, vec![1, 0]),
+            (7, vec![1, 1, b'f', 0, 0]),
+            (
+                10,
+                code(&[vec![
+                    0, 0x42, 0xFB, 0x00, 0x02, 0x40, 0x20, 0, 0x41, 10, 0x6A, 0x0F, 0x0B, 0x1A, 0x41, 0, 0x0B,
+                ]]),
+            ),
+        ]);
+        let check_nested_ret = "if (inst.exports.f(5) !== 15) process.exit(2);";
+        assert_node_check(&m_nested_ret, check_nested_ret);
+        let s_nested_ret = shrink_wasm(&m_nested_ret).unwrap();
+        assert_eq!(shrink_wasm(&s_nested_ret).unwrap(), s_nested_ret);
+        assert_node_check(&s_nested_ret, check_nested_ret);
+
+        // 4. `unreachable` with an extra operand on the stack inside an `if`
+        // (must not be corrupted by `if` tail-merging or panic-tail factoring).
+        let m_unr_extra = module(&[
+            (1, vec![2, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 0, 0]),
+            (3, vec![2, 0, 1]),
+            (7, vec![2, 1, b'f', 0, 0, 1, b'p', 0, 1]),
+            (
+                10,
+                code(&[
+                    // f(x): if (x == 0) { i32.const 1; call p; unreachable }
+                    //       if (x == 1) { i32.const 2; call p; unreachable }
+                    //       i32.const 3; call p; unreachable
+                    vec![
+                        0,
+                        0x20, 0, 0x45, 0x04, 0x40, 0x41, 1, 0x10, 1, 0x00, 0x0B,
+                        0x20, 0, 0x41, 1, 0x46, 0x04, 0x40, 0x41, 2, 0x10, 1, 0x00, 0x0B,
+                        0x41, 3, 0x10, 1, 0x00, 0x0B,
+                    ],
+                    // p(): nop
+                    vec![0, 0x01, 0x0B],
+                ]),
+            ),
+        ]);
+        assert_node_check(&m_unr_extra, "let trapped = false; try { inst.exports.f(0); } catch { trapped = true; } if (!trapped) process.exit(2);");
+        let s_unr_extra = shrink_wasm(&m_unr_extra).unwrap();
+        assert_eq!(shrink_wasm(&s_unr_extra).unwrap(), s_unr_extra);
+        assert_node_check(&s_unr_extra, "let trapped = false; try { inst.exports.f(0); } catch { trapped = true; } if (!trapped) process.exit(2);");
     }
 }
