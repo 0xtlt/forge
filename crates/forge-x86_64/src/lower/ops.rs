@@ -299,6 +299,11 @@ impl<'a> Lower<'a> {
             BinaryOp::Bxor => AluOp::Xor,
             _ => return false,
         };
+        if op == AluOp::Add
+            && (self.deferred_scale_mul(a, update).is_some() || self.deferred_scale_mul(b, update).is_some())
+        {
+            return false;
+        }
         let last_impure = f.block_insts(Block(self.cur_block))[..self.cur_pos]
             .iter()
             .rev()
@@ -638,6 +643,11 @@ impl<'a> Lower<'a> {
                     self.c.uses[s.index()] += 1;
                     return self.indexed_amode(b, s, shift, disp);
                 }
+                if b != i && let Some(shift) = self.deferred_scale_mul(i, d) {
+                    self.c.uses[b.index()] += 1;
+                    self.c.uses[i.index()] += 1;
+                    return self.indexed_amode(b, i, shift, disp);
+                }
             }
             self.c.uses[x.index()] += 1;
             self.c.uses[y.index()] += 1;
@@ -682,7 +692,6 @@ impl<'a> Lower<'a> {
         } else if self.ty(rv) == Type::I64
             && self.c.non_scale_uses[rv.index()] == 0
             && let Some(d) = self.f.value_inst(rv)
-            && self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
             && !self.c.fused[d.index()]
             && self.c.hoist_to[d.index()] == NONE
         {
@@ -705,6 +714,24 @@ impl<'a> Lower<'a> {
             return None;
         }
         (1..=3).contains(&shift).then_some((d, index, scale, shift as u8, single))
+    }
+
+    /// True if `v = imul(idx, (3|5|9) << s)` (`s in 1..=3`) is lowered as
+    /// `lea (idx, idx, m-1)` alone (deferring `<< s` into every SIB user).
+    fn deferred_scale_mul(&self, v: Value, user: Inst) -> Option<u8> {
+        let rv = self.f.resolve(v);
+        if self.c.non_scale_uses[rv.index()] != 0 {
+            return None;
+        }
+        let d = self.f.value_inst(rv)?;
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()]
+            || self.c.fused[d.index()]
+            || self.c.hoist_to[d.index()] != NONE
+        {
+            return None;
+        }
+        let (_, _, shift) = super::odd_shift_scale_def(self.f, rv)?;
+        Some(shift)
     }
 
     fn scaled_add(&mut self, d: Inst, x: Value, y: Value, disp: i32) -> Option<AMode> {
@@ -756,6 +783,9 @@ impl<'a> Lower<'a> {
                         return Some(AMode::Index { base: self.reg(base), index: tmp, shift: shift as u8, disp });
                     }
                 }
+            }
+            if let Some(shift) = self.deferred_scale_mul(scaled, d) {
+                return Some(self.indexed_amode(base, scaled, shift, disp));
             }
         }
         None
@@ -861,7 +891,7 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let res = f.first_result(inst);
         let aty = self.ty(arg);
-        if op == UnaryOp::Trunc || op == UnaryOp::NonNull {
+        if op == UnaryOp::Trunc || op == UnaryOp::NonNull || (op == UnaryOp::Uext && self.c.alias[res.index()] != NONE) {
             return Ok(()); // register alias, see `alias`
         }
         if forge_codegen::legalize::is_v128_split(f, inst) {
@@ -1215,7 +1245,7 @@ impl<'a> Lower<'a> {
         }
         match op {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
-                if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.add_with_carry(inst, op, a, b, rd) {
+                if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.deferred_scale_mul(a, inst).is_none() && self.deferred_scale_mul(b, inst).is_none() && self.add_with_carry(inst, op, a, b, rd) {
                     return Ok(());
                 }
                 let aop = match op {
@@ -1291,7 +1321,7 @@ impl<'a> Lower<'a> {
                 }
                 // x + (p <u q): the carry of `cmp p, q` (`adc x, 0`; for
                 // `>=`, `sbb x, -1`).
-                if op == BinaryOp::Iadd && bits >= 32 {
+                if op == BinaryOp::Iadd && bits >= 32 && self.deferred_scale_mul(a, inst).is_none() && self.deferred_scale_mul(b, inst).is_none() {
                     for (x, y) in [(a, b), (b, a)] {
                         if let Some(du) = self.fusable(y, inst)
                             && let InstData::Unary { op: UnaryOp::Uext, arg: c, .. } = *f.inst(du)
@@ -1371,8 +1401,16 @@ impl<'a> Lower<'a> {
                             if (1..=3).contains(&tz) && matches!(odd, 3 | 5 | 9) {
                                 self.consume(y);
                                 let rn = self.reg(x);
-                                let tmp = self.new_int();
                                 let m_shift = (odd - 1).trailing_zeros() as u8;
+                                if bits == 64
+                                    && self.c.non_scale_uses[f.first_result(inst).index()] == 0
+                                    && !self.c.fused[inst.index()]
+                                    && self.c.hoist_to[inst.index()] == NONE
+                                {
+                                    self.emit(MInst::Lea { sz, rd, mem: AMode::Index { base: rn, index: rn, shift: m_shift, disp: 0 } });
+                                    return Ok(());
+                                }
+                                let tmp = self.new_int();
                                 self.emit(MInst::Lea { sz, rd: tmp, mem: AMode::Index { base: rn, index: rn, shift: m_shift, disp: 0 } });
                                 self.emit(MInst::ShiftImm { op: ShOp::Shl, sz, rd, rn: tmp, amt: tz as u8 });
                                 return Ok(());
@@ -1760,7 +1798,13 @@ impl<'a> Lower<'a> {
             let InstData::Overflow { op: low_op @ (OverflowOp::Uadd | OverflowOp::Usub), args } = *f.inst(low) else { continue };
             if self.c.uses[flag.index()] != 1 || self.c.fused[low.index()] { continue; }
             let high = self.fusable(base, inst).and_then(|i| match *f.inst(i) {
-                InstData::Binary { op: high_op, args } if high_op == op => Some((i, args)),
+                InstData::Binary { op: high_op, args }
+                    if high_op == op
+                        && self.deferred_scale_mul(args[0], i).is_none()
+                        && self.deferred_scale_mul(args[1], i).is_none() =>
+                {
+                    Some((i, args))
+                }
                 _ => None,
             });
             // Sinking the low operation past a use of its value would break
@@ -4929,5 +4973,155 @@ block0(s: f64, v: v128):
         }
         assert_eq!([4, 8, 12].map(|k| palignr_self_dword_rotation(sse::PALIGNR, k)), [Some(0x39), Some(0x4E), Some(0x93)]);
         assert_eq!(palignr_self_dword_rotation(sse::PSHUFB, 4), None);
+    }
+
+    #[test]
+    fn cond_flags_folds_single_use_load_into_cmp_mem_imm() {
+        let c = lower_ir(
+            "func @f(i64) -> i64 export {
+block0(p: i64):
+  v = load.i8 p+4
+  brif v, block1, block2
+block1:
+  a = iconst.i64 1
+  return a
+block2:
+  b = iconst.i64 0
+  return b
+}",
+        );
+        assert!(
+            c.insts.iter().any(|i| matches!(i, MInst::CmpMemImm { sz: Sz::B, imm: 0, .. })),
+            "expected cmpb $0, [mem] for brif on single-use i8 load: {:?}",
+            c.insts
+        );
+        assert!(
+            !c.insts.iter().any(|i| matches!(i, MInst::Load { .. })),
+            "folded load must not remain: {:?}",
+            c.insts
+        );
+    }
+
+    #[test]
+    fn multi_use_narrow_load_uext_aliases_without_copy() {
+        let c = lower_ir(
+            "func @f(i64, i64) -> i64 export {
+block0(p: i64, acc: i64):
+  b = load.i8 p
+  ext = uext.i64 b
+  s = iadd acc, ext
+  z = iconst.i64 0
+  r = select b, s, z
+  return r
+}",
+        );
+        assert!(
+            !c.insts.iter().any(|i| matches!(i, MInst::Ext { .. })),
+            "multi-use i8 load uext must not emit Ext: {:?}",
+            c.insts
+        );
+    }
+
+    #[test]
+    fn multi_use_odd_shift_mul_defers_shift_into_sib() {
+        let c = lower_ir(
+            "func @f(i64, i64) -> i32 export {
+block0(base: i64, idx: i64):
+  k12 = iconst.i64 12
+  off = imul idx, k12
+  p = iadd base, off
+  a = load.i32 p
+  b = load.i32 p+4
+  r = iadd a, b
+  return r
+}",
+        );
+        assert!(
+            !c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Shl, .. })),
+            "imul by 12 feeding same-block loads must fold <<2 into SIB without shl: {:?}",
+            c.insts
+        );
+        assert!(
+            c.insts.iter().any(|i| matches!(i, MInst::Lea { mem: AMode::Index { shift: 1, .. }, .. })),
+            "expected lea (idx, idx, 2) for *3 part: {:?}",
+            c.insts
+        );
+    }
+
+    #[test]
+    fn cross_block_scaled_index_folds_into_sib_in_both_blocks() {
+        let c = lower_ir(
+            "func @f(i64, i64, i64) -> i64 export {
+block0(base: i64, idx: i64, flag: i64):
+  k2 = iconst.i64 2
+  off = ishl idx, k2
+  p1 = iadd base, off
+  v1 = load.i32 p1
+  brif flag, block1, block2
+block1:
+  p2 = iadd base, off
+  store v1, p2+4
+  return idx
+block2:
+  return idx
+}",
+        );
+        let scaled_loads_or_stores = c
+            .insts
+            .iter()
+            .filter(|i| matches!(i, MInst::Load { mem: AMode::Index { shift: 2, .. }, .. } | MInst::Store { mem: AMode::Index { shift: 2, .. }, .. }))
+            .count();
+        assert_eq!(scaled_loads_or_stores, 2, "both blocks should fold idx<<2 into SIB *4: {:?}", c.insts);
+    }
+
+    #[test]
+    fn full_domain_i8_switch_uses_exhaustive_out_of_line_jump_table() {
+        let mut cases = Vec::new();
+        for k in 0u8..=255 {
+            let blk = if k < 25 || k == 255 { format!("block{}", (k % 5) + 1) } else { "block6".to_string() };
+            cases.push(format!("{k}: {blk}"));
+        }
+        let src = format!(
+            "func @sw(i8, i64) -> i64 export {{
+             block0(x: i8, p: i64):
+               switch x, block6 [{}]
+             block1:
+  r1 = iconst.i64 1
+  store r1, p
+  return r1
+             block2:
+  r2 = iconst.i64 2
+  store r2, p+8
+  return r2
+             block3:
+  r3 = iconst.i64 3
+  store r3, p+16
+  return r3
+             block4:
+  r4 = iconst.i64 4
+  store r4, p+24
+  return r4
+             block5:
+  r5 = iconst.i64 5
+  store r5, p+32
+  return r5
+             block6:
+  r6 = iconst.i64 6
+  store r6, p+40
+  return r6
+             }}",
+            cases.join(", ")
+        );
+        let c = lower_ir(&src);
+        assert!(
+            c.insts.iter().any(|i| matches!(i, MInst::JumpTable { len: 256, .. })),
+            "full-domain i8 switch must lower to 256-entry JumpTable: {:?}",
+            c.insts
+        );
+        assert!(
+            !c.insts.iter().any(|i| matches!(i, MInst::CondBr { cc: Cc::A, .. })),
+            "full-domain i8 switch must omit bounds-check ja: {:?}",
+            c.insts
+        );
     }
 }

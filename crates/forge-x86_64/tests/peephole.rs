@@ -2384,3 +2384,37 @@ fn scaled_mul_3_5_9_times_pow2_lowers_to_lea_without_imul() {
     }
     run("scaled-mul-359-pow2", &cases);
 }
+
+#[test]
+fn deferred_scale_mul_rmw_and_add_with_carry_preserve_shift() {
+    // `*p += idx * 12` (both operand orders) and `*p += idx * 20` must not lose
+    // the deferred shift when `store_update` checks read-modify-write folding.
+    let rmw12 = compile(
+        "func @rmw12(i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(init: i64, idx: i64):\n  p = stack_addr ss0\n  store init, p\n  c = iconst.i64 12\n  off = imul idx, c\n  x = load.i64 p\n  s = iadd x, off\n  store s, p\n  r = load.i64 p\n  return r\n}\n",
+    );
+    let rmw12_comm = compile(
+        "func @rmw12_comm(i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(init: i64, idx: i64):\n  p = stack_addr ss0\n  store init, p\n  c = iconst.i64 12\n  off = imul idx, c\n  x = load.i64 p\n  s = iadd off, x\n  store s, p\n  r = load.i64 p\n  return r\n}\n",
+    );
+    let rmw20 = compile(
+        "func @rmw20(i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(init: i64, idx: i64):\n  p = stack_addr ss0\n  store init, p\n  c = iconst.i64 20\n  off = imul idx, c\n  x = load.i64 p\n  s = iadd x, off\n  store s, p\n  r = load.i64 p\n  return r\n}\n",
+    );
+    // `add_with_carry` must not fuse an inner `iadd(hi, idx * 12)` without its deferred shift.
+    let adc12 = compile(
+        "func @adc12(i64, i64) -> i64 export {\nblock0(lo: i64, idx: i64):\n  c12 = iconst.i64 12\n  off = imul idx, c12\n  k1 = iconst.i64 1\n  _sum, ov = uadd_overflow lo, k1\n  hi = iadd lo, off\n  ov64 = uext.i64 ov\n  r = iadd hi, ov64\n  return r\n}\n",
+    );
+    run(
+        "deferred-scale-mul-rmw-adc",
+        &[
+            (&rmw12, Run::Values(vec![(100, 5, 160), (0, 7, 84), (1000, 0, 1000)])),
+            (&rmw12_comm, Run::Values(vec![(100, 5, 160), (0, 7, 84), (1000, 0, 1000)])),
+            (&rmw20, Run::Values(vec![(100, 5, 200), (3, 9, 183)])),
+            (
+                &adc12,
+                Run::Values(vec![
+                    (10, 5, 70),
+                    (u64::MAX, 5, u64::MAX.wrapping_add(60).wrapping_add(1)),
+                ]),
+            ),
+        ],
+    );
+}

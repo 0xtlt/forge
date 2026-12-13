@@ -1032,7 +1032,12 @@ fn forward_reloads_with_preds(
 /// own (an empty edge block would stop being a conditional branch
 /// straight to its target), and a store that makes an `stp` with its
 /// neighbour stays.
+#[cfg(test)]
 fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
+    sink_spill_stores_with(f, env, &[], true, out);
+}
+
+fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pairs: bool, out: &mut RaOutput) {
     let nslots = out.num_spill_slots as usize;
     if nslots == 0 || !out.edits.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
         return;
@@ -1142,12 +1147,6 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                         }
                         continue;
                     }
-                    let pairs = |o: &Edit| {
-                        o.gap == e.gap
-                            && o.class != RegClass::Vector
-                            && e.class != RegClass::Vector
-                            && matches!((o.from, o.to), (Loc::Reg(_), Loc::Stack(t)) if t + 1 == s || s + 1 == t)
-                    };
                     let succs = f.block_succs(b);
                     let reads = |t: u32| units(s, e.class).any(|x| get(&live_in[t as usize * w..], x));
                     let takes = |t: u32| {
@@ -1157,15 +1156,61 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                             || fronts.get(t as usize).is_some_and(|fr| !fr.is_empty());
                         t as usize > b && npred[t as usize] == 1 && own_code
                     };
+                    let bw = block_weight.get(b).copied().unwrap_or(1);
+                    let sinks_colder = succs.iter().all(|&t| !reads(t) || block_weight.get(t as usize).copied().unwrap_or(1) < bw);
+                    let pairs = |o: &Edit| {
+                        has_pairs
+                            && !sinks_colder
+                            && o.gap == e.gap
+                            && o.class != RegClass::Vector
+                            && e.class != RegClass::Vector
+                            && matches!((o.from, o.to), (Loc::Reg(_), Loc::Stack(t)) if t + 1 == s || s + 1 == t)
+                    };
+                    // Also allow sinking through a single-successor chain when
+                    // a downstream branch with weight <= bw can skip the store.
+                    let can_sink_single = || -> bool {
+                        if succs.len() != 1 {
+                            return false;
+                        }
+                        let mut cur = succs[0];
+                        if !takes(cur) || !reads(cur) || block_weight.get(cur as usize).copied().unwrap_or(1) > bw {
+                            return false;
+                        }
+                        for _ in 0..8 {
+                            if units(s, e.class).any(|x| get(&defs[cur as usize * w..], x)) {
+                                return false;
+                            }
+                            let cs = f.block_succs(cur as usize);
+                            if cs.len() >= 2 {
+                                return cs.iter().any(|&u| !reads(u));
+                            }
+                            if cs.len() == 1 {
+                                let nxt = cs[0];
+                                if nxt <= cur
+                                    || npred[nxt as usize] != 1
+                                    || !reads(nxt)
+                                    || block_weight.get(nxt as usize).copied().unwrap_or(1) > bw
+                                {
+                                    return false;
+                                }
+                                cur = nxt;
+                            } else {
+                                return false;
+                            }
+                        }
+                        false
+                    };
+                    let sink_ok = (succs.len() >= 2
+                        && succs.iter().any(|&t| !reads(t))
+                        && succs.iter().all(|&t| !reads(t) || takes(t)))
+                        || can_sink_single();
                     if let Loc::Reg(r) = e.from
-                        && succs.len() >= 2
                         && !written.contains(r)
                         && !(e.class == RegClass::Vector && partly.contains(r))
                         && !units(s, e.class).any(|x| get(&touched, x))
                         && !(k > 0 && pairs(&list[k - 1]))
                         && !(k + 1 < list.len() && keep[k + 1] && pairs(&list[k + 1]))
-                        && succs.iter().any(|&t| !reads(t))
-                        && succs.iter().all(|&t| !reads(t) || takes(t))
+                        && sink_ok
                     {
                         keep[k] = false;
                         for &t in succs.iter().filter(|&&t| reads(t)) {
@@ -2133,7 +2178,7 @@ impl RegAllocator {
                 forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), out);
             }
             if out.num_spill_slots > 0 {
-                sink_spill_stores(f, env, out);
+                sink_spill_stores_with(f, env, &self.block_weight, !self.callee_pairs.is_empty(), out);
             }
         }
         if out.num_spill_slots > 0 {
@@ -6998,6 +7043,42 @@ mod hotness_eviction_tests {
         assert!(ra.loop_branching[1], "loop B1 must be marked branching");
         assert_eq!(ra.spill_slot[tmp.index()], NONE, "hot inner-loop `tmp` must not spill:\n{}", ra.dump());
         assert_ne!(ra.spill_slot[dormant.index()], NONE, "live-through `dormant` should spill in B2:\n{}", ra.dump());
+    }
+
+    #[test]
+    fn sink_spill_stores_sinks_adjacent_slots_when_no_pairs_or_colder() {
+        // B0 (hot, weight 10) stores two adjacent spill slots s0, s1 and branches
+        // to B1 (hot, weight 10, neither slot read) and B2 (cold, weight 1, reads both).
+        let env = int_env(4);
+        let mut f = RaFunc::default();
+        let _v0 = f.new_vreg(RegClass::Int);
+        let _v1 = f.new_vreg(RegClass::Int);
+        f.begin_block(); // B0: insts 0..2
+        inst(&mut f, &[]);
+        inst(&mut f, &[]);
+        f.add_succ(1);
+        f.add_succ(2);
+        f.begin_block(); // B1: insts 2..3
+        inst(&mut f, &[]);
+        f.begin_block(); // B2: insts 3..5
+        inst(&mut f, &[]);
+        inst(&mut f, &[]);
+        let mut out = RaOutput {
+            edits: vec![
+                Edit { gap: 1, from: Loc::Reg(PReg(0)), to: Loc::Stack(0), class: RegClass::Int },
+                Edit { gap: 1, from: Loc::Reg(PReg(1)), to: Loc::Stack(1), class: RegClass::Int },
+                Edit { gap: 3, from: Loc::Stack(0), to: Loc::Reg(PReg(0)), class: RegClass::Int },
+                Edit { gap: 3, from: Loc::Stack(1), to: Loc::Reg(PReg(1)), class: RegClass::Int },
+            ],
+            num_spill_slots: 2,
+            ..Default::default()
+        };
+        sink_spill_stores_with(&f, &env, &[10, 10, 1], false, &mut out);
+        assert!(
+            out.edits.iter().filter(|e| matches!(e.to, Loc::Stack(_))).all(|e| e.gap >= 3),
+            "adjacent spill stores must sink into cold B2 when has_pairs=false: {:?}",
+            out.edits
+        );
     }
 }
 

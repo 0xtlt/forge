@@ -16437,3 +16437,26 @@ fn fuzz_carry_store_and_range_version_kernels() {
     assert!(carried > n / 8, "carry_store changed {carried} of {n}");
     assert!(versioned > n / 5, "range_version changed {versioned} of {n}");
 }
+
+#[test]
+fn bump_hoists_and_rebases_entry_tail_call_pointer() {
+    let src = r#"
+func @op_add(i64, i64, i64) -> i64 export {
+  sig0 = (i64, i64, i64) -> i64
+block0(pc: i64, acc: i64, k: i64):
+  imm = load.i64 notrap pc+8
+  step = iconst.i64 16
+  next_pc = iadd pc, step
+  target = load.i64 notrap next_pc
+  nacc = iadd acc, imm
+  r = call_indirect sig0, target(next_pc, nacc, k)
+  return r
+}
+"#;
+    let m = passes_at(src, &["bump"], OptLevel::O3);
+    let t = text(&m, "op_add");
+    assert!(t.contains("-8"), "load at pc+8 should be rebased to next_pc-8:
+{t}");
+    assert!(!t.contains("pc+8"), "old pc+8 load must be rewritten:
+{t}");
+}

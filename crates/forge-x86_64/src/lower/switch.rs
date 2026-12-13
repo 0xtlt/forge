@@ -401,8 +401,11 @@ impl Lower<'_> {
             })
         {
             self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
-        } else if ranges.len() >= 4 && span < 3 * n && span < 1 << 16 {
-            self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive);
+        } else if (ranges.len() >= 4 && span < 3 * n && span < 1 << 16)
+            || (self.ty(arg) == Type::I8 && self.f.opt_size == OptSize::None && first.lo == 0 && span == 255 && n >= 24)
+        {
+            let full_i8 = self.ty(arg) == Type::I8 && first.lo == 0 && span == 255;
+            self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive || full_i8);
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }

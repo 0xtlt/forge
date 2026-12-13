@@ -159,6 +159,10 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.bits() == 256 });
                     return Ok(());
                 }
+                // Bitwise select `a ^ ((a ^ b) & m)` / `(b & m) | (a & ~m)` with AVX512VL: `vpternlogq`.
+                if matches!(op, BinaryOp::Bxor | BinaryOp::Bor) && self.fuse_bitselect(inst, op, shape.bits(), args, rd) {
+                    return Ok(());
+                }
                 // a ^ b ^ c with AVX512VL: `vpternlogq $0x96`.
                 if op == BinaryOp::Bxor && self.fuse_xor3(inst, shape.bits(), args, rd) {
                     return Ok(());

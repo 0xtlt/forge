@@ -488,6 +488,7 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
                 } else {
+                    changed |= absorb_u8_switch_default(f, b, arg, table);
                     changed |= small_switch(f, b, t, arg, table);
                 }
             }
@@ -495,6 +496,207 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
         }
     }
     changed
+}
+
+/// When a dense `i8` switch (`cases.len() >= 8`, non-size opt) sends its
+/// default to a pure single-predecessor `brif` chain testing the same `i8`
+/// selector (e.g. `match byte { 0..=31 => ops, 32..=246 => small, 247..=250 => ... }`),
+/// fold those range branches into the switch so codegen emits a single
+/// 256-entry exhaustive jump table with zero range branches.
+fn absorb_u8_switch_default(f: &mut Function, b: Block, arg: Value, table: SwitchRef) -> bool {
+    if f.opt_size != OptSize::None {
+        return false;
+    }
+    let arg = f.resolve(arg);
+    if f.value_type(arg) != Type::I8 {
+        return false;
+    }
+    if f.switches[table.index()].cases.len() < 8 {
+        return false;
+    }
+    let mut preds = vec![0u32; f.blocks.len()];
+    for &blk in &f.layout {
+        let Some(t) = f.terminator(blk) else { continue };
+        f.for_each_dest(t, |bc| {
+            preds[bc.block.index()] += 1;
+        });
+    }
+    let default_bc = f.switches[table.index()].default;
+    if default_bc.block == b || !f.list(default_bc.args).is_empty() || preds[default_bc.block.index()] != 1 {
+        return false;
+    }
+    let is_pure_brif_block = |f: &Function, db: Block, uses: &[u32]| -> Option<(Value, BlockCall, BlockCall)> {
+        if db == b || !f.block_params(db).is_empty() || preds[db.index()] != 1 {
+            return None;
+        }
+        let insts = f.block_insts(db);
+        if insts.is_empty() || insts.len() > 8 {
+            return None;
+        }
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(*insts.last().unwrap()) else {
+            return None;
+        };
+        let mut local_uses: SmallVec<[(Value, u32); 8]> = SmallVec::new();
+        for &inst in &insts[..insts.len() - 1] {
+            let ok = matches!(
+                *f.inst(inst),
+                InstData::Iconst { .. }
+                    | InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc | UnaryOp::Ineg | UnaryOp::Bnot, .. }
+                    | InstData::Binary {
+                        op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr,
+                        ..
+                    }
+                    | InstData::Icmp { .. }
+                    | InstData::Select { .. }
+            );
+            if !ok {
+                return None;
+            }
+        }
+        for &inst in insts {
+            f.for_each_arg(inst, |v| {
+                let v = f.resolve(v);
+                if let Some(e) = local_uses.iter_mut().find(|e| e.0 == v) {
+                    e.1 += 1;
+                } else {
+                    local_uses.push((v, 1));
+                }
+            });
+        }
+        for &inst in &insts[..insts.len() - 1] {
+            for r in f.inst_results(inst) {
+                let total = uses.get(r.index()).copied().unwrap_or(0);
+                let in_db = local_uses.iter().find(|e| e.0 == r).map_or(0, |e| e.1);
+                if total != in_db {
+                    return None;
+                }
+                if f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|&a| f.resolve(a) == r) {
+                    return None;
+                }
+            }
+        }
+        Some((f.resolve(cond), then_dest, else_dest))
+    };
+
+    let eval_brif = |f: &Function, db: Block, cond: Value, x: u8| -> Option<bool> {
+        let insts = f.block_insts(db);
+        let mut vals: SmallVec<[(Value, (Type, u128)); 8]> = SmallVec::new();
+        let lookup = |v: Value, vals: &[(Value, (Type, u128))]| -> Option<(Type, u128)> {
+            let v = f.resolve(v);
+            if v == arg {
+                return Some((Type::I8, u128::from(x)));
+            }
+            if let Some(&(_, pair)) = vals.iter().find(|&&(k, _)| k == v) {
+                return Some(pair);
+            }
+            iconst_of(f, v)
+        };
+        for &inst in &insts[..insts.len() - 1] {
+            let res = f.first_result(inst);
+            let rty = f.value_type(res);
+            let val = match *f.inst(inst) {
+                InstData::Iconst { ty, imm } => (ty, (imm as i128 as u128) & ty.mask() as u128),
+                InstData::Unary { op, ty, arg: a } => {
+                    let (aty, av) = lookup(a, &vals)?;
+                    (ty, crate::fold::unary(op, aty, ty, av)?)
+                }
+                InstData::Binary { op, args: [a, b2] } => {
+                    let (ty, av) = lookup(a, &vals)?;
+                    let (_, bv) = lookup(b2, &vals)?;
+                    (ty, crate::fold::binary(op, ty, av, bv)?)
+                }
+                InstData::Icmp { cc, args: [a, b2] } => {
+                    let (ty, av) = lookup(a, &vals)?;
+                    let (_, bv) = lookup(b2, &vals)?;
+                    (Type::I8, u128::from(crate::fold::icmp(cc, ty, av, bv)))
+                }
+                InstData::Select { cond: sc, args: [a, b2] } => {
+                    let (_, cv) = lookup(sc, &vals)?;
+                    let (ty, av) = lookup(a, &vals)?;
+                    let (_, bv) = lookup(b2, &vals)?;
+                    (ty, if cv != 0 { av } else { bv })
+                }
+                _ => return None,
+            };
+            vals.push((res, (rty, val.1)));
+        }
+        let (_, cv) = lookup(cond, &vals)?;
+        Some(cv != 0)
+    };
+
+    let uses = f.use_counts();
+    if is_pure_brif_block(f, default_bc.block, &uses).is_none() {
+        return false;
+    }
+
+    let mut map: [BlockCall; 256] = [default_bc; 256];
+    for &(v, bc) in &f.switches[table.index()].cases {
+        if v < 256 && same_args(f, &map[v as usize], &default_bc) {
+            map[v as usize] = bc;
+        }
+    }
+
+    let mut absorbed = 0usize;
+    let mut visited: SmallVec<[Block; 8]> = SmallVec::new();
+    while absorbed < 8 {
+        let next_db = (0..256).find_map(|x| {
+            let bc = map[x];
+            if !f.list(bc.args).is_empty() || visited.contains(&bc.block) {
+                return None;
+            }
+            if absorbed == 0 && bc.block != default_bc.block {
+                return None;
+            }
+            is_pure_brif_block(f, bc.block, &uses).map(|info| (bc.block, info))
+        });
+        let Some((db, (cond, then_dest, else_dest))) = next_db else {
+            break;
+        };
+        visited.push(db);
+        let mut updates: SmallVec<[(usize, BlockCall); 64]> = SmallVec::new();
+        let mut ok = true;
+        for (x, bc) in map.iter().enumerate() {
+            if bc.block == db && f.list(bc.args).is_empty() {
+                match eval_brif(f, db, cond, x as u8) {
+                    Some(true) => updates.push((x, then_dest)),
+                    Some(false) => updates.push((x, else_dest)),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok || updates.is_empty() {
+            continue;
+        }
+        for (x, dest) in updates {
+            map[x] = dest;
+        }
+        absorbed += 1;
+    }
+    if absorbed == 0 {
+        return false;
+    }
+
+    let mut counts: SmallVec<[(BlockCall, usize); 32]> = SmallVec::new();
+    for &bc in &map {
+        if let Some(entry) = counts.iter_mut().find(|(k, _)| same_args(f, k, &bc)) {
+            entry.1 += 1;
+        } else {
+            counts.push((bc, 1));
+        }
+    }
+    let new_default = counts.iter().max_by_key(|(_, c)| *c).unwrap().0;
+    let mut new_cases: Vec<(u64, BlockCall)> = Vec::new();
+    for (x, &bc) in map.iter().enumerate() {
+        if !same_args(f, &bc, &new_default) {
+            new_cases.push((x as u64, bc));
+        }
+    }
+    f.switches[table.index()].default = new_default;
+    f.switches[table.index()].cases = new_cases;
+    true
 }
 
 /// Is `b` a forwarding block: only `jump c(args)` with `c != b`, and its
@@ -1782,6 +1984,45 @@ block9:
             for x in 0..16 {
                 check_refines(&run_outcome(&orig, id, &[Val::i64(x)], 100), &run_outcome(&m, id, &[Val::i64(x)], 100)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn absorbs_pure_i8_range_brif_chain_into_dense_switch() {
+        let src = r#"
+func @dispatch(i8) -> i64 export {
+block0(x: i8):
+  switch x, block_def [0: block1, 1: block2, 2: block1, 3: block2, 4: block1, 5: block2, 6: block1, 7: block2, 8: block1]
+block_def:
+  lo = iconst.i8 32
+  d = isub x, lo
+  hi = iconst.i8 10
+  in_r = icmp ule d, hi
+  brif in_r, block3, block4
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r2 = iconst.i64 2
+  return r2
+block3:
+  r3 = iconst.i64 3
+  return r3
+block4:
+  r4 = iconst.i64 4
+  return r4
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("dispatch").unwrap();
+        simplify(m.bodies[id.index()].as_mut().unwrap());
+        verify_module(&m).unwrap();
+        let sw = m.body(id).unwrap().switches.first().expect("switch must remain");
+        assert!(sw.cases.len() >= 20, "range 32..=42 should be absorbed into switch cases, got {}", sw.cases.len());
+        for x in 0u8..=255 {
+            check_refines(&run_outcome(&orig, id, &[Val::i8(x as i8)], 100), &run_outcome(&m, id, &[Val::i8(x as i8)], 100)).unwrap();
         }
     }
 }

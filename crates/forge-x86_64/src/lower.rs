@@ -349,6 +349,62 @@ pub(crate) fn select_min_max(f: &Function, cond: Value, a: Value, b: Value) -> O
     }
 }
 
+fn iconst_val(f: &Function, v: Value) -> Option<u64> {
+    let v = f.resolve(v);
+    let ty = f.value_type(v);
+    match f.value_inst_data(v)? {
+        InstData::Iconst { imm, .. } => Some(*imm as u64 & ty.mask()),
+        InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => iconst_val(f, *arg).map(|c| c & ty.mask()),
+        _ => None,
+    }
+}
+
+/// True if `v` is an `i64` shift/mul by `2|4|8` of a non-constant index.
+fn is_pow2_scale_def(f: &Function, v: Value) -> bool {
+    let v = f.resolve(v);
+    if f.value_type(v) != Type::I64 {
+        return false;
+    }
+    let Some(InstData::Binary { op, args: [a, b] }) = f.value_inst_data(v) else { return false };
+    let (index, shift) = match *op {
+        BinaryOp::Ishl => {
+            let Some(k) = iconst_val(f, *b) else { return false };
+            (*a, k % 64)
+        }
+        BinaryOp::Imul => {
+            let (idx, sc) = if iconst_val(f, *a).is_some() { (*b, *a) } else { (*a, *b) };
+            let Some(k) = iconst_val(f, sc) else { return false };
+            if !k.is_power_of_two() {
+                return false;
+            }
+            (idx, u64::from(k.trailing_zeros()))
+        }
+        _ => return false,
+    };
+    !is_iconst_val(f, index) && (1..=3).contains(&shift)
+}
+
+/// If `v` is an `i64` `imul(idx, (3|5|9) << s)` with `s in 1..=3` and
+/// non-constant `idx`, returns `(idx, odd, s)`.
+pub(super) fn odd_shift_scale_def(f: &Function, v: Value) -> Option<(Value, u8, u8)> {
+    let v = f.resolve(v);
+    if f.value_type(v) != Type::I64 {
+        return None;
+    }
+    let InstData::Binary { op: BinaryOp::Imul, args: [a, b] } = *f.value_inst_data(v)? else { return None };
+    let (idx, sc) = if iconst_val(f, a).is_some() { (b, a) } else { (a, b) };
+    if is_iconst_val(f, idx) {
+        return None;
+    }
+    let k = iconst_val(f, sc)?;
+    if k == 0 {
+        return None;
+    }
+    let shift = k.trailing_zeros();
+    let odd = k >> shift;
+    ((1..=3).contains(&shift) && matches!(odd, 3 | 5 | 9)).then_some((idx, odd as u8, shift as u8))
+}
+
 fn is_iconst_val(f: &Function, v: Value) -> bool {
     let v = f.resolve(v);
     match f.value_inst_data(v) {
@@ -591,9 +647,25 @@ impl<'a> Lower<'a> {
                 {
                     let (rx, ry) = (f.resolve(x), f.resolve(y));
                     if rx != ry && !is_iconst_val(f, rx) && !is_iconst_val(f, ry) {
-                        for v in [rx, ry] {
-                            if f.value_inst(v).is_some_and(|di| c.inst_block[di.index()] == b.0) {
-                                c.non_scale_uses[v.index()] += 1;
+                        let sx = is_pow2_scale_def(f, rx) || odd_shift_scale_def(f, rx).is_some();
+                        let sy = is_pow2_scale_def(f, ry) || odd_shift_scale_def(f, ry).is_some();
+                        if !(sx && sy) {
+                            for (v, other) in [(rx, ry), (ry, rx)] {
+                                let ok = is_pow2_scale_def(f, v)
+                                    || (odd_shift_scale_def(f, v).is_some()
+                                        && f.value_inst(v).is_some_and(|di| c.inst_block[di.index()] == b.0)
+                                        && !matches!(
+                                            f.value_inst_data(other),
+                                            Some(
+                                                InstData::Unary { op: UnaryOp::Uext, .. }
+                                                    | InstData::Icmp { .. }
+                                                    | InstData::Overflow { .. }
+                                                    | InstData::Select { .. }
+                                            )
+                                        ));
+                                if ok {
+                                    c.non_scale_uses[v.index()] += 1;
+                                }
                             }
                         }
                     }
@@ -633,6 +705,24 @@ impl<'a> Lower<'a> {
         }
         for (ns, &u) in c.non_scale_uses.iter_mut().zip(&c.uses) {
             *ns = u.saturating_sub(*ns);
+        }
+        // Multi-use narrow integer loads already zero-extend to 64 bits via
+        // `movzbl`/`movzwl`/`movl` and cannot fuse into a single `uext`.
+        // Alias their `uext` directly to the load's vreg to avoid a copy.
+        for &b in &f.layout {
+            for &inst in f.block_insts(b) {
+                if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(inst) {
+                    let ra = f.resolve(arg);
+                    if c.uses[ra.index()] > 1
+                        && matches!(f.value_inst_data(ra), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 32)
+                    {
+                        let r = f.first_result(inst);
+                        if c.alias[r.index()] == NONE {
+                            c.alias[r.index()] = ra.0;
+                        }
+                    }
+                }
+            }
         }
         for v in &f.values {
             if v.ty == Type::I128 {
@@ -2434,6 +2524,16 @@ impl<'a> Lower<'a> {
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     self.fuse(d);
                     return self.masked_nonzero(args, Some(d), user);
+                }
+                InstData::Load { ty, addr, offset, .. }
+                    if ty.is_int()
+                        && ty.bits() <= 64
+                        && self.c.inst_color[d.index()] == self.c.inst_color[user.index()] =>
+                {
+                    self.fuse(d);
+                    let mem = self.amode(addr, offset as i64, d);
+                    self.emit(MInst::CmpMemImm { sz: nat_sz(ty), mem, imm: 0 });
+                    return Cc::Ne;
                 }
                 _ => {}
             }

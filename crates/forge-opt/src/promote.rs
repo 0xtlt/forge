@@ -102,7 +102,7 @@ use crate::alias::{AliasInfo, Base, Loc, decompose, loc};
 use crate::util::*;
 
 /// Promotions per run (each recomputes the analyses).
-const MAX_PROMOTIONS: usize = 8;
+const MAX_PROMOTIONS: usize = 32;
 /// Memory instructions of a loop that are checked against a location.
 const MAX_MEM: usize = 256;
 /// Instructions of a header copied in front of its loop as a guard.
@@ -169,6 +169,9 @@ struct Plan {
     /// Some exit is reached without a store: the loop keeps branches that
     /// only stored, and now only compute the value.
     unstored_exit: bool,
+    /// Cold non-dominating clobber calls/invokes inside the loop where the
+    /// kept register value must be reloaded from memory (`keep_stores` only).
+    reloads: SmallVec<[Inst; 2]>,
 }
 
 /// Promotes one location, if any: whether its loop was guarded, and the
@@ -218,19 +221,38 @@ fn promote_one(f: &mut Function, cx: &PassCtx) -> Option<(bool, Vec<Block>)> {
             {
                 continue;
             }
-            // Candidates: the locations stored with an address made outside.
+            let has_cold_call = keep_stores
+                && mem.iter().any(|&i| {
+                    let ib = iblock[i.index()];
+                    ib != l.header
+                        && !on_every_turn(i)
+                        && matches!(*f.inst(i), InstData::Call { callee, .. } if {
+                            let d = cx.decls.func(callee);
+                            f.blocks[ib.index()].cold || d.cold || d.noreturn
+                        })
+                });
+            // Candidates: locations stored with an address made outside, plus
+            // (with `keep_stores` and a cold call like `RawVec::grow_one`) hot
+            // stack-slot loads whose only loop writes come from that cold call.
             let mut cands: SmallVec<[(Base, i64, Type); 4]> = SmallVec::new();
             for &i in &mem {
-                let InstData::Store { flags, value, addr, offset } = *f.inst(i) else { continue };
-                let ty = f.value_type(value);
+                let (flags, ty, addr, offset) = match *f.inst(i) {
+                    InstData::Store { flags, value, addr, offset } => (flags, f.value_type(value), addr, offset),
+                    InstData::Load { flags, ty, addr, offset } if has_cold_call && !f.blocks[iblock[i.index()].index()].cold => {
+                        (flags, ty, addr, offset)
+                    }
+                    _ => continue,
+                };
                 if flags.contains(MemFlags::VOLATILE) || ty.is_vector() || !(ty.is_int() || ty.is_float()) {
                     continue;
                 }
                 let (base, off) = decompose(f, addr, i64::from(offset));
+                let is_store = matches!(f.inst(i), InstData::Store { .. });
                 let invariant = match base {
-                    Base::Val(v) => defined_outside(f, &iblock, v, &in_loop),
-                    Base::Slot(_) | Base::Sym(_) => true,
-                    Base::Tls(_) | Base::Unknown => false,
+                    Base::Val(v) if is_store => defined_outside(f, &iblock, v, &in_loop),
+                    Base::Slot(_) => true,
+                    Base::Sym(_) if is_store => true,
+                    _ => false,
                 };
                 if invariant && i32::try_from(off).is_ok() && !cands.contains(&(base, off, ty)) {
                     cands.push((base, off, ty));
@@ -349,6 +371,7 @@ fn check(
     let mut load_flags = MemFlags(!0);
     let mut store_flags = MemFlags(!0);
     let mut any_load = false;
+    let mut any_store = false;
     // What else may write the location, with the stores kept.
     let mut clobbers: SmallVec<[Inst; 4]> = SmallVec::new();
     for &i in mem {
@@ -363,6 +386,7 @@ fn check(
                     any_load = true;
                     load_flags = MemFlags(load_flags.0 & flags.0);
                 } else {
+                    any_store = true;
                     store_flags = MemFlags(store_flags.0 & flags.0);
                 }
                 accesses.push(i);
@@ -439,7 +463,72 @@ fn check(
             break;
         }
     }
-    if !stored_before_read(f, cfg, in_loop, &blocks, &accesses, &clobbers) {
+    let mut reloads: SmallVec<[Inst; 2]> = SmallVec::new();
+    let mut unreloadable: SmallVec<[Inst; 4]> = SmallVec::new();
+    if !clobbers.is_empty() && !stored_before_read(f, cfg, in_loop, &blocks, &accesses, &clobbers) {
+        let latches: SmallVec<[Block; 2]> = cfg.preds(l.header).iter().copied().filter(|p| in_loop.contains(p.index())).collect();
+        let can_reload_loc = match base {
+            Base::Slot(s) => off >= 0 && off + size as i64 <= i64::from(f.slots[s.index()].size),
+            Base::Val(v) => {
+                let params = f.entry_block().map(|e| f.block_params(e)).unwrap_or(&[]);
+                f.deref_args.iter().chain(&f.ro_args).any(|&(k, n)| params.get(k as usize) == Some(&v) && off >= 0 && off + size as i64 <= i64::from(n))
+            }
+            _ => false,
+        };
+        let invoke_normal_of = |c: Inst, cb: Block| -> Option<Block> {
+            let insts = f.block_insts(cb);
+            if insts.len() >= 2
+                && insts[insts.len() - 2] == c
+                && let InstData::Invoke { normal, .. } = *f.inst(insts[insts.len() - 1])
+            {
+                return Some(normal.block);
+            }
+            None
+        };
+        for &c in &clobbers {
+            let cb = iblock[c.index()];
+            let is_cold_reloadable = keep_stores
+                && can_reload_loc
+                && cb != l.header
+                && !latches.iter().any(|&lat| dt.dominates(cb, lat))
+                && match *f.inst(c) {
+                    InstData::Call { callee, .. } => {
+                        let d = cx.decls.func(callee);
+                        let cold_ok = f.blocks[cb.index()].cold || d.cold || d.noreturn;
+                        let invoke_ok = match invoke_normal_of(c, cb) {
+                            Some(nb) => in_loop.contains(nb.index()),
+                            None => true,
+                        };
+                        cold_ok && invoke_ok
+                    }
+                    _ => false,
+                };
+            if is_cold_reloadable {
+                reloads.push(c);
+            } else {
+                unreloadable.push(c);
+            }
+        }
+        if !stored_before_read_with_reloads(f, cfg, in_loop, &blocks, &accesses, &reloads, &unreloadable) {
+            return None;
+        }
+        if !reloads.is_empty() {
+            let is_reload_block = |b: Block| {
+                reloads.iter().any(|&c| {
+                    let cb = iblock[c.index()];
+                    cb == b || invoke_normal_of(c, cb) == Some(b)
+                })
+            };
+            let has_hot_load = accesses.iter().any(|&i| {
+                matches!(f.inst(i), InstData::Load { .. })
+                    && !is_reload_block(iblock[i.index()])
+                    && !f.blocks[iblock[i.index()].index()].cold
+            });
+            if !has_hot_load {
+                return None;
+            }
+        }
+    } else if !any_store {
         return None;
     }
     let exiting: SmallVec<[Block; 4]> = blocks.iter().copied().filter(|&b| f.successors(b).iter().any(|s| !in_loop.contains(s.index()))).collect();
@@ -494,7 +583,7 @@ fn check(
             return None;
         }
     }
-    Some(Plan { base, off: off as i32, ty, accesses, load_init, init_notrap, load_flags, store_flags, keep_stores, guard, unstored_exit })
+    Some(Plan { base, off: off as i32, ty, accesses, load_init, init_notrap, load_flags, store_flags, keep_stores, guard, unstored_exit, reloads })
 }
 
 /// Whether the loop, once entered, reaches one of `accesses` before it can
@@ -529,6 +618,47 @@ fn accessed_every_turn(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: 
 /// the location) can reach in the loop, around its back edges too,
 /// is behind a store of the location: the value the loop carries is then
 /// never stale where it is read. `blocks` are the loop's, in RPO.
+fn stored_before_read_with_reloads(
+    f: &Function,
+    cfg: &Cfg,
+    in_loop: &BitSet,
+    blocks: &[Block],
+    accesses: &[Inst],
+    reloads: &[Inst],
+    clobbers: &[Inst],
+) -> bool {
+    if clobbers.is_empty() {
+        return true;
+    }
+    let mut out: FxHashMap<Block, bool> = blocks.iter().map(|&b| (b, false)).collect();
+    loop {
+        let mut grew = false;
+        for &b in blocks {
+            let mut dirty = cfg.preds(b).iter().any(|p| in_loop.contains(p.index()) && out[p]);
+            for &i in f.block_insts(b) {
+                if clobbers.contains(&i) {
+                    dirty = true;
+                } else if reloads.contains(&i) {
+                    dirty = false;
+                } else if accesses.contains(&i) {
+                    match f.inst(i) {
+                        InstData::Load { .. } if dirty => return false,
+                        InstData::Store { .. } => dirty = false,
+                        _ => {}
+                    }
+                }
+            }
+            if dirty && !out[&b] {
+                out.insert(b, true);
+                grew = true;
+            }
+        }
+        if !grew {
+            return true;
+        }
+    }
+}
+
 fn stored_before_read(f: &Function, cfg: &Cfg, in_loop: &BitSet, blocks: &[Block], accesses: &[Inst], clobbers: &[Inst]) -> bool {
     if clobbers.is_empty() {
         return true;
@@ -745,6 +875,50 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
     let mut out: FxHashMap<Block, Value> = FxHashMap::default();
     let mut joins: Vec<Block> = vec![h];
     let mut dead: Vec<Inst> = Vec::new();
+    let reload_flags = {
+        let mut fl = plan.load_flags.without(MemFlags::BOOL);
+        if plan.init_notrap {
+            fl = MemFlags(fl.0 | MemFlags::NOTRAP.0);
+        }
+        fl
+    };
+    let invoke_reload_calls: SmallVec<[Inst; 2]> = plan
+        .reloads
+        .iter()
+        .copied()
+        .filter(|&c| {
+            blocks.iter().any(|&blk| {
+                let insts = f.block_insts(blk);
+                insts.len() >= 2 && insts[insts.len() - 2] == c && matches!(f.inst(insts[insts.len() - 1]), InstData::Invoke { .. })
+            })
+        })
+        .collect();
+    let mut invoke_reload_targets: SmallVec<[Block; 2]> = SmallVec::new();
+    let mut split_invoke_reloads: SmallVec<[(Block, Block, Block, Value); 2]> = SmallVec::new();
+    for &blk in &blocks {
+        let insts = f.block_insts(blk);
+        if insts.len() >= 2 && invoke_reload_calls.contains(&insts[insts.len() - 2]) {
+            let term = insts[insts.len() - 1];
+            if let InstData::Invoke { normal, unwind, catch } = *f.inst(term) {
+                let nb = normal.block;
+                if nb != h && cfg.preds(nb) == [blk] {
+                    invoke_reload_targets.push(nb);
+                } else {
+                    let n_blk = f.create_block();
+                    f.blocks[n_blk.index()].cold = true;
+                    let (ri, rv) = make1(f, InstData::Load { ty, flags: reload_flags, addr, offset: plan.off }, ty);
+                    let j = f.make_inst(InstData::Jump { dest: normal }, &[]);
+                    f.append_inst(n_blk, ri);
+                    f.append_inst(n_blk, j);
+                    let new_normal = f.block_call(n_blk, &[]);
+                    *f.inst_mut(term) = InstData::Invoke { normal: new_normal, unwind, catch };
+                    let at = f.layout.iter().position(|&o| o == blk).map_or(f.layout.len(), |p| p + 1);
+                    f.layout.insert(at, n_blk);
+                    split_invoke_reloads.push((blk, nb, n_blk, rv));
+                }
+            }
+        }
+    }
     for &b in &blocks {
         let mut cur = if b == h {
             hp
@@ -760,9 +934,24 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
                 }
             }
         };
-        for k in 0..f.blocks[b.index()].insts.len() {
+        if invoke_reload_targets.contains(&b) {
+            let (ri, rv) = make1(f, InstData::Load { ty, flags: reload_flags, addr, offset: plan.off }, ty);
+            let at = usize::from(f.blocks[b.index()].insts.first().is_some_and(|&x| matches!(f.inst(x), InstData::LandingPad)));
+            f.blocks[b.index()].insts.insert(at, ri);
+            cur = rv;
+        }
+        let mut k = 0;
+        while k < f.blocks[b.index()].insts.len() {
             let i = f.blocks[b.index()].insts[k];
+            if plan.reloads.contains(&i) && !invoke_reload_calls.contains(&i) && matches!(f.inst(i), InstData::Call { .. }) {
+                let (ri, rv) = make1(f, InstData::Load { ty, flags: reload_flags, addr, offset: plan.off }, ty);
+                f.blocks[b.index()].insts.insert(k + 1, ri);
+                cur = rv;
+                k += 2;
+                continue;
+            }
             if !plan.accesses.contains(&i) {
+                k += 1;
                 continue;
             }
             match *f.inst(i) {
@@ -773,12 +962,14 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
                 InstData::Store { value, .. } => {
                     cur = f.resolve(value);
                     if plan.keep_stores {
+                        k += 1;
                         continue;
                     }
                 }
                 _ => unreachable!(),
             }
             dead.push(i);
+            k += 1;
         }
         out.insert(b, cur);
     }
@@ -788,6 +979,11 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
         preds.sort_unstable();
         preds.dedup();
         for p in preds {
+            if let Some(&(_, _, n_blk, rv)) = split_invoke_reloads.iter().find(|&&(cb, nb, _, _)| cb == p && nb == b) {
+                let nt = f.terminator(n_blk).unwrap();
+                append_edge_arg(f, nt, 0, rv);
+                continue;
+            }
             let t = f.terminator(p).unwrap();
             let v = out[&p];
             for e in 0..num_edges(f, t) {
@@ -812,7 +1008,7 @@ fn apply(f: &mut Function, cfg: &Cfg, dt: &DomTree, l: &Loop, in_loop: &BitSet, 
             }
         }
     }
-    let mut new_blocks = false;
+    let mut new_blocks = !split_invoke_reloads.is_empty();
     for (b, t, e, x) in exits {
         let si = f.make_inst(InstData::Store { flags: plan.store_flags, value: out[&b], addr, offset: plan.off }, &[]);
         if incoming[&x] == 1 {
@@ -1560,5 +1756,56 @@ block6:
         let t = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
         assert_eq!(stores_kept(&t), (2, 1), "expected 1 preheader load of v0+16, 1 loop load of v0, and 1 kept store:\n{t}");
         assert!(!t.lines().any(|l| l.contains("load.i64") && l.contains("v0+16") && !l.contains("notrap")), "loop load of v0+16 must be eliminated:\n{t}");
+    }
+
+    #[test]
+    fn promotes_hot_readonly_slot_load_with_cold_call_reload() {
+        let src = r#"
+decl @grow(i64) import cold
+func @f(i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(n: i64):
+  v = stack_addr ss0
+  z = iconst.i64 0
+  store z, v+0
+  store z, v+8
+  store z, v+16
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  done = icmp uge i, n
+  brif done, block5, block2
+block2:
+  cap = load.i64 notrap v+0
+  eq = icmp eq i, cap
+  brif eq, block3, block4
+block3: cold
+  call @grow(v)
+  jump block4
+block4:
+  ptr = load.i64 notrap v+8
+  acc2 = iadd acc, ptr
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  jump block1(i2, acc2)
+block5:
+  return acc
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let t = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        // Both cap (v+0) and ptr (v+8) should reload in the cold grow block, not in hot block2/block4.
+        let hot_loads = t.lines().filter(|l| l.contains("load.i64")).count();
+        assert!(hot_loads <= 4, "expected only preheader + cold-reload loads:
+{t}");
+        let f = m.body(id).unwrap();
+        let b2_loads = f.block_insts(f.layout[2]).iter().filter(|&&i| matches!(f.inst(i), InstData::Load { .. })).count();
+        assert_eq!(b2_loads, 0, "hot block2 load of cap must be promoted:
+{t}");
     }
 }
