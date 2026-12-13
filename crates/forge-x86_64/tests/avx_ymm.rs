@@ -938,10 +938,14 @@ block0(ptr: i64, needle: i8):
 "#;
     let f = compile("x86_64-unknown-linux-gnu", ir).expect("compile");
     if let Some(asm) = disasm_x86_64("vicmp_mem_fold", &f.code) {
-        assert!(asm.contains("vpbroadcastb\txmm"), "expected 128-bit vpbroadcastb:\n{asm}");
-        assert!(asm.contains("vpcmpeqb\txmm") && asm.contains("xmmword ptr"), "expected folded 128-bit vpcmpeqb [mem]:\n{asm}");
-        assert!(asm.contains("vpcmpeqb\tymm") && asm.contains("ymmword ptr"), "expected folded 256-bit vpcmpeqb [mem]:\n{asm}");
-        assert!(!asm.contains("vmovdqu"), "expected no separate vector loads:\n{asm}");
-        assert!(!asm.contains("vpshufb"), "expected no pshufb splat under AVX2:\n{asm}");
+        let norm = asm.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(norm.contains("vpbroadcastb xmm"), "expected 128-bit vpbroadcastb:\n{asm}");
+        assert!(norm.contains("vpcmpeqb xmm") && norm.contains("xmmword ptr"), "expected folded 128-bit vpcmpeqb [mem]:\n{asm}");
+        assert!(norm.contains("vpcmpeqb ymm") && norm.contains("ymmword ptr"), "expected folded 256-bit vpcmpeqb [mem]:\n{asm}");
+        assert!(
+            !norm.contains("vmovdqu") && !norm.contains("vmovups") && !norm.contains("vmovupd"),
+            "expected no separate vector loads:\n{asm}",
+        );
+        assert!(!norm.contains("vpshufb"), "expected no pshufb splat under AVX2:\n{asm}");
     }
 }
