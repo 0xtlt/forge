@@ -33,11 +33,11 @@ env:
   # tests/run_forge_lto_cli.sh.
   CI_FORGE_VERSION: v0.2.0
   # What each job's store is trimmed to before it is saved, least recently
-  # used units first. With v0.2.0 the store is already zstd-compressed on
-  # disk, so 400M holds roughly 1.5 GB of uncompressed artifacts per split
-  # job while keeping all 15 stores (5 per Unix target) well under the 10 GB
-  # repository cache limit.
-  CI_FORGE_STORE_SIZE: 400M
+  # used units first. In v0.2.0 gc only compresses blobs older than 24 hours,
+  # so active job units stay raw on disk; 1G preserves each split job's warm
+  # working set while actions/cache compresses the uploaded archive well under
+  # the 10 GB repository cache budget.
+  CI_FORGE_STORE_SIZE: 1G
 
 jobs:
   # Fast docs-only detector for pull requests. Never skips on push to main or
@@ -80,7 +80,7 @@ jobs:
             exit 0
           fi
 
-          if ! files=$(gh api --paginate "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename'); then
+          if ! files=$(gh api --paginate "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
             echo "::warning::Failed to query PR files; defaulting to full CI."
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -484,7 +484,7 @@ jobs:
   # test (aarch64-unknown-linux-gnu).
   test:
     name: test (${{ matrix.target }})
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() }}
     needs: [changes, test-crates, test-tool, test-e2e]
     runs-on: ubuntu-latest
     strategy:
@@ -812,7 +812,7 @@ jobs:
 
   windows:
     name: test (x86_64-pc-windows-msvc)
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() }}
     needs: [changes, windows-crates, windows-e2e, windows-tool]
     runs-on: ubuntu-latest
     steps:
