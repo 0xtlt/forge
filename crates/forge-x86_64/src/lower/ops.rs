@@ -299,6 +299,11 @@ impl<'a> Lower<'a> {
             BinaryOp::Bxor => AluOp::Xor,
             _ => return false,
         };
+        if op == AluOp::Add
+            && (self.deferred_scale_mul(a, update).is_some() || self.deferred_scale_mul(b, update).is_some())
+        {
+            return false;
+        }
         let last_impure = f.block_insts(Block(self.cur_block))[..self.cur_pos]
             .iter()
             .rev()
@@ -1793,7 +1798,13 @@ impl<'a> Lower<'a> {
             let InstData::Overflow { op: low_op @ (OverflowOp::Uadd | OverflowOp::Usub), args } = *f.inst(low) else { continue };
             if self.c.uses[flag.index()] != 1 || self.c.fused[low.index()] { continue; }
             let high = self.fusable(base, inst).and_then(|i| match *f.inst(i) {
-                InstData::Binary { op: high_op, args } if high_op == op => Some((i, args)),
+                InstData::Binary { op: high_op, args }
+                    if high_op == op
+                        && self.deferred_scale_mul(args[0], i).is_none()
+                        && self.deferred_scale_mul(args[1], i).is_none() =>
+                {
+                    Some((i, args))
+                }
                 _ => None,
             });
             // Sinking the low operation past a use of its value would break
