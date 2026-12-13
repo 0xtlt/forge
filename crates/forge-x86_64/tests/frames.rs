@@ -747,6 +747,48 @@ fn frame_disps(code: &[u8]) -> (usize, usize) {
 }
 
 #[test]
+fn optional_elf_frame_base_uses_both_halves_of_disp8() {
+    // The last two arguments arrive on the stack. A 96-byte bias lets
+    // both (at rbp+112 and rbp+120) and the locals use short offsets.
+    let ir = leaf_loop(12, None);
+    let cf = compile_fp(&ir, FramePointers::MayOmit);
+    assert!(cf.code.starts_with(&[0x55, 0x48, 0x8d, 0x6c, 0x24, 0xa0]), "{:02x?}", cf.code);
+    let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
+    let ops = cfi_ops(cfi);
+    assert!(ops.contains(&(0x0c, vec![6, 112])), "CFA = rbp + 112: {ops:?}");
+    assert!(ops.contains(&(0x0c, vec![7, 8])), "CFA = rsp + 8 after pop rbp: {ops:?}");
+    assert_eq!(frame_disps(&cf.code).1, 0);
+    let fixed = compile_fp(&ir, FramePointers::Always);
+    assert!(fixed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]));
+    assert!(cf.code.len() < fixed.code.len());
+}
+
+#[test]
+fn large_slot_fields_can_use_a_biased_base_across_a_call() {
+    let ir = r#"
+decl @use(i64) import
+func @fields(i64) -> i64 export {
+  ss0 = slot 4096 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p+3888
+  store x, p+3952
+  call @use(p)
+  a = load.i64 p+3888
+  b = load.i64 p+3952
+  sum = iadd a, b
+  return sum
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    let fixed = compile_fp(ir, FramePointers::NonLeaf);
+    assert!(cf.code.len() < fixed.code.len(), "{:02x?} vs {:02x?}", cf.code, fixed.code);
+    let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
+    assert!(cfi_ops(cfi).contains(&(0x0c, vec![6, 136])));
+    assert!(fixed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]));
+}
+
+#[test]
 fn elf_leaf_spills_take_short_displacements() {
     // A leaf's spills go within 128 bytes above rsp, the 256-byte slot
     // (used once) above them. A leaf with more spills than that window

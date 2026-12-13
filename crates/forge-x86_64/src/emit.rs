@@ -13,6 +13,9 @@
 //!   outgoing stack args        <- rsp
 //! ```
 //!
+//! On ELF when the frame record is optional, rbp can point `fp_bias`
+//! bytes below the saved rbp. Add that bias to the rbp offsets above.
+//!
 //! Leaf functions that need no stack and no callee-saved registers get no
 //! frame at all. On ELF, a function that calls nothing (tail calls aside)
 //! gets no frame record either: it pushes the callee-saved registers it
@@ -280,11 +283,13 @@ struct Frame {
     needs_vzeroupper: bool,
     xscratch: u8,
     needs_frame: bool,
-    /// The prologue builds the rbp frame record (`push rbp; mov rbp, rsp`).
+    /// The prologue saves rbp and uses it as a fixed frame base.
     /// Without it (`needs_frame` and not `fp`: an ELF leaf function), the
     /// prologue only pushes the callee-saved registers and moves rsp, which
     /// the DWARF CFI describes, and everything is addressed from rsp.
     fp: bool,
+    /// Distance from rbp up to the saved rbp. Zero for a frame record.
+    fp_bias: i32,
     /// Callee-saved registers in push order.
     saved: Vec<PReg>,
     /// Nonvolatile XMM registers and their offsets above the final rsp.
@@ -310,8 +315,8 @@ struct Frame {
 enum CfiRow {
     /// The CFA is rsp + this.
     CfaOffset(u32),
-    /// The CFA is rbp + the offset it had (`mov rbp, rsp`).
-    CfaRbp,
+    /// The CFA is rbp + this (`mov` or `lea` after `push rbp`).
+    CfaRbp(u32),
     /// The CFA is rsp + this again (`pop rbp`).
     CfaRsp(u32),
     /// The register (DWARF number) is saved at CFA - this.
@@ -2806,6 +2811,8 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let est = align_up_u64(items.iter().fold(outgoing as u64, |o, it| align_up_u64(o, it.2 as u64) + it.1 as u64), 8) + canary_bytes as u64;
     // Whether a leaf goes without its record (see `fp` below).
     let mut rsp_only = leaf && align_up_u64(est, 16) < leaf_max;
+    let mut fp_bias = 0;
+    let mut bias_candidate = (0, 0);
     if !env_flag_frame_order() {
         let mut order: Vec<usize> = (0..items.len()).filter(|&i| items[i].0 > 0).collect();
         // Accesses per byte of window taken (8-byte units).
@@ -2827,23 +2834,39 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
                 }
             }
         };
-        fill(if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 }, &mut place);
+        let top = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
+        fill(top, &mut place);
+        // Bytes beyond [rbp + disp8]: one for an rsp SIB, three for
+        // disp32 from rbp, four for disp32 from rsp.
+        let cost = |place: &[u8], far: u64| -> u64 {
+            order.iter().map(|&i| u64::from(items[i].0) * match place[i] { 2 => 0, 0 => 1, _ => far }).sum()
+        };
         if rsp_only {
             // Without a frame record there is no window below rbp: what it
             // holds takes a 4-byte displacement from rsp. The leaf keeps
             // its record when that costs more bytes than the record itself
             // (`push rbp; mov rbp, rsp`, and a `pop rbp` in each epilogue).
-            // Bytes an access takes beyond a `[rbp + disp8]` one: 1 for
-            // `[rsp + disp8]`, 3 for `[rbp + disp32]`, 4 for `[rsp + disp32]`.
             let mut leaf_place = vec![1u8; items.len()];
             fill(0, &mut leaf_place);
-            let cost = |place: &[u8], far: u64| -> u64 {
-                order.iter().map(|&i| u64::from(items[i].0) * match place[i] { 2 => 0, 0 => 1, _ => far }).sum()
-            };
             let exits = lc.insts.iter().filter(|mi| matches!(mi, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. })).count();
             rsp_only = cost(&leaf_place, 4) <= cost(&place, 3) + 4 + exits.max(1) as u64;
             if rsp_only {
                 place = leaf_place;
+            }
+        }
+        // Only frames already using rbp. EVEX compressed displacements
+        // have a different cost model and benefit from aligned offsets.
+        if leaf && !rsp_only && est > top as u64 && est < X86_FRAME_MAX && !lc.zmm {
+            let (bias, overhead) = frame_bias(&lc.insts, saved.is_empty());
+            if bias > 0 {
+                let mut wider = vec![1u8; items.len()];
+                fill(top + i64::from(bias), &mut wider);
+                if cost(&wider, 3) + overhead < cost(&place, 3) {
+                    place = wider;
+                    fp_bias = bias;
+                } else {
+                    bias_candidate = (bias, overhead);
+                }
             }
         }
     }
@@ -2980,6 +3003,32 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             || lc.has_v512_call_ret
             || edit_uses_ymm
             || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm || zmm)));
+    let depth = locals + 8 * saved.len() as u64;
+    if depth > X86_FRAME_MAX {
+        fp_bias = 0;
+    } else if bias_candidate.0 != 0 && depth > 128 {
+        // A large slot may fit in neither window as a whole, but many
+        // of its individual fields can still use short displacements.
+        let (bias, overhead) = bias_candidate;
+        let saving = |off: i64| {
+            if off <= 0 || !(129..=128 + i64::from(bias)).contains(&(depth as i64 - off)) {
+                0
+            } else if off < 128 {
+                1
+            } else {
+                3
+            }
+        };
+        let mut gain: u64 = spill_off.iter().zip(&ucount).map(|(&off, &n)| saving(off as i64) * u64::from(n)).sum();
+        for mi in &lc.insts {
+            if let Some((slot, off)) = slot_access_of(mi) {
+                gain += saving(ec.slot_off[slot as usize] as i64 + i64::from(off));
+            }
+        }
+        if gain > overhead {
+            fp_bias = bias;
+        }
+    }
     Ok(Frame {
         win64: lc.win64,
         win64_abi: win64,
@@ -2993,6 +3042,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         xscratch,
         needs_frame,
         fp,
+        fp_bias,
         saved,
         saved_xmm,
         locals,
@@ -3002,6 +3052,29 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         parent_slots,
         unwind_help,
     })
+}
+
+/// When ELF permits omitting the frame record, point rbp into the locals
+/// so both signs of disp8 reach slots. Keep the setup/teardown LEAs and
+/// incoming stack arguments within disp8 too.
+fn frame_bias(insts: &[MInst], no_saves: bool) -> (i32, u64) {
+    let mut bias = 120;
+    // Two more bytes for LEA instead of MOV, up to two for the CFA offset.
+    let mut cost = 4;
+    for mi in insts {
+        match mi {
+            MInst::Load { mem: AMode::InArg { off }, .. } | MInst::Lea { mem: AMode::InArg { off }, .. } => {
+                if !(0..=104).contains(off) {
+                    return (0, 0);
+                }
+                bias = bias.min(104 - off);
+            }
+            MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
+                if no_saves => cost += 1,
+            _ => {}
+        }
+    }
+    (bias, cost)
 }
 
 /// True when a non-COFF frame cannot be encoded in Apple's x86-64 RBP compact
@@ -3079,10 +3152,13 @@ fn encode_cfi_rows(rows: &[(u32, CfiRow)], code_len: u32) -> Vec<u8> {
                 out.push(0x0e); // DW_CFA_def_cfa_offset
                 cfi_uleb(&mut out, u64::from(n));
             }
-            CfiRow::CfaRbp => {
+            CfiRow::CfaRbp(n) => {
                 cfi_advance(&mut out, &mut last_pc, at);
-                out.push(0x0d); // DW_CFA_def_cfa_register
+                out.push(if n == 16 { 0x0d } else { 0x0c }); // def_cfa_register or def_cfa
                 cfi_uleb(&mut out, 6); // rbp
+                if n != 16 {
+                    cfi_uleb(&mut out, u64::from(n));
+                }
             }
             CfiRow::CfaRsp(n) => {
                 cfi_advance(&mut out, &mut last_pc, at);
@@ -4660,7 +4736,7 @@ impl Emitter<'_> {
     fn sp_mem(&self, off: i64) -> Mem {
         let f = self.frame;
         if f.fp && f.realign == 0 && !f.funclet {
-            let d = off - (f.locals as i64 + 8 * f.saved.len() as i64);
+            let d = off - (f.locals as i64 + 8 * f.saved.len() as i64) + i64::from(f.fp_bias);
             if (-128..=127).contains(&d) || (off > 127 && i32::try_from(d).is_ok()) {
                 return Mem::base(RBPH, d as i32);
             }
@@ -4692,7 +4768,7 @@ impl Emitter<'_> {
             AMode::InArg { off } => {
                 let f = self.frame;
                 if f.fp {
-                    Mem::base(RBPH, 16 + off)
+                    Mem::base(RBPH, 16 + f.fp_bias + off)
                 } else {
                     // Above the locals, the pushes and the return address
                     // (no locals nor pushes without a frame).
@@ -4725,9 +4801,9 @@ impl Emitter<'_> {
             self.cfi_rows.push((at, CfiRow::CfaOffset(16)));
             self.cfi_rows.push((at, CfiRow::Saved(6, 16))); // rbp = DWARF 6
         }
-        self.mov_rr(Sz::Q, RBPH, RSPH);
+        self.lea(Sz::Q, RBPH, Mem::base(RSPH, -fr.fp_bias));
         if record_cfi {
-            self.cfi_rows.push((self.pos(), CfiRow::CfaRbp));
+            self.cfi_rows.push((self.pos(), CfiRow::CfaRbp(16 + fr.fp_bias as u32)));
         }
         for (j, &p) in fr.saved.iter().enumerate() {
             self.push(hw(p));
@@ -4969,11 +5045,7 @@ impl Emitter<'_> {
             // The x64 unwinder recognizes add rsp, imm; pop...; ret.
             if fr.locals > 0 { self.grp1_ri(0, Sz::Q, RSPH, fr.locals as i32); }
         } else if fr.locals > 0 || fr.realign > 0 {
-            if fr.saved.is_empty() {
-                self.mov_rr(Sz::Q, RSPH, RBPH);
-            } else {
-                self.lea(Sz::Q, RSPH, Mem::base(RBPH, -8 * fr.saved.len() as i32));
-            }
+            self.lea(Sz::Q, RSPH, Mem::base(RBPH, fr.fp_bias - 8 * fr.saved.len() as i32));
         }
         for &p in fr.saved.iter().rev() {
             self.pop(hw(p));
@@ -7702,6 +7774,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         xscratch: 15,
         needs_frame: false,
         fp: false,
+        fp_bias: 0,
         saved: Vec::new(),
         saved_xmm: Vec::new(),
         locals: 0,
