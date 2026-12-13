@@ -59,6 +59,7 @@ pub mod peel;
 pub mod polyiv;
 pub mod pgo;
 pub mod pgo_split;
+mod prefix_lut;
 pub mod rewalk;
 pub mod promote;
 pub mod reassoc;
@@ -1506,6 +1507,14 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         let t0 = timing.then(Instant::now);
         merge_funcs::run_sized(module, policy.size_level());
         record("merge_funcs", t0);
+        if options().switch_lut && level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
+            let t0 = timing.then(Instant::now);
+            prefix_lut::run(module);
+            record("prefix_lut", t0);
+            if options().verify_each {
+                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("prefix_lut: {e}"));
+            }
+        }
         let t0 = timing.then(Instant::now);
         cold_args::run(module);
         record("cold_args", t0);

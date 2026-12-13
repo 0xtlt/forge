@@ -1369,6 +1369,31 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+                // A conditional stride can be selected in parallel with a min/max
+                // using the same flags. The LEA does not have to wait for SETcc.
+                if op == BinaryOp::Iadd && bits == 64 {
+                    for (base, scaled) in [(a, b), (b, a)] {
+                        if let Some((di, index, scale, shift, true)) = self.scaled_index(scaled, inst)
+                            && let Some(ext) = self.fusable(index, di)
+                            && let InstData::Unary { op: UnaryOp::Uext, arg: cond, .. } = *f.inst(ext)
+                            && let Some(cmp) = f.value_inst(f.resolve(cond))
+                            && let InstData::Icmp { args, .. } = *f.inst(cmp)
+                            && self.ty(args[0]).bits() <= 64
+                            && self.c.inst_block[cmp.index()] == self.cur_block
+                            && self.deferred_scale_mul(base, inst).is_none()
+                        {
+                            self.fuse(di);
+                            self.fuse(ext);
+                            self.consume(scale);
+                            let rm = self.reg(base);
+                            let rn = self.new_int();
+                            self.emit(MInst::Lea { sz, rd: rn, mem: AMode::Base { base: rm, disp: 1 << shift } });
+                            let cc = self.lower_cond(cond, inst);
+                            self.emit(MInst::Cmov { sz, cc, rd, rn, rm });
+                            return Ok(());
+                        }
+                    }
+                }
                 if op == BinaryOp::Iadd && bits >= 32 && let Some(mem) = self.scaled_add(inst, a, b, 0) {
                     self.emit(MInst::Lea { sz, rd, mem });
                     return Ok(());
@@ -4540,6 +4565,38 @@ block1(v6: i64, v7: i64):
         let mut c = super::super::LowerCtx::default();
         Lower { f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
         c
+    }
+
+    #[test]
+    fn conditional_stride_selects_a_precomputed_address() {
+        for (op, scale) in [("ishl", 2), ("imul", 4)] {
+            let c = lower_ir(&format!("func @step(i64, i32, i32) -> i64 export {{
+block0(p: i64, a: i32, b: i32):
+  less = icmp ult a, b
+  index = uext.i64 less
+  k = iconst.i64 {scale}
+  offset = {op} index, k
+  result = iadd p, offset
+  return result
+}}"));
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::Lea { mem: AMode::Base { disp: 4, .. }, .. })), "{:?}", c.insts);
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::Cmov { cc: Cc::B, .. })), "{:?}", c.insts);
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Setcc { .. })), "{:?}", c.insts);
+        }
+    }
+
+    #[test]
+    fn an_arbitrary_byte_index_is_not_a_predicate() {
+        let c = lower_ir("func @step(i64, i8) -> i64 export {
+block0(p: i64, byte: i8):
+  index = uext.i64 byte
+  k = iconst.i64 3
+  offset = ishl index, k
+  result = iadd offset, p
+  return result
+}");
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::Cmov { .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Lea { mem: AMode::Index { shift: 3, .. }, .. })), "{:?}", c.insts);
     }
 
     #[test]

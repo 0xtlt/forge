@@ -2481,3 +2481,43 @@ block0(a: i64, b: i64):
         ],
     );
 }
+
+#[test]
+fn conditional_stride_preserves_shared_predicates_and_wrapping_addresses() {
+    // The min and the stride both consume the comparison.
+    let shared = compile(
+        "func @step(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  less = icmp ult a, b
+  base = select less, a, b
+  index = uext.i64 less
+  k = iconst.i64 3
+  offset = ishl index, k
+  result = iadd offset, base
+  return result
+}",
+    );
+    // The base itself needs a scaled LEA and must retain the full product.
+    let scaled = compile(
+        "func @scaled(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  stride = iconst.i64 12
+  base = imul a, stride
+  ge = icmp sge a, b
+  index = uext.i64 ge
+  k = iconst.i64 2
+  offset = imul k, index
+  result = iadd base, offset
+  return result
+}",
+    );
+    let mut shared_cases = Vec::new();
+    let mut scaled_cases = Vec::new();
+    for a in [0u64, 1, 23, 1 << 63, u64::MAX - 1, u64::MAX] {
+        for b in [0, 1, 23, 1 << 63, u64::MAX] {
+            shared_cases.push((a, b, a.min(b).wrapping_add(if a < b { 8 } else { 0 })));
+            scaled_cases.push((a, b, a.wrapping_mul(12).wrapping_add(if (a as i64) >= (b as i64) { 2 } else { 0 })));
+        }
+    }
+    run("conditional-stride", &[(&shared, Run::Values(shared_cases)), (&scaled, Run::Values(scaled_cases))]);
+}
