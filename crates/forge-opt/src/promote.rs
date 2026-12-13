@@ -17,11 +17,12 @@
 //! A location `(base, offset, type)` with an address made outside the loop
 //! is promoted when:
 //! * the loop has one preheader (ending in a jump to the header), no atomic
-//!   or fence, and any unwinding call or `invoke` (with an outside-loop unwind
-//!   pad) keeps stores in place so unwind paths observe up-to-date memory;
+//!   or fence, and unwind pads are outside the loop;
 //! * every access of the loop that may touch the location's bytes is a
 //!   plain (not volatile) load or store of exactly that location and type,
-//!   and no call of the loop may read or write it ([`AliasInfo`]);
+//!   except that a rare side call that may access it or unwind can get a
+//!   writeback before the call and, if it may write, a reload on normal
+//!   return ([`AliasInfo`]);
 //! * a store of the location runs on every path from the header to each
 //!   exit (so the store added on the exit edge writes only where the loop
 //!   would have written: never to memory the loop only reads, nor when the
@@ -42,9 +43,9 @@
 //!   value entering the loop is never read and is a zero.
 //!
 //! The value is threaded through block params of the loop's blocks, loads
-//! become the value, stores update it, and each edge leaving the loop
-//! stores it (in a block of its own unless the exit has no other
-//! predecessor).
+//! become the value, stores update it, and each normal exit stores it (in
+//! a block of its own unless the exit has no other predecessor). Unwind
+//! edges leave memory as the invoking call left it.
 //!
 //! When the stores cannot move to the exits (a path leaves before any
 //! store), the loads alone may still go: the stores stay where they are,
@@ -435,10 +436,8 @@ fn preheader(f: &Function, cfg: &Cfg, l: &Loop, in_loop: &BitSet) -> Option<Bloc
 /// calls may unwind, or `None` if something in it rules out promotion
 /// altogether: an `invoke` whose unwind pad is inside the loop, an atomic or
 /// a fence (other threads may read or write the location in between), or
-/// another memory access. An `invoke` whose unwind edge leaves the loop sets
-/// `unwinds = true`, which skips store-moving promotion (`keep_stores = false`)
-/// while still allowing load-only promotion (`keep_stores = true`) because
-/// memory remains up to date at every point.
+/// another memory access. When stores move to the exits, each unwinding
+/// call needs a writeback before it so its cleanup sees current memory.
 fn memory_insts(f: &Function, cx: &PassCtx, l: &Loop, in_loop: &BitSet) -> Option<(Vec<Inst>, bool)> {
     let mut mem = Vec::new();
     let mut unwinds = false;
@@ -817,11 +816,7 @@ fn check(
     }
     let has_non_writeback_exit = |b: Block| -> bool {
         let Some(t) = f.terminator(b) else { return false };
-        let insts = f.block_insts(b);
-        let skip_unwind = !keep_stores
-            && insts.len() >= 2
-            && matches!(f.inst(t), InstData::Invoke { .. })
-            && writebacks.contains(&insts[insts.len() - 2]);
+        let skip_unwind = f.invoking_call(b).is_some_and(|c| writebacks.contains(&c));
         for e in 0..num_edges(f, t) {
             if skip_unwind && e == 1 {
                 continue;
@@ -863,7 +858,7 @@ fn check(
     let mut init_notrap = false;
     let mut guard = false;
     if load_init {
-        debug_assert!(any_load || unstored_exit);
+        debug_assert!(any_load || unstored_exit || !writebacks.is_empty());
         let in_bounds = |n: i64| off >= 0 && off + size as i64 <= n;
         init_notrap = match base {
             Base::Slot(s) => in_bounds(i64::from(f.slots[s.index()].size)),
@@ -1178,6 +1173,26 @@ fn apply(f: &mut Function, cfg: &Cfg, blocks: &[Block], l: &Loop, in_loop: &BitS
         }
         fl
     };
+    // Record exits on the same CFG that was used to compute `in_loop`.
+    // Splitting an invoke's normal edge below creates an in-loop block
+    // absent from that set. An exit store there would overwrite the
+    // callee's changes with the pre-call value just before the reload.
+    let mut incoming: FxHashMap<Block, usize> = FxHashMap::default();
+    let mut exits: Vec<(Block, Inst, usize, Block)> = Vec::new();
+    for &b in f.layout.iter().filter(|_| !plan.keep_stores) {
+        let Some(t) = f.terminator(b) else { continue };
+        let skip_unwind = f.invoking_call(b).is_some_and(|c| plan.writebacks.contains(&c));
+        for e in 0..num_edges(f, t) {
+            let x = edge(f, t, e).block;
+            *incoming.entry(x).or_default() += 1;
+            if skip_unwind && e == 1 {
+                continue;
+            }
+            if in_loop.contains(b.index()) && !in_loop.contains(x.index()) {
+                exits.push((b, t, e, x));
+            }
+        }
+    }
     let invoke_reload_calls: SmallVec<[Inst; 2]> = plan
         .reloads
         .iter()
@@ -1294,33 +1309,13 @@ fn apply(f: &mut Function, cfg: &Cfg, blocks: &[Block], l: &Loop, in_loop: &BitS
             }
         }
     }
-    // A store on every edge out of the loop (unless the stores stayed): at
-    // the start of an exit only this edge enters, else in a block of its own
-    // on the edge.
-    let mut incoming: FxHashMap<Block, usize> = FxHashMap::default();
     for &c in plan.writebacks.iter().chain(&plan.reloads) {
         if let Some(b) = f.layout.iter().copied().find(|&b| f.block_insts(b).contains(&c)) {
             f.blocks[b.index()].cold = true;
         }
     }
-    let mut exits: Vec<(Block, Inst, usize, Block)> = Vec::new();
-    for &b in f.layout.iter().filter(|_| !plan.keep_stores) {
-        let Some(t) = f.terminator(b) else { continue };
-        let insts = f.block_insts(b);
-        let skip_unwind = insts.len() >= 2
-            && matches!(f.inst(t), InstData::Invoke { .. })
-            && plan.writebacks.contains(&insts[insts.len() - 2]);
-        for e in 0..num_edges(f, t) {
-            let x = edge(f, t, e).block;
-            *incoming.entry(x).or_default() += 1;
-            if skip_unwind && e == 1 {
-                continue;
-            }
-            if in_loop.contains(b.index()) && !in_loop.contains(x.index()) {
-                exits.push((b, t, e, x));
-            }
-        }
-    }
+    // Commit the final value at a dedicated exit or split the edge into
+    // a shared one. An unwinding call already got its writeback.
     let mut new_blocks = !split_invoke_reloads.is_empty();
     for (b, t, e, x) in exits {
         let si = f.make_inst(InstData::Store { flags: plan.store_flags, value: out[&b], addr, offset: plan.off }, &[]);
@@ -2019,6 +2014,177 @@ block5:
             let (t, changed) = promote(&format!("{}{MAIN}", body(n)), &[0, 3]);
             assert_eq!(changed, kept, "{n} fields\n{t}");
         }
+    }
+
+    // The cold path passes the slot to a non-capturing mutator. Both arms
+    // enter the same latch, so only the invoke's normal edge may reload.
+    const COLLECT: &str = r#"
+unwind
+func @slow(i64) local cold {
+block0(p: i64):
+  old = load.i64 p
+  one = iconst.i64 1
+  new = iadd old, one
+  store new, p
+  return
+}
+func @f(i64) -> i64 local {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  store z, p
+  jump block1(z)
+block1(i: i64):
+  more = icmp ult i, n
+  brif more, block2, block6
+block2:
+  len = load.i64 p
+  fast = icmp ult len, two
+  brif fast, block3, block4
+block3:
+  inc = iadd len, one
+  store inc, p
+  jump block5(i)
+block4: cold
+  call @slow(p)
+  invoke block5(i), unwind block7
+block5(j: i64):
+  next = iadd j, one
+  jump block1(next)
+block6:
+  result = load.i64 p
+  return result
+block7: cold
+  ex = landingpad
+  dropped = load.i64 p
+  return dropped
+}
+"#;
+
+    fn promote_collect(src: &str, cases: &[(i64, i64)]) -> String {
+        let orig = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let table = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+        let attrs = Some(crate::fnattr::AttrView { table: &table, hidden: None });
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(run(f, &cx));
+        let text = forge_ir::print::function_to_string(f, Some(&m.decls));
+        assert_eq!(find_aliased_operand(f), None, "{text}");
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        for &(n, expected) in cases {
+            let args = [Val::i64(n)];
+            let a = run_outcome(&orig, id, &args, 100_000);
+            assert_eq!(a.result, Ok(vec![Val::i64(expected)]));
+            let b = run_outcome(&m, id, &args, 100_000);
+            check_refines(&a, &b).unwrap_or_else(|e| panic!("f({n}): {e}\n{text}"));
+        }
+        text
+    }
+
+    #[test]
+    fn invoke_reload_reaches_the_latch_and_unstored_exit() {
+        let t = promote_collect(COLLECT, &[(0, 0), (2, 2), (3, 3), (5, 5)]);
+        // Initial store, writeback and exit store. The hot store is gone.
+        assert_eq!(stores_kept(&t), (3, 3), "{t}");
+    }
+
+    #[test]
+    fn invoke_reload_with_kept_stores_preserves_the_bypass() {
+        // Exposing the slot before the loop disallows a store on the
+        // zero-trip exit. Keep the hot store and reload only on return.
+        let src = COLLECT
+            .replace("unwind\n", "unwind\ndecl @sink(i64) import nounwind\n")
+            .replace("  jump block1(z)", "  call @sink(p)\n  jump block1(z)");
+        let t = promote_collect(&src, &[(0, 0), (2, 2), (3, 3), (5, 5)]);
+        assert_eq!(stores_kept(&t), (4, 2), "{t}");
+    }
+
+    #[test]
+    fn invoke_reload_can_exit_immediately_or_rejoin_the_loop() {
+        // The reload has a dedicated continuation. Its exit shares a
+        // destination with the zero-trip exit, so both need edge stores.
+        let src = COLLECT.replace("invoke block5(i), unwind block7", "invoke block8, unwind block7
+block8:
+  after = iadd i, one
+  done = icmp eq after, n
+  brif done, block6, block5(i)");
+        let t = promote_collect(&src, &[(0, 0), (1, 1), (3, 3), (6, 6)]);
+        assert_eq!(stores_kept(&t), (3, 4), "{t}");
+
+        // When both successors leave, the call itself is outside the
+        // natural loop. Its incoming edge must commit the hot updates.
+        let src = COLLECT.replace("invoke block5(i),", "invoke block6,");
+        promote_collect(&src, &[(0, 0), (2, 2), (3, 3), (6, 3)]);
+    }
+
+    #[test]
+    fn multiple_invokes_reload_only_their_own_edges() {
+        let src = COLLECT.replace("  call @slow(p)", "  odd = band i, one
+  brif odd, block8, block9
+block8: cold
+  call @slow(p)
+  call @slow(p)
+  invoke block5(i), unwind block7
+block9: cold
+  call @slow(p)");
+        let t = promote_collect(&src, &[(2, 2), (3, 3), (4, 5), (5, 6)]);
+        assert_eq!(stores_kept(&t), (5, 5), "{t}");
+    }
+
+    #[test]
+    fn landing_pad_sees_the_last_store_before_or_during_the_call() {
+        let src = COLLECT.replace("unwind\n", "unwind\ndecl @__forge_test_throw(i64) import cold\n");
+        for (at, expected) in [("store new, p", 2), ("return", 3)] {
+            let throwing = src.replacen(at, &format!("call @__forge_test_throw(one)\n  {at}"), 1);
+            let t = promote_collect(&throwing, &[(1, 1), (5, expected)]);
+            assert_eq!(stores_kept(&t), (3, 3), "{t}");
+        }
+    }
+
+    #[test]
+    fn writeback_alone_can_need_the_initial_value() {
+        // No loop load and all normal exits follow a store. Only the
+        // cold call before that store needs the incoming value.
+        let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+func @f(i64) -> i64 local {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  one = iconst.i64 1
+  store n, p
+  jump block6
+block6:
+  jump block1(z)
+block1(i: i64):
+  brif n, block2, block3
+block2: cold
+  call @__forge_test_throw(one)
+  invoke block3, unwind block4
+block3:
+  store i, p
+  next = iadd i, one
+  more = icmp ult next, n
+  brif more, block1(next), block5
+block4: cold
+  ex = landingpad
+  dropped = load.i64 p
+  return dropped
+block5:
+  result = load.i64 p
+  return result
+}
+"#;
+        let t = promote_collect(src, &[(0, 0), (7, 7)]);
+        assert_eq!(stores_kept(&t), (3, 3), "{t}");
     }
 
     #[test]
