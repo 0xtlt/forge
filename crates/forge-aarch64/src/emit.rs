@@ -5878,8 +5878,8 @@ fn copyable_result_for(mi: &mut MInst, src: PReg, dst: PReg, kind: CopyKind) -> 
             | MInst::LoadConst { rd, .. } | MInst::Mov { rd, .. } | MInst::CSel { rd, .. }
             | MInst::Load { rd, .. } | MInst::StackAddr { rd, .. } | MInst::SymbolAddr { rd, .. }
             | MInst::MovFromFpu { rd, .. } | MInst::FpuToInt { rd, .. }
-            | MInst::VecGetHi { rd, .. } | MInst::VecUmov { rd, .. } if rd.to_preg() == src => Some(rd),
-            MInst::LoadAcquire { rt, .. } if rt.to_preg() == src => Some(rt),
+            | MInst::VecGetHi { rd, .. } | MInst::VecUmov { rd, .. } => (rd.to_preg() == src).then_some(rd),
+            MInst::LoadAcquire { rt, .. } => (rt.to_preg() == src).then_some(rt),
             MInst::LoadPair { op: LoadOp::U32 | LoadOp::X64, rd1, rd2, .. } => {
                 if rd1.to_preg() == src && rd2.to_preg() != src && rd2.to_preg() != dst {
                     Some(rd1)
@@ -5895,8 +5895,9 @@ fn copyable_result_for(mi: &mut MInst, src: PReg, dst: PReg, kind: CopyKind) -> 
             MInst::FpuRR { rd, .. } | MInst::FpuRRR { rd, .. } | MInst::FpuCsel { rd, .. }
             | MInst::FpuLoadConst { rd, .. } | MInst::FMov { rd, .. } | MInst::IntToFpu { rd, .. }
             | MInst::MovToFpu { rd, .. }
-            | MInst::Load { op: LoadOp::F16 | LoadOp::F32 | LoadOp::F64, rd, .. }
-                if rd.to_preg() == src => Some(rd),
+            | MInst::Load { op: LoadOp::F16 | LoadOp::F32 | LoadOp::F64, rd, .. } => {
+                (rd.to_preg() == src).then_some(rd)
+            }
             MInst::LoadPair { op: LoadOp::F32 | LoadOp::F64, rd1, rd2, .. } => {
                 if rd1.to_preg() == src && rd2.to_preg() != src && rd2.to_preg() != dst {
                     Some(rd1)
@@ -5917,8 +5918,7 @@ fn copyable_result_for(mi: &mut MInst, src: PReg, dst: PReg, kind: CopyKind) -> 
             | MInst::VecDupElem { rd, .. } | MInst::VecFmulElem { rd, .. } | MInst::VecMull { rd, .. }
             | MInst::VecEorMul { rd, .. } | MInst::VecLoadConst { rd, .. } | MInst::VecLd1r { rd, .. }
             | MInst::VecLane0 { rd, .. } | MInst::VecAddv { rd, .. } | MInst::VecCnt { rd, .. }
-            | MInst::VMov { rd, .. } | MInst::Load { rd, .. }
-                if rd.to_preg() == src => Some(rd),
+            | MInst::VMov { rd, .. } | MInst::Load { rd, .. } => (rd.to_preg() == src).then_some(rd),
             MInst::LoadPair { op: LoadOp::F32 | LoadOp::F64 | LoadOp::Q128, rd1, rd2, .. } => {
                 if rd1.to_preg() == src && rd2.to_preg() != src && rd2.to_preg() != dst {
                     Some(rd1)
