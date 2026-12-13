@@ -7037,8 +7037,8 @@ fn is_standalone_sibling_target(root: &Path) -> bool {
 ///
 /// rustc's parallel frontend costs CPU on every unit it is on (about 10%
 /// more with no second thread to run, half as much again with them), and
-/// only pays on a crate large enough to keep the threads busy. Two kinds of
-/// units get one thread:
+/// only pays on a crate large enough to keep the threads busy. These units
+/// get one thread:
 ///
 /// * build scripts, a few hundred lines that are mostly linked;
 /// * crates with less than `small_crate_limit` of source (150 kB; for
@@ -7062,9 +7062,9 @@ fn is_standalone_sibling_target(root: &Path) -> bool {
 /// helper instead of summing every unrelated sibling target in that directory.
 ///
 /// Every other unit keeps the build's threads. The answer depends on the
-/// unit's flags, sources, effective core budget, and lockfile package count,
-/// never on transient load: the number of threads is in the unit's key in the
-/// store, and outputs differ with it.
+/// unit's flags and sources, the rustc host, build profile, effective core
+/// budget, and lockfile package count. Transient load must never affect it
+/// because the thread count is part of the unit's store key and affects output.
 fn one_frontend_thread(
     inv: &Invocation,
     has_cargo_bin_name: bool,

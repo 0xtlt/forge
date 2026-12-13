@@ -555,11 +555,8 @@ struct ModInfo {
     /// Members of a recursive family entered from outside it (called from
     /// another SCC, non-local, or address-taken).
     entry_member: BitSet,
-    /// SCC id per function after breaking recursive cycles at their heads
-    /// (see `break_cycles`): calls between different ids may be inlined.
-    scc: Vec<u32>,
-    /// Calls to these are never inlined (entry points of recursive cycles).
-    head: BitSet,
+    /// Scheduled bodies outside cycle heads and remaining multi-member SCCs.
+    ordered_bodies: BitSet,
     call_sites: Vec<u32>,
     addr_taken: BitSet,
     /// Functions called by a recursive function: what they do runs as
@@ -770,6 +767,31 @@ struct Done {
     early_clean: u64,
 }
 
+/// Both stage 1 schedules may read only direct or transitive dependencies.
+/// Calls copied by inlining inherit the callee's dependencies. Exclude
+/// cycle heads and remaining SCCs, where edges can be missing. A call
+/// exposed by devirtualization may have no edge at all, so an address-taken
+/// target must also be a direct dependency of this caller.
+struct Callees<'a> {
+    caller: FuncId,
+    direct: &'a [FuncId],
+    info: &'a ModInfo,
+    done: &'a [OnceLock<Done>],
+}
+
+impl<'a> Callees<'a> {
+    #[inline]
+    fn get(&self, g: FuncId) -> Option<&'a Done> {
+        if g == self.caller
+            || !self.info.ordered_bodies.contains(g.index())
+            || (self.info.addr_taken.contains(g.index()) && self.direct.binary_search(&g).is_err())
+        {
+            return None;
+        }
+        Some(self.done[g.index()].get().expect("callee must finish before its caller"))
+    }
+}
+
 impl Done {
     fn fits(&self, limit: usize) -> bool {
         self.cost <= limit || (self.cost <= limit.saturating_mul(4) && self.predicate_path.is_some_and(|c| c <= limit))
@@ -928,19 +950,18 @@ fn makes_lane_vector(b: &Function) -> bool {
 }
 
 /// Whether `body` retains any direct call to an inline-eligible callee in
-/// `done` that is blocked by `target_features_compatible` (or transitively
+/// `callees` that is blocked by `target_features_compatible` (or transitively
 /// retains one).
 fn body_has_feature_blocked_calls(
     body: &Function,
     fid: FuncId,
     decls: &ModuleDecls,
-    done: &[OnceLock<Done>],
+    callees: &Callees<'_>,
 ) -> bool {
     let fid_decl = decls.func(fid);
     body.layout_insts().any(|(_, i)| {
         if let InstData::Call { callee, .. } = *body.inst(i)
-            && callee != fid
-            && let Some(cd) = done.get(callee.index()).and_then(|d| d.get())
+            && let Some(cd) = callees.get(callee)
         {
             let gd = decls.func(callee);
             inline_body_eligible(gd, &cd.body)
@@ -1610,22 +1631,24 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         propagate_wrappers(&mut loop_called);
     }
-    let (scc, head, succ) = break_cycles(nf, succ, &sizes, &single);
-    // Functions whose summary is not guaranteed final when another one
-    // looks at it: cycle heads (cut edges are not dependencies), members
-    // of cycles that could not be broken, and address-taken functions (a
-    // devirtualized `call_indirect` is not a call graph edge). Every other
-    // callee a body can name while it is processed is a dependency of it
-    // or of something inlined into it.
+    let (scc, head, mut succ) = break_cycles(nf, succ, &sizes, &single);
+    // AttrView hides all address-taken functions. Callees can also check
+    // the caller's exact dependencies, so it can still inline a known
+    // direct call to a function whose address is taken elsewhere.
     let mut unordered = BitSet::new(nf);
+    let mut ordered_bodies = BitSet::new(nf);
     {
         let mut count = vec![0u32; nf];
         for &c in &scc {
             count[c as usize] += 1;
         }
         for f in 0..nf {
-            if head.contains(f) || count[scc[f] as usize] > 1 || addr_taken.contains(f) {
+            let cyclic = head.contains(f) || count[scc[f] as usize] > 1;
+            if cyclic || addr_taken.contains(f) {
                 unordered.insert(f);
+            }
+            if !cyclic && m.bodies[f].is_some() && !unreferenced.contains(f) {
+                ordered_bodies.insert(f);
             }
         }
     }
@@ -1642,7 +1665,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let few_gate = few_limit && crate::options().inline_threshold.is_none();
     let size = if level == OptLevel::O2 { policy.size_level() } else { 0 };
     let (pgo_hot_cutoff, pgo_very_hot_cutoff) = compute_pgo_cutoffs(m);
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate, size, pgo_hot_cutoff, pgo_very_hot_cutoff };
+    let info = ModInfo { family, family_size, entry_member, ordered_bodies, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate, size, pgo_hot_cutoff, pgo_very_hot_cutoff };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -1651,11 +1674,13 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         if unreferenced.contains(f) {
             continue;
         }
+        // Keep the exact dependency list for stage 1, including direct
+        // calls resolved before the graph was built.
+        succ[f].retain(|g| scc[g.index()] != scc[f]);
+        succ[f].sort_unstable();
+        deps[f] = succ[f].len() as u32;
         for &g in &succ[f] {
-            if info.scc[g.index()] != info.scc[f] {
-                deps[f] += 1;
-                rdeps[g.index()].push(FuncId::new(f));
-            }
+            rdeps[g.index()].push(FuncId::new(f));
         }
     }
     let todo: Vec<FuncId> = (0..nf).filter(|&i| m.bodies[i].is_some() && !unreferenced.contains(i)).map(FuncId::new).collect();
@@ -1690,8 +1715,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         let cx = PassCtx { decls, level, attrs };
         let t0 = Instant::now();
+        let callees = Callees { caller: fid, direct: &succ[fid.index()], info: &info, done: &done };
         let mut out = InlineOut::default();
-        let before_inline = inline_into(&mut body, fid, decls, &info, &done, level, func_size, &mut out);
+        let before_inline = inline_into(&mut body, decls, &callees, level, func_size, &mut out);
         let InlineOut { mut late, repeat_capped } = out;
         let inlined = before_inline.is_some();
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1703,7 +1729,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         // wide-slot (`>= 32` bytes) SROA/CSE so 32-byte `__m256*` values are
         // not prematurely split into scalar `i64` loop phis before a
         // feature-unlocking caller inlines the helper.
-        let pre_blocked = level >= OptLevel::O1 && body_has_feature_blocked_calls(&body, fid, decls, &done);
+        let pre_blocked = level >= OptLevel::O1 && body_has_feature_blocked_calls(&body, fid, decls, &callees);
         // A `pre_opt` body may have come from an O1 producer, whose early
         // pipeline does not run compact.
         let early_clean = if inlined || !body.pre_opt {
@@ -1786,8 +1812,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                             }
                         }
                         if !has_feature_blocked_calls
-                            && callee != fid
-                            && let Some(cd) = done.get(callee.index()).and_then(|d| d.get())
+                            && let Some(cd) = callees.get(callee)
                         {
                             let gd = decls.func(callee);
                             if inline_body_eligible(gd, &cd.body)
@@ -1833,7 +1858,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let cold_return = if (!decls.ptr_32 && level >= OptLevel::O2) || (decls.ptr_32 && level >= OptLevel::O3) {
             let is_cold_callee = |g: FuncId| {
                 let gd = decls.func(g);
-                gd.cold || gd.noreturn || done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.cold_return)
+                gd.cold || gd.noreturn || callees.get(g).is_some_and(|d| d.cold_return)
             };
             decls.func(fid).cold || returns_through_cold_with(&body, decls, &is_cold_callee)
         } else {
@@ -1905,18 +1930,15 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             .collect();
         while let Some(c) = rev_q.pop_front() {
             let c_cp = cp[c.index()];
-            let c_scc = info.scc[c.index()];
             for &g in &succ[c.index()] {
-                if info.scc[g.index()] != c_scc {
-                    let cand = c_cp.saturating_add(own_work[g.index()]);
-                    if cand > cp[g.index()] {
-                        cp[g.index()] = cand;
-                    }
-                    let d = &mut out_deg[g.index()];
-                    *d = d.saturating_sub(1);
-                    if *d == 0 {
-                        rev_q.push_back(g);
-                    }
+                let cand = c_cp.saturating_add(own_work[g.index()]);
+                if cand > cp[g.index()] {
+                    cp[g.index()] = cand;
+                }
+                let d = &mut out_deg[g.index()];
+                *d = d.saturating_sub(1);
+                if *d == 0 {
+                    rev_q.push_back(g);
                 }
             }
         }
@@ -3194,18 +3216,17 @@ struct CallerInfo {
     allocs: bool,
 }
 
-fn caller_info(f: &Function, fid: FuncId, decls: &ModuleDecls, info: &ModInfo, done: &[OnceLock<Done>], orig: &[FuncId]) -> CallerInfo {
+fn caller_info(f: &Function, decls: &ModuleDecls, callees: &Callees<'_>) -> CallerInfo {
+    let fid = callees.caller;
+    let info = callees.info;
     let recursive = info.family_size[info.family[fid.index()] as usize] > 1 || direct_callees(f).any(|g| g == fid);
     let single = decls.func(fid).linkage == Linkage::Local && info.call_sites[fid.index()] == 1 && !info.addr_taken.contains(fid.index());
-    // Every block: the ones inlined so far are not in the layout yet. Only
-    // the callees `f` waited for are looked at (`orig`, its direct callees
-    // in other SCCs before inlining): a callee an inlined body or a
-    // devirtualized call brought may or may not be done by now, depending
-    // on the workers' timing.
+    // Include blocks inlined so far, which are not in the layout yet.
+    // Count allocations in the caller's original direct dependencies only.
     let allocs = f.blocks.iter().flat_map(|b| b.insts.iter()).any(|&i| match *f.inst(i) {
         InstData::Call { callee: g, .. } => {
             crate::heapfwd::callee_is(decls, g, "__rust_alloc")
-                || (info.scc[g.index()] != info.scc[fid.index()] && !info.head.contains(g.index()) && orig.binary_search(&g).is_ok() && done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.allocs))
+                || (callees.direct.binary_search(&g).is_ok() && callees.get(g).is_some_and(|d| d.allocs))
         }
         _ => false,
     });
@@ -3330,25 +3351,21 @@ fn call_matches_signature(f: &Function, i: Inst, args: ValueList, sig: &Signatur
 }
 
 /// Common eligibility for full inlining and every partial plan.
-#[allow(clippy::too_many_arguments)]
 fn inline_candidate<'a>(
-    caller: FuncId,
     caller_decl: &FuncDecl,
     caller_body: &Function,
     callee: FuncId,
     d: &FuncDecl,
-    info: &ModInfo,
-    done: &'a [OnceLock<Done>],
+    callees: &Callees<'a>,
     loop_depth: u32,
 ) -> Option<&'a Done> {
-    if callee == caller || info.head.contains(callee.index()) || info.scc[callee.index()] == info.scc[caller.index()] {
-        return None;
-    }
+    let info = callees.info;
+    let caller = callees.caller;
     let fam = info.family[callee.index()];
     if fam == info.family[caller.index()] && info.family_size[fam as usize] > 1 && loop_depth == 0 && info.entry_member.contains(callee.index()) {
         return None;
     }
-    let cd = done.get(callee.index())?.get()?;
+    let cd = callees.get(callee)?;
     (inline_body_eligible(d, &cd.body) && target_features_compatible(caller_decl, caller_body, d, &cd.body))
         .then_some(cd)
 }
@@ -4285,17 +4302,16 @@ struct InlineOut {
     repeat_capped: SmallVec<[FuncId; 2]>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn inline_into(
     f: &mut Function,
-    fid: FuncId,
     decls: &ModuleDecls,
-    info: &ModInfo,
-    done: &[OnceLock<Done>],
+    callees: &Callees<'_>,
     level: OptLevel,
     caller_size: u8,
     out: &mut InlineOut,
 ) -> Option<usize> {
+    let fid = callees.caller;
+    let info = callees.info;
     let InlineOut { late, repeat_capped: capped_out } = out;
     // Quick exit: no call has an inlinable callee.
     // A body optimized in its own crate (`pre_opt`): its calls were judged
@@ -4312,20 +4328,11 @@ fn inline_into(
     let judged = |g: FuncId| pre && !(decls.func(g).linkage == Linkage::Local && info.call_sites[g.index()] == 1 && !info.addr_taken.contains(g.index())) && !xcrate(g);
     let has_pgo_hot_site = crate::pgo::has_hot_pgo(f)
         && f.layout.iter().any(|&b| classify_pgo_site(f, b, info).is_hot());
-    let any = direct_callees(f).any(|g| {
-        info.scc[g.index()] != info.scc[fid.index()]
-            && !info.head.contains(g.index())
-            && done.get(g.index()).is_some_and(|d| d.get().is_some())
-            && (!judged(g) || has_pgo_hot_site)
-    });
+    let any = callees.direct.iter().any(|&g| callees.get(g).is_some() && (!judged(g) || has_pgo_hot_site));
     if !any {
         return None;
     }
     let orig_size = crate::inline::inline_cost(f).max(1);
-    // The callees `f` waited for (see `caller_info`).
-    let mut orig: Vec<FuncId> = direct_callees(f).filter(|g| info.scc[g.index()] != info.scc[fid.index()]).collect();
-    orig.sort_unstable();
-    orig.dedup();
     let max_size = if level == OptLevel::O1 {
         (orig_size * 2).max(orig_size + 600).min(O1_MAX_CALLER_SIZE)
     } else {
@@ -4534,7 +4541,7 @@ fn inline_into(
     let cold_wasm_o3 = decls.ptr_32 && level >= OptLevel::O3;
     let is_cold_callee = |g: FuncId| {
         let gd = decls.func(g);
-        gd.cold || gd.noreturn || (cold_wasm_o3 && done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.cold_return))
+        gd.cold || gd.noreturn || (cold_wasm_o3 && callees.get(g).is_some_and(|d| d.cold_return))
     };
     let cold_caller = cold_wasm_o3 && (decls.func(fid).cold || returns_through_cold_with(f, decls, &is_cold_callee));
     // Error blocks (see `error_blocks`); the blocks inlined there are
@@ -4588,8 +4595,8 @@ fn inline_into(
                 let reopen = block_ponly && reopened.iter().any(|&(g, n)| g == callee && n > 0);
                 let lvl_depth = if reopen { real_depth.get(&b).copied() } else { None }.unwrap_or_else(|| depth.get(b.index()).copied().unwrap_or(0));
                 let d = decls.func(callee);
-                let Some(candidate) = inline_candidate(fid, decls.func(fid), f, callee, d, info, done, lvl_depth) else { continue };
-                if !call_matches_signature(f, i, args, &candidate.body.sig) {
+                let Some(dn) = inline_candidate(decls.func(fid), f, callee, d, callees, lvl_depth) else { continue };
+                if !call_matches_signature(f, i, args, &dn.body.sig) {
                     continue;
                 }
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
@@ -4608,20 +4615,20 @@ fn inline_into(
                         && !(d.linkage == Linkage::Local
                             && info.call_sites[callee.index()] == 1
                             && !info.addr_taken.contains(callee.index())
-                            && !candidate.has_loop)
-                        && (candidate.has_loop || candidate.cost > SIZE_THRESHOLD));
-                let resolved_callback = resolves_callback(f, f.list(args), &candidate.specializes);
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
+                            && !dn.has_loop)
+                        && (dn.has_loop || dn.cost > SIZE_THRESHOLD));
+                let resolved_callback = resolves_callback(f, f.list(args), &dn.specializes);
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
                 // Whether `choice` takes a SIMD feature leaf: judged by what
                 // this site keeps of the body (see `Done::is_simd_feature_leaf_at`).
-                let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| candidate.is_simd_feature_leaf_site(d, cost, partial));
+                let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| dn.is_simd_feature_leaf_site(d, cost, partial));
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
                 if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
                     && !d.cold && !d.noreturn
-                    && candidate.partial.is_none()
-                    && (!xcrate(callee) || candidate.cost <= COLD_TAIL_MAX)
-                    && let Some(c) = shared_cold_tail_cost(candidate, info.call_sites[callee.index()]).filter(|&c| c <= O3_FEW_NONHOT_THRESHOLD)
+                    && dn.partial.is_none()
+                    && (!xcrate(callee) || dn.cost <= COLD_TAIL_MAX)
+                    && let Some(c) = shared_cold_tail_cost(dn, info.call_sites[callee.index()]).filter(|&c| c <= O3_FEW_NONHOT_THRESHOLD)
                 {
                     choice = Some((c, true));
                     cold_tail = true;
@@ -4637,7 +4644,6 @@ fn inline_into(
                                 && crate::options().inline_threshold.is_none()
                                 && (size >= BIG_CALLER || caller_slot_bytes >= RARE_SINGLE_CALLER_SLOTS)
                                 && let Some((cost, partial)) = choice
-                                && let Some(dn) = done[callee.index()].get()
                             {
                                 // A dispatcher that a loop or a recursion runs keeps
                                 // its straight-line arms (see `RARE_SINGLE_HOT_LOOP`).
@@ -4665,7 +4671,7 @@ fn inline_into(
                             }
                         } else {
                             let limit = O2_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
-                            choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))));
+                            choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && dn.fits(limit)));
                         }
                     }
                 }
@@ -4687,7 +4693,6 @@ fn inline_into(
                     && decls.func(callee).inline != InlineHint::Always
                 {
                     let d = decls.func(callee);
-                    let dn = done[callee.index()].get().unwrap();
                     let (cost, _) = choice.unwrap();
                     let huge_caller = size >= LOOP_COND_HUGE_CALLER || caller_slot_bytes >= LOOP_COND_HUGE_SLOTS;
                     let loop_limit = if resolved_callback && caller_size == 0 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
@@ -4698,7 +4703,7 @@ fn inline_into(
                         } else if !dn.is_leaf() {
                             if d.inline == InlineHint::Hint && !dn.has_indirect_call && dn.non_cold_calls <= 1 && dn.slot_bytes < RARE_LOOP_SLOT_LIMIT {
                                 RARE_LOOP_HINT_THRESHOLD
-                            } else if d.drop_glue && ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig))) {
+                            } else if d.drop_glue && ends_meet(dn, big.get_or_insert_with(|| caller_info(f, decls, callees))) {
                                 GLUE_THRESHOLD
                             } else {
                                 RARE_LOOP_NONLEAF_THRESHOLD
@@ -4738,8 +4743,7 @@ fn inline_into(
                 if level >= OptLevel::O3 && lvl_depth == 0 && !pgo_hot && size > BIG_CALLER && choice.is_some_and(|(cost, _)| cost > BIG_CALLER_THRESHOLD) {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
-                    let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig));
-                    let dn = done[callee.index()].get().unwrap();
+                    let ci = big.get_or_insert_with(|| caller_info(f, decls, callees));
                     if ci.settled && !(ci.single && size <= BIG_SINGLE_CALLER) && !single && d.inline != InlineHint::Always && !(ends_meet(dn, ci) && choice.is_some_and(|(cost, _)| cost <= BIG_CALLER_MEET)) {
                         let base = if dn.allocs || dn.frees { BIG_CALLER_THRESHOLD } else { BIG_PLAIN_CALLER_THRESHOLD };
                         let limit = base * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
@@ -4786,7 +4790,6 @@ fn inline_into(
                     }
                     let over = footprint_site && choice.is_some_and(|(cost, _)| footprint_copies + cost > orig_size.max(FOOTPRINT_MIN));
                     if capped || (shared_copy && large) || over {
-                        let dn = done[callee.index()].get().unwrap();
                         let limit = match (d.inline == InlineHint::Hint, copies > orig_size.max(LARGE_CALLER_COPIES)) {
                             _ if !large => shared_limit,
                             (false, false) => LARGE_CALLER_THRESHOLD,
@@ -4796,7 +4799,7 @@ fn inline_into(
                         };
                         let limit = if capped { limit.min(shared_limit) } else { limit };
                         let limit = if over { limit.min(FOOTPRINT_LIMIT) } else { limit };
-                        let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig));
+                        let ci = big.get_or_insert_with(|| caller_info(f, decls, callees));
                         choice = choice
                             .filter(|&(cost, _)| {
                                 dn.predicate_path.is_some() || {
@@ -4819,8 +4822,6 @@ fn inline_into(
                 if pad && decls.func(callee).inline != InlineHint::Always {
                     choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);
                 }
-                // This only caps an accepted candidate. A rejected call may
-                // name a cycle head whose body is intentionally not ready.
                 if choice.is_some()
                     && xcrate(callee)
                     && decls.func(callee).inline != InlineHint::Always
@@ -4829,7 +4830,6 @@ fn inline_into(
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     if !single {
-                        let dn = done[callee.index()].get().unwrap();
                         let xlimit = if xoverride.is_none() && pgo_site == PgoSite::VeryHot {
                             pgo_xcrate_very_hot()
                         } else if xoverride.is_none() && pgo_site == PgoSite::Hot {
@@ -4925,7 +4925,7 @@ fn inline_into(
                     && choice.is_some_and(|(cost, partial)| !partial && cost > 12)
                     && info.call_sites[callee.index()] >= MANY_SITES
                     && decls.func(callee).inline == InlineHint::None
-                    && done.get(callee.index()).and_then(|d| d.get()).is_some_and(|dn| dn.has_loop)
+                    && dn.has_loop
                 {
                     choice = None;
                 }
@@ -4937,13 +4937,12 @@ fn inline_into(
                     && !feature_leaf_site(choice)
                 {
                     let d = decls.func(callee);
-                    let dn = done[callee.index()].get();
                     let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && caller_size == 0) {
                         if !decls.ptr_32 && !hot_fn && orig_size >= BIG_CALLER && nconst == 0
-                            && dn.is_some_and(|dn| !dn.is_leaf())
+                            && !dn.is_leaf()
                         {
                             REPEAT_NOLOOP_COST
-                        } else if d.inline == InlineHint::Hint && dn.is_some_and(|dn| !dn.is_leaf()) {
+                        } else if d.inline == InlineHint::Hint && !dn.is_leaf() {
                             MANY_SITES_O3_NONLEAF_HINT_THRESHOLD
                         } else {
                             MANY_SITES_O3_THRESHOLD
@@ -4954,10 +4953,9 @@ fn inline_into(
                     let limit = base + 4 * nconst;
                     if let Some((cost, partial)) = choice
                         && cost > limit
-                        && (partial || !dn.is_some_and(|dn| dn.fits(limit)))
+                        && (partial || !dn.fits(limit))
                     {
-                        choice = dn
-                            .and_then(|dn| dn.partial.as_ref())
+                        choice = dn.partial.as_ref()
                             .filter(|p| p.fast_cost <= limit)
                             .map(|p| (p.fast_cost, true));
                     }
@@ -4965,9 +4963,7 @@ fn inline_into(
                 // Outside loops: drop glue that frees nothing the caller
                 // allocated, and shared callees in rare blocks (see
                 // `COLD_GLUE_THRESHOLD` and `RARE_SHARED_THRESHOLD`).
-                if level >= OptLevel::O2 && lvl_depth == 0 && !pgo_hot && choice.is_some()
-                    && let Some(dn) = done.get(callee.index()).and_then(|d| d.get())
-                {
+                if level >= OptLevel::O2 && lvl_depth == 0 && !pgo_hot && choice.is_some() {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     if d.inline != InlineHint::Always && !single && info.effective_sites(callee, d) >= 2 {
@@ -4976,7 +4972,7 @@ fn inline_into(
                         };
                         if d.drop_glue {
                             let limit = if orig_size >= BIG_CALLER { BIG_CALLER_GLUE_THRESHOLD } else { COLD_GLUE_THRESHOLD };
-                            if !fits(choice, limit) && !ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig))) {
+                            if !fits(choice, limit) && !ends_meet(dn, big.get_or_insert_with(|| caller_info(f, decls, callees))) {
                                 choice = None;
                             }
                         }
@@ -4988,7 +4984,7 @@ fn inline_into(
                             && choice.is_some()
                             && !dn.is_leaf()
                             && !(resolved_callback && caller_size == 0 && dn.cost <= 220)
-                            && !(d.drop_glue && ends_meet(dn, big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig))))
+                            && !(d.drop_glue && ends_meet(dn, big.get_or_insert_with(|| caller_info(f, decls, callees))))
                         {
                             choice = None;
                         }
@@ -5008,7 +5004,6 @@ fn inline_into(
                     && decls.func(callee).inline != InlineHint::Always
                 {
                     let d = decls.func(callee);
-                    let dn = done[callee.index()].get().unwrap();
                     let fam = info.family[callee.index()];
                     // A recursive family, or a directly recursive callee
                     // (looked at last: it walks the body).
@@ -5023,7 +5018,7 @@ fn inline_into(
                         let benefit = (dn.predicate_path.is_some() && !error) || {
                             let left = survived.filter(|s| s.0 == cost).map_or_else(
                                 || {
-                                    let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig));
+                                    let ci = big.get_or_insert_with(|| caller_info(f, decls, callees));
                                     surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls)
                                 },
                                 |s| s.1,
@@ -5071,7 +5066,6 @@ fn inline_into(
                     let single = d.linkage == Linkage::Local
                         && info.call_sites[callee.index()] == 1
                         && !info.addr_taken.contains(callee.index());
-                    let dn = done[callee.index()].get().unwrap();
                     let (cost, _) = choice.unwrap();
                     let heavy_nonleaf = if hot_fn {
                         dn.non_cold_calls >= 2 && (cost > O3_THRESHOLD || dn.slot_bytes >= 128)
@@ -5088,7 +5082,7 @@ fn inline_into(
                         && !dn.has_indirect_call
                         && dn.predicate_path.is_none()
                     {
-                        let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig));
+                        let ci = big.get_or_insert_with(|| caller_info(f, decls, callees));
                         let left = survived.filter(|s| s.0 == cost).map_or_else(
                             || surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls),
                             |s| s.1,
@@ -5126,11 +5120,10 @@ fn inline_into(
                     && choice.is_some_and(|(cost, partial)| !partial && cost > FEW_BENEFIT_COST)
                     && (2..=O3_FEW_SITES).contains(&info.effective_sites(callee, decls.func(callee)))
                     && matches!(decls.func(callee).inline, InlineHint::None)
-                    && done[callee.index()].get().is_some_and(|d| !d.is_leaf())
-                    && (big.get_or_insert_with(|| caller_info(f, fid, decls, info, done, &orig)).settled
+                    && !dn.is_leaf()
+                    && (big.get_or_insert_with(|| caller_info(f, decls, callees)).settled
                         || size >= LARGE_CALLER)
                 {
-                    let dn = done[callee.index()].get().unwrap();
                     let (cost, _) = choice.unwrap();
                     let limit = FEW_BENEFIT_COST;
                     let benefit = dn.predicate_path.is_some() || {
@@ -5160,20 +5153,18 @@ fn inline_into(
                     && decls.func(callee).inline != InlineHint::Always
                     && choice.is_some_and(|(_, partial)| !partial)
                     && !f.list(args).iter().any(|&a| matches!(f.value_inst_data(a), Some(InstData::Vconst { .. } | InstData::TlsAddr { .. })))
-                    && let Some(cost) = shared_cold_tail_cost(done[callee.index()].get().unwrap(), info.call_sites[callee.index()])
+                    && let Some(cost) = shared_cold_tail_cost(dn, info.call_sites[callee.index()])
                 {
                     choice = Some((cost, true));
                     cold_tail = true;
                 }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
-                let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| {
-                    if inner {
-                        d.allocs && d.cost <= DROPPED_RESULT_NESTED
-                    } else {
-                        orig_size <= DROPPED_RESULT_CALLER && d.allocs
-                    }
-                });
+                let fits = dn.allocs && if inner {
+                    dn.cost <= DROPPED_RESULT_NESTED
+                } else {
+                    orig_size <= DROPPED_RESULT_CALLER
+                };
                 // (A call that `SHARED_THRESHOLD` or a benefit gate cut down to
                 // its fast side still takes the whole body of a result that is
                 // dropped at once.)
@@ -5181,7 +5172,7 @@ fn inline_into(
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        let whole = should_inline(fid, callee, decls, info, candidate, level, caller_size, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
+                        let whole = should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
                         if dropped {
                             choice = whole;
@@ -5190,7 +5181,7 @@ fn inline_into(
                 }
                 let feature_leaf = feature_leaf_site(choice);
                 if let Some((cost, _)) = choice {
-                    let rep_cost = if (lvl_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && candidate.has_loop) {
+                    let rep_cost = if (lvl_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && dn.has_loop) {
                         REPEAT_NOLOOP_COST
                     } else {
                         REPEAT_COST
@@ -5206,7 +5197,7 @@ fn inline_into(
                         }
                     }
                 }
-                if choice.is_some() && catches_in_pad(f, b, &candidate.body, decls) {
+                if choice.is_some() && catches_in_pad(f, b, &dn.body, decls) {
                     choice = None;
                 }
                 if let Some((cost, partial)) = choice {
@@ -5224,18 +5215,17 @@ fn inline_into(
                             Some((c, left)) if !partial && !dropped && c == cost => left.unwrap_or(cost),
                             _ => 0,
                         };
-                        pick = Some((pos, i, callee, cost, partial, dropped, !consts.is_empty(), cold_tail, lvl_depth));
+                        pick = Some((pos, i, callee, dn, cost, partial, dropped, !consts.is_empty(), cold_tail, lvl_depth));
                         break;
                     }
                 }
             }
         }
-        let Some((pos, call, callee, cost, partial, dropped, had_consts, cold_tail, site_depth)) = pick else { continue };
+        let Some((pos, call, callee, dn, cost, partial, dropped, had_consts, cold_tail, site_depth)) = pick else { continue };
         if block_ponly && let Some(r) = reopened.iter_mut().find(|r| r.0 == callee && r.1 > 0) {
             r.1 -= 1;
         }
         dinfo = None;
-        let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
         let slow = if partial { (if cold_tail { &dn.cold_tail } else { &dn.partial }).as_ref().map(|p| (p, callee)) } else { None };
         let rep_cost = if (site_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && dn.has_loop) {
@@ -5342,7 +5332,7 @@ fn inline_into(
             let mut reopen_loop = false;
             if d > 0 && !partial && !dn.repeat_capped.is_empty() {
                 for &g in &dn.repeat_capped {
-                    if let Some(gd) = done.get(g.index()).and_then(|x| x.get())
+                    if let Some(gd) = callees.get(g)
                         && gd.cost <= REPEAT_COST
                         && !(decls.ptr_32 && gd.has_loop)
                     {
@@ -5364,7 +5354,7 @@ fn inline_into(
                 let dead_cost: usize = blocks.iter().filter(|nb| !live[nb.index()]).map(|&nb| f.block_insts(nb).iter().map(|&i| inst_cost_with_decls(f, decls, i)).sum::<usize>()).sum();
                 let mut granted = false;
                 for &g in if partial { &[][..] } else { &dn.repeat_capped[..] } {
-                    let fits = dead_cost / done[g.index()].get().map_or(usize::MAX, |d| d.cost.max(1));
+                    let fits = dead_cost / callees.get(g).map_or(usize::MAX, |d| d.cost.max(1));
                     let n = fits.min(REPEAT_MAX as usize) as u32;
                     granted |= n > 0;
                     match reopened.iter_mut().find(|r| r.0 == g) {
@@ -6168,30 +6158,42 @@ mod tests {
 
     use super::*;
 
+    // The worker budget is process-wide. Run the same test in fresh
+    // processes without inheriting Cargo's jobserver. Include declarations
+    // and the full bodies (even entries omitted by the text printer).
+    fn pipeline_budget(test: &str, parallel: &[usize]) -> Option<usize> {
+        const CHILD: &str = "FORGE_TEST_PIPELINE_THREADS";
+        if let Ok(budget) = std::env::var(CHILD) {
+            let budget = budget.parse().unwrap();
+            assert_eq!(forge_ir::threads::limit(), budget);
+            return Some(budget);
+        }
+        let digests = |threads: usize| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("inline::tests::{test}"), "--nocapture"])
+                .env_remove("CARGO_MAKEFLAGS")
+                .env_remove("MAKEFLAGS")
+                .env_remove("MFLAGS")
+                .env("FORGE_CODEGEN_THREADS", threads.to_string())
+                .env(CHILD, threads.to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let results: Vec<_> = stdout.lines().filter(|line| line.starts_with("digest ")).map(str::to_owned).collect();
+            assert!(!results.is_empty(), "{stdout}");
+            results
+        };
+        let serial = digests(1);
+        for &threads in parallel {
+            assert_eq!(serial, digests(threads), "{threads} threads");
+        }
+        None
+    }
+
     #[test]
     fn small_module_matches_serial_pipeline() {
-        // The worker budget is process-wide. Exercise both schedules in
-        // fresh processes without inheriting Cargo's jobserver.
-        const CHILD: &str = "FORGE_TEST_SMALL_MODULE";
-        let Ok(budget) = std::env::var(CHILD) else {
-            let digest = |threads: &str| {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "inline::tests::small_module_matches_serial_pipeline", "--nocapture"])
-                    .env_remove("CARGO_MAKEFLAGS")
-                    .env_remove("MAKEFLAGS")
-                    .env_remove("MFLAGS")
-                    .env("FORGE_CODEGEN_THREADS", threads)
-                    .env(CHILD, threads)
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "{out:?}");
-                let stdout = String::from_utf8(out.stdout).unwrap();
-                stdout.lines().find(|line| line.starts_with("digest ")).unwrap().to_owned()
-            };
-            assert_eq!(digest("1"), digest("3"));
-            return;
-        };
-
+        let Some(budget) = pipeline_budget("small_module_matches_serial_pipeline", &[2, 3]) else { return };
         // Independent callees become ready together. Their callers must
         // see the same optimized bodies and summaries in either order.
         let mut src = String::new();
@@ -6201,9 +6203,113 @@ mod tests {
         }
         let mut m = parse_module(&src).unwrap();
         let size = m.bodies.iter().flatten().map(|b| b.insts.len()).sum();
-        assert_eq!(pipeline_threads(512, size), budget.parse::<usize>().unwrap());
+        assert_eq!(pipeline_threads(512, size), budget);
         optimize_module_with_inlining(&mut m, OptLevel::O3);
         verify_module(&m).unwrap();
+        println!("digest {:?}", forge_ir::body_cache::module_digest(&m, ()).unwrap());
+    }
+
+    #[test]
+    fn cyclic_modules_match_serial_pipeline() {
+        let Some(budget) = pipeline_budget("cyclic_modules_match_serial_pipeline", &[2, 4, 8, 16]) else { return };
+        // Both members are large enough to cut both edges. In serial order
+        // a finishes first, but b must never inherit its cold return.
+        // Equal work gives the two bodies the same priority in the heap.
+        let work = chain("v", "x", "y", 157);
+        for pairs in [2, 8, 12, 32] {
+            let mut src = String::from("decl @slow() import cold\ndecl @fast() import\n");
+            for k in 0..pairs {
+                writeln!(src, "func @a{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{work}  call @slow()\n  r = call @b{k}(v157, y)\n  return r\n}}").unwrap();
+                writeln!(src, "func @b{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{work}  call @fast()\n  r = call @a{k}(v157, y)\n  return r\n}}").unwrap();
+            }
+            let input = parse_module(&src).unwrap();
+            let size: usize = input.bodies.iter().flatten().map(|b| b.insts.len()).sum();
+            assert!(if pairs == 32 { size > 20_000 } else { (1_200..8_000).contains(&size) });
+            assert_eq!(pipeline_threads(2 * pairs, size), budget.min(pairs / 2 + 1));
+            let mut first = None;
+            let runs = match budget {
+                1 => 1,
+                8 => 32,
+                _ => 3,
+            };
+            for _ in 0..runs {
+                let mut m = input.clone();
+                optimize_module_with_inlining(&mut m, OptLevel::O3);
+                verify_module(&m).unwrap();
+                let digest = forge_ir::body_cache::module_digest(&m, ()).unwrap();
+                assert_eq!(*first.get_or_insert(digest), digest, "{pairs} pairs, {budget} threads");
+                for k in 0..pairs {
+                    assert!(m.decls.func(m.decls.func_by_name(&format!("a{k}")).unwrap()).cold);
+                    assert!(!m.decls.func(m.decls.func_by_name(&format!("b{k}")).unwrap()).cold);
+                }
+            }
+            println!("digest {pairs} {:?}", first.unwrap());
+        }
+    }
+
+    #[test]
+    fn unscheduled_calls_match_serial_pipeline() {
+        if pipeline_budget("unscheduled_calls_match_serial_pipeline", &[2, 4, 8, 16]).is_none() {
+            return;
+        }
+        // The graph scan resolves direct's call. The same target becomes
+        // visible in driver only after inlining apply.
+        let mut src = String::from(r#"
+decl @slow() import cold
+func @callback() export noinline {
+block0:
+  call @slow()
+  return
+}
+func @direct() export {
+  sig0 = ()
+block0:
+  fp = symbol_addr @callback
+  call_indirect sig0, fp()
+  return
+}
+func @apply(ptr) local alwaysinline {
+  sig0 = ()
+block0(fp: ptr):
+  call_indirect sig0, fp()
+  return
+}
+func @driver() export {
+block0:
+  fp = symbol_addr @callback
+  call @apply(fp)
+  return
+}
+"#);
+        // A bidirectional chain loses its first member on each of the
+        // 64 rounds of break_cycles. The last two stay in the same SCC.
+        for k in 0usize..66 {
+            writeln!(src, "func @f{k}() export noinline {{\nblock0:").unwrap();
+            if k == 0 {
+                src.push_str("  call @slow()\n");
+            } else {
+                writeln!(src, "  call @f{}()", k - 1).unwrap();
+            }
+            if k < 65 {
+                writeln!(src, "  call @f{}()", k + 1).unwrap();
+            }
+            if k < 64 {
+                src.push_str(&"  call @slow()\n".repeat(20));
+            } else if k == 64 {
+                src.push_str("  call @slow()\n");
+            }
+            src.push_str("  return\n}\n");
+        }
+        let mut m = parse_module(&src).unwrap();
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+        assert!(calls(&m, "direct", "callback"));
+        assert!(m.decls.func(m.decls.func_by_name("direct").unwrap()).cold);
+        assert!(calls(&m, "driver", "callback"));
+        for (cold, caller) in [("callback", "driver"), ("f64", "f65")] {
+            assert!(m.decls.func(m.decls.func_by_name(cold).unwrap()).cold);
+            assert!(!m.decls.func(m.decls.func_by_name(caller).unwrap()).cold, "{caller}");
+        }
         println!("digest {:?}", forge_ir::body_cache::module_digest(&m, ()).unwrap());
     }
 
