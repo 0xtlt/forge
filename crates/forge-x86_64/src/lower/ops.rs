@@ -63,12 +63,15 @@ impl<'a> Lower<'a> {
                 if !flags.contains(MemFlags::VOLATILE) && self.store_update(inst, value, addr, offset) => {}
             InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
-                if ty.is_int()
+                // Keep volatile constants on the register-store path.
+                // Like atomic stores they then stop zero-store merging
+                // at this instruction, rather than for the whole function.
+                if !flags.contains(MemFlags::VOLATILE)
+                    && ty.is_int()
                     && let Some(imm) = self.imm(value)
                 {
                     self.consume(value);
                     let mem = self.amode(addr, offset as i64, inst);
-                    self.c.volatile_imm_store |= flags.contains(MemFlags::VOLATILE);
                     self.emit(MInst::StoreImm { sz: nat_sz(ty), imm, mem });
                 } else if !flags.contains(MemFlags::VOLATILE)
                     && let Some((bits, bytes)) = self.fconst_bits(value)

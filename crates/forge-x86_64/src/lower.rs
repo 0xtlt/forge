@@ -189,9 +189,6 @@ pub struct LowerCtx {
     /// System V variadic definition that reads its arguments: the scratch
     /// slot holding the register save area and the initial `va_list`.
     pub va_area: Option<u32>,
-    /// A volatile store was lowered to `StoreImm`: the emitter must leave
-    /// the width and order of this function's immediate stores alone.
-    pub volatile_imm_store: bool,
     /// Call to lower as a tail call (its block's `return` was skipped).
     pub tail_call: Option<Inst>,
     /// Invoking call of the block being lowered: its result moves are
@@ -579,7 +576,6 @@ impl<'a> Lower<'a> {
         c.extra_slots.clear();
         c.outgoing_size = 0;
         c.outgoing_align = 16;
-        c.volatile_imm_store = false;
         c.has_calls = false;
         c.asm_stack = false;
         c.has_v256_call_ret = false;

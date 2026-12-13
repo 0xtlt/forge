@@ -2122,8 +2122,6 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     if peepholes() {
         any |= three_way_sbb(lc, &infos, uses, dead);
         any |= narrow_ext_tests(lc, &infos, uses, dead);
-    }
-    if !lc.volatile_imm_store && peepholes() {
         any |= merge_zero_stores(lc, &infos, dead);
     }
     lc.call_infos = infos;
@@ -2310,7 +2308,7 @@ fn split_amode(m: AMode) -> Option<(AMode, i64)> {
 /// address registers, and through stores to bytes surely apart from its
 /// own. Only immediate stores and the stores of `zeros` (the vector
 /// registers this pass made) are such stores: a `Store` of another
-/// register may be an atomic one, which must stay after every plain store
+/// register may be atomic or volatile, and must stay after every plain store
 /// that precedes it.
 fn zero_partner(insts: &[MInst], dead: &[bool], infos: &[CallInfo], zeros: u32, after: std::ops::Range<usize>, base: AMode, disp: i64) -> Option<usize> {
     let apart = |m: AMode, size: i64| match split_amode(m) {
@@ -2360,9 +2358,6 @@ fn zero_partner(insts: &[MInst], dead: &[bool], infos: &[CallInfo], zeros: u32, 
 /// pass). The register serves the following pairs of the block up to the
 /// next call, and its low half the lone zero stores of four or eight bytes
 /// (`movsd` / `movss`, two or three bytes shorter than the immediate).
-///
-/// Not when the function has a volatile immediate store (the caller
-/// checks): its width and its order with the others are observable.
 fn merge_zero_stores(lc: &mut LowerCtx, infos: &[CallInfo], dead: &mut [bool]) -> bool {
     const WINDOW: usize = 16;
     let zeros = lc.vreg_class.len() as u32;
@@ -3825,6 +3820,13 @@ fn emit_body(
             em.gap_flags_live = mi.reads_flags() || (flags_live && mi.keeps_flags());
             while ek < edits.len() && edits[ek].gap == i {
                 let e = edits[ek];
+                if matches!(e.from, Loc::Remat(_)) && matches!(e.to, Loc::Stack(_))
+                    && !lc.asm_regs.contains(xmm(em.frame.xscratch))
+                    && let Some(n) = em.zero_spills(&edits[ek..])
+                {
+                    ek += n;
+                    continue;
+                }
                 em.emit_edit(e.from, e.to, e.class)?;
                 ek += 1;
             }
@@ -5089,6 +5091,41 @@ impl Emitter<'_> {
     }
 
     // ------------------------------------------------------------ edits
+
+    /// Consecutive zero spills in one parallel move can share an XMM
+    /// zero, and adjacent spill slots can take both words in one store.
+    fn zero_spills(&mut self, edits: &[forge_codegen::Edit]) -> Option<usize> {
+        if self.xscratch_busy || edits.get(1)?.gap != edits[0].gap {
+            return None;
+        }
+        let offset = |e: &forge_codegen::Edit| {
+            let (Loc::Remat(v), Loc::Stack(s)) = (e.from, e.to) else { return None };
+            if e.gap != edits[0].gap || e.class != RegClass::Int {
+                return None;
+            }
+            let def = self.remat_def[v as usize];
+            matches!(self.insts.get(def as usize), Some(MInst::MovImm { value: 0, .. })).then(|| self.frame.spill_off[s as usize])
+        };
+        // Keep singletons as immediate stores. The XORPS leaves live
+        // flags intact but overwrites any sign mask cached in the scratch.
+        offset(&edits[0])?;
+        offset(&edits[1])?;
+        let x = self.frame.xscratch;
+        self.xscratch_mask = None;
+        self.vconst(x, [0, 0]);
+        let mut slots = edits.iter().map_while(offset).fuse().peekable();
+        let mut n = 0;
+        while let Some(a) = slots.next() {
+            if let Some(b) = slots.next_if(|&b| a.abs_diff(b) == 8) {
+                self.sse_m(sse::MOVUPS_ST, x, self.sp_mem(a.min(b) as i64));
+                n += 2;
+            } else {
+                self.sse_m(sse::MOVSD_ST, x, self.sp_mem(a as i64));
+                n += 1;
+            }
+        }
+        Some(n)
+    }
 
     fn emit_edit(&mut self, from: Loc, to: Loc, class: RegClass) -> R<()> {
         if class != RegClass::Int || (matches!(from, Loc::Stack(_)) && matches!(to, Loc::Stack(_))) {
@@ -8106,14 +8143,50 @@ mod tests {
         assert_eq!(optimize(&non_writing, &[]), non_writing);
     }
 
-    /// `machine_dce` on one block, with `volatile` as the lowering's flag.
-    fn stores(insts: &[MInst], volatile: bool) -> Vec<MInst> {
+    #[test]
+    fn zero_spills_combine_only_within_a_free_scratch_gap() {
+        use forge_codegen::Edit;
+        let mut lc = LowerCtx::default();
+        lc.insts = vec![
+            MInst::Mov { rd: rr(RAX), rm: rr(RDI) },
+            MInst::Ret { info: 0 },
+            MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: 0 },
+        ];
+        lc.call_infos.push(CallInfo::default());
+        lc.mblocks.push(MBlock { end: 2, ir_block: NONE, ..MBlock::default() });
+        lc.num_mblock_ids = 1;
+        lc.emit_seq.push(0);
+        let f = Function::new("spills", forge_ir::Signature::new(&[], &[]));
+        let spill = |gap, s| Edit { gap, from: Loc::Remat(0), to: Loc::Stack(s), class: RegClass::Int };
+        let emit = |edits| {
+            let mut ec = EmitCtx::default();
+            ec.ra_out.edits = edits;
+            ec.ra_out.num_spill_slots = 2;
+            ec.remat_def.push(2);
+            ec.scratch_bool.resize(2, false);
+            ec.forward.push(0);
+            let frame = layout_frame(&lc, &mut ec, &reg_env(), &f, &Default::default(), false).unwrap();
+            emit_once(&lc, &mut ec, &frame, &[], &[], false, None).unwrap();
+            ec.code
+        };
+        let together = emit(vec![spill(0, 1), spill(0, 0)]);
+        assert!(together.windows(2).any(|w| w == [0x0f, 0x11]));
+        let separated = emit(vec![spill(0, 0), spill(1, 1)]);
+        let save = Edit { gap: 0, from: Loc::Reg(xmm(0)), to: Loc::Scratch, class: RegClass::Vector };
+        let restore = Edit { from: Loc::Scratch, to: Loc::Reg(xmm(1)), ..save };
+        let busy = emit(vec![save, spill(0, 0), spill(0, 1), restore]);
+        for code in [separated, busy] {
+            assert_eq!(code.iter().filter(|&&b| b == 0xc7).count(), 2, "{code:02x?}");
+        }
+    }
+
+    /// `machine_dce` on one block.
+    fn stores(insts: &[MInst]) -> Vec<MInst> {
         let mut lc = LowerCtx::default();
         lc.insts.extend_from_slice(insts);
         lc.vreg_class.resize(4, RegClass::Int);
         lc.call_infos.push(CallInfo::default());
         lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
-        lc.volatile_imm_store = volatile;
         machine_dce(&mut lc, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
         assert_eq!(lc.mblocks[0].end as usize, lc.insts.len());
         lc.insts
@@ -8131,12 +8204,12 @@ mod tests {
         let wide = |disp| MInst::Store { op: StoreOp::V128, rs: z, mem: at(disp) };
         // Both orders; the merged store is at the lower address, in the
         // place of the second one.
-        assert_eq!(stores(&[zero(8), zero(16)], false), [vconst, wide(8)]);
-        assert_eq!(stores(&[zero(16), zero(8)], false), [vconst, wide(8)]);
+        assert_eq!(stores(&[zero(8), zero(16)]), [vconst, wide(8)]);
+        assert_eq!(stores(&[zero(16), zero(8)]), [vconst, wide(8)]);
         // Later pairs reuse the register; then lone stores of 8 and 4 bytes.
         let lone4 = MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(100) };
         assert_eq!(
-            stores(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4], false),
+            stores(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4]),
             [
                 vconst,
                 wide(0),
@@ -8152,19 +8225,17 @@ mod tests {
         let one = |disp| MInst::StoreImm { sz: Sz::Q, imm: 1, mem: at(disp) };
         let phys = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Base { base: rr(RDI), disp } };
         for code in [vec![zero(8)], vec![zero(8), zero(24)], vec![narrow(8), narrow(12)], vec![one(8), one(16)], vec![phys(8), phys(16)], vec![zero(8), lone4]] {
-            assert_eq!(stores(&code, false), code);
+            assert_eq!(stores(&code), code);
         }
-        // A volatile immediate store in the function: nothing changes.
-        assert_eq!(stores(&[zero(8), zero(16)], true), [zero(8), zero(16)]);
         // What the first store may pass: pure definitions of other
         // registers, immediate stores to other bytes of the same base.
         let def = |rd| MInst::MovImm { sz: Sz::Q, rd, value: 3 };
         let used = MInst::Store { op: StoreOp::Q64, rs: other, mem: AMode::Base { base: rr(RSI), disp: 0 } };
-        assert_eq!(stores(&[zero(8), def(other), zero(16), used], false), [vconst, def(other), wide(8), used]);
-        assert_eq!(stores(&[zero(8), one(32), zero(16)], false), [vconst, one(32), wide(8)]);
+        assert_eq!(stores(&[zero(8), def(other), zero(16), used]), [vconst, def(other), wide(8), used]);
+        assert_eq!(stores(&[zero(8), one(32), zero(16)]), [vconst, one(32), wide(8)]);
         // (With the register at hand, the narrow zero stores use it too.)
         let low4 = |disp| MInst::Store { op: StoreOp::F32, rs: z, mem: at(disp) };
-        assert_eq!(stores(&[zero(8), narrow(4), narrow(16), zero(0)], false), [vconst, low4(4), low4(16), wide(0)]);
+        assert_eq!(stores(&[zero(8), narrow(4), narrow(16), zero(0)]), [vconst, low4(4), low4(16), wide(0)]);
         // What it may not pass.
         let load = |mem| MInst::Load { op: LoadOp::Q64, rd: other, mem };
         let reg_store = |mem| MInst::Store { op: StoreOp::Q64, rs: other, mem };
@@ -8191,22 +8262,22 @@ mod tests {
             MInst::CmpImm { sz: Sz::Q, rn: other, imm: 1 },
         ] {
             let code = [def(other), zero(8), barrier, zero(16), used];
-            assert_eq!(stores(&code, false), code, "{barrier:?}");
+            assert_eq!(stores(&code), code, "{barrier:?}");
         }
         // Stack slots: another slot is apart, the same bytes are not.
         let on_slot = |slot, off| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Slot { slot, off } };
         let slot_store = |op, slot| MInst::Store { op, rs: z, mem: AMode::Slot { slot, off: 0 } };
-        let got = stores(&[on_slot(0, 0), on_slot(1, 0), on_slot(0, 8)], false);
+        let got = stores(&[on_slot(0, 0), on_slot(1, 0), on_slot(0, 8)]);
         assert_eq!(got, [vconst, slot_store(StoreOp::F64, 1), slot_store(StoreOp::V128, 0)]);
         let code = [on_slot(0, 0), MInst::StoreImm { sz: Sz::L, imm: 0, mem: AMode::Slot { slot: 0, off: 4 } }, on_slot(0, 8)];
-        assert_eq!(stores(&code, false), code);
+        assert_eq!(stores(&code), code);
         // The register does not outlive a call, nor the window of the search.
         let call = MInst::CallInd { rn: other, info: 0 };
-        assert_eq!(stores(&[def(other), zero(0), zero(8), call, zero(64)], false), [def(other), vconst, wide(0), call, zero(64)]);
+        assert_eq!(stores(&[def(other), zero(0), zero(8), call, zero(64)]), [def(other), vconst, wide(0), call, zero(64)]);
         let mut far = vec![zero(8)];
         far.extend((0..20).map(|k| one(64 + 8 * k)));
         far.push(zero(16));
-        assert_eq!(stores(&far, false), far);
+        assert_eq!(stores(&far), far);
     }
 
     #[test]

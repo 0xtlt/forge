@@ -327,17 +327,18 @@ fn a_zero_store_does_not_move_past_what_may_observe_it() {
 
 #[test]
 fn volatile_and_atomic_zero_stores_keep_their_width() {
-    // One volatile immediate store keeps every immediate store of the
-    // function as written (its width and its order with the others are
-    // observable).
+    // The volatile pair stays scalar; the ordinary pair still combines.
     let volatile = on_buffer(" store volatile z, p+8\n store volatile z, p+16\n store z, p+32\n store z, p+40\n return z\n");
-    assert_eq!((imm_q_stores(&volatile), sse_stores(&volatile), xorps(&volatile)), (4, 0, 0), "{:02x?}", volatile.code);
+    assert_eq!((sse_stores(&volatile), xorps(&volatile)), (1, 1), "{:02x?}", volatile.code);
+    let barrier = on_buffer(" store z, p+8\n store volatile z, p+32\n store z, p+16\n return z\n");
+    assert_eq!((imm_q_stores(&barrier), sse_stores(&barrier)), (2, 0), "{:02x?}", barrier.code);
     let atomic = on_buffer(" k = iconst.i64 8\n a = iadd p, k\n b = iadd a, k\n atomic_store relaxed z, a\n atomic_store relaxed z, b\n return z\n");
     assert_eq!((sse_stores(&atomic), xorps(&atomic)), (0, 0), "{:02x?}", atomic.code);
     run(
         "volatile",
         &[
             (&volatile, Run::Buffer(buffer(&[(1, 0), (2, 0), (4, 0), (5, 0)]), Some(0))),
+            (&barrier, Run::Buffer(buffer(&[(1, 0), (2, 0), (4, 0)]), Some(0))),
             (&atomic, Run::Buffer(buffer(&[(1, 0), (2, 0)]), Some(0))),
         ],
     );
