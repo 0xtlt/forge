@@ -18,6 +18,7 @@ pub mod features;
 mod locals;
 pub mod lower;
 pub mod object;
+mod peephole;
 pub mod shrink;
 pub mod tag_asm;
 

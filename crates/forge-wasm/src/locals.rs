@@ -169,9 +169,10 @@ pub(crate) fn compact(
         }
     }
 
-    // The accesses left, and the local each ends up in.
-    let kept: Vec<usize> = (0..ops.len()).filter(|&k| matches!(actions[k], Action::Keep | Action::Tee)).collect();
-    let color = assign(ops, &kept, ctl, targets, np, types).unwrap_or_else(|| (0..total as u32).collect());
+    // The accesses left, and the local each ends up in (also eliminates
+    // path-dead `local.set` / `local.tee` via CFG liveness before coloring).
+    let color = assign(ops, &mut actions, &mut removed, ctl, targets, np, types)
+        .unwrap_or_else(|| (0..total as u32).collect());
 
     // After colouring, `local.get $c; local.set $c` is no copy at all,
     // `local.set $c; local.get $c` is a `local.tee $c`, and `local.tee $c;
@@ -796,9 +797,20 @@ fn bit(set: &[u64], x: usize) -> bool {
 }
 
 /// The colour (the local it is merged into) of every local, from the
-/// liveness of the accesses `kept` (indices in `ops`). Parameters keep
-/// their index. `None` when the function is too large to analyse.
-fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: usize, types: &[ValType]) -> Option<Vec<u32>> {
+/// liveness of the surviving accesses in `ops` / `actions`. Also eliminates
+/// CFG-dead writes (`local.set` -> `drop`, `local.tee` -> removed, and
+/// `local.get; dead local.set` -> removed) before building the interference
+/// graph. Parameters keep their index. `None` when the function is too large
+/// to analyse.
+fn assign(
+    ops: &[LocalOp],
+    actions: &mut [Action],
+    removed: &mut u32,
+    ctl: &[CtlOp],
+    targets: &[u32],
+    np: usize,
+    types: &[ValType],
+) -> Option<Vec<u32>> {
     let n = types.len();
     let w = n.div_ceil(64);
     // Segment `s`: the accesses between control instructions `s - 1` and `s`.
@@ -877,16 +889,118 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
         }
     }
 
-    // Segment of each kept access.
-    let mut seg_of = Vec::with_capacity(kept.len());
-    let mut j = 0usize;
-    for &k in kept {
-        while j < ctl.len() && ctl[j].off < ops[k].off {
-            j += 1;
-        }
-        seg_of.push(j as u32);
-    }
     let is_def = |k: usize| ops[k].kind != LocalOpKind::Get;
+    let mut kept: Vec<usize>;
+    let mut seg_of: Vec<u32>;
+    let mut live_in: Rows;
+    let mut out = vec![0u64; w];
+    let mut live = vec![0u64; w];
+
+    // Iteratively compute CFG liveness and eliminate path-dead writes
+    // (`local.tee` -> removed, `local.set` -> `drop`, and `local.get; dead set` -> removed).
+    let mut round = 0u32;
+    loop {
+        kept = (0..ops.len()).filter(|&k| matches!(actions[k], Action::Keep | Action::Tee)).collect();
+        seg_of = Vec::with_capacity(kept.len());
+        let mut j = 0usize;
+        for &k in &kept {
+            while j < ctl.len() && ctl[j].off < ops[k].off {
+                j += 1;
+            }
+            seg_of.push(j as u32);
+        }
+
+        // Upward-exposed reads and writes of each segment.
+        let mut uses = Rows::new(nseg, w);
+        let mut defs = Rows::new(nseg, w);
+        for (i, &k) in kept.iter().enumerate() {
+            let (s, x) = (seg_of[i] as usize, ops[k].idx as usize);
+            if is_def(k) {
+                defs.set(s, x);
+            } else if !defs.get(s, x) {
+                uses.set(s, x);
+            }
+        }
+
+        // Live-in sets, to a fixed point (backwards, so loops take few rounds).
+        live_in = Rows::new(nseg, w);
+        loop {
+            let mut changed = false;
+            for s in (0..nseg).rev() {
+                out.iter_mut().for_each(|x| *x = 0);
+                for &t in &succs[s] {
+                    for (a, b) in out.iter_mut().zip(live_in.row(t as usize)) {
+                        *a |= b;
+                    }
+                }
+                let (u, d) = (uses.row(s), defs.row(s));
+                let base = s * w;
+                for q in 0..w {
+                    let v = u[q] | (out[q] & !d[q]);
+                    if v != live_in.bits[base + q] {
+                        live_in.bits[base + q] = v;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        if round >= 4 {
+            break;
+        }
+        round += 1;
+        let mut killed = false;
+        let mut i_end = kept.len();
+        for s in (0..nseg).rev() {
+            let mut i_start = i_end;
+            while i_start > 0 && seg_of[i_start - 1] as usize == s {
+                i_start -= 1;
+            }
+            live.iter_mut().for_each(|x| *x = 0);
+            for &t in &succs[s] {
+                for (a, b) in live.iter_mut().zip(live_in.row(t as usize)) {
+                    *a |= b;
+                }
+            }
+            for i in (i_start..i_end).rev() {
+                let k = kept[i];
+                let x = ops[k].idx as usize;
+                if is_def(k) {
+                    if !bit(&live, x) {
+                        if ops[k].kind == LocalOpKind::Tee || actions[k] == Action::Tee {
+                            actions[k] = Action::Remove;
+                            *removed += 1;
+                            killed = true;
+                        } else if actions[k] == Action::Keep {
+                            actions[k] = Action::Drop;
+                            if k > 0
+                                && ops[k - 1].kind == LocalOpKind::Get
+                                && actions[k - 1] == Action::Keep
+                                && ops[k - 1].off + ops[k - 1].len() == ops[k].off
+                            {
+                                actions[k - 1] = Action::Remove;
+                                actions[k] = Action::Remove;
+                                *removed += 2;
+                            }
+                            killed = true;
+                        }
+                    } else {
+                        live[x / 64] &= !(1 << (x % 64));
+                    }
+                } else if actions[k] == Action::Keep {
+                    live[x / 64] |= 1 << (x % 64);
+                }
+            }
+            i_end = i_start;
+        }
+        if !killed {
+            break;
+        }
+    }
+
     // `k` writes the value of the `local.get` just before it (a copy):
     // the local read. That `get` may have been removed, its value left on
     // the stack by a `tee` of the same local: still a copy.
@@ -899,50 +1013,10 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
         (g.kind == LocalOpKind::Get && g.off + g.len() == ops[k].off).then_some(g.idx as usize)
     };
 
-    // Upward-exposed reads and writes of each segment.
-    let mut uses = Rows::new(nseg, w);
-    let mut defs = Rows::new(nseg, w);
-    for (i, &k) in kept.iter().enumerate() {
-        let (s, x) = (seg_of[i] as usize, ops[k].idx as usize);
-        if is_def(k) {
-            defs.set(s, x);
-        } else if !defs.get(s, x) {
-            uses.set(s, x);
-        }
-    }
-
-    // Live-in sets, to a fixed point (backwards, so loops take few rounds).
-    let mut live_in = Rows::new(nseg, w);
-    let mut out = vec![0u64; w];
-    loop {
-        let mut changed = false;
-        for s in (0..nseg).rev() {
-            out.iter_mut().for_each(|x| *x = 0);
-            for &t in &succs[s] {
-                for (a, b) in out.iter_mut().zip(live_in.row(t as usize)) {
-                    *a |= b;
-                }
-            }
-            let (u, d) = (uses.row(s), defs.row(s));
-            let base = s * w;
-            for q in 0..w {
-                let v = u[q] | (out[q] & !d[q]);
-                if v != live_in.bits[base + q] {
-                    live_in.bits[base + q] = v;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
     // Interference: a local written while another is live (but for the
     // local a copy reads, which holds the same value).
     let mut inter = Rows::new(n, w);
     let mut first = vec![usize::MAX; n];
-    let mut live = vec![0u64; w];
     let mut i_end = kept.len();
     for s in (0..nseg).rev() {
         let mut i_start = i_end;
@@ -999,9 +1073,8 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
         }
     }
 
-    // Coalescing: the two sides of a copy become one class when no member
-    // of one interferes with a member of the other. `inter[rep]` is the
-    // union of its members' rows.
+    // Coalescing: prioritize the most frequent copy pairs first so hot copies
+    // are not blocked by a single cold copy.
     let mut rep: Vec<u32> = (0..n as u32).collect();
     let mut members: Vec<SmallVec<[u32; 2]>> = (0..n as u32).map(|x| SmallVec::from_elem(x, 1)).collect();
     fn find(rep: &mut [u32], mut x: u32) -> u32 {
@@ -1011,12 +1084,19 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
         }
         x
     }
+    let mut copy_freq: rustc_hash::FxHashMap<(usize, usize), (u32, usize)> = rustc_hash::FxHashMap::default();
     for i in 0..kept.len() {
         let Some(a) = copy_src(i) else { continue };
         let x = ops[kept[i]].idx as usize;
-        if types[a] != types[x] {
+        if a == x || types[a] != types[x] {
             continue;
         }
+        let pair = if a < x { (a, x) } else { (x, a) };
+        copy_freq.entry(pair).and_modify(|e| e.0 += 1).or_insert((1, i));
+    }
+    let mut copy_pairs: Vec<((usize, usize), u32, usize)> = copy_freq.into_iter().map(|(p, (cnt, pos))| (p, cnt, pos)).collect();
+    copy_pairs.sort_unstable_by_key(|&(_, cnt, pos)| (std::cmp::Reverse(cnt), pos));
+    for ((a, x), _, _) in copy_pairs {
         let (ra, rx) = (find(&mut rep, a as u32) as usize, find(&mut rep, x as u32) as usize);
         if ra == rx || (ra < np && rx < np) {
             continue;
@@ -1034,50 +1114,147 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
         first[keep] = first[keep].min(first[gone]);
     }
 
-    // Colouring of the classes by first access: each takes the first colour
-    // of its type that no local it interferes with has. The parameters are
-    // colours of their own from the start.
-    let mut color: Vec<u32> = (0..n as u32).collect();
-    // Colour of each local (an index in `colors`), once it has one.
-    let mut assigned = vec![u32::MAX; n];
-    let mut colors: Vec<(u32, ValType)> = Vec::new();
-    for (p, &ty) in types.iter().enumerate().take(np) {
-        let r = find(&mut rep, p as u32) as usize;
-        for &m in &members[r] {
-            assigned[m as usize] = p as u32;
-            color[m as usize] = p as u32;
+    // Colouring of the classes: try interval-start order, largest-degree-first,
+    // and DSATUR, keeping whichever allocates the fewest distinct locals.
+    let active_classes: Vec<usize> = (np..n).filter(|&x| rep[x] == x as u32 && first[x] != usize::MAX).collect();
+
+    let greedy_color = |order: &[usize]| -> (Vec<u32>, usize) {
+        let mut color: Vec<u32> = (0..n as u32).collect();
+        let mut assigned = vec![u32::MAX; n];
+        let mut colors: Vec<(u32, ValType)> = Vec::new();
+        for (p, &ty) in types.iter().enumerate().take(np) {
+            let r = find(&mut rep.clone(), p as u32) as usize;
+            for &m in &members[r] {
+                assigned[m as usize] = p as u32;
+                color[m as usize] = p as u32;
+            }
+            colors.push((p as u32, ty));
         }
-        colors.push((p as u32, ty));
-    }
-    let mut classes: Vec<usize> = (np..n).filter(|&x| rep[x] == x as u32 && first[x] != usize::MAX).collect();
-    classes.sort_unstable_by_key(|&x| first[x]);
-    let mut stamp: Vec<usize> = Vec::new();
-    for r in classes {
-        stamp.resize(colors.len(), usize::MAX);
-        for (q, &word) in inter.row(r).iter().enumerate() {
-            let mut word = word;
-            while word != 0 {
-                let y = q * 64 + word.trailing_zeros() as usize;
-                word &= word - 1;
-                if assigned[y] != u32::MAX {
-                    stamp[assigned[y] as usize] = r;
+        let mut stamp: Vec<usize> = Vec::new();
+        for &r in order {
+            stamp.resize(colors.len(), usize::MAX);
+            for (q, &word) in inter.row(r).iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let y = q * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    if assigned[y] != u32::MAX {
+                        stamp[assigned[y] as usize] = r;
+                    }
                 }
             }
-        }
-        let c = match (0..colors.len()).find(|&c| colors[c].1 == types[r] && stamp[c] != r) {
-            Some(c) => c,
-            None => {
-                colors.push((r as u32, types[r]));
-                colors.len() - 1
+            let c = match (0..colors.len()).find(|&c| colors[c].1 == types[r] && stamp[c] != r) {
+                Some(c) => c,
+                None => {
+                    colors.push((r as u32, types[r]));
+                    colors.len() - 1
+                }
+            };
+            let local = colors[c].0;
+            for &m in &members[r] {
+                assigned[m as usize] = c as u32;
+                color[m as usize] = local;
             }
-        };
-        let local = colors[c].0;
-        for &m in &members[r] {
-            assigned[m as usize] = c as u32;
-            color[m as usize] = local;
+        }
+        (color, colors.len())
+    };
+
+    let mut by_first = active_classes.clone();
+    by_first.sort_unstable_by_key(|&x| first[x]);
+    let (mut best_color, mut best_count) = greedy_color(&by_first);
+
+    // Only run secondary heuristics when there are enough classes to matter.
+    if active_classes.len() >= 4 && active_classes.len() <= 512 {
+        // Compute interference degree among active classes of the same ValType.
+        let mut deg = vec![0u32; n];
+        for &r in &active_classes {
+            let mut d = 0u32;
+            for &word in inter.row(r) {
+                d += word.count_ones();
+            }
+            deg[r] = d;
+        }
+        let mut by_deg = active_classes.clone();
+        by_deg.sort_unstable_by_key(|&x| (std::cmp::Reverse(deg[x]), first[x]));
+        let (c2, n2) = greedy_color(&by_deg);
+        if n2 < best_count {
+            best_color = c2;
+            best_count = n2;
+        }
+
+        // DSATUR coloring (pick uncolored class with highest number of distinct
+        // forbidden neighbor colors of the same ValType, tie-break by degree).
+        let mut color: Vec<u32> = (0..n as u32).collect();
+        let mut assigned = vec![u32::MAX; n];
+        let mut colors: Vec<(u32, ValType)> = Vec::new();
+        for (p, &ty) in types.iter().enumerate().take(np) {
+            let r = find(&mut rep, p as u32) as usize;
+            for &m in &members[r] {
+                assigned[m as usize] = p as u32;
+                color[m as usize] = p as u32;
+            }
+            colors.push((p as u32, ty));
+        }
+        let mut remaining = by_deg;
+        let mut stamp: Vec<usize> = Vec::new();
+        let mut step = 0usize;
+        while !remaining.is_empty() {
+            // Find remaining class with max saturation (distinct same-type neighbor colors).
+            let mut pick_pos = 0usize;
+            let mut best_key = (0u32, 0u32, usize::MAX);
+            for (pos, &r) in remaining.iter().enumerate() {
+                step += 1;
+                stamp.resize(colors.len(), 0);
+                let mut sat = 0u32;
+                for (q, &word) in inter.row(r).iter().enumerate() {
+                    let mut word = word;
+                    while word != 0 {
+                        let y = q * 64 + word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let ac = assigned[y];
+                        if ac != u32::MAX && colors[ac as usize].1 == types[r] && stamp[ac as usize] != step {
+                            stamp[ac as usize] = step;
+                            sat += 1;
+                        }
+                    }
+                }
+                let key = (sat, deg[r], usize::MAX - first[r]);
+                if key > best_key {
+                    best_key = key;
+                    pick_pos = pos;
+                }
+            }
+            let r = remaining.swap_remove(pick_pos);
+            step += 1;
+            stamp.resize(colors.len(), 0);
+            for (q, &word) in inter.row(r).iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let y = q * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    if assigned[y] != u32::MAX {
+                        stamp[assigned[y] as usize] = step;
+                    }
+                }
+            }
+            let c = match (0..colors.len()).find(|&c| colors[c].1 == types[r] && stamp[c] != step) {
+                Some(c) => c,
+                None => {
+                    colors.push((r as u32, types[r]));
+                    colors.len() - 1
+                }
+            };
+            let local = colors[c].0;
+            for &m in &members[r] {
+                assigned[m as usize] = c as u32;
+                color[m as usize] = local;
+            }
+        }
+        if colors.len() < best_count {
+            best_color = color;
         }
     }
-    Some(color)
+    Some(best_color)
 }
 
 #[cfg(test)]
