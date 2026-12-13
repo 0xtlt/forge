@@ -539,11 +539,11 @@ block0(x: i64, y: i64):
 fn o1_late_inlining_respects_caller_size_cap_and_hint_threshold() {
     use forge_ir::parse::parse_module;
 
-    // 1. An `inlinehint` closure of ~90 cost (> 68 = O1_HINT_THRESHOLD * 1.25)
+    // 1. An `inlinehint` closure of ~160 cost (> 118 = O1_HINT_THRESHOLD * 1.25)
     //    must NOT be late-inlined at O1 (avoiding double-multiplying by `hint`).
     let mut big_body = String::new();
     let mut prev = "x".to_string();
-    for k in 1..=45 {
+    for k in 1..=80 {
         big_body.push_str(&format!("  a{k} = imul {prev}, y\n  b{k} = iadd a{k}, {prev}\n"));
         prev = format!("b{k}");
     }
@@ -583,7 +583,7 @@ block0(x: i64, n: i64):
     let calls_big = driver.layout_insts().any(|(_, i)| {
         matches!(driver.inst(i), InstData::Call { callee, .. } if m.decls.func(*callee).name == "big_closure")
     });
-    assert!(calls_big, "expected O1 late inliner to keep ~90-cost inlinehint closure out of line");
+    assert!(calls_big, "expected O1 late inliner to keep ~160-cost inlinehint closure out of line");
 
     // 2. A caller with many devirtualized sites sharing an eligible ~45-cost
     //    `inlinehint` closure must stay bounded by `O1_MAX_CALLER_SIZE` (8_000).

@@ -2845,8 +2845,10 @@ const O1_THRESHOLD: usize = 16;
 /// At O1, unhinted acyclic zero-slot leaf helpers (comparators, small slice
 /// steps) inline up to this budget without causing transitive inlining.
 const O1_LEAF_THRESHOLD: usize = 28;
-/// At O1, `#[inline]` callees with loops or several non-cold calls stay capped.
-const O1_HINT_THRESHOLD: usize = 55;
+/// At O1, `#[inline]` callees inline up to the same budget as leaf helpers:
+/// the call is paid on every execution, and `-O1` exists to remove that
+/// abstraction overhead without the `-O2` pass pipeline.
+const O1_HINT_THRESHOLD: usize = 95;
 /// At O1, acyclic `#[inline]` leaf and single-call helpers (e.g. `core`/`alloc`
 /// iterator steps, UTF-8 encoders/decoders, `String::push`, `Vec::push`,
 /// `char::is_whitespace`, `precondition_check`) inline up to this hot-cost
@@ -8414,12 +8416,12 @@ block7:
     }
 
     #[test]
-    fn o1_inlines_always_and_acyclic_hint_leaves_while_keeping_heavy_helpers_out_of_line() {
+    fn o1_inlines_always_and_hint_helpers_while_keeping_heavy_helpers_out_of_line() {
         let leaf_hint_body = chain("v", "x", "y", 32); // hot_cost ~65, total ~95 with cold panic blocks
         let cold_body = chain("c", "x", "y", 16);
         let single_call_hint = chain("s", "x", "y", 28);
         let small_leaf = chain("q", "x", "y", 10); // cost ~21 <= O1_LEAF_THRESHOLD
-        let loop_leaf = chain("q", "acc", "i", 30); // cost ~64 > O1_HINT_THRESHOLD (55), <= O1_HINT_LEAF_THRESHOLD (95)
+        let loop_leaf = chain("q", "acc", "i", 30); // cost ~64 <= O1_HINT_THRESHOLD (95)
         let heavy_plain = chain("h", "x", "y", 40); // cost ~81 > O1_THRESHOLD
         let slow_branch = chain("w", "x", "mode", 60);
         let src = format!(
@@ -8504,10 +8506,10 @@ block0(x: i64, y: i64):
         let mut opt = orig.clone();
         crate::optimize_module(&mut opt, OptLevel::O1);
         verify_module(&opt).unwrap();
-        for inlined in ["always_fn", "hint_leaf_cold", "hint_one_call", "small_plain_leaf", "pruned_hint"] {
+        for inlined in ["always_fn", "hint_leaf_cold", "hint_one_call", "small_plain_leaf", "pruned_hint", "hint_loop"] {
             assert!(!calls(&opt, "caller", inlined), "expected @{inlined} inlined at O1:\n{opt}");
         }
-        for kept in ["heavy_plain", "hint_loop"] {
+        for kept in ["heavy_plain"] {
             assert!(calls(&opt, "caller", kept), "expected @{kept} kept out of line at O1:\n{opt}");
         }
         check_run(&orig, &opt, "caller", &[11, 3]);
