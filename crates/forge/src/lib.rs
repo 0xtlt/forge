@@ -670,9 +670,13 @@ fn compile_functions_with_layout(
     let mut funcs = Vec::with_capacity(work.len());
     for (k, r) in out.into_iter().enumerate() {
         let mut cf = r.unwrap()?;
-        if let Some(l) = layout {
-            cf.cold = l.is_cold.get(work[k].0.index()).copied().unwrap_or(false);
-        }
+        cf.cold = match layout {
+            Some(l) => l.is_cold.get(work[k].0.index()).copied().unwrap_or(false),
+            None => {
+                let d = module.decls.func(work[k].0);
+                d.cold || d.noreturn
+            }
+        };
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
     }
@@ -941,5 +945,54 @@ block2:
         // the same one as for WASI 0.1.
         assert_eq!(&p2[..8], b"\0asm\x01\x00\x00\x00");
         assert_eq!(p2, object("wasm32-wasip1"));
+    }
+
+    #[test]
+    fn non_pgo_cold_and_noreturn_functions_emit_to_cold_text_section() {
+        use object::{Object, ObjectSection, ObjectSymbol};
+        const IR: &str = r#"
+func @hot_fn(i64) -> i64 export {
+block0(x: i64):
+  k = iconst.i64 1
+  r = iadd x, k
+  return r
+}
+func @cold_fn(i64) -> i64 export cold {
+block0(x: i64):
+  k = iconst.i64 2
+  r = iadd x, k
+  return r
+}
+"#;
+        let m = ir::parse::parse_module(IR).unwrap();
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let opts = CompileOptions { triple: triple.to_string(), opt_level: OptLevel::O3, verify: true, threads: 1, ..Default::default() };
+            let bytes = compile_module(m.clone(), &opts).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let mut saw_hot = false;
+            let mut saw_cold = false;
+            for sym in obj.symbols() {
+                let Ok(name) = sym.name() else { continue };
+                let Some(sec_idx) = sym.section_index() else { continue };
+                let sec_name = obj.section_by_index(sec_idx).unwrap().name().unwrap();
+                if name == "hot_fn" || name == "_hot_fn" {
+                    saw_hot = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text");
+                    } else {
+                        assert!(sec_name.starts_with(".text") && !sec_name.starts_with(".text.unlikely"), "{sec_name}");
+                    }
+                }
+                if name == "cold_fn" || name == "_cold_fn" {
+                    saw_cold = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text_cold", "{sec_name}");
+                    } else {
+                        assert!(sec_name.starts_with(".text.unlikely."), "{sec_name}");
+                    }
+                }
+            }
+            assert!(saw_hot && saw_cold, "{triple}: missing symbols");
+        }
     }
 }

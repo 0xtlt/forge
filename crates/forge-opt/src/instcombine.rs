@@ -320,6 +320,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     if has_non_entry_int_param && fold_ord_params(f) {
         pre_changed = true;
     }
+    if has_non_entry_int_param && simplify_dead_param_bitfields(f) {
+        pre_changed = true;
+    }
     // A vtable or a callee known through a join: only looked for where an
     // indirect call is left, or a join may be given one address.
     if (has_call_indirect.get() || has_symbol_edge.get()) && crate::options().devirt && crate::devirt::run(f, decls) {
@@ -507,6 +510,149 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         && memcmp_calls.capacity() <= 1 << 16
     {
         let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_sign, memcmp_calls });
+    }
+    changed
+}
+
+/// Eliminates dead high-bit read-modify-writes on loop-carried integer block
+/// parameters (`next = (param & clear_mask) | low`, as produced by SROA for
+/// narrow fields inside padded words like `RangeInclusive::exhausted`) when no
+/// use of `param` anywhere in the function can observe any bit in `clear_mask`.
+fn simplify_dead_param_bitfields(f: &mut Function) -> bool {
+    struct Cand {
+        bor_inst: Inst,
+        band_inst: Inst,
+        pv: Value,
+        low: Value,
+        pb: Block,
+        pi: usize,
+        clear_mask: u128,
+    }
+    let Some(entry) = f.entry_block() else { return false };
+    let mut cands: SmallVec<[Cand; 4]> = SmallVec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let InstData::Binary { op: BinaryOp::Bor, args: [x, y] } = *f.inst(i) else { continue };
+            for (masked, low) in [(x, y), (y, x)] {
+                let mv = f.resolve(masked);
+                let ValueDef::Result(bi, 0) = f.value_def(mv) else { continue };
+                let InstData::Binary { op: BinaryOp::Band, args: [ba, bb] } = *f.inst(bi) else { continue };
+                let (pv, clear_mask) = if let Some((_, k)) = iconst_of(f, bb) {
+                    (f.resolve(ba), k)
+                } else if let Some((_, k)) = iconst_of(f, ba) {
+                    (f.resolve(bb), k)
+                } else {
+                    continue;
+                };
+                if clear_mask == 0 {
+                    continue;
+                }
+                let ValueDef::Param(pb, pi) = f.value_def(pv) else { continue };
+                if pb == entry || !f.value_type(pv).is_int() {
+                    continue;
+                }
+                if possible_bits(f, low, 0) & clear_mask != 0 {
+                    continue;
+                }
+                cands.push(Cand {
+                    bor_inst: i,
+                    band_inst: bi,
+                    pv,
+                    low: f.resolve(low),
+                    pb,
+                    pi: pi as usize,
+                    clear_mask,
+                });
+                break;
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let only_edge_to_param = |f: &Function, i: Inst, target: Value, pb: Block, pi: usize| -> bool {
+        let d = f.inst(i);
+        match *d {
+            InstData::Jump { .. } | InstData::Invoke { .. } => {}
+            InstData::Brif { cond, .. } if f.resolve(cond) != target => {}
+            InstData::Switch { arg, .. } if f.resolve(arg) != target => {}
+            _ => return false,
+        }
+        (0..num_edges(f, i)).all(|e| {
+            let bc = edge(f, i, e);
+            f.list(bc.args)
+                .iter()
+                .enumerate()
+                .all(|(idx, &av)| f.resolve(av) != target || (bc.block == pb && idx == pi))
+        })
+    };
+    let mut changed = false;
+    let mut dead_bors: SmallVec<[Inst; 4]> = SmallVec::new();
+    for Cand { bor_inst, band_inst, pv, low, pb, pi, clear_mask } in cands {
+        let bor_val = f.first_result(bor_inst);
+        let band_val = f.first_result(band_inst);
+        let mut ok = true;
+        'scan: for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                let d = f.inst(i);
+                // Check uses of `band_val`: must only be `bor_inst`.
+                if i != bor_inst {
+                    let mut bad = false;
+                    f.for_each_arg(i, |v| {
+                        if f.resolve(v) == band_val {
+                            bad = true;
+                        }
+                    });
+                    if bad {
+                        ok = false;
+                        break 'scan;
+                    }
+                }
+                // Check uses of `bor_val` and `pv`.
+                let mut uses_bor = false;
+                let mut uses_p = false;
+                f.for_each_arg(i, |v| {
+                    let vr = f.resolve(v);
+                    if vr == bor_val {
+                        uses_bor = true;
+                    }
+                    if vr == pv {
+                        uses_p = true;
+                    }
+                });
+                if uses_bor && !only_edge_to_param(f, i, bor_val, pb, pi) {
+                    ok = false;
+                    break 'scan;
+                }
+                if uses_p && i != band_inst {
+                    let safe_use = match *d {
+                        InstData::Unary { op: UnaryOp::Trunc, ty: nt, arg } if f.resolve(arg) == pv => {
+                            mask(nt, u128::MAX) & clear_mask == 0
+                        }
+                        InstData::Binary { op: BinaryOp::Band, args: [a, b2] } => {
+                            let other = if f.resolve(a) == pv { b2 } else { a };
+                            iconst_of(f, other).is_some_and(|(_, k)| k & clear_mask == 0)
+                        }
+                        _ => only_edge_to_param(f, i, pv, pb, pi),
+                    };
+                    if !safe_use {
+                        ok = false;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if ok {
+            f.replace_uses(bor_val, low);
+            dead_bors.push(bor_inst);
+            changed = true;
+        }
+    }
+    if !dead_bors.is_empty() {
+        resolve_aliases(f);
+        for &b in &f.layout {
+            f.blocks[b.index()].insts.retain(|i| !dead_bors.contains(i));
+        }
     }
     changed
 }
@@ -1326,6 +1472,7 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
     let r = match *d {
         InstData::Iconst { ty, imm } => mask(ty, imm as i128 as u128),
         InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
+        InstData::Overflow { .. } if matches!(f.values[f.resolve(v).index()].def, ValueDef::Result(_, 1)) => 1,
         InstData::VBitmask { shape, .. } => (1 << shape.lanes()) - 1,
         InstData::Load { flags, .. } if flags.contains(MemFlags::BOOL) => 1,
         // A narrowed value is at most what it was, and at most what the
@@ -2421,6 +2568,70 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
         }
         _ => {}
+    }
+    // Distribute `x + select(c, a, b)` when one arm is 0 (and `x` is not itself
+    // a select) into `select(c, x + a, x + b)` so `0` eliminates an add and
+    // lets `x + y` reuse an existing midpoint (`binary_search_by`: `mid = base
+    // + half; base = base + select(c, 0, half)` -> `select(c, base, mid)`).
+    if op == Iadd && ty.is_int() && !matches!(da, Some(InstData::Select { .. })) && matches!(db, Some(InstData::Select { .. }))
+        || op == Iadd && ty.is_int() && matches!(da, Some(InstData::Select { .. })) && !matches!(db, Some(InstData::Select { .. }))
+    {
+        let (x, sv) = if matches!(db, Some(InstData::Select { .. })) { (a, b) } else { (b, a) };
+        if c.single_use(sv)
+            && let Some(InstData::Select { cond: sc1, args: [sa, sb] }) = c.def(sv)
+        {
+            let find_add = |c: &Cx, p: Value, q: Value| -> Option<Value> {
+                let (pr, qr) = (c.f.resolve(p), c.f.resolve(q));
+                c.out.iter().rev().take(24).find_map(|&ii| {
+                    matches!(
+                        *c.f.inst(ii),
+                        InstData::Binary { op: BinaryOp::Iadd, args: [u, v] }
+                            if (c.f.resolve(u) == pr && c.f.resolve(v) == qr)
+                                || (c.f.resolve(u) == qr && c.f.resolve(v) == pr)
+                    )
+                    .then(|| c.f.first_result(ii))
+                })
+            };
+            // Single-level: `x + select(c, 0, y)` -> `select(c, x, x + y)` (and symmetric).
+            // Same op count, shortens `cmp -> cmov -> add` to `cmp -> cmov`, drops the
+            // zero register, and lets GVN/CSE reuse a dominating `x + y` (e.g. `mid =
+            // base + half` before a bounds check in binary search).
+            if c.ic(sa) == Some(0) && !matches!(c.def(sb), Some(InstData::Select { .. })) {
+                let sum = find_add(c, x, sb).unwrap_or_else(|| c.bin(Iadd, x, sb));
+                return Act::Rewrite(InstData::Select { cond: sc1, args: [x, sum] });
+            }
+            if c.ic(sb) == Some(0) && !matches!(c.def(sa), Some(InstData::Select { .. })) {
+                let sum = find_add(c, x, sa).unwrap_or_else(|| c.bin(Iadd, x, sa));
+                return Act::Rewrite(InstData::Select { cond: sc1, args: [sum, x] });
+            }
+            // Two-level: `x + select(c1, y, select(c2, 0, y))` -> `select(c1, x + y, select(c2, x, x + y))`.
+            for (y_arm, inner_arm, y_is_then) in [(sa, sb, true), (sb, sa, false)] {
+                if c.single_use(inner_arm)
+                    && !matches!(c.def(y_arm), Some(InstData::Select { .. }))
+                    && let Some(InstData::Select { cond: sc2, args: [ia, ib] }) = c.def(inner_arm)
+                {
+                    let yr = c.f.resolve(y_arm);
+                    let (z_is_then, ok) = if c.ic(ia) == Some(0) && c.f.resolve(ib) == yr {
+                        (true, true)
+                    } else if c.ic(ib) == Some(0) && c.f.resolve(ia) == yr {
+                        (false, true)
+                    } else {
+                        (false, false)
+                    };
+                    if ok {
+                        let sum = find_add(c, x, y_arm).unwrap_or_else(|| c.bin(Iadd, x, y_arm));
+                        let inner = c.ins(
+                            InstData::Select { cond: sc2, args: if z_is_then { [x, sum] } else { [sum, x] } },
+                            ty,
+                        );
+                        return Act::Rewrite(InstData::Select {
+                            cond: sc1,
+                            args: if y_is_then { [sum, inner] } else { [inner, sum] },
+                        });
+                    }
+                }
+            }
+        }
     }
     let Some(k) = cb else { return Act::Keep };
     let sk = sext(ty, k);
@@ -3940,24 +4151,43 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     // `cond` is 0 and `!cond` is 1). For example `select(x > hi, x <= hi, 0)`
     // produced by chained range checks folds straight to `0`.
     if ty == Type::I8 {
+        let canonical_icmp = |c: &Cx, v: Value| -> Option<(IntCC, Value, Value)> {
+            let vr = c.f.resolve(v);
+            match c.def(vr) {
+                Some(InstData::Icmp { cc, args: [x, y] }) => Some((cc, c.f.resolve(x), c.f.resolve(y))),
+                Some(InstData::Binary { op: BinaryOp::Bxor, args: [u, k] }) => {
+                    let base = if c.ic(k) == Some(1) {
+                        u
+                    } else if c.ic(u) == Some(1) {
+                        k
+                    } else {
+                        return None;
+                    };
+                    match c.def(c.f.resolve(base)) {
+                        Some(InstData::Icmp { cc, args: [x, y] }) => Some((cc.inverse(), c.f.resolve(x), c.f.resolve(y))),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
         let is_same_bool = |c: &Cx, p: Value, q: Value| -> bool {
             let (pr, qr) = (c.f.resolve(p), c.f.resolve(q));
             if pr == qr {
                 return true;
             }
-            if let (Some(InstData::Icmp { cc: cc1, args: [x1, y1] }), Some(InstData::Icmp { cc: cc2, args: [x2, y2] })) = (c.def(pr), c.def(qr)) {
-                let (x1, y1, x2, y2) = (c.f.resolve(x1), c.f.resolve(y1), c.f.resolve(x2), c.f.resolve(y2));
+            if let (Some((cc1, x1, y1)), Some((cc2, x2, y2))) = (canonical_icmp(c, pr), canonical_icmp(c, qr)) {
                 return ((x1, y1) == (x2, y2) && cc2 == cc1) || ((x1, y1) == (y2, x2) && cc2 == cc1.swap());
             }
             false
         };
         let is_negated = |c: &Cx, p: Value, q: Value| -> bool {
             let (pr, qr) = (c.f.resolve(p), c.f.resolve(q));
-            if let (Some(InstData::Icmp { cc: cc1, args: [x1, y1] }), Some(InstData::Icmp { cc: cc2, args: [x2, y2] })) = (c.def(pr), c.def(qr)) {
-                let (x1, y1, x2, y2) = (c.f.resolve(x1), c.f.resolve(y1), c.f.resolve(x2), c.f.resolve(y2));
-                if ((x1, y1) == (x2, y2) && cc2 == cc1.inverse()) || ((x1, y1) == (y2, x2) && cc2 == cc1.swap().inverse()) {
-                    return true;
-                }
+            if let (Some((cc1, x1, y1)), Some((cc2, x2, y2))) = (canonical_icmp(c, pr), canonical_icmp(c, qr))
+                && (((x1, y1) == (x2, y2) && cc2 == cc1.inverse())
+                    || ((x1, y1) == (y2, x2) && cc2 == cc1.swap().inverse()))
+            {
+                return true;
             }
             let is_xor1 = |v: Value, base: Value| {
                 is_bool(c.f, base)
@@ -4069,6 +4299,13 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
                 return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: cond });
             }
             (Some(0), Some(1)) => {
+                if let Some(InstData::Icmp { cc, args }) = c.def(cond) {
+                    if ty == Type::I8 {
+                        return Act::Rewrite(InstData::Icmp { cc: cc.inverse(), args });
+                    }
+                    let inv = c.ins(InstData::Icmp { cc: cc.inverse(), args }, Type::I8);
+                    return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: inv });
+                }
                 let Some(one) = c.konst(Type::I8, 1) else { return Act::Keep };
                 let n = c.bin(BinaryOp::Bxor, cond, one);
                 if ty == Type::I8 {
@@ -6352,5 +6589,116 @@ block0(x: i32, lo: i32, hi: i32, half: i64):
                 }
             }
         }
+    }
+
+    #[test]
+    fn iadd_select_zero_distributes_and_overflow_band_one_folds() {
+        use forge_interp::{check_refines, run_outcome};
+        let orig = parse_module(
+            r#"
+func @step(i64, i64, i32, i32, i32) -> i64, i8 export {
+block0(base: i64, half: i64, x: i32, lo: i32, hi: i32):
+  z = iconst.i64 0
+  lt = icmp ult x, lo
+  gt = icmp ugt x, hi
+  s1 = select gt, z, half
+  s2 = select lt, half, s1
+  next = iadd base, s2
+  one = iconst.i32 1
+  sum, ov = uadd_overflow x, one
+  m1 = iconst.i8 1
+  ov_masked = band ov, m1
+  return next, ov_masked
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("step").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("band "), "expected uadd_overflow flag `band ov, 1` to fold:\n{ir}");
+        assert!(!ir.contains("iconst.i64 0"), "expected `base + select(..., 0, half)` to distribute away 0:\n{ir}");
+        for (x, lo, hi) in [(0u32, 5u32, 10u32), (5, 5, 10), (7, 5, 10), (10, 5, 10), (11, 5, 10), (u32::MAX, 5, 10)] {
+            let args = [Val::u64(100), Val::u64(25), Val::i32(x as i32), Val::i32(lo as i32), Val::i32(hi as i32)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn simplify_dead_param_bitfields_drops_dead_high_bits_and_keeps_live() {
+        use forge_interp::{check_refines, run_outcome};
+        let dead_ir = parse_module(
+            r#"
+func @dead_hi(i32) -> i32 export {
+block0(n: i32):
+  z = iconst.i32 0
+  jump block1(n, z)
+block1(i: i32, st: i32):
+  flag = trunc.i8 st
+  brif flag, block3, block2
+block2:
+  k1 = iconst.i32 1
+  ni, ov = uadd_overflow i, k1
+  ov32 = uext.i32 ov
+  hi_mask = iconst.i32 -256
+  kept = band st, hi_mask
+  nst = bor kept, ov32
+  jump block1(ni, nst)
+block3:
+  return i
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&dead_ir).unwrap();
+        let mut opt = dead_ir.clone();
+        let id = opt.decls.func_by_name("dead_hi").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce", "compact"], opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        let ir = forge_ir::print::function_to_string(opt.body(id).unwrap(), Some(&opt.decls));
+        assert!(!ir.contains("bor ") && !ir.contains("band "), "expected dead high-bit RMW removed:\n{ir}");
+        for n in [u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            let args = [Val::i32(n as i32)];
+            check_refines(&run_outcome(&dead_ir, id, &args, 1000), &run_outcome(&opt, id, &args, 1000)).unwrap();
+        }
+
+        // Negative: high bits are returned via `st` so `band` + `bor` must stay.
+        let live_ir = parse_module(
+            r#"
+func @live_hi(i32, i32) -> i32 export {
+block0(n: i32, init: i32):
+  jump block1(n, init)
+block1(i: i32, st: i32):
+  flag = trunc.i8 st
+  brif flag, block3, block2
+block2:
+  k1 = iconst.i32 1
+  ni, ov = uadd_overflow i, k1
+  ov32 = uext.i32 ov
+  hi_mask = iconst.i32 -256
+  kept = band st, hi_mask
+  nst = bor kept, ov32
+  jump block1(ni, nst)
+block3:
+  return st
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&live_ir).unwrap();
+        let mut opt_live = live_ir.clone();
+        let id_live = opt_live.decls.func_by_name("live_hi").unwrap();
+        let cx_live = PassCtx { decls: &opt_live.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], opt_live.bodies[id_live.index()].as_mut().unwrap(), &cx_live);
+        verify_module(&opt_live).unwrap();
+        let ir_live = forge_ir::print::function_to_string(opt_live.body(id_live).unwrap(), Some(&opt_live.decls));
+        assert!(ir_live.contains("bor "), "live high bits must keep bor:\n{ir_live}");
+        let args = [Val::i32((u32::MAX - 1) as i32), Val::i32(0x1234_5600)];
+        check_refines(&run_outcome(&live_ir, id_live, &args, 1000), &run_outcome(&opt_live, id_live, &args, 1000)).unwrap();
     }
 }

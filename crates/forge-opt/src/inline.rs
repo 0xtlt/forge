@@ -1823,7 +1823,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         } else {
             Specializes::default()
         };
-        let cold_return = if decls.ptr_32 && level >= OptLevel::O3 {
+        let cold_return = if level >= OptLevel::O2 {
             let is_cold_callee = |g: FuncId| {
                 let gd = decls.func(g);
                 gd.cold || gd.noreturn || done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.cold_return)
@@ -2018,6 +2018,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let mut deferred_wide = BitSet::new(nf);
     for (i, d) in done.into_iter().enumerate() {
         if let Some(d) = d.into_inner() {
+            if d.cold_return {
+                m.decls.funcs[i].cold = true;
+            }
             m.bodies[i] = Some(d.body);
             early_clean[i] = d.early_clean;
             if d.deferred_wide_slots {
@@ -4822,14 +4825,39 @@ fn inline_into(
                             pgo_xcrate_hot()
                         } else if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body, &depth, lvl_depth, &mut key_home) {
                             O2_THRESHOLD + O2_THRESHOLD / 2
+                        } else if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && pgo_site != PgoSite::Cold {
+                            if lvl_depth != 0 {
+                                if dn.is_leaf() && !dn.has_loop {
+                                    48
+                                } else if !dn.has_loop {
+                                    32
+                                } else {
+                                    16
+                                }
+                            } else if !cold && !pad && !is_rare && !dn.has_loop {
+                                if dn.is_leaf() {
+                                    if nconst > 0 { 24 } else { 20 }
+                                } else if d.inline == InlineHint::Hint {
+                                    18
+                                } else {
+                                    xlimit
+                                }
+                            } else {
+                                xlimit
+                            }
+                        } else {
+                            xlimit
+                        };
+                        let xfast = if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && pgo_site != PgoSite::Cold && !cold && !pad && !is_rare && !dn.has_loop {
+                            xlimit.max(16)
                         } else {
                             xlimit
                         };
                         choice = match choice {
                             Some((cost, false)) if cost > xlimit => {
-                                let plan = dn.partial.as_ref().filter(|p| p.fast_cost <= xlimit);
+                                let plan = dn.partial.as_ref().filter(|p| p.fast_cost <= xfast);
                                 cold_tail = plan.is_none();
-                                plan.or(dn.cold_tail.as_ref().filter(|p| dn.partial.is_none() && dn.cost <= COLD_TAIL_MAX && p.fast_cost <= xlimit))
+                                plan.or(dn.cold_tail.as_ref().filter(|p| dn.partial.is_none() && dn.cost <= COLD_TAIL_MAX && p.fast_cost <= xfast))
                                     .map(|p| (p.fast_cost, true))
                             }
                             c => c.filter(|&(cost, _)| cost <= xlimit),
@@ -12067,5 +12095,71 @@ block2:
         for x in [0, 1, 0x1234_5678_9abc_def0, u64::MAX, 1 << 63, (1 << 51) - 1] {
             check_run(&orig, &opt, "known", &[x, 0]);
         }
+    }
+
+    #[test]
+    fn native_o3_propagates_cold_return_to_decl_after_inlining() {
+        let src = r#"
+decl @finish_grow(i64) -> i64 import cold nounwind
+func @grow_one(i64) -> i64 local noinline {
+block0(x: i64):
+  r = call @finish_grow(x)
+  return r
+}
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  z = iconst.i64 0
+  c = icmp eq x, z
+  brif c, block1, block2
+block1:
+  r = call @grow_one(x)
+  return r
+block2:
+  return x
+}
+"#;
+        let mut opt = parse_module(src).unwrap();
+        verify_module(&opt).unwrap();
+        optimize_module_with_inlining(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        let gid = opt.decls.func_by_name("grow_one").unwrap();
+        assert!(opt.decls.func(gid).cold, "grow_one returning strictly through @finish_grow must be marked cold:\n{opt}");
+    }
+
+    #[test]
+    fn o3_xcrate_inlines_small_leaf_and_loop_leaf_but_keeps_heavy_nonleaf() {
+        let leaf_15 = chain("v", "x", "y", 7);
+        let leaf_33 = chain("v", "x", "y", 16);
+        let nonleaf_35 = chain("v", "x", "y", 16);
+        let src = format!(
+            "decl @ext(i64) -> i64 import\n\
+             func @tiny_leaf(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{leaf_15}  return v7\n}}\n\
+             func @med_leaf(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{leaf_33}  return v16\n}}\n\
+             func @heavy_nonleaf(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{nonleaf_35}  r = call @ext(v16)\n  return r\n}}\n\
+             func @c1(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  a = call @tiny_leaf(x, y)\n  b = call @heavy_nonleaf(a, y)\n  jump block1(b, x)\nblock1(acc: i64, i: i64):\n  z = iconst.i64 0\n  done = icmp eq i, z\n  brif done, block3, block2\nblock2:\n  nacc = call @med_leaf(acc, y)\n  k1 = iconst.i64 1\n  ni = isub i, k1\n  jump block1(nacc, ni)\nblock3:\n  return acc\n}}\n\
+             func @c2(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  a = call @tiny_leaf(x, y)\n  b = call @med_leaf(a, y)\n  c = call @heavy_nonleaf(b, y)\n  return c\n}}\n"
+        );
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        let tl = m.decls.func_by_name("tiny_leaf").unwrap();
+        let ml = m.decls.func_by_name("med_leaf").unwrap();
+        let hn = m.decls.func_by_name("heavy_nonleaf").unwrap();
+        let c1 = m.decls.func_by_name("c1").unwrap();
+        let c2 = m.decls.func_by_name("c2").unwrap();
+        m.decls.home = vec![0; m.decls.funcs.len()];
+        m.decls.home[tl.index()] = 1;
+        m.decls.home[ml.index()] = 1;
+        m.decls.home[hn.index()] = 1;
+        m.decls.home[c1.index()] = 2;
+        m.decls.home[c2.index()] = 2;
+        for id in [tl, ml, hn, c1, c2] {
+            m.bodies[id.index()].as_mut().unwrap().pre_opt = true;
+        }
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+        assert!(!calls(&m, "c1", "tiny_leaf"), "small xcrate leaf (cost <= 20) should inline:\n{m}");
+        assert!(!calls(&m, "c1", "med_leaf"), "medium xcrate leaf (cost <= 48) in loop should inline:\n{m}");
+        assert!(calls(&m, "c2", "med_leaf"), "medium xcrate leaf (> 20) outside loop must stay a call:\n{m}");
+        assert!(calls(&m, "c1", "heavy_nonleaf"), "heavy xcrate non-leaf must stay a call:\n{m}");
     }
 }

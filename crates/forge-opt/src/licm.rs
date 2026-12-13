@@ -216,9 +216,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         }
         None => SmallVec::new(),
     };
-    let has_fp_env = f.layout_insts().any(|(_, i)| {
-        matches!(*f.inst(i), InstData::Call { callee, .. } if is_fp_env_or_errno_call(cx.decls, callee))
-    });
+    // Lazily computed only when a loop actually has a hoistable pure math call.
+    let mut has_fp_env: Option<bool> = None;
     let mut alias: Option<crate::alias::AliasInfo> = None;
     let mut in_loop = BitSet::new(f.blocks.len());
     let mut must_exec = BitSet::new(f.blocks.len());
@@ -375,9 +374,13 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     && guaranteed
                     && !sync
                     && !has_non_math_call
-                    && !has_fp_env
                     && is_pure_math_libcall(cx.decls, callee)
                     && !(k + 2 == n && matches!(f.inst(f.blocks[b.index()].insts[k + 1]), InstData::Invoke { .. }))
+                    && !*has_fp_env.get_or_insert_with(|| {
+                        f.layout_insts().any(|(_, ii)| {
+                            matches!(*f.inst(ii), InstData::Call { callee: c, .. } if is_fp_env_or_errno_call(cx.decls, c))
+                        })
+                    })
                 {
                     false
                 } else if let InstData::Load { ty, flags, addr, offset } = d {
