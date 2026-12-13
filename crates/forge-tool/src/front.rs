@@ -1562,7 +1562,7 @@ fn compute_rustc_id(tc: &Toolchain) -> String {
 /// binary renamed over this one can have the same length and time (written in
 /// the same clock tick): its inode, change time, and sysroot driver names tell
 /// them apart.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, unix))]
 fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
     let (canon, drivers) = direct_toolchain_binary(tool)?;
     tool_cache_from_direct(&canon, &drivers, name)

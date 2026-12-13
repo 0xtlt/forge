@@ -749,7 +749,7 @@ pub(crate) fn options() -> &'static Options {
                 is_dce: name == "dce",
                 is_cse: name == "cse",
                 is_compact: name == "compact",
-                is_loop_xform: matches!(name, "unroll" | "loop_unswitch" | "loop_idiom" | "loop_vectorize" | "runroll"),
+                is_loop_xform: matches!(name, "unroll" | "loop_idiom" | "loop_vectorize" | "runroll"),
                 is_ifconv: name == "ifconv",
                 is_runroll: name == "runroll",
                 is_slp: name == "slp",
