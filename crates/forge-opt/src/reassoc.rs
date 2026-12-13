@@ -730,25 +730,47 @@ fn trees(f: &mut Function) -> bool {
                 continue;
             }
             let ty = f.value_type(root);
-            let (mut d, mut acc) = leaves[0];
-            for &(dl, l) in &leaves[1..leaves.len() - 1] {
-                let prev_acc = acc;
-                let n = f.make_inst(InstData::Binary { op, args: [prev_acc, l] }, &[ty]);
+            let min_pos = usize::from(out.first().is_some_and(|&x| matches!(f.inst(x), InstData::LandingPad)));
+            let mut emit_pair = |lhs: (u32, Value), rhs: (u32, Value)| -> (u32, Value) {
+                let n = f.make_inst(InstData::Binary { op, args: [lhs.1, rhs.1] }, &[ty]);
                 f.copy_loc(i, n);
-                d = sum(d, dl);
-                acc = f.first_result(n);
-                depth.push(d);
+                let nd = sum(lhs.0, rhs.0);
+                let nv = f.first_result(n);
+                depth.push(nd);
                 if has_carried {
-                    let m = dep_mask[prev_acc.index()] | dep_mask[l.index()];
+                    let m = dep_mask[lhs.1.index()] | dep_mask[rhs.1.index()];
                     dep_mask.push(m);
                 }
                 uses.push(1);
                 home.push(tag);
                 inner.push(false);
                 dead.push(false);
-                out.push(n);
-            }
-            let rest = [(d, acc), leaves[leaves.len() - 1]];
+                let pos_of = |v: Value| -> usize {
+                    f.value_inst(v)
+                        .filter(|inst| home[inst.index()] == tag)
+                        .and_then(|inst| out.iter().rposition(|&x| x == inst))
+                        .map_or(0, |p| p + 1)
+                };
+                let ins_pos = pos_of(lhs.1).max(pos_of(rhs.1)).max(min_pos);
+                out.insert(ins_pos, n);
+                (nd, nv)
+            };
+            let prefix = &leaves[..leaves.len() - 1];
+            let acc_pair = if prefix.len() == 4
+                && sum(sum(prefix[0].0, prefix[1].0), sum(prefix[2].0, prefix[3].0))
+                    < sum(sum(sum(prefix[0].0, prefix[1].0), prefix[2].0), prefix[3].0)
+            {
+                let p0 = emit_pair(prefix[0], prefix[1]);
+                let p1 = emit_pair(prefix[2], prefix[3]);
+                emit_pair(p0, p1)
+            } else {
+                let mut cur = prefix[0];
+                for &leaf in &prefix[1..] {
+                    cur = emit_pair(cur, leaf);
+                }
+                cur
+            };
+            let rest = [acc_pair, leaves[leaves.len() - 1]];
             *f.inst_mut(i) = InstData::Binary { op, args: [rest[0].1, rest[1].1] };
             depth[root.index()] = rest[0].0.max(rest[1].0) + 1;
             out.push(i);
@@ -1320,5 +1342,55 @@ block3:
             ];
             check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
         }
+    }
+
+    #[test]
+    fn four_way_reduction_builds_balanced_pairs_placed_early() {
+        let src = r#"
+func @f(i64, i64) -> i64 local {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  a0 = load.i64 notrap p
+  a1 = load.i64 notrap p+8
+  a2 = load.i64 notrap p+16
+  a3 = load.i64 notrap p+24
+  s0 = iadd acc, a0
+  s1 = iadd s0, a1
+  s2 = iadd s1, a2
+  s3 = iadd s2, a3
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  jump block1(i2, s3)
+block3:
+  return acc
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let b2 = f.layout[2];
+        let insts = f.block_insts(b2);
+        // The first pair `a0 + a1` should appear immediately after `a1`, before `a2`/`a3`.
+        let load_positions: Vec<usize> = insts
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &i)| matches!(f.inst(i), InstData::Load { .. }).then_some(pos))
+            .collect();
+        let first_add = insts
+            .iter()
+            .position(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }))
+            .unwrap();
+        assert!(first_add > load_positions[1] && first_add < load_positions[2], "pair add should be placed right after a1, before a2:
+{f}");
     }
 }

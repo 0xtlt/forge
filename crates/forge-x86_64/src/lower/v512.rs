@@ -431,6 +431,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_vbinary512(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2], rd: Reg) -> R<()> {
+        // Bitwise select `a ^ ((a ^ b) & m)` / `(b & m) | (a & ~m)`: `vpternlogq`.
+        if matches!(op, BinaryOp::Bxor | BinaryOp::Bor) && self.fuse_bitselect(inst, op, 512, args, rd) {
+            return Ok(());
+        }
         // a ^ b ^ c: `vpternlogq $0x96`.
         if op == BinaryOp::Bxor && self.fuse_xor3(inst, 512, args, rd) {
             return Ok(());

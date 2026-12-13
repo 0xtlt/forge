@@ -2549,6 +2549,21 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         (Isub, Some(InstData::Binary { op: Isub, args: [x, y] }), _) if x == b => {
             return Act::Rewrite(InstData::Unary { op: UnaryOp::Ineg, ty, arg: y });
         }
+        // a - (a - y) => y (including equal constants in distinct iconst nodes),
+        // and c1 - (c2 - y) => y + (c1 - c2).
+        (Isub, _, Some(InstData::Binary { op: Isub, args: [x, y] }))
+            if c.f.resolve(a) == c.f.resolve(x) || (ca.is_some() && ca == c.ic(x)) =>
+        {
+            return Act::Replace(y);
+        }
+        (Isub, _, Some(InstData::Binary { op: Isub, args: [x, y] }))
+            if ca.is_some() && c.ic(x).is_some() =>
+        {
+            let diff = mask(ty, ca.unwrap().wrapping_sub(c.ic(x).unwrap()));
+            if let Some(k) = c.konst(ty, diff) {
+                return Act::Rewrite(InstData::Binary { op: Iadd, args: [y, k] });
+            }
+        }
         // (x + k)*n - x*n  =>  k*n   (exact in wrapping arithmetic; slice
         // lengths like `&v[i*n..(i+1)*n]`), same for shifts.
         (Isub, Some(InstData::Binary { op: op1 @ (Imul | Ishl), args: [p, q] }), Some(InstData::Binary { op: op2, args: [r, t] }))
@@ -6747,6 +6762,35 @@ block0(c: i8, base: i64, half: i64):
   return mid, next
 }
 "#,
+            // Double subtraction rules: a - (a - y) => y and c1 - (c2 - y) => y + (c1 - c2).
+            r#"
+func @sub_cancel_var(i64, i64) -> i64 export {
+block0(a: i64, y: i64):
+  d = isub a, y
+  r = isub a, d
+  return r
+}
+"#,
+            r#"
+func @sub_cancel_const(i64) -> i64 export {
+block0(y: i64):
+  c1 = iconst.i64 8
+  c2 = iconst.i64 8
+  d = isub c1, y
+  r = isub c2, d
+  return r
+}
+"#,
+            r#"
+func @sub_diff_const(i64) -> i64 export {
+block0(y: i64):
+  c1 = iconst.i64 16
+  c2 = iconst.i64 8
+  d = isub c2, y
+  r = isub c1, d
+  return r
+}
+"#,
             // Two-level select distribution: sum has 2 uses so settles in 1 round.
             r#"
 func @two_level(i8, i8, i64, i64) -> i64 export {
@@ -6774,6 +6818,59 @@ block0(c1: i8, c2: i8, base: i64, half: i64):
                 "instcombine failed to settle on:\n{src}\nresults={results:?}\nfinal:\n{}",
                 m.body(id).unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn isub_nested_subtraction_simplifies_and_refines() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        let src = r#"
+func @cancel_var(i64, i64) -> i64 export {
+block0(a: i64, y: i64):
+  d = isub a, y
+  r = isub a, d
+  return r
+}
+func @cancel_const(i64) -> i64 export {
+block0(y: i64):
+  c1 = iconst.i64 8
+  c2 = iconst.i64 8
+  d = isub c1, y
+  r = isub c2, d
+  return r
+}
+func @diff_const(i64) -> i64 export {
+block0(y: i64):
+  c1 = iconst.i64 16
+  c2 = iconst.i64 8
+  d = isub c2, y
+  r = isub c1, d
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for id in [
+            m.decls.func_by_name("cancel_var").unwrap(),
+            m.decls.func_by_name("cancel_const").unwrap(),
+            m.decls.func_by_name("diff_const").unwrap(),
+        ] {
+            crate::run_pass("instcombine", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            crate::run_pass("dce", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let cv = m.decls.func_by_name("cancel_var").unwrap();
+        let cc = m.decls.func_by_name("cancel_const").unwrap();
+        let dc = m.decls.func_by_name("diff_const").unwrap();
+        assert!(!forge_ir::print::function_to_string(m.body(cv).unwrap(), None).contains("isub"));
+        assert!(!forge_ir::print::function_to_string(m.body(cc).unwrap(), None).contains("isub"));
+        let dc_txt = forge_ir::print::function_to_string(m.body(dc).unwrap(), None);
+        assert!(dc_txt.contains("iadd") && !dc_txt.contains("isub"), "{dc_txt}");
+        for y in [0i64, 1, 7, 8, -3, i64::MAX, i64::MIN] {
+            check_refines(&run_outcome(&orig, cv, &[Val::i64(42), Val::i64(y)], 100), &run_outcome(&m, cv, &[Val::i64(42), Val::i64(y)], 100)).unwrap();
+            check_refines(&run_outcome(&orig, cc, &[Val::i64(y)], 100), &run_outcome(&m, cc, &[Val::i64(y)], 100)).unwrap();
+            check_refines(&run_outcome(&orig, dc, &[Val::i64(y)], 100), &run_outcome(&m, dc, &[Val::i64(y)], 100)).unwrap();
         }
     }
 }

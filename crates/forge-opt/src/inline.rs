@@ -4828,17 +4828,31 @@ fn inline_into(
                         } else if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && pgo_site != PgoSite::Cold {
                             if lvl_depth != 0 {
                                 if dn.is_leaf() && !dn.has_loop {
-                                    48
+                                    if d.inline == InlineHint::Hint { 72 } else { 48 }
                                 } else if !dn.has_loop {
-                                    32
+                                    if d.inline == InlineHint::Hint { 48 } else { 32 }
+                                } else if dn.is_leaf() {
+                                    40
                                 } else {
                                     16
                                 }
-                            } else if !cold && !pad && !is_rare && !dn.has_loop {
-                                if dn.is_leaf() {
-                                    if nconst > 0 { 24 } else { 20 }
-                                } else if d.inline == InlineHint::Hint {
-                                    18
+                            } else if !cold && !pad && !is_rare {
+                                if !dn.has_loop {
+                                    if dn.is_leaf() {
+                                        if d.inline == InlineHint::Hint {
+                                            56
+                                        } else if nconst > 0 {
+                                            24
+                                        } else {
+                                            20
+                                        }
+                                    } else if d.inline == InlineHint::Hint {
+                                        24
+                                    } else {
+                                        xlimit
+                                    }
+                                } else if dn.is_leaf() && info.call_sites[callee.index()] <= 16 {
+                                    36
                                 } else {
                                     xlimit
                                 }
@@ -12161,5 +12175,77 @@ block2:
         assert!(!calls(&m, "c1", "med_leaf"), "medium xcrate leaf (cost <= 48) in loop should inline:\n{m}");
         assert!(calls(&m, "c2", "med_leaf"), "medium xcrate leaf (> 20) outside loop must stay a call:\n{m}");
         assert!(calls(&m, "c1", "heavy_nonleaf"), "heavy xcrate non-leaf must stay a call:\n{m}");
+    }
+
+    #[test]
+    fn o3_xcrate_inlines_hinted_leaf_and_small_leaf_loop() {
+        let hint_body = chain("v", "x", "y", 20);
+        let src = format!(
+            "func @hint_leaf(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{hint_body}  return v20
+}}
+             func @tiny_loop(i64, i64) -> i64 local {{
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, p)
+block1(i: i64, acc: i64):
+  c = icmp uge i, n
+  brif c, block3, block2
+block2:
+  k1 = iconst.i64 1
+  acc2 = iadd acc, i
+  i2 = iadd i, k1
+  jump block1(i2, acc2)
+block3:
+  return acc
+}}
+             func @caller_a(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  a = call @hint_leaf(x, y)
+  jump block1(a, x)
+block1(acc: i64, i: i64):
+  z = iconst.i64 0
+  done = icmp eq i, z
+  brif done, block3, block2
+block2:
+  nacc = call @tiny_loop(acc, y)
+  k1 = iconst.i64 1
+  ni = isub i, k1
+  jump block1(nacc, ni)
+block3:
+  return acc
+}}
+             func @caller_b(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  a = call @hint_leaf(x, y)
+  b = call @tiny_loop(a, y)
+  return b
+}}
+"
+        );
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        let hl = m.decls.func_by_name("hint_leaf").unwrap();
+        m.decls.funcs[hl.index()].inline = InlineHint::Hint;
+        let tl = m.decls.func_by_name("tiny_loop").unwrap();
+        let ca = m.decls.func_by_name("caller_a").unwrap();
+        let cb = m.decls.func_by_name("caller_b").unwrap();
+        m.decls.home = vec![0; m.decls.funcs.len()];
+        m.decls.home[hl.index()] = 1;
+        m.decls.home[tl.index()] = 1;
+        m.decls.home[ca.index()] = 2;
+        m.decls.home[cb.index()] = 2;
+        for id in [hl, tl, ca, cb] {
+            m.bodies[id.index()].as_mut().unwrap().pre_opt = true;
+        }
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+        assert!(!calls(&m, "caller_a", "hint_leaf"), "hinted xcrate leaf should inline outside loop:
+{m}");
+        assert!(!calls(&m, "caller_b", "hint_leaf"), "hinted xcrate leaf should inline in caller_b:
+{m}");
+        assert!(!calls(&m, "caller_a", "tiny_loop"), "small xcrate leaf loop should inline inside loop:
+{m}");
     }
 }

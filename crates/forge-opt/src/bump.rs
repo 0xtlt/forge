@@ -66,8 +66,18 @@ fn increment(f: &Function, n: Value) -> Option<(Value, i64)> {
     }
 }
 
+fn has_tail_call(f: &Function) -> bool {
+    f.layout.iter().any(|&b| {
+        let insts = f.block_insts(b);
+        if insts.len() < 2 || !matches!(f.inst(*insts.last().unwrap()), InstData::Return { .. }) {
+            return false;
+        }
+        insts[..insts.len() - 1].iter().rev().any(|&i| matches!(f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. }))
+    })
+}
+
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    if !crate::util::may_have_loops(f) {
+    if !crate::util::may_have_loops(f) && !has_tail_call(f) {
         return false;
     }
     // A round ends at the first candidate that splits an edge: the
@@ -130,6 +140,49 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
             });
         }
     }
+    // Also collect sibling tail-call increments: an entry parameter `p` passed
+    // as `p + c` in the same argument position of a tail call (`call`/`call_indirect`
+    // immediately followed by `return`). Rewriting dominated loads/stores after
+    // `n = p + c` lets `p` die at the increment and update in place.
+    if let Some(entry) = f.entry_block() {
+        let entry_params = f.block_params(entry);
+        if !entry_params.is_empty() {
+        for &b in &dt.rpo {
+            let insts = f.block_insts(b);
+            let Some(&term) = insts.last() else { continue };
+            let InstData::Return { args: ret_args } = *f.inst(term) else { continue };
+            let ret_vals = f.list(ret_args);
+            // Find the call feeding this return (skipping pure NonNull/Noop wrappers).
+            let call_inst = insts[..insts.len() - 1].iter().rev().find_map(|&i| match *f.inst(i) {
+                InstData::Call { args, .. } | InstData::CallIndirect { args, .. } => {
+                    let nres = f.inst_results(i).count();
+                    let ok = if ret_vals.is_empty() {
+                        nres == 0
+                    } else if ret_vals.len() == 1 {
+                        nres == 1 && root(f, ret_vals[0]) == f.first_result(i)
+                    } else {
+                        false
+                    };
+                    ok.then_some(args)
+                }
+                InstData::Unary { op: UnaryOp::NonNull, .. } => None,
+                _ => None,
+            });
+            let Some(call_args) = call_inst else { continue };
+            for (k, &a) in f.list(call_args).iter().enumerate() {
+                let n = f.resolve(a);
+                let Some(&param) = entry_params.get(k) else { continue };
+                if f.value_type(n) == f.ptr_ty()
+                    && increment(f, n).is_some_and(|(x, c)| c != 0 && root(f, x) == param)
+                    && !cands.iter().any(|c| c.0 == n)
+                    && !seen.contains(&n)
+                {
+                    cands.push((n, param));
+                }
+            }
+        }
+        }
+    }
     if cands.is_empty() {
         return (false, false);
     }
@@ -158,7 +211,7 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
         let pty = f.ptr_ty();
         let neg_c = crate::util::const_data(pty, c.wrapping_neg() as u64 as u128).unwrap();
         let pos_of = |f: &Function, i: Inst| f.block_insts(b).iter().position(|&x| x == i);
-        let Some(npos) = pos_of(f, ni) else { continue };
+        let Some(mut npos) = pos_of(f, ni) else { continue };
         // `param` and its `nonnull` copies: the same address.
         let mut family: SmallVec<[Value; 4]> = SmallVec::new();
         family.push(param);
@@ -175,6 +228,61 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
             k += 1;
         }
         let in_family = |f: &Function, v: Value| family.contains(&f.resolve(v));
+        // For a pure `n = iadd(param, c)` in the entry block (e.g. a tail-call
+        // pointer bump `pc.add(1)` after loading an operand from `pc`), hoisting
+        // `n` above earlier rebasable load/store uses in the same block lets all
+        // of them use `n - c` and kills the old pointer completely.
+        if f.entry_block() == Some(b)
+            && matches!(f.values[param.index()].def, ValueDef::Param(pb, _) if pb == b)
+            && let InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b_arg] } = *f.inst(ni)
+        {
+                let (base_v, imm_v) = if root(f, a) == param { (a, b_arg) } else { (b_arg, a) };
+                let base_r = f.resolve(base_v);
+                let imm_r = f.resolve(imm_v);
+                if base_r == param && crate::util::iconst_of(f, imm_r).is_some() {
+                    let fits = |offset: i32| (offset as i64).checked_sub(c).is_some_and(|o| i32::try_from(o).is_ok());
+                    let mut earliest: Option<usize> = None;
+                    let mut all_earlier_rebasable = true;
+                    for &v in &family {
+                        for &u in &users[v.index()] {
+                            if u == ni || matches!(f.inst(u), InstData::Unary { op: UnaryOp::NonNull, .. }) {
+                                continue;
+                            }
+                            if inst_block[u.index()] == b
+                                && let Some(up) = pos_of(f, u)
+                                && up < npos
+                            {
+                                let rebasable = match *f.inst(u) {
+                                    InstData::Load { addr, offset, .. } => in_family(f, addr) && fits(offset),
+                                    InstData::Store { value, addr, offset, .. } => !in_family(f, value) && in_family(f, addr) && fits(offset),
+                                    _ => false,
+                                };
+                                if rebasable {
+                                    earliest = Some(earliest.map_or(up, |e| e.min(up)));
+                                } else {
+                                    all_earlier_rebasable = false;
+                                }
+                            }
+                        }
+                    }
+                    if all_earlier_rebasable && let Some(first_use) = earliest {
+                        let min_pos = usize::from(f.block_insts(b).first().is_some_and(|&x| matches!(f.inst(x), InstData::LandingPad)));
+                        let dst = first_use.max(min_pos);
+                        if dst < npos {
+                            // Also move `imm_r`'s defining `iconst` if it lies in `b` after `dst`.
+                            let imm_inst = f.value_inst(imm_r).filter(|&ii| inst_block[ii.index()] == b && pos_of(f, ii).is_some_and(|p| p >= dst));
+                            let insts_vec = &mut f.blocks[b.index()].insts;
+                            insts_vec.retain(|&x| x != ni && Some(x) != imm_inst);
+                            if let Some(ii) = imm_inst {
+                                insts_vec.splice(dst..dst, [ii, ni]);
+                            } else {
+                                insts_vec.insert(dst, ni);
+                            }
+                            npos = pos_of(f, ni).unwrap();
+                        }
+                    }
+                }
+        }
         // The uses `n` dominates: `(use, needs the address itself)`.
         let mut after: SmallVec<[(Inst, bool); 8]> = SmallVec::new();
         // The branches that only pass it on, on some of their edges.
@@ -248,10 +356,14 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
             let behind = |s: Block| s != b && cfg.preds(s) == [b] && wholes.iter().all(|&u| inst_block[u.index()] != b && dt.dominates(s, inst_block[u.index()]));
             if !cfg.succs(b).iter().any(|&s| behind(s)) {
                 let ValueDef::Param(h, _) = f.values[param.index()].def else { continue };
+                let back_preds: SmallVec<[Block; 8]> = cfg.preds(h).iter().copied().filter(|&p| dt.is_reachable(p) && dt.dominates(h, p)).collect();
+                if back_preds.is_empty() {
+                    continue;
+                }
                 // The loop: what reaches a jump back to `h` without leaving it.
                 let mut in_loop = BitSet::new(f.blocks.len());
                 in_loop.insert(h.index());
-                let mut work: SmallVec<[Block; 8]> = cfg.preds(h).iter().copied().filter(|&p| dt.is_reachable(p) && dt.dominates(h, p)).collect();
+                let mut work = back_preds;
                 while let Some(x) = work.pop() {
                     if !in_loop.contains(x.index()) {
                         in_loop.insert(x.index());

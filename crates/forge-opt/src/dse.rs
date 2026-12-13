@@ -224,10 +224,30 @@ fn remove_store_backs(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     let ana = crate::util::analyses_rpo(f);
     let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, untouched);
     drop(ana);
+    let mut single_pred: Vec<Option<Block>> = vec![None; f.blocks.len()];
+    let mut pred_cnt: Vec<u32> = vec![0; f.blocks.len()];
+    let mut inst_block: Vec<Block> = vec![Block::INVALID; f.insts.len()];
+    for &blk in &f.layout {
+        for &i in f.block_insts(blk) {
+            inst_block[i.index()] = blk;
+        }
+        if let Some(t) = f.terminator(blk) {
+            f.for_each_dest(t, |bc| {
+                let idx = bc.block.index();
+                pred_cnt[idx] += 1;
+                if pred_cnt[idx] == 1 {
+                    single_pred[idx] = Some(blk);
+                } else {
+                    single_pred[idx] = None;
+                }
+            });
+        }
+    }
     let mut changed = false;
     // Loads whose place still holds what they read.
     let mut intact: rustc_hash::FxHashMap<Inst, Loc> = Default::default();
     let mut wanted: rustc_hash::FxHashSet<Inst> = Default::default();
+    let mut chain: SmallVec<[Block; 4]> = SmallVec::new();
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         wanted.clear();
@@ -235,44 +255,61 @@ fn remove_store_backs(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
         if wanted.is_empty() {
             continue;
         }
+        chain.clear();
+        chain.push(b);
+        let mut cur = b;
+        for _ in 0..4 {
+            let Some(p) = single_pred[cur.index()] else { break };
+            if chain.contains(&p) {
+                break;
+            }
+            chain.push(p);
+            cur = p;
+        }
+        let earliest = (0..chain.len()).rev().find(|&k| {
+            let blk = chain[k];
+            wanted.iter().any(|&li| inst_block[li.index()] == blk)
+        });
+        let Some(earliest) = earliest else { continue };
         intact.clear();
         let mut dead: rustc_hash::FxHashSet<Inst> = Default::default();
-        // What the alias checks of one block may cost (a block of many
-        // loads between unrelated stores).
         let mut budget = 1usize << 20;
-        for &i in f.block_insts(b) {
-            let written = match *f.inst(i) {
-                InstData::Load { ty, addr, offset, .. } => {
-                    if wanted.contains(&i) {
-                        intact.insert(i, loc(f, addr, i64::from(offset), ty.bytes() as u64));
-                    }
-                    continue;
-                }
-                InstData::Store { value, addr, offset, .. } => {
-                    if candidate(f, i).is_some_and(|(load, _)| intact.contains_key(&load)) {
-                        dead.insert(i);
+        for &blk in chain[..=earliest].iter().rev() {
+            let is_target = blk == b;
+            for &i in f.block_insts(blk) {
+                let written = match *f.inst(i) {
+                    InstData::Load { ty, addr, offset, .. } => {
+                        if wanted.contains(&i) {
+                            intact.insert(i, loc(f, addr, i64::from(offset), ty.bytes() as u64));
+                        }
                         continue;
                     }
-                    Some(loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64))
-                }
-                InstData::MemOp { args: [dst, _, len], .. } => Some(loc(f, dst, 0, memop_size(f, len))),
-                InstData::Call { .. } | InstData::CallIndirect { .. } => {
-                    if cx.attrs.is_some() {
-                        intact.retain(|_, l| !alias.call_may_write(f, cx, i, l));
-                    } else {
-                        intact.retain(|_, l| alias.is_local(l.base));
+                    InstData::Store { value, addr, offset, .. } => {
+                        if is_target && candidate(f, i).is_some_and(|(load, _)| intact.contains_key(&load)) {
+                            dead.insert(i);
+                            continue;
+                        }
+                        Some(loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64))
                     }
-                    continue;
+                    InstData::MemOp { args: [dst, _, len], .. } => Some(loc(f, dst, 0, memop_size(f, len))),
+                    InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                        if cx.attrs.is_some() {
+                            intact.retain(|_, l| !alias.call_may_write(f, cx, i, l));
+                        } else {
+                            intact.retain(|_, l| alias.is_local(l.base));
+                        }
+                        continue;
+                    }
+                    ref d if d.writes_memory() || d.is_sync_barrier() => None,
+                    _ => continue,
+                };
+                match written {
+                    Some(w) if budget >= intact.len() => {
+                        budget -= intact.len();
+                        intact.retain(|_, l| !alias.may_alias_at(blk, i, l, &w));
+                    }
+                    _ => intact.clear(),
                 }
-                ref d if d.writes_memory() || d.is_sync_barrier() => None,
-                _ => continue,
-            };
-            match written {
-                Some(w) if budget >= intact.len() => {
-                    budget -= intact.len();
-                    intact.retain(|_, l| !alias.may_alias_at(b, i, l, &w));
-                }
-                _ => intact.clear(),
             }
         }
         if !dead.is_empty() {
@@ -726,5 +763,53 @@ block0(v0: i64, v1: i64, v2: v128):
             let memsets = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::MemOp { .. })).count();
             assert_eq!(memsets == 0, dead, "{src}");
         }
+    }
+
+    #[test]
+    fn removes_store_back_across_single_pred_chain() {
+        let src_ok = r#"
+func @f(i64, i64) -> i64 export {
+block0(p: i64, cond: i64):
+  v = load.i64 p+8
+  brif cond, block1, block2
+block1:
+  store v, p+8
+  return v
+block2:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src_ok).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+        let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
+        assert_eq!(stores, 0, "redundant store-back across single-pred edge should be removed:
+{f}");
+
+        let src_clobber = r#"
+func @g(i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, cond: i64):
+  v = load.i64 p+8
+  store cond, q+8
+  brif cond, block1, block2
+block1:
+  store v, p+8
+  return v
+block2:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let mut m2 = forge_ir::parse::parse_module(src_clobber).unwrap();
+        let f2 = m2.bodies.iter_mut().flatten().next().unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O3, attrs: None };
+        run(f2, &cx2);
+        forge_ir::verify::verify_function(f2, Some(&m2.decls)).unwrap();
+        let stores2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Store { .. })).count();
+        assert_eq!(stores2, 2, "may-alias intervening store must prevent store-back removal:
+{f2}");
     }
 }

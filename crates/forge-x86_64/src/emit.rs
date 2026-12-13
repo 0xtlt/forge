@@ -82,7 +82,8 @@ struct Fixup {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum FixKind {
-    /// A rel32 that stays one (a jump-table entry).
+    /// A rel32 that stays one.
+    #[allow(dead_code)]
     Rel32,
     /// `E9 rel32`: becomes `EB rel8` when the target is near.
     Jmp32,
@@ -134,6 +135,9 @@ pub struct EmitCtx {
     pool: Vec<Literal>,
     pool_fix: Vec<(u32, u32)>,
     value_tables: ValueTables,
+    /// Deferred jump tables `(lea_disp_off, jt_start, jt_len)` emitted after
+    /// the function body (out of the hot `.text` instruction stream).
+    jt_tables: Vec<(u32, u32, u32)>,
     /// Calls, TLS sequences and explicit traps, in emission order. Branch
     /// relaxation remaps these offsets along with the protected calls.
     unwind_barriers: Vec<u32>,
@@ -354,6 +358,7 @@ struct Emitter<'a> {
     /// The words of each `MInst::VexAluPool256` literal.
     consts256: &'a [[u64; 4]],
     value_tables: &'a mut ValueTables,
+    jt_tables: &'a mut Vec<(u32, u32, u32)>,
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
     relocs: &'a mut Vec<Reloc>,
@@ -558,7 +563,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
-    } else if ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && loop_align <= 64 {
+    } else if ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
         // Align small functions to the next power of two of their size (4
         // to 64 bytes) so they never straddle a 16B/32B fetch block or a
         // 64B cache and op-cache line: a hot small function (a recursive
@@ -566,6 +571,22 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         align = (ec.code.len() as u32).next_power_of_two().clamp(4, 64).max(loop_align);
     }
     ec.value_tables.append(&mut ec.code);
+    if !ec.jt_tables.is_empty() {
+        for &(lea_at, start, len) in &ec.jt_tables {
+            while !ec.code.len().is_multiple_of(4) {
+                ec.code.push(0xCC);
+            }
+            let base = ec.code.len() as u32;
+            let lea_disp = (base as i64 - (lea_at as i64 + 4)) as i32;
+            ec.code[lea_at as usize..lea_at as usize + 4].copy_from_slice(&lea_disp.to_le_bytes());
+            for k in start..start + len {
+                let dst = ec.forward[lc.jt_targets[k as usize] as usize];
+                let target = ec.label_off[dst as usize];
+                let rel = (target as i64 - base as i64) as i32;
+                ec.code.extend_from_slice(&rel.to_le_bytes());
+            }
+        }
+    }
     // Landing pads: the call-site table (the pool after the code is never
     // a return address; the table covers it all the same).
     let mut lsda = Vec::new();
@@ -812,6 +833,7 @@ fn emit_once(
     ec.pool.clear();
     ec.pool_fix.clear();
     ec.value_tables.clear();
+    ec.jt_tables.clear();
     ec.unwind_barriers.clear();
     ec.call_offs.clear();
     ec.asm_pads.clear();
@@ -836,6 +858,7 @@ fn emit_once(
         consts512: &lc.consts512,
         consts256: &lc.consts256,
         value_tables: &mut ec.value_tables,
+        jt_tables: &mut ec.jt_tables,
         code: &mut ec.code,
         fixups: &mut ec.fixups,
         relocs: &mut ec.relocs,
@@ -1115,6 +1138,9 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
     }
+    for jt in ec.jt_tables.iter_mut() {
+        map(&mut jt.0);
+    }
     for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
     }
@@ -1233,6 +1259,9 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     }
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
+    }
+    for jt in ec.jt_tables.iter_mut() {
+        map(&mut jt.0);
     }
     for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
@@ -1510,6 +1539,9 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     }
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
+    }
+    for jt in ec.jt_tables.iter_mut() {
+        map(&mut jt.0);
     }
     for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
@@ -5414,6 +5446,7 @@ impl Emitter<'_> {
         }
     }
 
+    #[allow(clippy::only_used_in_recursion)]
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
         self.num_insts += 1;
         let h = |r: Reg| hw(r.to_preg());
@@ -6777,21 +6810,13 @@ impl Emitter<'_> {
             }
             MInst::JumpTable { idx, start, len } => {
                 let r = h(idx);
-                // lea r11, [rip + table]
+                // lea r11, [rip + table] (patched when table is emitted after code)
                 let at = enc::rm(self.code, 0, true, 0x8D, R11H, Mem::rip(), false);
                 // movsxd idx, dword [r11 + idx*4]; add idx, r11; jmp idx
                 enc::rm(self.code, 0, true, 0x63, r, Mem { base: R11H, index: r, shift: 2, disp: 0 }, false);
                 self.grp1_rr(0, Sz::Q, r, R11H);
                 enc::rr(self.code, 0, false, 0xFF, 4, r, 0);
-                let base = self.pos();
-                let d = base as i32 - (at as i32 + 4);
-                self.code[at..at + 4].copy_from_slice(&d.to_le_bytes());
-                for k in start..start + len {
-                    let at = self.pos();
-                    enc::imm32(self.code, 0);
-                    let dst = forward[jt[k as usize] as usize];
-                    self.fixups.push(Fixup { at, label: dst, target: NONE, jt_base: base, ord: NONE, src_block: NONE, kind: FixKind::Rel32 });
-                }
+                self.jt_tables.push((at as u32, start, len));
                 self.dead_end = self.pos();
             }
             MInst::LoadTable { op, rd, idx, start, len } => {
@@ -7360,6 +7385,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         consts512: &[],
         consts256: &[],
         value_tables: &mut ValueTables::default(),
+        jt_tables: &mut Vec::new(),
         code: &mut code,
         fixups: &mut fixups,
         relocs: &mut relocs,
