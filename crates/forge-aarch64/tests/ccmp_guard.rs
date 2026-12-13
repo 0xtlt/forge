@@ -260,3 +260,36 @@ fn two_branches_stay_when_their_ret_goes_back_after_an_authenticated_call() {
         none_fused(&w);
     }
 }
+
+#[test]
+fn guarded_float_compare_preserves_unordered_and_short_circuit_paths() {
+    use forge_aarch64::encode::enc_mov_to_fpu;
+    use forge_aarch64::regs::vr;
+
+    // Return x0 + 1 when x2 < x3 && float(x0) <= float(x1), else x0.
+    for sz in [FSize::S, FSize::D] {
+        let w = emit(&[
+            &[raw(enc_mov_to_fpu(sz, 1, 0)), raw(enc_mov_to_fpu(sz, 2, 1)), cmp(2, 3), br(Cond::Hs, 4, 1)],
+            &[MInst::FpuCmp { sz, rn: vr(1), rm: vr(2) }, br(Cond::Ls, 5, 6)],
+            &[RET],
+            &[add_imm(0, 0, 1), RET],
+            &[MInst::Jump { target: 2 }],
+            &[MInst::Jump { target: 3 }],
+            &[MInst::Jump { target: 2 }],
+        ]);
+        assert_eq!(w.iter().filter(|&&w| is_bcond(w)).count(), 1, "{w:08x?}");
+        assert!(w.iter().any(|&w| w & 0xffbf_fff0 == 0x1e22_3420), "{w:08x?}"); // fccmp ..., lo
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let jit = Jit::new(&w);
+            let bits = |x: f64| if sz == FSize::D { x.to_bits() } else { (x as f32).to_bits() as u64 };
+            for a in [f64::NEG_INFINITY, -0.0, 1.0, f64::INFINITY, f64::NAN] {
+                for b in [0.0, 1.0, f64::NAN] {
+                    for k in [0, 1] {
+                        assert_eq!(jit.call([bits(a), bits(b), k, 1]), bits(a) + u64::from(k == 0 && a <= b));
+                    }
+                }
+            }
+        }
+    }
+}

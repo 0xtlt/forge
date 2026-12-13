@@ -174,11 +174,14 @@ impl<'a> Lower<'a> {
     fn vec_const_reg(&mut self, bits: u128) -> Reg {
         let pre = self.c.block_hoist.get(self.cur_block as usize).copied().unwrap_or(NONE);
         if pre != NONE {
-            if let Some(&(_, _, r)) = self.c.late_consts.iter().find(|&&(p, b, _)| p == pre && b == bits) {
-                return r;
+            let bits = halves(bits);
+            for &(p, mi) in &self.c.late_consts {
+                if p == pre && let MInst::VecLoadConst { rd, bits: b } = mi && b == bits {
+                    return rd;
+                }
             }
             let r = self.new_vreg(RegClass::Vector);
-            self.c.late_consts.push((pre, bits, r));
+            self.c.late_consts.push((pre, MInst::VecLoadConst { rd: r, bits }));
             return r;
         }
         let r = self.new_vreg(RegClass::Vector);

@@ -492,7 +492,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         }
     }
     machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
-    if fold_lsr_pow2_cmp(lc, &ec.dce_uses) {
+    if fold_lsr_pow2_cmp(lc, &mut ec.dce_uses) {
         machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
     }
     reuse_branch_compare(lc, &mut ec.dce_uses);
@@ -563,6 +563,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     );
     place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
     sink_spill_stores_for_pairing(lc, &frame, &mut ec.ra_out.edits);
+    hoist_spill_reloads(lc, &mut ec.ra_out.edits);
     sink_zero_offset_load_for_writeback(lc, &ec.ra_out.edits);
     let shrink = shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.selects, &ec.live_blocks);
     let total_labels = shrink.as_ref().map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
@@ -1984,12 +1985,16 @@ fn ccmp_guards() -> bool {
     *V.get_or_init(|| !std::env::var("FORGE_NO_CCMP_GUARD").is_ok_and(|v| v != "0"))
 }
 
-/// The `ccmp` / `ccmn` (condition and NZCV zero) that compares what `w`
+/// The `ccmp` / `ccmn` / `fccmp` (condition and NZCV zero) that compares what `w`
 /// does: a `cmp` / `cmn` of two registers, or of a register and a constant
-/// below 32.
+/// below 32, or a scalar `fcmp` of two registers.
 fn ccmp_of(w: u32) -> Option<u32> {
     let (sf, rn) = (w & 0x8000_0000, w & 0x3e0);
-    if w & 0x7fe0_fc1f == 0x6b00_001f {
+    if w & 0xffa0_fc1f == 0x1e20_2000 {
+        // FCMP Sn, Sm or Dn, Dm. Keep the precision and register fields.
+        // FCCMP has no #0.0 form. FCMPE would require FCCMPE.
+        Some(0x1e20_0400 | (w & 0x005f_03e0))
+    } else if w & 0x7fe0_fc1f == 0x6b00_001f {
         Some(0x7a40_0000 | sf | (w & 0x1f_0000) | rn)
     } else if w & 0x7fe0_fc1f == 0x2b00_001f {
         Some(0x3a40_0000 | sf | (w & 0x1f_0000) | rn)
@@ -3670,12 +3675,13 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
     rd.as_vreg()
 }
 
-/// Fold single-use `lsr dst, src, #k; cmp dst, #(1 << m); b.lo/b.hs` into
-/// `tst src, #~((1 << (k + m)) - 1); b.eq/b.ne` when `k + m < width`.
-///
-/// Only fires when `cmp` is the sole use of `dst`, so `machine_dce` drops the
-/// `lsr` completely and `tst` + `b.eq/b.ne` remain adjacent for macro-fusion.
-fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &[u32]) -> bool {
+/// Branch on the high bits of the original input to
+/// `lsr dst, src, #k; cmp dst, #(1 << m); b.lo/b.hs`.
+/// With one use, DCE drops the shift, leaving a TST and a branch.
+/// For a live loop-carried shift, compute `src >> (k + m)` in parallel
+/// with `src >> k` and branch directly on the former with CBZ/CBNZ.
+/// Returns whether another DCE pass is needed.
+fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &mut Vec<u32>) -> bool {
     if uses.len() != lc.vreg_class.len() {
         return false;
     }
@@ -3699,7 +3705,8 @@ fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &[u32]) -> bool {
         let Some(cmp_v) = cmp_rn.as_vreg() else {
             continue;
         };
-        if uses[cmp_v.index()] != 1 {
+        let single = uses[cmp_v.index()] == 1;
+        if !single && !lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE) {
             continue;
         }
         let c = if lsl12 { u64::from(imm) << 12 } else { u64::from(imm) };
@@ -3719,6 +3726,22 @@ fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &[u32]) -> bool {
         }
         let total = u32::from(k) + m;
         if total >= width {
+            continue;
+        }
+        if !single {
+            // Read src before the live shift so it can still reuse src's register.
+            let high = Reg::vreg(forge_codegen::VReg(lc.vreg_class.len() as u32));
+            lc.vreg_class.push(RegClass::Int);
+            uses.push(1);
+            uses[cmp_v.index()] -= 1;
+            uses[src.as_vreg().unwrap().index()] += 1;
+            lc.insts[cmp_idx] = lc.insts[lsr_idx];
+            lc.insts[lsr_idx] = MInst::Bfm { signed: false, sz, rd: high, rn: src, immr: total as u8, imms };
+            let kind = if cc == Cond::Lo { CondBrKind::Zero(high, sz) } else { CondBrKind::NotZero(high, sz) };
+            lc.insts[br_idx] = MInst::CondBr { kind, taken, not_taken };
+            if lc.inst_locs.len() == lc.insts.len() {
+                lc.inst_locs.swap(lsr_idx, cmp_idx);
+            }
             continue;
         }
         let mask = match sz {
@@ -6322,6 +6345,43 @@ fn sink_spill_stores_for_pairing(lc: &LowerCtx, frame: &Frame, edits: &mut [Edit
                 i += 1;
             }
         }
+    }
+}
+
+/// In a straight-line leaf, start independent integer reloads before
+/// the instruction that needs them. Stay within a run of pure ALU ops,
+/// never pass an allocator edit, and keep same-gap moves together.
+fn hoist_spill_reloads(lc: &LowerCtx, edits: &mut [Edit]) {
+    if lc.mblocks.len() != 1 || lc.has_calls {
+        return;
+    }
+    let mut prev = lc.mblocks[0].start;
+    for i in 0..edits.len() {
+        let Edit { gap, from: Loc::Stack(_), to: Loc::Reg(rd), class: RegClass::Int } = edits[i] else {
+            prev = edits[i].gap;
+            continue;
+        };
+        if edits.get(i + 1).is_some_and(|e| e.gap == gap) {
+            prev = gap;
+            continue;
+        }
+        let mut to = gap;
+        while to > prev && gap - to < sched::LOAD_LEAD {
+            let mi = &lc.insts[to as usize - 1];
+            if !matches!(mi, MInst::AluRRR { .. } | MInst::AluRRImm12 { .. } | MInst::AluRRImmLogic { .. }
+                | MInst::AluRRRShift { .. } | MInst::Extr { .. } | MInst::Bfm { .. } | MInst::BitRR { .. })
+            {
+                break;
+            }
+            let mut busy = false;
+            mi.visit_operands_ref(&lc.call_infos, |r, _| busy |= r.to_preg() == rd);
+            if busy {
+                break;
+            }
+            to -= 1;
+        }
+        edits[i].gap = to;
+        prev = to;
     }
 }
 
@@ -9839,6 +9899,14 @@ mod ccmp_guard_tests {
     }
 
     #[test]
+    fn only_register_float_compares_become_conditional() {
+        assert_eq!(ccmp_of(enc_fcmp(FSize::D, 25, 19)), Some(0x1e73_0720));
+        assert_eq!(ccmp_of(enc_fcmp(FSize::S, 1, 2)), Some(0x1e22_0420));
+        assert_eq!(ccmp_of(enc_fcmp(FSize::D, 1, 0) | 8), None); // fcmp d1, #0.0
+        assert_eq!(ccmp_of(enc_fcmp(FSize::S, 1, 2) | 16), None); // fcmpe s1, s2
+    }
+
+    #[test]
     fn flags_are_dead_where_code_sets_them_before_reading() {
         let none = |_: u32| None;
         // ldr x9, [x0]; cmp x9, #1 / add x0, x0, #1; ret / tst x0, #1
@@ -10558,11 +10626,24 @@ mod peephole_pairing_tests {
         lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 3, params: (0, 0), args: (0, 0) }];
 
         // Multi-use shift: must NOT fire (keeps `cmp`+`b.lo` macro-fused).
-        assert!(!fold_lsr_pow2_cmp(&mut lc, &[1, 2]));
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &mut vec![1, 2]));
         assert!(matches!(lc.insts[1], MInst::AluRRImm12 { op: AluOp::Subs, .. }));
 
+        // In a loop, test the unshifted value and keep the live shift.
+        lc.order.push(forge_ir::Block(0));
+        lc.loop_of.push(0);
+        let mut uses = vec![1, 3];
+        let saved = lc.insts.clone();
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &mut uses));
+        assert_eq!(uses, [2, 2, 1]);
+        assert_eq!(lc.insts[1], saved[0]);
+        assert!(matches!(lc.insts[0], MInst::Bfm { rn, immr: 14, .. } if rn == vr(0)));
+        assert!(matches!(lc.insts[2], MInst::CondBr { kind: CondBrKind::Zero(r, Size::X), .. } if r == vr(2)));
+        lc.insts = saved;
+        lc.vreg_class.pop();
+
         // Single-use shift: rewrites to `tst %0, #~0x3fff; b.eq` so `machine_dce` drops `lsr`.
-        assert!(fold_lsr_pow2_cmp(&mut lc, &[1, 1]));
+        assert!(fold_lsr_pow2_cmp(&mut lc, &mut vec![1, 1]));
         assert_eq!(
             lc.insts[1],
             MInst::AluRRImmLogic {
@@ -10574,6 +10655,54 @@ mod peephole_pairing_tests {
             }
         );
         assert_eq!(lc.insts[2], MInst::CondBr { kind: CondBrKind::Cond(Cond::Eq), taken: 1, not_taken: 2 });
+    }
+
+    #[test]
+    fn loop_shift_test_respects_width_and_unsigned_condition() {
+        let mut lc = LowerCtx::default();
+        lc.order.push(forge_ir::Block(0));
+        lc.loop_of.push(0);
+        lc.vreg_class = vec![RegClass::Int; 2];
+        lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 3, params: (0, 0), args: (0, 0) }];
+        let shift = |immr| MInst::Bfm { signed: false, sz: Size::W, rd: vr(1), rn: vr(0), immr, imms: 31 };
+        lc.insts = vec![
+            shift(20),
+            MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: vr(1), imm: 1, lsl12: true },
+            MInst::CondBr { kind: CondBrKind::Cond(Cond::Hs), taken: 1, not_taken: 2 },
+        ];
+        let mut uses = vec![1, 2];
+        let saved = lc.insts.clone();
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &mut uses));
+        assert_eq!(lc.insts, saved);
+        lc.insts[0] = shift(19);
+        lc.inst_locs = vec![1, 2, 3];
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &mut uses));
+        assert_eq!(lc.inst_locs, [2, 1, 3]);
+        assert_eq!(lc.insts[1], shift(19));
+        assert!(matches!(lc.insts[0], MInst::Bfm { immr: 31, .. }));
+        assert!(matches!(lc.insts[2], MInst::CondBr { kind: CondBrKind::NotZero(r, Size::W), .. } if r == vr(2)));
+    }
+
+    #[test]
+    fn reload_waits_for_the_previous_register_use_barriers_and_other_edits() {
+        let mut lc = LowerCtx::default();
+        lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 5, params: (0, 0), args: (0, 0) }];
+        let add = |rn| MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(1), rn: xr(rn), imm: 1, lsl12: false };
+        lc.insts = vec![add(1), add(2), add(1), add(1), add(2)];
+        let reload = Edit { gap: 4, from: Loc::Stack(0), to: Loc::Reg(x(2)), class: RegClass::Int };
+        let mut a = [reload];
+        hoist_spill_reloads(&lc, &mut a);
+        assert_eq!(a[0].gap, 2);
+        let mut b = [Edit { gap: 3, from: Loc::Reg(x(4)), to: Loc::Stack(0), class: RegClass::Int }, reload];
+        hoist_spill_reloads(&lc, &mut b);
+        assert_eq!(b[1].gap, 3);
+        let mut c = [reload, Edit { from: Loc::Stack(1), to: Loc::Reg(x(3)), ..reload }];
+        hoist_spill_reloads(&lc, &mut c);
+        assert_eq!([c[0].gap, c[1].gap], [4, 4]);
+        lc.insts[3] = MInst::CompilerBarrier;
+        let mut d = [reload];
+        hoist_spill_reloads(&lc, &mut d);
+        assert_eq!(d[0].gap, 4);
     }
 
     #[test]

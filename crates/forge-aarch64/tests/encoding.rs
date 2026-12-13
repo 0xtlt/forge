@@ -3043,3 +3043,74 @@ block0(a: v128, b: v128):
         "expected single xar + ret, got {words:#x?}"
     );
 }
+
+#[test]
+fn loop_selects_share_a_mask_test_and_hoist_local_addresses() {
+    let src = "data @a local rodata align 8 zero 16 reloc 8 @left
+data @b local rodata align 8 zero 16 reloc 8 @right
+func @left(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @right(i64) -> i64 local {
+block0(x: i64):
+  r = iadd x, x
+  return r
+}
+func @dispatch(i64, i64, i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(n: i64, x: i64, y: i64):
+  jump block1(n)
+block1(i: i64):
+  a = symbol_addr @a
+  b = symbol_addr @b
+  mask = iconst.i64 3
+  t = band i, mask
+  arg = select t, x, y
+  table = select t, a, b
+  fp = load.i64 table+8
+  val = call_indirect sig0, fp(arg)
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(next), block2
+block2:
+  return val
+}";
+    let cf = compile_one("aarch64-apple-darwin", src, "dispatch");
+    let w = code_words(&cf.code);
+    // A backwards B.cond or CB(N)Z has the sign bit of imm19 set.
+    let (at, &br) = w.iter().enumerate()
+        .find(|&(_, &w)| w & 0xff80_0010 == 0x5480_0000 || w & 0x7e80_0000 == 0x3480_0000)
+        .unwrap();
+    let start = (at as i32 + ((br << 8) as i32 >> 13)) as usize;
+    assert_eq!(cf.relocs.len(), 4);
+    assert!(cf.relocs.iter().all(|r| (r.offset as usize) < start * 4 && matches!(r.target, forge_codegen::RelocTarget::Func(_))), "{w:08x?}");
+    assert!(!w[start..at].iter().any(|&w| w & 0xffc0_0000 == 0xf940_0000), "{w:08x?}");
+    for other in [
+        src.replacen("local rodata", "local data", 1),
+        src.replacen("local rodata", "weak rodata", 1),
+        src.replace("table+8", "table+4"),
+        src.replace("load.i64 table", "load.i64 volatile table"),
+        src.replace("reloc 8 @left", "reloc 8 @left+1"),
+    ] {
+        let cf = compile_one("aarch64-apple-darwin", &other, "dispatch");
+        assert!(cf.relocs.iter().any(|r| matches!(r.target, forge_codegen::RelocTarget::Data(_))), "{other}");
+    }
+    assert_eq!(w[start..at].iter().filter(|&&w| is_tst_imm(w)).count(), 1, "{w:08x?}");
+    assert!(!w[start..at].iter().any(|&w| w & 0x7fff_001f == 0x7100_001f), "{w:08x?}");
+}
+
+#[test]
+fn shared_mask_preserves_a_non_condition_use() {
+    let src = "func @f(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64):
+  mask = iconst.i64 0xff0
+  t = band a, mask
+  x = select t, b, c
+  r = iadd t, x
+  return r
+}";
+    let w = code_words(&compile_one("aarch64-apple-darwin", src, "f").code);
+    // Either an AND, or an ANDS whose result register is live.
+    assert!(w.iter().any(|&w| is_and_imm(w) || (w & 0x7f80_0000 == 0x7200_0000 && w & 31 != 31)), "{w:08x?}");
+}
