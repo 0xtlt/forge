@@ -972,6 +972,9 @@ pub(crate) struct Toolchain {
     /// `rustc -vV`.
     pub(crate) version: String,
     pub(crate) source: Source,
+    /// Directory where this toolchain was resolved, used when a launcher or
+    /// shim needs to be queried again (such as `--print sysroot`).
+    dir: Option<PathBuf>,
 }
 
 impl Toolchain {
@@ -981,8 +984,18 @@ impl Toolchain {
     }
 
     fn new(cargo: PathBuf, rustc: PathBuf, source: Source) -> Option<Toolchain> {
-        let version = rustc_version(&rustc)?;
-        cargo_works(&cargo).then_some(Toolchain { cargo, rustc, version, source })
+        Toolchain::new_in(cargo, rustc, source, None)
+    }
+
+    fn new_in(cargo: PathBuf, rustc: PathBuf, source: Source, dir: Option<&Path>) -> Option<Toolchain> {
+        let version = rustc_version_in(&rustc, dir)?;
+        cargo_works_in(&cargo, dir).then_some(Toolchain {
+            cargo,
+            rustc,
+            version,
+            source,
+            dir: dir.map(Path::to_path_buf),
+        })
     }
 
     fn in_dir(dir: &Path, source: Source) -> Option<Toolchain> {
@@ -1060,7 +1073,12 @@ impl Toolchain {
             return false;
         }
         // `FORGE_RUSTC` can be a launcher, outside of its toolchain.
-        let out = Command::new(&self.rustc).args(["--print", "sysroot"]).output().ok().filter(|o| o.status.success());
+        let mut cmd = Command::new(&self.rustc);
+        cmd.args(["--print", "sysroot"]);
+        if let Some(dir) = self.dir.as_deref().filter(|d| d.is_dir()) {
+            cmd.current_dir(dir);
+        }
+        let out = cmd.output().ok().filter(|o| o.status.success());
         out.and_then(|o| String::from_utf8(o.stdout).ok()).is_some_and(|s| has_driver(Path::new(s.trim_end()), driver))
     }
 
@@ -1199,40 +1217,323 @@ fn tool_in(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn rustc_version(rustc: &Path) -> Option<String> {
-    tool_version(rustc, "rustc", |v| v.contains("host: "))
+    rustc_version_in(rustc, None)
+}
+
+fn rustc_version_in(rustc: &Path, dir: Option<&Path>) -> Option<String> {
+    tool_version_in(rustc, dir, "rustc", |v| v.contains("host: "))
 }
 
 fn cargo_works(cargo: &Path) -> bool {
-    tool_version(cargo, "cargo", |v| v.starts_with("cargo ")).is_some()
+    cargo_works_in(cargo, None)
 }
 
-/// What `<tool> -vV` prints, if it is `valid`.
-fn tool_version(tool: &Path, name: &str, valid: fn(&str) -> bool) -> Option<String> {
-    // `rustc -vV` costs ~20 ms: remember it per binary.
-    let cache = tool_cache(tool, name)?;
-    if let Ok(v) = fs::read_to_string(&cache) {
-        return Some(v);
+fn cargo_works_in(cargo: &Path, dir: Option<&Path>) -> bool {
+    tool_version_in(cargo, dir, "cargo", |v| v.starts_with("cargo ")).is_some()
+}
+
+/// Whether `tool` is a rustup proxy (a symlink, hardlink, or copy of `rustup`).
+fn is_rustup_proxy(tool: &Path) -> bool {
+    let canon = tool.canonicalize().unwrap_or_else(|_| tool.to_path_buf());
+    if canon.file_stem().and_then(OsStr::to_str).is_some_and(|s| s.eq_ignore_ascii_case("rustup")) {
+        return true;
     }
-    let out = Command::new(tool).arg("-vV").output().ok()?;
-    let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && valid(v))?;
-    let _ = store::with_private_parent(&cache, || fs::write(&cache, &v));
-    Some(v)
+    let rustup_exe = format!("rustup{}", std::env::consts::EXE_SUFFIX);
+    for candidate in [proxy("rustup"), tool.with_file_name(&rustup_exe), canon.with_file_name(&rustup_exe)] {
+        if candidate.is_file() && same_program(tool, &candidate) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Where `$FORGE_HOME/cache` keeps the answer `name` about the binary at
-/// `tool`. (Not executable any more: the same length and time, other
-/// permissions.) Another binary renamed over this one can have the same
-/// length and time (written in the same clock tick): its inode and change
-/// time tell them apart.
-fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
-    let md = fs::metadata(tool).ok()?;
-    let mut h = Hasher::derive_key("forge store v2 tool version");
-    h.field(tool.as_os_str().as_encoded_bytes());
+/// Whether `path` is a text script or Windows command shim rather than a native
+/// executable binary.
+fn is_script_file(path: &Path) -> bool {
+    if path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("cmd")
+            || ext.eq_ignore_ascii_case("bat")
+            || ext.eq_ignore_ascii_case("ps1")
+            || ext.eq_ignore_ascii_case("sh")
+    }) {
+        return true;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return true;
+    };
+    let mut head = [0u8; 2];
+    match file.read(&mut head) {
+        Ok(2) => &head == b"#!",
+        _ => true,
+    }
+}
+
+/// Whether `path` looks like a version-manager shim (mise, asdf, rtx, volta,
+/// proto, anyenv, etc.) whose target toolchain depends on `cwd` or environment.
+fn is_known_shim_path(path: &Path) -> bool {
+    if path.file_stem().and_then(OsStr::to_str).is_some_and(|stem| {
+        matches!(
+            stem.to_ascii_lowercase().as_str(),
+            "rustup" | "mise" | "rtx" | "asdf" | "volta" | "volta-shim" | "proto" | "proto-shim" | "anyenv" | "sccache"
+        )
+    }) {
+        return true;
+    }
+    path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(name) if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("shims")))
+    })
+}
+
+/// Sorted `rustc_driver-*` library filenames in `sysroot/{lib,bin}`.
+fn sysroot_drivers(sysroot: &Path) -> Vec<String> {
+    let mut drivers: Vec<String> = ["lib", "bin"]
+        .iter()
+        .filter_map(|d| fs::read_dir(sysroot.join(d)).ok())
+        .flat_map(|rd| rd.flatten())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("rustc_driver-"))
+        .collect();
+    drivers.sort();
+    drivers.dedup();
+    drivers
+}
+
+/// Returns `(canonical_path, sysroot_drivers)` only when `tool` is a direct,
+/// self-contained toolchain binary (not a rustup proxy, shell script, or
+/// version-manager shim) whose `-vV` output depends solely on the binary and
+/// its toolchain sysroot.
+fn direct_toolchain_binary(tool: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let canon = tool.canonicalize().ok()?;
+    if is_rustup_proxy(tool) || is_known_shim_path(tool) || is_known_shim_path(&canon) || is_script_file(&canon) {
+        return None;
+    }
+    let bin = canon.parent()?;
+    let sysroot = bin.parent()?;
+    let drivers = sysroot_drivers(sysroot);
+    let has_rustlib = sysroot.join("lib").join("rustlib").is_dir() || sysroot.join("lib64").join("rustlib").is_dir();
+    let under_toolchains = sysroot.parent().and_then(Path::file_name) == Some(OsStr::new("toolchains"));
+    if drivers.is_empty() && !has_rustlib && !under_toolchains {
+        return None;
+    }
+    Some((canon, drivers))
+}
+
+/// If `tool` is a rustup proxy, ask `rustup which <kind>` in `dir` for the
+/// real toolchain binary behind it so Forge invokes and identifies that binary
+/// directly. Falls back to `tool` if `rustup` cannot resolve it (in which case
+/// `tool_cache` still bypasses caching for the proxy).
+fn unwrap_rustup_proxy(tool: PathBuf, kind: &str, dir: Option<&Path>) -> PathBuf {
+    if !is_rustup_proxy(&tool) {
+        return tool;
+    }
+    let rustup_exe = format!("rustup{}", std::env::consts::EXE_SUFFIX);
+    let sibling = tool.with_file_name(&rustup_exe);
+    let rustup = if sibling.is_file() {
+        sibling
+    } else if let Some(p) = resolve_rustup(&rustup_home()) {
+        p
+    } else {
+        return tool;
+    };
+    let mut cmd = Command::new(rustup);
+    cmd.args(["which", kind]);
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let Some(out) = cmd.output().ok().filter(|o| o.status.success()) else {
+        return tool;
+    };
+    let resolved = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    if resolved.is_file() && !is_rustup_proxy(&resolved) { resolved } else { tool }
+}
+
+/// Query `<rustc> --print sysroot` in `dir` (if `dir` is a directory).
+fn rustc_sysroot_in(rustc: &Path, dir: Option<&Path>) -> Option<PathBuf> {
+    let mut cmd = Command::new(rustc);
+    cmd.args(["--print", "sysroot"]);
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// A directory outside any project worktree used to detect whether a custom
+/// wrapper script resolves a different sysroot depending on `cwd`.
+fn neutral_probe_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// If `rustc` is a non-direct shim (such as `mise`, `asdf`, `rtx`, `volta`,
+/// `proto`, a fallback rustup proxy, a native shim binary, or a cwd-dependent
+/// wrapper script), resolve its underlying direct toolchain binary via
+/// `<rustc> --print sysroot` in `dir`.
+///
+/// Only unwraps when `<sysroot>/bin/rustc` is a `direct_toolchain_binary` and
+/// its `-vV` matches `<rustc> -vV` in `dir`, so custom wrappers that alter
+/// behavior or mock `-vV` (such as instrumentation scripts or Nix wrappers)
+/// are never bypassed.
+fn unwrap_shim_rustc(rustc: PathBuf, dir: Option<&Path>) -> PathBuf {
+    if direct_toolchain_binary(&rustc).is_some() {
+        return rustc;
+    }
+    let canon = rustc.canonicalize().unwrap_or_else(|_| rustc.clone());
+    let known_or_native =
+        is_rustup_proxy(&rustc) || is_known_shim_path(&rustc) || is_known_shim_path(&canon) || !is_script_file(&canon);
+    let abs_rustc = if rustc.is_absolute() {
+        rustc.clone()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(&rustc)).unwrap_or_else(|_| rustc.clone())
+    };
+    let Some(shim_version) = rustc_version_in(&abs_rustc, dir) else {
+        return rustc;
+    };
+    // For custom scripts outside known shim paths, check cwd-dependence via
+    // `-vV` before running `--print sysroot`, so non-cwd-dependent custom
+    // wrappers (such as Nix wrappers or test scripts that only handle `-vV`)
+    // are never probed with extra flags or bypassed.
+    if !known_or_native {
+        let neutral = neutral_probe_dir();
+        if rustc_version_in(&abs_rustc, Some(&neutral)).as_deref() == Some(shim_version.as_str()) {
+            return rustc;
+        }
+    }
+    let Some(sysroot) = rustc_sysroot_in(&abs_rustc, dir) else {
+        return rustc;
+    };
+    let candidate = tool_in(&sysroot, "rustc");
+    if direct_toolchain_binary(&candidate).is_none() {
+        return rustc;
+    }
+    let Some(direct_version) = rustc_version(&candidate) else {
+        return rustc;
+    };
+    if direct_version == shim_version { candidate } else { rustc }
+}
+
+/// If `cargo` is a non-direct shim and `rustc` resolved to a direct toolchain
+/// binary, unwrap `cargo` to `<rustc_dir>/cargo` when it is also a direct
+/// toolchain binary whose `-vV` matches `<cargo> -vV` in `dir`.
+fn unwrap_shim_cargo(cargo: PathBuf, rustc: &Path, dir: Option<&Path>, allow_script: bool) -> PathBuf {
+    if direct_toolchain_binary(&cargo).is_some() || direct_toolchain_binary(rustc).is_none() {
+        return cargo;
+    }
+    let canon = cargo.canonicalize().unwrap_or_else(|_| cargo.clone());
+    let known_or_native =
+        is_rustup_proxy(&cargo) || is_known_shim_path(&cargo) || is_known_shim_path(&canon) || !is_script_file(&canon);
+    if !known_or_native && !allow_script {
+        return cargo;
+    }
+    let candidate = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    if direct_toolchain_binary(&candidate).is_none() {
+        return cargo;
+    }
+    let Some(shim_version) = tool_version_in(&cargo, dir, "cargo", |v| v.starts_with("cargo ")) else {
+        return cargo;
+    };
+    let Some(direct_version) = tool_version_in(&candidate, None, "cargo", |v| v.starts_with("cargo ")) else {
+        return cargo;
+    };
+    if direct_version == shim_version { candidate } else { cargo }
+}
+
+fn tool_file_identity(path: &Path, h: &mut Hasher) -> Option<()> {
+    let md = fs::metadata(path).ok()?;
+    h.field(path.as_os_str().as_encoded_bytes());
     h.field(format!("{} {:?} {:?}", md.len(), md.modified().ok(), md.permissions()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         h.field(format!("{} {} {}.{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()));
+    }
+    Some(())
+}
+
+/// Atomically writes a small cache file under `$FORGE_HOME/cache` so parallel
+/// builds across worktrees never observe a half-written cache entry.
+fn write_cache_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    store::with_private_parent(path, || {
+        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = path.with_file_name(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+        if let Err(e) = fs::write(&tmp, content) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    })
+}
+
+/// What `<tool> -vV` prints when executed in `dir` (if `dir` is a directory),
+/// if it is `valid`.
+fn tool_version_in(tool: &Path, dir: Option<&Path>, name: &str, valid: fn(&str) -> bool) -> Option<String> {
+    // `rustc -vV` costs ~20 ms: remember it per direct toolchain binary.
+    // Proxies, shims, and wrapper scripts return `None` from `tool_cache` and
+    // are always queried live in `dir`.
+    let cache = tool_cache(tool, name);
+    if let Some(cache) = &cache
+        && let Ok(v) = fs::read_to_string(cache)
+        && valid(&v)
+    {
+        return Some(v);
+    }
+    let mut cmd = Command::new(tool);
+    cmd.arg("-vV");
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.output().ok()?;
+    let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && valid(v))?;
+    if let Some(cache) = &cache {
+        let _ = write_cache_atomic(cache, &v);
+    }
+    Some(v)
+}
+
+/// Computes `__FORGE_RUSTC_ID` for `tc`.
+///
+/// Direct toolchain binaries stay on the `v2` key domain so existing warm
+/// stores remain reusable. Non-direct tools (proxies, shims, and wrapper
+/// scripts) move to the `v3` domain so builds cannot hit entries that an older
+/// Forge release may have stored under a stale `tool_cache` version.
+fn compute_rustc_id(tc: &Toolchain) -> String {
+    let domain = if direct_toolchain_binary(&tc.rustc).is_some() {
+        "forge store v2 rustc id"
+    } else {
+        "forge store v3 rustc id"
+    };
+    let mut rustc_id = Hasher::derive_key(domain);
+    rustc_id.field(&tc.version);
+    rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
+    rustc_id.hex()
+}
+
+/// Where `$FORGE_HOME/cache` keeps the `-vV` answer `name` about a direct
+/// toolchain binary at `tool`. Returns `None` for rustup proxies, shims, and
+/// wrapper scripts whose output depends on `cwd` or environment. Another
+/// binary renamed over this one can have the same length and time (written in
+/// the same clock tick): its inode, change time, and sysroot driver names tell
+/// them apart.
+fn tool_cache(tool: &Path, name: &str) -> Option<PathBuf> {
+    let (canon, drivers) = direct_toolchain_binary(tool)?;
+    let mut h = Hasher::derive_key("forge store v3 tool version");
+    tool_file_identity(&canon, &mut h)?;
+    for driver in drivers {
+        h.field(driver);
     }
     Some(store::forge_home().join("cache").join(format!("{name}-{}", &h.hex()[..24])))
 }
@@ -1269,7 +1570,7 @@ pub(crate) fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String
 pub(crate) fn find_toolchain_in(explicit: Option<&str>, dir: &Path) -> Result<Toolchain, String> {
     let plugins = find_plugins();
     let project = project_toolchain(dir).map(|(_, ch)| ch);
-    find_toolchain_for(explicit, &plugins, project.as_deref())
+    find_toolchain_for(explicit, &plugins, project.as_deref(), Some(dir))
 }
 
 pub(crate) fn rustup_home() -> PathBuf {
@@ -1338,11 +1639,13 @@ fn resolve_rustup(rustup_home: &Path) -> Option<PathBuf> {
 
 /// Resolve a pre-installed `rustc` + `cargo` from `RUSTC` / `CARGO` / `PATH`
 /// without invoking `rustup`.
-fn find_path_toolchain(source: Source) -> Option<Toolchain> {
+fn find_path_toolchain(source: Source, dir: Option<&Path>) -> Option<Toolchain> {
     let rustc = std::env::var_os("RUSTC")
         .filter(|v| !v.is_empty())
         .and_then(|v| resolve_tool(&v))
         .or_else(|| resolve_tool(OsStr::new("rustc")))?;
+    let rustc = unwrap_rustup_proxy(rustc, "rustc", dir);
+    let rustc = unwrap_shim_rustc(rustc, dir);
     let cargo = std::env::var_os("CARGO")
         .filter(|v| !v.is_empty())
         .and_then(|v| resolve_tool(&v))
@@ -1351,7 +1654,9 @@ fn find_path_toolchain(source: Source) -> Option<Toolchain> {
             sibling.is_file().then_some(sibling)
         })
         .or_else(|| resolve_tool(OsStr::new("cargo")))?;
-    Toolchain::new(cargo, rustc, source)
+    let cargo = unwrap_rustup_proxy(cargo, "cargo", dir);
+    let cargo = unwrap_shim_cargo(cargo, &rustc, dir, false);
+    Toolchain::new_in(cargo, rustc, source, dir)
 }
 
 /// Whether the environment names the toolchain, which may not work.
@@ -1365,12 +1670,22 @@ pub(crate) fn toolchain_installed(rustup_home: &Path, name: &str) -> bool {
     toolchain_dirs(rustup_home, name).iter().any(|dir| Toolchain::in_dir(dir, Source::Marker).is_some())
 }
 
-fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_channel: Option<&str>) -> Result<Toolchain, String> {
+fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_channel: Option<&str>, dir: Option<&Path>) -> Result<Toolchain, String> {
     if let Some(cargo) = std::env::var_os("FORGE_CARGO").map(PathBuf::from) {
-        let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from).unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
-        return Toolchain::new(cargo, rustc, Source::ForgeCargo).ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
+        let rustc = std::env::var_os("FORGE_RUSTC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
+        let same_dir = cargo.parent() == rustc.parent();
+        let cargo = unwrap_rustup_proxy(cargo, "cargo", dir);
+        let rustc_orig = unwrap_rustup_proxy(rustc, "rustc", dir);
+        let rustc = unwrap_shim_rustc(rustc_orig.clone(), dir);
+        let cargo = unwrap_shim_cargo(cargo, &rustc, dir, same_dir && rustc != rustc_orig);
+        return Toolchain::new_in(cargo, rustc, Source::ForgeCargo, dir)
+            .ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
     }
     if let Some(rustc) = std::env::var_os("FORGE_RUSTC").map(PathBuf::from) {
+        let rustc = unwrap_rustup_proxy(rustc, "rustc", dir);
+        let rustc = unwrap_shim_rustc(rustc, dir);
         let cargo = {
             let sibling = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
             sibling
@@ -1378,9 +1693,13 @@ fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_chann
                 .then_some(sibling)
                 .or_else(|| std::env::var_os("CARGO").filter(|v| !v.is_empty()).and_then(|v| resolve_tool(&v)))
                 .or_else(|| resolve_tool(OsStr::new("cargo")))
-        };
+        }
+        .map(|cargo| {
+            let cargo = unwrap_rustup_proxy(cargo, "cargo", dir);
+            unwrap_shim_cargo(cargo, &rustc, dir, false)
+        });
         return cargo
-            .and_then(|cargo| Toolchain::new(cargo, rustc, Source::ForgeCargo))
+            .and_then(|cargo| Toolchain::new_in(cargo, rustc, Source::ForgeCargo, dir))
             .ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
     }
     let home = rustup_home();
@@ -1389,7 +1708,7 @@ fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_chann
     // pinned nightly would silently replace the rustc the plugin was built for.
     let from_env = toolchain_from_env(&home, plugins);
     let selected = explicit.map(|n| (n, Source::Argument)).or(from_env.as_deref().map(|n| (n, Source::Env)));
-    find_rustup_toolchain(&home, selected, plugins, project_channel)
+    find_rustup_toolchain(&home, selected, plugins, project_channel, dir)
 }
 
 /// The directories rustup's toolchain `name` can have.
@@ -1407,7 +1726,7 @@ pub(crate) fn missing_tool(rustup_home: &Path, name: &str) -> Option<&'static st
     (!cargo_works(&tool_in(&dir, "cargo"))).then_some("cargo")
 }
 
-fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, plugins: &[PathBuf], project_channel: Option<&str>) -> Result<Toolchain, String> {
+fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, plugins: &[PathBuf], project_channel: Option<&str>, dir: Option<&Path>) -> Result<Toolchain, String> {
     let direct = |name: &str, source: Source| toolchain_dirs(rustup_home, name).iter().find_map(|dir| Toolchain::in_dir(dir, source));
     let via_rustup = |name: Option<&str>, source: Source| {
         let rustup = resolve_rustup(rustup_home)?;
@@ -1417,10 +1736,13 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
             if let Some(n) = name {
                 c.args(["--toolchain", n]);
             }
+            if let Some(d) = dir.filter(|d| d.is_dir()) {
+                c.current_dir(d);
+            }
             let out = c.output().ok().filter(|o| o.status.success())?;
             Some(PathBuf::from(String::from_utf8(out.stdout).ok()?.trim()))
         };
-        Toolchain::new(which("cargo")?, which("rustc")?, source)
+        Toolchain::new_in(which("cargo")?, which("rustc")?, source, dir)
     };
     if let Some((name, source)) = selected {
         return direct(name, source)
@@ -1429,7 +1751,7 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
                 if missing_tool(rustup_home, name).is_some() {
                     return None;
                 }
-                find_path_toolchain(source).filter(|tc| tc.matches_channel(name))
+                find_path_toolchain(source, dir).filter(|tc| tc.matches_channel(name))
             })
             .ok_or_else(|| match missing_tool(rustup_home, name) {
                 Some(tool) => format!("toolchain `{name}` has no working {tool}"),
@@ -1485,7 +1807,7 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
         }
     }
     tc.or_else(|| direct("stable", Source::Default))
-        .or_else(|| find_path_toolchain(Source::Path))
+        .or_else(|| find_path_toolchain(Source::Path, dir))
         .ok_or_else(|| "no Rust toolchain found (install rustup, or ensure rustc and cargo are on PATH)".to_string())
 }
 
@@ -2162,7 +2484,12 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
     let Some(text) = config_output(tc, &args.config_args, &place, "target", "--show-origin")? else { return Ok(None) };
     let doc = toml_edit::Document::parse(text).map_err(|e| format!("reading Cargo target configuration: {e}"))?;
     Ok(runner_in(&doc, &place.cwd, triple, || {
-        let out = Command::new(&tc.rustc).args(["--print", "cfg", "--target", triple]).output().ok().filter(|o| o.status.success());
+        let mut cmd = Command::new(&tc.rustc);
+        cmd.args(["--print", "cfg", "--target", triple]);
+        if place.cwd.is_dir() {
+            cmd.current_dir(&place.cwd);
+        }
+        let out = cmd.output().ok().filter(|o| o.status.success());
         out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect()).unwrap_or_default()
     }))
 }
@@ -2516,14 +2843,33 @@ fn frontend_threads_scope(nightly: bool, stable_bootstrap: bool, bootstrap_disab
     }
 }
 
+/// Where `$FORGE_HOME/cache` remembers whether `rustc` (at `version`) supports
+/// `-Zthreads` on stable. Including `version` (live-verified `rustc -vV`) keeps
+/// answers isolated even when `rustc` is a wrapper or shim at a constant path.
+fn threads_probe_cache(rustc: &Path, version: &str) -> Option<PathBuf> {
+    let canon = rustc.canonicalize().ok()?;
+    let mut h = Hasher::derive_key("forge store v3 rustc threads");
+    h.field(version);
+    tool_file_identity(&canon, &mut h)?;
+    if let Some((_, drivers)) = direct_toolchain_binary(&canon) {
+        for driver in drivers {
+            h.field(driver);
+        }
+    }
+    Some(store::forge_home().join("cache").join(format!("rustc-threads-{}", &h.hex()[..24])))
+}
+
 /// Does the stable `rustc` run the parallel frontend? It compiles an empty
 /// library with `-Zthreads=2` and `RUSTC_BOOTSTRAP=1`, and must succeed
 /// without a word on stderr ([`probe_parallel_frontend`]). The releases
 /// Forge has plugins for do; a rustc that refuses the option or warns about
-/// it keeps one thread instead of failing the build. Asked once per binary
-/// (`$FORGE_HOME/cache`, as for `rustc -vV`).
-fn stable_parallel_frontend(rustc: &Path) -> bool {
-    tool_cache(rustc, "rustc-threads").is_some_and(|cache| remembered_answer(&cache, || probe_parallel_frontend(rustc, THREADS_PROBE_TIMEOUT)))
+/// it keeps one thread instead of failing the build. Asked once per toolchain
+/// (`$FORGE_HOME/cache`).
+fn stable_parallel_frontend(rustc: &Path, version: &str, dir: &Path) -> bool {
+    match threads_probe_cache(rustc, version) {
+        Some(cache) => remembered_answer(&cache, || probe_parallel_frontend_in(rustc, Some(dir), THREADS_PROBE_TIMEOUT)),
+        None => probe_parallel_frontend_in(rustc, Some(dir), THREADS_PROBE_TIMEOUT).unwrap_or(false),
+    }
 }
 
 /// The yes or no kept in `cache`, or else `ask`'s, kept there for next
@@ -2537,7 +2883,7 @@ fn remembered_answer(cache: &Path, ask: impl FnOnce() -> Option<bool>) -> bool {
     let Some(answer) = ask() else {
         return false;
     };
-    let _ = store::with_private_parent(cache, || fs::write(cache, if answer { "1" } else { "0" }));
+    let _ = write_cache_atomic(cache, if answer { "1" } else { "0" });
     answer
 }
 
@@ -2550,10 +2896,15 @@ const THREADS_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// rejects or warns about `-Zthreads` / `-Z` on stable, `None` if it could
 /// not be run, was killed by a signal, timed out, or failed/warned for an
 /// unrelated reason (so transient failures never poison the cache).
+#[cfg(all(test, unix))]
 fn probe_parallel_frontend(rustc: &Path, timeout: Duration) -> Option<bool> {
+    probe_parallel_frontend_in(rustc, None, timeout)
+}
+
+fn probe_parallel_frontend_in(rustc: &Path, dir: Option<&Path>, timeout: Duration) -> Option<bool> {
     let out = crate::private_tmp::PrivateDir::new("threads-probe").ok()?;
-    let child = Command::new(rustc)
-        .args(["-Zthreads=2", "--crate-type=lib", "--crate-name=forge_threads_probe", "--emit=metadata", "--out-dir"])
+    let mut cmd = Command::new(rustc);
+    cmd.args(["-Zthreads=2", "--crate-type=lib", "--crate-name=forge_threads_probe", "--emit=metadata", "--out-dir"])
         .arg(out.path())
         .arg("-")
         .env("RUSTC_BOOTSTRAP", "1")
@@ -2563,8 +2914,11 @@ fn probe_parallel_frontend(rustc: &Path, timeout: Duration) -> Option<bool> {
         .env_remove("RUSTC_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let child = cmd.spawn();
     let mut child = child.ok()?;
     let stderr = child.stderr.take();
     let said = std::thread::spawn(move || {
@@ -5118,11 +5472,17 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
     }
 
-    let mut rustc_id = Hasher::derive_key("forge store v2 rustc id");
-    rustc_id.field(&tc.version);
-    rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
-    let rustc_id = rustc_id.hex();
+    let rustc_id = compute_rustc_id(&tc);
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
+    if direct_toolchain_binary(&tc.rustc).is_none() {
+        let mut vh = Hasher::derive_key("forge store v3 rustc version");
+        vh.field(&tc.version);
+        cmd.env("__FORGE_RUSTC_UNDIRECT_DIR", &cwd);
+        cmd.env("__FORGE_RUSTC_VERSION_HASH", vh.hex());
+    } else {
+        cmd.env_remove("__FORGE_RUSTC_UNDIRECT_DIR");
+        cmd.env_remove("__FORGE_RUSTC_VERSION_HASH");
+    }
     if tc.nightly() {
         cmd.env("__FORGE_RUSTC_NIGHTLY", "1");
     } else {
@@ -5452,7 +5812,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let (threads, llvm_threads) = match frontend_threads_scope(tc.nightly(), stable_bootstrap, crate::wrapper::rustc_bootstrap_disabled()) {
         ThreadsScope::Every => (threads, llvm_threads),
         // Asked of the rustc only when it would get more than one thread.
-        ThreadsScope::Forge => (threads.filter(|&n| n == 1 || stable_parallel_frontend(&tc.rustc)), None),
+        ThreadsScope::Forge => (threads.filter(|&n| n == 1 || stable_parallel_frontend(&tc.rustc, &tc.version, &cwd)), None),
         ThreadsScope::None => (None, None),
     };
     for (name, threads) in [("__FORGE_THREADS", threads), ("__FORGE_LLVM_THREADS", llvm_threads)] {
@@ -6864,7 +7224,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         // toolchain of another rustc, whatever is selected here. When a
         // rustc_driver hash is present, prefer a pinned rustup toolchain over
         // a floating `stable`/`nightly` alias with the same driver.
-        let mut tc = find_toolchain_for(None, std::slice::from_ref(&plugin), None);
+        let mut tc = find_toolchain_for(None, std::slice::from_ref(&plugin), None, None);
         if let Some(driver) = plugin_driver(&plugin) {
             let matches_driver = tc.as_ref().is_ok_and(|tc| tc.has_driver(&driver));
             let floating = tc.as_ref().ok().and_then(Toolchain::name).is_some_and(|n| matches!(n.as_str(), "stable" | "nightly" | "beta"));
@@ -7392,12 +7752,12 @@ mod tests {
             fs::write(bin.join("cargo"), "#!/bin/sh\necho 'cargo 1.102.0-nightly'\n").unwrap();
             fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let select = |name| find_rustup_toolchain(&home, Some((name, Source::Argument)), &[], None).unwrap();
+        let select = |name| find_rustup_toolchain(&home, Some((name, Source::Argument)), &[], None, None).unwrap();
         let pinned = select("nightly-2026-11-13");
         assert!(pinned.version.contains("release: 1.101.0-nightly"), "{}", pinned.version);
         let full = format!("nightly-2026-11-13-{HOST_TARGET}");
         assert!(select(&full).version.contains("1.101.0"));
-        assert!(find_rustup_toolchain(&home, None, &[], None).unwrap().version.contains("1.102.0"));
+        assert!(find_rustup_toolchain(&home, None, &[], None, None).unwrap().version.contains("1.102.0"));
 
         // The plugin's toolchain, under its full name or not, comes before a
         // newer `nightly`, and after a selected one.
@@ -7407,14 +7767,14 @@ mod tests {
             let marker = Marker { version: pinned.version.clone(), toolchain: toolchain.map(str::to_owned) };
             fs::write(version_marker(&plugin), marker.to_text()).unwrap();
         };
-        let default = || find_rustup_toolchain(&home, None, std::slice::from_ref(&plugin), None).unwrap();
+        let default = || find_rustup_toolchain(&home, None, std::slice::from_ref(&plugin), None, None).unwrap();
         for name in ["nightly-2026-11-13", &full] {
             mark(Some(name));
             let tc = default();
             assert_eq!((tc.source, tc.name().as_deref()), (Source::Marker, Some("nightly-2026-11-13")));
             assert_eq!(plugin_mismatch(&plugin, &tc), None);
         }
-        let nightly = find_rustup_toolchain(&home, Some(("nightly", Source::Env)), std::slice::from_ref(&plugin), None).unwrap();
+        let nightly = find_rustup_toolchain(&home, Some(("nightly", Source::Env)), std::slice::from_ref(&plugin), None, None).unwrap();
         assert_eq!(nightly.source, Source::Env);
         assert!(plugin_mismatch(&plugin, &nightly).unwrap().contains("built for `rustc 1.101.0-nightly`, not `rustc 1.102.0-nightly`"));
         // Not installed, or an older marker: `nightly`.
@@ -7442,7 +7802,7 @@ mod tests {
         assert_eq!(Marker::parse(&marker.to_text()), marker);
         assert_eq!(Marker::parse(version), Marker { version: version.into(), toolchain: None });
         assert_eq!(Marker::parse(&format!("{version}toolchain:\n")).toolchain, None);
-        let tc = |version: &str| Toolchain { cargo: PathBuf::new(), rustc: PathBuf::new(), version: version.into(), source: Source::Nightly };
+        let tc = |version: &str| Toolchain { cargo: PathBuf::new(), rustc: PathBuf::new(), version: version.into(), source: Source::Nightly, dir: None };
         assert!(marker.built_for(&tc(version)));
         assert!(!marker.built_for(&tc(&version.replace("8eb778d04094", "6181cc4f077f"))));
     }
@@ -7477,7 +7837,7 @@ mod tests {
         let home = store::test_dir("nightly-date");
         let dir = home.join("toolchains").join(format!("nightly-{HOST_TARGET}"));
         fs::create_dir_all(dir.join("lib/rustlib")).unwrap();
-        let tc = Toolchain { cargo: PathBuf::new(), rustc: dir.join("bin/rustc"), version: String::new(), source: Source::Nightly };
+        let tc = Toolchain { cargo: PathBuf::new(), rustc: dir.join("bin/rustc"), version: String::new(), source: Source::Nightly, dir: None };
         assert_eq!(tc.pinned_name().as_deref(), Some("nightly"));
         fs::write(dir.join("lib/rustlib/multirust-channel-manifest.toml"), "manifest-version = \"2\"\ndate = \"2026-11-29\"\n").unwrap();
         assert_eq!(tc.pinned_name().as_deref(), Some("nightly-2026-11-29"));
@@ -8720,7 +9080,7 @@ mod tests {
         let version = |host: &str| format!("rustc 1.102.0-nightly (8eb778d04 2026-11-12)\nhost: {host}\nrelease: 1.102.0-nightly\n");
         let marker = Marker { version: version("x86_64-apple-darwin"), toolchain: None };
         fs::write(version_marker(&plugin), marker.to_text()).unwrap();
-        let tc = |host: &str| Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: version(host), source: Source::Nightly };
+        let tc = |host: &str| Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: version(host), source: Source::Nightly, dir: None };
         assert_eq!(plugin_mismatch(&plugin, &tc("x86_64-apple-darwin")), None);
         let why = plugin_mismatch(&plugin, &tc("aarch64-apple-darwin")).unwrap();
         assert!(why.ends_with("on x86_64-apple-darwin, not on aarch64-apple-darwin"), "{why}");
@@ -8734,6 +9094,7 @@ mod tests {
             rustc: "/tc/bin/rustc".into(),
             version: "host: aarch64-apple-darwin\nrelease: 1.102.0-nightly\n".into(),
             source: Source::Nightly,
+            dir: None,
         };
         // No rust-src in that toolchain.
         assert!(build_std_args(&parse("build --release"), &tc, &[], false).is_err());
@@ -8791,6 +9152,7 @@ mod tests {
             rustc: option_env!("RUSTC").unwrap_or("rustc").into(),
             version: String::new(),
             source: Source::Nightly,
+            dir: None,
         };
         assert_eq!(workspace_rlib_selection(&tc, &dir, &[], true, &[], RlibRoots::Library), Some(false));
         fs::remove_dir_all(dir).unwrap();
@@ -9198,6 +9560,236 @@ mod tests {
         fs::rename(&other, &rustc).unwrap();
         fs::File::options().write(true).open(&rustc).unwrap().set_modified(time).unwrap();
         assert!(rustc_version(&rustc).unwrap().contains("bbbbbbbbb"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_cache_isolates_proxies_shims_and_direct_binaries() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = crate::store::test_dir("tool-cache-isolation");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Rustup proxy forms: symlink, hardlink, and byte-identical copy.
+        let cargo_bin = dir.join("cargo-home/bin");
+        fs::create_dir_all(&cargo_bin).unwrap();
+        let fake_rustup = cargo_bin.join("rustup");
+        fs::write(&fake_rustup, b"\x7fELFfake-rustup-binary-payload").unwrap();
+        fs::set_permissions(&fake_rustup, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sym_rustc = cargo_bin.join("rustc-sym");
+        symlink(&fake_rustup, &sym_rustc).unwrap();
+        assert!(is_rustup_proxy(&sym_rustc));
+        assert!(tool_cache(&sym_rustc, "rustc").is_none());
+
+        let hard_rustc = cargo_bin.join("rustc-hard");
+        fs::hard_link(&fake_rustup, &hard_rustc).unwrap();
+        assert!(is_rustup_proxy(&hard_rustc));
+        assert!(tool_cache(&hard_rustc, "rustc").is_none());
+
+        let copy_rustc = cargo_bin.join("rustc-copy");
+        fs::copy(&fake_rustup, &copy_rustc).unwrap();
+        assert!(is_rustup_proxy(&copy_rustc));
+        assert!(tool_cache(&copy_rustc, "rustc").is_none());
+
+        // 2. Version-manager shim directory (even with native binary bytes).
+        let shim_dir = dir.join("mise/shims");
+        fs::create_dir_all(&shim_dir).unwrap();
+        let mise_shim = shim_dir.join("rustc");
+        fs::write(&mise_shim, b"\x7fELFfake-mise-native-shim").unwrap();
+        assert!(is_known_shim_path(&mise_shim));
+        assert!(tool_cache(&mise_shim, "rustc").is_none());
+
+        // 3. Direct native toolchain binary with sysroot driver IS cached,
+        //    invalidates on driver hash change or replacement, and never
+        //    collides with legacy v2 cache filenames.
+        let tc_root = dir.join(format!("rustup/toolchains/1.100.1-{HOST_TARGET}"));
+        let tc_bin = tc_root.join("bin");
+        let tc_lib = tc_root.join("lib");
+        fs::create_dir_all(&tc_bin).unwrap();
+        fs::create_dir_all(&tc_lib).unwrap();
+        let direct_rustc = tc_bin.join("rustc");
+        fs::write(&direct_rustc, b"\x7fELFreal-rustc-binary-v1").unwrap();
+        let driver1 = tc_lib.join("librustc_driver-1111111111111111.dylib");
+        fs::write(&driver1, b"").unwrap();
+        let cache1 = tool_cache(&direct_rustc, "rustc").expect("direct toolchain binary should be cached");
+
+        let legacy_v2_cache = {
+            let md = fs::metadata(&direct_rustc).unwrap();
+            let mut h = Hasher::derive_key("forge store v2 tool version");
+            h.field(direct_rustc.as_os_str().as_encoded_bytes());
+            h.field(format!("{} {:?} {:?}", md.len(), md.modified().ok(), md.permissions()));
+            use std::os::unix::fs::MetadataExt;
+            h.field(format!("{} {} {}.{}", md.dev(), md.ino(), md.ctime(), md.ctime_nsec()));
+            store::forge_home().join("cache").join(format!("rustc-{}", &h.hex()[..24]))
+        };
+        assert_ne!(cache1, legacy_v2_cache, "v3 tool cache key must ignore stale v2 entries");
+
+        // Changing the sysroot driver hash changes the cache key even if the
+        // binary itself is untouched.
+        fs::remove_file(&driver1).unwrap();
+        fs::write(tc_lib.join("librustc_driver-2222222222222222.dylib"), b"").unwrap();
+        let cache2 = tool_cache(&direct_rustc, "rustc").unwrap();
+        assert_ne!(cache1, cache2);
+
+        // Replacing the binary while preserving length and mtime changes the
+        // cache key via inode/ctime.
+        let time = fs::metadata(&direct_rustc).unwrap().modified().unwrap();
+        let replacement = tc_bin.join("rustc.new");
+        fs::write(&replacement, b"\x7fELFreal-rustc-binary-v2").unwrap();
+        fs::rename(&replacement, &direct_rustc).unwrap();
+        fs::File::options().write(true).open(&direct_rustc).unwrap().set_modified(time).unwrap();
+        let cache3 = tool_cache(&direct_rustc, "rustc").unwrap();
+        assert_ne!(cache2, cache3);
+
+        // 4. Constant-inode shim script reading rust-toolchain.toml in `dir`.
+        let shim_script = dir.join("wrapper-rustc");
+        fs::write(
+            &shim_script,
+            "#!/bin/sh\nch=$(cat rust-toolchain 2>/dev/null || echo default)\nprintf 'rustc %s\\nhost: x\\n' \"$ch\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&shim_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let wt_a = dir.join("wt-a");
+        let wt_b = dir.join("wt-b");
+        fs::create_dir_all(&wt_a).unwrap();
+        fs::create_dir_all(&wt_b).unwrap();
+        fs::write(wt_a.join("rust-toolchain"), "1.99.1\n").unwrap();
+        fs::write(wt_b.join("rust-toolchain"), "1.100.1\n").unwrap();
+        let v_a = rustc_version_in(&shim_script, Some(&wt_a)).unwrap();
+        let v_b = rustc_version_in(&shim_script, Some(&wt_b)).unwrap();
+        assert!(v_a.contains("1.99.1"), "{v_a}");
+        assert!(v_b.contains("1.100.1"), "{v_b}");
+        fs::write(wt_a.join("rust-toolchain"), "1.100.1\n").unwrap();
+        let v_a_bumped = rustc_version_in(&shim_script, Some(&wt_a)).unwrap();
+        assert!(v_a_bumped.contains("1.100.1"), "{v_a_bumped}");
+
+        // 5. threads_probe_cache and compute_rustc_id diverge cleanly across
+        //    toolchain versions at the same shim path, and shims use the v3
+        //    rustc_id domain isolated from legacy v2 entries.
+        assert_ne!(
+            threads_probe_cache(&shim_script, &v_a).unwrap(),
+            threads_probe_cache(&shim_script, &v_b).unwrap()
+        );
+        let tc_a = Toolchain { cargo: PathBuf::new(), rustc: shim_script.clone(), version: v_a.clone(), source: Source::ForgeCargo, dir: None };
+        let tc_b = Toolchain { cargo: PathBuf::new(), rustc: shim_script.clone(), version: v_b.clone(), source: Source::ForgeCargo, dir: None };
+        assert_ne!(compute_rustc_id(&tc_a), compute_rustc_id(&tc_b));
+        let mut legacy_id = Hasher::derive_key("forge store v2 rustc id");
+        legacy_id.field(&tc_a.version);
+        legacy_id.field(tc_a.rustc.as_os_str().as_encoded_bytes());
+        assert_ne!(compute_rustc_id(&tc_a), legacy_id.hex());
+
+        let tc_direct = Toolchain { cargo: PathBuf::new(), rustc: direct_rustc.clone(), version: v_b, source: Source::Project, dir: None };
+        let mut direct_v2 = Hasher::derive_key("forge store v2 rustc id");
+        direct_v2.field(&tc_direct.version);
+        direct_v2.field(tc_direct.rustc.as_os_str().as_encoded_bytes());
+        assert_eq!(compute_rustc_id(&tc_direct), direct_v2.hex());
+
+        // 6. unwrap_rustup_proxy resolves a rustup proxy via `rustup which`
+        //    inside `dir`, and falls back to the proxy when `which` fails.
+        let fake_proxy_dir = dir.join("fake-rustup-bin");
+        fs::create_dir_all(&fake_proxy_dir).unwrap();
+        let fake_rustup_cmd = fake_proxy_dir.join("rustup");
+        let tc_bin_a = dir.join(format!("rustup/toolchains/1.99.1-{HOST_TARGET}/bin"));
+        fs::create_dir_all(&tc_bin_a).unwrap();
+        let real_a = tc_bin_a.join("rustc");
+        fs::write(&real_a, b"\x7fELFreal-rustc-199").unwrap();
+        fs::write(
+            &fake_rustup_cmd,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = which ] && [ \"$2\" = rustc ]; then\n  ch=$(cat rust-toolchain 2>/dev/null || echo none)\n  case \"$ch\" in\n    1.99.1) printf '%s\\n' {a:?}; exit 0 ;;\n    1.100.1) printf '%s\\n' {b:?}; exit 0 ;;\n  esac\nfi\nexit 1\n",
+                a = real_a,
+                b = direct_rustc,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_rustup_cmd, fs::Permissions::from_mode(0o755)).unwrap();
+        let proxy_rustc = fake_proxy_dir.join("rustc");
+        symlink(&fake_rustup_cmd, &proxy_rustc).unwrap();
+        assert!(is_rustup_proxy(&proxy_rustc));
+        assert_eq!(unwrap_rustup_proxy(proxy_rustc.clone(), "rustc", Some(&wt_a)), direct_rustc);
+        fs::write(wt_a.join("rust-toolchain"), "1.99.1\n").unwrap();
+        assert_eq!(unwrap_rustup_proxy(proxy_rustc.clone(), "rustc", Some(&wt_a)), real_a);
+        assert_eq!(unwrap_rustup_proxy(proxy_rustc.clone(), "rustc", Some(&dir)), proxy_rustc);
+
+        // 7. unwrap_shim_rustc / unwrap_shim_cargo unwrap known shims and
+        //    cwd-dependent wrappers to direct toolchain binaries when `-vV`
+        //    matches, while preserving custom wrappers and mocked `-vV` shims.
+        let real_rustc = option_env!("RUSTC")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| resolve_tool(OsStr::new("rustc")))
+            .expect("host rustc");
+        let real_sysroot = rustc_sysroot_in(&real_rustc, None).expect("host sysroot");
+        let real_direct_rustc = tool_in(&real_sysroot, "rustc");
+        let real_direct_cargo = tool_in(&real_sysroot, "cargo");
+        if direct_toolchain_binary(&real_direct_rustc).is_some() {
+            let mise_dir = dir.join("unwrap-test/shims");
+            fs::create_dir_all(&mise_dir).unwrap();
+            let mise_rustc = mise_dir.join("rustc");
+            fs::write(
+                &mise_rustc,
+                format!("#!/bin/sh\nexec {real:?} \"$@\"\n", real = real_direct_rustc),
+            )
+            .unwrap();
+            fs::set_permissions(&mise_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(unwrap_shim_rustc(mise_rustc.clone(), Some(&wt_b)), real_direct_rustc);
+
+            if direct_toolchain_binary(&real_direct_cargo).is_some() {
+                let mise_cargo = mise_dir.join("cargo");
+                fs::write(
+                    &mise_cargo,
+                    format!("#!/bin/sh\nexec {real:?} \"$@\"\n", real = real_direct_cargo),
+                )
+                .unwrap();
+                fs::set_permissions(&mise_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+                assert_eq!(
+                    unwrap_shim_cargo(mise_cargo, &real_direct_rustc, Some(&wt_b), false),
+                    real_direct_cargo
+                );
+            }
+
+            // A shim whose `-vV` does not match the sysroot's direct binary is NOT unwrapped.
+            let mocked_shim = mise_dir.join("rustc-mocked");
+            fs::write(
+                &mocked_shim,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then printf 'rustc 1.99.1\\nhost: x\\n'; exit 0; fi\nexec {real:?} \"$@\"\n",
+                    real = real_direct_rustc
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&mocked_shim, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(unwrap_shim_rustc(mocked_shim.clone(), Some(&wt_b)), mocked_shim);
+
+            // A non-shim, cwd-independent wrapper script (like a logging or Nix wrapper) is preserved.
+            let custom_dir = dir.join("custom-bin");
+            fs::create_dir_all(&custom_dir).unwrap();
+            let static_wrapper = custom_dir.join("rustc-static");
+            fs::write(
+                &static_wrapper,
+                format!("#!/bin/sh\nexec {real:?} \"$@\"\n", real = real_direct_rustc),
+            )
+            .unwrap();
+            fs::set_permissions(&static_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(unwrap_shim_rustc(static_wrapper.clone(), Some(&wt_b)), static_wrapper);
+
+            // A non-shim script that resolves a different sysroot depending on `cwd` IS unwrapped.
+            let cwd_wrapper = custom_dir.join("rustc-cwd");
+            fs::write(
+                &cwd_wrapper,
+                format!(
+                    "#!/bin/sh\nif [ -f \"$PWD/rust-toolchain\" ]; then exec {real:?} \"$@\"; fi\nprintf '%s\\n' {other:?}\n",
+                    real = real_direct_rustc,
+                    other = dir.join("other-sysroot"),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&cwd_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(unwrap_shim_rustc(cwd_wrapper, Some(&wt_b)), real_direct_rustc);
+        }
+
         let _ = fs::remove_dir_all(dir);
     }
 

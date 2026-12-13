@@ -6525,7 +6525,7 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     if !(version || (target_info && prints)) || args.iter().any(|a| a.contains("native")) {
         return None;
     }
-    let mut h = Hasher::derive_key("forge store v2 probe");
+    let mut h = Hasher::derive_key("forge store v3 probe");
     h.field(&ctx.rustc_id);
     h.field(rustc);
     // The answers are kept in this machine's Forge home, not shared like a
@@ -6618,14 +6618,54 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
     Some(out.status.code().unwrap_or(1))
 }
 
+/// When `front.rs` could not unwrap a non-direct `rustc` (such as a custom
+/// wrapper script), check whether executing `rustc` from a different `cwd`
+/// (e.g. an external path dependency or registry crate) resolves a different
+/// `rustc -vV` than the build's invocation directory. If so, bypass the store
+/// and probe cache so a mismatched compiler can never poison `FORGE_STORE`.
+fn undirect_rustc_mismatched(rustc: &str) -> bool {
+    let Some(expected_hash) = std::env::var("__FORGE_RUSTC_VERSION_HASH").ok().filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let Some(verified_dir) = std::env::var_os("__FORGE_RUSTC_UNDIRECT_DIR").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if let Ok(cwd) = std::env::current_dir() {
+        let verified = PathBuf::from(verified_dir);
+        if cwd == verified || matches!((cwd.canonicalize(), verified.canonicalize()), (Ok(a), Ok(b)) if a == b) {
+            return false;
+        }
+    }
+    let mut cmd = Command::new(rustc);
+    cmd.arg("-vV").stdin(Stdio::null());
+    crate::s3::strip_child_env(&mut cmd);
+    let Ok(out) = cmd.output() else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    let Ok(version) = String::from_utf8(out.stdout) else {
+        return true;
+    };
+    let mut vh = Hasher::derive_key("forge store v3 rustc version");
+    vh.field(&version);
+    vh.hex() != expected_hash
+}
+
 /// Entry point: `args` is `<rustc> <rustc args...>` or
 /// `<clippy-driver> <rustc> <rustc args...>`, as cargo runs a
 /// `RUSTC_WRAPPER`. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let Some((compiler, rargs)) = split_compiler(args) else { return 2 };
-    let Some(ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
+    let Some(mut ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
+    let undirect_mismatch = compiler.last().is_some_and(|rustc| undirect_rustc_mismatched(rustc));
+    if undirect_mismatch {
+        ctx.no_store = true;
+    }
     // What clippy-driver answers also depends on the driver.
-    if !is_clippy_driver(&compiler[0])
+    if !undirect_mismatch
+        && !is_clippy_driver(&compiler[0])
         && let Some(code) = probe(&ctx, &compiler[0], rargs)
     {
         return code;
