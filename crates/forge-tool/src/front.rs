@@ -5864,11 +5864,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cmd.env_remove("__FORGE_ADAPTIVE_THREADS");
     } else {
         let effective_cores = Host.cores().min(jobs.count);
-        let large_workspace = effective_cores <= power::LOW_CORE_LIMIT
-            && resolve_ws_root().is_some_and(|root| {
-                power::lockfile_has_at_least(&root.join("Cargo.lock"), power::LARGE_WORKSPACE_PACKAGES)
-            });
-        cmd.env("__FORGE_ADAPTIVE_THREADS", power::adaptive_threads_env(effective_cores, large_workspace));
+        let packages = if effective_cores <= power::LOW_CORE_LIMIT {
+            resolve_ws_root().map_or(0, |root| power::lockfile_packages(&root.join("Cargo.lock")))
+        } else {
+            0
+        };
+        let apple_release = tc.host() == "aarch64-apple-darwin" && parsed.profile == "release";
+        cmd.env("__FORGE_ADAPTIVE_THREADS", power::adaptive_threads_env(effective_cores, packages, apple_release));
     }
     // Every build of the machine shares its cores. A number of jobs the user
     // asked for is theirs to have, if it is more than the mode's.
