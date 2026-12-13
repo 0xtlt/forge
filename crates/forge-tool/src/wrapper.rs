@@ -6978,6 +6978,9 @@ pub enum AdaptiveThreads {
     /// Crates with fewer than `limit` bytes of `.rs` source get one thread
     /// (except optimized non-test, non-standalone final artifacts).
     MinBytes(u64),
+    /// As MinBytes, with one thread for non-primary libraries and macros
+    /// that have no externs or build without release optimization.
+    EarlyDeps(u64),
     /// On 1-4 core hosts building a large workspace (`Cargo.lock` >= 40
     /// packages), Cargo already saturates all cores across concurrent
     /// transitive dependencies: give one thread to non-primary dependencies,
@@ -6992,20 +6995,17 @@ fn parse_adaptive_threads(val: Option<&str>) -> Option<AdaptiveThreads> {
     if val.is_empty() || val == "0" {
         return None;
     }
-    if let Some(rest) = val.strip_prefix("final:") {
-        let limit = match rest.trim().parse::<u64>() {
-            Ok(0) => return None,
-            Ok(1) => SMALL_CRATE_SOURCE,
-            Ok(n) => n,
-            Err(_) => SMALL_CRATE_SOURCE,
-        };
-        return Some(AdaptiveThreads::FinalOnly(limit));
-    }
-    match val.parse::<u64>() {
+    let (policy, bytes): (fn(u64) -> AdaptiveThreads, _) = if let Some(rest) = val.strip_prefix("final:") {
+        (AdaptiveThreads::FinalOnly, rest.trim())
+    } else if let Some(rest) = val.strip_prefix("early:") {
+        (AdaptiveThreads::EarlyDeps, rest.trim())
+    } else {
+        (AdaptiveThreads::MinBytes, val)
+    };
+    match bytes.parse::<u64>() {
         Ok(0) => None,
-        Ok(1) => Some(AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE)),
-        Ok(n) => Some(AdaptiveThreads::MinBytes(n)),
-        Err(_) => Some(AdaptiveThreads::MinBytes(SMALL_CRATE_SOURCE)),
+        Ok(1) | Err(_) => Some(policy(SMALL_CRATE_SOURCE)),
+        Ok(n) => Some(policy(n)),
     }
 }
 
@@ -7049,6 +7049,8 @@ fn is_standalone_sibling_target(root: &Path) -> bool {
 ///   or `cdylib`, which runs alone at the end of a build or during an
 ///   incremental rebuild and may expand proc-macros like `serde_derive` into
 ///   thousands of lines of code);
+/// * under [`AdaptiveThreads::EarlyDeps`], dependency leaves and libraries
+///   built without release optimization, including the usual proc-macros;
 /// * under [`AdaptiveThreads::FinalOnly`] (1-4 core hosts with 40+ packages in
 ///   `Cargo.lock`), transitive dependencies, proc-macros, tests, and
 ///   standalone targets also get one thread, while non-test, non-standalone
@@ -7092,7 +7094,9 @@ fn one_frontend_thread(
                 .parent()
                 .is_some_and(|dir| !dir.as_os_str().is_empty() && small_source_inner(dir, limit, is_primary_package))
         }
-        AdaptiveThreads::MinBytes(limit) => {
+        AdaptiveThreads::EarlyDeps(_) if !is_primary_package && inv.can_be_extern()
+            && inv.emit.contains(&"link") && (inv.externs.is_empty() || !inv.is_optimized()) => true,
+        AdaptiveThreads::MinBytes(limit) | AdaptiveThreads::EarlyDeps(limit) => {
             if standalone {
                 return small_standalone_target(root_path, limit);
             }
@@ -7777,6 +7781,18 @@ mod tests {
             "--crate-name", "large", &large, "--crate-type", "proc-macro", "--emit=dep-info,link", "--out-dir", &out_deps,
         ]).expect("a compilation");
         assert!(one_frontend_thread(&pm_inv, false, true, final_only));
+        let early = parse_adaptive_threads(Some("early:150000")).unwrap();
+        assert_eq!(early, AdaptiveThreads::EarlyDeps(SMALL_CRATE_SOURCE));
+        let dep = |extra: &[&str], primary| {
+            let args = ["--crate-name", "large", &large, "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", &out_deps];
+            let unit = Invocation::parse(args.into_iter().chain(extra.iter().copied())).unwrap();
+            one_frontend_thread(&unit, false, primary, early)
+        };
+        assert!(dep(&["-Copt-level=3"], false));
+        assert!(dep(&["--extern", "dep=libdep.rlib"], false));
+        assert!(!dep(&["-Copt-level=3", "--extern", "dep=libdep.rlib"], false));
+        assert!(!dep(&["-Copt-level=3"], true));
+        assert!(one_frontend_thread(&pm_inv, false, false, early));
         let large_bin = src("large_bin", &[("src/main.rs", SMALL_CRATE_SOURCE as usize)]);
         let large_bin_inv = Invocation::parse([
             "--crate-name", "large_bin", &large_bin, "--crate-type", "bin", "--emit=dep-info,link", "--out-dir", &out_deps,
