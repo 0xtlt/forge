@@ -437,6 +437,40 @@ fn an_unsigned_three_way_compare_subtracts_the_carry() {
 }
 
 #[test]
+fn comparing_unsigned_halves_matches_the_whole_integer() {
+    type Pred = fn(u64, u64) -> bool;
+    let preds: [(&str, Pred); 4] = [
+        ("ult", |a, b| a < b),
+        ("ule", |a, b| a <= b),
+        ("ugt", |a, b| a > b),
+        ("uge", |a, b| a >= b),
+    ];
+    let mut funcs = Vec::new();
+    for (cc, pred) in preds {
+        let f = compile(&format!(r#"
+func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  n = iconst.i64 32
+  x = ushr a, n
+  y = ushr b, n
+  u = trunc.i32 a
+  v = trunc.i32 b
+  t = icmp eq y, x
+  hi = icmp {cc} x, y
+  lo = icmp {cc} u, v
+  c = select t, lo, hi
+  r = uext.i64 c
+  return r
+}}
+"#));
+        let cases = operands().into_iter().map(|(a, b)| (a, b, u64::from(pred(a, b)))).collect();
+        funcs.push((f, Run::Values(cases)));
+    }
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
+    run("unsigned-halves", &refs);
+}
+
+#[test]
 fn adding_an_unsigned_comparison_preserves_carry_operand_order() {
     let mut funcs = Vec::new();
     for (a, b) in [(0, 1), (1, 0), (0, 0)] {
