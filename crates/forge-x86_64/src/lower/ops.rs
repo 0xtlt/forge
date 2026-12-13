@@ -70,6 +70,14 @@ impl<'a> Lower<'a> {
                     let mem = self.amode(addr, offset as i64, inst);
                     self.c.volatile_imm_store |= flags.contains(MemFlags::VOLATILE);
                     self.emit(MInst::StoreImm { sz: nat_sz(ty), imm, mem });
+                } else if !flags.contains(MemFlags::VOLATILE)
+                    && let Some((bits, bytes)) = self.fconst_bits(value)
+                    && (bytes == 4 || bits == 0)
+                {
+                    self.consume(value);
+                    let mem = self.amode(addr, offset as i64, inst);
+                    let sz = if bytes == 4 { Sz::L } else { Sz::Q };
+                    self.emit(MInst::StoreImm { sz, imm: bits as u32 as i32, mem });
                 } else if self.foldable_tls_addr(addr, inst)
                     && let InstData::TlsAddr { data } = *self.f.inst(self.f.value_inst(self.f.resolve(addr)).unwrap())
                     && store_op(ty) == StoreOp::Q64
@@ -658,7 +666,11 @@ impl<'a> Lower<'a> {
     }
 
     fn frame_slot(&self, addr: Value, disp: i32) -> Option<(u32, i32)> {
-        let InstData::StackAddr { slot, offset } = *self.f.value_inst_data(self.f.resolve(addr))? else { return None };
+        let mut a = self.f.resolve(addr);
+        while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = self.f.value_inst_data(a) {
+            a = self.f.resolve(arg);
+        }
+        let InstData::StackAddr { slot, offset } = *self.f.value_inst_data(a)? else { return None };
         if self.c.win64 && self.f.slots[slot.index()].align > 16 {
             return None;
         }
@@ -2083,6 +2095,16 @@ impl<'a> Lower<'a> {
         if ty.is_float() {
             if let Some((max, x, y)) = select_min_max(f, cond, a, b) {
                 self.lower_select_min_max(inst, ty, rd, max, x, y);
+                return Ok(());
+            }
+            if let Some((lhs, rhs, imm, val, _z)) = select_fcmp_zero(f, cond, a, b) {
+                let rlhs = self.reg(lhs);
+                let rrhs = self.reg(rhs);
+                let rval = self.reg(val);
+                let mask = self.new_vec();
+                let cmp = if ty == Type::F32 { sse::CMPSS } else { sse::CMPSD };
+                self.emit(MInst::VAluImm { op: cmp, rd: mask, rn: rlhs, rm: rrhs, imm });
+                self.emit(MInst::VAlu { op: sse::ANDPS, comm: true, rd, rn: mask, rm: rval });
                 return Ok(());
             }
             let rn = self.reg(a);

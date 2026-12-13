@@ -157,7 +157,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             let exit_hit = !exit_slots.is_empty()
                 && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))))
                 && may_have_dead_exit_write(f, cx, |s| alias.is_private(Base::Slot(s)), |v| alias.private_slot_of(f, v));
-            if !exit_hit {
+            let multi_priv = f.layout.len() >= 2
+                && f.slots.len() <= 512
+                && written_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))));
+            if !exit_hit && !multi_priv {
                 if written_slots.iter().all(|s| alias.escaped.contains(s)) {
                     return merged;
                 }
@@ -175,7 +178,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     Some(&s) if s.is_valid() => Ok(Some(s)),
                     _ => Ok(None),
                 });
-            if !exit_hit {
+            let multi_priv = f.layout.len() >= 2
+                && f.slots.len() <= 512
+                && written_slots.iter().any(|s| !escaped.contains(s));
+            if !exit_hit && !multi_priv {
                 if written_slots.iter().all(|s| escaped.contains(s)) {
                     return merged;
                 }
@@ -461,7 +467,6 @@ fn merge_half_stores(f: &mut Function) -> bool {
 fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     let ana = crate::util::analyses_rpo(f);
     let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, untouched);
-    drop(ana);
     let nslots = f.slots.len();
     let local_slot = |l: &Loc| match l.base {
         Base::Slot(s) if !alias.escaped.contains(s.index()) => Some(s),
@@ -474,15 +479,108 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
         _ => None,
     };
     let read = read_slots(f, &alias.slot_of);
+
+    // Cross-block backward liveness for private stack slots: a write to a
+    // private slot is dead if no path from it can read the slot before it is
+    // fully overwritten, its lifetime ends, or the function exits.
+    let do_liveness = nslots > 0 && nslots <= 512 && f.layout.len() >= 2
+        && (0..nslots).any(|si| alias.is_private(Base::Slot(StackSlot::new(si))));
+    let live_out_all: Vec<BitSet> = if do_liveness {
+        let cfg = &ana.cfg;
+        let rpo = ana.rpo();
+        let nb = f.blocks.len();
+        let mut live_in: Vec<BitSet> = vec![BitSet::new(nslots); nb];
+        let mut live_out: Vec<BitSet> = vec![BitSet::new(nslots); nb];
+        let mut tmp = BitSet::new(nslots);
+        let mut converged = false;
+        for _ in 0..64 {
+            let mut fp_changed = false;
+            for &b in rpo.iter().rev() {
+                tmp.clear();
+                for &succ in cfg.succs(b) {
+                    tmp.union_with(&live_in[succ.index()]);
+                }
+                live_out[b.index()] = tmp.clone();
+                for &i in f.block_insts(b).iter().rev() {
+                    match *f.inst(i) {
+                        InstData::Lifetime { kind: LifetimeKind::End | LifetimeKind::Start, slot } => {
+                            if alias.is_private(Base::Slot(slot)) {
+                                tmp.remove(slot.index());
+                            }
+                        }
+                        InstData::Store { flags, value, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                            let l = loc(f, addr, offset as i64, f.value_type(value).bytes() as u64);
+                            if let Some(s) = private_slot(&l)
+                                && l.off == 0
+                                && l.size >= f.slots[s.index()].size as u64
+                            {
+                                tmp.remove(s.index());
+                            }
+                        }
+                        InstData::MemOp { kind, args: [dst, src, len] } => {
+                            let size = memop_size(f, len);
+                            let ld = loc(f, dst, 0, size);
+                            if let Some(s) = private_slot(&ld)
+                                && ld.off == 0
+                                && size != u64::MAX
+                                && size >= f.slots[s.index()].size as u64
+                            {
+                                tmp.remove(s.index());
+                            }
+                            if kind != MemOpKind::Set {
+                                let ls = loc(f, src, 0, size);
+                                mark_read(f, &alias, &ls, &mut tmp, nslots);
+                            }
+                        }
+                        InstData::Load { ty, addr, offset, .. } => {
+                            let l = loc(f, addr, offset as i64, ty.bytes() as u64);
+                            mark_read(f, &alias, &l, &mut tmp, nslots);
+                        }
+                        InstData::AtomicLoad { addr, ty, .. }
+                        | InstData::AtomicRmw { addr, ty, .. }
+                        | InstData::AtomicCas { addr, ty, .. } => {
+                            let l = loc(f, addr, 0, ty.bytes() as u64);
+                            mark_read(f, &alias, &l, &mut tmp, nslots);
+                        }
+                        InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                            f.for_each_arg(i, |a| {
+                                mark_slot(alias.private_slot_of(f, a), &mut tmp, nslots);
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                if tmp != live_in[b.index()] {
+                    live_in[b.index()] = tmp.clone();
+                    fp_changed = true;
+                }
+            }
+            if !fp_changed {
+                converged = true;
+                break;
+            }
+        }
+        if converged { live_out } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
+    let do_liveness = !live_out_all.is_empty();
+    drop(ana);
+
     let mut changed = false;
     let mut killed: SmallVec<[Loc; MAX_KILLED]> = SmallVec::new();
     let mut read_after = BitSet::new(nslots);
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         killed.clear();
-        read_after.clear();
         let insts = f.block_insts(b);
         let exit_dead = matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
+        let has_liveness = do_liveness || exit_dead;
+        if do_liveness {
+            read_after = live_out_all[b.index()].clone();
+        } else {
+            read_after.clear();
+        }
         let mut dead: SmallVec<[Inst; 4]> = SmallVec::new();
         let invoking = f.invoking_call(b);
         for &i in insts.iter().rev() {
@@ -492,17 +590,30 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                 killed.clear();
             }
             match *f.inst(i) {
+                InstData::Lifetime { kind: LifetimeKind::End | LifetimeKind::Start, slot } => {
+                    if alias.is_private(Base::Slot(slot)) {
+                        read_after.remove(slot.index());
+                    }
+                }
                 InstData::Store { flags, value, addr, offset } => {
                     let l = loc(f, addr, offset as i64, f.value_type(value).bytes() as u64);
                     if flags.contains(MemFlags::VOLATILE) {
                         continue;
                     }
                     let never_read = local_slot(&l).is_some_and(|s| !read.contains(s.index()));
-                    let dead_at_exit = exit_dead && private_slot(&l).is_some_and(|s| !read_after.contains(s.index()));
-                    if never_read || dead_at_exit || fully_overwritten(&l, &killed) {
+                    let dead_after = has_liveness && private_slot(&l).is_some_and(|s| !read_after.contains(s.index()));
+                    if never_read || dead_after || fully_overwritten(&l, &killed) {
                         dead.push(i);
-                    } else if l.base != Base::Unknown && killed.len() < MAX_KILLED {
-                        killed.push(l);
+                    } else {
+                        if let Some(s) = private_slot(&l)
+                            && l.off == 0
+                            && l.size >= f.slots[s.index()].size as u64
+                        {
+                            read_after.remove(s.index());
+                        }
+                        if l.base != Base::Unknown && killed.len() < MAX_KILLED {
+                            killed.push(l);
+                        }
                     }
                 }
                 InstData::Load { ty, addr, offset, .. } => {
@@ -515,11 +626,20 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     let size = memop_size(f, len);
                     let ld = loc(f, dst, 0, size);
                     let never_read = local_slot(&ld).is_some_and(|s| !read.contains(s.index()));
-                    let dead_at_exit = exit_dead && private_slot(&ld).is_some_and(|s| !read_after.contains(s.index()));
-                    if never_read || dead_at_exit || fully_overwritten(&ld, &killed) {
+                    let dead_after = has_liveness && private_slot(&ld).is_some_and(|s| !read_after.contains(s.index()));
+                    if never_read || dead_after || fully_overwritten(&ld, &killed) {
                         dead.push(i);
-                    } else if size != u64::MAX && ld.base != Base::Unknown && killed.len() < MAX_KILLED {
-                        killed.push(ld);
+                    } else {
+                        if let Some(s) = private_slot(&ld)
+                            && ld.off == 0
+                            && size != u64::MAX
+                            && size >= f.slots[s.index()].size as u64
+                        {
+                            read_after.remove(s.index());
+                        }
+                        if size != u64::MAX && ld.base != Base::Unknown && killed.len() < MAX_KILLED {
+                            killed.push(ld);
+                        }
                     }
                     if kind != MemOpKind::Set {
                         let ls = loc(f, src, 0, size);
@@ -551,7 +671,13 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                         mark_slot(alias.private_slot_of(f, a), &mut read_after, nslots);
                     });
                 }
-                InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Fence { .. } | InstData::AtomicStore { .. } => {
+                InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                    killed.retain(|k| alias.is_local(k.base));
+                    f.for_each_arg(i, |a| {
+                        mark_slot(alias.private_slot_of(f, a), &mut read_after, nslots);
+                    });
+                }
+                InstData::Fence { .. } | InstData::AtomicStore { .. } => {
                     killed.retain(|k| alias.is_local(k.base));
                 }
                 _ => {}
@@ -811,5 +937,67 @@ block2:
         let stores2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Store { .. })).count();
         assert_eq!(stores2, 2, "may-alias intervening store must prevent store-back removal:
 {f2}");
+    }
+
+    #[test]
+    fn cross_block_dse_eliminates_dead_slot_copy_and_preserves_live_path() {
+        let src_dead = r#"
+func @dead_copy(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(src: i64, cond: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  n = iconst.i64 32
+  memcpy p0, src, n
+  brif cond, block1, block2
+block1:
+  memcpy p1, p0, n
+  v = load.i64 p1
+  lifetime_end ss0
+  return v
+block2:
+  lifetime_end ss0
+  z = iconst.i64 0
+  return z
+}
+"#;
+        // On block2 ss0 is dead; on block1 ss0 is read, so memcpy p0, src must stay.
+        let mut m_live = forge_ir::parse::parse_module(src_dead).unwrap();
+        let f_live = m_live.bodies.iter_mut().flatten().next().unwrap();
+        let cx_live = PassCtx { decls: &m_live.decls, level: crate::OptLevel::O3, attrs: None };
+        run(f_live, &cx_live);
+        forge_ir::verify::verify_function(f_live, Some(&m_live.decls)).unwrap();
+        let copies_live = f_live.layout_insts().filter(|&(_, i)| matches!(f_live.inst(i), InstData::MemOp { .. })).count();
+        assert_eq!(copies_live, 2, "live read in one branch must keep memcpy:
+{f_live}");
+
+        // When neither branch reads ss0 before lifetime_end / overwrite, memcpy dies.
+        let src_both_dead = r#"
+func @both_dead(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(src: i64, cond: i64):
+  p0 = stack_addr ss0
+  n = iconst.i64 32
+  memcpy p0, src, n
+  brif cond, block1, block2
+block1:
+  memcpy p0, src, n
+  v = load.i64 p0
+  return v
+block2:
+  lifetime_end ss0
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let mut m_dead = forge_ir::parse::parse_module(src_both_dead).unwrap();
+        let f_dead = m_dead.bodies.iter_mut().flatten().next().unwrap();
+        let cx_dead = PassCtx { decls: &m_dead.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(f_dead, &cx_dead));
+        forge_ir::verify::verify_function(f_dead, Some(&m_dead.decls)).unwrap();
+        let copies_dead = f_dead.layout_insts().filter(|&(_, i)| matches!(f_dead.inst(i), InstData::MemOp { .. })).count();
+        assert_eq!(copies_dead, 1, "first memcpy overwritten in block1 and dead in block2 must be removed:
+{f_dead}");
     }
 }

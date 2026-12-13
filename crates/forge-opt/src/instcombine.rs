@@ -1375,11 +1375,23 @@ fn demanded(f: &Function, v: Value, want: u128, depth: u32) -> Demanded {
             }
         }
         Some(&InstData::Binary { op: BinaryOp::Band, args: [x, y] }) => {
-            let keeps = |m: Value| iconst_of(f, m).is_some_and(|(_, k)| k & want == want);
-            if keeps(y) {
-                through(x)
-            } else if keeps(x) {
-                through(y)
+            let through_mask = |x: Value, k: u128| {
+                let sub = want & k;
+                if sub == want {
+                    return through(x);
+                }
+                let cleared = want & !k;
+                match demanded(f, x, sub, depth + 1) {
+                    Demanded::Const(c) => Demanded::Const(c & k),
+                    Demanded::Val(w) if possible_bits(f, w, 0) & cleared == 0 => Demanded::Val(w),
+                    Demanded::Same if possible_bits(f, x, 0) & cleared == 0 => Demanded::Val(f.resolve(x)),
+                    _ => Demanded::Same,
+                }
+            };
+            if let Some((_, k)) = iconst_of(f, y) {
+                through_mask(x, k)
+            } else if let Some((_, k)) = iconst_of(f, x) {
+                through_mask(y, k)
             } else {
                 Demanded::Same
             }
@@ -2107,7 +2119,16 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
         (Trunc, _) if ty.is_int() && ty.bits() <= 64 => match low_bits_source(c, arg, ty.bits(), 0) {
             Some(y) if c.ty(y) == ty => Act::Replace(y),
             Some(y) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
-            None => Act::Keep,
+            None => {
+                let want = mask(ty, u128::MAX);
+                match demanded(c.f, arg, want, 0) {
+                    Demanded::Const(v) => c.konst(ty, v & want).map_or(Act::Keep, Act::Replace),
+                    Demanded::Val(y) if c.ty(y) == from && y != c.f.resolve(arg) => {
+                        Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y })
+                    }
+                    _ => Act::Keep,
+                }
+            }
         },
         _ => Act::Keep,
     }
@@ -2146,12 +2167,20 @@ fn shifted_window_source(c: &Cx, w: Value, shift: u32, bits: u32, depth: u32) ->
             }
         }
         InstData::Binary { op: BinaryOp::Band, args: [p, q] } => {
-            if c.ic(q).is_some_and(|m| m & win_mask == win_mask) {
-                (p, shift)
-            } else if c.ic(p).is_some_and(|m| m & win_mask == win_mask) {
-                (q, shift)
+            let peel = |x: Value, m: u128| {
+                if m & win_mask == win_mask {
+                    return Some((x, shift));
+                }
+                match demanded(c.f, x, win_mask & m, 0) {
+                    Demanded::Val(w2) if possible_bits(c.f, w2, 0) & (win_mask & !m) == 0 => Some((w2, shift)),
+                    Demanded::Same if possible_bits(c.f, x, 0) & (win_mask & !m) == 0 => Some((x, shift)),
+                    _ => None,
+                }
+            };
+            if let Some(m) = c.ic(q) {
+                peel(p, m)?
             } else {
-                return None;
+                peel(q, c.ic(p)?)?
             }
         }
         InstData::Binary { op: BinaryOp::Ishl, args: [v, s] } => {
@@ -2812,7 +2841,9 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             // off elsewhere is skipped (a 32-bit field put into a word
             // piece by piece, then taken out again).
             match demanded(c.f, a, k, 0) {
-                Demanded::Val(x) if c.ty(x) == ty => return Act::Rewrite(InstData::Binary { op, args: [x, b] }),
+                Demanded::Val(x) if c.ty(x) == ty && x != c.f.resolve(a) => {
+                    return Act::Rewrite(InstData::Binary { op, args: [x, b] });
+                }
                 Demanded::Const(v) => {
                     if let Some(v) = c.konst(ty, v & k) {
                         return Act::Replace(v);
@@ -6871,6 +6902,53 @@ block0(y: i64):
             check_refines(&run_outcome(&orig, cv, &[Val::i64(42), Val::i64(y)], 100), &run_outcome(&m, cv, &[Val::i64(42), Val::i64(y)], 100)).unwrap();
             check_refines(&run_outcome(&orig, cc, &[Val::i64(y)], 100), &run_outcome(&m, cc, &[Val::i64(y)], 100)).unwrap();
             check_refines(&run_outcome(&orig, dc, &[Val::i64(y)], 100), &run_outcome(&m, dc, &[Val::i64(y)], 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn demanded_band_peels_disjoint_mask_for_trunc_and_rejoin() {
+        let src = r#"
+func @extract_packed(i64, i32) -> i32 export {
+block0(old: i64, val: i32):
+  v64 = uext.i64 val
+  c8 = iconst.i64 8
+  sh = ishl v64, c8
+  m1 = iconst.i64 -1099511627521
+  p = band old, m1
+  q = bor p, sh
+  m2 = iconst.i64 -256
+  r = band q, m2
+  lo32 = trunc.i32 r
+  lo64 = uext.i64 lo32
+  c24 = iconst.i32 24
+  hi_sh = ushr val, c24
+  hi8 = trunc.i8 hi_sh
+  hi64 = uext.i64 hi8
+  c32 = iconst.i64 32
+  hi_pos = ishl hi64, c32
+  joined = bor lo64, hi_pos
+  back = ushr joined, c8
+  res = trunc.i32 back
+  return res
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("extract_packed").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for _ in 0..3 {
+            crate::run_pass("instcombine", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            crate::run_pass("dce", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let txt = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
+        assert!(!txt.contains("band") && !txt.contains("bor") && !txt.contains("ishl"), "expected collapse to val:
+{txt}");
+        for old in [0i64, -1, 0x1234_5678_9abc_def0] {
+            for val in [0i32, 1, -1, 0x1234_5678, i32::MIN, i32::MAX] {
+                let args = [Val::i64(old), Val::i32(val)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
         }
     }
 }

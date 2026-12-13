@@ -101,6 +101,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         crate::alias::forget_shared();
     }
     changed |= has_slot_to_slot && merge_slots(f);
+    if has_slot_to_slot && push_join_copies(f) {
+        changed = true;
+        crate::alias::forget_shared();
+        if elide_call_slots(f, cx) {
+            crate::alias::forget_shared();
+        }
+    }
     let ana = crate::util::analyses_rpo(f);
     let shared = AliasInfo::try_shared(f, !changed);
     let mut owned = None;
@@ -130,6 +137,151 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return true;
     }
     narrow_copies(f, &alias_ref.escaped, &alias_ref.slot_of) || changed
+}
+
+/// Push a stack-to-stack `memcpy(D, S, len)` at the head of a join block `J`
+/// into all predecessors of `J` (when every predecessor jumps unconditionally
+/// to `J`) if at least one predecessor ends with the reverse copy
+/// `memcpy(S, D, len)` (eliminating both copies via `forward` + `dse`), or
+/// nearly all predecessors end with a forwardable copy into `S`.
+fn push_join_copies(f: &mut Function) -> bool {
+    let mut changed = false;
+    for _ in 0..4 {
+        let cfg = forge_ir::analysis::Cfg::compute(f);
+        let mut step = false;
+        let layout: Vec<Block> = f.layout.clone();
+        for j in layout {
+            let preds = cfg.preds(j);
+            if preds.len() < 2 || preds.len() > 8 {
+                continue;
+            }
+            if preds.iter().any(|&p| {
+                p == j
+                    || !matches!(
+                        f.terminator(p).map(|t| f.inst(t)),
+                        Some(InstData::Jump { dest }) if dest.block == j
+                    )
+            }) {
+                continue;
+            }
+            // Find the first copy in `j` preceded only by pure non-memory insts.
+            let mut copy_idx = None;
+            for (idx, &i) in f.block_insts(j).iter().enumerate() {
+                match *f.inst(i) {
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::Vconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::SymbolAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Unary { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Fcmp { .. }
+                    | InstData::Select { .. } => {}
+                    InstData::Binary { op, .. } if !matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) => {}
+                    InstData::MemOp { kind: MemOpKind::Copy, .. } => {
+                        copy_idx = Some((idx, i));
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let Some((cidx, ci)) = copy_idx else { continue };
+            let InstData::MemOp { kind: MemOpKind::Copy, args: [dv, sv, nv] } = *f.inst(ci) else { continue };
+            let Some(len) = const_len(f, nv) else { continue };
+            if len < 16 {
+                continue;
+            }
+            let (Base::Slot(sd), doff) = decompose(f, dv, 0) else { continue };
+            let (Base::Slot(ss), soff) = decompose(f, sv, 0) else { continue };
+            if sd == ss {
+                continue;
+            }
+            let (Ok(doff32), Ok(soff32)) = (i32::try_from(doff), i32::try_from(soff)) else { continue };
+            let dl = Loc { base: Base::Slot(sd), off: doff, size: len };
+            let sl = Loc { base: Base::Slot(ss), off: soff, size: len };
+
+            // Check that no predecessor ends `sd` or `ss` before jumping to `j`,
+            // and count how many predecessors have a reverse copy or forwardable copy.
+            let mut has_reverse = false;
+            let mut fwd_count = 0usize;
+            let mut ok = true;
+            for &p in preds {
+                let pinsts = f.block_insts(p);
+                let mut found_pred_copy = false;
+                for &pi in pinsts.iter().rev().skip(1) {
+                    match *f.inst(pi) {
+                        InstData::Lifetime { kind: LifetimeKind::End, slot } if slot == sd || slot == ss => {
+                            ok = false;
+                            break;
+                        }
+                        InstData::Lifetime { .. }
+                        | InstData::Iconst { .. }
+                        | InstData::Fconst { .. }
+                        | InstData::Vconst { .. }
+                        | InstData::StackAddr { .. }
+                        | InstData::SymbolAddr { .. }
+                        | InstData::TlsAddr { .. }
+                        | InstData::Unary { .. }
+                        | InstData::Binary { .. }
+                        | InstData::Icmp { .. }
+                        | InstData::Fcmp { .. }
+                        | InstData::Select { .. } => continue,
+                        InstData::MemOp { kind: MemOpKind::Copy, args: [pd, ps, pn] } => {
+                            if let Some(plen) = const_len(f, pn)
+                                && plen >= len
+                            {
+                                let pdl = loc(f, pd, 0, plen);
+                                let psl = loc(f, ps, 0, plen);
+                                if pdl.covers(&sl) {
+                                    let k = sl.off - pdl.off;
+                                    let mapped = Loc { base: psl.base, off: psl.off + k, size: len };
+                                    if mapped == dl {
+                                        has_reverse = true;
+                                        fwd_count += 1;
+                                        found_pred_copy = true;
+                                    } else if psl.base != Base::Unknown && psl.base != Base::Slot(ss) {
+                                        fwd_count += 1;
+                                        found_pred_copy = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                let _ = found_pred_copy;
+            }
+            if !ok || (!has_reverse && fwd_count + 1 < preds.len()) {
+                continue;
+            }
+
+            // Push `memcpy(sd+doff, ss+soff, len)` right before `Jump` in every predecessor of `j`.
+            let pty = f.ptr_ty();
+            let pred_list: SmallVec<[Block; 8]> = preds.iter().copied().collect();
+            for p in pred_list {
+                let (di, daddr) = make1(f, InstData::StackAddr { slot: sd, offset: doff32 }, pty);
+                let (si, saddr) = make1(f, InstData::StackAddr { slot: ss, offset: soff32 }, pty);
+                let (ni, nval) = make_const(f, pty, len as u128).unwrap();
+                let copy_inst = f.make_inst(InstData::MemOp { kind: MemOpKind::Copy, args: [daddr, saddr, nval] }, &[]);
+                let pinsts = &mut f.blocks[p.index()].insts;
+                let term = pinsts.pop().unwrap();
+                pinsts.extend([di, si, ni, copy_inst, term]);
+            }
+            f.blocks[j.index()].insts.remove(cidx);
+            changed = true;
+            step = true;
+            break;
+        }
+        if !step {
+            break;
+        }
+    }
+    changed
 }
 
 #[derive(Copy, Clone)]
@@ -1791,6 +1943,60 @@ block0(x: i64):
             let expected = run_outcome(&orig, id, &args, 1000);
             let actual = run_outcome(&opt, id, &args, 1000);
             check_refines(&expected, &actual).unwrap();
+        }
+    }
+
+    #[test]
+    fn push_join_copies_eliminates_reverse_self_copy_across_join() {
+        let src = r#"
+func @join_copy(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(cond: i64, x: i64):
+  s0 = stack_addr ss0
+  s1 = stack_addr ss1
+  store x, s0
+  one = iconst.i64 1
+  x1 = iadd x, one
+  store x1, s0+8
+  store x, s0+16
+  store x1, s0+24
+  n32 = iconst.i64 32
+  brif cond, block1, block2
+block1:
+  memcpy s1, s0, n32
+  jump block3
+block2:
+  two = iconst.i64 2
+  x2 = iadd x, two
+  store x2, s1
+  store x2, s1+8
+  store x2, s1+16
+  store x2, s1+24
+  jump block3
+block3:
+  memcpy s0, s1, n32
+  a = load.i64 s0
+  b = load.i64 s0+8
+  r = iadd a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("join_copy").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&opt).unwrap();
+        let copies = opt.body(id).unwrap().layout_insts().filter(|&(_, i)| matches!(opt.body(id).unwrap().inst(i), InstData::MemOp { .. })).count();
+        assert!(copies <= 2, "reverse round-trip copy in block1 should be eliminated (got {copies}):
+{}", opt.body(id).unwrap());
+        for cond in [0i64, 1] {
+            for x in [0i64, 10, -5] {
+                let args = [Val::i64(cond), Val::i64(x)];
+                check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&opt, id, &args, 1000)).unwrap();
+            }
         }
     }
 }

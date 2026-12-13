@@ -922,24 +922,151 @@ pub(super) fn plan(
         guard_deferred_imm.push(deferred_imm);
         guard_deferred_len.push(deferred.len());
 
-        let mut next_other = NONE;
+        let mut others: [u32; 2] = [NONE; 2];
         let mut other_count = 0usize;
         for &s in &succs[cur as usize] {
             if ret_only[s as usize] {
                 any_ret = true;
             } else {
-                next_other = s;
+                if other_count < 2 {
+                    others[other_count] = s;
+                }
                 other_count += 1;
             }
         }
-        if other_count != 1 || next_other == NONE || in_guards[next_other as usize] || index_of[next_other as usize] == NONE {
-            break;
-        }
-        if any_ret {
-            best = Some((guards.len(), next_other));
-        }
-        if !ret_only[next_other as usize] && preds[next_other as usize].iter().all(|&p| in_guards[p as usize]) {
-            cur = next_other;
+        if other_count == 1 {
+            let next_other = others[0];
+            if next_other == NONE || in_guards[next_other as usize] || index_of[next_other as usize] == NONE {
+                break;
+            }
+            if any_ret {
+                best = Some((guards.len(), next_other));
+            }
+            if !ret_only[next_other as usize] && preds[next_other as usize].iter().all(|&p| in_guards[p as usize]) {
+                cur = next_other;
+            } else {
+                break;
+            }
+        } else if other_count == 2 {
+            // 1-level guard diamond (`cur -> s0 -> join`, `cur -> s1 -> join`)
+            // or if-then bypass (`cur -> arm -> join`, `cur -> join`):
+            // allowed when every diamond arm emits zero deferred ops and leaves
+            // alias/deferred state identical at `join`.
+            let (s0, s1) = (others[0], others[1]);
+            let mut arms: Vec<u32> = Vec::new();
+            let mut join = NONE;
+            if s0 != s1
+                && !in_guards[s0 as usize]
+                && !in_guards[s1 as usize]
+                && !pads[s0 as usize]
+                && !pads[s1 as usize]
+                && index_of[s0 as usize] != NONE
+                && index_of[s1 as usize] != NONE
+            {
+                if preds[s0 as usize].len() == 1
+                    && preds[s0 as usize][0] == cur
+                    && preds[s1 as usize].len() == 1
+                    && preds[s1 as usize][0] == cur
+                    && succs[s0 as usize].len() == 1
+                    && succs[s1 as usize].len() == 1
+                    && succs[s0 as usize][0] == succs[s1 as usize][0]
+                {
+                    let j = succs[s0 as usize][0];
+                    if j != cur
+                        && !in_guards[j as usize]
+                        && !ret_only[j as usize]
+                        && !pads[j as usize]
+                        && index_of[j as usize] != NONE
+                        && preds[j as usize].iter().all(|&p| p == s0 || p == s1 || in_guards[p as usize])
+                    {
+                        arms.push(s0);
+                        arms.push(s1);
+                        join = j;
+                    }
+                } else if preds[s0 as usize].len() == 1
+                    && preds[s0 as usize][0] == cur
+                    && succs[s0 as usize].len() == 1
+                    && succs[s0 as usize][0] == s1
+                    && preds[s1 as usize].iter().all(|&p| p == cur || p == s0 || in_guards[p as usize])
+                {
+                    arms.push(s0);
+                    join = s1;
+                } else if preds[s1 as usize].len() == 1
+                    && preds[s1 as usize][0] == cur
+                    && succs[s1 as usize].len() == 1
+                    && succs[s1 as usize][0] == s0
+                    && preds[s0 as usize].iter().all(|&p| p == cur || p == s1 || in_guards[p as usize])
+                {
+                    arms.push(s1);
+                    join = s0;
+                }
+            }
+            if join == NONE || guards.len() + arms.len() >= MAX_GUARD_BLOCKS {
+                break;
+            }
+            let saved_def_len = deferred.len();
+            let mut arm_pbs: Vec<(u32, PreBlock)> = Vec::with_capacity(arms.len());
+            let mut arms_ok = true;
+            for &arm in &arms {
+                let arm_li = index_of[arm as usize];
+                let mut arm_alias = alias;
+                let mut arm_deferred_only = deferred_only;
+                let mut arm_deferred_imm = deferred_imm;
+                let mut arm_sunk = sunk_srcs;
+                let mut arm_pinned = pinned_temps;
+                let mut arm_owned = owned_tmp;
+                let mut arm_free: Vec<PReg> = Vec::new();
+                let Some(mut apb) = analyze_guard_block(
+                    lc,
+                    arm_li as usize,
+                    arm,
+                    edits,
+                    remat_def,
+                    callee_saved,
+                    &mut arm_alias,
+                    &mut arm_deferred_only,
+                    &mut arm_deferred_imm,
+                    &mut arm_sunk,
+                    &mut arm_pinned,
+                    &mut arm_free,
+                    &mut arm_owned,
+                    &mut deferred,
+                ) else {
+                    arms_ok = false;
+                    break;
+                };
+                if deferred.len() != saved_def_len
+                    || arm_alias != alias
+                    || arm_deferred_only != deferred_only
+                    || arm_deferred_imm != deferred_imm
+                {
+                    arms_ok = false;
+                    break;
+                }
+                if fallthrough[arm as usize] != NONE {
+                    let last_i = lc.mblocks[arm_li as usize].end - 1;
+                    apb.insts.push((last_i, MInst::Jump { target: fallthrough[arm as usize] }));
+                }
+                arm_pbs.push((arm, apb));
+            }
+            if !arms_ok {
+                deferred.truncate(saved_def_len);
+                break;
+            }
+            for (arm, apb) in arm_pbs {
+                mark_block_temps(index_of[arm as usize] as usize, &mut busy_temps);
+                guards.push(arm);
+                in_guards[arm as usize] = true;
+                guard_blocks.push(apb);
+                guard_aliases.push(alias);
+                guard_deferred_only.push(deferred_only);
+                guard_deferred_imm.push(deferred_imm);
+                guard_deferred_len.push(deferred.len());
+            }
+            if any_ret {
+                best = Some((guards.len(), join));
+            }
+            cur = join;
         } else {
             break;
         }

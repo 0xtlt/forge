@@ -313,6 +313,45 @@ fn sext_bits(v: u64, bits: u32) -> i64 {
     if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
 }
 
+/// Recognizes `select(fcmp cc x, y, val, +0.0)` or
+/// `select(fcmp cc x, y, +0.0, val)` where `x`/`y` and `val` have the same
+/// scalar float type. Returns `(lhs, rhs, sse_imm, val, zero_val)` so lowering
+/// can emit branchless `cmp{ss,sd} m, lhs, rhs, sse_imm; andps rd, m, val`.
+pub(crate) fn select_fcmp_zero(f: &Function, cond: Value, a: Value, b: Value) -> Option<(Value, Value, u8, Value, Value)> {
+    let ty = f.value_type(a);
+    if !matches!(ty, Type::F32 | Type::F64) {
+        return None;
+    }
+    let &InstData::Fcmp { cc, args: [x, y] } = f.value_inst_data(f.resolve(cond))? else { return None };
+    let (x, y, a, b) = (f.resolve(x), f.resolve(y), f.resolve(a), f.resolve(b));
+    if a == b || f.value_type(x) != ty {
+        return None;
+    }
+    let is_pos_zero = |v: Value| matches!(f.value_inst_data(v), Some(InstData::Fconst { bits: 0, .. }));
+    let (val, zv, inv) = if is_pos_zero(b) {
+        (a, b, false)
+    } else if is_pos_zero(a) {
+        (b, a, true)
+    } else {
+        return None;
+    };
+    let (lhs, rhs, imm) = match (cc, inv) {
+        (FloatCC::Eq, false) | (FloatCC::Ne, true) => (x, y, 0),
+        (FloatCC::Lt, false) => (x, y, 1),
+        (FloatCC::Le, false) => (x, y, 2),
+        (FloatCC::Uno, false) | (FloatCC::Ord, true) => (x, y, 3),
+        (FloatCC::Ne, false) | (FloatCC::Eq, true) => (x, y, 4),
+        (FloatCC::Lt, true) => (x, y, 5),
+        (FloatCC::Le, true) => (x, y, 6),
+        (FloatCC::Ord, false) | (FloatCC::Uno, true) => (x, y, 7),
+        (FloatCC::Gt, false) => (y, x, 1),
+        (FloatCC::Ge, false) => (y, x, 2),
+        (FloatCC::Gt, true) => (y, x, 5),
+        (FloatCC::Ge, true) => (y, x, 6),
+    };
+    Some((lhs, rhs, imm, val, zv))
+}
+
 /// A scalar `select (fcmp lt|gt x, y), a, b` that is exactly one
 /// `minss`/`maxss` (`minsd`/`maxsd`): `(max, rn, rm)` for `rd = rn op rm`.
 ///
@@ -673,12 +712,28 @@ impl<'a> Lower<'a> {
                 // A select that is a float min or max does not read its
                 // condition (see `select_min_max`).
                 let min_max = matches!(*d, InstData::Select { cond, args: [a, b] } if select_min_max(f, cond, a, b).is_some());
-                if min_max && let InstData::Select { cond, .. } = *d {
+                let fcmp_zero = if min_max {
+                    None
+                } else if let InstData::Select { cond, args: [a, b] } = *d {
+                    select_fcmp_zero(f, cond, a, b)
+                } else {
+                    None
+                };
+                if (min_max || fcmp_zero.is_some()) && let InstData::Select { cond, .. } = *d {
                     let cv = f.resolve(cond).index();
                     c.uses[cv] -= 1;
                     c.other_uses[cv] -= 1;
                 }
-                if !min_max && let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
+                if let Some((lhs, rhs, _, _, zv)) = fcmp_zero {
+                    let zi = zv.index();
+                    c.uses[zi] -= 1;
+                    c.other_uses[zi] -= 1;
+                    c.uses[lhs.index()] += 1;
+                    c.other_uses[lhs.index()] += 1;
+                    c.uses[rhs.index()] += 1;
+                    c.other_uses[rhs.index()] += 1;
+                }
+                if !min_max && fcmp_zero.is_none() && let InstData::Select { cond, .. } | InstData::Brif { cond, .. } = *d {
                     let cv = f.resolve(cond);
                     if f.value_inst(cv).is_some_and(|di| c.inst_block[di.index()] == b.0) {
                         c.non_cond_uses[cv.index()] += 1;
@@ -855,11 +910,12 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|lp| {
                 lp.blocks.iter().any(|&b| {
-                    f.block_insts(b).iter().any(|&i| match f.inst(i) {
-                        InstData::Call { .. } | InstData::CallIndirect { .. } => true,
-                        InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
-                        _ => false,
-                    })
+                    !f.blocks[b.index()].cold
+                        && f.block_insts(b).iter().any(|&i| match f.inst(i) {
+                            InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. } => true,
+                            InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
+                            _ => false,
+                        })
                 })
             })
             .collect();
@@ -885,6 +941,10 @@ impl<'a> Lower<'a> {
                 // 256 and 512 bits (lowered without its argument).
                 let constant = match *f.inst(inst) {
                     InstData::Fconst { .. } | InstData::Vconst { .. } => true,
+                    InstData::Iconst { ty: Type::I64, imm } => {
+                        let u = imm as u64;
+                        u > u32::MAX as u64 && imm != (imm as i32 as i64)
+                    }
                     InstData::Splat { shape, arg } => shape.lane_ty().is_int() && self.iconst(arg).is_some(),
                     _ => false,
                 };
@@ -1212,12 +1272,20 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Every scalar constant is one instruction: rematerialized at each use
-    /// in its defining block; uses in other blocks share the definition.
+    /// Cheap scalar constants are rematerialized at each use in their defining
+    /// block; multi-use 64-bit `movabs` constants and non-zero floats share a
+    /// single definition in their block instead of repeating wide immediates.
     fn is_cheap_const(&self, v: Value) -> bool {
         let v = self.f.resolve(v);
         match self.f.value_inst_data(v) {
-            Some(InstData::Iconst { .. }) | Some(InstData::Unary { op: UnaryOp::Trunc, .. }) => self.iconst(v).is_some(),
+            Some(InstData::Iconst { .. }) | Some(InstData::Unary { op: UnaryOp::Trunc, .. }) => {
+                self.iconst(v).is_some_and(|c| {
+                    self.c.uses[v.index()] <= 1
+                        || self.ty(v) != Type::I64
+                        || c <= u32::MAX as u64
+                        || (c as i64) == (c as i32 as i64)
+                })
+            }
             Some(InstData::Fconst { .. }) => true,
             _ => false,
         }
@@ -1366,7 +1434,19 @@ impl<'a> Lower<'a> {
     /// (same block, single use, pure or a load with no intervening side
     /// effect), returns that instruction.
     fn fusable(&self, v: Value, user: Inst) -> Option<Inst> {
-        let v = self.f.resolve(v);
+        let mut v = self.f.resolve(v);
+        while let Some(nn) = self.f.value_inst(v)
+            && let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = *self.f.inst(nn)
+        {
+            if self.c.inst_block[nn.index()] != self.c.inst_block[user.index()]
+                || self.c.uses[v.index()] != 1
+                || self.c.fused[nn.index()]
+                || self.c.hoist_to[nn.index()] != NONE
+            {
+                return None;
+            }
+            v = self.f.resolve(arg);
+        }
         let d = self.f.value_inst(v)?;
         if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != 1 {
             return None;
@@ -2268,11 +2348,39 @@ impl<'a> Lower<'a> {
     }
 
     /// Test the flags of a locked update when the old value is consumed
-    /// only by its adjacent comparison (Arc clone and last-reference drop).
+    /// only by its adjacent comparison (Arc clone and last-reference drop),
+    /// or a locked compare-exchange compared directly against its expected
+    /// value (reusing `ZF` set by `lock cmpxchg`).
     fn atomic_cmp_flags(&mut self, cc: IntCC, old: Value, rhs: Value, cmp: Inst) -> Option<Cc> {
         let f = self.f;
         let old = f.resolve(old);
         let d = f.value_inst(old)?;
+        if let InstData::AtomicCas { ty, addr, expected, replacement, .. } = *f.inst(d) {
+            if !ty.is_int() || ty == Type::I128 || !matches!(cc, IntCC::Eq | IntCC::Ne) {
+                return None;
+            }
+            if self.c.uses[old.index()] != 1 || self.c.fused[d.index()] {
+                return None;
+            }
+            let rhs_r = f.resolve(rhs);
+            let exp_r = f.resolve(expected);
+            let same_expected = rhs_r == exp_r || (self.iconst(rhs_r).is_some() && self.iconst(rhs_r) == self.iconst(exp_r));
+            if !same_expected {
+                return None;
+            }
+            let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
+            if preceding.iter().rev().find(|&&i| i != cmp && !matches!(f.inst(i), InstData::Iconst { .. })) != Some(&d) {
+                return None;
+            }
+            self.fuse(d);
+            self.consume(rhs);
+            let rexp = self.reg(expected);
+            let rnew = self.reg(replacement);
+            let mem = self.amode(addr, 0, d);
+            self.emit(MInst::Mov { rd: rr(RAX), rm: rexp });
+            self.emit(MInst::LockCmpxchg { sz: nat_sz(ty), mem, rnew });
+            return Some(int_cc(cc));
+        }
         let InstData::AtomicRmw { op, addr, value, ty, .. } = *f.inst(d) else { return None };
         if self.c.uses[old.index()] != 1 || self.c.fused[d.index()] {
             return None;
@@ -2338,8 +2446,15 @@ impl<'a> Lower<'a> {
             std::mem::swap(&mut a, &mut b);
             cc = cc.swap();
         }
-        if let Some(cmp) = user && let Some(flags) = self.atomic_cmp_flags(cc, a, b, cmp) {
-            return flags;
+        if let Some(cmp) = user {
+            if let Some(flags) = self.atomic_cmp_flags(cc, a, b, cmp) {
+                return flags;
+            }
+            if matches!(cc, IntCC::Eq | IntCC::Ne)
+                && let Some(flags) = self.atomic_cmp_flags(cc, b, a, cmp)
+            {
+                return flags;
+            }
         }
         // (x & y) ==/!= 0: test
         if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
@@ -2515,6 +2630,30 @@ impl<'a> Lower<'a> {
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cc {
         if let Some(zero) = self.ptest_zero(cond, user) {
             return zero.invert();
+        }
+        // `brif (atomic_cas(..., expected = 0, ...))`: `lock cmpxchg` sets
+        // ZF=1 iff `old == 0`, so `old != 0` is `Cc::Ne` without `test al, al`.
+        {
+            let cv = self.f.resolve(cond);
+            if self.c.uses[cv.index()] == 1
+                && let Some(d) = self.f.value_inst(cv)
+                && !self.c.fused[d.index()]
+                && let InstData::AtomicCas { ty, addr, expected, replacement, .. } = *self.f.inst(d)
+                && ty.is_int()
+                && ty != Type::I128
+                && self.iconst(expected) == Some(0)
+            {
+                let preceding = &self.f.block_insts(Block(self.cur_block))[..self.cur_pos];
+                if preceding.iter().rev().find(|&&i| !matches!(self.f.inst(i), InstData::Iconst { .. })) == Some(&d) {
+                    self.fuse(d);
+                    let rexp = self.reg(expected);
+                    let rnew = self.reg(replacement);
+                    let mem = self.amode(addr, 0, d);
+                    self.emit(MInst::Mov { rd: rr(RAX), rm: rexp });
+                    self.emit(MInst::LockCmpxchg { sz: nat_sz(ty), mem, rnew });
+                    return Cc::Ne;
+                }
+            }
         }
         if let Some(d) = self.fusable(cond, user) {
             match *self.f.inst(d) {

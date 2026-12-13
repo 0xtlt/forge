@@ -405,7 +405,8 @@ impl Lower<'_> {
             || (self.ty(arg) == Type::I8 && self.f.opt_size == OptSize::None && first.lo == 0 && span == 255 && n >= 24)
         {
             let full_i8 = self.ty(arg) == Type::I8 && first.lo == 0 && span == 255;
-            self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive || full_i8);
+            let zext64 = sz == Sz::Q || pow2.is_some() || matches!(self.ty(arg), Type::I8 | Type::I16);
+            self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive || full_i8, zext64);
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
@@ -554,7 +555,8 @@ impl Lower<'_> {
         self.finish_switch_guard(guard, (0, 0));
     }
 
-    fn switch_jump_table(&mut self, sel: Reg, sz: Sz, ranges: &[SwitchRange], n: u64, default: BlockCall, exhaustive: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn switch_jump_table(&mut self, sel: Reg, sz: Sz, ranges: &[SwitchRange], n: u64, default: BlockCall, exhaustive: bool, zext64: bool) {
         let min = ranges[0].lo;
         let span = ranges.last().unwrap().hi - min;
         let idx = self.switch_index(sel, sz, min);
@@ -577,9 +579,9 @@ impl Lower<'_> {
             let dest = self.edge_target(r.dest);
             self.c.jt_targets[start + (r.lo - min) as usize..=start + (r.hi - min) as usize].fill(dest);
         }
-        // The table jump overwrites its index: a register of its own.
-        let idx = self.switch_index64(idx, sz);
-        self.emit(MInst::JumpTable { idx, start: start as u32, len: span as u32 + 1 });
+        let idx64 = if zext64 || min != 0 { idx } else { self.switch_index64(idx, sz) };
+        let tmp = self.new_int();
+        self.emit(MInst::JumpTable { idx: idx64, tmp, start: start as u32, len: span as u32 + 1 });
         self.finish_switch_guard(guard, (0, 0));
     }
 
@@ -649,7 +651,8 @@ impl Lower<'_> {
                             Some(std::mem::take(&mut self.c.cur))
                         };
                         let idx = self.switch_index64(idx, sz);
-                        self.emit(MInst::JumpTable { idx, start, len });
+                        let tmp = self.new_int();
+                        self.emit(MInst::JumpTable { idx, tmp, start, len });
                         self.push_aux(dispatch, (0, 0));
                         if let Some(main_cur) = guard_cur {
                             self.c.cur = main_cur;
@@ -659,7 +662,8 @@ impl Lower<'_> {
                         continue;
                     }
                     let idx = self.switch_index64(idx, sz);
-                    self.emit(MInst::JumpTable { idx, start, len });
+                    let tmp = self.new_int();
+                    self.emit(MInst::JumpTable { idx, tmp, start, len });
                 }
             }
             if let Some(saved) = saved {

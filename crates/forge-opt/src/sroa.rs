@@ -114,6 +114,7 @@ struct Access {
     off: i64,
     ty: Type,
     store: bool,
+    order: u32,
 }
 
 #[derive(Default)]
@@ -126,6 +127,7 @@ struct SlotUses {
     escapes: SmallVec<[Block; 2]>,
     accesses: SmallVec<[Access; 4]>,
     memops: Vec<(Inst, Block)>,
+    lifetimes: SmallVec<[(Inst, Block, u32); 2]>,
 }
 
 impl SlotUses {
@@ -188,8 +190,10 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
         alias_args: std::cell::Cell::new(false),
     };
     let mut has_der = false;
+    let mut order = 0u32;
     for &b in rpo {
         for &i in f.block_insts(b) {
+            order += 1;
             let bad = |a: &mut Analysis, v: Value| {
                 if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
                     a.slots[s.index()].escape(b);
@@ -208,6 +212,9 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 InstData::StackAddr { slot, offset } => {
                     a.derived[f.first_result(i).index()] = (slot, offset as i64);
                     has_der = true;
+                }
+                InstData::Lifetime { slot, .. } => {
+                    a.slots[slot.index()].lifetimes.push((i, b, order));
                 }
                 _ if RESOLVED && !has_der => {}
                 // `nonnull(addr)` is the same address.
@@ -241,7 +248,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
                         } else {
-                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: false });
+                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: false, order });
                         }
                     }
                 }
@@ -253,7 +260,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
                         } else {
-                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: true });
+                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: true, order });
                         }
                     }
                 }
@@ -535,6 +542,7 @@ fn restrict(f: &Function, cfg: &Cfg, entry: Block, an: &mut Analysis, reach: &mu
         {
             su.accesses.clear();
             su.memops.clear();
+            su.lifetimes.clear();
         } else {
             need_bfs = true;
         }
@@ -561,6 +569,7 @@ fn restrict(f: &Function, cfg: &Cfg, entry: Block, an: &mut Analysis, reach: &mu
         if let Some(m) = &r {
             su.accesses.retain(|a| !m.contains(a.block.index()));
             su.memops.retain(|&(_, b)| !m.contains(b.index()));
+            su.lifetimes.retain(|&mut (_, b, _)| !m.contains(b.index()));
         }
         *reg = r;
     }
@@ -715,6 +724,61 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
     if todo.is_empty() {
         return false;
     }
+    // Track promotable slots that participate in a slot-to-slot MemOp chain
+    // reaching a scalar access (or misaligned MemOp offset), so V128 chunking
+    // on one MemOp can never create a 16-byte overlap with a narrower chunking
+    // on a chained MemOp.
+    let mut v128_blocked = BitSet::new(f.slots.len());
+    if !f.ptr_32 {
+        let mut s2s_edges: Vec<(usize, usize)> = Vec::new();
+        let mut has_scalar = BitSet::new(f.slots.len());
+        for (si, su) in an.slots.iter().enumerate() {
+            if !su.bad && su.accesses.iter().any(|a| !a.ty.is_vector()) {
+                has_scalar.insert(si);
+            }
+        }
+        let mut s2s_slot = BitSet::new(f.slots.len());
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                if !todo.contains(i.index()) {
+                    continue;
+                }
+                let InstData::MemOp { kind, args: [dst, src, _] } = *f.inst(i) else { continue };
+                if kind == MemOpKind::Set {
+                    continue;
+                }
+                let d_slot = an.derived(f, dst).filter(|&(s, _)| !an.slots[s.index()].bad && an.slots[s.index()].memops.iter().any(|&(m, _)| m == i));
+                let s_slot = an.derived(f, src).filter(|&(s, _)| !an.slots[s.index()].bad && an.slots[s.index()].memops.iter().any(|&(m, _)| m == i));
+                if let (Some((ds, doff)), Some((ss, soff))) = (d_slot, s_slot) {
+                    s2s_slot.insert(ds.index());
+                    s2s_slot.insert(ss.index());
+                    s2s_edges.push((ds.index(), ss.index()));
+                    if doff != soff {
+                        v128_blocked.insert(ds.index());
+                        v128_blocked.insert(ss.index());
+                    }
+                }
+            }
+        }
+        for si in 0..f.slots.len() {
+            if has_scalar.contains(si) {
+                v128_blocked.insert(si);
+            }
+        }
+        let mut prop = true;
+        while prop {
+            prop = false;
+            for &(a, b) in &s2s_edges {
+                if v128_blocked.contains(a) && !v128_blocked.contains(b) {
+                    v128_blocked.insert(b);
+                    prop = true;
+                } else if v128_blocked.contains(b) && !v128_blocked.contains(a) {
+                    v128_blocked.insert(a);
+                    prop = true;
+                }
+            }
+        }
+    }
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -737,6 +801,7 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     // Starts of the vector ranges a slot accesses as one vector.
                     let mut vecs: SmallVec<[(i64, Type); 2]> = SmallVec::new();
                     let mut allow_v256 = false;
+                    let mut allow_v128 = !f.ptr_32 && len >= 32 && (kind != MemOpKind::Set || set_const.is_some());
                     let mut add_cuts = |v: Value| {
                         if let Some((s, o)) = an.derived(f, v) {
                             // A slot that stays in memory here (not
@@ -748,8 +813,33 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                             if su.bad || !su.memops.iter().any(|&(m, _)| m == i) {
                                 return;
                             }
+                            if v128_blocked.contains(s.index()) {
+                                allow_v128 = false;
+                            }
                             if an.v256_slots.contains(s.index()) && (kind != MemOpKind::Set || set_const.is_some()) {
                                 allow_v256 = true;
+                            }
+                            // Align cuts with any other MemOp touching this slot.
+                            for &(mi, _) in &su.memops {
+                                if mi == i {
+                                    continue;
+                                }
+                                if let InstData::MemOp { kind: mk, args: [md, ms, mlen] } = *f.inst(mi)
+                                    && let Some((_, mlen_v)) = iconst_of(f, mlen)
+                                {
+                                    for mv in if mk == MemOpKind::Set { [Some(md), None] } else { [Some(md), Some(ms)] }.into_iter().flatten() {
+                                        if let Some((mslot, moff)) = an.derived(f, mv)
+                                            && mslot == s
+                                        {
+                                            let rel = moff.wrapping_sub(o);
+                                            for p in [rel, rel.wrapping_add(mlen_v as i64)] {
+                                                if p > 0 && p < len as i64 {
+                                                    cuts.push(p);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             for acc in &su.accesses {
                                 // Both offsets are exact modulo the address
@@ -855,6 +945,11 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                             if allow_v256 && rem >= 32 {
                                 chunks.push((p, Type::V256));
                                 p += 32;
+                                continue;
+                            }
+                            if allow_v128 && rem >= 16 {
+                                chunks.push((p, Type::V128));
+                                p += 16;
                                 continue;
                             }
                             let sz = [8i64, 4, 2, 1].into_iter().find(|&s| s <= rem).unwrap();
@@ -2714,14 +2809,16 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
         // An upper bound on the fields: the accesses.
         let fields = su.accesses.len().min(f.slots[si].size as usize);
-        store_backs[si] = edges * fields;
+        let sb = edges * fields;
+        let pb = if !pads.is_empty() { fields * pad_edges } else { 0 };
+        store_backs[si] = sb;
         total += store_backs[si];
-        if !pads.is_empty() {
-            pad_backs[si] = fields * pad_edges;
-        }
+        pad_backs[si] = pb;
     }
     let over_budget = total > MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST * f.insts.len());
     let max_params = (0..f.blocks.len()).map(|b| f.block_params(Block::new(b)).len()).max().unwrap_or(0);
+    const LIFE_TAG: u32 = 1u32 << 31;
+    let mut slot_vars: Vec<(u32, u32)> = vec![(0, 0); an.slots.len()];
     let mut acc_blocks = BitSet::new(f.blocks.len());
     let mut acc_list: Vec<(Block, u32)> = Vec::new();
     for (si, su) in an.slots.iter().enumerate() {
@@ -2761,9 +2858,20 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             // (exact RPO + block instruction) order for def/use scanning.
             map.sort_unstable_by_key(|&(index, _, _)| index);
         }
+        slot_vars[si] = (base, fields.len() as u32);
         written.resize(var_ty.len(), 0);
+        let lts: &[(Inst, Block, u32)] = if regions[si].is_some() { &su.lifetimes } else { &[] };
+        let mut li = 0usize;
         for (index, fi, shift) in map {
             let a = &su.accesses[index];
+            while li < lts.len() && lts[li].2 < a.order {
+                let (linst, lb, _) = lts[li];
+                let tag = LIFE_TAG | si as u32;
+                acc_of[linst.index()] = tag;
+                acc_blocks.insert(lb.index());
+                acc_list.push((lb, tag));
+                li += 1;
+            }
             let ai = accs.len() as u32;
             acc_of[a.inst.index()] = ai;
             acc_blocks.insert(a.block.index());
@@ -2776,6 +2884,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                     written[base as usize + fi] |= bits_mask(a.ty) << shift;
                 }
             }
+        }
+        while li < lts.len() {
+            let (linst, lb, _) = lts[li];
+            let tag = LIFE_TAG | si as u32;
+            acc_of[linst.index()] = tag;
+            acc_blocks.insert(lb.index());
+            acc_list.push((lb, tag));
+            li += 1;
         }
     }
     if var_ty.is_empty() {
@@ -2795,6 +2911,16 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let use_stamp = reset(use_stamp, nvars, u32::MAX);
     for &(b, ai) in &acc_list {
         let bs = b.0;
+        if ai & LIFE_TAG != 0 {
+            let (base, cnt) = slot_vars[(ai & !LIFE_TAG) as usize];
+            for v in base as usize..(base + cnt) as usize {
+                if def_stamp[v] != bs {
+                    def_stamp[v] = bs;
+                    def_blocks[v].push(b);
+                }
+            }
+            continue;
+        }
         let a = accs[ai as usize];
         let v = a.var as usize;
         let full = a.store
@@ -3145,6 +3271,17 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                                 *edge_mut(f, i, e) = BlockCall { block: sb, args: ValueList::EMPTY };
                             }
                         }
+                    }
+                    if dirty_out {
+                        out.push(i);
+                    }
+                    continue;
+                }
+                if ai & LIFE_TAG != 0 {
+                    let (base, cnt) = slot_vars[(ai & !LIFE_TAG) as usize];
+                    for v in base..(base + cnt) {
+                        log.push((v, cur[v as usize]));
+                        cur[v as usize] = zero_of[var_ty[v as usize] as usize].unwrap();
                     }
                     if dirty_out {
                         out.push(i);

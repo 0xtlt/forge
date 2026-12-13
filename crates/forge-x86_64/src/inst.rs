@@ -938,7 +938,7 @@ pub enum MInst {
     CmpBr3 { eq: u32, lt: u32, gt: u32 },
     /// Indirect jump through an inline table; `idx` is in range, zero
     /// extended, and dead afterwards (the instruction overwrites it).
-    JumpTable { idx: Reg, start: u32, len: u32 },
+    JumpTable { idx: Reg, tmp: Reg, start: u32, len: u32 },
     /// rd = element `idx` (zero extended, in range) of a constant array
     /// after the code: `op`-sized elements of `table_values`.
     LoadTable { op: LoadOp, rd: Reg, idx: Reg, start: u32, len: u32 },
@@ -1228,7 +1228,7 @@ impl MInst {
                     v(&mut Reg::preg(p), Def)
                 }
             }
-            MInst::JumpTable { idx, .. } => v(idx, Use),
+            MInst::JumpTable { idx, tmp, .. } => { v(idx, Use); v(tmp, Def); }
             MInst::LoadTable { rd, idx, .. } => {
                 v(rd, Def);
                 v(idx, Use)
