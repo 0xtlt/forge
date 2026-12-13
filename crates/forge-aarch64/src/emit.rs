@@ -492,7 +492,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         }
     }
     machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
-    if fold_lsr_pow2_cmp(lc, &ec.dce_uses) {
+    if fold_lsr_pow2_cmp(lc, &mut ec.dce_uses) {
         machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
     }
     reuse_branch_compare(lc, &mut ec.dce_uses);
@@ -3675,12 +3675,13 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
     rd.as_vreg()
 }
 
-/// Fold single-use `lsr dst, src, #k; cmp dst, #(1 << m); b.lo/b.hs` into
-/// `tst src, #~((1 << (k + m)) - 1); b.eq/b.ne` when `k + m < width`.
-///
-/// Only fires when `cmp` is the sole use of `dst`, so `machine_dce` drops the
-/// `lsr` completely and `tst` + `b.eq/b.ne` remain adjacent for macro-fusion.
-fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &[u32]) -> bool {
+/// Branch on the high bits of the original input to
+/// `lsr dst, src, #k; cmp dst, #(1 << m); b.lo/b.hs`.
+/// With one use, DCE drops the shift, leaving a TST and a branch.
+/// For a live loop-carried shift, compute `src >> (k + m)` in parallel
+/// with `src >> k` and branch directly on the former with CBZ/CBNZ.
+/// Returns whether another DCE pass is needed.
+fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &mut Vec<u32>) -> bool {
     if uses.len() != lc.vreg_class.len() {
         return false;
     }
@@ -3704,7 +3705,8 @@ fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &[u32]) -> bool {
         let Some(cmp_v) = cmp_rn.as_vreg() else {
             continue;
         };
-        if uses[cmp_v.index()] != 1 {
+        let single = uses[cmp_v.index()] == 1;
+        if !single && !lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE) {
             continue;
         }
         let c = if lsl12 { u64::from(imm) << 12 } else { u64::from(imm) };
@@ -3724,6 +3726,22 @@ fn fold_lsr_pow2_cmp(lc: &mut LowerCtx, uses: &[u32]) -> bool {
         }
         let total = u32::from(k) + m;
         if total >= width {
+            continue;
+        }
+        if !single {
+            // Read src before the live shift so it can still reuse src's register.
+            let high = Reg::vreg(forge_codegen::VReg(lc.vreg_class.len() as u32));
+            lc.vreg_class.push(RegClass::Int);
+            uses.push(1);
+            uses[cmp_v.index()] -= 1;
+            uses[src.as_vreg().unwrap().index()] += 1;
+            lc.insts[cmp_idx] = lc.insts[lsr_idx];
+            lc.insts[lsr_idx] = MInst::Bfm { signed: false, sz, rd: high, rn: src, immr: total as u8, imms };
+            let kind = if cc == Cond::Lo { CondBrKind::Zero(high, sz) } else { CondBrKind::NotZero(high, sz) };
+            lc.insts[br_idx] = MInst::CondBr { kind, taken, not_taken };
+            if lc.inst_locs.len() == lc.insts.len() {
+                lc.inst_locs.swap(lsr_idx, cmp_idx);
+            }
             continue;
         }
         let mask = match sz {
@@ -10608,11 +10626,24 @@ mod peephole_pairing_tests {
         lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 3, params: (0, 0), args: (0, 0) }];
 
         // Multi-use shift: must NOT fire (keeps `cmp`+`b.lo` macro-fused).
-        assert!(!fold_lsr_pow2_cmp(&mut lc, &[1, 2]));
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &mut vec![1, 2]));
         assert!(matches!(lc.insts[1], MInst::AluRRImm12 { op: AluOp::Subs, .. }));
 
+        // In a loop, test the unshifted value and keep the live shift.
+        lc.order.push(forge_ir::Block(0));
+        lc.loop_of.push(0);
+        let mut uses = vec![1, 3];
+        let saved = lc.insts.clone();
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &mut uses));
+        assert_eq!(uses, [2, 2, 1]);
+        assert_eq!(lc.insts[1], saved[0]);
+        assert!(matches!(lc.insts[0], MInst::Bfm { rn, immr: 14, .. } if rn == vr(0)));
+        assert!(matches!(lc.insts[2], MInst::CondBr { kind: CondBrKind::Zero(r, Size::X), .. } if r == vr(2)));
+        lc.insts = saved;
+        lc.vreg_class.pop();
+
         // Single-use shift: rewrites to `tst %0, #~0x3fff; b.eq` so `machine_dce` drops `lsr`.
-        assert!(fold_lsr_pow2_cmp(&mut lc, &[1, 1]));
+        assert!(fold_lsr_pow2_cmp(&mut lc, &mut vec![1, 1]));
         assert_eq!(
             lc.insts[1],
             MInst::AluRRImmLogic {
@@ -10624,6 +10655,32 @@ mod peephole_pairing_tests {
             }
         );
         assert_eq!(lc.insts[2], MInst::CondBr { kind: CondBrKind::Cond(Cond::Eq), taken: 1, not_taken: 2 });
+    }
+
+    #[test]
+    fn loop_shift_test_respects_width_and_unsigned_condition() {
+        let mut lc = LowerCtx::default();
+        lc.order.push(forge_ir::Block(0));
+        lc.loop_of.push(0);
+        lc.vreg_class = vec![RegClass::Int; 2];
+        lc.mblocks = vec![crate::lower::MBlock { id: 0, start: 0, end: 3, params: (0, 0), args: (0, 0) }];
+        let shift = |immr| MInst::Bfm { signed: false, sz: Size::W, rd: vr(1), rn: vr(0), immr, imms: 31 };
+        lc.insts = vec![
+            shift(20),
+            MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: vr(1), imm: 1, lsl12: true },
+            MInst::CondBr { kind: CondBrKind::Cond(Cond::Hs), taken: 1, not_taken: 2 },
+        ];
+        let mut uses = vec![1, 2];
+        let saved = lc.insts.clone();
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &mut uses));
+        assert_eq!(lc.insts, saved);
+        lc.insts[0] = shift(19);
+        lc.inst_locs = vec![1, 2, 3];
+        assert!(!fold_lsr_pow2_cmp(&mut lc, &mut uses));
+        assert_eq!(lc.inst_locs, [2, 1, 3]);
+        assert_eq!(lc.insts[1], shift(19));
+        assert!(matches!(lc.insts[0], MInst::Bfm { immr: 31, .. }));
+        assert!(matches!(lc.insts[2], MInst::CondBr { kind: CondBrKind::NotZero(r, Size::W), .. } if r == vr(2)));
     }
 
     #[test]
