@@ -991,18 +991,10 @@ pub(crate) fn attrs_pass_mask() -> u64 {
     mask
 }
 
-/// Passes guaranteed clean after the early pipeline. The early cache is
-/// keyed by optimization level. Imported `pre_opt` bodies lack that level.
-pub(crate) fn early_clean_mask(level: OptLevel, has_invoke: bool, from_cache: bool) -> u64 {
-    if level >= OptLevel::O1 {
-        let mut mask = 0;
-        if from_cache {
-            mask |= 1u64 << pass_index("compact");
-        }
-        if !has_invoke {
-            mask |= 1u64 << pass_index("cfg_simplify");
-        }
-        mask
+/// Imported pre-optimized bodies do not carry the full clean mask.
+pub(crate) fn imported_clean_mask(level: OptLevel, has_invoke: bool) -> u64 {
+    if level >= OptLevel::O1 && !has_invoke {
+        1u64 << pass_index("cfg_simplify")
     } else {
         0
     }

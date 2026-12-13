@@ -1924,6 +1924,20 @@ fn emit_module(
         }
         _ => None,
     };
+    // A non-LTO wasm link has no whole-program cache entry. Reuse its
+    // regular object when lowering and all codegen options match. The
+    // assembler and linker still see the current build's other inputs.
+    let mut wasm_object = if module.whole_crate && !module.dump_ir
+        && matches!(module.lto, crate::lto::Role::None)
+        && module.opts.triple.starts_with("wasm32-")
+        && !matches!(module.opts.opt_level, crate::backend::OptLevel::O0)
+    {
+        crate::lto::library::Entry::for_module(
+            &module.module, &module.opts, &name, None, &module.lto_private, &module.asm_syms,
+        ).map(crate::lto::library::Entry::into_object)
+    } else {
+        None
+    };
     let want_digest = library.is_some();
     let written_digest: std::cell::Cell<Option<[u8; 32]>> = std::cell::Cell::new(None);
     let write_lto = |m: &crate::backend::ir::Module| {
@@ -1952,6 +1966,12 @@ fn emit_module(
         library = None;
         if crate::env_flag("FORGE_TIME") {
             eprintln!("[forge] {name}: reused optimized library IR");
+        }
+        bytes
+    } else if let Some(bytes) = wasm_object.as_ref().and_then(|entry| entry.read()).filter(|b| crate::lto::complete_object(b)) {
+        wasm_object = None;
+        if crate::env_flag("FORGE_TIME") {
+            eprintln!("[forge] {name}: reused wasm object");
         }
         bytes
     } else if let (true, Some(marker)) = (hooked, stub.as_deref()) {
@@ -2007,6 +2027,9 @@ fn emit_module(
         } else {
             entry.publish(path, &bytes);
         }
+    }
+    if let Some(entry) = wasm_object {
+        entry.write(&[], &bytes);
     }
     if !obj_written {
         std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;

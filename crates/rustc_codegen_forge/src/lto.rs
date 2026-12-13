@@ -2669,8 +2669,12 @@ pub(crate) fn cache_note(object: &Path, hint: &Path) {
 /// Mach-O and COFF files with their symbol string table. The parser bounds
 /// checks the ELF headers. Its string tables are lazy: reading the first
 /// entry checks the range of the entire table against the mapped slice.
-fn complete_object(bytes: &[u8]) -> bool {
+pub(crate) fn complete_object(bytes: &[u8]) -> bool {
     use object::{File, Object as _, ObjectKind};
+    #[cfg(feature = "backend")]
+    if bytes.starts_with(b"\0asm") {
+        return forge_wasm::shrink::complete_object(bytes);
+    }
     let Ok(file) = File::parse(bytes) else { return false };
     if file.kind() != ObjectKind::Relocatable {
         return false;
