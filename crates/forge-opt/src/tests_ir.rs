@@ -15796,6 +15796,31 @@ fn tre_turns_the_last_call_of_a_sum_into_a_loop() {
 }
 
 #[test]
+fn tre_bypasses_only_trivial_recursive_leaves() {
+    let runs = tre_runs("fib", &[0, 1, 2, 3, 5, 11, 16]);
+    for src in [
+        TRE_FIB.to_owned(),
+        TRE_FIB.replace("icmp ult", "icmp uge").replace("block1, block2", "block2, block1"),
+    ] {
+        let m = passes_at(&src, &["tre"], OptLevel::O3);
+        check_runs(&src, &m, &runs);
+        let t = text(&m, "fib");
+        assert_eq!(count(&t, "brif"), 2, "{t}");
+        assert_eq!(count(&t, "call @fib"), 1, "{t}");
+    }
+    // A nontrivial return and a call result also needed by the tail
+    // arguments must not be bypassed.
+    for src in [
+        TRE_FIB.replace("return v0", "r = iadd v0, v1\n  return r"),
+        TRE_FIB.replace("v6 = isub v0, v1", "extra = isub v5, v5\n  t = iadd extra, v0\n  v6 = isub t, v1"),
+    ] {
+        let m = passes_at(&src, &["tre"], OptLevel::O3);
+        check_runs(&src, &m, &runs);
+        assert_eq!(count(&text(&m, "fib"), "brif"), 1);
+    }
+}
+
+#[test]
 fn tre_loops_a_plain_tail_call_and_a_product() {
     // gcd: the call's result is returned as it is.
     let gcd = r#"
