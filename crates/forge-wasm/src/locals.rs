@@ -1182,73 +1182,71 @@ fn assign(
             best_count = n2;
         }
 
-        // DSATUR coloring (pick uncolored class with highest number of distinct
-        // forbidden neighbor colors of the same ValType, tie-break by degree).
+        // Incremental O(N^2) DSATUR coloring (pick uncolored class with highest
+        // number of distinct forbidden neighbor colors of the same ValType,
+        // tie-break by degree).
+        let mut rep_of: Vec<u32> = Vec::with_capacity(n);
+        for x in 0..n as u32 {
+            rep_of.push(find(&mut rep, x));
+        }
         let mut color: Vec<u32> = (0..n as u32).collect();
-        let mut assigned = vec![u32::MAX; n];
         let mut colors: Vec<(u32, ValType)> = Vec::new();
+        let mut uncolored = vec![false; n];
+        for &r in &active_classes {
+            uncolored[r] = true;
+        }
+        let mut sat = vec![0u32; n];
+        let mut adj_colors = Rows::new(n, w);
+
+        let notify_color = |r: usize, c: usize, ty: ValType, uncolored: &[bool], adj_colors: &mut Rows, sat: &mut [u32]| {
+            for (q, &word) in inter.row(r).iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let y = q * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let u = rep_of[y] as usize;
+                    if uncolored[u] && types[u] == ty && !adj_colors.get(u, c) {
+                        adj_colors.set(u, c);
+                        sat[u] += 1;
+                    }
+                }
+            }
+        };
+
         for (p, &ty) in types.iter().enumerate().take(np) {
-            let r = find(&mut rep, p as u32) as usize;
+            let r = rep_of[p] as usize;
             for &m in &members[r] {
-                assigned[m as usize] = p as u32;
                 color[m as usize] = p as u32;
             }
             colors.push((p as u32, ty));
+            notify_color(r, p, ty, &uncolored, &mut adj_colors, &mut sat);
         }
         let mut remaining = by_deg;
-        let mut stamp: Vec<usize> = Vec::new();
-        let mut step = 0usize;
         while !remaining.is_empty() {
-            // Find remaining class with max saturation (distinct same-type neighbor colors).
             let mut pick_pos = 0usize;
-            let mut best_key = (0u32, 0u32, usize::MAX);
+            let mut best_key = (0u32, 0u32, 0usize);
             for (pos, &r) in remaining.iter().enumerate() {
-                step += 1;
-                stamp.resize(colors.len(), 0);
-                let mut sat = 0u32;
-                for (q, &word) in inter.row(r).iter().enumerate() {
-                    let mut word = word;
-                    while word != 0 {
-                        let y = q * 64 + word.trailing_zeros() as usize;
-                        word &= word - 1;
-                        let ac = assigned[y];
-                        if ac != u32::MAX && colors[ac as usize].1 == types[r] && stamp[ac as usize] != step {
-                            stamp[ac as usize] = step;
-                            sat += 1;
-                        }
-                    }
-                }
-                let key = (sat, deg[r], usize::MAX - first[r]);
+                let key = (sat[r], deg[r], usize::MAX - first[r]);
                 if key > best_key {
                     best_key = key;
                     pick_pos = pos;
                 }
             }
             let r = remaining.swap_remove(pick_pos);
-            step += 1;
-            stamp.resize(colors.len(), 0);
-            for (q, &word) in inter.row(r).iter().enumerate() {
-                let mut word = word;
-                while word != 0 {
-                    let y = q * 64 + word.trailing_zeros() as usize;
-                    word &= word - 1;
-                    if assigned[y] != u32::MAX {
-                        stamp[assigned[y] as usize] = step;
-                    }
-                }
-            }
-            let c = match (0..colors.len()).find(|&c| colors[c].1 == types[r] && stamp[c] != step) {
+            uncolored[r] = false;
+            let r_ty = types[r];
+            let c = match (0..colors.len()).find(|&c| colors[c].1 == r_ty && !adj_colors.get(r, c)) {
                 Some(c) => c,
                 None => {
-                    colors.push((r as u32, types[r]));
+                    colors.push((r as u32, r_ty));
                     colors.len() - 1
                 }
             };
             let local = colors[c].0;
             for &m in &members[r] {
-                assigned[m as usize] = c as u32;
                 color[m as usize] = local;
             }
+            notify_color(r, c, r_ty, &uncolored, &mut adj_colors, &mut sat);
         }
         if colors.len() < best_count {
             best_color = color;
@@ -1397,5 +1395,61 @@ mod tests {
         let mut with_locals = vec![0];
         with_locals.extend_from_slice(&out_if_only);
         crate::shrink::check_no_branch_to_if(&with_locals).unwrap();
+    }
+
+    #[test]
+    fn incremental_dsatur_colors_overlapping_locals_and_disjoint_waves() {
+        // 2 params + 48 non-param locals arranged in 6 disjoint waves of 8
+        // simultaneously live locals each. All 48 locals must color down to
+        // at most 8 distinct non-param locals with zero conflicts.
+        let np = 2u32;
+        let waves = 6u32;
+        let width = 8u32;
+        let total = (np + waves * width) as usize;
+        let types = vec![ValType::I32; total];
+        let mut code = Vec::new();
+        let mut ops = Vec::new();
+        for w in 0..waves {
+            let base = np + w * width;
+            // Define all `width` locals in this wave from param 0 so they are live together.
+            for j in 0..width {
+                let loc = base + j;
+                ops.push(LocalOp { off: code.len() as u32, idx: 0, kind: LocalOpKind::Get });
+                code.push(op::LOCAL_GET);
+                uleb32(&mut code, 0);
+                code.push(op::I32_CONST);
+                code.push((j + 1) as u8);
+                code.push(op::I32_ADD);
+                ops.push(LocalOp { off: code.len() as u32, idx: loc, kind: LocalOpKind::Set });
+                code.push(op::LOCAL_SET);
+                uleb32(&mut code, loc);
+            }
+            // Read all `width` locals in this wave and accumulate into param 1.
+            for j in 0..width {
+                let loc = base + j;
+                ops.push(LocalOp { off: code.len() as u32, idx: loc, kind: LocalOpKind::Get });
+                code.push(op::LOCAL_GET);
+                uleb32(&mut code, loc);
+                ops.push(LocalOp { off: code.len() as u32, idx: 1, kind: LocalOpKind::Get });
+                code.push(op::LOCAL_GET);
+                uleb32(&mut code, 1);
+                code.push(op::I32_ADD);
+                ops.push(LocalOp { off: code.len() as u32, idx: 1, kind: LocalOpKind::Set });
+                code.push(op::LOCAL_SET);
+                uleb32(&mut code, 1);
+            }
+        }
+        ops.push(LocalOp { off: code.len() as u32, idx: 1, kind: LocalOpKind::Get });
+        code.push(op::LOCAL_GET);
+        uleb32(&mut code, 1);
+        let ctl = [CtlOp { off: code.len() as u32, kind: Ctl::End }];
+        code.push(op::END);
+
+        let compacted = compact(&code, &mut [], &ops, &ctl, &[], &[], &[], np, &types);
+        assert_eq!(
+            compacted.locals.len(),
+            width as usize,
+            "6 disjoint waves of 8 live locals should color down to 8 locals"
+        );
     }
 }
