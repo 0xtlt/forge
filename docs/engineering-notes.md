@@ -1049,6 +1049,13 @@ output:
   files generated in another checkout give the same key. A source that spells
   the path is still hashed as it is with the other sources, and an output
   that holds it is not stored;
+* directories named by `cargo:rerun-if-changed` or `cargo::rerun-if-changed`,
+  resolved from the package directory. A proc-macro can read a directory
+  listing without leaving it in dep-info. The key includes names, file
+  contents and empty subdirectories. The wrapper checks the snapshot again
+  before storing a compilation or publishing restored outputs. Missing or
+  unreadable inputs, symlinks in the tree and directories overlapping build
+  outputs prevent reuse rather than silently omitting entries;
 * files named by codegen flags (linker scripts, PGO profiles);
 * the identity of each `--extern`;
 * the hash of every source file rustc read and every `env!` variable it
