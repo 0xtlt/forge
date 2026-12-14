@@ -1168,6 +1168,13 @@ optional incremental blob is missing). `forge store verify` checks `v2/incr/`
 independently and quarantines only a broken incremental record while leaving
 the compiled unit in `v2/units/` intact; `forge store gc` evicts `v2/incr/`
 records alongside their parent units so no orphan blobs remain.
+When `CARGO_TARGET_DIR` lies outside the workspace, `--out-dir` cannot be made
+workspace-relative and the session would name the checkout: a cold miss still
+runs `rustc` in a fresh incremental directory and installs the session in the
+checkout's own `<incremental>/`, so the first edit there is incremental, but
+nothing goes to `v2/incr/` and store hits stage no pointer. Warm edits there
+get the cold build's `--remap-path-prefix` mapping of the workspace, which
+`rustc` requires to keep the session.
 
 `FORGE_RELOCATE_WORKSPACE=0` turns all of this off (the next build compiles
 the workspace's crates again). A debugger needs to be
@@ -1175,8 +1182,11 @@ told where the sources of a shared crate are (LLDB: `settings set
 target.source-map /forge-workspace $PWD`), until it is compiled
 incrementally without `FORGE_STORE_INCREMENTAL=1`, which maps nothing (when
 `FORGE_STORE_INCREMENTAL=1` is active, warm incremental edits keep
-`-Zremap-cwd-prefix=/forge-workspace` so debug paths remain mapped under
-`/forge-workspace`). Not on Windows hosts.
+`-Zremap-cwd-prefix=/forge-workspace`, or the cold build's
+`--remap-path-prefix` with the target directory outside the workspace, so debug
+paths remain mapped under `/forge-workspace`, except when checkout-specific
+remaps such as `build.rs` `OUT_DIR` or MSVC `/forge-objects` disable portable
+incremental). Not on Windows hosts.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the

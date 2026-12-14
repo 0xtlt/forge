@@ -1304,6 +1304,10 @@ pub struct Paths {
     pub build_out: Option<(String, String)>,
     /// Set for a unit that can be shared between checkouts.
     pub workspace: Option<Workspace>,
+    /// Spelled workspace root for unmapping `/forge-workspace` in diagnostics
+    /// and dep-info when a warm incremental edit remaps the workspace without
+    /// entering the store (`workspace` is `None`).
+    pub unmap_workspace: Option<String>,
 }
 
 impl Paths {
@@ -1312,7 +1316,12 @@ impl Paths {
     /// in cargo's fingerprints, and their diagnostics are not shown.)
     fn remapped(&self) -> impl Iterator<Item = (&str, &str)> {
         let out = self.build_out.as_ref().map(|(real, remapped)| (remapped.as_str(), real.as_str()));
-        let ws = self.workspace.as_ref().map(|ws| (WORKSPACE, ws.spelled.as_str()));
+        let ws = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.spelled.as_str())
+            .or(self.unmap_workspace.as_deref())
+            .map(|spelled| (WORKSPACE, spelled));
         out.into_iter().chain(ws)
     }
 
@@ -3529,6 +3538,24 @@ fn msvc_object_dir_remap(inv: &Invocation, remap: bool) -> Option<String> {
         .then(|| format!("--remap-path-prefix={out_dir}=/forge-objects"))
 }
 
+/// True when the cold build for this unit adds (or would add) a
+/// checkout-specific `--remap-path-prefix` (`OUT_DIR` or MSVC `/forge-objects`)
+/// that disables portable incremental sessions. Warm edits of primary packages
+/// leave `workspace` empty so `remap` is false, yet they must share this gate
+/// so they do not add a workspace remap for a session the cold build never
+/// created.
+fn blocks_portable_incremental_remap(
+    has_checkout_specific_remap: bool,
+    warm_workspace_present: bool,
+    inv: &Invocation,
+    build_out: Option<&(String, String)>,
+) -> bool {
+    has_checkout_specific_remap
+        || (warm_workspace_present
+            && (msvc_object_dir_remap(inv, true).is_some()
+                || build_out.is_some_and(|(r, _)| template_safe_path(r))))
+}
+
 /// Codegen options accept both hyphens and underscores in their names.
 fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl Iterator<Item = (Cow<'a, str>, Option<&'a str>)> {
     args.filter(|(flag, _)| matches!(*flag, "-C" | "--codegen")).map(|(_, option)| {
@@ -5024,6 +5051,9 @@ struct IncrementalPlan<'a> {
     stage_pending: bool,
     /// Run `rustc` with a fresh, isolated temporary `-C incremental=<tmp>` on
     /// cold store miss and move its finalized session into `cargo_dir`.
+    /// Also when `--out-dir` is not workspace-relative (`CARGO_TARGET_DIR`
+    /// outside the workspace): the session then names this checkout, so it
+    /// only warms this checkout's first edit and never enters the store.
     fresh_on_miss: bool,
     /// Also capture and store the finalized session in `v2/incr/<ab>/<k1>/<k2>`
     /// (false when checkout-specific `--remap-path-prefix` flags prevent
@@ -5035,6 +5065,30 @@ struct IncrementalPlan<'a> {
     /// `(relative, absolute)` `--out-dir` pair when `--out-dir` was rewritten
     /// relative to `cwd` so `rustc`'s `output_filenames` query matches across worktrees.
     rel_out_dir: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> IncrementalPlan<'a> {
+    /// The plan of a unit. `cold_portable` and `warm_portable`: the unit takes
+    /// part in incremental sessions (`FORGE_STORE_INCREMENTAL=1`) on a cold
+    /// build or on a warm edit. `use_cwd_remap`: `rustc` gets
+    /// `-Zremap-cwd-prefix` and the relative `--out-dir` (`rel_out_dir`), so
+    /// its session names no checkout and other checkouts can reuse it.
+    fn new(
+        cargo_dir: Option<&'a Path>,
+        cold_portable: bool,
+        warm_portable: bool,
+        use_cwd_remap: bool,
+        rel_out_dir: Option<(&'a str, &'a str)>,
+    ) -> Self {
+        IncrementalPlan {
+            cargo_dir,
+            stage_pending: cold_portable && use_cwd_remap,
+            fresh_on_miss: cold_portable,
+            store_session: cold_portable && use_cwd_remap,
+            materialize_pending: warm_portable && use_cwd_remap,
+            rel_out_dir,
+        }
+    }
 }
 
 struct PendingIncrementalPtr {
@@ -7582,9 +7636,17 @@ fn run_unit(
     // Crates with a checkout-specific `--remap-path-prefix` (e.g. `OUT_DIR`
     // generated sources or MSVC `/forge-objects`) embed checkout paths in
     // `rustc`'s `dep_tracking_hash()`, so keep standard `--remap-path-prefix`
-    // ordering for them rather than `-Zremap-cwd-prefix`.
+    // ordering for them rather than `-Zremap-cwd-prefix`. Match the same gate
+    // on warm edits of primary packages, where `workspace` is `None` and
+    // `remap` above is false.
+    let cold_has_checkout_specific_remap = blocks_portable_incremental_remap(
+        has_checkout_specific_remap,
+        warm_workspace.is_some(),
+        inv,
+        build_out.as_ref(),
+    );
     let can_portable_incr = incr_enabled
-        && !has_checkout_specific_remap
+        && !cold_has_checkout_specific_remap
         && !clippy
         && !inv.is_check()
         && inv.input_is_relative()
@@ -7606,7 +7668,9 @@ fn run_unit(
     let mut cwd_remap_arg: Option<String> = None;
     // Only enable portable incremental (and `-Zremap-cwd-prefix`) when `--out-dir`
     // is workspace-relative (`rel_out_str.is_some()`); skip when `CARGO_TARGET_DIR`
-    // lies outside the workspace.
+    // lies outside the workspace. A cold miss there still warms this
+    // checkout's own session (`IncrementalPlan::fresh_on_miss`), which is
+    // never stored.
     let rargs = if let Some(cwd_flag) = candidate_cwd_remap
         && !is_response_file
         && let Some(rel) = relative_out_dir(&cwd_path, inv.out_dir)
@@ -7680,9 +7744,12 @@ fn run_unit(
         let prefix = oso_dir.as_deref().unwrap_or(t);
         extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"));
     }
+    let mut unmap_workspace = None;
     if let Some(cwd_flag) = cwd_remap_arg {
         if workspace.is_some() {
             hashed_extra.push("forge:relocated-workspace".to_string());
+        } else if let Some(ws) = &warm_workspace {
+            unmap_workspace = Some(ws.spelled.clone());
         }
         extra.push(cwd_flag);
     } else if workspace.is_some() {
@@ -7691,6 +7758,14 @@ fn run_unit(
         // narrower.
         hashed_extra.push("forge:relocated-workspace".to_string());
         extra.splice(0..0, workspace_remap);
+    } else if warm_portable_incr && let Some(ws) = &warm_workspace {
+        // A warm edit with `CARGO_TARGET_DIR` outside the workspace. Its
+        // session comes from a cold miss (`IncrementalPlan::fresh_on_miss`)
+        // that had the mapping above, and rustc throws a session away when
+        // the mapping differs (it is in `dep_tracking_hash()`). Not in the
+        // key: like any warm edit, the unit is not stored.
+        unmap_workspace = Some(ws.spelled.clone());
+        extra.splice(0..0, ws.remap_args());
     }
     if uses_forge {
         extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
@@ -7744,7 +7819,13 @@ fn run_unit(
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
     }
-    let paths = Paths { target_dir: target_dir.unwrap_or_else(|| out_dir.clone()), out_dir: out_dir.clone(), build_out, workspace };
+    let paths = Paths {
+        target_dir: target_dir.unwrap_or_else(|| out_dir.clone()),
+        out_dir: out_dir.clone(),
+        build_out,
+        workspace,
+        unmap_workspace,
+    };
     if !template_safe_path(&paths.target_dir) || !template_safe_path(&paths.out_dir) || paths.build_out.as_ref().is_some_and(|b| !template_safe_path(&b.0)) {
         why_not = why_not.or(Some("special characters in the target path"));
     }
@@ -7792,14 +7873,15 @@ fn run_unit(
             }
         }
     }
-    let incr = IncrementalPlan {
-        cargo_dir: cargo_incr_dir,
-        stage_pending: cold_portable_incr && use_cwd_remap,
-        fresh_on_miss: cold_portable_incr && use_cwd_remap,
-        store_session: cold_portable_incr && use_cwd_remap && !has_checkout_specific_remap && rel_out_str.is_some(),
-        materialize_pending: warm_portable_incr && use_cwd_remap,
-        rel_out_dir: rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
-    };
+    // `cold_portable_incr` already excludes `has_checkout_specific_remap`, and
+    // `use_cwd_remap` implies `rel_out_str.is_some()`.
+    let incr = IncrementalPlan::new(
+        cargo_incr_dir,
+        cold_portable_incr,
+        warm_portable_incr,
+        use_cwd_remap,
+        rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
+    );
     // Only with `--explain-misses`: without it, no unit hashes its key again
     // or writes a key record.
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
@@ -8312,7 +8394,7 @@ mod tests {
                     no_llvm_fallback: false,
                     explain: false,
                 },
-                paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None },
+                paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
                 dir,
             }
@@ -8823,6 +8905,7 @@ mod tests {
                 out_dir: f.paths.out_dir.clone(),
                 build_out: Some((out.to_str().unwrap().to_owned(), "/forge-out-dir/foo".into())),
                 workspace: None,
+                unmap_workspace: None,
             };
             let listed = out.join("generated.rs");
             let stored = paths.norm_input(listed.to_str().unwrap()).into_owned();
@@ -11662,7 +11745,7 @@ mod tests {
             fs::create_dir_all(member.join("src")).unwrap();
             fs::write(member.join("src/lib.rs"), "pub fn foo() {}\n").unwrap();
             let target = root.join("target").to_str().unwrap().to_owned();
-            f.paths = Paths { out_dir: format!("{target}/release/deps"), target_dir: target, build_out: None, workspace: None };
+            f.paths = Paths { out_dir: format!("{target}/release/deps"), target_dir: target, build_out: None, workspace: None, unmap_workspace: None };
             fs::remove_file(Path::new(&f.paths.out_dir).join("libdep-1.rmeta")).unwrap();
             f.ctx.workspace_root = Some(root.clone());
             f.env.insert("CARGO_MANIFEST_DIR".into(), member.to_str().unwrap().into());
@@ -11950,6 +12033,7 @@ mod tests {
             out_dir: format!("{spelled}/target/release/deps"),
             build_out: None,
             workspace: Some(Workspace { real: root.into(), spelled: spelled.into(), manifest_dir: spelled.into() }),
+            unmap_workspace: None,
         };
         let rule = |root: &str, spelled: &str| {
             let esc = |s: &str| s.replace(' ', "\\ ");
@@ -11992,6 +12076,7 @@ mod tests {
             out_dir: "/t/release/deps".into(),
             build_out: Some(("/t d/build/x/out".into(), "/forge-out-dir/x".into())),
             workspace: None,
+            unmap_workspace: None,
         };
         assert_eq!(p.unmap("--> /forge-out-dir/x/g.rs:1:2 /forge-out-dir/xy/g.rs"), "--> /t d/build/x/out/g.rs:1:2 /forge-out-dir/xy/g.rs");
         assert_eq!(
@@ -12012,6 +12097,7 @@ mod tests {
                 spelled: r"C:\work\repo".into(),
                 manifest_dir: r"C:\work\repo".into(),
             }),
+            unmap_workspace: None,
         };
         assert_eq!(p.unmap(r"--> /forge-workspace\sub\mod.rs:1:2"), r"--> C:\work\repo\sub\mod.rs:1:2");
         assert_eq!(p.unmap(r"--> /forge-out-dir/x\gen.rs:1:2"), r"--> C:\t d\build\x\out\gen.rs:1:2");
@@ -12210,6 +12296,7 @@ mod tests {
             out_dir: r"C:\work\link_a\target\release\deps".into(),
             build_out: None,
             workspace: Some(ws),
+            unmap_workspace: None,
         };
         let paths_b = Paths {
             target_dir: r"C:\work\repo_b\target".into(),
@@ -12220,6 +12307,7 @@ mod tests {
                 spelled: r"C:\work\repo_b".into(),
                 manifest_dir: r"C:\work\repo_b".into(),
             }),
+            unmap_workspace: None,
         };
         let msg_a = r#"{"file_name":"C:\\work\\link_a\\sub\\mod.rs","other":"C:\\work\\real_a\\sub\\other.rs"}"#;
         let templated = paths_a.to_template(msg_a).unwrap();
@@ -12246,6 +12334,7 @@ mod tests {
                 out_dir: format!(r"{s}\target\release\deps"),
                 build_out: None,
                 workspace: Some(Workspace { real: s.clone(), spelled: s.clone(), manifest_dir: s }),
+                unmap_workspace: None,
             }
         };
         a.paths = make_paths(&root_a);
@@ -12333,7 +12422,7 @@ mod tests {
         }
         // The same through dep-info as a whole: nothing is lost or moved.
         let ws = Workspace { real: "/tmp/proj".into(), spelled: "/tmp/proj".into(), manifest_dir: "/tmp/proj".into() };
-        let paths = Paths { target_dir: "/out".into(), out_dir: "/out/deps".into(), build_out: None, workspace: Some(ws) };
+        let paths = Paths { target_dir: "/out".into(), out_dir: "/out/deps".into(), build_out: None, workspace: Some(ws), unmap_workspace: None };
         let text = "/out/deps/x.d: /tmp/proj/a.rs /tmp/proj~shared/input.rs\n\n/tmp/proj/a.rs:\n/tmp/proj~shared/input.rs:\n";
         let saved = paths.depinfo_paths(text, false).unwrap();
         assert_eq!(saved, "$FORGE{OUT}/x.d: $FORGE{WORKSPACE}/a.rs /tmp/proj~shared/input.rs\n\n$FORGE{WORKSPACE}/a.rs:\n/tmp/proj~shared/input.rs:\n");
@@ -12347,6 +12436,7 @@ mod tests {
             out_dir: format!("{spelled}/target/release/deps"),
             build_out: None,
             workspace: Some(Workspace { real: real.into(), spelled: spelled.into(), manifest_dir: spelled.into() }),
+            unmap_workspace: None,
         };
         let rule = |real: &str, spelled: &str| format!("{spelled}/target/release/deps/x.d: {spelled}/a.rs {real}/b.rs\n\n{spelled}/a.rs:\n{real}/b.rs:\n");
         let message = |real: &str, spelled: &str| format!("{{\"file\":\"{spelled}/a.rs\",\"other\":\"{real}/b.rs\"}}\n");
@@ -12964,12 +13054,14 @@ mod tests {
             out_dir: "/a/target/release/deps".into(),
             build_out: Some(("/a/target/release/build/x/out".into(), "/forge-out-dir/x".into())),
             workspace: None,
+            unmap_workspace: None,
         };
         let q = Paths {
             target_dir: "/b/t".into(),
             out_dir: "/b/t/release/deps".into(),
             build_out: Some(("/b/t/release/build/x/out".into(), "/forge-out-dir/x".into())),
             workspace: None,
+            unmap_workspace: None,
         };
         let text = "/a/target/release/deps/libx.rmeta: /reg/x/lib.rs /a/target/release/build/x/out/gen.rs\n";
         let t = p.to_template(text).unwrap();
@@ -12986,7 +13078,7 @@ mod tests {
 
     #[test]
     fn depinfo_relocates_between_plain_and_space_containing_targets() {
-        let paths = |root: &str| Paths { target_dir: root.into(), out_dir: format!("{root}/deps"), build_out: None, workspace: None };
+        let paths = |root: &str| Paths { target_dir: root.into(), out_dir: format!("{root}/deps"), build_out: None, workspace: None, unmap_workspace: None };
         let rule = |root: &str| {
             let src = format!("{}/gen.rs", root.replace(' ', r"\ "));
             format!("{root}/deps/lib.rmeta: {src} src/a\\ b.rs\n\n{src}:\n# env-dep:OUT_DIR={root}\n")
@@ -13813,6 +13905,7 @@ mod tests {
                 spelled: f.dir.to_string_lossy().into_owned(),
                 manifest_dir: f.dir.join("wt1").to_string_lossy().into_owned(),
             }),
+            unmap_workspace: None,
         };
 
         let make_cmd = |src: &Path| {
@@ -13944,6 +14037,101 @@ mod tests {
         let nightly = Ctx { rustc_nightly: true, rustc_bootstrap: false, ..f.ctx.clone() };
         assert_eq!(run(&nightly, &big, false), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
         assert_eq!(run(&nightly, &big, true), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
+    }
+
+    /// #1346: with `FORGE_STORE_INCREMENTAL=1` and `CARGO_TARGET_DIR` outside
+    /// the workspace (no relative `--out-dir`, so no `-Zremap-cwd-prefix`), a
+    /// cold miss still warms the checkout's own incremental directory, and
+    /// nothing of that session (which names the checkout) enters the store.
+    #[test]
+    fn incremental_plan_warms_a_local_session_with_an_outside_target_dir() {
+        let incr = Path::new("/shared/target/debug/incremental");
+        let outside = IncrementalPlan::new(Some(incr), true, false, false, None);
+        assert_eq!(outside.cargo_dir, Some(incr));
+        assert!(outside.fresh_on_miss);
+        assert!(!outside.store_session && !outside.stage_pending && !outside.materialize_pending);
+        assert!(outside.rel_out_dir.is_none());
+
+        // A workspace-relative `--out-dir`: the portable session as before.
+        let rel = Some(("target/debug/deps", "/ws/target/debug/deps"));
+        let inside = IncrementalPlan::new(Some(incr), true, false, true, rel);
+        assert!(inside.fresh_on_miss && inside.store_session && inside.stage_pending);
+        assert!(!inside.materialize_pending);
+        assert_eq!(inside.rel_out_dir, rel);
+
+        // Warm edits only consume pointers a portable session staged.
+        let warm_inside = IncrementalPlan::new(Some(incr), false, true, true, rel);
+        assert!(warm_inside.materialize_pending);
+        assert!(!warm_inside.fresh_on_miss && !warm_inside.store_session && !warm_inside.stage_pending);
+        let warm_outside = IncrementalPlan::new(Some(incr), false, true, false, None);
+        assert!(!warm_outside.materialize_pending && !warm_outside.fresh_on_miss);
+        assert!(!warm_outside.store_session && !warm_outside.stage_pending);
+
+        // `FORGE_STORE_INCREMENTAL` unset: no unit takes part, wherever the
+        // target directory is.
+        for (use_cwd_remap, rel_out_dir) in [(false, None), (true, rel)] {
+            let off = IncrementalPlan::new(Some(incr), false, false, use_cwd_remap, rel_out_dir);
+            assert!(!off.fresh_on_miss && !off.store_session && !off.stage_pending && !off.materialize_pending);
+        }
+    }
+
+    #[test]
+    fn warm_unmap_workspace_restores_paths_without_affecting_keys() {
+        let plain = Paths {
+            target_dir: "/t".into(),
+            out_dir: "/t/debug/deps".into(),
+            build_out: None,
+            workspace: None,
+            unmap_workspace: None,
+        };
+        let warm = Paths {
+            unmap_workspace: Some("/w/one".into()),
+            ..plain
+        };
+        // Diagnostics (rendered and JSON) and dep-info unmap `/forge-workspace`.
+        assert_eq!(warm.unmap(" --> /forge-workspace/src/included.rs:1:26"), " --> /w/one/src/included.rs:1:26");
+        assert_eq!(
+            warm.unmap(r#"{"spans":[{"file_name":"/forge-workspace/src/included.rs"}]}"#),
+            r#"{"spans":[{"file_name":"/w/one/src/included.rs"}]}"#
+        );
+        assert_eq!(
+            warm.unmap_depinfo("/t/debug/deps/libx.d: /forge-workspace/src/included.rs\n\n/forge-workspace/src/included.rs:\n"),
+            "/t/debug/deps/libx.d: /w/one/src/included.rs\n\n/w/one/src/included.rs:\n"
+        );
+        // Key normalization and store templating stay unchanged (`workspace` is None).
+        assert_eq!(warm.norm_workspace("/w/one/src/lib.rs"), "/w/one/src/lib.rs");
+        assert_eq!(warm.norm_input("/w/one/src/lib.rs"), "/w/one/src/lib.rs");
+        assert!(warm.resolve_input("$WORKSPACE/src/lib.rs").is_none());
+        assert_eq!(warm.to_template("/w/one/src/lib.rs").unwrap(), "/w/one/src/lib.rs");
+    }
+
+    #[test]
+    fn warm_portable_incremental_matches_cold_checkout_remap_gate() {
+        // `Invocation::parse` requires an absolute `--out-dir`.
+        let out_dir = if cfg!(windows) { r"C:\t\debug\deps" } else { "/t/debug/deps" };
+        let unix_args = [
+            "--crate-name", "foo", "--target", "x86_64-unknown-linux-gnu", "--out-dir", out_dir, "src/lib.rs",
+        ];
+        let unix_inv = Invocation::parse(unix_args).unwrap();
+        let msvc_args = [
+            "--crate-name", "foo", "--target", "x86_64-pc-windows-msvc", "--out-dir", out_dir, "src/lib.rs",
+        ];
+        let msvc_inv = Invocation::parse(msvc_args).unwrap();
+        let safe_out = (out_dir.to_string(), "/forge-out-dir/foo".to_string());
+
+        // Warm primary package with template-safe `OUT_DIR` (`build.rs`) is gated off just like cold.
+        assert!(blocks_portable_incremental_remap(false, true, &unix_inv, Some(&safe_out)));
+        // Template-unsafe `OUT_DIR` is not remapped on cold builds, so it does not gate warm either.
+        for bad in ["$bad", "#bad", "\"bad", ": bad"] {
+            let unsafe_out = (format!("{out_dir}{bad}"), "/forge-out-dir/foo".to_string());
+            assert!(!blocks_portable_incremental_remap(false, true, &unix_inv, Some(&unsafe_out)));
+        }
+        // Warm primary package on MSVC is gated off just like cold.
+        assert!(blocks_portable_incremental_remap(false, true, &msvc_inv, None));
+        // Plain warm primary package without `OUT_DIR` on Unix stays eligible.
+        assert!(!blocks_portable_incremental_remap(false, true, &unix_inv, None));
+        // Direct checkout-specific remap flag always blocks.
+        assert!(blocks_portable_incremental_remap(true, false, &unix_inv, None));
     }
 
     #[test]
