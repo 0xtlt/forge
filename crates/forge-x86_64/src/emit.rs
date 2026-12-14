@@ -178,8 +178,11 @@ pub struct EmitCtx {
 #[derive(Clone, Debug)]
 pub enum EhFrame {
     /// The parent: its frame gets an UnwindHelp word, which the prologue
-    /// sets to -2, and the funclets' slots.
-    Parent,
+    /// sets to -2, and the funclets' slots. `slot_coloring` colors the
+    /// pre-outlining IR slots across the whole function (parent and
+    /// cleanup/catch pads); any slots appended by outlining, legalization,
+    /// or stack protection keep their own groups.
+    Parent { slot_coloring: forge_codegen::stack_slots::SlotColoring },
     /// A funclet. It keeps the parent's establisher frame (rdx at entry)
     /// in rbp and finds the parent's slots, which are its IR slots, at
     /// these offsets from it.
@@ -521,7 +524,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         }
     }
     ec.eh_out = EhOut::default();
-    if matches!(ec.eh, Some(EhFrame::Parent)) {
+    if matches!(ec.eh, Some(EhFrame::Parent { .. })) {
         lc.extra_slots.push((8, 8));
         ec.eh_out.unwind_help_slot = Some((f.slots.len() + lc.extra_slots.len() - 1) as u32);
     }
@@ -2741,16 +2744,25 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let nir = f.slots.len();
     let ir_size: Vec<u32> = slots[..nir].iter().map(|s| s.0).collect();
     let ir_align: Vec<u32> = slots[..nir].iter().map(|s| s.1.max(1)).collect();
-    // The pieces of a function with funclets share the parent's slots, and
-    // the parent's own code does not show where a funclet reads them: give
-    // each slot its own memory there.
-    let coloring = if ec.eh.is_some() {
-        forge_codegen::stack_slots::SlotColoring {
+    // For functions with MSVC funclets, the parent uses the coloring computed
+    // on the pre-outlining IR (covering parent and all cleanup/catch pads),
+    // with any post-outlining slots (demoted values, catch/selector slots,
+    // i128 helpers, canary) kept in their own groups.
+    let coloring = match &ec.eh {
+        Some(EhFrame::Parent { slot_coloring }) => {
+            let mut coloring = slot_coloring.clone();
+            debug_assert!(coloring.group_of.len() <= nir);
+            for i in coloring.group_of.len()..nir {
+                coloring.group_of.push(coloring.groups.len() as u32);
+                coloring.groups.push((ir_size[i], ir_align[i]));
+            }
+            coloring
+        }
+        Some(EhFrame::Funclet { .. }) => forge_codegen::stack_slots::SlotColoring {
             group_of: (0..nir as u32).collect(),
             groups: ir_size.iter().copied().zip(ir_align.iter().copied()).collect(),
-        }
-    } else {
-        forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &ir_size, &ir_align)
+        },
+        None => forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &ir_size, &ir_align),
     };
     let canary_group = canary.filter(|&c| c < nir).map(|c| coloring.group_of[c] as usize);
     let mut gcount = vec![0u32; coloring.groups.len()];

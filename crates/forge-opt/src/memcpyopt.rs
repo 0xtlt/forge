@@ -1194,10 +1194,12 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             }
         }
         // Nothing else reads or writes the destination range from the
-        // first access to the copy... A marker of the destination there
-        // (its `lifetime_start` after the source was built, the usual
-        // order) would come between the accesses that now write it and the
-        // copy: the destination is made unscoped instead.
+        // first access to the copy. When the only destination marker in
+        // between is `lifetime_start` on a whole-slot copy (the usual MIR
+        // order: build temp, start dst, copy), hoist `lifetime_start` before
+        // the first access so `lifetime_end` stays intact for slot coloring.
+        let whole_dst = dl.off == 0 && dl.size == u64::from(f.slots[ds.index()].size);
+        let mut dst_starts: SmallVec<[(Block, Inst); 2]> = SmallVec::new();
         let mut unscope_dst = false;
         let mut next = 0;
         for ci in first_ci..=last {
@@ -1209,7 +1211,15 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
                     next += 1;
                     continue;
                 }
-                unscope_dst |= matches!(*f.inst(i), InstData::Lifetime { slot, .. } if slot == ds);
+                if let InstData::Lifetime { kind, slot } = *f.inst(i)
+                    && slot == ds
+                {
+                    if kind == LifetimeKind::Start && whole_dst {
+                        dst_starts.push((chain[ci], i));
+                    } else {
+                        unscope_dst = true;
+                    }
+                }
                 if touches_slot(f, i, ds, &dl, d_escaped) {
                     continue 'cand;
                 }
@@ -1253,6 +1263,16 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             }
         }
         // Merge: the accesses go to the destination, the copy disappears.
+        if !unscope_dst && !dst_starts.is_empty() {
+            let ls = f.make_inst(InstData::Lifetime { kind: LifetimeKind::Start, slot: ds }, &[]);
+            placed.entry(accs[0].2).or_default().push(ls);
+            for &(sb, si) in &dst_starts {
+                removed.push(si);
+                if !touched_blocks.contains(&sb) {
+                    touched_blocks.push(sb);
+                }
+            }
+        }
         for &(ai, operand, r) in &plan {
             let mut addr_at = |f: &mut Function, offset: i32| {
                 let ptr_ty = f.ptr_ty();
@@ -1695,7 +1715,7 @@ fn elide_call_slots_scan(f: &mut Function, cx: &PassCtx, untouched: bool) -> boo
     let mut reach: Option<Option<(Vec<u32>, Vec<u32>)>> = None;
     let mut dirty = BitSet::new(ns);
     let mut removed: Vec<Inst> = Vec::new();
-    let mut placed: rustc_hash::FxHashMap<Inst, Inst> = rustc_hash::FxHashMap::default();
+    let mut placed: rustc_hash::FxHashMap<Inst, SmallVec<[Inst; 2]>> = rustc_hash::FxHashMap::default();
     let mut rewrites: Vec<(Inst, usize, Value)> = Vec::new();
     let mut touched_blocks: Vec<Block> = Vec::new();
     let mut seen_blocks = BitSet::new(f.blocks.len());
@@ -1779,14 +1799,27 @@ fn elide_call_slots_scan(f: &mut Function, cx: &PassCtx, untouched: bool) -> boo
         if d_escaped {
             continue;
         }
-        // Nothing between `call` and `mc` may touch `dl`.
+        // Nothing between `call` and `mc` may touch `dl`. When the only
+        // destination marker in between is `lifetime_start` on a whole-slot
+        // copy, hoist it before `call` so `lifetime_end` stays intact for
+        // slot coloring.
+        let whole_dst = dl.off == 0 && dl.size == u64::from(f.slots[ds.index()].size);
+        let mut dst_starts: SmallVec<[(Block, Inst); 2]> = SmallVec::new();
         let mut unscope_dst = false;
         for ci in first_ci..=last {
             let insts = f.block_insts(chain[ci]);
             let from = if ci == first_ci { cpos as usize + 1 } else { 0 };
             let to = if ci == last { mpos as usize } else { insts.len() };
             for &i in &insts[from..to] {
-                unscope_dst |= matches!(*f.inst(i), InstData::Lifetime { slot, .. } if slot == ds);
+                if let InstData::Lifetime { kind, slot } = *f.inst(i)
+                    && slot == ds
+                {
+                    if kind == LifetimeKind::Start && whole_dst {
+                        dst_starts.push((chain[ci], i));
+                    } else {
+                        unscope_dst = true;
+                    }
+                }
                 if touches_slot(f, i, ds, &dl, false) {
                     continue 'cand;
                 }
@@ -1830,9 +1863,19 @@ fn elide_call_slots_scan(f: &mut Function, cx: &PassCtx, untouched: bool) -> boo
         if f.slots[ds.index()].align < req_align {
             f.slots[ds.index()].align = req_align;
         }
+        if !unscope_dst && !dst_starts.is_empty() {
+            let ls = f.make_inst(InstData::Lifetime { kind: LifetimeKind::Start, slot: ds }, &[]);
+            placed.entry(call).or_default().push(ls);
+            for &(sb, si) in &dst_starts {
+                removed.push(si);
+                if !touched_blocks.contains(&sb) {
+                    touched_blocks.push(sb);
+                }
+            }
+        }
         let ptr_ty = f.ptr_ty();
         let (ni, nv) = make1(f, InstData::StackAddr { slot: ds, offset: dl.off as i32 }, ptr_ty);
-        placed.insert(call, ni);
+        placed.entry(call).or_default().push(ni);
         rewrites.push((call, sret_idx, nv));
         removed.push(mc);
         dirty.insert(ss.index());
@@ -1864,8 +1907,8 @@ fn elide_call_slots_scan(f: &mut Function, cx: &PassCtx, untouched: bool) -> boo
             if removed.contains(&i) {
                 continue;
             }
-            if let Some(&ni) = placed.get(&i) {
-                new.push(ni);
+            if let Some(p) = placed.get(&i) {
+                new.extend(p.iter().copied());
             }
             new.push(i);
         }
@@ -2737,6 +2780,154 @@ block3:
                 let args = [Val::i64(cond), Val::i64(x)];
                 check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&opt, id, &args, 1000)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn merge_sret_copy_hoists_dst_lifetime_start_and_preserves_end() {
+        let src = r#"
+func @make_big(ptr sret, i64) local {
+block0(out: ptr, x: i64):
+  store x, out
+  return
+}
+func @escape_big(ptr) local {
+block0(p: ptr):
+  v = load.i64 p
+  one = iconst.i64 1
+  nv = iadd v, one
+  store nv, p
+  return
+}
+func @seq_sret(i64) -> i64 export {
+  ss0 = slot 128 align 8
+  ss1 = slot 128 align 8
+  ss2 = slot 128 align 8
+  ss3 = slot 128 align 8
+block0(x: i64):
+  n128 = iconst.i64 128
+  lifetime_start ss0
+  p0 = stack_addr ss0
+  call @make_big(p0, x)
+  lifetime_start ss1
+  p1 = stack_addr ss1
+  memcpy p1, p0, n128
+  lifetime_end ss0
+  call @escape_big(p1)
+  a = load.i64 p1
+  lifetime_end ss1
+  lifetime_start ss2
+  p2 = stack_addr ss2
+  call @make_big(p2, a)
+  lifetime_start ss3
+  p3 = stack_addr ss3
+  memcpy p3, p2, n128
+  lifetime_end ss2
+  call @escape_big(p3)
+  b = load.i64 p3
+  lifetime_end ss3
+  r = iadd a, b
+  return r
+}
+"#;
+        let (orig, opt, changed) = optimize_func(src, "seq_sret");
+        assert!(changed);
+        assert_eq!(copies(&opt, "seq_sret"), 0, "both sret copies should be elided");
+        let markers = lifetime_slots(&opt, "seq_sret");
+        assert!(markers.contains(&(1, LifetimeKind::Start)), "ss1 lifetime_start must be hoisted, not dropped: {markers:?}");
+        assert!(markers.contains(&(1, LifetimeKind::End)), "ss1 lifetime_end must be preserved: {markers:?}");
+        assert!(markers.contains(&(3, LifetimeKind::Start)), "ss3 lifetime_start must be hoisted, not dropped: {markers:?}");
+        assert!(markers.contains(&(3, LifetimeKind::End)), "ss3 lifetime_end must be preserved: {markers:?}");
+        let id = orig.decls.func_by_name("seq_sret").unwrap();
+        for x in [0i64, 7, -3] {
+            let args = [Val::i64(x)];
+            let expected = run_outcome(&orig, id, &args, 1000);
+            assert!(expected.result.is_ok());
+            check_refines(&expected, &run_outcome(&opt, id, &args, 1000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn merge_slot_copy_hoists_dst_lifetime_start_and_preserves_end() {
+        let src = r#"
+func @escape_big(ptr) local {
+block0(p: ptr):
+  v = load.i64 p
+  one = iconst.i64 1
+  nv = iadd v, one
+  store nv, p
+  return
+}
+func @seq_copy(i64) -> i64 export {
+  ss0 = slot 128 align 8
+  ss1 = slot 128 align 8
+block0(x: i64):
+  n128 = iconst.i64 128
+  lifetime_start ss0
+  p0 = stack_addr ss0
+  store x, p0
+  lifetime_start ss1
+  p1 = stack_addr ss1
+  memcpy p1, p0, n128
+  lifetime_end ss0
+  call @escape_big(p1)
+  a = load.i64 p1
+  lifetime_end ss1
+  return a
+}
+"#;
+        let (orig, opt, changed) = optimize_func(src, "seq_copy");
+        assert!(changed);
+        assert_eq!(copies(&opt, "seq_copy"), 0, "slot copy should be elided");
+        let markers = lifetime_slots(&opt, "seq_copy");
+        assert!(markers.contains(&(1, LifetimeKind::Start)), "ss1 lifetime_start must be hoisted: {markers:?}");
+        assert!(markers.contains(&(1, LifetimeKind::End)), "ss1 lifetime_end must be preserved: {markers:?}");
+        let id = orig.decls.func_by_name("seq_copy").unwrap();
+        for x in [0i64, 19, -4] {
+            let args = [Val::i64(x)];
+            let expected = run_outcome(&orig, id, &args, 1000);
+            assert!(expected.result.is_ok());
+            check_refines(&expected, &run_outcome(&opt, id, &args, 1000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn merge_sret_copy_with_partial_dst_falls_back_to_unscope_soundly() {
+        let src = r#"
+func @make_half(ptr sret, i64) local {
+block0(out: ptr, x: i64):
+  store x, out
+  return
+}
+func @partial_sret(i64) -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 128 align 8
+block0(x: i64):
+  n64 = iconst.i64 64
+  lifetime_start ss0
+  p0 = stack_addr ss0
+  call @make_half(p0, x)
+  lifetime_start ss1
+  p1 = stack_addr ss1
+  memcpy p1, p0, n64
+  lifetime_end ss0
+  a = load.i64 p1
+  lifetime_end ss1
+  return a
+}
+"#;
+        let (orig, opt, changed) = optimize_func(src, "partial_sret");
+        assert!(changed);
+        assert_eq!(copies(&opt, "partial_sret"), 0);
+        // Partial-slot copy falls back to unscoping `ss1` instead of hoisting.
+        let markers = lifetime_slots(&opt, "partial_sret");
+        assert!(!markers.iter().any(|&(s, _)| s == 1), "partial dst should be unscoped: {markers:?}");
+        let id = orig.decls.func_by_name("partial_sret").unwrap();
+        for x in [0i64, 42, -9] {
+            let args = [Val::i64(x)];
+            let expected = run_outcome(&orig, id, &args, 1000);
+            assert!(expected.result.is_ok());
+            check_refines(&expected, &run_outcome(&opt, id, &args, 1000)).unwrap();
         }
     }
 }
