@@ -486,6 +486,22 @@ pub struct Invocation<'a> {
     pub uncacheable: Option<&'static str>,
     /// Memoized result of [`Invocation::loads_manifest_reader`].
     loads_manifest_reader: OnceLock<bool>,
+    /// Memoized result of [`Invocation::sqlx_macros_use`].
+    sqlx_macros_use: OnceLock<SqlxMacrosUse>,
+    /// Extra K1 tag hashing offline `.sqlx/` query cache contents for
+    /// `sqlx_macros` dependents.
+    pub sqlx_offline_tag: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqlxMacrosUse {
+    No,
+    /// Conservative match via `-L dependency=` / search-dir scan when an extern
+    /// lacked a verified sidecar. Protects this compilation unit without
+    /// persisting a `1` sidecar onto unrelated crates.
+    Fallback,
+    /// Confirmed via direct `--extern` or a verified transitive sidecar.
+    Verified,
 }
 
 /// Matches a `-C` / `-Z` option name against a hyphenated canonical name,
@@ -533,6 +549,8 @@ impl<'a> Invocation<'a> {
             rendering: Vec::new(),
             uncacheable: None,
             loads_manifest_reader: OnceLock::new(),
+            sqlx_macros_use: OnceLock::new(),
+            sqlx_offline_tag: None,
         };
         let mut input = None;
         let mut incremental = false;
@@ -1098,6 +1116,115 @@ impl<'a> Invocation<'a> {
         files.sort_unstable();
         files.dedup();
         files.iter().any(|p| dylib_reads_manifest(p))
+    }
+
+    /// Can this unit execute `sqlx_macros` proc-macros during compilation?
+    ///
+    /// Scoped strictly to crates that depend on `sqlx_macros` directly (or
+    /// transitively through a re-exporting library such as `sqlx`, tracked via
+    /// the verified Forge artifact sidecar). Compiling `sqlx_macros` itself
+    /// (`--crate-type proc-macro --extern sqlx_macros_core=<rlib>`) does not
+    /// execute queries and stays cacheable; its output sidecar propagates
+    /// `verified_exports_sqlx_macros` to downstream dependents.
+    fn loads_sqlx_macros(&self) -> bool {
+        self.sqlx_macros_use() != SqlxMacrosUse::No
+    }
+
+    fn sqlx_macros_use(&self) -> SqlxMacrosUse {
+        *self.sqlx_macros_use.get_or_init(|| self.compute_sqlx_macros_use())
+    }
+
+    fn compute_sqlx_macros_use(&self) -> SqlxMacrosUse {
+        let mut need_dep_dir_scan = false;
+        for e in &self.externs {
+            let crate_name = extern_crate_name(e.spec);
+            if crate_name == "sqlx_macros" {
+                return SqlxMacrosUse::Verified;
+            }
+            if crate_name == "sqlx_macros_core"
+                && (!self.is_proc_macro() || e.path.is_some_and(|p| is_dylib_path(Path::new(p))))
+            {
+                return SqlxMacrosUse::Verified;
+            }
+            let Some(path) = e.path.map(Path::new) else {
+                if matches!(crate_name.as_str(), "proc_macro" | "std" | "core" | "alloc" | "test") {
+                    continue;
+                }
+                let mut matched_dylib = false;
+                for dir in &self.dep_dirs {
+                    if let Ok(rd) = fs::read_dir(dir) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if is_dylib_path(&p) && dylib_matches_crate(&p, &crate_name) {
+                                matched_dylib = true;
+                                if dylib_is_sqlx_macros(&p) {
+                                    return SqlxMacrosUse::Verified;
+                                }
+                                match cached_sqlx_macros(&p) {
+                                    Some(true) => return SqlxMacrosUse::Verified,
+                                    Some(false) => {}
+                                    None => need_dep_dir_scan = true,
+                                }
+                            }
+                        }
+                    }
+                }
+                if !matched_dylib {
+                    need_dep_dir_scan = true;
+                }
+                continue;
+            };
+            if dylib_is_sqlx_macros(path) {
+                return SqlxMacrosUse::Verified;
+            }
+            match cached_sqlx_macros(path) {
+                Some(true) => return SqlxMacrosUse::Verified,
+                Some(false) => {}
+                None => need_dep_dir_scan = true,
+            }
+        }
+        let mut fallback_dirs: Vec<&str> = self
+            .search_dirs
+            .iter()
+            .filter(|(kind, _)| matches!(*kind, "all" | "crate"))
+            .map(|(_, dir)| *dir)
+            .collect();
+        if need_dep_dir_scan {
+            fallback_dirs.extend(self.dep_dirs.iter().copied());
+        }
+        if fallback_dirs.is_empty() {
+            return SqlxMacrosUse::No;
+        }
+        let own_stem = self.output_stem();
+        for dir in fallback_dirs {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if dylib_is_sqlx_macros(&p) && !is_own_output_dylib(&p, &own_stem) {
+                        return SqlxMacrosUse::Fallback;
+                    }
+                }
+            }
+        }
+        SqlxMacrosUse::No
+    }
+
+    /// Verified `.sqlx-macros` sidecar value for this unit's outputs.
+    ///
+    /// Returns `None` when detection came only from the `-L dependency=`
+    /// fallback scan so an unrelated crate in a shared `deps/` directory is
+    /// never persisted with a `1` sidecar that would infect downstream crates.
+    fn verified_exports_sqlx_macros(&self) -> Option<bool> {
+        if self.crate_name == "sqlx_macros"
+            || (self.is_proc_macro() && self.externs.iter().any(|e| extern_crate_name(e.spec) == "sqlx_macros_core"))
+        {
+            return Some(true);
+        }
+        match self.sqlx_macros_use() {
+            SqlxMacrosUse::Verified => Some(true),
+            SqlxMacrosUse::No => Some(false),
+            SqlxMacrosUse::Fallback => None,
+        }
     }
 
     /// Can a downstream crate pass this unit's outputs via `--extern`?
@@ -2204,6 +2331,12 @@ fn manifest_reader_file(artifact: &Path) -> PathBuf {
     artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
 }
 
+fn sqlx_macros_file(artifact: &Path) -> PathBuf {
+    let mut name = artifact.file_name().unwrap_or_default().to_os_string();
+    name.push(".sqlx-macros");
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
 fn is_rlib_or_rmeta(path: &Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())
@@ -2229,6 +2362,752 @@ fn dylib_matches_crate(path: &Path, crate_name: &str) -> bool {
     };
     let rest = stem.strip_prefix("lib").unwrap_or(stem);
     rest == crate_name || rest.strip_prefix(crate_name).is_some_and(|tail| tail.starts_with('-'))
+}
+
+fn extern_crate_name(spec: &str) -> String {
+    spec.rsplit(':').next().unwrap_or(spec).replace('-', "_")
+}
+
+fn dylib_is_sqlx_macros(path: &Path) -> bool {
+    is_dylib_path(path) && (dylib_matches_crate(path, "sqlx_macros") || dylib_matches_crate(path, "sqlx_macros_core"))
+}
+
+/// Parses `SQLX_OFFLINE` boolean values as `sqlx-macros` interprets them:
+/// `true` / `1` (case-insensitive) enables offline mode; `false` / `0` forces
+/// online mode.
+fn parse_sqlx_offline(value: &str) -> Option<bool> {
+    let v = value.trim();
+    if v.eq_ignore_ascii_case("true") || v == "1" {
+        Some(true)
+    } else if v.eq_ignore_ascii_case("false") || v == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DotenvSqlx {
+    /// `None` = key absent in this file; `Some(Some(b))` = valid boolean;
+    /// `Some(None)` = key present with empty or unrecognized value.
+    offline: Option<Option<bool>>,
+    db_url_non_empty: Option<bool>,
+    /// Every non-empty `SQLX_OFFLINE_DIR` value assigned in this file.
+    offline_dirs: Vec<String>,
+}
+
+/// Parses `SQLX_OFFLINE`, `SQLX_OFFLINE_DIR`, and `db_url_var` (normally
+/// `DATABASE_URL`) assignments from a `.env` file.
+///
+/// `None` means the key was not assigned in this file, `Some(false)` for
+/// `db_url_non_empty` means it was explicitly set to empty, and
+/// `Some(None)` for `offline` means `SQLX_OFFLINE` was assigned an empty or
+/// unrecognized value. Within one file, the last assignment wins for boolean
+/// and URL keys, while every distinct non-empty `SQLX_OFFLINE_DIR` is retained.
+fn parse_dotenv_sqlx(text: &str, db_url_var: &str) -> DotenvSqlx {
+    let mut out = DotenvSqlx::default();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(line, str::trim_start);
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key != "SQLX_OFFLINE" && key != "SQLX_OFFLINE_DIR" && key != db_url_var {
+            continue;
+        }
+        let val = val.trim_start();
+        let unquoted = if let Some(rest) = val.strip_prefix('"') {
+            rest.split_once('"').map_or(rest, |(v, _)| v)
+        } else if let Some(rest) = val.strip_prefix('\'') {
+            rest.split_once('\'').map_or(rest, |(v, _)| v)
+        } else {
+            // Strip trailing comments preceded by whitespace (or a leading `#`),
+            // while keeping `#` inside unquoted credentials like passwords.
+            let mut end = val.len();
+            if val.starts_with('#') {
+                end = 0;
+            } else {
+                let bytes = val.as_bytes();
+                for i in 1..bytes.len() {
+                    if bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace() {
+                        end = i;
+                        break;
+                    }
+                }
+            }
+            val[..end].trim_end()
+        };
+        if key == "SQLX_OFFLINE" {
+            out.offline = Some(parse_sqlx_offline(unquoted));
+        }
+        if key == "SQLX_OFFLINE_DIR" {
+            let trimmed = unquoted.trim();
+            if !trimmed.is_empty() && !out.offline_dirs.iter().any(|existing| existing == trimmed) {
+                out.offline_dirs.push(trimmed.to_string());
+            }
+        }
+        if key == db_url_var {
+            out.db_url_non_empty = Some(!unquoted.trim().is_empty());
+        }
+    }
+    out
+}
+
+/// Reads `[common] database-url-var` from `sqlx.toml` in `manifest_dir`
+/// (matching SQLx 0.9, falling back to `cwd` only when `manifest_dir` is
+/// absent), defaulting to `"DATABASE_URL"`. Returns `Err(())` when `sqlx.toml`
+/// exists as a non-regular / unreadable file (e.g. FIFO) so callers fail safe
+/// without blocking.
+fn sqlx_database_url_var(manifest_dir: Option<&Path>, cwd: &Path) -> Result<String, ()> {
+    const MAX_SQLX_TOML_BYTES: u64 = 64 * 1024;
+    let dir = manifest_dir
+        .filter(|d| !d.as_os_str().is_empty())
+        .or_else(|| (!cwd.as_os_str().is_empty()).then_some(cwd));
+    let Some(dir) = dir else {
+        return Ok("DATABASE_URL".to_string());
+    };
+    let toml_path = dir.join("sqlx.toml");
+    match read_regular_file_nonblocking(&toml_path, MAX_SQLX_TOML_BYTES, true) {
+        RegularFileRead::Missing => Ok("DATABASE_URL".to_string()),
+        RegularFileRead::NonRegularOrError => Err(()),
+        RegularFileRead::Bytes(bytes) => {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Err(());
+            };
+            if let Ok(doc) = toml_edit::Document::parse(text) {
+                let custom = doc
+                    .get("common")
+                    .and_then(|c| c.get("database-url-var"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| doc.get("database-url-var").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(var) = custom {
+                    return Ok(var.to_string());
+                }
+            }
+            Ok("DATABASE_URL".to_string())
+        }
+    }
+}
+
+fn dir_dedup_key(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// Walks `dir` upward up to and including `ws` when `dir` is inside `ws`
+/// (comparing canonicalized paths as well so symlinked prefixes such as
+/// `/var` vs `/private/var` still match). Returns `false` if `dir` is not
+/// under `ws`.
+fn push_dirs_up_to_workspace(
+    dir: &Path,
+    ws: &Path,
+    ws_canon: Option<&Path>,
+    max_steps: usize,
+    mut push: impl FnMut(PathBuf),
+) -> bool {
+    let walk_from = if dir.starts_with(ws) {
+        Some((dir.to_path_buf(), ws.to_path_buf()))
+    } else if let (Ok(dc), Some(wc)) = (fs::canonicalize(dir), ws_canon)
+        && dc.starts_with(wc)
+    {
+        Some((dc, wc.to_path_buf()))
+    } else {
+        None
+    };
+    let Some((start, stop)) = walk_from else {
+        return false;
+    };
+    let mut cur: Option<&Path> = Some(start.as_path());
+    let mut steps = 0;
+    while let Some(d) = cur
+        && steps < max_steps
+    {
+        push(d.to_path_buf());
+        if d == stop {
+            break;
+        }
+        cur = d.parent();
+        steps += 1;
+    }
+    true
+}
+
+/// Partitions `.env` search directories into:
+/// 1. `in_workspace`: `[package_dir ..= workspace_root]` (matching SQLx 0.9
+///    bounded multi-file `.env` merging), and
+/// 2. `above_workspace`: nearest ancestors above the workspace/package root
+///    (checked as a single-file fallback only when no `.env` exists in
+///    `in_workspace`, matching SQLx 0.8 `dotenvy`).
+fn collect_bounded_dotenv_dirs(
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    const MAX_DOTENV_ANCESTORS: usize = 64;
+    let mut in_ws = Vec::new();
+    let mut in_ws_keys = Vec::new();
+    let mut push_in_ws = |dir: PathBuf| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let key = dir_dedup_key(&dir);
+        if !in_ws_keys.iter().any(|seen| seen == &key) {
+            in_ws_keys.push(key);
+            in_ws.push(dir);
+        }
+    };
+
+    let manifest = manifest_dir.filter(|d| !d.as_os_str().is_empty());
+    let cwd_opt = (!cwd.as_os_str().is_empty()).then_some(cwd);
+    let ws = workspace_root.filter(|d| !d.as_os_str().is_empty());
+    let ws_canon = ws.and_then(|w| fs::canonicalize(w).ok());
+
+    if let Some(pkg) = manifest {
+        if let Some(ws_dir) = ws {
+            if !push_dirs_up_to_workspace(pkg, ws_dir, ws_canon.as_deref(), MAX_DOTENV_ANCESTORS, &mut push_in_ws) {
+                push_in_ws(pkg.to_path_buf());
+                if let Some(c) = cwd_opt
+                    && !push_dirs_up_to_workspace(c, ws_dir, ws_canon.as_deref(), MAX_DOTENV_ANCESTORS, &mut push_in_ws)
+                {
+                    push_in_ws(c.to_path_buf());
+                }
+                push_in_ws(ws_dir.to_path_buf());
+            }
+        } else {
+            push_in_ws(pkg.to_path_buf());
+            if let Some(c) = cwd_opt {
+                push_in_ws(c.to_path_buf());
+            }
+        }
+    } else if let Some(c) = cwd_opt {
+        if let Some(ws_dir) = ws {
+            if !push_dirs_up_to_workspace(c, ws_dir, ws_canon.as_deref(), MAX_DOTENV_ANCESTORS, &mut push_in_ws) {
+                push_in_ws(c.to_path_buf());
+                push_in_ws(ws_dir.to_path_buf());
+            }
+        } else {
+            push_in_ws(c.to_path_buf());
+        }
+    } else if let Some(ws_dir) = ws {
+        push_in_ws(ws_dir.to_path_buf());
+    }
+
+    let mut above_ws = Vec::new();
+    let mut above_keys = in_ws_keys;
+    for base in [manifest, cwd_opt, ws].into_iter().flatten() {
+        for anc in base.ancestors().skip(1).take(MAX_DOTENV_ANCESTORS) {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            let key = dir_dedup_key(anc);
+            if !above_keys.iter().any(|seen| seen == &key) {
+                above_keys.push(key);
+                above_ws.push(anc.to_path_buf());
+            }
+        }
+    }
+
+    (in_ws, above_ws)
+}
+
+/// Reads SQLx keys from `.env` files non-blockingly.
+///
+/// Reads every `.env` file within `[package_dir ..= workspace_root]` in
+/// closest-to-farthest order. Only when no `.env` file exists within
+/// `[package_dir ..= workspace_root]` does it check ancestors above the
+/// workspace root, stopping at the single nearest ancestor `.env` (matching
+/// SQLx 0.8 single-file `dotenvy` lookup) so a distant parent `.env` cannot
+/// override a package or workspace `.env`.
+fn read_bounded_dotenv_sqlx(
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+    db_url_var: &str,
+) -> Result<Vec<DotenvSqlx>, ()> {
+    const MAX_DOTENV_BYTES: u64 = 64 * 1024;
+    let (in_ws, above_ws) = collect_bounded_dotenv_dirs(manifest_dir, cwd, workspace_root);
+    let mut files = Vec::new();
+
+    for dir in &in_ws {
+        let env_file = dir.join(".env");
+        match read_regular_file_nonblocking(&env_file, MAX_DOTENV_BYTES, true) {
+            RegularFileRead::Missing => continue,
+            RegularFileRead::NonRegularOrError => return Err(()),
+            RegularFileRead::Bytes(bytes) => {
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    return Err(());
+                };
+                files.push(parse_dotenv_sqlx(text, db_url_var));
+            }
+        }
+    }
+
+    if files.is_empty() {
+        for dir in &above_ws {
+            let env_file = dir.join(".env");
+            match read_regular_file_nonblocking(&env_file, MAX_DOTENV_BYTES, true) {
+                RegularFileRead::Missing => continue,
+                RegularFileRead::NonRegularOrError => return Err(()),
+                RegularFileRead::Bytes(bytes) => {
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        return Err(());
+                    };
+                    files.push(parse_dotenv_sqlx(text, db_url_var));
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+fn dotenv_eval_online(offline: Option<bool>, db_url_non_empty: Option<bool>) -> bool {
+    match offline {
+        Some(true) => false,
+        Some(false) => true,
+        None => db_url_non_empty.unwrap_or(false),
+    }
+}
+
+/// Decides whether `sqlx-macros` will run in online mode (connecting to a live
+/// database and writing side-effect query files under `target/sqlx/`).
+///
+/// Precedence covers both `sqlx-macros` 0.8 and 0.9 conservatively:
+/// 1. `SQLX_OFFLINE=true|1` (case-insensitive) -> offline (cache normally).
+/// 2. `SQLX_OFFLINE=false|0` (case-insensitive) -> online (bypass store).
+/// 3. The database URL env var (`DATABASE_URL`, or `[common] database-url-var`
+///    from `manifest_dir/sqlx.toml`) set and non-empty in process env -> online.
+/// 4. Otherwise, read `.env` files within `[package_dir ..= workspace_root]`
+///    (or the single nearest ancestor `.env` when none exists in the workspace)
+///    and evaluate BOTH SQLx 0.8 (single closest `.env`) and SQLx 0.9
+///    (farthest-wins merge across `[package_dir ..= workspace_root]`), treating
+///    the build as online if EITHER interpretation says online; non-regular
+///    `.env` files such as FIFOs fail safe to online mode without blocking.
+fn sqlx_online_mode(
+    env_get: impl Fn(&str) -> Option<String>,
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+) -> bool {
+    if let Some(val) = env_get("SQLX_OFFLINE") {
+        match parse_sqlx_offline(&val) {
+            Some(true) => return false,
+            Some(false) => return true,
+            None => {}
+        }
+    }
+    let Ok(db_url_var) = sqlx_database_url_var(manifest_dir, cwd) else {
+        return true;
+    };
+    if env_get(&db_url_var).is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    let Ok(dotenvs) = read_bounded_dotenv_sqlx(manifest_dir, cwd, workspace_root, &db_url_var) else {
+        return true;
+    };
+    let Some(closest) = dotenvs.first() else {
+        return false;
+    };
+    // SQLx 0.8 (`dotenvy`) reads only the single closest `.env` file.
+    if dotenv_eval_online(closest.offline.flatten(), closest.db_url_non_empty) {
+        return true;
+    }
+    // SQLx 0.9 merges `.env` files across `[package_dir ..= workspace_root]`
+    // with the farthest workspace `.env` winning per key.
+    let mut farthest_offline: Option<Option<bool>> = None;
+    let mut farthest_db_url: Option<bool> = None;
+    for entry in &dotenvs {
+        if entry.offline.is_some() {
+            farthest_offline = entry.offline;
+        }
+        if entry.db_url_non_empty.is_some() {
+            farthest_db_url = entry.db_url_non_empty;
+        }
+    }
+    dotenv_eval_online(farthest_offline.flatten(), farthest_db_url)
+}
+
+fn sqlx_online_mode_from_env(workspace_root: Option<&Path>) -> bool {
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    sqlx_online_mode(|k| std::env::var(k).ok(), manifest_dir.as_deref(), &cwd, workspace_root)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SqlxOfflineFingerprint {
+    /// No offline query cache directory or file exists.
+    None,
+    /// Deterministic content hash of all candidate offline query cache locations.
+    Hashed(String),
+    /// Cache or `.env` contains symlinks, FIFOs, unreadable entries, or exceeds
+    /// size/count bounds; bypass the store safely rather than serving stale artifacts.
+    Uncacheable,
+}
+
+#[derive(Clone, Copy)]
+enum SqlxOfflineCandidateKind {
+    DirOrFile,
+    DirOnly,
+    FileOnly,
+}
+
+fn collect_sqlx_offline_files(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    max_files: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), ()> {
+    const MAX_DEPTH: usize = 8;
+    let rd = fs::read_dir(dir).map_err(|_| ())?;
+    for entry in rd {
+        let entry = entry.map_err(|_| ())?;
+        let ft = entry.file_type().map_err(|_| ())?;
+        let name = entry.file_name();
+        let name_str = name.to_str().ok_or(())?;
+        let rel = if prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        if ft.is_symlink() {
+            return Err(());
+        } else if ft.is_dir() {
+            if depth >= MAX_DEPTH {
+                return Err(());
+            }
+            collect_sqlx_offline_files(&entry.path(), &rel, depth + 1, max_files, out)?;
+        } else if ft.is_file() {
+            if out.len() >= max_files {
+                return Err(());
+            }
+            out.push((rel, entry.path()));
+        } else {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+/// Collects every non-empty `SQLX_OFFLINE_DIR` from the process environment
+/// and from every `.env` file read in the bounded chain
+/// (`[package_dir ..= workspace_root]`, or the single nearest ancestor `.env`
+/// when none exists inside the workspace).
+///
+/// Each collected directory is paired with a distinct worktree-independent
+/// source label (`env-dir-proc`, `env-dir-dotenv-<idx>`) so every source is
+/// hashed regardless of SQLx version precedence (0.8 vs 0.9).
+fn collect_sqlx_offline_dirs(
+    env_get: impl Fn(&str) -> Option<String>,
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<Vec<(String, String)>, ()> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = env_get("SQLX_OFFLINE_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            dirs.push(("env-dir-proc".to_string(), trimmed.to_string()));
+        }
+    }
+    let dotenvs = read_bounded_dotenv_sqlx(manifest_dir, cwd, workspace_root, "DATABASE_URL")?;
+    let mut dotenv_idx = 0usize;
+    for entry in dotenvs {
+        for dir in entry.offline_dirs {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                dirs.push((format!("env-dir-dotenv-{dotenv_idx}"), trimmed.to_string()));
+                dotenv_idx += 1;
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+struct SqlxOfflineHasher {
+    hasher: blake3::Hasher,
+    hashed_any: bool,
+    seen_paths: Vec<PathBuf>,
+    total_bytes: u64,
+    total_files: usize,
+}
+
+impl SqlxOfflineHasher {
+    const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_FILES: usize = 8192;
+
+    fn new() -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"forge-sqlx-offline-v2\0");
+        Self {
+            hasher,
+            hashed_any: false,
+            seen_paths: Vec::new(),
+            total_bytes: 0,
+            total_files: 0,
+        }
+    }
+
+    fn hash_candidate(&mut self, label: &str, cand: &Path, kind: SqlxOfflineCandidateKind) -> Result<bool, ()> {
+        let md = match fs::symlink_metadata(cand) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(()),
+        };
+        if md.file_type().is_symlink() {
+            return Err(());
+        }
+        let is_dir = match kind {
+            SqlxOfflineCandidateKind::DirOrFile => {
+                if md.is_dir() {
+                    true
+                } else if md.is_file() {
+                    false
+                } else {
+                    return Err(());
+                }
+            }
+            SqlxOfflineCandidateKind::DirOnly => {
+                if md.is_dir() {
+                    true
+                } else {
+                    return Err(());
+                }
+            }
+            SqlxOfflineCandidateKind::FileOnly => {
+                if md.is_file() {
+                    false
+                } else {
+                    return Err(());
+                }
+            }
+        };
+
+        let canon = dir_dedup_key(cand);
+        if self.seen_paths.iter().any(|p| p == &canon) {
+            return Ok(true);
+        }
+        self.seen_paths.push(canon);
+
+        self.hasher.update(b"entry\0");
+        self.hasher.update(&(label.len() as u64).to_le_bytes());
+        self.hasher.update(label.as_bytes());
+
+        if is_dir {
+            self.hasher.update(b"dir\0");
+            let remaining = Self::MAX_FILES.saturating_sub(self.total_files);
+            let mut files = Vec::new();
+            collect_sqlx_offline_files(cand, "", 0, remaining, &mut files)?;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            self.hasher.update(&(files.len() as u64).to_le_bytes());
+            for (rel, path) in files {
+                match read_regular_file_nonblocking(&path, Self::MAX_FILE_BYTES, false) {
+                    RegularFileRead::Bytes(bytes) => {
+                        self.total_files = self.total_files.saturating_add(1);
+                        self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u64);
+                        if self.total_files > Self::MAX_FILES || self.total_bytes > Self::MAX_TOTAL_BYTES {
+                            return Err(());
+                        }
+                        self.hasher.update(&(rel.len() as u64).to_le_bytes());
+                        self.hasher.update(rel.as_bytes());
+                        self.hasher.update(&(bytes.len() as u64).to_le_bytes());
+                        self.hasher.update(&bytes);
+                    }
+                    RegularFileRead::Missing | RegularFileRead::NonRegularOrError => return Err(()),
+                }
+            }
+        } else {
+            self.hasher.update(b"file\0");
+            match read_regular_file_nonblocking(cand, Self::MAX_TOTAL_BYTES, false) {
+                RegularFileRead::Bytes(bytes) => {
+                    self.total_files = self.total_files.saturating_add(1);
+                    self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u64);
+                    if self.total_files > Self::MAX_FILES || self.total_bytes > Self::MAX_TOTAL_BYTES {
+                        return Err(());
+                    }
+                    self.hasher.update(&(bytes.len() as u64).to_le_bytes());
+                    self.hasher.update(&bytes);
+                }
+                RegularFileRead::Missing | RegularFileRead::NonRegularOrError => return Err(()),
+            }
+        }
+
+        self.hashed_any = true;
+        Ok(true)
+    }
+
+    fn hash_missing_env_dir(&mut self, label: &str, raw: &str) {
+        self.hasher.update(b"entry\0");
+        self.hasher.update(b"env-dir-missing\0");
+        self.hasher.update(&(label.len() as u64).to_le_bytes());
+        self.hasher.update(label.as_bytes());
+        self.hasher.update(&(raw.len() as u64).to_le_bytes());
+        self.hasher.update(raw.as_bytes());
+        self.hashed_any = true;
+    }
+
+    fn finish(self) -> SqlxOfflineFingerprint {
+        if self.hashed_any {
+            SqlxOfflineFingerprint::Hashed(self.hasher.finalize().to_hex().to_string())
+        } else {
+            SqlxOfflineFingerprint::None
+        }
+    }
+}
+
+/// Hashes EVERY candidate offline query cache location that `sqlx` searches in
+/// order (every `SQLX_OFFLINE_DIR` collected from process env and every read
+/// `.env` file, `<manifest_dir>/.sqlx`, intermediate ancestors up to
+/// `<workspace_root>/.sqlx`, `<cwd>/.sqlx`, plus legacy `sqlx-data.json`
+/// files), deduplicated by canonical path and tagged with distinct
+/// worktree-independent labels.
+///
+/// Because `sqlx` looks up each `query-<hash>.json` individually across these
+/// locations and SQLx 0.8 vs 0.9 disagree on `.env` precedence, hashing all
+/// candidates ensures edits to any configured or fallback location always
+/// invalidate K1.
+fn hash_sqlx_offline_cache(
+    offline_dirs: &[(&str, &str)],
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+) -> SqlxOfflineFingerprint {
+    let mut state = SqlxOfflineHasher::new();
+
+    // 1. Every non-empty `SQLX_OFFLINE_DIR` from process env and every read
+    //    `.env` file: resolve relative paths against rustc's cwd first
+    //    (matching `sqlx`), plus manifest_dir and workspace_root when distinct.
+    for &(source_label, raw_dir) in offline_dirs {
+        let raw = raw_dir.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(raw);
+        let mut env_cands: Vec<(String, PathBuf)> = Vec::with_capacity(3);
+        if p.is_absolute() {
+            env_cands.push((source_label.to_string(), p));
+        } else {
+            if !cwd.as_os_str().is_empty() {
+                env_cands.push((format!("{source_label}-cwd"), cwd.join(&p)));
+            }
+            if let Some(m) = manifest_dir.filter(|d| !d.as_os_str().is_empty()) {
+                let mp = m.join(&p);
+                if !env_cands.iter().any(|(_, existing)| existing == &mp) {
+                    env_cands.push((format!("{source_label}-manifest"), mp));
+                }
+            }
+            if let Some(ws) = workspace_root.filter(|d| !d.as_os_str().is_empty()) {
+                let wp = ws.join(&p);
+                if !env_cands.iter().any(|(_, existing)| existing == &wp) {
+                    env_cands.push((format!("{source_label}-workspace"), wp));
+                }
+            }
+        }
+        let mut env_found_any = false;
+        for (label, cand) in env_cands {
+            match state.hash_candidate(&label, &cand, SqlxOfflineCandidateKind::DirOrFile) {
+                Ok(found) => env_found_any |= found,
+                Err(()) => return SqlxOfflineFingerprint::Uncacheable,
+            }
+        }
+        if !env_found_any {
+            state.hash_missing_env_dir(source_label, raw);
+        }
+    }
+
+    // 2. `<manifest_dir>`, intermediate ancestors up to `<workspace_root>`,
+    //    `<workspace_root>`, and `<cwd>`: hash every present `.sqlx/` and
+    //    legacy `sqlx-data.json` (deduplicated by canonical path).
+    let mut search_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut search_keys: Vec<PathBuf> = Vec::new();
+    let mut push_search = |label: String, dir: PathBuf| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let key = dir_dedup_key(&dir);
+        if !search_keys.iter().any(|seen| seen == &key) {
+            search_keys.push(key);
+            search_dirs.push((label, dir));
+        }
+    };
+
+    let manifest = manifest_dir.filter(|d| !d.as_os_str().is_empty());
+    let ws = workspace_root.filter(|d| !d.as_os_str().is_empty());
+    let ws_canon = ws.and_then(|w| fs::canonicalize(w).ok());
+
+    if let Some(m) = manifest {
+        push_search("manifest".to_string(), m.to_path_buf());
+        if let Some(ws_dir) = ws {
+            let mut chain = Vec::new();
+            if push_dirs_up_to_workspace(m, ws_dir, ws_canon.as_deref(), 32, |d| chain.push(d)) {
+                let mut anc_idx = 0usize;
+                for dir in chain.into_iter().skip(1) {
+                    let is_ws = dir_dedup_key(&dir) == dir_dedup_key(ws_dir);
+                    if is_ws {
+                        push_search("workspace".to_string(), dir);
+                    } else {
+                        anc_idx += 1;
+                        push_search(format!("ancestor-{anc_idx}"), dir);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ws_dir) = ws {
+        push_search("workspace".to_string(), ws_dir.to_path_buf());
+    }
+    if !cwd.as_os_str().is_empty() {
+        push_search("cwd".to_string(), cwd.to_path_buf());
+    }
+
+    for (prefix, dir) in search_dirs {
+        let dot_sqlx = dir.join(".sqlx");
+        if state.hash_candidate(&format!("{prefix}-dir"), &dot_sqlx, SqlxOfflineCandidateKind::DirOnly).is_err() {
+            return SqlxOfflineFingerprint::Uncacheable;
+        }
+        let legacy = dir.join("sqlx-data.json");
+        if state.hash_candidate(&format!("{prefix}-legacy-file"), &legacy, SqlxOfflineCandidateKind::FileOnly).is_err() {
+            return SqlxOfflineFingerprint::Uncacheable;
+        }
+    }
+
+    state.finish()
+}
+
+fn sqlx_offline_fingerprint_with(
+    env_get: impl Fn(&str) -> Option<String>,
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+) -> SqlxOfflineFingerprint {
+    let Ok(offline_dirs) = collect_sqlx_offline_dirs(env_get, manifest_dir, cwd, workspace_root) else {
+        return SqlxOfflineFingerprint::Uncacheable;
+    };
+    let refs: Vec<(&str, &str)> = offline_dirs
+        .iter()
+        .map(|(label, dir)| (label.as_str(), dir.as_str()))
+        .collect();
+    hash_sqlx_offline_cache(&refs, manifest_dir, cwd, workspace_root)
+}
+
+fn sqlx_offline_fingerprint_from_env(workspace_root: Option<&Path>) -> SqlxOfflineFingerprint {
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    sqlx_offline_fingerprint_with(|k| std::env::var(k).ok(), manifest_dir.as_deref(), &cwd, workspace_root)
 }
 
 fn is_own_output_dylib(path: &Path, own_stem: &str) -> bool {
@@ -2266,13 +3145,37 @@ fn write_manifest_reader_with_stamp(
     let _ = write_artifact_record(&manifest_reader_file(artifact), &record);
 }
 
-/// Reads the verified manifest-reader bit recorded by Forge for an extern-able
-/// artifact (`.rlib`, `.rmeta`, or `.so`/`.dylib`/`.dll`). Returns `None` when
-/// absent or stale so callers fall back conservatively.
-fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
+/// Records whether a compiled or restored extern-able artifact (`.rlib`,
+/// `.rmeta`, or `.so`/`.dylib`/`.dll`) is `sqlx_macros` or transitively loads
+/// `sqlx_macros`. When `exports_sqlx` is `None` (detection came only from the
+/// unverified `-L dependency=` fallback scan), no sidecar is written and any
+/// stale sidecar is removed so unrelated crates are never poisoned.
+fn write_sqlx_macros_with_stamp(
+    artifact: &Path,
+    exports_sqlx: Option<bool>,
+    sha: &str,
+    stamp: Option<&str>,
+) {
+    let dylib = is_dylib_path(artifact);
+    if !is_rlib_or_rmeta(artifact) && !dylib {
+        return;
+    }
+    let resolved = if dylib_is_sqlx_macros(artifact) { Some(true) } else { exports_sqlx };
+    let Some(combined) = resolved else {
+        let _ = fs::remove_file(sqlx_macros_file(artifact));
+        return;
+    };
+    let record = match stamp {
+        Some(st) => format!("1\t{}\t{sha}\t{st}\n", combined as u8),
+        None => format!("1\t{}\t{sha}\n", combined as u8),
+    };
+    let _ = write_artifact_record(&sqlx_macros_file(artifact), &record);
+}
+
+fn read_verified_bool_sidecar(sidecar: &Path, artifact: &Path, version_prefix: &str) -> Option<bool> {
     let started = SystemTime::now();
-    let text = fs::read_to_string(manifest_reader_file(artifact)).ok()?;
-    let rest = text.trim_end().strip_prefix("2\t")?;
+    let text = fs::read_to_string(sidecar).ok()?;
+    let rest = text.trim_end().strip_prefix(version_prefix)?;
     let mut parts = rest.split('\t');
     let flag = match parts.next()? {
         "0" => false,
@@ -2295,6 +3198,20 @@ fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
         return Some(flag);
     }
     None
+}
+
+/// Reads the verified manifest-reader bit recorded by Forge for an extern-able
+/// artifact (`.rlib`, `.rmeta`, or `.so`/`.dylib`/`.dll`). Returns `None` when
+/// absent or stale so callers fall back conservatively.
+fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
+    read_verified_bool_sidecar(&manifest_reader_file(artifact), artifact, "2\t")
+}
+
+/// Reads the verified `sqlx_macros` bit recorded by Forge for an extern-able
+/// artifact (`.rlib`, `.rmeta`, or `.so`/`.dylib`/`.dll`). Returns `None` when
+/// absent or stale so callers fall back conservatively.
+fn cached_sqlx_macros(artifact: &Path) -> Option<bool> {
+    read_verified_bool_sidecar(&sqlx_macros_file(artifact), artifact, "1\t")
 }
 
 /// Proactively unlinks any existing output file in `out_dir` matching `stem`
@@ -5497,6 +6414,7 @@ impl Unit<'_> {
             }
         }
         let loads_mr = self.inv.loads_manifest_reader();
+        let exports_sqlx = self.inv.verified_exports_sqlx_macros();
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (o, staged) in m.outputs.iter().zip(staged) {
             let (dest, restored, md) = staged.publish_with_metadata()?;
@@ -5510,6 +6428,7 @@ impl Unit<'_> {
             let stamp = md.as_ref().and_then(extern_stamp);
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
+            write_sqlx_macros_with_stamp(&dest, exports_sqlx, &o.sha, stamp.as_deref());
         }
         let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
             Method::Hardlink
@@ -5565,6 +6484,7 @@ impl Unit<'_> {
     ) -> (i32, store::InflightOutcome) {
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let loads_mr = if skip_outputs { false } else { self.inv.loads_manifest_reader() };
+        let exports_sqlx = if skip_outputs { None } else { self.inv.verified_exports_sqlx_macros() };
         unlink_readonly_or_shared_outputs(self.inv.out_dir, &self.inv.output_stem());
         let started = SystemTime::now();
         // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
@@ -5631,6 +6551,7 @@ impl Unit<'_> {
                 let hashed = store::HashedBytes::new(data);
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
                 write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+                write_sqlx_macros_with_stamp(&path, exports_sqlx, hashed.sha(), stamp.as_deref());
                 return stamp.map(|stamp| (path, hashed, stamp, read_started));
             }
             None
@@ -5837,6 +6758,7 @@ impl Unit<'_> {
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+            write_sqlx_macros_with_stamp(&path, exports_sqlx, hashed.sha(), stamp.as_deref());
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
             let (leak, kept) = if need_leak_check {
@@ -6044,6 +6966,7 @@ impl Unit<'_> {
         #[cfg(not(unix))]
         let exec_min_mtime = started;
         let loads_mr = self.inv.loads_manifest_reader();
+        let exports_sqlx = self.inv.verified_exports_sqlx_macros();
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (path, o, data, expected_md) in &mut outputs {
             let ingest_policy = if o.exec {
@@ -6089,6 +7012,7 @@ impl Unit<'_> {
                     {
                         write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
                         write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
+                        write_sqlx_macros_with_stamp(path, exports_sqlx, &o.sha, Some(&stamp));
                     }
                 }
                 Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
@@ -6690,6 +7614,19 @@ pub fn run(args: &[String]) -> i32 {
     let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else {
         return exec_plain(compiler, rargs, &[], None, false);
     };
+    // When `sqlx-macros` runs in online mode (e.g. `cargo sqlx prepare` sets
+    // `SQLX_OFFLINE=false`, or `DATABASE_URL` is configured without
+    // `SQLX_OFFLINE=true`), query macros connect to the live database and write
+    // side-effect `.json` files under `target/sqlx/`. Skip both store reads and
+    // store writes strictly for units that load `sqlx_macros`; all other crates
+    // in the workspace and dependency graph continue to use the shared store.
+    if !ctx.no_store
+        && inv.uncacheable != Some("no dep-info")
+        && inv.loads_sqlx_macros()
+        && sqlx_online_mode_from_env(ctx.workspace_root.as_deref())
+    {
+        inv.uncacheable = Some("sqlx online mode");
+    }
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
@@ -6722,6 +7659,22 @@ pub fn run(args: &[String]) -> i32 {
         }
         rargs
     };
+
+    // In offline mode, hash the `.sqlx/` (or `SQLX_OFFLINE_DIR`) query cache
+    // contents into K1 strictly for units that load `sqlx_macros`: on stable
+    // rustc, `sqlx-macros-core` does not emit dep-info for `.sqlx/*.json`, so
+    // editing offline query files must invalidate K1 cleanly.
+    if !ctx.no_store && inv.uncacheable.is_none() && inv.loads_sqlx_macros() {
+        match sqlx_offline_fingerprint_from_env(ctx.workspace_root.as_deref()) {
+            SqlxOfflineFingerprint::None => {}
+            SqlxOfflineFingerprint::Hashed(hex) => {
+                inv.sqlx_offline_tag = Some(format!("sqlx-offline-cache:{hex}"));
+            }
+            SqlxOfflineFingerprint::Uncacheable => {
+                inv.uncacheable = Some("sqlx offline cache");
+            }
+        }
+    }
 
     let depinfo = inv.emit.contains(&"dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
     let apple = inv.target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-"));
@@ -7280,15 +8233,67 @@ fn single_flight_key(k1: &str, inv: &Invocation, paths: &Paths) -> String {
     k1.to_owned()
 }
 
-fn read_small_source(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let file = fs::File::open(path).ok()?;
-    let md = file.metadata().ok()?;
+enum RegularFileRead {
+    Missing,
+    Bytes(Vec<u8>),
+    /// Exists as a non-regular file (FIFO, socket, device, or symlink when
+    /// `follow_symlinks` is false), exceeds `max_bytes`, or failed to read.
+    NonRegularOrError,
+}
+
+fn read_regular_file_nonblocking(path: &Path, max_bytes: u64, follow_symlinks: bool) -> RegularFileRead {
+    let md = match if follow_symlinks { fs::metadata(path) } else { fs::symlink_metadata(path) } {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RegularFileRead::Missing,
+        Err(_) => return RegularFileRead::NonRegularOrError,
+    };
+    if md.is_dir() {
+        return RegularFileRead::Missing;
+    }
     if !md.is_file() || md.len() > max_bytes {
-        return None;
+        return RegularFileRead::NonRegularOrError;
+    }
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            let mut flags = libc::O_NONBLOCK;
+            if !follow_symlinks {
+                flags |= libc::O_NOFOLLOW;
+            }
+            opts.custom_flags(flags);
+            opts.open(path)
+        }
+        #[cfg(not(unix))]
+        {
+            fs::File::open(path)
+        }
+    };
+    let file = match file {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RegularFileRead::Missing,
+        Err(_) => return RegularFileRead::NonRegularOrError,
+    };
+    let Ok(md) = file.metadata() else {
+        return RegularFileRead::NonRegularOrError;
+    };
+    if !md.is_file() || md.len() > max_bytes {
+        return RegularFileRead::NonRegularOrError;
     }
     let mut buf = Vec::with_capacity(md.len() as usize);
-    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
-    (buf.len() as u64 <= max_bytes).then_some(buf)
+    if file.take(max_bytes + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > max_bytes {
+        return RegularFileRead::NonRegularOrError;
+    }
+    RegularFileRead::Bytes(buf)
+}
+
+fn read_small_source(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    match read_regular_file_nonblocking(path, max_bytes, true) {
+        RegularFileRead::Bytes(bytes) => Some(bytes),
+        RegularFileRead::Missing | RegularFileRead::NonRegularOrError => None,
+    }
 }
 
 /// Compiles the unit, or takes it from the store. `marker`: Forge compiles
@@ -7467,6 +8472,13 @@ fn run_unit(
         // Key the linker choice so `FORGE_NO_LLD=1` and default `rust-lld`
         // link units never collide in the store.
         hashed_extra.push(tag.to_string());
+    }
+    // In offline mode, include the hashed `.sqlx/` (or `SQLX_OFFLINE_DIR`)
+    // query cache fingerprint in K1 strictly for units that load `sqlx_macros`,
+    // so editing offline query files or switching directories never serves
+    // stale artifacts while unrelated crates keep their shared store entries.
+    if let Some(tag) = &inv.sqlx_offline_tag {
+        hashed_extra.push(tag.clone());
     }
     // Apple's linker embeds the absolute path of every input object in the
     // final binary as an N_OSO stab (the debug map Mach-O uses to point at
@@ -13641,5 +14653,456 @@ mod tests {
         assert!(is_link(&["--crate-type", "dylib", "--emit=dep-info,link"]));
         assert!(is_link(&["--crate-type", "proc-macro", "--emit=dep-info,link"]));
         assert!(is_link(&["--test", "--emit=dep-info,link"]));
+    }
+
+    #[test]
+    fn sqlx_online_mode_env_and_dotenv_semantics() {
+        let dir = store::test_dir("sqlx-online-mode");
+        let pkg_dir = dir.join("pkg");
+        let ws_dir = dir.join("ws");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let eval = |offline: Option<&str>, db_url: Option<&str>, pkg: Option<&Path>, ws: Option<&Path>| {
+            let cwd = ws.unwrap_or(Path::new(""));
+            sqlx_online_mode(
+                |k| match k {
+                    "SQLX_OFFLINE" => offline.map(str::to_owned),
+                    "DATABASE_URL" => db_url.map(str::to_owned),
+                    _ => None,
+                },
+                pkg,
+                cwd,
+                ws,
+            )
+        };
+
+        // Explicit SQLX_OFFLINE=false / 0 (case-insensitive) always bypasses.
+        for val in ["false", "FALSE", "False", "0", " false "] {
+            assert!(eval(Some(val), None, None, None), "SQLX_OFFLINE={val}");
+            assert!(eval(Some(val), Some("postgres://localhost/db"), None, None), "SQLX_OFFLINE={val}");
+        }
+        // Explicit SQLX_OFFLINE=true / 1 (case-insensitive) never bypasses, even with DATABASE_URL.
+        for val in ["true", "TRUE", "True", "1", " true "] {
+            assert!(!eval(Some(val), None, None, None), "SQLX_OFFLINE={val}");
+            assert!(!eval(Some(val), Some("postgres://localhost/db"), None, None), "SQLX_OFFLINE={val}");
+        }
+        // Unset SQLX_OFFLINE + non-empty DATABASE_URL -> online mode.
+        assert!(eval(None, Some("postgres://localhost/db"), None, None));
+        assert!(eval(Some(""), Some("sqlite::memory:"), None, None));
+        // Unset SQLX_OFFLINE + empty/unset DATABASE_URL + no .env -> offline/cached.
+        assert!(!eval(None, None, Some(&pkg_dir), Some(&ws_dir)));
+        assert!(!eval(None, Some("   "), Some(&pkg_dir), Some(&ws_dir)));
+
+        // Workspace .env sets DATABASE_URL -> online when env vars are unset.
+        fs::write(ws_dir.join(".env"), "# comment\nexport DATABASE_URL=\"postgres://u:p#1@localhost/db\"\n").unwrap();
+        assert!(eval(None, None, Some(&pkg_dir), Some(&ws_dir)));
+        // Process SQLX_OFFLINE=true still overrides .env DATABASE_URL.
+        assert!(!eval(Some("true"), None, Some(&pkg_dir), Some(&ws_dir)));
+
+        // Package .env takes precedence over workspace .env (and SQLX_OFFLINE=true wins over DATABASE_URL in .env).
+        fs::write(pkg_dir.join(".env"), "DATABASE_URL=postgres://localhost/db\nSQLX_OFFLINE=true # offline\n").unwrap();
+        assert!(!eval(None, None, Some(&pkg_dir), Some(&ws_dir)));
+        // Process SQLX_OFFLINE=false overrides package .env SQLX_OFFLINE=true.
+        assert!(eval(Some("false"), None, Some(&pkg_dir), Some(&ws_dir)));
+
+        // Commented-out or empty DATABASE_URL in `.env` does not trigger bypass.
+        fs::remove_file(ws_dir.join(".env")).unwrap();
+        fs::write(pkg_dir.join(".env"), "# DATABASE_URL=postgres://localhost/db\nDATABASE_URL= # empty\n").unwrap();
+        assert!(!eval(None, None, Some(&pkg_dir), Some(&ws_dir)));
+
+        // SQLX_OFFLINE=false in .env triggers bypass even without DATABASE_URL.
+        fs::write(pkg_dir.join(".env"), "SQLX_OFFLINE='0'\n").unwrap();
+        assert!(eval(None, None, Some(&pkg_dir), Some(&ws_dir)));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loads_sqlx_macros_scopes_to_direct_and_transitive_dependents() {
+        let f = Fixture::new("scoped-sqlx-macros");
+        let deps = Path::new(&f.paths.out_dir);
+        let sqlx_mac = deps.join("libsqlx_macros-123.so");
+        let plain_mac = deps.join("libserde_derive-123.so");
+        let clean_lib = deps.join("libtokio-1.rmeta");
+        let sqlx_core = deps.join("libsqlx_core-1.rmeta");
+        let sqlx_macros_core = deps.join("libsqlx_macros_core-1.rlib");
+        let sqlx_facade = deps.join("libsqlx-1.rmeta");
+        let unknown_lib = deps.join("libuntracked-1.rmeta");
+        fs::write(&sqlx_mac, b"sqlx proc macro").unwrap();
+        fs::write(&plain_mac, b"serde derive macro").unwrap();
+        fs::write(&clean_lib, b"tokio metadata").unwrap();
+        fs::write(&sqlx_core, b"sqlx core metadata").unwrap();
+        fs::write(&sqlx_macros_core, b"sqlx macros core rlib").unwrap();
+        fs::write(&sqlx_facade, b"sqlx facade metadata").unwrap();
+        fs::write(&unknown_lib, b"built outside forge").unwrap();
+
+        write_sqlx_macros_with_stamp(&sqlx_mac, Some(true), &hash::hex_of(b"sqlx proc macro"), None);
+        write_sqlx_macros_with_stamp(&plain_mac, Some(false), &hash::hex_of(b"serde derive macro"), None);
+        write_sqlx_macros_with_stamp(&clean_lib, Some(false), &hash::hex_of(b"tokio metadata"), None);
+        write_sqlx_macros_with_stamp(&sqlx_core, Some(false), &hash::hex_of(b"sqlx core metadata"), None);
+        write_sqlx_macros_with_stamp(&sqlx_macros_core, Some(false), &hash::hex_of(b"sqlx macros core rlib"), None);
+        write_sqlx_macros_with_stamp(&sqlx_facade, Some(true), &hash::hex_of(b"sqlx facade metadata"), None);
+
+        // Verify `.sqlx-macros` sidecars are recognized by `is_artifact_record` and decoded properly.
+        let sidecar = fs::read(sqlx_macros_file(&sqlx_facade)).unwrap();
+        assert!(is_artifact_record("/.forge-ids/libsqlx-1.rmeta.sqlx-macros", &sidecar));
+        assert_eq!(cached_sqlx_macros(&sqlx_facade), Some(true));
+        assert_eq!(cached_sqlx_macros(&clean_lib), Some(false));
+
+        let base = format!("--crate-name app --crate-type bin --emit=dep-info,metadata --out-dir {} src/main.rs", f.paths.out_dir);
+
+        // Unrelated crate with verified clean externs does NOT trigger sqlx bypass
+        // even when `libsqlx_macros-123.so` sits in `-L dependency=`.
+        let clean_cmd = format!(
+            "{base} --extern tokio={} --extern sqlx_core={} --extern serde_derive={} -L dependency={}",
+            clean_lib.display(),
+            sqlx_core.display(),
+            plain_mac.display(),
+            deps.display()
+        );
+        let clean_inv = parse_invocation(&clean_cmd).unwrap();
+        assert!(!clean_inv.loads_sqlx_macros());
+        assert_eq!(clean_inv.verified_exports_sqlx_macros(), Some(false));
+
+        // Compiling `sqlx_macros` itself (`--crate-type proc-macro --extern sqlx_macros_core=<rlib>`)
+        // does NOT load `sqlx_macros` (stays cacheable) but DOES export `sqlx_macros` to dependents.
+        let compiling_sqlx_macros = format!(
+            "--crate-name sqlx_macros --crate-type proc-macro --emit=dep-info,link --out-dir {} -C extra-filename=-123 --extern sqlx_macros_core={} -L dependency={} src/lib.rs",
+            f.paths.out_dir,
+            sqlx_macros_core.display(),
+            deps.display()
+        );
+        let mac_inv = parse_invocation(&compiling_sqlx_macros).unwrap();
+        assert!(!mac_inv.loads_sqlx_macros());
+        assert_eq!(mac_inv.verified_exports_sqlx_macros(), Some(true));
+
+        // Direct `--extern sqlx_macros=...` triggers.
+        let direct_cmd = format!("{base} --extern sqlx_macros={}", sqlx_mac.display());
+        let direct_inv = parse_invocation(&direct_cmd).unwrap();
+        assert!(direct_inv.loads_sqlx_macros());
+        assert_eq!(direct_inv.verified_exports_sqlx_macros(), Some(true));
+
+        // Renamed direct `--extern my_sqlx=.../libsqlx_macros-123.so` triggers.
+        let renamed_cmd = format!("{base} --extern my_sqlx={}", sqlx_mac.display());
+        let renamed_inv = parse_invocation(&renamed_cmd).unwrap();
+        assert!(renamed_inv.loads_sqlx_macros());
+        assert_eq!(renamed_inv.verified_exports_sqlx_macros(), Some(true));
+
+        // Transitive `--extern sqlx=.../libsqlx-1.rmeta` triggers via v1 sidecar.
+        let transitive_cmd = format!("{base} --extern sqlx={} -L dependency={}", sqlx_facade.display(), deps.display());
+        let tr_inv = parse_invocation(&transitive_cmd).unwrap();
+        assert!(tr_inv.loads_sqlx_macros());
+        assert_eq!(tr_inv.verified_exports_sqlx_macros(), Some(true));
+
+        // Untracked extern (no Forge sidecar) conservatively falls back to `-L dependency=`,
+        // protecting this unit WITHOUT writing a persistent `1` sidecar onto its outputs.
+        let unknown_cmd = format!(
+            "--crate-name unrelated --crate-type lib --emit=dep-info,metadata --out-dir {} --extern untracked={} -L dependency={} src/lib.rs",
+            f.paths.out_dir,
+            unknown_lib.display(),
+            deps.display()
+        );
+        let unknown_inv = parse_invocation(&unknown_cmd).unwrap();
+        assert_eq!(unknown_inv.sqlx_macros_use(), SqlxMacrosUse::Fallback);
+        assert!(unknown_inv.loads_sqlx_macros());
+        assert_eq!(unknown_inv.verified_exports_sqlx_macros(), None);
+
+        let unrelated_out = deps.join("libunrelated-1.rmeta");
+        fs::write(&unrelated_out, b"unrelated metadata").unwrap();
+        // Pre-seed a stale `1` sidecar to ensure writing `None` clears it rather than keeping it.
+        write_sqlx_macros_with_stamp(&unrelated_out, Some(true), &hash::hex_of(b"unrelated metadata"), None);
+        assert_eq!(cached_sqlx_macros(&unrelated_out), Some(true));
+        write_sqlx_macros_with_stamp(
+            &unrelated_out,
+            unknown_inv.verified_exports_sqlx_macros(),
+            &hash::hex_of(b"unrelated metadata"),
+            None,
+        );
+        assert_eq!(cached_sqlx_macros(&unrelated_out), None);
+        assert!(!sqlx_macros_file(&unrelated_out).exists());
+
+        // Removing `libsqlx_macros-123.so` makes the untracked crate and its downstream clean.
+        fs::remove_file(&sqlx_mac).unwrap();
+        assert!(!parse_invocation(&unknown_cmd).unwrap().loads_sqlx_macros());
+        let downstream_cmd = format!("{base} --extern unrelated={} -L dependency={}", unrelated_out.display(), deps.display());
+        assert!(!parse_invocation(&downstream_cmd).unwrap().loads_sqlx_macros());
+    }
+
+    #[test]
+    fn sqlx_online_mode_merges_dotenv_walks_parents_and_reads_sqlx_toml() {
+        let dir = store::test_dir("sqlx-dotenv-merge-toml");
+        let grandparent_dir = dir.join("gp");
+        let parent_dir = grandparent_dir.join("parent");
+        let ws_dir = parent_dir.join("ws");
+        let pkg_dir = ws_dir.join("crates/app");
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        let eval_with = |vars: &[(&str, &str)]| {
+            sqlx_online_mode(
+                |k| vars.iter().find(|&&(ek, _)| ek == k).map(|&(_, v)| v.to_string()),
+                Some(&pkg_dir),
+                &ws_dir,
+                Some(&ws_dir),
+            )
+        };
+
+        // 1. When no `.env` exists within `[pkg ..= ws]`, nearest ancestor `.env`
+        //    is consulted (matching sqlx 0.8 dotenvy), and a higher grandparent
+        //    `.env` does NOT override it.
+        fs::write(grandparent_dir.join(".env"), "SQLX_OFFLINE=true\n").unwrap();
+        fs::write(parent_dir.join(".env"), "DATABASE_URL=postgres://localhost/from_parent\n").unwrap();
+        assert!(eval_with(&[]));
+
+        // 2. A distant parent `.env` (`SQLX_OFFLINE=true`) above the workspace root
+        //    must NOT override a package `.env`'s `DATABASE_URL`.
+        fs::remove_file(grandparent_dir.join(".env")).unwrap();
+        fs::write(parent_dir.join(".env"), "SQLX_OFFLINE=true\n").unwrap();
+        fs::write(pkg_dir.join(".env"), "DATABASE_URL=postgres://localhost/from_pkg\n").unwrap();
+        assert!(eval_with(&[]));
+
+        // 3. Within `[pkg ..= ws]`, package `.env` with only unrelated keys merges
+        //    with workspace `.env` (matching sqlx 0.9 bounded workspace merge).
+        fs::write(pkg_dir.join(".env"), "RUST_LOG=debug\nAPP_ENV=dev\n").unwrap();
+        fs::write(ws_dir.join(".env"), "DATABASE_URL=postgres://localhost/from_ws\n").unwrap();
+        assert!(eval_with(&[]));
+
+        // 4. Conservative online evaluation across SQLx 0.8 (single closest `.env`)
+        //    and SQLx 0.9 (farthest-wins merge across `[pkg ..= ws]`):
+        //    - `pkg/.env` `DATABASE_URL=` + `ws/.env` `DATABASE_URL=...` -> SQLx 0.9
+        //      farthest-wins sees the workspace URL, so Forge treats it as online.
+        fs::write(pkg_dir.join(".env"), "RUST_LOG=debug\nDATABASE_URL=\n").unwrap();
+        assert!(eval_with(&[]));
+
+        //    - `pkg/.env` `DATABASE_URL=...` + `ws/.env` `SQLX_OFFLINE=true` -> SQLx 0.8
+        //      reads only `pkg/.env` and runs online, so Forge treats it as online.
+        fs::write(pkg_dir.join(".env"), "DATABASE_URL=postgres://localhost/from_pkg\n").unwrap();
+        fs::write(ws_dir.join(".env"), "SQLX_OFFLINE=true\n").unwrap();
+        assert!(eval_with(&[]));
+
+        //    - `pkg/.env` `SQLX_OFFLINE=true` + `ws/.env` `SQLX_OFFLINE=false` + `DATABASE_URL`
+        //      -> SQLx 0.9 farthest-wins overrides `SQLX_OFFLINE=true` with `false`,
+        //      so Forge MUST treat it as online.
+        fs::write(pkg_dir.join(".env"), "SQLX_OFFLINE=true\n").unwrap();
+        fs::write(
+            ws_dir.join(".env"),
+            "SQLX_OFFLINE=false\nDATABASE_URL=postgres://localhost/from_ws\n",
+        )
+        .unwrap();
+        assert!(eval_with(&[]));
+
+        //    - `pkg/.env` `SQLX_OFFLINE=true` + `ws/.env` `SQLX_OFFLINE=` + `DATABASE_URL`
+        //      -> SQLx 0.9 farthest-wins clears `SQLX_OFFLINE` and sees `DATABASE_URL`,
+        //      so Forge treats it as online.
+        fs::write(
+            ws_dir.join(".env"),
+            "SQLX_OFFLINE=\nDATABASE_URL=postgres://localhost/from_ws\n",
+        )
+        .unwrap();
+        assert!(eval_with(&[]));
+
+        //    - `pkg/.env` `SQLX_OFFLINE=true` + `ws/.env` `DATABASE_URL=...` (no `SQLX_OFFLINE`
+        //      in `ws/.env`) -> both SQLx 0.8 and SQLx 0.9 stay offline.
+        fs::write(ws_dir.join(".env"), "DATABASE_URL=postgres://localhost/from_ws\n").unwrap();
+        assert!(!eval_with(&[]));
+
+        // 5. `sqlx.toml` is read from `manifest_dir` (matching sqlx 0.9): a workspace
+        //    `sqlx.toml` does not override a member package without its own `sqlx.toml`.
+        fs::remove_file(parent_dir.join(".env")).unwrap();
+        fs::remove_file(pkg_dir.join(".env")).unwrap();
+        fs::remove_file(ws_dir.join(".env")).unwrap();
+        fs::write(ws_dir.join("sqlx.toml"), "[common]\ndatabase-url-var = \"WS_ONLY_URL\"\n").unwrap();
+        assert!(eval_with(&[("DATABASE_URL", "postgres://localhost/default")]));
+        fs::remove_file(ws_dir.join("sqlx.toml")).unwrap();
+
+        fs::write(pkg_dir.join("sqlx.toml"), "[common]\ndatabase-url-var = \"NOTES_DATABASE_URL\"\n").unwrap();
+        // Default DATABASE_URL does not trigger when `manifest_dir/sqlx.toml` selects NOTES_DATABASE_URL.
+        assert!(!eval_with(&[("DATABASE_URL", "postgres://localhost/other")]));
+        // Process env NOTES_DATABASE_URL triggers online mode.
+        assert!(eval_with(&[("NOTES_DATABASE_URL", "postgres://localhost/notes")]));
+        // Workspace `.env` NOTES_DATABASE_URL triggers online mode.
+        fs::write(ws_dir.join(".env"), "NOTES_DATABASE_URL=postgres://localhost/notes_dotenv\n").unwrap();
+        assert!(eval_with(&[]));
+        // Process SQLX_OFFLINE=true still overrides custom var in `.env`.
+        assert!(!eval_with(&[("SQLX_OFFLINE", "true")]));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlx_fifo_dotenv_and_offline_cache_never_block() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = store::test_dir("sqlx-fifo-nonblock");
+        let fifo_env = dir.join(".env");
+        let c_env = CString::new(fifo_env.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_env.as_ptr(), 0o600) }, 0, "mkfifo .env failed");
+
+        // `read_small_source` must reject FIFO immediately without blocking.
+        assert_eq!(read_small_source(&fifo_env, 64 * 1024), None);
+
+        // `sqlx_online_mode` fails safe to online mode without opening/blocking on FIFO `.env`.
+        assert!(sqlx_online_mode(|_| None, Some(&dir), &dir, Some(&dir)));
+        // Explicit `SQLX_OFFLINE=true` stays offline without touching the FIFO.
+        assert!(!sqlx_online_mode(
+            |k| (k == "SQLX_OFFLINE").then(|| "true".to_string()),
+            Some(&dir),
+            &dir,
+            Some(&dir),
+        ));
+        // Offline fingerprint with FIFO `.env` returns Uncacheable immediately without blocking.
+        assert_eq!(
+            sqlx_offline_fingerprint_with(|_| None, Some(&dir), &dir, Some(&dir)),
+            SqlxOfflineFingerprint::Uncacheable
+        );
+
+        // A FIFO inside `.sqlx/` returns `Uncacheable` immediately without blocking.
+        let dot_sqlx = dir.join(".sqlx");
+        fs::create_dir_all(&dot_sqlx).unwrap();
+        let fifo_query = dot_sqlx.join("query-fifo.json");
+        let c_q = CString::new(fifo_query.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_q.as_ptr(), 0o600) }, 0, "mkfifo query failed");
+        assert_eq!(
+            hash_sqlx_offline_cache(&[], Some(&dir), &dir, Some(&dir)),
+            SqlxOfflineFingerprint::Uncacheable
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sqlx_offline_cache_hashes_all_candidates_and_rejects_symlinks() {
+        let dir = store::test_dir("sqlx-offline-hash");
+        let ws = dir.join("ws");
+        let pkg = ws.join("app");
+        fs::create_dir_all(&pkg).unwrap();
+
+        let expect_hash = |fp: SqlxOfflineFingerprint| match fp {
+            SqlxOfflineFingerprint::Hashed(h) => h,
+            other => panic!("expected Hashed, got {other:?}"),
+        };
+
+        // No `.sqlx/` -> None.
+        assert_eq!(hash_sqlx_offline_cache(&[], Some(&pkg), &ws, Some(&ws)), SqlxOfflineFingerprint::None);
+
+        // Workspace `.sqlx/` is hashed deterministically and shares K1 across worktrees.
+        let ws_sqlx = ws.join(".sqlx");
+        fs::create_dir_all(&ws_sqlx).unwrap();
+        fs::write(ws_sqlx.join("query-a.json"), r#"{"nullable":[true]}"#).unwrap();
+        let h1 = expect_hash(hash_sqlx_offline_cache(&[], Some(&pkg), &ws, Some(&ws)));
+        let h1_again = expect_hash(hash_sqlx_offline_cache(&[], Some(&pkg), &ws, Some(&ws)));
+        assert_eq!(h1, h1_again);
+
+        let ws2 = dir.join("ws-other-worktree");
+        let pkg2 = ws2.join("app");
+        fs::create_dir_all(&pkg2).unwrap();
+        fs::create_dir_all(ws2.join(".sqlx")).unwrap();
+        fs::write(ws2.join(".sqlx/query-a.json"), r#"{"nullable":[true]}"#).unwrap();
+        let h1_wt2 = expect_hash(hash_sqlx_offline_cache(&[], Some(&pkg2), &ws2, Some(&ws2)));
+        assert_eq!(h1, h1_wt2, "identical relative paths and contents must share K1 across worktrees");
+
+        // Modifying a query JSON changes the fingerprint.
+        fs::write(ws_sqlx.join("query-a.json"), r#"{"nullable":[false]}"#).unwrap();
+        let h2 = expect_hash(hash_sqlx_offline_cache(&[], Some(&pkg), &ws, Some(&ws)));
+        assert_ne!(h1, h2);
+
+        // Both `app/.sqlx/` and `ws/.sqlx/` are hashed: editing `ws/.sqlx/` still
+        // changes the fingerprint even when `app/.sqlx/` exists.
+        let pkg_sqlx = pkg.join(".sqlx");
+        fs::create_dir_all(&pkg_sqlx).unwrap();
+        fs::write(pkg_sqlx.join("query-unrelated.json"), r#"{"other":1}"#).unwrap();
+        let h_both_1 = expect_hash(hash_sqlx_offline_cache(&[], Some(&pkg), &ws, Some(&ws)));
+        fs::write(ws_sqlx.join("query-a.json"), r#"{"nullable":[true]}"#).unwrap();
+        let h_both_2 = expect_hash(hash_sqlx_offline_cache(&[], Some(&pkg), &ws, Some(&ws)));
+        assert_ne!(h_both_1, h_both_2, "editing ws/.sqlx must invalidate even when app/.sqlx exists");
+
+        // Missing `SQLX_OFFLINE_DIR` records its absence AND still hashes fallback `.sqlx/` dirs.
+        let h_miss_1 = expect_hash(hash_sqlx_offline_cache(
+            &[("env-dir-proc", "does-not-exist")],
+            Some(&pkg),
+            &ws,
+            Some(&ws),
+        ));
+        fs::write(ws_sqlx.join("query-a.json"), r#"{"nullable":[false]}"#).unwrap();
+        let h_miss_2 = expect_hash(hash_sqlx_offline_cache(
+            &[("env-dir-proc", "does-not-exist")],
+            Some(&pkg),
+            &ws,
+            Some(&ws),
+        ));
+        assert_ne!(h_miss_1, h_miss_2, "editing fallback ws/.sqlx must invalidate when SQLX_OFFLINE_DIR is missing");
+
+        // EVERY non-empty `SQLX_OFFLINE_DIR` from process env AND every read `.env`
+        // file in `[pkg ..= ws]` is collected and hashed (covering both SQLx 0.8
+        // and SQLx 0.9 `.env` precedence).
+        let dir_a = ws.join("a-sqlx");
+        let dir_b = ws.join("b-sqlx");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("query-a.json"), r#"{"dir":"a","v":1}"#).unwrap();
+        fs::write(dir_b.join("query-b.json"), r#"{"dir":"b","v":1}"#).unwrap();
+        fs::write(pkg.join(".env"), "SQLX_OFFLINE_DIR=a-sqlx\n").unwrap();
+        fs::write(ws.join(".env"), "SQLX_OFFLINE_DIR=b-sqlx\n").unwrap();
+
+        let collected = collect_sqlx_offline_dirs(
+            |k| (k == "SQLX_OFFLINE_DIR").then(|| "proc-sqlx".to_string()),
+            Some(&pkg),
+            &ws,
+            Some(&ws),
+        )
+        .unwrap();
+        assert_eq!(
+            collected,
+            vec![
+                ("env-dir-proc".to_string(), "proc-sqlx".to_string()),
+                ("env-dir-dotenv-0".to_string(), "a-sqlx".to_string()),
+                ("env-dir-dotenv-1".to_string(), "b-sqlx".to_string()),
+            ]
+        );
+
+        // Editing `b-sqlx` invalidates even when `pkg/.env` sets `a-sqlx`.
+        let h_multi_1 = expect_hash(sqlx_offline_fingerprint_with(|_| None, Some(&pkg), &ws, Some(&ws)));
+        fs::write(dir_b.join("query-b.json"), r#"{"dir":"b","v":2}"#).unwrap();
+        let h_multi_2 = expect_hash(sqlx_offline_fingerprint_with(|_| None, Some(&pkg), &ws, Some(&ws)));
+        assert_ne!(h_multi_1, h_multi_2, "editing ws/.env SQLX_OFFLINE_DIR must invalidate when pkg/.env also sets it");
+
+        // Editing `b-sqlx` invalidates even when process env sets `SQLX_OFFLINE_DIR=a-sqlx`.
+        let proc_a = |k: &str| (k == "SQLX_OFFLINE_DIR").then(|| "a-sqlx".to_string());
+        let h_proc_1 = expect_hash(sqlx_offline_fingerprint_with(proc_a, Some(&pkg), &ws, Some(&ws)));
+        fs::write(dir_b.join("query-b.json"), r#"{"dir":"b","v":3}"#).unwrap();
+        let h_proc_2 = expect_hash(sqlx_offline_fingerprint_with(proc_a, Some(&pkg), &ws, Some(&ws)));
+        assert_ne!(h_proc_1, h_proc_2, "editing .env SQLX_OFFLINE_DIR must invalidate even when process env sets SQLX_OFFLINE_DIR");
+
+        // Multi-source `.env` `SQLX_OFFLINE_DIR` labels remain worktree-independent.
+        fs::remove_dir_all(&pkg_sqlx).unwrap();
+        fs::write(ws_sqlx.join("query-a.json"), r#"{"nullable":[true]}"#).unwrap();
+        fs::create_dir_all(ws2.join("a-sqlx")).unwrap();
+        fs::create_dir_all(ws2.join("b-sqlx")).unwrap();
+        fs::write(ws2.join("a-sqlx/query-a.json"), r#"{"dir":"a","v":1}"#).unwrap();
+        fs::write(ws2.join("b-sqlx/query-b.json"), r#"{"dir":"b","v":3}"#).unwrap();
+        fs::write(pkg2.join(".env"), "SQLX_OFFLINE_DIR=a-sqlx\n").unwrap();
+        fs::write(ws2.join(".env"), "SQLX_OFFLINE_DIR=b-sqlx\n").unwrap();
+        let h_wt1 = expect_hash(sqlx_offline_fingerprint_with(|_| None, Some(&pkg), &ws, Some(&ws)));
+        let h_wt2 = expect_hash(sqlx_offline_fingerprint_with(|_| None, Some(&pkg2), &ws2, Some(&ws2)));
+        assert_eq!(h_wt1, h_wt2, "multi-source SQLX_OFFLINE_DIR labels must be worktree-independent");
+
+        fs::remove_file(pkg.join(".env")).unwrap();
+        fs::remove_file(ws.join(".env")).unwrap();
+
+        // Symlink inside `.sqlx/` is conservatively marked Uncacheable.
+        #[cfg(unix)]
+        {
+            let target = dir.join("outside.json");
+            fs::write(&target, b"{}").unwrap();
+            std::os::unix::fs::symlink(&target, ws_sqlx.join("query-link.json")).unwrap();
+            assert_eq!(
+                hash_sqlx_offline_cache(&[], Some(&pkg), &ws, Some(&ws)),
+                SqlxOfflineFingerprint::Uncacheable
+            );
+        }
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -980,7 +980,9 @@ fn main() -> ExitCode {
             _ => unreachable!(),
         });
     }
-    if let Some(verbose) = version_request(&argv) {
+    if !front::from_plugin()
+        && let Some(verbose) = version_request(&argv)
+    {
         return version(&argv, verbose);
     }
     match argv.first().map(String::as_str) {

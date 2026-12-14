@@ -1457,7 +1457,23 @@ missing; `gc`.
 
 * Like cargo's own fingerprints, the key cannot see what a proc-macro or a
   build script reads without declaring it (files, the network, the clock).
-  Unlike cargo, the store outlives `cargo clean`.
+  Unlike cargo, the store outlives `cargo clean`. For `sqlx-macros`, Forge
+  propagates a verified sidecar bit through re-exporting crates (`sqlx`) and
+  bypasses both store reads and writes for crates that load `sqlx_macros`
+  directly or transitively when `sqlx` is in online mode (`SQLX_OFFLINE=false|0`,
+  or `SQLX_OFFLINE` unset with a non-empty `DATABASE_URL` or custom
+  `sqlx.toml` `[common] database-url-var` in the environment or `.env` files
+  under either SQLx 0.8 single-closest or SQLx 0.9 farthest-wins semantics,
+  failing safe on non-regular `.env` files such as FIFOs without blocking), so
+  `forge sqlx prepare` always re-checks against the live database and writes
+  `target/sqlx/*.json` while all other crates keep hitting the store. In offline
+  mode, Forge hashes the sorted relative paths and contents of every candidate
+  offline query cache location (every non-empty `SQLX_OFFLINE_DIR` from process
+  env and every read `.env` file, plus `.sqlx/` and `sqlx-data.json` across
+  package and workspace dirs) into K1 for `sqlx_macros` dependents (using
+  bounded regular-file reads) so edits to offline query JSON files invalidate K1
+  even on stable `rustc` where `sqlx-macros-core` does not emit dep-info for
+  them.
 * The system linker, the SDK and system libraries are identified by path
   and by the SDK variables, not by content.
 * Build scripts are compiled once and shared, but run again in each
