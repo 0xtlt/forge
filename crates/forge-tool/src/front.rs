@@ -212,7 +212,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
     let mut out = CargoArgs { profile: "dev".into(), ..CargoArgs::default() };
     let mut args = args;
     let mut install_path = None;
-    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')) {
+    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
         out.toolchain = Some(t.to_string());
         args = &args[1..];
     }
@@ -2771,7 +2771,7 @@ fn forge_backend(args: &CargoArgs, tc: &Toolchain) -> Result<(PathBuf, Vec<Strin
     if let Some(t) = targets.iter().find(|t| !crate::wrapper::supported_target(t)) {
         return Err(Llvm::Expected(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", "))));
     }
-    let plugin = find_plugin_for(tc).ok_or_else(|| Llvm::Broken("the Forge plugin is missing".into()))?;
+    let plugin = find_plugin_for(tc).ok_or_else(|| Llvm::Broken(missing_plugin_reason()))?;
     // rustc runs the plugin's code: one that another user could have
     // replaced is not loaded unless the user says so. rustc gets the path
     // that was checked, with no link left in it that could be swapped.
@@ -2836,6 +2836,21 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String], wasm_u
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args.splice(end..end, extra);
     Ok(args)
+}
+
+fn missing_plugin_reason_with(forge_backend_set: bool, forge_home_set: bool) -> String {
+    if !forge_backend_set && forge_home_set {
+        "the Forge plugin is missing under FORGE_HOME (use FORGE_STORE to move only the build store)".into()
+    } else {
+        "the Forge plugin is missing".into()
+    }
+}
+
+fn missing_plugin_reason() -> String {
+    missing_plugin_reason_with(
+        std::env::var_os("FORGE_BACKEND").is_some(),
+        std::env::var_os("FORGE_HOME").is_some_and(|v| !v.is_empty()),
+    )
 }
 
 /// The line that says a whole build is LLVM's because the installation is
@@ -3405,7 +3420,7 @@ struct RawHead {
 fn scan_raw_head(args: &[String]) -> Option<RawHead> {
     let mut head = RawHead::default();
     let mut i = 0;
-    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')) {
+    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
         head.toolchain = Some(t.to_string());
         i = 1;
     }
@@ -7255,7 +7270,12 @@ fn install_release_toolchain(tc: &str) {
 /// installs the plugin(s) (and this binary) under `~/.forge`, and records the
 /// toolchain each plugin was built for. With no plugin to install, it
 /// downloads the backend of the release this forge is.
+#[cfg(test)]
 pub fn setup_cmd(args: &[String]) -> i32 {
+    setup_cmd_with_toolchain(None, args)
+}
+
+pub fn setup_cmd_with_toolchain(explicit_toolchain: Option<&str>, args: &[String]) -> i32 {
     let (explicit, download) = match parse_setup_args(args) {
         Ok(parsed) => parsed,
         Err(e) if e.is_empty() => {
@@ -7358,7 +7378,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         // toolchain of another rustc, whatever is selected here. When a
         // rustc_driver hash is present, prefer a pinned rustup toolchain over
         // a floating `stable`/`nightly` alias with the same driver.
-        let mut tc = find_toolchain_for(None, std::slice::from_ref(&plugin), None, None);
+        let mut tc = find_toolchain_for(explicit_toolchain, std::slice::from_ref(&plugin), None, None);
         if let Some(driver) = plugin_driver(&plugin) {
             let matches_driver = tc.as_ref().is_ok_and(|tc| tc.has_driver(&driver));
             let floating = tc.as_ref().ok().and_then(Toolchain::name).is_some_and(|n| matches!(n.as_str(), "stable" | "nightly" | "beta"));
@@ -7990,6 +8010,26 @@ mod tests {
         assert_eq!(frontend_threads(1, false, false), None);
         let warning = broken_warning("the Forge plugin is missing");
         assert!(warning.contains("forge doctor") && warning.contains("forge setup") && !warning.contains('\n'));
+        let home_reason = missing_plugin_reason_with(false, true);
+        assert!(home_reason.contains("the Forge plugin is missing") && home_reason.contains("FORGE_HOME") && home_reason.contains("FORGE_STORE"));
+        assert_eq!(missing_plugin_reason_with(false, false), "the Forge plugin is missing");
+        assert_eq!(missing_plugin_reason_with(true, true), "the Forge plugin is missing");
+    }
+
+    #[test]
+    fn parse_cargo_args_handles_plus_toolchain_edge_cases() {
+        let p = parse("+nightly-2026-11-13 build");
+        assert_eq!(p.toolchain.as_deref(), Some("nightly-2026-11-13"));
+        assert_eq!(p.subcommand.as_deref(), Some("build"));
+
+        let bare = parse("+ build");
+        assert_eq!(bare.toolchain, None);
+        assert_eq!(bare.subcommand.as_deref(), Some("+"));
+
+        let after_sep = parse("-- +nightly build");
+        assert_eq!(after_sep.toolchain, None);
+        assert_eq!(after_sep.subcommand, None);
+        assert_eq!(after_sep.cargo, vec!["--", "+nightly", "build"]);
     }
 
     #[test]

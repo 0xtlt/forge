@@ -1565,9 +1565,21 @@ fn watch(opts: &Options, forge: &Path, cwd: &Path, default_root: &Path) -> Resul
     }
 }
 
-/// `forge watch <args>`. Returns the exit code.
-pub fn cmd(args: &[String]) -> i32 {
-    let opts = match parse(args) {
+fn apply_toolchain(opts: &mut Options, toolchain: Option<&str>) {
+    let Some(tc) = toolchain else { return };
+    let arg = format!("+{tc}");
+    for step in &mut opts.steps {
+        if let Step::Forge(words) = step
+            && !words.first().is_some_and(|w| w.len() > 1 && w.starts_with('+'))
+        {
+            words.insert(0, arg.clone());
+        }
+    }
+}
+
+/// `forge [+TOOLCHAIN] watch <args>`. Returns the exit code.
+pub fn cmd_with_toolchain(toolchain: Option<&str>, args: &[String]) -> i32 {
+    let mut opts = match parse(args) {
         Ok(opts) => opts,
         Err(e) => {
             eprintln!("forge watch: {e}");
@@ -1578,6 +1590,7 @@ pub fn cmd(args: &[String]) -> i32 {
         println!("{HELP}");
         return 0;
     }
+    apply_toolchain(&mut opts, toolchain);
     let (forge, cwd) = match (std::env::current_exe(), std::env::current_dir().and_then(|d| d.canonicalize())) {
         (Ok(forge), Ok(cwd)) => (forge, cwd),
         (Err(e), _) | (_, Err(e)) => {
@@ -1648,6 +1661,23 @@ mod tests {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
         assert!(options(&["--help"]).help);
+    }
+
+    #[test]
+    fn leading_toolchain_propagates_to_watch_forge_steps() {
+        let mut o = options(&["-x", "test", "-x", "+stable clippy", "-s", "echo ok"]);
+        apply_toolchain(&mut o, Some("nightly-2026-11-13"));
+        assert_eq!(
+            o.steps,
+            [
+                forge(&["+nightly-2026-11-13", "test"]),
+                forge(&["+stable", "clippy"]),
+                Step::Shell("echo ok".into()),
+            ]
+        );
+        let mut default_opts = options(&[]);
+        apply_toolchain(&mut default_opts, Some("nightly-2026-11-13"));
+        assert_eq!(default_opts.steps, [forge(&["+nightly-2026-11-13", "check"])]);
     }
 
     #[test]

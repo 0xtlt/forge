@@ -236,3 +236,88 @@ fn self_update_help_goes_to_stdout() {
     assert_eq!(text(&out.stdout), "");
     assert!(stderr.contains("unknown argument: --bogus") && stderr.contains("usage: forge self-update"), "{stderr}");
 }
+
+/// A leading `+TOOLCHAIN` selector reaches Forge built-in commands (`doctor`,
+/// `--help`, `help <cmd>`, `store`, `--forge-version`) instead of forwarding
+/// them to `cargo`; bare `+` and arguments after `--` are not selectors.
+#[test]
+fn leading_toolchain_reaches_builtins_and_handles_edge_cases() {
+    let home = Home::new("plus-toolchain");
+    let no_cargo = home.join("forge-test-no-such-cargo");
+    let call_no_cargo = |args: &[&str]| {
+        forge(&home)
+            .args(args)
+            .current_dir(&home)
+            .env("FORGE_CARGO", &no_cargo)
+            .env_remove("FORGE_RUSTC")
+            .env_remove("FORGE_STORE")
+            .output()
+            .unwrap()
+    };
+
+    // `forge +<tc> --help` / `-h` / `help` print Forge's own usage.
+    for args in [
+        &["+nightly-2026-11-13", "--help"][..],
+        &["+nightly-2026-11-13", "-h"],
+        &["+nightly-2026-11-13", "help"],
+    ] {
+        let out = call_no_cargo(args);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+        assert!(stdout.contains("usage:") && stdout.contains("forge doctor"), "{args:?}: {stdout}");
+        assert_eq!(stderr, "", "{args:?}");
+    }
+
+    // `forge +<tc> help doctor` and `forge +<tc> doctor --help` print doctor's usage.
+    for args in [
+        &["+nightly-2026-11-13", "help", "doctor"][..],
+        &["+nightly-2026-11-13", "doctor", "--help"],
+        &["+nightly-2026-11-13", "doctor", "-h"],
+    ] {
+        let out = call_no_cargo(args);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+        assert_eq!(stdout, "usage: forge doctor\n", "{args:?}");
+        assert_eq!(stderr, "", "{args:?}");
+    }
+
+    // Unknown flag to `forge +<tc> doctor` is doctor's usage error (exit 2), not cargo's.
+    let bad_flag = call_no_cargo(&["+nightly-2026-11-13", "doctor", "--json"]);
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert_eq!(text(&bad_flag.stdout), "");
+    assert_eq!(text(&bad_flag.stderr), "usage: forge doctor\n");
+
+    // `forge +<tc> doctor` runs Forge's doctor with the requested toolchain, never cargo.
+    let rustup_home = home.join("rustup");
+    fs::create_dir_all(&rustup_home).unwrap();
+    let missing_tc = forge(&home)
+        .args(["+forge-test-missing-tc", "doctor"])
+        .current_dir(&home)
+        .env("RUSTUP_HOME", &rustup_home)
+        .env_remove("FORGE_CARGO")
+        .env_remove("FORGE_RUSTC")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (text(&missing_tc.stdout), text(&missing_tc.stderr));
+    assert_eq!(missing_tc.status.code(), Some(1), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("FAIL  toolchain  toolchain `forge-test-missing-tc` not found"), "{stdout}");
+    assert!(!stderr.contains("no such command: doctor"), "{stderr}");
+
+    // Other Forge built-ins accept a leading `+TOOLCHAIN` without forwarding to cargo.
+    let store_path = call_no_cargo(&["+nightly-2026-11-13", "store", "path"]);
+    assert_eq!(store_path.status.code(), Some(0), "{}", text(&store_path.stderr));
+    assert!(text(&store_path.stdout).trim().ends_with("store"), "{}", text(&store_path.stdout));
+
+    let fv = call_no_cargo(&["+nightly-2026-11-13", "--forge-version"]);
+    assert_eq!(fv.status.code(), Some(0), "{}", text(&fv.stderr));
+    assert!(text(&fv.stdout).starts_with("forge "), "{}", text(&fv.stdout));
+
+    // Bare `+` (empty toolchain) is not treated as a valid selector for built-ins.
+    for args in [&["+"][..], &["+", "doctor"], &["--", "+nightly", "build"]] {
+        let out = call_no_cargo(args);
+        let stdout = text(&out.stdout);
+        assert_ne!(out.status.code(), Some(0), "{args:?}: stdout={stdout}");
+        assert!(!stdout.contains("Forge works") && !stdout.contains("Forge is broken"), "{args:?}: {stdout}");
+    }
+}

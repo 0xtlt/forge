@@ -54,7 +54,12 @@ forge docker cook [--recipe-path PATH] [--release] [--profile P] [--target TRIPL
 \x20                 [-p PKG] [--features F] [--all-features] [--no-default-features] [--locked]\n  \
 \x20                 [--offline] [--frozen] [--target-dir DIR] [--llvm] [--no-build]";
 
+#[cfg(test)]
 pub fn cmd(args: &[String]) -> i32 {
+    cmd_with_toolchain(None, args)
+}
+
+pub fn cmd_with_toolchain(toolchain: Option<&str>, args: &[String]) -> i32 {
     // `forge docker cook --help`; what follows `--` is docker's or cargo's.
     if let [sub, rest @ ..] = args
         && matches!(sub.as_str(), "init" | "build" | "prepare" | "cook")
@@ -65,7 +70,7 @@ pub fn cmd(args: &[String]) -> i32 {
     }
     let result = match args.first().map(String::as_str) {
         Some("prepare") => prepare_cmd(&args[1..]),
-        Some("cook") => cook_cmd(&args[1..]),
+        Some("cook") => cook_cmd(toolchain, &args[1..]),
         Some("init") => init_cmd(&args[1..]),
         Some("build") => return build_cmd(&args[1..]),
         Some("-h" | "--help" | "help") => {
@@ -1255,7 +1260,7 @@ fn check_cooked(recipe: &Recipe, lock: &str, cooked: bool, shown: &Path) -> Resu
     ))
 }
 
-fn cook_cmd(args: &[String]) -> Result<(), String> {
+fn cook_cmd(toolchain: Option<&str>, args: &[String]) -> Result<(), String> {
     let c = parse_cook(args)?;
     let text = fs::read_to_string(&c.recipe_path).map_err(|e| format!("{}: {e}", c.recipe_path))?;
     let recipe = Recipe::from_json(&text)?;
@@ -1271,7 +1276,11 @@ fn cook_cmd(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let status = Command::new(exe).arg("build").args(&c.build).status();
+    let mut cmd = Command::new(exe);
+    if let Some(tc) = toolchain {
+        cmd.arg(format!("+{tc}"));
+    }
+    let status = cmd.arg("build").args(&c.build).status();
     skeleton.remove_stubs();
     let profile = c.profile_dir();
     // `<dir>/<profile>` and `<dir>/<triple>/<profile>` (a `build.target` in
