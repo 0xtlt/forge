@@ -399,7 +399,7 @@ fn emit_const(f: &mut Function, seq: &mut Vec<Inst>, c: ConstVal, ptr_ty: Type) 
     }
 }
 
-fn define_lut_data(decls: &mut ModuleDecls, align: u32, bytes: Vec<u8>, relocs: Vec<DataReloc>) -> DataId {
+pub(crate) fn define_lut_data(decls: &mut ModuleDecls, align: u32, bytes: Vec<u8>, relocs: Vec<DataReloc>) -> DataId {
     // Use `__forge_alloc.` prefix so `dedup_anon_data` and object folding
     // deduplicate identical lookup tables and omit local symbols.
     let mut name = format!("__forge_alloc.lut.{}", decls.datas.len());

@@ -11,7 +11,8 @@
 //! * `FORGE_DUMP_FILTER=s`  only dump functions whose symbol contains `s`
 //! * `FORGE_VERIFY=1`       run the IR verifier (always on in debug builds of this crate)
 //! * `FORGE_OPT=0..3`       override the optimization level
-//! * `FORGE_TIME=1`         print per-CGU timings
+//! * `FORGE_TIME=1`         print per-CGU timings, one `[forge] ` line each: to stderr, or
+//!   under `forge` to the file it copies to its own stderr (`forge_ir::time`)
 //! * `FORGE_TIMINGS_LOG=f`  append this crate's backend phases to `f` (`forge timings`)
 //! * `FORGE_NO_ALLOC_REDIRECT=1`   an executable calls the `__rust_alloc` shim, not `__rdl_alloc`
 //! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple and Linux GNU/musl targets)
@@ -491,6 +492,31 @@ fn is_wasm_component(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && bytes[..4] == *b"\0asm" && bytes[4..8] == [0x0d, 0x00, 0x01, 0x00]
 }
 
+/// A bad cache entry is a miss. Never publish or use a result without
+/// checking it against the current link, including on a cache hit.
+#[cfg(feature = "backend")]
+fn shrink_linked_wasm(bytes: &[u8], record: Option<&lto::library::Record>) -> Result<Option<Vec<u8>>, String> {
+    use forge_wasm::shrink::{check_shrunk, shrink_wasm};
+    if let Some(out) = record.and_then(|r| r.read())
+        && out.len() < bytes.len()
+        && check_shrunk(bytes, &out).is_ok()
+    {
+        if forge_ir::time::enabled() {
+            forge_ir::time::print(format_args!("reused shrunk wasm"));
+        }
+        return Ok(Some(out));
+    }
+    let out = shrink_wasm(bytes)?;
+    if out.len() >= bytes.len() {
+        return Ok(None);
+    }
+    check_shrunk(bytes, &out).map_err(|e| format!("the result fails its check: {e}"))?;
+    if let Some(r) = record {
+        r.write(&[], &out);
+    }
+    Ok(Some(out))
+}
+
 /// Re-encode the padded LEB128s `wasm-ld` leaves in each linked module
 /// (`forge_wasm::shrink`). A module that fails to parse, or whose shrunk
 /// copy fails the structural check against it
@@ -504,17 +530,14 @@ fn shrink_wasm_outputs(sess: &Session, paths: &[std::path::PathBuf]) {
         if is_wasm_component(&bytes) {
             continue;
         }
-        match forge_wasm::shrink::shrink_wasm(&bytes) {
-            Ok(out) if out.len() < bytes.len() => {
-                if let Err(e) = forge_wasm::shrink::check_shrunk(&bytes, &out) {
-                    sess.dcx().warn(format!("rustc_codegen_forge: not shrinking {}: the result fails its check: {e}", p.display()));
-                    continue;
-                }
+        let record = lto::library::Record::for_linked_wasm(p, &bytes);
+        match shrink_linked_wasm(&bytes, record.as_ref()) {
+            Ok(Some(out)) => {
                 if let Err(e) = std::fs::write(p, out) {
                     sess.dcx().fatal(format!("rustc_codegen_forge: writing {}: {e}", p.display()));
                 }
             }
-            Ok(_) => {}
+            Ok(None) => {}
             Err(e) => sess.dcx().warn(format!("rustc_codegen_forge: not shrinking {}: {e}", p.display())),
         }
     }
@@ -848,8 +871,8 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
         aliases.retain(|n| !confirmed.contains(n));
     }
 
-    if env_flag("FORGE_TIME") {
-        eprintln!("forge: {} folded aliases found in {:?}", aliases.len(), start.elapsed());
+    if forge_ir::time::enabled() {
+        forge_ir::time::print(format_args!("{} folded aliases found in {:?}", aliases.len(), start.elapsed()));
     }
     aliases
 }
@@ -1327,14 +1350,15 @@ pub(crate) fn pgo_mode() -> Result<crate::backend::PgoMode, String> {
             (None, Some(path)) => {
                 let t0 = std::time::Instant::now();
                 let profile = crate::backend::ir::pgo::PgoProfile::load(std::path::Path::new(&path))?;
-                if env_flag("FORGE_TIME") {
-                    eprintln!(
-                        "[forge] pgo: loaded {} fns from {} file(s) ({} ignored) at `{path}` in {:?}",
+                if forge_ir::time::enabled() {
+                    forge_ir::time::print(format_args!(
+                        "pgo: loaded {} fns from {} file(s) ({} ignored) at `{}` in {:?}",
                         profile.len(),
                         profile.files_loaded(),
                         profile.files_ignored(),
+                        path.escape_debug(),
                         t0.elapsed()
-                    );
+                    ));
                 }
                 Ok(crate::backend::PgoMode::Use(std::sync::Arc::new(profile)))
             }
@@ -1415,7 +1439,16 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
     }
     let mut one = CodegenUnit::new(parts.codegen_units[0].name());
     for cgu in parts.codegen_units {
-        one.items_mut().extend(cgu.items().iter().map(|(k, v)| (*k, *v)));
+        one.items_mut().reserve(cgu.items().len());
+        for (&item, &data) in cgu.items() {
+            // Merging before lowering would lose which imports belong to
+            // each assembly namespace. Keep the native rlib members in
+            // this case, as for other libraries without a whole-crate IR.
+            if matches!(item, rustc_middle::mono::MonoItem::GlobalAsm(_)) && !sess.target.is_like_wasm {
+                return parts;
+            }
+            one.items_mut().insert(item, data);
+        }
     }
     one.compute_size_estimate();
     one.make_primary();

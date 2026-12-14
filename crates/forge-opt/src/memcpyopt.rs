@@ -32,6 +32,9 @@
 //!   all be on the straight-line path leading to the copy (as for building
 //!   in place), and the paths that leave it early must not use `D`'s range
 //!   before they come back to the first access or leave the function.
+//!   A source written in a loop whose destination is untouched until the
+//!   copy and never kept (see `merge_renamed_slots`) merges the same way,
+//!   which collapses a lookup table filled in a loop and then copied out.
 //!   (A copy out of a slot that nothing writes moves uninitialized bytes:
 //!   it is removed.)
 //! * **Narrow copies.** A copy out of a non-escaping slot moves only the
@@ -55,26 +58,37 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Each transformation starts from a copy with a known, nonzero length.
     let mut has_copy = false;
     let mut has_slot_to_slot = false;
+    let mut has_sret_call = false;
     let has_slots = !f.slots.is_empty();
     for &b in &f.layout {
         for &i in f.block_insts(b) {
-            if let InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } = *f.inst(i)
-                && const_len(f, n).is_some()
-            {
-                has_copy = true;
-                if !has_slots {
-                    break;
+            match *f.inst(i) {
+                InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } => {
+                    if const_len(f, n).is_some() {
+                        has_copy = true;
+                        if !has_slots {
+                            break;
+                        }
+                        if !has_slot_to_slot
+                            && let (Base::Slot(ss), _) = decompose(f, s, 0)
+                            && let (Base::Slot(sd), _) = decompose(f, d, 0)
+                            && ss != sd
+                        {
+                            has_slot_to_slot = true;
+                        }
+                    }
                 }
-                if !has_slot_to_slot
-                    && let (Base::Slot(ss), _) = decompose(f, s, 0)
-                    && let (Base::Slot(sd), _) = decompose(f, d, 0)
-                    && ss != sd
+                InstData::Call { callee, .. }
+                    if has_slots
+                        && !has_sret_call
+                        && cx.decls.func(callee).sig.params.iter().any(|p| p.purpose == ArgPurpose::StructReturn) =>
                 {
-                    has_slot_to_slot = true;
+                    has_sret_call = true;
                 }
+                _ => {}
             }
         }
-        if has_copy && (!has_slots || has_slot_to_slot) {
+        if has_copy && (!has_slots || (has_slot_to_slot && has_sret_call)) {
             break;
         }
     }
@@ -94,9 +108,24 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         };
         return forward(f, cx, alias, &ana);
     }
-    // Building in place first: forwarding would turn reads of the final
-    // destination into reads of the temporary and keep it alive.
-    let mut changed = has_slot_to_slot && merge_slots(f);
+    // Call-slot (`sret`) elision and slot merging first: forwarding would turn
+    // reads of the final destination into reads of the temporary and keep it alive.
+    let mut changed = has_slot_to_slot && has_sret_call && elide_call_slots(f, cx);
+    if changed {
+        crate::alias::forget_shared();
+    }
+    changed |= has_slot_to_slot && merge_slots(f);
+    if has_slot_to_slot && merge_renamed_slots(f, cx) {
+        changed = true;
+        crate::alias::forget_shared();
+    }
+    if has_slot_to_slot && push_join_copies(f) {
+        changed = true;
+        crate::alias::forget_shared();
+        if has_sret_call && elide_call_slots(f, cx) {
+            crate::alias::forget_shared();
+        }
+    }
     let ana = crate::util::analyses_rpo(f);
     let shared = AliasInfo::try_shared(f, !changed);
     let mut owned = None;
@@ -126,6 +155,161 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return true;
     }
     narrow_copies(f, &alias_ref.escaped, &alias_ref.slot_of) || changed
+}
+
+/// Push a stack-to-stack `memcpy(D, S, len)` at the head of a join block `J`
+/// into all predecessors of `J` (when every predecessor jumps unconditionally
+/// to `J`) if at least one predecessor ends with the reverse copy
+/// `memcpy(S, D, len)` (eliminating both copies via `forward` + `dse`), or
+/// nearly all predecessors end with a forwardable copy into `S`.
+fn block_head_slot_copy(f: &Function, j: Block) -> Option<(usize, Inst)> {
+    for (idx, &i) in f.block_insts(j).iter().enumerate() {
+        match *f.inst(i) {
+            InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::Vconst { .. }
+            | InstData::StackAddr { .. }
+            | InstData::SymbolAddr { .. }
+            | InstData::TlsAddr { .. }
+            | InstData::Unary { .. }
+            | InstData::Icmp { .. }
+            | InstData::Fcmp { .. }
+            | InstData::Select { .. } => {}
+            InstData::Binary { op, .. } if !matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) => {}
+            InstData::MemOp { kind: MemOpKind::Copy, args: [dv, sv, nv] } => {
+                let len = const_len(f, nv)?;
+                if len < 16 {
+                    return None;
+                }
+                let (Base::Slot(sd), _) = decompose(f, dv, 0) else { return None };
+                let (Base::Slot(ss), _) = decompose(f, sv, 0) else { return None };
+                return (sd != ss).then_some((idx, i));
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+fn push_join_copies(f: &mut Function) -> bool {
+    // Needs at least two predecessors jumping into a join block.
+    if f.layout.len() < 3 {
+        return false;
+    }
+    // Quick check without building CFG: is there any non-entry block whose
+    // leading memory op is a >= 16-byte slot-to-slot copy?
+    if !f.layout.iter().skip(1).any(|&j| block_head_slot_copy(f, j).is_some()) {
+        return false;
+    }
+    let mut changed = false;
+    for _ in 0..4 {
+        let cfg = forge_ir::analysis::Cfg::compute(f);
+        let mut step = false;
+        let layout: Vec<Block> = f.layout.clone();
+        for j in layout {
+            let preds = cfg.preds(j);
+            if preds.len() < 2 || preds.len() > 8 {
+                continue;
+            }
+            if preds.iter().any(|&p| {
+                p == j
+                    || !matches!(
+                        f.terminator(p).map(|t| f.inst(t)),
+                        Some(InstData::Jump { dest }) if dest.block == j
+                    )
+            }) {
+                continue;
+            }
+            let Some((cidx, ci)) = block_head_slot_copy(f, j) else { continue };
+            let InstData::MemOp { kind: MemOpKind::Copy, args: [dv, sv, nv] } = *f.inst(ci) else { continue };
+            let Some(len) = const_len(f, nv) else { continue };
+            let (Base::Slot(sd), doff) = decompose(f, dv, 0) else { continue };
+            let (Base::Slot(ss), soff) = decompose(f, sv, 0) else { continue };
+            let (Ok(doff32), Ok(soff32)) = (i32::try_from(doff), i32::try_from(soff)) else { continue };
+            let dl = Loc { base: Base::Slot(sd), off: doff, size: len };
+            let sl = Loc { base: Base::Slot(ss), off: soff, size: len };
+
+            // Check that no predecessor ends `sd` or `ss` before jumping to `j`,
+            // and count how many predecessors have a reverse copy or forwardable copy.
+            let mut has_reverse = false;
+            let mut fwd_count = 0usize;
+            let mut ok = true;
+            for &p in preds {
+                let pinsts = f.block_insts(p);
+                let mut found_pred_copy = false;
+                for &pi in pinsts.iter().rev().skip(1) {
+                    match *f.inst(pi) {
+                        InstData::Lifetime { kind: LifetimeKind::End, slot } if slot == sd || slot == ss => {
+                            ok = false;
+                            break;
+                        }
+                        InstData::Lifetime { .. }
+                        | InstData::Iconst { .. }
+                        | InstData::Fconst { .. }
+                        | InstData::Vconst { .. }
+                        | InstData::StackAddr { .. }
+                        | InstData::SymbolAddr { .. }
+                        | InstData::TlsAddr { .. }
+                        | InstData::Unary { .. }
+                        | InstData::Binary { .. }
+                        | InstData::Icmp { .. }
+                        | InstData::Fcmp { .. }
+                        | InstData::Select { .. } => continue,
+                        InstData::MemOp { kind: MemOpKind::Copy, args: [pd, ps, pn] } => {
+                            if let Some(plen) = const_len(f, pn)
+                                && plen >= len
+                            {
+                                let pdl = loc(f, pd, 0, plen);
+                                let psl = loc(f, ps, 0, plen);
+                                if pdl.covers(&sl) {
+                                    let k = sl.off - pdl.off;
+                                    let mapped = Loc { base: psl.base, off: psl.off + k, size: len };
+                                    if mapped == dl {
+                                        has_reverse = true;
+                                        fwd_count += 1;
+                                        found_pred_copy = true;
+                                    } else if psl.base != Base::Unknown && psl.base != Base::Slot(ss) {
+                                        fwd_count += 1;
+                                        found_pred_copy = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                let _ = found_pred_copy;
+            }
+            if !ok || (!has_reverse && fwd_count + 1 < preds.len()) {
+                continue;
+            }
+
+            // Push `memcpy(sd+doff, ss+soff, len)` right before `Jump` in every predecessor of `j`.
+            let pty = f.ptr_ty();
+            let pred_list: SmallVec<[Block; 8]> = preds.iter().copied().collect();
+            for p in pred_list {
+                let (di, daddr) = make1(f, InstData::StackAddr { slot: sd, offset: doff32 }, pty);
+                let (si, saddr) = make1(f, InstData::StackAddr { slot: ss, offset: soff32 }, pty);
+                let (ni, nval) = make_const(f, pty, len as u128).unwrap();
+                let copy_inst = f.make_inst(InstData::MemOp { kind: MemOpKind::Copy, args: [daddr, saddr, nval] }, &[]);
+                let pinsts = &mut f.blocks[p.index()].insts;
+                let term = pinsts.pop().unwrap();
+                pinsts.extend([di, si, ni, copy_inst, term]);
+            }
+            f.blocks[j.index()].insts.remove(cidx);
+            changed = true;
+            step = true;
+            break;
+        }
+        if !step {
+            break;
+        }
+    }
+    changed
 }
 
 #[derive(Copy, Clone)]
@@ -1010,10 +1194,12 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             }
         }
         // Nothing else reads or writes the destination range from the
-        // first access to the copy... A marker of the destination there
-        // (its `lifetime_start` after the source was built, the usual
-        // order) would come between the accesses that now write it and the
-        // copy: the destination is made unscoped instead.
+        // first access to the copy. When the only destination marker in
+        // between is `lifetime_start` on a whole-slot copy (the usual MIR
+        // order: build temp, start dst, copy), hoist `lifetime_start` before
+        // the first access so `lifetime_end` stays intact for slot coloring.
+        let whole_dst = dl.off == 0 && dl.size == u64::from(f.slots[ds.index()].size);
+        let mut dst_starts: SmallVec<[(Block, Inst); 2]> = SmallVec::new();
         let mut unscope_dst = false;
         let mut next = 0;
         for ci in first_ci..=last {
@@ -1025,7 +1211,15 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
                     next += 1;
                     continue;
                 }
-                unscope_dst |= matches!(*f.inst(i), InstData::Lifetime { slot, .. } if slot == ds);
+                if let InstData::Lifetime { kind, slot } = *f.inst(i)
+                    && slot == ds
+                {
+                    if kind == LifetimeKind::Start && whole_dst {
+                        dst_starts.push((chain[ci], i));
+                    } else {
+                        unscope_dst = true;
+                    }
+                }
                 if touches_slot(f, i, ds, &dl, d_escaped) {
                     continue 'cand;
                 }
@@ -1069,6 +1263,16 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             }
         }
         // Merge: the accesses go to the destination, the copy disappears.
+        if !unscope_dst && !dst_starts.is_empty() {
+            let ls = f.make_inst(InstData::Lifetime { kind: LifetimeKind::Start, slot: ds }, &[]);
+            placed.entry(accs[0].2).or_default().push(ls);
+            for &(sb, si) in &dst_starts {
+                removed.push(si);
+                if !touched_blocks.contains(&sb) {
+                    touched_blocks.push(sb);
+                }
+            }
+        }
         for &(ai, operand, r) in &plan {
             let mut addr_at = |f: &mut Function, offset: i32| {
                 let ptr_ty = f.ptr_ty();
@@ -1130,6 +1334,592 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     true
 }
 
+/// Copies below this size are left to slot coloring: its pieces can share a
+/// color with the destination, and renaming then moves the destination's
+/// live range backwards without removing a group, which tends to cost more
+/// frame than the copy saves. Large aggregate and table copies are where the
+/// measured saving is.
+const MERGE_RENAME_MIN: u32 = 256;
+
+/// Most exact-shape candidates one scan considers, and the block visits its
+/// reachability walks may spend. Together they bound the per-scan work on a
+/// function with hundreds of large slot copies; the rest wait for a later
+/// run of the pass.
+const MAX_RENAME_CANDIDATES: usize = 256;
+const MAX_RENAME_WORK: usize = 1 << 15;
+
+/// `(block, instruction index, copy, source slot, destination slot)`.
+type RenameCandidate = (Block, u32, Inst, StackSlot, StackSlot);
+
+/// Whole-slot copies can often use one frame slot instead of two when the
+/// source is built and then moved out: `memcpy D, S, n` where nothing
+/// accesses `D` before the copy and nothing accesses `S` after it. Unlike
+/// [`merge_scan`], the source's writers need not be on a straight line: a
+/// table or aggregate filled in a loop and copied out afterwards becomes
+/// one slot and the copy disappears. Both slots must have the same size and
+/// alignment, and neither address may be kept anywhere (stored, returned or
+/// passed to a call that is not `nocapture`): a `nocapture` call that only
+/// uses the source while it runs is fine, unless either slot has lifetime
+/// markers and a call can see it: dropping the markers makes an escaped slot
+/// live from its `StackAddr` onward. The backend escapes ordinary call
+/// arguments (`nocapture` included), but ABI `sret`/byref positions are
+/// handled specially, so this guard deliberately counts every call argument
+/// instead of mirroring those ABI rules.
+/// The copy block must not be re-entered (no CFG cycle through it): a later
+/// run would restore the destination from a source that the previous run's
+/// writes to the merged slot may have changed. Bytes the source never wrote
+/// stay indeterminate in the destination, as the copy would have left them.
+fn merge_renamed_slots(f: &mut Function, cx: &PassCtx) -> bool {
+    let mut changed = false;
+    for _ in 0..MERGE_SCANS {
+        if !merge_renamed_scan(f, cx) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// The blocks that can run after `b`, from its successors (not `b` itself).
+/// `Some(false)` when `b` can be re-entered (a cycle, self-edge included).
+/// `None` when the work budget runs out; either way the caller skips the
+/// candidate. On `Some(true)`, `seen` is exactly the reachable-after set.
+fn reachable_after(cfg: &forge_ir::analysis::Cfg, b: Block, seen: &mut [bool], work_budget: &mut usize) -> Option<bool> {
+    seen.fill(false);
+    let mut work: SmallVec<[Block; 16]> = SmallVec::new();
+    for &s in cfg.succs(b) {
+        if s == b {
+            return Some(false);
+        }
+        if !seen[s.index()] {
+            seen[s.index()] = true;
+            work.push(s);
+        }
+    }
+    while let Some(x) = work.pop() {
+        if *work_budget == 0 {
+            return None;
+        }
+        *work_budget -= 1;
+        for &s in cfg.succs(x) {
+            if s == b {
+                return Some(false);
+            }
+            if !seen[s.index()] {
+                seen[s.index()] = true;
+                work.push(s);
+            }
+        }
+    }
+    Some(true)
+}
+
+fn merge_renamed_scan(f: &mut Function, cx: &PassCtx) -> bool {
+    if f.slots.len() < 2 {
+        return false;
+    }
+    let ana = crate::util::analyses_dom(f);
+    let cfg = &ana.cfg;
+    let dt = ana.dt();
+    // The exact candidates, in layout order and once: a copy of a whole slot
+    // of equal size and alignment, at least `MERGE_RENAME_MIN` bytes.
+    let mut cands: SmallVec<[RenameCandidate; 8]> = SmallVec::new();
+    'collect: for &b in &f.layout {
+        if !dt.is_reachable(b) {
+            continue;
+        }
+        for (k, &mc) in f.block_insts(b).iter().enumerate() {
+            let InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } = *f.inst(mc) else { continue };
+            let Some(len) = const_len(f, n) else { continue };
+            let (Base::Slot(ss), 0) = decompose(f, s, 0) else { continue };
+            let (Base::Slot(sd), 0) = decompose(f, d, 0) else { continue };
+            let (ssz, sal) = (f.slots[ss.index()].size, f.slots[ss.index()].align);
+            let (dsz, dal) = (f.slots[sd.index()].size, f.slots[sd.index()].align);
+            if ss == sd || ssz < MERGE_RENAME_MIN || len != u64::from(ssz) || ssz != dsz || sal != dal {
+                continue;
+            }
+            cands.push((b, k as u32, mc, ss, sd));
+            if cands.len() == MAX_RENAME_CANDIDATES {
+                break 'collect;
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let alias = AliasInfo::shared_recycled(f, ana.rpo(), cx, false);
+    let ns = f.slots.len();
+    let mapped = |v| alias.private_slot_of(f, v).map(|s| s.filter(|s| s.is_valid()));
+
+    // Index slot uses once per scan: `(block, instruction)` for accesses and
+    // a flag for instructions that observe an address. Address-producing
+    // instructions are skipped; their users are indexed. Unreachable code
+    // can neither observe nor touch a slot.
+    let mut slot_uses: Vec<Vec<(Block, u32)>> = vec![Vec::new(); ns];
+    let mut observed = BitSet::new(ns);
+    // Scoped slots and slots a call can see. The backend escapes ordinary
+    // call arguments (`nocapture` included) but handles ABI `sret`/byref
+    // positions specially; counting every call argument here is deliberately
+    // conservative rather than mirroring those ABI rules.
+    let mut scoped = BitSet::new(ns);
+    let mut call_exposed = BitSet::new(ns);
+    let mut ambiguous = false;
+    for &ub in &f.layout {
+        if !dt.is_reachable(ub) {
+            continue;
+        }
+        for (uk, &ui) in f.block_insts(ub).iter().enumerate() {
+            let d = *f.inst(ui);
+            if let InstData::Lifetime { slot, .. } = d {
+                scoped.insert(slot.index());
+            }
+            // Address arithmetic keeps the address; its users are indexed.
+            let arith = matches!(d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. });
+            if arith {
+                // Adding two slot addresses yields an address of neither.
+                if let InstData::Binary { args: [x, y], .. } = d
+                    && matches!(
+                        (mapped(x), mapped(y)),
+                        (Err(()), _) | (_, Err(())) | (Ok(Some(_)), Ok(Some(_)))
+                    )
+                {
+                    ambiguous = true;
+                }
+                continue;
+            }
+            // Other pure instructions cannot touch memory. `icmp` and
+            // `select` still need their slot operands checked below.
+            if d.is_pure() && !matches!(d, InstData::Icmp { .. } | InstData::Select { .. }) {
+                continue;
+            }
+            let identity = matches!(d, InstData::Icmp { .. });
+            let is_call = d.is_call();
+            f.for_each_arg(ui, |v| match mapped(v) {
+                Ok(Some(s)) if identity => {
+                    // `icmp eq &S, &D` is false before the merge and true
+                    // after it. (Alias facts normally capture such a slot;
+                    // this is the explicit guard.)
+                    observed.insert(s.index());
+                }
+                Ok(Some(s)) => {
+                    slot_uses[s.index()].push((ub, uk as u32));
+                    if is_call {
+                        call_exposed.insert(s.index());
+                    }
+                }
+                Err(()) => ambiguous = true,
+                _ => {}
+            });
+        }
+    }
+    // A value the alias facts could not place may point into either slot.
+    if ambiguous {
+        return false;
+    }
+
+    let mut seen = vec![false; f.blocks.len()];
+    let mut work_budget = MAX_RENAME_WORK;
+    let mut cur: Option<Block> = None;
+    let mut cyclic = false;
+    for &(b, k, mc, ss, sd) in &cands {
+        if cur != Some(b) {
+            cur = Some(b);
+            cyclic = match reachable_after(cfg, b, &mut seen, &mut work_budget) {
+                Some(acyclic) => !acyclic,
+                None => break,
+            };
+        }
+        if cyclic {
+            continue;
+        }
+        let (si, di) = (ss.index(), sd.index());
+        // A scoped call-exposed slot would lose its coloring range: keep it.
+        if (scoped.contains(si) || scoped.contains(di)) && (call_exposed.contains(si) || call_exposed.contains(di)) {
+            continue;
+        }
+        let InstData::MemOp { args: [d, s, _], .. } = *f.inst(mc) else { continue };
+        if alias.private_slot_of(f, s) != Ok(Some(ss))
+            || alias.private_slot_of(f, d) != Ok(Some(sd))
+            || alias.is_captured(ss)
+            || alias.is_captured(sd)
+            || observed.contains(si)
+            || observed.contains(di)
+        {
+            continue;
+        }
+        let at = (b, k);
+        // The copy itself is the only bridge. Same-block uses before the
+        // copy are fine; the block is acyclic, so it runs once. Uses of the
+        // source at or after the copy, or in a block reachable after it,
+        // are not.
+        let after = |u: (Block, u32)| if u.0 == b { u.1 > k } else { seen[u.0.index()] };
+        if slot_uses[si].iter().any(|&u| u != at && after(u)) {
+            continue;
+        }
+        // Nothing reads or writes the destination before the copy; same-block
+        // reads after it are fine.
+        let dominated = |u: (Block, u32)| {
+            if u.0 == b {
+                u.1 > k
+            } else {
+                dt.dominates(b, u.0)
+            }
+        };
+        if slot_uses[di].iter().any(|&u| u != at && !dominated(u)) {
+            continue;
+        }
+        // Merge: the source's addresses become the destination's and the copy
+        // goes. Rename and drop markers in every block, including blocks no
+        // longer in the layout, so no reference to the zero-sized slot is
+        // left.
+        let addrs: SmallVec<[Inst; 8]> = f
+            .blocks
+            .iter()
+            .flat_map(|block| block.insts.iter().copied())
+            .filter(|&i| matches!(*f.inst(i), InstData::StackAddr { slot, .. } if slot == ss))
+            .collect();
+        for ii in addrs {
+            if let InstData::StackAddr { slot, .. } = &mut f.insts[ii.index()] {
+                *slot = sd;
+            }
+        }
+        let insts = &f.insts;
+        for block in &mut f.blocks {
+            block.insts.retain(|&x| {
+                !matches!(insts[x.index()], InstData::Lifetime { slot, .. } if slot == ss || slot == sd)
+            });
+        }
+        f.blocks[b.index()].insts.retain(|&x| x != mc);
+        f.slots[si] = StackSlotData { size: 0, align: 1 };
+        return true;
+    }
+    false
+}
+
+/// Eliminate temporary `sret` return slots copied straight into another slot:
+/// `call @f(sret = &ss, ...); memcpy(&ds + off, &ss, sizeof(ss))` becomes
+/// `call @f(sret = &ds + off, ...)` when `ss` has no other non-lifetime uses,
+/// `ds` is not passed to or escaped before `call`, and nothing touches `ds`'s
+/// range between `call` and `memcpy` (or on any side / unwind exit).
+fn elide_call_slots(f: &mut Function, cx: &PassCtx) -> bool {
+    let mut changed = false;
+    for _ in 0..4 {
+        if !elide_call_slots_scan(f, cx, !changed) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn elide_call_slots_scan(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
+    let mut cands: Vec<(Block, u32, Inst)> = Vec::new();
+    let mut has_sret_call = false;
+    for &b in &f.layout {
+        for (k, &i) in f.block_insts(b).iter().enumerate() {
+            match *f.inst(i) {
+                InstData::Call { callee, .. } => {
+                    if !has_sret_call
+                        && cx
+                            .decls
+                            .func(callee)
+                            .sig
+                            .params
+                            .iter()
+                            .any(|p| p.purpose == ArgPurpose::StructReturn)
+                    {
+                        has_sret_call = true;
+                    }
+                }
+                InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } => {
+                    if let Some(len) = const_len(f, n)
+                        && let (Base::Slot(ss), 0) = crate::alias::decompose(f, s, 0)
+                        && len == u64::from(f.slots[ss.index()].size)
+                        && let (Base::Slot(ds), doff) = crate::alias::decompose(f, d, 0)
+                        && ss != ds
+                        && doff >= 0
+                        && i32::try_from(doff).is_ok()
+                        && (doff as u64).checked_add(len).is_some_and(|e| e <= u64::from(f.slots[ds.index()].size))
+                        && (doff as u64).is_multiple_of(u64::from(f.slots[ss.index()].align.max(1)))
+                    {
+                        cands.push((b, k as u32, i));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if cands.is_empty() || !has_sret_call {
+        return false;
+    }
+
+    let ana = crate::util::analyses_rpo(f);
+    let (escaped, slot_of) = AliasInfo::shared_slots(f, untouched);
+    let ns = f.slots.len();
+    let mut is_src = BitSet::new(ns);
+    let mut is_dst = BitSet::new(ns);
+    for &(_, _, i) in &cands {
+        let InstData::MemOp { args: [d, s, _], .. } = *f.inst(i) else { unreachable!() };
+        let (Base::Slot(ss), _) = crate::alias::decompose(f, s, 0) else { continue };
+        let (Base::Slot(ds), _) = crate::alias::decompose(f, d, 0) else { continue };
+        is_src.insert(ss.index());
+        if escaped.contains(ds.index()) {
+            is_dst.insert(ds.index());
+        }
+    }
+
+    let slot = |f: &Function, v: Value| slot_of.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
+    let mut src_uses: Vec<SmallVec<[(Block, u32, Inst); 3]>> = vec![SmallVec::new(); ns];
+    let mut src_too_many = BitSet::new(ns);
+    let mut esc_sites: Vec<Vec<(Block, u32)>> = vec![Vec::new(); ns];
+    for &b in &f.layout {
+        for (k, &i) in f.block_insts(b).iter().enumerate() {
+            let d = f.inst(i);
+            match d {
+                InstData::StackAddr { .. } | InstData::Iconst { .. } | InstData::Lifetime { .. } => continue,
+                InstData::Binary { .. } | InstData::Unary { op: UnaryOp::NonNull, .. }
+                    if slot(f, f.first_result(i)).is_valid() =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            f.for_each_arg(i, |v| {
+                let s = slot(f, v);
+                if !s.is_valid() {
+                    return;
+                }
+                if is_src.contains(s.index()) && src_uses[s.index()].last() != Some(&(b, k as u32, i)) {
+                    if src_uses[s.index()].len() < 3 {
+                        src_uses[s.index()].push((b, k as u32, i));
+                    } else {
+                        src_too_many.insert(s.index());
+                    }
+                }
+                if is_dst.contains(s.index()) {
+                    let address_only = match *d {
+                        InstData::Load { .. } => true,
+                        InstData::Store { value, .. } => slot(f, value) != s,
+                        InstData::MemOp { args, .. } => slot(f, args[2]) != s,
+                        _ => false,
+                    };
+                    if !address_only && esc_sites[s.index()].last() != Some(&(b, k as u32)) {
+                        esc_sites[s.index()].push((b, k as u32));
+                    }
+                }
+            });
+        }
+    }
+
+    let cfg = &ana.cfg;
+    let mut reach: Option<Option<(Vec<u32>, Vec<u32>)>> = None;
+    let mut dirty = BitSet::new(ns);
+    let mut removed: Vec<Inst> = Vec::new();
+    let mut placed: rustc_hash::FxHashMap<Inst, SmallVec<[Inst; 2]>> = rustc_hash::FxHashMap::default();
+    let mut rewrites: Vec<(Inst, usize, Value)> = Vec::new();
+    let mut touched_blocks: Vec<Block> = Vec::new();
+    let mut seen_blocks = BitSet::new(f.blocks.len());
+    let mut unscope: SmallVec<[StackSlot; 2]> = SmallVec::new();
+
+    'cand: for &(b, mpos, mc) in &cands {
+        let InstData::MemOp { args: [d, src, n], .. } = *f.inst(mc) else { unreachable!() };
+        let len = const_len(f, n).unwrap();
+        let sl = loc(f, src, 0, len);
+        let dl = loc(f, d, 0, len);
+        let (Base::Slot(ss), Base::Slot(ds)) = (sl.base, dl.base) else { continue };
+        if dirty.contains(ss.index()) || dirty.contains(ds.index()) || src_too_many.contains(ss.index()) {
+            continue;
+        }
+        // `ss` must have exactly two non-lifetime users: the `sret` call and `mc`.
+        let uses = &src_uses[ss.index()];
+        if uses.len() != 2 {
+            continue;
+        }
+        let (cb, cpos, call) = if uses[0].2 == mc {
+            uses[1]
+        } else if uses[1].2 == mc {
+            uses[0]
+        } else {
+            continue;
+        };
+        let InstData::Call { callee, args } = *f.inst(call) else { continue };
+        let params = &cx.decls.func(callee).sig.params;
+        let Some(sret_idx) = params.iter().position(|p| p.purpose == ArgPurpose::StructReturn) else {
+            continue;
+        };
+        let arg_list = f.list(args);
+        if sret_idx >= arg_list.len() {
+            continue;
+        }
+        if crate::alias::decompose(f, arg_list[sret_idx], 0) != (Base::Slot(ss), 0) {
+            continue;
+        }
+        // Neither `ss` (in any other arg) nor `ds` (in any arg) may be passed to `call`.
+        for (idx, &av) in arg_list.iter().enumerate() {
+            let aslot = slot(f, av);
+            if aslot == ds || (idx != sret_idx && aslot == ss) {
+                continue 'cand;
+            }
+        }
+        // Also ensure `mc` itself does not use `ss` as destination or length.
+        if slot(f, d) == ss || slot(f, n) == ss {
+            continue;
+        }
+        // Straight-line single-predecessor chain ending at `b`, containing `call` before `mc`.
+        let mut chain: SmallVec<[Block; 8]> = SmallVec::new();
+        chain.push(b);
+        let mut cur = b;
+        while let [p] = cfg.preds(cur) {
+            if *p == b || chain.contains(p) || chain.len() > 64 {
+                break;
+            }
+            chain.push(*p);
+            cur = *p;
+        }
+        chain.reverse();
+        let last = chain.len() - 1;
+        let Some(first_ci) = chain.iter().position(|&c| c == cb) else { continue };
+        if cb == b && cpos >= mpos {
+            continue;
+        }
+        let head = chain[first_ci];
+        // `ds` must not have escaped on any path that can reach `call`.
+        let mut d_escaped = escaped.contains(ds.index());
+        if d_escaped {
+            let r = reach.get_or_insert_with(|| lowest_reachable(cfg, ana.rpo(), f.blocks.len()));
+            if let Some((num, low)) = r {
+                let head_num = num[head.index()];
+                let after_copy = cfg.succs(b).iter().all(|s| low[s.index()] > head_num);
+                d_escaped = !esc_sites[ds.index()].iter().all(|&(eb, ek)| match chain.iter().position(|&c| c == eb) {
+                    Some(ci) if ci >= first_ci => ci == last && ek > mpos && after_copy,
+                    _ => low[eb.index()] > head_num,
+                });
+            }
+        }
+        if d_escaped {
+            continue;
+        }
+        // Nothing between `call` and `mc` may touch `dl`. When the only
+        // destination marker in between is `lifetime_start` on a whole-slot
+        // copy, hoist it before `call` so `lifetime_end` stays intact for
+        // slot coloring.
+        let whole_dst = dl.off == 0 && dl.size == u64::from(f.slots[ds.index()].size);
+        let mut dst_starts: SmallVec<[(Block, Inst); 2]> = SmallVec::new();
+        let mut unscope_dst = false;
+        for ci in first_ci..=last {
+            let insts = f.block_insts(chain[ci]);
+            let from = if ci == first_ci { cpos as usize + 1 } else { 0 };
+            let to = if ci == last { mpos as usize } else { insts.len() };
+            for &i in &insts[from..to] {
+                if let InstData::Lifetime { kind, slot } = *f.inst(i)
+                    && slot == ds
+                {
+                    if kind == LifetimeKind::Start && whole_dst {
+                        dst_starts.push((chain[ci], i));
+                    } else {
+                        unscope_dst = true;
+                    }
+                }
+                if touches_slot(f, i, ds, &dl, false) {
+                    continue 'cand;
+                }
+            }
+        }
+        // Nor on any side exit (including `Invoke` unwind edges) leaving the
+        // chain between `call` and `mc`.
+        let mut work: SmallVec<[Block; 8]> = SmallVec::new();
+        for ci in first_ci..last {
+            for &s in cfg.succs(chain[ci]) {
+                if s != chain[ci + 1] {
+                    work.push(s);
+                }
+            }
+        }
+        if !work.is_empty() {
+            seen_blocks.clear();
+            let mut count = 0;
+            while let Some(x) = work.pop() {
+                if !seen_blocks.insert(x.index()) {
+                    continue;
+                }
+                count += 1;
+                if count > MERGE_SIDE_BLOCKS || esc_sites[ds.index()].iter().any(|s| s.0 == x) {
+                    continue 'cand;
+                }
+                let insts = f.block_insts(x);
+                let to = if x == head { cpos as usize } else { insts.len() };
+                for &i in &insts[..to] {
+                    if touches_slot(f, i, ds, &dl, false) {
+                        continue 'cand;
+                    }
+                }
+                if x != head {
+                    work.extend(cfg.succs(x).iter().copied());
+                }
+            }
+        }
+        // Commit: direct `call` to write `sret` straight into `ds + dl.off`.
+        let req_align = f.slots[ss.index()].align;
+        if f.slots[ds.index()].align < req_align {
+            f.slots[ds.index()].align = req_align;
+        }
+        if !unscope_dst && !dst_starts.is_empty() {
+            let ls = f.make_inst(InstData::Lifetime { kind: LifetimeKind::Start, slot: ds }, &[]);
+            placed.entry(call).or_default().push(ls);
+            for &(sb, si) in &dst_starts {
+                removed.push(si);
+                if !touched_blocks.contains(&sb) {
+                    touched_blocks.push(sb);
+                }
+            }
+        }
+        let ptr_ty = f.ptr_ty();
+        let (ni, nv) = make1(f, InstData::StackAddr { slot: ds, offset: dl.off as i32 }, ptr_ty);
+        placed.entry(call).or_default().push(ni);
+        rewrites.push((call, sret_idx, nv));
+        removed.push(mc);
+        dirty.insert(ss.index());
+        dirty.insert(ds.index());
+        if unscope_dst {
+            unscope.push(ds);
+        }
+        if !touched_blocks.contains(&cb) {
+            touched_blocks.push(cb);
+        }
+        if !touched_blocks.contains(&b) {
+            touched_blocks.push(b);
+        }
+    }
+
+    if removed.is_empty() {
+        return false;
+    }
+    for (call, sret_idx, nv) in rewrites {
+        crate::thread::clone_lists(f, call);
+        if let InstData::Call { args, .. } = *f.inst(call) {
+            f.pool[args.start as usize + sret_idx] = nv;
+        }
+    }
+    for b in touched_blocks {
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut new = Vec::with_capacity(old.len() + 4);
+        for i in old {
+            if removed.contains(&i) {
+                continue;
+            }
+            if let Some(p) = placed.get(&i) {
+                new.extend(p.iter().copied());
+            }
+            new.push(i);
+        }
+        f.blocks[b.index()].insts = new;
+    }
+    if !unscope.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| unscope.contains(&s));
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1170,14 +1960,464 @@ block0(byte: i8, path: i64):
 "#;
 
     fn optimize(source: &str) -> (Module, Module, bool) {
+        optimize_func(source, "fill")
+    }
+
+    fn optimize_func(source: &str, name: &str) -> (Module, Module, bool) {
         let original = parse_module(source).unwrap();
         verify_module(&original).unwrap();
         let mut optimized = original.clone();
         let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
-        let id = optimized.decls.func_by_name("fill").unwrap();
+        let id = optimized.decls.func_by_name(name).unwrap();
         let changed = crate::run_pass("memcpyopt", optimized.bodies[id.index()].as_mut().unwrap(), &cx);
         verify_module(&optimized).unwrap();
         (original, optimized, changed)
+    }
+
+    fn optimize_func_attrs(
+        source: &str,
+        name: &str,
+        setup: impl FnOnce(&Module, &crate::fnattr::Summaries),
+    ) -> (Module, Module, bool) {
+        let original = parse_module(source).unwrap();
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let table = crate::fnattr::Summaries::new(&optimized.decls);
+        setup(&optimized, &table);
+        let cx = PassCtx {
+            decls: &optimized.decls,
+            level: crate::OptLevel::O2,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+        let id = optimized.decls.func_by_name(name).unwrap();
+        let changed = crate::run_pass("memcpyopt", optimized.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&optimized).unwrap();
+        (original, optimized, changed)
+    }
+
+    const LOOP_COPY: &str = r#"
+func @loop_copy(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  five = iconst.i64 5
+  eight = iconst.i64 8
+  tmp = stack_addr ss0
+  jump block1(zero)
+block1(i: i64):
+  off = imul i, eight
+  addr = iadd tmp, off
+  store i, addr
+  next = iadd i, one
+  more = icmp ult next, five
+  brif more, block1(next), block2
+block2:
+  size = iconst.i64 256
+  dst = stack_addr ss1
+  src = stack_addr ss0
+  memcpy dst, src, size
+  a = load.i64 dst
+  b = load.i64 dst+8
+  r = iadd a, b
+  return r
+}
+func @driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @loop_copy(seed)
+  return r
+}
+"#;
+
+    fn copies(m: &Module, name: &str) -> usize {
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        f.layout_insts()
+            .filter(|&(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_slot_built_in_a_loop_and_copied_out_is_one_slot() {
+        let (original, optimized, changed) = optimize_func(LOOP_COPY, "loop_copy");
+        assert!(changed);
+        assert_eq!(copies(&optimized, "loop_copy"), 0, "the copy out of the loop-built slot goes");
+        let f = optimized.body(optimized.decls.func_by_name("loop_copy").unwrap()).unwrap();
+        assert_eq!(f.slots[0].size, 0, "the temporary slot takes no frame space");
+        assert_eq!(f.slots[1].size, 256);
+        // Every address that named the temporary now names the destination.
+        assert!(f.layout_insts().all(|(_, i)| !matches!(f.inst(i), InstData::StackAddr { slot, .. } if slot.index() == 0)));
+        let driver = original.decls.func_by_name("driver").unwrap();
+        for seed in [0i64, 1, 0x7fff_ffff] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_loop_built_slot_read_after_the_copy_stays_separate() {
+        let source = LOOP_COPY.replace(
+            "  r = iadd a, b\n  return r",
+            "  r = iadd a, b\n  old = load.i64 src\n  s = iadd r, old\n  return s",
+        );
+        let (_, optimized, _) = optimize_func(&source, "loop_copy");
+        assert_eq!(copies(&optimized, "loop_copy"), 1, "the source is live after the copy");
+    }
+
+    const CYCLIC_COPY: &str = r#"
+func @cyclic_copy(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  nine = iconst.i64 9
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  size = iconst.i64 256
+  jump block0b(zero)
+block0b(j: i64):
+  brif j, block0c, block0d
+block0c:
+  store seven, s
+  jump block0d
+block0d:
+  nnext = iadd j, one
+  nmore = icmp ult nnext, two
+  brif nmore, block0b(nnext), block1(zero)
+block1(i: i64):
+  memcpy d, s, size
+  result = load.i64 d
+  store nine, d
+  next = iadd i, one
+  more = icmp ult next, two
+  brif more, block1(next), block2(result)
+block2(last: i64):
+  return last
+}
+func @cyclic_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @cyclic_copy(seed)
+  return r
+}
+"#;
+
+    #[test]
+    fn a_copy_in_a_cycle_stays_separate() {
+        let (original, optimized, _) = optimize_func(CYCLIC_COPY, "cyclic_copy");
+        let driver = original.decls.func_by_name("cyclic_driver").unwrap();
+        for seed in [0i64, 3] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert_eq!(before.result, Ok(vec![Val::i64(7)]));
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+        assert_eq!(copies(&optimized, "cyclic_copy"), 1, "the copy runs again every turn and restores D");
+    }
+
+    const IDENTITY: &str = r#"
+func @identity(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  size = iconst.i64 256
+  store seven, s
+  memcpy d, s, size
+  same = icmp eq s, d
+  r = select same, one, zero
+  return r
+}
+func @identity_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @identity(seed)
+  return r
+}
+"#;
+
+    const SELECT_IDENTITY: &str = r#"
+func @select_identity(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  size = iconst.i64 256
+  store seven, s
+  memcpy d, s, size
+  t = icmp eq zero, zero
+  sel = select t, s, d
+  same = icmp eq sel, d
+  r = select same, one, zero
+  return r
+}
+func @select_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @select_identity(seed)
+  return r
+}
+"#;
+
+    #[test]
+    fn selecting_between_the_slots_keeps_them_separate() {
+        let (original, optimized, _) = optimize_func(SELECT_IDENTITY, "select_identity");
+        assert_eq!(copies(&optimized, "select_identity"), 1, "a selected address can be compared later");
+        let driver = original.decls.func_by_name("select_driver").unwrap();
+        let before = run_outcome(&original, driver, &[Val::i64(0)], 1000);
+        assert_eq!(before.result, Ok(vec![Val::i64(0)]));
+        check_refines(&before, &run_outcome(&optimized, driver, &[Val::i64(0)], 1000)).unwrap();
+    }
+
+    #[test]
+    fn comparing_the_slots_keeps_them_separate() {
+        let (original, optimized, _) = optimize_func(IDENTITY, "identity");
+        assert_eq!(copies(&optimized, "identity"), 1, "merging would change the addresses' identity");
+        let driver = original.decls.func_by_name("identity_driver").unwrap();
+        let before = run_outcome(&original, driver, &[Val::i64(0)], 1000);
+        assert_eq!(before.result, Ok(vec![Val::i64(0)]));
+        check_refines(&before, &run_outcome(&optimized, driver, &[Val::i64(0)], 1000)).unwrap();
+    }
+
+    const NOCAPTURE: &str = r#"
+func @touch(i64) -> i64 local {
+block0(p: i64):
+  x = load.i64 p
+  return x
+}
+func @nocap(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  size = iconst.i64 256
+  store seven, s
+  touched = call @touch(s)
+  memcpy d, s, size
+  a = load.i64 d
+  return a
+}
+func @nocap_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @nocap(seed)
+  return r
+}
+"#;
+
+    #[test]
+    fn only_a_nocapture_call_leaves_the_source_unkept() {
+        let (original, optimized, _) = optimize_func_attrs(NOCAPTURE, "nocap", |m, table| {
+            let touch = m.decls.func_by_name("touch").unwrap();
+            table.set(
+                touch,
+                crate::fnattr::Summary {
+                    no_write: true,
+                    nocapture: 1,
+                    readonly: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        assert_eq!(copies(&optimized, "nocap"), 0, "the source's address is not kept by the call");
+        let driver = original.decls.func_by_name("nocap_driver").unwrap();
+        for seed in [0i64, 2] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert_eq!(before.result, Ok(vec![Val::i64(7)]));
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+        let (_, opaque, _) = optimize_func(NOCAPTURE, "nocap");
+        assert_eq!(copies(&opaque, "nocap"), 1, "an opaque call may keep the address");
+    }
+
+    #[test]
+    fn lifetime_markers_do_not_block_the_merge() {
+        let source = LOOP_COPY
+            .replace("  tmp = stack_addr ss0", "  lifetime_start ss0\n  tmp = stack_addr ss0")
+            .replace("  dst = stack_addr ss1", "  lifetime_start ss1\n  dst = stack_addr ss1")
+            .replace("  r = iadd a, b", "  lifetime_end ss0\n  lifetime_end ss1\n  r = iadd a, b");
+        let (original, optimized, _) = optimize_func(&source, "loop_copy");
+        assert_eq!(copies(&optimized, "loop_copy"), 0);
+        let driver = original.decls.func_by_name("driver").unwrap();
+        for seed in [0i64, 1] {
+            let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
+
+    fn attrs_with_touch(source: &str, name: &str) -> (Module, Module, bool) {
+        optimize_func_attrs(source, name, |m, table| {
+            let touch = m.decls.func_by_name("touch").unwrap();
+            table.set(touch, crate::fnattr::Summary { no_write: true, nocapture: 1, readonly: 1, ..Default::default() });
+        })
+    }
+
+    /// `LOOP_COPY` with lifetime markers on the chosen slots and a
+    /// `nocapture` call on the destination (or a derived destination
+    /// address) after the copy.
+    fn scoped_loop_copy(src_scoped: bool, dst_scoped: bool, derived: bool) -> String {
+        let mut s = LOOP_COPY.to_string();
+        if src_scoped {
+            s = s.replace("  tmp = stack_addr ss0", "  lifetime_start ss0\n  tmp = stack_addr ss0");
+        }
+        if dst_scoped {
+            s = s.replace("  dst = stack_addr ss1", "  lifetime_start ss1\n  dst = stack_addr ss1");
+        }
+        let call = if derived {
+            "  dp = iadd dst, eight\n  after = call @touch(dp)\n"
+        } else {
+            "  after = call @touch(dst)\n"
+        };
+        s = s.replace("  memcpy dst, src, size\n", &format!("  memcpy dst, src, size\n{call}"));
+        let mut ends = String::new();
+        if src_scoped {
+            ends.push_str("  lifetime_end ss0\n");
+        }
+        if dst_scoped {
+            ends.push_str("  lifetime_end ss1\n");
+        }
+        s = s.replace("  r = iadd a, b", &format!("{ends}  r = iadd a, b"));
+        s.replace(
+            "func @driver",
+            "func @touch(i64) -> i64 local {\nblock0(p: i64):\n  x = load.i64 p\n  return x\n}\nfunc @driver",
+        )
+    }
+
+    fn lifetime_slots(m: &Module, name: &str) -> Vec<(usize, LifetimeKind)> {
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        let mut markers = Vec::new();
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                if let InstData::Lifetime { kind, slot } = *f.inst(i) {
+                    markers.push((slot.index(), kind));
+                }
+            }
+        }
+        markers
+    }
+
+    /// Backend slot coloring keeps a scoped, call-exposed slot live from its
+    /// markers, so a sequential scope's frame is reused. Merging drops them
+    /// and makes the slot live from its `StackAddr` onward: skip when either
+    /// operand is scoped and a call can see either address.
+    #[test]
+    fn scoped_copies_exposed_to_a_nocapture_call_stay_separate() {
+        for (src_scoped, dst_scoped, derived) in
+            [(true, true, false), (true, false, false), (false, true, false), (true, true, true)]
+        {
+            let source = scoped_loop_copy(src_scoped, dst_scoped, derived);
+            let (original, optimized, _) = attrs_with_touch(&source, "loop_copy");
+            let what = format!("src={src_scoped} dst={dst_scoped} derived={derived}");
+            assert_eq!(copies(&optimized, "loop_copy"), 1, "the copy stays: {what}");
+            let before_markers = lifetime_slots(&original, "loop_copy");
+            assert!(!before_markers.is_empty(), "scoped case has markers: {what}");
+            let after_markers = lifetime_slots(&optimized, "loop_copy");
+            assert!(!after_markers.is_empty(), "markers stay: {what}");
+            assert_eq!(after_markers, before_markers, "markers stay in order: {what}");
+            let driver = original.decls.func_by_name("driver").unwrap();
+            let args = [Val::i64(1)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok(), "{what}");
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
+
+    /// The same loop-built copy without markers still merges: the guard is
+    /// only about scoped slots.
+    #[test]
+    fn unscoped_loop_copies_exposed_to_a_nocapture_call_still_merge() {
+        for derived in [false, true] {
+            let source = scoped_loop_copy(false, false, derived);
+            let (original, optimized, _) = attrs_with_touch(&source, "loop_copy");
+            assert_eq!(copies(&optimized, "loop_copy"), 0, "unscoped copy merges (derived={derived})");
+            let driver = original.decls.func_by_name("driver").unwrap();
+            let args = [Val::i64(1)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
+
+    const VOLATILE_COPY: &str = r#"
+func @volatile_copy(i64) -> i64 local {
+  ss0 = slot 256 align 8
+  ss1 = slot 256 align 8
+block0(seed: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  seven = iconst.i64 7
+  size = iconst.i64 256
+  store volatile seven, s
+  atomic_store seqcst seven, s
+  memcpy d, s, size
+  a = load.i64 d
+  return a
+}
+func @volatile_driver(i64) -> i64 export {
+block0(seed: i64):
+  r = call @volatile_copy(seed)
+  return r
+}
+"#;
+
+    #[test]
+    fn volatile_and_atomic_writes_before_the_copy_still_merge() {
+        let (original, optimized, _) = optimize_func(VOLATILE_COPY, "volatile_copy");
+        assert_eq!(copies(&optimized, "volatile_copy"), 0);
+        let driver = original.decls.func_by_name("volatile_driver").unwrap();
+        let before = run_outcome(&original, driver, &[Val::i64(0)], 1000);
+        assert_eq!(before.result, Ok(vec![Val::i64(7)]));
+        check_refines(&before, &run_outcome(&optimized, driver, &[Val::i64(0)], 1000)).unwrap();
+    }
+
+    #[test]
+    fn unreachable_uses_do_not_block_the_merge() {
+        let source = LOOP_COPY.replace(
+            "  return r\n}\nfunc @driver",
+            "  return r\nblock9:\n  dead_s = load.i64 src\n  dead_d = load.i64 dst\n  jump block9\n}\nfunc @driver",
+        );
+        let (original, optimized, _) = optimize_func(&source, "loop_copy");
+        assert_eq!(copies(&optimized, "loop_copy"), 0);
+        let driver = original.decls.func_by_name("driver").unwrap();
+        let args = [Val::i64(1)];
+        let before = run_outcome(&original, driver, &args, 1000);
+        assert!(before.result.is_ok());
+        check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+    }
+
+    #[test]
+    fn a_small_loop_built_copy_is_left_to_slot_coloring() {
+        let source = LOOP_COPY
+            .replace("slot 256", "slot 128")
+            .replace("iconst.i64 256", "iconst.i64 128");
+        let (_, optimized, _) = optimize_func(&source, "loop_copy");
+        let f = optimized.body(optimized.decls.func_by_name("loop_copy").unwrap()).unwrap();
+        assert_eq!(f.slots[0].size, 128, "the temporary keeps its slot below the threshold");
+        assert_eq!(copies(&optimized, "loop_copy"), 1);
+    }
+
+    #[test]
+    fn a_destination_read_before_the_copy_stays_separate() {
+        let source = LOOP_COPY.replace(
+            "  dst = stack_addr ss1\n",
+            "  dst = stack_addr ss1\n  early = load.i64 dst\n",
+        );
+        let (_, optimized, _) = optimize_func(&source, "loop_copy");
+        assert_eq!(copies(&optimized, "loop_copy"), 1, "the destination is live before the copy");
     }
 
     #[test]
@@ -1325,5 +2565,369 @@ block0(src: i64):
         let atomic = order.iter().position(|&i| matches!(f.inst(i), InstData::AtomicLoad { .. })).unwrap();
         assert_eq!(copies.len(), 2, "the copy into the slot stays before the acquire:\n{f}");
         assert!(copies[0] < atomic, "the copy into the slot stays before the acquire:\n{f}");
+    }
+
+    #[test]
+    fn elide_call_slots_rewrites_sret_and_rejects_alias_or_unwind_touch() {
+        let ok_src = r#"
+func @make(i64 sret, i64) local {
+block0(out: i64, x: i64):
+  store x, out
+  k1 = iconst.i64 1
+  y = iadd x, k1
+  store y, out+8
+  return
+}
+func @caller(i64) -> i64 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 32 align 8
+block0(x: i64):
+  tmp = stack_addr ss0
+  call @make(tmp, x)
+  dst = stack_addr ss1+16
+  n = iconst.i64 16
+  memcpy dst, tmp, n
+  a = load.i64 dst
+  b = load.i64 dst+8
+  r = iadd a, b
+  return r
+}
+"#;
+        let orig = parse_module(ok_src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("caller").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O2, attrs: None };
+        let changed = crate::run_pass("memcpyopt", opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })), "{f}");
+        assert!(f.slots[1].align >= 16, "destination alignment must absorb sret slot align: {:?}", f.slots[1]);
+        for x in [0i64, 41, -7] {
+            let args = [Val::i64(x)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&opt, id, &args, 500)).unwrap();
+        }
+
+        // Negative 1: destination slot is also passed as an argument to the sret call.
+        let alias_src = r#"
+decl @add_in(i64 sret, i64) import
+func @caller_alias() -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0:
+  tmp = stack_addr ss0
+  dst = stack_addr ss1
+  call @add_in(tmp, dst)
+  n = iconst.i64 16
+  memcpy dst, tmp, n
+  v = load.i64 dst
+  return v
+}
+"#;
+        let mut ma = parse_module(alias_src).unwrap();
+        verify_module(&ma).unwrap();
+        let ida = ma.decls.func_by_name("caller_alias").unwrap();
+        let cxa = PassCtx { decls: &ma.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_pass("memcpyopt", ma.bodies[ida.index()].as_mut().unwrap(), &cxa);
+        verify_module(&ma).unwrap();
+        assert!(
+            ma.body(ida).unwrap().layout_insts().any(|(_, i)| matches!(ma.body(ida).unwrap().inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })),
+            "sret call taking &dst must not alias sret with &dst:\n{}",
+            ma.body(ida).unwrap()
+        );
+
+        // Negative 2: unwind landing pad reads destination slot before memcpy.
+        let unwind_src = r#"
+unwind
+decl @may_panic(i64 sret) import
+decl @observe(i64) import
+func @caller_unwind() -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0:
+  dst = stack_addr ss1
+  z = iconst.i64 42
+  store z, dst
+  tmp = stack_addr ss0
+  call @may_panic(tmp)
+  invoke block1, unwind block2
+block1:
+  n = iconst.i64 16
+  memcpy dst, tmp, n
+  v = load.i64 dst
+  return v
+block2: cold
+  lp = landingpad
+  old = load.i64 dst
+  call @observe(old)
+  trap 1
+}
+"#;
+        let mut mu = parse_module(unwind_src).unwrap();
+        verify_module(&mu).unwrap();
+        let idu = mu.decls.func_by_name("caller_unwind").unwrap();
+        let cxu = PassCtx { decls: &mu.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_pass("memcpyopt", mu.bodies[idu.index()].as_mut().unwrap(), &cxu);
+        verify_module(&mu).unwrap();
+        assert!(
+            mu.body(idu).unwrap().layout_insts().any(|(_, i)| matches!(mu.body(idu).unwrap().inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })),
+            "unwind pad reading dst must block call-slot elision:\n{}",
+            mu.body(idu).unwrap()
+        );
+    }
+
+    #[test]
+    fn elide_call_slots_invalidates_shared_alias_before_merge_slots() {
+        use forge_interp::{check_refines, run_outcome, Val};
+        // Running `cse` before `memcpyopt` populates shared alias facts.
+        // After `elide_call_slots` redirects `@make` from `ss0` to `ss1`,
+        // `merge_slots` must recompute slot facts so the subsequent copy out of
+        // `ss1` into `ss2` is not wrongly deleted as an unwritten read.
+        let src = r#"
+data @gv local data align 8 zero 8
+func @make(i64 sret, i64) local {
+block0(out: i64, x: i64):
+  store x, out
+  k8 = iconst.i64 8
+  p1 = iadd out, k8
+  store x, p1
+  return
+}
+func @caller(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+  ss2 = slot 8 align 8
+block0(x: i64):
+  s0 = stack_addr ss0
+  s1 = stack_addr ss1
+  s2 = stack_addr ss2
+  call @make(s0, x)
+  n16 = iconst.i64 16
+  memcpy s1, s0, n16
+  n8 = iconst.i64 8
+  memcpy s2, s1, n8
+  a = load.i64 s2
+  gp = symbol_addr @gv
+  g = load.i64 gp
+  r = iadd a, g
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("caller").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["cse", "memcpyopt"], opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        for x in [0i64, 1, 41, -7, i64::MAX] {
+            let args = [Val::i64(x)];
+            let expected = run_outcome(&orig, id, &args, 1000);
+            let actual = run_outcome(&opt, id, &args, 1000);
+            check_refines(&expected, &actual).unwrap();
+        }
+    }
+
+    #[test]
+    fn push_join_copies_eliminates_reverse_self_copy_across_join() {
+        let src = r#"
+func @join_copy(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(cond: i64, x: i64):
+  s0 = stack_addr ss0
+  s1 = stack_addr ss1
+  store x, s0
+  one = iconst.i64 1
+  x1 = iadd x, one
+  store x1, s0+8
+  store x, s0+16
+  store x1, s0+24
+  n32 = iconst.i64 32
+  brif cond, block1, block2
+block1:
+  memcpy s1, s0, n32
+  jump block3
+block2:
+  two = iconst.i64 2
+  x2 = iadd x, two
+  store x2, s1
+  store x2, s1+8
+  store x2, s1+16
+  store x2, s1+24
+  jump block3
+block3:
+  memcpy s0, s1, n32
+  a = load.i64 s0
+  b = load.i64 s0+8
+  r = iadd a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("join_copy").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(opt.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&opt).unwrap();
+        let copies = opt.body(id).unwrap().layout_insts().filter(|&(_, i)| matches!(opt.body(id).unwrap().inst(i), InstData::MemOp { .. })).count();
+        assert!(copies <= 2, "reverse round-trip copy in block1 should be eliminated (got {copies}):
+{}", opt.body(id).unwrap());
+        for cond in [0i64, 1] {
+            for x in [0i64, 10, -5] {
+                let args = [Val::i64(cond), Val::i64(x)];
+                check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&opt, id, &args, 1000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn merge_sret_copy_hoists_dst_lifetime_start_and_preserves_end() {
+        let src = r#"
+func @make_big(ptr sret, i64) local {
+block0(out: ptr, x: i64):
+  store x, out
+  return
+}
+func @escape_big(ptr) local {
+block0(p: ptr):
+  v = load.i64 p
+  one = iconst.i64 1
+  nv = iadd v, one
+  store nv, p
+  return
+}
+func @seq_sret(i64) -> i64 export {
+  ss0 = slot 128 align 8
+  ss1 = slot 128 align 8
+  ss2 = slot 128 align 8
+  ss3 = slot 128 align 8
+block0(x: i64):
+  n128 = iconst.i64 128
+  lifetime_start ss0
+  p0 = stack_addr ss0
+  call @make_big(p0, x)
+  lifetime_start ss1
+  p1 = stack_addr ss1
+  memcpy p1, p0, n128
+  lifetime_end ss0
+  call @escape_big(p1)
+  a = load.i64 p1
+  lifetime_end ss1
+  lifetime_start ss2
+  p2 = stack_addr ss2
+  call @make_big(p2, a)
+  lifetime_start ss3
+  p3 = stack_addr ss3
+  memcpy p3, p2, n128
+  lifetime_end ss2
+  call @escape_big(p3)
+  b = load.i64 p3
+  lifetime_end ss3
+  r = iadd a, b
+  return r
+}
+"#;
+        let (orig, opt, changed) = optimize_func(src, "seq_sret");
+        assert!(changed);
+        assert_eq!(copies(&opt, "seq_sret"), 0, "both sret copies should be elided");
+        let markers = lifetime_slots(&opt, "seq_sret");
+        assert!(markers.contains(&(1, LifetimeKind::Start)), "ss1 lifetime_start must be hoisted, not dropped: {markers:?}");
+        assert!(markers.contains(&(1, LifetimeKind::End)), "ss1 lifetime_end must be preserved: {markers:?}");
+        assert!(markers.contains(&(3, LifetimeKind::Start)), "ss3 lifetime_start must be hoisted, not dropped: {markers:?}");
+        assert!(markers.contains(&(3, LifetimeKind::End)), "ss3 lifetime_end must be preserved: {markers:?}");
+        let id = orig.decls.func_by_name("seq_sret").unwrap();
+        for x in [0i64, 7, -3] {
+            let args = [Val::i64(x)];
+            let expected = run_outcome(&orig, id, &args, 1000);
+            assert!(expected.result.is_ok());
+            check_refines(&expected, &run_outcome(&opt, id, &args, 1000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn merge_slot_copy_hoists_dst_lifetime_start_and_preserves_end() {
+        let src = r#"
+func @escape_big(ptr) local {
+block0(p: ptr):
+  v = load.i64 p
+  one = iconst.i64 1
+  nv = iadd v, one
+  store nv, p
+  return
+}
+func @seq_copy(i64) -> i64 export {
+  ss0 = slot 128 align 8
+  ss1 = slot 128 align 8
+block0(x: i64):
+  n128 = iconst.i64 128
+  lifetime_start ss0
+  p0 = stack_addr ss0
+  store x, p0
+  lifetime_start ss1
+  p1 = stack_addr ss1
+  memcpy p1, p0, n128
+  lifetime_end ss0
+  call @escape_big(p1)
+  a = load.i64 p1
+  lifetime_end ss1
+  return a
+}
+"#;
+        let (orig, opt, changed) = optimize_func(src, "seq_copy");
+        assert!(changed);
+        assert_eq!(copies(&opt, "seq_copy"), 0, "slot copy should be elided");
+        let markers = lifetime_slots(&opt, "seq_copy");
+        assert!(markers.contains(&(1, LifetimeKind::Start)), "ss1 lifetime_start must be hoisted: {markers:?}");
+        assert!(markers.contains(&(1, LifetimeKind::End)), "ss1 lifetime_end must be preserved: {markers:?}");
+        let id = orig.decls.func_by_name("seq_copy").unwrap();
+        for x in [0i64, 19, -4] {
+            let args = [Val::i64(x)];
+            let expected = run_outcome(&orig, id, &args, 1000);
+            assert!(expected.result.is_ok());
+            check_refines(&expected, &run_outcome(&opt, id, &args, 1000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn merge_sret_copy_with_partial_dst_falls_back_to_unscope_soundly() {
+        let src = r#"
+func @make_half(ptr sret, i64) local {
+block0(out: ptr, x: i64):
+  store x, out
+  return
+}
+func @partial_sret(i64) -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 128 align 8
+block0(x: i64):
+  n64 = iconst.i64 64
+  lifetime_start ss0
+  p0 = stack_addr ss0
+  call @make_half(p0, x)
+  lifetime_start ss1
+  p1 = stack_addr ss1
+  memcpy p1, p0, n64
+  lifetime_end ss0
+  a = load.i64 p1
+  lifetime_end ss1
+  return a
+}
+"#;
+        let (orig, opt, changed) = optimize_func(src, "partial_sret");
+        assert!(changed);
+        assert_eq!(copies(&opt, "partial_sret"), 0);
+        // Partial-slot copy falls back to unscoping `ss1` instead of hoisting.
+        let markers = lifetime_slots(&opt, "partial_sret");
+        assert!(!markers.iter().any(|&(s, _)| s == 1), "partial dst should be unscoped: {markers:?}");
+        let id = orig.decls.func_by_name("partial_sret").unwrap();
+        for x in [0i64, 42, -9] {
+            let args = [Val::i64(x)];
+            let expected = run_outcome(&orig, id, &args, 1000);
+            assert!(expected.result.is_ok());
+            check_refines(&expected, &run_outcome(&opt, id, &args, 1000)).unwrap();
+        }
     }
 }

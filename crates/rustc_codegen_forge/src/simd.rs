@@ -6210,16 +6210,26 @@ const fn x86_cpuid_keep_mask_for(leaf: u32, subleaf: u32, reg: CpuidReg, expose:
 /// not depend on `XCR0`: code that needs the AVX state checks it (as
 /// `std_detect` does for AVX, AVX2, FMA and AVX-VNNI).
 ///
+/// The scratch register that receives `ebx` may also be a named one, as in
+/// `portable-atomic`'s `mov r8, rbx; cpuid; xchg r8, rbx` with `out("r8")`:
+/// `code` (the template without whitespace, lowercased) must then be exactly
+/// that save, `cpuid`, restore sequence on the named register.
+///
 /// Returns false, having written nothing, for another operand shape.
-pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &[mir::InlineAsmOperand<'tcx>]) -> bool {
+pub(crate) fn codegen_cpuid<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    code: &str,
+    operands: &[mir::InlineAsmOperand<'tcx>],
+) -> bool {
     use mir::InlineAsmOperand as Op;
     use rustc_target::asm::{InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg};
-    // Index of eax, ebx (the scratch register class operand), ecx, edx.
+    // Index of eax, ebx (the scratch register operand), ecx, edx.
     let index = |reg: &InlineAsmRegOrRegClass| match reg {
         InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)) => Some(0),
         InlineAsmRegOrRegClass::RegClass(_) => Some(1),
         InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::cx)) => Some(2),
         InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::dx)) => Some(3),
+        InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)) if cpuid_saves_rbx_in(code, r.name()) => Some(1),
         _ => None,
     };
     let mut ins: [Option<&Operand<'tcx>>; 4] = [None; 4];
@@ -6260,6 +6270,22 @@ pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &
         }
     }
     true
+}
+
+/// Is `code` (an inline `asm!` template without whitespace, lowercased)
+/// `cpuid` with `rbx` saved in the general-purpose register `reg` (its
+/// canonical name, `r8` or `si`) and restored after, so that `reg` ends up
+/// holding the `ebx` that `cpuid` wrote?
+fn cpuid_saves_rbx_in(code: &str, reg: &str) -> bool {
+    let r64 = match reg {
+        "si" => "rsi",
+        "di" => "rdi",
+        "r8" | "r9" | "r10" | "r11" | "r12" | "r13" | "r14" | "r15" => reg,
+        _ => return false,
+    };
+    let Some(rest) = code.strip_prefix("mov").and_then(|c| c.strip_prefix(r64)) else { return false };
+    let Some(rest) = rest.strip_prefix(",rbxcpuidxchg") else { return false };
+    rest.strip_suffix(",rbx") == Some(r64) || rest.strip_prefix("rbx,") == Some(r64)
 }
 
 /// The `XCR0` state AVX-512 needs the OS to save: SSE, AVX, the opmask
@@ -9141,11 +9167,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // Lane permutes by a run-time index vector (second operand):
         // permd/permps pick from all 8 lanes (index & 7); vpermilvar picks
         // within the result lane's own 128-bit half (ps: index & 3, pd: bit 1).
+        // `vpermps` moves the f32 bits like `vpermd` (NaN payloads and -0.0
+        // included) but stays in the float domain, as LLVM emits it.
         "permd" | "permps" | "vpermilvar.ps" | "vpermilvar.pd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
-            if base == "permd" && ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+            if matches!(base, "permd" | "permps") && ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let name = if base == "permps" { "__forge_x86_vpermps_256" } else { "__forge_x86_vpermd_256" };
                 let (a, b) = (load_v256(fx, x), load_v256(fx, y));
-                let r = fx.lib_call("__forge_x86_vpermd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                let r = fx.lib_call(name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
                 store_v256(fx, ret, r);
                 return;
             }
@@ -10139,6 +10168,23 @@ mod x86_cpuid_tests {
             out.push((raw, X86Expose::parse(raw)));
         }
         out
+    }
+
+    #[test]
+    fn cpuid_save_rbx_templates_name_their_scratch_register() {
+        use super::cpuid_saves_rbx_in;
+        // `portable-atomic`'s detection.
+        assert!(cpuid_saves_rbx_in("movr8,rbxcpuidxchgr8,rbx", "r8"));
+        assert!(cpuid_saves_rbx_in("movrsi,rbxcpuidxchgrbx,rsi", "si"));
+        // Another register than the template's, or another sequence.
+        assert!(cpuid_saves_rbx_in("movrdi,rbxcpuidxchgrdi,rbx", "di"));
+        assert!(!cpuid_saves_rbx_in("movr8,rbxcpuidxchgr8,rbx", "r9"));
+        assert!(!cpuid_saves_rbx_in("movr8,rbxcpuidxchgr9,rbx", "r8"));
+        assert!(!cpuid_saves_rbx_in("movr8,rbxcpuidmovrbx,r8", "r8"));
+        assert!(!cpuid_saves_rbx_in("cpuid", "r8"));
+        assert!(!cpuid_saves_rbx_in("movr8,rbxcpuidxchgr8,rbxnop", "r8"));
+        // Not a 64-bit scratch register.
+        assert!(!cpuid_saves_rbx_in("moveax,rbxcpuidxchgeax,rbx", "ax"));
     }
 
     #[test]

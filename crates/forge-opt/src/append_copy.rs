@@ -7,11 +7,20 @@ use crate::{
     util::*,
 };
 use forge_ir::*;
+use smallvec::SmallVec;
+
+#[derive(Clone, Copy)]
+enum InputBound {
+    /// Pointer-end slice iterator (`cursor == end`).
+    End(Value),
+    /// Countdown-bounded reader/slice (`rem != 0`, `rem -= 1` per byte).
+    Rem(usize),
+}
 
 struct CopyLoop {
     header: Block,
     latch: Block,
-    end: Value,
+    bound: InputBound,
     count: usize,
     len: usize,
     cursor: usize,
@@ -29,11 +38,16 @@ fn plain(f: &Function, b: Block) -> impl Iterator<Item = Inst> + '_ {
         .filter(|&i| !matches!(f.inst(i), InstData::Iconst { .. } | InstData::Unary { op: UnaryOp::NonNull, .. }))
 }
 
-fn root(f: &Function, v: Value) -> Value {
-    match f.value_inst_data(v) {
-        Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => arg,
-        _ => v,
+fn root(f: &Function, mut v: Value) -> Value {
+    for _ in 0..4 {
+        v = f.resolve(v);
+        if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+            v = arg;
+        } else {
+            break;
+        }
     }
+    v
 }
 
 fn other(args: [Value; 2], v: Value) -> Option<Value> {
@@ -42,8 +56,16 @@ fn other(args: [Value; 2], v: Value) -> Option<Value> {
 }
 
 fn stepped(f: &Function, v: Value, base: Value, step: i64) -> bool {
-    matches!(f.value_inst_data(v), Some(&InstData::Binary { op: BinaryOp::Iadd, args })
-        if other(args, base).and_then(|k| iconst_sext(f, k)) == Some(step))
+    let v = root(f, v);
+    let base = root(f, base);
+    let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) = f.value_inst_data(v) else {
+        return false;
+    };
+    let (ra, rb) = (root(f, a), root(f, b));
+    if ra == base && iconst_sext(f, b) == Some(step) {
+        return true;
+    }
+    rb == base && iconst_sext(f, a) == Some(step)
 }
 
 fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
@@ -51,31 +73,54 @@ fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
     // `expand` compare unsigned distances, which hold modulo 2^32 too.
     let pty = f.ptr_ty();
     let params = f.block_params(h);
-    if params.len() != 3 || params.iter().any(|&v| f.value_type(v) != pty) {
+    if !(params.len() == 3 || params.len() == 4) || params.iter().any(|&v| f.value_type(v) != pty) {
         return None;
     }
     let [test] = *f.block_insts(h) else { return None };
     let InstData::Brif { cond: count, then_dest, .. } = *f.inst(test) else { return None };
-    let index = |v| params.iter().position(|&p| p == v);
+    let index = |v: Value| params.iter().position(|&p| p == root(f, v));
     let count_idx = index(count)?;
     let check = then_dest.block;
-    let [cmp, term] = *f.block_insts(check) else { return None };
-    let InstData::Icmp { cc: IntCC::Eq, args } = *f.inst(cmp) else { return None };
-    let InstData::Brif { cond, else_dest, .. } = *f.inst(term) else { return None };
-    if cond != f.first_result(cmp) {
-        return None;
-    }
-    let cursor = args.into_iter().find(|&v| index(v).is_some() && v != count)?;
-    let end = other(args, cursor)?;
-    let body = else_dest.block;
+    let check_its: SmallVec<[Inst; 4]> = plain(f, check).collect();
+    let (&check_term, check_rest) = check_its.split_last()?;
+
+    let (bound, body, forced_cur_idx) = if params.len() == 3 {
+        let [cmp] = *check_rest else { return None };
+        let InstData::Icmp { cc: IntCC::Eq, args } = *f.inst(cmp) else { return None };
+        let InstData::Brif { cond, else_dest, .. } = *f.inst(check_term) else { return None };
+        if cond != f.first_result(cmp) {
+            return None;
+        }
+        let cursor = args.into_iter().find(|&v| index(v).is_some() && root(f, v) != count)?;
+        let end = other(args, cursor)?;
+        (InputBound::End(end), else_dest.block, Some(index(cursor)?))
+    } else {
+        // Countdown-bounded input (`rem != 0`, `rem -= 1` per byte).
+        if !check_rest.iter().all(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })) {
+            return None;
+        }
+        let InstData::Brif { cond, then_dest, .. } = *f.inst(check_term) else { return None };
+        let rem_idx = index(cond)?;
+        if rem_idx == count_idx || !then_dest.args.is_empty() {
+            return None;
+        }
+        (InputBound::Rem(rem_idx), then_dest.block, None)
+    };
+
     let mut byte = None;
+    let mut cur_idx = forced_cur_idx;
     let mut cap = None;
     for i in plain(f, body) {
         match *f.inst(i) {
             InstData::Load { ty: Type::I8, addr, offset: 0, flags }
-                if addr == cursor && byte.is_none() && !flags.contains(MemFlags::VOLATILE) =>
+                if byte.is_none() && !flags.contains(MemFlags::VOLATILE) =>
             {
-                byte = Some(f.first_result(i))
+                let ci = index(addr)?;
+                if let Some(prev) = cur_idx && prev != ci {
+                    return None;
+                }
+                cur_idx = Some(ci);
+                byte = Some(f.first_result(i));
             }
             InstData::Load { ty, addr, offset, flags } if ty == pty && cap.is_none() && !flags.contains(MemFlags::VOLATILE) => {
                 cap = Some((f.first_result(i), addr, offset))
@@ -84,6 +129,8 @@ fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
             _ => return None,
         }
     }
+    let cur_idx = cur_idx?;
+    let cursor = params[cur_idx];
     let (cap, slot, cap_off) = cap?;
     if !matches!(f.value_inst_data(slot), Some(InstData::StackAddr { .. })) {
         return None;
@@ -92,12 +139,14 @@ fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
     let &InstData::Icmp { cc: IntCC::Eq, args } = f.value_inst_data(cond)? else { return None };
     let len = other(args, cap)?;
     let len_idx = index(len)?;
-    let cur_idx = index(cursor)?;
-    if [count_idx, cur_idx].contains(&len_idx) {
+    if count_idx == cur_idx || count_idx == len_idx || cur_idx == len_idx {
+        return None;
+    }
+    if let InputBound::Rem(ri) = bound && (ri == cur_idx || ri == len_idx) {
         return None;
     }
     let latch = else_dest.block;
-    let its: smallvec::SmallVec<[Inst; 6]> = plain(f, latch).collect();
+    let its: SmallVec<[Inst; 6]> = plain(f, latch).collect();
     let &[ptr, add, write, inc, save, jump] = its.as_slice() else { return None };
     let InstData::Load { ty, addr, offset: ptr_off, flags } = *f.inst(ptr) else { return None };
     if ty != pty || addr != slot || flags.contains(MemFlags::VOLATILE) {
@@ -125,17 +174,20 @@ fn recognize(f: &Function, h: Block) -> Option<CopyLoop> {
     let InstData::Jump { dest } = *f.inst(jump) else { return None };
     let next = f.list(dest.args);
     if dest.block != h
-        || next.len() != 3
+        || next.len() != params.len()
         || next[len_idx] != next_len
         || !stepped(f, next[count_idx], count, -1)
         || !stepped(f, next[cur_idx], cursor, 1)
     {
         return None;
     }
+    if let InputBound::Rem(ri) = bound && !stepped(f, next[ri], params[ri], -1) {
+        return None;
+    }
     if [h, check, body, latch].iter().any(|&b| b != h && !f.block_params(b).is_empty()) {
         return None;
     }
-    Some(CopyLoop { header: h, latch, end, count: count_idx, cursor: cur_idx, len: len_idx, slot, cap_off, ptr_off, len_off, len_flags })
+    Some(CopyLoop { header: h, latch, bound, count: count_idx, cursor: cur_idx, len: len_idx, slot, cap_off, ptr_off, len_off, len_flags })
 }
 
 fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
@@ -151,17 +203,30 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
         return None;
     }
     let pty = f.ptr_ty();
-    let initial: [Value; 3] = f.list(dest.args).try_into().ok()?;
+    let initial: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(dest.args));
+    let expected = match c.bound {
+        InputBound::End(_) => 3,
+        InputBound::Rem(_) => 4,
+    };
+    if initial.len() != expected {
+        return None;
+    }
     let (n, src, zero) = (initial[c.count], initial[c.cursor], initial[c.len]);
     if f.iconst_value(zero) != Some(0) {
         return None;
     }
-    // The three incoming stores supply the buffer fields. None of the
-    // fast-path checks reads memory before the loop's own guards.
+    // The three incoming stores supply the buffer fields. Non-volatile loads
+    // inserted by loop promotion (e.g. cursor/remaining) cannot clobber them.
     let mut values = [None; 3];
     for &i in f.block_insts(pre).iter().rev().skip(1) {
         if f.inst(i).is_pure() {
             continue;
+        }
+        if let InstData::Load { flags, .. } = *f.inst(i) {
+            if !flags.contains(MemFlags::VOLATILE) {
+                continue;
+            }
+            break;
         }
         let InstData::Store { addr, flags, value, offset } = *f.inst(i) else { break };
         if addr != c.slot || f.value_type(value) != pty || flags.contains(MemFlags::VOLATILE) {
@@ -188,14 +253,16 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
     if offsets.iter().enumerate().any(|(i, x)| offsets[i + 1..].iter().any(|y| x.abs_diff(*y) < word as u32)) {
         return None;
     }
-    // The endpoint must be available at the original entry.
-    let end_block = match f.value_def(c.end) {
-        ValueDef::Param(b, _) => b,
-        ValueDef::Result(i, _) => *inst_blocks(f).get(i.index())?,
-        _ => return None,
-    };
-    if !a.dt().dominates(end_block, pre) {
-        return None;
+    // For pointer-end loops, the endpoint must be available at the original entry.
+    if let InputBound::End(end) = c.bound {
+        let end_block = match f.value_def(end) {
+            ValueDef::Param(b, _) => b,
+            ValueDef::Result(i, _) => *inst_blocks(f).get(i.index())?,
+            _ => return None,
+        };
+        if !a.dt().dominates(end_block, pre) {
+            return None;
+        }
     }
     let alias = AliasInfo::compute_cx(f, cx);
     let range = |v| loc(f, v, 0, u64::MAX);
@@ -213,7 +280,10 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
     let bin = |f: &mut Function, b, op, x, y| emit(f, b, InstData::Binary { op, args: [x, y] }, pty);
     let bound = |f: &mut Function, limit| emit(f, pre, InstData::Icmp { cc: IntCC::Ule, args: [n, limit] }, Type::I8);
     let and = |f: &mut Function, x, y| emit(f, pre, InstData::Binary { op: BinaryOp::Band, args: [x, y] }, Type::I8);
-    let available = bin(f, pre, BinaryOp::Isub, c.end, src);
+    let available = match c.bound {
+        InputBound::End(end) => bin(f, pre, BinaryOp::Isub, end, src),
+        InputBound::Rem(ri) => initial[ri],
+    };
     let fits = bound(f, available);
     let room = bound(f, cap);
     let mut ok = and(f, fits, room);
@@ -261,6 +331,9 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
     done[c.count] = zero;
     done[c.len] = n;
     done[c.cursor] = bin(f, fast, BinaryOp::Iadd, src, n);
+    if let InputBound::Rem(ri) = c.bound {
+        done[ri] = bin(f, fast, BinaryOp::Isub, done[ri], n);
+    }
     let dest = f.block_call(c.header, &done);
     let jump = f.make_inst(InstData::Jump { dest }, &[]);
     f.append_inst(fast, jump);
@@ -268,11 +341,21 @@ fn expand(f: &mut Function, c: CopyLoop, cx: &PassCtx) -> Option<()> {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let candidates: Vec<_> = f.layout.iter().filter_map(|&h| recognize(f, h)).collect();
-    for c in candidates {
+    let mut changed = false;
+    let mut seen: SmallVec<[Block; 4]> = SmallVec::new();
+    loop {
+        let cand = f
+            .layout
+            .iter()
+            .copied()
+            .filter(|b| !seen.contains(b))
+            .find_map(|h| recognize(f, h));
+        let Some(c) = cand else { break };
+        seen.push(c.header);
         if expand(f, c, cx).is_some() {
-            return true;
+            changed = true;
+            crate::util::pipe_fast_mark_cfg_dirty();
         }
     }
-    false
+    changed
 }

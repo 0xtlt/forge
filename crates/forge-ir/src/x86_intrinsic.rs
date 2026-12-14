@@ -51,7 +51,7 @@ pub enum X86IntrinsicKind {
     Bmi,
     /// SSE4.2 CRC-32C accumulation (8/16/32/64-bit source).
     Crc32,
-    /// Two-operand 256-bit AVX2 integer vector op: `(v256, v256) -> v256`.
+    /// Two-operand 256-bit AVX2 integer vector op, or `vpermps`: `(v256, v256) -> v256`.
     Avx2Binary256,
     /// Two-operand 256-bit AVX2 integer vector op with an immediate byte: `(v256, v256) -> v256`.
     Avx2BinaryImm256,
@@ -449,6 +449,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("vpunpckhdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
     spec("vpunpckhqdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
     spec("vpermd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpermps_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
 
     // AVX2 256-bit integer binary immediate ops: (v256, v256) -> v256.
     spec("vpalignr_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),

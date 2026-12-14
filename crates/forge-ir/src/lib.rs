@@ -26,6 +26,7 @@ pub mod pgo;
 pub mod print;
 pub mod sidecar;
 pub mod threads;
+pub mod time;
 mod types;
 pub mod unwind;
 pub mod verify;

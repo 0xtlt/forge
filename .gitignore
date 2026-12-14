@@ -3,6 +3,7 @@
 *.o
 /bench/out
 bench/*/Cargo.lock
+!bench/kernels/Cargo.lock
 bench/*/*/Cargo.lock
 bench/**/rust-toolchain.toml
 

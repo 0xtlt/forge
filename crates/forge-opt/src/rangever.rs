@@ -176,6 +176,30 @@ fn pick(f: &Function, done: &[Block]) -> Option<Candidate> {
         let Some(lt) = f.terminator(latch) else { continue };
         let back: SmallVec<[usize; 2]> = (0..num_edges(f, lt)).filter(|&e| edge(f, lt, e).block == h).collect();
         let [be] = back[..] else { continue };
+        // The exit test: the trips the body runs (checked before building
+        // `inst_blocks` and computing linear steps).
+        let Some(ht) = f.terminator(h) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { continue };
+        let (body_on_true, out) = match (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index())) {
+            (true, false) => (true, else_dest.block),
+            (false, true) => (false, then_dest.block),
+            _ => continue,
+        };
+        if out == h {
+            continue;
+        }
+        let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else { continue };
+        let ty = f.value_type(a);
+        if !ty.is_int() || ty.bits() > 64 || f.value_type(b) != ty {
+            continue;
+        }
+        // Range checks must live in a loop block other than the header.
+        let has_body_brif = l.blocks.iter().any(|&blk| {
+            blk != h && matches!(f.terminator(blk).map(|t| f.inst(t)), Some(InstData::Brif { .. }))
+        });
+        if !has_body_brif {
+            continue;
+        }
         let latch_args: SmallVec<[Value; 8]> = f.list(edge(f, lt, be).args).iter().copied().collect();
         let iblock = iblock.get_or_insert_with(|| inst_blocks(f));
         let invariant = |v: Value| match f.value_def(v) {
@@ -194,22 +218,6 @@ fn pick(f: &Function, done: &[Block]) -> Option<Candidate> {
                 d.terms.is_empty().then_some(d.k)
             })
             .collect();
-        // The exit test: the trips the body runs.
-        let Some(ht) = f.terminator(h) else { continue };
-        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { continue };
-        let (body_on_true, out) = match (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index())) {
-            (true, false) => (true, else_dest.block),
-            (false, true) => (false, then_dest.block),
-            _ => continue,
-        };
-        if out == h {
-            continue;
-        }
-        let Some(&InstData::Icmp { cc, args: [a, b] }) = f.value_inst_data(cond) else { continue };
-        let ty = f.value_type(a);
-        if !ty.is_int() || ty.bits() > 64 || f.value_type(b) != ty {
-            continue;
-        }
         // The condition that keeps the body running.
         let cc = if body_on_true { cc } else { cc.inverse() };
         let trip = |v: &Lin| at_trip(f, v, h, &entry_args, &steps, &invariant);

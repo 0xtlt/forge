@@ -25,6 +25,8 @@ enum Label {
     LoopExit(Block),
     /// Shared edge-copy stub block inside a merge block ([`LowerCx::plan_edge_stubs`]).
     Stub(u32),
+    /// Shared shadow-stack epilogue block at the top of a multi-return framed function.
+    Epilogue,
     /// Internal anonymous structured block (e.g. `if`, `switch` arm, or helper block).
     Anon,
     /// Internal anonymous `loop` inside the lowering of one instruction
@@ -110,8 +112,10 @@ enum StubArgKey {
 
 struct EdgeStub {
     target: Block,
-    key: SmallVec<[StubArgKey; 4]>,
-    sample: BlockCall,
+    /// `(param_index, canonical_key, sample_arg)` for every parameter set by this stub.
+    entries: SmallVec<[(u32, StubArgKey, Value); 4]>,
+    /// Number of incoming edges routed to this stub (used to place the hottest stub last).
+    edge_count: u32,
 }
 
 /// What a tail call calls ([`LowerCx::plan_tail_calls`]).
@@ -285,6 +289,11 @@ struct LowerCx<'a> {
     edge_stubs: Vec<EdgeStub>,
     /// Merge block index -> indices into `edge_stubs` hosted right inside its `block`.
     merge_stubs: Vec<SmallVec<[u32; 2]>>,
+    /// `(from_block, target_block, arg_list)` -> stub id assigned by `plan_edge_stubs`.
+    edge_to_stub: rustc_hash::FxHashMap<(Block, Block, ValueList), u32>,
+    /// True when the function body is wrapped in a single `Label::Epilogue` block
+    /// that restores `__stack_pointer` once for all `Return` terminators.
+    shared_epilogue: bool,
     /// Block index -> the tail call that ends it
     /// ([`LowerCx::plan_tail_calls`]).
     tail_calls: Vec<Option<TailCall>>,
@@ -428,6 +437,8 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         in_frame: Vec::new(),
         edge_stubs: Vec::new(),
         merge_stubs: Vec::new(),
+        edge_to_stub: rustc_hash::FxHashMap::default(),
+        shared_epilogue: false,
         tail_calls: Vec::new(),
         tail_role: Vec::new(),
         has_pads,
@@ -452,10 +463,14 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     }
     cx.plan_zext();
     cx.plan_pairs();
-    cx.plan_values();
 
-    // Analyze CFG and emit structured control flow.
+    // Analyze CFG early so `plan_values` can use dominator information for
+    // `StackAddr` CSE before structured emission.
     let plan = analyze_cfg(func);
+    cx.plan_values(match plan {
+        CfgPlan::Reducible(ref info) => Some(info),
+        CfgPlan::Irreducible { .. } => None,
+    });
     // A landing pad restores `__stack_pointer` to the frame, which is
     // then allocated at entry: every pad is entered with the frame live.
     if let CfgPlan::Reducible(ref info) = plan
@@ -487,7 +502,54 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         CfgPlan::Reducible(ref info) => {
             cx.plan_typed_merges(info);
             cx.plan_edge_stubs(info);
+            // When a framed function with entry-allocated frame and <= 1 Wasm result
+            // has 2+ reachable non-tail `Return` terminators, wrap the body in a single
+            // `Label::Epilogue` block so `__stack_pointer` is restored once at the end
+            // instead of duplicating the 4-instruction epilogue at every return site.
+            if cx.frame_size > 0
+                && !has_pads
+                && cx.frame_home.is_none()
+                && cx.wasm_sig.wasm_type.results.len() <= 1
+            {
+                let mut ret_count = 0usize;
+                for &b in &func.layout {
+                    if info.rpo_pos[b.index()] == u32::MAX {
+                        continue;
+                    }
+                    if cx.tail_calls.get(b.index()).copied().flatten().is_some() {
+                        continue;
+                    }
+                    if let Some(term) = func.terminator(b)
+                        && matches!(*func.inst(term), InstData::Return { .. })
+                    {
+                        ret_count += 1;
+                    }
+                }
+                if ret_count >= 2 {
+                    cx.shared_epilogue = true;
+                    if let Some(&vt) = cx.wasm_sig.wasm_type.results.first() {
+                        cx.emit_ctl(Ctl::Block);
+                        cx.emit_op(op::BLOCK);
+                        cx.code.push(vt as u8);
+                        cx.labels.push(Label::Epilogue);
+                    } else {
+                        cx.emit_block(Label::Epilogue);
+                    }
+                }
+            }
             cx.emit_reducible_tree(info, info.entry)?;
+            if cx.shared_epilogue {
+                if !cx.wasm_sig.wasm_type.results.is_empty()
+                    && !matches!(
+                        cx.last_op,
+                        op::BR | op::BR_TABLE | op::RETURN | op::UNREACHABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT
+                    )
+                {
+                    cx.emit_exit(op::UNREACHABLE);
+                }
+                cx.emit_end();
+                cx.emit_epilogue();
+            }
         }
         CfgPlan::Irreducible { ref blocks, ref block_to_idx } => {
             cx.emit_irreducible(blocks, block_to_idx)?;
@@ -502,7 +564,10 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     // `trap`, so falling off the end of the top-level structured block is
     // unreachable. A function with a Wasm return value whose body ends in a
     // structured `end` needs an `unreachable` there to validate.
-    if cx.last_op == op::RETURN {
+    if cx.shared_epilogue {
+        // The shared epilogue leaves the function result (if any) on the stack
+        // right before the closing `end`.
+    } else if cx.last_op == op::RETURN {
         // A `return` that ends the body: the results are what is on the stack.
         cx.code.pop();
         cx.ctl_ops.pop();
@@ -1114,7 +1179,7 @@ impl<'a> LowerCx<'a> {
     /// Decides which results never get a `local.set` where the IR defines
     /// them (`skip`): values written again at each use, single-use results
     /// emitted at their use, and unused ones.
-    fn plan_values(&mut self) {
+    fn plan_values(&mut self, reducible: Option<&ReducibleInfo>) {
         let f = self.func;
         self.local_src = vec![LocalSrc::Local; self.num_params as usize + self.non_param_locals.len()];
         let mut uses = vec![0u32; f.values.len()];
@@ -1179,17 +1244,85 @@ impl<'a> LowerCx<'a> {
             }
         }
 
+        // Dominator CSE for non-zero `StackAddr` instructions with the same
+        // frame offset: merge dominated duplicates into their dominating
+        // `StackAddr` so `remat_cost` sees the combined use count and caches
+        // repeated `fp + off` addresses in a single local (`local.tee` at first use).
+        if let Some(info) = reducible
+            && self.fp_local.is_some()
+        {
+            let mut order: Vec<Block> = f.layout.iter().copied().filter(|&b| info.rpo_pos[b.index()] != u32::MAX).collect();
+            order.sort_by_key(|b| info.rpo_pos[b.index()]);
+            type SeenAddr = (Block, Inst, Value);
+            // total_off -> list of `(block, inst, value)` seen in RPO order.
+            let mut seen_addrs: rustc_hash::FxHashMap<i32, SmallVec<[SeenAddr; 4]>> =
+                rustc_hash::FxHashMap::default();
+            for &b in &order {
+                for &i in f.block_insts(b) {
+                    if self.skip[i.index()] {
+                        continue;
+                    }
+                    let InstData::StackAddr { slot, offset } = *f.inst(i) else { continue };
+                    let total_off = (self.slot_offsets[slot.index()] as i32).wrapping_add(offset);
+                    if total_off == 0 {
+                        continue;
+                    }
+                    let v = f.first_result(i);
+                    if f.resolve(v) != v {
+                        continue;
+                    }
+                    let real = uses[v.index()] - folded[v.index()];
+                    if real == 0 {
+                        continue;
+                    }
+                    let list = seen_addrs.entry(total_off).or_default();
+                    if let Some(&(db, _di, dv)) = list.iter().find(|&&(db, _, _)| info.dom.dominates(db, b)) {
+                        self.value_locals[v.index()] = self.value_locals[dv.index()];
+                        self.skip[i.index()] = true;
+                        uses[dv.index()] += real;
+                        hidden_read[dv.index()] |= hidden_read[v.index()];
+                        if db == b {
+                            block_users[dv.index()] += block_users[v.index()];
+                            if first_user[v.index()] != u32::MAX {
+                                let fv = first_user[v.index()];
+                                let fd = first_user[dv.index()];
+                                if fd == u32::MAX || pos[fv as usize].1 < pos[fd as usize].1 {
+                                    first_user[dv.index()] = fv;
+                                }
+                            }
+                        }
+                    } else {
+                        list.push((b, i, v));
+                    }
+                }
+            }
+        }
+
         // A value that does not depend on where it is computed is written
         // again at each use when that takes no more bytes than a local
         // (`local.set` once, `local.get` per use).
         for (_, i) in f.layout_insts() {
+            if self.skip[i.index()] {
+                continue;
+            }
             let Some(cost) = self.remat_cost(i) else { continue };
             let v = f.first_result(i);
             if f.resolve(v) != v {
                 continue;
             }
             let n = uses[v.index()] - folded[v.index()];
-            if n * cost <= cost + 2 + 2 * n {
+            let is_nonzero_stack_addr = matches!(
+                *f.inst(i),
+                InstData::StackAddr { slot, offset } if (self.slot_offsets[slot.index()] as i32).wrapping_add(offset) != 0
+            );
+            let remat = if is_nonzero_stack_addr && n == 2 && block_users[v.index()] >= 2 {
+                // Two uses in the same block: `local.tee` at first use + `local.get`
+                // saves 1 instruction, 1-2 bytes, and 1 executed instruction vs remat.
+                false
+            } else {
+                n * cost <= cost + 2 + 2 * n
+            };
+            if remat {
                 self.skip[i.index()] = true;
                 self.local_src[self.value_locals[v.index()].lo as usize] = LocalSrc::Remat(i);
             }
@@ -1242,30 +1375,40 @@ impl<'a> LowerCx<'a> {
                     continue;
                 }
                 let Some(is_load) = self.deferrable(i) else {
-                    // Defer a single-use direct scalar call (no sret/varargs scratch)
-                    // into its immediately following user when every operand evaluated
+                    // Defer a direct scalar call (no sret/varargs scratch) into
+                    // its immediately following user when every operand evaluated
                     // before the call result is pure and does not read memory.
+                    // For multi-use calls, `local.set; local.get` folds into
+                    // `local.tee`, saving a `local.get` and letting `store` /
+                    // `call` keep the address/prefix on the operand stack.
                     if self.deferrable_call(i) {
                         let v = f.first_result(i);
-                        if f.resolve(v) == v
-                            && !hidden_read[v.index()]
-                            && uses[v.index()] - folded[v.index()] == 1
-                        {
-                            let u = user[v.index()] as usize;
+                        let real_uses = uses[v.index()] - folded[v.index()];
+                        if f.resolve(v) == v && !hidden_read[v.index()] && real_uses >= 1 {
+                            let is_multi = real_uses > 1;
+                            let u = if is_multi { first_user[v.index()] as usize } else { user[v.index()] as usize };
                             if u != u32::MAX as usize {
                                 let ui = Inst::new(u);
                                 let (ub, uk) = pos[u];
                                 let uk = uk as usize;
+                                let multi_ok = !is_multi
+                                    || self.straight_line_user(ui)
+                                    || (uk + 1 == n
+                                        && matches!(*f.inst(ui), InstData::Brif { cond, .. } if f.resolve(cond) == v));
                                 if ub == bi as u32
                                     && uk > k
                                     && !self.skip[u]
                                     && !self.reads_halves(ui)
                                     && self.terminator_reads_value(ui, v)
+                                    && multi_ok
                                     && insts[k + 1..uk].iter().all(|&j| self.skip[j.index()])
                                     && self.call_user_prefix_pure(ui, v)
                                 {
                                     self.skip[i.index()] = true;
                                     self.deferred[i.index()] = true;
+                                    if is_multi {
+                                        self.multi_use[i.index()] = true;
+                                    }
                                     root[k] = uk as u32;
                                     depth[k] = 1;
                                 }
@@ -1762,6 +1905,7 @@ impl<'a> LowerCx<'a> {
             }
             InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
             InstData::Select { .. } => scalar,
+            InstData::StackAddr { .. } => self.fp_local.is_some(),
             // SIMD128 operations read their operands with `local.get`
             // only (no scratch local, no `if`), like the scalar ones
             // above: a vectorized loop's load-op-store chain stackifies.
@@ -2535,8 +2679,7 @@ impl<'a> LowerCx<'a> {
                     let n = stubs.len();
                     for (idx, sid) in stubs.into_iter().enumerate() {
                         self.emit_end(); // close Label::Stub(sid)
-                        let sample = self.edge_stubs[sid as usize].sample;
-                        self.emit_parallel_copy(&sample);
+                        self.emit_stub_copies(sid);
                         if idx + 1 < n {
                             let depth = self
                                 .find_label_depth(Label::Block(m))
@@ -2632,69 +2775,90 @@ impl<'a> LowerCx<'a> {
             .copied()
     }
 
-    /// Canonical key for `bc`'s arguments when every argument is either a
-    /// rematerializable constant/address valid at `idom` or a non-deferred SSA
-    /// value defined in a block dominating `idom`.
-    fn stub_key(&self, info: &ReducibleInfo, idom: Block, bc: &BlockCall, def_block: &[Block]) -> Option<(SmallVec<[StubArgKey; 4]>, usize)> {
+    /// Extract all stub-eligible `(param_idx, StubArgKey, sample_arg)` assignments
+    /// for forward edge `bc`, plus whether every non-trivial copy of `bc` is covered.
+    #[allow(clippy::type_complexity)]
+    fn stub_eligible_entries(
+        &self,
+        info: &ReducibleInfo,
+        idom: Block,
+        bc: &BlockCall,
+        def_block: &[Block],
+    ) -> (SmallVec<[(u32, StubArgKey, Value); 4]>, bool) {
         let f = self.func;
         let params = f.block_params(bc.block);
         let args = f.list(bc.args);
         if params.is_empty() || params.len() != args.len() {
-            return None;
+            return (SmallVec::new(), false);
         }
-        let mut key = SmallVec::with_capacity(args.len());
-        let mut copies = 0usize;
-        for (&arg, &param) in args.iter().zip(params) {
+        // Keep exception-shadow merges out of partial/full stubs so `exnref`
+        // parallel copies stay intact.
+        if !self.exn_shadow.is_empty() && params.iter().any(|&p| self.shadow_of(p).is_some()) {
+            return (SmallVec::new(), false);
+        }
+        let mut entries = SmallVec::new();
+        let mut is_full = true;
+        for (idx, (&arg, &param)) in args.iter().zip(params).enumerate() {
             let v = f.resolve(arg);
             let src = self.slot(v);
             let dst = self.slot(param);
-            if src.lo != dst.lo {
-                copies += 1;
+            if src.lo == dst.lo && (src.hi == u32::MAX || src.hi == dst.hi) {
+                continue;
             }
-            if src.hi != u32::MAX && src.hi != dst.hi {
-                copies += 1;
-            }
-            match self.local_src.get(src.lo as usize).copied().unwrap_or(LocalSrc::Local) {
-                LocalSrc::Pending(_) => return None,
-                LocalSrc::Remat(inst) => {
-                    let k = match *f.inst(inst) {
-                        InstData::Iconst { ty, imm } => StubArgKey::Iconst(ty, imm),
-                        InstData::Fconst { ty, bits } => StubArgKey::Fconst(ty, bits),
-                        InstData::StackAddr { slot, offset } => {
-                            if !self.frame_live(idom) {
-                                return None;
-                            }
-                            StubArgKey::StackAddr(slot, offset)
-                        }
-                        InstData::SymbolAddr { sym, offset } => StubArgKey::SymbolAddr(sym, offset),
-                        InstData::TlsAddr { data } => StubArgKey::TlsAddr(data),
-                        _ => return None,
-                    };
-                    key.push(k);
-                }
+            let key = match self.local_src.get(src.lo as usize).copied().unwrap_or(LocalSrc::Local) {
+                LocalSrc::Pending(_) => None,
+                LocalSrc::Remat(inst) => match *f.inst(inst) {
+                    InstData::Iconst { ty, imm } => Some(StubArgKey::Iconst(ty, imm)),
+                    InstData::Fconst { ty, bits } => Some(StubArgKey::Fconst(ty, bits)),
+                    InstData::StackAddr { slot, offset } if self.frame_live(idom) => {
+                        Some(StubArgKey::StackAddr(slot, offset))
+                    }
+                    InstData::SymbolAddr { sym, offset } => Some(StubArgKey::SymbolAddr(sym, offset)),
+                    InstData::TlsAddr { data } => Some(StubArgKey::TlsAddr(data)),
+                    _ => None,
+                },
                 LocalSrc::Local => {
                     if f.value_inst(v).is_some_and(|d| self.deferred[d.index()]) {
-                        return None;
+                        None
+                    } else {
+                        let db = def_block[v.index()];
+                        if db != Block::INVALID && info.dom.dominates(db, idom) && !params.contains(&v) {
+                            Some(StubArgKey::Val(v))
+                        } else {
+                            None
+                        }
                     }
-                    let db = def_block[v.index()];
-                    if db == Block::INVALID || !info.dom.dominates(db, idom) {
-                        return None;
-                    }
-                    key.push(StubArgKey::Val(v));
                 }
+            };
+            if let Some(k) = key {
+                entries.push((idx as u32, k, v));
+            } else {
+                is_full = false;
             }
         }
-        (copies > 0).then_some((key, copies))
+        let full = is_full && !entries.is_empty();
+        (entries, full)
     }
 
-    /// Factors repeated identical forward edge-copy sequences targeting the
-    /// same untyped merge block `m` into a single shared stub block right
-    /// inside `m`'s structured `block`. Edges in the stub group become bare
-    /// `br`/`br_if` branches with zero local copies.
+    /// Number of Wasm local slots copied by `entries`.
+    fn stub_copy_slots(&self, entries: &[(u32, StubArgKey, Value)]) -> usize {
+        entries
+            .iter()
+            .map(|&(_, _, v)| if self.slot(v).hi != u32::MAX { 2 } else { 1 })
+            .sum()
+    }
+
+    /// Factors repeated full and partial forward edge-copy sequences targeting
+    /// the same untyped merge block `m` into shared stub blocks right inside
+    /// `m`'s structured `block`. Full-stub edges become bare `br`/`br_if`
+    /// branches; partial-stub edges emit only their varying copies before
+    /// branching to the stub, which runs the shared constant/dominating copies
+    /// once.
     fn plan_edge_stubs(&mut self, info: &ReducibleInfo) {
         let f = self.func;
         let nb = f.blocks.len();
         self.merge_stubs = vec![SmallVec::new(); nb];
+        self.edge_to_stub.clear();
         if !f.layout.iter().any(|&b| info.is_merge[b.index()] && !self.typed_merge[b.index()] && !f.block_params(b).is_empty()) {
             return;
         }
@@ -2712,9 +2876,15 @@ impl<'a> LowerCx<'a> {
                 }
             }
         }
-        type GroupKey = (Block, SmallVec<[StubArgKey; 4]>);
-        let mut counts: rustc_hash::FxHashMap<GroupKey, (u32, u32, usize, BlockCall)> = rustc_hash::FxHashMap::default();
-        let mut order: Vec<GroupKey> = Vec::new();
+        struct EdgeInfo {
+            from: Block,
+            bc: BlockCall,
+            is_brif: bool,
+            entries: SmallVec<[(u32, StubArgKey, Value); 4]>,
+            is_full: bool,
+        }
+        let mut per_merge: rustc_hash::FxHashMap<Block, Vec<EdgeInfo>> = rustc_hash::FxHashMap::default();
+        let mut merge_order: Vec<Block> = Vec::new();
         for &b in &f.layout {
             if info.rpo_pos[b.index()] == u32::MAX {
                 continue;
@@ -2731,15 +2901,20 @@ impl<'a> LowerCx<'a> {
                     return;
                 }
                 let Some(idom) = info.dom.idom(m) else { return };
-                let Some((key, copies)) = self.stub_key(info, idom, bc, &def_block) else { return };
-                let gk = (m, key);
-                if let Some(entry) = counts.get_mut(&gk) {
-                    entry.0 += 1;
-                    entry.1 += u32::from(is_brif);
-                } else {
-                    counts.insert(gk.clone(), (1, u32::from(is_brif), copies, *bc));
-                    order.push(gk);
+                let (entries, is_full) = self.stub_eligible_entries(info, idom, bc, &def_block);
+                if entries.is_empty() {
+                    return;
                 }
+                if !per_merge.contains_key(&m) {
+                    merge_order.push(m);
+                }
+                per_merge.entry(m).or_default().push(EdgeInfo {
+                    from: b,
+                    bc: *bc,
+                    is_brif,
+                    entries,
+                    is_full,
+                });
             };
             if let InstData::Invoke { ref normal, .. } = *f.inst(term) {
                 visit(normal);
@@ -2747,16 +2922,163 @@ impl<'a> LowerCx<'a> {
                 f.for_each_dest(term, visit);
             }
         }
-        for gk in order {
-            let (cnt, brif_edges, copies, sample) = counts[&gk];
-            // Profitable when eliminating (cnt - 1) copies of `copies` moves
-            // plus `if ... end` framing on `Brif` edges outweighs the stub
-            // block's 3-5 byte framing overhead.
-            if cnt >= 2 && (cnt as usize - 1) * 4 * copies + 3 * brif_edges as usize > 5 {
-                let sid = self.edge_stubs.len() as u32;
-                let target = gk.0;
-                self.edge_stubs.push(EdgeStub { target, key: gk.1, sample });
-                self.merge_stubs[target.index()].push(sid);
+
+        for m in merge_order {
+            let edges = &per_merge[&m];
+            if edges.len() < 2 {
+                continue;
+            }
+            let mut claimed = vec![false; edges.len()];
+
+            // Pass 1: exact full stubs (preserves bare `br_if` eligibility).
+            type KeyVec = SmallVec<[(u32, StubArgKey); 4]>;
+            let mut full_groups: rustc_hash::FxHashMap<KeyVec, Vec<usize>> = rustc_hash::FxHashMap::default();
+            let mut full_order: Vec<KeyVec> = Vec::new();
+            for (ei, e) in edges.iter().enumerate() {
+                if !e.is_full {
+                    continue;
+                }
+                let key: KeyVec = e.entries.iter().map(|&(idx, k, _)| (idx, k)).collect();
+                if !full_groups.contains_key(&key) {
+                    full_order.push(key.clone());
+                }
+                full_groups.entry(key).or_default().push(ei);
+            }
+            for key in full_order {
+                let group = &full_groups[&key];
+                let cnt = group.len();
+                if cnt < 2 {
+                    continue;
+                }
+                let sample_entries = &edges[group[0]].entries;
+                let copies = self.stub_copy_slots(sample_entries);
+                let brif_edges = group.iter().filter(|&&ei| edges[ei].is_brif).count();
+                if (cnt - 1) * 4 * copies + 3 * brif_edges > 5 {
+                    let sid = self.edge_stubs.len() as u32;
+                    self.edge_stubs.push(EdgeStub {
+                        target: m,
+                        entries: sample_entries.clone(),
+                        edge_count: cnt as u32,
+                    });
+                    self.merge_stubs[m.index()].push(sid);
+                    for &ei in group {
+                        claimed[ei] = true;
+                        let e = &edges[ei];
+                        self.edge_to_stub.insert((e.from, e.bc.block, e.bc.args), sid);
+                    }
+                }
+            }
+
+            // Pass 2: partial stubs on remaining unclaimed edges (e.g. shared
+            // zero-inits or dominating copies when 1-2 arguments vary per edge).
+            let mut unclaimed: Vec<usize> = (0..edges.len()).filter(|&i| !claimed[i] && edges[i].entries.len() >= 2).collect();
+            if unclaimed.len() >= 2 && unclaimed.len() <= 128 {
+                loop {
+                    let mut candidates: Vec<SmallVec<[(u32, StubArgKey, Value); 4]>> = Vec::new();
+                    let mut seen_cand: rustc_hash::FxHashSet<KeyVec> = rustc_hash::FxHashSet::default();
+                    let mut add_cand = |entries: SmallVec<[(u32, StubArgKey, Value); 4]>| {
+                        if entries.len() < 2 {
+                            return;
+                        }
+                        let k: KeyVec = entries.iter().map(|&(idx, key, _)| (idx, key)).collect();
+                        if seen_cand.insert(k) {
+                            candidates.push(entries);
+                        }
+                    };
+                    for &ei in &unclaimed {
+                        add_cand(edges[ei].entries.clone());
+                        let const_only: SmallVec<[(u32, StubArgKey, Value); 4]> = edges[ei]
+                            .entries
+                            .iter()
+                            .copied()
+                            .filter(|&(_, k, _)| !matches!(k, StubArgKey::Val(_)))
+                            .collect();
+                        add_cand(const_only);
+                    }
+                    // Pairwise intersections catch shared subsets when edges differ in 1-2 slots.
+                    for a in 0..unclaimed.len() {
+                        let ea = &edges[unclaimed[a]].entries;
+                        for b in (a + 1)..unclaimed.len() {
+                            let eb = &edges[unclaimed[b]].entries;
+                            let mut inter: SmallVec<[(u32, StubArgKey, Value); 4]> = SmallVec::new();
+                            let (mut ia, mut ib) = (0usize, 0usize);
+                            while ia < ea.len() && ib < eb.len() {
+                                match ea[ia].0.cmp(&eb[ib].0) {
+                                    std::cmp::Ordering::Less => ia += 1,
+                                    std::cmp::Ordering::Greater => ib += 1,
+                                    std::cmp::Ordering::Equal => {
+                                        if ea[ia].1 == eb[ib].1 {
+                                            inter.push(ea[ia]);
+                                        }
+                                        ia += 1;
+                                        ib += 1;
+                                    }
+                                }
+                            }
+                            add_cand(inter);
+                        }
+                    }
+
+                    let mut best: Option<(usize, usize, Vec<usize>)> = None; // (savings, cand_idx, matched_edges)
+                    for (ci, cand) in candidates.iter().enumerate() {
+                        let mut matched = Vec::new();
+                        let mut brif_full = 0usize;
+                        for &ei in &unclaimed {
+                            let ee = &edges[ei].entries;
+                            // Check cand ⊆ ee (both sorted by param_idx).
+                            let mut j = 0usize;
+                            let mut all = true;
+                            for &(pi, pk, _) in cand {
+                                while j < ee.len() && ee[j].0 < pi {
+                                    j += 1;
+                                }
+                                if j >= ee.len() || ee[j].0 != pi || ee[j].1 != pk {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            if all {
+                                matched.push(ei);
+                                if edges[ei].is_full && edges[ei].is_brif && cand.len() == ee.len() {
+                                    brif_full += 1;
+                                }
+                            }
+                        }
+                        if matched.len() < 2 {
+                            continue;
+                        }
+                        let copies = self.stub_copy_slots(cand);
+                        let gain = (matched.len() - 1) * 4 * copies + 3 * brif_full;
+                        if gain > 5 && best.as_ref().is_none_or(|b| gain > b.0) {
+                            best = Some((gain, ci, matched));
+                        }
+                    }
+
+                    let Some((_, ci, matched)) = best else { break };
+                    let sid = self.edge_stubs.len() as u32;
+                    self.edge_stubs.push(EdgeStub {
+                        target: m,
+                        entries: candidates[ci].clone(),
+                        edge_count: matched.len() as u32,
+                    });
+                    self.merge_stubs[m.index()].push(sid);
+                    for &ei in &matched {
+                        claimed[ei] = true;
+                        let e = &edges[ei];
+                        self.edge_to_stub.insert((e.from, e.bc.block, e.bc.args), sid);
+                    }
+                    unclaimed.retain(|&ei| !claimed[ei]);
+                    if unclaimed.len() < 2 {
+                        break;
+                    }
+                }
+            }
+
+            // Place the stub with the most incoming edges last so it falls
+            // straight through into `m` without a trailing `br`.
+            if self.merge_stubs[m.index()].len() > 1 {
+                let stubs = &mut self.merge_stubs[m.index()];
+                stubs.sort_by_key(|&sid| self.edge_stubs[sid as usize].edge_count);
             }
         }
     }
@@ -2764,47 +3086,40 @@ impl<'a> LowerCx<'a> {
     /// Returns the shared edge-copy stub for forward edge `from -> bc`, if any.
     fn edge_stub(&self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Option<u32> {
         let m = bc.block;
-        let stubs = self.merge_stubs.get(m.index())?;
-        if stubs.is_empty()
-            || info.rpo_pos[m.index()] <= info.rpo_pos[from.index()]
-            || self.leaves_frame(from, m)
-        {
+        if info.rpo_pos[m.index()] <= info.rpo_pos[from.index()] || self.leaves_frame(from, m) {
             return None;
         }
+        self.edge_to_stub.get(&(from, bc.block, bc.args)).copied()
+    }
+
+    /// Whether stub `sid` covers every non-identity parameter copy of `bc`.
+    fn stub_is_full_for(&self, sid: u32, bc: &BlockCall) -> bool {
+        let st = &self.edge_stubs[sid as usize];
         let f = self.func;
+        let params = f.block_params(bc.block);
         let args = f.list(bc.args);
-        'outer: for &sid in stubs {
-            let st = &self.edge_stubs[sid as usize];
-            debug_assert_eq!(st.target, m);
-            if st.key.len() != args.len() {
+        if !self.exn_shadow.is_empty() && params.iter().any(|&p| self.shadow_of(p).is_some()) {
+            return false;
+        }
+        for (idx, (&arg, &param)) in args.iter().zip(params).enumerate() {
+            let (src, dst) = (self.slot(arg), self.slot(param));
+            if src.lo == dst.lo && (src.hi == u32::MAX || src.hi == dst.hi) {
                 continue;
             }
-            for (&arg, &expected) in args.iter().zip(&st.key) {
-                let v = f.resolve(arg);
-                let src = self.slot(v);
-                let actual = match self.local_src.get(src.lo as usize).copied().unwrap_or(LocalSrc::Local) {
-                    LocalSrc::Pending(_) => continue 'outer,
-                    LocalSrc::Remat(inst) => match *f.inst(inst) {
-                        InstData::Iconst { ty, imm } => StubArgKey::Iconst(ty, imm),
-                        InstData::Fconst { ty, bits } => StubArgKey::Fconst(ty, bits),
-                        InstData::StackAddr { slot, offset } => StubArgKey::StackAddr(slot, offset),
-                        InstData::SymbolAddr { sym, offset } => StubArgKey::SymbolAddr(sym, offset),
-                        InstData::TlsAddr { data } => StubArgKey::TlsAddr(data),
-                        _ => continue 'outer,
-                    },
-                    LocalSrc::Local => StubArgKey::Val(v),
-                };
-                if actual != expected {
-                    continue 'outer;
-                }
+            if !st.entries.iter().any(|&(pi, _, _)| pi == idx as u32) {
+                return false;
             }
-            return Some(sid);
         }
-        None
+        true
     }
 
     fn emit_reducible_branch(&mut self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Result<(), CodegenError> {
         if let Some(sid) = self.edge_stub(info, from, bc) {
+            // Emit any varying copies not covered by the stub, then branch to the stub.
+            if !self.stub_is_full_for(sid, bc) {
+                let covered: SmallVec<[u32; 8]> = self.edge_stubs[sid as usize].entries.iter().map(|&(pi, _, _)| pi).collect();
+                self.emit_parallel_copy_filtered(bc, |pi| !covered.contains(&(pi as u32)));
+            }
             let depth = self
                 .find_label_depth(Label::Stub(sid))
                 .ok_or_else(|| CodegenError::Invalid(format!("missing stub label {sid} for {}", bc.block)))?;
@@ -2854,7 +3169,9 @@ impl<'a> LowerCx<'a> {
     /// The label an edge branches to when it is nothing but a `br`: no
     /// block argument to copy, and a target that is not emitted in place.
     fn bare_branch(&self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Option<Label> {
-        if let Some(sid) = self.edge_stub(info, from, bc) {
+        if let Some(sid) = self.edge_stub(info, from, bc)
+            && self.stub_is_full_for(sid, bc)
+        {
             return Some(Label::Stub(sid));
         }
         if self.leaves_frame(from, bc.block) {
@@ -3253,6 +3570,39 @@ impl<'a> LowerCx<'a> {
     // ------------------------------------------------------------------ parallel copy
 
     fn emit_parallel_copy(&mut self, bc: &BlockCall) {
+        self.emit_parallel_copy_filtered(bc, |_| true);
+    }
+
+    fn emit_stub_copies(&mut self, sid: u32) {
+        let target = self.edge_stubs[sid as usize].target;
+        let entries: SmallVec<[(u32, Value); 8]> =
+            self.edge_stubs[sid as usize].entries.iter().map(|&(pi, _, v)| (pi, v)).collect();
+        let params = self.func.block_params(target);
+        let mut moves: SmallVec<[(u32, u32); 8]> = SmallVec::new();
+        for (pi, arg) in entries {
+            let src = self.slot(arg);
+            let dst = self.slot(params[pi as usize]);
+            if src.lo != dst.lo {
+                moves.push((src.lo, dst.lo));
+            }
+            if src.hi != u32::MAX && src.hi != dst.hi {
+                moves.push((src.hi, dst.hi));
+            }
+        }
+        while let Some(k) = (0..moves.len()).find(|&k| !moves.iter().any(|&(src, _)| src == moves[k].1)) {
+            let (src, dst) = moves.remove(k);
+            self.emit_local_get(src);
+            self.emit_local_set(dst);
+        }
+        for &(src, _) in &moves {
+            self.emit_local_get(src);
+        }
+        for &(_, dst) in moves.iter().rev() {
+            self.emit_local_set(dst);
+        }
+    }
+
+    fn emit_parallel_copy_filtered(&mut self, bc: &BlockCall, include: impl Fn(usize) -> bool) {
         let params = self.func.block_params(bc.block);
         let args = self.func.list(bc.args);
         if params.is_empty() {
@@ -3263,7 +3613,10 @@ impl<'a> LowerCx<'a> {
         // of an edge that is not an unwind edge) has none: null.
         if !self.exn_shadow.is_empty() {
             let mut shadows: SmallVec<[(Option<u32>, u32); 2]> = SmallVec::new();
-            for (&arg, &param) in args.iter().zip(params) {
+            for (idx, (&arg, &param)) in args.iter().zip(params).enumerate() {
+                if !include(idx) {
+                    continue;
+                }
                 let Some(dst) = self.shadow_of(param) else { continue };
                 let src = self.shadow_of(arg);
                 if src != Some(dst) {
@@ -3287,7 +3640,10 @@ impl<'a> LowerCx<'a> {
         // destinations in reverse order implements arbitrary parallel copies
         // (including permutation cycles) with zero temporary locals.
         let mut moves: SmallVec<[(u32, u32); 8]> = SmallVec::new();
-        for (&arg, &param) in args.iter().zip(params) {
+        for (idx, (&arg, &param)) in args.iter().zip(params).enumerate() {
+            if !include(idx) {
+                continue;
+            }
             let src = self.slot(arg);
             let dst = self.slot(param);
             if src.lo != dst.lo {
@@ -3367,6 +3723,11 @@ impl<'a> LowerCx<'a> {
             for (&v, &(off, ty)) in ret_vals.iter().zip(&sret_layout.fields) {
                 self.emit_store_value_at_local(sret_ptr, off, ty, v, MemFlags::ALIGNED)?;
             }
+            if self.shared_epilogue {
+                let depth = self.find_label_depth(Label::Epilogue).expect("shared epilogue label");
+                self.emit_br(depth);
+                return Ok(());
+            }
             if frame {
                 self.emit_epilogue();
             }
@@ -3378,6 +3739,11 @@ impl<'a> LowerCx<'a> {
         // stack is restored.
         for (&v, ret_abi) in ret_vals.iter().zip(self.func.sig.returns.clone()) {
             self.push_abi_arg(v, ret_abi.ty, ret_abi.ext);
+        }
+        if self.shared_epilogue {
+            let depth = self.find_label_depth(Label::Epilogue).expect("shared epilogue label");
+            self.emit_br(depth);
+            return Ok(());
         }
         if frame {
             self.emit_epilogue();
@@ -5642,7 +6008,23 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_set(dst.lo);
                 }
                 (Type::I8 | Type::I16 | Type::I32, Type::I64) => {
-                    if !self.push_ext_load(arg, false, true) {
+                    // `uext_i64(trunc_i32(x >>_u k))` with `32 <= (k & 63) < 64`
+                    // already has zero upper 32 bits: skip both `i32.wrap_i64`
+                    // and `i64.extend_i32_u`.
+                    let folded_hi_shift = if src_ty == Type::I32
+                        && let Some(wide) = self.pending_trunc64(arg)
+                        && self.val_ty(wide) == Type::I64
+                        && let Some(&InstData::Binary { op: BinaryOp::Ushr, args: [_, sh] }) =
+                            self.func.value_inst_data(self.func.resolve(wide))
+                        && self.func.iconst_value(self.func.resolve(sh)).is_some_and(|c| (c as u64 & 63) >= 32)
+                    {
+                        self.local_src[src.lo as usize] = LocalSrc::Local;
+                        self.emit_local_get(self.slot(wide).lo);
+                        true
+                    } else {
+                        false
+                    };
+                    if !folded_hi_shift && !self.push_ext_load(arg, false, true) {
                         self.push_zext_i32(arg);
                         self.emit_op(op::I64_EXTEND_I32_U);
                     }
@@ -6035,6 +6417,48 @@ impl<'a> LowerCx<'a> {
         self.emit_local_set(dst);
     }
 
+    /// Leftmost non-deferred local read when pushing `v` (following single-use
+    /// pure pending unary/binary trees whose first operand is pushed first).
+    fn leftmost_local(&self, v: Value, depth: u32) -> Option<u32> {
+        if depth > 8 {
+            return None;
+        }
+        let s = self.slot(v).lo;
+        match self.local_src.get(s as usize).copied().unwrap_or(LocalSrc::Local) {
+            LocalSrc::Local => Some(s),
+            LocalSrc::Remat(_) => None,
+            LocalSrc::Pending(inst) => match *self.func.inst(inst) {
+                InstData::Unary {
+                    op:
+                        UnaryOp::NonNull
+                        | UnaryOp::Bnot
+                        | UnaryOp::Clz
+                        | UnaryOp::Ctz
+                        | UnaryOp::Popcnt
+                        | UnaryOp::Sext
+                        | UnaryOp::Uext
+                        | UnaryOp::Trunc
+                        | UnaryOp::Bitcast
+                        | UnaryOp::Fneg
+                        | UnaryOp::Fabs
+                        | UnaryOp::Sqrt
+                        | UnaryOp::Floor
+                        | UnaryOp::Ceil
+                        | UnaryOp::FTrunc
+                        | UnaryOp::Nearest
+                        | UnaryOp::FPromote
+                        | UnaryOp::FDemote,
+                    arg,
+                    ..
+                } => self.leftmost_local(arg, depth + 1),
+                InstData::Binary { args: [a, _], .. } if self.deferrable(inst) == Some(false) => {
+                    self.leftmost_local(a, depth + 1)
+                }
+                _ => None,
+            },
+        }
+    }
+
     // ------------------------------------------------------------------ binary ops
 
     fn emit_binary(&mut self, bop: BinaryOp, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
@@ -6048,14 +6472,18 @@ impl<'a> LowerCx<'a> {
 
         match bop {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
-                // For commutative ops, if `b` was just written by the immediately
-                // preceding `local.set`, push `b` first so `locals::compact`
-                // cancels the `local.set; local.get` pair.
+                // For commutative ops, if `b` (or the leftmost leaf of its pure
+                // pending tree) was just written by the immediately preceding
+                // `local.set`, push `b` first so `locals::compact` cancels the
+                // `local.set; local.get` pair.
                 let commutative = !matches!(bop, BinaryOp::Isub);
                 let swap = commutative
                     && sa.lo != sb.lo
-                    && self.last_set == (self.code.len(), sb.lo)
-                    && self.local_src.get(sb.lo as usize).copied().unwrap_or(LocalSrc::Local) == LocalSrc::Local;
+                    && self.last_set.0 == self.code.len()
+                    && self.leftmost_local(b, 0) == Some(self.last_set.1)
+                    && self.leftmost_local(a, 0) != Some(self.last_set.1)
+                    && self.is_pure_nonload_val(a, 0)
+                    && self.is_pure_nonload_val(b, 0);
                 let narrow_arith = matches!(ty, Type::I8 | Type::I16) && matches!(bop, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul);
                 let push_op = |cx: &mut Self, slot: LocalSlot| {
                     if narrow_arith
@@ -7286,8 +7714,11 @@ impl<'a> LowerCx<'a> {
         let sa = self.slot(a);
         let sb = self.slot(b);
         let can_swap = sa.lo != sb.lo
-            && self.last_set == (self.code.len(), sb.lo)
-            && self.local_src.get(sb.lo as usize).copied().unwrap_or(LocalSrc::Local) == LocalSrc::Local;
+            && self.last_set.0 == self.code.len()
+            && self.leftmost_local(b, 0) == Some(self.last_set.1)
+            && self.leftmost_local(a, 0) != Some(self.last_set.1)
+            && self.is_pure_nonload_val(a, 0)
+            && self.is_pure_nonload_val(b, 0);
         match ty {
             Type::I8 | Type::I16 | Type::I32 => {
                 let swap = can_swap && (ty == Type::I32 || (!cc.is_signed() && self.is_zero_extended(b)));

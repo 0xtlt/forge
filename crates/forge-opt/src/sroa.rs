@@ -114,6 +114,7 @@ struct Access {
     off: i64,
     ty: Type,
     store: bool,
+    order: u32,
 }
 
 #[derive(Default)]
@@ -126,6 +127,7 @@ struct SlotUses {
     escapes: SmallVec<[Block; 2]>,
     accesses: SmallVec<[Access; 4]>,
     memops: Vec<(Inst, Block)>,
+    lifetimes: SmallVec<[(Inst, Block, u32); 2]>,
 }
 
 impl SlotUses {
@@ -188,8 +190,10 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
         alias_args: std::cell::Cell::new(false),
     };
     let mut has_der = false;
+    let mut order = 0u32;
     for &b in rpo {
         for &i in f.block_insts(b) {
+            order += 1;
             let bad = |a: &mut Analysis, v: Value| {
                 if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
                     a.slots[s.index()].escape(b);
@@ -208,6 +212,9 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 InstData::StackAddr { slot, offset } => {
                     a.derived[f.first_result(i).index()] = (slot, offset as i64);
                     has_der = true;
+                }
+                InstData::Lifetime { slot, .. } => {
+                    a.slots[slot.index()].lifetimes.push((i, b, order));
                 }
                 _ if RESOLVED && !has_der => {}
                 // `nonnull(addr)` is the same address.
@@ -241,7 +248,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
                         } else {
-                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: false });
+                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: false, order });
                         }
                     }
                 }
@@ -253,7 +260,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
                         } else {
-                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: true });
+                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: true, order });
                         }
                     }
                 }
@@ -321,7 +328,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
         if !has_wide_memop && !su.memops.is_empty() {
             has_wide_memop = su.memops.iter().any(|&(m, _)| {
                 matches!(*f.inst(m), InstData::MemOp { args: [_, _, len], .. }
-                    if iconst_of(f, len).is_some_and(|(_, k)| k as u64 > MAX_MEMOP_EXPAND))
+                    if iconst_of(f, len).is_some_and(|(_, k)| k as u64 > 64))
             });
         }
     }
@@ -382,7 +389,42 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
             for (mi, &(m, mb)) in su.memops.iter().enumerate() {
                 let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(m) else { continue };
                 let Some((_, k)) = iconst_of(f, len) else { continue };
-                if (k as u64) <= MAX_MEMOP_EXPAND {
+                let len_u64 = k as u64;
+                if len_u64 <= MAX_MEMOP_EXPAND {
+                    // A large (> 64 B) scalar-only slot with > 8 distinct fields
+                    // copied to/from external memory inside a loop would expand
+                    // vector memcpy into scalar loads/stores and turn all fields
+                    // into loop-carried GPR phis that spill heavily.
+                    if len_u64 > 64
+                        && matches!(kind, MemOpKind::Copy | MemOpKind::Move)
+                        && !a.v256_slots.contains(si)
+                        && !su.accesses.iter().any(|x| x.ty.is_vector())
+                    {
+                        let both_promotable = [dst, src].into_iter().all(|v| {
+                            a.derived_of::<RESOLVED>(f, v)
+                                .is_some_and(|(ds, _)| !a.slots[ds.index()].bad)
+                        });
+                        if !both_promotable
+                            && loops
+                                .get_or_insert_with(|| crate::util::analyses_loops(f))
+                                .li()
+                                .block_loop[mb.index()]
+                                .is_some()
+                        {
+                            let mut offs: SmallVec<[i64; 16]> = SmallVec::new();
+                            for acc in &su.accesses {
+                                if !offs.contains(&acc.off) {
+                                    offs.push(acc.off);
+                                    if offs.len() > 8 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if offs.len() > 8 {
+                                drop_ops.push((si, mi));
+                            }
+                        }
+                    }
                     continue;
                 }
                 let ok = match kind {
@@ -535,6 +577,7 @@ fn restrict(f: &Function, cfg: &Cfg, entry: Block, an: &mut Analysis, reach: &mu
         {
             su.accesses.clear();
             su.memops.clear();
+            su.lifetimes.clear();
         } else {
             need_bfs = true;
         }
@@ -561,6 +604,7 @@ fn restrict(f: &Function, cfg: &Cfg, entry: Block, an: &mut Analysis, reach: &mu
         if let Some(m) = &r {
             su.accesses.retain(|a| !m.contains(a.block.index()));
             su.memops.retain(|&(_, b)| !m.contains(b.index()));
+            su.lifetimes.retain(|&mut (_, b, _)| !m.contains(b.index()));
         }
         *reg = r;
     }
@@ -715,6 +759,61 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
     if todo.is_empty() {
         return false;
     }
+    // Track promotable slots that participate in a slot-to-slot MemOp chain
+    // reaching a scalar access (or misaligned MemOp offset), so V128 chunking
+    // on one MemOp can never create a 16-byte overlap with a narrower chunking
+    // on a chained MemOp.
+    let mut v128_blocked = BitSet::new(f.slots.len());
+    if !f.ptr_32 {
+        let mut s2s_edges: Vec<(usize, usize)> = Vec::new();
+        let mut has_scalar = BitSet::new(f.slots.len());
+        for (si, su) in an.slots.iter().enumerate() {
+            if !su.bad && su.accesses.iter().any(|a| !a.ty.is_vector()) {
+                has_scalar.insert(si);
+            }
+        }
+        let mut s2s_slot = BitSet::new(f.slots.len());
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                if !todo.contains(i.index()) {
+                    continue;
+                }
+                let InstData::MemOp { kind, args: [dst, src, _] } = *f.inst(i) else { continue };
+                if kind == MemOpKind::Set {
+                    continue;
+                }
+                let d_slot = an.derived(f, dst).filter(|&(s, _)| !an.slots[s.index()].bad && an.slots[s.index()].memops.iter().any(|&(m, _)| m == i));
+                let s_slot = an.derived(f, src).filter(|&(s, _)| !an.slots[s.index()].bad && an.slots[s.index()].memops.iter().any(|&(m, _)| m == i));
+                if let (Some((ds, doff)), Some((ss, soff))) = (d_slot, s_slot) {
+                    s2s_slot.insert(ds.index());
+                    s2s_slot.insert(ss.index());
+                    s2s_edges.push((ds.index(), ss.index()));
+                    if doff != soff {
+                        v128_blocked.insert(ds.index());
+                        v128_blocked.insert(ss.index());
+                    }
+                }
+            }
+        }
+        for si in 0..f.slots.len() {
+            if has_scalar.contains(si) {
+                v128_blocked.insert(si);
+            }
+        }
+        let mut prop = true;
+        while prop {
+            prop = false;
+            for &(a, b) in &s2s_edges {
+                if v128_blocked.contains(a) && !v128_blocked.contains(b) {
+                    v128_blocked.insert(b);
+                    prop = true;
+                } else if v128_blocked.contains(b) && !v128_blocked.contains(a) {
+                    v128_blocked.insert(a);
+                    prop = true;
+                }
+            }
+        }
+    }
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -737,6 +836,7 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     // Starts of the vector ranges a slot accesses as one vector.
                     let mut vecs: SmallVec<[(i64, Type); 2]> = SmallVec::new();
                     let mut allow_v256 = false;
+                    let mut allow_v128 = !f.ptr_32 && len >= 32 && (kind != MemOpKind::Set || set_const.is_some());
                     let mut add_cuts = |v: Value| {
                         if let Some((s, o)) = an.derived(f, v) {
                             // A slot that stays in memory here (not
@@ -748,8 +848,33 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                             if su.bad || !su.memops.iter().any(|&(m, _)| m == i) {
                                 return;
                             }
+                            if v128_blocked.contains(s.index()) {
+                                allow_v128 = false;
+                            }
                             if an.v256_slots.contains(s.index()) && (kind != MemOpKind::Set || set_const.is_some()) {
                                 allow_v256 = true;
+                            }
+                            // Align cuts with any other MemOp touching this slot.
+                            for &(mi, _) in &su.memops {
+                                if mi == i {
+                                    continue;
+                                }
+                                if let InstData::MemOp { kind: mk, args: [md, ms, mlen] } = *f.inst(mi)
+                                    && let Some((_, mlen_v)) = iconst_of(f, mlen)
+                                {
+                                    for mv in if mk == MemOpKind::Set { [Some(md), None] } else { [Some(md), Some(ms)] }.into_iter().flatten() {
+                                        if let Some((mslot, moff)) = an.derived(f, mv)
+                                            && mslot == s
+                                        {
+                                            let rel = moff.wrapping_sub(o);
+                                            for p in [rel, rel.wrapping_add(mlen_v as i64)] {
+                                                if p > 0 && p < len as i64 {
+                                                    cuts.push(p);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             for acc in &su.accesses {
                                 // Both offsets are exact modulo the address
@@ -770,6 +895,72 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     add_cuts(dst);
                     if kind != MemOpKind::Set {
                         add_cuts(src);
+                        // If `src` is an escaped stack slot written with only a
+                        // few narrow (< 8 byte) store fields inside the copied
+                        // range (e.g. a struct's `bool`/`u8` tag next to
+                        // uninitialized padding written on a fast path before a
+                        // merge and copy, as opposed to a byte-array buffer),
+                        // align the copy cuts to those stores so we neither
+                        // trigger a store-to-load forwarding stall (narrow store
+                        // followed by 8-byte load) nor block dead-padding DCE.
+                        if len <= 64
+                            && let Some((s, o)) = an.derived(f, src)
+                            && (an.slots[s.index()].bad || !an.slots[s.index()].memops.iter().any(|&(m, _)| m == i))
+                        {
+                            let su = &an.slots[s.index()];
+                            let mut narrow: SmallVec<[(i64, i64); 4]> = SmallVec::new();
+                            let mut too_many = false;
+                            for acc in &su.accesses {
+                                if !acc.store {
+                                    continue;
+                                }
+                                let w = i64::from(acc.ty.bytes());
+                                if w <= 0 || w >= 8 {
+                                    continue;
+                                }
+                                let rel = acc.off.wrapping_sub(o);
+                                if rel < 0 || rel.checked_add(w).is_none_or(|e| e > len as i64) {
+                                    continue;
+                                }
+                                let span = (rel, rel + w);
+                                if !narrow.contains(&span) {
+                                    if narrow.len() >= 4 {
+                                        too_many = true;
+                                        break;
+                                    }
+                                    narrow.push(span);
+                                }
+                            }
+                            if !too_many {
+                                let dst_slot = an.derived(f, dst).and_then(|(ds, doff)| {
+                                    let dsu = &an.slots[ds.index()];
+                                    (!dsu.bad && dsu.memops.iter().any(|&(m, _)| m == i)).then_some((dsu, doff))
+                                });
+                                for (lo, hi) in narrow {
+                                    // Never cut inside or partially across an
+                                    // existing access on `dst` (e.g. an `i32`
+                                    // load at `+1..+5` or an `i64` load at
+                                    // `+0..+8` of a packed `Option<[u8; 4]>`):
+                                    // cutting across it forces SROA to reassemble
+                                    // the scalar with shifts/ORs.
+                                    let splits_dst = dst_slot.is_some_and(|(dsu, doff)| {
+                                        dsu.accesses.iter().any(|acc| {
+                                            let dlo = acc.off.wrapping_sub(doff);
+                                            let dhi = dlo.wrapping_add(i64::from(acc.ty.bytes()));
+                                            dlo < hi && lo < dhi && (dlo != lo || dhi != hi)
+                                        })
+                                    });
+                                    if splits_dst {
+                                        continue;
+                                    }
+                                    for p in [lo, hi] {
+                                        if p > 0 && p < len as i64 {
+                                            cuts.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     cuts.sort_unstable();
                     cuts.dedup();
@@ -789,6 +980,11 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                             if allow_v256 && rem >= 32 {
                                 chunks.push((p, Type::V256));
                                 p += 32;
+                                continue;
+                            }
+                            if allow_v128 && rem >= 16 {
+                                chunks.push((p, Type::V128));
+                                p += 16;
                                 continue;
                             }
                             let sz = [8i64, 4, 2, 1].into_iter().find(|&s| s <= rem).unwrap();
@@ -2144,10 +2340,11 @@ fn copy_pieces(mut cuts: SmallVec<[i64; 8]>) -> Pieces {
 ///
 /// That pays where a narrower access runs in a loop the copy is not in
 /// (the fields of the decoding loop, copied in before it and out after).
-/// A copy run as often as the fields stays whole, and so does one between
-/// two slots: `ppv_lite86`'s `u32x4` lanes are copied a word at a time
-/// from `rand_chacha`'s state, which once inlined is a slot of 32 words
-/// whose copies [`expand_memops`] cuts at those words.
+/// A copy run as often as the fields stays whole; a slot-to-slot copy
+/// outside loops is split only when neither side has memops, escaped
+/// regions, or overlapping loop-interior accesses at least as wide as the
+/// copy (leaving `ppv_lite86`'s word-wide copies from `rand_chacha`'s
+/// 32-word state to [`expand_memops`]).
 fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
     let ana = analyses_loops(f);
     let li = ana.li();
@@ -2222,10 +2419,44 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
     for (l, st, cuts) in plans {
         let pieces = copy_pieces(cuts);
         let (InstData::Load { addr: la, offset: lo, .. }, InstData::Store { addr: sa, offset: so, .. }) = (*f.inst(l), *f.inst(st)) else { continue };
-        // Between two slots, the other one keeps its own fields: its wide
-        // copies are what `expand_memops` cuts a `memcpy` of it by.
-        if an.derived(f, la).is_some() && an.derived(f, sa).is_some() {
+        // Between two slots, keep the copy whole when either side has memops
+        // (`expand_memops` cuts a `memcpy` by its wide copies), aliases the
+        // same slot, or cannot be promoted cleanly. Otherwise (e.g. a copy
+        // through a temporary slot at loop exit), splitting avoids forcing the
+        // loop-hot slot into a wider packed integer PHI.
+        if pieces.len() <= 1 {
             continue;
+        }
+        if let (Some((ls, lo_base)), Some((ss, so_base))) = (an.derived(f, la), an.derived(f, sa)) {
+            let lsu = &an.slots[ls.index()];
+            let ssu = &an.slots[ss.index()];
+            let copy_len = pieces.last().map_or(0, |&(p, ty)| p + i64::from(ty.bytes()));
+            let has_loop_wide = |su: &SlotUses, base_off: i64| {
+                su.accesses.iter().any(|acc| {
+                    let alen = i64::from(acc.ty.bytes());
+                    alen >= copy_len
+                        && acc.off + alen > base_off
+                        && acc.off < base_off + copy_len
+                        && iblock
+                            .as_ref()
+                            .and_then(|ib| ib.get(acc.inst.index()).copied())
+                            .filter(|b| b.is_valid())
+                            .and_then(|b| li.block_loop[b.index()])
+                            .is_some()
+                })
+            };
+            if ls == ss
+                || lsu.bad
+                || ssu.bad
+                || !lsu.memops.is_empty()
+                || !ssu.memops.is_empty()
+                || regions[ls.index()].is_some()
+                || regions[ss.index()].is_some()
+                || has_loop_wide(lsu, lo_base + i64::from(lo))
+                || has_loop_wide(ssu, so_base + i64::from(so))
+            {
+                continue;
+            }
         }
         let last = pieces.last().map_or(0, |&(p, _)| p as i32);
         if pieces.len() > 1 && lo.checked_add(last).is_some() && so.checked_add(last).is_some() {
@@ -2613,14 +2844,16 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
         // An upper bound on the fields: the accesses.
         let fields = su.accesses.len().min(f.slots[si].size as usize);
-        store_backs[si] = edges * fields;
+        let sb = edges * fields;
+        let pb = if !pads.is_empty() { fields * pad_edges } else { 0 };
+        store_backs[si] = sb;
         total += store_backs[si];
-        if !pads.is_empty() {
-            pad_backs[si] = fields * pad_edges;
-        }
+        pad_backs[si] = pb;
     }
     let over_budget = total > MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST * f.insts.len());
     let max_params = (0..f.blocks.len()).map(|b| f.block_params(Block::new(b)).len()).max().unwrap_or(0);
+    const LIFE_TAG: u32 = 1u32 << 31;
+    let mut slot_vars: Vec<(u32, u32)> = vec![(0, 0); an.slots.len()];
     let mut acc_blocks = BitSet::new(f.blocks.len());
     let mut acc_list: Vec<(Block, u32)> = Vec::new();
     for (si, su) in an.slots.iter().enumerate() {
@@ -2660,9 +2893,20 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             // (exact RPO + block instruction) order for def/use scanning.
             map.sort_unstable_by_key(|&(index, _, _)| index);
         }
+        slot_vars[si] = (base, fields.len() as u32);
         written.resize(var_ty.len(), 0);
+        let lts: &[(Inst, Block, u32)] = if regions[si].is_some() { &su.lifetimes } else { &[] };
+        let mut li = 0usize;
         for (index, fi, shift) in map {
             let a = &su.accesses[index];
+            while li < lts.len() && lts[li].2 < a.order {
+                let (linst, lb, _) = lts[li];
+                let tag = LIFE_TAG | si as u32;
+                acc_of[linst.index()] = tag;
+                acc_blocks.insert(lb.index());
+                acc_list.push((lb, tag));
+                li += 1;
+            }
             let ai = accs.len() as u32;
             acc_of[a.inst.index()] = ai;
             acc_blocks.insert(a.block.index());
@@ -2675,6 +2919,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                     written[base as usize + fi] |= bits_mask(a.ty) << shift;
                 }
             }
+        }
+        while li < lts.len() {
+            let (linst, lb, _) = lts[li];
+            let tag = LIFE_TAG | si as u32;
+            acc_of[linst.index()] = tag;
+            acc_blocks.insert(lb.index());
+            acc_list.push((lb, tag));
+            li += 1;
         }
     }
     if var_ty.is_empty() {
@@ -2694,6 +2946,16 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let use_stamp = reset(use_stamp, nvars, u32::MAX);
     for &(b, ai) in &acc_list {
         let bs = b.0;
+        if ai & LIFE_TAG != 0 {
+            let (base, cnt) = slot_vars[(ai & !LIFE_TAG) as usize];
+            for v in base as usize..(base + cnt) as usize {
+                if def_stamp[v] != bs {
+                    def_stamp[v] = bs;
+                    def_blocks[v].push(b);
+                }
+            }
+            continue;
+        }
         let a = accs[ai as usize];
         let v = a.var as usize;
         let full = a.store
@@ -3044,6 +3306,17 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                                 *edge_mut(f, i, e) = BlockCall { block: sb, args: ValueList::EMPTY };
                             }
                         }
+                    }
+                    if dirty_out {
+                        out.push(i);
+                    }
+                    continue;
+                }
+                if ai & LIFE_TAG != 0 {
+                    let (base, cnt) = slot_vars[(ai & !LIFE_TAG) as usize];
+                    for v in base..(base + cnt) {
+                        log.push((v, cur[v as usize]));
+                        cur[v as usize] = zero_of[var_ty[v as usize] as usize].unwrap();
                     }
                     if dirty_out {
                         out.push(i);
@@ -4456,6 +4729,86 @@ block0(a: i64, b: i64):
     }
 
     #[test]
+    fn splits_slot_to_slot_wide_exit_copy_for_loop_fields() {
+        // A loop updates 4 `i32` fields of `ss0`, then copies `ss0` to a
+        // temporary `ss1` in two `i64` words at loop exit before returning the
+        // fields. Splitting the slot-to-slot exit copy lets SROA promote `ss0`
+        // as four `i32` loop-carried params instead of packed `i64` params.
+        let src = r#"
+func @f(i32, i32, i32) -> i32 export {
+  ss0 = slot 16 align 4
+  ss1 = slot 16 align 4
+block0(a: i32, b: i32, n: i32):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store notrap a, p0
+  store notrap b, p0+4
+  store notrap a, p0+8
+  store notrap b, p0+12
+  zero = iconst.i32 0
+  jump block1(zero)
+block1(i: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  x0 = load.i32 notrap p0
+  x1 = load.i32 notrap p0+4
+  x2 = load.i32 notrap p0+8
+  x3 = load.i32 notrap p0+12
+  y0 = iadd x0, x1
+  y1 = bxor x1, x2
+  y2 = iadd x2, x3
+  y3 = bxor x3, y0
+  store notrap y0, p0
+  store notrap y1, p0+4
+  store notrap y2, p0+8
+  store notrap y3, p0+12
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2)
+block3:
+  w0 = load.i64 notrap p0
+  store notrap w0, p1
+  w1 = load.i64 notrap p0+8
+  store notrap w1, p1+8
+  r0 = load.i32 notrap p1
+  r1 = load.i32 notrap p1+4
+  r2 = load.i32 notrap p1+8
+  r3 = load.i32 notrap p1+12
+  s0 = iadd r0, r1
+  s1 = iadd r2, r3
+  r = iadd s0, s1
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        sroa(after.bodies[id.index()].as_mut().unwrap());
+        forge_ir::verify::verify_module(&after).unwrap();
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        let hdr = f.layout[1];
+        assert!(
+            f.block_params(hdr).iter().all(|&v| f.value_type(v) == Type::I32),
+            "expected all i32 loop-carried params, no packed i64:\n{f}"
+        );
+        for (a, b, n) in [(1, 2, 0), (1, 2, 1), (0x1234_5678, 0x9abc_def0u32 as i32, 6)] {
+            let args = [
+                forge_interp::Val::new(Type::I32, (a as u32) as u128),
+                forge_interp::Val::new(Type::I32, (b as u32) as u128),
+                forge_interp::Val::new(Type::I32, n as u128),
+            ];
+            forge_interp::check_refines(
+                &forge_interp::run_outcome(&before, id, &args, 50_000),
+                &forge_interp::run_outcome(&after, id, &args, 50_000),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn keeps_straight_line_wide_copies_whole() {
         // The same states moved once, outside a loop (a large value going
         // from one temporary to the next): one copy, not 32 registers.
@@ -4475,5 +4828,203 @@ block0(a: i64, b: i64):
                 same_outcome(&before, &after, id);
             }
         }
+    }
+
+    /// Expanding a copy from an escaped stack slot written with a narrow field
+    /// right before the copy aligns the copy cuts to the narrow store so we do
+    /// not emit an overlapping 8-byte load (STLF stall) and CSE/DCE can forward
+    /// the field and drop trailing padding.
+    #[test]
+    fn copy_from_escaped_slot_with_narrow_store_aligns_cuts() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+decl @escape(i64) import
+func @f(i64, i64, i8, i8) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(a: i64, b: i64, flag: i8, slow: i8):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  one = iconst.i64 1
+  store notrap aligned one, p0
+  store notrap aligned a, p0+8
+  store notrap aligned b, p0+16
+  store notrap aligned flag, p0+24
+  n32 = iconst.i64 32
+  memcpy p1, p0, n32
+  brif slow, block1, block2
+block1:
+  call @escape(p0)
+  jump block2
+block2:
+  x = load.i64 notrap aligned p1+8
+  y = load.i8 notrap aligned p1+24
+  y64 = uext.i64 y
+  r = iadd x, y64
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["sroa", "cse", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
+        assert!(!ir.contains("load.i64") && !ir.contains("load.i8"), "expected CSE forwarding & dead padding DCE:\n{ir}");
+        for (a, b, flag) in [(10u64, 20u64, 0u8), (100, 200, 1)] {
+            let args = [Val::u64(a), Val::u64(b), Val::i8(flag as i8), Val::i8(0)];
+            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
+        }
+    }
+
+    /// Even when the narrow store to an escaped stack slot happens in a
+    /// predecessor block (e.g. a fast path before merging with a slow-path
+    /// call), expanding the copy in the merge block still aligns its cut to
+    /// the narrow store so we emit `load.i8` instead of an STLF-stalling
+    /// overlapping `load.i64`.
+    #[test]
+    fn copy_from_escaped_slot_with_predecessor_narrow_store_aligns_cuts() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+decl @fill_slow(i64) import
+func @f(i64, i64, i8, i8) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(a: i64, b: i64, flag: i8, slow: i8):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  brif slow, block2, block1
+block1:
+  one = iconst.i64 1
+  store notrap aligned one, p0
+  store notrap aligned a, p0+8
+  store notrap aligned b, p0+16
+  store notrap aligned flag, p0+24
+  jump block3
+block2:
+  call @fill_slow(p0)
+  jump block3
+block3:
+  n32 = iconst.i64 32
+  memcpy p1, p0, n32
+  x = load.i64 notrap aligned p1+8
+  y = load.i8 notrap aligned p1+24
+  y64 = uext.i64 y
+  r = iadd x, y64
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
+        assert!(ir.contains("load.i8 notrap aligned") && !ir.contains("load.i64 notrap aligned v0+24"), "expected 1-byte load at +24, not 8-byte STLF load:\n{ir}");
+        for (a, b, flag) in [(10u64, 20u64, 0u8), (100, 200, 1)] {
+            let args = [Val::u64(a), Val::u64(b), Val::i8(flag as i8), Val::i8(0)];
+            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
+        }
+    }
+
+    /// Do not align copy cuts to a narrow store in an escaped source slot when
+    /// `dst` reads the enclosing range as a wider scalar (e.g. a packed
+    /// `Option<[u8; 4]>` read as `i64`), which would force SROA to reassemble
+    /// the wider scalar via shifts and ORs.
+    #[test]
+    fn copy_from_escaped_slot_does_not_split_wider_dst_access() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+decl @escape(i64) import
+func @f(i32, i8, i8) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(lo: i32, hi: i8, slow: i8):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  brif slow, block1, block2
+block1:
+  call @escape(p0)
+  jump block3
+block2:
+  store notrap aligned lo, p0
+  store notrap aligned hi, p0+4
+  jump block3
+block3:
+  n8 = iconst.i64 8
+  memcpy p1, p0, n8
+  v = load.i64 notrap aligned p1
+  return v
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
+        assert!(ir.contains("load.i64 notrap aligned") && !ir.contains("ishl"), "expected single i64 copy without shift/OR reassembly:\n{ir}");
+        for (lo, hi) in [(0x1234_5678u32, 0x9au8), (0, 1)] {
+            let args = [Val::i32(lo as i32), Val::i8(hi as i8), Val::i8(0)];
+            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn keeps_large_scalar_loop_copy_to_external_memory_in_slot() {
+        // An 80-byte (10 x i64) scalar slot copied to an external pointer inside
+        // a loop should keep its `memcpy` rather than expanding into 10 scalar
+        // loads/stores and 10 loop-carried block parameters.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 80 align 8
+block0(dst: i64, n: i64):
+  p = stack_addr ss0
+  c0 = iconst.i64 0
+  c1 = iconst.i64 1
+  c80 = iconst.i64 80
+  store notrap c0, p
+  store notrap c1, p+8
+  store notrap c0, p+16
+  store notrap c1, p+24
+  store notrap c0, p+32
+  store notrap c1, p+40
+  store notrap c0, p+48
+  store notrap c1, p+56
+  store notrap c0, p+64
+  store notrap c1, p+72
+  jump block1(c0)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  memcpy dst, p, c80
+  a = load.i64 notrap p
+  b = load.i64 notrap p+8
+  store notrap b, p
+  store notrap a, p+8
+  i2 = iadd i, c1
+  jump block1(i2)
+block3:
+  r = load.i64 notrap p
+  return r
+}
+"#;
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&after).unwrap();
+        let f = after.body(id).unwrap();
+        assert!(has_memop(f), "expected 80-byte external loop memcpy to remain unexpanded:\n{f}");
+        assert!(f.block_params(f.layout[1]).len() <= 2, "expected loop header not to gain 10 scalar params:\n{f}");
     }
 }

@@ -1565,9 +1565,21 @@ fn watch(opts: &Options, forge: &Path, cwd: &Path, default_root: &Path) -> Resul
     }
 }
 
-/// `forge watch <args>`. Returns the exit code.
-pub fn cmd(args: &[String]) -> i32 {
-    let opts = match parse(args) {
+fn apply_toolchain(opts: &mut Options, toolchain: Option<&str>) {
+    let Some(tc) = toolchain else { return };
+    let arg = format!("+{tc}");
+    for step in &mut opts.steps {
+        if let Step::Forge(words) = step
+            && !words.first().is_some_and(|w| w.len() > 1 && w.starts_with('+'))
+        {
+            words.insert(0, arg.clone());
+        }
+    }
+}
+
+/// `forge [+TOOLCHAIN] watch <args>`. Returns the exit code.
+pub fn cmd_with_toolchain(toolchain: Option<&str>, args: &[String]) -> i32 {
+    let mut opts = match parse(args) {
         Ok(opts) => opts,
         Err(e) => {
             eprintln!("forge watch: {e}");
@@ -1578,6 +1590,7 @@ pub fn cmd(args: &[String]) -> i32 {
         println!("{HELP}");
         return 0;
     }
+    apply_toolchain(&mut opts, toolchain);
     let (forge, cwd) = match (std::env::current_exe(), std::env::current_dir().and_then(|d| d.canonicalize())) {
         (Ok(forge), Ok(cwd)) => (forge, cwd),
         (Err(e), _) | (_, Err(e)) => {
@@ -1648,6 +1661,23 @@ mod tests {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
         assert!(options(&["--help"]).help);
+    }
+
+    #[test]
+    fn leading_toolchain_propagates_to_watch_forge_steps() {
+        let mut o = options(&["-x", "test", "-x", "+stable clippy", "-s", "echo ok"]);
+        apply_toolchain(&mut o, Some("nightly-2026-11-13"));
+        assert_eq!(
+            o.steps,
+            [
+                forge(&["+nightly-2026-11-13", "test"]),
+                forge(&["+stable", "clippy"]),
+                Step::Shell("echo ok".into()),
+            ]
+        );
+        let mut default_opts = options(&[]);
+        apply_toolchain(&mut default_opts, Some("nightly-2026-11-13"));
+        assert_eq!(default_opts.steps, [forge(&["+nightly-2026-11-13", "check"])]);
     }
 
     #[test]
@@ -2200,6 +2230,31 @@ mod tests {
         assert_eq!(fs::read_to_string(&log).unwrap(), "one\ntwo\n");
     }
 
+    /// Shell step that checks whether the pid recorded in `pid_file` is still
+    /// running (not reaped and not a zombie/dead process waiting for init),
+    /// writing `running` or `gone` to `seen`.
+    ///
+    /// Uses a single read of `/proc/$pid/stat` on Linux (and `ps` elsewhere)
+    /// rather than `kill -0 $pid && ! grep ... /proc/$pid/stat`: if init reaps
+    /// a zombie between `kill -0` and `grep`, `grep` fails with ENOENT and
+    /// `! grep` wrongly reports `running`.
+    #[cfg(unix)]
+    fn check_running_step(pid_file: &Path, seen: &Path) -> Step {
+        #[cfg(target_os = "linux")]
+        let script = format!(
+            "pid=$(cat '{}'); stat=$(cat \"/proc/$pid/stat\" 2>/dev/null); rest=${{stat##*) }}; state=${{rest%% *}}; case \"$stat:$state\" in :*|*:Z|*:X) echo gone ;; *) echo running ;; esac > '{}'",
+            pid_file.display(),
+            seen.display(),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let script = format!(
+            "pid=$(cat '{}'); state=$(ps -o state= -p \"$pid\" 2>/dev/null | tr -d '[:space:]'); case \"$state\" in ''|Z*) echo gone ;; *) echo running ;; esac > '{}'",
+            pid_file.display(),
+            seen.display(),
+        );
+        Step::Shell(script)
+    }
+
     /// A step that ends leaves nothing running: what it put in the
     /// background is stopped before the next step starts.
     #[cfg(unix)]
@@ -2208,15 +2263,7 @@ mod tests {
         let dir = PrivateDir::new("watch-left").unwrap();
         let (pid_file, seen) = (dir.path().join("pid"), dir.path().join("seen"));
         // The second step sees whether the first one's child still runs.
-        let steps = [
-            Step::Shell(format!("sleep 60 & echo $! > '{}'; exit 0", pid_file.display())),
-            // (Without an init to reap it, what was killed is a zombie.)
-            Step::Shell(format!(
-                "pid=$(cat '{}'); if kill -0 $pid 2> /dev/null && ! grep -q ') Z ' /proc/$pid/stat 2> /dev/null; then echo running; else echo gone; fi > '{}'",
-                pid_file.display(),
-                seen.display()
-            )),
-        ];
+        let steps = [Step::Shell(format!("sleep 60 & echo $! > '{}'; exit 0", pid_file.display())), check_running_step(&pid_file, &seen)];
         let start = Instant::now();
         assert_eq!(run_chain(&steps), 0);
         assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
@@ -2236,7 +2283,9 @@ mod tests {
         let left: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!((0..1000).any(|_| {
             std::thread::sleep(Duration::from_millis(2));
-            (unsafe { libc::kill(left, 0) }) != 0 || fs::read_to_string(format!("/proc/{left}/stat")).is_ok_and(|stat| stat.contains(") Z "))
+            (unsafe { libc::kill(left, 0) }) != 0
+                || fs::read_to_string(format!("/proc/{left}/stat"))
+                    .is_ok_and(|stat| stat.rsplit_once(')').and_then(|(_, rest)| rest.split_ascii_whitespace().next()).is_some_and(|s| matches!(s, "Z" | "X")))
         }));
         run.stop();
     }

@@ -192,6 +192,8 @@ pub enum BitOp {
     Ctz,
     ClzNonZero,
     CtzNonZero,
+    /// Index of the highest set bit of a nonzero input.
+    Bsr,
     Popcnt,
 }
 
@@ -485,6 +487,7 @@ pub mod sse {
     pub const VPBLENDD: SseOp = p(0x0F3A02);
     pub const VPERMQ: SseOp = pw(0x0F3A00);
     pub const VPERMD: SseOp = p(0x0F3836);
+    pub const VPERMPS: SseOp = p(0x0F3816);
     pub const VPERM2I128: SseOp = p(0x0F3A46);
     pub const VINSERTI128: SseOp = p(0x0F3A38);
     pub const VPBROADCASTB: SseOp = p(0x0F3878);
@@ -610,6 +613,11 @@ pub struct CallInfo {
     /// Call passes a `v256` or `v512` argument in `ymm`/`zmm`, or the return
     /// produces one, so `vzeroupper` must not precede this instruction.
     pub keeps_ymm: bool,
+    /// A direct call (or tail call) of a function outside the module on
+    /// ELF: through its GOT entry (`call [rip + f@GOTPCREL]`), as rustc
+    /// asks of LLVM by default, rather than through a PLT stub. The linker
+    /// turns it into a direct call when `f` binds locally.
+    pub got: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -938,7 +946,7 @@ pub enum MInst {
     CmpBr3 { eq: u32, lt: u32, gt: u32 },
     /// Indirect jump through an inline table; `idx` is in range, zero
     /// extended, and dead afterwards (the instruction overwrites it).
-    JumpTable { idx: Reg, start: u32, len: u32 },
+    JumpTable { idx: Reg, tmp: Reg, start: u32, len: u32 },
     /// rd = element `idx` (zero extended, in range) of a constant array
     /// after the code: `op`-sized elements of `table_values`.
     LoadTable { op: LoadOp, rd: Reg, idx: Reg, start: u32, len: u32 },
@@ -1228,7 +1236,7 @@ impl MInst {
                     v(&mut Reg::preg(p), Def)
                 }
             }
-            MInst::JumpTable { idx, .. } => v(idx, Use),
+            MInst::JumpTable { idx, tmp, .. } => { v(idx, Use); v(tmp, Def); }
             MInst::LoadTable { rd, idx, .. } => {
                 v(rd, Def);
                 v(idx, Use)

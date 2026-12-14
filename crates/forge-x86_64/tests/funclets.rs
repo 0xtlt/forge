@@ -744,3 +744,116 @@ block4: cold
     emit_and_check(SHARED_PANIC, "shared_panic");
     assert!(cf.align >= 32, "expected 32-byte loop alignment to be preserved, got {}", cf.align);
 }
+
+/// Issue #1360: a 48-arm exhaustive match on Windows MSVC where each arm
+/// binds two 32 KiB structs (plus a 64 KiB sret tuple) with cleanup funclets
+/// must still color its disjoint scoped slots so the parent frame stays O(1
+/// arm) instead of blowing past Windows' 2 MiB test stack.
+#[test]
+fn msvc_funclets_color_disjoint_48_arm_match_slots() {
+    let arms = 48usize;
+    let mut body = String::from(
+        "decl @make_pair(ptr sret, i64) import\n\
+         decl @mutate(ptr, i64) import\n\
+         decl @drop_state(ptr) import\n\
+         func @dispatch_48(i64) -> i64 export {\n",
+    );
+    for k in 0..arms {
+        body += &format!("  ss{} = slot 65536 align 8\n", k * 3);
+        body += &format!("  ss{} = slot 32768 align 8\n", k * 3 + 1);
+        body += &format!("  ss{} = slot 32768 align 8\n", k * 3 + 2);
+    }
+    let exit_blk = arms * 3 + 1;
+    let cases: Vec<String> = (0..arms).map(|k| format!("{k}: block{}", k * 3 + 1)).collect();
+    body += &format!(
+        "block0(v0: i64):\n  z = iconst.i64 0\n  switch v0, block{exit_blk}(z) [{}]\n",
+        cases.join(", ")
+    );
+    for k in 0..arms {
+        let (st, sa, sb) = (k * 3, k * 3 + 1, k * 3 + 2);
+        let (b_arm, b_cont, b_clean) = (k * 3 + 1, k * 3 + 2, k * 3 + 3);
+        body += &format!(
+            "block{b_arm}:\n\
+              lifetime_start ss{st}\n\
+              k{k} = iconst.i64 {k}\n\
+              pt{k} = stack_addr ss{st}\n\
+              call @make_pair(pt{k}, k{k})\n\
+              lifetime_start ss{sa}\n\
+              pa{k} = stack_addr ss{sa}\n\
+              sz{k} = iconst.i64 32768\n\
+              memcpy pa{k}, pt{k}, sz{k}\n\
+              lifetime_start ss{sb}\n\
+              pb{k} = stack_addr ss{sb}\n\
+              ptb{k} = stack_addr ss{st}+32768\n\
+              memcpy pb{k}, ptb{k}, sz{k}\n\
+              lifetime_end ss{st}\n\
+              call @mutate(pa{k}, k{k})\n\
+              invoke block{b_cont}, unwind block{b_clean}\n\
+            block{b_cont}:\n\
+              la{k} = load.i64 pa{k}\n\
+              lb{k} = load.i64 pb{k}\n\
+              r{k} = iadd la{k}, lb{k}\n\
+              call @drop_state(pb{k})\n\
+              call @drop_state(pa{k})\n\
+              lifetime_end ss{sb}\n\
+              lifetime_end ss{sa}\n\
+              jump block{exit_blk}(r{k})\n\
+            block{b_clean}: cold\n\
+              lp{k} = landingpad\n\
+              call @drop_state(pb{k})\n\
+              call @drop_state(pa{k})\n\
+              call @_Unwind_Resume(lp{k})\n\
+              trap 1\n"
+        );
+    }
+    body += &format!("block{exit_blk}(res: i64):\n  return res\n}}\n");
+
+    let m = module(&body);
+    let cf = compile(&m, "dispatch_48").unwrap();
+    let UnwindInfo::WindowsX64 { record, ranges, cxx: Some(_), .. } = &cf.unwind else {
+        panic!("expected MSVC C++ EH funclets: {:?}", cf.unwind);
+    };
+    assert!(!ranges.is_empty(), "expected cleanup funclet ranges");
+    let (_, alloc, _) = decode_win64_unwind(record);
+    // Uncolored: 48 * 128 KiB = 6 MiB. Colored: ~128 KiB + EH/demoted overhead.
+    assert!(
+        (131_072..262_144).contains(&alloc),
+        "expected colored parent frame in [128 KiB, 256 KiB), got {alloc} bytes"
+    );
+}
+
+/// Soundness: under MSVC EH funclets, a slot written before an `invoke` and
+/// read only inside a catch funclet must NOT share frame memory with a slot
+/// written by the invoking call.
+#[test]
+fn msvc_funclets_do_not_merge_slot_live_into_catch_funclet() {
+    let body = "decl @fill(ptr, i64) import
+func @keep_both(i64) -> i64 export {
+  ss0 = slot 4096 align 8
+  ss1 = slot 4096 align 8
+block0(v0: i64):
+  p0 = stack_addr ss0
+  store v0, p0
+  p1 = stack_addr ss1
+  call @fill(p1, v0)
+  invoke block1, catch block2
+block1:
+  v1 = load.i64 p1
+  return v1
+block2: cold
+  lp = landingpad
+  v2 = load.i64 p0
+  return v2
+}
+";
+    let m = module(body);
+    let cf = compile(&m, "keep_both").unwrap();
+    let UnwindInfo::WindowsX64 { record, cxx: Some(_), .. } = &cf.unwind else {
+        panic!("expected MSVC C++ EH funclets: {:?}", cf.unwind);
+    };
+    let (_, alloc, _) = decode_win64_unwind(record);
+    assert!(
+        alloc >= 8192,
+        "overlapping parent/catch slots must not share memory (expected >= 8192 B, got {alloc} B)"
+    );
+}

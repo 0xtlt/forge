@@ -840,6 +840,8 @@ fn cases() -> Vec<Case> {
     t.c(bit(BitOp::Clz, Q, r12, r12), "bsr r12, r12; mov r11d, 127; cmove r12d, r11d; xor r12d, 63");
     t.c(bit(BitOp::ClzNonZero, Q, r12, r12), "bsr r12, r12; xor r12d, 63");
     t.c(bit(BitOp::ClzNonZero, L, rdx, r9), "bsr edx, r9d; xor edx, 31");
+    t.c(bit(BitOp::Bsr, Q, r12, r9), "bsr r12, r9");
+    t.c(bit(BitOp::Bsr, L, rdx, r9), "bsr edx, r9d");
     t.c(bit(BitOp::CtzNonZero, Q, rsi, rdi), "bsf rsi, rdi");
     t.c(bit(BitOp::CtzNonZero, L, r10, rax), "bsf r10d, eax");
     t.c(bit(BitOp::Ctz, Q, rsi, rdi), "bsf rsi, rdi; mov r11d, 64; cmove esi, r11d");
@@ -2545,8 +2547,10 @@ fn memory_and_packed_forms_match_the_assembler() {
 
     // LoadFs: the stack protector guard, for low and high GPRs.
     for (rd, rtext) in [(rax, "rax"), (rdi, "rdi"), (r8, "r8"), (r12, "r12"), (r13, "r13")] {
-        for disp in [0, 40, -8, 0x7fff_ffff] {
-            t.c(MInst::LoadFs { rd, disp }, format!("mov {rtext}, qword ptr fs:[{disp:#x}]"));
+        // Keep the sign: `0xfffffff8` can select a 64-bit absolute address
+        // for rax, whereas `-8` fits the sign-extended disp32.
+        for disp in [0, 40, -8, i32::MIN, i32::MAX] {
+            t.c(MInst::LoadFs { rd, disp }, format!("mov {rtext}, qword ptr fs:[{disp}]"));
         }
     }
 
@@ -2747,6 +2751,8 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VexAlu256 { op: sse::PUNPCKHDQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpunpckhdq ymm1, ymm2, ymm3");
     push(MInst::VexAlu256 { op: sse::PUNPCKHQDQ, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpunpckhqdq ymm8, ymm9, ymm10");
     push(MInst::VexAlu256 { op: sse::VPERMD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpermd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::VPERMPS, rd: x(0), rn: x(1), rm: x(2) }, true, true, "vpermps ymm0, ymm1, ymm2");
+    push(MInst::VexAlu256 { op: sse::VPERMPS, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpermps ymm8, ymm9, ymm10");
     push(MInst::VexAlu256 { op: sse::PSLLD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpslld ymm8, ymm9, xmm10");
     push(MInst::VexAlu256 { op: sse::PSRLQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsrlq ymm1, ymm2, xmm3");
     push(MInst::VexAlu256 { op: sse::PSRAW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsraw ymm8, ymm9, xmm10");

@@ -435,7 +435,102 @@ mod x86 {
         (add, sub, sc, sq, ca, x128, pr, ld, n2, off)
     }
 }
+
+// GNU as splits unquoted macro arguments at spaces (#1318).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod macro_args {
+    #[repr(C, align(16))]
+    struct Tables {
+        pad: [u8; 16],
+        constants: [[u8; 16]; 5],
+    }
+    static TABLES: Tables = Tables { pad: [0; 16], constants: [[1; 16], [2; 16], [3; 16], [4; 16], [5; 16]] };
+
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn fold() -> u64 {
+        core::arch::naked_asm!(
+            ".macro add_round offset",
+            "pxor xmm0, xmmword ptr [rax + \\offset]",
+            ".endm",
+            "lea rax, [rip + {tables}]",
+            "pxor xmm0, xmm0",
+            "add_round {constants}",
+            ".irp round, 1, 2, 3, 4",
+            "add_round {constants} + 16 * \\round",
+            ".endr",
+            "movq rax, xmm0",
+            "ret",
+            ".purgem add_round",
+            tables = sym TABLES,
+            constants = const core::mem::offset_of!(Tables, constants),
+        );
+    }
+
+    core::arch::global_asm!(
+        ".macro outer n",
+        "pair \\n + 1, \\n * 2 - 3",
+        ".endm",
+        ".macro pair a:req, b",
+        "mov eax, \\a",
+        "add eax, \\b",
+        ".endm",
+        ".globl forge_pair",
+        "forge_pair: outer 7",
+        "ret",
+        ".purgem outer",
+        ".purgem pair",
+        // Check the actual bindings when defaults can hide a split.
+        ".pushsection .rodata",
+        ".balign 4",
+        ".globl forge_macro_words",
+        "forge_macro_words:",
+        ".macro words a, b=0",
+        ".long \\a, \\b",
+        ".endm",
+        "words 6 * 7",
+        "words 16 -4",
+        "words 8 /* note */ - 2",
+        "words 8 /* note */ + 2",
+        ".purgem words",
+        // '%' alone is the second argument.
+        ".macro trip a, b=0, c=0",
+        ".long \\a, \\c",
+        ".endm",
+        "trip 34 % 5",
+        ".purgem trip",
+        ".popsection",
+    );
+    unsafe extern "C" {
+        fn forge_pair() -> u32;
+        static forge_macro_words: [i32; 10];
+    }
+
+    pub fn run() {
+        let value: u32;
+        unsafe {
+            assert_eq!(fold(), 0x0101010101010101);
+            assert_eq!(forge_pair(), 19);
+            assert_eq!(forge_macro_words, [42, 0, 12, 0, 8, -2, 8, 2, 34, 5]);
+            // Reading rip requires in-place assembly. With three parameters
+            // GAS can silently bind 6, * and 7 separately.
+            core::arch::asm!(
+                "lea rdx, [rip]",
+                ".macro value x, y=0, z=0",
+                "mov eax, \\x",
+                ".endm",
+                "value 6 * 7",
+                ".purgem value",
+                out("rdx") _, out("eax") value,
+                options(nostack, nomem),
+            );
+        }
+        assert_eq!(value, 42);
+    }
+}
+
 fn main() {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    macro_args::run();
     #[cfg(target_arch = "x86_64")]
     x86::run();
 }

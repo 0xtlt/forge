@@ -224,6 +224,24 @@ fn new_ptr32_module() -> Module {
     m
 }
 
+#[test]
+fn cached_object_needs_linking_and_the_complete_final_section() {
+    use crate::shrink::complete_object;
+    let mut obj = compile_wasm_module(&new_ptr32_module());
+    assert!(complete_object(&obj));
+    for n in 0..obj.len() {
+        assert!(!complete_object(&obj[..n]), "accepted {n}/{} bytes", obj.len());
+    }
+    obj.push(0);
+    assert!(!complete_object(&obj));
+    obj.pop();
+    let linking = obj.windows(7).position(|w| w == b"linking").unwrap();
+    obj[linking + 7] = 1;
+    assert!(!complete_object(&obj));
+    obj[linking] = b'x';
+    assert!(!complete_object(&obj));
+}
+
 // ------------------------------------------------------------------ encoding & ABI tests
 
 #[test]

@@ -180,16 +180,22 @@ fn headless_linux_containers_use_full_cores_in_auto_mode() {
 fn build_scripts_and_small_crates_get_one_frontend_thread() {
     let cores = std::thread::available_parallelism().unwrap().get();
     let max = cores.min(4);
-    // A build script, a small dependency, a large one, a small crate of the
-    // workspace, and one with its own number of threads.
+    // A build script, a small dependency, a medium dependency (200 kB), a large
+    // one (1.1 MB), a small crate of the workspace, and one with its own number
+    // of threads.
     let units = [
         ("script", "", "--crate-name build_script_build large/build.rs --crate-type bin --emit=dep-info,link"),
         ("small", "", "--crate-name small small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("medium", "", "--crate-name medium medium/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
         ("large", "", "--crate-name large large/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("primary_med", "CARGO_PRIMARY_PACKAGE=1", "--crate-name primary_med medium/src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
+        ("primary_derive", "CARGO_PRIMARY_PACKAGE=1", "--crate-name primary_derive derive_heavy/src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
+        ("dep_derive", "", "--crate-name dep_derive derive_heavy/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("large_bin", "CARGO_BIN_NAME=large_bin", "--crate-name large_bin large_bin/src/main.rs --crate-type bin --emit=dep-info,link"),
         ("p", "CARGO_PRIMARY_PACKAGE=1", "--crate-name p src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
         ("own", "", "--crate-name own small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow -Zthreads=3"),
     ];
-    let sources = "mkdir -p src small/src large/src && : > src/lib.rs && : > small/src/lib.rs && head -c 200000 /dev/zero > large/src/lib.rs";
+    let sources = "mkdir -p src small/src medium/src large/src derive_heavy/src large_bin/src && : > src/lib.rs && : > small/src/lib.rs && head -c 200000 /dev/zero > medium/src/lib.rs && head -c 1100000 /dev/zero > large/src/lib.rs && head -c 1100000 /dev/zero > large_bin/src/main.rs && { for i in $(seq 1 32); do printf '#[derive(Serialize, Deserialize)]\\npub struct S%d;\\n' \"$i\"; done; head -c 40000 /dev/zero; } > derive_heavy/src/lib.rs";
     let cargo: Vec<String> = units
         .iter()
         .map(|(name, env, args)| format!("{env} \"$RUSTC_WRAPPER\" \"$RUSTC\" {args} --out-dir \"$PWD/target\" | sed 's/^/{name}: /'"))
@@ -211,16 +217,40 @@ fn build_scripts_and_small_crates_get_one_frontend_thread() {
     let three = Some("3".to_string());
     assert_eq!(
         threads(&[("FORGE_POWER", "max")]),
-        [("script", None), ("small", None), ("large", n), ("p", None), ("own", three.clone())]
+        [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("primary_derive", n.clone()), ("dep_derive", None), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
     );
+    // Small graphs (< 40 Cargo.lock packages) keep the 150 kB threshold even
+    // at <= 4 jobs so single-crate critical-path libraries keep parallel threads.
+    assert_eq!(
+        threads(&[("FORGE_POWER", "max"), ("FORGE_JOBS", "4")]),
+        [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("primary_derive", n.clone()), ("dep_derive", None), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
+    );
+    // When a <= 4 core workspace also has >= 40 packages in Cargo.lock,
+    // transitive library dependencies drop to one thread so Cargo's -j
+    // saturates the machine without parallel-frontend CPU bloat, while large
+    // (>= 150 kB) or derive-heavy primary packages and final binaries keep parallel threads.
+    let lock: String = (0..40).map(|i| format!("[[package]]\nname = \"p{i}\"\nversion = \"0.1.0\"\n\n")).collect();
+    std::fs::write(f.0.join("project/Cargo.lock"), &lock).unwrap();
+    assert_eq!(
+        threads(&[("FORGE_POWER", "max"), ("FORGE_JOBS", "4")]),
+        [("script", None), ("small", None), ("medium", None), ("large", None), ("primary_med", n.clone()), ("primary_derive", n.clone()), ("dep_derive", None), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
+    );
+    if cores > 4 {
+        // Hosts with > 4 effective cores ignore the low-core Cargo.lock cap.
+        assert_eq!(
+            threads(&[("FORGE_POWER", "max")]),
+            [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("primary_derive", n.clone()), ("dep_derive", None), ("large_bin", n), ("p", None), ("own", three.clone())]
+        );
+    }
+    let _ = std::fs::remove_file(f.0.join("project/Cargo.lock"));
     // The user's number, for every unit.
     let two = Some("2".to_string());
     assert_eq!(
         threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "2")]),
-        [("script", two.clone()), ("small", two.clone()), ("large", two.clone()), ("p", two), ("own", three.clone())]
+        [("script", two.clone()), ("small", two.clone()), ("medium", two.clone()), ("large", two.clone()), ("primary_med", two.clone()), ("primary_derive", two.clone()), ("dep_derive", two.clone()), ("large_bin", two.clone()), ("p", two), ("own", three.clone())]
     );
     // One thread for every unit: none says so.
-    let none: [(&str, Option<String>); 5] = [("script", None), ("small", None), ("large", None), ("p", None), ("own", three)];
+    let none: [(&str, Option<String>); 10] = [("script", None), ("small", None), ("medium", None), ("large", None), ("primary_med", None), ("primary_derive", None), ("dep_derive", None), ("large_bin", None), ("p", None), ("own", three)];
     assert_eq!(threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "1")]), none);
     assert_eq!(threads(&[("FORGE_POWER", "eco")]), none);
 }

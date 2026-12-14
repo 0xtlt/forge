@@ -351,12 +351,14 @@ impl<'a> Lower<'a> {
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
     /// a single-use `xor` of the same width, as one `vpternlogq $0x96`
     /// (three-input parity), the form LLVM gives the fold loops of CRC
-    /// kernels. 512 bits need AVX512F, 128 and 256 bits AVX512VL too, and
-    /// none under `FORGE_NO_V512=1`. Returns false, having emitted nothing,
+    /// kernels. 512 bits need AVX512F. Narrow values need VL unless the
+    /// function already uses ZMM registers and all inputs are in registers.
+    /// Disabled under `FORGE_NO_V512=1`. Returns false, emitting nothing,
     /// otherwise.
     pub(super) fn fuse_xor3(&mut self, inst: Inst, bits: u32, args: [Value; 2], rd: Reg) -> bool {
         let f = &self.c.features;
-        if !f.avx512f || (bits != 512 && !f.avx512vl) || crate::no_v512() {
+        let widen = bits != 512 && !f.avx512vl;
+        if !f.avx512f || (widen && !self.c.zmm) || crate::no_v512() {
             return false;
         }
         for (k, other) in [(0, 1), (1, 0)] {
@@ -365,7 +367,6 @@ impl<'a> Lower<'a> {
             if shape.bits() != bits {
                 continue;
             }
-            self.fuse(d);
             // Parity takes its inputs in any order. The result may take the
             // register of either of the first two (`MInst::reuse_commutes`):
             // put there the values computed here, and a value loaded from
@@ -373,19 +374,23 @@ impl<'a> Lower<'a> {
             // not fusable, from a register of its own). In a fold loop
             // (`v = b ^ clmul(v, k, 0) ^ clmul(v, k, 0x11)`) the result then
             // takes the register of a product, and the loop moves nothing.
-            let ty = match bits {
-                128 => Type::V128,
-                256 => Type::V256,
-                _ => Type::V512,
-            };
+            let ty = vec_type(bits);
             let mut ins = [x, y, args[other]];
             let loaded = |v: Value| matches!(self.f.value_inst_data(self.f.resolve(v)), Some(InstData::Load { ty: t, .. }) if *t == ty);
             if let Some(p) = ins.iter().position(|&v| loaded(v)) {
+                if widen {
+                    continue;
+                }
                 ins[p..].rotate_left(1);
             }
-            let (ll, (ra, rb)) = (vec_len(bits), (self.reg(ins[0]), self.reg(ins[1])));
+            self.fuse(d);
+            // Parity is bitwise. If the function uses ZMM without VL, a
+            // full-register operation gives the same low bits. The upper
+            // bits are unused. Never widen a memory operand.
+            let ll = if widen { VecLen::L512 } else { vec_len(bits) };
+            let (ra, rb) = (self.reg(ins[0]), self.reg(ins[1]));
             let (r0, r2) = (self.f.resolve(ins[0]), self.f.resolve(ins[2]));
-            if r2 != r0
+            if !widen && r2 != r0
                 && r2 != self.f.resolve(ins[1])
                 && let Some(mem) = self.mem_operand(ins[2], inst, ty)
             {
@@ -395,6 +400,162 @@ impl<'a> Lower<'a> {
             let rc = self.reg(ins[2]);
             self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, rc, imm: 0x96 });
             return true;
+        }
+        false
+    }
+
+    /// Bitwise vector select under AVX-512F (+ AVX-512VL for 128/256-bit):
+    /// * `a ^ ((a ^ b) & m)` -> `vpternlogq $0xb8` (or `$0xd8` if `m` folds from memory)
+    /// * `(b & m) | (a & ~m)` -> `vpternlogq $0xb8` (or `$0xd8` if `m` folds from memory)
+    ///
+    /// With `(A, B, C) = (a, m, b)`: `(~B & A) | (B & C)` has truth table `0xB8`.
+    /// With `(A, B, C) = (a, b, m)`: `(~C & A) | (C & B)` has truth table `0xD8`.
+    pub(super) fn fuse_bitselect(&mut self, inst: Inst, op: BinaryOp, bits: u32, args: [Value; 2], rd: Reg) -> bool {
+        let f = &self.c.features;
+        if !f.avx512f || (bits != 512 && !f.avx512vl) || crate::no_v512() {
+            return false;
+        }
+        let ty = match bits {
+            128 => Type::V128,
+            256 => Type::V256,
+            _ => Type::V512,
+        };
+        let ll = vec_len(bits);
+        let emit_select = |me: &mut Self, a_val: Value, m_val: Value, b_val: Value| {
+            let (ra_v, rm_v, rb_v) = (me.f.resolve(a_val), me.f.resolve(m_val), me.f.resolve(b_val));
+            let is_load = |v: Value| matches!(me.f.value_inst_data(v), Some(InstData::Load { ty: t, .. }) if *t == ty);
+            // Prefer folding `b` as the memory operand (`imm = 0xb8`: A=a, B=m, C=b).
+            if rb_v != ra_v
+                && rb_v != rm_v
+                && is_load(rb_v)
+                && let Some(mem) = me.mem_operand(b_val, inst, ty)
+            {
+                let ra = me.reg(a_val);
+                let rb = me.reg(m_val);
+                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0xb8 });
+                return;
+            }
+            // Otherwise try folding `m` as the memory operand (`imm = 0xd8`: A=a, B=b, C=m).
+            if rm_v != ra_v
+                && rm_v != rb_v
+                && is_load(rm_v)
+                && let Some(mem) = me.mem_operand(m_val, inst, ty)
+            {
+                let ra = me.reg(a_val);
+                let rb = me.reg(b_val);
+                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0xd8 });
+                return;
+            }
+            let ra = me.reg(a_val);
+            let rb = me.reg(m_val);
+            let rc = me.reg(b_val);
+            me.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, rc, imm: 0xb8 });
+        };
+
+        if op == BinaryOp::Bxor {
+            // a ^ ((a ^ b) & m)
+            for (k, other) in [(0, 1), (1, 0)] {
+                let a_val = args[other];
+                let a_res = self.f.resolve(a_val);
+                let Some(d_and) = self.fusable(args[k], inst) else { continue };
+                let InstData::VBinary { op: BinaryOp::Band, shape: s_and, args: and_args } = *self.f.inst(d_and) else { continue };
+                if s_and.bits() != bits {
+                    continue;
+                }
+                for (j, m_idx) in [(0, 1), (1, 0)] {
+                    let Some(d_xor) = self.fusable(and_args[j], d_and) else { continue };
+                    let InstData::VBinary { op: BinaryOp::Bxor, shape: s_xor, args: [x0, x1] } = *self.f.inst(d_xor) else { continue };
+                    if s_xor.bits() != bits {
+                        continue;
+                    }
+                    let (a_inner, b_val) = if self.f.resolve(x0) == a_res {
+                        (x0, x1)
+                    } else if self.f.resolve(x1) == a_res {
+                        (x1, x0)
+                    } else {
+                        continue;
+                    };
+                    let m_val = and_args[m_idx];
+                    self.fuse(d_and);
+                    self.fuse(d_xor);
+                    self.consume(a_inner);
+                    emit_select(self, a_val, m_val, b_val);
+                    return true;
+                }
+            }
+        } else if op == BinaryOp::Bor {
+            // (b & m) | (a & ~m)
+            fn is_all_ones(me: &Lower<'_>, v: Value, depth: u8) -> bool {
+                if depth == 0 {
+                    return false;
+                }
+                match me.f.value_inst_data(me.f.resolve(v)) {
+                    Some(&InstData::Splat { shape: s, arg }) => me.iconst(arg) == Some(s.lane_ty().mask()),
+                    Some(&InstData::Vconst { bits }) => bits == [!0u64, !0u64],
+                    Some(&InstData::VConcat { args: [lo, hi], .. }) => {
+                        is_all_ones(me, lo, depth - 1) && is_all_ones(me, hi, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            let is_vnot = |me: &Self, v: Value, user: Inst| -> Option<(Inst, Value)> {
+                let d = me.fusable(v, user)?;
+                match *me.f.inst(d) {
+                    InstData::VUnary { op: UnaryOp::Bnot, shape, arg } if shape.bits() == bits => Some((d, arg)),
+                    InstData::VBinary { op: BinaryOp::Bxor, shape, args: [u0, u1] } if shape.bits() == bits => {
+                        if is_all_ones(me, u1, 4) {
+                            Some((d, u0))
+                        } else if is_all_ones(me, u0, 4) {
+                            Some((d, u1))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            for (k_not, k_pos) in [(0, 1), (1, 0)] {
+                let (Some(d_not_and), Some(d_pos_and)) = (self.fusable(args[k_not], inst), self.fusable(args[k_pos], inst)) else {
+                    continue;
+                };
+                if d_not_and == d_pos_and {
+                    continue;
+                }
+                let (
+                    InstData::VBinary { op: BinaryOp::Band, shape: s1, args: na },
+                    InstData::VBinary { op: BinaryOp::Band, shape: s2, args: pa },
+                ) = (*self.f.inst(d_not_and), *self.f.inst(d_pos_and)) else {
+                    continue;
+                };
+                if s1.bits() != bits || s2.bits() != bits {
+                    continue;
+                }
+                for (ni, ai) in [(0, 1), (1, 0)] {
+                    let Some((d_not, m_not)) = is_vnot(self, na[ni], d_not_and) else { continue };
+                    let m_res = self.f.resolve(m_not);
+                    let (m_pos, b_val) = if self.f.resolve(pa[0]) == m_res {
+                        (pa[0], pa[1])
+                    } else if self.f.resolve(pa[1]) == m_res {
+                        (pa[1], pa[0])
+                    } else {
+                        continue;
+                    };
+                    let a_val = na[ai];
+                    let extra_const = match *self.f.inst(d_not) {
+                        InstData::VBinary { args: [u0, u1], .. } => Some(if u0 == m_not { u1 } else { u0 }),
+                        _ => None,
+                    };
+                    self.fuse(d_not_and);
+                    self.fuse(d_pos_and);
+                    self.fuse(d_not);
+                    if let Some(ec) = extra_const {
+                        self.consume(ec);
+                    }
+                    self.consume(m_not);
+                    emit_select(self, a_val, m_pos, b_val);
+                    return true;
+                }
+            }
         }
         false
     }
@@ -892,5 +1053,126 @@ mod tests {
         let (f, decls) = one_call("__forge_x86_maskstore_epi8_256", &[Type::PTR, Type::I32, Type::V256], &[]);
         let c = lower_with(&f, &decls, features(X86Req::BW.with(X86Req::VL))).unwrap();
         assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexMaskStore { kw: KWidth::D, ll: VecLen::L256, .. })));
+    }
+
+    fn lower_foundation(ir: &str) -> Vec<MInst> {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        lower_with(f, &m.decls, features(X86Req::F)).unwrap().insts
+    }
+
+    #[test]
+    fn shared_low_quarters_use_the_original_vector_register() {
+        let insts = lower_foundation(r#"
+func @parts(i64, i64) export target_features "avx512f" {
+block0(p: i64, q: i64):
+  x = load.v512 p
+  l = vhalf.lo x
+  a = vhalf.lo l
+  b = vhalf.hi l
+  store a, q
+  store b, q+16
+  store x, q+32
+  return
+}
+"#);
+        let src = insts.iter().find_map(|i| match *i {
+            MInst::Load { op: LoadOp::V512, rd, .. } => Some(rd),
+            _ => None,
+        }).unwrap();
+        assert!(insts.iter().any(|i| matches!(i, MInst::Store { op: StoreOp::V128, rs, .. } if *rs == src)), "{insts:#?}");
+        assert!(!insts.iter().any(|i| matches!(i, MInst::VMov { .. })), "{insts:#?}");
+    }
+
+    #[test]
+    fn narrow_parity_in_wide_functions_never_widens_a_load() {
+        let ir = r#"
+func @parity(i64, v128, v128) -> v128 export target_features "avx512f" {
+block0(p: i64, a: v128, b: v128):
+  z = load.v512 p
+  store z, p+64
+  c = vhalf.lo z
+  d = vhalf.lo c
+  x = vbxor.i32x4 a, d
+  y = vbxor.i32x4 x, b
+  return y
+}
+"#;
+        let insts = lower_foundation(ir);
+        assert!(insts.iter().any(|i| matches!(i, MInst::EvexTern { ll: VecLen::L512, imm: 0x96, .. })), "{insts:#?}");
+        let insts = lower_foundation(&ir.replace("d = vhalf.lo c", "d = load.v128 p+128"));
+        assert!(!insts.iter().any(|i| matches!(i, MInst::EvexTernMem { .. } | MInst::EvexTern { .. })), "{insts:#?}");
+    }
+
+    #[test]
+    fn scalar_in_a_zero_padded_vector_uses_one_vex_move() {
+        let ir = r#"
+func @pad(i32) -> v512 export target_features "avx512f" {
+block0(a: i32):
+  z = vconst 0, 0
+  x = uext.i64 a
+  zero = iconst.i64 0
+  l = insertlane.i64x2 z, x, 0
+  h = insertlane.i64x2 l, zero, 1
+  lo = vconcat h, z
+  hi = vconcat z, z
+  result = vconcat lo, hi
+  return result
+}
+"#;
+        let insts = lower_foundation(ir);
+        assert!(insts.iter().any(|i| matches!(i, MInst::GprToXmm { sz: Sz::L, .. })), "{insts:#?}");
+        assert!(!insts.iter().any(|i| matches!(i, MInst::VInsr { .. } | MInst::VConcat { .. } | MInst::Evex { .. })), "{insts:#?}");
+        let nonzero = lower_foundation(&ir.replace("zero = iconst.i64 0", "zero = iconst.i64 1"));
+        assert!(nonzero.iter().any(|i| matches!(i, MInst::VInsr { lane: 1, .. })), "{nonzero:#?}");
+    }
+
+    #[test]
+    fn bitwise_select_fuses_to_vpternlogq_on_avx512() {
+        let src_xor = r#"
+func @sel_xor(v512, v512, v512) -> v512 export {
+block0(a: v512, b: v512, m: v512):
+  d = vbxor.i64x8 a, b
+  masked = vband.i64x8 d, m
+  r = vbxor.i64x8 a, masked
+  return r
+}
+"#;
+        let m = forge_ir::parse::parse_module(src_xor).unwrap();
+        let f = m.bodies.iter().flatten().next().unwrap();
+        let mut feat = features(X86Req::F);
+        feat.avx = true;
+        feat.avx2 = true;
+        let c = lower_with(f, &m.decls, feat).unwrap();
+        assert!(
+            c.insts.iter().any(|i| matches!(i, MInst::EvexTern { op, ll: VecLen::L512, imm: 0xb8 | 0xd8, .. } if op.name == "vpternlogq")),
+            "expected vpternlogq 0xb8/0xd8 for a ^ ((a ^ b) & m): {:?}",
+            c.insts
+        );
+
+        let src_andnot = r#"
+func @sel_or(v256, v256, v256) -> v256 export {
+block0(a: v256, b: v256, m: v256):
+  bm = vband.i64x4 b, m
+  k = iconst.i64 -1
+  ones = splat.i64x4 k
+  nm = vbxor.i64x4 m, ones
+  anm = vband.i64x4 a, nm
+  r = vbor.i64x4 bm, anm
+  return r
+}
+"#;
+        let m2 = forge_ir::parse::parse_module(src_andnot).unwrap();
+        let f2 = m2.bodies.iter().flatten().next().unwrap();
+        let mut feat2 = features(X86Req::F.with(X86Req::VL));
+        feat2.avx = true;
+        feat2.avx2 = true;
+        let c2 = lower_with(f2, &m2.decls, feat2).unwrap();
+        assert!(
+            c2.insts.iter().any(|i| matches!(i, MInst::EvexTern { op, ll: VecLen::L256, imm: 0xb8 | 0xd8, .. } if op.name == "vpternlogq")),
+            "expected vpternlogq 0xb8/0xd8 for (b & m) | (a & ~m): {:?}",
+            c2.insts
+        );
     }
 }

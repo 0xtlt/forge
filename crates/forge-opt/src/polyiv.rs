@@ -50,7 +50,17 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
-    f.resolve_all_aliases();
+    let has_imul = f.layout.iter().any(|&b| {
+        f.block_insts(b)
+            .iter()
+            .any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Imul, .. }))
+    });
+    if !has_imul {
+        return false;
+    }
+    if !crate::util::pipe_operands_resolved(f) {
+        f.resolve_all_aliases();
+    }
     let ana = analyses_loops(f);
     let (cfg, li) = (&ana.cfg, ana.li());
     let iblock = inst_blocks(f);

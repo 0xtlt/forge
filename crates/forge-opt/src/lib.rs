@@ -31,6 +31,7 @@ pub mod coiv;
 pub mod compact;
 pub mod cse;
 mod cold_args;
+pub use cold_args::share_dealloc_alignments;
 mod cold_outline;
 mod crc;
 mod fastpath;
@@ -59,6 +60,9 @@ pub mod peel;
 pub mod polyiv;
 pub mod pgo;
 pub mod pgo_split;
+mod prefix_lut;
+mod guarded_args;
+mod merge_steps;
 pub mod rewalk;
 pub mod promote;
 pub mod reassoc;
@@ -163,6 +167,8 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slice_cmp", run: slicecmp::run },
     Pass { name: "small_copy", run: smallcopy::run },
     Pass { name: "peel", run: peel::run },
+    Pass { name: "guarded_args", run: guarded_args::run },
+    Pass { name: "merge_steps", run: merge_steps::run },
     Pass { name: "rewalk", run: rewalk::run },
     Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
@@ -233,6 +239,7 @@ enum Requirement {
     HasRoArgs,
     HasUnwind,
     HasLoopOrStore,
+    HasLoopAndStore,
     HasFpHeavy,
     BlockLayout,
 }
@@ -325,8 +332,9 @@ impl Requirement {
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
-            "deadloop" | "peel" | "licm" | "loop_loads" | "carry_store" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" | "poly_iv" => Self::Loop,
+            "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
+            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
+            "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -345,7 +353,7 @@ impl Requirement {
     fn quick_reject(self, f: &Function, cx: &PassCtx) -> bool {
         match self {
             Self::StackSlotLoop => f.slots.is_empty() || f.layout.len() < 2,
-            Self::Loop => f.layout.len() < 2,
+            Self::Loop | Self::HasLoopAndStore => f.layout.len() < 2,
             Self::HasRoArgs => f.ro_args.is_empty(),
             Self::HasUnwind => !cx.decls.unwind,
             _ => false,
@@ -366,6 +374,7 @@ impl Requirement {
                 | Self::HasRoArgs
                 | Self::HasUnwind
                 | Self::HasLoopOrStore
+                | Self::HasLoopAndStore
                 | Self::HasFpHeavy
         )
     }
@@ -389,6 +398,7 @@ impl Requirement {
             Self::HasRoArgs => !f.ro_args.is_empty() && flags.unwrap().has(FuncFlags::LOAD),
             Self::HasUnwind => cx.decls.unwind && flags.unwrap().has(FuncFlags::INVOKE),
             Self::HasLoopOrStore => flags.unwrap().has(FuncFlags::LOOP | FuncFlags::STORE),
+            Self::HasLoopAndStore => flags.unwrap().has_all(FuncFlags::LOOP | FuncFlags::STORE),
             Self::HasFpHeavy => flags.unwrap().has(FuncFlags::FP_HEAVY),
             // Layout clears a previously set emission order even when the
             // entry is the only remaining block.
@@ -596,6 +606,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // promote the stack slots that became scalarizable.
             "sroa",
             "instcombine",
+            "licm",
             // After the loop passes, which look for the test in the header.
             "loop_loads",
             // A copy of the loop without the bounds checks a guard before it
@@ -622,6 +633,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "hoist",
             "bump",
             "sink",
+            "guarded_args",
+            "merge_steps",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
@@ -983,18 +996,10 @@ pub(crate) fn attrs_pass_mask() -> u64 {
     mask
 }
 
-/// Passes guaranteed clean after the early pipeline. The early cache is
-/// keyed by optimization level. Imported `pre_opt` bodies lack that level.
-pub(crate) fn early_clean_mask(level: OptLevel, has_invoke: bool, from_cache: bool) -> u64 {
-    if level >= OptLevel::O1 {
-        let mut mask = 0;
-        if from_cache {
-            mask |= 1u64 << pass_index("compact");
-        }
-        if !has_invoke {
-            mask |= 1u64 << pass_index("cfg_simplify");
-        }
-        mask
+/// Imported pre-optimized bodies do not carry the full clean mask.
+pub(crate) fn imported_clean_mask(level: OptLevel, has_invoke: bool) -> u64 {
+    if level >= OptLevel::O1 && !has_invoke {
+        1u64 << pass_index("cfg_simplify")
     } else {
         0
     }
@@ -1505,6 +1510,14 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         let t0 = timing.then(Instant::now);
         merge_funcs::run_sized(module, policy.size_level());
         record("merge_funcs", t0);
+        if options().switch_lut && level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
+            let t0 = timing.then(Instant::now);
+            prefix_lut::run(module);
+            record("prefix_lut", t0);
+            if options().verify_each {
+                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("prefix_lut: {e}"));
+            }
+        }
         let t0 = timing.then(Instant::now);
         cold_args::run(module);
         record("cold_args", t0);

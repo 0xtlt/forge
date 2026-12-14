@@ -1187,12 +1187,20 @@ impl State<'_> {
                 self.add_const_rel(IntCC::Uge, p, low, h);
                 self.fact_conditions |= condition_bit(p);
             }
-            // Nonzero loop-carried pointers (`NonNull`, `deref_args`, slice iterators).
+            // Nonzero loop-carried pointers (`NonNull`, `deref_args`, slice
+            // iterators, and `select`s whose arms are `p` or provably nonzero).
+            let entry_nonzero = |v: Value| known_nonzero(f, decls, v) || self.query_constant(f, IntCC::Ne, v, 0, h) == Some(true);
+            let arm_nonzero = |v: Value| v == p || entry_nonzero(v);
             let nonzero = edges.iter().zip(&args).all(|(e, &a)| {
                 if !e.1 {
-                    known_nonzero(f, decls, a) || self.query_constant(f, IntCC::Ne, a, 0, h) == Some(true)
+                    entry_nonzero(a)
                 } else {
-                    a == p || known_nonzero(f, decls, a)
+                    arm_nonzero(a)
+                        || matches!(
+                            f.value_inst_data(a),
+                            Some(&InstData::Select { args: [x, y], .. })
+                                if arm_nonzero(f.resolve(x)) && arm_nonzero(f.resolve(y))
+                        )
                 }
             });
             if nonzero {
@@ -1515,24 +1523,22 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         let live = insts.len();
         let mut loads = 0usize;
         let mut has_store = false;
+        let mut math_calls = 0usize;
         for &i in insts {
-            match f.inst(i) {
-                InstData::Load { .. } => {
-                    loads += 1;
-                    if loads >= 2 || has_store {
-                        break;
-                    }
-                }
-                InstData::Store { .. } => {
-                    has_store = true;
-                    if loads >= 1 {
-                        break;
-                    }
+            match *f.inst(i) {
+                InstData::Load { .. } => loads += 1,
+                InstData::Store { .. } => has_store = true,
+                InstData::Call { callee, .. } if is_pure_math_libcall(cx.decls, callee) => {
+                    math_calls += 1;
                 }
                 _ => {}
             }
         }
         let has_loads = loads >= 2 || (loads == 1 && has_store);
+        let has_math_calls = math_calls >= 2
+            && !insts.iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Call { callee, .. } if is_fp_env_or_errno_call(cx.decls, callee))
+            });
         let alias = if has_loads { Some(AliasInfo::shared_recycled(f, &[entry], cx, !removed)) } else { None };
         let mut tables = TABLES.try_with(|t| std::mem::take(&mut *t.borrow_mut())).unwrap_or_default();
         tables.pure.reserve((live / 2).min(2048));
@@ -1557,10 +1563,24 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         };
         st.record_entry_nonnull(f, entry);
         let mut mem: Vec<MemFact> = tables.spare.pop().unwrap_or_default();
+        let mut math: Vec<MathCallFact> = Vec::new();
         let mut out = tables.out;
         let mut alias_bloom = 0u64;
         let mut has_const_alias = false;
-        let c = process_block(f, cx, entry, &mut st, alias.as_deref(), &mut mem, &mut out, &mut alias_bloom, &mut has_const_alias, true);
+        let c = process_block(
+            f,
+            cx,
+            entry,
+            &mut st,
+            alias.as_deref(),
+            &mut mem,
+            has_math_calls,
+            &mut math,
+            &mut out,
+            &mut alias_bloom,
+            &mut has_const_alias,
+            true,
+        );
         if mem.capacity() != 0 {
             mem.clear();
             tables.spare.push(mem);
@@ -1600,26 +1620,24 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let mut loads = 0usize;
     let mut load_block = Block::INVALID;
     let mut has_store = false;
+    let mut math_calls = 0usize;
     let mut live = 0usize;
     for &b in &dt.rpo {
         let insts = f.block_insts(b);
         live += insts.len();
         let mut b_load = false;
         for &i in insts {
-            match f.inst(i) {
+            match *f.inst(i) {
                 InstData::Load { .. } => {
                     loads += 1;
                     load_block = b;
                     b_load = true;
-                    if loads >= 2 {
-                        break;
-                    }
                 }
                 InstData::Store { .. } => {
                     has_store = true;
-                    if b_load {
-                        break;
-                    }
+                }
+                InstData::Call { callee, .. } if is_pure_math_libcall(cx.decls, callee) => {
+                    math_calls += 1;
                 }
                 _ => {}
             }
@@ -1629,6 +1647,12 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     let has_loads = loads >= 2 || (loads == 1 && (has_store || cfg.preds(load_block).contains(&load_block)));
+    let has_math_calls = math_calls >= 2
+        && !dt.rpo.iter().any(|&b| {
+            f.block_insts(b).iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Call { callee, .. } if is_fp_env_or_errno_call(cx.decls, callee))
+            })
+        });
     let mut subtree_has_load = tables.subtree_has_load;
     subtree_has_load.clear();
     if has_loads {
@@ -1726,6 +1750,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         block: Block,
         child: usize,
         mem_out: Vec<MemFact>,
+        math_out: Vec<MathCallFact>,
         prev_bloom: u64,
     }
     let mut stack: Vec<Frame> = Vec::with_capacity(dt.rpo.len().min(16));
@@ -1738,6 +1763,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let mut clean_local = tables.clean_local;
     clean_local.clear();
     clean_local.resize(clobbers_local_flags.len(), CLEAN_UNKNOWN);
+    let mut math_clobbers_flags: Vec<u8> = if has_math_calls { vec![CLOBBERS_UNKNOWN; nblocks] } else { Vec::new() };
+    let mut clean_math: Vec<u8> = if has_math_calls { vec![CLEAN_UNKNOWN; nblocks] } else { Vec::new() };
     let mut alias_bloom = 0u64;
     let mut has_const_alias = false;
     let mut joins_inst_block = tables.joins_inst_block;
@@ -1748,6 +1775,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     loop {
         if let Some((b, parent)) = pending.take() {
             let mut mem: Vec<MemFact> = Vec::new();
+            let mut math: Vec<MathCallFact> = Vec::new();
             let mut got_mem = false;
             let track_mem = has_loads && subtree_has_load[b.index()];
             let is_leaf = dt.children[b.index()].is_empty();
@@ -1763,6 +1791,18 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 if !f.block_params(b).is_empty() && cfg.preds(b).len() >= 2 {
                     st.record_inductive(f, cx.decls, cfg, dt, &mut joins, b);
+                }
+                if has_math_calls && !stack[pi].math_out.is_empty() {
+                    let single = npreds[b.index()] == 1 && cfg.preds(b) == [p];
+                    let inherit_math = single
+                        || region_clean(cfg, dt, b, &mut |q| math_clobbers_at(f, cx, &mut math_clobbers_flags, q), &mut clean_math, 0);
+                    if inherit_math {
+                        if stack[pi].child == dt.children[p.index()].len() {
+                            math = std::mem::take(&mut stack[pi].math_out);
+                        } else {
+                            math.extend_from_slice(&stack[pi].math_out);
+                        }
+                    }
                 }
                 if track_mem {
                     if !stack[pi].mem_out.is_empty() {
@@ -1858,6 +1898,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                 &mut st,
                 if track_mem { alias.as_deref() } else { None },
                 &mut mem,
+                has_math_calls,
+                &mut math,
                 &mut out,
                 &mut alias_bloom,
                 &mut has_const_alias,
@@ -1871,7 +1913,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     spare.push(mem);
                 }
             } else {
-                stack.push(Frame { block: b, child: 0, mem_out: mem, prev_bloom });
+                stack.push(Frame { block: b, child: 0, mem_out: mem, math_out: math, prev_bloom });
             }
         }
         let Some(top) = stack.last_mut() else { break };
@@ -2052,7 +2094,7 @@ impl PredMem {
                         pm.writes.push((l, i));
                     }
                 }
-                InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() && pm.calls.len() < 2 => {
+                InstData::Call { .. } | InstData::CallIndirect { .. } if pm.calls.len() < 2 => {
                     pm.facts.retain(|m| !alias.call_may_write(f, cx, i, &m.loc));
                     pm.calls.push(i);
                 }
@@ -2568,12 +2610,7 @@ impl Reaching<'_> {
                     }
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } => {
-                    let written = if self.cx.attrs.is_some() {
-                        self.alias.call_may_write(f, self.cx, i, &l)
-                    } else {
-                        self.alias.call_may_touch(&l)
-                    };
-                    if written {
+                    if self.alias.call_may_write(f, self.cx, i, &l) {
                         return None;
                     }
                 }
@@ -3037,6 +3074,37 @@ fn region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, clobbers:
     ok
 }
 
+#[derive(Copy, Clone)]
+struct MathCallFact {
+    callee: FuncId,
+    args: [Value; 3],
+    nargs: u8,
+    val: Value,
+}
+
+fn math_clobbers_at(f: &Function, cx: &PassCtx, flags: &mut [u8], q: Block) -> bool {
+    match flags[q.index()] {
+        CLOBBERS_NO => false,
+        CLOBBERS_YES => true,
+        _ => {
+            let w = f.blocks[q.index()].insts.iter().any(|&i| match *f.inst(i) {
+                InstData::Call { callee, .. } => {
+                    !is_pure_math_libcall(cx.decls, callee) && !is_pure_backend_intrinsic(cx.decls.func(callee))
+                }
+                InstData::CallIndirect { .. }
+                | InstData::AtomicLoad { .. }
+                | InstData::AtomicStore { .. }
+                | InstData::AtomicRmw { .. }
+                | InstData::AtomicCas { .. }
+                | InstData::Fence { .. } => true,
+                _ => false,
+            });
+            flags[q.index()] = if w { CLOBBERS_YES } else { CLOBBERS_NO };
+            w
+        }
+    }
+}
+
 /// Returns whether the block changed; updates `alias_bloom` on any replacement.
 #[allow(clippy::too_many_arguments)]
 fn process_block(
@@ -3046,6 +3114,8 @@ fn process_block(
     st: &mut State,
     alias: Option<&AliasInfo>,
     mem: &mut Vec<MemFact>,
+    has_math_calls: bool,
+    math: &mut Vec<MathCallFact>,
     out: &mut Vec<Inst>,
     alias_bloom: &mut u64,
     has_const_alias: &mut bool,
@@ -3248,8 +3318,18 @@ fn process_block(
                         changed = true;
                         continue;
                     }
+                    let r = f.first_result(inst);
+                    if f.value_type(r).is_int() {
+                        let nz = |v: Value| {
+                            known_nonzero(f, cx.decls, v) || st.query_constant(f, IntCC::Ne, v, 0, b) == Some(true)
+                        };
+                        if nz(args[0]) && nz(args[1]) {
+                            st.set_fact(r, true, b);
+                            st.add_const_rel(IntCC::Ne, r, 0, b);
+                        }
+                    }
                     st.select_conditions |= condition_bit(f.resolve(cond));
-                    st.select_vals_bloom |= 1u64 << (f.first_result(inst).0 & 63);
+                    st.select_vals_bloom |= 1u64 << (r.0 & 63);
                     None
                 }
                 _ => None,
@@ -3462,6 +3542,47 @@ fn process_block(
             }
             continue;
         }
+        if has_math_calls {
+            match d {
+                InstData::Call { callee, args } if is_pure_math_libcall(cx.decls, callee) => {
+                    let is_invoke = idx + 2 == insts.len() && matches!(f.inst(insts[idx + 1]), InstData::Invoke { .. });
+                    let list = f.list(args);
+                    if !is_invoke && f.num_results(inst) == 1 && list.len() <= 3 {
+                        let mut a = [Value::INVALID; 3];
+                        for (slot, &v) in a.iter_mut().zip(list) {
+                            *slot = f.resolve(v);
+                        }
+                        let nargs = list.len() as u8;
+                        if let Some(pos) = math.iter().rposition(|m| m.callee == callee && m.nargs == nargs && m.args == a) {
+                            let m = math.remove(pos);
+                            math.push(m);
+                            ensure_out!(idx);
+                            let r = f.first_result(inst);
+                            f.replace_uses(r, m.val);
+                            *alias_bloom |= 1u64 << (r.0 & 63);
+                            changed = true;
+                            continue;
+                        }
+                        if math.len() == 16 {
+                            math.remove(0);
+                        }
+                        math.push(MathCallFact { callee, args: a, nargs, val: f.first_result(inst) });
+                    }
+                }
+                InstData::Call { callee, .. } if !is_pure_backend_intrinsic(cx.decls.func(callee)) => {
+                    math.clear();
+                }
+                InstData::CallIndirect { .. }
+                | InstData::AtomicLoad { .. }
+                | InstData::AtomicStore { .. }
+                | InstData::AtomicRmw { .. }
+                | InstData::AtomicCas { .. }
+                | InstData::Fence { .. } => {
+                    math.clear();
+                }
+                _ => {}
+            }
+        }
         let Some(alias) = alias else {
             if let InstData::Brif { cond, then_dest, else_dest } = d
                 && st.fact_conditions & condition_bit(cond) != 0
@@ -3582,11 +3703,7 @@ fn process_block(
             }
             InstData::Call { .. } | InstData::CallIndirect { .. } => {
                 if !mem.is_empty() {
-                    if cx.attrs.is_some() {
-                        mem.retain(|m| m.readonly || !alias.call_may_write(f, cx, inst, &m.loc));
-                    } else {
-                        mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
-                    }
+                    mem.retain(|m| m.readonly || !alias.call_may_write(f, cx, inst, &m.loc));
                 }
             }
             InstData::AtomicLoad { .. } | InstData::Fence { .. } => {
@@ -5596,6 +5713,403 @@ block4:
             let a = run_outcome(&orig, id, &args, 500);
             let b = run_outcome(&m, id, &args, 500);
             check_refines(&a, &b).unwrap_or_else(|e| panic!("f({base:#x}, {len:#x}): {e}\n{ir}"));
+        }
+    }
+
+    #[test]
+    fn pure_math_libcalls_cse_only_when_sound() {
+        let cases: &[(&str, &str, usize)] = &[
+            (
+                "single block same arg deduplicates",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+func @f(f32, i64) -> f32 export {
+  noalias_args 1
+block0(x: f32, p: i64):
+  a = call @tanf(x)
+  store notrap a, p
+  b = call @tanf(x)
+  s = fadd a, b
+  return s
+}
+"#,
+                1,
+            ),
+            (
+                "diamond without intervening calls deduplicates",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+func @f(f32, i8) -> f32 export {
+block0(x: f32, c: i8):
+  a = call @tanf(x)
+  brif c, block1, block2
+block1:
+  k1 = fconst.f32 0x3f800000
+  y1 = fadd a, k1
+  jump block3(y1)
+block2:
+  jump block3(a)
+block3(acc: f32):
+  b = call @tanf(x)
+  s = fadd acc, b
+  return s
+}
+"#,
+                1,
+            ),
+            (
+                "intervening external call blocks deduplication",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+decl @bar() import nounwind
+func @f(f32) -> f32 export {
+block0(x: f32):
+  a = call @tanf(x)
+  call @bar()
+  b = call @tanf(x)
+  s = fadd a, b
+  return s
+}
+"#,
+                2,
+            ),
+            (
+                "diamond arm with external call blocks deduplication",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+decl @bar() import nounwind
+func @f(f32, i8) -> f32 export {
+block0(x: f32, c: i8):
+  a = call @tanf(x)
+  brif c, block1, block2
+block1:
+  call @bar()
+  jump block2
+block2:
+  b = call @tanf(x)
+  s = fadd a, b
+  return s
+}
+"#,
+                2,
+            ),
+            (
+                "intervening fence blocks deduplication",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+func @f(f32) -> f32 export {
+block0(x: f32):
+  a = call @tanf(x)
+  fence seqcst
+  b = call @tanf(x)
+  s = fadd a, b
+  return s
+}
+"#,
+                2,
+            ),
+            (
+                "errno accessor in function disables math call cse",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+decl @__errno_location() -> i64 import nounwind
+func @f(f32) -> f32 export {
+block0(x: f32):
+  ep = call @__errno_location()
+  a = call @tanf(x)
+  z = iconst.i32 0
+  store z, ep
+  b = call @tanf(x)
+  s = fadd a, b
+  return s
+}
+"#,
+                2,
+            ),
+            (
+                "different arguments stay distinct",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+func @f(f32, f32) -> f32 export {
+block0(x: f32, y: f32):
+  a = call @tanf(x)
+  b = call @tanf(y)
+  s = fadd a, b
+  return s
+}
+"#,
+                2,
+            ),
+            (
+                "non-nounwind import is not cse'd",
+                r#"
+unwind
+decl @tanf(f32) -> f32 import
+func @f(f32) -> f32 export {
+block0(x: f32):
+  a = call @tanf(x)
+  b = call @tanf(x)
+  s = fadd a, b
+  return s
+}
+"#,
+                2,
+            ),
+            (
+                "wrong signature import is not cse'd",
+                r#"
+decl @tanf(f32, f32) -> f32 import nounwind
+func @f(f32) -> f32 export {
+block0(x: f32):
+  a = call @tanf(x, x)
+  b = call @tanf(x, x)
+  s = fadd a, b
+  return s
+}
+"#,
+                2,
+            ),
+        ];
+
+        for &(name, src, expect_calls) in cases {
+            let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+            forge_ir::verify::verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            crate::run_passes(&["cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            let tanf_calls = f
+                .layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if m.decls.func(callee).name == "tanf"))
+                .count();
+            assert_eq!(tanf_calls, expect_calls, "{name}:\n{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+        }
+    }
+
+    #[test]
+    fn issue_1275_iter_mut_length_fold_preserves_noalias_and_cses_tanf() {
+        let src = r#"
+decl @tanf(f32) -> f32 import nounwind
+func @f(i64) -> f32 export {
+  deref_args 0 32
+  noalias_args 0
+block0(v: i64):
+  nn0 = nonnull.i64 v
+  c8 = iconst.i64 8
+  c16 = iconst.i64 16
+  c2 = iconst.i64 2
+  p1 = iadd nn0, c8
+  nn1 = nonnull.i64 p1
+  p2 = iadd c16, nn0
+  len_bytes = isub p2, nn1
+  len = ushr len_bytes, c2
+  ok = icmp ugt len, c2
+  brif ok, block2, block1
+block1:
+  e0 = load.f32 notrap v+24
+  g0 = call @tanf(e0)
+  store notrap g0, v
+  e1 = load.f32 notrap v+24
+  g1 = call @tanf(e1)
+  store notrap g1, v+4
+  s = fadd g0, g1
+  return s
+block2:
+  z = fconst.f32 0x0
+  return z
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.body(id).unwrap();
+        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+        let loads = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count();
+        let calls = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).count();
+        assert_eq!(loads, 1, "expected 1 load of v+24:\n{ir}");
+        assert_eq!(calls, 1, "expected 1 tanf call:\n{ir}");
+        assert!(!ir.contains("isub"), "same-base isub should fold:\n{ir}");
+    }
+
+    #[test]
+    fn issue_1286_captured_noalias_aggregate_forwards_load_and_cses_tanf() {
+        // Positive 1: `black_box(&s.clock)` captures `noalias` `s` and a loaded
+        // branch leaks it; `v = s + vi * 40` with `vi < 16` stays inside
+        // `deref_args 0 648`, so `v+32` forwards across `@tanf` and the second
+        // `@tanf` is CSE'd.
+        let black_box_src = r#"
+decl @tanf(f32) -> f32 import nounwind
+func @f(i64, i64) -> f32 export {
+  deref_args 0 648
+  noalias_args 0
+  ss0 = slot 8 align 8
+block0(s: i64, vi: i64):
+  k640 = iconst.i64 640
+  clk = iadd s, k640
+  sp = stack_addr ss0
+  store notrap stack clk, sp
+  _bb = load.i64 volatile sp
+  k16 = iconst.i64 16
+  lt = icmp ult vi, k16
+  brif lt, block1, block3
+block1:
+  k40 = iconst.i64 40
+  off = imul vi, k40
+  v = iadd s, off
+  stage = load.i8 notrap v+37
+  brif stage, block2, block3
+block2:
+  e0 = load.f32 notrap v+32
+  g0 = call @tanf(e0)
+  store notrap g0, v+16
+  e1 = load.f32 notrap v+32
+  g1 = call @tanf(e1)
+  store notrap g1, v+20
+  s0 = fadd g0, g1
+  return s0
+block3:
+  fz = fconst.f32 0x0
+  return fz
+}
+"#;
+        // Positive 2: out-of-line capturing call `start_out_of_line(s)` before the voice access.
+        let out_of_line_src = format!(
+            "decl @start_out_of_line(i64) import\n{}",
+            black_box_src.replace(
+                "  k640 = iconst.i64 640\n  clk = iadd s, k640\n  sp = stack_addr ss0\n  store notrap stack clk, sp\n  _bb = load.i64 volatile sp\n",
+                "  call @start_out_of_line(s)\n",
+            )
+        );
+        for (label, src) in [("black_box", black_box_src), ("out_of_line", out_of_line_src.as_str())] {
+            let mut m = forge_ir::parse::parse_module(src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            crate::optimize_module(&mut m, crate::OptLevel::O3);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.body(id).unwrap();
+            let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+            let tanf_calls = f
+                .layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if m.decls.func(callee).name == "tanf"))
+                .count();
+            assert_eq!(tanf_calls, 1, "{label}: expected 1 tanf call:\n{ir}");
+        }
+
+        // Negative 1: an opaque call between the two loads of a captured
+        // `noalias` object MUST clobber `v+32` and keep both loads and `tanf` calls.
+        let opaque_between = format!(
+            "decl @opaque() import\n{}",
+            black_box_src.replace("  store notrap g0, v+16\n", "  store notrap g0, v+16\n  call @opaque()\n")
+        );
+        let mut m_op = forge_ir::parse::parse_module(&opaque_between).unwrap();
+        forge_ir::verify::verify_module(&m_op).unwrap();
+        crate::optimize_module(&mut m_op, crate::OptLevel::O3);
+        forge_ir::verify::verify_module(&m_op).unwrap();
+        let f_op = m_op.body(m_op.decls.func_by_name("f").unwrap()).unwrap();
+        let op_tanf = f_op
+            .layout_insts()
+            .filter(|&(_, i)| matches!(*f_op.inst(i), InstData::Call { callee, .. } if m_op.decls.func(callee).name == "tanf"))
+            .count();
+        assert_eq!(op_tanf, 2, "opaque call must clobber captured noalias load:\n{}", forge_ir::print::function_to_string(f_op, Some(&m_op.decls)));
+
+        // Negative 2: out-of-bounds dynamic index (`vi < 17` => `16 * 40 + 32 + 4 > 648`)
+        // on a captured + leaked `noalias` aggregate must NOT forward across `@tanf`.
+        let oob_src = black_box_src.replace("k16 = iconst.i64 16", "k16 = iconst.i64 17");
+        let mut m_oob = forge_ir::parse::parse_module(&oob_src).unwrap();
+        forge_ir::verify::verify_module(&m_oob).unwrap();
+        crate::optimize_module(&mut m_oob, crate::OptLevel::O3);
+        forge_ir::verify::verify_module(&m_oob).unwrap();
+        let f_oob = m_oob.body(m_oob.decls.func_by_name("f").unwrap()).unwrap();
+        let oob_tanf = f_oob
+            .layout_insts()
+            .filter(|&(_, i)| matches!(*f_oob.inst(i), InstData::Call { callee, .. } if m_oob.decls.func(callee).name == "tanf"))
+            .count();
+        assert_eq!(oob_tanf, 2, "out-of-bounds dynamic index must not forward across tanf:\n{}", forge_ir::print::function_to_string(f_oob, Some(&m_oob.decls)));
+
+        // Negative 3: raw non-`noalias` pointer may alias TLS `errno`, so a store
+        // before `@logf` must NOT forward to a load after `@logf`.
+        let raw_errno = r#"
+decl @logf(f32) -> f32 import nounwind
+func @f(i64, f32) -> i32 export {
+block0(ep: i64, x: f32):
+  z = iconst.i32 0
+  store z, ep
+  _y = call @logf(x)
+  err = load.i32 ep
+  return err
+}
+"#;
+        let mut m_err = forge_ir::parse::parse_module(raw_errno).unwrap();
+        forge_ir::verify::verify_module(&m_err).unwrap();
+        crate::optimize_module(&mut m_err, crate::OptLevel::O3);
+        forge_ir::verify::verify_module(&m_err).unwrap();
+        let f_err = m_err.body(m_err.decls.func_by_name("f").unwrap()).unwrap();
+        let err_loads = f_err.layout_insts().filter(|&(_, i)| matches!(f_err.inst(i), InstData::Load { .. })).count();
+        assert_eq!(err_loads, 1, "raw pointer load must survive logf (may alias errno):\n{}", forge_ir::print::function_to_string(f_err, Some(&m_err.decls)));
+    }
+
+    #[test]
+    fn cse_propagates_nonnull_through_select_backedge() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // Positive: `deref_args 0 64` enters a loop whose back-edge selects
+        // between `nonnull(...)` and the loop param itself. Both the param and
+        // the `select` result are nonzero, so `brif selected` folds.
+        let pos = r#"
+func @f(i64, i64) -> i64 export {
+  deref_args 0 64
+block0(p0: i64, n: i64):
+  k0 = iconst.i64 0
+  k1 = iconst.i64 1
+  k8 = iconst.i64 8
+  jump block1(k0, p0)
+block1(i: i64, best: i64):
+  off = imul i, k8
+  cand_raw = iadd p0, off
+  cand = nonnull.i64 cand_raw
+  take = icmp ult i, k1
+  sel = select take, cand, best
+  ni = iadd i, k1
+  done = icmp uge ni, n
+  brif done, block2, block1(ni, sel)
+block2:
+  brif sel, block3, block4
+block3:
+  return k1
+block4:
+  return k0
+}
+"#;
+        let orig = forge_ir::parse::parse_module(pos).unwrap();
+        let mut m = orig.clone();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(text.matches("brif ").count(), 1, "exit brif on nonzero select should fold:\n{text}");
+        for n in [1i64, 2, 4] {
+            let args = [Val::i64(0x1000), Val::i64(n)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+
+        // Negative: when the selected candidate can be zero, `brif sel` must stay.
+        let neg = pos.replace("  cand = nonnull.i64 cand_raw\n", "  cand = iconst.i64 0\n");
+        let orig_neg = forge_ir::parse::parse_module(&neg).unwrap();
+        let mut m_neg = orig_neg.clone();
+        let id_neg = m_neg.decls.func_by_name("f").unwrap();
+        let cx_neg = PassCtx { decls: &m_neg.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(m_neg.bodies[id_neg.index()].as_mut().unwrap(), &cx_neg);
+        forge_ir::verify::verify_module(&m_neg).unwrap();
+        let text_neg = forge_ir::print::function_to_string(m_neg.body(id_neg).unwrap(), Some(&m_neg.decls));
+        assert_eq!(text_neg.matches("brif ").count(), 2, "nullable select arm must keep exit brif:\n{text_neg}");
+        for n in [1i64, 2, 4] {
+            let args = [Val::i64(0x1000), Val::i64(n)];
+            check_refines(&run_outcome(&orig_neg, id_neg, &args, 500), &run_outcome(&m_neg, id_neg, &args, 500)).unwrap();
         }
     }
 }

@@ -314,7 +314,7 @@ fn loop_steps(f: &mut Function, two_operand_lanes: bool) -> bool {
 /// Only an inner addition with no other use is regrouped: the loop never
 /// computes more than it did. Integer addition wraps, so every grouping
 /// gives the same bits.
-pub(crate) fn loop_operands(f: &mut Function) -> bool {
+pub(crate) fn loop_operands(f: &mut Function, x86_64: bool) -> bool {
     if !crate::util::may_have_loops(f) {
         return false;
     }
@@ -323,10 +323,32 @@ pub(crate) fn loop_operands(f: &mut Function) -> bool {
     if li.loops.is_empty() {
         return false;
     }
+    let resolved = crate::util::pipe_operands_resolved(f);
+    let is_iadd = |v: Value| {
+        let v = if resolved { v } else { f.resolve(v) };
+        matches!(f.value_inst_data(v), Some(InstData::Binary { op: BinaryOp::Iadd, .. }))
+    };
+    let has_candidate = li.loops.iter().any(|l| {
+        l.blocks.iter().any(|&b| {
+            f.block_insts(b).iter().any(|&i| match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } => is_iadd(a0) || is_iadd(a1),
+                InstData::Binary { op: BinaryOp::Ishl, args: [sum, sh] } => {
+                    let sh = if resolved { sh } else { f.resolve(sh) };
+                    f.iconst_value(sh).is_some() && is_iadd(sum)
+                }
+                _ => false,
+            })
+        })
+    });
+    if !has_candidate {
+        return false;
+    }
     let block_loop = li.block_loop.clone();
     let loop_blocks: Vec<Vec<Block>> = li.loops.iter().map(|l| l.blocks.clone()).collect();
     drop(ana);
-    f.resolve_all_aliases();
+    if !resolved {
+        f.resolve_all_aliases();
+    }
     let mut iblock = crate::util::inst_blocks(f);
     let mut uses = f.use_counts();
     // Sums this pass made of invariants only (still in the loop until LICM),
@@ -497,6 +519,27 @@ pub(crate) fn loop_operands(f: &mut Function) -> bool {
                     });
                     let Some((n, e, x, y)) = found else { continue };
                     if n > at {
+                        // On x86-64, `(x + y) + imm32` already lowers to a single
+                        // `lea imm32(%x, %y)`, so hoisting `x + imm32` upward saves
+                        // no instruction while extending its live range across the
+                        // loop body (and risking backedge interference when loads
+                        // using `x` fold past `at`). On any target, never hoist
+                        // `x + c` across a remaining direct use of `x`.
+                        if x86_64 && f.iconst_value(c).is_some_and(|v| i32::try_from(v).is_ok()) {
+                            continue;
+                        }
+                        let x_used_between = insts[at + 1..n].iter().any(|&mid| {
+                            let mut used = false;
+                            f.for_each_arg(mid, |a| {
+                                if f.resolve(a) == x {
+                                    used = true;
+                                }
+                            });
+                            used
+                        });
+                        if x_used_between {
+                            continue;
+                        }
                         // Up to the outer addition, from what is there.
                         let e = f.blocks[b.index()].insts.remove(n);
                         f.blocks[b.index()].insts.insert(at, e);
@@ -584,6 +627,9 @@ fn trees(f: &mut Function) -> bool {
     let mut uses = f.use_counts();
     // Depth of the values of the block being looked at (0 elsewhere).
     let mut depth = vec![0u32; f.values.len()];
+    // Transitive carried-parameter dependency bitmask for the current block
+    // (0 elsewhere); lazily allocated once per function and cleared per block.
+    let mut dep_mask: Vec<u64> = Vec::new();
     // Instructions of that block (by the index of the block, plus one).
     let mut home = vec![0u32; f.insts.len()];
     // Nodes whose only use is a node of the same operation in their block.
@@ -624,14 +670,37 @@ fn trees(f: &mut Function) -> bool {
                 }
             }
         }
+        // Track which carried parameters each value in this block transitively
+        // depends on, so we only force a carried parameter `p` to be added last
+        // when no other leaf in the same tree is already computed from `p`.
+        // When another leaf depends on `p` (e.g. `state += final_round(state)`),
+        // that leaf arrives strictly after `p`, so `p` must be added before it.
+        let has_carried = !carried.is_empty();
+        if has_carried {
+            if dep_mask.len() < f.values.len() {
+                dep_mask.resize(f.values.len(), 0);
+            }
+            for (ci, &(_, p)) in carried.iter().enumerate().take(64) {
+                dep_mask[p.index()] |= 1u64 << ci;
+            }
+        }
         let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
         let mut removed = false;
         for &i in &insts {
             let own = latency(f, i);
             let mut d = 0;
-            f.for_each_arg(i, |a| d = d.max(depth[a.index()]));
+            let mut dm_val = 0u64;
+            f.for_each_arg(i, |a| {
+                d = d.max(depth[a.index()]);
+                if has_carried {
+                    dm_val |= dep_mask[a.index()];
+                }
+            });
             for r in f.inst_results(i) {
                 depth[r.index()] = d + own;
+                if has_carried {
+                    dep_mask[r.index()] = dm_val;
+                }
             }
             let Some((op, args)) = chain_op(f, i).filter(|_| !inner[i.index()]) else {
                 out.push(i);
@@ -669,9 +738,17 @@ fn trees(f: &mut Function) -> bool {
             // The leaf it arrives through is the parameter itself, or the
             // one leaf computed from it in the trip (`m' = min(min(a, m + 1), b)`:
             // `m + 1` joins last).
-            let back = carried.iter().filter(|c| c.0 == root).map(|c| c.1).find_map(|p| {
+            let back = carried.iter().enumerate().filter(|(_, c)| c.0 == root).find_map(|(ci, &(_, p))| {
                 if leaves.iter().any(|l| l.1 == p) {
-                    return (leaves.iter().filter(|l| l.1 == p).count() == 1).then_some(p);
+                    if leaves.iter().filter(|l| l.1 == p).count() != 1 {
+                        return None;
+                    }
+                    // If another leaf in this tree already depends on `p`, that leaf
+                    // arrives strictly after `p`: do not force `p` last.
+                    if ci < 64 && leaves.iter().any(|l| l.1 != p && (dep_mask[l.1.index()] & (1u64 << ci)) != 0) {
+                        return None;
+                    }
+                    return Some(p);
                 }
                 let mut from = leaves.iter().filter(|l| computed_from(f, l.1, p));
                 match (from.next(), from.next()) {
@@ -680,32 +757,63 @@ fn trees(f: &mut Function) -> bool {
                 }
             });
             if let Some(p) = back {
-                if args.contains(&p) {
-                    out.push(i);
-                    continue;
-                }
                 let k = leaves.iter().position(|l| l.1 == p).unwrap();
                 let last = leaves.remove(k);
+                if args.contains(&p) {
+                    let other = if args[0] == p { args[1] } else { args[0] };
+                    let rest_best = leaves[1..].iter().fold(leaves[0].0, |d, l| sum(d, l.0));
+                    if rest_best >= depth[other.index()] {
+                        out.push(i);
+                        continue;
+                    }
+                }
                 leaves.push(last);
             } else if best >= depth[root.index()] {
                 out.push(i);
                 continue;
             }
             let ty = f.value_type(root);
-            let (mut d, mut acc) = leaves[0];
-            for &(dl, l) in &leaves[1..leaves.len() - 1] {
-                let n = f.make_inst(InstData::Binary { op, args: [acc, l] }, &[ty]);
+            let min_pos = usize::from(out.first().is_some_and(|&x| matches!(f.inst(x), InstData::LandingPad)));
+            let mut emit_pair = |lhs: (u32, Value), rhs: (u32, Value)| -> (u32, Value) {
+                let n = f.make_inst(InstData::Binary { op, args: [lhs.1, rhs.1] }, &[ty]);
                 f.copy_loc(i, n);
-                d = sum(d, dl);
-                acc = f.first_result(n);
-                depth.push(d);
+                let nd = sum(lhs.0, rhs.0);
+                let nv = f.first_result(n);
+                depth.push(nd);
+                if has_carried {
+                    let m = dep_mask[lhs.1.index()] | dep_mask[rhs.1.index()];
+                    dep_mask.push(m);
+                }
                 uses.push(1);
                 home.push(tag);
                 inner.push(false);
                 dead.push(false);
-                out.push(n);
-            }
-            let rest = [(d, acc), leaves[leaves.len() - 1]];
+                let pos_of = |v: Value| -> usize {
+                    f.value_inst(v)
+                        .filter(|inst| home[inst.index()] == tag)
+                        .and_then(|inst| out.iter().rposition(|&x| x == inst))
+                        .map_or(0, |p| p + 1)
+                };
+                let ins_pos = pos_of(lhs.1).max(pos_of(rhs.1)).max(min_pos);
+                out.insert(ins_pos, n);
+                (nd, nv)
+            };
+            let prefix = &leaves[..leaves.len() - 1];
+            let acc_pair = if prefix.len() == 4
+                && sum(sum(prefix[0].0, prefix[1].0), sum(prefix[2].0, prefix[3].0))
+                    < sum(sum(sum(prefix[0].0, prefix[1].0), prefix[2].0), prefix[3].0)
+            {
+                let p0 = emit_pair(prefix[0], prefix[1]);
+                let p1 = emit_pair(prefix[2], prefix[3]);
+                emit_pair(p0, p1)
+            } else {
+                let mut cur = prefix[0];
+                for &leaf in &prefix[1..] {
+                    cur = emit_pair(cur, leaf);
+                }
+                cur
+            };
+            let rest = [acc_pair, leaves[leaves.len() - 1]];
             *f.inst_mut(i) = InstData::Binary { op, args: [rest[0].1, rest[1].1] };
             depth[root.index()] = rest[0].0.max(rest[1].0) + 1;
             out.push(i);
@@ -721,11 +829,22 @@ fn trees(f: &mut Function) -> bool {
         for &i in &insts {
             for r in f.inst_results(i) {
                 depth[r.index()] = 0;
+                if has_carried {
+                    dep_mask[r.index()] = 0;
+                }
             }
         }
         for &i in &out {
             for r in f.inst_results(i) {
                 depth[r.index()] = 0;
+                if has_carried {
+                    dep_mask[r.index()] = 0;
+                }
+            }
+        }
+        if has_carried {
+            for &(_, p) in carried.iter().take(64) {
+                dep_mask[p.index()] = 0;
             }
         }
         f.blocks[b.index()].insts = out;
@@ -1146,5 +1265,214 @@ block3:
         let f2 = m2.body(id2).unwrap();
         let total2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
         assert_eq!(total2, 1, "multi-use sum must not distribute:\n{f2}");
+    }
+
+    #[test]
+    fn reassociates_inner_subtree_when_carried_param_is_outermost() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // `s` is already the outermost operand of `s2 = iadd s, inner`, where
+        // `inner = (((late + e1) + e2) + e3)` has depth 6 instead of 4.
+        // Reassociating `inner` cuts the inner critical path while keeping `s` last.
+        let src = r#"
+func @f(i32, i32, i32, i32) -> i32 export {
+block0(x: i32, y: i32, z: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, s: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t1 = imul x, y
+  t2 = imul t1, z
+  a1 = iadd t2, x
+  a2 = iadd a1, y
+  a3 = iadd a2, z
+  s2 = iadd s, a3
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2, s2)
+block3:
+  return s
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let changed = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        assert!(changed, "expected inner tree reassociation:\n{}", m.body(id).unwrap());
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        // `s` must still be an operand of `s2` (the outermost add passed back to block1).
+        let b2 = f.layout[2];
+        let term = f.terminator(b2).unwrap();
+        let s2 = f.list(crate::util::edge(f, term, 0).args)[1];
+        let s_param = f.block_params(f.layout[1])[1];
+        let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(f.value_inst(s2).unwrap()) else {
+            panic!("expected iadd root:\n{f}");
+        };
+        assert!(args.contains(&s_param), "carried param must remain outermost:\n{f}");
+        // The other operand of `s2` must add `t2` (the deep multiply) last, not first.
+        let other = if args[0] == s_param { args[1] } else { args[0] };
+        let InstData::Binary { op: BinaryOp::Iadd, args: oargs } = *f.inst(f.value_inst(other).unwrap()) else {
+            panic!("expected iadd inner root:\n{f}");
+        };
+        let has_mul = |v: Value| f.value_inst_data(v).is_some_and(|d| matches!(d, InstData::Binary { op: BinaryOp::Imul, .. }));
+        assert!(has_mul(oargs[0]) || has_mul(oargs[1]), "expected late multiply at inner root:\n{f}");
+        for n in [0u32, 1, 5] {
+            let args = [
+                Val::new(Type::I32, 7),
+                Val::new(Type::I32, 13),
+                Val::new(Type::I32, 29),
+                Val::new(Type::I32, n as u128),
+            ];
+            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn does_not_force_carried_param_last_when_another_leaf_depends_on_it() {
+        use forge_interp::{Val, check_refines, run_outcome};
+
+        // `s2 = (((s + k) + e) + late)` where `late` transitively depends on `s`
+        // (via `m1 = imul s, x; late = imul m1, y`). `late` arrives strictly after `s`,
+        // so `reassoc` must NOT pull `s` after `late`.
+        let src = r#"
+func @f(i32, i32, i32) -> i32 export {
+block0(x: i32, y: i32, n: i32):
+  zero = iconst.i32 0
+  jump block1(zero, x)
+block1(i: i32, s: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  k = iconst.i32 7
+  m1 = imul s, x
+  late = imul m1, y
+  t1 = iadd s, k
+  t2 = iadd t1, y
+  s2 = iadd t2, late
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(i2, s2)
+block3:
+  return s
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let _ = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let b2 = f.layout[2];
+        let term = f.terminator(b2).unwrap();
+        let s2 = f.list(crate::util::edge(f, term, 0).args)[1];
+        let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(f.value_inst(s2).unwrap()) else {
+            panic!("expected iadd root:\n{f}");
+        };
+        let is_mul = |v: Value| f.value_inst_data(v).is_some_and(|d| matches!(d, InstData::Binary { op: BinaryOp::Imul, .. }));
+        assert!(is_mul(args[0]) || is_mul(args[1]), "dependent late leaf must stay last, not carried param:\n{f}");
+        for n in [0u32, 1, 5] {
+            let args = [
+                Val::new(Type::I32, 11),
+                Val::new(Type::I32, 19),
+                Val::new(Type::I32, n as u128),
+            ];
+            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn four_way_reduction_builds_balanced_pairs_placed_early() {
+        let src = r#"
+func @f(i64, i64) -> i64 local {
+block0(p: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  a0 = load.i64 notrap p
+  a1 = load.i64 notrap p+8
+  a2 = load.i64 notrap p+16
+  a3 = load.i64 notrap p+24
+  s0 = iadd acc, a0
+  s1 = iadd s0, a1
+  s2 = iadd s1, a2
+  s3 = iadd s2, a3
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  jump block1(i2, s3)
+block3:
+  return acc
+}
+"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let b2 = f.layout[2];
+        let insts = f.block_insts(b2);
+        // The first pair `a0 + a1` should appear immediately after `a1`, before `a2`/`a3`.
+        let load_positions: Vec<usize> = insts
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &i)| matches!(f.inst(i), InstData::Load { .. }).then_some(pos))
+            .collect();
+        let first_add = insts
+            .iter()
+            .position(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }))
+            .unwrap();
+        assert!(first_add > load_positions[1] && first_add < load_positions[2], "pair add should be placed right after a1, before a2:
+{f}");
+    }
+
+    #[test]
+    fn loop_operands_does_not_hoist_imm32_step_on_x86_64_or_across_use() {
+        let src = r#"
+func @pair(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, b, zero)
+block1(x: i64, y: i64, acc: i64):
+  go = icmp ult x, n
+  brif go, block2, block3
+block2:
+  t = iadd x, y
+  c = iconst.i64 1
+  u = iadd t, c
+  acc2 = bxor acc, u
+  d = iconst.i64 1
+  x3 = iadd x, d
+  y2 = iadd y, a
+  jump block1(x3, y2, acc2)
+block3:
+  return acc
+}
+"#;
+        // On x86-64, `(x + y) + 1` lowers to a single `lea`, so `x + 1` must
+        // not be hoisted above `acc2`.
+        let mut m = parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("pair").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(!loop_operands(f, true), "unexpected x86-64 hoist:\n{f}");
+
+        // On any target, never hoist `x + c` across a remaining direct use of `x`.
+        let with_use = src.replace("acc2 = bxor acc, u", "acc1 = bxor acc, u\n  acc2 = bxor acc1, x");
+        let mut m2 = parse_module(&with_use).unwrap();
+        let id2 = m2.decls.func_by_name("pair").unwrap();
+        let f2 = m2.bodies[id2.index()].as_mut().unwrap();
+        assert!(!loop_operands(f2, false), "hoisted across direct use of x:\n{f2}");
     }
 }

@@ -233,8 +233,8 @@ pub fn compile_module_hooked(
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
     let isa = lookup_isa_with(&opts.triple, opts.tls, opts.frame_pointers)?;
-    // `FORGE_TIME=1`: the wall time of each phase, to stderr.
-    let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
+    // `FORGE_TIME=1`: the wall time of each phase (see `ir::time`).
+    let time = ir::time::enabled();
     let mut clock = std::time::Instant::now();
     let mut phases: Vec<(&str, std::time::Duration)> = Vec::new();
     let mut lap = |name: &'static str| {
@@ -276,10 +276,12 @@ pub fn compile_module_hooked(
                         ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
                     }
                     if time {
-                        eprintln!(
-                            "[forge] pgo-gen: instrumented {} fns ({} counters) -> {output_path}",
-                            pgo_stats.instrumented_funcs, pgo_stats.total_counters
-                        );
+                        ir::time::print(format_args!(
+                            "pgo-gen: instrumented {} fns ({} counters) -> {}",
+                            pgo_stats.instrumented_funcs,
+                            pgo_stats.total_counters,
+                            output_path.escape_debug()
+                        ));
                     }
                 }
             }
@@ -301,10 +303,13 @@ pub fn compile_module_hooked(
         }
     }
     if let Some(sa) = &opts.system_alloc {
-        call_system_allocator(&mut module, sa);
+        call_system_allocator(&mut module, sa, &opts.import_redirects);
     }
     for (from, to) in &opts.import_redirects {
         module.decls.redirect_import(from, to);
+    }
+    if opts.opt_level >= OptLevel::O2 {
+        forge_opt::share_dealloc_alignments(&mut module);
     }
     if !opts.private_statics.is_empty() {
         for name in &opts.private_statics {
@@ -325,10 +330,12 @@ pub fn compile_module_hooked(
                     ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
                 }
                 if time {
-                    eprintln!(
-                        "[forge] pgo-gen: instrumented {} fns ({} counters) -> {output_path}",
-                        pgo_stats.instrumented_funcs, pgo_stats.total_counters
-                    );
+                    ir::time::print(format_args!(
+                        "pgo-gen: instrumented {} fns ({} counters) -> {}",
+                        pgo_stats.instrumented_funcs,
+                        pgo_stats.total_counters,
+                        output_path.escape_debug()
+                    ));
                 }
             }
             None
@@ -357,14 +364,26 @@ pub fn compile_module_hooked(
             };
             let layout = forge_opt::pgo::compute_c3_layout(&module);
             if time {
-                eprintln!(
-                    "[forge] pgo: matched {}/{} fns ({} hot, {} cold, {} mismatched)",
+                ir::time::print(format_args!(
+                    "pgo: matched {}/{} fns ({} hot, {} cold, {} mismatched)",
                     pgo_stats.matched, pgo_stats.total, pgo_stats.hot, pgo_stats.cold, pgo_stats.mismatched
-                );
+                ));
             }
             Some(layout)
         }
     };
+    // The backend sees individual bodies, not the module's inline policy.
+    // Preserve stricter per-crate settings imported by LTO.
+    let size = match opts.inline_policy {
+        InlinePolicy::Size => ir::OptSize::Size,
+        InlinePolicy::MinSize => ir::OptSize::MinSize,
+        _ => ir::OptSize::None,
+    };
+    if size != ir::OptSize::None {
+        for f in module.bodies.iter_mut().flatten() {
+            f.opt_size = f.opt_size.max(size);
+        }
+    }
     lap("prepare");
     let started = phase_start();
     let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref())?;
@@ -394,7 +413,7 @@ pub fn compile_module_hooked(
     if time {
         lap("free");
         let text: Vec<String> = phases.iter().map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
-        eprintln!("[forge] phases (ms): {}", text.join(", "));
+        ir::time::print(format_args!("phases (ms): {}", text.join(", ")));
     }
     Ok((obj, stats))
 }
@@ -478,7 +497,7 @@ fn shift_meets_align(bits: u32, shift: u64, align: u64) -> bool {
 }
 
 /// See [`CompileOptions::system_alloc`].
-fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
+fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc, redirects: &[(String, String)]) {
     use ir::{InstData, Linkage, Signature, Type};
     let (names, malloc_align) = (&sa.names, sa.malloc_align.max(1));
     const LIBC: [&str; 3] = ["malloc", "free", "realloc"];
@@ -492,7 +511,21 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
         // definition with this spelling. Such a declaration cannot serve as
         // the target of the C allocator call.
         let d = &module.decls;
-        let wrapper = d.func_by_name(&names[k]).filter(|&id| d.func(id).linkage == Linkage::Import)?;
+        // Under LTO the executable's __rust_* wrapper can already have
+        // inlined, leaving direct calls to the imported __rdl_* function.
+        // Only follow the exact forwarding pair supplied by the frontend
+        // for a known system allocator, never infer it from a symbol suffix.
+        let imported = |name: &str| d.func_by_name(name).filter(|&id| d.func(id).linkage == Linkage::Import);
+        let wrapper = imported(&names[k]).or_else(|| {
+            let (_, to) = redirects.iter().find(|(from, _)| *from == names[k])?;
+            let id = imported(to)?;
+            let expected = match k {
+                0 => Signature::new(&[Type::PTR; 2], &[Type::PTR]),
+                1 => Signature::new(&[Type::PTR; 3], &[]),
+                _ => Signature::new(&[Type::PTR; 4], &[Type::PTR]),
+            };
+            (d.func(id).sig == expected).then_some(id)
+        })?;
         if d.data_by_name(LIBC[k]).is_some()
             || d.func_by_name(LIBC[k]).is_some_and(|id| {
                 let target = d.func(id);
@@ -559,6 +592,11 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
             });
             let args = body.make_list(&vals[..n]);
             body.insts[i.index()] = InstData::Call { callee: id, args };
+        }
+        // Size and alignment arithmetic can now be dead, in particular
+        // the multiply of a vector's capacity by its element size.
+        if !todo.is_empty() {
+            forge_opt::dce::dce(body);
         }
     }
 }
@@ -670,9 +708,13 @@ fn compile_functions_with_layout(
     let mut funcs = Vec::with_capacity(work.len());
     for (k, r) in out.into_iter().enumerate() {
         let mut cf = r.unwrap()?;
-        if let Some(l) = layout {
-            cf.cold = l.is_cold.get(work[k].0.index()).copied().unwrap_or(false);
-        }
+        cf.cold = match layout {
+            Some(l) => l.is_cold.get(work[k].0.index()).copied().unwrap_or(false),
+            None => {
+                let d = module.decls.func(work[k].0);
+                d.cold || d.noreturn
+            }
+        };
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
     }
@@ -756,6 +798,40 @@ block7:
     }
 
     #[test]
+    fn allocator_fast_path_follows_only_known_system_redirects() {
+        let sa = SystemAlloc { names: ["alloc", "dealloc", "resize"].map(str::to_owned), malloc_align: 1 };
+        let redirects = [("dealloc".to_owned(), "rdl_dealloc".to_owned())];
+        for (decl, args, pairs, expected) in [
+            ("rdl_dealloc(i64, i64, i64)", "ptr, size, align", &redirects[..], "free"),
+            ("rdl_dealloc(i64, i64, i64)", "ptr, size, align", &[][..], "rdl_dealloc"),
+            // A same-shaped name with another argument type is not the shim's target.
+            ("rdl_dealloc(i64, i64, f64)", "ptr, size, wide", &redirects[..], "rdl_dealloc"),
+        ] {
+            let mut m = ir::parse::parse_module(&format!(r#"
+decl @{decl} import
+func @f(i64, i64) export {{
+block0(ptr: i64, cap: i64):
+  align = iconst.i64 8
+  wide = fconst.f64 0x4020000000000000
+  size = imul cap, align
+  call @rdl_dealloc({args})
+  return
+}}
+"#)).unwrap();
+            ir::verify::verify_module(&m).unwrap();
+            call_system_allocator(&mut m, &sa, pairs);
+            ir::verify::verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            let callee = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+                ir::InstData::Call { callee, .. } => Some(m.decls.func(callee).name.as_str()),
+                _ => None,
+            });
+            assert_eq!(callee, Some(expected));
+            assert_eq!(f.to_string().contains("imul "), expected != "free");
+        }
+    }
+
+    #[test]
     fn allocator_fast_path_respects_existing_libc_declarations() {
         let source = r#"
 decl @alloc(i64, i64) -> i64 import
@@ -778,7 +854,7 @@ block0:
             ("data @free local rodata align 1 = \"x\"", ["malloc", "realloc", "dealloc"]),
         ] {
             let mut m = ir::parse::parse_module(&format!("{additional}\n{source}")).unwrap();
-            call_system_allocator(&mut m, &sa);
+            call_system_allocator(&mut m, &sa, &[]);
             ir::verify::verify_module(&m).unwrap();
             let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
             let calls: Vec<_> = f.layout_insts().filter_map(|(_, inst)| match *f.inst(inst) {
@@ -811,7 +887,7 @@ block0:
         source += "  return\n}\n";
         let sa = SystemAlloc { names: ["alloc", "dealloc", "resize"].map(str::to_owned), malloc_align: 1 };
         let mut m = ir::parse::parse_module(&source).unwrap();
-        call_system_allocator(&mut m, &sa);
+        call_system_allocator(&mut m, &sa, &[]);
         ir::verify::verify_module(&m).unwrap();
         let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
         let calls: Vec<_> = f.layout_insts().filter_map(|(_, inst)| match *f.inst(inst) {
@@ -941,5 +1017,54 @@ block2:
         // the same one as for WASI 0.1.
         assert_eq!(&p2[..8], b"\0asm\x01\x00\x00\x00");
         assert_eq!(p2, object("wasm32-wasip1"));
+    }
+
+    #[test]
+    fn non_pgo_cold_and_noreturn_functions_emit_to_cold_text_section() {
+        use object::{Object, ObjectSection, ObjectSymbol};
+        const IR: &str = r#"
+func @hot_fn(i64) -> i64 export {
+block0(x: i64):
+  k = iconst.i64 1
+  r = iadd x, k
+  return r
+}
+func @cold_fn(i64) -> i64 export cold {
+block0(x: i64):
+  k = iconst.i64 2
+  r = iadd x, k
+  return r
+}
+"#;
+        let m = ir::parse::parse_module(IR).unwrap();
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let opts = CompileOptions { triple: triple.to_string(), opt_level: OptLevel::O3, verify: true, threads: 1, ..Default::default() };
+            let bytes = compile_module(m.clone(), &opts).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let mut saw_hot = false;
+            let mut saw_cold = false;
+            for sym in obj.symbols() {
+                let Ok(name) = sym.name() else { continue };
+                let Some(sec_idx) = sym.section_index() else { continue };
+                let sec_name = obj.section_by_index(sec_idx).unwrap().name().unwrap();
+                if name == "hot_fn" || name == "_hot_fn" {
+                    saw_hot = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text");
+                    } else {
+                        assert!(sec_name.starts_with(".text") && !sec_name.starts_with(".text.unlikely"), "{sec_name}");
+                    }
+                }
+                if name == "cold_fn" || name == "_cold_fn" {
+                    saw_cold = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text_cold", "{sec_name}");
+                    } else {
+                        assert!(sec_name.starts_with(".text.unlikely."), "{sec_name}");
+                    }
+                }
+            }
+            assert!(saw_hot && saw_cold, "{triple}: missing symbols");
+        }
     }
 }

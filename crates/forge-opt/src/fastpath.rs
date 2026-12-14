@@ -257,6 +257,18 @@ fn is_trivial_value(f: &Function, entry: Block, v: Value, depth: u8) -> bool {
             InstData::Select { args: [a, b], .. } if depth > 0 => {
                 is_trivial_value(f, entry, a, depth - 1) && is_trivial_value(f, entry, b, depth - 1)
             }
+            // Constant offset of a boolean/flag result (e.g. `sign as usize + 3` in early-return formatters).
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if depth > 0 => {
+                let is_flag = |v: Value| match f.value_inst_data(f.resolve(v)) {
+                    Some(InstData::Icmp { .. }) => true,
+                    Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => {
+                        f.value_type(*arg) == Type::I8
+                    }
+                    _ => false,
+                };
+                (matches!(f.value_inst_data(f.resolve(b)), Some(InstData::Iconst { .. })) && is_flag(a))
+                    || (matches!(f.value_inst_data(f.resolve(a)), Some(InstData::Iconst { .. })) && is_flag(b))
+            }
             _ => false,
         },
         ValueDef::Alias(_) => false,
@@ -392,7 +404,27 @@ fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: 
         }
     }
     let sret_param = f.sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn).and_then(|i| f.block_params(entry).get(i).copied());
-    let mut has_trivial_sret_store = false;
+    fn derives_from_entry_param(f: &Function, entry: Block, v: Value, depth: u8) -> bool {
+        let v = f.resolve(v);
+        if matches!(f.values[v.index()].def, ValueDef::Param(pb, _) if pb == entry) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        match f.value_inst_data(v) {
+            Some(InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b] }) => {
+                derives_from_entry_param(f, entry, *a, depth - 1)
+                    || derives_from_entry_param(f, entry, *b, depth - 1)
+            }
+            Some(InstData::Unary { op: UnaryOp::Bitcast | UnaryOp::NonNull, arg, .. }) => {
+                derives_from_entry_param(f, entry, *arg, depth - 1)
+            }
+            _ => false,
+        }
+    }
+    let is_entry_param = |v: Value| derives_from_entry_param(f, entry, v, 6);
+    let mut has_trivial_store = false;
     for b in keep.iter() {
         if reaches_rest.contains(b) || rest.contains(b) {
             continue;
@@ -402,16 +434,26 @@ fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: 
                 InstData::AtomicStore { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => return false,
                 InstData::Store { value, addr, .. } => {
                     let to_sret = sret_param.is_some_and(|sr| addr_root(f, addr) == f.resolve(sr));
-                    if !to_sret || !is_sret_copy_value(f, entry, value) {
+                    let const_to_param = is_entry_param(addr)
+                        && matches!(f.value_inst_data(f.resolve(value)), Some(InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. }));
+                    if !(const_to_param || (to_sret && is_sret_copy_value(f, entry, value))) {
                         return false;
                     }
-                    has_trivial_sret_store = true;
+                    has_trivial_store = true;
+                }
+                InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Set, args: [dst, src, len] } => {
+                    let small_const = matches!(f.value_inst_data(f.resolve(len)), Some(InstData::Iconst { imm, .. }) if (0..=16).contains(imm));
+                    let const_src = matches!(f.value_inst_data(f.resolve(src)), Some(InstData::Iconst { .. } | InstData::SymbolAddr { .. }));
+                    if !(small_const && const_src && is_entry_param(dst)) {
+                        return false;
+                    }
+                    has_trivial_store = true;
                 }
                 _ => {}
             }
         }
     }
-    if has_trivial_sret_store {
+    if has_trivial_store {
         let rest_insts: usize = rest.iter().map(|b| f.blocks[b].insts.len()).sum();
         if rest_insts <= 16 && !rest_has_cycle(f, rest) {
             return false;
@@ -1284,5 +1326,35 @@ block2:
         assert!(changed);
         assert!(m.decls.func_by_name("o3_fn.slow").is_some(), "O3 function should split");
         assert!(m.decls.func_by_name("size_fn.slow").is_none(), "opt_size=s function must not split");
+    }
+
+    #[test]
+    fn trivial_const_store_early_exit_does_not_split_main_body() {
+        let src = r#"
+decl @work(i64, i64) -> i64 import
+func @format_like(i64, i64) -> i64 export {
+  opt_cap 2
+block0(out: i64, flag: i64):
+  brif flag, block1, block2
+block1:
+  k = iconst.i32 1234
+  store k, out
+  r0 = iconst.i64 3
+  return r0
+block2:
+  a = call @work(out, flag)
+  jump block3(a)
+block3(x: i64):
+  k1 = iconst.i64 1
+  nx = isub x, k1
+  done = icmp eq nx, k1
+  brif done, block4, block3(nx)
+block4:
+  return x
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let _ = run_with(&mut m, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true);
+        assert!(m.decls.func_by_name("format_like.slow").is_none(), "trivial const-store early exit must not banish main body to .slow");
     }
 }

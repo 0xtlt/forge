@@ -13,6 +13,10 @@
 //!   outgoing stack args        <- rsp
 //! ```
 //!
+//! On ELF when the frame record is optional and optimizing for size, rbp
+//! can point `fp_bias` bytes below the saved rbp. Add that bias to the rbp
+//! offsets above.
+//!
 //! Leaf functions that need no stack and no callee-saved registers get no
 //! frame at all. On ELF, a function that calls nothing (tail calls aside)
 //! gets no frame record either: it pushes the callee-saved registers it
@@ -78,11 +82,15 @@ struct Fixup {
     /// `call_sink`-sunk blocks and non-branch fixups.
     src_block: u32,
     kind: FixKind,
+    /// Byte length of an immediately preceding macro-fusable flag-setting
+    /// instruction (for Jcc fixups; 0 otherwise).
+    fuse_len: u8,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum FixKind {
-    /// A rel32 that stays one (a jump-table entry).
+    /// A rel32 that stays one.
+    #[allow(dead_code)]
     Rel32,
     /// `E9 rel32`: becomes `EB rel8` when the target is near.
     Jmp32,
@@ -95,6 +103,7 @@ enum FixKind {
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
+    short_tables: bool,
     seh_record: Vec<u8>,
     /// End byte offset of the prologue described by `cfi_rows`.
     prologue_end: u32,
@@ -114,6 +123,7 @@ pub struct EmitCtx {
     /// Natural loop index for which each block label is an eligible emitted
     /// loop header (`NONE` otherwise).
     loop_header_of: Vec<u32>,
+    label_falls_in: Vec<bool>,
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
     code: Vec<u8>,
@@ -134,6 +144,9 @@ pub struct EmitCtx {
     pool: Vec<Literal>,
     pool_fix: Vec<(u32, u32)>,
     value_tables: ValueTables,
+    /// Deferred jump tables `(lea_disp_off, jt_start, jt_len)` emitted after
+    /// the function body (out of the hot `.text` instruction stream).
+    jt_tables: Vec<(u32, u32, u32)>,
     /// Calls, TLS sequences and explicit traps, in emission order. Branch
     /// relaxation remaps these offsets along with the protected calls.
     unwind_barriers: Vec<u32>,
@@ -165,8 +178,11 @@ pub struct EmitCtx {
 #[derive(Clone, Debug)]
 pub enum EhFrame {
     /// The parent: its frame gets an UnwindHelp word, which the prologue
-    /// sets to -2, and the funclets' slots.
-    Parent,
+    /// sets to -2, and the funclets' slots. `slot_coloring` colors the
+    /// pre-outlining IR slots across the whole function (parent and
+    /// cleanup/catch pads); any slots appended by outlining, legalization,
+    /// or stack protection keep their own groups.
+    Parent { slot_coloring: forge_codegen::stack_slots::SlotColoring },
     /// A funclet. It keeps the parent's establisher frame (rdx at entry)
     /// in rbp and finds the parent's slots, which are its IR slots, at
     /// these offsets from it.
@@ -271,11 +287,13 @@ struct Frame {
     needs_vzeroupper: bool,
     xscratch: u8,
     needs_frame: bool,
-    /// The prologue builds the rbp frame record (`push rbp; mov rbp, rsp`).
+    /// The prologue saves rbp and uses it as a fixed frame base.
     /// Without it (`needs_frame` and not `fp`: an ELF leaf function), the
     /// prologue only pushes the callee-saved registers and moves rsp, which
     /// the DWARF CFI describes, and everything is addressed from rsp.
     fp: bool,
+    /// Distance from rbp up to the saved rbp. Zero for a frame record.
+    fp_bias: i32,
     /// Callee-saved registers in push order.
     saved: Vec<PReg>,
     /// Nonvolatile XMM registers and their offsets above the final rsp.
@@ -301,8 +319,8 @@ struct Frame {
 enum CfiRow {
     /// The CFA is rsp + this.
     CfaOffset(u32),
-    /// The CFA is rbp + the offset it had (`mov rbp, rsp`).
-    CfaRbp,
+    /// The CFA is rbp + this (`mov` or `lea` after `push rbp`).
+    CfaRbp(u32),
     /// The CFA is rsp + this again (`pop rbp`).
     CfaRsp(u32),
     /// The register (DWARF number) is saved at CFA - this.
@@ -334,6 +352,37 @@ struct U64ToFStub {
     loc: u64,
 }
 
+/// Out-of-line NaN slow path for `MInst::FMinMax`, emitted after the function's
+/// blocks so the hot non-NaN path has no inline NaN handler or skip jump.
+struct FMinMaxStub {
+    sz: FSz,
+    d: u8,
+    a: u8,
+    b: u8,
+    /// Index in `Emitter::fixups` of the hot `jp <stub>` branch.
+    jp_fixup: usize,
+    /// Code offset right after the non-NaN sequence where the stub returns.
+    resume_off: u32,
+    /// Source location active at the `MInst::FMinMax` site (for `.debug_line`).
+    loc: u64,
+}
+
+/// Out-of-line NaN/overflow slow path for `MInst::FToInt`, emitted after the
+/// function's blocks so the hot in-range conversion has no inline slow path.
+struct FToIntStub {
+    signed: bool,
+    isz: Sz,
+    fsz: FSz,
+    d: u8,
+    n: u8,
+    /// Index in `Emitter::fixups` of the hot branch to this stub.
+    br_fixup: usize,
+    /// Code offset right after the hot branch where the stub returns.
+    resume_off: u32,
+    /// Source location active at the `MInst::FToInt` site (for `.debug_line`).
+    loc: u64,
+}
+
 struct Emitter<'a> {
     seh_record: &'a mut Vec<u8>,
     prologue_end: &'a mut u32,
@@ -349,11 +398,13 @@ struct Emitter<'a> {
     lines: &'a mut Vec<(u32, u64)>,
     remat_def: &'a [u32],
     table_values: &'a [u64],
+    short_tables: bool,
     /// The words of each `MInst::VConst512`.
     consts512: &'a [[u64; 8]],
     /// The words of each `MInst::VexAluPool256` literal.
     consts256: &'a [[u64; 4]],
     value_tables: &'a mut ValueTables,
+    jt_tables: &'a mut Vec<(u32, u32, u32)>,
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
     relocs: &'a mut Vec<Reloc>,
@@ -410,16 +461,24 @@ struct Emitter<'a> {
     in_pre_prologue: bool,
     /// Natural loop index for each emitted loop header label (`NONE` otherwise).
     loop_header_of: &'a mut [u32],
+    label_falls_in: &'a mut [bool],
     /// Innermost natural loop for each IR block (`NONE` outside loops).
     loop_of: &'a [u32],
     /// Enclosing parent loop for each natural loop (`NONE` for outermost).
     loop_parent: &'a [u32],
     /// Deferred `MInst::U64ToF` `>= 2^63` slow-path stubs emitted after blocks.
     u64tof_stubs: Vec<U64ToFStub>,
+    /// Deferred `MInst::FMinMax` NaN slow-path stubs emitted after blocks.
+    fminmax_stubs: Vec<FMinMaxStub>,
+    /// Deferred `MInst::FToInt` NaN/overflow slow-path stubs emitted after blocks.
+    ftoint_stubs: Vec<FToIntStub>,
     /// Whether `MInst::U64ToF` emits its `>= 2^63` slow path out-of-line.
     allow_cold_stubs: bool,
     /// See [`EmitCtx::entry_tests`].
     entry_tests: &'a [u32],
+    /// Code range `[start, end)` of the last macro-fusable flag-setting instruction.
+    last_fuse_start: u32,
+    last_fuse_end: u32,
 }
 
 /// Shortest epilogue (bytes, `ret` included) kept in one copy: the returns
@@ -465,7 +524,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         }
     }
     ec.eh_out = EhOut::default();
-    if matches!(ec.eh, Some(EhFrame::Parent)) {
+    if matches!(ec.eh, Some(EhFrame::Parent { .. })) {
         lc.extra_slots.push((8, 8));
         ec.eh_out.unwind_help_slot = Some((f.slots.len() + lc.extra_slots.len() - 1) as u32);
     }
@@ -550,7 +609,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         compact_unwind(&frame, prologue_off)
     };
     // Also at least the alignment of every `asm!` block (`place_aligned_asm`).
-    let mut align = loop_align.max(16);
+    // Size builds need only the alignment of the data and inline assembly
+    // in the function. The object writer also honors explicit function alignment.
+    let mut align = loop_align.max(if lc.opt_size { 4 } else { 16 });
     if !ec.pool.is_empty() {
         align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0xCC));
         for &(at, idx) in ec.pool_fix.iter() {
@@ -558,14 +619,39 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
-    } else if ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && loop_align <= 64 {
+    } else if !lc.opt_size && ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
         // Align small functions to the next power of two of their size (4
         // to 64 bytes) so they never straddle a 16B/32B fetch block or a
         // 64B cache and op-cache line: a hot small function (a recursive
         // one, a callee in a loop) then fetches from one line.
         align = (ec.code.len() as u32).next_power_of_two().clamp(4, 64).max(loop_align);
     }
+    if !ec.value_tables.fixups.is_empty() {
+        align = align.max(ValueTables::ALIGN as u32);
+    }
     ec.value_tables.append(&mut ec.code);
+    if !ec.jt_tables.is_empty() {
+        for &(lea_at, start, len) in &ec.jt_tables {
+            while !ec.code.len().is_multiple_of(4) {
+                ec.code.push(0xCC);
+            }
+            let base = ec.code.len() as u32;
+            let lea_disp = (base as i64 - (lea_at as i64 + 4)) as i32;
+            ec.code[lea_at as usize..lea_at as usize + 4].copy_from_slice(&lea_disp.to_le_bytes());
+            for k in start..start + len {
+                let dst = ec.forward[lc.jt_targets[k as usize] as usize];
+                let target = ec.label_off[dst as usize];
+                let rel = target as i64 - base as i64;
+                if ec.short_tables {
+                    let off = i16::try_from(rel)
+                        .map_err(|_| CodegenError::Invalid("jump table entry out of reach".into()))?;
+                    ec.code.extend_from_slice(&off.to_le_bytes());
+                } else {
+                    ec.code.extend_from_slice(&(rel as i32).to_le_bytes());
+                }
+            }
+        }
+    }
     // Landing pads: the call-site table (the pool after the code is never
     // a return address; the table covers it all the same).
     let mut lsda = Vec::new();
@@ -752,7 +838,35 @@ fn emit_relaxed(
     darwin: bool,
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<(u32, EmittedCallSites, u32)> {
-    let (num_insts, mut call_sites, num_branches) = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+    // Try half-width jump tables. Before relaxation the entire function is
+    // an upper bound on every table displacement, except for up to 31 bytes
+    // of padding per loop header. Inline asm already reserved its padding.
+    // Re-emit only oversized dispatchers, before any fixups are applied.
+    ec.short_tables = !lc.jt_targets.is_empty();
+    let mut emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+    if ec.short_tables {
+        let headers = ec.loop_header_of.iter().filter(|&&l| l != NONE).count();
+        // Bound the last table's base, not its end: entries point back
+        // into the code. Include literal data and inter-table padding in
+        // the same order as final emission.
+        let mut bound = ec.code.len() + 31 * headers;
+        if let Some(align) = ec.pool.iter().map(|lit| lit.size).max() {
+            bound = bound.next_multiple_of(align as usize) + ec.pool.iter().map(|lit| lit.size as usize).sum::<usize>();
+        }
+        if !ec.value_tables.fixups.is_empty() {
+            bound = bound.next_multiple_of(ValueTables::ALIGN) + ec.value_tables.bytes.len();
+        }
+        let too_far = ec.jt_tables.iter().any(|&(_, _, len)| {
+            let base = bound.next_multiple_of(4);
+            bound = base + 2 * len as usize;
+            base > 1 << 15
+        });
+        if too_far {
+            ec.short_tables = false;
+            emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+        }
+    }
+    let (num_insts, mut call_sites, num_branches) = emitted;
     thread_jumps(ec);
     if !relax_env().0 {
         relax(ec, &mut call_sites);
@@ -828,6 +942,7 @@ fn emit_once(
     ec.pool.clear();
     ec.pool_fix.clear();
     ec.value_tables.clear();
+    ec.jt_tables.clear();
     ec.unwind_barriers.clear();
     ec.call_offs.clear();
     ec.asm_pads.clear();
@@ -836,6 +951,8 @@ fn emit_once(
     ec.label_off.resize(total_labels, NONE);
     ec.loop_header_of.clear();
     ec.loop_header_of.resize(total_labels, NONE);
+    ec.label_falls_in.clear();
+    ec.label_falls_in.resize(total_labels, false);
     let mut em = Emitter {
         seh_record: &mut ec.seh_record,
         prologue_end: &mut ec.prologue_end,
@@ -849,9 +966,11 @@ fn emit_once(
         lines: &mut ec.lines,
         remat_def: &ec.remat_def,
         table_values: &lc.table_values,
+        short_tables: ec.short_tables,
         consts512: &lc.consts512,
         consts256: &lc.consts256,
         value_tables: &mut ec.value_tables,
+        jt_tables: &mut ec.jt_tables,
         code: &mut ec.code,
         fixups: &mut ec.fixups,
         relocs: &mut ec.relocs,
@@ -883,11 +1002,16 @@ fn emit_once(
         setcc_zeroed: false,
         in_pre_prologue: false,
         loop_header_of: &mut ec.loop_header_of,
+        label_falls_in: &mut ec.label_falls_in,
         loop_of: &lc.loop_of,
         loop_parent: &lc.loop_parent,
         u64tof_stubs: Vec::new(),
+        fminmax_stubs: Vec::new(),
+        ftoint_stubs: Vec::new(),
         allow_cold_stubs: true,
         entry_tests: &ec.entry_tests,
+        last_fuse_start: NONE,
+        last_fuse_end: NONE,
     };
     emit_body(
         &mut em,
@@ -1131,6 +1255,9 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
     }
+    for jt in ec.jt_tables.iter_mut() {
+        map(&mut jt.0);
+    }
     for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
     }
@@ -1250,6 +1377,9 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
     }
+    for jt in ec.jt_tables.iter_mut() {
+        map(&mut jt.0);
+    }
     for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
     }
@@ -1334,7 +1464,7 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
 /// alignment actually applied (0, 16, or 32) so the function alignment
 /// preserves those offsets at runtime.
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
-    if lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
+    if lc.opt_size || lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
         return 0;
     }
     let pgo_hot_loop = |loop_id: u32| -> bool {
@@ -1347,7 +1477,14 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let hdr_cnt = lc.loop_pgo.get(loop_id as usize).copied().unwrap_or(0);
         hdr_cnt >= 16 || (hdr_cnt >= 4 && hdr_cnt >= entry_cnt.saturating_mul(2))
     };
-    let mut headers: Vec<(u32, u32)> = Vec::new();
+    struct LoopHeader {
+        target: u32,
+        end: u32,
+        /// `[fuse_start, jcc_end)` range of a conditional backedge targeting `target`.
+        jcc_span: Option<(u32, u32)>,
+        nested_fallthrough: bool,
+    }
+    let mut headers: Vec<LoopHeader> = Vec::new();
     for fx in &ec.fixups {
         if fx.jt_base != NONE || fx.label == NONE || fx.src_block == NONE {
             continue;
@@ -1362,18 +1499,37 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
             continue;
         }
         let end = fx.at + if fx.kind == FixKind::Rel8 { 1 } else { 4 };
-        headers.push((target, end));
+        let jcc_start = match fx.kind {
+            FixKind::Rel8 if fx.at >= 1 && (0x70..=0x7F).contains(&ec.code[fx.at as usize - 1]) => Some(fx.at - 1),
+            FixKind::Jcc32 if fx.at >= 2 => Some(fx.at - 2),
+            _ => None,
+        };
+        let jcc_span = jcc_start.map(|js| (js.saturating_sub(u32::from(fx.fuse_len)).max(target), end));
+        let nested_fallthrough =
+            lc.loop_parent.get(loop_id as usize).copied().unwrap_or(NONE) != NONE
+                && ec.label_falls_in.get(lbl as usize).copied().unwrap_or(false);
+        headers.push(LoopHeader { target, end, jcc_span, nested_fallthrough });
     }
     if headers.is_empty() {
         return 0;
     }
-    headers.sort_unstable_by_key(|&(t, _)| t);
+    headers.sort_unstable_by_key(|h| h.target);
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(headers.len());
-    for (t, end) in headers {
-        if let Some(last) = merged.last_mut() && last.0 == t {
-            last.1 = last.1.max(end);
+    let mut jcc_backedges: Vec<Option<(u32, u32)>> = Vec::with_capacity(headers.len());
+    let mut header_falls_in: Vec<bool> = Vec::with_capacity(headers.len());
+    for h in headers {
+        if let Some(last) = merged.last_mut() && last.0 == h.target {
+            last.1 = last.1.max(h.end);
+            let slot = jcc_backedges.last_mut().unwrap();
+            if slot.is_none() {
+                *slot = h.jcc_span;
+            }
+            let fslot = header_falls_in.last_mut().unwrap();
+            *fslot |= h.nested_fallthrough;
         } else {
-            merged.push((t, end));
+            merged.push((h.target, h.end));
+            jcc_backedges.push(h.jcc_span);
+            header_falls_in.push(h.nested_fallthrough);
         }
     }
 
@@ -1419,8 +1575,41 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let i = calls.partition_point(|&at| at < t);
         calls.get(i).is_some_and(|&at| at < end)
     };
-    let mut want: Vec<u32> = merged.iter().map(|&(t, end)| if end - t <= 32 && !calls_in(t, end) { 32 } else { 16 }).collect();
+    let mut want: Vec<u32> = Vec::with_capacity(n);
+    let mut phase: Vec<u32> = vec![0u32; n];
+    for (i, &(t, end)) in merged.iter().enumerate() {
+        if end - t <= 32 && !calls_in(t, end) {
+            want.push(32);
+        } else {
+            let mut w = 16;
+            // Avoid landing a 16-byte-aligned loop's conditional backedge (and
+            // its fused compare/test) across or ending on a 32-byte boundary
+            // (Intel JCC erratum / Zen 2-3 macro-fusion and Op Cache split).
+            // When one mod-32 parity is hazardous and the other is clean, pin
+            // the header to the clean mod-32 parity and bump function align to 32.
+            if t > 0
+                && let Some((js, je)) = jcc_backedges[i]
+                && js >= t
+                && je > js
+            {
+                let (rs, re) = (js - t, je - t);
+                let hazard = |r: u32| -> bool {
+                    let a = rs + r;
+                    let b = re + r;
+                    (b & 31) == 0 || (a >> 5) != ((b - 1) >> 5)
+                };
+                let haz0 = hazard(0);
+                let haz16 = hazard(16);
+                if haz0 != haz16 {
+                    w = 32;
+                    phase[i] = if haz0 { 16 } else { 0 };
+                }
+            }
+            want.push(w);
+        }
+    }
     let mut pads = vec![0u32; n];
+    let mut eff_want = vec![0u32; n];
     let mut prefix = vec![0u32; n + 1];
     let mut downgraded = vec![false; n];
     let mut iter = 0u32;
@@ -1428,13 +1617,24 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let mut total = 0u32;
         prefix[0] = 0;
         for i in 0..n {
-            let w = want[i];
+            let mut w = want[i];
             let t = merged[i].0 + total;
-            let pad = if w == 0 || t == 0 {
+            let mut pad = if w == 0 || t == 0 {
                 0
             } else {
-                (w - (t & (w - 1))) & (w - 1)
+                let rem = t & (w - 1);
+                let target_rem = phase[i] & (w - 1);
+                (target_rem + w - rem) & (w - 1)
             };
+            // Match `.p2align 5, , 15` on fallthrough loop entries: emitting
+            // 16..31 bytes (2-3 NOPs) on a hot fallthrough entry path (such as
+            // an inner loop inside an outer loop) costs more retired NOPs than
+            // aligning to 16 bytes.
+            if w == 32 && phase[i] == 0 && header_falls_in[i] && pad > 15 {
+                w = 16;
+                pad = (16 - (t & 15)) & 15;
+            }
+            eff_want[i] = w;
             pads[i] = pad;
             total += pad;
             prefix[i + 1] = total;
@@ -1489,7 +1689,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     let mut positions: Vec<u32> = Vec::new();
     let mut cum: Vec<u32> = Vec::new();
     for i in 0..n {
-        let w = want[i];
+        let w = eff_want[i];
         if w != 0 && !(merged[i].0 == 0 && final_len < 16) {
             max_align = max_align.max(w);
         }
@@ -1526,6 +1726,9 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     }
     for f in ec.value_tables.fixups.iter_mut() {
         map(&mut f.0);
+    }
+    for jt in ec.jt_tables.iter_mut() {
+        map(&mut jt.0);
     }
     for at in ec.unwind_barriers.iter_mut().chain(ec.call_offs.iter_mut()) {
         map(at);
@@ -1939,8 +2142,6 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     if peepholes() {
         any |= three_way_sbb(lc, &infos, uses, dead);
         any |= narrow_ext_tests(lc, &infos, uses, dead);
-    }
-    if !lc.volatile_imm_store && peepholes() {
         any |= merge_zero_stores(lc, &infos, dead);
     }
     lc.call_infos = infos;
@@ -2127,7 +2328,7 @@ fn split_amode(m: AMode) -> Option<(AMode, i64)> {
 /// address registers, and through stores to bytes surely apart from its
 /// own. Only immediate stores and the stores of `zeros` (the vector
 /// registers this pass made) are such stores: a `Store` of another
-/// register may be an atomic one, which must stay after every plain store
+/// register may be atomic or volatile, and must stay after every plain store
 /// that precedes it.
 fn zero_partner(insts: &[MInst], dead: &[bool], infos: &[CallInfo], zeros: u32, after: std::ops::Range<usize>, base: AMode, disp: i64) -> Option<usize> {
     let apart = |m: AMode, size: i64| match split_amode(m) {
@@ -2177,9 +2378,6 @@ fn zero_partner(insts: &[MInst], dead: &[bool], infos: &[CallInfo], zeros: u32, 
 /// pass). The register serves the following pairs of the block up to the
 /// next call, and its low half the lone zero stores of four or eight bytes
 /// (`movsd` / `movss`, two or three bytes shorter than the immediate).
-///
-/// Not when the function has a volatile immediate store (the caller
-/// checks): its width and its order with the others are observable.
 fn merge_zero_stores(lc: &mut LowerCtx, infos: &[CallInfo], dead: &mut [bool]) -> bool {
     const WINDOW: usize = 16;
     let zeros = lc.vreg_class.len() as u32;
@@ -2562,19 +2760,35 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let nir = f.slots.len();
     let ir_size: Vec<u32> = slots[..nir].iter().map(|s| s.0).collect();
     let ir_align: Vec<u32> = slots[..nir].iter().map(|s| s.1.max(1)).collect();
-    // The pieces of a function with funclets share the parent's slots, and
-    // the parent's own code does not show where a funclet reads them: give
-    // each slot its own memory there.
     // Debug variables name slots for the whole function: do not share a
     // slot between variables whose lifetimes do not overlap.
     let debug_slots = decls.debug.as_ref().is_some_and(|d| !d.vars.is_empty());
-    let coloring = if ec.eh.is_some() || debug_slots {
+    // For functions with MSVC funclets, the parent uses the coloring computed
+    // on the pre-outlining IR (covering parent and all cleanup/catch pads),
+    // with any post-outlining slots (demoted values, catch/selector slots,
+    // i128 helpers, canary) kept in their own groups.
+    let coloring = if debug_slots {
         forge_codegen::stack_slots::SlotColoring {
             group_of: (0..nir as u32).collect(),
             groups: ir_size.iter().copied().zip(ir_align.iter().copied()).collect(),
         }
     } else {
-        forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &ir_size, &ir_align)
+        match &ec.eh {
+            Some(EhFrame::Parent { slot_coloring }) => {
+                let mut coloring = slot_coloring.clone();
+                debug_assert!(coloring.group_of.len() <= nir);
+                for i in coloring.group_of.len()..nir {
+                    coloring.group_of.push(coloring.groups.len() as u32);
+                    coloring.groups.push((ir_size[i], ir_align[i]));
+                }
+                coloring
+            }
+            Some(EhFrame::Funclet { .. }) => forge_codegen::stack_slots::SlotColoring {
+                group_of: (0..nir as u32).collect(),
+                groups: ir_size.iter().copied().zip(ir_align.iter().copied()).collect(),
+            },
+            None => forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &ir_size, &ir_align),
+        }
     };
     let canary_group = canary.filter(|&c| c < nir).map(|c| coloring.group_of[c] as usize);
     let mut gcount = vec![0u32; coloring.groups.len()];
@@ -2633,12 +2847,19 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     }
     // 0: bottom window, 1: middle, 2: top window.
     let align_up_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
+    // A pushed word can supply half of the final 16-byte alignment.
+    // Account for it before rounding in optional-record ELF frames.
+    let aligned_locals = |size: u64, skew: u64| {
+        if leaf { align_up_u64(size + skew, 16) - skew } else { align_up_u64(size, 16) + skew }
+    };
     let mut place = vec![1u8; items.len()];
     // The frame size as estimated from the sizes (alignment gaps may make
     // it larger).
     let est = align_up_u64(items.iter().fold(outgoing as u64, |o, it| align_up_u64(o, it.2 as u64) + it.1 as u64), 8) + canary_bytes as u64;
     // Whether a leaf goes without its record (see `fp` below).
     let mut rsp_only = leaf && align_up_u64(est, 16) < leaf_max;
+    let mut fp_bias = 0;
+    let mut bias_candidate = (0, 0);
     if !env_flag_frame_order() {
         let mut order: Vec<usize> = (0..items.len()).filter(|&i| items[i].0 > 0).collect();
         // Accesses per byte of window taken (8-byte units).
@@ -2646,7 +2867,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         // The top window loses the callee-saved pushes and the padding
         // that aligns the frame (alignment gaps may push the last items
         // out).
-        let pad = align_up_u64(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
+        let pad = aligned_locals(est, 8 * (saved.len() as u64 % 2)) - est;
         let fill = |mut top_cap: i64, place: &mut [u8]| {
             let mut bot_cap: i64 = 128 - outgoing as i64;
             for &i in &order {
@@ -2660,23 +2881,40 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
                 }
             }
         };
-        fill(if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 }, &mut place);
+        let top = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
+        fill(top, &mut place);
+        // Bytes beyond [rbp + disp8]: one for an rsp SIB, three for
+        // disp32 from rbp, four for disp32 from rsp.
+        let cost = |place: &[u8], far: u64| -> u64 {
+            order.iter().map(|&i| u64::from(items[i].0) * match place[i] { 2 => 0, 0 => 1, _ => far }).sum()
+        };
         if rsp_only {
             // Without a frame record there is no window below rbp: what it
             // holds takes a 4-byte displacement from rsp. The leaf keeps
             // its record when that costs more bytes than the record itself
             // (`push rbp; mov rbp, rsp`, and a `pop rbp` in each epilogue).
-            // Bytes an access takes beyond a `[rbp + disp8]` one: 1 for
-            // `[rsp + disp8]`, 3 for `[rbp + disp32]`, 4 for `[rsp + disp32]`.
             let mut leaf_place = vec![1u8; items.len()];
             fill(0, &mut leaf_place);
-            let cost = |place: &[u8], far: u64| -> u64 {
-                order.iter().map(|&i| u64::from(items[i].0) * match place[i] { 2 => 0, 0 => 1, _ => far }).sum()
-            };
             let exits = lc.insts.iter().filter(|mi| matches!(mi, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. })).count();
             rsp_only = cost(&leaf_place, 4) <= cost(&place, 3) + 4 + exits.max(1) as u64;
             if rsp_only {
                 place = leaf_place;
+            }
+        }
+        // Only frames already using rbp in size-optimized builds. EVEX
+        // compressed displacements have a different cost model and benefit
+        // from aligned offsets.
+        if lc.opt_size && leaf && !rsp_only && est > top as u64 && est < X86_FRAME_MAX && !lc.zmm {
+            let (bias, overhead) = frame_bias(&lc.insts, saved.is_empty());
+            if bias > 0 {
+                let mut wider = vec![1u8; items.len()];
+                fill(top + i64::from(bias), &mut wider);
+                if cost(&wider, 3) + overhead < cost(&place, 3) {
+                    place = wider;
+                    fp_bias = bias;
+                } else {
+                    bias_candidate = (bias, overhead);
+                }
             }
         }
     }
@@ -2745,10 +2983,8 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     // callee-saved pushes. Without the record, the return address and the
     // pushes take `8 + 8 * saved` bytes: stack slots and calls still get a
     // 16-byte aligned rsp, a leaf without slots moves no rsp at all.
-    let mut locals = align_up_u64(off, 16);
-    if needs_frame && (if fp { saved.len() % 2 == 1 } else { (off > 0 || lc.has_calls) && saved.len() % 2 == 0 }) {
-        locals += 8;
-    }
+    let odd = if fp { saved.len() % 2 == 1 } else { (off > 0 || lc.has_calls) && saved.len() % 2 == 0 };
+    let locals = aligned_locals(off, if needs_frame && odd { 8 } else { 0 });
     if locals > X86_FRAME_MAX {
         let can_address = |o: i64| -> bool {
             let from_rsp = o >= 0 && o <= X86_FRAME_MAX as i64;
@@ -2813,6 +3049,32 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             || lc.has_v512_call_ret
             || edit_uses_ymm
             || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm || zmm)));
+    let depth = locals + 8 * saved.len() as u64;
+    if depth > X86_FRAME_MAX {
+        fp_bias = 0;
+    } else if bias_candidate.0 != 0 && depth > 128 {
+        // A large slot may fit in neither window as a whole, but many
+        // of its individual fields can still use short displacements.
+        let (bias, overhead) = bias_candidate;
+        let saving = |off: i64| {
+            if off <= 0 || !(129..=128 + i64::from(bias)).contains(&(depth as i64 - off)) {
+                0
+            } else if off < 128 {
+                1
+            } else {
+                3
+            }
+        };
+        let mut gain: u64 = spill_off.iter().zip(&ucount).map(|(&off, &n)| saving(off as i64) * u64::from(n)).sum();
+        for mi in &lc.insts {
+            if let Some((slot, off)) = slot_access_of(mi) {
+                gain += saving(ec.slot_off[slot as usize] as i64 + i64::from(off));
+            }
+        }
+        if gain > overhead {
+            fp_bias = bias;
+        }
+    }
     Ok(Frame {
         win64: lc.win64,
         win64_abi: win64,
@@ -2826,6 +3088,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         xscratch,
         needs_frame,
         fp,
+        fp_bias,
         saved,
         saved_xmm,
         locals,
@@ -2835,6 +3098,31 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         parent_slots,
         unwind_help,
     })
+}
+
+/// When ELF permits omitting the frame record in size-optimized builds,
+/// point rbp into the locals so both signs of disp8 reach slots. Keep the
+/// setup/teardown LEAs and incoming stack arguments within disp8 too.
+fn frame_bias(insts: &[MInst], no_saves: bool) -> (i32, u64) {
+    // The prologue can encode -128; for the epilogue to encode the
+    // reverse displacement there must be at least one saved GPR.
+    let mut bias = if no_saves { 120 } else { 128 };
+    // Two more bytes for LEA instead of MOV, up to two for the CFA offset.
+    let mut cost = 4;
+    for mi in insts {
+        match mi {
+            MInst::Load { mem: AMode::InArg { off }, .. } | MInst::Lea { mem: AMode::InArg { off }, .. } => {
+                if !(0..=104).contains(off) {
+                    return (0, 0);
+                }
+                bias = bias.min(104 - off);
+            }
+            MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
+                if no_saves => cost += 1,
+            _ => {}
+        }
+    }
+    (bias, cost)
 }
 
 /// True when a non-COFF frame cannot be encoded in Apple's x86-64 RBP compact
@@ -2912,10 +3200,13 @@ fn encode_cfi_rows(rows: &[(u32, CfiRow)], code_len: u32) -> Vec<u8> {
                 out.push(0x0e); // DW_CFA_def_cfa_offset
                 cfi_uleb(&mut out, u64::from(n));
             }
-            CfiRow::CfaRbp => {
+            CfiRow::CfaRbp(n) => {
                 cfi_advance(&mut out, &mut last_pc, at);
-                out.push(0x0d); // DW_CFA_def_cfa_register
+                out.push(if n == 16 { 0x0d } else { 0x0c }); // def_cfa_register or def_cfa
                 cfi_uleb(&mut out, 6); // rbp
+                if n != 16 {
+                    cfi_uleb(&mut out, u64::from(n));
+                }
             }
             CfiRow::CfaRsp(n) => {
                 cfi_advance(&mut out, &mut last_pc, at);
@@ -3530,6 +3821,7 @@ fn emit_body(
         }
         let block_start = em.code.len() as u32;
         let falls_in = !em.no_fallthrough();
+        em.label_falls_in[mb.id as usize] = falls_in;
         label_off[mb.id as usize] = block_start;
         em.bound[mb.id as usize] = block_start;
         if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
@@ -3568,6 +3860,13 @@ fn emit_body(
             em.gap_flags_live = mi.reads_flags() || (flags_live && mi.keeps_flags());
             while ek < edits.len() && edits[ek].gap == i {
                 let e = edits[ek];
+                if matches!(e.from, Loc::Remat(_)) && matches!(e.to, Loc::Stack(_))
+                    && !lc.asm_regs.contains(xmm(em.frame.xscratch))
+                    && let Some(n) = em.zero_spills(&edits[ek..])
+                {
+                    ek += n;
+                    continue;
+                }
                 em.emit_edit(e.from, e.to, e.class)?;
                 ek += 1;
             }
@@ -3609,6 +3908,8 @@ fn emit_body(
     }
     em.in_pre_prologue = false;
     em.emit_u64tof_stubs(dbg);
+    em.emit_fminmax_stubs(dbg);
+    em.emit_ftoint_stubs(dbg);
     Ok(())
 }
 
@@ -3731,6 +4032,10 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::MOVMSKPS
         | sse::MOVMSKPD
         | sse::PMOVMSKB
+        | sse::VPBROADCASTB
+        | sse::VPBROADCASTW
+        | sse::VPBROADCASTD
+        | sse::VPBROADCASTQ
         | sse::AESIMC
         | sse::AESKEYGENASSIST => Some(V2),
 
@@ -4486,7 +4791,7 @@ impl Emitter<'_> {
     fn sp_mem(&self, off: i64) -> Mem {
         let f = self.frame;
         if f.fp && f.realign == 0 && !f.funclet {
-            let d = off - (f.locals as i64 + 8 * f.saved.len() as i64);
+            let d = off - (f.locals as i64 + 8 * f.saved.len() as i64) + i64::from(f.fp_bias);
             if (-128..=127).contains(&d) || (off > 127 && i32::try_from(d).is_ok()) {
                 return Mem::base(RBPH, d as i32);
             }
@@ -4518,7 +4823,7 @@ impl Emitter<'_> {
             AMode::InArg { off } => {
                 let f = self.frame;
                 if f.fp {
-                    Mem::base(RBPH, 16 + off)
+                    Mem::base(RBPH, 16 + f.fp_bias + off)
                 } else {
                     // Above the locals, the pushes and the return address
                     // (no locals nor pushes without a frame).
@@ -4551,9 +4856,9 @@ impl Emitter<'_> {
             self.cfi_rows.push((at, CfiRow::CfaOffset(16)));
             self.cfi_rows.push((at, CfiRow::Saved(6, 16))); // rbp = DWARF 6
         }
-        self.mov_rr(Sz::Q, RBPH, RSPH);
+        self.lea(Sz::Q, RBPH, Mem::base(RSPH, -fr.fp_bias));
         if record_cfi {
-            self.cfi_rows.push((self.pos(), CfiRow::CfaRbp));
+            self.cfi_rows.push((self.pos(), CfiRow::CfaRbp(16 + fr.fp_bias as u32)));
         }
         for (j, &p) in fr.saved.iter().enumerate() {
             self.push(hw(p));
@@ -4795,11 +5100,7 @@ impl Emitter<'_> {
             // The x64 unwinder recognizes add rsp, imm; pop...; ret.
             if fr.locals > 0 { self.grp1_ri(0, Sz::Q, RSPH, fr.locals as i32); }
         } else if fr.locals > 0 || fr.realign > 0 {
-            if fr.saved.is_empty() {
-                self.mov_rr(Sz::Q, RSPH, RBPH);
-            } else {
-                self.lea(Sz::Q, RSPH, Mem::base(RBPH, -8 * fr.saved.len() as i32));
-            }
+            self.lea(Sz::Q, RSPH, Mem::base(RBPH, fr.fp_bias - 8 * fr.saved.len() as i32));
         }
         for &p in fr.saved.iter().rev() {
             self.pop(hw(p));
@@ -4830,6 +5131,41 @@ impl Emitter<'_> {
     }
 
     // ------------------------------------------------------------ edits
+
+    /// Consecutive zero spills in one parallel move can share an XMM
+    /// zero, and adjacent spill slots can take both words in one store.
+    fn zero_spills(&mut self, edits: &[forge_codegen::Edit]) -> Option<usize> {
+        if self.xscratch_busy || edits.get(1)?.gap != edits[0].gap {
+            return None;
+        }
+        let offset = |e: &forge_codegen::Edit| {
+            let (Loc::Remat(v), Loc::Stack(s)) = (e.from, e.to) else { return None };
+            if e.gap != edits[0].gap || e.class != RegClass::Int {
+                return None;
+            }
+            let def = self.remat_def[v as usize];
+            matches!(self.insts.get(def as usize), Some(MInst::MovImm { value: 0, .. })).then(|| self.frame.spill_off[s as usize])
+        };
+        // Keep singletons as immediate stores. The XORPS leaves live
+        // flags intact but overwrites any sign mask cached in the scratch.
+        offset(&edits[0])?;
+        offset(&edits[1])?;
+        let x = self.frame.xscratch;
+        self.xscratch_mask = None;
+        self.vconst(x, [0, 0]);
+        let mut slots = edits.iter().map_while(offset).fuse().peekable();
+        let mut n = 0;
+        while let Some(a) = slots.next() {
+            if let Some(b) = slots.next_if(|&b| a.abs_diff(b) == 8) {
+                self.sse_m(sse::MOVUPS_ST, x, self.sp_mem(a.min(b) as i64));
+                n += 2;
+            } else {
+                self.sse_m(sse::MOVSD_ST, x, self.sp_mem(a as i64));
+                n += 1;
+            }
+        }
+        Some(n)
+    }
 
     fn emit_edit(&mut self, from: Loc, to: Loc, class: RegClass) -> R<()> {
         if class != RegClass::Int || (matches!(from, Loc::Stack(_)) && matches!(to, Loc::Stack(_))) {
@@ -5249,13 +5585,16 @@ impl Emitter<'_> {
     /// The displacement field of a branch to `label` (or to the offset
     /// `target`), resolved once the code is laid out.
     fn branch_field(&mut self, label: u32, target: u32, ord: u32, kind: FixKind) {
+        self.branch_field_fused(label, target, ord, kind, 0);
+    }
+    fn branch_field_fused(&mut self, label: u32, target: u32, ord: u32, kind: FixKind, fuse_len: u8) {
         let at = self.pos();
         if kind == FixKind::Rel8 {
             self.b(0);
         } else {
             enc::imm32(self.code, 0);
         }
-        self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, src_block: self.cur_src_block, kind });
+        self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, src_block: self.cur_src_block, kind, fuse_len });
     }
     /// The ordinal of the branch being emitted (NONE when it is a
     /// backward one), and whether it is a forward branch to emit short.
@@ -5318,14 +5657,20 @@ impl Emitter<'_> {
         let t = self.bound[dst as usize];
         let eff = if self.is_bound_jmp(t) { NONE } else { t };
         let (ord, short) = self.branch_ord(eff);
-        let near = eff != NONE && eff as i64 - (self.pos() as i64 + 2) >= -128;
+        let jcc_pos = self.pos();
+        let fuse_len = if self.last_fuse_end == jcc_pos {
+            (jcc_pos - self.last_fuse_start).min(15) as u8
+        } else {
+            0
+        };
+        let near = eff != NONE && eff as i64 - (jcc_pos as i64 + 2) >= -128;
         if near || short {
             self.b(0x70 + cc.enc());
-            self.branch_field(dst, NONE, ord, FixKind::Rel8);
+            self.branch_field_fused(dst, NONE, ord, FixKind::Rel8, fuse_len);
         } else {
             self.b(0x0F);
             self.b(0x80 + cc.enc());
-            self.branch_field(dst, NONE, ord, FixKind::Jcc32);
+            self.branch_field_fused(dst, NONE, ord, FixKind::Jcc32, fuse_len);
         }
     }
 
@@ -5429,7 +5774,136 @@ impl Emitter<'_> {
         }
     }
 
+    fn emit_fminmax_stubs(&mut self, dbg: bool) {
+        if self.fminmax_stubs.is_empty() {
+            return;
+        }
+        self.cold = true;
+        self.cur_src_block = NONE;
+        let stubs = std::mem::take(&mut self.fminmax_stubs);
+        for stub in stubs {
+            let stub_off = self.pos();
+            self.fixups[stub.jp_fixup].target = stub_off;
+            if dbg {
+                self.row(stub.loc);
+            }
+            let (cmp, sub) = match stub.sz {
+                FSz::H => unreachable!("f16 minmax is promoted to f32"),
+                FSz::S => (sse::UCOMISS, sse::SUBSS),
+                FSz::D => (sse::UCOMISD, sse::SUBSD),
+            };
+            self.xscratch_mask = None;
+            self.sse(cmp, stub.b, stub.b);
+            self.movaps(stub.d, stub.b);
+            let done = self.jcc8(Cc::Np);
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.movaps(stub.d, stub.a);
+            self.sse(sub, stub.d, self.frame.xscratch);
+            self.bind8(done);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+        }
+    }
+
+    fn emit_ftoint_stubs(&mut self, dbg: bool) {
+        if self.ftoint_stubs.is_empty() {
+            return;
+        }
+        self.cold = true;
+        self.cur_src_block = NONE;
+        let stubs = std::mem::take(&mut self.ftoint_stubs);
+        for stub in stubs {
+            let stub_off = self.pos();
+            self.fixups[stub.br_fixup].target = stub_off;
+            if dbg {
+                self.row(stub.loc);
+            }
+            self.xscratch_mask = None;
+            self.f_to_int_slow(stub.signed, stub.isz, stub.fsz, stub.d, stub.n);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+        }
+    }
+
+    fn f_to_int_slow(&mut self, signed: bool, isz: Sz, fsz: FSz, d: u8, n: u8) {
+        let ucomis = match fsz {
+            FSz::S => sse::UCOMISS,
+            FSz::D => sse::UCOMISD,
+            FSz::H => unreachable!("f16 int conversions lower through f32"),
+        };
+        if signed {
+            self.sse(ucomis, n, n);
+            let nan = self.jcc8(Cc::P);
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.sse(ucomis, n, self.frame.xscratch);
+            let done2 = self.jcc8(Cc::Be);
+            self.mov_ri(d, if isz == Sz::Q { i64::MAX as u64 } else { i32::MAX as u64 });
+            let done3 = self.jmp8();
+            self.bind8(nan);
+            self.mov_ri(d, 0);
+            self.bind8(done2);
+            self.bind8(done3);
+        } else if isz == Sz::L {
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.sse(ucomis, n, self.frame.xscratch);
+            self.mov_ri(d, 0);
+            let done2 = self.jcc8(Cc::Be);
+            self.mov_ri(d, u32::MAX as u64);
+            self.bind8(done2);
+        } else {
+            self.sse(ucomis, n, n);
+            let zero = self.jcc8(Cc::P);
+            match fsz {
+                FSz::S => {
+                    self.mov_ri(R11H, 0xDF00_0000);
+                    self.movdq_to_xmm(false, self.frame.xscratch, R11H);
+                    self.sse(sse::ADDSS, self.frame.xscratch, n);
+                    self.movdq_from_xmm(false, self.frame.xscratch, R11H);
+                    self.test_rr(Sz::L, R11H, R11H);
+                }
+                FSz::D => {
+                    self.mov_ri(R11H, 0xC3E0_0000_0000_0000);
+                    self.movdq_to_xmm(true, self.frame.xscratch, R11H);
+                    self.sse(sse::ADDSD, self.frame.xscratch, n);
+                    self.movdq_from_xmm(true, self.frame.xscratch, R11H);
+                    self.test_rr(Sz::Q, R11H, R11H);
+                }
+                FSz::H => unreachable!("f16 int conversions lower through f32"),
+            }
+            let zero2 = self.jcc8(Cc::S);
+            self.cvttf2si(Sz::Q, fsz, d, self.frame.xscratch);
+            self.test_rr(Sz::Q, d, d);
+            let max = self.jcc8(Cc::S);
+            enc::rr(self.code, 0, true, 0x0FBA, 7, d, 0);
+            self.b(63);
+            let done2 = self.jmp8();
+            self.bind8(max);
+            self.mov_ri(d, u64::MAX);
+            let done3 = self.jmp8();
+            self.bind8(zero);
+            self.bind8(zero2);
+            self.mov_ri(d, 0);
+            self.bind8(done2);
+            self.bind8(done3);
+        }
+    }
+
+    /// `call target` (`modrm` 0x15) or `jmp target` (0x25): `[rip + target@GOTPCREL]`
+    /// for a call through the GOT ([`CallInfo::got`]), else `rel32`.
+    fn direct_call(&mut self, target: RelocTarget, info: u32, modrm: u8) {
+        let kind = if self.infos[info as usize].got {
+            self.code.extend_from_slice(&[0xFF, modrm]);
+            RelocKind::X86GotPcRel32
+        } else {
+            self.b(if modrm == 0x15 { 0xE8 } else { 0xE9 });
+            RelocKind::X86CallPc32
+        };
+        let at = self.code.len();
+        enc::imm32(self.code, 0);
+        self.reloc(at, kind, target, 0);
+    }
+
+    #[allow(clippy::only_used_in_recursion)]
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
+        let inst_start = self.pos();
         self.num_insts += 1;
         let h = |r: Reg| hw(r.to_preg());
         // The full register number, for `EVEX`: xmm16-xmm31 too.
@@ -5819,6 +6293,7 @@ impl Emitter<'_> {
                 match op {
                     BitOp::Popcnt => enc::rr(self.code, 0xF3, w, 0x0FB8, d, n, 0),
                     BitOp::CtzNonZero => enc::rr(self.code, 0, w, 0x0FBC, d, n, 0),
+                    BitOp::Bsr => enc::rr(self.code, 0, w, 0x0FBD, d, n, 0),
                     BitOp::ClzNonZero => {
                         enc::rr(self.code, 0, w, 0x0FBD, d, n, 0);
                         self.grp1_ri(6, Sz::L, d, bits as i32 - 1);
@@ -6306,25 +6781,45 @@ impl Emitter<'_> {
                     (FSz::D, true) => (sse::UCOMISD, sse::MAXSD, sse::SUBSD),
                 };
                 self.sse(cmp, a, b);
-                let nan = self.jcc8(Cc::P);
-                self.movaps(self.frame.xscratch, b);
-                self.sse(op, self.frame.xscratch, a);
-                self.movaps(d, a);
-                self.sse(op, d, b);
-                self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
-                let done = self.jmp8();
-                // A NaN operand: the other one; of two NaNs the first,
-                // quieted, as the vector form and the reference do
-                // (`a - 0` is `a`, quieted if it is a NaN).
-                self.bind8(nan);
-                self.sse(cmp, b, b);
-                self.movaps(d, b);
-                let done2 = self.jcc8(Cc::Np);
-                self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
-                self.movaps(d, a);
-                self.sse(sub, d, self.frame.xscratch);
-                self.bind8(done);
-                self.bind8(done2);
+                if !self.cold && self.allow_cold_stubs && !self.in_pre_prologue {
+                    let (ord, short) = self.branch_ord(NONE);
+                    let jp_fixup = self.fixups.len();
+                    if short {
+                        self.b(0x70 + Cc::P.enc());
+                        self.branch_field(NONE, NONE, ord, FixKind::Rel8);
+                    } else {
+                        self.b(0x0F);
+                        self.b(0x80 + Cc::P.enc());
+                        self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
+                    }
+                    self.movaps(self.frame.xscratch, b);
+                    self.sse(op, self.frame.xscratch, a);
+                    self.movaps(d, a);
+                    self.sse(op, d, b);
+                    self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
+                    let resume_off = self.pos();
+                    self.fminmax_stubs.push(FMinMaxStub { sz, d, a, b, jp_fixup, resume_off, loc: self.cur_row });
+                } else {
+                    let nan = self.jcc8(Cc::P);
+                    self.movaps(self.frame.xscratch, b);
+                    self.sse(op, self.frame.xscratch, a);
+                    self.movaps(d, a);
+                    self.sse(op, d, b);
+                    self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
+                    let done = self.jmp8();
+                    // A NaN operand: the other one; of two NaNs the first,
+                    // quieted, as the vector form and the reference do
+                    // (`a - 0` is `a`, quieted if it is a NaN).
+                    self.bind8(nan);
+                    self.sse(cmp, b, b);
+                    self.movaps(d, b);
+                    let done2 = self.jcc8(Cc::Np);
+                    self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+                    self.movaps(d, a);
+                    self.sse(sub, d, self.frame.xscratch);
+                    self.bind8(done);
+                    self.bind8(done2);
+                }
             }
             MInst::FRoundAway { sz, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
@@ -6557,10 +7052,7 @@ impl Emitter<'_> {
                 }
                 let start = self.pos();
                 self.line_row(info);
-                self.b(0xE8);
-                let at = self.code.len();
-                enc::imm32(self.code, 0);
-                self.reloc(at, RelocKind::X86CallPc32, target, 0);
+                self.direct_call(target, info, 0x15);
                 self.finish_call(start, self.infos[info as usize].nounwind);
             }
             // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
@@ -6692,10 +7184,7 @@ impl Emitter<'_> {
                     enc::vzeroupper(self.code);
                 }
                 self.epilogue();
-                self.b(0xE9);
-                let at = self.code.len();
-                enc::imm32(self.code, 0);
-                self.reloc(at, RelocKind::X86CallPc32, target, 0);
+                self.direct_call(target, info, 0x25);
                 self.end_epilogue();
                 self.dead_end = self.pos();
             }
@@ -6790,23 +7279,16 @@ impl Emitter<'_> {
                     self.jmp_label(gt, forward);
                 }
             }
-            MInst::JumpTable { idx, start, len } => {
-                let r = h(idx);
-                // lea r11, [rip + table]
+            MInst::JumpTable { idx, tmp, start, len } => {
+                let (i, t) = (h(idx), h(tmp));
+                // lea r11, [rip + table] (patched when table is emitted after code)
                 let at = enc::rm(self.code, 0, true, 0x8D, R11H, Mem::rip(), false);
-                // movsxd idx, dword [r11 + idx*4]; add idx, r11; jmp idx
-                enc::rm(self.code, 0, true, 0x63, r, Mem { base: R11H, index: r, shift: 2, disp: 0 }, false);
-                self.grp1_rr(0, Sz::Q, r, R11H);
-                enc::rr(self.code, 0, false, 0xFF, 4, r, 0);
-                let base = self.pos();
-                let d = base as i32 - (at as i32 + 4);
-                self.code[at..at + 4].copy_from_slice(&d.to_le_bytes());
-                for k in start..start + len {
-                    let at = self.pos();
-                    enc::imm32(self.code, 0);
-                    let dst = forward[jt[k as usize] as usize];
-                    self.fixups.push(Fixup { at, label: dst, target: NONE, jt_base: base, ord: NONE, src_block: NONE, kind: FixKind::Rel32 });
-                }
+                // Sign-extend into tmp, keeping a live index intact.
+                let (opcode, shift) = if self.short_tables { (0x0fbf, 1) } else { (0x63, 2) };
+                enc::rm(self.code, 0, true, opcode, t, Mem { base: R11H, index: i, shift, disp: 0 }, false);
+                self.grp1_rr(0, Sz::Q, t, R11H);
+                enc::rr(self.code, 0, false, 0xFF, 4, t, 0);
+                self.jt_tables.push((at as u32, start, len));
                 self.dead_end = self.pos();
             }
             MInst::LoadTable { op, rd, idx, start, len } => {
@@ -6831,6 +7313,22 @@ impl Emitter<'_> {
                 self.dead_end = self.pos();
             }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
+        }
+        if matches!(
+            *mi,
+            MInst::Cmp { .. }
+                | MInst::CmpImm { .. }
+                | MInst::CmpMem { .. }
+                | MInst::CmpMemImm { .. }
+                | MInst::Test { .. }
+                | MInst::TestImm { .. }
+                | MInst::Alu { op: AluOp::Add | AluOp::Sub | AluOp::And, .. }
+                | MInst::AluImm { op: AluOp::Add | AluOp::Sub | AluOp::And, .. }
+                | MInst::AluMem { op: AluOp::Add | AluOp::Sub | AluOp::And, .. }
+        ) && self.pos() > inst_start
+        {
+            self.last_fuse_start = inst_start;
+            self.last_fuse_end = self.pos();
         }
         Ok(())
     }
@@ -6910,6 +7408,35 @@ impl Emitter<'_> {
 
     /// Saturating float -> int conversion with NaN -> 0 (Rust `as`).
     fn f_to_int(&mut self, signed: bool, isz: Sz, fsz: FSz, d: u8, n: u8) {
+        if !self.cold && self.allow_cold_stubs && !self.in_pre_prologue {
+            let cc = if signed {
+                self.cvttf2si(isz, fsz, d, n);
+                self.grp1_ri(7, isz, d, 1);
+                Cc::O
+            } else if isz == Sz::L {
+                self.cvttf2si(Sz::Q, fsz, d, n);
+                self.mov_rr(Sz::L, R11H, d);
+                self.grp1_rr(7, Sz::Q, R11H, d);
+                Cc::Ne
+            } else {
+                self.cvttf2si(Sz::Q, fsz, d, n);
+                self.test_rr(Sz::Q, d, d);
+                Cc::S
+            };
+            let (ord, short) = self.branch_ord(NONE);
+            let br_fixup = self.fixups.len();
+            if short {
+                self.b(0x70 + cc.enc());
+                self.branch_field(NONE, NONE, ord, FixKind::Rel8);
+            } else {
+                self.b(0x0F);
+                self.b(0x80 + cc.enc());
+                self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
+            }
+            let resume_off = self.pos();
+            self.ftoint_stubs.push(FToIntStub { signed, isz, fsz, d, n, br_fixup, resume_off, loc: self.cur_row });
+            return;
+        }
         let ucomis = match fsz {
             FSz::S => sse::UCOMISS,
             FSz::D => sse::UCOMISD,
@@ -7346,6 +7873,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         xscratch: 15,
         needs_frame: false,
         fp: false,
+        fp_bias: 0,
         saved: Vec::new(),
         saved_xmm: Vec::new(),
         locals: 0,
@@ -7372,9 +7900,11 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         lines: &mut lines,
         remat_def: &[],
         table_values: &[],
+        short_tables: false,
         consts512: &[],
         consts256: &[],
         value_tables: &mut ValueTables::default(),
+        jt_tables: &mut Vec::new(),
         code: &mut code,
         fixups: &mut fixups,
         relocs: &mut relocs,
@@ -7406,11 +7936,16 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         setcc_zeroed: false,
         in_pre_prologue: false,
         loop_header_of: &mut [],
+        label_falls_in: &mut [],
         loop_of: &[],
         loop_parent: &[],
         u64tof_stubs: Vec::new(),
+        fminmax_stubs: Vec::new(),
+        ftoint_stubs: Vec::new(),
         allow_cold_stubs: false,
         entry_tests: &[],
+        last_fuse_start: NONE,
+        last_fuse_end: NONE,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)
@@ -7657,14 +8192,50 @@ mod tests {
         assert_eq!(optimize(&non_writing, &[]), non_writing);
     }
 
-    /// `machine_dce` on one block, with `volatile` as the lowering's flag.
-    fn stores(insts: &[MInst], volatile: bool) -> Vec<MInst> {
+    #[test]
+    fn zero_spills_combine_only_within_a_free_scratch_gap() {
+        use forge_codegen::Edit;
+        let mut lc = LowerCtx::default();
+        lc.insts = vec![
+            MInst::Mov { rd: rr(RAX), rm: rr(RDI) },
+            MInst::Ret { info: 0 },
+            MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: 0 },
+        ];
+        lc.call_infos.push(CallInfo::default());
+        lc.mblocks.push(MBlock { end: 2, ir_block: NONE, ..MBlock::default() });
+        lc.num_mblock_ids = 1;
+        lc.emit_seq.push(0);
+        let f = Function::new("spills", forge_ir::Signature::new(&[], &[]));
+        let spill = |gap, s| Edit { gap, from: Loc::Remat(0), to: Loc::Stack(s), class: RegClass::Int };
+        let emit = |edits| {
+            let mut ec = EmitCtx::default();
+            ec.ra_out.edits = edits;
+            ec.ra_out.num_spill_slots = 2;
+            ec.remat_def.push(2);
+            ec.scratch_bool.resize(2, false);
+            ec.forward.push(0);
+            let frame = layout_frame(&lc, &mut ec, &reg_env(), &f, &Default::default(), false).unwrap();
+            emit_once(&lc, &mut ec, &frame, &[], &[], false, None).unwrap();
+            ec.code
+        };
+        let together = emit(vec![spill(0, 1), spill(0, 0)]);
+        assert!(together.windows(2).any(|w| w == [0x0f, 0x11]));
+        let separated = emit(vec![spill(0, 0), spill(1, 1)]);
+        let save = Edit { gap: 0, from: Loc::Reg(xmm(0)), to: Loc::Scratch, class: RegClass::Vector };
+        let restore = Edit { from: Loc::Scratch, to: Loc::Reg(xmm(1)), ..save };
+        let busy = emit(vec![save, spill(0, 0), spill(0, 1), restore]);
+        for code in [separated, busy] {
+            assert_eq!(code.iter().filter(|&&b| b == 0xc7).count(), 2, "{code:02x?}");
+        }
+    }
+
+    /// `machine_dce` on one block.
+    fn stores(insts: &[MInst]) -> Vec<MInst> {
         let mut lc = LowerCtx::default();
         lc.insts.extend_from_slice(insts);
         lc.vreg_class.resize(4, RegClass::Int);
         lc.call_infos.push(CallInfo::default());
         lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
-        lc.volatile_imm_store = volatile;
         machine_dce(&mut lc, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
         assert_eq!(lc.mblocks[0].end as usize, lc.insts.len());
         lc.insts
@@ -7682,12 +8253,12 @@ mod tests {
         let wide = |disp| MInst::Store { op: StoreOp::V128, rs: z, mem: at(disp) };
         // Both orders; the merged store is at the lower address, in the
         // place of the second one.
-        assert_eq!(stores(&[zero(8), zero(16)], false), [vconst, wide(8)]);
-        assert_eq!(stores(&[zero(16), zero(8)], false), [vconst, wide(8)]);
+        assert_eq!(stores(&[zero(8), zero(16)]), [vconst, wide(8)]);
+        assert_eq!(stores(&[zero(16), zero(8)]), [vconst, wide(8)]);
         // Later pairs reuse the register; then lone stores of 8 and 4 bytes.
         let lone4 = MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(100) };
         assert_eq!(
-            stores(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4], false),
+            stores(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4]),
             [
                 vconst,
                 wide(0),
@@ -7703,19 +8274,17 @@ mod tests {
         let one = |disp| MInst::StoreImm { sz: Sz::Q, imm: 1, mem: at(disp) };
         let phys = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Base { base: rr(RDI), disp } };
         for code in [vec![zero(8)], vec![zero(8), zero(24)], vec![narrow(8), narrow(12)], vec![one(8), one(16)], vec![phys(8), phys(16)], vec![zero(8), lone4]] {
-            assert_eq!(stores(&code, false), code);
+            assert_eq!(stores(&code), code);
         }
-        // A volatile immediate store in the function: nothing changes.
-        assert_eq!(stores(&[zero(8), zero(16)], true), [zero(8), zero(16)]);
         // What the first store may pass: pure definitions of other
         // registers, immediate stores to other bytes of the same base.
         let def = |rd| MInst::MovImm { sz: Sz::Q, rd, value: 3 };
         let used = MInst::Store { op: StoreOp::Q64, rs: other, mem: AMode::Base { base: rr(RSI), disp: 0 } };
-        assert_eq!(stores(&[zero(8), def(other), zero(16), used], false), [vconst, def(other), wide(8), used]);
-        assert_eq!(stores(&[zero(8), one(32), zero(16)], false), [vconst, one(32), wide(8)]);
+        assert_eq!(stores(&[zero(8), def(other), zero(16), used]), [vconst, def(other), wide(8), used]);
+        assert_eq!(stores(&[zero(8), one(32), zero(16)]), [vconst, one(32), wide(8)]);
         // (With the register at hand, the narrow zero stores use it too.)
         let low4 = |disp| MInst::Store { op: StoreOp::F32, rs: z, mem: at(disp) };
-        assert_eq!(stores(&[zero(8), narrow(4), narrow(16), zero(0)], false), [vconst, low4(4), low4(16), wide(0)]);
+        assert_eq!(stores(&[zero(8), narrow(4), narrow(16), zero(0)]), [vconst, low4(4), low4(16), wide(0)]);
         // What it may not pass.
         let load = |mem| MInst::Load { op: LoadOp::Q64, rd: other, mem };
         let reg_store = |mem| MInst::Store { op: StoreOp::Q64, rs: other, mem };
@@ -7742,22 +8311,22 @@ mod tests {
             MInst::CmpImm { sz: Sz::Q, rn: other, imm: 1 },
         ] {
             let code = [def(other), zero(8), barrier, zero(16), used];
-            assert_eq!(stores(&code, false), code, "{barrier:?}");
+            assert_eq!(stores(&code), code, "{barrier:?}");
         }
         // Stack slots: another slot is apart, the same bytes are not.
         let on_slot = |slot, off| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Slot { slot, off } };
         let slot_store = |op, slot| MInst::Store { op, rs: z, mem: AMode::Slot { slot, off: 0 } };
-        let got = stores(&[on_slot(0, 0), on_slot(1, 0), on_slot(0, 8)], false);
+        let got = stores(&[on_slot(0, 0), on_slot(1, 0), on_slot(0, 8)]);
         assert_eq!(got, [vconst, slot_store(StoreOp::F64, 1), slot_store(StoreOp::V128, 0)]);
         let code = [on_slot(0, 0), MInst::StoreImm { sz: Sz::L, imm: 0, mem: AMode::Slot { slot: 0, off: 4 } }, on_slot(0, 8)];
-        assert_eq!(stores(&code, false), code);
+        assert_eq!(stores(&code), code);
         // The register does not outlive a call, nor the window of the search.
         let call = MInst::CallInd { rn: other, info: 0 };
-        assert_eq!(stores(&[def(other), zero(0), zero(8), call, zero(64)], false), [def(other), vconst, wide(0), call, zero(64)]);
+        assert_eq!(stores(&[def(other), zero(0), zero(8), call, zero(64)]), [def(other), vconst, wide(0), call, zero(64)]);
         let mut far = vec![zero(8)];
         far.extend((0..20).map(|k| one(64 + 8 * k)));
         far.push(zero(16));
-        assert_eq!(stores(&far, false), far);
+        assert_eq!(stores(&far), far);
     }
 
     #[test]
@@ -7841,7 +8410,7 @@ mod tests {
             // 10 bytes of body + 2-byte `jne hdr` (12B loop <= 32B -> want 32).
             ec.code.extend_from_slice(&[0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00]);
             let at = ec.code.len() as u32 - 1;
-            ec.fixups.push(Fixup { at, label: i, target: NONE, jt_base: NONE, ord: NONE, src_block: i, kind: FixKind::Rel8 });
+            ec.fixups.push(Fixup { at, label: i, target: NONE, jt_base: NONE, ord: NONE, src_block: i, kind: FixKind::Rel8, fuse_len: 0 });
         }
         let align = align_loops(&lc, &mut ec, &mut [], 0);
         assert_eq!(align, 32);
@@ -7866,8 +8435,8 @@ mod tests {
             ec.code[hdr_off as usize + 8] = 0x75; // jne rel8 backedge
             ec.code[hdr_off as usize + 9] = 0x00;
             ec.label_off = vec![hdr_off, end_off];
-            ec.fixups.push(Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 });
-            ec.fixups.push(Fixup { at: hdr_off + 9, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8 });
+            ec.fixups.push(Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 });
+            ec.fixups.push(Fixup { at: hdr_off + 9, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
             let a = align_loops(&lc, &mut ec, &mut [], 0);
             resolve(&mut ec).unwrap();
             (a, ec.label_off[0])
@@ -7904,11 +8473,11 @@ mod tests {
             0xE9, 0, 0, 0, 0, // 19: L2: jmp L_hdr
         ];
         ec.fixups = vec![
-            Fixup { at: 2, label: 2, target: NONE, jt_base: NONE, ord: 0, src_block: NONE, kind: FixKind::Jcc32 },
-            Fixup { at: 7, label: 2, target: NONE, jt_base: NONE, ord: 1, src_block: NONE, kind: FixKind::Jmp32 },
-            Fixup { at: 13, label: 2, target: NONE, jt_base: NONE, ord: 2, src_block: 0, kind: FixKind::Jmp32 },
-            Fixup { at: 18, label: 3, target: NONE, jt_base: NONE, ord: 3, src_block: NONE, kind: FixKind::Rel8 },
-            Fixup { at: 20, label: 1, target: NONE, jt_base: NONE, ord: 4, src_block: NONE, kind: FixKind::Jmp32 },
+            Fixup { at: 2, label: 2, target: NONE, jt_base: NONE, ord: 0, src_block: NONE, kind: FixKind::Jcc32, fuse_len: 0 },
+            Fixup { at: 7, label: 2, target: NONE, jt_base: NONE, ord: 1, src_block: NONE, kind: FixKind::Jmp32, fuse_len: 0 },
+            Fixup { at: 13, label: 2, target: NONE, jt_base: NONE, ord: 2, src_block: 0, kind: FixKind::Jmp32, fuse_len: 0 },
+            Fixup { at: 18, label: 3, target: NONE, jt_base: NONE, ord: 3, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+            Fixup { at: 20, label: 1, target: NONE, jt_base: NONE, ord: 4, src_block: NONE, kind: FixKind::Jmp32, fuse_len: 0 },
         ];
         assert!(thread_jumps(&mut ec));
         // Every branch to L1 now targets L_hdr (label 1) directly.
@@ -7947,6 +8516,7 @@ mod tests {
                     ord: 0,
                     src_block: 0,
                     kind: FixKind::Rel8,
+                    fuse_len: 0,
                 }],
                 ..Default::default()
             };
@@ -7971,7 +8541,7 @@ mod tests {
             ec.loop_header_of = vec![0];
             ec.label_off = vec![3];
             ec.code = vec![0x31, 0xc0, 0x90, 0xe8, 0, 0, 0, 0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00];
-            ec.fixups.push(Fixup { at: 15, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8 });
+            ec.fixups.push(Fixup { at: 15, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
             ec.call_offs = call_at.into_iter().collect();
             let align = align_loops(&lc, &mut ec, &mut [], 0);
             resolve(&mut ec).unwrap();
@@ -8002,9 +8572,9 @@ mod tests {
                 0xC3, // 7: L_end: ret
             ],
             fixups: vec![
-                Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 },
-                Fixup { at: 3, label: 3, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 },
-                Fixup { at: 5, label: 2, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8 },
+                Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+                Fixup { at: 3, label: 3, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
+                Fixup { at: 5, label: 2, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
             ],
             ..Default::default()
         };
@@ -8042,7 +8612,7 @@ mod tests {
         let sum2 = mk_vreg(&mut lc);
         let call_clob = PRegSet::EMPTY.with(RDI).with(RSI);
         let ci = lc.call_infos.len() as u32;
-        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: call_clob, vararg_xmm: None, nounwind: true, keeps_ymm: false });
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: call_clob, vararg_xmm: None, nounwind: true, keeps_ymm: false, got: false });
         let ret_ci = lc.call_infos.len() as u32;
         lc.call_infos.push(CallInfo {
             uses: PRegSet::EMPTY.with(RDI),
@@ -8051,6 +8621,7 @@ mod tests {
             vararg_xmm: None,
             nounwind: true,
             keeps_ymm: false,
+            got: false,
         });
         lc.insts = vec![
             MInst::Mov { rd: base, rm: Reg::preg(RDI) },
@@ -8145,6 +8716,7 @@ mod tests {
             vararg_xmm: None,
             nounwind: true,
             keeps_ymm: false,
+            got: false,
         });
         let ret_ci = lc.call_infos.len() as u32;
         lc.call_infos.push(CallInfo {
@@ -8154,6 +8726,7 @@ mod tests {
             vararg_xmm: None,
             nounwind: true,
             keeps_ymm: false,
+            got: false,
         });
         lc.insts = vec![
             MInst::Mov { rd: base, rm: Reg::preg(RDI) },
@@ -8273,5 +8846,58 @@ mod tests {
         f2.create_stack_slot(u32::MAX, 1);
         let mut ec2 = EmitCtx::default();
         assert!(layout_frame(&lc, &mut ec2, &env, &f2, &decls, false).is_err());
+    }
+
+    #[test]
+    fn align_loops_avoids_32b_jcc_boundary_crossing_on_16b_loop() {
+        // 34-byte loop (> 32B -> normally 16B aligned) whose fused `cmp` (3B at +29)
+        // + `jne` (2B at +32) crosses byte +32 when the header is at 0 mod 32,
+        // but sits cleanly inside [32, 64) when the header is at 16 mod 32.
+        let mut lc = LowerCtx::default();
+        let mut ec = EmitCtx::default();
+        lc.loop_parent = vec![NONE];
+        lc.loop_of = vec![0];
+        ec.forward = vec![0];
+        ec.loop_header_of = vec![0];
+        ec.label_falls_in = vec![false];
+        let mut code = vec![0x90u8; 2];
+        let hdr = code.len() as u32;
+        ec.label_off = vec![hdr];
+        code.extend(std::iter::repeat_n(0x90u8, 29));
+        code.extend_from_slice(&[0x49, 0x3b, 0x1f]);
+        code.extend_from_slice(&[0x75, 0x00]);
+        let at = code.len() as u32 - 1;
+        ec.code = code;
+        ec.fixups.push(Fixup { at, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 3 });
+        let align = align_loops(&lc, &mut ec, &mut [], 0);
+        resolve(&mut ec).unwrap();
+        assert_eq!(align, 32);
+        assert_eq!(ec.label_off[0] % 32, 16, "header should pick clean 16 mod 32 parity");
+    }
+
+    #[test]
+    fn align_loops_caps_fallthrough_32b_padding_for_nested_loops_only() {
+        let run = |nested: bool| -> (u32, u32) {
+            let mut lc = LowerCtx::default();
+            let mut ec = EmitCtx::default();
+            lc.loop_parent = if nested { vec![NONE, 0] } else { vec![NONE, NONE] };
+            lc.loop_of = vec![1];
+            ec.forward = vec![0];
+            ec.loop_header_of = vec![1];
+            ec.label_falls_in = vec![true];
+            let mut code = vec![0x90u8; 8];
+            let hdr = code.len() as u32;
+            ec.label_off = vec![hdr];
+            code.extend(std::iter::repeat_n(0x90u8, 20));
+            code.extend_from_slice(&[0x75, 0x00]);
+            let at = code.len() as u32 - 1;
+            ec.code = code;
+            ec.fixups.push(Fixup { at, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
+            let align = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            (align, ec.label_off[0])
+        };
+        assert_eq!(run(true), (16, 16), "nested fallthrough loop caps padding at 15B");
+        assert_eq!(run(false), (32, 32), "top-level loop keeps full 32B alignment");
     }
 }

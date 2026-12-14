@@ -54,7 +54,6 @@ fn access(d: &InstData) -> Option<(Value, i32)> {
 /// when there is none.
 pub(crate) fn rebase(func: &Function) -> Option<Function> {
     let f = func;
-    let insts: Vec<Inst> = f.layout_insts().map(|(_, i)| i).collect();
     // Cheap test first: an access whose address is `t` or `t + x`.
     let through = |a: Value| -> Option<Value> {
         let a = f.resolve(a);
@@ -64,14 +63,18 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
         let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(a)? else { return None };
         [x, y].into_iter().map(|v| f.resolve(v)).find(|&v| offset_base(f, v).is_some())
     };
-    if !insts.iter().any(|&i| access(f.inst(i)).is_some_and(|(a, _)| through(a).is_some())) {
+    if !f.layout_insts().any(|(_, i)| access(f.inst(i)).is_some_and(|(a, _)| through(a).is_some())) {
         return None;
     }
+    // Only collect the layout for the repeated scans below when there
+    // is an address to investigate.
+    let mut insts = Vec::with_capacity(f.insts.len());
     let nv = f.values.len();
     let mut uses = vec![0u32; nv];
     // Uses as the address of an access.
     let mut addr_uses = vec![0u32; nv];
-    for &i in &insts {
+    for (_, i) in f.layout_insts() {
+        insts.push(i);
         f.for_each_arg(i, |v| uses[f.resolve(v).index()] += 1);
         if let Some((a, _)) = access(f.inst(i)) {
             let a = f.resolve(a);
