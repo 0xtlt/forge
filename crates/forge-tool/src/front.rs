@@ -12,7 +12,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-#[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -4131,6 +4130,79 @@ fn windows_session(path: &Path) -> std::io::Result<fs::File> {
         .or_else(|_| fs::File::create_new(path))
 }
 
+/// `FORGE_TIME`'s file in a build's session (`forge_ir::time`): the lines
+/// the plugin appends to it, copied to this process's stderr.
+struct TimeLines {
+    path: PathBuf,
+    file: fs::File,
+    /// The start of a line not written in full yet.
+    partial: Vec<u8>,
+}
+
+/// [`TimeLines`] being copied.
+enum TimeCopy {
+    /// By a thread, every 100 ms until `finish`.
+    Streaming(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>),
+    /// All at once in `finish`.
+    AtEnd(TimeLines),
+}
+
+impl TimeLines {
+    /// The file `time.log` in the session `dir`, empty, open for reading.
+    fn create(dir: &crate::private_tmp::PrivateDir) -> Option<TimeLines> {
+        dir.create_file("time.log").ok()?;
+        let path = dir.path().join("time.log");
+        let file = fs::File::open(&path).ok()?;
+        Some(TimeLines { path, file, partial: Vec::new() })
+    }
+
+    /// Writes to `out` the lines appended since the last call, and with
+    /// `end` the rest, ended.
+    fn copy(&mut self, out: &mut impl Write, end: bool) {
+        let _ = self.file.read_to_end(&mut self.partial);
+        let upto = if end { self.partial.len() } else { self.partial.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1) };
+        if upto == 0 {
+            return;
+        }
+        let mut lines: Vec<u8> = self.partial.drain(..upto).collect();
+        if !lines.ends_with(b"\n") {
+            lines.push(b'\n');
+        }
+        let _ = out.write_all(&lines);
+        let _ = out.flush();
+    }
+
+    fn copy_to_stderr(mut self, streaming: bool) -> TimeCopy {
+        if !streaming {
+            return TimeCopy::AtEnd(self);
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                self.copy(&mut io::stderr(), false);
+                std::thread::park_timeout(Duration::from_millis(100));
+            }
+            self.copy(&mut io::stderr(), true);
+        });
+        TimeCopy::Streaming(stop, thread)
+    }
+}
+
+impl TimeCopy {
+    /// Cargo is done: what is left of the file, then nothing more.
+    fn finish(self) {
+        match self {
+            TimeCopy::Streaming(stop, thread) => {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                thread.thread().unpark();
+                let _ = thread.join();
+            }
+            TimeCopy::AtEnd(mut lines) => lines.copy(&mut io::stderr(), true),
+        }
+    }
+}
+
 /// A fresh private directory for one build's session, and the log in it.
 /// The log's siblings (`wrapper::link_tools_file`, `wrapper::memo_dir`)
 /// are named after it, so they land in the same directory.
@@ -5453,6 +5525,14 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
+    // `FORGE_TIME`: the plugin's lines go to a file of the session, which
+    // this process copies to its own stderr, and never to rustc's
+    // (`forge_ir::time`). Also when only cargo's `[env]` sets the variable.
+    let time_lines = session_dir.as_ref().and_then(|(dir, _)| TimeLines::create(dir));
+    match &time_lines {
+        Some(lines) => cmd.env(forge::ir::time::LOG_ENV, &lines.path),
+        None => cmd.env_remove(forge::ir::time::LOG_ENV),
+    };
     let mut cargo_args = parsed.cargo.clone();
     // Run the toolchain's binaries directly: no rustup proxy in front of
     // each of the hundreds of rustc processes.
@@ -5950,6 +6030,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         let status = cargo.child.wait()?;
         read.transpose().map(|_| status)
     };
+    // With `FORGE_TIME` on here, as the plugin prints them; otherwise
+    // (cargo's `[env]`), once cargo is done.
+    let time_copy = time_lines.map(|lines| lines.copy_to_stderr(forge::ir::time::enabled()));
     let mut status = spawn(&mut cmd);
     let mut fallbacks = 0;
     let mut warned: Vec<String> = Vec::new();
@@ -5989,6 +6072,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
         status = spawn(&mut cmd);
         log = read_log();
+    }
+    if let Some(copy) = time_copy {
+        copy.finish();
     }
     if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
         for marker in seeded_markers {
@@ -8227,6 +8313,9 @@ mod tests {
             ("FORGE_THREADS", "4"),
             ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_SCHEDULER_MEM", "0"),
             ("FORGE_MAX_MEMORY", "4G"), ("FORGE_SINGLE_FLIGHT", "0"), ("FORGE_CODEGEN_THREADS", "2"),
+            // Timings, and the file they go to: cargo must not compile
+            // everything again because they are on (#1347).
+            ("FORGE_TIME", "1"), ("__FORGE_TIME_LOG", "/tmp/forge-session-0/time.log"),
         ] {
             assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
@@ -8260,6 +8349,34 @@ mod tests {
         for version in [v1_90, v1_90_beta, v1_100, v2_0] {
             assert_eq!(linux_gnu_no_lld_env("x86_64-unknown-linux-gnu", version, true), Some("disable-rustc"), "{version}");
         }
+    }
+
+    /// What the plugin appends to `FORGE_TIME`'s file reaches stderr a
+    /// whole line at a time, and the last one even unended (#1347).
+    #[test]
+    fn time_lines_are_copied_whole() {
+        let dir = crate::private_tmp::PrivateDir::new("time-lines-test").unwrap();
+        let mut lines = TimeLines::create(&dir).unwrap();
+        assert_eq!(lines.path, dir.path().join("time.log"));
+        let append = |text: &str| {
+            let mut f = fs::File::options().append(true).open(dir.path().join("time.log")).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let mut out = Vec::new();
+        lines.copy(&mut out, false);
+        assert!(out.is_empty());
+        append("[forge] cgu a: 1 fns\n[forge] cgu b");
+        lines.copy(&mut out, false);
+        assert_eq!(String::from_utf8_lossy(&out), "[forge] cgu a: 1 fns\n");
+        append(": 2 fns\n[forge] phases");
+        lines.copy(&mut out, false);
+        assert_eq!(String::from_utf8_lossy(&out), "[forge] cgu a: 1 fns\n[forge] cgu b: 2 fns\n");
+        lines.copy(&mut out, true);
+        assert_eq!(String::from_utf8_lossy(&out), "[forge] cgu a: 1 fns\n[forge] cgu b: 2 fns\n[forge] phases\n");
+        lines.copy(&mut out, true);
+        assert_eq!(String::from_utf8_lossy(&out), "[forge] cgu a: 1 fns\n[forge] cgu b: 2 fns\n[forge] phases\n");
+        // Never a file that is already there.
+        assert!(TimeLines::create(&dir).is_none());
     }
 
     #[test]

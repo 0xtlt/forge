@@ -1640,7 +1640,12 @@ pub(super) fn tracks_env(name: &str) -> bool {
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
           // Where `forge timings` collects events: what is built does not depend on it.
-          crate::timings::ENV];
+          crate::timings::ENV,
+          // The plugin's wall times, and nothing else: no output depends on
+          // it, and its lines never reach the unit's stderr (`forge_ir::time`).
+          // With it in the key, turning it on to see why a rebuild is slow
+          // compiled everything again (#1347).
+          forge::ir::time::ENV];
     if crate::s3::is_s3_env(name) {
         return false;
     }
@@ -5934,6 +5939,12 @@ impl Unit<'_> {
         workspace_leaked: bool,
         mut pending_incremental: Option<PendingIncremental>,
     ) -> Result<(Method, bool), &'static str> {
+        // Without `forge`'s file to take them (`forge_ir::time`), the
+        // plugin's timings are in `stderr`, and the key does not hold
+        // `FORGE_TIME`: stored, they would come back in builds without it.
+        if forge::ir::time::on_stderr() {
+            return Err("FORGE_TIME prints timings to rustc's stderr");
+        }
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
@@ -11338,6 +11349,27 @@ mod tests {
             assert!(!tracks_env(name), "{name} is in the key");
         }
         assert!(tracks_env("FORGE_OPT") && tracks_env("FORGE_LTO"));
+    }
+
+    /// `FORGE_TIME=1` only prints timings: turning it on to see why a
+    /// rebuild is slow must not change the key of any unit, nor must the
+    /// file `forge` gives the plugin for them (#1347).
+    #[test]
+    fn timings_are_not_in_the_key() {
+        for name in [forge::ir::time::ENV, forge::ir::time::LOG_ENV] {
+            assert!(!tracks_env(name) && !keys_env(name), "{name}");
+        }
+        let f = Fixture::new("forge-time-key");
+        let cmdline = f.cmdline();
+        let inv = parse_invocation(&cmdline).unwrap();
+        let key = |extra: Option<(&str, &str)>| {
+            let vars = [("FORGE_LTO", "auto"), ("CARGO_PKG_VERSION", "1.2.3")];
+            let env = key_env(vars.into_iter().chain(extra).map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            level1_key(&f.ctx, &inv, "/reg/foo-1.2.3", &f.paths, &env, &[], true).0
+        };
+        assert_eq!(key(None), key(Some(("FORGE_TIME", "1"))));
+        assert_eq!(key(None), key(Some(("__FORGE_TIME_LOG", "/tmp/forge-session-0/time.log"))));
+        assert_ne!(key(None), key(Some(("FORGE_OPT", "1"))));
     }
 
     /// `FORGE_LAZY_LIBS` reaches a key as `forge:deferred-native-code`,
