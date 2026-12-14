@@ -75,7 +75,7 @@ mod rebase;
 pub mod regs;
 mod upper;
 
-use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, TlsOptions, Triple};
+use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, FramePointers, RegEnv, TargetIsa, TlsOptions, Triple};
 use forge_ir::{Function, ModuleDecls};
 
 /// The x86-64 ISA.
@@ -92,6 +92,7 @@ pub struct X64Isa {
     upper_envs: [RegEnv; 6],
     darwin: bool,
     tls: TlsOptions,
+    frame_pointers: FramePointers,
 }
 
 #[derive(Default)]
@@ -229,6 +230,7 @@ impl X64Isa {
             upper_envs,
             darwin,
             tls: TlsOptions::default(),
+            frame_pointers: FramePointers::default(),
         }
     }
 
@@ -253,6 +255,13 @@ impl X64Isa {
         self
     }
 
+    /// Which functions keep their `rbp` frame record. Only ELF frames go
+    /// without it: Mach-O (compact unwind) and Win64 (SEH) keep theirs.
+    pub fn with_frame_pointers(mut self, frame_pointers: FramePointers) -> Self {
+        self.frame_pointers = frame_pointers;
+        self
+    }
+
     fn elf(&self) -> bool {
         self.triple.format == forge_codegen::BinaryFormat::Elf
     }
@@ -267,7 +276,7 @@ impl TargetIsa for X64Isa {
     }
     fn cache_features(&self) -> Option<u64> {
         // SIMD features are encoded in the input IR. The triple selects the ABI.
-        Some(if self.elf() { self.tls.cache_bits() } else { 0 })
+        Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 } else { 0 })
     }
     fn compile_function(
         &self,
@@ -316,6 +325,7 @@ impl TargetIsa for X64Isa {
             s.lower.set_features(features, vregs.ymm, vregs.zmm);
             s.lower.canary_slot = canary_slot;
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
+            s.lower.frame_pointers = self.frame_pointers;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), vregs, upper::enabled(&features));
@@ -356,8 +366,21 @@ impl X64Isa {
         let parent = protected.as_ref().map_or(parent, |(f, _)| f);
         let features = X86Features::of(decls, func);
         let vregs = VecRegs::of(func, features)?;
+        let mut orig_size = Vec::with_capacity(func.slots.len());
+        let mut orig_align = Vec::with_capacity(func.slots.len());
+        for s in &func.slots {
+            let mut size = s.size;
+            let mut align = s.align.max(1);
+            if align > 16 {
+                size = size.checked_add(align - 16).ok_or_else(|| CodegenError::Abi("stack slot too large".into()))?;
+                align = 16;
+            }
+            orig_size.push(size);
+            orig_align.push(align);
+        }
+        let slot_coloring = forge_codegen::stack_slots::color_stack_slots(func, decls, None, &orig_size, &orig_align);
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (features, vregs), ctx)?);
+        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent { slot_coloring }, None, (features, vregs), ctx)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
         for fl in &o.funclets[1..] {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
@@ -393,6 +416,7 @@ impl X64Isa {
             s.lower.set_features(features, vregs.ymm, vregs.zmm);
             s.lower.canary_slot = canary_slot;
             s.lower.tls = None;
+            s.lower.frame_pointers = FramePointers::Always;
             s.lower.funclet = funclet;
             s.lower.landing_of = landing_of;
             s.emit.eh = Some(eh);
@@ -424,6 +448,11 @@ pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
 /// [`isa`] with the thread-local options of the output.
 pub fn isa_with_tls(triple: Triple, tls: TlsOptions) -> Box<dyn TargetIsa> {
     Box::new(X64Isa::new(triple).with_tls(tls))
+}
+
+/// [`isa_with_tls`] with the frame-pointer policy of the output.
+pub fn isa_with_options(triple: Triple, tls: TlsOptions, frame_pointers: FramePointers) -> Box<dyn TargetIsa> {
+    Box::new(X64Isa::new(triple).with_tls(tls).with_frame_pointers(frame_pointers))
 }
 
 /// `FORGE_NO_V512=1` (as the frontend reads it: set, non-empty, not `0`):

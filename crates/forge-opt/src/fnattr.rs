@@ -383,7 +383,7 @@ impl Summaries {
                 }
             }
         }
-        let abi = decls.funcs.iter().map(|d| abi_nocapture(&d.sig)).collect();
+        let abi = decls.funcs.iter().map(|d| abi_nocapture(&d.sig) | d.nocapture).collect();
         let nounwind = decls.funcs.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         Summaries { v, null_tested, abi, nounwind }
     }
@@ -2747,5 +2747,21 @@ block4(x: i64, kx: i64):
         assert_eq!(sc.affine[cur.index()], 0b001);
         let sel = walk.layout_insts().find(|&(_, i)| matches!(walk.inst(i), InstData::Select { .. })).unwrap().1;
         assert_eq!(sc.null_safe[walk.first_result(sel).index()], 0b100);
+    }
+
+    #[test]
+    fn summaries_preserves_persisted_decl_nocapture() {
+        let mut m = parse_module(r#"
+decl @ext(i64, i64) -> i64 import
+func @caller(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  r = call @ext(a, b)
+  return r
+}
+"#).unwrap();
+        let ext = m.decls.func_by_name("ext").unwrap();
+        m.decls.funcs[ext.index()].nocapture = 0b10;
+        let s = Summaries::new(&m.decls);
+        assert_eq!(s.abi[ext.index()] & 0b11, 0b10);
     }
 }

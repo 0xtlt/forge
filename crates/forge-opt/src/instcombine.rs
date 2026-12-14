@@ -138,6 +138,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     // pre-passes apply, eliminating 3 full-function walks.
     let mut resolved = crate::util::pipe_operands_resolved(f);
     let mut has_v128_cand = false;
+    let mut has_bor = false;
     let mut has_bor64 = false;
     let mut has_rem = false;
     let mut has_non_entry_int_param = false;
@@ -151,6 +152,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                      resolved: bool,
                      check_pre: bool,
                      has_v128_cand: &mut bool,
+                     has_bor: &mut bool,
                      has_bor64: &mut bool,
                      has_rem: &mut bool,
                      has_non_entry_int_param: &mut bool,
@@ -187,6 +189,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     | InstData::StackAddr { .. }
                     | InstData::SymbolAddr { .. }
                     | InstData::TlsAddr { .. }
+                    | InstData::Lifetime { .. }
                     | InstData::Trap { .. }
                     | InstData::LandingPad
                     | InstData::Fence { .. }
@@ -211,8 +214,11 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     InstData::Binary { op, args: [a, b2] } => {
                         if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
                             *has_rem = true;
-                        } else if check_pre && run_vecload && op == BinaryOp::Bor && !*has_bor64 && f.value_type(a) == Type::I64 {
-                            *has_bor64 = true;
+                        } else if check_pre && op == BinaryOp::Bor {
+                            *has_bor = true;
+                            if run_vecload && !*has_bor64 && f.value_type(a) == Type::I64 {
+                                *has_bor64 = true;
+                            }
                         }
                         bump!(a);
                         bump!(b2);
@@ -302,6 +308,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         resolved,
         true,
         &mut has_v128_cand,
+        &mut has_bor,
         &mut has_bor64,
         &mut has_rem,
         &mut has_non_entry_int_param,
@@ -318,6 +325,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         pre_changed = true;
     }
     if has_non_entry_int_param && fold_ord_params(f) {
+        pre_changed = true;
+    }
+    if has_non_entry_int_param && has_bor && simplify_dead_param_bitfields(f) {
         pre_changed = true;
     }
     // A vtable or a callee known through a join: only looked for where an
@@ -351,13 +361,13 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         pre_changed = true;
     }
     if pre_changed {
-        let (mut d1, mut d2, mut d3, mut d4) = (false, false, false, false);
-        scan_uses(f, &mut sc, resolved, false, &mut d1, &mut d2, &mut has_rem, &mut d3, &mut d4);
+        let (mut d0, mut d1, mut d2, mut d3, mut d4) = (false, false, false, false, false);
+        scan_uses(f, &mut sc, resolved, false, &mut d0, &mut d1, &mut d2, &mut has_rem, &mut d3, &mut d4);
     }
     if has_rem && simplify_remainder_tests(f) {
         changed = true;
-        let (mut d1, mut d2, mut d3, mut d4, mut d5) = (false, false, false, false, false);
-        scan_uses(f, &mut sc, false, false, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5);
+        let (mut d0, mut d1, mut d2, mut d3, mut d4, mut d5) = (false, false, false, false, false, false);
+        scan_uses(f, &mut sc, false, false, &mut d0, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5);
     }
     if !sc.memcmp_calls.is_empty() {
         finish_memcmp_use_sets(f, &mut sc.memcmp_calls, &mut sc.memcmp_eq, &mut sc.memcmp_sign);
@@ -381,6 +391,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                 | InstData::StackAddr { .. }
                 | InstData::SymbolAddr { .. }
                 | InstData::TlsAddr { .. }
+                | InstData::Lifetime { .. }
                 | InstData::Trap { .. }
                 | InstData::LandingPad
                 | InstData::Fence { .. }
@@ -507,6 +518,149 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         && memcmp_calls.capacity() <= 1 << 16
     {
         let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_sign, memcmp_calls });
+    }
+    changed
+}
+
+/// Eliminates dead high-bit read-modify-writes on loop-carried integer block
+/// parameters (`next = (param & clear_mask) | low`, as produced by SROA for
+/// narrow fields inside padded words like `RangeInclusive::exhausted`) when no
+/// use of `param` anywhere in the function can observe any bit in `clear_mask`.
+fn simplify_dead_param_bitfields(f: &mut Function) -> bool {
+    struct Cand {
+        bor_inst: Inst,
+        band_inst: Inst,
+        pv: Value,
+        low: Value,
+        pb: Block,
+        pi: usize,
+        clear_mask: u128,
+    }
+    let Some(entry) = f.entry_block() else { return false };
+    let mut cands: SmallVec<[Cand; 4]> = SmallVec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let InstData::Binary { op: BinaryOp::Bor, args: [x, y] } = *f.inst(i) else { continue };
+            for (masked, low) in [(x, y), (y, x)] {
+                let mv = f.resolve(masked);
+                let ValueDef::Result(bi, 0) = f.value_def(mv) else { continue };
+                let InstData::Binary { op: BinaryOp::Band, args: [ba, bb] } = *f.inst(bi) else { continue };
+                let (pv, clear_mask) = if let Some((_, k)) = iconst_of(f, bb) {
+                    (f.resolve(ba), k)
+                } else if let Some((_, k)) = iconst_of(f, ba) {
+                    (f.resolve(bb), k)
+                } else {
+                    continue;
+                };
+                if clear_mask == 0 {
+                    continue;
+                }
+                let ValueDef::Param(pb, pi) = f.value_def(pv) else { continue };
+                if pb == entry || !f.value_type(pv).is_int() {
+                    continue;
+                }
+                if possible_bits(f, low, 0) & clear_mask != 0 {
+                    continue;
+                }
+                cands.push(Cand {
+                    bor_inst: i,
+                    band_inst: bi,
+                    pv,
+                    low: f.resolve(low),
+                    pb,
+                    pi: pi as usize,
+                    clear_mask,
+                });
+                break;
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let only_edge_to_param = |f: &Function, i: Inst, target: Value, pb: Block, pi: usize| -> bool {
+        let d = f.inst(i);
+        match *d {
+            InstData::Jump { .. } | InstData::Invoke { .. } => {}
+            InstData::Brif { cond, .. } if f.resolve(cond) != target => {}
+            InstData::Switch { arg, .. } if f.resolve(arg) != target => {}
+            _ => return false,
+        }
+        (0..num_edges(f, i)).all(|e| {
+            let bc = edge(f, i, e);
+            f.list(bc.args)
+                .iter()
+                .enumerate()
+                .all(|(idx, &av)| f.resolve(av) != target || (bc.block == pb && idx == pi))
+        })
+    };
+    let mut changed = false;
+    let mut dead_bors: SmallVec<[Inst; 4]> = SmallVec::new();
+    for Cand { bor_inst, band_inst, pv, low, pb, pi, clear_mask } in cands {
+        let bor_val = f.first_result(bor_inst);
+        let band_val = f.first_result(band_inst);
+        let mut ok = true;
+        'scan: for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                let d = f.inst(i);
+                // Check uses of `band_val`: must only be `bor_inst`.
+                if i != bor_inst {
+                    let mut bad = false;
+                    f.for_each_arg(i, |v| {
+                        if f.resolve(v) == band_val {
+                            bad = true;
+                        }
+                    });
+                    if bad {
+                        ok = false;
+                        break 'scan;
+                    }
+                }
+                // Check uses of `bor_val` and `pv`.
+                let mut uses_bor = false;
+                let mut uses_p = false;
+                f.for_each_arg(i, |v| {
+                    let vr = f.resolve(v);
+                    if vr == bor_val {
+                        uses_bor = true;
+                    }
+                    if vr == pv {
+                        uses_p = true;
+                    }
+                });
+                if uses_bor && !only_edge_to_param(f, i, bor_val, pb, pi) {
+                    ok = false;
+                    break 'scan;
+                }
+                if uses_p && i != band_inst {
+                    let safe_use = match *d {
+                        InstData::Unary { op: UnaryOp::Trunc, ty: nt, arg } if f.resolve(arg) == pv => {
+                            mask(nt, u128::MAX) & clear_mask == 0
+                        }
+                        InstData::Binary { op: BinaryOp::Band, args: [a, b2] } => {
+                            let other = if f.resolve(a) == pv { b2 } else { a };
+                            iconst_of(f, other).is_some_and(|(_, k)| k & clear_mask == 0)
+                        }
+                        _ => only_edge_to_param(f, i, pv, pb, pi),
+                    };
+                    if !safe_use {
+                        ok = false;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if ok {
+            f.replace_uses(bor_val, low);
+            dead_bors.push(bor_inst);
+            changed = true;
+        }
+    }
+    if !dead_bors.is_empty() {
+        resolve_aliases(f);
+        for &b in &f.layout {
+            f.blocks[b.index()].insts.retain(|i| !dead_bors.contains(i));
+        }
     }
     changed
 }
@@ -1229,11 +1383,23 @@ fn demanded(f: &Function, v: Value, want: u128, depth: u32) -> Demanded {
             }
         }
         Some(&InstData::Binary { op: BinaryOp::Band, args: [x, y] }) => {
-            let keeps = |m: Value| iconst_of(f, m).is_some_and(|(_, k)| k & want == want);
-            if keeps(y) {
-                through(x)
-            } else if keeps(x) {
-                through(y)
+            let through_mask = |x: Value, k: u128| {
+                let sub = want & k;
+                if sub == want {
+                    return through(x);
+                }
+                let cleared = want & !k;
+                match demanded(f, x, sub, depth + 1) {
+                    Demanded::Const(c) => Demanded::Const(c & k),
+                    Demanded::Val(w) if possible_bits(f, w, 0) & cleared == 0 => Demanded::Val(w),
+                    Demanded::Same if possible_bits(f, x, 0) & cleared == 0 => Demanded::Val(f.resolve(x)),
+                    _ => Demanded::Same,
+                }
+            };
+            if let Some((_, k)) = iconst_of(f, y) {
+                through_mask(x, k)
+            } else if let Some((_, k)) = iconst_of(f, x) {
+                through_mask(y, k)
             } else {
                 Demanded::Same
             }
@@ -1326,6 +1492,7 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
     let r = match *d {
         InstData::Iconst { ty, imm } => mask(ty, imm as i128 as u128),
         InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
+        InstData::Overflow { .. } if matches!(f.values[f.resolve(v).index()].def, ValueDef::Result(_, 1)) => 1,
         InstData::VBitmask { shape, .. } => (1 << shape.lanes()) - 1,
         InstData::Load { flags, .. } if flags.contains(MemFlags::BOOL) => 1,
         // A narrowed value is at most what it was, and at most what the
@@ -1373,6 +1540,12 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
                     if m == 0 { 0 } else { full >> (m.leading_zeros() - (128 - ty.bits())) }
                 }
             }
+            // A constant minus a bounded count (e.g. width - clz) cannot
+            // wrap if the count is at most the constant.
+            BinaryOp::Isub => match iconst_of(f, a) {
+                Some((_, k)) if umax_of(f, b, depth + 1) <= k => k,
+                _ => full,
+            },
             BinaryOp::Iadd => {
                 let x = umax_of(f, a, depth + 1);
                 if x >= full {
@@ -1510,18 +1683,87 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
                         Some(k) => Some(k != 0),
                         None => (known_nonzero(c.f, c.decls, v) || compare_at(c.f, sc, v, 0) == Some(!on_true)).then_some(true),
                     };
+                    let fold_arm = |c: &mut Cx, arm: Value| -> Act {
+                        // If `cond` (the select) and `sc` (its compare) become dead,
+                        // count how many uses of `arm` vanish with them so a single-use
+                        // `iadd`/`isub` arm folds straight to `icmp ne`.
+                        let mut dead_uses = 0u32;
+                        let rarm = c.f.resolve(arm);
+                        if c.single_use(cond) {
+                            if c.f.resolve(x) == rarm {
+                                dead_uses += 1;
+                            }
+                            if c.f.resolve(y) == rarm {
+                                dead_uses += 1;
+                            }
+                            if c.single_use(sc)
+                                && let Some(si) = c.f.value_inst(sc)
+                            {
+                                c.f.for_each_arg(si, |a| {
+                                    if c.f.resolve(a) == rarm {
+                                        dead_uses += 1;
+                                    }
+                                });
+                            }
+                        }
+                        let rem = c.uses.get(rarm.index()).copied().unwrap_or(0).saturating_sub(dead_uses);
+                        if rem == 0
+                            && let Some(ne) = fold_brif_add_sub(c, arm)
+                        {
+                            return Act::Rewrite(InstData::Brif { cond: ne, then_dest, else_dest });
+                        }
+                        Act::Rewrite(InstData::Brif { cond: arm, then_dest, else_dest })
+                    };
                     match (truth(c, x, true), truth(c, y, false)) {
                         (Some(p), Some(q)) if p != q => {
                             let (t, e) = if p { (then_dest, else_dest) } else { (else_dest, then_dest) };
                             Act::Rewrite(InstData::Brif { cond: sc, then_dest: t, else_dest: e })
                         }
+                        (Some(true), Some(true)) => Act::Rewrite(InstData::Jump { dest: then_dest }),
+                        (Some(false), Some(false)) => Act::Rewrite(InstData::Jump { dest: else_dest }),
+                        // `(sc ? nonzero : y) != 0` when `y == 0 => !sc` is just `y != 0`
+                        // (clamped/niche enum tags like `(tag - 3 > 2) ? 1 : tag - 3`).
+                        (Some(true), None) if compare_at(c.f, sc, y, 0) == Some(false) => fold_arm(c, y),
+                        (None, Some(true)) if compare_at(c.f, sc, x, 0) == Some(true) => fold_arm(c, x),
                         _ => Act::Keep,
+                    }
+                }
+                Some(InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }) if c.single_use(cond) => {
+                    if let Some(ne) = fold_brif_add_sub(c, cond) {
+                        Act::Rewrite(InstData::Brif { cond: ne, then_dest, else_dest })
+                    } else {
+                        Act::Keep
                     }
                 }
                 _ => Act::Keep,
             }
         }
         _ => Act::Keep,
+    }
+}
+
+fn fold_brif_add_sub(c: &mut Cx, cond: Value) -> Option<Value> {
+    if !c.ty(cond).is_int() || c.ty(cond).bits() > 64 {
+        return None;
+    }
+    match c.def(cond) {
+        Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+            if let Some(k) = c.ic(y)
+                && let Some(neg) = c.konst(c.ty(cond), mask(c.ty(cond), k.wrapping_neg()))
+            {
+                Some(c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, neg] }, Type::I8))
+            } else if let Some(k) = c.ic(x)
+                && let Some(neg) = c.konst(c.ty(cond), mask(c.ty(cond), k.wrapping_neg()))
+            {
+                Some(c.ins(InstData::Icmp { cc: IntCC::Ne, args: [y, neg] }, Type::I8))
+            } else {
+                None
+            }
+        }
+        Some(InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
+            Some(c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8))
+        }
+        _ => None,
     }
 }
 
@@ -1839,6 +2081,17 @@ fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
     None
 }
 
+/// Integer bits a float type holds exactly: the significand, including the
+/// implicit leading one.
+fn exact_int_bits(f: Type) -> u32 {
+    match f {
+        Type::F16 => 11,
+        Type::F32 => 24,
+        Type::F64 => 53,
+        _ => 0,
+    }
+}
+
 fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
     use UnaryOp::*;
     let from = c.ty(arg);
@@ -1852,6 +2105,9 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             return Act::Replace(v);
         }
         return Act::Keep;
+    }
+    if op == UToF && from.is_int() && umax_of(c.f, arg, 0) <= fold::signed_max_bits(from) {
+        return Act::Rewrite(InstData::Unary { op: SToF, ty, arg });
     }
     let Some(inner) = c.def(arg) else { return Act::Keep };
     match (op, inner) {
@@ -1869,6 +2125,22 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             Act::Rewrite(InstData::Unary { op: Uext, ty, arg: y })
         }
         (Sext, InstData::Unary { op: Sext, arg: y, .. }) => Act::Rewrite(InstData::Unary { op: Sext, ty, arg: y }),
+        // A signed integer that is exact in the float comes back unchanged:
+        // `ftos_sat.iN (stof.fF x)` cannot saturate or round when every value
+        // of the source type is representable in `F` and fits in `N`, so it
+        // is the input itself or its sign extension.
+        (FToSSat, InstData::Unary { op: SToF, arg: y, .. })
+            if ty.is_int()
+                && c.ty(y).is_int()
+                && c.ty(y).bits() <= exact_int_bits(from)
+                && ty.bits() >= c.ty(y).bits() =>
+        {
+            if ty == c.ty(y) {
+                Act::Replace(y)
+            } else {
+                Act::Rewrite(InstData::Unary { op: Sext, ty, arg: y })
+            }
+        }
         // Narrowed and widened again, and it fitted all along (a state id
         // taken out of a transition word: `(t >> 43) as u32 as usize`).
         (Uext, InstData::Unary { op: Trunc, arg: y, .. }) if c.ty(y) == ty && umax_of(c.f, y, 0) <= mask(from, u128::MAX) => {
@@ -1892,21 +2164,30 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
         {
             Act::Rewrite(InstData::Binary { op, args: [x, y] })
         }
-        // The high part: trunc ((x | y << k) >> k) is trunc y when x fits
-        // in k bits and the result in the bits left.
-        (Trunc, InstData::Binary { op: BinaryOp::Ushr, args: [w, k] }) => {
+        // Demanded-bits extraction: `trunc.ty (w >> k)` only reads bits
+        // `[k, k + ty.bits())` of `w`. Strip OR/XOR terms whose bits lie
+        // outside that window (both lower and higher packed fields) and cancel
+        // matching left shifts (e.g. packed `Option<SmallStruct>`).
+        (Trunc, InstData::Binary { op: BinaryOp::Ushr, args: [w, k] }) if ty.is_int() && ty.bits() <= 64 => {
             if let Some(k) = c.ic(k)
                 && k < from.bits() as u128
                 && ty.bits() as u128 <= from.bits() as u128 - k
-                && let Some(InstData::Binary { op: BinaryOp::Bor, args: [p, q] }) = c.def(w)
             {
-                for (x, y) in [(p, q), (q, p)] {
-                    if let Some(InstData::Binary { op: BinaryOp::Ishl, args: [hi, k2] }) = c.def(y)
-                        && c.ic(k2) == Some(k)
-                        && umax_of(c.f, x, 0) < (1u128 << k)
-                    {
-                        return Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: hi });
+                match shifted_window_source(c, w, k as u32, ty.bits(), 0) {
+                    Some(WindowSrc::Zero) => return c.konst(ty, 0).map_or(Act::Keep, Act::Replace),
+                    Some(WindowSrc::Val(v)) => {
+                        return if c.ty(v) == ty {
+                            Act::Replace(v)
+                        } else {
+                            Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: v })
+                        };
                     }
+                    Some(WindowSrc::Shifted(v, s)) => {
+                        if let Some(sh) = c.bin_imm(BinaryOp::Ushr, v, u128::from(s)) {
+                            return Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: sh });
+                        }
+                    }
+                    None => {}
                 }
             }
             Act::Keep
@@ -1919,10 +2200,95 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
         (Trunc, _) if ty.is_int() && ty.bits() <= 64 => match low_bits_source(c, arg, ty.bits(), 0) {
             Some(y) if c.ty(y) == ty => Act::Replace(y),
             Some(y) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
-            None => Act::Keep,
+            None => {
+                let want = mask(ty, u128::MAX);
+                match demanded(c.f, arg, want, 0) {
+                    Demanded::Const(v) => c.konst(ty, v & want).map_or(Act::Keep, Act::Replace),
+                    Demanded::Val(y) if c.ty(y) == from && y != c.f.resolve(arg) => {
+                        Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y })
+                    }
+                    _ => Act::Keep,
+                }
+            }
         },
         _ => Act::Keep,
     }
+}
+
+enum WindowSrc {
+    Zero,
+    Val(Value),
+    Shifted(Value, u32),
+}
+
+/// Finds a simpler source for the `bits`-wide bitfield at offset `shift` of `w`
+/// (`trunc.bits(w >> shift)`). Only returns `Some` when at least one outer
+/// packing operation (OR/XOR with disjoint bits, redundant mask, shift, or
+/// zero-extension) was peeled away.
+fn shifted_window_source(c: &Cx, w: Value, shift: u32, bits: u32, depth: u32) -> Option<WindowSrc> {
+    if depth > 6 {
+        return None;
+    }
+    let width = c.ty(w).bits();
+    if !c.ty(w).is_int() || shift + bits > width {
+        return None;
+    }
+    let win_mask = mask(Type::int(bits)?, u128::MAX) << shift;
+    if possible_bits(c.f, w, 0) & win_mask == 0 {
+        return Some(WindowSrc::Zero);
+    }
+    let inner = match c.def(w)? {
+        InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [p, q] } => {
+            if possible_bits(c.f, p, 0) & win_mask == 0 {
+                (q, shift)
+            } else if possible_bits(c.f, q, 0) & win_mask == 0 {
+                (p, shift)
+            } else {
+                return None;
+            }
+        }
+        InstData::Binary { op: BinaryOp::Band, args: [p, q] } => {
+            let peel = |x: Value, m: u128| {
+                if m & win_mask == win_mask {
+                    return Some((x, shift));
+                }
+                match demanded(c.f, x, win_mask & m, 0) {
+                    Demanded::Val(w2) if possible_bits(c.f, w2, 0) & (win_mask & !m) == 0 => Some((w2, shift)),
+                    Demanded::Same if possible_bits(c.f, x, 0) & (win_mask & !m) == 0 => Some((x, shift)),
+                    _ => None,
+                }
+            };
+            if let Some(m) = c.ic(q) {
+                peel(p, m)?
+            } else {
+                peel(q, c.ic(p)?)?
+            }
+        }
+        InstData::Binary { op: BinaryOp::Ishl, args: [v, s] } => {
+            let s = c.ic(s)?;
+            if s <= u128::from(shift) {
+                (v, shift - s as u32)
+            } else {
+                return None;
+            }
+        }
+        InstData::Binary { op: BinaryOp::Ushr, args: [v, s] } => {
+            let s = c.ic(s)?;
+            let new_shift = u128::from(shift) + s;
+            if new_shift + u128::from(bits) <= u128::from(width) {
+                (v, new_shift as u32)
+            } else {
+                return None;
+            }
+        }
+        InstData::Unary { op: UnaryOp::Uext, arg, .. } if c.ty(arg).bits() >= shift + bits => (arg, shift),
+        _ => return None,
+    };
+    let (v, s) = inner;
+    if s == 0 {
+        return Some(WindowSrc::Val(v));
+    }
+    Some(shifted_window_source(c, v, s, bits, depth + 1).unwrap_or(WindowSrc::Shifted(v, s)))
 }
 
 /// Whether the low `bits` bits of `v` are zero: a constant, a left shift by
@@ -1992,7 +2358,7 @@ fn rejoined(c: &Cx, a: Value, b: Value) -> Option<Value> {
         let Some(k) = c.ic(k).filter(|&k| k > 0 && k < w as u128) else { continue };
         let k = k as u32;
         let Some(x) = low_part(c, lo, k) else { continue };
-        if c.ty(x) == ty && shifted_part(c, h, k) == Some(x) {
+        if c.ty(x) == ty && (shifted_part(c, h, k) == Some(x) || shifted_part_matches_shifted(c, h, k, x)) {
             return Some(x);
         }
     }
@@ -2049,6 +2415,51 @@ fn shifted_part(c: &Cx, h: Value, k: u32) -> Option<Value> {
         }
     }
     None
+}
+
+/// True when `h` equals `x >> k` (in the low `w - k` bits) for a shifted value
+/// `x = ishl(base_ext, s)` (with `s < k`) whose upper bits above `k + tb` are
+/// proven zero, and `h` was peeled by demanded-bits extraction down to
+/// `uext(trunc.tb(base >> (k - s)))` (or `uext(base >> (k - s))`).
+fn shifted_part_matches_shifted(c: &Cx, h: Value, k: u32, x: Value) -> bool {
+    let w = c.ty(h).bits();
+    let (h_bits, h_inner) = match c.def(h) {
+        Some(InstData::Unary { op: UnaryOp::Uext, arg: t, .. }) => {
+            let tb = c.ty(t).bits();
+            let inner = match c.def(t) {
+                Some(InstData::Unary { op: UnaryOp::Trunc, arg: y, .. }) => y,
+                _ => t,
+            };
+            (tb, inner)
+        }
+        _ => (w - k, h),
+    };
+    let top = k.saturating_add(h_bits);
+    if top < w && (possible_bits(c.f, x, 0) >> top) != 0 {
+        return false;
+    }
+    let Some(InstData::Binary { op: BinaryOp::Ushr, args: [u_base, u_shift] }) = c.def(h_inner) else {
+        return false;
+    };
+    let Some(u_shift) = c.ic(u_shift) else { return false };
+    let u_base = c.f.resolve(u_base);
+    if u_base == x && u_shift == u128::from(k) {
+        return true;
+    }
+    let Some(InstData::Binary { op: BinaryOp::Ishl, args: [x_arg, s] }) = c.def(x) else {
+        return false;
+    };
+    let Some(s) = c.ic(s).filter(|&s| s > 0 && s < u128::from(k)) else {
+        return false;
+    };
+    if u_shift != u128::from(k) - s {
+        return false;
+    }
+    let x_base = match c.def(x_arg) {
+        Some(InstData::Unary { op: UnaryOp::Uext, arg: b, .. }) => c.f.resolve(b),
+        _ => c.f.resolve(x_arg),
+    };
+    x_base == u_base && u_shift + u128::from(h_bits) <= u128::from(c.ty(x_base).bits())
 }
 
 /// The bits of `1 / c` when `c` (bits of an `f32`/`f64`) is a power of two,
@@ -2154,6 +2565,20 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     // Patterns on the defining instructions.
     let da = c.def(a);
     let db = c.def(b);
+    // Shifting back clears exactly the low k bits. Filling them cannot
+    // carry, and the OR overwrites those same bits of the original value.
+    if op == Iadd && (cb.is_some() || ty == Type::I128) {
+        for (shift, m, imm) in [(da, b, cb), (db, a, ca)] {
+            if let Some(InstData::Binary { op: Ishl, args: [hi, l] }) = shift
+                && let Some(InstData::Binary { op: Ushr, args: [x, r] }) = c.def(hi)
+                && let Some(k) = c.ic(l)
+                && k > 0 && k < u128::from(w) && c.ic(r) == Some(k)
+                && imm.or_else(|| const128(c.f, m, 0)) == Some((1u128 << k) - 1)
+            {
+                return Act::Rewrite(InstData::Binary { op: Bor, args: [x, m] });
+            }
+        }
+    }
     // Fields of one word put back together: `x & k1 | x & k2` is
     // `x & (k1 | k2)`, also with another field in between (`x & k1 |
     // (y | x & k2)`: a word of bitfields rebuilt with one field replaced).
@@ -2211,23 +2636,36 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             return c.konst(ty, offset as i64 as u128 & k).map_or(Act::Keep, Act::Replace);
         }
     }
+    // Opposite scaled indices cancel in wrapping arithmetic:
+    // (base + (-i << s)) + ((i << s) + off) = base + off.
+    // Unrolling a backward walk from the end of a subslice exposes this
+    // pair when indexing from the split point.
+    if op == Iadd && cb.is_none() {
+        for (base, index) in [(a, db), (b, da)] {
+            if let Some(InstData::Binary { op: Iadd, args: [scaled, off] }) = index
+                && let Some(InstData::Binary { op: Ishl, args: [i, s] }) = c.def(scaled)
+                && let Some(InstData::Binary { op: Iadd, args: [p, back] }) = c.def(crate::unroll::strip_nonnull(c.f, base))
+                && let Some(InstData::Binary { op: Ishl, args: [neg, t] }) = c.def(back)
+                && same_value(c.f, s, t)
+                && let Some(InstData::Unary { op: UnaryOp::Ineg, arg, .. }) = c.def(neg)
+                && c.f.resolve(arg) == c.f.resolve(i)
+            {
+                return Act::Rewrite(InstData::Binary { op, args: [p, off] });
+            }
+        }
+    }
+    // Same-base constant difference: `(base + o1) - (base + o2) => o1 - o2`,
+    // looking through `nonnull`, constant `iadd`/`isub`, `stack_addr`,
+    // `symbol_addr`, and `tls_addr` (exact in wrapping two's-complement
+    // arithmetic; folds `slice::IterMut` lengths `end - start` for both
+    // local stack arrays and `&mut` struct fields).
+    if op == Isub
+        && ty.is_int()
+        && let Some(d) = same_base_const_diff(c.f, a, b, ty)
+    {
+        return c.konst(ty, d).map_or(Act::Keep, Act::Replace);
+    }
     match (op, da, db) {
-        // Two addresses in one stack slot, or off one symbol, are apart by
-        // the difference of their offsets wherever the slot or the symbol
-        // is (the length of `slice::IterMut` over a local array, which
-        // `rewalk` leaves as `end - start`).
-        (Isub, Some(InstData::StackAddr { slot: s1, offset: o1 }), Some(InstData::StackAddr { slot: s2, offset: o2 }))
-            if s1 == s2 =>
-        {
-            let d = i64::from(o1) - i64::from(o2);
-            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
-        }
-        (Isub, Some(InstData::SymbolAddr { sym: s1, offset: o1 }), Some(InstData::SymbolAddr { sym: s2, offset: o2 }))
-            if s1 == s2 =>
-        {
-            let d = i64::from(o1) - i64::from(o2);
-            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
-        }
         (Iadd, _, Some(InstData::Unary { op: UnaryOp::Ineg, arg: y, .. })) => {
             return Act::Rewrite(InstData::Binary { op: Isub, args: [a, y] });
         }
@@ -2253,6 +2691,21 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         (Isub, Some(InstData::Binary { op: Isub, args: [x, y] }), _) if x == b => {
             return Act::Rewrite(InstData::Unary { op: UnaryOp::Ineg, ty, arg: y });
         }
+        // a - (a - y) => y (including equal constants in distinct iconst nodes),
+        // and c1 - (c2 - y) => y + (c1 - c2).
+        (Isub, _, Some(InstData::Binary { op: Isub, args: [x, y] }))
+            if c.f.resolve(a) == c.f.resolve(x) || (ca.is_some() && ca == c.ic(x)) =>
+        {
+            return Act::Replace(y);
+        }
+        (Isub, _, Some(InstData::Binary { op: Isub, args: [x, y] }))
+            if ca.is_some() && c.ic(x).is_some() =>
+        {
+            let diff = mask(ty, ca.unwrap().wrapping_sub(c.ic(x).unwrap()));
+            if let Some(k) = c.konst(ty, diff) {
+                return Act::Rewrite(InstData::Binary { op: Iadd, args: [y, k] });
+            }
+        }
         // (x + k)*n - x*n  =>  k*n   (exact in wrapping arithmetic; slice
         // lengths like `&v[i*n..(i+1)*n]`), same for shifts.
         (Isub, Some(InstData::Binary { op: op1 @ (Imul | Ishl), args: [p, q] }), Some(InstData::Binary { op: op2, args: [r, t] }))
@@ -2272,6 +2725,80 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
         }
         _ => {}
+    }
+    // Distribute `x + select(c, a, b)` when one arm is 0 (and `x` is not itself
+    // a select) into `select(c, x + a, x + b)` so `0` eliminates an add and
+    // lets `x + y` reuse an existing midpoint (`binary_search_by`: `mid = base
+    // + half; base = base + select(c, 0, half)` -> `select(c, base, mid)`).
+    if op == Iadd && ty.is_int() && !matches!(da, Some(InstData::Select { .. })) && matches!(db, Some(InstData::Select { .. }))
+        || op == Iadd && ty.is_int() && matches!(da, Some(InstData::Select { .. })) && !matches!(db, Some(InstData::Select { .. }))
+    {
+        let (x, sv) = if matches!(db, Some(InstData::Select { .. })) { (a, b) } else { (b, a) };
+        if c.single_use(sv)
+            && let Some(InstData::Select { cond: sc1, args: [sa, sb] }) = c.def(sv)
+        {
+            let find_add = |c: &Cx, p: Value, q: Value| -> Option<Value> {
+                let (pr, qr) = (c.f.resolve(p), c.f.resolve(q));
+                c.out.iter().rev().take(24).find_map(|&ii| {
+                    let matched = matches!(
+                        *c.f.inst(ii),
+                        InstData::Binary { op: BinaryOp::Iadd, args: [u, v] }
+                            if (c.f.resolve(u) == pr && c.f.resolve(v) == qr)
+                                || (c.f.resolve(u) == qr && c.f.resolve(v) == pr)
+                    );
+                    if !matched {
+                        return None;
+                    }
+                    let res = c.f.first_result(ii);
+                    (c.uses.get(res.index()).copied().unwrap_or(0) >= 1).then_some(res)
+                })
+            };
+            // Single-level: `x + select(c, 0, y)` -> `select(c, x, sum)` only when
+            // a live `sum = x + y` already exists in the block (`binary_search_by`:
+            // `mid = base + half; base = base + select(c, 0, half)` -> `select(c, base, mid)`).
+            // Reusing a live `sum` guarantees `uses[sum] >= 2`, which keeps this
+            // rule disjoint from conditional-accumulation (`select(c, x + y, x)`
+            // -> `x + select(c, y, 0)` when `x + y` is single-use).
+            if c.ic(sa) == Some(0)
+                && !matches!(c.def(sb), Some(InstData::Select { .. }))
+                && let Some(sum) = find_add(c, x, sb)
+            {
+                return Act::Rewrite(InstData::Select { cond: sc1, args: [x, sum] });
+            }
+            if c.ic(sb) == Some(0)
+                && !matches!(c.def(sa), Some(InstData::Select { .. }))
+                && let Some(sum) = find_add(c, x, sa)
+            {
+                return Act::Rewrite(InstData::Select { cond: sc1, args: [sum, x] });
+            }
+            // Two-level: `x + select(c1, y, select(c2, 0, y))` -> `select(c1, x + y, select(c2, x, x + y))`.
+            for (y_arm, inner_arm, y_is_then) in [(sa, sb, true), (sb, sa, false)] {
+                if c.single_use(inner_arm)
+                    && !matches!(c.def(y_arm), Some(InstData::Select { .. }))
+                    && let Some(InstData::Select { cond: sc2, args: [ia, ib] }) = c.def(inner_arm)
+                {
+                    let yr = c.f.resolve(y_arm);
+                    let (z_is_then, ok) = if c.ic(ia) == Some(0) && c.f.resolve(ib) == yr {
+                        (true, true)
+                    } else if c.ic(ib) == Some(0) && c.f.resolve(ia) == yr {
+                        (false, true)
+                    } else {
+                        (false, false)
+                    };
+                    if ok {
+                        let sum = find_add(c, x, y_arm).unwrap_or_else(|| c.bin(Iadd, x, y_arm));
+                        let inner = c.ins(
+                            InstData::Select { cond: sc2, args: if z_is_then { [x, sum] } else { [sum, x] } },
+                            ty,
+                        );
+                        return Act::Rewrite(InstData::Select {
+                            cond: sc1,
+                            args: if y_is_then { [sum, inner] } else { [inner, sum] },
+                        });
+                    }
+                }
+            }
+        }
     }
     let Some(k) = cb else { return Act::Keep };
     let sk = sext(ty, k);
@@ -2312,10 +2839,19 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             // unrolled slice iteration (`ptr.add(1)` is `nonnull(p + 1)`).
             if let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = da
                 && let Some(InstData::Binary { op: Iadd, args: [x, y] }) = c.def(arg)
-                && let Some(k1) = c.ic(y)
-                && let Some(v) = c.konst(ty, k.wrapping_add(k1))
             {
-                return Act::Rewrite(InstData::Binary { op: Iadd, args: [x, v] });
+                let (base, k1) = if let Some(k1) = c.ic(y) {
+                    (Some(x), k1)
+                } else if let Some(k1) = c.ic(x) {
+                    (Some(y), k1)
+                } else {
+                    (None, 0)
+                };
+                if let Some(base) = base
+                    && let Some(v) = c.konst(ty, k.wrapping_add(k1))
+                {
+                    return Act::Rewrite(InstData::Binary { op: Iadd, args: [base, v] });
+                }
             }
             if let Some(InstData::Binary { op: Isub, args: [x, y] }) = da {
                 // ((x + c) - y) - c and (x - (y + c)) + c both give
@@ -2418,7 +2954,9 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             // off elsewhere is skipped (a 32-bit field put into a word
             // piece by piece, then taken out again).
             match demanded(c.f, a, k, 0) {
-                Demanded::Val(x) if c.ty(x) == ty => return Act::Rewrite(InstData::Binary { op, args: [x, b] }),
+                Demanded::Val(x) if c.ty(x) == ty && x != c.f.resolve(a) => {
+                    return Act::Rewrite(InstData::Binary { op, args: [x, b] });
+                }
                 Demanded::Const(v) => {
                     if let Some(v) = c.konst(ty, v & k) {
                         return Act::Replace(v);
@@ -2532,6 +3070,25 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 }
                 if op == Ushr && umax_of(c.f, a, 0) >> amt == 0 {
                     return zero(c);
+                }
+            }
+            // `(x + c0) << amt` -> `(x << amt) + (c0 << amt)` when `x + c0`
+            // has one use: keeps the constant offset on the outside so
+            // addressing modes fold it into a displacement, nested shifts
+            // combine (`((j << 1) + 1) << 3` -> `(j << 4) + 8`), and CSE
+            // shares `x << amt` across sibling accesses.
+            if op == Ishl
+                && c.single_use(a)
+                && let Some(InstData::Binary { op: Iadd, args: [x0, x1] }) = da
+                && let Some((x, c0)) = c.ic(x1).map(|k0| (x0, k0)).or_else(|| c.ic(x0).map(|k0| (x1, k0)))
+            {
+                let sc = c0.wrapping_shl(amt as u32) & all;
+                if sc == 0 {
+                    return Act::Rewrite(InstData::Binary { op: Ishl, args: [x, b] });
+                }
+                if let Some(shifted_c) = c.konst(ty, sc) {
+                    let sx = c.bin(Ishl, x, b);
+                    return Act::Rewrite(InstData::Binary { op: Iadd, args: [sx, shifted_c] });
                 }
             }
             if op == Sshr
@@ -2688,6 +3245,59 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     }
 }
 
+/// If `a` and `b` are constant offsets from the same base (through `nonnull`,
+/// constant `iadd`/`isub`, `stack_addr`, `symbol_addr`, `tls_addr`), returns
+/// `a - b` masked to `ty`. Exact in wrapping two's-complement arithmetic.
+fn same_base_const_diff(f: &Function, a: Value, b: Value, ty: Type) -> Option<u128> {
+    #[derive(PartialEq, Eq)]
+    enum Base {
+        Slot(StackSlot),
+        Sym(Symbol),
+        Tls(DataId),
+        Val(Value),
+    }
+    fn split(f: &Function, mut v: Value) -> Option<(Base, u128)> {
+        let mut off = 0u128;
+        for _ in 0..16 {
+            v = f.resolve(v);
+            match f.value_inst_data(v) {
+                Some(&InstData::StackAddr { slot, offset }) => {
+                    return Some((Base::Slot(slot), off.wrapping_add(i64::from(offset) as i128 as u128)));
+                }
+                Some(&InstData::SymbolAddr { sym, offset }) => {
+                    return Some((Base::Sym(sym), off.wrapping_add(i64::from(offset) as i128 as u128)));
+                }
+                Some(&InstData::TlsAddr { data }) => return Some((Base::Tls(data), off)),
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = arg,
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                    if let Some((_, k)) = iconst_of(f, y) {
+                        off = off.wrapping_add(k);
+                        v = x;
+                    } else if let Some((_, k)) = iconst_of(f, x) {
+                        off = off.wrapping_add(k);
+                        v = y;
+                    } else {
+                        return Some((Base::Val(v), off));
+                    }
+                }
+                Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) => {
+                    if let Some((_, k)) = iconst_of(f, y) {
+                        off = off.wrapping_sub(k);
+                        v = x;
+                    } else {
+                        return Some((Base::Val(v), off));
+                    }
+                }
+                _ => return Some((Base::Val(v), off)),
+            }
+        }
+        None
+    }
+    let (ba, oa) = split(f, a)?;
+    let (bb, ob) = split(f, b)?;
+    (ba == bb).then(|| mask(ty, oa.wrapping_sub(ob)))
+}
+
 /// If `a - b` is a known constant (`a = b + k`, `b = a + k`, both constants).
 fn const_diff(c: &Cx, a: Value, b: Value) -> Option<u128> {
     if a == b {
@@ -2697,17 +3307,7 @@ fn const_diff(c: &Cx, a: Value, b: Value) -> Option<u128> {
     if let (Some(x), Some(y)) = (c.ic(a), c.ic(b)) {
         return Some(mask(ty, x.wrapping_sub(y)));
     }
-    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) = c.def(a)
-        && x == b
-    {
-        return c.ic(k);
-    }
-    if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) = c.def(b)
-        && x == a
-    {
-        return c.ic(k).map(|k| mask(ty, k.wrapping_neg()));
-    }
-    None
+    same_base_const_diff(c.f, a, b, ty)
 }
 
 fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstData>) -> Act {
@@ -2728,7 +3328,7 @@ fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstDa
     Act::Keep
 }
 
-/// `a / k` (unsigned, k not a power of two, k > 1) via multiply-high.
+/// `a / k` (unsigned, k not a power of two, k > 1) via a reciprocal.
 fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
     let ty = c.ty(a);
     let w = ty.bits();
@@ -2747,13 +3347,12 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
         let q = udiv_magic(c, x, k as u64, 32, w)?;
         return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
-    let bits = w.min(umax_bits(c.f, a));
-    udiv_magic(c, a, k as u64, w, bits)
-}
-
-fn umax_bits(f: &Function, v: Value) -> u32 {
-    let m = umax_of(f, v, 0);
-    128 - m.leading_zeros()
+    let max = umax_of(c.f, a, 0);
+    if let Some((m, shift)) = magic::low_product(k, w, max) {
+        let product = c.bin_imm(BinaryOp::Imul, a, m)?;
+        return c.bin_imm(BinaryOp::Ushr, product, shift as u128);
+    }
+    udiv_magic(c, a, k as u64, w, w.min(128 - max.leading_zeros()))
 }
 
 fn udiv_magic(c: &mut Cx, x: Value, k: u64, n: u32, input_bits: u32) -> Option<Value> {
@@ -2986,6 +3585,10 @@ fn const128(f: &Function, v: Value, depth: u32) -> Option<u128> {
     if let Some((_, k)) = const_of(f, v) {
         return Some(k);
     }
+    // The low half of a wide constant may be a zero-extended negative i64.
+    if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.value_inst_data(v)? {
+        return iconst_of(f, arg).map(|(_, bits)| bits);
+    }
     let InstData::Binary { op, args: [a, b] } = *f.value_inst_data(v)? else { return None };
     let ty = f.value_type(v);
     let (x, y) = (const128(f, a, depth + 1)?, const128(f, b, depth + 1)?);
@@ -3068,6 +3671,15 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         && let Some(&InstData::Binary { op: BinaryOp::Bxor, args: [x, y] }) = c.f.value_inst_data(c.f.resolve(a))
     {
         return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
+    }
+    // Same-base constant-offset equality: `(base + o1) ==/!= (base + o2)`
+    // folds to `(o1 == o2)` modulo `2^W`, unconditionally.
+    if matches!(cc, IntCC::Eq | IntCC::Ne)
+        && ty.is_int()
+        && let Some(d) = same_base_const_diff(c.f, a, b, ty)
+    {
+        let eq = d == 0;
+        return res(c, if cc == IntCC::Eq { eq } else { !eq });
     }
     // Same-slot pointer equality cancellation:
     // `(stack_addr ss+o1) + x ==/!= (stack_addr ss+o2)` => `x ==/!= (o2 - o1)`
@@ -3706,6 +4318,97 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
             }
         }
     }
+    // Implied boolean arms: inside the `then` arm `cond` is true (so `!cond`
+    // is 0 and a 0/1 `cond` is 1); inside the `else` arm `cond` is false (so
+    // `cond` is 0 and `!cond` is 1). For example `select(x > hi, x <= hi, 0)`
+    // produced by chained range checks folds straight to `0`.
+    if ty == Type::I8 {
+        let canonical_icmp = |c: &Cx, v: Value| -> Option<(IntCC, Value, Value)> {
+            let vr = c.f.resolve(v);
+            match c.def(vr) {
+                Some(InstData::Icmp { cc, args: [x, y] }) => Some((cc, c.f.resolve(x), c.f.resolve(y))),
+                Some(InstData::Binary { op: BinaryOp::Bxor, args: [u, k] }) => {
+                    let base = if c.ic(k) == Some(1) {
+                        u
+                    } else if c.ic(u) == Some(1) {
+                        k
+                    } else {
+                        return None;
+                    };
+                    match c.def(c.f.resolve(base)) {
+                        Some(InstData::Icmp { cc, args: [x, y] }) => Some((cc.inverse(), c.f.resolve(x), c.f.resolve(y))),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        let is_same_bool = |c: &Cx, p: Value, q: Value| -> bool {
+            let (pr, qr) = (c.f.resolve(p), c.f.resolve(q));
+            if pr == qr {
+                return true;
+            }
+            if let (Some((cc1, x1, y1)), Some((cc2, x2, y2))) = (canonical_icmp(c, pr), canonical_icmp(c, qr)) {
+                return ((x1, y1) == (x2, y2) && cc2 == cc1) || ((x1, y1) == (y2, x2) && cc2 == cc1.swap());
+            }
+            false
+        };
+        let is_negated = |c: &Cx, p: Value, q: Value| -> bool {
+            let (pr, qr) = (c.f.resolve(p), c.f.resolve(q));
+            if let (Some((cc1, x1, y1)), Some((cc2, x2, y2))) = (canonical_icmp(c, pr), canonical_icmp(c, qr))
+                && (((x1, y1) == (x2, y2) && cc2 == cc1.inverse())
+                    || ((x1, y1) == (y2, x2) && cc2 == cc1.swap().inverse()))
+            {
+                return true;
+            }
+            let is_xor1 = |v: Value, base: Value| {
+                is_bool(c.f, base)
+                    && matches!(
+                        c.def(v),
+                        Some(InstData::Binary { op: BinaryOp::Bxor, args: [u, k] })
+                            if (c.ic(k) == Some(1) && is_same_bool(c, u, base))
+                                || (c.ic(u) == Some(1) && is_same_bool(c, k, base))
+                    )
+            };
+            is_xor1(pr, qr) || is_xor1(qr, pr)
+        };
+        let cond_r = c.f.resolve(cond);
+        let (ar, br) = (c.f.resolve(a), c.f.resolve(b));
+        if is_negated(c, cond_r, ar) {
+            if c.ic(br) == Some(0) {
+                return Act::Replace(br);
+            }
+            if let Some(z) = c.konst(ty, 0) {
+                return Act::Rewrite(InstData::Select { cond, args: [z, b] });
+            }
+        }
+        if is_same_bool(c, cond_r, br) {
+            if c.ic(ar) == Some(0) {
+                return Act::Replace(ar);
+            }
+            if let Some(z) = c.konst(ty, 0) {
+                return Act::Rewrite(InstData::Select { cond, args: [a, z] });
+            }
+        }
+        if is_bool(c.f, cond_r) {
+            if is_same_bool(c, cond_r, ar) {
+                if c.ic(br) == Some(1) {
+                    return Act::Replace(br);
+                }
+                if let Some(one) = c.konst(ty, 1) {
+                    return Act::Rewrite(InstData::Select { cond, args: [one, b] });
+                }
+            }
+            if is_negated(c, cond_r, br) {
+                if c.ic(ar) == Some(1) {
+                    return Act::Replace(ar);
+                }
+                if let Some(one) = c.konst(ty, 1) {
+                    return Act::Rewrite(InstData::Select { cond, args: [a, one] });
+                }
+            }
+        }
+    }
     match cmp {
         Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.ic(y) == Some(0) => {
             let (p, q) = if cc == IntCC::Ne { (a, b) } else { (b, a) };
@@ -3713,6 +4416,37 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
         }
         Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => {
             return Act::Rewrite(InstData::Select { cond: arg, args: [a, b] });
+        }
+        // `select(bxor(x, 1), a, b)` for a 0/1 boolean `x` is `select(x, b, a)`,
+        // avoiding boolean materialization + xor + test and letting `x` fuse
+        // directly into `cmp` + `cmov`/`csel`.
+        Some(InstData::Binary { op: BinaryOp::Bxor, args: [x, y] })
+            if (c.ic(y) == Some(1) && is_bool(c.f, x)) || (c.ic(x) == Some(1) && is_bool(c.f, y)) =>
+        {
+            let inner = if c.ic(y) == Some(1) { x } else { y };
+            return Act::Rewrite(InstData::Select { cond: inner, args: [b, a] });
+        }
+        // Unnest a single-use boolean-combining select used as a select
+        // condition: `select(select(sc, x, 0), a, b)` -> `select(sc, select(x, a, b), b)`.
+        // Lets both conditions stay directly flag-fused (`cmp` + `cmov`) instead
+        // of materializing intermediate `setcc` + `movzbl` + `test`.
+        Some(InstData::Select { cond: sc, args: [x, y] }) if !ty.is_vector() && c.single_use(cond) => {
+            if c.ic(y) == Some(0) {
+                let inner = c.ins(InstData::Select { cond: x, args: [a, b] }, ty);
+                return Act::Rewrite(InstData::Select { cond: sc, args: [inner, b] });
+            }
+            if c.ic(x) == Some(0) {
+                let inner = c.ins(InstData::Select { cond: y, args: [a, b] }, ty);
+                return Act::Rewrite(InstData::Select { cond: sc, args: [b, inner] });
+            }
+            if c.ic(x).is_some_and(|k| k != 0) {
+                let inner = c.ins(InstData::Select { cond: y, args: [a, b] }, ty);
+                return Act::Rewrite(InstData::Select { cond: sc, args: [a, inner] });
+            }
+            if c.ic(y).is_some_and(|k| k != 0) {
+                let inner = c.ins(InstData::Select { cond: x, args: [a, b] }, ty);
+                return Act::Rewrite(InstData::Select { cond: sc, args: [inner, a] });
+            }
         }
         _ => {}
     }
@@ -3737,6 +4471,13 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
                 return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: cond });
             }
             (Some(0), Some(1)) => {
+                if let Some(InstData::Icmp { cc, args }) = c.def(cond) {
+                    if ty == Type::I8 {
+                        return Act::Rewrite(InstData::Icmp { cc: cc.inverse(), args });
+                    }
+                    let inv = c.ins(InstData::Icmp { cc: cc.inverse(), args }, Type::I8);
+                    return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: inv });
+                }
                 let Some(one) = c.konst(Type::I8, 1) else { return Act::Keep };
                 let n = c.bin(BinaryOp::Bxor, cond, one);
                 if ty == Type::I8 {
@@ -3810,13 +4551,15 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
             }
             _ => None,
         };
-        if let Some(x) = other(c, ra, rb)
+        if c.single_use(ra)
+            && let Some(x) = other(c, ra, rb)
             && let Some(z) = c.konst(ty, 0)
         {
             let s2 = c.ins(InstData::Select { cond, args: [x, z] }, ty);
             return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [rb, s2] });
         }
-        if let Some(x) = other(c, rb, ra)
+        if c.single_use(rb)
+            && let Some(x) = other(c, rb, ra)
             && let Some(z) = c.konst(ty, 0)
         {
             let s2 = c.ins(InstData::Select { cond, args: [z, x] }, ty);
@@ -3993,10 +4736,90 @@ fn wide_identity(c: &mut Cx, op: BinaryOp, shape: VecShape, a: Value, b: Value) 
     }
 }
 
+/// `vselect(m, a, b)` with an inverted or compare mask:
+/// * `vselect(!m, a, b)` is `vselect(m, b, a)`;
+/// * `vselect(a cc b, a, b)`, the compare's operands in either order, is
+///   the lane-wise integer min or max of `a` and `b` (`pminsd`, NEON
+///   `smin`, ...) for 8- to 32-bit lanes, which every SIMD target has
+///   (64-bit lanes stay a compare and a select: SSE4.2 and NEON have no
+///   64-bit min/max); `eq` selects `b` and `ne` selects `a`.
+fn vselect_of_compare(c: &mut Cx, m: Value, a: Value, b: Value) -> Option<Act> {
+    let r = |v: Value| c.f.resolve(v);
+    let (m, a, b) = (r(m), r(a), r(b));
+    match c.def(m)? {
+        InstData::VUnary { op: UnaryOp::Bnot, arg, .. } => Some(Act::Rewrite(InstData::VSelect { args: [r(arg), b, a] })),
+        InstData::VIcmp { cc, shape, args: [x, y] } => {
+            let (x, y) = (r(x), r(y));
+            // As `vselect(a cc b, a, b)`.
+            let cc = if (a, b) == (x, y) {
+                cc
+            } else if (a, b) == (y, x) {
+                cc.swap()
+            } else {
+                return None;
+            };
+            let op = match cc {
+                IntCC::Eq => return Some(Act::Replace(b)),
+                IntCC::Ne => return Some(Act::Replace(a)),
+                _ if shape.lane_bits() > 32 => return None,
+                IntCC::Sgt | IntCC::Sge => BinaryOp::Smax,
+                IntCC::Slt | IntCC::Sle => BinaryOp::Smin,
+                IntCC::Ugt | IntCC::Uge => BinaryOp::Umax,
+                IntCC::Ult | IntCC::Ule => BinaryOp::Umin,
+            };
+            Some(Act::Rewrite(InstData::VBinary { op, shape, args: [a, b] }))
+        }
+        _ => None,
+    }
+}
+
+/// `(m & x) | (!m & y)`, in any operand order, is `vselect(m, x, y)` (NEON
+/// `bsl`, as `vbslq_*` is written; wasm `v128.bitselect`) when the ANDs
+/// have no other use. Returns `(m, x, y)`.
+fn or_as_vselect(c: &Cx, a: Value, b: Value) -> Option<(Value, Value, Value)> {
+    let r = |v: Value| c.f.resolve(v);
+    if !c.single_use(a) || !c.single_use(b) {
+        return None;
+    }
+    let and_args = |v: Value| match c.def(r(v)) {
+        Some(InstData::VBinary { op: BinaryOp::Band, args, .. }) => Some(args.map(r)),
+        _ => None,
+    };
+    let not_of = |v: Value| match c.def(v) {
+        Some(InstData::VUnary { op: UnaryOp::Bnot, arg, .. }) => Some(r(arg)),
+        _ => None,
+    };
+    let (p, q) = (and_args(a)?, and_args(b)?);
+    for (p, q) in [(p, q), (q, p)] {
+        for i in 0..2 {
+            for j in 0..2 {
+                if not_of(q[j]) == Some(p[i]) {
+                    return Some((p[i], p[1 - i], q[1 - j]));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Constant folding and identities of the vector instructions. Float lanes
 /// only get bit-exact constant folding (as for scalars).
 fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
     use BinaryOp::*;
+    // Bitwise selects, at every width.
+    match d {
+        InstData::VSelect { args: [m, a, b] } => {
+            if let Some(act) = vselect_of_compare(c, m, a, b) {
+                return act;
+            }
+        }
+        InstData::VBinary { op: Bor, shape, args: [a, b] } if !shape.is_float() => {
+            if let Some((m, x, y)) = or_as_vselect(c, a, b) {
+                return Act::Rewrite(InstData::VSelect { args: [m, x, y] });
+            }
+        }
+        _ => {}
+    }
     match d {
         InstData::VBinary { op, shape, args: [a, b] } if shape.bits() != 128 && !shape.is_float() => {
             return wide_identity(c, op, shape, a, b);
@@ -4516,6 +5339,26 @@ block0(p: i32, x: i32):
             }
         }
         assert_eq!(accesses, 3);
+    }
+
+    #[test]
+    fn short_reciprocal_requires_a_bounded_product() {
+        for (limit, short) in [(127, true), (65535, false)] {
+            let src = format!(r#"
+func @f(i32) -> i32 export {{
+block0(x: i32):
+  k = iconst.i32 {limit}
+  masked = band x, k
+  n = isub k, masked
+  d = iconst.i32 7
+  q = udiv n, d
+  return q
+}}
+"#);
+            let ir = check(&src, (0..=255).chain([limit - 1, limit]).map(|x| [Val::new(Type::I32, x)]));
+            assert_eq!(ir.contains("imul "), short, "{ir}");
+            assert_eq!(ir.contains("umulhi "), !short, "{ir}");
+        }
     }
 
     #[test]
@@ -5449,6 +6292,126 @@ block0(v: v128):
         }
     }
 
+    /// Lane values at the signed and unsigned boundaries of `bits`-bit lanes.
+    fn lane_edges(bits: u32) -> Vec<u128> {
+        let m = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+        let smax = m >> 1;
+        let mut v = vec![0, 1, 2, smax - 1, smax, smax + 1, smax + 2, m - 1, m, 0x5a5a_5a5a_5a5a_5a5a & m];
+        v.dedup();
+        v
+    }
+
+    /// Every pair of [`lane_edges`] values, equal ones included, packed
+    /// into the lanes of `(a, b)` vector pairs.
+    fn lane_pairs(bits: u32) -> Vec<[Val; 2]> {
+        let edges = lane_edges(bits);
+        let pairs: Vec<(u128, u128)> = edges.iter().flat_map(|&x| edges.iter().map(move |&y| (x, y))).collect();
+        let lanes = (128 / bits) as usize;
+        pairs
+            .chunks(lanes)
+            .map(|ch| {
+                let (mut a, mut b) = (0u128, 0u128);
+                for (i, &(x, y)) in ch.iter().enumerate() {
+                    a |= x << (i as u32 * bits);
+                    b |= y << (i as u32 * bits);
+                }
+                [Val::new(Type::V128, a), Val::new(Type::V128, b)]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vselect_of_compare_is_min_max() {
+        // Every predicate, both compare operand orders and both arm orders.
+        for (shape, bits) in [("i8x16", 8), ("i16x8", 16), ("i32x4", 32), ("i64x2", 64)] {
+            for cc in IntCC::ALL {
+                for (x, y) in [("a", "b"), ("b", "a")] {
+                    for (p, q) in [("a", "b"), ("b", "a")] {
+                        let src = format!(
+                            "func @f(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  m = vicmp.{shape} {} {x}, {y}\n  r = vselect m, {p}, {q}\n  return r\n}}\n",
+                            cc.name()
+                        );
+                        let ir = check(&src, lane_pairs(bits));
+                        let folds = matches!(cc, IntCC::Eq | IntCC::Ne) || bits <= 32;
+                        assert_eq!(!ir.contains("vselect"), folds, "{src}\n{ir}");
+                        if folds && !matches!(cc, IntCC::Eq | IntCC::Ne) {
+                            let op = if (x, y) == (p, q) { *cc } else { cc.swap() };
+                            let want = match op {
+                                IntCC::Sgt | IntCC::Sge => "vsmax",
+                                IntCC::Slt | IntCC::Sle => "vsmin",
+                                IntCC::Ugt | IntCC::Uge => "vumax",
+                                _ => "vumin",
+                            };
+                            assert!(ir.contains(&format!("{want}.{shape}")) && !ir.contains("vicmp"), "{src}\n{ir}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vselect_of_wide_compare_is_min_max() {
+        // `_mm256_max_epi32` as `simd_imax` writes it.
+        let src = "func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  w = vconcat a, b\n  z = vconcat b, a\n  m = vicmp.i32x8 sgt w, z\n  s = vselect m, w, z\n  lo = vhalf.lo s\n  hi = vhalf.hi s\n  r = vbxor.i32x4 lo, hi\n  return r\n}\n";
+        let ir = check(src, lane_pairs(32));
+        assert!(ir.contains("vsmax.i32x8") && !ir.contains("vselect"), "{ir}");
+        // 64-bit lanes keep the compare.
+        let ir = check(&src.replace("i32x8", "i64x4").replace("i32x4", "i64x2"), lane_pairs(64));
+        assert!(ir.contains("vselect"), "{ir}");
+    }
+
+    #[test]
+    fn vselect_of_inverted_mask_swaps_arms() {
+        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  r = vselect n, a, b\n  return r\n}\n";
+        let k = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        let ir = check(src, [[Val::new(Type::V128, 0xaaaa_aaaa_aaaa_aaaa_5555_5555_5555_5555), Val::new(Type::V128, k), Val::new(Type::V128, !k)]]);
+        assert!(ir.contains("vselect v0, v2, v1") && !ir.contains("vbnot"), "{ir}");
+        // A compare under the inversion still becomes a min/max.
+        let src = "func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  m = vicmp.i16x8 ult a, b\n  n = vbnot.i16x8 m\n  r = vselect n, a, b\n  return r\n}\n";
+        let ir = check(src, lane_pairs(16));
+        assert!(ir.contains("vumax.i16x8") && !ir.contains("vselect"), "{ir}");
+    }
+
+    #[test]
+    fn and_or_select_is_vselect() {
+        // `vbslq_u8` as stdarch writes it, and the other operand orders.
+        let masks = [
+            0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaau128,
+            0x5555_5555_5555_5555_5555_5555_5555_5555,
+            0x0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f_0f0f,
+            0xf0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0,
+            0xff00_ff00_ff00_ff00_00ff_00ff_00ff_00ff,
+            0x8000_0000_0000_0001_0000_0000_0000_0000,
+            0,
+            u128::MAX,
+        ];
+        let k = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        let cases: Vec<[Val; 3]> = masks
+            .iter()
+            .flat_map(|&m| [(k, !k), (k, k.rotate_left(13)), (u128::MAX, 0)].map(|(a, b)| [m, a, b].map(|x| Val::new(Type::V128, x))))
+            .collect();
+        for (t1, t2, or) in [
+            ("vband.i8x16 m, a", "vband.i8x16 b, n", "vbor.i8x16 t1, t2"),
+            ("vband.i32x4 a, m", "vband.i32x4 n, b", "vbor.i32x4 t2, t1"),
+            ("vband.i64x2 m, a", "vband.i16x8 n, b", "vbor.i8x16 t2, t1"),
+        ] {
+            let src = format!(
+                "func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = {t1}\n  t2 = {t2}\n  r = {or}\n  return r\n}}\n"
+            );
+            let ir = check(&src, cases.clone());
+            assert!(ir.contains("vselect v0, v1, v2") && !ir.contains("vbor"), "{src}\n{ir}");
+        }
+        // An AND with another use stays.
+        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = vband.i8x16 m, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, t1\n  return r\n}\n";
+        let ir = check(src, cases.clone());
+        assert!(!ir.contains("vselect"), "{ir}");
+        // A hand-written blend of a compare is the min/max.
+        let src = "func @f(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  m = vicmp.i32x4 sgt a, b\n  n = vbnot.i32x4 m\n  t1 = vband.i32x4 m, a\n  t2 = vband.i32x4 n, b\n  r = vbor.i32x4 t1, t2\n  return r\n}\n";
+        let ir = check(src, lane_pairs(32));
+        assert!(ir.contains("vsmax.i32x4") && !ir.contains("vbor"), "{ir}");
+    }
+
     #[test]
     fn lane_reassembly_ignores_a_wider_extract() {
         use forge_interp::{check_refines, run_outcome};
@@ -5478,5 +6441,772 @@ block0(v0: v128, v1: v128):
             let args = [Val::new(Type::V128, bits), Val::new(Type::V128, !bits)];
             check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
         }
+    }
+
+    #[test]
+    fn utof_narrows_to_stof_when_sign_bit_is_clear() {
+        use forge_interp::{check_refines, run_outcome};
+
+        let src = r#"
+func @narrow(i64) -> f64 export {
+block0(x: i64):
+  m = iconst.i64 2147483647
+  y = band x, m
+  r = utof.f64 y
+  return r
+}
+func @keep(i64) -> f64 export {
+block0(x: i64):
+  r = utof.f64 x
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for name in ["narrow", "keep"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let narrow_id = m.decls.func_by_name("narrow").unwrap();
+        let keep_id = m.decls.func_by_name("keep").unwrap();
+        let narrow_ir = forge_ir::print::function_to_string(m.body(narrow_id).unwrap(), Some(&m.decls));
+        let keep_ir = forge_ir::print::function_to_string(m.body(keep_id).unwrap(), Some(&m.decls));
+        assert!(narrow_ir.contains("stof.f64") && !narrow_ir.contains("utof.f64"), "{narrow_ir}");
+        assert!(keep_ir.contains("utof.f64"), "{keep_ir}");
+        for x in [0u64, 1, 0x7fff_ffff, 0x8000_0000, u64::MAX] {
+            let args = [Val::u64(x)];
+            check_refines(&run_outcome(&orig, narrow_id, &args, 100), &run_outcome(&m, narrow_id, &args, 100)).unwrap();
+            check_refines(&run_outcome(&orig, keep_id, &args, 100), &run_outcome(&m, keep_id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn opposite_scaled_offsets_require_matching_indices_and_shifts() {
+        let src = r#"
+func @offset(i64, i64, i64) -> i64 export {
+block0(p: i64, i: i64, j: i64):
+  scale = iconst.i64 3
+  other = iconst.i64 2
+  off = iconst.i64 -16
+  neg = ineg.i64 i
+  back = ishl neg, scale
+  start = iadd p, back
+  base = nonnull.i64 start
+  forward = ishl i, scale
+  index = iadd forward, off
+  result = iadd base, index
+  return result
+}
+"#;
+        for (source, cancels) in [
+            (src.to_owned(), true),
+            (src.replace("ishl i, scale", "ishl j, scale"), false),
+            (src.replace("ishl i, scale", "ishl i, other"), false),
+        ] {
+            let orig = parse_module(&source).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("offset").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+            let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+            assert_eq!(!ir.contains("ishl"), cancels, "{ir}");
+            verify_module(&m).unwrap();
+            for i in [0, 1, 7, 1 << 63, u64::MAX] {
+                let args = [Val::u64(9), Val::u64(i), Val::u64(13)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn shift_roundtrip_plus_low_mask_sets_bits() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128] {
+            let w = ty.bits();
+            for k in 1..w {
+                let m = (1u128 << k) - 1;
+                let mask_ir = if k < 64 {
+                    format!("m = iconst.{ty} {m}")
+                } else {
+                    format!("lo = iconst.i64 -1\n  a = uext.i128 lo\n  hi = iconst.i128 {}\n  n = iconst.i128 64\n  b = ishl hi, n\n  m = bor a, b", m >> 64)
+                };
+                for args in ["s, m", "m, s"] {
+                    let src = format!("func @f({ty}) -> {ty} export {{
+block0(x: {ty}):
+  k = iconst.{ty} {k}
+  h = ushr x, k
+  s = ishl h, k
+  {mask_ir}
+  r = iadd {args}
+  return r
+}}");
+                    let cases = lane_edges(w).into_iter().chain([m - 1, m, m + 1]).map(|x| [Val::new(ty, x)]);
+                    let ir = check(&src, cases);
+                    assert!(ir.contains("bor") && !ir.contains("ushr") && !ir.contains("iadd"), "{ir}");
+                }
+                // Exhaust both small domains for every shift. For wider
+                // words also exercise bit patterns across the sign bit.
+                let mut x = 1u128;
+                for i in 0..(1u128 << w.min(16)) {
+                    x = if w <= 16 { i } else { mask(ty, x.wrapping_mul(6364136223846793005).wrapping_add(1)) };
+                    assert_eq!(((x >> k) << k) + m, x | m);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_roundtrip_requires_matching_shifts_and_mask() {
+        for (op, k, m) in [("ushr", 2, 7), ("ushr", 3, 5), ("sshr", 3, 7)] {
+            let src = format!("func @f(i32) -> i32 export {{
+block0(x: i32):
+  a = iconst.i32 {k}
+  b = iconst.i32 3
+  m = iconst.i32 {m}
+  h = {op} x, a
+  s = ishl h, b
+  r = iadd s, m
+  return r
+}}");
+            let ir = check(&src, [[Val::i32(-5)], [Val::i32(17)]]);
+            assert!(!ir.contains("bor"), "{ir}");
+        }
+    }
+
+    #[test]
+    fn single_use_add_const_distributes_across_shift_left() {
+        use forge_interp::{check_refines, run_outcome};
+
+        let src = r#"
+func @dist(i64) -> i64 export {
+block0(j: i64):
+  c1 = iconst.i64 1
+  c3 = iconst.i64 3
+  a = ishl j, c1
+  b = iadd a, c1
+  r = ishl b, c3
+  return r
+}
+func @shared(i64) -> i64 export {
+block0(j: i64):
+  c1 = iconst.i64 1
+  c3 = iconst.i64 3
+  b = iadd j, c1
+  s = ishl b, c3
+  r = bxor s, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for name in ["dist", "shared"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let dist_id = m.decls.func_by_name("dist").unwrap();
+        let shared_id = m.decls.func_by_name("shared").unwrap();
+        let dist_ir = forge_ir::print::function_to_string(m.body(dist_id).unwrap(), Some(&m.decls));
+        let shared_ir = forge_ir::print::function_to_string(m.body(shared_id).unwrap(), Some(&m.decls));
+        assert!(dist_ir.contains("iconst.i64 4") && dist_ir.contains("iconst.i64 8"), "{dist_ir}");
+        assert!(!shared_ir.contains("iconst.i64 8"), "multi-use add must not distribute:\n{shared_ir}");
+        for j in [0u64, 1, 7, u64::MAX >> 4, u64::MAX] {
+            let args = [Val::u64(j)];
+            check_refines(&run_outcome(&orig, dist_id, &args, 100), &run_outcome(&m, dist_id, &args, 100)).unwrap();
+            check_refines(&run_outcome(&orig, shared_id, &args, 100), &run_outcome(&m, shared_id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn same_base_const_diff_folds_isub_and_eq_through_nonnull() {
+        use forge_interp::{check_refines, run_outcome};
+
+        let src = r#"
+func @diff_nonnull(i64) -> i64 export {
+block0(p: i64):
+  nn0 = nonnull.i64 p
+  c8 = iconst.i64 8
+  c16 = iconst.i64 16
+  a = iadd nn0, c8
+  nn1 = nonnull.i64 a
+  b = iadd c16, nn0
+  r = isub b, nn1
+  return r
+}
+func @eq_nonnull(i64) -> i8 export {
+block0(p: i64):
+  c8 = iconst.i64 8
+  a = iadd p, c8
+  nn = nonnull.i64 a
+  b = iadd c8, p
+  r = icmp eq b, nn
+  return r
+}
+func @wrap32(i32) -> i32 export {
+block0(p: i32):
+  cm2 = iconst.i32 -2
+  c2 = iconst.i32 2
+  a = iadd p, cm2
+  b = iadd p, c2
+  r = isub a, b
+  return r
+}
+func @dyn_cancel(i64, i64) -> i64 export {
+block0(p: i64, x: i64):
+  a = iadd p, x
+  r = isub a, p
+  return r
+}
+func @distinct_bases(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  c8 = iconst.i64 8
+  c16 = iconst.i64 16
+  a = iadd p, c16
+  b = iadd q, c8
+  r = isub a, b
+  return r
+}
+func @distinct_slots() -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0:
+  a = stack_addr ss0+8
+  b = stack_addr ss1+4
+  r = isub a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for name in ["diff_nonnull", "eq_nonnull", "wrap32", "dyn_cancel", "distinct_bases", "distinct_slots"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+
+        let ir_of = |name: &str| {
+            let id = m.decls.func_by_name(name).unwrap();
+            forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls))
+        };
+        let diff_ir = ir_of("diff_nonnull");
+        assert!(diff_ir.contains("iconst.i64 8") && !diff_ir.contains("isub"), "{diff_ir}");
+        let eq_ir = ir_of("eq_nonnull");
+        assert!(eq_ir.contains("iconst.i8 1") && !eq_ir.contains("icmp"), "{eq_ir}");
+        let wrap_ir = ir_of("wrap32");
+        assert!(!wrap_ir.contains("isub"), "{wrap_ir}");
+        let dyn_ir = ir_of("dyn_cancel");
+        assert!(!dyn_ir.contains("isub") && !dyn_ir.contains("iadd"), "dynamic (p + x) - p must still fold to x:\n{dyn_ir}");
+        let dist_ir = ir_of("distinct_bases");
+        assert!(dist_ir.contains("isub"), "distinct bases must not fold:\n{dist_ir}");
+        let slots_ir = ir_of("distinct_slots");
+        assert!(slots_ir.contains("isub"), "distinct stack slots must not fold:\n{slots_ir}");
+
+        let diff_id = m.decls.func_by_name("diff_nonnull").unwrap();
+        let eq_id = m.decls.func_by_name("eq_nonnull").unwrap();
+        let wrap_id = m.decls.func_by_name("wrap32").unwrap();
+        let dyn_id = m.decls.func_by_name("dyn_cancel").unwrap();
+        for p in [1u64, 8, 0x1000, u64::MAX - 8, u64::MAX] {
+            let args = [Val::u64(p)];
+            check_refines(&run_outcome(&orig, diff_id, &args, 100), &run_outcome(&m, diff_id, &args, 100)).unwrap();
+            check_refines(&run_outcome(&orig, eq_id, &args, 100), &run_outcome(&m, eq_id, &args, 100)).unwrap();
+            let dargs = [Val::u64(p), Val::u64(p.wrapping_mul(3))];
+            check_refines(&run_outcome(&orig, dyn_id, &dargs, 100), &run_outcome(&m, dyn_id, &dargs, 100)).unwrap();
+        }
+        for p in [0u32, 1, 2, 0x7fff_ffff, u32::MAX - 1, u32::MAX] {
+            let args = [Val::new(Type::I32, u128::from(p))];
+            check_refines(&run_outcome(&orig, wrap_id, &args, 100), &run_outcome(&m, wrap_id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn trunc_ushr_peels_packed_high_and_low_fields() {
+        use forge_interp::{check_refines, run_outcome};
+        let orig = parse_module(
+            r#"
+func @unpack_field0(i16, i16, i16) -> i16 export {
+block0(a: i16, b: i16, c: i16):
+  a64 = uext.i64 a
+  b64 = uext.i64 b
+  c64 = uext.i64 c
+  k16 = iconst.i64 16
+  k48 = iconst.i64 48
+  b_hi = ishl b64, k16
+  ab = bor a64, b_hi
+  ab_sh = ishl ab, k16
+  c_hi = ishl c64, k48
+  packed = bor ab_sh, c_hi
+  shifted = ushr packed, k16
+  out = trunc.i16 shifted
+  return out
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("unpack_field0").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("ushr") && !ir.contains("bor") && !ir.contains("ishl"), "expected direct return of a:\n{ir}");
+        for (a, b, c) in [(0u16, 0u16, 0u16), (0x1234, 0x5678, 0x9abc), (u16::MAX, 1, u16::MAX)] {
+            let args = [Val::i16(a as i16), Val::i16(b as i16), Val::i16(c as i16)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejoined_handles_peeled_high_byte_of_shifted_u32() {
+        use forge_interp::{check_refines, run_outcome};
+        let orig = parse_module(
+            r#"
+func @rejoin_u32(i32) -> i64 export {
+block0(x: i32):
+  x64 = uext.i64 x
+  k8 = iconst.i64 8
+  sh = ishl x64, k8
+  lo32 = trunc.i32 sh
+  lo = uext.i64 lo32
+  k32 = iconst.i64 32
+  hi_sh = ushr sh, k32
+  hi8 = trunc.i8 hi_sh
+  hi64 = uext.i64 hi8
+  hi = ishl hi64, k32
+  joined = bor lo, hi
+  res = ushr joined, k8
+  return res
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("rejoin_u32").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce", "instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("bor") && !ir.contains("ishl") && !ir.contains("ushr"), "expected collapse to uext.i64(x):\n{ir}");
+        for x in [0u32, 1, 0x1234_5678, 0x8000_0001, u32::MAX] {
+            let args = [Val::i32(x as i32)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn brif_select_clamped_tag_folds_to_direct_cmp() {
+        use forge_interp::{check_refines, run_outcome};
+        let orig = parse_module(
+            r#"
+func @check_tag(i64) -> i64 export {
+block0(tag: i64):
+  km3 = iconst.i64 -3
+  x = iadd tag, km3
+  k2 = iconst.i64 2
+  gt = icmp ugt x, k2
+  k1 = iconst.i64 1
+  clamped = select gt, k1, x
+  brif clamped, block1, block2
+block1:
+  r0 = iconst.i64 0
+  return r0
+block2:
+  r1 = iconst.i64 1
+  return r1
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("check_tag").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("select") && ir.contains("icmp ne") && ir.contains("iconst.i64 3"), "expected direct `icmp ne tag, 3`:\n{ir}");
+        for tag in [0u64, 1, 2, 3, 4, 5, 6, u64::MAX] {
+            let args = [Val::u64(tag)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn implied_negated_select_and_nested_select_cond_fold() {
+        use forge_interp::{check_refines, run_outcome};
+        let orig = parse_module(
+            r#"
+func @range_step(i32, i32, i32, i64) -> i64 export {
+block0(x: i32, lo: i32, hi: i32, half: i64):
+  gt1 = icmp ugt x, hi
+  one8 = iconst.i8 1
+  le = bxor gt1, one8
+  gt2 = icmp ugt x, hi
+  z8 = iconst.i8 0
+  s1 = select gt2, le, z8
+  lt = icmp ult x, lo
+  s2 = select lt, le, s1
+  z64 = iconst.i64 0
+  r = select s2, z64, half
+  return r
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("range_step").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce", "instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("bxor"), "expected `select(gt2, bxor(gt1, 1), 0) -> 0` and `select(bxor(gt1, 1), ...)` flip:\n{ir}");
+        assert_eq!(ir.matches("select ").count(), 2, "expected 2 direct flag-fusable selects:\n{ir}");
+        for lo in [0u32, 10] {
+            for hi in [lo, lo + 5] {
+                for x in [0u32, lo.saturating_sub(1), lo, lo + 2, hi, hi + 1, u32::MAX] {
+                    let args = [Val::i32(x as i32), Val::i32(lo as i32), Val::i32(hi as i32), Val::u64(77)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn iadd_select_zero_distributes_and_overflow_band_one_folds() {
+        use forge_interp::{check_refines, run_outcome};
+        let orig = parse_module(
+            r#"
+func @step(i64, i64, i32, i32, i32) -> i64, i8 export {
+block0(base: i64, half: i64, x: i32, lo: i32, hi: i32):
+  z = iconst.i64 0
+  lt = icmp ult x, lo
+  gt = icmp ugt x, hi
+  s1 = select gt, z, half
+  s2 = select lt, half, s1
+  next = iadd base, s2
+  one = iconst.i32 1
+  sum, ov = uadd_overflow x, one
+  m1 = iconst.i8 1
+  ov_masked = band ov, m1
+  return next, ov_masked
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("step").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(!ir.contains("band "), "expected uadd_overflow flag `band ov, 1` to fold:\n{ir}");
+        assert!(!ir.contains("iconst.i64 0"), "expected `base + select(..., 0, half)` to distribute away 0:\n{ir}");
+        for (x, lo, hi) in [(0u32, 5u32, 10u32), (5, 5, 10), (7, 5, 10), (10, 5, 10), (11, 5, 10), (u32::MAX, 5, 10)] {
+            let args = [Val::u64(100), Val::u64(25), Val::i32(x as i32), Val::i32(lo as i32), Val::i32(hi as i32)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn simplify_dead_param_bitfields_drops_dead_high_bits_and_keeps_live() {
+        use forge_interp::{check_refines, run_outcome};
+        let dead_ir = parse_module(
+            r#"
+func @dead_hi(i32) -> i32 export {
+block0(n: i32):
+  z = iconst.i32 0
+  jump block1(n, z)
+block1(i: i32, st: i32):
+  flag = trunc.i8 st
+  brif flag, block3, block2
+block2:
+  k1 = iconst.i32 1
+  ni, ov = uadd_overflow i, k1
+  ov32 = uext.i32 ov
+  hi_mask = iconst.i32 -256
+  kept = band st, hi_mask
+  nst = bor kept, ov32
+  jump block1(ni, nst)
+block3:
+  return i
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&dead_ir).unwrap();
+        let mut opt = dead_ir.clone();
+        let id = opt.decls.func_by_name("dead_hi").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce", "compact"], opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        let ir = forge_ir::print::function_to_string(opt.body(id).unwrap(), Some(&opt.decls));
+        assert!(!ir.contains("bor ") && !ir.contains("band "), "expected dead high-bit RMW removed:\n{ir}");
+        for n in [u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            let args = [Val::i32(n as i32)];
+            check_refines(&run_outcome(&dead_ir, id, &args, 1000), &run_outcome(&opt, id, &args, 1000)).unwrap();
+        }
+
+        // Negative: high bits are returned via `st` so `band` + `bor` must stay.
+        let live_ir = parse_module(
+            r#"
+func @live_hi(i32, i32) -> i32 export {
+block0(n: i32, init: i32):
+  jump block1(n, init)
+block1(i: i32, st: i32):
+  flag = trunc.i8 st
+  brif flag, block3, block2
+block2:
+  k1 = iconst.i32 1
+  ni, ov = uadd_overflow i, k1
+  ov32 = uext.i32 ov
+  hi_mask = iconst.i32 -256
+  kept = band st, hi_mask
+  nst = bor kept, ov32
+  jump block1(ni, nst)
+block3:
+  return st
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&live_ir).unwrap();
+        let mut opt_live = live_ir.clone();
+        let id_live = opt_live.decls.func_by_name("live_hi").unwrap();
+        let cx_live = PassCtx { decls: &opt_live.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], opt_live.bodies[id_live.index()].as_mut().unwrap(), &cx_live);
+        verify_module(&opt_live).unwrap();
+        let ir_live = forge_ir::print::function_to_string(opt_live.body(id_live).unwrap(), Some(&opt_live.decls));
+        assert!(ir_live.contains("bor "), "live high bits must keep bor:\n{ir_live}");
+        let args = [Val::i32((u32::MAX - 1) as i32), Val::i32(0x1234_5600)];
+        check_refines(&run_outcome(&live_ir, id_live, &args, 1000), &run_outcome(&opt_live, id_live, &args, 1000)).unwrap();
+    }
+
+    #[test]
+    fn select_conditional_add_and_distribute_reach_fixpoint() {
+        let cases = [
+            // Single-use conditional accumulation: settles in at most 1 round.
+            r#"
+func @cond_acc(i8, i64, i64) -> i64 export {
+block0(c: i8, x: i64, y: i64):
+  s = iadd x, y
+  r = select c, x, s
+  return r
+}
+"#,
+            // Single-level x + select(c, 0, y) without existing x + y: settles immediately.
+            r#"
+func @add_sel_zero(i8, i64, i64) -> i64 export {
+block0(c: i8, x: i64, y: i64):
+  z = iconst.i64 0
+  s = select c, z, y
+  r = iadd x, s
+  return r
+}
+"#,
+            // Shared midpoint reuse: settles without flipping back to conditional accumulation.
+            r#"
+func @shared_mid(i8, i64, i64) -> i64, i64 export {
+block0(c: i8, base: i64, half: i64):
+  mid = iadd base, half
+  z = iconst.i64 0
+  s = select c, z, half
+  next = iadd base, s
+  return mid, next
+}
+"#,
+            // Double subtraction rules: a - (a - y) => y and c1 - (c2 - y) => y + (c1 - c2).
+            r#"
+func @sub_cancel_var(i64, i64) -> i64 export {
+block0(a: i64, y: i64):
+  d = isub a, y
+  r = isub a, d
+  return r
+}
+"#,
+            r#"
+func @sub_cancel_const(i64) -> i64 export {
+block0(y: i64):
+  c1 = iconst.i64 8
+  c2 = iconst.i64 8
+  d = isub c1, y
+  r = isub c2, d
+  return r
+}
+"#,
+            r#"
+func @sub_diff_const(i64) -> i64 export {
+block0(y: i64):
+  c1 = iconst.i64 16
+  c2 = iconst.i64 8
+  d = isub c2, y
+  r = isub c1, d
+  return r
+}
+"#,
+            // Two-level select distribution: sum has 2 uses so settles in 1 round.
+            r#"
+func @two_level(i8, i8, i64, i64) -> i64 export {
+block0(c1: i8, c2: i8, base: i64, half: i64):
+  z = iconst.i64 0
+  s1 = select c2, z, half
+  s2 = select c1, half, s1
+  r = iadd base, s2
+  return r
+}
+"#,
+        ];
+        for src in cases {
+            let mut m = parse_module(src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.defined_funcs().next().unwrap().0;
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let mut results = [false; 6];
+            for slot in &mut results {
+                *slot = crate::run_pass("instcombine", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            }
+            verify_module(&m).unwrap();
+            assert!(
+                results[2..].iter().all(|&ch| !ch),
+                "instcombine failed to settle on:\n{src}\nresults={results:?}\nfinal:\n{}",
+                m.body(id).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn isub_nested_subtraction_simplifies_and_refines() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        let src = r#"
+func @cancel_var(i64, i64) -> i64 export {
+block0(a: i64, y: i64):
+  d = isub a, y
+  r = isub a, d
+  return r
+}
+func @cancel_const(i64) -> i64 export {
+block0(y: i64):
+  c1 = iconst.i64 8
+  c2 = iconst.i64 8
+  d = isub c1, y
+  r = isub c2, d
+  return r
+}
+func @diff_const(i64) -> i64 export {
+block0(y: i64):
+  c1 = iconst.i64 16
+  c2 = iconst.i64 8
+  d = isub c2, y
+  r = isub c1, d
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for id in [
+            m.decls.func_by_name("cancel_var").unwrap(),
+            m.decls.func_by_name("cancel_const").unwrap(),
+            m.decls.func_by_name("diff_const").unwrap(),
+        ] {
+            crate::run_pass("instcombine", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            crate::run_pass("dce", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let cv = m.decls.func_by_name("cancel_var").unwrap();
+        let cc = m.decls.func_by_name("cancel_const").unwrap();
+        let dc = m.decls.func_by_name("diff_const").unwrap();
+        assert!(!forge_ir::print::function_to_string(m.body(cv).unwrap(), None).contains("isub"));
+        assert!(!forge_ir::print::function_to_string(m.body(cc).unwrap(), None).contains("isub"));
+        let dc_txt = forge_ir::print::function_to_string(m.body(dc).unwrap(), None);
+        assert!(dc_txt.contains("iadd") && !dc_txt.contains("isub"), "{dc_txt}");
+        for y in [0i64, 1, 7, 8, -3, i64::MAX, i64::MIN] {
+            check_refines(&run_outcome(&orig, cv, &[Val::i64(42), Val::i64(y)], 100), &run_outcome(&m, cv, &[Val::i64(42), Val::i64(y)], 100)).unwrap();
+            check_refines(&run_outcome(&orig, cc, &[Val::i64(y)], 100), &run_outcome(&m, cc, &[Val::i64(y)], 100)).unwrap();
+            check_refines(&run_outcome(&orig, dc, &[Val::i64(y)], 100), &run_outcome(&m, dc, &[Val::i64(y)], 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn demanded_band_peels_disjoint_mask_for_trunc_and_rejoin() {
+        let src = r#"
+func @extract_packed(i64, i32) -> i32 export {
+block0(old: i64, val: i32):
+  v64 = uext.i64 val
+  c8 = iconst.i64 8
+  sh = ishl v64, c8
+  m1 = iconst.i64 -1099511627521
+  p = band old, m1
+  q = bor p, sh
+  m2 = iconst.i64 -256
+  r = band q, m2
+  lo32 = trunc.i32 r
+  lo64 = uext.i64 lo32
+  c24 = iconst.i32 24
+  hi_sh = ushr val, c24
+  hi8 = trunc.i8 hi_sh
+  hi64 = uext.i64 hi8
+  c32 = iconst.i64 32
+  hi_pos = ishl hi64, c32
+  joined = bor lo64, hi_pos
+  back = ushr joined, c8
+  res = trunc.i32 back
+  return res
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("extract_packed").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for _ in 0..3 {
+            crate::run_pass("instcombine", m.bodies[id.index()].as_mut().unwrap(), &cx);
+            crate::run_pass("dce", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        }
+        verify_module(&m).unwrap();
+        let txt = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
+        assert!(!txt.contains("band") && !txt.contains("bor") && !txt.contains("ishl"), "expected collapse to val:
+{txt}");
+        for old in [0i64, -1, 0x1234_5678_9abc_def0] {
+            for val in [0i32, 1, -1, 0x1234_5678, i32::MIN, i32::MAX] {
+                let args = [Val::i64(old), Val::i32(val)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn brif_multi_use_iadd_keeps_direct_branch_on_result() {
+        let src = r#"
+func @countdown(i64, i64) -> i64 export {
+block0(ptr: i64, x: i64):
+  km1 = iconst.i64 -1
+  dec = iadd x, km1
+  store notrap dec, ptr
+  brif dec, block1, block2
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r0 = iconst.i64 0
+  return r0
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("countdown").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
+        assert!(!ir.contains("icmp ne"), "multi-use decrement should keep direct brif for flag reuse:\n{ir}");
     }
 }

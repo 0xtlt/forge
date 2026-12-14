@@ -192,6 +192,92 @@ fn a_second_checkout_reuses_unchanged_crates_and_never_another_s_path() {
     assert_eq!(hits, set(&[]));
 }
 
+/// The macro, not build.rs, embeds the directory listing. Neither the
+/// transcript, OUT_DIR nor rustc's list of source files changes between builds.
+#[test]
+fn warm_store_tracks_added_renamed_and_removed_migrations() {
+    // `store::settled` uses Unix ctime, which backdating mtime cannot
+    // change. Wait past the latest deadline, including coarse filesystems.
+    fn settle(paths: impl IntoIterator<Item = PathBuf>) {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let deadline = paths.into_iter().map(|path| {
+            let md = fs::metadata(path).unwrap();
+            let changed = UNIX_EPOCH + Duration::new(md.ctime() as u64, md.ctime_nsec() as u32);
+            let margin = if md.ctime_nsec() == 0 { Duration::from_secs(2) } else { Duration::from_millis(20) };
+            changed + margin
+        }).max().unwrap();
+        if let Ok(remaining) = deadline.duration_since(SystemTime::now()) {
+            std::thread::sleep(remaining + Duration::from_millis(1));
+        }
+    }
+
+    let sandbox = Sandbox::new("directory-watch");
+    let root = sandbox.checkout("checkout").canonicalize().unwrap();
+    let package = root.join("crates/generated");
+    let migrations = root.join("migrations");
+    fs::create_dir(&migrations).unwrap();
+    fs::create_dir(package.join("schema")).unwrap();
+    fs::write(migrations.join("0042_base.sql"), "select 42;").unwrap();
+    fs::write(package.join("Cargo.toml"), r#"[package]
+name = "generated"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+reader = { path = "../reader" }
+"#).unwrap();
+    fs::write(package.join("build.rs"), r#"
+fn main() {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open("runs.log").unwrap();
+    writeln!(log, "run").unwrap();
+    println!("cargo:rerun-if-changed=schema");
+    println!("cargo::rerun-if-changed=../../migrations");
+}
+"#).unwrap();
+    fs::write(root.join("crates/reader/src/lib.rs"), r#"
+#[proc_macro]
+pub fn migrations(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let package = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(format!("{package}/../../migrations")).unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    format!("{:?}", names.join(",")).parse().unwrap()
+}
+"#).unwrap();
+    fs::write(package.join("src/lib.rs"), "pub const MIGRATIONS: &str = reader::migrations!();\n").unwrap();
+    fs::write(root.join("crates/tool/src/main.rs"), "fn main() { println!(\"{}\", generated::MIGRATIONS); }\n").unwrap();
+
+    let build = |runs: usize, expected: &str, reuse: bool| {
+        if !reuse {
+            let files = fs::read_dir(&migrations).unwrap().map(|entry| entry.unwrap().path());
+            settle([package.join("schema"), migrations.clone()].into_iter().chain(files));
+        }
+        let (hits, misses) = sandbox.build(&root, &["build", "--release", "-p", "tool"], &[]);
+        let log = package.join("runs.log");
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), runs);
+        assert_eq!(run(&root.join("target/release/tool")), expected);
+        assert_eq!(hits.contains("generated"), reuse, "{hits:?} {misses:?}");
+        if !reuse {
+            assert!(misses.iter().any(|(name, fate)| name == "generated" && fate.starts_with("stored")), "{misses:?}");
+            // The next directory mutation must also be newer than Cargo's
+            // preceding build-script run, even on a whole-second clock.
+            settle([log]);
+        }
+    };
+    build(1, "0042_base.sql", false);
+    let added = migrations.join("0043_events.sql");
+    fs::write(&added, "select 43;").unwrap();
+    build(2, "0042_base.sql,0043_events.sql", false);
+    let renamed = migrations.join("0043_renamed.sql");
+    fs::rename(added, &renamed).unwrap();
+    build(3, "0042_base.sql,0043_renamed.sql", false);
+    fs::remove_file(renamed).unwrap();
+    // Back to the original membership: the first library is safe to reuse.
+    build(4, "0042_base.sql", true);
+}
+
 #[test]
 fn the_first_dev_build_of_a_checkout_uses_the_store_and_the_next_ones_are_incremental() {
     let sandbox = Sandbox::new("dev");
@@ -1256,6 +1342,316 @@ fn store_hit_never_clobbers_existing_local_incremental_session() {
         !pending_ptrs_under(&wt2.join("target/debug/incremental")).iter().any(|p| p.starts_with("big")),
         "store hit must not stage a pending pointer when a local finalized session already exists"
     );
+}
+
+/// The `.o` object files of the finalized sessions of the crates named
+/// `<name>-<hash>` under `incr_root`, by device and inode.
+fn session_object_files(incr_root: &Path, name: &str) -> BTreeSet<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let prefix = format!("{name}-");
+    let mut files = BTreeSet::new();
+    for (_, _, session) in finalized_sessions_under(incr_root).into_iter().filter(|(c, _, _)| c.starts_with(&prefix)) {
+        for entry in fs::read_dir(&session).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "o") {
+                let md = entry.metadata().unwrap();
+                if md.is_file() {
+                    files.insert((md.dev(), md.ino()));
+                }
+            }
+        }
+    }
+    files
+}
+
+/// #1346: `FORGE_STORE_INCREMENTAL=1` with `CARGO_TARGET_DIR` outside the
+/// workspace. A cold miss warms the checkout's own incremental directory and
+/// subsequent edits reuse that session: rustc links unchanged CGU `.o` files
+/// from the previous session into the new one. The session names the checkout,
+/// so nothing of it goes to the store, and another checkout still hits the
+/// units. Without the option, the cold build leaves no session, as before.
+#[test]
+fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
+    let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let is_nightly = rustc_vv.contains("nightly") || rustc_vv.contains("dev");
+    let use_llvm_only = std::env::var_os("FORGE_BACKEND").is_none();
+    // Units take part where `-Zremap-cwd-prefix` may be used.
+    if !is_nightly && use_llvm_only {
+        return;
+    }
+    let sandbox = Sandbox::new("outside-target-incr");
+    let (wt1, wt2) = (sandbox.0.join("wt1"), sandbox.0.join("wt2"));
+    write_multi_mod(&wt1);
+    write_multi_mod(&wt2);
+    // Canonical: Apple's linker names the archives of a program by their
+    // real path, and `-oso_prefix` takes the target directory as spelled.
+    let outside = sandbox.0.canonicalize().unwrap();
+    let (target1, target2) = (outside.join("target1"), outside.join("target2"));
+    let (incr1, incr2) = (target1.join("debug/incremental"), target2.join("debug/incremental"));
+    let store_root = sandbox.0.join("home/store");
+    let on = |target: &Path| [("FORGE_STORE_INCREMENTAL", "1".to_string()), ("CARGO_TARGET_DIR", target.to_str().unwrap().to_string())];
+    let build = |cwd: &Path, env: &[(&str, String)]| {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        sandbox.build(cwd, &["build"], &env)
+    };
+    let no_fresh_dirs = |incr: &Path| {
+        fs::read_dir(incr).into_iter().flatten().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".forge-fresh-"))
+    };
+
+    // 1. The cold build stores the units and warms target1's sessions.
+    let (hits, misses) = build(&wt1, &on(&target1));
+    assert!(hits.is_empty(), "{hits:?}");
+    for name in ["big", "app"] {
+        assert!(misses.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses:?}");
+    }
+    let cold = session_object_files(&incr1, "big");
+    assert!(!cold.is_empty(), "expected `.o` files in session for `big` in {}", incr1.display());
+    assert!(collect_store_incr_records(&store_root).is_empty(), "a session naming the checkout was stored");
+    assert!(pending_ptrs_under(&incr1).is_empty());
+    assert!(no_fresh_dirs(&incr1));
+
+    // 2. Another checkout, with its own target directory, hits the units
+    //    and gets no session or pointer.
+    let (hits, misses) = build(&wt2, &on(&target2));
+    assert!(hits.is_superset(&set(&["big", "app"])), "{hits:?} {misses:?}");
+    assert!(misses.is_empty(), "{misses:?}");
+    assert_eq!(run(&target2.join("debug/app")), "crates/big/src/lib.rs 11 37");
+    assert!(finalized_sessions_under(&incr2).is_empty());
+    assert!(pending_ptrs_under(&incr2).is_empty());
+
+    // 3. Edit #1 in wt1 is incremental, from the cold session.
+    fs::write(wt1.join("crates/big/src/a.rs"), "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 99 }\n").unwrap();
+    let (hits, misses) = build(&wt1, &on(&target1));
+    assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(names(&misses), set(&["app", "big"]), "{misses:?}");
+    assert!(misses.iter().all(|(_, why)| why == "incremental"), "{misses:?}");
+    let warm1 = session_object_files(&incr1, "big");
+    assert!(!warm1.is_empty());
+    // The plugin's objects are its own; LLVM's object of `b` is the one the
+    // cold build wrote.
+    if use_llvm_only {
+        assert!(!cold.is_disjoint(&warm1), "rustc did not reuse a cold `.o` object of `big` on Edit #1");
+    }
+    assert_eq!(run(&target1.join("debug/app")), "crates/big/src/lib.rs 109 37");
+    assert!(collect_store_incr_records(&store_root).is_empty());
+    assert!(no_fresh_dirs(&incr1));
+
+    // 4. Edit #2 in wt1 keeps reusing unchanged CGU `.o` objects across edits.
+    fs::write(wt1.join("crates/big/src/a.rs"), "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 123 }\n").unwrap();
+    let (hits, misses) = build(&wt1, &on(&target1));
+    assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(names(&misses), set(&["app", "big"]), "{misses:?}");
+    assert!(misses.iter().all(|(_, why)| why == "incremental"), "{misses:?}");
+    let warm2 = session_object_files(&incr1, "big");
+    assert!(!warm2.is_empty());
+    if use_llvm_only {
+        assert!(!warm1.is_disjoint(&warm2), "rustc did not reuse a warm `.o` object of `big` on Edit #2");
+        assert!(!cold.is_disjoint(&warm2), "cold unchanged `.o` object of `big` was not reused through Edit #2");
+    }
+    assert_eq!(run(&target1.join("debug/app")), "crates/big/src/lib.rs 133 37");
+    assert!(collect_store_incr_records(&store_root).is_empty());
+    assert!(no_fresh_dirs(&incr1));
+
+    // 5. And the next build has nothing to do.
+    let (hits, misses) = build(&wt1, &on(&target1));
+    assert!(hits.is_empty() && misses.is_empty(), "{hits:?} {misses:?}");
+
+    // Without `FORGE_STORE_INCREMENTAL`, the cold build has no session.
+    let wt3 = sandbox.0.join("wt3");
+    write_multi_mod(&wt3);
+    let target3 = outside.join("target3");
+    let home3 = sandbox.0.join("home3");
+    let off = [("FORGE_HOME", home3.to_str().unwrap().to_string()), ("CARGO_TARGET_DIR", target3.to_str().unwrap().to_string())];
+    let (hits, misses) = build(&wt3, &off);
+    assert!(hits.is_empty(), "{hits:?}");
+    assert!(misses.iter().any(|m| m == &("big".into(), "stored".into())), "{misses:?}");
+    assert!(finalized_sessions_under(&target3.join("debug/incremental")).is_empty());
+    assert!(collect_store_incr_records(&home3.join("store")).is_empty());
+}
+
+/// Regression test: warm incremental compile errors in a file included via
+/// `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"))` must
+/// report the real workspace path and never leak `/forge-workspace/` in either
+/// rendered stderr or `--message-format=json` (`--error-format=json`)
+/// `spans[].file_name`, for both external and internal target directories and
+/// for primary packages with `build.rs`.
+#[test]
+fn warm_incremental_error_unmaps_included_workspace_path() {
+    let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let is_nightly = rustc_vv.contains("nightly") || rustc_vv.contains("dev");
+    let use_llvm_only = std::env::var_os("FORGE_BACKEND").is_none();
+    if !is_nightly && use_llvm_only {
+        return;
+    }
+
+    let sandbox = Sandbox::new("warm-incr-diag-unmap");
+    let outside = sandbox.0.canonicalize().unwrap();
+
+    for (label, external_target, with_build_script) in [
+        ("external-plain", true, false),
+        ("internal-plain", false, false),
+        ("external-build-rs", true, true),
+        ("internal-build-rs", false, true),
+    ] {
+        let ws = sandbox.0.join(format!("ws-{label}"));
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"incl_diag\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/included.rs\"));\n",
+        )
+        .unwrap();
+        let included = ws.join("src/included.rs");
+        fs::write(&included, "pub fn answer() -> u32 { 42 }\n").unwrap();
+        if with_build_script {
+            fs::write(
+                ws.join("build.rs"),
+                "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+            )
+            .unwrap();
+        }
+
+        let target = outside.join(format!("target-{label}"));
+        let mut env: Vec<(&str, &str)> = vec![("FORGE_STORE_INCREMENTAL", "1")];
+        if external_target {
+            env.push(("CARGO_TARGET_DIR", target.to_str().unwrap()));
+        }
+
+        // Cold build succeeds.
+        let cold = sandbox.forge(&ws, &["build"], &env);
+        assert!(cold.status.success(), "{label} cold build failed:\n{}", String::from_utf8_lossy(&cold.stderr));
+        let incr_dir = if external_target {
+            target.join("debug/incremental")
+        } else {
+            ws.join("target/debug/incremental")
+        };
+        if with_build_script {
+            let incl_sessions: Vec<_> = finalized_sessions_under(&incr_dir)
+                .into_iter()
+                .filter(|(c, _, _)| c.starts_with("incl_diag-"))
+                .collect();
+            assert!(
+                incl_sessions.is_empty(),
+                "{label}: cold build with build.rs must not create a portable incremental session for incl_diag: {incl_sessions:?}"
+            );
+        }
+
+        // Introduce a compile error in the included file so the next build is a
+        // warm incremental edit.
+        fs::write(&included, "pub fn answer() -> u32 { \"not-a-u32\" }\n").unwrap();
+        let expected_buf = included.canonicalize().unwrap();
+        let expected_path = expected_buf.to_str().unwrap();
+
+        // 1. Rendered stderr must show the real path and never `/forge-workspace`.
+        let human = sandbox.forge(&ws, &["build"], &env);
+        assert!(!human.status.success(), "{label}: expected warm compile error");
+        let human_stderr = String::from_utf8_lossy(&human.stderr);
+        assert!(
+            human_stderr.contains(expected_path),
+            "{label}: expected real path `{expected_path}` in rendered stderr:\n{human_stderr}"
+        );
+        assert!(
+            !human_stderr.contains("/forge-workspace"),
+            "{label}: `/forge-workspace` leaked in rendered stderr:\n{human_stderr}"
+        );
+
+        // 2. JSON diagnostics (`--message-format=json` -> rustc `--error-format=json`)
+        //    must unmap `spans[].file_name` and `rendered` too.
+        let json_out = sandbox.forge(&ws, &["build", "--message-format=json"], &env);
+        assert!(!json_out.status.success(), "{label}: expected warm JSON compile error");
+        let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+        let json_stderr = String::from_utf8_lossy(&json_out.stderr);
+        assert!(
+            !json_stdout.contains("/forge-workspace"),
+            "{label}: `/forge-workspace` leaked in JSON stdout:\n{json_stdout}"
+        );
+        assert!(
+            !json_stderr.contains("/forge-workspace"),
+            "{label}: `/forge-workspace` leaked in JSON stderr:\n{json_stderr}"
+        );
+        let mut saw_included_span = false;
+        for line in json_stdout.lines() {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if val.get("reason").and_then(|v| v.as_str()) != Some("compiler-message") {
+                continue;
+            }
+            if let Some(spans) = val.pointer("/message/spans").and_then(|v| v.as_array()) {
+                for span in spans {
+                    if let Some(file_name) = span.get("file_name").and_then(|v| v.as_str()) {
+                        assert!(
+                            !file_name.contains("/forge-workspace"),
+                            "{label}: `/forge-workspace` leaked in span file_name: {file_name}"
+                        );
+                        if file_name.ends_with("src/included.rs") {
+                            assert_eq!(file_name, expected_path, "{label}: unexpected span file_name");
+                            saw_included_span = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_included_span,
+            "{label}: expected JSON span naming `{expected_path}`, got:\n{json_stdout}"
+        );
+
+        // 3. Fix the included file and verify a successful warm edit does not
+        //    leave `/forge-workspace` in the emitted `.d` dep-info file, and
+        //    for `build.rs` packages passes no workspace remap at all.
+        fs::write(&included, "pub fn answer() -> &'static str { file!() }\n").unwrap();
+        let ok = sandbox.forge(&ws, &["build"], &env);
+        assert!(ok.status.success(), "{label} warm fix failed:\n{}", String::from_utf8_lossy(&ok.stderr));
+        let profile_dir = if external_target {
+            target.join("debug")
+        } else {
+            ws.join("target/debug")
+        };
+        if with_build_script {
+            let rlib = find_hashed_rlib(&profile_dir, "incl_diag").unwrap();
+            let data = fs::read(&rlib).unwrap();
+            assert!(
+                !contains_bytes(&data, b"/forge-workspace"),
+                "{label}: warm edit with build.rs must not pass a `/forge-workspace` remap"
+            );
+        }
+        let mut dep_files = Vec::new();
+        let mut stack = vec![profile_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "d")
+                    && path.file_name().is_some_and(|n| n.to_string_lossy().contains("incl_diag"))
+                {
+                    dep_files.push(path);
+                }
+            }
+        }
+        assert!(!dep_files.is_empty(), "{label}: expected dep-info file for incl_diag under {}", profile_dir.display());
+        let mut saw_included_dep = false;
+        for path in &dep_files {
+            let text = fs::read_to_string(path).unwrap();
+            assert!(
+                !text.contains("/forge-workspace"),
+                "{label}: `/forge-workspace` leaked into dep-info {}:\n{text}",
+                path.display()
+            );
+            if text.contains(expected_path) {
+                saw_included_dep = true;
+            }
+        }
+        assert!(
+            saw_included_dep,
+            "{label}: expected real path `{expected_path}` in dep-info files {dep_files:?}"
+        );
+    }
 }
 
 #[test]

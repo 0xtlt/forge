@@ -1013,6 +1013,20 @@ fn is_missing_or_win_delete_pending(err: &io::Error) -> bool {
     is_missing_or_delete_pending(err, cfg!(windows))
 }
 
+/// Whether a failed [`Store::promote_compressed_blob`] still leaves the hit
+/// servable by streaming straight from `<sha>.zst`, as a busy `gc` does: the
+/// store could not write `v2/tmp/`, `gc.lock` or the raw blob. Corrupt data
+/// is not one of these: it must fail the restore so the unit is rebuilt.
+fn promotion_failure_can_stream(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ReadOnlyFilesystem
+            | io::ErrorKind::StorageFull
+            | io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Combines retryable raw/`.zst` lookup errors from a single attempt,
 /// preserving any non-`NotFound` error (such as Windows `PermissionDenied`)
 /// over `NotFound` so genuine access errors are never overwritten with
@@ -2053,20 +2067,34 @@ impl Drop for FileLock {
 /// safely falls back to copying.
 #[cfg(unix)]
 fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> {
-    let deadline = Instant::now() + timeout;
+    try_lock_bounded(file, timeout).ok().flatten()
+}
+
+/// Try once even for a zero timeout. Only contention is retryable.
+fn try_lock_bounded(file: fs::File, timeout: Duration) -> io::Result<Option<FileLock>> {
+    try_lock_bounded_with(file, timeout, std::thread::sleep)
+}
+
+/// [`try_lock_bounded`], waiting between attempts with `sleep`.
+fn try_lock_bounded_with(file: fs::File, timeout: Duration, mut sleep: impl FnMut(Duration)) -> io::Result<Option<FileLock>> {
+    let started = Instant::now();
     let mut backoff = Duration::from_millis(1);
     loop {
         match file.try_lock() {
-            Ok(()) => return Some(FileLock(file)),
-            Err(fs::TryLockError::WouldBlock) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return None;
-                }
-                std::thread::sleep(backoff.min(deadline - now));
-                backoff = (backoff * 2).min(Duration::from_millis(20));
-            }
-            Err(fs::TryLockError::Error(_)) => return None,
+            Ok(()) => return Ok(Some(FileLock(file))),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(Duration::from_millis(20));
+        // Check the deadline again before retrying: a wait that overran it,
+        // such as a process suspended while it slept, must not lock late.
+        if started.elapsed() >= timeout {
+            return Ok(None);
         }
     }
 }
@@ -4546,14 +4574,16 @@ impl Store {
         let blob_md = match store_file_metadata(&blob, Some(output.size)) {
             Ok(md) => Some(md),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match self.promote_compressed_blob(&output.sha, Some(output.size))? {
-                    PromoteResult::Promoted => match store_file_metadata(&blob, Some(output.size)) {
+                match self.promote_compressed_blob(&output.sha, Some(output.size)) {
+                    Ok(PromoteResult::Promoted) => match store_file_metadata(&blob, Some(output.size)) {
                         Ok(md) => Some(md),
                         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                         Err(e) => return Err(e),
                     },
-                    PromoteResult::GcBusy => None,
-                    PromoteResult::NotFound => return Err(e),
+                    Ok(PromoteResult::GcBusy) => None,
+                    Err(promote_err) if promotion_failure_can_stream(&promote_err) => None,
+                    Ok(PromoteResult::NotFound) => return Err(e),
+                    Err(promote_err) => return Err(promote_err),
                 }
             }
             Err(e) => return Err(e),
@@ -4670,7 +4700,8 @@ impl Store {
         }
 
         // 3. Single-pass stream copy (or direct zstd decompress when `gc` holds
-        //    the exclusive lock) + BLAKE3 verify fallback.
+        //    the exclusive lock or promotion could not write the store) +
+        //    BLAKE3 verify fallback.
         let copy_mode = if output.exec { 0o755 } else { 0o644 };
         let (tmp, mut to) = loop {
             let tmp = temp_sibling(&dest);
@@ -4718,14 +4749,16 @@ impl Store {
         let have_raw = match store_file_metadata(&blob, Some(output.size)) {
             Ok(_) => true,
             Err(e) if is_missing_or_win_delete_pending(&e) => {
-                match self.promote_compressed_blob(&output.sha, Some(output.size))? {
-                    PromoteResult::Promoted => match store_file_metadata(&blob, Some(output.size)) {
+                match self.promote_compressed_blob(&output.sha, Some(output.size)) {
+                    Ok(PromoteResult::Promoted) => match store_file_metadata(&blob, Some(output.size)) {
                         Ok(_) => true,
                         Err(e) if is_missing_or_win_delete_pending(&e) => false,
                         Err(e) => return Err(e),
                     },
-                    PromoteResult::GcBusy => false,
-                    PromoteResult::NotFound => return Err(e),
+                    Ok(PromoteResult::GcBusy) => false,
+                    Err(promote_err) if promotion_failure_can_stream(&promote_err) => false,
+                    Ok(PromoteResult::NotFound) => return Err(e),
+                    Err(promote_err) => return Err(promote_err),
                 }
             }
             Err(e) => return Err(e),
@@ -4756,7 +4789,8 @@ impl Store {
         };
         if let Some(mut to) = new_file {
             // Stream-copy (or direct zstd decompress when `gc` holds the
-            // exclusive lock) and verify BLAKE3 in a single pass directly into
+            // exclusive lock or promotion could not write the store) and
+            // verify BLAKE3 in a single pass directly into
             // the newly created temporary file (including `.exe` and `.dll` on
             // Windows) so non-cloned restores avoid a double read and never
             // publish unverified bytes.
@@ -5362,14 +5396,25 @@ impl Store {
     /// least recently used first, then the other units, whole-program
     /// objects and quarantined files in one least-recently-used order.
     pub fn gc(&self, opts: &GcOpts) -> io::Result<GcReport> {
-        Ok(self.collect(opts, true, false)?.unwrap_or_default())
+        Ok(self.collect(opts, None, false)?.expect("blocking gc waits for the lock"))
+    }
+
+    /// Bound the time waiting for this store's lock, not the collection itself.
+    pub fn gc_with_lock_timeout(&self, opts: &GcOpts, timeout: Duration) -> io::Result<GcReport> {
+        self.collect(opts, Some(timeout), false)?.ok_or_else(|| {
+            if timeout.is_zero() {
+                io::Error::new(io::ErrorKind::WouldBlock, "gc.lock is busy")
+            } else {
+                io::Error::new(io::ErrorKind::TimedOut, format!("timed out after {timeout:?} waiting for gc.lock"))
+            }
+        })
     }
 
     /// [`Store::gc`], or `None` at once while a build is storing a unit or
     /// another `gc` runs.
     #[cfg(test)]
     pub fn try_gc(&self, opts: &GcOpts) -> io::Result<Option<GcReport>> {
-        self.collect(opts, false, false)
+        self.collect(opts, Some(Duration::ZERO), false)
     }
 
     /// Where an older Forge kept this store: the legacy `v1/` beside `v2/`,
@@ -5445,7 +5490,7 @@ impl Store {
             return Ok(AutoGc::WithinBudget);
         }
         let opts = GcOpts { older_than: None, max_bytes: Some(auto_gc_target(max)), all: false };
-        match self.collect(&opts, false, true)? {
+        match self.collect(&opts, Some(Duration::ZERO), true)? {
             Some(_) => Ok(AutoGc::Collected),
             None => {
                 // Due again, with a time every filesystem can record.
@@ -5792,7 +5837,12 @@ impl Store {
         Ok(())
     }
 
-    fn collect(&self, opts: &GcOpts, wait: bool, compress_stop_at_budget: bool) -> io::Result<Option<GcReport>> {
+    fn gc_lock(&self, timeout: Option<Duration>) -> io::Result<Option<FileLock>> {
+        let Some(timeout) = timeout else { return self.lock(true, true) };
+        try_lock_bounded(self.open_control_file("gc.lock")?, timeout)
+    }
+
+    fn collect(&self, opts: &GcOpts, mut lock_timeout: Option<Duration>, compress_stop_at_budget: bool) -> io::Result<Option<GcReport>> {
         let now = SystemTime::now();
         let mut report = GcReport::default();
         // Never sweep through a `v2` that leads somewhere else.
@@ -5804,18 +5854,24 @@ impl Store {
         if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return Ok(Some(report));
         }
-        if !wait && self.lock(true, false)?.is_none() {
-            return Ok(None);
-        }
         // Compress cold, unshared raw blobs BEFORE acquiring exclusive
         // `gc.lock` for sweep/eviction, so shrinking cold blobs can keep units
         // in cache under `max_bytes` without holding `gc.lock` across heavy
         // zstd compression. Skip when deleting everything (`--all` or
         // `--max-size 0`).
         if !opts.all && opts.max_bytes != Some(0) {
+            // Share the wait budget between the probe and the sweep. Do not
+            // hold the lock during compression or count that work as waiting.
+            if let Some(timeout) = lock_timeout {
+                let started = Instant::now();
+                if self.gc_lock(lock_timeout)?.is_none() {
+                    return Ok(None);
+                }
+                lock_timeout = Some(timeout.saturating_sub(started.elapsed()));
+            }
             self.compress_cold_blobs_unlocked(opts, now, compress_stop_at_budget, &mut report)?;
         }
-        let Some(_lock) = self.lock(true, wait)? else { return Ok(None) };
+        let Some(_lock) = self.gc_lock(lock_timeout)? else { return Ok(None) };
         let unit_incr_path = |unit_path: &Path| -> Option<PathBuf> {
             let k2 = unit_path.file_name()?.to_str()?;
             let k1 = unit_path.parent()?.file_name()?.to_str()?;
@@ -9393,6 +9449,59 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A wait that overruns the deadline (a process suspended while it
+    /// sleeps) gives up, even if the lock is free by the time it resumes.
+    #[test]
+    fn bounded_lock_gives_up_after_a_wait_past_the_deadline() {
+        let dir = test_dir("lock-deadline");
+        let path = dir.join("gc.lock");
+        let open = || fs::File::options().read(true).write(true).create(true).truncate(false).open(&path).unwrap();
+        let reader = open();
+        reader.lock_shared().unwrap();
+        let mut reader = Some(reader);
+        let timeout = Duration::from_millis(200);
+        let mut waits = 0;
+        let lock = try_lock_bounded_with(open(), timeout, |_| {
+            waits += 1;
+            drop(reader.take());
+            std::thread::sleep(timeout * 2);
+        });
+        assert!(lock.unwrap().is_none(), "took the lock after the deadline");
+        assert_eq!(waits, 1);
+        assert!(open().try_lock().is_ok(), "the lock was free when the wait ended");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_gc_lock_timeout_only_bounds_waiting_for_a_writer() {
+        let dir = test_dir("gc-lock-timeout");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let writer = store.write_lock().unwrap().unwrap();
+        const OPTS: GcOpts = GcOpts { older_than: None, max_bytes: Some(0), all: false };
+        let (send, recv) = std::sync::mpsc::channel();
+        let gc = std::thread::spawn(move || {
+            let store = Store::new(&root);
+            for timeout in [Duration::ZERO, Duration::from_millis(100), Duration::from_secs(5)] {
+                let started = Instant::now();
+                let result = store.gc_with_lock_timeout(&OPTS, timeout);
+                send.send((result, started.elapsed())).unwrap();
+            }
+        });
+        let (busy, _) = recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(busy.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let (expired, elapsed) = recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed >= Duration::from_millis(100));
+        assert!(matches!(recv.recv_timeout(Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        drop(writer);
+        let (released, _) = recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        released.unwrap();
+        gc.join().unwrap();
+        assert!(store.gc_with_lock_timeout(&OPTS, Duration::ZERO).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// What a build stores and what `store.max_size` collects in the
     /// background never wait for each other: whoever comes second gives up.
     #[test]
@@ -10961,6 +11070,44 @@ mod tests {
             .publish_with_metadata()
             .unwrap();
         assert_eq!(fs::read(&dest2).unwrap(), data);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_zst_hit_streams_when_promotion_cannot_stage_in_tmp() {
+        if running_as_root() {
+            return;
+        }
+        let dir = test_dir("cold-zstd-promote-fallback");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
+        let data: Vec<u8> = (0..65536).map(|i| ((i / 29) & 0xff) as u8).collect();
+        let (manifest, sha) = put_bytes_unit(&store, &"6".repeat(64), &"a".repeat(64), "libfallback.rlib", &data);
+        set_mtime(&manifest, cold);
+        set_mtime(&store.blob_path(&sha), cold);
+        assert_eq!(store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap().blobs_compressed, 1);
+        assert!(store.compressed_blob_path(&sha).is_file());
+
+        // Stands in for a full disk or an unwritable `v2/tmp/`: promotion
+        // cannot stage the decompressed blob, but the hit is still servable
+        // straight from `<sha>.zst`.
+        let tmp_dir = store.root.join("tmp");
+        let tmp_mode = fs::metadata(&tmp_dir).unwrap().permissions().mode();
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let out = Output { rel: "libfallback.rlib".into(), sha: sha.clone(), size: data.len() as u64, exec: false };
+        let dest = dir.join("wt/libfallback.rlib");
+        let res = store
+            .stage_output_with_policy(&out, dest.clone(), &mut Vec::new(), RestorePolicy::AllowSharedHardlink, None)
+            .and_then(StagedOutput::publish_with_metadata);
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(tmp_mode)).unwrap();
+
+        let (_, method, _) = res.expect("a failed promotion must fall back to streaming from .zst");
+        assert_eq!(method, Method::Copy);
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert!(!store.blob_path(&sha).exists());
+        assert!(store.compressed_blob_path(&sha).is_file(), "the .zst must stay when promotion fails");
 
         let _ = fs::remove_dir_all(&dir);
     }

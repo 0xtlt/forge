@@ -1046,23 +1046,33 @@ fn stable_toolchain_works_without_nightly_and_scopes_rustc_bootstrap() {
     assert!(line(&doc, "pass", "plugin").contains("built for this rustc"), "{}", doc.stdout);
     assert!(doc.stdout.ends_with("Forge works (0 warnings).\n"), "{}", doc.stdout);
 
-    let build = f.forge(&["build", "--no-store"], &[]);
-    assert_eq!(build.code, 0, "{}{}", build.stdout, build.stderr);
-    assert!(warnings(&build).is_empty(), "{}", build.stderr);
     let installed = f.home().join("backend").join(PLUGIN);
-    // cargo itself and build.rs never see RUSTC_BOOTSTRAP.
-    assert!(build.stdout.contains(&format!("cargo bootstrap=unset toolchain=1.100.1-{HOST} backend={}", installed.display())), "{}", build.stdout);
-    assert!(build.stdout.contains("build_rs bootstrap=unset rustc=rustc 1.100.1"), "{}", build.stdout);
-    // `--print cfg` probe and proc-macro (LLVM) never see RUSTC_BOOTSTRAP.
-    assert!(build.stdout.contains("rustc bootstrap=unset --print cfg"), "{}", build.stdout);
-    assert!(build.stdout.contains("rustc bootstrap=unset --crate-name pm "), "{}", build.stdout);
-    // Target crate compiled with Forge sees RUSTC_BOOTSTRAP=1 AND -Zcodegen-backend.
-    assert!(
-        build.stdout.contains("rustc bootstrap=1 --crate-name demo ")
-            && build.stdout.contains(&format!("-Zcodegen-backend={}", installed.display())),
-        "{}",
-        build.stdout
-    );
+    let backend = format!("-Zcodegen-backend={}", installed.display());
+    // With `--no-host-macros` the proc-macro is LLVM's; by default it is
+    // Forge's where Forge compiles host code (macOS and glibc Linux).
+    let host_macros = cfg!(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")));
+    for no_host_macros in [true, false] {
+        let args: &[&str] = if no_host_macros { &["build", "--no-store", "--no-host-macros"] } else { &["build", "--no-store"] };
+        let build = f.forge(args, &[]);
+        assert_eq!(build.code, 0, "{}{}", build.stdout, build.stderr);
+        assert!(warnings(&build).is_empty(), "{}", build.stderr);
+        // cargo itself and build.rs never see RUSTC_BOOTSTRAP.
+        assert!(build.stdout.contains(&format!("cargo bootstrap=unset toolchain=1.100.1-{HOST} backend={}", installed.display())), "{}", build.stdout);
+        assert!(build.stdout.contains("build_rs bootstrap=unset rustc=rustc 1.100.1"), "{}", build.stdout);
+        // `--print cfg` probe never sees RUSTC_BOOTSTRAP.
+        assert!(build.stdout.contains("rustc bootstrap=unset --print cfg"), "{}", build.stdout);
+        // A proc-macro LLVM compiles never sees RUSTC_BOOTSTRAP; one Forge
+        // compiles sees it with -Zcodegen-backend, as target code does.
+        let pm = build.stdout.lines().find(|l| l.contains("--crate-name pm ")).unwrap_or_default();
+        if no_host_macros || !host_macros {
+            assert!(pm.starts_with("rustc bootstrap=unset ") && !pm.contains(&backend), "{args:?}: {}", build.stdout);
+        } else {
+            assert!(pm.starts_with("rustc bootstrap=1 ") && pm.contains(&backend), "{args:?}: {}", build.stdout);
+        }
+        // Target crate compiled with Forge sees RUSTC_BOOTSTRAP=1 AND -Zcodegen-backend.
+        let demo = build.stdout.lines().find(|l| l.contains("--crate-name demo ")).unwrap_or_default();
+        assert!(demo.starts_with("rustc bootstrap=1 ") && demo.contains(&backend), "{args:?}: {}", build.stdout);
+    }
 }
 
 /// Dual-plugin installation (`1.100.1` + `nightly-2026-11-13`): Forge selects
@@ -1158,11 +1168,13 @@ fn stable_toolchain_default_store_ingest_and_hit() {
     let version = format!("rustc 1.100.1 (20ddd0171 2026-11-25)\\ncommit-hash: 20ddd0171\\nhost: {HOST}\\nrelease: 1.100.1\\n");
     let runs_log = f.0.join("rustc-runs.log");
     // Fake rustc that emits a real rlib + dep-info file into --out-dir so the
-    // wrapper's store path can ingest and replay the unit.
+    // wrapper's store path can ingest and replay the unit. The front-end's
+    // one-time probe of the parallel frontend is not a compilation.
     script(
         &dir.join("bin/rustc"),
         &format!(
             "if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\n\
+             case \" $* \" in *' --crate-name=forge_threads_probe '*) exit 0 ;; esac\n\
              echo run >> '{}'\n\
              out_dir=''\n\
              prev=''\n\
@@ -2202,4 +2214,67 @@ fn directory_flag_uses_target_projects_toolchain_in_test_fast() {
     let out = f.forge(&["-Z", "unstable-options", "-C", "../other", "test", "--fast", "--no-capture"], &[]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains(&format!("CARGO={}", expected_cargo.display())), "{}{}", out.stdout, out.stderr);
+}
+
+#[test]
+fn plus_toolchain_doctor_selects_explicit_toolchain_over_env() {
+    let f = Fixture::new("plus-tc-doctor");
+    f.setup();
+
+    // `+nightly-2026-11-13` overrides `RUSTUP_TOOLCHAIN=nightly` and passes doctor.
+    let out = f.forge(&[&format!("+{PINNED}"), "doctor"], &[("RUSTUP_TOOLCHAIN", "nightly")]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(line(&out, "pass", "toolchain").contains(&format!("{PINNED} (+toolchain)")), "{}", out.stdout);
+    assert!(line(&out, "pass", "plugin").contains("built for this rustc"), "{}", out.stdout);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+
+    // `+nightly` overrides `RUSTUP_TOOLCHAIN=nightly-2026-11-13` and reports the plugin mismatch.
+    let out = f.forge(&["+nightly", "doctor"], &[("RUSTUP_TOOLCHAIN", PINNED)]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(line(&out, "pass", "toolchain").contains("nightly (+toolchain)"), "{}", out.stdout);
+    assert!(line(&out, "FAIL", "plugin").contains("built for"), "{}", out.stdout);
+    assert!(out.stdout.contains("+toolchain, RUSTUP_TOOLCHAIN, FORGE_CARGO"), "{}", out.stdout);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+
+    // Unknown toolchain fails inside `forge doctor`, never forwarding `doctor` to cargo.
+    let out = f.forge(&["+does-not-exist", "doctor"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(line(&out, "FAIL", "toolchain").contains("toolchain `does-not-exist` not found"), "{}", out.stdout);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+
+    // Flags to `doctor` after `+toolchain` still reach doctor's parser.
+    let out = f.forge(&[&format!("+{PINNED}"), "doctor", "--json"], &[]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stderr.trim(), "usage: forge doctor");
+
+    // Cargo subcommands with `+toolchain` keep working identically.
+    let build = f.forge(&[&format!("+{PINNED}"), "build", "--no-store"], &[("RUSTUP_TOOLCHAIN", "nightly")]);
+    assert_eq!(build.code, 0, "{}{}", build.stdout, build.stderr);
+    assert!(build.stdout.contains(&format!("toolchain={PINNED}-{HOST} ")), "{}", build.stdout);
+    assert!(build.stdout.contains("-Zcodegen-backend="), "{}", build.stdout);
+
+    // When the pinned toolchain's cargo breaks, `+nightly doctor` still checks `nightly`
+    // and `+{PINNED} doctor` reports the chosen toolchain's missing cargo.
+    let cargo = f.toolchain_dir(PINNED).join("bin/cargo");
+    fs::write(&cargo, "#!/bin/sh\nexit 1\n").unwrap();
+    let other = f.forge(&["+nightly", "doctor"], &[]);
+    assert_eq!(other.code, 1, "{}{}", other.stdout, other.stderr);
+    assert!(line(&other, "pass", "toolchain").contains("nightly (+toolchain)"), "{}", other.stdout);
+    let broken_tc = f.forge(&[&format!("+{PINNED}"), "doctor"], &[]);
+    assert_eq!(broken_tc.code, 1, "{}{}", broken_tc.stdout, broken_tc.stderr);
+    assert!(line(&broken_tc, "FAIL", "toolchain").contains(&format!("toolchain `{PINNED}` has no working cargo")), "{}", broken_tc.stdout);
+}
+
+#[test]
+fn missing_plugin_under_forge_home_hints_about_forge_store() {
+    let f = Fixture::new("forge-home-hint");
+    let doc = f.doctor(&[]);
+    assert_eq!(doc.code, 1, "{}{}", doc.stdout, doc.stderr);
+    let plugin_line = line(&doc, "FAIL", "plugin");
+    assert!(
+        plugin_line.contains("FORGE_HOME") && plugin_line.contains("FORGE_STORE"),
+        "{plugin_line}"
+    );
+    let build = f.forge(&["build", "--no-store"], &[]);
+    broken(&build, "the Forge plugin is missing under FORGE_HOME (use FORGE_STORE to move only the build store)");
 }

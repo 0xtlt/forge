@@ -26,10 +26,12 @@ pub mod alias;
 pub mod argfacts;
 pub mod boolmask;
 pub mod cfg_simplify;
+pub mod carry;
 pub mod coiv;
 pub mod compact;
 pub mod cse;
 mod cold_args;
+pub use cold_args::share_dealloc_alignments;
 mod cold_outline;
 mod crc;
 mod fastpath;
@@ -55,11 +57,16 @@ pub mod magic;
 mod merge_funcs;
 pub mod memcpyopt;
 pub mod peel;
+pub mod polyiv;
 pub mod pgo;
 pub mod pgo_split;
+mod prefix_lut;
+mod guarded_args;
+mod merge_steps;
 pub mod rewalk;
 pub mod promote;
 pub mod reassoc;
+pub mod rangever;
 pub mod rotate;
 mod bump;
 pub mod sink;
@@ -160,6 +167,8 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slice_cmp", run: slicecmp::run },
     Pass { name: "small_copy", run: smallcopy::run },
     Pass { name: "peel", run: peel::run },
+    Pass { name: "guarded_args", run: guarded_args::run },
+    Pass { name: "merge_steps", run: merge_steps::run },
     Pass { name: "rewalk", run: rewalk::run },
     Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
@@ -183,6 +192,9 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "promote", run: promote::run },
     Pass { name: "loop_loads", run: loop_loads::run },
+    Pass { name: "carry_store", run: carry::run },
+    Pass { name: "range_version", run: rangever::run },
+    Pass { name: "poly_iv", run: polyiv::run },
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "bump", run: bump::run },
     Pass { name: "append_copy", run: append_copy::run },
@@ -227,6 +239,7 @@ enum Requirement {
     HasRoArgs,
     HasUnwind,
     HasLoopOrStore,
+    HasLoopAndStore,
     HasFpHeavy,
     BlockLayout,
 }
@@ -319,8 +332,9 @@ impl Requirement {
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
-            "deadloop" | "peel" | "licm" | "loop_loads" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "bump" | "field_cursor" | "rewalk" | "modiv" => Self::Loop,
+            "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
+            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
+            "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -339,7 +353,7 @@ impl Requirement {
     fn quick_reject(self, f: &Function, cx: &PassCtx) -> bool {
         match self {
             Self::StackSlotLoop => f.slots.is_empty() || f.layout.len() < 2,
-            Self::Loop => f.layout.len() < 2,
+            Self::Loop | Self::HasLoopAndStore => f.layout.len() < 2,
             Self::HasRoArgs => f.ro_args.is_empty(),
             Self::HasUnwind => !cx.decls.unwind,
             _ => false,
@@ -360,6 +374,7 @@ impl Requirement {
                 | Self::HasRoArgs
                 | Self::HasUnwind
                 | Self::HasLoopOrStore
+                | Self::HasLoopAndStore
                 | Self::HasFpHeavy
         )
     }
@@ -383,6 +398,7 @@ impl Requirement {
             Self::HasRoArgs => !f.ro_args.is_empty() && flags.unwrap().has(FuncFlags::LOAD),
             Self::HasUnwind => cx.decls.unwind && flags.unwrap().has(FuncFlags::INVOKE),
             Self::HasLoopOrStore => flags.unwrap().has(FuncFlags::LOOP | FuncFlags::STORE),
+            Self::HasLoopAndStore => flags.unwrap().has_all(FuncFlags::LOOP | FuncFlags::STORE),
             Self::HasFpHeavy => flags.unwrap().has(FuncFlags::FP_HEAVY),
             // Layout clears a previously set emission order even when the
             // entry is the only remaining block.
@@ -522,6 +538,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "loop_vectorize",
             "slp",
             "instcombine",
+            // A value a trip stores for the next to load goes round in a
+            // register (after the loop passes, which see the loads).
+            "carry_store",
             "dce",
             "jump_thread",
             "branch_dup",
@@ -529,6 +548,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
+            // After the loop passes, which want the counters as they were.
+            "poly_iv",
             "hoist",
             "bump",
             "sink",
@@ -585,8 +606,15 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // promote the stack slots that became scalarizable.
             "sroa",
             "instcombine",
+            "licm",
             // After the loop passes, which look for the test in the header.
             "loop_loads",
+            // A copy of the loop without the bounds checks a guard before it
+            // decides, for both copies of which `carry_store` runs.
+            "range_version",
+            // A value a trip stores for the next to load goes round in a
+            // register (after the loop passes, which see the loads).
+            "carry_store",
             "cse",
             "memcpyopt",
             "dse",
@@ -600,9 +628,13 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
+            // After the loop passes, which want the counters as they were.
+            "poly_iv",
             "hoist",
             "bump",
             "sink",
+            "guarded_args",
+            "merge_steps",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
@@ -731,7 +763,7 @@ pub(crate) fn options() -> &'static Options {
                 is_heapfwd: name == "heapfwd",
                 dirties_slots: !matches!(
                     name,
-                    "ro_args" | "dse" | "fsched" | "reassoc"
+                    "ro_args" | "dse" | "fsched" | "reassoc" | "poly_iv"
                         | "layout" | "compact" | "coiv" | "modiv" | "hoist" | "sink"
                         | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
                 ),
@@ -744,7 +776,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_mem: !matches!(
                     name,
-                    "ro_args" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
+                    "ro_args" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
@@ -752,7 +784,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_heap: !matches!(
                     name,
-                    "ro_args" | "dse" | "coiv" | "modiv" | "hoist" | "sink" | "bump" | "rotate"
+                    "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
@@ -766,14 +798,14 @@ pub(crate) fn options() -> &'static Options {
                 cfg_preserving: matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
-                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv"
+                        | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "poly_iv"
                         | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm"
                 ),
                 cfg_read_first: matches!(
                     name,
                     "cse" | "licm" | "deadloop" | "unroll" | "runroll" | "rotate"
-                        | "loop_loads" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
+                        | "loop_loads" | "carry_store" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
                         | "memcpyopt" | "slp" | "tagsplit" | "peel" | "rewalk" | "layout"
                 ),
                 compact_preserving: matches!(name, "layout" | "ro_args"),
@@ -821,6 +853,8 @@ static PASS_IDLE_RUNS: [AtomicU64; PASSES.len()] = [const { AtomicU64::new(0) };
 pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
 /// Time in `fnattr`: per-function summaries, and the module-wide solve.
 pub(crate) static FNATTR_NANOS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Time in `argfacts`: the pointer facts parameters get from their callers.
+pub(crate) static ARGFACTS_NANOS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PIPELINE_INSTS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs one named pass with the debugging hooks (verify / print / timing).
@@ -870,31 +904,28 @@ pub fn pipeline_sized(names: &'static [&'static str], size_level: u8) -> Vec<&'s
     names.iter().copied().filter(|n| size_level == 0 || !SIZE_SKIPPED.contains(n)).collect()
 }
 
-/// [`pipeline_indices`] for a size level (see [`pipeline_sized`]). On
-/// wasm32 (`ptr_32`) a size level above 0 also leaves out the vectorizers
-/// ([`VECTORIZERS`]): SIMD128 code is wider than the scalar loop it
-/// replaces, and `-Copt-level=s`/`z` modules are sized, not timed.
-pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8, ptr_32: bool) -> (&'static [usize], &'static [usize]) {
+/// [`pipeline_indices`] for a size level (see [`pipeline_sized`]). A size
+/// level above 0 also leaves out the vectorizers ([`VECTORIZERS`]): a
+/// vectorized loop keeps its scalar loop for the remainder and adds the
+/// checks that choose between them, and `-Copt-level=s`/`z` code is sized,
+/// not timed (on wasm32, SIMD128 code is wider than the scalar loop it
+/// replaces as well). LLVM vectorizes at `-Os` only the loops that need
+/// neither, and none at `-Oz`.
+pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8) -> (&'static [usize], &'static [usize]) {
     if size_level == 0 {
         return pipeline_indices(level);
     }
-    type Plans = [[(Vec<usize>, Vec<usize>); 4]; 2];
+    type Plans = [(Vec<usize>, Vec<usize>); 4];
     static PLANS: OnceLock<Plans> = OnceLock::new();
     let plans = PLANS.get_or_init(|| {
-        [false, true].map(|wasm| {
-            [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
-                let indices = |names: &'static [&'static str]| {
-                    pipeline_sized(names, 1)
-                        .into_iter()
-                        .filter(|n| !(wasm && VECTORIZERS.contains(n)))
-                        .map(pass_index)
-                        .collect()
-                };
-                (indices(pipeline_early(level)), indices(pipeline_late(level)))
-            })
+        [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
+            let indices = |names: &'static [&'static str]| {
+                pipeline_sized(names, 1).into_iter().filter(|n| !VECTORIZERS.contains(n)).map(pass_index).collect()
+            };
+            (indices(pipeline_early(level)), indices(pipeline_late(level)))
         })
     });
-    let (early, late) = &plans[ptr_32 as usize][level as usize];
+    let (early, late) = &plans[level as usize];
     (early, late)
 }
 
@@ -965,18 +996,10 @@ pub(crate) fn attrs_pass_mask() -> u64 {
     mask
 }
 
-/// Passes guaranteed clean after the early pipeline. The early cache is
-/// keyed by optimization level. Imported `pre_opt` bodies lack that level.
-pub(crate) fn early_clean_mask(level: OptLevel, has_invoke: bool, from_cache: bool) -> u64 {
-    if level >= OptLevel::O1 {
-        let mut mask = 0;
-        if from_cache {
-            mask |= 1u64 << pass_index("compact");
-        }
-        if !has_invoke {
-            mask |= 1u64 << pass_index("cfg_simplify");
-        }
-        mask
+/// Imported pre-optimized bodies do not carry the full clean mask.
+pub(crate) fn imported_clean_mask(level: OptLevel, has_invoke: bool) -> u64 {
+    if level >= OptLevel::O1 && !has_invoke {
+        1u64 << pass_index("cfg_simplify")
     } else {
         0
     }
@@ -1365,6 +1388,7 @@ pub fn print_timings() {
     rows.push(("inline(clone)".into(), INLINE_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.push(("fnattr(func)".into(), FNATTR_NANOS[0].load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.push(("fnattr(solve)".into(), FNATTR_NANOS[1].load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
+    rows.push(("argfacts".into(), ARGFACTS_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     eprintln!(
         "forge-opt pass timings (cpu ms, summed over threads); pipeline input volume {} insts:",
@@ -1486,6 +1510,14 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         let t0 = timing.then(Instant::now);
         merge_funcs::run_sized(module, policy.size_level());
         record("merge_funcs", t0);
+        if options().switch_lut && level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
+            let t0 = timing.then(Instant::now);
+            prefix_lut::run(module);
+            record("prefix_lut", t0);
+            if options().verify_each {
+                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("prefix_lut: {e}"));
+            }
+        }
         let t0 = timing.then(Instant::now);
         cold_args::run(module);
         record("cold_args", t0);

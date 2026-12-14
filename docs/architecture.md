@@ -98,7 +98,7 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_OPT=0..3` | Override the optimization level |
 | `FORGE_OPT_DISABLE=pass1,pass2` | Skip passes (bisecting miscompiles) |
 | `FORGE_PRINT_AFTER=<pass>\|inline\|all` | Print each function after a pass. `FORGE_PRINT_FUNC=<substr>` limits it |
-| `FORGE_TIME=1` | Per-CGU backend timings |
+| `FORGE_TIME=1` | Per-CGU backend timings. Under `forge` they reach its stderr, never rustc's: cargo does not replay them and the store does not keep them, and turning them on recompiles nothing |
 | `FORGE_OPT_TIME=1` | Per-pass optimizer timings |
 | `FORGE_RA_EDIT_STATS=1` | One `raedits` line per function: the register allocator's copies and moves |
 | `FORGE_IR_ROUNDTRIP_MID=1` | Replace every body by its own text, read back, between the two optimizer phases |
@@ -138,4 +138,4 @@ RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib" \
   cargo +nightly-2026-11-13 build --release --target aarch64-apple-darwin
 ```
 
-Passing `--target` keeps build scripts and proc-macros on LLVM, because they run inside the compiler. `forge` handles that routing, the LLVM fallback and the store for you.
+Passing `--target` keeps build scripts and proc-macros on LLVM, because they run inside the compiler. `forge` handles that routing (on macOS and Linux glibc hosts it compiles proc-macros and their libraries with Forge too), the LLVM fallback and the store for you.

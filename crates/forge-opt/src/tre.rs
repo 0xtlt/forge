@@ -96,6 +96,63 @@ fn site(f: &Function, block: Block, me: FuncId, uses: &[u32]) -> Option<Site> {
     }
 }
 
+/// For a branching recursion, the other operand of the accumulator update
+/// may itself be a recursive call. Inline just its entry test when one arm
+/// immediately returns an argument. This skips the call and its frame at
+/// the leaves, without cloning the recursive body or reordering the calls.
+fn bypass_leaf(f: &mut Function, head: Block, me: FuncId, site: &mut Site, uses: &[u32]) {
+    let Some(other) = site.other else { return };
+    let Some(call) = f.value_inst(other) else { return };
+    let InstData::Call { callee, args } = *f.inst(call) else { return };
+    if callee != me || uses[other.index()] != 1 {
+        return;
+    }
+    let Some(pos) = f.block_insts(site.block).iter().position(|&i| i == call) else { return };
+    let &[limit, test, branch] = f.block_insts(head) else { return };
+    let InstData::Iconst { .. } = *f.inst(limit) else { return };
+    let InstData::Icmp { cc, args: [x, bound] } = *f.inst(test) else { return };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(branch) else { return };
+    if f.resolve(cond) != f.first_result(test) || f.resolve(bound) != f.first_result(limit) {
+        return;
+    }
+    let argument = |v| {
+        let ValueDef::Param(b, i) = f.value_def(f.resolve(v)) else { return None };
+        (b == head).then(|| f.resolve(f.list(args)[i as usize]))
+    };
+    let Some(input) = argument(x) else { return };
+    let leaf = |b| {
+        let &[ret] = f.block_insts(b) else { return None };
+        let InstData::Return { args } = *f.inst(ret) else { return None };
+        argument(f.list(args)[0])
+    };
+    let (cc, value) = match (leaf(then_dest.block), leaf(else_dest.block)) {
+        (Some(v), None) => (cc, v),
+        (None, Some(v)) => (cc.inverse(), v),
+        _ => return,
+    };
+
+    // The call's only use is the combine that TRE will replace. Thread the
+    // selected result through the continuation to that new combine instead.
+    let b = site.block;
+    let slow = f.append_block();
+    let join = f.append_block();
+    let rest = f.blocks[b.index()].insts.split_off(pos + 1);
+    f.blocks[b.index()].insts.pop();
+    f.blocks[join.index()].insts = rest;
+    let (cmp, cond) = crate::util::make1(f, InstData::Icmp { cc, args: [input, bound] }, Type::I8);
+    f.append_inst(b, cmp);
+    let then_dest = f.block_call(join, &[value]);
+    let else_dest = f.block_call(slow, &[]);
+    let br = f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[]);
+    f.append_inst(b, br);
+    f.append_inst(slow, call);
+    let dest = f.block_call(join, &[other]);
+    let j = f.make_inst(InstData::Jump { dest }, &[]);
+    f.append_inst(slow, j);
+    site.block = join;
+    site.other = Some(f.append_block_param(join, f.value_type(other)));
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let Some(head) = f.entry_block() else { return false };
     if !f.slots.is_empty() || f.sig.variadic_from.is_some() || f.sig.returns.len() > 1 {
@@ -131,6 +188,12 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     if sites.is_empty() {
         return false;
+    }
+
+    if cx.level == crate::OptLevel::O3 && d.inline != InlineHint::Never && f.pgo_block_counts.is_empty()
+        && let [site] = sites.as_mut_slice()
+    {
+        bypass_leaf(f, head, me, site, &uses);
     }
 
     // A new entry block, which jumps to the old one with the parameters.

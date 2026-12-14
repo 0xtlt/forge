@@ -459,7 +459,7 @@ fn is_excluded(root: &Path, ws: &toml_edit::Item, manifest: &Path) -> bool {
     under("exclude") && !under("members")
 }
 
-fn workspace_path(base: &Path, path: &Path) -> PathBuf {
+pub(crate) fn workspace_path(base: &Path, path: &Path) -> PathBuf {
     let joined = crate::normalized_path(&base.join(path));
     // Match the root's verbatim drive or share prefix without resolving
     // links inside the volume.

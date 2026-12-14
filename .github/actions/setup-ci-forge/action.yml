@@ -2,7 +2,7 @@ name: Set up the Forge release CI builds with
 description: Unpacks a Forge release and restores the build store that scripts/ci/forge.sh compiles with.
 inputs:
   version:
-    description: Release tag (v0.1.10), one whose archives have their SHA-256 below.
+    description: Release tag (v0.2.0), one whose archives have their SHA-256 below.
     required: true
   target:
     description: Target triple of the runner.
@@ -32,12 +32,16 @@ runs:
         asset="forge-$VERSION-$TARGET.tar.gz"
         # The archives CI runs, by their SHA-256: written here and not read
         # from the release's SHA256SUMS.txt, which whoever can replace an
-        # archive can replace too. A new version needs its three lines (from
+        # archive can replace too. A new version needs its lines (from
         # its SHA256SUMS.txt) before CI_FORGE_VERSION names it.
         case "$asset" in
           forge-v0.1.10-x86_64-unknown-linux-gnu.tar.gz) expected=f60adb6b3b7697d621ac3382e4b6426c4827ce35602b68d8bfb3b8d735cdbf9d ;;
           forge-v0.1.10-aarch64-unknown-linux-gnu.tar.gz) expected=4a73ff791cccd591cb50ab8eb2d0b92fd28044d4b4fd47aba71c6658e140a4b4 ;;
           forge-v0.1.10-aarch64-apple-darwin.tar.gz) expected=774fa31a2d416062dbde959a3955ac2f0f8f0c26a86d2223d6ab2049286ba825 ;;
+          forge-v0.2.0-x86_64-unknown-linux-gnu.tar.gz) expected=d7393143ce863f1f8987c6c6735146918d42846a2f5b22df7fa3643b02dabcd1 ;;
+          forge-v0.2.0-aarch64-unknown-linux-gnu.tar.gz) expected=f70bd7211f37cbd4bb38960b0fa789ee45fe9c6cf03247ea7138eb18e6de3fee ;;
+          forge-v0.2.0-aarch64-apple-darwin.tar.gz) expected=fbf9df2e8b109f3241b2130adabb8c2313338194b38fccd4c4a3cb4fab2fefa0 ;;
+          forge-v0.2.0-x86_64-pc-windows-msvc.tar.gz) expected=862892ffd862edc5d5d81eb24db211d0ed3e0c2a3624c73011212e1c8d59151c ;;
           *)
             echo "::error::no SHA-256 for $asset in .github/actions/setup-ci-forge/action.yml"
             exit 1

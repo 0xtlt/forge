@@ -349,19 +349,26 @@ rm -rf $W/target
 log=$($FORGE build --release -p app 2>&1); check "forge build --release without --target (unwinding)" 0 $?
 check "... the target side's plain rlibs are stubs, the proc-macro's dependency is not (compiled without optimization)" "base mid" "$(stubs $W/target/release)"
 check "... runs" "$WANT" "$($W/target/release/app)"
-# The host side optimized too: the proc-macro (LLVM's) would link a stub.
+# The host side optimized too: with --no-host-macros, the proc-macro (LLVM's)
+# would link a stub, so Forge rebuilds without stubs.
 rm -rf $W/target
 printf '\n[profile.release.build-override]\nopt-level = 3\n' >> $W/Cargo.toml
-log=$($FORGE build --release -p app 2>&1); st=$?
+log=$($FORGE build --release --no-host-macros -p app 2>&1); st=$?
 check "a proc-macro above an optimized library builds" 0 $st
 [ $st = 0 ] || echo "$log" | tail -20
 contains "... forge says why it builds again" 'forge: `mac` is linked by LLVM' "$log"
 check "... no stub is left" "" "$(stubs $W/target/release)"
 check "... runs" "$WANT" "$($W/target/release/app)"
-log=$($FORGE build --release -p app 2>&1); check "the next build too" 0 $?
+log=$($FORGE build --release --no-host-macros -p app 2>&1); check "the next build too" 0 $?
 case "$log" in *"is linked by LLVM"*) echo "FAIL  ... without building twice"; fails=$((fails + 1)) ;; *) echo "ok    ... without building twice" ;; esac
 check "... no stub" "" "$(stubs $W/target/release)"
 rm -r "$W/target" "$FORGE_HOME/store/v2/eager"
+# By default, Forge compiles the proc-macro too, so it links above stubs in one pass.
+log=$($FORGE build --release -p app 2>&1); st=$?
+check "a Forge proc-macro above an optimized library builds in one pass" 0 $st
+[ $st = 0 ] || echo "$log" | tail -20
+check "... runs" "$WANT" "$($W/target/release/app)"
+rm -rf "$W/target" "$FORGE_HOME/store/v2/eager"
 log=$($FORGE build --release -p script 2>&1); st=$?
 check "a build script runs with its optimized build dependency" 0 $st
 [ $st = 0 ] || echo "$log" | tail -15

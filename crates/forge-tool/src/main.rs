@@ -3,7 +3,7 @@
 //! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
 //!
 //! ```text
-//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--host-macros]
+//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--no-host-macros]
 //!             [--no-llvm-fallback] [--power auto|eco|max]
 //! forge <any other cargo command>    # passed to cargo unchanged
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
@@ -123,9 +123,11 @@ fn usage_text() -> &'static str {
          \x20     --explain-misses  record what went into the key of each unit stored or reused, and end\n\
          \x20                  with why units were compiled instead of taken from the store (also\n\
          \x20                  FORGE_EXPLAIN_MISSES=1; off by default, and then free)\n\
-         \x20     --host-macros  compile proc-macros and host libraries with Forge too (macOS\n\
-         \x20                  and Linux glibc hosts; also FORGE_HOST_MACROS=1; one that rustc cannot\n\
-         \x20                  load goes back to LLVM)\n\
+         \x20     --no-host-macros  compile proc-macros and host libraries with LLVM (also\n\
+         \x20                  FORGE_HOST_MACROS=0). By default Forge compiles them too on macOS and\n\
+         \x20                  Linux glibc hosts, and one that rustc cannot load, or that crashes it,\n\
+         \x20                  goes back to LLVM by itself; --host-macros turns it on again (the last\n\
+         \x20                  flag wins, and a flag wins over FORGE_HOST_MACROS)\n\
          \x20     --no-llvm-fallback  fail instead of compiling target code with LLVM (also\n\
          \x20                  FORGE_NO_LLVM_FALLBACK=1; for CI and release gates)\n\
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves up to\n\
@@ -138,7 +140,7 @@ fn usage_text() -> &'static str {
          \x20             [--filter SUBSTR] [--ignored | --include-ignored] [--list] [--no-capture]\n\
          \x20             [--slow SECS] [--build-jobs N]\n\
          \x20                  every test in its own process, in parallel (forge test --fast --help)\n\
-         \x20 forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | s3 check\n\
+         \x20 forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | path | s3 check\n\
          \x20                  AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)\n\
          \x20 forge store explain PACKAGE[@VERSION]   how the stored variants of a package differ (key records\n\
          \x20                  of --explain-misses builds)\n\
@@ -819,18 +821,50 @@ fn child_status_preserves_the_windows_exit_code() {
     }
 }
 
+/// Splits a leading rustup `+TOOLCHAIN` selector from `argv`, returning the
+/// raw `+TOOLCHAIN` token, the toolchain name without `+`, and the remaining
+/// arguments. A bare `+` (empty toolchain name) is not a valid selector.
+fn split_leading_toolchain(argv: &[String]) -> Option<(&str, &str, &[String])> {
+    let (first, rest) = argv.split_first()?;
+    let name = first.strip_prefix('+').filter(|t| !t.is_empty())?;
+    Some((first.as_str(), name, rest))
+}
+
 fn dist_or_cross_args(argv: &[String]) -> Option<(&str, Vec<String>)> {
     match argv {
         [cmd, rest @ ..] if matches!(cmd.as_str(), "dist" | "cross") => {
             Some((cmd.as_str(), rest.to_vec()))
         }
-        [tc, cmd, rest @ ..] if tc.len() > 1 && tc.starts_with('+') && matches!(cmd.as_str(), "dist" | "cross") => {
-            let mut args = Vec::with_capacity(rest.len() + 1);
-            args.push(tc.clone());
-            args.extend(rest.iter().cloned());
+        _ => {
+            let (tc, _, rest) = split_leading_toolchain(argv)?;
+            let (cmd, tail) = rest.split_first()?;
+            if !matches!(cmd.as_str(), "dist" | "cross") {
+                return None;
+            }
+            let mut args = Vec::with_capacity(tail.len() + 1);
+            args.push(tc.to_string());
+            args.extend(tail.iter().cloned());
             Some((cmd.as_str(), args))
         }
-        _ => None,
+    }
+}
+
+#[test]
+fn leading_toolchain_splits_non_empty_plus_selectors_only() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let doctor = args(&["+nightly-2026-11-13", "doctor", "--help"]);
+    assert_eq!(
+        split_leading_toolchain(&doctor),
+        Some(("+nightly-2026-11-13", "nightly-2026-11-13", &doctor[1..]))
+    );
+    let help = args(&["+nightly-2026-11-13", "--help"]);
+    assert_eq!(
+        split_leading_toolchain(&help),
+        Some(("+nightly-2026-11-13", "nightly-2026-11-13", &help[1..]))
+    );
+    for none in [&[][..], &["+"], &["+", "doctor"], &["--", "+nightly", "build"], &["doctor"]] {
+        let v = args(none);
+        assert_eq!(split_leading_toolchain(&v), None, "{none:?}");
     }
 }
 
@@ -932,10 +966,21 @@ fn version(argv: &[String], verbose: bool) -> ExitCode {
 }
 
 fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
-    match argv {
+    let rest = split_leading_toolchain(argv).map_or(argv, |(_, _, rest)| rest);
+    match rest {
         [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => Some(vec![cmd.clone(), "--help".into()]),
         _ => None,
     }
+}
+
+#[test]
+fn help_for_forge_command_handles_leading_toolchain() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    assert_eq!(help_for_forge_command(&args(&["help", "doctor"])), Some(args(&["doctor", "--help"])));
+    assert_eq!(help_for_forge_command(&args(&["+nightly-2026-11-13", "help", "doctor"])), Some(args(&["doctor", "--help"])));
+    assert_eq!(help_for_forge_command(&args(&["+nightly-2026-11-13", "help", "build"])), None);
+    assert_eq!(help_for_forge_command(&args(&["+", "help", "doctor"])), None);
+    assert_eq!(help_for_forge_command(&args(&["--", "help", "doctor"])), None);
 }
 
 fn main() -> ExitCode {
@@ -984,47 +1029,53 @@ fn main() -> ExitCode {
     if let Some(verbose) = version_request(&argv) {
         return version(&argv, verbose);
     }
-    match argv.first().map(String::as_str) {
-        None => return usage(),
-        Some("-h" | "--help") => return help(),
-        Some("help") if argv.len() == 1 => return help(),
-        Some("compile" | "disasm" | "opt" | "gen") => {}
+    if argv.is_empty() {
+        return usage();
+    }
+    let (tc_arg, tc_name, rest) = match split_leading_toolchain(&argv) {
+        Some((raw, name, rest)) => (Some(raw), Some(name), rest),
+        None => (None, None, argv.as_slice()),
+    };
+    match rest.first().map(String::as_str) {
+        None => return child_exit_code(front::cargo(&argv)),
+        Some("-h" | "--help") if tc_name.is_none() || rest.len() == 1 => return help(),
+        Some("help") if rest.len() == 1 => return help(),
+        Some("compile" | "disasm" | "opt" | "gen") if tc_name.is_none() => {}
         // `forge bench x.fir` benchmarks the code generator; `forge bench`
         // is `cargo bench`. The file can come after flags (`bench -O2 x.fir`),
         // but not after `--`, which hands the rest to Cargo.
-        Some("bench") if argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
-        Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
+        Some("bench") if tc_name.is_none() && argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
+        Some("store") => return child_exit_code(front::store_cmd(&rest[1..])),
         #[cfg(unix)]
-        Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
+        Some("worktree") => return child_exit_code(worktree::cmd(&rest[1..])),
         // Not cargo's either: cargo would only say it has no such command.
         #[cfg(not(unix))]
         Some("worktree") => {
             eprintln!("forge: `forge worktree seed` is only available on Unix");
             return ExitCode::FAILURE;
         }
-        Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
-        Some("target") => return child_exit_code(front::target_cmd(&argv[1..])),
-        Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
-        Some("audit") => return child_exit_code(audit::run(&argv[1..])),
-        Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),
-        Some("outdated") => return child_exit_code(deps::outdated_cmd(&argv[1..])),
-        Some("docker") => return child_exit_code(docker::cmd(&argv[1..])),
-        Some("self-update") => return child_exit_code(self_update::cmd(&argv[1..])),
-        Some("--forge-version") => {
+        Some("du") => return child_exit_code(front::du_cmd(&rest[1..])),
+        Some("target") => return child_exit_code(front::target_cmd(&rest[1..])),
+        Some("doctor") => return child_exit_code(doctor::run_with_toolchain(tc_name, &rest[1..])),
+        Some("audit") => return child_exit_code(audit::run(&rest[1..])),
+        Some("unused") => return child_exit_code(deps::unused_cmd(&rest[1..])),
+        Some("outdated") => return child_exit_code(deps::outdated_cmd(&rest[1..])),
+        Some("docker") => return child_exit_code(docker::cmd_with_toolchain(tc_name, &rest[1..])),
+        Some("self-update") => return child_exit_code(self_update::cmd(&rest[1..])),
+        Some("--forge-version") if tc_name.is_none() || rest.len() == 1 => {
             println!("{}", self_update::BuildInfo::current().describe());
             return ExitCode::SUCCESS;
         }
-        Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
-        Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),
-        Some(tc) if tc.len() > 1 && tc.starts_with('+') && matches!(argv.get(1).map(String::as_str), Some("size" | "bloat")) => {
-            return child_exit_code(size::cmd_with_toolchain(Some(tc), &argv[2..]));
+        Some("setup") => return child_exit_code(front::setup_cmd_with_toolchain(tc_name, &rest[1..])),
+        Some("size" | "bloat") => return child_exit_code(size::cmd_with_toolchain(tc_arg, &rest[1..])),
+        Some("timings") => {
+            if let Some(tc) = tc_arg {
+                let args: Vec<String> = std::iter::once(tc.to_string()).chain(rest[1..].iter().cloned()).collect();
+                return child_exit_code(timings::cmd(&args));
+            }
+            return child_exit_code(timings::cmd(&rest[1..]));
         }
-        Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
-        Some(tc) if tc.len() > 1 && tc.starts_with('+') && argv.get(1).map(String::as_str) == Some("timings") => {
-            let args: Vec<String> = std::iter::once(tc.to_string()).chain(argv[2..].iter().cloned()).collect();
-            return child_exit_code(timings::cmd(&args));
-        }
-        Some("watch") => return child_exit_code(watch::cmd(&argv[1..])),
+        Some("watch") => return child_exit_code(watch::cmd_with_toolchain(tc_name, &rest[1..])),
         Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }

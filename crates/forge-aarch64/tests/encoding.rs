@@ -201,7 +201,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("fmov d1, #0.125", enc_fmov_imm(FSize::D, 1, fp_imm8(0.125f64.to_bits(), FSize::D).unwrap()));
     c("fmov s1, #31.0", enc_fmov_imm(FSize::S, 1, fp_imm8(31.0f32.to_bits() as u64, FSize::S).unwrap()));
     assert!(fp_imm8(0.1f64.to_bits(), FSize::D).is_none() && fp_imm8(0, FSize::D).is_none());
-    c("movi d1, #0", enc_movi_zero(1));
+    c("movi v1.2d, #0", enc_movi_zero(1));
     c("fmov s1, w2", enc_mov_to_fpu(FSize::S, 1, 2));
     c("fmov d1, x2", enc_mov_to_fpu(FSize::D, 1, 2));
     c("fmov w1, s2", enc_mov_from_fpu(FSize::S, 1, 2));
@@ -2957,4 +2957,160 @@ fn pmull_encodings_match_the_assembler() {
     for (k, (g, w)) in got.iter().zip(&want).enumerate() {
         assert_eq!(g, w, "{:?} #{}: assembler {g:08x}, encoder {w:08x}", regs[k / 3], k % 3);
     }
+}
+
+/// SHA-3 (`xar`, `eor3`, `bcax`, `rax1`) encodings across every register and
+/// every 6-bit rotate immediate `0..64`, plus `CryptoOp::from_name` parsing
+/// and lowering of `__forge_a64_xar_*`.
+#[test]
+fn sha3_encodings_match_the_assembler() {
+    for imm in 0..64u8 {
+        assert_eq!(CryptoOp::from_name(&format!("xar_{imm}")), Some(CryptoOp::Xar(imm)));
+        assert!(!CryptoOp::Xar(imm).destructive());
+    }
+    for bad in ["xar", "xar_", "xar_00", "xar_01", "xar_64", "xar_128", "xar_255", "xar_-1", "xar_+1", "xar_abc"] {
+        assert_eq!(CryptoOp::from_name(bad), None, "unexpectedly parsed `{bad}`");
+    }
+
+    let mut asm = String::from(".arch_extension sha3\n");
+    let mut want = Vec::new();
+    let mut labels = Vec::new();
+
+    // Every immediate 0..64 with varied registers covering all 0..32.
+    for imm in 0..64u8 {
+        let d = (u32::from(imm) * 5 + 1) % 32;
+        let n = (u32::from(imm) * 7 + 3) % 32;
+        let m = (u32::from(imm) * 11 + 13) % 32;
+        asm += &format!("xar v{d}.2d, v{n}.2d, v{m}.2d, #{imm}\n");
+        want.push(enc_crypto(CryptoOp::Xar(imm), d, n, m, 0));
+        labels.push(format!("xar v{d}.2d, v{n}.2d, v{m}.2d, #{imm}"));
+    }
+    // Every register in each operand position for edge immediates plus eor3/bcax/rax1.
+    for r in 0..32u32 {
+        let d = r;
+        let n = (r * 7 + 3) % 32;
+        let m = (r * 13 + 5) % 32;
+        let a = (r * 17 + 11) % 32;
+        for imm in [0u8, 1, 7, 32, 63] {
+            asm += &format!("xar v{d}.2d, v{n}.2d, v{m}.2d, #{imm}\n");
+            want.push(enc_crypto(CryptoOp::Xar(imm), d, n, m, 0));
+            labels.push(format!("xar v{d}.2d, v{n}.2d, v{m}.2d, #{imm}"));
+        }
+        asm += &format!(
+            "eor3 v{d}.16b, v{n}.16b, v{m}.16b, v{a}.16b\n\
+             bcax v{d}.16b, v{n}.16b, v{m}.16b, v{a}.16b\n\
+             rax1 v{d}.2d, v{n}.2d, v{m}.2d\n"
+        );
+        want.extend([
+            enc_crypto(CryptoOp::Eor3, d, n, m, a),
+            enc_crypto(CryptoOp::Bcax, d, n, m, a),
+            enc_crypto(CryptoOp::Rax1, d, n, m, 0),
+        ]);
+        labels.extend([
+            format!("eor3 v{d}, v{n}, v{m}, v{a}"),
+            format!("bcax v{d}, v{n}, v{m}, v{a}"),
+            format!("rax1 v{d}, v{n}, v{m}"),
+        ]);
+    }
+    let Some(got) = assemble(&asm) else { return };
+    assert_eq!(got.len(), want.len());
+    for (k, (&g, &w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g, w, "{}: assembler {g:08x}, encoder {w:08x}", labels[k]);
+    }
+
+    // Compiling `__forge_a64_xar_63(a, b)` emits `xar v0.2d, v0.2d, v1.2d, #63; ret`
+    // directly, reusing v0 with no extra vector move.
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::verify_module;
+    let ir = "\
+decl @__forge_a64_xar_63(v128, v128) -> v128 import
+func @f(v128, v128) -> v128 export {
+block0(a: v128, b: v128):
+  r = call @__forge_a64_xar_63(a, b)
+  return r
+}
+";
+    let m = parse_module(ir).unwrap();
+    verify_module(&m).unwrap();
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    assert_eq!(
+        words,
+        vec![enc_crypto(CryptoOp::Xar(63), 0, 0, 1, 0), 0xD65F_03C0],
+        "expected single xar + ret, got {words:#x?}"
+    );
+}
+
+#[test]
+fn loop_selects_share_a_mask_test_and_hoist_local_addresses() {
+    let src = "data @a local rodata align 8 zero 16 reloc 8 @left
+data @b local rodata align 8 zero 16 reloc 8 @right
+func @left(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @right(i64) -> i64 local {
+block0(x: i64):
+  r = iadd x, x
+  return r
+}
+func @dispatch(i64, i64, i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(n: i64, x: i64, y: i64):
+  jump block1(n)
+block1(i: i64):
+  a = symbol_addr @a
+  b = symbol_addr @b
+  mask = iconst.i64 3
+  t = band i, mask
+  arg = select t, x, y
+  table = select t, a, b
+  fp = load.i64 table+8
+  val = call_indirect sig0, fp(arg)
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(next), block2
+block2:
+  return val
+}";
+    let cf = compile_one("aarch64-apple-darwin", src, "dispatch");
+    let w = code_words(&cf.code);
+    // A backwards B.cond or CB(N)Z has the sign bit of imm19 set.
+    let (at, &br) = w.iter().enumerate()
+        .find(|&(_, &w)| w & 0xff80_0010 == 0x5480_0000 || w & 0x7e80_0000 == 0x3480_0000)
+        .unwrap();
+    let start = (at as i32 + ((br << 8) as i32 >> 13)) as usize;
+    assert_eq!(cf.relocs.len(), 4);
+    assert!(cf.relocs.iter().all(|r| (r.offset as usize) < start * 4 && matches!(r.target, forge_codegen::RelocTarget::Func(_))), "{w:08x?}");
+    assert!(!w[start..at].iter().any(|&w| w & 0xffc0_0000 == 0xf940_0000), "{w:08x?}");
+    for other in [
+        src.replacen("local rodata", "local data", 1),
+        src.replacen("local rodata", "weak rodata", 1),
+        src.replace("table+8", "table+4"),
+        src.replace("load.i64 table", "load.i64 volatile table"),
+        src.replace("reloc 8 @left", "reloc 8 @left+1"),
+    ] {
+        let cf = compile_one("aarch64-apple-darwin", &other, "dispatch");
+        assert!(cf.relocs.iter().any(|r| matches!(r.target, forge_codegen::RelocTarget::Data(_))), "{other}");
+    }
+    assert_eq!(w[start..at].iter().filter(|&&w| is_tst_imm(w)).count(), 1, "{w:08x?}");
+    assert!(!w[start..at].iter().any(|&w| w & 0x7fff_001f == 0x7100_001f), "{w:08x?}");
+}
+
+#[test]
+fn shared_mask_preserves_a_non_condition_use() {
+    let src = "func @f(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64):
+  mask = iconst.i64 0xff0
+  t = band a, mask
+  x = select t, b, c
+  r = iadd t, x
+  return r
+}";
+    let w = code_words(&compile_one("aarch64-apple-darwin", src, "f").code);
+    // Either an AND, or an ANDS whose result register is live.
+    assert!(w.iter().any(|&w| is_and_imm(w) || (w & 0x7f80_0000 == 0x7200_0000 && w & 31 != 31)), "{w:08x?}");
 }

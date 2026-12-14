@@ -487,11 +487,12 @@ block0(src: i64, dst: i64):
         // Must emit vzeroupper before `call @w()` and before `ret`.
         assert_eq!(count_vzeroupper(&cf.code), 2, "{tag}: expected vzeroupper before call and ret");
 
-        // Verify vzeroupper immediately precedes `call rel32` (0xE8).
+        // Verify vzeroupper immediately precedes the call: `call rel32`
+        // (0xE8), or `call [rip + w@GOTPCREL]` (0xFF 0x15) on ELF.
         let call_vzero = cf
             .code
-            .windows(4)
-            .position(|w| w[..3] == VZEROUPPER && w[3] == 0xE8)
+            .windows(5)
+            .position(|w| w[..3] == VZEROUPPER && (w[3] == 0xE8 || w[3..] == [0xFF, 0x15]))
             .unwrap_or_else(|| panic!("{tag}: expected `vzeroupper; call` sequence in {:02x?}", cf.code));
         assert!(call_vzero > 0, "{tag}: expected spills before vzeroupper; call");
 
@@ -917,4 +918,102 @@ block0(a: v256, b: v256, c128: v128, ptr: i64, s: f32):
             assert!(!asm.contains(forbidden), "forbidden AVX2 op `{forbidden}` in AVX1 function:\n{asm}");
         }
     }
+}
+
+#[test]
+fn avx2_vicmp_folds_memory_operands_and_128bit_splat_uses_vpbroadcastb() {
+    let ir = r#"
+func @scan_eq(i64, i8) -> i32 export target_features "avx,avx2" {
+block0(ptr: i64, needle: i8):
+  splat128 = splat.i8x16 needle
+  v128 = load.v128 notrap ptr
+  eq128 = vicmp.i8x16 eq v128, splat128
+  m128 = vbitmask.i8x16 eq128
+  splat256 = splat.i8x32 needle
+  v256 = load.v256 notrap ptr+16
+  eq256 = vicmp.i8x32 eq v256, splat256
+  m256 = vbitmask.i8x32 eq256
+  res = bor m128, m256
+  return res
+}
+"#;
+    let f = compile("x86_64-unknown-linux-gnu", ir).expect("compile");
+    if let Some(asm) = disasm_x86_64("vicmp_mem_fold", &f.code) {
+        let norm = asm.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(norm.contains("vpbroadcastb xmm"), "expected 128-bit vpbroadcastb:\n{asm}");
+        assert!(norm.contains("vpcmpeqb xmm") && norm.contains("xmmword ptr"), "expected folded 128-bit vpcmpeqb [mem]:\n{asm}");
+        assert!(norm.contains("vpcmpeqb ymm") && norm.contains("ymmword ptr"), "expected folded 256-bit vpcmpeqb [mem]:\n{asm}");
+        assert!(
+            !norm.contains("vmovdqu") && !norm.contains("vmovups") && !norm.contains("vmovupd"),
+            "expected no separate vector loads:\n{asm}",
+        );
+        assert!(!norm.contains("vpshufb"), "expected no pshufb splat under AVX2:\n{asm}");
+    }
+}
+
+#[test]
+fn avx2_vpermps_256_is_one_vpermps_with_the_index_in_vvvv() {
+    // LLVM's `llvm.x86.avx2.permps(src, idx)` is `vpermps ymm1, ymm2(idx),
+    // ymm3/m256(src)`: the index goes in VEX.vvvv, the source in ModRM.rm.
+    let ir = |feature: &str| {
+        format!(
+            r#"
+decl @__forge_x86_vpermps_256(v256, v256) -> v256 import
+func @permps(v256, v256) -> v256 export target_features "{feature}" {{
+block0(src: v256, idx: v256):
+  r = call @__forge_x86_vpermps_256(src, idx)
+  return r
+}}
+func @permps_mem(i64, i64, i64) export target_features "{feature}" {{
+block0(src_p: i64, idx_p: i64, out: i64):
+  src = load.v256 notrap src_p
+  idx = load.v256 notrap idx_p
+  r = call @__forge_x86_vpermps_256(src, idx)
+  store notrap r, out
+  return
+}}
+"#
+        )
+    };
+    let avx2 = ir("avx2");
+
+    // SysV: `src` arrives in ymm0, `idx` in ymm1. `vpermps ymm0, ymm1, ymm0`
+    // (VEX.256.66.0F38.W0 16 /r, vvvv = ~1) and `ret`: no stack, no lanes.
+    let cf = compile_named("x86_64-unknown-linux-gnu", &avx2, "permps").unwrap();
+    assert_eq!(cf.code, [0xC4, 0xE2, 0x75, 0x16, 0xC0, 0xC3], "expected `vpermps ymm0, ymm1, ymm0; ret`");
+
+    // Loaded operands: the register loaded from `[rsi]` (idx) is the
+    // middle operand, the one from `[rdi]` (src) the last.
+    let cf = compile_named("x86_64-unknown-linux-gnu", &avx2, "permps_mem").unwrap();
+    if let Some(asm) = disasm_x86_64("vpermps-mem", &cf.code) {
+        assert!(!asm.contains("<bad>"), "invalid encoding:\n{asm}");
+        // `(mnemonic, operands)` of each instruction, in LLVM's or GNU's format.
+        let insns: Vec<(&str, Vec<&str>)> = asm
+            .lines()
+            .filter_map(|l| {
+                let m = l.split_whitespace().find(|w| w.starts_with('v') && w.chars().all(|c| c.is_ascii_alphanumeric()))?;
+                let ops = l[l.find(m)? + m.len()..].split(',').map(str::trim).filter(|o| !o.is_empty()).collect();
+                Some((m, ops))
+            })
+            .collect();
+        for (m, ops) in &insns {
+            assert!(!matches!(*m, "vmovss" | "vextractps" | "vinsertps"), "unexpected lane `{m}`:\n{asm}");
+            assert!(!ops.iter().any(|o| o.contains("rsp")), "unexpected stack access:\n{asm}");
+        }
+        let loaded = |base: &str| {
+            insns
+                .iter()
+                .find(|(m, ops)| *m == "vmovups" && ops.get(1).is_some_and(|o| o.contains(&format!("[{base}]"))))
+                .map(|(_, ops)| ops[0])
+                .unwrap_or_else(|| panic!("no load from [{base}]:\n{asm}"))
+        };
+        let (src, idx) = (loaded("rdi"), loaded("rsi"));
+        let perms: Vec<&Vec<&str>> = insns.iter().filter(|(m, _)| *m == "vpermps").map(|(_, ops)| ops).collect();
+        assert_eq!(perms.len(), 1, "expected one vpermps:\n{asm}");
+        assert_eq!(perms[0][1..], [idx, src], "index must be in vvvv, source in r/m:\n{asm}");
+    }
+
+    // `vpermps` is AVX2: an `avx`-only function must not get it.
+    let err = compile_named("x86_64-unknown-linux-gnu", &ir("avx"), "permps").unwrap_err();
+    assert!(matches!(err, CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
 }
