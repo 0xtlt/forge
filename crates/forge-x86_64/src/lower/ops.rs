@@ -1250,6 +1250,12 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let ty = self.ty(a);
         let rd = self.vreg(f.first_result(inst));
+        if op == BinaryOp::Band && let Some(rn) = self.c.rotated_payloads.remove(&inst) {
+            self.consume(a);
+            self.consume(b);
+            self.emit(MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rd, rn, amt: 16 });
+            return Ok(());
+        }
         if forge_codegen::legalize::is_v128_concat(f, inst) {
             // (lo, hi) i64 halves -> v128 (legalized `bitcast.v128`).
             let lo = self.reg(a);
@@ -5466,6 +5472,60 @@ block0(s: f64, v: v128):
         }
         assert_eq!([4, 8, 12].map(|k| palignr_self_dword_rotation(sse::PALIGNR, k)), [Some(0x39), Some(0x4E), Some(0x93)]);
         assert_eq!(palignr_self_dword_rotation(sse::PSHUFB, 4), None);
+    }
+
+    #[test]
+    fn high_tag_and_guarded_payload_share_a_rotate() {
+        let ir = "func @tagged(i64) -> i64 export {
+block0(x: i64):
+  n = iconst.i64 48
+  tag = ushr x, n
+  k = iconst.i64 65532
+  ok = icmp eq tag, k
+  brif ok, block1, block2
+block1:
+  m = iconst.i64 281474976710655
+  p = band x, m
+  v = load.i64 p+16
+  return v
+block2:
+  return x
+}";
+        let inverted = ir.replace("eq tag, k", "ne k, tag")
+            .replace("block1, block2", "block2, block1")
+            .replace("band x, m", "band m, x");
+        for (src, expected) in [(ir, Cc::E), (inverted.as_str(), Cc::Ne)] {
+            let c = lower_ir(src);
+            let block = |i: usize| {
+                let b = &c.mblocks[i];
+                &c.insts[b.start as usize..b.end as usize]
+            };
+            let [.., MInst::ShiftImm { op: ShOp::Rol, sz: Sz::Q, rd, amt: 16, .. },
+                MInst::CmpImm { sz: Sz::W, rn, imm: 65532 }, MInst::CondBr { cc, .. }] = block(0)
+            else {
+                panic!("expected a rotate and a word compare: {:?}", c.insts);
+            };
+            assert_eq!(*cc, expected);
+            assert_eq!(rd, rn);
+            assert!(matches!(block(1), [
+                MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rn, amt: 16, .. },
+                MInst::Load { .. }, ..
+            ] if rn == rd), "{:?}", c.insts);
+        }
+
+        for src in [
+            ir.replace("65532", "65536"),
+            ir.replace("281474976710655", "281474976710654"),
+            ir.replace("band x, m", "band k, m"),
+            ir.replace("return v", "r = iadd v, m\n  return r"),
+            ir.replace("return v", "r = iadd v, p\n  return r"),
+            ir.replace("return x", "return tag"),
+            ir.replace("block1, block2", "block2, block1"),
+            ir.replace("return x", "jump block1"),
+        ] {
+            let c = lower_ir(&src);
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Rol, .. })), "{src}");
+        }
     }
 
     #[test]

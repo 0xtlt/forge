@@ -142,6 +142,8 @@ pub struct LowerCtx {
     fused: Vec<bool>,
     inst_block: Vec<u32>,
     inst_color: Vec<u32>,
+    /// Payload masks that can read a rotate emitted by their sole predecessor.
+    rotated_payloads: rustc_hash::FxHashMap<Inst, Reg>,
     // per block
     in_edges: Vec<u32>,
     last_pred: Vec<Block>,
@@ -635,6 +637,7 @@ impl<'a> Lower<'a> {
         c.inst_block.resize(ni, NONE);
         c.inst_color.clear();
         c.inst_color.resize(ni, 0);
+        c.rotated_payloads.clear();
         c.in_edges.clear();
         c.in_edges.resize(nb, 0);
         c.last_pred.clear();
@@ -2800,6 +2803,62 @@ impl<'a> Lower<'a> {
         c
     }
 
+    /// For a tagged pointer, rol(x, 16) puts the tag in the low word and
+    /// leaves the payload one logical shift away. Keep that shift on the
+    /// matching edge, where it replaces a movabs and an and.
+    fn rotate_tag(&mut self, cmp: Inst, cc: IntCC, [mut tag, mut k]: [Value; 2], branch: Inst) -> Option<Cc> {
+        let f = self.f;
+        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(branch) else { return None };
+        let hit = match cc {
+            IntCC::Eq => then_dest.block,
+            IntCC::Ne => else_dest.block,
+            _ => return None,
+        };
+        if self.ty(tag) != Type::I64 {
+            return None;
+        }
+        if self.iconst(tag).is_some() {
+            std::mem::swap(&mut tag, &mut k);
+        }
+        let shift = self.fusable(tag, cmp)?;
+        let InstData::Binary { op: BinaryOp::Ushr, args: [x, n] } = *f.inst(shift) else { return None };
+        let imm = u16::try_from(self.iconst(k)?).ok()?;
+        if self.iconst(n) != Some(48)
+            || self.c.in_edges[hit.index()] != 1
+            || self.mblock(hit) <= self.mblock(Block(self.cur_block))
+        {
+            return None;
+        }
+
+        // Only carry the rotate into a later block that immediately masks
+        // the same value for a memory address. Leave shared or hoisted
+        // constants alone.
+        let &band = f.block_insts(hit).iter().find(|&&i| !matches!(f.inst(i), InstData::Iconst { .. }))?;
+        let InstData::Binary { op: BinaryOp::Band, args: [a, b] } = *f.inst(band) else { return None };
+        let mask = if f.resolve(a) == f.resolve(x) {
+            b
+        } else if f.resolve(b) == f.resolve(x) {
+            a
+        } else {
+            return None;
+        };
+        let payload = f.first_result(band).index();
+        if self.c.uses[payload] != 1 || self.c.other_uses[payload] != 0 || self.iconst(mask) != Some(u64::MAX >> 16) {
+            return None;
+        }
+        self.fusable(mask, band)?;
+
+        self.fuse(shift);
+        self.consume(n);
+        self.consume(k);
+        let rn = self.reg(x);
+        let rotated = self.new_int();
+        self.emit(MInst::ShiftImm { op: ShOp::Rol, sz: Sz::Q, rd: rotated, rn, amt: 16 });
+        self.emit(MInst::CmpImm { sz: Sz::W, rn: rotated, imm: i32::from(imm) });
+        self.c.rotated_payloads.insert(band, rotated);
+        Some(int_cc(cc))
+    }
+
     /// Sets flags for a select/branch condition value; returns the condition
     /// that is true when `cond` is nonzero.
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cc {
@@ -2834,6 +2893,9 @@ impl<'a> Lower<'a> {
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
                     self.fuse(d);
+                    if let Some(flags) = self.rotate_tag(d, cc, args, user) {
+                        return flags;
+                    }
                     return self.emit_icmp(cc, args[0], args[1], Some(d), user);
                 }
                 InstData::Fcmp { cc, args } => {
