@@ -494,10 +494,13 @@ fn leaf_cfi_follows_rsp(ir: &str) {
         // the code after it has the frame again.
         exits += 1;
         assert!(saved.is_empty(), "{rows:?}");
-        let len = match code[pc] {
-            0xc3 => 1,
-            0xe9 => 5,
-            b => panic!("{b:#x} at {pc:#x} ends no epilogue: {code:02x?}\n{rows:?}"),
+        let len = match code[pc..] {
+            [0xc3, ..] => 1,
+            [0xe9, ..] => 5,
+            // `jmp [rip + g@GOTPCREL]`: `g` is an import.
+            [0xff, 0x25, ..] => 6,
+            [b, ..] => panic!("{b:#x} at {pc:#x} ends no epilogue: {code:02x?}\n{rows:?}"),
+            [] => unreachable!(),
         };
         if pc + len < code.len() {
             let body = at((pc + len) as u32);
@@ -616,12 +619,14 @@ fn elf_frame_record_epilogues_are_described_by_the_cfi() {
             if !(before.3 == 6 && row.3 == 7) {
                 continue;
             }
-            // `pop rbp`, then the `ret` or the tail call: `jmp rel32` or `jmp r`.
+            // `pop rbp`, then the `ret` or the tail call: `jmp rel32`,
+            // `jmp [rip + f@GOTPCREL]` (an import) or `jmp r`.
             assert_eq!(code[pc - 1], 0x5d, "{name}: CFA from rsp at {pc:#x} after no pop rbp: {code:02x?}");
             assert_eq!((row.1, &row.2), (8, &Vec::new()), "{name} at {pc:#x}: {rows:?}");
             let len = match code[pc..] {
                 [0xc3, ..] => 1,
                 [0xe9, ..] => 5,
+                [0xff, 0x25, ..] => 6,
                 [0xff, m, ..] if m & 0xf8 == 0xe0 => 2,
                 [0x41, 0xff, m, ..] if m & 0xf8 == 0xe0 => 3,
                 _ => panic!("{name}: {:#x} at {pc:#x} ends no epilogue: {code:02x?}", code[pc]),

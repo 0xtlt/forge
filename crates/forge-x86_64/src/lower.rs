@@ -1202,12 +1202,17 @@ impl<'a> Lower<'a> {
 
     /// Integer constant value of `v` (bit pattern masked to its type).
     fn iconst(&self, v: Value) -> Option<u64> {
-        let v = self.f.resolve(v);
-        let ty = self.ty(v);
-        match self.f.value_inst_data(v)? {
-            InstData::Iconst { imm, .. } => Some(*imm as u64 & ty.mask()),
-            InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => self.iconst(*arg).map(|c| c & ty.mask()),
-            _ => None,
+        // A loop and not a call per `trunc` or `nonnull`, so a long chain of
+        // them cannot overflow the stack. Each link masks to its own type.
+        let mut v = self.f.resolve(v);
+        let mut mask = u64::MAX;
+        loop {
+            mask &= self.ty(v).mask();
+            match *self.f.value_inst_data(v)? {
+                InstData::Iconst { imm, .. } => return Some(imm as u64 & mask),
+                InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => v = self.f.resolve(arg),
+                _ => return None,
+            }
         }
     }
 
@@ -2440,63 +2445,79 @@ impl<'a> Lower<'a> {
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
         let same_color = |me: &Self, d: Inst| me.c.inst_color[d.index()] == me.c.inst_color[at.index()];
+        let (mut a, mut b, mut cc, mut user) = (a, b, cc, user);
+        // Each pass peels one `x ^ y` or `x - y` tested against zero down to
+        // its operands. A loop and not a call, so the stack stays flat
+        // however long the chain is.
+        loop {
+            if self.iconst(a).is_some() && self.iconst(b).is_none() {
+                std::mem::swap(&mut a, &mut b);
+                cc = cc.swap();
+            }
+            if let Some(cmp) = user {
+                if let Some(flags) = self.atomic_cmp_flags(cc, a, b, cmp) {
+                    return flags;
+                }
+                if matches!(cc, IntCC::Eq | IntCC::Ne)
+                    && let Some(flags) = self.atomic_cmp_flags(cc, b, a, cmp)
+                {
+                    return flags;
+                }
+            }
+            // (x & y) ==/!= 0: test
+            if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
+                if let Some(u) = user
+                    && let Some(zero) = self.ptest_zero(a, u)
+                {
+                    self.consume(b);
+                    return if cc == IntCC::Eq { zero } else { zero.invert() };
+                }
+                if let Some(u) = user
+                    && let Some(d) = self.fusable(a, u)
+                    && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
+                {
+                    self.fuse(d);
+                    self.consume(b);
+                    let set = self.masked_nonzero(args, Some(d), at);
+                    return if cc == IntCC::Eq { set.invert() } else { set };
+                }
+                // (x ^ y) ==/!= 0 and (x - y) ==/!= 0: cmp x, y
+                if let Some(u) = user
+                    && let Some(d) = self.fusable(a, u)
+                    && let InstData::Binary { op: BinaryOp::Bxor | BinaryOp::Isub, args } = *self.f.inst(d)
+                {
+                    self.fuse(d);
+                    self.consume(b);
+                    (a, b, user) = (args[0], args[1], Some(d));
+                    continue;
+                }
+                // Re-emitting a multi-use compare in the same block: when the mask
+                // has no user besides the compare itself (uses == 2 after
+                // `cond_flags` bumped it), test its operands directly so the final
+                // user can still fuse the mask and `machine_dce` drops the duplicate.
+                let av = self.f.resolve(a);
+                if user.is_none()
+                    && let Some(d) = self.f.value_inst(av)
+                    && self.c.inst_block[d.index()] == self.c.inst_block[at.index()]
+                    && self.c.uses[av.index()] == 2
+                    && !self.c.fused[d.index()]
+                    && self.c.hoist_to[d.index()] == NONE
+                    && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
+                {
+                    self.consume(a);
+                    self.consume(b);
+                    for arg in args {
+                        let arg = self.f.resolve(arg);
+                        self.c.uses[arg.index()] += 1;
+                    }
+                    let set = self.masked_nonzero(args, None, at);
+                    return if cc == IntCC::Eq { set.invert() } else { set };
+                }
+            }
+            break;
+        }
         let ty = self.ty(a);
         let sz = nat_sz(ty);
-        let (mut a, mut b, mut cc) = (a, b, cc);
-        if self.iconst(a).is_some() && self.iconst(b).is_none() {
-            std::mem::swap(&mut a, &mut b);
-            cc = cc.swap();
-        }
-        if let Some(cmp) = user {
-            if let Some(flags) = self.atomic_cmp_flags(cc, a, b, cmp) {
-                return flags;
-            }
-            if matches!(cc, IntCC::Eq | IntCC::Ne)
-                && let Some(flags) = self.atomic_cmp_flags(cc, b, a, cmp)
-            {
-                return flags;
-            }
-        }
-        // (x & y) ==/!= 0: test
-        if matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) {
-            if let Some(u) = user
-                && let Some(zero) = self.ptest_zero(a, u)
-            {
-                self.consume(b);
-                return if cc == IntCC::Eq { zero } else { zero.invert() };
-            }
-            if let Some(u) = user
-                && let Some(d) = self.fusable(a, u)
-                && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
-            {
-                self.fuse(d);
-                self.consume(b);
-                let set = self.masked_nonzero(args, Some(d), at);
-                return if cc == IntCC::Eq { set.invert() } else { set };
-            }
-            // Re-emitting a multi-use compare in the same block: when the mask
-            // has no user besides the compare itself (uses == 2 after
-            // `cond_flags` bumped it), test its operands directly so the final
-            // user can still fuse the mask and `machine_dce` drops the duplicate.
-            let av = self.f.resolve(a);
-            if user.is_none()
-                && let Some(d) = self.f.value_inst(av)
-                && self.c.inst_block[d.index()] == self.c.inst_block[at.index()]
-                && self.c.uses[av.index()] == 2
-                && !self.c.fused[d.index()]
-                && self.c.hoist_to[d.index()] == NONE
-                && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
-            {
-                self.consume(a);
-                self.consume(b);
-                for arg in args {
-                    let arg = self.f.resolve(arg);
-                    self.c.uses[arg.index()] += 1;
-                }
-                let set = self.masked_nonzero(args, None, at);
-                return if cc == IntCC::Eq { set.invert() } else { set };
-            }
-        }
         if let Some(imm) = self.imm(b) {
             self.consume(b);
             // cmp [mem], imm
@@ -2669,6 +2690,12 @@ impl<'a> Lower<'a> {
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     self.fuse(d);
                     return self.masked_nonzero(args, Some(d), user);
+                }
+                // `x ^ y` and `x - y` are nonzero just where `x != y`: a
+                // `cmp` that keeps both inputs and can read one from memory.
+                InstData::Binary { op: BinaryOp::Bxor | BinaryOp::Isub, args } if self.ty(args[0]).bits() <= 64 => {
+                    self.fuse(d);
+                    return self.emit_icmp(IntCC::Ne, args[0], args[1], Some(d), user);
                 }
                 InstData::Load { ty, addr, offset, .. }
                     if ty.is_int()

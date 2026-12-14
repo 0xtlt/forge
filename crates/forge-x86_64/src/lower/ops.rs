@@ -382,6 +382,23 @@ impl<'a> Lower<'a> {
         matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && matches!(l, Linkage::Export | Linkage::WeakImport))
     }
 
+    /// Is a direct call of `t` made through its GOT entry (see
+    /// [`CallInfo::got`])? On ELF, for a function the module only declares,
+    /// and for the runtime library's.
+    fn call_via_got(&self, t: RelocTarget) -> bool {
+        if self.c.win64 || self.darwin {
+            return false;
+        }
+        match t {
+            RelocTarget::Func(id) => {
+                let d = self.decls.func(id);
+                d.linkage == Linkage::Import && !d.name.starts_with(crate::X86_INTRINSIC_PREFIX)
+            }
+            RelocTarget::LibCall(_) => true,
+            _ => false,
+        }
+    }
+
     /// The stack-protector guard value (`forge_codegen::stack_protect`):
     /// `%fs:0x28` on Linux (the TCB's `stack_guard`, glibc and musl),
     /// `___stack_chk_guard` through the GOT on Darwin, `__security_cookie`
@@ -2554,8 +2571,9 @@ impl<'a> Lower<'a> {
         if sig.returns.iter().any(|r| r.ty == Type::V512) {
             self.c.has_v512_call_ret = true;
         }
+        let got = target.is_ok_and(|t| self.call_via_got(t));
         if tail {
-            let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });
+            let info = self.add_info(CallInfo { uses, keeps_ymm, got, ..Default::default() });
             match (target, callee, callee_mem) {
                 (Ok(t), ..) => self.emit(MInst::TailCall { target: t, info }),
                 (Err(_), _, Some(mem)) => self.emit(MInst::TailCallIndMem { mem, info }),
@@ -2577,6 +2595,7 @@ impl<'a> Lower<'a> {
             vararg_xmm,
             nounwind,
             keeps_ymm,
+            got,
         });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
@@ -3877,7 +3896,8 @@ impl<'a> Lower<'a> {
         for mi in regs { self.emit(mi); }
         self.c.has_calls = true;
         self.c.outgoing_size = self.c.outgoing_size.max(32);
-        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(xmm(0)), clobbers: call_clobbers(self.c.win64), ..Default::default() });
+        let got = self.call_via_got(RelocTarget::LibCall(lc));
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(xmm(0)), clobbers: call_clobbers(self.c.win64), got, ..Default::default() });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
         if sig.returns[0].ty == Type::I128 {
             let slot = self.scratch_slot(16, 16);
@@ -3894,6 +3914,7 @@ impl<'a> Lower<'a> {
     }
 
     fn mem_libcall(&mut self, lc: LibCall, d: Reg, s: Reg, l: Reg) {
+        let got = self.call_via_got(RelocTarget::LibCall(lc));
         let [dst, src, len] = if self.c.win64 {
             self.c.outgoing_size = self.c.outgoing_size.max(32);
             [RCX, RDX, R8]
@@ -3905,7 +3926,7 @@ impl<'a> Lower<'a> {
         self.emit(MInst::Mov { rd: rr(len), rm: l });
         self.c.has_calls = true;
         let uses = PRegSet::EMPTY.with(dst).with(src).with(len);
-        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: call_clobbers(self.c.win64), ..Default::default() });
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: call_clobbers(self.c.win64), got, ..Default::default() });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
     }
 }

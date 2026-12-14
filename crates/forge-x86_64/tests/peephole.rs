@@ -13,13 +13,18 @@ use std::process::Command;
 use forge_codegen::{CompiledFunction, Triple};
 
 fn compile(ir: &str) -> CompiledFunction {
+    let f = compile_for("x86_64-unknown-linux-gnu", ir);
+    assert!(f.relocs.is_empty());
+    f
+}
+
+/// The first function of `ir` compiled for `triple`, relocations and all.
+fn compile_for(triple: &str, ir: &str) -> CompiledFunction {
     let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     let (_, body) = module.defined_funcs().next().unwrap();
-    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
-    let f = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
-    assert!(f.relocs.is_empty());
-    f
+    let isa = forge_x86_64::isa(Triple::parse(triple).unwrap());
+    isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"))
 }
 
 fn count(code: &[u8], bytes: &[u8]) -> usize {
@@ -2606,4 +2611,109 @@ block0(a: i64, b: i64):
         }
     }
     run("umulhi32", &funcs.iter().zip(runs).collect::<Vec<_>>());
+}
+
+#[test]
+fn imported_functions_are_called_through_the_got_on_elf() {
+    let ir = "decl @ext(i64) -> i64 import
+func @f(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  a = call @ext(p)
+  b = iadd a, n
+  c = call @ext(b)
+  return c
+}";
+    for (triple, got) in [("x86_64-unknown-linux-gnu", true), ("x86_64-apple-darwin", false), ("x86_64-pc-windows-msvc", false)] {
+        let f = compile_for(triple, ir);
+        // A call, then (but on Windows) a tail call.
+        assert!(!f.relocs.is_empty() && f.relocs.len() <= 2, "{triple}: {:?}", f.relocs);
+        for r in &f.relocs {
+            let at = r.offset as usize;
+            if got {
+                assert_eq!(r.kind, forge_codegen::RelocKind::X86GotPcRel32, "{triple}");
+                assert!(matches!(f.code[at - 2..at], [0xff, 0x15 | 0x25]), "{triple}: {:02x?}", f.code);
+            } else {
+                assert_eq!(r.kind, forge_codegen::RelocKind::X86CallPc32, "{triple}");
+                assert!(matches!(f.code[at - 1], 0xe8 | 0xe9), "{triple}: {:02x?}", f.code);
+            }
+        }
+    }
+}
+
+#[test]
+fn compares_of_differences_with_zero_compare_the_operands() {
+    let f = |op: &str, cc: &str, tail: &str| {
+        compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n  x = {op} a, b\n  z = iconst.i64 0\n  c = icmp {cc} x, z\n  brif c, block1, block2\nblock1:\n  one = iconst.i64 1\n  return one\nblock2:\n{tail}}}\n"
+        ))
+    };
+    let two = "  two = iconst.i64 2\n  return two\n";
+    let xor_ne = f("bxor", "ne", two);
+    let sub_eq = f("isub", "eq", two);
+    // The difference is also the result: it is computed after all.
+    let xor_kept = f("bxor", "ne", "  return x\n");
+    for g in [&xor_ne, &sub_eq] {
+        // `cmp` (`39`/`3b`), no `xor` (`31`/`33`) or `sub` (`29`/`2b`).
+        let ops = |o: &[u8]| o.iter().map(|&o| count(&g.code, &[0x48, o])).sum::<usize>();
+        assert_eq!((ops(&[0x39, 0x3b]), ops(&[0x31, 0x33, 0x29, 0x2b])), (1, 0), "{:02x?}", g.code);
+    }
+    let m = u64::MAX;
+    run("difference-compares", &[
+        (&xor_ne, Run::Values(vec![(5, 5, 2), (5, 6, 1), (0, m, 1), (m, m, 2)])),
+        (&sub_eq, Run::Values(vec![(5, 5, 1), (5, 6, 2), (0, m, 2), (m, m, 1)])),
+        (&xor_kept, Run::Values(vec![(5, 5, 0), (5, 6, 1), (0, m, 1)])),
+    ]);
+}
+
+#[test]
+fn long_chains_of_differences_with_zero_compare_the_operands() {
+    // `(((a ^ b) - 0) ^ 0) ...` tested against zero is `cmp a, b`. Each link
+    // is peeled in a loop: with a call per link, 50,000 of them overflowed
+    // the stack.
+    const LINKS: usize = 50_000;
+    let mut ir = String::from("func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n  x0 = bxor a, b\n");
+    for i in 1..=LINKS {
+        let op = if i % 2 == 0 { "bxor" } else { "isub" };
+        writeln!(ir, "  x{i} = {op} x{}, z", i - 1).unwrap();
+    }
+    write!(ir, "  c = icmp eq x{LINKS}, z\n  brif c, block1, block2\nblock1:\n  one = iconst.i64 1\n  return one\nblock2:\n  two = iconst.i64 2\n  return two\n}}\n").unwrap();
+    // A fixed stack, so a larger `RUST_MIN_STACK` cannot hide a regression.
+    let g = std::thread::Builder::new().stack_size(2 << 20).spawn(move || compile(&ir)).unwrap().join().unwrap();
+    let ops = |o: &[u8]| o.iter().map(|&o| count(&g.code, &[0x48, o])).sum::<usize>();
+    assert_eq!((ops(&[0x39, 0x3b]), ops(&[0x31, 0x33, 0x29, 0x2b])), (1, 0), "{:02x?}", g.code);
+    let m = u64::MAX;
+    run("difference-chain", &[(&g, Run::Values(vec![(5, 5, 1), (5, 6, 2), (0, m, 2), (m, m, 1)]))]);
+}
+
+#[test]
+fn long_chains_of_nonnull_markers_before_a_difference_with_zero_compile() {
+    // `a - b` tested against zero is `cmp a, b`, and the constant lookup on
+    // `a` then walks every `nonnull` marker before it. It does so in a loop:
+    // with a call per marker, 100,000 of them overflowed the stack.
+    const MARKERS: usize = 100_000;
+    let f = |test: &str| {
+        let mut ir = String::from("func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  n0 = nonnull.i64 a\n");
+        for i in 1..MARKERS {
+            writeln!(ir, "  n{i} = nonnull.i64 n{}", i - 1).unwrap();
+        }
+        write!(
+            ir,
+            "  x = isub n{}, b\n{test}block1:\n  one = iconst.i64 1\n  return one\nblock2:\n  two = iconst.i64 2\n  return two\n}}\n",
+            MARKERS - 1
+        )
+        .unwrap();
+        // A fixed stack, so a larger `RUST_MIN_STACK` cannot hide a regression.
+        std::thread::Builder::new().stack_size(2 << 20).spawn(move || compile(&ir)).unwrap().join().unwrap()
+    };
+    let eq = f("  z = iconst.i64 0\n  c = icmp eq x, z\n  brif c, block1, block2\n");
+    let direct = f("  brif x, block2, block1\n");
+    for g in [&eq, &direct] {
+        // `cmp` (`39`/`3b`), no `sub` (`29`/`2b`).
+        let ops = |o: &[u8]| o.iter().map(|&o| count(&g.code, &[0x48, o])).sum::<usize>();
+        assert_eq!((ops(&[0x39, 0x3b]), ops(&[0x29, 0x2b])), (1, 0), "{:02x?}", g.code);
+    }
+    // `a` is never zero: the markers say so.
+    let m = u64::MAX;
+    let values = vec![(5, 5, 1), (5, 6, 2), (m, 1, 2), (m, m, 1)];
+    run("nonnull-difference", &[(&eq, Run::Values(values.clone())), (&direct, Run::Values(values))]);
 }

@@ -379,8 +379,14 @@ pub(crate) fn write(
                 RelocTarget::Data(d) if section_symbol_data[d.index()] => addend.wrapping_add(data_base[d.index()] as i64),
                 _ => addend,
             };
-            // Direct call/tailcall relocations do not take the callee's address.
-            if !matches!(r.kind, RelocKind::X86CallPc32 | RelocKind::Arm64Call26) {
+            // Calls and tail calls do not take the callee's address, direct or
+            // through its GOT slot. A load of the GOT slot does.
+            let call = match r.kind {
+                RelocKind::X86CallPc32 | RelocKind::Arm64Call26 => true,
+                RelocKind::X86GotPcRel32 => x86 && x86_64_got_call(&cf.code, at),
+                _ => false,
+            };
+            if !call {
                 addrsig_syms.insert(symbol);
             }
             obj.add_relocation(
@@ -709,9 +715,12 @@ fn x86_64_reloc(kind: RelocKind, code: &[u8], at: usize) -> Option<u32> {
         RelocKind::X86PcRel32 => elf::R_X86_64_PC32,
         // `mov r64, [rip + sym@GOTPCREL]` with a REX prefix: the linker may
         // relax it to a `lea` when the symbol binds locally.
+        // `call`/`jmp [rip + sym@GOTPCREL]`: relaxable to a direct one.
         RelocKind::X86GotPcRel32 => {
             if at >= 3 && code[at - 2] == 0x8B && code[at - 3] & 0xF8 == 0x48 && code[at - 1] & 0xC7 == 0x05 {
                 elf::R_X86_64_REX_GOTPCRELX
+            } else if x86_64_got_call(code, at) {
+                elf::R_X86_64_GOTPCRELX
             } else {
                 elf::R_X86_64_GOTPCREL
             }
@@ -723,6 +732,12 @@ fn x86_64_reloc(kind: RelocKind, code: &[u8], at: usize) -> Option<u32> {
         // Mach-O thread-local variable descriptors, AArch64 kinds.
         _ => return None,
     })
+}
+
+/// Whether the RIP-relative field at `at` in `code` ends a
+/// `call [rip + disp32]` (`FF /2`) or `jmp [rip + disp32]` (`FF /4`).
+fn x86_64_got_call(code: &[u8], at: usize) -> bool {
+    at >= 2 && code[at - 2] == 0xFF && matches!(code[at - 1], 0x15 | 0x25)
 }
 
 // ------------------------------------------------------------- .eh_frame
@@ -1795,6 +1810,8 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
                 0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, // mov rax, fs:[0]
                 0x48, 0x8D, 0x80, 0, 0, 0, 0, // lea rax, [rax + tz@TPOFF + 8]
                 0x48, 0x03, 0x05, 0, 0, 0, 0, // add rax, [rip + tl@GOTTPOFF]
+                0xFF, 0x15, 0, 0, 0, 0, // call [rip + ext@GOTPCREL]
+                0xFF, 0x25, 0, 0, 0, 0, // jmp [rip + ext@GOTPCREL]
                 0xC3,
             ],
             relocs: vec![
@@ -1805,11 +1822,13 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
                 r(31, K::X86CallPc32, RelocTarget::LibCall(forge_codegen::LibCall::TlsGetAddr), 0),
                 r(47, K::X86TpOff32, data("tz"), 8),
                 r(54, K::X86GotTpOff32, data("tl"), 0),
+                r(60, K::X86GotPcRel32, RelocTarget::Func(func("ext")), 0),
+                r(66, K::X86GotPcRel32, RelocTarget::Func(func("ext")), 0),
             ],
             align: 16,
             // rbp frame, rbx then r12 pushed.
             unwind: UnwindInfo::CompactUnwind(0x0102_000A),
-            num_insts: 9,
+            num_insts: 11,
             lsda: Vec::new(),
             cold: false,
         };
@@ -1836,6 +1855,9 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             // Absolute offset from the thread pointer: no PC bias.
             (47, elf::R_X86_64_TPOFF32, "tz", 8),
             (54, elf::R_X86_64_GOTTPOFF, "tl", -4),
+            // Calls and tail calls through the GOT: relaxable to direct ones.
+            (60, elf::R_X86_64_GOTPCRELX, "ext", -4),
+            (66, elf::R_X86_64_GOTPCRELX, "ext", -4),
         ];
         let have = relocs(".text.f");
         assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), want);
@@ -1849,7 +1871,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         assert_eq!(&eh[12..22], [1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1]);
         let cie_len = u32::from_le_bytes(eh[0..4].try_into().unwrap()) as usize;
         let fde = &eh[4 + cie_len..];
-        assert_eq!(u32::from_le_bytes(fde[12..16].try_into().unwrap()), 59, "pc range");
+        assert_eq!(u32::from_le_bytes(fde[12..16].try_into().unwrap()), 71, "pc range");
         // push rbp; mov rbp, rsp; push rbx; push r12.
         assert_eq!(&fde[17..31], [0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x41, 0x83, 3, 0x42, 0x8c, 4]);
         let (off, r) = sec.relocations().next().unwrap();
@@ -2319,6 +2341,80 @@ block0:
         assert_eq!(indices.len(), 1);
         assert!(indices[0] >= 128);
         assert_eq!(obj.symbol_by_index(object::SymbolIndex(indices[0] as usize)).unwrap().name(), Ok("f159"));
+    }
+
+    #[test]
+    fn llvm_addrsig_skips_calls_through_the_got() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+decl @got_call() import
+decl @got_tail() import
+decl @got_load() import
+decl @got_push() import
+decl @called_and_loaded() import
+func @caller() export {
+block0:
+  return
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let got = |offset, n: &str| Reloc { offset, kind: K::X86GotPcRel32, target: RelocTarget::Func(d.func_by_name(n).unwrap()), addend: 0 };
+        let caller = CompiledFunction {
+            code: vec![
+                0xFF, 0x15, 0, 0, 0, 0, // call [rip + got_call@GOTPCREL]
+                0xFF, 0x15, 0, 0, 0, 0, // call [rip + called_and_loaded@GOTPCREL]
+                0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + got_load@GOTPCREL]
+                0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + called_and_loaded@GOTPCREL]
+                0xFF, 0x35, 0, 0, 0, 0, // push [rip + got_push@GOTPCREL]
+                0xFF, 0x25, 0, 0, 0, 0, // jmp [rip + got_tail@GOTPCREL]
+            ],
+            relocs: vec![
+                got(2, "got_call"),
+                got(8, "called_and_loaded"),
+                got(15, "got_load"),
+                got(22, "called_and_loaded"),
+                got(28, "got_push"),
+                got(34, "got_tail"),
+            ],
+            align: 16,
+            ..Default::default()
+        };
+        let funcs = vec![(d.func_by_name("caller").unwrap(), caller)];
+        let opts = ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false, ..Default::default() };
+        let bytes = write(&Triple::parse("x86_64-unknown-linux-gnu").unwrap(), d, &funcs, &opts).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+
+        // The calls are relaxable GOT calls, the loads GOT loads.
+        let text = obj.section_by_name(".text.caller").unwrap();
+        let have: Vec<(u64, u32, String)> = text
+            .relocations()
+            .map(|(off, r)| {
+                let RF::Elf { r_type } = r.flags() else { panic!() };
+                let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                (off, r_type, obj.symbol_by_index(i).unwrap().name().unwrap().to_string())
+            })
+            .collect();
+        let want = [
+            (2, elf::R_X86_64_GOTPCRELX, "got_call"),
+            (8, elf::R_X86_64_GOTPCRELX, "called_and_loaded"),
+            (15, elf::R_X86_64_REX_GOTPCRELX, "got_load"),
+            (22, elf::R_X86_64_REX_GOTPCRELX, "called_and_loaded"),
+            (28, elf::R_X86_64_GOTPCREL, "got_push"),
+            (34, elf::R_X86_64_GOTPCRELX, "got_tail"),
+        ];
+        assert_eq!(have.iter().map(|(o, t, n)| (*o, *t, n.as_str())).collect::<Vec<_>>(), want);
+
+        // Only what reads a GOT slot as data takes the address: `lld
+        // --icf=safe` may still fold a function that is only called.
+        let addrsig = obj.section_by_name(".llvm_addrsig").unwrap();
+        let mut names: Vec<_> = decode_uleb_list(addrsig.data().unwrap())
+            .into_iter()
+            .map(|i| obj.symbol_by_index(object::SymbolIndex(i as usize)).unwrap().name().unwrap().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["called_and_loaded", "got_load", "got_push"]);
     }
 
     #[test]
