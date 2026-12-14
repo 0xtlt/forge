@@ -201,6 +201,94 @@ clears `v2/stats.log`). Check with `forge store status` before and after. Do
 not trim when the budget is not a constraint: every dropped unit is a future
 miss.
 
+## Migrating with split Cargo and Forge jobs
+
+Do not mix plain `cargo` and `forge` in the same `target/` directory
+([issue #1202](https://github.com/0xtlt/forge/issues/1202)). Cargo keeps
+`RUSTC_WRAPPER` out of a unit's `-C metadata` hash on purpose so wrappers share
+output paths in `target/<profile>/deps/`. Because `forge` runs as
+`RUSTC_WRAPPER`, plain `cargo` and `forge` write to the same filenames and share
+the same Cargo fingerprints:
+
+- `forge` records a per-scope configuration ID environment dependency
+  (`__FORGE_CONFIG_ID` for Forge-compiled target and host code and builds that
+  do not use the Forge backend, `__FORGE_HOST_CONFIG_ID` for LLVM-compiled host
+  code, `__FORGE_CHECK_CONFIG_ID` for metadata-only checks) in each unit's `.d`
+  dep-info file.
+- Before a codegen command (`build`, `test`, `run`), Forge's front-end
+  invalidates plain-Cargo LLVM target codegen fingerprints in that profile
+  directory (those lacking a Forge configuration ID) so Forge does not reuse
+  LLVM target artifacts.
+- Going the other way, when plain `cargo` runs after `forge` in the same
+  `target/` (for example a `cargo xtask` alias, `cargo build`, or
+  `cargo clippy`), those configuration ID variables are unset, so Cargo treats
+  the units `forge` compiled (including shared build and proc-macro
+  dependencies such as `syn`, `proc-macro2`, and `quote`, plus target codegen
+  units) as stale and overwrites them. The next `forge` build then invalidates
+  and re-populates its target units again.
+
+While `forge` preserves plain-Cargo check `.rmeta` files and plain-Cargo host
+units so a local `cargo check` loop settles after one round, alternating plain
+`cargo` and `forge` inside a CI job with a shared `target/` thrashes shared
+dependencies and duplicates cached artifacts. Either keep them in separate jobs,
+give plain `cargo` its own `CARGO_TARGET_DIR` (for example
+`CARGO_TARGET_DIR=target-cargo`), or invoke Cargo aliases such as `xtask`
+through `forge` (`forge xtask`, which expands Cargo aliases) instead of plain
+`cargo`.
+
+If your CI already serves a warm Cargo cache (such as `Swatinem/rust-cache`),
+you can trial `forge build` and `forge test` in their own job while keeping
+cached `cargo clippy` untouched in its existing job:
+
+```yaml
+env:
+  FORGE_VERSION: v0.2.1
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Install your pinned Rust toolchain (from rust-toolchain.toml)
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Install your pinned Rust toolchain and Forge ${{ env.FORGE_VERSION }}
+      - name: Restore the Forge store
+        id: forge-store
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.forge/store
+          key: forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
+      - run: forge build --workspace --locked
+      - run: forge test --workspace --locked
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge-store.outputs.cache-primary-key }}
+```
+
+Both caches share the repository's GitHub Actions cache limit (10 GB by
+default), so size `--max-size` with `Swatinem/rust-cache` in mind. If plain
+`cargo` and `forge` must run inside the same job, isolate plain `cargo` with a
+dedicated `CARGO_TARGET_DIR` (for example
+`CARGO_TARGET_DIR=target-cargo cargo clippy --workspace --locked`) and do not
+cache Forge's `target/`. Once the Forge store is warm and fits your cache
+budget, use [Cache-matched Clippy benchmarks](#cache-matched-clippy-benchmarks)
+before deciding whether to move Clippy onto `forge clippy`.
+
 ## Recommended configuration
 
 | Setting | Recommendation | Why |
@@ -214,6 +302,7 @@ miss.
 | `target/` | Do not cache it | The store already makes it disposable, and caching it duplicates data |
 | Cache save | Trusted runs on the default branch only | Manifests are unsigned; a store written by pull-request code must not be restored |
 | GC | `forge store gc --max-size` before saving; leave `[store] max_size` unset | Deterministic, and fits the cache budget; the cap applies to each store separately |
+| Mixed Cargo and Forge | Separate CI jobs, or a separate `CARGO_TARGET_DIR` for plain `cargo` | Sharing `target/` makes plain `cargo` and `forge` invalidate each other's fingerprints |
 | First run | Expect it to be slow | Judge Forge on the second run |
 
 ## Measuring your own CI
@@ -247,7 +336,7 @@ FORGE_OFFLINE=1 FORGE_STORE="$base/llvm-store" CARGO_TARGET_DIR="$base/llvm" \
   "$gnu_time" -f "forge --llvm cold: $fmt" forge build --workspace --locked --llvm
 
 # control: Forge backend without the store, in a fresh target
-FORGE_OFFLINE=1 CARGO_TARGET_DIR="$base/no-store" \
+FORGE_OFFLINE=1 FORGE_STORE="$base/no-store-store" CARGO_TARGET_DIR="$base/no-store" \
   "$gnu_time" -f "forge --no-store: $fmt" forge build --workspace --locked --no-store
 
 # baseline: Cargo in a fresh target
@@ -257,11 +346,89 @@ CARGO_TARGET_DIR="$base/cargo" \
 rm -rf -- "$base"
 ```
 
-`FORGE_STORE` only redirects the local store: `FORGE_OFFLINE=1` keeps any
-configured S3 remote store out of the measurement (after `cargo fetch --locked`
-prefetches dependencies), and `FORGE_STORE` does not move the C/C++ object cache
-in `$FORGE_HOME/native-cache`. If build scripts compile C/C++, run the whole
-recipe with `FORGE_NATIVE_CACHE=0` so an earlier run cannot warm a later one.
+`FORGE_STORE` only redirects the local store (including LLVM fallback markers
+under `v2/llvm-only/`, which is why the `--no-store` control also sets a
+temporary `FORGE_STORE`): `FORGE_OFFLINE=1` keeps any configured S3 remote store
+out of the measurement (after `cargo fetch --locked` prefetches dependencies),
+and `FORGE_STORE` does not move the C/C++ object cache in
+`$FORGE_HOME/native-cache`. If build scripts compile C/C++, run the whole recipe
+with `FORGE_NATIVE_CACHE=0` so an earlier run cannot warm a later one.
 
 Pass the same `--jobs` to every build. Interleave the runs so machine load
 affects both sides equally.
+
+### Cache-matched Clippy benchmarks
+
+Comparing a cold `forge clippy` run (empty store and empty `target/`) against a
+cached `cargo clippy` job (for example one restoring `target/` via
+`Swatinem/rust-cache`) measures cache state rather than Clippy speed
+([issue #1351](https://github.com/0xtlt/forge/issues/1351)): the cold Forge run
+compiles and checks every dependency and workspace unit from scratch with zero
+store hits, while the cached Cargo job reuses cached dependency artifacts and
+re-checks only the workspace crates.
+
+Keep three details of how `forge clippy` uses the store in mind:
+
+- `forge clippy` generates no target code: it checks crates by emitting `.rmeta`
+  metadata and diagnostics (running `forge clippy-driver rustc ...` for
+  workspace crates, without the parallel frontend), while compiling host code
+  (build scripts, proc-macros, and their host libraries) with the same
+  configuration as `forge build`.
+- Dependency `.rmeta` units, workspace `clippy-driver` units, and host code are
+  stored in the Forge store (check units even when Cargo requests incremental
+  compilation; workspace host units on a fresh target). On a warm store with a
+  fresh `target/`, `forge clippy` restores `.rmeta` and dep-info files from the
+  store and replays saved diagnostics for successful runs.
+- Clippy units are separate from `forge build` units. Target codegen units
+  (which include `link` in `--emit`) cannot satisfy metadata-only check units
+  (`--emit=dep-info,metadata`), and workspace `clippy-driver` units include an
+  extra Clippy key (the canonical `clippy-driver` binary path and hash,
+  `CLIPPY_ARGS`, `CLIPPY_CONF_DIR`, `CLIPPY_DISABLE_DOCS_LINKS`, `SYSROOT`, the
+  nearest `.clippy.toml` or `clippy.toml`, and the package's `Cargo.toml`).
+  `clippy-driver` units stay tied to their checkout path rather than remapping
+  to `/forge-workspace`, and units that enable `clippy::cargo` lints, pass
+  `@file` response files in `CLIPPY_ARGS`, or run through an unidentifiable or
+  rustup-proxy `clippy-driver` are not stored. Warming the store with
+  `forge build` alone only warms shared host code, not `forge clippy`'s
+  metadata or `clippy-driver` units.
+
+To compare `forge clippy` and `cargo clippy` fairly, match cold against cold and
+warm against warm in isolated temporary directories:
+
+```sh
+gnu_time=/usr/bin/time # gnu_time=gtime on macOS
+fmt='%e s wall, %U s user, %S s sys'
+base=$(mktemp -d "$HOME/forge-clippy-measure.XXXXXX")
+
+cargo fetch --locked
+
+# cold: empty store and fresh target vs Cargo in a fresh target
+CARGO_INCREMENTAL=0 FORGE_OFFLINE=1 FORGE_NATIVE_CACHE=0 \
+  FORGE_STORE="$base/store" CARGO_TARGET_DIR="$base/forge-cold" \
+  "$gnu_time" -f "forge clippy cold: $fmt" forge clippy --workspace --locked
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$base/cargo-cold" \
+  "$gnu_time" -f "cargo clippy cold: $fmt" cargo clippy --workspace --locked --offline
+
+# warm (no source changes): warm Forge store with a fresh target (CI store restore)
+# vs warm Cargo with a full target cache and preserved mtimes (Cargo's best case)
+CARGO_INCREMENTAL=0 FORGE_OFFLINE=1 FORGE_NATIVE_CACHE=0 \
+  FORGE_STORE="$base/store" CARGO_TARGET_DIR="$base/forge-warm" \
+  "$gnu_time" -f "forge clippy warm: $fmt" forge clippy --workspace --locked
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$base/cargo-cold" \
+  "$gnu_time" -f "cargo clippy warm: $fmt" cargo clippy --workspace --locked --offline
+
+rm -rf -- "$base"
+```
+
+Pass the same Clippy flags (such as `--all-targets -- -D warnings`) and `--jobs`
+to every command. `CARGO_INCREMENTAL=0` matches `Swatinem/rust-cache` in CI, and
+`FORGE_NATIVE_CACHE=0` keeps any pre-populated `$FORGE_HOME/native-cache` out of
+the cold measurement. The warm Forge command uses a fresh `CARGO_TARGET_DIR`
+(`$base/forge-warm`) to match a CI runner restoring `~/.forge/store`. Reusing
+`$base/cargo-cold` directly models a full `target/` cache with preserved file
+mtimes (Cargo's best case, close to a no-op); in GitHub Actions,
+`Swatinem/rust-cache` omits workspace crates and `actions/checkout` gives files
+fresh mtimes, so Cargo re-checks all workspace crates. To approximate a CI
+`rust-cache` restore or a pull-request edit, touch or edit workspace `.rs` files
+in a copy of `$base/cargo-cold` (and a fresh target directory for Forge) and
+interleave the runs so machine load affects both sides equally.
