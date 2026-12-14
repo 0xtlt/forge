@@ -1415,6 +1415,19 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+                // `x + stack address`: one `lea disp(%rsp, x)` instead of
+                // materializing the slot address and adding. Memory accesses
+                // already spell this address as a slot SIB; a value add (a
+                // pointer kept, passed on, or the base of a further indexed
+                // access) is the one place that address reached a register.
+                if op == BinaryOp::Iadd
+                    && bits == 64
+                    && (self.frame_slot(a, 0).is_some() || self.frame_slot(b, 0).is_some())
+                {
+                    let mem = self.indexed_amode(a, b, 0, 0);
+                    self.emit(MInst::Lea { sz, rd, mem });
+                    return Ok(());
+                }
                 let rn = self.reg(a);
                 let rm = self.reg(b);
                 self.emit(MInst::Alu { op: aop, sz, flags: false, rd, rn, rm });
@@ -4746,6 +4759,59 @@ block0(p: i64, byte: i8):
 }");
         assert!(!c.insts.iter().any(|i| matches!(i, MInst::Cmov { .. })), "{:?}", c.insts);
         assert!(c.insts.iter().any(|i| matches!(i, MInst::Lea { mem: AMode::Index { shift: 3, .. }, .. })), "{:?}", c.insts);
+    }
+
+    /// A frame address plus an index as a *value* is one slot-index
+    /// `lea`; an access through the same address is one slot-SIB operand.
+    #[test]
+    fn a_stack_address_plus_a_value_is_one_lea() {
+        let body = |b: &str| format!("func @f(i64) -> i64 export {{\n  ss0 = slot 64 align 8\nblock0(i: i64):\n{b}}}\n");
+        let slot_lea = |c: &super::super::LowerCtx, off| {
+            let leas: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Lea { .. })).collect();
+            assert_eq!(leas.len(), 1, "{:?}", c.insts);
+            assert!(matches!(*leas[0], MInst::Lea { sz: Sz::Q, mem: AMode::SlotIndex { off: o, shift: 0, .. }, .. } if o == off), "{:?}", c.insts);
+            assert!(
+                !c.insts.iter().any(|i| matches!(i, MInst::Alu { op: AluOp::Add, .. } | MInst::AluImm { op: AluOp::Add, .. })),
+                "{:?}",
+                c.insts
+            );
+        };
+        for (b, off) in [
+            ("  p = stack_addr ss0\n  q = iadd p, i\n  return q\n", 0),
+            // Either operand order takes the same path.
+            ("  p = stack_addr ss0+16\n  q = iadd i, p\n  return q\n", 16),
+            // `nonnull` is a marker: the same slot base.
+            ("  p = stack_addr ss0+16\n  n = nonnull.i64 p\n  q = iadd n, i\n  return q\n", 16),
+            // A disp32 slot keeps the fold too.
+            ("  p = stack_addr ss0+4000\n  q = iadd p, i\n  return q\n", 4000),
+        ] {
+            slot_lea(&lower_defs_first(&body(b)), off);
+        }
+
+        // The access form folds the same address into the operand.
+        let c = lower_defs_first(&body("  p = stack_addr ss0\n  q = iadd p, i\n  v = load.i64 q\n  return v\n"));
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::SlotIndex { .. }, .. })), "{:?}", c.insts);
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::Lea { .. })), "{:?}", c.insts);
+
+        // The same slot also passed to a call: the call materializes it once
+        // and the add still folds rather than materializing it again.
+        let c = lower_defs_first(
+            "decl @use(i64) import\nfunc @f(i64) -> i64 export {\n  ss0 = slot 64 align 8\nblock0(i: i64):\n  p = stack_addr ss0\n  call @use(p)\n  q = iadd p, i\n  return q\n}\n",
+        );
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::StackAddr { .. })).count(), 1, "{:?}", c.insts);
+        slot_lea(&c, 0);
+
+        // Not a frame address: two register values stay an `add` (a LEA
+        // would be a longer spelling of the same sum).
+        let c = lower_defs_first("func @f(i64, i64) -> i64 export {\nblock0(p: i64, i: i64):\n  q = iadd p, i\n  return q\n}\n");
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Alu { op: AluOp::Add, .. })).count(), 1, "{:?}", c.insts);
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::Lea { .. })), "{:?}", c.insts);
+
+        // An `imm32` offset keeps `StackAddr` + `add imm`: the LEA spelling
+        // would need the constant in a register.
+        let c = lower_defs_first(&body("  p = stack_addr ss0\n  c = iconst.i64 8\n  q = iadd p, c\n  return q\n"));
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::AluImm { op: AluOp::Add, .. })).count(), 1, "{:?}", c.insts);
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::Lea { .. })), "{:?}", c.insts);
     }
 
     #[test]

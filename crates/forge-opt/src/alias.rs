@@ -3362,6 +3362,13 @@ impl AliasInfo {
         matches!(base, Base::Slot(s) if !self.escaped.contains(s.index()))
     }
 
+    /// Whether the address of `s` may be kept somewhere (stored, returned or
+    /// passed to a call that is not `nocapture`).
+    #[inline]
+    pub(crate) fn is_captured(&self, s: StackSlot) -> bool {
+        self.captured.contains(s.index())
+    }
+
     /// The slot `v` points into, if it is not captured: every value that
     /// points into it is known to. `Err` if `v` was made after the analysis
     /// and could point into such a slot.

@@ -2556,6 +2556,30 @@ block0(a: i64, b: i64):
     run("conditional-stride", &[(&shared, Run::Values(shared_cases)), (&scaled, Run::Values(scaled_cases))]);
 }
 
+/// `stack address + i` as a value (kept or compared, not just the address
+/// of one access) computes the same wrapping sum as the `add` it replaces.
+#[test]
+fn a_stack_address_plus_a_value_wraps_like_add() {
+    let f = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 64 align 8
+block0(i: i64, unused: i64):
+  p = stack_addr ss0
+  q = iadd p, i
+  e = stack_addr ss0+64
+  lt = icmp ult q, e
+  r = uext.i64 lt
+  return r
+}",
+    );
+    // `stack + i < stack + 64`, unsigned: a wrapping `i` lands below the
+    // base and so below the end; everything else compares `i` with 64.
+    let cases = [(0u64, true), (1, true), (63, true), (64, false), (65, false), (u64::MAX, true), (1 << 63, false)]
+        .map(|(i, lt)| (i, 0, u64::from(lt)))
+        .to_vec();
+    run("stack-addr-value", &[(&f, Run::Values(cases))]);
+}
+
 #[test]
 fn constant_high_product_combines_the_shift_and_ignores_dirty_upper_bits() {
     let mut funcs = Vec::new();
