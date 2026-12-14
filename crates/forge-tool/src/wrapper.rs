@@ -18,7 +18,8 @@
 //! content hash) and whether this unit uses it, the working directory, every
 //! argument (features and cfgs, opt flags, `-C metadata`, RUSTFLAGS, ...),
 //! the environment cargo sets (`CARGO_PKG_*`, ...), the contents of the
-//! build script's `OUT_DIR`, and the identity of every `--extern`.
+//! build script's `OUT_DIR` and watched directories, and the identity of
+//! every `--extern`.
 //!
 //! Level 2: the source files and `env!` variables rustc actually read. They
 //! are only known after a compilation (from its dep-info), so each stored
@@ -107,7 +108,7 @@
 //! above.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1673,7 +1674,9 @@ fn key_env(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String,
 }
 
 fn file_sha(path: &Path) -> Option<String> {
-    fs::read(path).ok().map(|d| hash::hex_of(&d))
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(fs::File::open(path).ok()?).ok()?;
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 /// One entry below a hashed directory: a link's spelling, or a file.
@@ -2152,21 +2155,180 @@ fn hash_search_dir(h: &mut Hasher, dir: &Path, paths: &Paths, inv: &Invocation, 
     }
 }
 
-fn build_script_directives(text: &str) -> String {
-    let mut directives = String::new();
-    for line in text.lines() {
-        let Some(directive) = line.trim_ascii_start().strip_prefix("cargo:") else { continue };
-        let instruction = directive.strip_prefix(':').unwrap_or(directive);
-        // Cargo has already run the script when the wrapper sees this unit.
-        // Watches select the next script run. Only its results affect rustc.
-        if instruction.starts_with("rerun-if-changed=") || instruction.starts_with("rerun-if-env-changed=") {
+/// Local evidence of edits that left the original names and bytes in place.
+/// Never include these paths, file identities or times in the portable key.
+struct WatchEvidence {
+    stamps: Hasher,
+    compile_started: Option<SystemTime>,
+}
+
+impl WatchEvidence {
+    fn record(&mut self, path: &Path, md: &fs::Metadata) -> Option<()> {
+        md.modified().ok()?;
+        self.stamps.field(path.as_os_str().as_encoded_bytes());
+        self.stamps.field(artifact_stamp(md));
+        // A rewrite within one filesystem clock tick might leave the same
+        // stamp. Only a compilation needs evidence covering a time interval.
+        if self.compile_started.is_some_and(|started| !store::settled(md, started)) {
+            return None;
+        }
+        Some(())
+    }
+}
+
+/// Check the package-resolved spelling before canonicalizing it. A link
+/// can switch from A to B and back without changing either stamp on A.
+/// Inspect even components before `..` and links followed by a trailing slash.
+fn watched_directory_root(path: &Path) -> Option<PathBuf> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if matches!(component, std::path::Component::Normal(_)) && !fs::symlink_metadata(&prefix).ok()?.is_dir() {
+            return None;
+        }
+    }
+    path.canonicalize().ok()
+}
+
+/// A proc-macro can enumerate a directory without leaving its membership in
+/// dep-info. Unlike a linker search tree, even an empty subdirectory counts.
+fn watched_directory_digest(dir: &Path, evidence: &mut WatchEvidence) -> Option<String> {
+    let before = fs::symlink_metadata(dir).ok()?;
+    if !before.is_dir() {
+        return None;
+    }
+    evidence.record(dir, &before)?;
+    let mut entries = fs::read_dir(dir).ok()?.collect::<io::Result<Vec<_>>>().ok()?;
+    entries.sort_unstable_by_key(fs::DirEntry::file_name);
+    let mut h = Hasher::derive_key("forge store v2 watched directory");
+    for entry in entries {
+        h.field(entry.file_name().as_encoded_bytes());
+        let path = entry.path();
+        let md = entry.metadata().ok()?;
+        if md.is_dir() {
+            h.field("dir");
+            h.field(watched_directory_digest(&path, evidence)?);
+        } else if md.is_file() {
+            evidence.record(&path, &md)?;
+            h.field("file");
+            h.field(file_sha(&path)?);
+            if artifact_stamp(&fs::symlink_metadata(&path).ok()?) != artifact_stamp(&md) {
+                return None;
+            }
+        } else {
+            // Neither skip links and special files nor follow cycles.
+            return None;
+        }
+    }
+    if artifact_stamp(&fs::symlink_metadata(dir).ok()?) != artifact_stamp(&before) {
+        return None;
+    }
+    Some(h.hex())
+}
+
+/// Keep the exact inputs used for lookup, not a second snapshot taken
+/// when rustc starts: a single-flight wait can separate those two events.
+struct BuildScriptInputs {
+    out: PathBuf,
+    manifest_dir: Option<String>,
+    fields: Vec<String>,
+    local_stamp: String,
+}
+
+impl BuildScriptInputs {
+    fn revalidate(&self, paths: &Paths, compile_started: Option<SystemTime>) -> Result<(), &'static str> {
+        let current = build_script_inputs(&self.out, paths, self.manifest_dir.as_deref(), compile_started).ok_or("untracked build input")?;
+        if current.fields != self.fields || current.local_stamp != self.local_stamp {
+            return Err("build script inputs changed during the build");
+        }
+        Ok(())
+    }
+}
+
+/// The fields after the OUT_DIR digest in K1. Check all watches before
+/// walking any tree, including OUT_DIR itself.
+fn build_script_inputs(out: &Path, paths: &Paths, manifest_dir: Option<&str>, compile_started: Option<SystemTime>) -> Option<BuildScriptInputs> {
+    let unit_dir = out.parent()?;
+    let mut evidence = WatchEvidence {
+        stamps: Hasher::derive_key("forge local build script watches"),
+        compile_started,
+    };
+    let mut fields = Vec::new();
+    let mut watches = BTreeSet::new();
+    let mut found = false;
+    for output in ["run/stdout", "output"] {
+        let path = unit_dir.join(output);
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.is_file() => found = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fields.push(String::new());
+                continue;
+            }
+            _ => return None,
+        }
+        let mut directives = String::new();
+        for line in BufReader::new(fs::File::open(path).ok()?).lines() {
+            let line = line.ok()?;
+            let Some(directive) = line.trim_ascii_start().strip_prefix("cargo:") else { continue };
+            let instruction = directive.strip_prefix(':').unwrap_or(directive);
+            if let Some(watch) = instruction.strip_prefix("rerun-if-changed=") {
+                watches.insert(watch.trim_end().to_owned());
+            } else if !instruction.starts_with("rerun-if-env-changed=") {
+                // Linker arguments and other directives can depend on their order.
+                directives.push_str(&line);
+                directives.push('\n');
+            }
+        }
+        fields.push(paths.norm(&directives).into_owned());
+    }
+    // An empty transcript is valid. Without either layout we cannot know
+    // whether the script declared any watches.
+    if !found {
+        return None;
+    }
+    // Cargo runs build.rs in the package, not necessarily rustc's cwd.
+    let mut directories = Vec::new();
+    for watch in watches {
+        let path = Path::new(&watch);
+        let path = if path.is_absolute() { path.to_owned() } else { Path::new(manifest_dir?).join(path) };
+        let md = fs::symlink_metadata(&path).ok()?;
+        if md.is_file() {
+            evidence.record(&path, &md)?;
             continue;
         }
-        // Linker arguments and other directives can depend on their order.
-        directives.push_str(line);
-        directives.push('\n');
+        if !md.is_dir() {
+            return None;
+        }
+        directories.push((paths.norm_workspace(&watch).into_owned(), watched_directory_root(&path)?));
     }
-    directives
+    if !directories.is_empty() {
+        // A watch such as `.` can include the build in progress. Pruning
+        // outputs would silently change the membership Cargo asked us to track.
+        for output in [Path::new(&paths.target_dir), Path::new(&paths.out_dir), out] {
+            let output = output.canonicalize().ok()?;
+            if directories.iter().any(|(_, dir)| output.starts_with(dir) || dir.starts_with(&output)) {
+                return None;
+            }
+        }
+    }
+    // An absolute workspace watch can sort on either side of an external
+    // watch in different checkouts. Order the normalized records, not paths.
+    let mut records = Vec::with_capacity(directories.len());
+    for (name, dir) in directories {
+        records.push((name, watched_directory_digest(&dir, &mut evidence)?));
+    }
+    records.sort_unstable();
+    for (name, digest) in records {
+        fields.push("rerun-if-changed".into());
+        fields.push(name);
+        fields.push(digest);
+    }
+    Some(BuildScriptInputs {
+        out: out.to_owned(),
+        manifest_dir: manifest_dir.map(str::to_owned),
+        fields,
+        local_stamp: evidence.stamps.hex(),
+    })
 }
 
 /// Existing files named in a flag's value (`link-arg=-Wl,-T,script.ld`,
@@ -2530,8 +2692,11 @@ fn unit_id(k1: &str, content_sha: &str) -> String {
     h.hex()
 }
 
-/// The first-level key, and whether every dependency has a complete id.
-pub fn level1_key(
+/// K1, dependency completeness, a reason to skip reuse, and the inputs
+/// that must still match before publishing under K1.
+type Level1Key = (String, bool, Option<&'static str>, Option<BuildScriptInputs>);
+
+fn level1_key(
     ctx: &Ctx,
     inv: &Invocation,
     cwd: &str,
@@ -2539,7 +2704,7 @@ pub fn level1_key(
     env: &BTreeMap<String, String>,
     extra: &[String],
     uses_forge: bool,
-) -> (String, bool, Option<&'static str>) {
+) -> Level1Key {
     key_with_items(ctx, inv, cwd, paths, env, extra, uses_forge, None)
 }
 
@@ -2554,7 +2719,7 @@ fn key_with_items(
     extra: &[String],
     uses_forge: bool,
     items: Option<&mut Vec<explain::Item>>,
-) -> (String, bool, Option<&'static str>) {
+) -> Level1Key {
     let mut h = Hasher::derive_key("forge store v2 unit");
     let mut complete = true;
     let mut uncacheable = None;
@@ -2706,13 +2871,20 @@ fn key_with_items(
     }
     // Before the search directories: its one pass over the files answers
     // for a `-L native=` of the same directory too.
-    let build_out = env.get("OUT_DIR").map(|out| {
+    let build_out = if let Some(out) = env.get("OUT_DIR") {
+        let manifest_dir = env.get("CARGO_MANIFEST_DIR").map(String::as_str);
+        let Some(script) = build_script_inputs(Path::new(out), paths, manifest_dir, None) else {
+            return (h.hex(), false, Some("untracked build input"), None);
+        };
         // Below the target directory, as the unit spells it: an output that
         // holds the path is then never stored (`compile_with_outcome`).
         let below_target = !paths.target_dir.is_empty()
             && out.strip_prefix(paths.target_dir.as_str()).is_some_and(|rest| rest.starts_with(std::path::is_separator));
-        if below_target { memoized_out_dir_state(out, memo.as_deref()) } else { memoized_tree_state(Path::new(out), memo.as_deref()) }
-    });
+        let state = if below_target { memoized_out_dir_state(out, memo.as_deref()) } else { memoized_tree_state(Path::new(out), memo.as_deref()) };
+        Some((state, script))
+    } else {
+        None
+    };
     input(&h, &section);
     h.field("search");
     for (kind, path) in &inv.search_dirs {
@@ -2729,13 +2901,13 @@ fn key_with_items(
     for (k, v) in env {
         input(&h, &|| explain_env(k, v));
         h.field(k);
-        if k == "OUT_DIR" {
+        if k == "OUT_DIR" && let Some((state, script)) = &build_out {
             // What the build script generated, and what it told cargo
             // (`cargo:rustc-env=...` reaches rustc as an environment
             // variable that only this output identifies). If rustc consumes
             // a transcript as a source file, dep-info tracks its raw bytes.
             // By content, not by path: see `memoized_out_dir_state`.
-            match build_out.clone().flatten() {
+            match state.clone() {
                 Some((digest, ok)) => {
                     hash_inputs(&mut h, Some(digest));
                     if !ok {
@@ -2744,10 +2916,8 @@ fn key_with_items(
                 }
                 None => hash_inputs(&mut h, None),
             }
-            let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
-            for output in ["run/stdout", "output"] {
-                let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
-                h.field(paths.norm(&build_script_directives(&text)).as_bytes());
+            for field in &script.fields {
+                h.field(field);
             }
         } else if matches!(k.as_str(), "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH") {
             h.field(paths.norm_workspace(v).as_bytes());
@@ -2767,7 +2937,7 @@ fn key_with_items(
     if let (Some(dir), Some(trace)) = (trace_dir, trace) {
         let _ = fs::write(Path::new(&dir).join(format!("{}{}-{}", inv.crate_name, inv.extra_filename, &key[..12])), trace);
     }
-    (key, complete && uncacheable.is_none(), uncacheable)
+    (key, complete && uncacheable.is_none(), uncacheable, build_out.map(|(_, script)| script))
 }
 
 /// The dimension, name and shown value (settings only) of an argument of
@@ -5204,6 +5374,7 @@ struct Unit<'a> {
     store: &'a Store,
     k1: String,
     complete: bool,
+    build_script: Option<BuildScriptInputs>,
     /// `SDKROOT` for rustc (see [`link_step`]).
     sdkroot: Option<&'a str>,
     /// clippy-driver compiles this unit.
@@ -5337,9 +5508,16 @@ impl Unit<'_> {
         if is_quiet(stderr) { Cow::Borrowed(&self.k1) } else { Cow::Owned(rendered_key(&self.k1, self.inv)) }
     }
 
-    /// Restores the unit from `m`, found under `key`. On error nothing has
-    /// been printed, and the caller compiles instead.
-    fn restore(&self, key: &str, manifest: &Path, m: &Manifest) -> io::Result<()> {
+    fn revalidate_watches(&self, compile_started: Option<SystemTime>) -> Result<(), &'static str> {
+        if let Some(script) = &self.build_script {
+            script.revalidate(self.paths, compile_started)?;
+        }
+        Ok(())
+    }
+
+    /// `Ok(false)` means local inputs changed, not that the shared manifest
+    /// is bad. Nothing has been published or printed in that case.
+    fn restore(&self, key: &str, manifest: &Path, m: &Manifest) -> io::Result<bool> {
         let stderr = String::from_utf8(self.store.read_replay(&m.stderr)?).map_err(io::Error::other)?;
         let stdout = if m.stdout.is_empty() { Vec::new() } else { self.store.read_replay(&m.stdout)? };
         let stderr = self.paths.expand_template(&stderr).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unresolved path in diagnostics"))?;
@@ -5497,6 +5675,11 @@ impl Unit<'_> {
             }
         }
         let loads_mr = self.inv.loads_manifest_reader();
+        // All hit paths converge here, including single-flight retries and
+        // remote hits. Drop the entire staged set before the first rename.
+        if self.revalidate_watches(None).is_err() {
+            return Ok(false);
+        }
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (o, staged) in m.outputs.iter().zip(staged) {
             let (dest, restored, md) = staged.publish_with_metadata()?;
@@ -5536,7 +5719,7 @@ impl Unit<'_> {
         session_log(self.ctx, "hit", self.inv, total_size, m.compile_ms, method.name());
         let _ = io::stdout().write_all(&stdout);
         let _ = io::stderr().write_all(stderr.as_bytes());
-        Ok(())
+        Ok(true)
     }
 
     /// Runs rustc, then records ids for the outputs and, unless `why_not`,
@@ -6017,6 +6200,9 @@ impl Unit<'_> {
         {
             return Err("messages or dep-info embed the workspace path");
         }
+        // A macro can have seen a different directory listing than K1 did,
+        // without any change to the files rustc named in dep-info.
+        self.revalidate_watches(Some(started))?;
         // Until the manifest names them, `gc` must not take the files. A
         // build never waits for a `gc`: while one runs, the unit is not stored.
         let Some(_lock) = self.store.write_lock().map_err(io)? else { return Err("the store is being collected") };
@@ -6284,6 +6470,11 @@ impl Unit<'_> {
                 continue;
             }
 
+            // Downloads may have outlived the lookup snapshot. Leave the
+            // staged blobs unpublished; restore checks again after staging outputs.
+            if self.revalidate_watches(None).is_err() {
+                return false;
+            }
             while let Some((sha, tmp_path)) = staged.0.pop() {
                 if self.store.publish_staged_blob(&sha, &tmp_path).is_err() {
                     return false;
@@ -6296,7 +6487,8 @@ impl Unit<'_> {
 
             let manifest_path = self.store.unit_manifest_path(key, &remote_k2);
             match self.restore(key, &manifest_path, &manifest) {
-                Ok(()) => {
+                Ok(false) => return false,
+                Ok(true) => {
                     // Now in the local store like any unit taken from it.
                     self.record_hit(key, &manifest_path);
                     self.store.log_stat("s3-hit", total_wire_bytes, manifest.compile_ms, Method::Copy);
@@ -7560,8 +7752,8 @@ fn run_unit(
     }
     let skip_store_work = why_not.is_some() && !inv.can_be_extern();
     let mut resolved = None;
-    let (k1, complete) = if skip_store_work {
-        (String::new(), false)
+    let (k1, complete, build_script) = if skip_store_work {
+        (String::new(), false, None)
     } else {
         if clippy {
             // Run the file the key describes.
@@ -7574,12 +7766,12 @@ fn run_unit(
                 Err(reason) => why_not = why_not.or(Some(reason)),
             }
         }
-        let (k1, complete, missing_inputs) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
+        let (k1, complete, missing_inputs, build_script) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
         why_not = why_not.or(missing_inputs);
         if inv.is_link() && !complete {
             why_not = why_not.or(Some("a dependency was not built by forge"));
         }
-        (k1, complete)
+        (k1, complete, build_script)
     };
     let store = Store::new(&ctx.store_root);
     // The backend keys whole-program objects and local library outputs on
@@ -7613,7 +7805,7 @@ fn run_unit(
     // Only with `--explain-misses`: without it, no unit hashes its key again
     // or writes a key record.
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
-    let unit = Unit { llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy, incr, key_parts };
+    let unit = Unit { llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, build_script, sdkroot, clippy, incr, key_parts };
     let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
@@ -7633,7 +7825,8 @@ fn run_unit(
                         hashes,
                     ) {
                         match unit.restore(key, &path, &m) {
-                            Ok(()) => {
+                            Ok(false) => return false,
+                            Ok(true) => {
                                 unit.record_hit(key, &path);
                                 return true;
                             }
@@ -8136,6 +8329,12 @@ mod tests {
             )
         }
 
+        fn set_build_output(&mut self, out: &Path) {
+            fs::create_dir_all(out).unwrap();
+            fs::write(out.parent().unwrap().join("output"), "").unwrap();
+            self.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+        }
+
         fn key_of(&self, cmdline: &str) -> String {
             let inv = parse_invocation(cmdline).expect("a compilation");
             let forge = inv.uses_forge(&self.ctx);
@@ -8152,6 +8351,11 @@ mod tests {
         fs::create_dir_all(&output).unwrap();
         fs::create_dir_all(&run).unwrap();
         f.env.insert("OUT_DIR".into(), output.to_str().unwrap().into());
+        let package = f.dir.join("proj");
+        fs::create_dir(package.join("src")).unwrap();
+        fs::write(package.join("src/a.c"), "a").unwrap();
+        fs::write(package.join("src/b.c"), "b").unwrap();
+        f.env.insert("CARGO_MANIFEST_DIR".into(), package.to_str().unwrap().into());
         let stdout = run.join("stdout");
         let script = "first diagnostic\ncargo:rerun-if-env-changed=CC\ncargo::rustc-link-lib=alpha\ncargo:rerun-if-changed=src/a.c\ncargo:rustc-link-lib=beta\n";
         fs::write(&stdout, script).unwrap();
@@ -8170,6 +8374,167 @@ mod tests {
         assert_ne!(key, f.key_of(&f.cmdline()));
     }
 
+    #[test]
+    fn build_script_directory_watches_are_package_relative_and_order_independent() {
+        let mut f = Fixture::new("directory-watches");
+        let root = f.dir.join("proj").canonicalize().unwrap();
+        let package = root.join("crates/example-core");
+        let schema = package.join("schema");
+        let migrations = root.join("migrations");
+        let unit = root.join("target/release/build/example-core");
+        for dir in [&schema, &migrations, &unit.join("out"), &unit.join("run")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        f.env.insert("CARGO_MANIFEST_DIR".into(), package.to_str().unwrap().into());
+        f.env.insert("OUT_DIR".into(), unit.join("out").to_str().unwrap().into());
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let key = || {
+            let (key, _, reason, _) = level1_key(&f.ctx, &inv, root.to_str().unwrap(), &f.paths, &f.env, &[], false);
+            assert_eq!(reason, None);
+            key
+        };
+        let stdout = unit.join("run/stdout");
+        fs::write(&stdout, "cargo:rerun-if-changed=schema\ncargo::rerun-if-changed=../../migrations\n").unwrap();
+        let empty = key();
+        fs::write(&stdout, "cargo:rerun-if-changed=../../migrations\ncargo::rerun-if-changed=schema\ncargo:rerun-if-changed=schema\n").unwrap();
+        fs::write(root.join("unwatched.sql"), "select 1").unwrap();
+        assert_eq!(key(), empty);
+        fs::create_dir(schema.join("nested")).unwrap();
+        let nested = key();
+        assert_ne!(nested, empty);
+        let file = schema.join("nested/table.sql");
+        fs::write(&file, "select 1").unwrap();
+        let first = key();
+        assert_ne!(first, nested);
+        fs::write(&file, "select 2").unwrap();
+        let second = key();
+        assert_ne!(second, first);
+        fs::write(migrations.join("0043_events.sql"), "select 2").unwrap();
+        assert_ne!(key(), second);
+    }
+
+    #[test]
+    fn out_dir_requires_at_least_one_build_script_transcript() {
+        let mut f = Fixture::new("transcript-layouts");
+        let unit = f.dir.join("proj/target/release/build/foo");
+        fs::create_dir_all(unit.join("out")).unwrap();
+        f.env.insert("OUT_DIR".into(), unit.join("out").to_str().unwrap().into());
+        let cmd = f.cmdline();
+        let inv = parse_invocation(cmd.split_once(" --extern").unwrap().0).unwrap();
+        let status = || {
+            let (_, complete, reason, _) = level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], false);
+            (complete, reason)
+        };
+        assert_eq!(status(), (false, Some("untracked build input")));
+        fs::write(unit.join("output"), "").unwrap();
+        assert_eq!(status(), (true, None));
+        fs::create_dir(unit.join("run")).unwrap();
+        fs::rename(unit.join("output"), unit.join("run/stdout")).unwrap();
+        assert_eq!(status(), (true, None));
+    }
+
+    #[test]
+    fn watches_overlapping_build_outputs_prevent_reuse() {
+        let mut f = Fixture::new("output-watches");
+        let root = f.dir.join("proj").canonicalize().unwrap();
+        let package = root.join("crates/member");
+        fs::create_dir_all(package.join("schema")).unwrap();
+        let out = package.join("build/foo/out");
+        f.set_build_output(&out);
+        let transcript = out.parent().unwrap().join("output");
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let reason = |manifest: &Path, watch: &str| {
+            let mut env = f.env.clone();
+            env.insert("CARGO_MANIFEST_DIR".into(), manifest.to_str().unwrap().into());
+            fs::write(&transcript, format!("cargo:rerun-if-changed={watch}\n")).unwrap();
+            level1_key(&f.ctx, &inv, root.to_str().unwrap(), &f.paths, &env, &[], false).2
+        };
+        let blocked = Some("untracked build input");
+        // OUT_DIR is outside the target tree here.
+        assert_eq!(reason(&package, "."), blocked);
+        assert_eq!(reason(&package, "schema/.."), blocked);
+        assert_eq!(reason(&package, "build/foo/out"), blocked);
+        assert_eq!(reason(&package, "../../target"), blocked);
+        assert_eq!(reason(&package, "../../target/release"), blocked);
+        fs::create_dir(root.join("target-sources")).unwrap();
+        assert_eq!(reason(&root, "."), blocked);
+        assert_eq!(reason(&root, "target-sources/.."), blocked);
+        assert_eq!(reason(&package, "../../target-sources"), None);
+        assert_eq!(reason(&package, "schema"), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("target"), package.join("alias")).unwrap();
+            assert_eq!(reason(&package, "alias"), blocked);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_watch_roots_cannot_hide_a_transient_retarget() {
+        use std::os::unix::fs::symlink;
+
+        let mut c = Checkout::new("watch-retarget");
+        let a = c.root.join("a");
+        let b = c.root.join("b");
+        for dir in [&a, &b] {
+            fs::create_dir_all(dir.join("nested")).unwrap();
+        }
+        fs::write(b.join("nested/0043.sql"), "select 43;").unwrap();
+        let link = c.root.join("migrations");
+        symlink(&a, &link).unwrap();
+        let reason = |c: &Checkout| {
+            let inv = parse_invocation(&c.cmd).unwrap();
+            level1_key(&c.f.ctx, &inv, c.root.to_str().unwrap(), &c.f.paths, &c.f.env, &[], false).2
+        };
+        c.watch(&["../../a"]);
+        assert_eq!(reason(&c), None);
+        for watch in ["../../migrations", "../../migrations/", "../../migrations/nested", "../../migrations/../a", link.to_str().unwrap()] {
+            c.watch(&[watch]);
+            assert_eq!(reason(&c), Some("untracked build input"), "{watch}");
+        }
+        // The same link and target can be present at both snapshots, even
+        // though expansion saw a migration from a different directory.
+        c.watch(&["../../migrations"]);
+        let saved = c.root.join("saved-link");
+        fs::rename(&link, &saved).unwrap();
+        symlink(&b, &link).unwrap();
+        assert!(link.join("nested/0043.sql").is_file());
+        fs::rename(saved, &link).unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), a);
+        assert_eq!(reason(&c), Some("untracked build input"));
+    }
+
+    #[test]
+    fn unreadable_build_script_inputs_prevent_reuse() {
+        let mut f = Fixture::new("unreadable-watch");
+        let unit = f.dir.join("proj/target/release/build/foo");
+        fs::create_dir_all(unit.join("out")).unwrap();
+        f.env.insert("OUT_DIR".into(), unit.join("out").to_str().unwrap().into());
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let reason = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], false).2;
+        let output = unit.join("output");
+        fs::write(&output, [0xff]).unwrap();
+        assert_eq!(reason(), Some("untracked build input"));
+        // A readable directory under rustc's cwd is not a substitute for
+        // a missing package root.
+        fs::create_dir(f.dir.join("schema")).unwrap();
+        fs::write(&output, "cargo:rerun-if-changed=schema\n").unwrap();
+        assert_eq!(reason(), Some("untracked build input"));
+        let dir = f.dir.canonicalize().unwrap().join("migrations");
+        fs::write(&output, format!("cargo::rerun-if-changed={}\n", dir.display())).unwrap();
+        assert_eq!(reason(), Some("untracked build input"));
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(reason(), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", dir.join("broken.sql")).unwrap();
+            assert_eq!(reason(), Some("untracked build input"));
+        }
+    }
+
     /// The dep-info rustc writes for a probe compiled into `out`.
     fn probe_depinfo(out: &Path, source: &str) -> String {
         let out = out.display();
@@ -8183,7 +8548,7 @@ mod tests {
     /// `generated` code.
     fn probed_out_dir(f: &mut Fixture, inode: u32, generated: &str) -> PathBuf {
         let out = Path::new(&f.paths.target_dir).join("release/build/foo/caa5da4c52bfe0f3/out");
-        fs::create_dir_all(&out).unwrap();
+        f.set_build_output(&out);
         fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
         let rmeta = out.join("libprobe.rmeta");
         fs::write(&rmeta, b"probe metadata").unwrap();
@@ -8191,7 +8556,6 @@ mod tests {
         write_id_with_stamp(&rmeta, &"9".repeat(64), &sha, true, Some(&stamp));
         write_manifest_reader_with_stamp(&rmeta, false, &sha, Some(&stamp), None);
         fs::write(out.join("generated.rs"), generated).unwrap();
-        f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
         out
     }
 
@@ -8400,17 +8764,15 @@ mod tests {
         let (mut a, mut b) = (Fixture::new("out-dir-outside-a"), Fixture::new("out-dir-outside-b"));
         for f in [&mut a, &mut b] {
             let out = f.dir.join("elsewhere/out");
-            fs::create_dir_all(&out).unwrap();
+            f.set_build_output(&out);
             fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
-            f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
         }
         assert_ne!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
         // Nor one whose name merely starts like the target directory's.
         for f in [&mut a, &mut b] {
             let out = PathBuf::from(format!("{}-2/out", f.paths.target_dir));
-            fs::create_dir_all(&out).unwrap();
+            f.set_build_output(&out);
             fs::write(out.join("probe.d"), probe_depinfo(&out, "build/probe.rs")).unwrap();
-            f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
         }
         assert_ne!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
     }
@@ -8770,6 +9132,7 @@ mod tests {
                 llvm_only_marker: Some(&marker),
                 uses_forge: true,
                 inline_retry: retries_inline(ctx, &inv, true),
+                build_script: None,
                 ctx,
                 inv: &inv,
                 paths: &self.f.paths,
@@ -9332,7 +9695,7 @@ mod tests {
         let inv = parse_invocation(&line).unwrap();
         let store = Store::new(&f.ctx.store_root);
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let compiler = [rustc.to_str().unwrap().to_string()];
 
         // One that is not there makes the unit incomplete.
@@ -9347,7 +9710,7 @@ mod tests {
         let rmeta = inv.out_dir.join("libfoo-abc.rmeta");
         assert!(fs::metadata(&rmeta).unwrap().modified().unwrap() < old + std::time::Duration::from_secs(2 * 86_400));
         fs::remove_file(&rmeta).unwrap();
-        unit.restore(&k1, &path, &m).unwrap();
+        assert!(unit.restore(&k1, &path, &m).unwrap());
         assert_eq!(fs::read(&rmeta).unwrap(), b"metadata\n");
 
         // Nor is a manifest without it restored, with or without messages.
@@ -9389,7 +9752,7 @@ mod tests {
         assert_eq!(inv.crate_types, ["lib", "rlib"]);
         assert_eq!(inv.externs[0].spec, "priv:dep");
         assert_eq!(inv.dep_dirs, ["/deps"]);
-        let (digest, complete, uncacheable) = key(&inv);
+        let (digest, complete, uncacheable, _) = key(&inv);
         assert_eq!(digest, "45f43425d6eb22aaea5ddb6d5dd682ab4ca8db93e7e6f448d1f1965aa2a6e7b8");
         assert!(!complete && uncacheable.is_none());
         argv[2] = "--crate-type=rlib,lib";
@@ -9687,7 +10050,7 @@ mod tests {
             assert_eq!(key().2, Some("untracked build input"));
             let file = f.dir.join(filename);
             fs::write(&file, "EXPORTS\n  foo\n").unwrap();
-            let (before, _, blocker) = key();
+            let (before, _, blocker, _) = key();
             assert_eq!(blocker, None);
             fs::write(&file, "EXPORTS\n  bar\n").unwrap();
             assert_ne!(before, key().0, "{arg}");
@@ -10473,14 +10836,12 @@ mod tests {
 
         // Build-script output is keyed by content.
         let out = f.dir.join("proj/target/release/build/foo-1/out");
-        fs::create_dir_all(&out).unwrap();
+        f.set_build_output(&out);
         fs::write(out.join("gen.rs"), "pub fn a() {}").unwrap();
-        f.env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
         differs("OUT_DIR", f.key_of(&base));
         fs::write(out.join("gen.rs"), "pub fn b() {}").unwrap();
         differs("generated code", f.key_of(&base));
-        fs::create_dir_all(out.parent().unwrap().join("run")).unwrap();
-        fs::write(out.parent().unwrap().join("run/stdout"), "cargo:rustc-env=SECRET=1\n").unwrap();
+        fs::write(out.parent().unwrap().join("output"), "cargo:rustc-env=SECRET=1\n").unwrap();
         differs("what the build script told cargo", f.key_of(&base));
     }
 
@@ -10494,7 +10855,7 @@ mod tests {
         let inv = parse_invocation(&cmd).unwrap();
         let key = || level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
         fs::write(&archive, b"!<arch>\nfirst").unwrap();
-        let (first, _, reason) = key();
+        let (first, _, reason, _) = key();
         assert!(reason.is_none());
         fs::write(&archive, b"!<arch>\nother").unwrap();
         assert_ne!(key().0, first);
@@ -10523,7 +10884,7 @@ mod tests {
             let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
             let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
             fs::write(&archive, b"!<arch>\nfirst").unwrap();
-            let (first, _, reason) = key();
+            let (first, _, reason, _) = key();
             assert_eq!(reason, None, "{extra:?}");
             fs::write(&archive, b"!<arch>\nsecond").unwrap();
             assert_ne!(key().0, first, "{extra:?}");
@@ -10552,10 +10913,10 @@ mod tests {
             let inv = Invocation::parse(argv).unwrap();
             let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
             fs::write(&rsp, b"a.o\n").unwrap();
-            let (first, _, reason) = key();
+            let (first, _, reason, _) = key();
             assert_eq!(reason, Some("untracked build input"), "{extra:?}");
             fs::write(&rsp, b"b.o\n").unwrap();
-            let (second, _, reason2) = key();
+            let (second, _, reason2, _) = key();
             assert_eq!(reason2, Some("untracked build input"), "{extra:?}");
             assert_ne!(second, first, "{extra:?}");
         }
@@ -10568,7 +10929,7 @@ mod tests {
         ] {
             let argv: Vec<&str> = base.iter().map(String::as_str).chain(dyld.iter().copied()).collect();
             let inv = Invocation::parse(argv).unwrap();
-            let (_, _, reason) = level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
+            let (_, _, reason, _) = level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true);
             assert!(reason.is_none(), "{dyld:?}");
         }
     }
@@ -10600,9 +10961,8 @@ mod tests {
         let mut f = Fixture::new("native-link");
         let out = f.dir.join("out");
         let native = f.dir.join("native");
-        fs::create_dir(&out).unwrap();
+        f.set_build_output(&out);
         fs::create_dir(&native).unwrap();
-        f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
         let archive = native.join("libx.a");
         fs::write(&archive, "first").unwrap();
         symlink(&archive, out.join("libx.a")).unwrap();
@@ -10677,7 +11037,7 @@ mod tests {
 
         fs::write(&archive, b"!<arch>\nfirst").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let (_, complete, reason) = key(&f, &inv);
+        let (_, complete, reason, _) = key(&f, &inv);
         assert!(complete && reason.is_none());
 
         let _ = fs::remove_dir_all(&memo);
@@ -10685,20 +11045,19 @@ mod tests {
         let native_so = native.join("libnative.so");
         fs::write(&native_so, b"\x7fELF-v1").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let (k1_v1, complete, reason) = key(&f, &inv);
+        let (k1_v1, complete, reason, _) = key(&f, &inv);
         assert!(!complete);
         assert_eq!(reason, Some("untracked build input"));
         assert_eq!(fs::read_dir(&memo).map_or(0, |rd| rd.count()), 0);
         fs::write(&native_so, b"\x7fELF-v2").unwrap();
-        let (k1_v2, complete, reason) = key(&f, &inv);
+        let (k1_v2, complete, reason, _) = key(&f, &inv);
         assert!(!complete);
         assert_eq!(reason, Some("untracked build input"));
         assert_ne!(k1_v1, k1_v2, "sibling .so change must change k1 even with thin archive present");
 
         fs::write(&archive, b"!<arch>\nfirst").unwrap();
         let out = Path::new(&f.paths.target_dir).join("release/build/foo-1/out");
-        fs::create_dir_all(&out).unwrap();
-        f.env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
+        f.set_build_output(&out);
         let _ = fs::remove_dir_all(&memo);
         fs::write(out.join("libout.a"), b"!<thin>\n/ext/b.o/\n").unwrap();
         let out_so = out.join("libnative.so");
@@ -10706,12 +11065,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         let base_cmd = f.cmdline();
         let base_inv = parse_invocation(&base_cmd).unwrap();
-        let (out_k1_v1, complete, reason) = key(&f, &base_inv);
+        let (out_k1_v1, complete, reason, _) = key(&f, &base_inv);
         assert!(!complete);
         assert_eq!(reason, Some("untracked build input"));
         assert_eq!(fs::read_dir(&memo).map_or(0, |rd| rd.count()), 0);
         fs::write(&out_so, b"\x7fELF-v2").unwrap();
-        let (out_k1_v2, complete, reason) = key(&f, &base_inv);
+        let (out_k1_v2, complete, reason, _) = key(&f, &base_inv);
         assert!(!complete);
         assert_eq!(reason, Some("untracked build input"));
         assert_ne!(out_k1_v1, out_k1_v2, "sibling .so change in OUT_DIR must change k1 even with thin archive present");
@@ -10726,8 +11085,7 @@ mod tests {
         let native = Path::new(&f.paths.target_dir).join("native");
         fs::create_dir_all(&native).unwrap();
         let out = Path::new(&f.paths.target_dir).join("release/build/foo-1/out");
-        fs::create_dir_all(&out).unwrap();
-        f.env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
+        f.set_build_output(&out);
         let cmd = format!("{} -L native={}", f.cmdline(), native.display());
         let inv = parse_invocation(&cmd).unwrap();
         let key = |f: &Fixture| level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
@@ -10739,7 +11097,7 @@ mod tests {
         fs::write(native.join("link.ld"), "SECTIONS { . = 0x1000; .text : { *(.text) } }\n").unwrap();
         fs::write(native.join("id.lds"), "MY_GROUP (x)\nGROUPS (x)\nINPUT").unwrap();
         fs::write(out.join("gen.rs"), "const S: &str = \"GROUP ( /ext/libfoo.so.1 ) INPUT(/ext/a.o)\";\n").unwrap();
-        let (_, complete, reason) = key(&f);
+        let (_, complete, reason, _) = key(&f);
         assert!(complete && reason.is_none());
 
         for (in_out_dir, name, content) in [
@@ -10755,18 +11113,18 @@ mod tests {
             let sibling = dir.join("libnative.so");
             fs::write(&sibling, b"\x7fELF-v1").unwrap();
             fs::write(&path, content).unwrap();
-            let (k1_v1, complete, reason) = key(&f);
+            let (k1_v1, complete, reason, _) = key(&f);
             assert!(!complete, "{name} should make key incomplete");
             assert_eq!(reason, Some("untracked build input"), "{name}");
             fs::write(&sibling, b"\x7fELF-v2").unwrap();
-            let (k1_v2, complete, reason) = key(&f);
+            let (k1_v2, complete, reason, _) = key(&f);
             assert!(!complete, "{name} should keep key incomplete");
             assert_eq!(reason, Some("untracked build input"), "{name}");
             assert_ne!(k1_v1, k1_v2, "sibling .so change must change k1 alongside {name}");
             fs::remove_file(&sibling).unwrap();
             fs::remove_file(&path).unwrap();
         }
-        let (_, complete, reason) = key(&f);
+        let (_, complete, reason, _) = key(&f);
         assert!(complete && reason.is_none());
     }
 
@@ -10944,12 +11302,113 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            build_script: None,
             key_parts: None,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], inv.uncacheable, &HashMap::new()), 0);
         assert!(!id_file(Path::new(&format!("{out}/app-abc"))).exists());
         let log = fs::read_to_string(&session).unwrap();
         assert!(log.contains("miss\tapp\t0\t") && log.trim_end().ends_with("\tincremental"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_rechecks_watched_directories_against_the_lookup_key() {
+        let mut c = Checkout::new("watch-during-compile");
+        let migrations = c.root.join("migrations");
+        let nested = migrations.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let sql = nested.join("0042_base.sql");
+        fs::write(&sql, "select 42;").unwrap();
+        // Different initial mtimes even if all edits share a filesystem tick.
+        let past = SystemTime::now() - std::time::Duration::from_secs(60);
+        for path in [&nested, &sql] {
+            fs::File::open(path).unwrap().set_modified(past).unwrap();
+        }
+        c.watch(&["../../migrations"]);
+        let inv = parse_invocation(&c.cmd).unwrap();
+        let store = Store::new(&c.f.ctx.store_root);
+        let unit = c.watched_unit(&inv, &store);
+        // Only the Rust source appears in dep-info. Use a synthetic start
+        // past the clock margin so the stamp comparison itself has to work.
+        let src = c.root.join("crates/foo/src/lib.rs");
+        let lib = inv.out_dir.join("libfoo-abc.rlib");
+        fs::write(inv.out_dir.join("foo-abc.d"), format!("{}: {}\n\n{}:\n", lib.display(), src.display(), src.display())).unwrap();
+        let put = |unit: &Unit<'_>, bytes: &[u8]| {
+            let started = SystemTime::now() + std::time::Duration::from_secs(5);
+            fs::write(&lib, bytes).unwrap();
+            let output = Output { rel: "libfoo-abc.rlib".into(), sha: hash::hex_of(bytes), size: bytes.len() as u64, exec: false };
+            unit.put(started, 1, vec![(lib.clone(), output, None, None)], b"", b"", &HashMap::new(), false, None)
+        };
+        let changed = "build script inputs changed during the build";
+        let added = nested.join("0043_events.sql");
+        fs::write(&added, "select 43;").unwrap();
+        assert_eq!(put(&unit, b"with 0043").unwrap_err(), changed);
+        // The macro saw 0043, but it was removed before publication.
+        let expanded = fs::read(&added).unwrap();
+        fs::remove_file(&added).unwrap();
+        assert_eq!(unit.k1, c.key_in(&c.cmd, &c.root));
+        assert_eq!(put(&unit, &expanded).unwrap_err(), changed);
+
+        // In-place edits need file evidence: the parent directory is untouched.
+        let after_removal = c.watched_unit(&inv, &store);
+        fs::write(&sql, "select 99;").unwrap();
+        let expanded = fs::read(&sql).unwrap();
+        fs::write(&sql, "select 42;").unwrap();
+        assert_eq!(unit.k1, c.key_in(&c.cmd, &c.root));
+        assert_eq!(put(&after_removal, &expanded).unwrap_err(), changed);
+        fs::rename(&migrations, c.root.join("unavailable")).unwrap();
+        assert_eq!(put(&unit, b"unavailable").unwrap_err(), "untracked build input");
+        assert_eq!(store.manifests(&unit.k1).count(), 0);
+        fs::rename(c.root.join("unavailable"), &migrations).unwrap();
+        let fresh = c.watched_unit(&inv, &store);
+        assert_eq!(fresh.k1, unit.k1);
+        assert!(fresh.revalidate_watches(Some(UNIX_EPOCH)).is_err());
+        put(&fresh, b"original listing").unwrap();
+        assert_eq!(store.manifests(&unit.k1).count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_declines_a_stale_or_unreadable_watch_before_publishing_any_output() {
+        let mut c = Checkout::new("watch-during-restore");
+        let migrations = c.root.join("migrations");
+        fs::create_dir(&migrations).unwrap();
+        c.watch(&["../../migrations"]);
+        let inv = parse_invocation(&c.cmd).unwrap();
+        let store = Store::new(&c.f.ctx.store_root);
+        let unit = c.watched_unit(&inv, &store);
+        let manifest = c.f.dir.join("manifest");
+        let mut m = Manifest {
+            stderr: store.ingest_replay(b"").unwrap(),
+            depinfo: Some(("foo-abc.d".into(), store.ingest_replay(b"libfoo-abc.rlib: src/lib.rs\n").unwrap())),
+            ..Manifest::default()
+        };
+        for name in ["libfoo-abc.rlib", "libfoo-abc.rmeta"] {
+            m.outputs.push(Output { rel: name.into(), sha: store.ingest_bytes(name.as_bytes()).unwrap(), size: name.len() as u64, exec: false });
+        }
+        let lib = inv.out_dir.join("libfoo-abc.rlib");
+        let meta = inv.out_dir.join("libfoo-abc.rmeta");
+        let dep = inv.out_dir.join("foo-abc.d");
+        fs::write(&lib, b"previous").unwrap();
+        fs::write(&dep, b"previous dep-info").unwrap();
+        // A queued or downloaded hit still uses the original lookup snapshot.
+        let declined = || {
+            assert!(!unit.restore(&unit.k1, &manifest, &m).unwrap());
+            assert_eq!(fs::read(&lib).unwrap(), b"previous");
+            assert_eq!(fs::read(&dep).unwrap(), b"previous dep-info");
+            assert!(!meta.exists() && !id_file(&lib).exists());
+        };
+        fs::write(migrations.join("0043.sql"), "select 43;").unwrap();
+        declined();
+        fs::rename(&migrations, c.root.join("unavailable")).unwrap();
+        declined();
+        fs::create_dir(&migrations).unwrap();
+        let fresh = c.watched_unit(&inv, &store);
+        assert_eq!(fresh.k1, unit.k1);
+        assert!(fresh.restore(&fresh.k1, &manifest, &m).unwrap());
+        assert_eq!(fs::read(&lib).unwrap(), b"libfoo-abc.rlib");
+        assert!(meta.exists());
     }
 
     #[cfg(unix)]
@@ -10991,6 +11450,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            build_script: None,
             key_parts: None,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
@@ -11037,6 +11497,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            build_script: None,
             key_parts: None,
         };
         assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
@@ -11082,6 +11543,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            build_script: None,
             key_parts: None,
         };
         let unit = make_unit(&store);
@@ -11189,6 +11651,22 @@ mod tests {
             level1_key(&self.f.ctx, &parse_invocation(cmd).unwrap(), cwd.to_str().unwrap(), &self.f.paths, &self.f.env, &[], false).0
         }
 
+        fn watch(&mut self, paths: &[&str]) {
+            let build = self.root.join("target/release/build/foo");
+            self.f.set_build_output(&build.join("out"));
+            let transcript: String = paths.iter().map(|path| format!("cargo:rerun-if-changed={path}\n")).collect();
+            fs::write(build.join("output"), transcript).unwrap();
+        }
+
+        fn watched_unit<'a>(&'a self, inv: &'a Invocation<'a>, store: &'a Store) -> Unit<'a> {
+            let (k1, complete, reason, build_script) = level1_key(&self.f.ctx, inv, self.root.to_str().unwrap(), &self.f.paths, &self.f.env, &[], false);
+            assert!(complete && reason.is_none() && build_script.is_some());
+            Unit {
+                llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &self.f.ctx, inv, paths: &self.f.paths, store,
+                k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None,
+            }
+        }
+
         /// "Compiles" the unit: the fake rustc writes `rlib` and the dep-info
         /// `rule` and `env`. Returns what became of it.
         fn compile(&self, rlib: &str, env: &str) -> String {
@@ -11208,8 +11686,9 @@ mod tests {
             fs::File::create_new(&session).unwrap();
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
-            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
+            let (k1, complete, reason, build_script) = level1_key(&ctx, &inv, self.root.to_str().unwrap(), &self.f.paths, &self.f.env, &[], false);
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], reason, &HashMap::new()), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
 
@@ -11232,7 +11711,7 @@ mod tests {
             let cwd = self.root.to_str().unwrap();
             let key_parts = key_known.map(|known| KeyParts { cwd, env: &self.f.env, extra: &[], key_known: AtomicBool::new(known) });
             let k1 = self.key_in(&self.cmd, &self.root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             let log = fs::read_to_string(session).unwrap();
             assert!(log.lines().any(|l| l.starts_with("miss\t") && l.ends_with("\tstored")), "{log}");
@@ -11278,7 +11757,7 @@ mod tests {
         let inv = parse_invocation(&c.cmd).unwrap();
         let ctx = Ctx { explain: true, ..c.f.ctx.clone() };
         let key_parts = Some(KeyParts { cwd: c.root.to_str().unwrap(), env: &c.f.env, extra: &[], key_known: AtomicBool::new(true) });
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts };
 
         // What `forge store gc` holds while it collects: the unit does not
         // wait for it, and records nothing.
@@ -11297,6 +11776,32 @@ mod tests {
         assert!(manifest.is_file());
         unit.record_hit(&k1, &manifest);
         assert_eq!(store.key_records("foo", 10).into_iter().map(|(k, _, _)| k).collect::<Vec<_>>(), [k1]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mixed_absolute_watches_sort_by_their_portable_names() {
+        let mut a = Checkout::new("watch-order-a");
+        let shared = Fixture::new("watch-order-m");
+        let mut z = Checkout::new("watch-order-z");
+        let external = shared.dir.canonicalize().unwrap().join("external");
+        fs::create_dir(&external).unwrap();
+        assert!(a.root < external && external < z.root);
+        for c in [&mut a, &mut z] {
+            let local = c.root.join("schema");
+            fs::create_dir(&local).unwrap();
+            fs::write(local.join("table.sql"), "select 1;").unwrap();
+            c.watch(&[local.to_str().unwrap(), external.to_str().unwrap()]);
+        }
+        let key = |c: &Checkout| {
+            let inv = parse_invocation(&c.cmd).unwrap();
+            let store = Store::new(&c.f.ctx.store_root);
+            c.watched_unit(&inv, &store).k1
+        };
+        let original = key(&a);
+        assert_eq!(original, key(&z));
+        fs::write(external.join("other.sql"), "select 2;").unwrap();
+        assert_ne!(original, key(&z));
     }
 
     #[test]
@@ -11510,7 +12015,7 @@ mod tests {
         let inv = parse_invocation(&inv_line).unwrap();
         let store = Store::open(&f.ctx.store_root).unwrap();
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let (out, source) = (inv.out_dir.display(), source.display());
         let compiler = vec!["/bin/sh".to_string()];
         let args = vec!["-c".into(), format!("printf 'ok' > '{out}/libfoo-abc.rlib'; printf 'libfoo-abc.rlib: {source}\\n\\n{source}:\\n' > '{out}/foo-abc.d'")];
@@ -11624,6 +12129,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            build_script: None,
             key_parts: None,
         };
         #[cfg(unix)]
@@ -11746,6 +12252,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            build_script: None,
             key_parts: None,
         };
         assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None, &HashMap::new()), 0);
@@ -11768,9 +12275,10 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
+            build_script: None,
             key_parts: None,
         };
-        unit_b.restore(&rkey, &manifest_path, &manifest).unwrap();
+        assert!(unit_b.restore(&rkey, &manifest_path, &manifest).unwrap());
         let restored = b.paths.expand_template(&stored_stderr).unwrap();
         let esc_b = root_b.to_str().unwrap().replace('\\', r"\\");
         assert!(!restored.contains("repo_a"), "{restored}");
@@ -11895,8 +12403,8 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
-        unit.restore(&unit.k1, &path, &m).unwrap();
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        assert!(unit.restore(&unit.k1, &path, &m).unwrap());
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
         assert!(!dep.contains(a.root.to_str().unwrap()), "{dep}");
@@ -12776,7 +13284,7 @@ mod tests {
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let store = Store::new(&f.ctx.store_root);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
         let old = inv.out_dir.join(name);
@@ -12803,7 +13311,7 @@ mod tests {
         assert!(!other.exists());
         assert!(!id_file(&old).exists());
         m.outputs[1].size = 8;
-        unit.restore("k1", &manifest, &m).unwrap();
+        assert!(unit.restore("k1", &manifest, &m).unwrap());
         assert_eq!(fs::read(&old).unwrap(), b"new output");
         assert_eq!(fs::read(&other).unwrap(), b"metadata");
         assert_eq!(extern_id(&old), (unit_id("k1", &m.outputs[0].sha), true));
@@ -13553,10 +14061,11 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan { cargo_dir: Some(&incr_dir), stage_pending: true, ..IncrementalPlan::default() },
+            build_script: None,
             key_parts: None,
         };
         // 1. Cold store hit restores compiled output and stages ONLY a tiny pointer file (lazy).
-        unit.restore(&k1, &manifest_path, &m).unwrap();
+        assert!(unit.restore(&k1, &manifest_path, &m).unwrap());
         assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
         assert!(!store::has_finalized_incremental_session(&incr_dir.join("foo-1abc")));
         let ptr_path = pending_ptr_path(&incr_dir, &inv.output_stem()).unwrap();
@@ -13584,7 +14093,7 @@ mod tests {
             incr: IncrementalPlan { cargo_dir: Some(&incr_dir2), stage_pending: true, ..IncrementalPlan::default() },
             ..unit
         };
-        unit2.restore(&k1, &bad_manifest_path, &m).unwrap();
+        assert!(unit2.restore(&k1, &bad_manifest_path, &m).unwrap());
         assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
         assert!(!materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()));
         assert!(!store::has_finalized_incremental_session(&incr_dir2.join("foo-missing")));
