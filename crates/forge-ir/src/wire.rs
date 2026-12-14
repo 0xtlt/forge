@@ -1171,9 +1171,14 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
 pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &FuncDecl) {
     w.str(&d.name);
     write_signature(w, &d.sig);
-    // Bit 7 of the linkage byte marks an explicit non-zero function alignment
-    // (encoded as a trailing u32 after the flags/metadata fields).
-    w.u8(enc_linkage(d.linkage) | (((d.align != 0) as u8) << 7));
+    // Bit 6 of the linkage byte marks explicit per-function `#[target_feature]`;
+    // bit 7 marks an explicit non-zero function alignment (encoded as a trailing
+    // u32 after the flags/metadata fields).
+    w.u8(
+        enc_linkage(d.linkage)
+            | ((d.explicit_target_features as u8) << 6)
+            | (((d.align != 0) as u8) << 7),
+    );
     let flags = enc_inline(d.inline)
         | ((d.cold as u8) << 2)
         | ((d.noreturn as u8) << 3)
@@ -1203,7 +1208,8 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     let sig = read_signature(r)?;
     let raw_linkage = r.u8()?;
     let has_align = (raw_linkage & 0x80) != 0;
-    let linkage = dec_linkage(raw_linkage & 0x7f)?;
+    let explicit_target_features = (raw_linkage & 0x40) != 0;
+    let linkage = dec_linkage(raw_linkage & 0x3f)?;
     let flags = r.u8()?;
     let target_features = if flags & 0x40 != 0 {
         let (n, mut feats) = r.vec(2)?;
@@ -1223,6 +1229,9 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     } else {
         None
     };
+    if explicit_target_features && target_features.is_none() {
+        return Err(invalid());
+    }
     let wasm_import = if flags & 0x80 != 0 {
         Some(Box::new(crate::WasmImport { module: r.string()?, name: r.string()? }))
     } else {
@@ -1249,6 +1258,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         nocapture: 0,
         wasm_import,
         target_features,
+        explicit_target_features,
         align,
     })
 }

@@ -1463,6 +1463,7 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
 /// outlining a tail call.
 pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, triple: &str, policy: InlinePolicy) {
     module.decls.x86_64 = triple.starts_with("x86_64-");
+    module.decls.aarch64 = triple.starts_with("aarch64-") || triple.starts_with("arm64-");
     module.decls.msvc_eh = triple.ends_with("-windows-msvc");
     if level == OptLevel::O0 {
         inline::inline_always(module);
