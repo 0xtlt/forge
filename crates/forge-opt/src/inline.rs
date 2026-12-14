@@ -745,6 +745,10 @@ struct Done {
     partial: Option<Partial>,
     /// The same when the slow side is cold code (see [`cold_tail_plan`]).
     cold_tail: Option<Partial>,
+    /// A split at a second, replayable guard inside a widely shared loop
+    /// helper (see [`guard_split_plan`]). Kept apart from the other plans:
+    /// only the high fan-out rule in `inline_into` reads it.
+    guard_split: Option<Partial>,
     /// Callees of direct calls the early pipeline made out of indirect
     /// ones, here or in a body inlined here (see [`inline_late_calls`]).
     late: SmallVec<[FuncId; 2]>,
@@ -1136,6 +1140,136 @@ fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[(B
         Some(slow) if live == 1 && rcost > call => Some(Partial { slow, region, fast_cost: cost.saturating_sub(rcost), diverges }),
         _ => None,
     }
+}
+
+/// The instructions of a replayable guard: no write, atomic operation,
+/// volatile access or call, and a two-way branch. The out-of-line call runs
+/// them again, so only side-effect-free work may stay in the caller.
+fn replayable_guard(f: &Function, b: Block) -> Option<(Block, Block)> {
+    let (&term, body) = f.block_insts(b).split_last()?;
+    if !body.iter().all(|&i| match f.inst(i) {
+        InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
+        InstData::StackAddr { .. } | InstData::VariadicStart => false,
+        d => d.is_pure(),
+    }) {
+        return None;
+    }
+    let InstData::Brif { then_dest, else_dest, .. } = *f.inst(term) else { return None; };
+    (then_dest.block != else_dest.block).then_some((then_dest.block, else_dest.block))
+}
+
+/// A partial plan for a widely shared loop helper whose entry and second
+/// guard can be replayed: entry branches to a guard entered only from entry,
+/// and one side of that guard (`slow`) dominates a large part of the body.
+/// The caller keeps entry, the guard, the first guard's other arm and the
+/// second guard's other arm; `slow` stays an out-of-line call of the
+/// function itself. There is exactly one cut, from the guard to `slow`.
+///
+/// The removed region is exactly what `slow` dominates, so no value defined
+/// there is used outside it (SSA dominance), and only the guard may branch
+/// into it. Both guards are side-effect-free and the guard is entered only
+/// from entry, so replaying them in the new frame takes the same branch.
+/// Every block must be reachable, which keeps the region and the clone's
+/// block-parameter mapping total.
+fn guard_split_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[(Block, usize)]) -> Option<Partial> {
+    let entry = f.entry_block()?;
+    // A leading `sret` pointer is forwarded unchanged to the out-of-line
+    // call (and no kept prefix writes through it: both guards are
+    // replayable). By-value/by-ref and other hidden arguments are not.
+    if f.sig.variadic_from.is_some()
+        || f.sig.params.iter().enumerate().any(|(k, p)| match p.purpose {
+            ArgPurpose::Normal => false,
+            ArgPurpose::StructReturn => k != 0,
+            _ => true,
+        })
+    {
+        return None;
+    }
+    let (ea, eb) = replayable_guard(f, entry)?;
+    // Cheap shape check before building the CFG/dominator analyses.
+    if ![ea, eb].into_iter().any(|g| g != entry && replayable_guard(f, g).is_some()) {
+        return None;
+    }
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    if !cfg.preds(entry).is_empty() || !f.layout.iter().all(|&b| dt.is_reachable(b)) {
+        return None;
+    }
+    let per_call = unwind_call_cost();
+    let mut best: Option<Partial> = None;
+    for g in [ea, eb] {
+        if g == entry || cfg.preds(g) != [entry] {
+            continue;
+        }
+        let keep_entry = if g == ea { eb } else { ea };
+        let Some((sa, sb)) = replayable_guard(f, g) else { continue };
+        for slow in [sa, sb] {
+            if slow == entry || slow == g || cfg.preds(slow) != [g] {
+                continue;
+            }
+            let keep_guard = if slow == sa { sb } else { sa };
+            let mut region = vec![false; f.blocks.len()];
+            let mut rcost = 0usize;
+            for &b in &f.layout {
+                if !dt.dominates(slow, b) {
+                    continue;
+                }
+                region[b.index()] = true;
+                for &i in f.block_insts(b) {
+                    rcost += inst_cost_with_decls(f, decls, i);
+                }
+                if per_call != 0 {
+                    rcost += per_call * unwind_calls(f, b, decls);
+                }
+            }
+            rcost += unrolled_cost(unrolled, |h| region[h.index()]);
+            // Both arms of the first guard that are not the second guard
+            // stay inline, and the region is entered by exactly one edge.
+            if !region[slow.index()]
+                || region[entry.index()]
+                || region[g.index()]
+                || region[keep_entry.index()]
+                || region[keep_guard.index()]
+            {
+                continue;
+            }
+            let mut cut = 0;
+            let mut invalid = false;
+            for &b in &f.layout {
+                if region[b.index()] {
+                    continue;
+                }
+                for t in f.successors(b) {
+                    if !region[t.index()] {
+                        continue;
+                    }
+                    if b != g || t != slow {
+                        invalid = true;
+                        break;
+                    }
+                    cut += 1;
+                }
+                if invalid {
+                    break;
+                }
+            }
+            if invalid || cut != 1 {
+                continue;
+            }
+            // The fast side needs its own exit: the clone must be able to
+            // reach `cont` without the removed region.
+            if !f.layout.iter().any(|&b| {
+                !region[b.index()] && matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Return { .. }))
+            }) {
+                continue;
+            }
+            let fast = cost.saturating_sub(rcost) + 4 + f.block_params(entry).len() / 2;
+            if fast.saturating_mul(2) < cost && best.as_ref().is_none_or(|p| fast < p.fast_cost) {
+                best = Some(Partial { slow, region, fast_cost: fast, diverges: false });
+            }
+        }
+    }
+    best
 }
 
 /// The out-of-line call replays the guard in a new frame.
@@ -1843,6 +1977,24 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         } else {
             None
         };
+        // A split behind a second guard only ever serves the high fan-out
+        // rule below; keep it (and its dominator analysis) for that shape.
+        let guard_split = if level == OptLevel::O3
+            && !decls.whole_program
+            && !info.share_callees
+            && crate::options().inline_threshold.is_none()
+            && info.call_sites[fid.index()] >= GUARD_SPLIT_SITES
+            && has_loop
+            && non_cold_calls == 0
+            && !has_indirect_call
+            && cost > O2_THRESHOLD
+            && !matches!(decls.func(fid).inline, InlineHint::Always | InlineHint::Never)
+            && decls.func(fid).linkage != Linkage::Weak
+        {
+            guard_split_plan(&body, cost, decls, &unrolled)
+        } else {
+            None
+        };
         let predicate_path = predicate_path_cost(&body);
         let costly_to_duplicate = refine_large_inlining
             && decls.func(fid).inline == InlineHint::None
@@ -1894,6 +2046,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             slot_bytes,
             partial,
             cold_tail,
+            guard_split,
             late,
             repeat_capped,
             has_feature_blocked_calls,
@@ -3622,6 +3775,9 @@ const MOVED_BODY_ROOM: usize = 1500;
 
 /// The O3 threshold for a callee with more than `O3_FEW_SITES` call sites.
 const O3_THRESHOLD: usize = 110;
+/// Very high fan-out at which a looping helper's slow side may stay out of
+/// line behind a second replayable guard (see [`guard_split_plan`]).
+const GUARD_SPLIT_SITES: u32 = 256;
 /// O3 takes a callee with at most `O3_FEW_SITES` call sites up to
 /// `O3_FEW_THRESHOLD` outside loops and `O3_FEW_LOOP_THRESHOLD` inside
 /// (the loop bonus comes on top): a mid-size helper that few callers
@@ -4624,6 +4780,8 @@ fn inline_into(
                 let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| dn.is_simd_feature_leaf_site(d, cost, partial));
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
+                let mut guard_split = false;
+                let mut guard_charge = 0usize;
                 if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
                     && !d.cold && !d.noreturn
                     && dn.partial.is_none()
@@ -5200,6 +5358,44 @@ fn inline_into(
                 if choice.is_some() && catches_in_pad(f, b, &dn.body, decls) {
                     choice = None;
                 }
+                // A very widely shared looping helper that would otherwise be
+                // fully inlined here keeps only the fast side of a second
+                // replayable guard; the slow side stays an out-of-line call.
+                // This is a size rule: leave hot and forced sites, callbacks,
+                // dropped results, known arguments and other policies alone.
+                // It runs after the repeat cap, footprint and benefit gates
+                // and only where the full copy fits the caller's growth room.
+                if level == OptLevel::O3
+                    && !decls.whole_program
+                    && !info.share_callees
+                    && crate::options().inline_threshold.is_none()
+                    && !pgo_hot
+                    && !cold
+                    && !pad
+                    && !only
+                    && !ponly
+                    && !dropped
+                    && lvl_depth == 0
+                    && !resolved_callback
+                    && !xcrate(callee)
+                    && info.call_sites[callee.index()] >= GUARD_SPLIT_SITES
+                    && info.call_sites[fid.index()] < MANY_SITES
+                    && consts.is_empty()
+                    && dn.has_loop
+                    && dn.non_cold_calls == 0
+                    && !dn.has_indirect_call
+                    && decls.func(callee).inline != InlineHint::Always
+                    && !decls.func(callee).drop_glue
+                    && !feature_leaf_site(choice)
+                    && choice.is_some_and(|(cost, partial)| !partial && cost > O2_THRESHOLD && size + cost <= max_size)
+                    && let Some(p) = &dn.guard_split
+                    && p.fast_cost < choice.unwrap().0
+                {
+                    guard_charge = choice.unwrap().0;
+                    choice = Some((p.fast_cost, true));
+                    cold_tail = false;
+                    guard_split = true;
+                }
                 if let Some((cost, partial)) = choice {
                     let always = decls.func(callee).inline == InlineHint::Always;
                     let d = decls.func(callee);
@@ -5212,28 +5408,40 @@ fn inline_into(
                         // Only the full copy the footprint rule judged is charged,
                         // by what survives of it when that was asked.
                         footprint_charge = match charged {
-                            Some((c, left)) if !partial && !dropped && c == cost => left.unwrap_or(cost),
+                            Some((c, left)) if !dropped && ((!partial && c == cost) || (guard_split && c == guard_charge)) => left.unwrap_or(c),
                             _ => 0,
                         };
-                        pick = Some((pos, i, callee, dn, cost, partial, dropped, !consts.is_empty(), cold_tail, lvl_depth));
+                        pick = Some((pos, i, callee, dn, cost, guard_charge, partial, dropped, !consts.is_empty(), cold_tail, guard_split, lvl_depth));
                         break;
                     }
                 }
             }
         }
-        let Some((pos, call, callee, dn, cost, partial, dropped, had_consts, cold_tail, site_depth)) = pick else { continue };
+        let Some((pos, call, callee, dn, cost, guard_charge, partial, dropped, had_consts, cold_tail, guard_split, site_depth)) = pick else { continue };
         if block_ponly && let Some(r) = reopened.iter_mut().find(|r| r.0 == callee && r.1 > 0) {
             r.1 -= 1;
         }
         dinfo = None;
         let body = &dn.body;
-        let slow = if partial { (if cold_tail { &dn.cold_tail } else { &dn.partial }).as_ref().map(|p| (p, callee)) } else { None };
+        let slow = if partial {
+            let plan = if cold_tail {
+                &dn.cold_tail
+            } else if guard_split {
+                &dn.guard_split
+            } else {
+                &dn.partial
+            };
+            plan.as_ref().map(|p| (p, callee))
+        } else {
+            None
+        };
         let rep_cost = if (site_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && dn.has_loop) {
             REPEAT_NOLOOP_COST
         } else {
             REPEAT_COST
         };
-        if cost > rep_cost
+        let charge = if guard_split { guard_charge } else { cost };
+        if charge > rep_cost
             && !dropped
             && !dn.is_simd_feature_leaf_site(decls.func(callee), cost, partial)
             && decls.func(callee).inline != InlineHint::Always
@@ -5265,8 +5473,8 @@ fn inline_into(
         if !partial {
             caller_slot_bytes = caller_slot_bytes.saturating_add(dn.slot_bytes);
         }
-        if shared_copy && !partial {
-            copies += cost;
+        if shared_copy && (!partial || guard_split) {
+            copies += charge;
         }
         footprint_copies += footprint_charge;
         count += 1;
@@ -6809,6 +7017,217 @@ block2:
                 check_run(&orig, &opt, name, &[11, 3]);
             }
         }
+    }
+
+    /// A loop helper whose entry and second guard are replayable: entry
+    /// checks `a < n`, the guard checks `a < 8`, the fast side sums `a..n`,
+    /// and the slow side runs `slow_ops` arithmetic instructions and returns.
+    fn guarded_loop_helper(name: &str, hint: &str, slow_ops: usize) -> String {
+        let mut slow = String::from("  s0 = iadd a, n\n");
+        for k in 1..slow_ops {
+            if k % 2 == 0 {
+                writeln!(slow, "  s{k} = iadd s{}, a", k - 1).unwrap();
+            } else {
+                writeln!(slow, "  s{k} = imul s{}, n", k - 1).unwrap();
+            }
+        }
+        let last = slow_ops.saturating_sub(1);
+        format!(r#"func @{name}(i64, i64) -> i64 local{hint} {{
+block0(a: i64, n: i64):
+  ok = icmp ult a, n
+  brif ok, block1, block2
+block1:
+  eight = iconst.i64 8
+  small = icmp ult a, eight
+  brif small, block3, block4
+block2:
+  return a
+block3:
+  jump block5(a, a)
+block4:
+{slow}  return s{last}
+block5(acc5: i64, i5: i64):
+  acc = iadd acc5, i5
+  one = iconst.i64 1
+  next = iadd i5, one
+  more = icmp ult next, n
+  brif more, block5(acc, next), block6(acc)
+block6(acc6: i64):
+  return acc6
+}}
+"#)
+    }
+
+    fn guarded_callers(src: &mut String, count: usize) {
+        for k in 0..count {
+            write!(src, "func @c{k}(i64, i64) -> i64 export {{\nblock0(a: i64, n: i64):\n  r = call @helper(a, n)\n  t = iadd r, n\n  return t\n}}\n").unwrap();
+        }
+    }
+
+    /// 260 non-constant callers: the split keeps the fast side inlined and
+    /// the rich slow side out of line. A caller with a known argument still
+    /// takes the whole body, and two callers keep full inlining.
+    #[test]
+    fn second_guard_split_keeps_the_fast_side_of_a_very_shared_loop_helper() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut src = guarded_loop_helper("helper", "", 60);
+        guarded_callers(&mut src, 260);
+        src.push_str("func @ck(i64) -> i64 export {\nblock0(n: i64):\n  three = iconst.i64 3\n  r = call @helper(three, n)\n  t = iadd r, n\n  return t\n}\n");
+        let (orig, opt) = optimize_early(&src);
+        assert!(calls(&opt, "c0", "helper"), "the slow side must stay a call:\n{opt}");
+        assert!(!calls(&opt, "ck", "helper"), "a known argument keeps full inlining:\n{opt}");
+        let c0 = opt.body(opt.decls.func_by_name("c0").unwrap()).unwrap();
+        let text = forge_ir::print::function_to_string(c0, Some(&opt.decls));
+        assert!(text.matches("brif").count() >= 3, "entry, second guard and loop must be inlined:\n{text}");
+        assert!(!text.contains("imul"), "the slow side must not be copied:\n{text}");
+        for args in [[3, 9], [20, 40], [0, 5], [7, 8], [100, 101]] {
+            check_run(&orig, &opt, "c0", &args);
+        }
+        check_run(&orig, &opt, "ck", &[9]);
+
+        // Below the fan-out threshold the whole body still inlines.
+        let mut few = guarded_loop_helper("helper", "", 60);
+        guarded_callers(&mut few, 2);
+        let (_, few_opt) = optimize_early(&few);
+        assert!(!calls(&few_opt, "c0", "helper"), "few sites keep full inlining:\n{few_opt}");
+    }
+
+    /// A write or call in either replayable guard executes twice if split:
+    /// no split, so the whole body inlines as before.
+    #[test]
+    fn second_guard_split_rejects_side_effects_on_either_guard() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let base = guarded_loop_helper("helper", "", 60);
+        for (entry, guard) in [
+            (false, "  store a, n\n  small = icmp ult a, eight"),
+            (true, "  small = icmp ult a, eight"),
+        ] {
+            let mut helper = base.replace("  small = icmp ult a, eight", guard);
+            if entry {
+                helper = helper.replace("  ok = icmp ult a, n", "  store a, n\n  ok = icmp ult a, n");
+            }
+            let mut src = helper;
+            guarded_callers(&mut src, 260);
+            let (_, opt) = optimize_early(&src);
+            assert!(!calls(&opt, "c0", "helper"), "side effects in a guard must prevent the split:\n{opt}");
+        }
+        // A call in the second guard is a side effect too.
+        let mut src = base
+            .replace("  small = icmp ult a, eight", "  call @sink(a)\n  small = icmp ult a, eight");
+        src.insert_str(0, "decl @sink(i64) import cold nounwind\n");
+        guarded_callers(&mut src, 260);
+        let (_, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "c0", "helper"), "a call in a guard must prevent the split:\n{opt}");
+    }
+
+    /// The split is an O3, non-LTO, default-policy rule outside PGO-hot
+    /// sites: forced inlining and whole-program or shared-callee policies
+    /// keep the full copy.
+    #[test]
+    fn second_guard_split_stays_out_of_forced_and_other_policies() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut forced = guarded_loop_helper("helper", " alwaysinline", 60);
+        guarded_callers(&mut forced, 260);
+        let (_, forced) = optimize_early(&forced);
+        assert!(!calls(&forced, "c0", "helper"), "forced inlining must not split:\n{forced}");
+
+        let mut whole = guarded_loop_helper("helper", "", 60);
+        guarded_callers(&mut whole, 260);
+        let mut m = parse_module(&whole).unwrap();
+        m.decls.whole_program = true;
+        optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        assert!(!calls(&m, "c0", "helper"), "whole-program inlining must not split:\n{m}");
+
+        let mut shared = guarded_loop_helper("helper", "", 60);
+        guarded_callers(&mut shared, 260);
+        let mut m = parse_module(&shared).unwrap();
+        optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::ShareCallees);
+        verify_module(&m).unwrap();
+        assert!(!calls(&m, "c0", "helper"), "ShareCallees must not split:\n{m}");
+    }
+
+    /// The measured decoder shape: an `sret` pointer followed by ordinary
+    /// arguments, a replayable entry and second guard, a loop on the fast
+    /// side, and stores through the pointer on both sides. The kept prefix
+    /// forwards the original pointer unchanged; the slow side stays a call.
+    fn guarded_sret_helper(name: &str, slow_ops: usize) -> String {
+        let mut slow = String::from("  s0 = iadd a, n\n");
+        for k in 1..slow_ops {
+            if k % 2 == 0 {
+                writeln!(slow, "  s{k} = iadd s{}, a", k - 1).unwrap();
+            } else {
+                writeln!(slow, "  s{k} = imul s{}, n", k - 1).unwrap();
+            }
+        }
+        let last = slow_ops.saturating_sub(1);
+        format!(r#"func @{name}(i64 sret, i64, i64) local {{
+block0(p: i64, a: i64, n: i64):
+  ok = icmp ult a, n
+  brif ok, block1, block2
+block1:
+  eight = iconst.i64 8
+  small = icmp ult a, eight
+  brif small, block3, block4
+block2:
+  store a, p
+  return
+block3:
+  jump block5(a, a)
+block4:
+{slow}  store s{last}, p
+  return
+block5(acc5: i64, i5: i64):
+  acc = iadd acc5, i5
+  one = iconst.i64 1
+  next = iadd i5, one
+  more = icmp ult next, n
+  brif more, block5(acc, next), block6(acc)
+block6(acc6: i64):
+  store acc6, p
+  return
+}}
+"#)
+    }
+
+    fn guarded_sret_callers(src: &mut String, count: usize) {
+        for k in 0..count {
+            write!(src, "func @c{k}(i64, i64) -> i64 export {{\n  ss0 = slot 8 align 8\nblock0(a: i64, n: i64):\n  p = stack_addr ss0\n  call @helper(p, a, n)\n  r = load.i64 notrap p\n  t = iadd r, n\n  return t\n}}\n").unwrap();
+        }
+    }
+
+    /// The `sret` pointer is forwarded unchanged to the out-of-line slow
+    /// call while the fast side (with its loop and stores) stays inline.
+    #[test]
+    fn second_guard_split_keeps_the_fast_side_of_an_sret_loop_helper() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut src = guarded_sret_helper("helper", 60);
+        guarded_sret_callers(&mut src, 260);
+        let (orig, opt) = optimize_early(&src);
+        assert!(calls(&opt, "c0", "helper"), "the slow side must stay a call:\n{opt}");
+        let c0 = opt.body(opt.decls.func_by_name("c0").unwrap()).unwrap();
+        let text = forge_ir::print::function_to_string(c0, Some(&opt.decls));
+        assert!(text.matches("brif").count() >= 3, "entry, second guard and loop must be inlined:\n{text}");
+        assert!(!text.contains("imul"), "the slow side must not be copied:\n{text}");
+        for args in [[3, 9], [20, 40], [0, 5], [7, 8], [100, 101]] {
+            check_run(&orig, &opt, "c0", &args);
+        }
+
+        // A write through the `sret` pointer before the second guard makes
+        // the kept prefix non-replayable: the whole body inlines instead.
+        let mut src = guarded_sret_helper("helper", 60)
+            .replace("  small = icmp ult a, eight", "  store a, p\n  small = icmp ult a, eight");
+        guarded_sret_callers(&mut src, 260);
+        let (_, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "c0", "helper"), "a prefix write must prevent the sret split:\n{opt}");
     }
 
     /// `sha1_digest_round_x4(abcd, work, 0)`: a `match` on the round's
