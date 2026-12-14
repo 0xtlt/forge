@@ -2555,3 +2555,31 @@ block0(a: i64, b: i64):
     }
     run("conditional-stride", &[(&shared, Run::Values(shared_cases)), (&scaled, Run::Values(scaled_cases))]);
 }
+
+#[test]
+fn constant_high_product_combines_the_shift_and_ignores_dirty_upper_bits() {
+    let mut funcs = Vec::new();
+    let mut runs = Vec::new();
+    let edges = [0u64, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    for c in edges.into_iter().chain([0x5b4f_ffcb, 0x8000_0001, 0xcccc_cccd]) {
+        for n in 0..32 {
+            let args = if n % 2 == 0 { "x, c" } else { "c, x" };
+            let result = if n == 0 { "r = uext.i64 h".to_owned() } else {
+                format!("k = iconst.i32 {n}\n  q = ushr h, k\n  r = uext.i64 q")
+            };
+            let f = compile(&format!("func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  x = trunc.i32 a
+  c = iconst.i32 {c}
+  h = umulhi {args}
+  {result}
+  return r
+}}"));
+            // shr r64, 32+n. A second shift or a 32-bit mul would miss this.
+            assert!(f.code.windows(4).any(|w| w[0] & 0xf8 == 0x48 && w[1] == 0xc1 && w[2] & 0xf8 == 0xe8 && w[3] == 32 + n), "{:02x?}", f.code);
+            funcs.push(f);
+            runs.push(Run::Values(edges.map(|x| (0xdead_beef_0000_0000 | x, 0, (x * c) >> (32 + n))).into()));
+        }
+    }
+    run("umulhi32", &funcs.iter().zip(runs).collect::<Vec<_>>());
+}

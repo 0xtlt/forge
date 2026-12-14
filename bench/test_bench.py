@@ -6,7 +6,6 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
-import math
 import os
 import shutil
 import signal
@@ -20,6 +19,11 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+
+if __package__:
+    from . import laravel_rust as chirper
+else:
+    import laravel_rust as chirper
 
 BENCH_PATH = Path(__file__).resolve().with_name("bench.py")
 _SPEC = importlib.util.spec_from_file_location("forge_bench", BENCH_PATH)
@@ -4936,6 +4940,79 @@ class ShopifyTightenedGatesTests(unittest.TestCase):
         self.assertEqual(by_metric["O3 wasm size limit"]["severity"], "failure")
         self.assertEqual(by_metric["O3 exec 200L limit"]["severity"], "failure")
         self.assertTrue(bench._has_blocking_regressions(regs))
+
+
+class LaravelRustTests(unittest.TestCase):
+    def test_pinned_chirper_is_opt_in(self) -> None:
+        for group in ("all", "core", "external", "rust-apps"):
+            self.assertNotIn("laravel-rust", bench.validate_suite_list(group))
+        self.assertEqual(bench.validate_suite_list("laravel,laravel-rust"), ["laravel", "laravel-rust"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = {"manifest": {"ref": "test", "toolchains": ["1.100.1"]}}
+            with (
+                patch.object(bench, "load_prebuilt_bundle", return_value=bundle),
+                patch.object(bench, "clone_or_use_repo", return_value=(root, None)) as clone,
+                patch.object(bench, "run_cargo_project_suite", return_value={"status": "skipped"}) as cargo,
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+            ):
+                bench.main(["--only", "laravel-rust", "--baseline-bin-dir", tmp, "--head-bin-dir", tmp])
+            self.assertEqual(clone.call_args.args[0], "https://github.com/laravel/laravel-framework-benchmarking-2026.git")
+            self.assertEqual(clone.call_args.kwargs["ref"], "820bd6cde24f4b7cd7d0956874f724309ea0cb3e")
+            self.assertEqual(cargo.call_args.args[1], root / "laravel-rust")
+            self.assertEqual(cargo.call_args.args[3], bench.DEFAULT_STABLE_TOOLCHAIN)
+            self.assertEqual(cargo.call_args.kwargs["build_extra_args"], ["--locked"])
+            self.assertEqual(cargo.call_args.kwargs["binary_name"], "chirper-laravel-rust")
+
+    def test_mysql_cleanup_on_failure(self) -> None:
+        with (
+            patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            patch.object(subprocess, "check_output", return_value="127.0.0.1:49152"),
+            self.assertRaisesRegex(RuntimeError, "migration"),
+            chirper.mysql("podman", "2,3") as url,
+        ):
+            self.assertTrue(url.endswith("@127.0.0.1:49152/chirper"))
+            raise RuntimeError("migration failed")
+        start = run.call_args_list[0].args[0]
+        self.assertIn("--rm", start)
+        self.assertIn("--tmpfs", start)
+        self.assertEqual(run.call_args.args[0], ["podman", "rm", "-fv", start[start.index("--name") + 1]])
+
+    def test_wrk_errors_invalidate_a_sample(self) -> None:
+        result = subprocess.CompletedProcess([], 0, stdout='{"requests":123,"errors":1}\n')
+        with patch.object(subprocess, "run", return_value=result), self.assertRaisesRegex(RuntimeError, "wrk"):
+            chirper.measure("http://127.0.0.1", 1, 2, 16, False)
+
+    def test_interleaved_http_and_json_parity(self) -> None:
+        from contextlib import nullcontext
+
+        bins = {key: Path(key) for key in chirper.LABELS}
+        with (
+            patch.object(chirper, "cpu_groups", return_value=[[n, n + 8] for n in range(8)]),
+            patch.object(sys, "platform", "linux"),
+            redirect_stderr(io.StringIO()),
+            patch.object(shutil, "which", side_effect=lambda exe: exe),
+            patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
+            patch.object(chirper, "mysql", return_value=nullcontext("test")) as db,
+            patch.object(chirper, "server", return_value=nullcontext(123)) as server,
+            patch.object(chirper, "fixture", return_value={"id": 200}) as fixture,
+            patch.object(chirper, "measure", return_value={"req_s": 100}),
+        ):
+            http = chirper.benchmark(bins, Path("."), 3)
+            db.assert_called_once_with("podman", "4,12,5,13,6,14")
+            self.assertTrue(http["identical_json"])
+            self.assertEqual([p["cpus"] for p in http["profiles"]], [[0], [0, 1, 2, 3]])
+            order = [c.args[0].name for c in server.call_args_list]
+            self.assertEqual(order, ["cargo", "baseline", "head", "baseline", "head", "cargo", "head", "cargo", "baseline"] * 2)
+            fixture.side_effect = [{"id": 200}, {"id": 199}]
+            with self.assertRaisesRegex(ValueError, "baseline JSON"):
+                chirper.benchmark(bins, Path("."), 1)
+        suite = {"status": "ok", "http": http, **{label: {"status": "ok"} for label in bins}}
+        report = {"suites": {"laravel-rust": suite}}
+        self.assertIn("4 CPU req/s", bench.render_markdown(report))
+        suite["http"] = {"status": "failed", "reason": "head JSON differs from cargo"}
+        failures, _ = bench.analyze_report_findings(report, 5.0)
+        self.assertTrue(any(f["metric"] == "HTTP benchmark" and f["severity"] == "failure" for f in failures))
 
 
 if __name__ == "__main__":
