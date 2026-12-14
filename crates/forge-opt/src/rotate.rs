@@ -1056,6 +1056,10 @@ fn simplify_inclusive_range_loop(f: &mut Function) -> bool {
         f.blocks[latch_b.index()].insts.push(new_latch_br);
 
         remove_unreachable_blocks(f);
+        // `v_next` is an alias of `add_v` now, and the body may still use
+        // it. Hand over operands with no alias left: `compact` and the
+        // passes after this one trust them to be resolved in the pipeline.
+        resolve_aliases(f);
         return true;
     }
     false
@@ -1189,6 +1193,59 @@ block4(res: i8):
         verify_module(&m).unwrap();
         for (start, end) in [(0u8, 0u8), (0, 5), (5, 3), (253, 255), (255, 255), (255, 0)] {
             let args = [Val::i8(start as i8), Val::i8(end as i8)];
+            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
+        }
+    }
+
+    // The next value is also used in the body, off the back edge (`block4`):
+    // the increment stays where the overflow add was, and that use must name
+    // the new add, not an alias of it. In the pipeline, `compact` trusts the
+    // operands to be resolved and panicked on it ("dangling value").
+    #[test]
+    fn simplify_inclusive_range_loop_leaves_no_aliased_body_use_of_next() {
+        let orig = parse_module(
+            r#"
+func @sum_next(i8, i8, i8) -> i64 export {
+block0(start: i8, end: i8, k: i8):
+  z8 = iconst.i8 0
+  z64 = iconst.i64 0
+  jump block1(start, z8, z64)
+block1(x: i8, exh: i8, acc: i64):
+  brif exh, block6(acc), block2
+block2:
+  gt = icmp ugt x, end
+  brif gt, block6(acc), block3
+block3:
+  one = iconst.i8 1
+  nx, ov = uadd_overflow x, one
+  hit = icmp eq x, k
+  brif hit, block4, block5(acc)
+block4:
+  nx64 = uext.i64 nx
+  acc2 = iadd acc, nx64
+  jump block5(acc2)
+block5(acc1: i64):
+  jump block1(nx, ov, acc1)
+block6(res: i64):
+  return res
+}
+"#,
+        )
+        .unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("sum_next").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        let f = m.body(id).unwrap();
+        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+        assert!(!ir.contains("uadd_overflow"), "expected overflow check removed:\n{ir}");
+        if let Some((b, i, v)) = crate::util::find_aliased_operand(f) {
+            panic!("rotate left aliased operand {v} in {i} ({b}):\n{ir}");
+        }
+        verify_module(&m).unwrap();
+        for (start, end, k) in [(0u8, 0u8, 0u8), (0, 5, 3), (5, 3, 4), (253, 255, 254), (255, 255, 255), (255, 0, 255), (250, 255, 7)] {
+            let args = [Val::i8(start as i8), Val::i8(end as i8), Val::i8(k as i8)];
             check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
         }
     }
