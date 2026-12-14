@@ -1043,7 +1043,7 @@ fn uses_gnu_as(triple: &str) -> bool {
 /// Probe the assembler only for sources that would change.
 pub(crate) fn write_assembly(triple: &str, source: &Path, text: &str) -> std::io::Result<()> {
     if triple.starts_with("x86_64-") && triple.contains("-linux-")
-        && let Some(adapted) = crate::asm::gnu::macro_arguments(text)
+        && let Some(adapted) = crate::asm::gnu::adapt(text)
         && uses_gnu_as(triple)
     {
         return std::fs::write(source, adapted);

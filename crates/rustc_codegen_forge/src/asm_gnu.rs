@@ -1,3 +1,4 @@
+//! On x86 GNU as treats '/' as division even in a '//' comment.
 //! GNU as also separates macro arguments at blanks. LLVM ignores blanks
 //! next to certain operators (#1318). Removing those blanks preserves
 //! precedence after substitution.
@@ -29,23 +30,33 @@ fn next_token<'a>(input: &mut &'a str, alternate: bool, depth: usize) -> Token<'
     let start = *input;
     let mut blanks = 0;
     loop {
-        let trimmed = input.trim_start_matches([' ', '\t', '\r']);
+        let trimmed = input.trim_start_matches([' ', '\t']);
         blanks += usize::from(trimmed.len() != input.len());
         *input = trimmed;
         let Some(comment) = input.strip_prefix("/*") else { break };
-        let Some(end) = comment.find("*/") else { break };
-        *input = &comment[end + 2..];
+        *input = comment.split_once("*/").map_or("", |(_, rest)| rest);
     }
     let gap = &start[..start.len() - input.len()];
     let s = *input;
     let len = if s.starts_with('#') || s.starts_with("//") {
-        s.find('\n').unwrap_or(s.len())
+        s.find(['\r', '\n']).unwrap_or(s.len())
+    } else if s.starts_with("\r\n") {
+        2
+    } else if !alternate && let Some(literal) = s.strip_prefix('\'') {
+        // Outside .altmacro, a single quote introduces one character or
+        // escape. GAS allows the closing quote to be omitted (AT&T's $'").
+        let mut chars = literal.strip_prefix('\\').unwrap_or(literal).chars();
+        if !chars.as_str().starts_with(['\r', '\n']) {
+            chars.next();
+        }
+        let rest = chars.as_str();
+        s.len() - rest.strip_prefix('\'').unwrap_or(rest).len()
     } else if s.starts_with(['"', '\'']) || (alternate && s.starts_with('<') && !s.starts_with("<<")) {
         let (quote, escape) = if s.starts_with('<') { ('>', '!') } else { (s.as_bytes()[0] as char, '\\') };
         let mut chars = s[1..].char_indices();
         let mut end = s.len();
         while let Some((i, c)) = chars.next() {
-            if c == '\n' {
+            if quote != '"' && matches!(c, '\r' | '\n') {
                 end = i + 1;
                 break;
             }
@@ -158,7 +169,7 @@ fn statements(text: &str, mut visit: impl FnMut(&[Token], &str, &[Token], Token)
     let mut rest = text;
     loop {
         let end = next_token(&mut rest, alternate, depth);
-        if !matches!(end.text, "" | "\n" | ";") && !end.text.starts_with('#') && !end.text.starts_with("//") {
+        if !matches!(end.text, "" | "\n" | "\r" | "\r\n" | ";") && !end.text.starts_with('#') && !end.text.starts_with("//") {
             match end.text {
                 "(" | "[" => depth += 1,
                 ")" | "]" => depth = depth.saturating_sub(1),
@@ -182,10 +193,50 @@ fn statements(text: &str, mut visit: impl FnMut(&[Token], &str, &[Token], Token)
     }
 }
 
-pub(crate) fn macro_arguments(text: &str) -> Option<String> {
-    if !text.match_indices('.').any(|(i, _)| text.as_bytes()[i..].get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b".macro"))) {
-        return None;
+/// Use the macro parser or the comment-only path, never both. Only changed
+/// sources need the driver's assembler probe.
+pub(crate) fn adapt(text: &str) -> Option<String> {
+    let mut comments = false;
+    for (i, _) in text.match_indices(['.', '/']) {
+        let rest = &text.as_bytes()[i..];
+        if rest.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b".macro")) {
+            return macro_arguments(text);
+        }
+        comments |= rest.starts_with(b"//");
     }
+    if !comments { return None; }
+    let out = strip_line_comments(text);
+    (out != text).then_some(out)
+}
+
+fn write_end(out: &mut String, end: Token, macro_call: bool) {
+    out.push_str(end.gap);
+    if let Some(comment) = end.text.strip_prefix("//") {
+        // Keep trailing macro comments. At the start of a line, changing
+        // // to # could turn a comment into a GAS line directive.
+        if macro_call {
+            out.push('#');
+            out.push_str(comment);
+        }
+    } else {
+        // LLVM ends a statement at a lone carriage return, GAS does not.
+        out.push_str(if end.text == "\r" { "\n" } else { end.text });
+    }
+}
+
+/// Strip LLVM-style line comments (e.g. in compiler_builtins' __rust_probestack)
+/// without touching strings, character literals, block comments or # comments.
+fn strip_line_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    statements(text, |prefix, _, args, end| {
+        write_tokens(&mut out, prefix);
+        write_tokens(&mut out, args);
+        write_end(&mut out, end, false);
+    });
+    out
+}
+
+fn macro_arguments(text: &str) -> Option<String> {
     // A call in a macro body is resolved at expansion time. Its callee
     // may be defined later in the file, before the outer macro is used.
     let mut definitions = FxHashMap::default();
@@ -194,8 +245,6 @@ pub(crate) fn macro_arguments(text: &str) -> Option<String> {
             definitions.insert(id.text.to_ascii_lowercase(), Parameters::parse(params));
         }
     });
-    if definitions.is_empty() { return None; }
-
     let mut active = FxHashMap::default();
     let mut deferred = 0usize;
     let mut out = String::with_capacity(text.len());
@@ -225,21 +274,66 @@ pub(crate) fn macro_arguments(text: &str) -> Option<String> {
         } else {
             write_tokens(&mut out, args);
         }
-        out.push_str(end.gap);
-        if let Some(comment) = end.text.strip_prefix("//") {
-            // In x86 GAS, '/' is division even in a trailing comment.
-            out.push('#');
-            out.push_str(comment);
-        } else {
-            out.push_str(end.text);
-        }
+        write_end(&mut out, end, params.is_some());
     });
     (out != text).then_some(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::macro_arguments;
+    use super::{adapt, macro_arguments, strip_line_comments};
+
+    #[test]
+    fn line_comments_go_but_strings_and_block_comments_stay() {
+        assert_eq!(strip_line_comments("mov r11, rax // copy\ncmp r11, 0x1000\n"), "mov r11, rax \ncmp r11, 0x1000\n");
+        assert_eq!(strip_line_comments("// whole line\nret"), "\nret");
+        assert_eq!(strip_line_comments(".ascii \"http://a\" // c"), ".ascii \"http://a\" ");
+        assert_eq!(strip_line_comments(".ascii \"q\\\"//\" // c"), ".ascii \"q\\\"//\" ");
+        assert_eq!(strip_line_comments("/* a // b */ nop // c\nnop"), "/* a // b */ nop \nnop");
+        assert_eq!(strip_line_comments("/* a\n// b */ nop"), "/* a\n// b */ nop");
+        assert_eq!(strip_line_comments("div rcx\n"), "div rcx\n");
+        // `#` comments are GNU as's own: nothing in them opens a block or a string.
+        assert_eq!(strip_line_comments("# /* glob path/*\nnop // c"), "# /* glob path/*\nnop ");
+        assert_eq!(strip_line_comments("# \"path\\\nnop // c"), "# \"path\\\nnop ");
+        // Character literals, closed or not (AT&T).
+        assert_eq!(strip_line_comments("mov al, '\"' // quote"), "mov al, '\"' ");
+        assert_eq!(strip_line_comments("mov $'\", %al // quote"), "mov $'\", %al ");
+        assert_eq!(strip_line_comments("mov $'a, %al // c"), "mov $'a, %al ");
+        assert_eq!(strip_line_comments("mov $'#, %al // c"), "mov $'#, %al ");
+        assert_eq!(strip_line_comments("mov al, '\\'' // c"), "mov al, '\\'' ");
+        // A string over several lines keeps what its later lines hold.
+        let multiline = ".ascii \"line1\nhttp://a\"\n.text // c\nmy_fn:";
+        assert_eq!(strip_line_comments(multiline), ".ascii \"line1\nhttp://a\"\n.text \nmy_fn:");
+        let multiline = ".ascii \"line1\n/* not a comment\"\nnop // c";
+        assert_eq!(strip_line_comments(multiline), ".ascii \"line1\n/* not a comment\"\nnop ");
+        // Text that ends inside a string or after a lone backslash stays whole.
+        assert_eq!(strip_line_comments(".ascii \"a//b"), ".ascii \"a//b");
+        assert_eq!(strip_line_comments(".ascii \"a\\"), ".ascii \"a\\");
+        assert_eq!(strip_line_comments("mov al, '"), "mov al, '");
+        assert_eq!(strip_line_comments("mov al, '\\"), "mov al, '\\");
+        assert_eq!(strip_line_comments("nop /* open // c"), "nop /* open // c");
+        // A lone `\r` ends a line, as in LLVM; `\r\n` stays as it is.
+        assert_eq!(strip_line_comments("nop // c\rnop"), "nop \nnop");
+        assert_eq!(strip_line_comments(".byte 1\r.byte 2"), ".byte 1\n.byte 2");
+        assert_eq!(strip_line_comments("# c\r.byte 2"), "# c\n.byte 2");
+        assert_eq!(strip_line_comments("nop // c\r\nnop"), "nop \r\nnop");
+        assert_eq!(strip_line_comments(".ascii \"a\rb\" /* \r */"), ".ascii \"a\rb\" /* \r */");
+    }
+
+    #[test]
+    fn comments_with_and_without_macro_calls() {
+        let unchanged = ".ascii \"http://x\"\n.quad 8/2 /* // */ # //\n";
+        assert_eq!(adapt(unchanged), None);
+        assert_eq!(adapt(".quad 8/2\n"), None);
+        let text = format!("// 12 \"x.c\"\n{unchanged}mov $'\", %al // quote\n");
+        let expected = format!("\n{unchanged}mov $'\", %al \n");
+        assert_eq!(adapt(&text).unwrap(), expected);
+        let def = ".macro m n\n.endm\n";
+        let src = format!("{def}{text}m 6 * 7 // product\n");
+        assert_eq!(adapt(&src).unwrap(), format!("{def}{expected}m 6*7 # product\n"));
+        assert_eq!(adapt(&format!("{def}{unchanged}")), None);
+        assert_eq!(adapt(&format!("{def}.altmacro\nm <http://x>\nm 'a//b'\n.noaltmacro\n")), None);
+    }
 
     #[test]
     fn only_macro_calls_change() {
