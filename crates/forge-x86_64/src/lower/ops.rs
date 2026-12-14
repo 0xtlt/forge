@@ -1302,6 +1302,28 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut b);
                 }
                 if let Some(c) = self.iconst(b) {
+                    // A low mask wider than an immediate, `x & (2^n - 1)` for 32 < n < 63: `shl 64-n; shr 64-n`,
+                    // 8 bytes instead of movabs + and (13), when every use of the constant is such a mask and there are
+                    // at most two (with two, the shifts are no longer than movabs and two register `and`s: 2 * 8 =
+                    // 10 + 2 * 3). A constant with other uses is materialized anyway and stays an `and` (3 bytes).
+                    // n = 63 keeps its form. The shifts set CF unlike `and`: machine_dce elides a later `test` only
+                    // after an ALU `and` / `or` / `xor` / `add` / `sub`, so a flag reader keeps its own.
+                    // Uses are counted on the constant, through its `nonnull` / `trunc` aliases.
+                    if op == BinaryOp::Band
+                        && ty == Type::I64
+                        && c > u32::MAX as u64
+                        && c.leading_zeros() >= 2
+                        && c & (c + 1) == 0
+                        && self.const_root(b).is_some_and(|k| self.c.non_mask_uses[k.index()] == 0 && self.c.mask_uses[k.index()] <= 2)
+                    {
+                        self.consume(b);
+                        let amt = c.leading_zeros() as u8;
+                        let rn = self.reg(a);
+                        let t = self.new_int();
+                        self.emit(MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: t, rn, amt });
+                        self.emit(MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rd, rn: t, amt });
+                        return Ok(());
+                    }
                     // Zero-extending masks.
                     if op == BinaryOp::Band && matches!(c, 0xff | 0xffff | 0xffff_ffff) && c != ty.mask() {
                         self.consume(b);

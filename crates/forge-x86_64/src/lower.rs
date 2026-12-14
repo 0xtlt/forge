@@ -124,6 +124,17 @@ pub struct LowerCtx {
     /// Uses other than as the condition of a `select` / `brif` in the
     /// defining block.
     non_cond_uses: Vec<u32>,
+    /// Of an integer constant: its uses as an operand of a 64-bit `band`
+    /// with a non-constant (`mask_uses`) and its other uses
+    /// (`non_mask_uses`), counted before lowering (the low-mask `band` of lower/ops.rs).
+    /// Uses through a register alias (`nonnull`, `trunc`) are the constant's.
+    mask_uses: Vec<u32>,
+    non_mask_uses: Vec<u32>,
+    /// The `iconst` each value is through value aliases (`ValueDef::Alias`)
+    /// and register aliases (`nonnull`, `trunc`), or NONE: `iconst_root` of
+    /// every value, found in one linear pass before lowering
+    /// (`plan_const_roots`).
+    const_root: Vec<u32>,
     /// Float value properties (`F_NON_NAN`, `F_NOT_NEG_ZERO`, ...).
     fprop: Vec<u8>,
     alias: Vec<u32>,
@@ -445,12 +456,101 @@ pub(super) fn odd_shift_scale_def(f: &Function, v: Value) -> Option<(Value, u8, 
 }
 
 fn is_iconst_val(f: &Function, v: Value) -> bool {
-    let v = f.resolve(v);
-    match f.value_inst_data(v) {
-        Some(InstData::Iconst { .. }) => true,
-        Some(InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. }) => is_iconst_val(f, *arg),
-        _ => false,
+    iconst_root(f, v).is_some()
+}
+
+/// One step from a value toward its `iconst`, read from that value's own
+/// definition: a chain of value aliases is stepped through once, never
+/// resolved again from each of its values.
+enum ConstStep {
+    /// The value is an `iconst`.
+    Iconst,
+    /// The value is a value alias (`ValueDef::Alias`, as `replace_uses`
+    /// leaves it) or a register alias (`trunc`, `nonnull`) of this value.
+    Through(Value),
+    /// The value is anything else.
+    Other,
+}
+
+fn const_step(f: &Function, v: Value) -> ConstStep {
+    match f.values.get(v.index()).map(|d| d.def) {
+        Some(ValueDef::Alias(next)) => ConstStep::Through(next),
+        Some(ValueDef::Result(i, _)) => match f.insts[i.index()] {
+            InstData::Iconst { .. } => ConstStep::Iconst,
+            InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => ConstStep::Through(arg),
+            _ => ConstStep::Other,
+        },
+        _ => ConstStep::Other,
     }
+}
+
+/// The `iconst` that `v` is, through value aliases (`ValueDef::Alias`) and
+/// register aliases (`trunc`, `nonnull`). A loop of one step per value, so a
+/// chain of any length fits any stack and is walked once: a longer walk is a
+/// cycle, which only unreachable code can hold.
+fn iconst_root(f: &Function, mut v: Value) -> Option<Value> {
+    for _ in 0..f.values.len() {
+        match const_step(f, v) {
+            ConstStep::Iconst => return Some(v),
+            ConstStep::Through(next) => v = next,
+            ConstStep::Other => return None,
+        }
+    }
+    None
+}
+
+/// Fills `root` with `iconst_root` of every value (NONE for none) in O(n)
+/// for n values, without recursion. Value aliases (`ValueDef::Alias`) and
+/// register aliases are steps of one walk: a chain is walked down once, to
+/// its `iconst`, to a value already resolved, or to anything else, and then
+/// once more to give each of its values that root. A chain of n aliases of
+/// either kind costs 2n steps, where `iconst_root` (or `Function::resolve`)
+/// of each value would cost n^2 / 2. A cycle (unreachable code) has no root.
+fn plan_const_roots(f: &Function, root: &mut Vec<u32>) {
+    const UNSEEN: u32 = NONE - 1;
+    const ON_PATH: u32 = NONE - 2;
+    root.clear();
+    root.resize(f.values.len(), UNSEEN);
+    for i in 0..root.len() {
+        if root[i] != UNSEEN {
+            continue;
+        }
+        let start = Value(i as u32);
+        let mut v = start;
+        let r = loop {
+            match root[v.index()] {
+                UNSEEN => {}
+                ON_PATH => break NONE,
+                r => break r,
+            }
+            match const_step(f, v) {
+                ConstStep::Iconst => {
+                    root[v.index()] = v.0;
+                    break v.0;
+                }
+                ConstStep::Through(next) if next.index() < root.len() => {
+                    root[v.index()] = ON_PATH;
+                    v = next;
+                }
+                _ => {
+                    root[v.index()] = NONE;
+                    break NONE;
+                }
+            }
+        };
+        let mut v = start;
+        while root[v.index()] == ON_PATH {
+            root[v.index()] = r;
+            let ConstStep::Through(next) = const_step(f, v) else { break };
+            v = next;
+        }
+    }
+}
+
+/// An entry of `plan_const_roots`.
+fn root_of(root: &[u32], v: Value) -> Option<Value> {
+    let r = root[v.index()];
+    (r != NONE).then_some(Value(r))
 }
 
 pub(crate) fn load_op(ty: Type) -> LoadOp {
@@ -522,6 +622,10 @@ impl<'a> Lower<'a> {
         c.non_scale_uses.resize(nv, 0);
         c.non_cond_uses.clear();
         c.non_cond_uses.resize(nv, 0);
+        c.mask_uses.clear();
+        c.mask_uses.resize(nv, 0);
+        c.non_mask_uses.clear();
+        c.non_mask_uses.resize(nv, 0);
         c.fprop.clear();
         c.alias.clear();
         c.alias.resize(nv, NONE);
@@ -600,6 +704,8 @@ impl<'a> Lower<'a> {
             || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         c.aux.clear();
         c.aux_insts.clear();
+
+        plan_const_roots(f, &mut c.const_root);
 
         let Some(entry) = f.entry_block() else { return Err(CodegenError::Invalid("function without blocks".into())) };
         // Reachability (DFS).
@@ -685,7 +791,7 @@ impl<'a> Lower<'a> {
                     && f.value_type(f.first_result(inst)) == Type::I64
                 {
                     let (rx, ry) = (f.resolve(x), f.resolve(y));
-                    if rx != ry && !is_iconst_val(f, rx) && !is_iconst_val(f, ry) {
+                    if rx != ry && root_of(&c.const_root, rx).is_none() && root_of(&c.const_root, ry).is_none() {
                         let sx = is_pow2_scale_def(f, rx) || odd_shift_scale_def(f, rx).is_some();
                         let sy = is_pow2_scale_def(f, ry) || odd_shift_scale_def(f, ry).is_some();
                         if !(sx && sy) {
@@ -739,6 +845,12 @@ impl<'a> Lower<'a> {
                         c.non_cond_uses[cv.index()] += 1;
                     }
                 }
+                if let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = *d
+                    && f.value_type(f.first_result(inst)) == Type::I64
+                    && let (Some(k), None) | (None, Some(k)) = (root_of(&c.const_root, x), root_of(&c.const_root, y))
+                {
+                    c.mask_uses[k.index()] += 1;
+                }
                 if let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } = *d {
                     let r = f.first_result(inst);
                     c.alias[r.index()] = f.resolve(arg).0;
@@ -754,6 +866,18 @@ impl<'a> Lower<'a> {
                     f.for_each_dest(inst, |bc| edge(bc.block));
                 }
             }
+        }
+        // A register alias of a constant is one use of it; the alias's own
+        // uses are the constant's.
+        c.non_mask_uses.copy_from_slice(&c.uses);
+        for (a, &p) in c.alias.iter().enumerate() {
+            if p != NONE && let Some(k) = root_of(&c.const_root, Value(p)) {
+                let nm = &mut c.non_mask_uses[k.index()];
+                *nm = (*nm + c.uses[a]).saturating_sub(1);
+            }
+        }
+        for (nm, &m) in c.non_mask_uses.iter_mut().zip(&c.mask_uses) {
+            *nm = nm.saturating_sub(m);
         }
         for (nc, &u) in c.non_cond_uses.iter_mut().zip(&c.uses) {
             *nc = u.saturating_sub(*nc);
@@ -808,6 +932,7 @@ impl<'a> Lower<'a> {
                 self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
             }
             self.plan_constant_hoisting(&dt, &li);
+            self.keep_looped_masks(&li);
         } else if self.c.has_emit_order {
             self.c.loop_of.resize(f.blocks.len(), NONE);
         }
@@ -894,6 +1019,35 @@ impl<'a> Lower<'a> {
         }
         c.emit_seq.extend(deferred);
         debug_assert_eq!(c.emit_seq.len(), c.mblocks.len());
+    }
+
+    /// A low mask used by a `band` in a deeper loop than where the mask is
+    /// materialized (its block, or the preheader it is hoisted to) keeps its
+    /// constant for every use: two shifts in the loop would lengthen the
+    /// chain through the masked value, and the outer uses' rewrite would not
+    /// remove the constant's load (the low-mask `band` of lower/ops.rs).
+    fn keep_looped_masks(&mut self, li: &forge_ir::analysis::LoopInfo) {
+        let f = self.f;
+        let depth_of = |b: u32| if (b as usize) < li.block_loop.len() { li.loop_depth(Block::new(b as usize)) } else { 0 };
+        for &b in &self.c.order {
+            let bd = depth_of(b.0);
+            if bd == 0 {
+                continue;
+            }
+            for &inst in f.block_insts(b) {
+                let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = *f.inst(inst) else { continue };
+                if f.value_type(f.first_result(inst)) != Type::I64 {
+                    continue;
+                }
+                // The constant itself, not a `nonnull` / `trunc` alias of it: the alias is its register.
+                let ((Some(k), None) | (None, Some(k))) = (self.const_root(x), self.const_root(y)) else { continue };
+                let Some(d) = f.value_inst(k) else { continue };
+                let at = if self.c.hoist_to[d.index()] != NONE { self.c.hoist_to[d.index()] } else { self.c.inst_block[d.index()] };
+                if bd > depth_of(at) {
+                    self.c.non_mask_uses[k.index()] += 1;
+                }
+            }
+        }
     }
 
     /// Loop-invariant constant hoisting (forge-opt leaves constants in
@@ -1200,20 +1354,19 @@ impl<'a> Lower<'a> {
         r
     }
 
-    /// Integer constant value of `v` (bit pattern masked to its type).
+    /// Integer constant value of `v` (bit pattern masked to its type). On
+    /// the way from its `iconst`, `trunc` narrows and `nonnull` keeps the
+    /// type, so the type of `v` is the narrowest of the chain.
     fn iconst(&self, v: Value) -> Option<u64> {
-        // A loop and not a call per `trunc` or `nonnull`, so a long chain of
-        // them cannot overflow the stack. Each link masks to its own type.
-        let mut v = self.f.resolve(v);
-        let mut mask = u64::MAX;
-        loop {
-            mask &= self.ty(v).mask();
-            match *self.f.value_inst_data(v)? {
-                InstData::Iconst { imm, .. } => return Some(imm as u64 & mask),
-                InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => v = self.f.resolve(arg),
-                _ => return None,
-            }
-        }
+        let k = self.const_root(v)?;
+        let InstData::Iconst { imm, .. } = *self.f.value_inst_data(k)? else { return None };
+        Some(imm as u64 & self.ty(k).mask() & self.ty(v).mask())
+    }
+
+    /// The `iconst` that `v` is through value and register aliases (`plan_const_roots`).
+    #[inline]
+    fn const_root(&self, v: Value) -> Option<Value> {
+        root_of(&self.c.const_root, v)
     }
 
     /// Scalar `f32`/`f64` constant bit pattern and byte width (4 or 8).
