@@ -198,3 +198,70 @@ fn flags_after_the_mask_are_its_results() {
     let sg = p.iter().map(|&x| (x, 7, if (x & m) as i64 > 0 { x } else { 7 })).collect();
     run("flags", &vec![(branch, br), (select, sel), (signed, sg)]);
 }
+
+/// `acc = (x & m) + (acc & m)`, `y` times (at least once), with `m` placed by `def` ("out": before the loop, "in": in its
+/// body); when `outer`, `x & m` is computed once before the loop (two masks: one outside, one inside).
+fn loop_mask(m: u64, def: &str, outer: bool) -> CompiledFunction {
+    let k = format!(" m = iconst.i64 {}\n", m as i64);
+    let (top, body) = if def == "out" { (k.as_str(), "") } else { ("", k.as_str()) };
+    let (pre, a) = if outer { (" o = band x, m\n", "") } else { ("", " a = band x, m\n") };
+    let sum = if outer { "o" } else { "a" };
+    compile(&format!(
+        "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{top}{pre} z = iconst.i64 0\n jump block1(z, z)\n\
+         block1(i: i64, acc: i64):\n{body}{a} b = band acc, m\n s = iadd {sum}, b\n one = iconst.i64 1\n i1 = iadd i, one\n\
+         c = icmp ult i1, y\n brif c, block1(i1, s), block2\nblock2:\n return s\n}}\n"
+    ))
+}
+
+fn loop_cases(m: u64) -> Vec<(u64, u64, u64)> {
+    let p = probes();
+    let mut v = vec![];
+    for &x in &p {
+        for y in [0, 1, 2, 5] {
+            let mut acc = 0u64;
+            for _ in 0..y.max(1) {
+                acc = (x & m).wrapping_add(acc & m);
+            }
+            v.push((x, y, acc));
+        }
+    }
+    v
+}
+
+#[test]
+fn a_mask_in_a_deeper_loop_than_its_constant_keeps_movabs() {
+    // Shifts in the loop would put two serial instructions on the chain through `acc` where the hoisted constant
+    // gives one `and`; with a use before the loop too, rewriting only that use would not save the constant's load.
+    let m = mask(48);
+    let hoisted = loop_mask(m, "out", false);
+    let in_body = loop_mask(m, "in", false);
+    let both = loop_mask(m, "out", true);
+    for (f, what) in [(&hoisted, "constant before the loop"), (&in_body, "constant hoisted from the body"), (&both, "one mask before the loop, one in it")] {
+        assert_eq!(shifts(f, 16), (0, 0), "{what}: no shifts, {:02x?}", f.code);
+        assert_eq!(movabs(f), 1, "{what}: one constant, {:02x?}", f.code);
+    }
+    run("loop", &vec![(hoisted, loop_cases(m)), (in_body, loop_cases(m)), (both, loop_cases(m))]);
+}
+
+#[test]
+fn a_mask_outside_the_loop_of_a_looping_function_is_shifts() {
+    let m = mask(48);
+    let f = compile(&format!(
+        "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n z = iconst.i64 0\n jump block1(z, x)\n\
+         block1(i: i64, acc: i64):\n s = bxor acc, i\n one = iconst.i64 1\n i1 = iadd i, one\n c = icmp ult i1, y\n\
+         brif c, block1(i1, s), block2\nblock2:\n m = iconst.i64 {}\n r = band s, m\n return r\n}}\n",
+        m as i64
+    ));
+    assert_eq!((shifts(&f, 16), movabs(&f)), ((1, 1), 0), "after the loop: shl; shr, {:02x?}", f.code);
+    let mut cases = vec![];
+    for &x in &probes() {
+        for y in [0u64, 1, 2, 5] {
+            let mut acc = x;
+            for i in 0..y.max(1) {
+                acc ^= i;
+            }
+            cases.push((x, y, acc & m));
+        }
+    }
+    run("after-loop", &vec![(f, cases)]);
+}

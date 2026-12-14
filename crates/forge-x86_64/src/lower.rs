@@ -830,6 +830,7 @@ impl<'a> Lower<'a> {
                 self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
             }
             self.plan_constant_hoisting(&dt, &li);
+            self.keep_looped_masks(&li);
         } else if self.c.has_emit_order {
             self.c.loop_of.resize(f.blocks.len(), NONE);
         }
@@ -916,6 +917,39 @@ impl<'a> Lower<'a> {
         }
         c.emit_seq.extend(deferred);
         debug_assert_eq!(c.emit_seq.len(), c.mblocks.len());
+    }
+
+    /// A low mask used by a `band` in a deeper loop than where the mask is
+    /// materialized (its block, or the preheader it is hoisted to) keeps its
+    /// constant for every use: two shifts in the loop would lengthen the
+    /// chain through the masked value, and the outer uses' rewrite would not
+    /// remove the constant's load (the low-mask `band` of lower/ops.rs).
+    fn keep_looped_masks(&mut self, li: &forge_ir::analysis::LoopInfo) {
+        let f = self.f;
+        let depth_of = |b: u32| if (b as usize) < li.block_loop.len() { li.loop_depth(Block::new(b as usize)) } else { 0 };
+        for &b in &self.c.order {
+            let bd = depth_of(b.0);
+            if bd == 0 {
+                continue;
+            }
+            for &inst in f.block_insts(b) {
+                let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = *f.inst(inst) else { continue };
+                if f.value_type(f.first_result(inst)) != Type::I64 {
+                    continue;
+                }
+                let (rx, ry) = (f.resolve(x), f.resolve(y));
+                let k = match (is_iconst_val(f, rx), is_iconst_val(f, ry)) {
+                    (true, false) => rx,
+                    (false, true) => ry,
+                    _ => continue,
+                };
+                let Some(d) = f.value_inst(k) else { continue };
+                let at = if self.c.hoist_to[d.index()] != NONE { self.c.hoist_to[d.index()] } else { self.c.inst_block[d.index()] };
+                if bd > depth_of(at) {
+                    self.c.non_mask_uses[k.index()] += 1;
+                }
+            }
+        }
     }
 
     /// Loop-invariant constant hoisting (forge-opt leaves constants in
