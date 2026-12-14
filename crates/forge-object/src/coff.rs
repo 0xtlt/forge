@@ -20,9 +20,11 @@
 //! * Thread-local variables live in `.tls$`; code reaches them through
 //!   section-relative relocations (see the backend's TLS sequence).
 //! * Unwind information is `.pdata` / `.xdata` (see [`xdata`]), associated
-//!   with the function's COMDAT section. An x64 function can have further
-//!   ranges with records of their own (MSVC EH funclets): one `.pdata` entry
-//!   each. MSVC C++ EH tables (`FuncInfo`, see [`cxx_tables`]) follow the
+//!   with the function's COMDAT section. Functions sharing a code section
+//!   (`.text`, `.text$z`) share a `.pdata` for it, sorted by address as
+//!   link.exe requires. An x64 function can have further ranges with
+//!   records of their own (MSVC EH funclets): one `.pdata` entry each.
+//!   MSVC C++ EH tables (`FuncInfo`, see [`cxx_tables`]) follow the
 //!   records in the function's `.xdata`; the function and its catch funclets
 //!   name `__CxxFrameHandler3` and the table as their handler.
 
@@ -533,7 +535,10 @@ pub(crate) fn write(
         )
         .map_err(|e| ObjectError(e.to_string()))
     };
-    let (mut shared_xdata, mut shared_pdata) = (None, None);
+    // Functions without a COMDAT of their own share `.xdata`, and the
+    // `.pdata` of the code section they share (`.text` or `.text$z`).
+    let mut shared_xdata = None;
+    let mut shared_pdata: rustc_hash::FxHashMap<SectionId, Option<SectionId>> = Default::default();
     // Both prologue operations and LSDA ranges are function-relative. All
     // handlers in the module use the same personality. One complete record
     // can therefore serve each live function with this pair of byte strings.
@@ -667,7 +672,13 @@ pub(crate) fn write(
                 }
                 (sec, off)
             };
-            let psec = section(&mut obj, b".pdata", if own { &mut associated[leader].1 } else { &mut shared_pdata });
+            // link.exe rejects a `.pdata` section whose entries are not sorted
+            // by start address (LNK1223). Entries for two code sections have
+            // no order until the linker places them, `.text$z` after `.text`,
+            // so each code section gets its own `.pdata`, as with LLVM. Its
+            // entries follow its functions in the order of their code.
+            let slot = if own { &mut associated[leader].1 } else { shared_pdata.entry(placements[k].0).or_default() };
+            let psec = section(&mut obj, b".pdata", slot);
             // ADDR32NB encodes the offset in place. A shared .xdata needs
             // just its section symbol, even when it holds thousands of records.
             let xsym = obj.section_symbol(xsec);
@@ -2388,6 +2399,145 @@ block0(v0: i64):
         let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
         let hot_sec = obj.section_by_index(hot_sym.section_index().unwrap()).unwrap();
         assert_eq!(hot_sec.name().unwrap(), ".text");
+    }
+
+    /// Checks the `.pdata` sections of a COFF object as MSVC link.exe does
+    /// before it takes them (LNK1223, "file contains invalid .pdata
+    /// contributions" otherwise): whole entries naming their code and unwind
+    /// record through ADDR32NB relocations, `begin < end` on AMD64, and
+    /// entries sorted by start address without overlap. As with LLVM, each
+    /// `.pdata` section describes one code section: entries for two code
+    /// sections have no order until the linker places the sections, and
+    /// `.text$z` lands after `.text`. Returns the number of entries.
+    fn assert_valid_pdata(bytes: &[u8]) -> usize {
+        let obj = object::File::parse(bytes).unwrap();
+        let amd64 = obj.architecture() == Architecture::X86_64;
+        let (size, nb) = if amd64 { (12, pe::IMAGE_REL_AMD64_ADDR32NB) } else { (8, pe::IMAGE_REL_ARM64_ADDR32NB) };
+        let mut entries = 0;
+        for pdata in obj.sections().filter(|s| s.name() == Ok(".pdata")) {
+            let data = pdata.data().unwrap();
+            assert_eq!(data.len() % size, 0, "a partial RUNTIME_FUNCTION");
+            let word = |at: u64| u64::from(u32::from_le_bytes(data[at as usize..][..4].try_into().unwrap()));
+            let mut targets = std::collections::BTreeMap::new();
+            for (at, r) in pdata.relocations() {
+                assert_eq!(r.flags(), RF::Coff { typ: nb }, ".pdata relocation at {at:#x}");
+                let object::RelocationTarget::Symbol(s) = r.target() else { panic!(".pdata relocation at {at:#x}") };
+                let s = obj.symbol_by_index(s).unwrap();
+                assert!(targets.insert(at, (s.section_index().unwrap(), s.address() + word(at))).is_none());
+            }
+            let mut code = None;
+            let mut last_end = None;
+            for at in (0..data.len() as u64).step_by(size) {
+                let (sec, begin) = targets[&at];
+                let text = obj.section_by_index(sec).unwrap();
+                assert!(text.name().unwrap().starts_with(".text"), ".pdata at {at:#x} names {:?}", text.name());
+                assert_eq!(*code.get_or_insert(sec), sec, ".pdata at {at:#x} names a second code section");
+                let end = if amd64 {
+                    let (end_sec, end) = targets[&(at + 4)];
+                    assert_eq!(end_sec, sec, ".pdata at {at:#x}: begin and end in different sections");
+                    end
+                } else {
+                    begin + 4
+                };
+                assert!(begin < end && end <= text.size(), ".pdata at {at:#x}: {begin:#x}..{end:#x} in {:#x} bytes", text.size());
+                if let Some(last) = last_end {
+                    assert!(last <= begin, ".pdata at {at:#x}: {begin:#x} is unsorted or overlaps the entry ending at {last:#x}");
+                }
+                last_end = Some(end);
+                let unwind = at + size as u64 - 4;
+                if let Some(&(xsec, xoff)) = targets.get(&unwind) {
+                    let xdata = obj.section_by_index(xsec).unwrap();
+                    assert_eq!(xdata.name(), Ok(".xdata"));
+                    assert_eq!(xoff % 4, 0, ".pdata at {at:#x}: unaligned unwind record");
+                    let record = &xdata.data().unwrap()[xoff as usize..];
+                    if amd64 {
+                        assert_eq!(record[0] & 7, 1, ".pdata at {at:#x}: UNWIND_INFO version");
+                    }
+                } else {
+                    assert!(!amd64 && word(unwind) & 3 != 0, ".pdata at {at:#x}: no unwind record");
+                }
+                entries += 1;
+            }
+        }
+        entries
+    }
+
+    /// Hot and cold (`#[cold]`, noreturn) functions with unwind records,
+    /// interleaved as rustc's mono items are, for `write` on `target`. On
+    /// AMD64 every third function has a further range (an EH funclet).
+    /// Returns the object and its number of `RUNTIME_FUNCTION`s.
+    fn hot_and_cold(target: &str, n: usize, opts: &ObjectOptions) -> (Vec<u8>, usize) {
+        let amd64 = target.starts_with("x86_64");
+        let mut m = forge_ir::Module::new();
+        let mut entries = 0;
+        let funcs: Vec<_> = (0..n)
+            .map(|i| {
+                entries += 1;
+                let (code, unwind) = if amd64 {
+                    let record = vec![1, 1, 1, 0, 1, 0x50, 0, 0];
+                    let mut code = vec![0x55, 0x5D, 0xC3];
+                    let mut ranges = vec![];
+                    if i % 3 == 2 {
+                        code.extend_from_slice(&[0xCC, 0x55, 0x5D, 0xC3]);
+                        ranges.push(Win64Range { start: 4, end: 7, record: record.clone(), handler: false });
+                        entries += 1;
+                    }
+                    (code, UnwindInfo::WindowsX64 { record, code_len: 3, ranges, cxx: None })
+                } else {
+                    let ret = 0xD65F_03C0u32.to_le_bytes();
+                    ([ret, ret].concat(), UnwindInfo::CompactUnwind(0x0400_0000))
+                };
+                let body = CompiledFunction { code, align: 16, num_insts: 1, unwind, cold: i % 3 == 1, ..Default::default() };
+                (m.declare_func(&format!("f{i}"), Default::default(), Linkage::Export), body)
+            })
+            .collect();
+        (write(&Triple::parse(target).unwrap(), &m.decls, &funcs, opts).unwrap(), entries)
+    }
+
+    /// Issue #1350. With `-Zfunction-sections=no`, hot functions share
+    /// `.text` and cold ones `.text$z`: each needs its own `.pdata`, in
+    /// the order of its functions, or link.exe rejects the object.
+    #[test]
+    fn shared_text_sections_get_sorted_pdata_of_their_own() {
+        for target in [MSVC, "x86_64-pc-windows-gnu", "aarch64-pc-windows-msvc"] {
+            let opts = ObjectOptions { unwind_info: true, function_sections: false, ..Default::default() };
+            let (bytes, entries) = hot_and_cold(target, 7, &opts);
+            assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
+            let obj = object::File::parse(&*bytes).unwrap();
+            let count = |name| obj.sections().filter(|s| s.name() == Ok(name)).count();
+            assert_eq!((count(".text"), count(".text$z"), count(".pdata")), (1, 1, 2), "{target}");
+            // Every function keeps the entry of its own body.
+            let pdata: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".pdata")).collect();
+            for i in 0..7 {
+                let sym = obj.symbol_by_name(&format!("f{i}")).unwrap();
+                let named = pdata.iter().filter(|p| p.relocations().any(|(_, r)| r.target() == object::RelocationTarget::Symbol(sym.index())));
+                assert_eq!(named.count(), 1, "{target}: f{i}");
+            }
+        }
+    }
+
+    /// Issue #1350 as NoteCraft hit it: an unoptimized library is one
+    /// codegen unit, and a large one crosses the COFF section budget, so
+    /// its functions share `.text` and `.text$z` like the case above.
+    #[test]
+    fn section_budget_overflow_keeps_pdata_sorted() {
+        let n = MAX_SECTIONS / 3 + 1;
+        for target in [MSVC, "aarch64-pc-windows-msvc"] {
+            let (bytes, entries) = hot_and_cold(target, n, &ObjectOptions { unwind_info: true, ..Default::default() });
+            let obj = object::File::parse(&*bytes).unwrap();
+            assert!(obj.sections().count() < 32, "{target}: the budget is exceeded, so sections are shared");
+            assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
+        }
+    }
+
+    /// With function sections, every code section, hot or cold, has an
+    /// associated `.pdata` of its own.
+    #[test]
+    fn function_sections_pdata_names_one_code_section_each() {
+        for target in [MSVC, "aarch64-pc-windows-msvc"] {
+            let (bytes, entries) = hot_and_cold(target, 7, &ObjectOptions { unwind_info: true, ..Default::default() });
+            assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
+        }
     }
 
     #[test]
