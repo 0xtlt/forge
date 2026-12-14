@@ -121,6 +121,8 @@ use crate::explain;
 use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Method, Output, Store};
 
+pub(crate) mod receipt;
+
 #[cfg(not(any(
     all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc")),
     all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
@@ -3339,6 +3341,10 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     // The plugin's LLVM switch is for a retry only (`run_rustc` sets it):
     // with it, LLVM's code would be stored under the keys of Forge's.
     cmd.env_remove(LLVM_CODEGEN_ENV);
+    receipt::clear(&mut cmd);
+    if let Some(dir) = receipt::unit_dir().filter(|d| d.is_dir()) {
+        cmd.env("__FORGE_RECEIPT_UNIT", dir);
+    }
     // `forge timings`: the plugin tags its lines with this wrapper's id.
     if crate::timings::enabled() {
         cmd.env(crate::timings::ID_ENV, crate::timings::invocation_id());
@@ -3928,6 +3934,7 @@ fn run_rustc<T>(
     if forward.llvm_codegen {
         cmd.env(LLVM_CODEGEN_ENV, "1");
     }
+    receipt::observe_spawn(&cmd);
     let mut child = lease.spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
@@ -7463,7 +7470,8 @@ fn run_unit(
     }
     default_cross_linker(ctx, inv, &mut extra);
     let mut hashed_extra = extra.clone();
-    if let Some(tag) = default_linux_gnu_linker(ctx, inv, compiler.last().map(String::as_str), &mut extra) {
+    let linker = default_linux_gnu_linker(ctx, inv, compiler.last().map(String::as_str), &mut extra);
+    if let Some(tag) = linker {
         // Key the linker choice so `FORGE_NO_LLD=1` and default `rust-lld`
         // link units never collide in the store.
         hashed_extra.push(tag.to_string());
@@ -7520,8 +7528,9 @@ fn run_unit(
     if ctx.no_store {
         unlink_readonly_or_shared_outputs(inv.out_dir, &inv.output_stem());
         let job = inv.job_profile();
+        let capture = receipt::Capture::start(ctx, inv, compiler, rargs, &mut extra, uses_forge, linker);
         // Nothing of Forge's is in this rustc: its failures are its own.
-        if marker.is_none() && !ctx.host_macros {
+        if marker.is_none() && !ctx.host_macros && capture.is_none() {
             return exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
         }
         let started = SystemTime::now();
@@ -7539,6 +7548,9 @@ fn run_unit(
         return match run {
             Ok((Exit { code: Some(0), .. }, stderr, _)) => {
                 release_held(&stderr, forward.held.as_ref());
+                if let Some(capture) = capture {
+                    capture.finish(inv, &stderr);
+                }
                 0
             }
             Ok((exit, stderr, _)) => {

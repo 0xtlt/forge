@@ -693,11 +693,13 @@ static DEFERRED: std::sync::Mutex<Option<DeferredDeps>> = std::sync::Mutex::new(
 
 /// Notes the dependencies whose rlibs carry no native code (see
 /// `crate::lto`, "libraries without native code").
-pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
+pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) -> bool {
     let deps = crate::lto::deferred_deps(tcx);
-    if !deps.is_empty() {
-        *DEFERRED.lock().unwrap() = Some((deps, compile_options(tcx)));
+    if deps.is_empty() {
+        return false;
     }
+    *DEFERRED.lock().unwrap() = Some((deps, compile_options(tcx)));
+    true
 }
 
 /// The objects of the dependencies whose rlibs carry no native code and
@@ -1054,6 +1056,7 @@ pub(crate) fn write_assembly(triple: &str, source: &Path, text: &str) -> std::io
 /// Assembles `source` (AT&T syntax at the start, like `as`) into `object` with
 /// the assembler for `triple`.
 pub(crate) fn run_assembler(triple: &str, source: &Path, object: &Path) -> std::io::Result<std::process::Output> {
+    crate::receipt::external_assembly();
     let cc = target_cc(triple, |v| std::env::var_os(v));
     if triple == "x86_64-pc-windows-msvc"
         && cc.is_none()
