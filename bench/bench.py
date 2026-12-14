@@ -9,6 +9,7 @@ Suites:
   - synbench   : bench/compile/synbench (cold, warm, no-op, size, runtime, fallbacks)
   - realworld  : bench/realworld (cold, warm, no-op, size, runtime, fallbacks)
   - shopify    : benchmarks/shopify-function (wasm32-wasip1, profiles, size/gzip/instrs/exec/build)
+  - laravel-rust: pinned Chirper application (opt-in, see bench/laravel-rust.md)
   - laravel    : https://github.com/laravel/rust.git (stable toolchain)
   - freya      : https://github.com/marc2332/freya.git (CI=true, Skia tarball caching)
   - ripgrep    : https://github.com/BurntSushi/ripgrep.git (stable toolchain, CLI runtime + parity)
@@ -72,6 +73,8 @@ ALL_SUITES = (
     "worktree-stress",
     "top500",
 )
+OPT_IN_SUITES = ("laravel-rust",)
+CARGO_PROJECT_SUITES = ("synbench", "realworld", "laravel", "laravel-rust", "freya", "ripgrep", "typst")
 FAST_SUITES = ("programs", "kernels", "synbench", "realworld")
 RUST_APPS_SUITES = ("ripgrep", "typst")
 KERNELS_EXPECTED_NAMES = (
@@ -143,6 +146,8 @@ SHOPIFY_CONFIG: dict[str, Any] = {
 SHOPIFY_VENDORS = ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Stark"]
 SHOPIFY_TAGS = ["summer", "new", "gift-card", "final-sale", "bundle", "eco", "limited"]
 
+LARAVEL_RUST_REPO_URL = "https://github.com/laravel/laravel-framework-benchmarking-2026.git"
+DEFAULT_LARAVEL_RUST_REF = "820bd6cde24f4b7cd7d0956874f724309ea0cb3e"
 LARAVEL_REPO_URL = "https://github.com/laravel/rust.git"
 # Pinned laravel/rust commit (last commit compatible with published laravel-rust 0.2.0 on crates.io).
 DEFAULT_LARAVEL_REF = "bdd8da111d2c869d88f8a69e694fbeaa124cc75c"
@@ -353,7 +358,8 @@ def validate_suite_list(raw: str) -> list[str]:
         if not s:
             continue
         if s == "all":
-            return list(ALL_SUITES)
+            out.extend(c for c in ALL_SUITES if c not in out)
+            continue
         if s == "core":
             for c in FAST_SUITES:
                 if c not in out:
@@ -369,8 +375,8 @@ def validate_suite_list(raw: str) -> list[str]:
                 if c not in out:
                     out.append(c)
             continue
-        if s not in ALL_SUITES:
-            raise ValueError(f"unknown suite {s!r}; valid suites: {', '.join(ALL_SUITES)}")
+        if s not in ALL_SUITES + OPT_IN_SUITES:
+            raise ValueError(f"unknown suite {s!r}; valid suites: {', '.join(ALL_SUITES + OPT_IN_SUITES)}")
         if s not in out:
             out.append(s)
     if not out:
@@ -3717,6 +3723,17 @@ def run_cargo_project_suite(
         "baseline": results["baseline"],
         "head": results["head"],
     }
+    if suite_name == "laravel-rust" and overall_status == "ok":
+        if __package__:
+            from .laravel_rust import benchmark
+        else:
+            from laravel_rust import benchmark
+
+        try:
+            out["http"] = benchmark(built_bins, suite_work, runtime_runs)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            out["status"] = "failed"
+            out["http"] = {"status": "failed", "reason": str(exc)}
     if pair_stats:
         out["runtime_stats"] = pair_stats
     if compare_list:
@@ -6741,7 +6758,7 @@ def analyze_report_findings(
                 )
 
         # 2. Cargo projects
-        for pname in ("synbench", "realworld", "laravel", "freya", "ripgrep", "typst"):
+        for pname in CARGO_PROJECT_SUITES:
             sdata = suites.get(pname)
             if not sdata or sdata.get("status") in ("skipped", "error"):
                 continue
@@ -6793,6 +6810,13 @@ def analyze_report_findings(
                             "detail": f"cargo + head failed (upstream/env issue): {h.get('error') or c.get('error') or 'build failed'}",
                         }
                     )
+            http = sdata.get("http") or {}
+            if http.get("status") == "failed":
+                regressions.append({
+                    "target": target, "suite": pname, "metric": "HTTP benchmark",
+                    "baseline": None, "head": "failed", "severity": "failure",
+                    "delta_pct": None, "detail": http["reason"],
+                })
             if h_ok and c_ok and h.get("output_matches_cargo") is False:
                 regressions.append(
                     {
@@ -7634,7 +7658,7 @@ def merge_reports(
                     )
                     if kcmp:
                         row["runtime_stats"] = {"wall": kcmp}
-        for pname in ("synbench", "realworld", "laravel", "freya", "ripgrep", "typst"):
+        for pname in CARGO_PROJECT_SUITES:
             sd = tsuites.get(pname)
             if isinstance(sd, dict):
                 ps = _compute_pair_stats(
@@ -8328,7 +8352,7 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                     lines.append("")
 
         # 2. Cargo projects
-        for pname in ("synbench", "realworld", "laravel", "freya", "ripgrep", "typst"):
+        for pname in CARGO_PROJECT_SUITES:
             sd = suites.get(pname)
             if not sd:
                 continue
@@ -8429,6 +8453,21 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
             lines.append(
                 f"| LLVM fallbacks | 0 |{cmp_fb} {b.get('fallbacks', 0)} | {h.get('fallbacks', 0)} | - | {fb_delta} |"
             )
+            http = sd.get("http")
+            if http and http["status"] == "ok":
+                lines.append("| Identical JSON | - | yes | yes | - | - |")
+                for profile in http["profiles"]:
+                    n = len(profile["cpus"])
+                    medians = profile["medians"]
+                    for key, title in (("req_s", "req/s"), ("p50_us", "p50 us"), ("p95_us", "p95 us"),
+                                       ("p99_us", "p99 us"), ("peak_rss_bytes", "peak RSS bytes"),
+                                       ("l1i_misses_per_request", "L1i misses/req")):
+                        if all(key in medians[k] for k in ("cargo", "baseline", "head")):
+                            cv, bv, hv = (medians[k][key] for k in ("cargo", "baseline", "head"))
+                            lines.append(f"| {n} CPU {title} | {cv:,.2f} | {bv:,.2f} | {hv:,.2f} | "
+                                         f"{_fmt_delta(hv, cv, 9999)} | {_fmt_delta(hv, bv, 9999)} |")
+            elif http:
+                lines.extend(["", f"HTTP {http['status']}: {escape_md_cell(http['reason'])}"])
             if sd.get("identical_stdout") is not None:
                 def _fmt_cmp_stdout(obj: dict[str, Any], ok: bool) -> str:
                     if not ok:
@@ -9047,7 +9086,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Unified 3-way Forge benchmark runner (cargo vs forge <baseline> vs forge <head>).",
     )
-    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,kernels,synbench,realworld,shopify,laravel,freya,ripgrep,typst,poquelin,worktree-stress,top500 (or groups: all,core,external,rust-apps)")
+    ap.add_argument("--only", "--suites", dest="suites", default="all", help="Comma-separated suites: programs,kernels,synbench,realworld,shopify,laravel,laravel-rust (opt-in),freya,ripgrep,typst,poquelin,worktree-stress,top500 (or groups: all,core,external,rust-apps)")
     ap.add_argument("--fast", action="store_true", help="Shorthand for --only programs,kernels,synbench,realworld")
     ap.add_argument(
         "--shopify-profiles",
@@ -9065,7 +9104,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--build-only-to", default="", help="Build forge CLI + plugins into directory and write manifest.json, then exit")
     ap.add_argument("--extra-toolchains", default="", help="Comma-separated extra toolchains to build plugins for (e.g. 1.100.1)")
     ap.add_argument("--toolchain", default="", help="Primary toolchain (default: parsed from rust-toolchain.toml)")
-    ap.add_argument("--stable-toolchain", default=DEFAULT_STABLE_TOOLCHAIN, help=f"Stable toolchain for laravel/freya/ripgrep/typst/poquelin (default: {DEFAULT_STABLE_TOOLCHAIN})")
+    ap.add_argument("--stable-toolchain", default=DEFAULT_STABLE_TOOLCHAIN, help=f"Stable toolchain for laravel/laravel-rust/freya/ripgrep/typst/poquelin (default: {DEFAULT_STABLE_TOOLCHAIN})")
     ap.add_argument("--compare", default="", help="Optional comma-separated informational comparison compilers: cranelift,blaze")
     ap.add_argument("--blaze-bin", default="", help="Path to blaze binary when --compare includes blaze (default: PATH lookup)")
     ap.add_argument("--runtime-runs", type=int, default=DEFAULT_RUNTIME_RUNS, help=f"Number of interleaved runtime runs (default: {DEFAULT_RUNTIME_RUNS})")
@@ -9079,6 +9118,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--crate-timeout", type=int, default=DEFAULT_CRATE_TIMEOUT, help=f"Per-crate timeout in seconds (default: {DEFAULT_CRATE_TIMEOUT})")
     ap.add_argument("--time-budget", type=int, default=0, help="Soft time budget in seconds for long suites (top500); 0 = unlimited")
     ap.add_argument("--resume", default="", help="JSONL checkpoint file for resuming top500")
+    ap.add_argument("--laravel-rust-dir", default="", help="Optional checkout of laravel/laravel-framework-benchmarking-2026")
+    ap.add_argument("--laravel-rust-ref", default=DEFAULT_LARAVEL_RUST_REF, help=f"Chirper benchmark git ref (default: {DEFAULT_LARAVEL_RUST_REF[:12]})")
     ap.add_argument("--laravel-dir", default="", help="Optional existing checkout of laravel/rust")
     ap.add_argument("--laravel-ref", default=DEFAULT_LARAVEL_REF, help=f"Git ref/commit for laravel/rust (default: {DEFAULT_LARAVEL_REF[:12]}; empty for default branch HEAD)")
     ap.add_argument("--freya-dir", default="", help="Optional existing checkout of marc2332/freya")
@@ -9233,7 +9274,7 @@ def main(argv: list[str] | None = None) -> int:
                         **({"error": blaze_error} if blaze_error else {}),
                     }
 
-        needs_stable = any(s in suites for s in ("laravel", "freya", "ripgrep", "typst", "poquelin"))
+        needs_stable = any(s in suites for s in ("laravel", "laravel-rust", "freya", "ripgrep", "typst", "poquelin"))
         extra_tcs = [t.strip() for t in args.extra_toolchains.split(",") if t.strip()]
         if needs_stable and stable_tc not in extra_tcs and stable_tc != primary_tc:
             extra_tcs.append(stable_tc)
@@ -9390,6 +9431,22 @@ def main(argv: list[str] | None = None) -> int:
                     profiles=shopify_profiles,
                 ),
             )
+
+        if "laravel-rust" in suites:
+            def _run_chirper() -> dict[str, Any]:
+                repo, err = clone_or_use_repo(
+                    LARAVEL_RUST_REPO_URL, args.laravel_rust_dir or None,
+                    work_dir / "laravel-rust-origin", ref=args.laravel_rust_ref or None,
+                )
+                if not repo:
+                    return {"status": "skipped", "reason": err}
+                return run_cargo_project_suite(
+                    "laravel-rust", repo / "laravel-rust", work_dir, stable_tc, baseline_bundle, head_bundle,
+                    build_extra_args=["--locked"], binary_name="chirper-laravel-rust", leaf_rel_path="src/main.rs",
+                    run_binary=False, runtime_runs=args.runtime_runs,
+                )
+
+            _run_suite_safe("laravel-rust", _run_chirper)
 
         if "laravel" in suites:
             def _run_laravel() -> dict[str, Any]:
