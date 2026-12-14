@@ -7021,9 +7021,9 @@ block2:
             writeln!(slow, "  {next} = {op} {prev}, {arg}").unwrap();
             prev = next;
         }
-        format!(r#"func @helper(i64 sret, i64) local{hint} {{
+        format!(r#"func @helper(i64 sret, i64, i64) local{hint} {{
   ss0 = slot 8 align 8
-block0(p: i64, q: i64):
+block0(p: i64, q: i64, bias: i64):
   n = load.i64 notrap q
   a = load.i64 notrap q+8
   zero = iconst.i64 0
@@ -7052,7 +7052,8 @@ block3(acc3: i64, i3: i64):
 block4(acc4: i64):
 {slow}  jump block20({prev})
 block20(v: i64):
-  store v, p
+  w = iadd v, bias
+  store w, p
   return
 }}
 "#)
@@ -7060,12 +7061,13 @@ block20(v: i64):
 
     fn decoder_callers(src: &mut String, count: usize) {
         for k in 0..count {
-            write!(src, "func @c{k}(i64, i64) -> i64 export {{\n  ss0 = slot 8 align 8\n  ss1 = slot 16 align 8\nblock0(a: i64, n: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n  store notrap n, q\n  store notrap a, q+8\n  call @helper(p, q)\n  r = load.i64 notrap p\n  return r\n}}\n").unwrap();
+            write!(src, "func @c{k}(i64, i64) -> i64 export {{\n  ss0 = slot 8 align 8\n  ss1 = slot 16 align 8\nblock0(a: i64, n: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n  store notrap n, q\n  store notrap a, q+8\n  bias = iadd a, n\n  call @helper(p, q, bias)\n  r = load.i64 notrap p\n  return r\n}}\n").unwrap();
         }
     }
 
     fn decoder_plan(src: &str) -> Option<Partial> {
         let m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
         let f = m.body(m.decls.func_by_name("helper").unwrap()).unwrap();
         let cost = callee_cost(f, &m.decls, unwind_call_cost(), &[]);
         guard_split_plan(f, cost, &m.decls, &[])
@@ -7115,10 +7117,18 @@ block20(v: i64):
         // A caller with a known argument keeps the whole body.
         let mut known = decoder_helper("");
         decoder_callers(&mut known, 260);
-        known.push_str("func @ck(i64) -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 16 align 8\nblock0(n: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n  a = iconst.i64 3\n  store notrap n, q\n  store notrap a, q+8\n  call @helper(p, q)\n  r = load.i64 notrap p\n  return r\n}\n");
+        known.push_str("func @ck(i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 16 align 8\nblock0(a: i64, n: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n  three = iconst.i64 3\n  store notrap n, q\n  store notrap a, q+8\n  call @helper(p, q, three)\n  r = load.i64 notrap p\n  return r\n}\n");
         let (orig_k, opt_k) = optimize_early(&known);
         assert!(!calls(&opt_k, "ck", "helper"), "a known argument keeps full inlining:\n{opt_k}");
-        check_run(&orig_k, &opt_k, "ck", &[9]);
+        for args in [[3, 9], [20, 40], [9, 5], [0, 0]] {
+            check_run(&orig_k, &opt_k, "ck", &args);
+        }
+
+        // Below the fan-out threshold two callers keep the whole body.
+        let mut few = decoder_helper("");
+        decoder_callers(&mut few, 2);
+        let (_, few_opt) = optimize_early(&few);
+        assert!(!calls(&few_opt, "c0", "helper"), "two callers keep full inlining:\n{few_opt}");
     }
 
     #[test]
