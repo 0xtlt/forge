@@ -11,6 +11,8 @@ pub use forge_codegen as codegen;
 pub use forge_codegen::{CodegenError, CompiledFunction, FramePointers, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
 pub use forge_object::neutralize_unlinked_elf_addrsig;
+#[doc(hidden)]
+pub mod receipt;
 pub use forge_opt::{InlinePolicy, OptLevel};
 pub use forge_wasm::features as wasm_features;
 

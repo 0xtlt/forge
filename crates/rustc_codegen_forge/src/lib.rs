@@ -61,6 +61,7 @@ mod intrinsics;
 mod lto;
 mod num;
 mod place;
+mod receipt;
 mod shims;
 mod simd;
 #[cfg(all(test, unix))]
@@ -372,7 +373,8 @@ impl CodegenBackend for ForgeCodegenBackend {
         if timings::enabled() {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
-        driver::note_deferred_deps(tcx);
+        let deferred = driver::note_deferred_deps(tcx);
+        receipt::codegen(tcx, deferred);
         if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)
             && std::env::var_os("FORGE_LTO_ONLY").is_none() {
                 // The crate's source, as rustc hashed it while reading: all
@@ -435,6 +437,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         #[cfg(forge_sectioned_std)]
         let _sectioned = windows_std_archive(sess, &mut crate_info);
         let wasm_outputs = wasm_shrink_targets(sess, &crate_info, outputs);
+        let witness = receipt::before_link(sess, &crate_info, &compiled_modules, outputs);
         rustc_codegen_ssa::back::link::link_binary(
             sess,
             &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
@@ -453,6 +456,9 @@ impl CodegenBackend for ForgeCodegenBackend {
             let _ = std::fs::remove_file(p);
         }
         shrink_wasm_outputs(sess, &wasm_outputs);
+        if let Some(witness) = witness {
+            witness.finish();
+        }
         if let Some((krate, start)) = link_started {
             timings::linked(&krate, start);
         }

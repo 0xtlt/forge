@@ -51,6 +51,59 @@ These flags are taken out of the command line before Cargo sees it.
 
 With `--no-llvm-fallback`, every case above except build scripts and proc-macros is a `forge: error:` instead, and the build fails (exit 101) before cargo runs, or, for a crate, when the backend fails on it. A wasm32 crate that unwinds without `exception-handling` only because `-C panic=unwind` in RUSTFLAGS overrides the profile's `panic = "abort"` fails when cargo compiles it, before rustc runs. So does a wasm32 crate whose flags ask for WebAssembly 1.0 (`-C target-cpu=mvp`, `lime1` or an unknown name, or a [WebAssembly 2.0 feature](cross-compilation.md#webassembly-20-only) turned off), which Forge does not generate. So does target code whose flags (RUSTFLAGS, a profile's `codegen-backend`) select another backend with `-Zcodegen-backend`, and doc tests whose rustdocflags do. Doc tests count only when they run (not for `bench`, `--no-run`, or a selection of targets without `--doc`). Crates an earlier build gave to LLVM are compiled with Forge again, and a crate the backend cannot compile fails the build without being recorded. Build scripts still use LLVM, and so do proc-macros with `--no-host-macros`: they run inside the compiler, not in the program. A proc-macro or host library Forge fails on goes back to LLVM as usual (with its warning), and the crate that loaded it is not blamed. The standard library is not checked: the prebuilt one is LLVM's, and with `FORGE_BUILD_STD=1` (`-Zbuild-std`) `compiler_builtins` on `wasm32` and `proc_macro` on targets other than AArch64 stay on LLVM without an error.
 
+## Local build receipts (experimental)
+
+To check which files a particular stripped executable contains, a trusted
+local build can record the compiler invocations, backend outputs and LLD
+inputs that produced it. This is **not a signature**, a cache key or a way
+to verify an untrusted builder. A receipt includes absolute paths and file
+hashes. Keep it private and retain the original build tree and tools.
+
+This first version supports one fresh `x86_64-unknown-linux-gnu` executable
+with direct static data libraries, GCC and the bundled `rust-lld`. Use a
+fresh target directory, a non-incremental profile with `lto = false` and
+link-time stripping only. Generated inventories, `include_dir`, external
+assembly, PGO, custom linkers, Zig, deferred code and store hits are not
+supported. Host proc-macros require LLVM (`--no-host-macros`), binary
+dep-info and observed dependencies. A successful build alone does not mean
+that evidence is available.
+
+1. Prepare a JSON request at an absolute path. Use a new `build_id` (32
+   random bytes in lowercase hex), the absolute `executable` path and
+   `linker: "rust-lld-gnu"`. `pins` contains independent lowercase SHA-256
+   hashes of `forge`, `rustc`, `driver`, `plugin`, `lld`, `symbols` if
+   emitted, and a `system` map from absolute paths to hashes of approved
+   sysroot, CRT, script and shared library inputs. `inventories` is a list
+   of objects with `crate`, `mode: "direct-static"`, canonical `directory`
+   and `files` mapping every relative filename to its SHA-256. Each direct
+   dependency's adjacent `lib.rs` must contain just one exported
+   `include_bytes!` static per file in sorted order. See the [complete
+   fixture](../crates/forge-tool/src/wrapper/receipt/tests/native.rs) for
+   the exact producer format and request layout.
+2. Save the SHA-256 of the request independently, then run:
+
+   ```sh
+   FORGE_RECEIPT_REQUEST="$request" FORGE_LTO=0 FORGE_LAZY_LIBS=0 \
+     forge build --release --no-store --no-llvm-fallback \
+       --target x86_64-unknown-linux-gnu --bin myapp
+   ```
+
+3. Require a successful build and a newly created `<request>.receipt.json`
+   with schema `forge.local-build.v3` and status `evidence`. Reject missing,
+   partial or `unavailable` results. Pin the receipt and executable SHA-256
+   independently at build time. Never read trusted pins from the candidate.
+4. To recheck the original build, run:
+
+   ```sh
+   forge verify-receipt --original-build-only "$request" "$request_sha256" "$receipt_sha256" "$executable_sha256"
+   ```
+
+Verification prints the executable digest on success and returns nonzero on
+failure. It rechecks the inventory, recorded inputs, tools, outputs and live
+ELF byte ranges. It does not attest runtime library resolution, arbitrary
+build script execution or equivalence to a new Cargo configuration, feature
+set or optimization level. A new build needs a new request and pins.
+
 ## Power and CPU use
 
 `--power <mode>` or `FORGE_POWER=<mode>`:

@@ -1875,7 +1875,7 @@ fn has_driver(sysroot: &Path, driver: &str) -> bool {
 /// The `DT_NEEDED` entries of a 64-bit little-endian ELF shared object
 /// (Linux Arm64 and x64), the libraries the dynamic loader opens with it.
 /// None: not such an ELF file, or a malformed one.
-fn elf_needed(data: &[u8]) -> Option<Vec<&str>> {
+pub(crate) fn elf_needed(data: &[u8]) -> Option<Vec<&str>> {
     const PT_LOAD: u32 = 1;
     const PT_DYNAMIC: u32 = 2;
     const DT_NULL: u64 = 0;
@@ -1942,7 +1942,7 @@ fn elf_needed(data: &[u8]) -> Option<Vec<&str>> {
 
 /// `rustc_driver-<hash>` from the ELF plugin's `librustc_driver-<hash>.so`
 /// dependency.
-fn elf_plugin_driver(data: &[u8]) -> Option<String> {
+pub(crate) fn elf_plugin_driver(data: &[u8]) -> Option<String> {
     elf_needed(data)?.into_iter().find_map(|lib| {
         let driver = lib.strip_prefix("lib")?.strip_suffix(".so")?;
         let hash = driver.strip_prefix("rustc_driver-")?;
@@ -2658,6 +2658,7 @@ fn config_output(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &s
     let ConfigPlace { cwd, cargo_home, start } = place;
     let start = start.as_deref();
     let mut query = Command::new(&tc.cargo);
+    crate::wrapper::receipt::clear(&mut query);
     query.current_dir(start.unwrap_or(Path::new("/"))).env("CARGO_HOME", cargo_home);
     if !tc.nightly() || crate::wrapper::rustc_bootstrap_disabled() {
         query.env("RUSTC_BOOTSTRAP", "1");
@@ -3346,6 +3347,10 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
             }
         }
         let mut cmd = Command::new(cargo_bin);
+        if let Err(e) = crate::wrapper::receipt::passthrough(&mut cmd) {
+            eprintln!("forge: passthrough receipt unavailable: {e}");
+            return 1;
+        }
         if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
             cmd.env("CARGO_NET_OFFLINE", "true");
         }
@@ -5450,6 +5455,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let session = session_path.as_deref();
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
+    crate::wrapper::receipt::clear(&mut cmd);
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
@@ -5932,6 +5938,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
         Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
     }
+    let receipt = match crate::wrapper::receipt::Build::start(
+        &mut cmd, session, parsed.subcommand.as_deref(), parsed.no_store, strict, &tc.rustc,
+    ) {
+        Ok(build) => build,
+        Err(e) => return refuse(vec![format!("build receipt unavailable: {e}")], link_tools, tc.version),
+    };
     // A crate the Forge backend cannot compile yet is recorded by the
     // wrapper, which compiles it with LLVM right away (`LLVM_RETRY` lines).
     // When it cannot (an executable LLVM links needs whole libraries, the
@@ -6027,6 +6039,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             eprintln!("{error}");
             errors.push(error);
         }
+    }
+    if let Some(build) = receipt {
+        build.finish(status.as_ref().is_ok_and(|s| s.success()) && !eager && fallbacks == 0 && errors.is_empty());
     }
     // What `--host-macros` saw and did not act on (see `wrapper.rs`, "Host
     // code"), once per crate.

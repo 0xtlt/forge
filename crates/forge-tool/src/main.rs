@@ -155,6 +155,9 @@ fn usage_text() -> &'static str {
          \x20                                    install the plugin and forge under ~/.forge; with no plugin,\n\
          \x20                                    download this release's backend and check its signature\n\
          \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\
+         \x20 forge verify-receipt --original-build-only REQUEST REQUEST_SHA256 RECEIPT_SHA256 EXECUTABLE_SHA256\n\
+         \x20                                    verify only the original pinned executable and its recorded inputs;\n\
+         \x20                                    not equivalence to new Cargo settings, features or FORGE_OPT\n\
          \x20 forge self-update [--version vX.Y.Z | --nightly] [--check] [--force]\n\
          \x20                                    install the latest (or that) release from GitHub in ~/.forge\n\
          \x20 forge --version | -V               Forge's version, then the version of the cargo it wraps\n\
@@ -949,6 +952,10 @@ fn main() -> ExitCode {
     }
     let mut args = std::env::args_os();
     let argv0 = args.next();
+    #[cfg(target_os = "linux")]
+    if let Some(code) = wrapper::receipt::linker(argv0.as_deref()) {
+        return child_exit_code(code);
+    }
     #[cfg(unix)]
     if let Some(status) = argv0.as_deref().and_then(|name| native_cache::run(name, &mut args)) {
         return ExitCode::from(status);
@@ -965,7 +972,15 @@ fn main() -> ExitCode {
         // it. Run what we stand in for (rustc as a wrapper, cargo otherwise).
         let mut args = std::env::args_os().skip(1);
         let compiler = if std::env::var_os("__FORGE_WRAPPER").is_some() { args.next() } else { None };
-        let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("verify-receipt")) {
+            return ExitCode::FAILURE;
+        }
+        let mut cmd = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo")));
+        if let Err(e) = wrapper::receipt::passthrough(&mut cmd) {
+            eprintln!("forge: unsupported invocation: {e}");
+            return ExitCode::FAILURE;
+        }
+        let status = cmd.args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
     // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
@@ -1003,6 +1018,7 @@ fn main() -> ExitCode {
         }
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
+        Some("verify-receipt") => return child_exit_code(wrapper::receipt::verify(&argv[1..])),
         Some("audit") => return child_exit_code(audit::run(&argv[1..])),
         Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),
         Some("outdated") => return child_exit_code(deps::outdated_cmd(&argv[1..])),
