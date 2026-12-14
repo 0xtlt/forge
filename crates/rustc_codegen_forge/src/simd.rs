@@ -9167,11 +9167,14 @@ fn codegen_x86_intrinsic_call<'tcx>(
         // Lane permutes by a run-time index vector (second operand):
         // permd/permps pick from all 8 lanes (index & 7); vpermilvar picks
         // within the result lane's own 128-bit half (ps: index & 3, pd: bit 1).
+        // `vpermps` moves the f32 bits like `vpermd` (NaN payloads and -0.0
+        // included) but stays in the float domain, as LLVM emits it.
         "permd" | "permps" | "vpermilvar.ps" | "vpermilvar.pd" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
-            if base == "permd" && ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+            if matches!(base, "permd" | "permps") && ret.layout().size.bytes() == 32 && v256_avx2_enabled(fx) {
+                let name = if base == "permps" { "__forge_x86_vpermps_256" } else { "__forge_x86_vpermd_256" };
                 let (a, b) = (load_v256(fx, x), load_v256(fx, y));
-                let r = fx.lib_call("__forge_x86_vpermd_256", &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
+                let r = fx.lib_call(name, &[Type::V256, Type::V256], &[Type::V256], &[a, b])[0];
                 store_v256(fx, ret, r);
                 return;
             }

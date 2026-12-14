@@ -2662,9 +2662,10 @@ impl<'a> Lower<'a> {
                     "vpunpckhwd_256" => (sse::PUNPCKHWD, false),
                     "vpunpckhdq_256" => (sse::PUNPCKHDQ, false),
                     "vpunpckhqdq_256" => (sse::PUNPCKHQDQ, false),
-                    // Hardware `vpermd ymm1, ymm2(idx), ymm3(src)` takes indices in VEX.vvvv;
-                    // the pseudo-op matches LLVM's `(src, idx)` parameter order.
+                    // Hardware `vpermd/vpermps ymm1, ymm2(idx), ymm3(src)` take indices in
+                    // VEX.vvvv; the pseudo-ops match LLVM's `(src, idx)` parameter order.
                     "vpermd_256" => (sse::VPERMD, true),
+                    "vpermps_256" => (sse::VPERMPS, true),
                     _ => return unsupported(format!("AVX2 256-bit binary intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));

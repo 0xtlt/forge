@@ -485,6 +485,7 @@ pub mod sse {
     pub const VPBLENDD: SseOp = p(0x0F3A02);
     pub const VPERMQ: SseOp = pw(0x0F3A00);
     pub const VPERMD: SseOp = p(0x0F3836);
+    pub const VPERMPS: SseOp = p(0x0F3816);
     pub const VPERM2I128: SseOp = p(0x0F3A46);
     pub const VINSERTI128: SseOp = p(0x0F3A38);
     pub const VPBROADCASTB: SseOp = p(0x0F3878);

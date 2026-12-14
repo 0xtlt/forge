@@ -967,3 +967,159 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `_mm256_permutevar8x32_ps` (`llvm.x86.avx2.permps`, #1334) is one native
+/// `vpermps`, not eight lane copies through the stack, with a run-time index
+/// vector and with the constant one of `fearless_simd`'s `deinterleave_f32x8`.
+/// It moves LLVM's bits at every level: NaN payloads (signaling ones
+/// included), `-0.0`, subnormals and infinities come back unchanged, and each
+/// index counts only its low three bits. Natively on an x86-64 host, and
+/// under Rosetta 2 on an Apple silicon Mac.
+#[test]
+fn x86_avx2_permps_is_one_vpermps_and_matches_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let host = rustc().arg("-vV").output().unwrap();
+    let host = String::from_utf8_lossy(&host.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned)).unwrap();
+    let target = if host.starts_with("x86_64-") {
+        host
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        "x86_64-apple-darwin".to_owned()
+    } else {
+        eprintln!("skipped: no x86-64 target runs here");
+        return;
+    };
+    let dir = scratch("x86-permps");
+    let src = dir.join("permps.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::arch::x86_64::*;
+use std::hint::black_box;
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub unsafe fn permute_lanes(src: &[u32; 8], idx: &[i32; 8]) -> [u32; 8] {
+    unsafe {
+        let r = _mm256_permutevar8x32_ps(_mm256_loadu_ps(src.as_ptr().cast()), _mm256_loadu_si256(idx.as_ptr().cast()));
+        std::mem::transmute(r)
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub unsafe fn deinterleave(src: &[u32; 8]) -> [u32; 8] {
+    unsafe {
+        let idx = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        std::mem::transmute(_mm256_permutevar8x32_ps(_mm256_loadu_ps(src.as_ptr().cast()), idx))
+    }
+}
+
+fn main() {
+    if !is_x86_feature_detected!("avx2") {
+        println!("no avx2");
+        return;
+    }
+    // Quiet and signaling NaNs of both signs with payloads, -0.0 and +0.0,
+    // subnormals, infinities and ordinary values.
+    let srcs: [[u32; 8]; 3] = [
+        [0x7fc0_1234, 0xff80_0042, 0x8000_0000, 0x0000_0001, 0x3fc0_0000, 0xff80_0000, 0x7f80_0001, 0x0000_0000],
+        [0xffc0_0000, 0x7fff_ffff, 0x8000_0001, 0x7f80_0000, 0xbf80_0000, 0x807f_ffff, 0xffbf_ffff, 0x0080_0000],
+        [0x9e37_79b9, 0x3c6e_f372, 0xdaa6_6d2b, 0x78dd_e6e4, 0x1715_609d, 0xb54c_da56, 0x5384_540f, 0xf1bb_cdc8],
+    ];
+    // Only the low three bits of each index count.
+    let idxs: [[i32; 8]; 5] = [
+        [0, 1, 2, 3, 4, 5, 6, 7],
+        [7, 6, 5, 4, 3, 2, 1, 0],
+        [8, -1, 0x7fff_fff9, i32::MIN | 2, 0x13, -4, 0x1d, -2],
+        [2, 10, -6, 0x0100_0002, 0x7fff_fffa, i32::MIN | 0x12, 0x22, 0x4000_0002],
+        [5, 0, 7, 7, 1, 3, 6, 2],
+    ];
+    for src in &srcs {
+        for idx in &idxs {
+            let got = unsafe { permute_lanes(black_box(src), black_box(idx)) };
+            let want: [u32; 8] = std::array::from_fn(|i| src[(idx[i] & 7) as usize]);
+            assert_eq!(got, want, "permute_lanes({src:08x?}, {idx:x?})");
+            println!("{got:08x?}");
+        }
+        let got = unsafe { deinterleave(black_box(src)) };
+        assert_eq!(got, [0, 2, 4, 6, 1, 3, 5, 7].map(|i| src[i]), "deinterleave({src:08x?})");
+        println!("{got:08x?}");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let compile = |forge: bool, opt: &str, emit: &str, out: &Path| {
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        let o = cmd
+            .args(["--edition=2024", &format!("-Copt-level={opt}"), "-Ccodegen-units=1", "--target", &target])
+            .arg(format!("--emit={emit}"))
+            .arg(&src)
+            .arg("-o")
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "forge: {forge}, -O{opt} --emit={emit}:\n{}", String::from_utf8_lossy(&o.stderr));
+    };
+    for opt in ["0", "1", "2", "3"] {
+        let ir = dir.join(format!("permps-{opt}.ll"));
+        compile(true, opt, "llvm-ir", &ir);
+        let ir = std::fs::read_to_string(&ir).unwrap();
+        assert!(ir.contains("call @__forge_x86_vpermps_256("), "-O{opt}: no native vpermps in the Forge IR:\n{ir}");
+
+        // Each function that permutes holds `vpermps` and no lane copy.
+        let obj = dir.join(format!("permps-{opt}.o"));
+        compile(true, opt, "obj", &obj);
+        match Command::new("objdump").args(["-d", "-M", "intel"]).arg(&obj).output() {
+            Ok(o) if o.status.success() => {
+                let asm = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                let mut funcs: Vec<(String, Vec<String>)> = Vec::new();
+                for line in asm.lines() {
+                    if let Some(name) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')).map(|(_, n)| n) {
+                        funcs.push((name.trim_start_matches('_').to_owned(), Vec::new()));
+                    } else if let Some((_, insns)) = funcs.last_mut() {
+                        insns.extend(line.split_whitespace().filter(|w| w.starts_with('v')).map(str::to_owned));
+                    }
+                }
+                let permuting: Vec<_> = funcs
+                    .iter()
+                    .filter(|(n, _)| n == "permute_lanes" || n == "deinterleave" || n.contains("permutevar8x32_ps"))
+                    .collect();
+                assert!(!permuting.is_empty(), "-O{opt}: no permuting function in:\n{asm}");
+                for (name, insns) in &permuting {
+                    for lane in ["vmovss", "vinsertps", "vextractps", "vpermd"] {
+                        assert!(!insns.iter().any(|m| m == lane), "-O{opt}: `{lane}` in {name}:\n{asm}");
+                    }
+                }
+                let count = |name: &str| {
+                    permuting.iter().filter(|(n, _)| opt == "0" || n == name).map(|(_, i)| i.iter().filter(|m| *m == "vpermps").count()).sum::<usize>()
+                };
+                for name in ["permute_lanes", "deinterleave"] {
+                    assert!(count(name) >= 1, "-O{opt}: no vpermps for {name}:\n{asm}");
+                }
+            }
+            _ => eprintln!("objdump unavailable: -O{opt} disassembly not checked"),
+        }
+
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+            compile(forge, opt, "link", &exe);
+            let out = Command::new(&exe).env("ROSETTA_ADVERTISE_AVX", "1").output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (run(false), run(true));
+        assert_eq!(forge, llvm, "-O{opt}");
+        if llvm.trim() == "no avx2" {
+            eprintln!("no AVX2 here: -O{opt} results not run");
+        } else {
+            assert_eq!(llvm.lines().count(), 18, "-O{opt}: {llvm}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2747,6 +2747,8 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VexAlu256 { op: sse::PUNPCKHDQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpunpckhdq ymm1, ymm2, ymm3");
     push(MInst::VexAlu256 { op: sse::PUNPCKHQDQ, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpunpckhqdq ymm8, ymm9, ymm10");
     push(MInst::VexAlu256 { op: sse::VPERMD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpermd ymm8, ymm9, ymm10");
+    push(MInst::VexAlu256 { op: sse::VPERMPS, rd: x(0), rn: x(1), rm: x(2) }, true, true, "vpermps ymm0, ymm1, ymm2");
+    push(MInst::VexAlu256 { op: sse::VPERMPS, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpermps ymm8, ymm9, ymm10");
     push(MInst::VexAlu256 { op: sse::PSLLD, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpslld ymm8, ymm9, xmm10");
     push(MInst::VexAlu256 { op: sse::PSRLQ, rd: x(1), rn: x(2), rm: x(3) }, true, true, "vpsrlq ymm1, ymm2, xmm3");
     push(MInst::VexAlu256 { op: sse::PSRAW, rd: x(8), rn: x(9), rm: x(10) }, true, true, "vpsraw ymm8, ymm9, xmm10");
