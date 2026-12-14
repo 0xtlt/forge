@@ -385,6 +385,108 @@ block11: cold
     }
 }
 
+/// The entries of each `.pdata` section of a COFF object, as `(code
+/// section, begin, end)` from their ADDR32NB relocations (ARM64 entries
+/// are given 4 bytes).
+fn pdata_sections(bytes: &[u8]) -> Vec<Vec<(object::SectionIndex, u64, u64)>> {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    let obj = object::File::parse(bytes).unwrap();
+    let size = if obj.architecture() == object::Architecture::X86_64 { 12 } else { 8 };
+    obj.sections()
+        .filter(|s| s.name() == Ok(".pdata"))
+        .map(|pdata| {
+            let data = pdata.data().unwrap();
+            let target = |at: u64| {
+                let (_, r) = pdata.relocations().find(|&(o, _)| o == at).unwrap_or_else(|| panic!("no relocation at {at:#x}"));
+                let object::RelocationTarget::Symbol(s) = r.target() else { panic!("{at:#x}") };
+                let s = obj.symbol_by_index(s).unwrap();
+                let addend = u32::from_le_bytes(data[at as usize..][..4].try_into().unwrap());
+                (s.section_index().unwrap(), s.address() + u64::from(addend))
+            };
+            (0..data.len() as u64)
+                .step_by(size)
+                .map(|at| {
+                    let (sec, begin) = target(at);
+                    let end = if size == 12 { target(at + 4) } else { (sec, begin + 4) };
+                    assert_eq!(end.0, sec, ".pdata at {at:#x}: begin and end in different sections");
+                    (sec, begin, end.1)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Issue #1350: `#[cold]` and noreturn functions go to `.text$z`. When
+/// functions share code sections (`-Zfunction-sections=no`, or an
+/// unoptimized crate past the COFF section budget), link.exe rejects a
+/// `.pdata` whose entries are not sorted by address (LNK1223), so each
+/// code section needs a `.pdata` of its own, in the order of its code.
+#[test]
+fn windows_pdata_is_sorted_per_code_section() {
+    let test = "windows_pdata_is_sorted_per_code_section";
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let calls = |name: &str, attrs: &str| {
+        format!("func @{name}(i64) -> i64 export {attrs} {{\nblock0(v0: i64):\n  v1 = call @opaque(v0)\n  v2 = iadd v1, v0\n  return v2\n}}\n")
+    };
+    // A function with MSVC EH funclets: further `.pdata` ranges.
+    let funclets = r#"
+func @eh(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = call @opaque(v0)
+  invoke block1(v2), unwind block2
+block1(v3: i64):
+  return v3
+block2: cold
+  v4 = landingpad
+  call @note(v1)
+  call @_Unwind_Resume(v4)
+  trap 1
+}
+"#;
+    for (triple, eh) in [("x86_64-pc-windows-msvc", funclets), ("aarch64-pc-windows-msvc", "")] {
+        let ir = [
+            "unwind\ndecl @fail(ptr) import cold noreturn\ndecl @_Unwind_Resume(ptr) import cold\n",
+            "decl @note(i64) import nounwind\ndecl @opaque(i64) -> i64 import\ndata @msg local rodata align 1 = \"where\"\n",
+            &calls("hot_a", ""),
+            &calls("cold_b", "cold"),
+            "func @dies() export noreturn {\nblock0:\n  m0 = symbol_addr @msg\n  call @fail(m0)\n  trap 1\n}\n",
+            &calls("hot_c", ""),
+            eh,
+            &calls("cold_d", "cold"),
+            &calls("hot_e", ""),
+        ]
+        .concat();
+        for function_sections in [false, true] {
+            for opt_level in [forge::OptLevel::O0, forge::OptLevel::O2] {
+                let what = format!("{triple} {opt_level:?} function_sections={function_sections}");
+                let m = forge::ir::parse::parse_module(&ir).unwrap();
+                let opts = forge::CompileOptions { triple: triple.to_string(), opt_level, verify: true, threads: 1, function_sections, ..Default::default() };
+                let obj = forge::compile_module(m, &opts).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let sections = pdata_sections(&obj);
+                for entries in &sections {
+                    assert!(entries.iter().all(|e| e.0 == entries[0].0), "{what}: one .pdata names two code sections: {entries:?}");
+                    assert!(entries.iter().all(|e| e.1 < e.2), "{what}: {entries:?}");
+                    assert!(entries.windows(2).all(|w| w[0].2 <= w[1].1), "{what}: unsorted or overlapping .pdata: {entries:?}");
+                }
+                if !function_sections {
+                    // One for `.text`, one for `.text$z`.
+                    assert_eq!(sections.len(), 2, "{what}: {sections:?}");
+                }
+                let total: usize = sections.iter().map(Vec::len).sum();
+                assert!(total >= 5, "{what}: {sections:?}");
+            }
+        }
+    }
+}
+
 /// MSVC C++ EH: the same panicking call in a catch handler and in a
 /// cleanup of a call in that handler, each unwinding to a pad that jumps
 /// to the outer cleanup (std's `Packet::drop`: `catch_unwind` around the
