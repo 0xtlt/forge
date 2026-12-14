@@ -167,6 +167,12 @@ pub enum Trap {
     /// A write to a scoped stack slot outside its lifetime (UB, see
     /// [`InstData::Lifetime`]).
     DeadSlot { addr: u64 },
+    /// A memory access starts inside one object but extends past its end
+    /// (UB): the flat model would let it reach the next object.
+    ObjectBounds { addr: u64, size: u64 },
+    /// A stack access that starts inside one stack object and extends past
+    /// its end (UB: a real machine has no provenance between objects).
+    StackProvenance { addr: u64, size: u64 },
     /// Wrong number of arguments passed to a function by the embedder.
     BadArity,
     /// Error raised by a host function.
@@ -187,6 +193,8 @@ impl Trap {
                 | Trap::IntOverflow
                 | Trap::OutOfBounds { .. }
                 | Trap::DeadSlot { .. }
+                | Trap::ObjectBounds { .. }
+                | Trap::StackProvenance { .. }
                 | Trap::BadIndirectCall(_)
                 | Trap::BadArity
         )
@@ -223,6 +231,20 @@ pub struct Memory {
     pub heap: Vec<u8>,
     /// Size of each live heap allocation (for `realloc`).
     pub heap_sizes: FxHashMap<u64, u64>,
+    /// Debug-only provenance of the objects live in the stack region:
+    /// `(base, end)` of every stack slot, variadic argument area and
+    /// by-value parameter copy of the current call frames, sorted by base.
+    #[cfg(debug_assertions)]
+    pub stack_objects: Vec<(u64, u64)>,
+    /// Debug-only provenance of the data objects laid out by the
+    /// interpreter: `(base, end)` of every global, sorted by base.
+    #[cfg(debug_assertions)]
+    pub data_objects: Vec<(u64, u64)>,
+    /// Debug-only provenance of the heap allocations made so far:
+    /// `(base, end)` of every `malloc`/`calloc`/`realloc` block, sorted by
+    /// base (the bump heap never reuses an address).
+    #[cfg(debug_assertions)]
+    pub heap_objects: Vec<(u64, u64)>,
     /// Pointers are 32 bits wide (`ptr32` modules): region bases and all
     /// offsets fit in an `i32`, so pointer values round-trip through
     /// 32-bit arguments and still reach the region they name.
@@ -233,6 +255,74 @@ pub struct Memory {
 }
 
 impl Memory {
+    /// Debug-only: records the object `[base, base + size)` in the stack
+    /// region. Sizes are rounded up by the frame layout, so objects can
+    /// leave gaps but never overlap.
+    #[cfg(debug_assertions)]
+    pub fn add_stack_object(&mut self, base: u64, size: u64) {
+        if size != 0 {
+            self.stack_objects.push((base, base + size));
+        }
+    }
+
+    /// Debug-only: forgets the objects of the frames above `frame_base`
+    /// (the stack length before the outermost of them was entered).
+    #[cfg(debug_assertions)]
+    pub fn pop_stack_objects(&mut self, frame_base: u64) {
+        let base = self.stack_base() + frame_base;
+        self.stack_objects.retain(|&(b, _)| b < base);
+    }
+
+    /// Debug-only: records the data object `[base, base + size)`. Objects are
+    /// laid out in increasing address order and never overlap.
+    #[cfg(debug_assertions)]
+    pub fn add_data_object(&mut self, base: u64, size: u64) {
+        if size != 0 {
+            self.data_objects.push((base, base + size));
+        }
+    }
+
+    /// Debug-only: records the heap object `[base, base + size)`. The bump
+    /// allocator only hands out increasing addresses, so the list stays
+    /// sorted and objects never overlap.
+    #[cfg(debug_assertions)]
+    pub fn add_heap_object(&mut self, base: u64, size: u64) {
+        if size != 0 {
+            self.heap_objects.push((base, base + size));
+        }
+    }
+
+    /// Debug-only provenance check: an access that starts inside one object
+    /// must not extend past its end. The flat model would let it silently
+    /// reach the next object; a real machine has no provenance for that, so
+    /// it is UB.
+    #[cfg(debug_assertions)]
+    fn check_object(&self, addr: u64, len: u64) -> Result<(), Trap> {
+        let (objects, stack) = match addr >> self.region_shift() {
+            1 => (&self.data_objects, false),
+            2 => (&self.stack_objects, true),
+            3 => (&self.heap_objects, false),
+            _ => return Ok(()),
+        };
+        // Objects are recorded in increasing address order.
+        let i = objects.partition_point(|&(b, _)| b <= addr);
+        if i == 0 {
+            return Ok(());
+        }
+        let (_, end) = objects[i - 1];
+        if addr >= end {
+            return Ok(());
+        }
+        if addr.saturating_add(len) > end {
+            return Err(if stack {
+                Trap::StackProvenance { addr, size: len }
+            } else {
+                Trap::ObjectBounds { addr, size: len }
+            });
+        }
+        Ok(())
+    }
+
     fn region_shift(&self) -> u32 {
         if self.ptr32 { PTR32_REGION_SHIFT } else { 32 }
     }
@@ -276,6 +366,8 @@ impl Memory {
         }
     }
     pub fn slice(&self, addr: u64, len: u64) -> Result<&[u8], Trap> {
+        #[cfg(debug_assertions)]
+        self.check_object(addr, len)?;
         let oob = Trap::OutOfBounds { addr, size: len };
         let r = self.region(addr).ok_or_else(|| oob.clone())?;
         let off = (addr & self.region_mask()) as usize;
@@ -286,6 +378,8 @@ impl Memory {
         Ok(&r[off..end])
     }
     pub fn slice_mut(&mut self, addr: u64, len: u64) -> Result<&mut [u8], Trap> {
+        #[cfg(debug_assertions)]
+        self.check_object(addr, len)?;
         if !self.dead.is_empty() && len != 0 && self.dead.iter().any(|&(s, e)| addr < e && s < addr.wrapping_add(len)) {
             return Err(Trap::DeadSlot { addr });
         }
@@ -344,6 +438,8 @@ impl Memory {
         self.heap.resize(end, 0);
         let addr = self.heap_base() + off as u64;
         self.heap_sizes.insert(addr, size);
+        #[cfg(debug_assertions)]
+        self.add_heap_object(addr, size);
         Ok(addr)
     }
     pub fn copy(&mut self, dst: u64, src: u64, len: u64) -> Result<(), Trap> {
@@ -445,6 +541,8 @@ impl<'m> Interpreter<'m> {
             top = align_up(top, d.align as usize);
             data_addr.push(data_base + top as u64);
             let len = if d.linkage == Linkage::Import && d.bytes.is_empty() { 64 } else { d.bytes.len().max(1) };
+            #[cfg(debug_assertions)]
+            mem.add_data_object(data_base + top as u64, len as u64);
             top += len;
         }
         mem.data = vec![0u8; top + 16];
@@ -690,6 +788,10 @@ impl<'m> Interpreter<'m> {
             return Err(Trap::StackOverflow);
         }
         self.mem.stack.resize(top, 0);
+        #[cfg(debug_assertions)]
+        for (s, &addr) in f.slots.iter().zip(&slot_addr) {
+            self.mem.add_stack_object(addr, s.size as u64);
+        }
         // Scoped slots start dead, filled with a pattern that a read
         // before their `lifetime_start` would show.
         let scoped = self.scoped_slots(f);
@@ -704,6 +806,8 @@ impl<'m> Interpreter<'m> {
             self.mem.dead.retain(|&(s, _)| s < frame_start);
         }
         self.mem.stack.truncate(frame_base);
+        #[cfg(debug_assertions)]
+        self.mem.pop_stack_objects(frame_base as u64);
         r
     }
 
@@ -771,6 +875,8 @@ impl<'m> Interpreter<'m> {
                 return Err(Trap::StackOverflow);
             }
             self.mem.stack.resize(at + size, 0);
+            #[cfg(debug_assertions)]
+            self.mem.add_stack_object(stack_base + at as u64, size as u64);
             self.mem.store(arg, stack_base + at as u64)?;
         }
         for ((&p, a), param) in params.iter().zip(args).zip(&f.sig.params) {
@@ -779,6 +885,8 @@ impl<'m> Interpreter<'m> {
                 let end = at.checked_add(size as usize).filter(|&end| end <= MAX_STACK).ok_or(Trap::StackOverflow)?;
                 let bytes = self.mem.slice(a.bits as u64, u64::from(size))?.to_vec();
                 self.mem.stack.resize(end, 0);
+                #[cfg(debug_assertions)]
+                self.mem.add_stack_object(stack_base + at as u64, u64::from(size));
                 self.mem.stack[at..end].copy_from_slice(&bytes);
                 [u128::from(stack_base + at as u64), 0, 0, 0]
             } else {
