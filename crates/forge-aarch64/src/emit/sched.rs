@@ -65,6 +65,9 @@ pub(crate) const MIN_GAIN: u32 = 2;
 const LONG_LATENCY: u16 = 3;
 /// Instructions the model issues per cycle.
 const ISSUE_WIDTH: u32 = 2;
+const LOAD_LATENCY: u16 = 4;
+/// Instructions that can issue while waiting for an integer reload.
+pub(super) const LOAD_LEAD: u32 = ISSUE_WIDTH * LOAD_LATENCY as u32;
 
 /// `FORGE_NO_INT_SCHED=1` turns the scheduler off.
 pub(crate) fn enabled() -> bool {
@@ -254,14 +257,14 @@ fn node_of(mi: &MInst) -> Option<Node> {
             n.push_def(rd);
             amode_regs(mem, &mut n);
             n.mem = Mem::Load;
-            n.lat = 4;
+            n.lat = LOAD_LATENCY;
         }
         MInst::LoadPair { rd1, rd2, ref mem, .. } => {
             n.push_def(rd1);
             n.push_def(rd2);
             amode_regs(mem, &mut n);
             n.mem = Mem::Load;
-            n.lat = 4;
+            n.lat = LOAD_LATENCY;
         }
         MInst::Store { rt, ref mem, .. } => {
             n.push_use(rt);

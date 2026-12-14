@@ -30,7 +30,8 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    licm(f, cx)
+    let regrouped = cx.level >= crate::OptLevel::O2 && crate::reassoc::loop_operands(f, cx.decls.x86_64);
+    licm(f, cx) | regrouped
 }
 
 fn hoistable(f: &Function, d: &InstData) -> bool {
@@ -57,7 +58,9 @@ fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
         InstData::Load { flags, .. } | InstData::Store { flags, .. } => {
             flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)
         }
-        InstData::Call { callee, .. } => is_pure_backend_intrinsic(cx.decls.func(callee)),
+        InstData::Call { callee, .. } => {
+            is_pure_backend_intrinsic(cx.decls.func(callee)) || is_pure_math_libcall(cx.decls, callee)
+        }
         // A lifetime marker neither traps nor leaves.
         InstData::Lifetime { .. } => true,
         _ => d.is_pure(),
@@ -213,6 +216,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         }
         None => SmallVec::new(),
     };
+    // Lazily computed only when a loop actually has a hoistable pure math call.
+    let mut has_fp_env: Option<bool> = None;
     let mut alias: Option<crate::alias::AliasInfo> = None;
     let mut in_loop = BitSet::new(f.blocks.len());
     let mut must_exec = BitSet::new(f.blocks.len());
@@ -250,6 +255,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         let mut opaque = false;
         let mut sync = false;
         let mut has_call = false;
+        let mut has_non_math_call = false;
         // Calls that may write memory: each load is asked about them (a
         // callee cannot reach what only a `noalias` argument it was not
         // handed points to: the `&mut W` behind a `&mut &mut W`).
@@ -258,19 +264,31 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
                     InstData::Store { addr, offset, value, .. } => {
-                        writes.push((crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), b, i));
+                        if !opaque && writes.len() <= 64 {
+                            writes.push((crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), b, i));
+                        }
                     }
                     InstData::MemOp { args: [d, _, n], .. } => {
-                        let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
-                        writes.push((crate::alias::loc(f, d, 0, len), b, i));
+                        if !opaque && writes.len() <= 64 {
+                            let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
+                            writes.push((crate::alias::loc(f, d, 0, len), b, i));
+                        }
                     }
                     // A lifetime marker clobbers its slot, and only it.
                     InstData::Lifetime { slot, .. } => {
-                        let size = u64::from(f.slots[slot.index()].size);
-                        writes.push((crate::alias::Loc { base: crate::alias::Base::Slot(slot), off: 0, size }, b, i));
+                        if !opaque && writes.len() <= 64 {
+                            let size = u64::from(f.slots[slot.index()].size);
+                            writes.push((crate::alias::Loc { base: crate::alias::Base::Slot(slot), off: 0, size }, b, i));
+                        }
                     }
                     ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) => {
                         has_call = true;
+                        match *d {
+                            InstData::Call { callee, .. }
+                                if is_pure_math_libcall(cx.decls, callee)
+                                    || is_pure_backend_intrinsic(cx.decls.func(callee)) => {}
+                            _ => has_non_math_call = true,
+                        }
                         if crate::fnattr::inst_clobbers(cx, d) {
                             calls.push(i);
                         }
@@ -286,7 +304,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         }
-        let blocks: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
+        let mut blocks: SmallVec<[Block; 16]> = l.blocks.iter().copied().filter(|b| dt.is_reachable(*b)).collect();
+        blocks.sort_unstable_by_key(|b| dt.rpo_index[b.index()]);
         compute_must_exec(f, cx, &blocks, &mut block_pos, &mut must_exec);
         // A `readonly notrap` load cannot fault where it is, which may be
         // only because a test before it found its pointer valid (a vtable
@@ -328,7 +347,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         let mut dispatch_arms = Vec::new();
         for &block in &l.blocks {
             if let Some(term) = f.terminator(block)
-                && matches!(f.inst(term), InstData::Switch { .. })
+                && let InstData::Switch { table, .. } = *f.inst(term)
+                && f.switches[table.index()].cases.len() >= 3
             {
                 let mut successors = f.successors(block);
                 successors.sort_unstable();
@@ -357,6 +377,19 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     continue;
                 }
                 let stack_proof = if hoistable(f, &d) && anywhere(f, i, guaranteed) {
+                    false
+                } else if let InstData::Call { callee, .. } = d
+                    && guaranteed
+                    && !sync
+                    && !has_non_math_call
+                    && is_pure_math_libcall(cx.decls, callee)
+                    && !(k + 2 == n && matches!(f.inst(f.blocks[b.index()].insts[k + 1]), InstData::Invoke { .. }))
+                    && !*has_fp_env.get_or_insert_with(|| {
+                        f.layout_insts().any(|(_, ii)| {
+                            matches!(*f.inst(ii), InstData::Call { callee: c, .. } if is_fp_env_or_errno_call(cx.decls, c))
+                        })
+                    })
+                {
                     false
                 } else if let InstData::Load { ty, flags, addr, offset } = d {
                     if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 || calls.len() > 16 {
@@ -448,6 +481,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     const_copies.insert(c, cv);
                 }
                 if !const_copies.is_empty() {
+                    if f.inst(i).is_call() {
+                        crate::thread::clone_lists(f, i);
+                    }
                     f.map_args(i, |v| const_copies.get(&v).copied().unwrap_or(v));
                 }
                 // A load moved ahead of a loop's exits or traps loses any
@@ -948,5 +984,123 @@ block4:
             f.block_insts(unwind).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. })),
             "the load left the loop:\n{text}"
         );
+    }
+
+    #[test]
+    fn pure_math_libcall_hoists_only_when_guaranteed_and_clean() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "guaranteed invariant tanf hoists to preheader",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+func @f(f32, i64) -> f32 export {
+block0(x: f32, n: i64):
+  z = iconst.i64 0
+  acc0 = fconst.f32 0x0
+  jump block1(z, acc0)
+block1(i: i64, acc: f32):
+  g = call @tanf(x)
+  acc1 = fadd acc, g
+  one = iconst.i64 1
+  i1 = iadd i, one
+  c = icmp ult i1, n
+  brif c, block1(i1, acc1), block2(acc1)
+block2(res: f32):
+  return res
+}
+"#,
+                true,
+            ),
+            (
+                "conditional tanf is not speculated out of loop",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+func @f(f32, i64, i8) -> f32 export {
+block0(x: f32, n: i64, cond: i8):
+  z = iconst.i64 0
+  acc0 = fconst.f32 0x0
+  jump block1(z, acc0)
+block1(i: i64, acc: f32):
+  brif cond, block2, block3(acc)
+block2:
+  g = call @tanf(x)
+  acc1 = fadd acc, g
+  jump block3(acc1)
+block3(acc2: f32):
+  one = iconst.i64 1
+  i1 = iadd i, one
+  c = icmp ult i1, n
+  brif c, block1(i1, acc2), block4(acc2)
+block4(res: f32):
+  return res
+}
+"#,
+                false,
+            ),
+            (
+                "loop with external call does not hoist tanf",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+decl @bar() import nounwind
+func @f(f32, i64) -> f32 export {
+block0(x: f32, n: i64):
+  z = iconst.i64 0
+  acc0 = fconst.f32 0x0
+  jump block1(z, acc0)
+block1(i: i64, acc: f32):
+  g = call @tanf(x)
+  call @bar()
+  acc1 = fadd acc, g
+  one = iconst.i64 1
+  i1 = iadd i, one
+  c = icmp ult i1, n
+  brif c, block1(i1, acc1), block2(acc1)
+block2(res: f32):
+  return res
+}
+"#,
+                false,
+            ),
+            (
+                "function touching fesetround does not hoist tanf",
+                r#"
+decl @tanf(f32) -> f32 import nounwind
+decl @fesetround(i32) -> i32 import nounwind
+func @f(f32, i64) -> f32 export {
+block0(x: f32, n: i64):
+  m = iconst.i32 0
+  _r = call @fesetround(m)
+  z = iconst.i64 0
+  acc0 = fconst.f32 0x0
+  jump block1(z, acc0)
+block1(i: i64, acc: f32):
+  g = call @tanf(x)
+  acc1 = fadd acc, g
+  one = iconst.i64 1
+  i1 = iadd i, one
+  c = icmp ult i1, n
+  brif c, block1(i1, acc1), block2(acc1)
+block2(res: f32):
+  return res
+}
+"#,
+                false,
+            ),
+        ];
+
+        for &(name, src, expect_hoisted) in cases {
+            let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+            forge_ir::verify::verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let entry = f.entry_block().unwrap();
+            let in_entry = f.block_insts(entry).iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Call { callee, .. } if m.decls.func(callee).name == "tanf")
+            });
+            assert_eq!(in_entry, expect_hoisted, "{name}:\n{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+        }
     }
 }

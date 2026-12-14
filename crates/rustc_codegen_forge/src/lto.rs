@@ -591,7 +591,7 @@ const LLVM_BITCODE_WRAPPER_MAGIC: &[u8; 4] = &[0xde, 0xc0, 0x17, 0x0b];
 /// * On Darwin/Mach-O, normal symbols carry a leading `_` prefix that Forge IR
 ///   omits, while verbatim non-underscored symbols carry a `\x01` marker in IR.
 /// * On ELF and 64-bit COFF, object-file and canonical IR names match directly.
-fn object_symbol_to_canonical(name: &str, darwin: bool) -> String {
+pub(crate) fn object_symbol_to_canonical(name: &str, darwin: bool) -> String {
     if darwin {
         match name.strip_prefix('_') {
             Some(stripped) => stripped.to_string(),
@@ -2669,8 +2669,12 @@ pub(crate) fn cache_note(object: &Path, hint: &Path) {
 /// Mach-O and COFF files with their symbol string table. The parser bounds
 /// checks the ELF headers. Its string tables are lazy: reading the first
 /// entry checks the range of the entire table against the mapped slice.
-fn complete_object(bytes: &[u8]) -> bool {
+pub(crate) fn complete_object(bytes: &[u8]) -> bool {
     use object::{File, Object as _, ObjectKind};
+    #[cfg(feature = "backend")]
+    if bytes.starts_with(b"\0asm") {
+        return forge_wasm::shrink::complete_object(bytes);
+    }
     let Ok(file) = File::parse(bytes) else { return false };
     if file.kind() != ObjectKind::Relocatable {
         return false;

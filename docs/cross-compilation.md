@@ -40,7 +40,7 @@ The backend can also compile `aarch64-pc-windows-msvc` behind the same flag, thr
 
 Short names without an architecture use the host's: `macos`, `linux` / `linux-musl`, `linux-gnu`, and `host`. `all-desktop` expands to `macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64` and `windows-x64`.
 
-During cross-compilation, build scripts and proc-macros (and their dependencies) are compiled for the host with LLVM, because they run inside the compiler.
+During cross-compilation, build scripts and proc-macros (and their dependencies) are compiled for the host, because they run inside the compiler: build scripts with LLVM, proc-macros and their dependencies with Forge on macOS and Linux glibc hosts (with LLVM elsewhere, or with `--no-host-macros`).
 
 ## Static Linux binaries (musl)
 

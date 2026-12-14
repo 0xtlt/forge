@@ -51,7 +51,7 @@ pub enum X86IntrinsicKind {
     Bmi,
     /// SSE4.2 CRC-32C accumulation (8/16/32/64-bit source).
     Crc32,
-    /// Two-operand 256-bit AVX2 integer vector op: `(v256, v256) -> v256`.
+    /// Two-operand 256-bit AVX2 integer vector op, or `vpermps`: `(v256, v256) -> v256`.
     Avx2Binary256,
     /// Two-operand 256-bit AVX2 integer vector op with an immediate byte: `(v256, v256) -> v256`.
     Avx2BinaryImm256,
@@ -122,6 +122,9 @@ pub enum X86IntrinsicKind {
     /// AVX-512 `vpternlog{d,q}`: `(a, b, c) -> v`, the immediate is the
     /// truth table.
     EvexTernaryImm,
+    /// AVX-512 float fused multiply-add (`vfmadd{132,213,231}{ps,pd}`):
+    /// `(a, b, c) -> v`, each lane `a * b + c` rounded once.
+    EvexFma,
     /// AVX512-IFMA `vpmadd52{l,h}uq`: `(acc, b, c) -> v`, per qword `acc`
     /// plus the low or high 52 bits of the 104-bit product of the low 52
     /// bits of `b` and `c`.
@@ -302,6 +305,13 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("pmulhrsw", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
     spec("packusdw", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
     spec("pshufb", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
+    spec("pavgb", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
+    spec("pavgw", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
+    spec("pmaddwd", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
+    spec("psadbw", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
+    spec("packsswb", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
+    spec("packssdw", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
+    spec("packuswb", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
     spec("minps", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
     spec("maxps", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
     spec("minss", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),
@@ -439,6 +449,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("vpunpckhdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
     spec("vpunpckhqdq_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
     spec("vpermd_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
+    spec("vpermps_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
 
     // AVX2 256-bit integer binary immediate ops: (v256, v256) -> v256.
     spec("vpalignr_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
@@ -761,6 +772,8 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vinserti32x4_512", X86IntrinsicKind::EvexInsert, X86ImmKind::U8Below(4), X86Req::F),
 
     // AVX-512 three-operand permutes `vpermi2*`: (a, idx, b) -> v.
+    evex("vfmaddps_512", X86IntrinsicKind::EvexFma, X86ImmKind::None, X86Req::F),
+    evex("vfmaddpd_512", X86IntrinsicKind::EvexFma, X86ImmKind::None, X86Req::F),
     evex("vpermi2d_128", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vpermi2d_256", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vpermi2d_512", X86IntrinsicKind::EvexTernary, X86ImmKind::None, X86Req::F),
@@ -1059,6 +1072,7 @@ mod tests {
             X86IntrinsicKind::EvexTernary,
             X86IntrinsicKind::EvexTernaryImm,
             X86IntrinsicKind::EvexMadd52,
+            X86IntrinsicKind::EvexFma,
             X86IntrinsicKind::EvexShiftCount,
             X86IntrinsicKind::EvexCmpMask,
             X86IntrinsicKind::EvexBlendMask,

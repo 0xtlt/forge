@@ -65,6 +65,26 @@ function Compare-Program([string]$source, [string]$strategy) {
     }
 }
 
+# Each library emits its own panic type descriptor. Both objects must
+# agree on the weak default when link.exe brings them into the same image.
+function Test-CatchUnwindCrates {
+    $src = 'tests/windows-x64/catch_unwind'
+    $options = @('--edition=2021', '--target', $Target, '-Cpanic=unwind', '-Copt-level=0', "-Zcodegen-backend=$dll")
+    $externs = @()
+    foreach ($crate in @('a', 'b')) {
+        $lib = Join-Path $dir "lib$crate.rlib"
+        & rustc @options --crate-type=rlib "$src/$crate.rs" -o $lib
+        if ($LASTEXITCODE) { throw "catch_unwind library $crate failed to compile" }
+        $externs += @('--extern', "$crate=$lib")
+    }
+    $exe = Join-Path $dir 'catch_unwind_crates.exe'
+    & rustc @options @externs "$src/app.rs" -o $exe
+    if ($LASTEXITCODE) { throw 'catch_unwind crates failed to link' }
+    $output = & $exe
+    if ($LASTEXITCODE -or $output -cne 'true true') { throw "catch_unwind crates exited $LASTEXITCODE with '$output'" }
+    Write-Output 'catch_unwind across crates passed'
+}
+
 if ($PSCmdlet.ParameterSetName -eq 'program' -or $Suite -eq 'Smoke') {
     if (!$Programs) { $Programs = @('hello', 'arith') }
     foreach ($name in $Programs) {
@@ -77,6 +97,7 @@ if ($PSCmdlet.ParameterSetName -eq 'program' -or $Suite -eq 'Smoke') {
         foreach ($file in Get-ChildItem tests\rust\*.rs) { Compare-Program $file.FullName 'abort' }
     }
     if ($Suite -in @('Unwind', 'All')) {
+        if ($Target -eq 'x86_64-pc-windows-msvc') { Test-CatchUnwindCrates }
         foreach ($file in Get-ChildItem tests\rust_unwind\*.rs) { Compare-Program $file.FullName 'unwind' }
     }
 }

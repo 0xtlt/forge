@@ -8,14 +8,23 @@
 //!   keys. Read-only constants with identical referrers may share a COMDAT.
 //!   Near the 16-bit COFF section limit only weak
 //!   definitions have their own sections.
+//! * On MSVC a weak definition is a weak external so that a strong definition
+//!   elsewhere overrides it. Its default `.weak.<name>.default` keys the
+//!   ANY COMDAT, so every object names the same default and the linker keeps
+//!   one copy. A weak function's unwind, EH and debug records name the body
+//!   section because the weak external may bind to the overriding function.
+//!   MinGW keeps a strong function symbol in the COMDAT (GNU ld does not
+//!   resolve a strong reference against a weak external definition).
 //! * COFF relocations have no addend field: the addend of an `adrp` / `add`
 //!   pair is written into the instructions (byte offset, 21 bits).
 //! * Thread-local variables live in `.tls$`; code reaches them through
 //!   section-relative relocations (see the backend's TLS sequence).
 //! * Unwind information is `.pdata` / `.xdata` (see [`xdata`]), associated
-//!   with the function's COMDAT section. An x64 function can have further
-//!   ranges with records of their own (MSVC EH funclets): one `.pdata` entry
-//!   each. MSVC C++ EH tables (`FuncInfo`, see [`cxx_tables`]) follow the
+//!   with the function's COMDAT section. Functions sharing a code section
+//!   (`.text`, `.text$z`) share a `.pdata` for it, sorted by address as
+//!   link.exe requires. An x64 function can have further ranges with
+//!   records of their own (MSVC EH funclets): one `.pdata` entry each.
+//!   MSVC C++ EH tables (`FuncInfo`, see [`cxx_tables`]) follow the
 //!   records in the function's `.xdata`; the function and its catch funclets
 //!   name `__CxxFrameHandler3` and the table as their handler.
 
@@ -168,7 +177,8 @@ pub(crate) fn write(
     let defined_datas = decls.datas.iter().enumerate().filter(|(i, d)| d.linkage != Linkage::Import && dcanon[*i] as usize == *i).count();
     let mut max_sections = defined_datas + 16;
     // MSVC debug info is CodeView; GNU targets have none here yet.
-    let codeview = decls.debug.is_some() && triple.is_msvc();
+    let msvc = triple.is_msvc();
+    let codeview = decls.debug.is_some() && msvc;
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] as usize == k {
             max_sections += 1 + if opts.unwind_info && !matches!(cf.unwind, UnwindInfo::None) { 2 } else { 0 };
@@ -181,12 +191,16 @@ pub(crate) fn write(
         let kind = if l == Linkage::Weak { ComdatKind::Any } else { ComdatKind::NoDuplicates };
         obj.add_comdat(Comdat { kind, symbol, sections });
     };
-    let own_section = |l: Linkage| fine || l == Linkage::Weak;
+    // Without function sections, definitions share the standard section
+    // (`.text`, `.data`, ...), as LLVM without /Gy; weak definitions keep
+    // their COMDAT section so the linker still binds one copy.
+    let own_section = |l: Linkage| (fine && opts.function_sections) || l == Linkage::Weak;
 
-    let groups = if amd64 && fine { retention_groups(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
+    let groups = if amd64 && fine && opts.function_sections { retention_groups(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
     let mut text_by_group = rustc_hash::FxHashMap::default();
     let mut text_leader = Vec::with_capacity(funcs.len());
     let mut shared_cold_text: Option<SectionId> = None;
+    let mut weak_defaults = rustc_hash::FxHashSet::default();
     // Functions. A COMDAT section's own symbol must come before the symbol
     // that names the group.
     let mut placements: Vec<(SectionId, u64)> = Vec::with_capacity(funcs.len());
@@ -226,7 +240,7 @@ pub(crate) fn write(
             }
         }
         let cold = cf.cold || (decls.whole_program && (d.cold || d.noreturn));
-        let pack = amd64 && fine && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local;
+        let pack = amd64 && fine && opts.function_sections && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local;
         let key = pack.then(|| (groups[k], cold));
         let leader = key.map_or(k, |key| *text_by_group.entry(key).or_insert(k));
         text_leader.push(leader);
@@ -254,13 +268,23 @@ pub(crate) fn write(
         } else {
             obj.section_id(StandardSection::Text)
         };
+        let name = crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes();
+        let weak = msvc && d.linkage == Linkage::Weak;
+        if weak {
+            weak_defaults.insert(name);
+        }
         let sym = obj.add_symbol(Symbol {
-            name: crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes().to_vec(),
+            name: name.to_vec(),
             value: 0,
             size: 0,
             kind: SymbolKind::Text,
             scope: scope_of(d.linkage),
-            weak: false,
+            // MSVC linkers need a weak external so that a strong definition
+            // elsewhere overrides the body (see `name_weak_defaults`). GNU ld
+            // does not resolve a strong undefined reference against a weak
+            // external definition (binutils PR9687), so MinGW keeps the
+            // ordinary COMDAT symbol.
+            weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
@@ -283,6 +307,7 @@ pub(crate) fn write(
         }
     }
     let mut named_secs: rustc_hash::FxHashMap<&str, SectionId> = Default::default();
+    let mut shared_data = rustc_hash::FxHashMap::default();
     for (i, d) in decls.datas.iter().enumerate() {
         if d.linkage == Linkage::Import {
             continue;
@@ -294,30 +319,42 @@ pub(crate) fn write(
         }
         let tls = d.kind == DataKind::ThreadLocal;
         let align = d.align.max(1) as u64;
+        let raw_name = crate::parse_symbol_name(&d.name).0.as_bytes();
+        let weak_comdat = msvc && d.linkage == Linkage::Weak;
+        if weak_comdat {
+            weak_defaults.insert(raw_name);
+        }
         if let Some(name) = d.section.as_deref() {
             if tls || d.kind.is_macho_initializer() || name.is_empty() {
                 return err(format!("link_section \"{name}\" on `{}` is not supported for this static", d.name));
             }
-            // A section of its own name, with no COMDAT: the linker keeps it
-            // and sorts the `$` suffixes (`.CRT$XCU`) itself.
+            // Keep the exact name for linker sorting (e.g. .CRT$XCU).
+            // A shared default needs its own ANY COMDAT so discarding it
+            // cannot take other entries in the same named section with it.
             let writable = section_writable.get(name).copied().unwrap_or(false);
-            let sec = *named_secs.entry(name).or_insert_with(|| {
-                let kind = if writable { SectionKind::Data } else { SectionKind::ReadOnlyData };
-                obj.add_section(Vec::new(), name.as_bytes().to_vec(), kind)
-            });
+            let kind = if writable { SectionKind::Data } else { SectionKind::ReadOnlyData };
+            let mut add = || obj.add_section(Vec::new(), name.as_bytes().to_vec(), kind);
+            let sec = if weak_comdat {
+                let sec = add();
+                obj.section_symbol(sec);
+                sec
+            } else {
+                *named_secs.entry(name).or_insert_with(add)
+            };
             let sym = obj.add_symbol(Symbol {
-                name: crate::parse_symbol_name(&d.name).0.as_bytes().to_vec(),
+                name: raw_name.to_vec(),
                 value: 0,
                 size: 0,
                 kind: SymbolKind::Data,
                 scope: scope_of(d.linkage),
-                // No COMDAT for a link_section object: a weak one stays a weak
-                // external (object writes its default) instead of a strong copy.
                 weak: d.linkage == Linkage::Weak,
                 section: SymbolSection::Undefined,
                 flags: SymbolFlags::None,
             });
             syms.datas[i] = Some(sym);
+            if weak_comdat {
+                comdat(&mut obj, d.linkage, sym, vec![sec]);
+            }
             let off = obj.add_symbol_data(sym, sec, &d.bytes, align);
             data_place[i] = Some((sec, off));
             continue;
@@ -327,12 +364,12 @@ pub(crate) fn write(
             DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),
             DataKind::Writable => StandardSection::Data,
             DataKind::Zeroed => StandardSection::UninitializedData,
-            // One `.tls$` section: the linker lays it out between the CRT's
+            // The linker lays out `.tls$` sections between the CRT's
             // `.tls` and `.tls$ZZZ` markers. Zero-initialized variables
             // are stored too (COFF has no TLS bss).
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let own = own_section(d.linkage) && !tls;
+        let own = if tls { weak_comdat } else { own_section(d.linkage) };
         // Anonymous allocations need a COMDAT for lld's dead stripping, but
         // neither the section nor its private key needs a long IR name.
         let anon = amd64 && d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX)
@@ -344,7 +381,9 @@ pub(crate) fn write(
             sec
         } else if own {
             let compact = anon || (amd64 && decls.whole_program && decls.debug.is_none() && d.linkage != Linkage::Weak);
-            let sec = if compact {
+            let sec = if tls {
+                obj.add_subsection(std, &[])
+            } else if compact {
                 // Each strong definition already supplies its own COMDAT key.
                 // A second copy of its name in the section table is redundant.
                 let (name, kind) = match d.kind {
@@ -355,10 +394,14 @@ pub(crate) fn write(
                 };
                 obj.add_section(Vec::new(), name.to_vec(), kind)
             } else {
-                obj.add_subsection(std, crate::parse_symbol_name(&d.name).0.as_bytes())
+                obj.add_subsection(std, raw_name)
             };
             obj.section_symbol(sec);
             sec
+        } else if msvc {
+            // `section_id` can return the first section with this name,
+            // including a weak TLS or #[link_section = ".data"] COMDAT.
+            *shared_data.entry(std).or_insert_with(|| obj.add_subsection(std, &[]))
         } else {
             obj.section_id(std)
         };
@@ -370,16 +413,13 @@ pub(crate) fn write(
             continue;
         }
         let sym = obj.add_symbol(Symbol {
-            name: if anon { format!(".Ld{i:x}").into_bytes() } else { crate::parse_symbol_name(&d.name).0.as_bytes().to_vec() },
+            name: if anon { format!(".Ld{i:x}").into_bytes() } else { raw_name.to_vec() },
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
             scope: scope_of(d.linkage),
-            // Weak data is a weak external whose default symbol holds the
-            // definition (object writes both). In a COMDAT, a strong
-            // definition in another object must override it, not collide
-            // with it; thread-locals have no COMDAT, so a weak one must not
-            // become a strong copy either.
+            // Even in a COMDAT the public symbol must remain overridable
+            // by a strong definition in another object.
             weak: d.linkage == Linkage::Weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
@@ -409,6 +449,11 @@ pub(crate) fn write(
             ));
         };
         let raw_name = crate::parse_symbol_name(&alias.name).0;
+        // An alias shares its target's storage. Only an ANY COMDAT can
+        // discard duplicate definitions of the default along with it.
+        if msvc && alias.linkage == Linkage::Weak && decls.datas[target_idx].linkage == Linkage::Weak {
+            weak_defaults.insert(raw_name.as_bytes());
+        }
         let sym = obj.add_symbol(Symbol {
             name: raw_name.as_bytes().to_vec(),
             value: off,
@@ -490,7 +535,10 @@ pub(crate) fn write(
         )
         .map_err(|e| ObjectError(e.to_string()))
     };
-    let (mut shared_xdata, mut shared_pdata) = (None, None);
+    // Functions without a COMDAT of their own share `.xdata`, and the
+    // `.pdata` of the code section they share (`.text` or `.text$z`).
+    let mut shared_xdata = None;
+    let mut shared_pdata: rustc_hash::FxHashMap<SectionId, Option<SectionId>> = Default::default();
     // Both prologue operations and LSDA ranges are function-relative. All
     // handlers in the module use the same personality. One complete record
     // can therefore serve each live function with this pair of byte strings.
@@ -509,10 +557,17 @@ pub(crate) fn write(
     }
     let mut recipes = rustc_hash::FxHashMap::default();
     let mut associated = vec![(None, None); funcs.len()];
+    // What the unwind, EH and debug records of function `k` name: a weak
+    // function's symbol is a weak external, which binds to a strong
+    // definition that overrides the weak body, so they name the section
+    // holding the body, with the body's offset as the addend.
+    let body = |obj: &mut Object<'_>, sym: SymbolId, k: usize| {
+        if obj.symbol(sym).weak { (obj.section_symbol(placements[k].0), placements[k].1 as i64) } else { (sym, 0) }
+    };
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if fcanon[k] != k as u32 { continue; }
-        let fsym = syms.funcs[id.index()].unwrap();
+        let (fsym, foff) = body(&mut obj, syms.funcs[id.index()].unwrap(), k);
         let leader = text_leader[k];
         let record = match cf.unwind {
             UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => Some(Cow::Borrowed(record.as_slice())),
@@ -529,7 +584,7 @@ pub(crate) fn write(
             _ => (None, None, &[]),
         };
         if let Some(info) = cxx {
-            if !amd64 || !triple.is_msvc() {
+            if !amd64 || !msvc {
                 return err(format!("{}: C++ EH tables need an x86_64 MSVC target", d.name));
             }
             if !x64_record.is_some_and(plain_x64_record) {
@@ -539,7 +594,7 @@ pub(crate) fn write(
         } else if ranges.iter().any(|r| r.handler) {
             return err(format!("{}: a funclet range has a handler but the function has no C++ EH tables", d.name));
         }
-        if !cf.lsda.is_empty() && triple.is_msvc() {
+        if !cf.lsda.is_empty() && msvc {
             return err(format!(
                 "{}: Itanium LSDA unwinding is not supported on Windows MSVC targets (MSVC requires __CxxFrameHandler3 funclets; use -Cpanic=abort)",
                 d.name
@@ -617,14 +672,20 @@ pub(crate) fn write(
                 }
                 (sec, off)
             };
-            let psec = section(&mut obj, b".pdata", if own { &mut associated[leader].1 } else { &mut shared_pdata });
+            // link.exe rejects a `.pdata` section whose entries are not sorted
+            // by start address (LNK1223). Entries for two code sections have
+            // no order until the linker places them, `.text$z` after `.text`,
+            // so each code section gets its own `.pdata`, as with LLVM. Its
+            // entries follow its functions in the order of their code.
+            let slot = if own { &mut associated[leader].1 } else { shared_pdata.entry(placements[k].0).or_default() };
+            let psec = section(&mut obj, b".pdata", slot);
             // ADDR32NB encodes the offset in place. A shared .xdata needs
             // just its section symbol, even when it holds thousands of records.
             let xsym = obj.section_symbol(xsec);
             if let UnwindInfo::WindowsX64 { code_len, ref ranges, .. } = cf.unwind {
                 let at = obj.append_section_data(psec, &[0; 12], 4);
-                nb(&mut obj, psec, at, fsym, 0)?;
-                nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
+                nb(&mut obj, psec, at, fsym, foff)?;
+                nb(&mut obj, psec, at + 4, fsym, foff + i64::from(code_len))?;
                 nb(&mut obj, psec, at + 8, xsym, xoff as i64)?;
                 // One entry per further range; ranges with the same record
                 // share it.
@@ -658,8 +719,8 @@ pub(crate) fn write(
                         }
                     };
                     let at = obj.append_section_data(psec, &[0; 12], 4);
-                    nb(&mut obj, psec, at, fsym, i64::from(r.start))?;
-                    nb(&mut obj, psec, at + 4, fsym, i64::from(r.end))?;
+                    nb(&mut obj, psec, at, fsym, foff + i64::from(r.start))?;
+                    nb(&mut obj, psec, at + 4, fsym, foff + i64::from(r.end))?;
                     nb(&mut obj, psec, at + 8, xsym, roff as i64)?;
                 }
                 if let Some(info) = cxx {
@@ -671,7 +732,7 @@ pub(crate) fn write(
                     for (off, target) in relocs {
                         let (symbol, addend) = match target {
                             Rva::Xdata(to) => (xsym, (base + to) as i64),
-                            Rva::Code(to) => (fsym, i64::from(to)),
+                            Rva::Code(to) => (fsym, foff + i64::from(to)),
                             Rva::Data(t) => (syms.data(&mut obj, t), section_addends[t.index()]),
                         };
                         nb(&mut obj, xsec, base + off, symbol, addend)?;
@@ -679,7 +740,7 @@ pub(crate) fn write(
                 }
             } else {
                 let at = obj.append_section_data(psec, &[0; 8], 4);
-                nb(&mut obj, psec, at, fsym, 0)?;
+                nb(&mut obj, psec, at, fsym, foff)?;
                 nb(&mut obj, psec, at + 4, xsym, xoff as i64)?;
             }
         }
@@ -697,8 +758,10 @@ pub(crate) fn write(
         for f in &dbg.funcs {
             let (Some(&k), Some(sym)) = (at.get(&f.func), syms.funcs[f.func.index()]) else { continue };
             let linkage = decls.func(f.func).linkage;
+            let (sym, addend) = body(&mut obj, sym, k);
             cv.push(crate::codeview::CvFunc {
                 sym,
+                addend,
                 size: funcs[k].1.code.len() as u32,
                 func: f,
                 rows: &funcs[k].1.lines,
@@ -723,11 +786,14 @@ pub(crate) fn write(
     }
     // `#[used]`: the linker drops an unreferenced COMDAT of an archive
     // member, so name each used global in `/INCLUDE:` as LLVM does on MSVC.
-    if triple.is_msvc() {
+    if msvc {
         let mut directives = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         for (i, d) in decls.datas.iter().enumerate() {
-            if !d.used || d.linkage == Linkage::Import { continue; }
+            // Keep weak entries in linker tables such as .CRT$XCU live
+            // just like entries in the shared, non-COMDAT section.
+            let weak_entry = d.linkage == Linkage::Weak && d.section.is_some();
+            if !(d.used || weak_entry) || d.linkage == Linkage::Import { continue; }
             // A local symbol is invisible to the linker, which would fail
             // on its `/INCLUDE:`; its section is kept with its object anyway.
             let Some(sym) = syms.datas[i].filter(|&s| obj.symbol(s).scope != SymbolScope::Compilation) else { continue };
@@ -745,7 +811,67 @@ pub(crate) fn write(
         }
     }
 
-    obj.write().map_err(|e| ObjectError(e.to_string()))
+    let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
+    if !weak_defaults.is_empty() {
+        name_weak_defaults(&mut bytes, &weak_defaults)?;
+    }
+    Ok(bytes)
+}
+
+/// `object` names a default `.weak.<name>.<anchor>` after another external
+/// in the same object. Two crates can then give the same weak external
+/// different defaults (link.exe LNK1227). Give each weak COMDAT a default
+/// keyed only by the symbol name, so ANY selection keeps one copy.
+fn name_weak_defaults(bytes: &mut Vec<u8>, weak: &rustc_hash::FxHashSet<&[u8]>) -> Result<(), ObjectError> {
+    const SYMBOL: usize = pe::IMAGE_SIZEOF_SYMBOL;
+    let malformed = || ObjectError("malformed COFF symbol table".into());
+    let u32_at = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let symtab = u32_at(bytes, 8).ok_or_else(malformed)? as usize;
+    let count = u32_at(bytes, 12).ok_or_else(malformed)? as usize;
+    let strtab = symtab + count * SYMBOL;
+    // `object` writes the string table last: new names go at its end.
+    if u32_at(bytes, strtab).is_none_or(|len| strtab + len as usize != bytes.len()) {
+        return Err(malformed());
+    }
+    let name = |b: &[u8], at: usize| -> Option<Vec<u8>> {
+        let field = b.get(at..at + 8)?;
+        let raw = if field[..4] == [0; 4] {
+            let from = strtab + u32_at(b, at + 4)? as usize;
+            let len = b.get(from..)?.iter().position(|&c| c == 0)?;
+            &b[from..from + len]
+        } else {
+            &field[..field.iter().position(|&c| c == 0).unwrap_or(8)]
+        };
+        Some(raw.to_vec())
+    };
+    let mut i = 0;
+    while i < count {
+        let at = symtab + i * SYMBOL;
+        let aux = bytes[at + 17] as usize;
+        if bytes[at + 16] == pe::IMAGE_SYM_CLASS_WEAK_EXTERNAL && aux > 0 {
+            let sym = name(bytes, at).ok_or_else(malformed)?;
+            if weak.contains(sym.as_slice()) {
+                let tag = u32_at(bytes, at + SYMBOL).ok_or_else(malformed)? as usize;
+                if tag >= count {
+                    return Err(malformed());
+                }
+                let default = symtab + tag * SYMBOL;
+                let offset = (bytes.len() - strtab) as u32;
+                bytes.extend_from_slice(b".weak.");
+                bytes.extend_from_slice(&sym);
+                bytes.extend_from_slice(b".default\0");
+                bytes[default..default + 4].fill(0);
+                bytes[default + 4..default + 8].copy_from_slice(&offset.to_le_bytes());
+                // `object` sets the COFF type on the weak external only.
+                // Copy it to the definition for both functions and data.
+                bytes.copy_within(at + 14..at + 16, default + 14);
+            }
+        }
+        i += 1 + aux;
+    }
+    let len = (bytes.len() - strtab) as u32;
+    bytes[strtab..strtab + 4].copy_from_slice(&len.to_le_bytes());
+    Ok(())
 }
 
 /// `__CxxFrameHandler3`, the handler of functions with C++ EH tables.
@@ -1692,6 +1818,70 @@ block0(v0: i64):
         assert_eq!(pdata[0].2, "f");
     }
 
+    /// `-Zfunction-sections=no`: functions share one `.text`, as with
+    /// LLVM and `/Gy` off; symbols point into it and relocation addends
+    /// move with them.
+    #[test]
+    fn function_sections_disabled_shares_text() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+data @named local rodata align 8 = "12345678"
+data @__forge_alloc.0 local rodata align 4 = "abcd"
+func @a(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+func @b(i64) -> i64 hidden {
+block0(v0: i64):
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let anon = RelocTarget::Data(d.data_by_name("__forge_alloc.0").unwrap());
+        let cf = |code: &[u8], relocs| CompiledFunction { code: code.to_vec(), relocs, align: 4, ..Default::default() };
+        let funcs = [
+            (
+                func("a"),
+                cf(
+                    &[0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3],
+                    vec![Reloc { offset: 3, kind: K::X86PcRel32, target: anon, addend: 0 }],
+                ),
+            ),
+            (func("b"), cf(&[0x31, 0xC0, 0xC3], vec![])),
+        ];
+        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let emit = |function_sections| {
+            write(&triple, d, &funcs, &ObjectOptions { function_sections, ..Default::default() }).unwrap()
+        };
+        let texts = |bytes: &[u8]| {
+            let obj = object::File::parse(bytes).unwrap();
+            obj.sections().filter(|s| s.name() == Ok(".text")).count()
+        };
+        // One `.text` section per function by default, one for all without.
+        assert_eq!(texts(&emit(true)), 2);
+        let bytes = emit(false);
+        assert_eq!(texts(&bytes), 1);
+        let obj = object::File::parse(&*bytes).unwrap();
+        let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n)).unwrap();
+        assert_eq!((sym("a").address(), sym("b").address()), (0, 8));
+        let text = obj.section_by_name(".text").unwrap();
+        assert_eq!(text.data().unwrap().len(), 11);
+        // The lea of `a` names the anonymous constant at .rdata offset 8 by
+        // the section symbol; that offset is the relocation addend, which
+        // COFF keeps in the instruction field (8: the section offset, -4 and
+        // +4 for the REL32 field ending its instruction).
+        let (off, reloc) = text.relocations().next().unwrap();
+        assert_eq!(off, 3);
+        let RF::Coff { typ } = reloc.flags() else { panic!() };
+        assert_eq!(typ, pe::IMAGE_REL_AMD64_REL32);
+        let object::RelocationTarget::Symbol(target) = reloc.target() else { panic!() };
+        assert_eq!(obj.symbol_by_index(target).unwrap().kind(), object::SymbolKind::Section);
+        assert_eq!(&text.data().unwrap()[3..7], &8u32.to_le_bytes());
+    }
+
     #[test]
     fn amd64_msvc_chkstk_tls_comdat_and_unwind() {
         let mut m = forge_ir::Module::new();
@@ -1866,17 +2056,24 @@ block0(v0: i64):
                         (off, typ, obj.symbol_by_index(s).unwrap().name().unwrap().to_string())
                     })
                     .collect();
-                let name = relocs[0].2.clone();
+                // A weak function's records name its section symbol: the
+                // function symbol itself is a weak external that a strong
+                // definition overrides.
+                let sym_name = relocs[0].2.clone();
+                let name = sym_name.strip_prefix(".text$").unwrap_or(&sym_name).to_string();
+                if name == "w" {
+                    assert_eq!(sym_name, ".text$w", "{target}");
+                }
                 // The code offset and section follow the type index, and
                 // start the line table.
                 let lines = subs[1].1 as u64;
                 assert_eq!(
                     relocs,
                     [
-                        (8 + 4 + 32, secrel, name.clone()),
-                        (8 + 4 + 36, section, name.clone()),
-                        (lines, secrel, name.clone()),
-                        (lines + 4, section, name.clone()),
+                        (8 + 4 + 32, secrel, sym_name.clone()),
+                        (8 + 4 + 36, section, sym_name.clone()),
+                        (lines, secrel, sym_name.clone()),
+                        (lines + 4, section, sym_name.clone()),
                     ],
                     "{target}"
                 );
@@ -1888,8 +2085,10 @@ block0(v0: i64):
                 } else {
                     assert_eq!(table, [size, 0, 1, 20, 0, 1], "{target}");
                 }
-                // The function's COMDAT holds its records.
-                let comdat = obj.comdats().find(|c| obj.symbol_by_index(c.symbol()).unwrap().name() == Ok(&name)).unwrap();
+                // The function's COMDAT holds its records (a weak function's
+                // is keyed by its default symbol).
+                let key = if name == "w" { ".weak.w.default".to_string() } else { name.clone() };
+                let comdat = obj.comdats().find(|c| obj.symbol_by_index(c.symbol()).unwrap().name() == Ok(&key)).unwrap();
                 assert!(comdat.sections().any(|s| s == sec.index()), "{target}: {name}");
                 procs.push((name, *kind, size, ty, cstr_at(body, 35).to_string()));
             }
@@ -2202,6 +2401,217 @@ block0(v0: i64):
         assert_eq!(hot_sec.name().unwrap(), ".text");
     }
 
+    /// Checks the `.pdata` sections of a COFF object as MSVC link.exe does
+    /// before it takes them (LNK1223, "file contains invalid .pdata
+    /// contributions" otherwise): whole entries naming their code and unwind
+    /// record through ADDR32NB relocations, `begin < end` on AMD64, and
+    /// entries sorted by start address without overlap. As with LLVM, each
+    /// `.pdata` section describes one code section: entries for two code
+    /// sections have no order until the linker places the sections, and
+    /// `.text$z` lands after `.text`. Returns the number of entries.
+    fn assert_valid_pdata(bytes: &[u8]) -> usize {
+        let obj = object::File::parse(bytes).unwrap();
+        let amd64 = obj.architecture() == Architecture::X86_64;
+        let (size, nb) = if amd64 { (12, pe::IMAGE_REL_AMD64_ADDR32NB) } else { (8, pe::IMAGE_REL_ARM64_ADDR32NB) };
+        let mut entries = 0;
+        for pdata in obj.sections().filter(|s| s.name() == Ok(".pdata")) {
+            let data = pdata.data().unwrap();
+            assert_eq!(data.len() % size, 0, "a partial RUNTIME_FUNCTION");
+            let word = |at: u64| u64::from(u32::from_le_bytes(data[at as usize..][..4].try_into().unwrap()));
+            let mut targets = std::collections::BTreeMap::new();
+            for (at, r) in pdata.relocations() {
+                assert_eq!(r.flags(), RF::Coff { typ: nb }, ".pdata relocation at {at:#x}");
+                let object::RelocationTarget::Symbol(s) = r.target() else { panic!(".pdata relocation at {at:#x}") };
+                let s = obj.symbol_by_index(s).unwrap();
+                assert!(targets.insert(at, (s.section_index().unwrap(), s.address() + word(at))).is_none());
+            }
+            let mut code = None;
+            let mut last_end = None;
+            for at in (0..data.len() as u64).step_by(size) {
+                let (sec, begin) = targets[&at];
+                let text = obj.section_by_index(sec).unwrap();
+                assert!(text.name().unwrap().starts_with(".text"), ".pdata at {at:#x} names {:?}", text.name());
+                assert_eq!(*code.get_or_insert(sec), sec, ".pdata at {at:#x} names a second code section");
+                let end = if amd64 {
+                    let (end_sec, end) = targets[&(at + 4)];
+                    assert_eq!(end_sec, sec, ".pdata at {at:#x}: begin and end in different sections");
+                    end
+                } else {
+                    begin + 4
+                };
+                assert!(begin < end && end <= text.size(), ".pdata at {at:#x}: {begin:#x}..{end:#x} in {:#x} bytes", text.size());
+                if let Some(last) = last_end {
+                    assert!(last <= begin, ".pdata at {at:#x}: {begin:#x} is unsorted or overlaps the entry ending at {last:#x}");
+                }
+                last_end = Some(end);
+                let unwind = at + size as u64 - 4;
+                if let Some(&(xsec, xoff)) = targets.get(&unwind) {
+                    let xdata = obj.section_by_index(xsec).unwrap();
+                    assert_eq!(xdata.name(), Ok(".xdata"));
+                    assert_eq!(xoff % 4, 0, ".pdata at {at:#x}: unaligned unwind record");
+                    let record = &xdata.data().unwrap()[xoff as usize..];
+                    if amd64 {
+                        assert_eq!(record[0] & 7, 1, ".pdata at {at:#x}: UNWIND_INFO version");
+                    }
+                } else {
+                    assert!(!amd64 && word(unwind) & 3 != 0, ".pdata at {at:#x}: no unwind record");
+                }
+                entries += 1;
+            }
+        }
+        entries
+    }
+
+    /// Hot and cold (`#[cold]`, noreturn) functions with unwind records,
+    /// interleaved as rustc's mono items are, for `write` on `target`. On
+    /// AMD64 every third function has a further range (an EH funclet).
+    /// Returns the object and its number of `RUNTIME_FUNCTION`s.
+    fn hot_and_cold(target: &str, n: usize, opts: &ObjectOptions) -> (Vec<u8>, usize) {
+        let amd64 = target.starts_with("x86_64");
+        let mut m = forge_ir::Module::new();
+        let mut entries = 0;
+        let funcs: Vec<_> = (0..n)
+            .map(|i| {
+                entries += 1;
+                let (code, unwind) = if amd64 {
+                    let record = vec![1, 1, 1, 0, 1, 0x50, 0, 0];
+                    let mut code = vec![0x55, 0x5D, 0xC3];
+                    let mut ranges = vec![];
+                    if i % 3 == 2 {
+                        code.extend_from_slice(&[0xCC, 0x55, 0x5D, 0xC3]);
+                        ranges.push(Win64Range { start: 4, end: 7, record: record.clone(), handler: false });
+                        entries += 1;
+                    }
+                    (code, UnwindInfo::WindowsX64 { record, code_len: 3, ranges, cxx: None })
+                } else {
+                    let ret = 0xD65F_03C0u32.to_le_bytes();
+                    ([ret, ret].concat(), UnwindInfo::CompactUnwind(0x0400_0000))
+                };
+                let body = CompiledFunction { code, align: 16, num_insts: 1, unwind, cold: i % 3 == 1, ..Default::default() };
+                (m.declare_func(&format!("f{i}"), Default::default(), Linkage::Export), body)
+            })
+            .collect();
+        (write(&Triple::parse(target).unwrap(), &m.decls, &funcs, opts).unwrap(), entries)
+    }
+
+    /// Issue #1350. With `-Zfunction-sections=no`, hot functions share
+    /// `.text` and cold ones `.text$z`: each needs its own `.pdata`, in
+    /// the order of its functions, or link.exe rejects the object.
+    #[test]
+    fn shared_text_sections_get_sorted_pdata_of_their_own() {
+        for target in [MSVC, "x86_64-pc-windows-gnu", "aarch64-pc-windows-msvc"] {
+            let opts = ObjectOptions { unwind_info: true, function_sections: false, ..Default::default() };
+            let (bytes, entries) = hot_and_cold(target, 7, &opts);
+            assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
+            let obj = object::File::parse(&*bytes).unwrap();
+            let count = |name| obj.sections().filter(|s| s.name() == Ok(name)).count();
+            assert_eq!((count(".text"), count(".text$z"), count(".pdata")), (1, 1, 2), "{target}");
+            // Every function keeps the entry of its own body.
+            let pdata: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".pdata")).collect();
+            for i in 0..7 {
+                let sym = obj.symbol_by_name(&format!("f{i}")).unwrap();
+                let named = pdata.iter().filter(|p| p.relocations().any(|(_, r)| r.target() == object::RelocationTarget::Symbol(sym.index())));
+                assert_eq!(named.count(), 1, "{target}: f{i}");
+            }
+        }
+    }
+
+    /// Issue #1350 as NoteCraft hit it: an unoptimized library is one
+    /// codegen unit, and a large one crosses the COFF section budget, so
+    /// its functions share `.text` and `.text$z` like the case above.
+    #[test]
+    fn section_budget_overflow_keeps_pdata_sorted() {
+        let n = MAX_SECTIONS / 3 + 1;
+        for target in [MSVC, "aarch64-pc-windows-msvc"] {
+            let (bytes, entries) = hot_and_cold(target, n, &ObjectOptions { unwind_info: true, ..Default::default() });
+            let obj = object::File::parse(&*bytes).unwrap();
+            assert!(obj.sections().count() < 32, "{target}: the budget is exceeded, so sections are shared");
+            assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
+        }
+    }
+
+    /// With function sections, every code section, hot or cold, has an
+    /// associated `.pdata` of its own.
+    #[test]
+    fn function_sections_pdata_names_one_code_section_each() {
+        for target in [MSVC, "aarch64-pc-windows-msvc"] {
+            let (bytes, entries) = hot_and_cold(target, 7, &ObjectOptions { unwind_info: true, ..Default::default() });
+            assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
+        }
+    }
+
+    #[test]
+    fn msvc_weak_functions_and_data_share_defaults_across_objects() {
+        use forge_ir::unwind::MSVC_CATCH_TYPEINFO;
+        use object::read::coff::{CoffFile, ImageSymbol as _};
+        // The two objects have different strong symbols for `object` to use
+        // as anchors. Every shared weak external must agree on its default.
+        for (target, anchor) in [MSVC, "aarch64-pc-windows-msvc"].into_iter().flat_map(|t| [(t, "a"), (t, "b")]) {
+            let mut m = forge_ir::Module::new();
+            let s = m.declare_func(anchor, Default::default(), Linkage::Export);
+            let w = m.declare_func("weak_fn", Default::default(), Linkage::Weak);
+            let g = m.declare_func("weak_g", Default::default(), Linkage::Weak);
+            let data = m.declare_data("weak_data", Linkage::Weak, DataKind::Writable);
+            m.decls.define_data(data, 4, 1u32.to_le_bytes().to_vec(), Vec::new());
+            let bss = m.declare_data("weak_bss", Linkage::Weak, DataKind::Zeroed);
+            m.decls.define_data(bss, 4, vec![0; 4], vec![]);
+            let info = m.declare_data(MSVC_CATCH_TYPEINFO, Linkage::Weak, DataKind::ReadOnly);
+            let vtable = m.declare_data("??_7type_info@@6B@", Linkage::Import, DataKind::ReadOnly);
+            let descriptor = [&[0; 16][..], b"rust_panic\0"].concat();
+            let reloc = forge_ir::DataReloc { offset: 0, target: IrSymbol::Data(vtable), addend: 0 };
+            m.decls.define_data(info, 8, descriptor.clone(), vec![reloc]);
+            let body = |b: u8| CompiledFunction { code: vec![b, 0, 0, 0], ..Default::default() };
+            let funcs = [(s, body(1)), (w, body(2)), (g, body(3))];
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let coff = CoffFile::<&[u8]>::parse(&*bytes).unwrap();
+            let table = coff.coff_symbol_table();
+            for (name, expected, ty) in [
+                ("weak_fn", funcs[1].1.code.as_slice(), pe::IMAGE_SYM_DTYPE_FUNCTION),
+                ("weak_g", funcs[2].1.code.as_slice(), pe::IMAGE_SYM_DTYPE_FUNCTION),
+                ("weak_data", &[1, 0, 0, 0], pe::IMAGE_SYM_DTYPE_NULL),
+                ("weak_bss", &[], pe::IMAGE_SYM_DTYPE_NULL),
+                (MSVC_CATCH_TYPEINFO, &descriptor, pe::IMAGE_SYM_DTYPE_NULL),
+            ] {
+                // A weak external, not only a COMDAT: a strong definition in
+                // another object must override it, not collide with it.
+                let weak = obj.symbol_by_name(name).unwrap();
+                assert!(weak.is_weak() && weak.section_index().is_none(), "{target}: {name}");
+                let aux = table.aux_weak_external(weak.index()).unwrap();
+                assert_eq!(aux.weak_search_type.get(object::LittleEndian), pe::IMAGE_WEAK_EXTERN_SEARCH_ALIAS);
+                let default = obj.symbol_by_index(aux.default_symbol()).unwrap();
+                assert_eq!(default.name(), Ok(format!(".weak.{name}.default").as_str()), "{target}");
+                assert!(!default.is_weak() && default.is_global(), "{target}: {name}");
+                assert_eq!(table.symbol(default.index()).unwrap().derived_type(), ty, "{target}: {name}");
+                let sec = default.section_index().unwrap();
+                assert_eq!(obj.section_by_index(sec).unwrap().data().unwrap(), expected, "{target}: {name}");
+                // It keys the body's COMDAT, of which the linker keeps one.
+                let comdat = obj.comdats().find(|c| c.sections().any(|s| s == sec)).unwrap();
+                assert_eq!((comdat.kind(), comdat.symbol()), (ComdatKind::Any, default.index()), "{target}: {name}");
+            }
+            // Nothing else is defined in every object: no absolute anchor.
+            assert!(obj.symbol_by_name(".weak.default").is_none(), "{target}");
+            assert!(!obj.symbols().any(|s| s.is_global() && s.section() == object::SymbolSection::Absolute), "{target}");
+            assert!(!obj.symbol_by_name(anchor).unwrap().is_weak());
+        }
+    }
+
+    #[test]
+    fn weak_functions_are_strong_comdats_for_mingw() {
+        let mut m = forge_ir::Module::new();
+        let w = m.declare_func("weak_fn", Default::default(), Linkage::Weak);
+        let body = CompiledFunction { code: vec![0xb8, 1, 0, 0, 0, 0xc3], ..Default::default() };
+        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let bytes = write(&target, &m.decls, &[(w, body)], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // GNU ld rejects a strong undefined reference to a weak external
+        // (binutils PR9687), so MinGW gets the ordinary COMDAT symbol.
+        let sym = obj.symbol_by_name("weak_fn").unwrap();
+        assert!(!sym.is_weak());
+        let sec = sym.section_index().unwrap();
+        assert!(obj.comdats().any(|c| c.kind() == ComdatKind::Any && c.sections().any(|s| s == sec)));
+    }
+
     #[test]
     fn weak_tls_and_link_section_data_stay_weak() {
         let mut m = forge_ir::Module::new();
@@ -2210,21 +2620,38 @@ block0(v0: i64):
         let sec = m.declare_data("weak_sec", Linkage::Weak, DataKind::Writable);
         m.decls.define_data(sec, 4, 9u32.to_le_bytes().to_vec(), vec![]);
         m.decls.datas[sec.index()].section = Some(".mysec".into());
-        let strong = m.declare_data("strong_tls", Linkage::Local, DataKind::ThreadLocal);
-        m.decls.define_data(strong, 4, 5u32.to_le_bytes().to_vec(), vec![]);
-        let target = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&target, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let weak = m.declare_data("weak_named", Linkage::Weak, DataKind::Writable);
+        m.decls.define_data(weak, 4, 1u32.to_le_bytes().to_vec(), vec![]);
+        m.decls.datas[weak.index()].section = Some(".data".into());
+        for (name, kind, section) in [
+            ("strong_tls", DataKind::ThreadLocal, None),
+            ("strong_sec", DataKind::Writable, Some(".mysec")),
+            ("strong_data", DataKind::Writable, None),
+        ] {
+            let strong = m.declare_data(name, Linkage::Export, kind);
+            m.decls.define_data(strong, 4, 5u32.to_le_bytes().to_vec(), vec![]);
+            m.decls.datas[strong.index()].section = section.map(String::from);
+        }
+        let target = Triple::parse(MSVC).unwrap();
+        let opts = ObjectOptions { function_sections: false, ..Default::default() };
+        let bytes = write(&target, &m.decls, &[], &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        // A weak definition outside a COMDAT is a weak external whose default
-        // symbol holds the definition, as LLVM writes it (not a strong copy).
-        for (name, section) in [("weak_tls", ".tls$"), ("weak_sec", ".mysec")] {
+        // Keep the exact section name, with independent storage for the
+        // default and the strong definition even for a standard name.
+        for (name, section, strong) in [
+            ("weak_tls", ".tls$", "strong_tls"),
+            ("weak_sec", ".mysec", "strong_sec"),
+            ("weak_named", ".data", "strong_data"),
+        ] {
             let sym = obj.symbol_by_name(name).unwrap();
             assert!(sym.is_weak(), "{name} must stay a weak external");
-            let default = obj.symbols().find(|s| s.name().unwrap_or("").starts_with(&format!(".weak.{name}"))).unwrap();
+            let default = obj.symbol_by_name(&format!(".weak.{name}.default")).unwrap();
             assert_eq!(obj.section_by_index(default.section_index().unwrap()).unwrap().name().unwrap(), section, "{name}");
+            assert!(obj.comdats().any(|c| c.kind() == ComdatKind::Any && c.symbol() == default.index()));
+            let strong = obj.symbol_by_name(strong).unwrap();
+            assert!(!strong.is_weak());
+            assert_ne!(default.section_index(), strong.section_index(), "{name}");
         }
-        // Strong thread-locals keep their ordinary symbol.
-        assert!(!obj.symbol_by_name("strong_tls").unwrap().is_weak());
     }
 
     #[test]
@@ -2279,5 +2706,325 @@ block0(v0: i64):
         let object::SectionFlags::Coff { characteristics } = section.flags() else { panic!() };
         assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, "the data keeps its discardable COMDAT");
         assert!(!obj.symbol_by_name("strong_data").unwrap().is_weak());
+    }
+
+    /// A tool of this toolchain's sysroot (`rust-lld`, or `llc` from
+    /// llvm-tools), if the host has it.
+    fn sysroot_tool(name: &str) -> Option<std::path::PathBuf> {
+        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let lib = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("lib").join("rustlib");
+        std::fs::read_dir(lib).ok()?.flatten().map(|e| e.path().join("bin").join(&file)).find(|p| p.is_file())
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("forge-coff-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Links COFF objects with `rust-lld -flavor link` and `extra` options,
+    /// entering at `main`; `None` without `rust-lld`.
+    fn link(name: &str, objects: &[&[u8]], extra: &[&str]) -> Option<Result<Vec<u8>, String>> {
+        let Some(lld) = sysroot_tool("rust-lld") else {
+            eprintln!("{name}: rust-lld is not available, skipped");
+            return None;
+        };
+        let dir = TempDir::new(name);
+        let out = dir.0.join("out.exe");
+        let mut cmd = std::process::Command::new(lld);
+        cmd.args(["-flavor", "link", "/entry:main", "/subsystem:console", "/nodefaultlib"]).args(extra);
+        cmd.arg(format!("/out:{}", out.display()));
+        for (i, bytes) in objects.iter().enumerate() {
+            let path = dir.0.join(format!("{i}.obj"));
+            std::fs::write(&path, bytes).unwrap();
+            cmd.arg(path);
+        }
+        let result = cmd.output().unwrap();
+        Some(if result.status.success() { Ok(std::fs::read(out).unwrap()) } else { Err(String::from_utf8_lossy(&result.stderr).into_owned()) })
+    }
+
+    /// An x86-64 object whose `main` calls `callees` in turn.
+    fn caller(target: &str, callees: &[&str]) -> Vec<u8> {
+        let mut m = forge_ir::Module::new();
+        let main = m.declare_func("main", Default::default(), Linkage::Export);
+        let mut code = Vec::new();
+        let mut relocs = Vec::new();
+        for callee in callees {
+            let f = m.declare_func(callee, Default::default(), Linkage::Import);
+            relocs.push(Reloc { offset: code.len() as u32 + 1, kind: K::X86CallPc32, target: RelocTarget::Func(f), addend: 0 });
+            code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+        }
+        code.push(0xc3);
+        let body = CompiledFunction { code, relocs, ..Default::default() };
+        write(&Triple::parse(target).unwrap(), &m.decls, &[(main, body)], &ObjectOptions::default()).unwrap()
+    }
+
+    /// An x86-64 object of functions returning a byte (`mov eax, b; ret`),
+    /// each with a `.pdata` entry.
+    fn returning(target: &str, funcs: &[(&str, Linkage, u8)]) -> Vec<u8> {
+        let mut m = forge_ir::Module::new();
+        let funcs: Vec<_> = funcs
+            .iter()
+            .map(|&(name, linkage, b)| {
+                let body = CompiledFunction {
+                    code: vec![0xb8, b, 0, 0, 0, 0xc3],
+                    unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None },
+                    ..Default::default()
+                };
+                (m.declare_func(name, Default::default(), linkage), body)
+            })
+            .collect();
+        let opts = ObjectOptions { unwind_info: true, ..Default::default() };
+        write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &opts).unwrap()
+    }
+
+    /// A linked image's calls from its entry, as `(target RVA, the byte
+    /// the target returns)`, and its `RUNTIME_FUNCTION`s as `(begin, end)`.
+    struct Linked {
+        calls: Vec<(u32, u8)>,
+        entries: Vec<(u32, u32)>,
+    }
+
+    fn inspect(image: &[u8]) -> Linked {
+        let obj = object::File::parse(image).unwrap();
+        let base = obj.relative_address_base();
+        let at = |va: u64, len: usize| {
+            let s = obj.sections().find(|s| (s.address()..s.address() + s.size()).contains(&va)).unwrap();
+            s.data().unwrap()[(va - s.address()) as usize..][..len].to_vec()
+        };
+        let mut calls = Vec::new();
+        let mut pc = obj.entry();
+        while at(pc, 1)[0] == 0xe8 {
+            let rel = i32::from_le_bytes(at(pc + 1, 4).try_into().unwrap());
+            let to = (pc as i64 + 5 + i64::from(rel)) as u64;
+            assert_eq!(at(to, 1)[0], 0xb8, "a call to a function returning a byte");
+            calls.push(((to - base) as u32, at(to + 1, 1)[0]));
+            pc += 5;
+        }
+        let pdata = obj.section_by_name(".pdata").map(|s| s.data().unwrap().to_vec()).unwrap_or_default();
+        let word = |e: &[u8], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+        Linked { calls, entries: pdata.chunks(12).map(|e| (word(e, 0), word(e, 4))).collect() }
+    }
+
+    /// Every call lands on a body with exactly one `RUNTIME_FUNCTION`,
+    /// covering that body; no two entries begin at the same address.
+    fn assert_one_runtime_function_per_body(Linked { calls, entries }: &Linked, what: &str) {
+        for &(to, _) in calls {
+            let covering: Vec<_> = entries.iter().filter(|e| e.0 == to).collect();
+            assert_eq!(covering, [&(to, to + 6)], "{what}: {entries:?}");
+        }
+        let mut begins: Vec<_> = entries.iter().map(|e| e.0).collect();
+        begins.sort_unstable();
+        begins.dedup();
+        assert_eq!(begins.len(), entries.len(), "{what}: {entries:?}");
+    }
+
+    const MSVC: &str = "x86_64-pc-windows-msvc";
+
+    #[test]
+    fn a_strong_definition_overrides_a_weak_function() {
+        let main = caller(MSVC, &["wf"]);
+        let weak = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
+        let strong = returning(MSVC, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Export, 2)]);
+        // In either order, and with the weak body left in the image (no GC):
+        // its unwind entry must describe the weak body, not the strong one.
+        for (objects, what) in [([&main[..], &weak, &strong], "weak first"), ([&main[..], &strong, &weak], "strong first")] {
+            for extra in [&[][..], &["/opt:noref"]] {
+                let Some(image) = link("strong-weak", &objects, extra) else { return };
+                let image = image.unwrap_or_else(|e| panic!("{what} {extra:?}: {e}"));
+                let linked = inspect(&image);
+                assert_eq!(linked.calls.iter().map(|c| c.1).collect::<Vec<_>>(), [2], "{what} {extra:?}");
+                assert_one_runtime_function_per_body(&linked, what);
+            }
+        }
+    }
+
+    #[test]
+    fn a_weak_function_defined_in_two_objects_links_once() {
+        // Different neighbours, which `object` would name the defaults after.
+        let main = caller(MSVC, &["wf"]);
+        let first = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
+        let second = returning(MSVC, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3)]);
+        for extra in [&[][..], &["/opt:noref"]] {
+            let Some(image) = link("weak-weak", &[&main, &first, &second], extra) else { return };
+            let linked = inspect(&image.unwrap_or_else(|e| panic!("{extra:?}: {e}")));
+            assert!(matches!(linked.calls[..], [(_, 1 | 3)]), "{:?}", linked.calls);
+            assert_one_runtime_function_per_body(&linked, "weak + weak");
+            // The COMDAT keeps one body: `a`, `b` and one `wf` without GC.
+            assert_eq!(linked.entries.len(), if extra.is_empty() { 1 } else { 3 }, "{extra:?}: {:?}", linked.entries);
+        }
+    }
+
+    #[test]
+    fn msvc_weak_data_links_once_and_yields_to_a_strong_definition() {
+        use forge_ir::unwind::MSVC_CATCH_TYPEINFO;
+        // No weak functions in these objects. The data alone needs a shared
+        // default, even with function sections disabled.
+        let module = |anchor: &str, linkage, value| {
+            let mut m = forge_ir::Module::new();
+            let f = m.declare_func(anchor, Default::default(), Linkage::Export);
+            let d = m.declare_data(MSVC_CATCH_TYPEINFO, linkage, DataKind::ReadOnly);
+            m.decls.define_data(d, 1, vec![value], vec![]);
+            let body = CompiledFunction {
+                // lea rax, [rip + disp32]; ret
+                code: vec![0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3],
+                relocs: vec![Reloc { offset: 3, kind: K::X86PcRel32, target: RelocTarget::Data(d), addend: 0 }],
+                ..Default::default()
+            };
+            let opts = ObjectOptions { function_sections: false, ..Default::default() };
+            write(&Triple::parse(MSVC).unwrap(), &m.decls, &[(f, body)], &opts).unwrap()
+        };
+        let a = module("main", Linkage::Weak, 1);
+        let b = module("other", Linkage::Weak, 2);
+        let strong = module("strong", Linkage::Export, 3);
+        for objects in [[&a[..], &b[..]], [&b, &a]] {
+            let Some(image) = link("weak-data", &objects, &["/opt:noref"]) else { return };
+            let image = image.unwrap_or_else(|e| panic!("{e}"));
+            let obj = object::File::parse(&*image).unwrap();
+            assert!(matches!(obj.section_by_name(".rdata").unwrap().data().unwrap(), [1 | 2]));
+        }
+        for objects in [[&a[..], &b, &strong], [&strong, &b, &a]] {
+            let Some(image) = link("strong-data", &objects, &["/opt:ref"]) else { return };
+            let image = image.unwrap_or_else(|e| panic!("{e}"));
+            let obj = object::File::parse(&*image).unwrap();
+            assert_eq!(obj.section_by_name(".rdata").unwrap().data().unwrap(), [3]);
+        }
+    }
+
+    #[test]
+    fn msvc_weak_data_keeps_unrelated_entries_in_the_same_section() {
+        let module = |anchor: &str, value| {
+            let mut m = forge_ir::Module::new();
+            let f = m.declare_func(anchor, Default::default(), Linkage::Export);
+            for (name, linkage, byte) in [("shared", Linkage::Weak, 1), (anchor, Linkage::Local, value)] {
+                let tls = m.declare_data(&format!("tls_{name}"), linkage, DataKind::ThreadLocal);
+                m.decls.define_data(tls, 1, vec![byte], vec![]);
+                let entry = m.declare_data(&format!("entry_{name}"), linkage, DataKind::Writable);
+                m.decls.define_data(entry, 1, vec![byte], vec![]);
+                m.decls.datas[entry.index()].section = Some(".table$A".into());
+                if linkage == Linkage::Weak {
+                    m.decls.add_data_alias("entry_alias", entry, Linkage::Weak);
+                }
+            }
+            let body = CompiledFunction { code: vec![0xc3], ..Default::default() };
+            write(&Triple::parse(MSVC).unwrap(), &m.decls, &[(f, body)], &ObjectOptions::default()).unwrap()
+        };
+        let a = module("main", 2);
+        let b = module("other", 3);
+        for opt in ["/opt:ref", "/opt:noref"] {
+            let Some(image) = link("weak-sections", &[&a, &b], &[opt, "/include:tls_shared"]) else { return };
+            let image = image.unwrap_or_else(|e| panic!("{e}"));
+            let obj = object::File::parse(&*image).unwrap();
+            for name in [".tls", ".table"] {
+                let mut bytes = obj.section_by_name(name).unwrap().data().unwrap().to_vec();
+                bytes.sort_unstable();
+                assert_eq!(bytes, [1, 2, 3], "{opt}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_weak_functions_of_two_objects_link() {
+        // Each object has two weak functions, one of them shared: their
+        // defaults are the only symbols the objects may both define.
+        let main = caller(MSVC, &["wf", "wg", "wh"]);
+        let first = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1), ("wg", Linkage::Weak, 2)]);
+        let second = returning(MSVC, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3), ("wh", Linkage::Weak, 4)]);
+        for objects in [[&main[..], &first, &second], [&main[..], &second, &first]] {
+            let Some(image) = link("weak-distinct", &objects, &["/opt:noref"]) else { return };
+            let linked = inspect(&image.unwrap_or_else(|e| panic!("{e}")));
+            assert!(matches!(linked.calls[..], [(_, 1 | 3), (_, 2), (_, 4)]), "{:?}", linked.calls);
+            assert_one_runtime_function_per_body(&linked, "distinct weak functions");
+        }
+    }
+
+    #[test]
+    fn a_weak_function_links_with_llvm_definitions() {
+        // LLVM writes a strong definition, or a linkonce_odr / weak_odr one
+        // in a COMDAT (`rustc` and clang give those a COMDAT on Windows), as
+        // a defined symbol: either takes precedence over the weak external.
+        let Some(llc) = sysroot_tool("llc") else {
+            eprintln!("llc (llvm-tools) is not available, skipped");
+            return;
+        };
+        let dir = TempDir::new("llvm");
+        let llvm = |name: &str, ir: &str| {
+            let (ll, obj) = (dir.0.join(format!("{name}.ll")), dir.0.join(format!("{name}.obj")));
+            std::fs::write(&ll, format!("target triple = \"{MSVC}\"\n{ir}\n")).unwrap();
+            let out = std::process::Command::new(&llc).args(["-filetype=obj", "-o"]).arg(&obj).arg(&ll).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            std::fs::read(obj).unwrap()
+        };
+        let strong = llvm("strong", "define i32 @wf() {\n  ret i32 5\n}");
+        let odr = llvm("odr", "$wf = comdat any\ndefine linkonce_odr i32 @wf() comdat {\n  ret i32 6\n}");
+        let main = caller(MSVC, &["wf"]);
+        let weak = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
+        for (llvm, returns) in [(&strong, 5), (&odr, 6)] {
+            for objects in [[&main[..], &weak, llvm], [&main[..], llvm, &weak]] {
+                let Some(image) = link("llvm", &objects, &[]) else { return };
+                let linked = inspect(&image.unwrap_or_else(|e| panic!("{e}")));
+                assert_eq!(linked.calls.iter().map(|c| c.1).collect::<Vec<_>>(), [returns]);
+            }
+        }
+    }
+
+    #[test]
+    fn mingw_weak_functions_still_link_as_comdats() {
+        let target = "x86_64-pc-windows-gnu";
+        let main = caller(target, &["wf"]);
+        let first = returning(target, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
+        let second = returning(target, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3)]);
+        let Some(image) = link("mingw", &[&main, &first, &second], &["-lldmingw"]) else { return };
+        let linked = inspect(&image.unwrap_or_else(|e| panic!("{e}")));
+        assert!(matches!(linked.calls[..], [(_, 1 | 3)]), "{:?}", linked.calls);
+        assert_one_runtime_function_per_body(&linked, "mingw");
+    }
+
+    #[test]
+    fn msvc_weak_unwind_records_name_the_section() {
+        // A weak function's symbol is a weak external that a strong
+        // definition elsewhere may override: its `.pdata` must name the
+        // section holding the weak body instead, on both architectures.
+        for target in [MSVC, "aarch64-pc-windows-msvc"] {
+            let mut m = forge_ir::Module::new();
+            let w = m.declare_func("wf", Default::default(), Linkage::Weak);
+            let body = if target == MSVC {
+                CompiledFunction {
+                    code: vec![0x90, 0xc3],
+                    unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 2, ranges: vec![], cxx: None },
+                    ..Default::default()
+                }
+            } else {
+                let code = [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD503_201F, 0xD503_201F, 0xD65F_03C0];
+                CompiledFunction { code: code.iter().flat_map(|w| w.to_le_bytes()).collect(), unwind: UnwindInfo::CompactUnwind(0x0400_0001), ..Default::default() }
+            };
+            let opts = ObjectOptions { unwind_info: true, ..Default::default() };
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &[(w, body)], &opts).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let pdata = obj.section_by_name(".pdata").unwrap();
+            let targets: Vec<_> = pdata
+                .relocations()
+                .filter_map(|(_, r)| match r.target() {
+                    object::RelocationTarget::Symbol(s) => Some(obj.symbol_by_index(s).unwrap().name().unwrap().to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert!(targets.iter().any(|t| t == ".text$wf"), "{target}: {targets:?}");
+            assert!(!targets.iter().any(|t| t == "wf"), "{target}: {targets:?}");
+        }
     }
 }

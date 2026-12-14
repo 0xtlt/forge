@@ -8,8 +8,15 @@
 //! | `max`, or `auto` in CI / headless Linux (incl. containers) on AC | every core | 4 | default |
 //!
 //! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
-//! `build.jobs` replace the first, `FORGE_THREADS` the second. The machine's
-//! budget, which every `forge` build shares, is in `scheduler.rs`.
+//! `build.jobs` replace the first, `FORGE_THREADS` the second. Build scripts
+//! and small crates (less than 150 kB of source; on 1-4 core hosts with 40 or
+//! more packages in `Cargo.lock`, transitive dependencies, tests, proc-macros,
+//! and standalone targets also drop to one thread while primary packages and
+//! final artifacts keep parallel threads) get one thread whatever the mode,
+//! unless `FORGE_THREADS` is set (`wrapper::one_frontend_thread`). On a stable
+//! toolchain only the units the Forge backend compiles get `-Zthreads`
+//! (`front::ThreadsScope`). The machine's budget, which every `forge` build
+//! shares, is in `scheduler.rs`.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -18,6 +25,50 @@ use std::process::Command;
 /// Cores `auto` leaves to whoever uses the machine.
 const RESERVED_CORES: usize = 4;
 const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
+
+/// Source bytes of `.rs` files below which a crate gets one front-end thread.
+pub const SMALL_CRATE_SOURCE: u64 = 150_000;
+
+/// Effective core count at or below which low-core large-workspace adaptive
+/// thread limits apply.
+pub const LOW_CORE_LIMIT: usize = 4;
+
+/// Number of `[[package]]` entries in `Cargo.lock` at or above which a 1-4
+/// core build already has enough concurrent dependencies for Cargo's `-j` to
+/// saturate every core, so transitive dependencies take one thread while
+/// primary packages and final artifacts keep parallel frontend threads.
+pub const LARGE_WORKSPACE_PACKAGES: usize = 40;
+
+/// On a small core budget, Cargo can keep several compilers busy at
+/// the start of a release build even when it runs out of independent
+/// crates near the end. On Apple silicon use one frontend thread for
+/// early dependencies once there are three packages per job. Keep
+/// parallelism for the larger optimized crates that depend on them.
+pub fn adaptive_threads_env(cores: usize, packages: usize, apple_release: bool) -> String {
+    if cores <= LOW_CORE_LIMIT && packages >= LARGE_WORKSPACE_PACKAGES {
+        format!("final:{SMALL_CRATE_SOURCE}")
+    } else if apple_release && (2..=LOW_CORE_LIMIT).contains(&cores) && packages >= 3 * cores {
+        format!("early:{SMALL_CRATE_SOURCE}")
+    } else {
+        SMALL_CRATE_SOURCE.to_string()
+    }
+}
+
+/// Stop counting as soon as the largest scheduling threshold is met.
+pub fn lockfile_packages(lockfile: &Path) -> usize {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = std::fs::File::open(lockfile) else { return 0 };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut count = 0;
+    while count < LARGE_WORKSPACE_PACKAGES && reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+        if line.trim() == "[[package]]" {
+            count += 1;
+        }
+        line.clear();
+    }
+    count
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -749,6 +800,34 @@ mod tests {
         assert_eq!(Budget::of_for(Mode::Max, true, &M4), max);
         assert_eq!(Budget::of_for(Mode::Auto, true, &ci), max);
         assert_eq!(Budget::of_for(Mode::Auto, true, &headless), max);
+    }
+
+    #[test]
+    fn small_crate_threshold_scales_with_effective_cores() {
+        for cores in 1..=LOW_CORE_LIMIT {
+            assert_eq!(adaptive_threads_env(cores, 0, true), SMALL_CRATE_SOURCE.to_string(), "cores={cores}");
+            assert_eq!(adaptive_threads_env(cores, LARGE_WORKSPACE_PACKAGES, true), format!("final:{SMALL_CRATE_SOURCE}"), "cores={cores}");
+        }
+        for cores in [LOW_CORE_LIMIT + 1, 6, 8, 14, 16, 64] {
+            assert_eq!(adaptive_threads_env(cores, 0, true), SMALL_CRATE_SOURCE.to_string(), "cores={cores}");
+            assert_eq!(adaptive_threads_env(cores, LARGE_WORKSPACE_PACKAGES, true), SMALL_CRATE_SOURCE.to_string(), "cores={cores}");
+        }
+        for cores in 2..=LOW_CORE_LIMIT {
+            let at = 3 * cores;
+            assert_eq!(adaptive_threads_env(cores, at - 1, true), SMALL_CRATE_SOURCE.to_string());
+            assert_eq!(adaptive_threads_env(cores, at, false), SMALL_CRATE_SOURCE.to_string());
+            assert_eq!(adaptive_threads_env(cores, at, true), format!("early:{SMALL_CRATE_SOURCE}"));
+        }
+        let dir = std::env::temp_dir().join(format!("forge-lock-count-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let lock = dir.join("Cargo.lock");
+        assert_eq!(lockfile_packages(&lock), 0);
+        let content: String = (0..LARGE_WORKSPACE_PACKAGES)
+            .map(|i| format!("[[package]]\nname = \"p{i}\"\nversion = \"0.1.0\"\n\n"))
+            .collect();
+        std::fs::write(&lock, &content).unwrap();
+        assert_eq!(lockfile_packages(&lock), LARGE_WORKSPACE_PACKAGES);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

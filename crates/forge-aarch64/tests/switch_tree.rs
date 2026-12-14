@@ -256,3 +256,18 @@ fn binary_tree_switches_have_no_duplicate_pivot_compares() {
 
     run("pivots", &all);
 }
+
+#[test]
+fn dense_cluster_with_sparse_outlier_uses_jump_table() {
+    let keys: Vec<u64> = [1, 3, 4, 5, 6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19, 20, 255].to_vec();
+    let cases: Vec<(u64, usize)> = keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let f = compile(&dispatch_ir(8, &cases, cases.len()));
+    assert_no_b_trampolines(&f.code);
+    // Dense cluster [1..=20] uses a jump table instead of comparing all 17 keys.
+    let cmps: Vec<u64> = words(&f.code).iter().filter_map(|&w| cmp_imm(w)).collect();
+    assert!(cmps.len() <= 4, "expected dense cluster jump table with <=4 compares, got {cmps:x?}");
+    let runs = (0u64..=255)
+        .map(|x| (dirty(8, x), (cases.iter().find(|c| c.0 == x).map_or(cases.len(), |c| c.1) as u64 + 1) * 100))
+        .collect();
+    run("dense_cluster_outlier", &vec![(f, runs)]);
+}

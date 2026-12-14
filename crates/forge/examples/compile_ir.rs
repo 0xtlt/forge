@@ -32,6 +32,7 @@ fn main() {
         private_statics: Vec::new(),
         inline_policy: Default::default(),
         tls: Default::default(),
+        frame_pointers: Default::default(),
         static_reloc: false,
         no_unique_section_names: false,
         fold_identical: true,

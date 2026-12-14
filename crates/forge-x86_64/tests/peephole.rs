@@ -13,13 +13,18 @@ use std::process::Command;
 use forge_codegen::{CompiledFunction, Triple};
 
 fn compile(ir: &str) -> CompiledFunction {
+    let f = compile_for("x86_64-unknown-linux-gnu", ir);
+    assert!(f.relocs.is_empty());
+    f
+}
+
+/// The first function of `ir` compiled for `triple`, relocations and all.
+fn compile_for(triple: &str, ir: &str) -> CompiledFunction {
     let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     let (_, body) = module.defined_funcs().next().unwrap();
-    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
-    let f = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
-    assert!(f.relocs.is_empty());
-    f
+    let isa = forge_x86_64::isa(Triple::parse(triple).unwrap());
+    isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"))
 }
 
 fn count(code: &[u8], bytes: &[u8]) -> usize {
@@ -437,6 +442,40 @@ fn an_unsigned_three_way_compare_subtracts_the_carry() {
 }
 
 #[test]
+fn comparing_unsigned_halves_matches_the_whole_integer() {
+    type Pred = fn(u64, u64) -> bool;
+    let preds: [(&str, Pred); 4] = [
+        ("ult", |a, b| a < b),
+        ("ule", |a, b| a <= b),
+        ("ugt", |a, b| a > b),
+        ("uge", |a, b| a >= b),
+    ];
+    let mut funcs = Vec::new();
+    for (cc, pred) in preds {
+        let f = compile(&format!(r#"
+func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  n = iconst.i64 32
+  x = ushr a, n
+  y = ushr b, n
+  u = trunc.i32 a
+  v = trunc.i32 b
+  t = icmp eq y, x
+  hi = icmp {cc} x, y
+  lo = icmp {cc} u, v
+  c = select t, lo, hi
+  r = uext.i64 c
+  return r
+}}
+"#));
+        let cases = operands().into_iter().map(|(a, b)| (a, b, u64::from(pred(a, b)))).collect();
+        funcs.push((f, Run::Values(cases)));
+    }
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
+    run("unsigned-halves", &refs);
+}
+
+#[test]
 fn adding_an_unsigned_comparison_preserves_carry_operand_order() {
     let mut funcs = Vec::new();
     for (a, b) in [(0, 1), (1, 0), (0, 0)] {
@@ -826,27 +865,42 @@ block2:
   t2 = bxor acc, t1
   t3 = imul t2, k2
   t4 = iadd t3, i
+  t5 = imul t4, k1
+  t6 = bxor t5, t2
+  t7 = imul t6, k2
+  t8 = iadd t7, t3
   one = iconst.i64 1
   i1 = iadd i, one
-  jump block1(i1, t4)
+  jump block1(i1, t8)
 block3:
   return acc
 }",
     );
-    assert_eq!(tight.align, 32, "tight loop function should be 32-byte aligned");
-    assert_eq!(larger.align, 16, "larger 16B-aligned loop function should be 16-byte aligned");
+    // A function of at most 64 bytes is aligned to its size's power of two
+    // (one fetch block or line); the loops add their own alignment.
+    let small = |len: usize| if len <= 64 { (len as u32).next_power_of_two().clamp(16, 64) } else { 16 };
+    assert_eq!(tight.align, small(tight.code.len()).max(32), "tight loop function should be 32-byte aligned");
+    assert_eq!(larger.align, small(larger.code.len()), "larger 16B-aligned loop function should be 16-byte aligned");
+    for cf in [&tight, &larger] {
+        assert!(cf.code.len() > 64 || cf.code.len() as u32 <= cf.align, "a small function fits its alignment: {} bytes, align {}", cf.code.len(), cf.align);
+    }
 
     // Verify the backward branch target in each compiled loop is aligned.
-    let backedge_target = |code: &[u8]| -> usize {
-        for (i, w) in code.windows(2).enumerate() {
-            if matches!(w[0], 0x70..=0x7f | 0xeb) && (w[1] as i8) < 0 {
-                return (i as isize + 2 + (w[1] as i8) as isize) as usize;
-            }
-        }
-        panic!("no backward short branch found in {:02x?}", code);
+    // The back edge is the last short backward branch that lands in the
+    // code (an earlier match can be the bytes of an immediate): returns the
+    // loop's header and end.
+    let back_edge = |code: &[u8]| -> (usize, usize) {
+        code.windows(2)
+            .enumerate()
+            .filter(|(_, w)| matches!(w[0], 0x70..=0x7f | 0xeb) && (w[1] as i8) < 0)
+            .filter_map(|(i, w)| (i + 2).checked_sub((w[1] as i8).unsigned_abs() as usize).map(|hdr| (hdr, i + 2)))
+            .next_back()
+            .unwrap_or_else(|| panic!("no backward short branch found in {:02x?}", code))
     };
-    assert_eq!(backedge_target(&tight.code) % 32, 0, "tight loop header must be 32B-aligned: {:02x?}", tight.code);
-    assert_eq!(backedge_target(&larger.code) % 16, 0, "larger loop header must be 16B-aligned: {:02x?}", larger.code);
+    assert_eq!(back_edge(&tight.code).0 % 32, 0, "tight loop header must be 32B-aligned: {:02x?}", tight.code);
+    let (larger_hdr, larger_end) = back_edge(&larger.code);
+    assert_eq!(larger_hdr % 16, 0, "larger loop header must be 16B-aligned: {:02x?}", larger.code);
+    assert!(larger_end - larger_hdr > 32, "a loop of more than 32 bytes: {:02x?}", larger.code);
 
     let tight_expected = |n: u64, seed: u64| {
         let mut acc = seed;
@@ -857,8 +911,14 @@ block3:
     };
     let larger_expected = |n: u64, seed: u64| {
         let mut acc = seed;
+        let k1 = 0x9e37_79b9_7f4a_7c15u64;
+        let k2 = 0xbf58_476d_1ce4_e5b9u64;
         for i in 0..n {
-            acc = (acc ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(i);
+            let t2 = acc ^ i.wrapping_mul(k1);
+            let t3 = t2.wrapping_mul(k2);
+            let t4 = t3.wrapping_add(i);
+            let t6 = t4.wrapping_mul(k1) ^ t2;
+            acc = t6.wrapping_mul(k2).wrapping_add(t3);
         }
         acc
     };
@@ -1010,7 +1070,8 @@ block4:
   return s
 }",
     );
-    assert_eq!(shared_exit.align, 16, "loop-free function must not get 32B align");
+    let small = (shared_exit.code.len() as u32).next_power_of_two().clamp(16, 64);
+    assert_eq!(shared_exit.align, if shared_exit.code.len() <= 64 { small } else { 16 }, "loop-free function gets only its size's alignment");
     assert!(!has_nop(&shared_exit.code), "unexpected NOPs in loop-free function: {:02x?}", shared_exit.code);
 }
 
@@ -2061,4 +2122,598 @@ fn packed_u32_loads_use_widening_multiply() {
     assert_eq!(count(&f.code, &[0x0f, 0xf4]), 1, "{:02x?}", f.code);
     let square = |i| (word(i) as u32 as u64).pow(2);
     run("widening-multiply", &[(&f, Run::Buffer(buffer(&[]), Some(square(0) + square(1))))]);
+}
+
+/// The `f32` / `f64` values the min/max tests run on: both zeros, NaNs of
+/// either sign (quiet, signaling and with a payload), infinities, the
+/// smallest subnormal, and ordinary values on both sides of the bounds.
+fn float_grid(f64: bool) -> Vec<u64> {
+    if f64 {
+        [0.0f64, -0.0, 1.0, -1.0, 20.0, 21600.0, 1e300, -2.5, f64::MIN_POSITIVE / 2.0, f64::INFINITY, f64::NEG_INFINITY]
+            .iter()
+            .map(|v| v.to_bits())
+            .chain([0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0001, 0x7ff0_0000_0000_0001])
+            .collect()
+    } else {
+        [0.0f32, -0.0, 1.0, -1.0, 20.0, 21600.0, 3e38, -2.5, f32::MIN_POSITIVE / 2.0, f32::INFINITY, f32::NEG_INFINITY]
+            .iter()
+            .map(|v| u64::from(v.to_bits()))
+            .chain([0x7fc0_0000, 0xffc0_0001, 0x7f80_0001])
+            .collect()
+    }
+}
+
+/// `x < y ? a : b` (`gt`, `le`, `ge` likewise) on the bits of two floats,
+/// as Rust evaluates it.
+fn float_select(f64: bool, cc: &str, x: u64, y: u64, a: u64, b: u64) -> u64 {
+    let (lt, gt, le, ge) = if f64 {
+        let (x, y) = (f64::from_bits(x), f64::from_bits(y));
+        (x < y, x > y, x <= y, x >= y)
+    } else {
+        let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+        (x < y, x > y, x <= y, x >= y)
+    };
+    let c = match cc {
+        "lt" => lt,
+        "gt" => gt,
+        "le" => le,
+        "ge" => ge,
+        _ => unreachable!(),
+    };
+    if c { a } else { b }
+}
+
+/// The IR of `f(a, b)` with `x`, `y` the floats in the low bits of `a`,
+/// `b`, then `body`, which leaves a float in `m`, returned as its bits.
+fn float_fn(f64: bool, body: &str) -> CompiledFunction {
+    let (ty, int) = if f64 { ("f64", "i64") } else { ("f32", "i32") };
+    let narrow = if f64 { "  ai = iadd a, z\n  bi = iadd b, z\n".to_string() } else { "  ai = trunc.i32 a\n  bi = trunc.i32 b\n".to_string() };
+    let widen = if f64 { "  r = iadd ri, z\n" } else { "  r = uext.i64 ri\n" };
+    compile(&format!(
+        "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n{narrow}  x = bitcast.{ty} ai\n  y = bitcast.{ty} bi\n{body}  ri = bitcast.{int} m\n{widen}  return r\n}}\n"
+    ))
+}
+
+/// `minss`/`maxss` (`0f 5d` / `0f 5f`, after an `f3` or `f2` prefix and a REX).
+fn sse_min_max(f: &CompiledFunction) -> (usize, usize) {
+    (count(&f.code, &[0x0f, 0x5d]), count(&f.code, &[0x0f, 0x5f]))
+}
+/// `ucomiss`/`ucomisd`.
+fn ucomis(f: &CompiledFunction) -> usize {
+    count(&f.code, &[0x0f, 0x2e])
+}
+
+/// A select of a strict comparison of its own two arms is `minss`/`maxss`
+/// (`minsd`/`maxsd`), with no compare and no branch: `x < y ? x : y` is
+/// `minss x, y`, which gives `y` for a NaN on either side and for two
+/// zeros, as the select does. Every arrangement of `lt`/`gt` and the arms
+/// keeps NaN payloads and the sign of zero; `le`/`ge` (equal zeros pick the
+/// other arm) stay a comparison. `f32::clamp` (two of them against
+/// constants), a condition that is also returned, one made in another block
+/// and an operand loaded from memory give the same bits as Rust.
+#[test]
+fn float_select_of_its_own_comparison_is_min_or_max() {
+    let mut funcs: Vec<(CompiledFunction, Run)> = Vec::new();
+    for f64 in [false, true] {
+        let grid = float_grid(f64);
+        for cc in ["lt", "gt", "le", "ge"] {
+            for swap in [false, true] {
+                let (a, b) = if swap { ("y", "x") } else { ("x", "y") };
+                let f = float_fn(f64, &format!("  c = fcmp {cc} x, y\n  m = select c, {a}, {b}\n"));
+                let (min, max) = sse_min_max(&f);
+                if cc == "lt" || cc == "gt" {
+                    let want_max = (cc == "gt") != swap;
+                    assert_eq!((min, max), if want_max { (0, 1) } else { (1, 0) }, "{cc} {a} {b} f64={f64}: {:02x?}", f.code);
+                    assert_eq!(ucomis(&f), 0, "{cc} {a} {b} f64={f64}: {:02x?}", f.code);
+                } else {
+                    assert_eq!((min, max), (0, 0), "{cc} {a} {b} f64={f64}: {:02x?}", f.code);
+                }
+                let mut cases = Vec::new();
+                for &x in &grid {
+                    for &y in &grid {
+                        let (va, vb) = if swap { (y, x) } else { (x, y) };
+                        cases.push((x, y, float_select(f64, cc, x, y, va, vb)));
+                    }
+                }
+                funcs.push((f, Run::Values(cases)));
+            }
+        }
+        // `x.clamp(lo, hi)`: `x < lo ? lo : x`, then `t > hi ? hi : t`.
+        let bounds: &[(f64, f64)] = &[(20.0, 21600.0), (0.0, 1.0), (-0.0, 0.0), (1.0, 1.0), (f64::NEG_INFINITY, f64::INFINITY)];
+        for &(lo, hi) in bounds {
+            let (ty, lo_bits, hi_bits) =
+                if f64 { ("f64", lo.to_bits(), hi.to_bits()) } else { ("f32", u64::from((lo as f32).to_bits()), u64::from((hi as f32).to_bits())) };
+            let f = float_fn(
+                f64,
+                &format!(
+                    "  lo = fconst.{ty} {lo_bits:#x}\n  hi = fconst.{ty} {hi_bits:#x}\n  c1 = fcmp lt x, lo\n  t = select c1, lo, x\n  c2 = fcmp gt t, hi\n  m = select c2, hi, t\n"
+                ),
+            );
+            assert_eq!(sse_min_max(&f), (1, 1), "clamp({lo}, {hi}) f64={f64}: {:02x?}", f.code);
+            assert_eq!(ucomis(&f), 0, "clamp({lo}, {hi}) f64={f64}: {:02x?}", f.code);
+            let cases = grid
+                .iter()
+                .map(|&x| {
+                    let want = if f64 {
+                        f64::from_bits(x).clamp(lo, hi).to_bits()
+                    } else {
+                        u64::from(f32::from_bits(x as u32).clamp(lo as f32, hi as f32).to_bits())
+                    };
+                    (x, 0, want)
+                })
+                .collect();
+            funcs.push((f, Run::Values(cases)));
+        }
+        // The comparison is still made for its other use.
+        let ty = if f64 { "f64" } else { "f32" };
+        let int = if f64 { "i64" } else { "i32" };
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n  ai = {n}\n  bi = {m}\n  x = bitcast.{ty} ai\n  y = bitcast.{ty} bi\n  c = fcmp gt x, y\n  m = select c, y, x\n  ri = bitcast.{int} m\n  r = {w}\n  cw = uext.i64 c\n  out = bxor r, cw\n  return out\n}}\n",
+            n = if f64 { "iadd a, z" } else { "trunc.i32 a" },
+            m = if f64 { "iadd b, z" } else { "trunc.i32 b" },
+            w = if f64 { "iadd ri, z" } else { "uext.i64 ri" },
+        ));
+        assert_eq!(sse_min_max(&f), (1, 0), "f64={f64}: {:02x?}", f.code);
+        let mut cases = Vec::new();
+        for &x in &grid {
+            for &y in &grid {
+                let gt = float_select(f64, "gt", x, y, 1, 0);
+                cases.push((x, y, float_select(f64, "gt", x, y, y, x) ^ gt));
+            }
+        }
+        funcs.push((f, Run::Values(cases)));
+        // Compared in one block, selected in another (a compare LICM hoisted).
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n  ai = {n}\n  bi = {m}\n  x = bitcast.{ty} ai\n  y = bitcast.{ty} bi\n  c = fcmp lt x, y\n  k = icmp eq a, b\n  brif k, block1, block2\nblock1:\n  return z\nblock2:\n  m = select c, y, x\n  ri = bitcast.{int} m\n  r = {w}\n  return r\n}}\n",
+            n = if f64 { "iadd a, z" } else { "trunc.i32 a" },
+            m = if f64 { "iadd b, z" } else { "trunc.i32 b" },
+            w = if f64 { "iadd ri, z" } else { "uext.i64 ri" },
+        ));
+        assert_eq!(sse_min_max(&f), (0, 1), "f64={f64}: {:02x?}", f.code);
+        assert_eq!(ucomis(&f), 0, "f64={f64}: {:02x?}", f.code);
+        let mut cases = Vec::new();
+        for &x in &grid {
+            for &y in &grid {
+                cases.push((x, y, if x == y { 0 } else { float_select(f64, "lt", x, y, y, x) }));
+            }
+        }
+        funcs.push((f, Run::Values(cases)));
+        // `x` loaded from memory: `maxss y, [p]`.
+        let f = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(p: i64, b: i64):\n  z = iconst.i64 0\n  x = load.{ty} p\n  bi = {m}\n  y = bitcast.{ty} bi\n  c = fcmp lt x, y\n  m = select c, y, x\n  ri = bitcast.{int} m\n  r = {w}\n  return r\n}}\n",
+            m = if f64 { "iadd b, z" } else { "trunc.i32 b" },
+            w = if f64 { "iadd ri, z" } else { "uext.i64 ri" },
+        ));
+        assert_eq!(sse_min_max(&f), (0, 1), "f64={f64}: {:02x?}", f.code);
+        assert_eq!(ucomis(&f), 0, "f64={f64}: {:02x?}", f.code);
+        let mut cases = Vec::new();
+        for &x in &grid {
+            for &y in &grid {
+                cases.push((x, y, float_select(f64, "lt", x, y, y, x)));
+            }
+        }
+        funcs.push((f, Run::MemValues(cases)));
+    }
+    let refs: Vec<(&CompiledFunction, Run)> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
+    run("select_min_max", &refs);
+}
+
+#[test]
+fn masked_i64_load_narrows_and_sym_stack_amodes_fold() {
+    // 1. Load(I64) & {0xff, 0xffff, 0xffff_ffff, 0x7} narrows to narrow load
+    // without a 64-bit load (`48 8b`).
+    let f8 = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, _b: i64):\n  x = load.i64 p\n  m = iconst.i64 255\n  r = band x, m\n  return r\n}\n",
+    );
+    let f16 = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, _b: i64):\n  x = load.i64 p\n  m = iconst.i64 65535\n  r = band x, m\n  return r\n}\n",
+    );
+    let f32 = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, _b: i64):\n  x = load.i64 p\n  m = iconst.i64 4294967295\n  r = band x, m\n  return r\n}\n",
+    );
+    let f7 = compile(
+        "func @f(i64, i64) -> i64 export {\nblock0(p: i64, _b: i64):\n  x = load.i64 p\n  m = iconst.i64 7\n  r = band x, m\n  return r\n}\n",
+    );
+    assert_eq!(count(&f8.code, &[0x48, 0x8b]), 0, "f8: {:02x?}", f8.code);
+    assert_eq!(movzx(&f8), 1, "f8: {:02x?}", f8.code);
+    assert_eq!(count(&f16.code, &[0x48, 0x8b]), 0, "f16: {:02x?}", f16.code);
+    assert_eq!(count(&f16.code, &[0x0f, 0xb7]), 1, "f16: {:02x?}", f16.code);
+    assert_eq!(count(&f32.code, &[0x48, 0x8b]), 0, "f32: {:02x?}", f32.code);
+    assert_eq!(count(&f7.code, &[0x48, 0x8b]), 0, "f7: {:02x?}", f7.code);
+
+    // 2. Symmetric StackAddr as second operand (`iadd idx, stack_addr`) folds into addressing mode.
+    let f_slot = compile(
+        "func @f(i64, i64) -> i64 export {\n  ss0 = slot 64 align 8\nblock0(i: i64, v: i64):\n  m = iconst.i64 56\n  off = band i, m\n  s = stack_addr ss0\n  store v, s\n  p = iadd off, s\n  r = load.i64 p\n  return r\n}\n",
+    );
+    // No `lea` needed just to compute `stack_addr` when folded into the load amode.
+    assert_eq!(count(&f_slot.code, &[0x48, 0x8d]), 0, "f_slot: {:02x?}", f_slot.code);
+
+    // 3. Local non-GOT symbol load on ELF/Darwin uses RIP-relative LoadSymbol (no `lea`).
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+        let ir = "data @g local rodata align 8 = \"01234567\"\n\
+                  func @f() -> i64 export {\nblock0:\n  p = symbol_addr @g\n  r = load.i64 p\n  return r\n}\n";
+        let module = forge_ir::parse::parse_module(ir).unwrap();
+        let (_, body) = module.defined_funcs().next().unwrap();
+        let isa = forge_x86_64::isa(Triple::parse(triple).unwrap());
+        let cf = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap();
+        assert_eq!(cf.relocs.len(), 1, "{triple}: {:02x?}", cf.code);
+        assert_eq!(count(&cf.code, &[0x48, 0x8d]), 0, "{triple}: expected RIP-relative mov, not lea: {:02x?}", cf.code);
+    }
+
+    let word_val = 0x1234_5678_9abc_def5u64;
+    run(
+        "masked_load_and_amode_fold",
+        &[
+            (&f8, Run::MemValues(vec![(word_val, 0, word_val & 0xff), (0, 0, 0)])),
+            (&f16, Run::MemValues(vec![(word_val, 0, word_val & 0xffff), (u64::MAX, 0, 0xffff)])),
+            (&f32, Run::MemValues(vec![(word_val, 0, word_val & 0xffff_ffff), (u64::MAX, 0, 0xffff_ffff)])),
+            (&f7, Run::MemValues(vec![(word_val, 0, word_val & 7), (0xff, 0, 7)])),
+            (&f_slot, Run::Values(vec![(0, 0xdead_beef, 0xdead_beef)])),
+        ],
+    );
+}
+
+#[test]
+fn zero_store_merge_does_not_cross_avx_memory_ops() {
+    let hdr = "func @f(i64, i64) -> i64 export target_features \"avx2\" {\nblock0(p: i64, q: i64):\n  z = iconst.i64 0\n";
+    // vextracti128 [p], ymm, 1 between two adjacent zero stores.
+    let st = compile(&format!(
+        "{hdr}  w = load.v256 q+32\n  store z, p\n  h = vhalf.hi w\n  store h, p\n  store z, p+8\n  return z\n}}\n"
+    ));
+    // vpaddq ymm, ymm, [p] reading the first zero store.
+    let alu = compile(&format!(
+        "{hdr}  a = load.v256 q+32\n  store z, p\n  b = load.v256 p\n  s = viadd.i64x4 a, b\n  store z, p+8\n  store s, q+32\n  return z\n}}\n"
+    ));
+    // vinserti128 ymm, ymm, [p], 1 reading the first zero store.
+    let ins = compile(&format!(
+        "{hdr}  lo = load.v128 q+32\n  store z, p\n  hi = load.v128 p\n  w = vconcat lo, hi\n  store z, p+8\n  store w, q+32\n  return z\n}}\n"
+    ));
+    for (name, f) in [("st", &st), ("alu", &alu), ("ins", &ins)] {
+        assert_eq!(sse_stores(f), 0, "{name}: zero stores must not merge across AVX memory op: {:02x?}", f.code);
+        assert_eq!(imm_q_stores(f), 2, "{name}: expected two separate zero stores: {:02x?}", f.code);
+    }
+    let w = word;
+    let st_want = buffer(&[(0, w(6)), (1, 0)]);
+    let alu_want = buffer(&[
+        (0, 0),
+        (1, 0),
+        (4, w(4)),
+        (5, w(5).wrapping_add(w(1))),
+        (6, w(6).wrapping_add(w(2))),
+        (7, w(7).wrapping_add(w(3))),
+    ]);
+    let ins_want = buffer(&[(0, 0), (1, 0), (4, w(4)), (5, w(5)), (6, 0), (7, w(1))]);
+    run(
+        "zero-store-avx-mem",
+        &[
+            (&st, Run::Buffer(st_want, Some(0))),
+            (&alu, Run::Buffer(alu_want, Some(0))),
+            (&ins, Run::Buffer(ins_want, Some(0))),
+        ],
+    );
+}
+
+#[test]
+fn scaled_mul_3_5_9_times_pow2_lowers_to_lea_without_imul() {
+    let has_imul_imm = |f: &CompiledFunction| {
+        // `imul r, r/m, imm8` (0x6b) or `imul r, r/m, imm32` (0x69) or `imul r, r/m` (0x0f 0xaf).
+        f.code.contains(&0x6b) || f.code.contains(&0x69) || count(&f.code, &[0x0f, 0xaf]) > 0
+    };
+    let mut compiled = Vec::new();
+    for k in [6u64, 10, 12, 18, 20, 24, 36, 40, 72] {
+        let addr_f = compile(&format!(
+            "func @addr_{k}(i64, i64) -> i64 export {{\nblock0(base: i64, idx: i64):\n  c = iconst.i64 {k}\n  off = imul idx, c\n  p = iadd base, off\n  return p\n}}\n"
+        ));
+        let mul_f = compile(&format!(
+            "func @mul_{k}(i64, i64) -> i64 export {{\nblock0(x: i64, _y: i64):\n  c = iconst.i64 {k}\n  r = imul x, c\n  return r\n}}\n"
+        ));
+        assert!(!has_imul_imm(&addr_f), "base + idx * {k} should use lea + SIB instead of imul: {:02x?}", addr_f.code);
+        assert!(!has_imul_imm(&mul_f), "x * {k} should use lea + shl instead of imul: {:02x?}", mul_f.code);
+        compiled.push((k, addr_f, mul_f));
+    }
+    let mut cases: Vec<(&CompiledFunction, Run)> = Vec::new();
+    for (k, addr_f, mul_f) in &compiled {
+        cases.push((
+            addr_f,
+            Run::Values(vec![
+                (1000, 0, 1000),
+                (1000, 7, 1000 + 7 * k),
+                (0x1000_0000, 12345, 0x1000_0000 + 12345 * k),
+            ]),
+        ));
+        cases.push((
+            mul_f,
+            Run::Values(vec![
+                (0, 0, 0),
+                (1, 0, *k),
+                (13, 0, 13 * k),
+                (u64::MAX, 0, u64::MAX.wrapping_mul(*k)),
+            ]),
+        ));
+    }
+    run("scaled-mul-359-pow2", &cases);
+}
+
+#[test]
+fn deferred_scale_mul_rmw_and_add_with_carry_preserve_shift() {
+    // `*p += idx * 12` (both operand orders) and `*p += idx * 20` must not lose
+    // the deferred shift when `store_update` checks read-modify-write folding.
+    let rmw12 = compile(
+        "func @rmw12(i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(init: i64, idx: i64):\n  p = stack_addr ss0\n  store init, p\n  c = iconst.i64 12\n  off = imul idx, c\n  x = load.i64 p\n  s = iadd x, off\n  store s, p\n  r = load.i64 p\n  return r\n}\n",
+    );
+    let rmw12_comm = compile(
+        "func @rmw12_comm(i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(init: i64, idx: i64):\n  p = stack_addr ss0\n  store init, p\n  c = iconst.i64 12\n  off = imul idx, c\n  x = load.i64 p\n  s = iadd off, x\n  store s, p\n  r = load.i64 p\n  return r\n}\n",
+    );
+    let rmw20 = compile(
+        "func @rmw20(i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(init: i64, idx: i64):\n  p = stack_addr ss0\n  store init, p\n  c = iconst.i64 20\n  off = imul idx, c\n  x = load.i64 p\n  s = iadd x, off\n  store s, p\n  r = load.i64 p\n  return r\n}\n",
+    );
+    // `add_with_carry` must not fuse an inner `iadd(hi, idx * 12)` without its deferred shift.
+    let adc12 = compile(
+        "func @adc12(i64, i64) -> i64 export {\nblock0(lo: i64, idx: i64):\n  c12 = iconst.i64 12\n  off = imul idx, c12\n  k1 = iconst.i64 1\n  _sum, ov = uadd_overflow lo, k1\n  hi = iadd lo, off\n  ov64 = uext.i64 ov\n  r = iadd hi, ov64\n  return r\n}\n",
+    );
+    run(
+        "deferred-scale-mul-rmw-adc",
+        &[
+            (&rmw12, Run::Values(vec![(100, 5, 160), (0, 7, 84), (1000, 0, 1000)])),
+            (&rmw12_comm, Run::Values(vec![(100, 5, 160), (0, 7, 84), (1000, 0, 1000)])),
+            (&rmw20, Run::Values(vec![(100, 5, 200), (3, 9, 183)])),
+            (
+                &adc12,
+                Run::Values(vec![
+                    (10, 5, 70),
+                    (u64::MAX, 5, u64::MAX.wrapping_add(60).wrapping_add(1)),
+                ]),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn select_fcmp_zero_uses_branchless_cmp_andps() {
+    let f_gt = compile(
+        "func @f_gt(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  fa = bitcast.f64 a
+  fb = bitcast.f64 b
+  z = fconst.f64 0x0
+  c = fcmp gt fa, fb
+  r = select c, fa, z
+  out = bitcast.i64 r
+  return out
+}
+",
+    );
+    let f_le_swapped = compile(
+        "func @f_le(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  fa = bitcast.f64 a
+  fb = bitcast.f64 b
+  z = fconst.f64 0x0
+  c = fcmp le fa, fb
+  r = select c, z, fa
+  out = bitcast.i64 r
+  return out
+}
+",
+    );
+    // Branchless CMPSD + ANDPS: no conditional jumps (`0x70..=0x7f`) in either function.
+    for (name, cf) in [("f_gt", &f_gt), ("f_le", &f_le_swapped)] {
+        assert!(cf.code.windows(2).any(|w| w == [0x0f, 0xc2]), "{name} should emit cmpsd: {:02x?}", cf.code);
+        assert!(cf.code.windows(2).any(|w| w == [0x0f, 0x54]), "{name} should emit andps: {:02x?}", cf.code);
+    }
+    let vals = [0.0f64, -0.0, 1.5, -2.5, f64::NAN, f64::INFINITY];
+    let mut gt_cases = Vec::new();
+    let mut le_cases = Vec::new();
+    for &a in &vals {
+        for &b in &vals {
+            let eg = if a > b { a } else { 0.0 };
+            let el = if a <= b { 0.0 } else { a };
+            gt_cases.push((a.to_bits(), b.to_bits(), eg.to_bits()));
+            le_cases.push((a.to_bits(), b.to_bits(), el.to_bits()));
+        }
+    }
+    run(
+        "select-fcmp-zero",
+        &[
+            (&f_gt, Run::Values(gt_cases)),
+            (&f_le_swapped, Run::Values(le_cases)),
+        ],
+    );
+}
+
+#[test]
+fn conditional_stride_preserves_shared_predicates_and_wrapping_addresses() {
+    // The min and the stride both consume the comparison.
+    let shared = compile(
+        "func @step(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  less = icmp ult a, b
+  base = select less, a, b
+  index = uext.i64 less
+  k = iconst.i64 3
+  offset = ishl index, k
+  result = iadd offset, base
+  return result
+}",
+    );
+    // The base itself needs a scaled LEA and must retain the full product.
+    let scaled = compile(
+        "func @scaled(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  stride = iconst.i64 12
+  base = imul a, stride
+  ge = icmp sge a, b
+  index = uext.i64 ge
+  k = iconst.i64 2
+  offset = imul k, index
+  result = iadd base, offset
+  return result
+}",
+    );
+    let mut shared_cases = Vec::new();
+    let mut scaled_cases = Vec::new();
+    for a in [0u64, 1, 23, 1 << 63, u64::MAX - 1, u64::MAX] {
+        for b in [0, 1, 23, 1 << 63, u64::MAX] {
+            shared_cases.push((a, b, a.min(b).wrapping_add(if a < b { 8 } else { 0 })));
+            scaled_cases.push((a, b, a.wrapping_mul(12).wrapping_add(if (a as i64) >= (b as i64) { 2 } else { 0 })));
+        }
+    }
+    run("conditional-stride", &[(&shared, Run::Values(shared_cases)), (&scaled, Run::Values(scaled_cases))]);
+}
+
+/// `stack address + i` as a value (kept or compared, not just the address
+/// of one access) computes the same wrapping sum as the `add` it replaces.
+#[test]
+fn a_stack_address_plus_a_value_wraps_like_add() {
+    let f = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 64 align 8
+block0(i: i64, unused: i64):
+  p = stack_addr ss0
+  q = iadd p, i
+  e = stack_addr ss0+64
+  lt = icmp ult q, e
+  r = uext.i64 lt
+  return r
+}",
+    );
+    // `stack + i < stack + 64`, unsigned: a wrapping `i` lands below the
+    // base and so below the end; everything else compares `i` with 64.
+    let cases = [(0u64, true), (1, true), (63, true), (64, false), (65, false), (u64::MAX, true), (1 << 63, false)]
+        .map(|(i, lt)| (i, 0, u64::from(lt)))
+        .to_vec();
+    run("stack-addr-value", &[(&f, Run::Values(cases))]);
+}
+
+#[test]
+fn constant_high_product_combines_the_shift_and_ignores_dirty_upper_bits() {
+    let mut funcs = Vec::new();
+    let mut runs = Vec::new();
+    let edges = [0u64, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    for c in edges.into_iter().chain([0x5b4f_ffcb, 0x8000_0001, 0xcccc_cccd]) {
+        for n in 0..32 {
+            let args = if n % 2 == 0 { "x, c" } else { "c, x" };
+            let result = if n == 0 { "r = uext.i64 h".to_owned() } else {
+                format!("k = iconst.i32 {n}\n  q = ushr h, k\n  r = uext.i64 q")
+            };
+            let f = compile(&format!("func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  x = trunc.i32 a
+  c = iconst.i32 {c}
+  h = umulhi {args}
+  {result}
+  return r
+}}"));
+            // shr r64, 32+n. A second shift or a 32-bit mul would miss this.
+            assert!(f.code.windows(4).any(|w| w[0] & 0xf8 == 0x48 && w[1] == 0xc1 && w[2] & 0xf8 == 0xe8 && w[3] == 32 + n), "{:02x?}", f.code);
+            funcs.push(f);
+            runs.push(Run::Values(edges.map(|x| (0xdead_beef_0000_0000 | x, 0, (x * c) >> (32 + n))).into()));
+        }
+    }
+    run("umulhi32", &funcs.iter().zip(runs).collect::<Vec<_>>());
+}
+
+#[test]
+fn imported_functions_are_called_through_the_got_on_elf() {
+    let ir = "decl @ext(i64) -> i64 import
+func @f(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  a = call @ext(p)
+  b = iadd a, n
+  c = call @ext(b)
+  return c
+}";
+    for (triple, got) in [("x86_64-unknown-linux-gnu", true), ("x86_64-apple-darwin", false), ("x86_64-pc-windows-msvc", false)] {
+        let f = compile_for(triple, ir);
+        // A call, then (but on Windows) a tail call.
+        assert!(!f.relocs.is_empty() && f.relocs.len() <= 2, "{triple}: {:?}", f.relocs);
+        for r in &f.relocs {
+            let at = r.offset as usize;
+            if got {
+                assert_eq!(r.kind, forge_codegen::RelocKind::X86GotPcRel32, "{triple}");
+                assert!(matches!(f.code[at - 2..at], [0xff, 0x15 | 0x25]), "{triple}: {:02x?}", f.code);
+            } else {
+                assert_eq!(r.kind, forge_codegen::RelocKind::X86CallPc32, "{triple}");
+                assert!(matches!(f.code[at - 1], 0xe8 | 0xe9), "{triple}: {:02x?}", f.code);
+            }
+        }
+    }
+}
+
+#[test]
+fn compares_of_differences_with_zero_compare_the_operands() {
+    let f = |op: &str, cc: &str, tail: &str| {
+        compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n  x = {op} a, b\n  z = iconst.i64 0\n  c = icmp {cc} x, z\n  brif c, block1, block2\nblock1:\n  one = iconst.i64 1\n  return one\nblock2:\n{tail}}}\n"
+        ))
+    };
+    let two = "  two = iconst.i64 2\n  return two\n";
+    let xor_ne = f("bxor", "ne", two);
+    let sub_eq = f("isub", "eq", two);
+    // The difference is also the result: it is computed after all.
+    let xor_kept = f("bxor", "ne", "  return x\n");
+    for g in [&xor_ne, &sub_eq] {
+        // `cmp` (`39`/`3b`), no `xor` (`31`/`33`) or `sub` (`29`/`2b`).
+        let ops = |o: &[u8]| o.iter().map(|&o| count(&g.code, &[0x48, o])).sum::<usize>();
+        assert_eq!((ops(&[0x39, 0x3b]), ops(&[0x31, 0x33, 0x29, 0x2b])), (1, 0), "{:02x?}", g.code);
+    }
+    let m = u64::MAX;
+    run("difference-compares", &[
+        (&xor_ne, Run::Values(vec![(5, 5, 2), (5, 6, 1), (0, m, 1), (m, m, 2)])),
+        (&sub_eq, Run::Values(vec![(5, 5, 1), (5, 6, 2), (0, m, 2), (m, m, 1)])),
+        (&xor_kept, Run::Values(vec![(5, 5, 0), (5, 6, 1), (0, m, 1)])),
+    ]);
+}
+
+#[test]
+fn long_chains_of_differences_with_zero_compare_the_operands() {
+    // `(((a ^ b) - 0) ^ 0) ...` tested against zero is `cmp a, b`. Each link
+    // is peeled in a loop: with a call per link, 50,000 of them overflowed
+    // the stack.
+    const LINKS: usize = 50_000;
+    let mut ir = String::from("func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  z = iconst.i64 0\n  x0 = bxor a, b\n");
+    for i in 1..=LINKS {
+        let op = if i % 2 == 0 { "bxor" } else { "isub" };
+        writeln!(ir, "  x{i} = {op} x{}, z", i - 1).unwrap();
+    }
+    write!(ir, "  c = icmp eq x{LINKS}, z\n  brif c, block1, block2\nblock1:\n  one = iconst.i64 1\n  return one\nblock2:\n  two = iconst.i64 2\n  return two\n}}\n").unwrap();
+    // A fixed stack, so a larger `RUST_MIN_STACK` cannot hide a regression.
+    let g = std::thread::Builder::new().stack_size(2 << 20).spawn(move || compile(&ir)).unwrap().join().unwrap();
+    let ops = |o: &[u8]| o.iter().map(|&o| count(&g.code, &[0x48, o])).sum::<usize>();
+    assert_eq!((ops(&[0x39, 0x3b]), ops(&[0x31, 0x33, 0x29, 0x2b])), (1, 0), "{:02x?}", g.code);
+    let m = u64::MAX;
+    run("difference-chain", &[(&g, Run::Values(vec![(5, 5, 1), (5, 6, 2), (0, m, 2), (m, m, 1)]))]);
+}
+
+#[test]
+fn long_chains_of_nonnull_markers_before_a_difference_with_zero_compile() {
+    // `a - b` tested against zero is `cmp a, b`, and the constant lookup on
+    // `a` then walks every `nonnull` marker before it. It does so in a loop:
+    // with a call per marker, 100,000 of them overflowed the stack.
+    const MARKERS: usize = 100_000;
+    let f = |test: &str| {
+        let mut ir = String::from("func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  n0 = nonnull.i64 a\n");
+        for i in 1..MARKERS {
+            writeln!(ir, "  n{i} = nonnull.i64 n{}", i - 1).unwrap();
+        }
+        write!(
+            ir,
+            "  x = isub n{}, b\n{test}block1:\n  one = iconst.i64 1\n  return one\nblock2:\n  two = iconst.i64 2\n  return two\n}}\n",
+            MARKERS - 1
+        )
+        .unwrap();
+        // A fixed stack, so a larger `RUST_MIN_STACK` cannot hide a regression.
+        std::thread::Builder::new().stack_size(2 << 20).spawn(move || compile(&ir)).unwrap().join().unwrap()
+    };
+    let eq = f("  z = iconst.i64 0\n  c = icmp eq x, z\n  brif c, block1, block2\n");
+    let direct = f("  brif x, block2, block1\n");
+    for g in [&eq, &direct] {
+        // `cmp` (`39`/`3b`), no `sub` (`29`/`2b`).
+        let ops = |o: &[u8]| o.iter().map(|&o| count(&g.code, &[0x48, o])).sum::<usize>();
+        assert_eq!((ops(&[0x39, 0x3b]), ops(&[0x29, 0x2b])), (1, 0), "{:02x?}", g.code);
+    }
+    // `a` is never zero: the markers say so.
+    let m = u64::MAX;
+    let values = vec![(5, 5, 1), (5, 6, 2), (m, 1, 2), (m, m, 1)];
+    run("nonnull-difference", &[(&eq, Run::Values(values.clone())), (&direct, Run::Values(values))]);
 }

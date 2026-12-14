@@ -192,6 +192,92 @@ fn a_second_checkout_reuses_unchanged_crates_and_never_another_s_path() {
     assert_eq!(hits, set(&[]));
 }
 
+/// The macro, not build.rs, embeds the directory listing. Neither the
+/// transcript, OUT_DIR nor rustc's list of source files changes between builds.
+#[test]
+fn warm_store_tracks_added_renamed_and_removed_migrations() {
+    // `store::settled` uses Unix ctime, which backdating mtime cannot
+    // change. Wait past the latest deadline, including coarse filesystems.
+    fn settle(paths: impl IntoIterator<Item = PathBuf>) {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let deadline = paths.into_iter().map(|path| {
+            let md = fs::metadata(path).unwrap();
+            let changed = UNIX_EPOCH + Duration::new(md.ctime() as u64, md.ctime_nsec() as u32);
+            let margin = if md.ctime_nsec() == 0 { Duration::from_secs(2) } else { Duration::from_millis(20) };
+            changed + margin
+        }).max().unwrap();
+        if let Ok(remaining) = deadline.duration_since(SystemTime::now()) {
+            std::thread::sleep(remaining + Duration::from_millis(1));
+        }
+    }
+
+    let sandbox = Sandbox::new("directory-watch");
+    let root = sandbox.checkout("checkout").canonicalize().unwrap();
+    let package = root.join("crates/generated");
+    let migrations = root.join("migrations");
+    fs::create_dir(&migrations).unwrap();
+    fs::create_dir(package.join("schema")).unwrap();
+    fs::write(migrations.join("0042_base.sql"), "select 42;").unwrap();
+    fs::write(package.join("Cargo.toml"), r#"[package]
+name = "generated"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+reader = { path = "../reader" }
+"#).unwrap();
+    fs::write(package.join("build.rs"), r#"
+fn main() {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open("runs.log").unwrap();
+    writeln!(log, "run").unwrap();
+    println!("cargo:rerun-if-changed=schema");
+    println!("cargo::rerun-if-changed=../../migrations");
+}
+"#).unwrap();
+    fs::write(root.join("crates/reader/src/lib.rs"), r#"
+#[proc_macro]
+pub fn migrations(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let package = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(format!("{package}/../../migrations")).unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    format!("{:?}", names.join(",")).parse().unwrap()
+}
+"#).unwrap();
+    fs::write(package.join("src/lib.rs"), "pub const MIGRATIONS: &str = reader::migrations!();\n").unwrap();
+    fs::write(root.join("crates/tool/src/main.rs"), "fn main() { println!(\"{}\", generated::MIGRATIONS); }\n").unwrap();
+
+    let build = |runs: usize, expected: &str, reuse: bool| {
+        if !reuse {
+            let files = fs::read_dir(&migrations).unwrap().map(|entry| entry.unwrap().path());
+            settle([package.join("schema"), migrations.clone()].into_iter().chain(files));
+        }
+        let (hits, misses) = sandbox.build(&root, &["build", "--release", "-p", "tool"], &[]);
+        let log = package.join("runs.log");
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), runs);
+        assert_eq!(run(&root.join("target/release/tool")), expected);
+        assert_eq!(hits.contains("generated"), reuse, "{hits:?} {misses:?}");
+        if !reuse {
+            assert!(misses.iter().any(|(name, fate)| name == "generated" && fate.starts_with("stored")), "{misses:?}");
+            // The next directory mutation must also be newer than Cargo's
+            // preceding build-script run, even on a whole-second clock.
+            settle([log]);
+        }
+    };
+    build(1, "0042_base.sql", false);
+    let added = migrations.join("0043_events.sql");
+    fs::write(&added, "select 43;").unwrap();
+    build(2, "0042_base.sql,0043_events.sql", false);
+    let renamed = migrations.join("0043_renamed.sql");
+    fs::rename(added, &renamed).unwrap();
+    build(3, "0042_base.sql,0043_renamed.sql", false);
+    fs::remove_file(renamed).unwrap();
+    // Back to the original membership: the first library is safe to reuse.
+    build(4, "0042_base.sql", true);
+}
+
 #[test]
 fn the_first_dev_build_of_a_checkout_uses_the_store_and_the_next_ones_are_incremental() {
     let sandbox = Sandbox::new("dev");

@@ -33,6 +33,8 @@
 //! condition: two selectors therefore make at most four families per loop.
 
 use forge_ir::*;
+use forge_ir::analysis::{Cfg, DomTree};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
@@ -42,6 +44,10 @@ use crate::util::*;
 const MAX_BODY: usize = 64;
 /// Most distinct invariant conditions unswitched per function.
 const MAX_UNSWITCHES: usize = 2;
+/// Most block parameters added to carry loop values past the loop's exits.
+const MAX_EXPORTED_PARAMS: usize = 32;
+/// Most parameters a block can have: they are indexed by `u16`.
+const MAX_BLOCK_PARAMS: usize = u16::MAX as usize + 1;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
@@ -59,6 +65,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let mut done: Vec<Block> = Vec::new();
         let mut next = Some(first);
         while let Some(cand) = next {
+            own_switch_tables(f);
             let Some(clone) = unswitch(f, &cand) else { break };
             changed = true;
             done.push(cand.header);
@@ -93,6 +100,17 @@ struct Candidate {
     edges: [usize; 2],
     /// The loop's single entry edge.
     entry: (Inst, usize),
+    /// Values the loop defines that blocks after it use, and the blocks that
+    /// carry them from the loop to those uses.
+    outs: SmallVec<[OutsideUse; 2]>,
+}
+
+/// A value the loop defines that a block after it uses, and the blocks that
+/// must pass it from the loop to that use.
+struct OutsideUse {
+    value: Value,
+    /// Blocks outside the loop, each gaining a parameter for `value`.
+    cone: SmallVec<[Block; 8]>,
 }
 
 fn value_block(f: &Function, blocks_of: &[Block], v: Value) -> Option<Block> {
@@ -196,10 +214,25 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block]) ->
             if in_loop.contains(ab.index()) || !dt.dominates(ab, entry_block) {
                 continue;
             }
-            // A value of the loop used after it would be defined by the copy
-            // too: no branch of this loop can be unswitched.
-            if !crate::peel::outside_uses(f, &l.blocks, &in_loop).is_empty() {
-                continue 'loops;
+            // A value of the loop used after it would be defined by the
+            // copy too: carry it to those uses in block parameters, unless
+            // a block is not dominated by its definition, a block has no
+            // room for another parameter, or there would be too many.
+            let mut outs: SmallVec<[OutsideUse; 2]> = SmallVec::new();
+            let mut exported = 0;
+            for v in crate::peel::outside_uses(f, &l.blocks, &in_loop) {
+                let Some(cone) = export_cone(f, &blocks_of, cfg, dt, &in_loop, v) else { continue 'loops };
+                exported += cone.len();
+                if exported > MAX_EXPORTED_PARAMS {
+                    continue 'loops;
+                }
+                if cone.iter().any(|&c| {
+                    let earlier = outs.iter().filter(|o| o.cone.contains(&c)).count();
+                    f.block_params(c).len() + earlier + 1 > MAX_BLOCK_PARAMS
+                }) {
+                    continue 'loops;
+                }
+                outs.push(OutsideUse { value: v, cone });
             }
             return Some(Candidate {
                 header: h,
@@ -209,14 +242,143 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block]) ->
                 arg,
                 edges,
                 entry: (et, ee),
+                outs,
             });
         }
     }
     None
 }
 
+/// Blocks outside the loop that must pass `v` on their edges for a use after
+/// the loop, from each use back to the loop. `None` when a block is not
+/// dominated by the definition, or there are too many.
+fn export_cone(
+    f: &Function,
+    blocks_of: &[Block],
+    cfg: &Cfg,
+    dt: &DomTree,
+    in_loop: &BitSet,
+    v: Value,
+) -> Option<SmallVec<[Block; 8]>> {
+    let v = f.resolve(v);
+    let def = match f.value_def(v) {
+        ValueDef::Param(b, _) => b,
+        ValueDef::Result(i, _) => blocks_of[i.index()],
+        ValueDef::Alias(_) => return None,
+    };
+    // The terminator is the last of a block's instructions.
+    let uses = |b: Block| {
+        let mut used = false;
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |a| used |= f.resolve(a) == v);
+        }
+        used
+    };
+    let mut cone: SmallVec<[Block; 8]> = SmallVec::new();
+    let mut seen: FxHashMap<Block, ()> = FxHashMap::default();
+    let mut work: SmallVec<[Block; 8]> =
+        f.layout.iter().copied().filter(|&b| !in_loop.contains(b.index()) && uses(b)).collect();
+    while let Some(b) = work.pop() {
+        if seen.insert(b, ()).is_some() {
+            continue;
+        }
+        if !dt.dominates(def, b) {
+            return None;
+        }
+        if in_loop.contains(b.index()) {
+            continue;
+        }
+        cone.push(b);
+        if cone.len() > MAX_EXPORTED_PARAMS {
+            return None;
+        }
+        for &p in cfg.preds(b) {
+            work.push(p);
+        }
+    }
+    Some(cone)
+}
+
+/// Gives every block of each cone a parameter for the value, passes it on
+/// every incoming edge (the loop's own value from the loop, the
+/// predecessor's parameter from outside it) and uses it in the block.
+fn export_outside_uses(f: &mut Function, uses: &[OutsideUse], in_loop: &BitSet) {
+    let mut by_block: FxHashMap<Block, SmallVec<[(Value, Value); 2]>> = FxHashMap::default();
+    for u in uses {
+        for &b in &u.cone {
+            let p = f.append_block_param(b, f.value_type(u.value));
+            by_block.entry(b).or_default().push((u.value, p));
+        }
+    }
+    for (&b, params) in &by_block {
+        for &(v, p) in params {
+            let mut m: FxHashMap<Value, Value> = FxHashMap::default();
+            m.insert(f.resolve(v), p);
+            // The terminator is among them.
+            let insts: SmallVec<[Inst; 8]> = SmallVec::from_slice(f.block_insts(b));
+            for i in insts {
+                crate::unroll::remap_inst(f, i, &m);
+            }
+        }
+    }
+    let layout = f.layout.clone();
+    for (&b, params) in &by_block {
+        let old = f.block_params(b).len() - params.len();
+        for &p in &layout {
+            let Some(t) = f.terminator(p) else { continue };
+            if !(0..num_edges(f, t)).any(|e| edge(f, t, e).block == b) {
+                continue;
+            }
+            for e in 0..num_edges(f, t) {
+                if edge(f, t, e).block != b {
+                    continue;
+                }
+                let mut args: SmallVec<[Value; 8]> =
+                    f.list(edge(f, t, e).args).iter().copied().collect();
+                debug_assert_eq!(args.len(), old);
+                for &(v, _) in params {
+                    let pass = if in_loop.contains(p.index()) {
+                        f.resolve(v)
+                    } else {
+                        by_block[&p].iter().find(|&&(w, _)| w == v).map(|&(_, q)| q).expect("cone is predecessor-closed")
+                    };
+                    args.push(pass);
+                }
+                let args = f.make_list(&args);
+                *edge_mut(f, t, e) = BlockCall { block: b, args };
+            }
+        }
+    }
+}
+
+/// Gives every switch of the layout, reachable or not, a table of its own.
+/// Unswitching changes the edges of switches in place, and so does the
+/// cleanup after it (`cfg_simplify` makes a covered case the default,
+/// `instcombine` drops the cases a zero-extended selector cannot reach):
+/// a switch sharing the table would change too. The copies and the
+/// preheader that unswitching adds get tables of their own.
+fn own_switch_tables(f: &mut Function) {
+    let mut seen = BitSet::new(f.switches.len());
+    for bi in 0..f.layout.len() {
+        let Some(t) = f.terminator(f.layout[bi]) else { continue };
+        let InstData::Switch { arg, table } = *f.inst(t) else { continue };
+        if !seen.insert(table.index()) {
+            let data = f.switches[table.index()].clone();
+            let table = f.create_switch(data);
+            f.insts[t.index()] = InstData::Switch { arg, table };
+        }
+    }
+}
+
 fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     let h = c.header;
+    if !c.outs.is_empty() {
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &c.blocks {
+            in_loop.insert(b.index());
+        }
+        export_outside_uses(f, &c.outs, &in_loop);
+    }
     let orig = *f.inst(c.branch);
     let target0 = edge(f, c.branch, c.edges[0]);
     let bmap = crate::tagsplit::clone_blocks(f, &c.blocks);
@@ -559,4 +721,430 @@ block0(n: i64, sel_first: i8, sel_second: i8):
         }
     }
 
+    /// 0xtlt/forge#191: both `Values::get` selectors and the bounds checks of
+    /// the buffer arms, `buffer[i] = interpolate(buffer[i], first.get(i), second.get(i))`.
+    /// The panic exits use the induction, which used to keep the loop from
+    /// being unswitched, and so from being vectorized.
+    fn two_selector_bounds_source() -> String {
+        let mut bytes = Vec::new();
+        for j in 0..96 {
+            let x = match j / 32 {
+                0 => j as f64 * 0.25 - 2.0,
+                1 => 1.5 - (j % 32) as f64 * 0.125,
+                _ => (j % 5) as f64 - 1.0,
+            };
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        format!(
+            r#"
+decl @panic_bounds(i64, i64) import
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i64, i64, i8, i8) local {{
+block0(buf: i64, n: i64, a: i64, na: i64, b: i64, nb: i64, sel_first: i8, sel_second: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block20
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  brif sel_first, block3, block4
+block3:
+  oka = icmp ult i, na
+  brif oka, block5, block6
+block5:
+  pa = iadd a, off
+  xa = load.f64 notrap pa
+  jump block7(xa)
+block4:
+  ka = fconst.f64 0x3ff0000000000000
+  jump block7(ka)
+block6: cold
+  call @panic_bounds(i, na)
+  trap 1
+block7(x: f64):
+  brif sel_second, block8, block9
+block8:
+  okb = icmp ult i, nb
+  brif okb, block10, block11
+block10:
+  pb = iadd b, off
+  yb = load.f64 notrap pb
+  jump block12(yb)
+block9:
+  kb = fconst.f64 0x4000000000000000
+  jump block12(kb)
+block11: cold
+  call @panic_bounds(i, nb)
+  trap 1
+block12(y: f64):
+  pbuf = iadd buf, off
+  al = load.f64 notrap pbuf
+  z = fconst.f64 0x0
+  a0 = fcmp eq al, z
+  brif a0, block13, block14
+block13:
+  jump block17(x)
+block14:
+  one = fconst.f64 0x3ff0000000000000
+  a1 = fcmp eq al, one
+  brif a1, block15, block16
+block15:
+  jump block17(y)
+block16:
+  diff = fsub y, x
+  m = fmul al, diff
+  r = fadd x, m
+  jump block17(r)
+block17(v: f64):
+  store notrap v, pbuf
+  o = iconst.i64 1
+  next = iadd i, o
+  jump block1(next)
+block20:
+  return
+}}
+func @drive(i64, i64, i64, i8, i8) export {{
+block0(n: i64, na: i64, nb: i64, sel_first: i8, sel_second: i8):
+  buf = symbol_addr @mem
+  c256 = iconst.i64 256
+  a = iadd buf, c256
+  c512 = iconst.i64 512
+  b = iadd buf, c512
+  call @kernel(buf, n, a, na, b, nb, sel_first, sel_second)
+  return
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn two_selectors_with_bounds_checks_vectorize() {
+        let source = two_selector_bounds_source();
+        let (original, optimized) = optimize(&source, crate::pipeline_late(OptLevel::O2));
+        assert!(
+            vector_ops(&optimized).iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Fmul, .. })),
+            "{}",
+            kernel(&optimized)
+        );
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let mut panics = 0;
+        for sel_first in [0i8, 1] {
+            for sel_second in [0i8, 1] {
+                for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 16, 17, 31, 32] {
+                    for short in [0, 1, n / 2, n.saturating_sub(1), n, 32] {
+                        let args =
+                            [Val::i64(n), Val::i64(short), Val::i64(short), Val::i8(sel_first), Val::i8(sel_second)];
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        panics += before.result.is_err() as usize;
+                        let after = run_outcome(&optimized, driver, &args, 100_000);
+                        check_refines(&before, &after).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(panics > 0, "the grid must take the panic exits");
+    }
+
+    /// A loop whose exit block uses `exported` (1 or 2) values of the loop,
+    /// with `extra` more parameters on that exit block, all passed `n` from
+    /// the loop.
+    fn exit_with_params(exported: usize, extra: usize) -> (Module, Block) {
+        let exit = if exported == 1 { "  return i\n" } else { "  u = iadd i, t\n  return u\n" };
+        let source = format!(
+            r#"
+func @kernel(i64, i8) -> i64 local {{
+block0(n: i64, sel: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  t = iadd i, n
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  brif sel, block3, block4
+block3:
+  jump block4
+block4:
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block5:
+{exit}}}
+"#
+        );
+        let mut m = parse_module(&source).unwrap();
+        let k = m.decls.func_by_name("kernel").unwrap();
+        let f = m.bodies[k.index()].as_mut().unwrap();
+        let n = f.block_params(f.entry_block().unwrap())[0];
+        let exit = f
+            .layout
+            .iter()
+            .copied()
+            .find(|&b| f.terminator(b).is_some_and(|t| matches!(*f.inst(t), InstData::Return { .. })))
+            .unwrap();
+        for _ in 0..extra {
+            f.append_block_param(exit, f.value_type(n));
+        }
+        let args = f.make_list(&vec![n; extra]);
+        for b in f.layout.clone() {
+            let Some(t) = f.terminator(b) else { continue };
+            for e in 0..num_edges(f, t) {
+                if edge(f, t, e).block == exit {
+                    edge_mut(f, t, e).args = args;
+                }
+            }
+        }
+        (m, exit)
+    }
+
+    /// Block parameters are indexed by `u16`. An exit block without room for
+    /// the values of the loop it uses keeps the loop as it is rather than
+    /// panicking; with just enough room the loop is unswitched.
+    #[test]
+    fn an_exit_block_at_the_parameter_limit_keeps_its_loop() {
+        const LIMIT: usize = u16::MAX as usize + 1;
+        for (exported, extra, unswitched) in
+            [(1, LIMIT, false), (1, LIMIT - 1, true), (2, LIMIT - 1, false), (2, LIMIT - 2, true)]
+        {
+            let (mut m, exit) = exit_with_params(exported, extra);
+            verify_module(&m).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+            let k = m.decls.func_by_name("kernel").unwrap();
+            let body = m.bodies[k.index()].as_mut().unwrap();
+            let what = format!("{exported} exported, {extra} parameters");
+            assert_eq!(run_pass("loop_unswitch", body, &cx), unswitched, "{what}");
+            forge_ir::verify::verify_function(body, Some(cx.decls)).unwrap();
+            // Once unswitched, the cleanup drops the parameters that only pass `n`.
+            if !unswitched {
+                assert_eq!(body.block_params(exit).len(), extra, "{what}");
+            }
+            let cfg = forge_ir::analysis::Cfg::compute(body);
+            let dt = forge_ir::analysis::DomTree::compute(body, &cfg);
+            let li = forge_ir::analysis::LoopInfo::compute(body, &cfg, &dt);
+            assert_eq!(li.loops.len(), if unswitched { 2 } else { 1 }, "{what}");
+        }
+    }
+
+    /// `source` with its two switches sharing the table of the first, as a
+    /// pass may leave them, before and after unswitching `kernel`.
+    fn unswitch_with_shared_table(source: &str) -> (Module, Module) {
+        let mut original = parse_module(source).unwrap();
+        let k = original.decls.func_by_name("kernel").unwrap();
+        let f = original.bodies[k.index()].as_mut().unwrap();
+        let switches: Vec<Inst> =
+            f.layout_insts().map(|(_, i)| i).filter(|&i| matches!(*f.inst(i), InstData::Switch { .. })).collect();
+        assert_eq!(switches.len(), 2);
+        let InstData::Switch { table, .. } = *f.inst(switches[0]) else { unreachable!() };
+        let InstData::Switch { arg, .. } = *f.inst(switches[1]) else { unreachable!() };
+        f.insts[switches[1].index()] = InstData::Switch { arg, table };
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let cx = PassCtx { decls: &optimized.decls, level: OptLevel::O2, attrs: None };
+        assert!(run_pass("loop_unswitch", optimized.bodies[k.index()].as_mut().unwrap(), &cx), "{}", kernel(&optimized));
+        verify_module(&optimized).unwrap_or_else(|e| panic!("{e}\n{}", kernel(&optimized)));
+        let f = kernel(&optimized);
+        let mut tables: Vec<usize> = f
+            .layout
+            .iter()
+            .filter_map(|&b| f.terminator(b))
+            .filter_map(|t| match *f.inst(t) {
+                InstData::Switch { table, .. } => Some(table.index()),
+                _ => None,
+            })
+            .collect();
+        let switches = tables.len();
+        tables.sort_unstable();
+        tables.dedup();
+        assert_eq!(tables.len(), switches, "every switch owns its table\n{f}");
+        (original, optimized)
+    }
+
+    /// Same results and stores from `kernel(n, sel)`.
+    fn check_kernel_over_grid(original: &Module, optimized: &Module) {
+        let k = original.decls.func_by_name("kernel").unwrap();
+        for sel in [0i8, 1, 2] {
+            for n in [0i64, 1, 2, 3, 4, 5, 8, 200, 300] {
+                let args = [Val::i64(n), Val::i8(sel)];
+                let before = run_outcome(original, k, &args, 100_000);
+                let after = run_outcome(optimized, k, &args, 100_000);
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n} sel={sel}: {e}"));
+            }
+        }
+    }
+
+    /// Two switches of the loop share one table with an edge to the exit,
+    /// which uses the induction. Each switch passes the exported value to the
+    /// exit once, rather than the shared table gaining it twice.
+    #[test]
+    fn two_loop_switches_sharing_a_table_pass_the_exported_value_once() {
+        let source = r#"
+func @kernel(i64, i8) -> i64 export {
+block0(n: i64, sel: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block6
+block2:
+  brif sel, block3, block4
+block3:
+  switch i, block5 [3: block6]
+block4:
+  one4 = iconst.i64 1
+  j = iadd i, one4
+  switch j, block5 [3: block6]
+block5:
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block6:
+  return i
+}
+"#;
+        let (original, optimized) = unswitch_with_shared_table(source);
+        check_kernel_over_grid(&original, &optimized);
+    }
+
+    /// The entry switch shares its table with the latch of the loop. Moving
+    /// the entry edge to the new preheader leaves the latch jumping to the
+    /// header, so the preheader stays outside both loops.
+    #[test]
+    fn a_latch_sharing_the_entry_switch_table_keeps_its_targets() {
+        let source = r#"
+data @mem local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00"
+func @kernel(i64, i8) -> i64 export {
+block0(n: i64, sel: i8):
+  p = symbol_addr @mem
+  zero = iconst.i64 0
+  store notrap zero, p
+  eight = iconst.i64 8
+  q = iadd p, eight
+  store notrap zero, q
+  limit = iconst.i64 100
+  big = icmp ugt n, limit
+  switch big, block5 [0: block1]
+block1:
+  i = load.i64 notrap p
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  brif sel, block3, block4
+block3:
+  a = load.i64 notrap q
+  three = iconst.i64 3
+  b = iadd a, three
+  store notrap b, q
+  jump block4
+block4:
+  one = iconst.i64 1
+  next = iadd i, one
+  store notrap next, p
+  c = load.i64 notrap q
+  d = iadd c, one
+  store notrap d, q
+  done = icmp uge next, n
+  switch done, block5 [0: block1]
+block5:
+  r = load.i64 notrap q
+  return r
+}
+"#;
+        let (original, optimized) = unswitch_with_shared_table(source);
+        check_kernel_over_grid(&original, &optimized);
+        let f = kernel(&optimized);
+        let sel = f.block_params(f.entry_block().unwrap())[1];
+        let tests_sel = |b: Block| {
+            f.terminator(b).is_some_and(|t| matches!(*f.inst(t), InstData::Brif { cond, .. } if f.resolve(cond) == sel))
+        };
+        let preheaders: Vec<Block> = f.layout.iter().copied().filter(|&b| tests_sel(b)).collect();
+        assert_eq!(preheaders.len(), 1, "{f}");
+        let into_preheader = f
+            .layout
+            .iter()
+            .filter_map(|&b| f.terminator(b))
+            .filter(|&t| (0..num_edges(f, t)).any(|e| edge(f, t, e).block == preheaders[0]))
+            .count();
+        assert_eq!(into_preheader, 1, "only the entry switch jumps to the preheader\n{f}");
+        let cfg = forge_ir::analysis::Cfg::compute(f);
+        let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+        let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+        assert_eq!(li.loops.len(), 2, "{f}");
+        assert!(li.loops.iter().all(|l| !l.blocks.contains(&preheaders[0])), "{f}");
+    }
+
+    /// A loop that tests the invariant `sel`, then switches with `cases` on
+    /// `s`, defined by `select`, in its first two iterations and on `n` in
+    /// the others. It returns the sum of what the destinations add, so its
+    /// `acc` is used after it.
+    fn early_and_late_switches(select: &str, cases: &str) -> String {
+        format!(
+            r#"
+func @kernel(i64, i8) -> i64 export {{
+block0(n: i64, sel: i8):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block11
+block2:
+  brif sel, block3, block4
+block3:
+  jump block4
+block4:
+  two = iconst.i64 2
+  early = icmp ult i, two
+  brif early, block5, block6
+block5:
+{select}
+  switch s, block9 [{cases}]
+block6:
+  switch n, block9 [{cases}]
+block7:
+  k7 = iconst.i64 1
+  jump block10(k7)
+block8:
+  k8 = iconst.i64 10
+  jump block10(k8)
+block9:
+  k9 = iconst.i64 100
+  jump block10(k9)
+block10(add: i64):
+  acc2 = iadd acc, add
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, acc2)
+block11:
+  return acc
+}}
+"#
+        )
+    }
+
+    /// The early switch is on `i & 1`, which its cases cover, so the cleanup
+    /// after unswitching makes one of them its default. The late switch on
+    /// `n`, sharing its table, still takes the old default for `n >= 2`.
+    /// Also when `sel` picks the switch instead, so that unswitching leaves
+    /// the early switch unreachable in the copy that keeps the late one.
+    #[test]
+    fn a_covered_default_leaves_the_switch_sharing_its_table_alone() {
+        let source = early_and_late_switches("  mask = iconst.i64 1\n  s = band i, mask", "0: block7, 1: block8");
+        let by_sel = source.replace("  brif sel, block3, block4\n", "  brif sel, block6, block5\n");
+        for source in [source, by_sel] {
+            let (original, optimized) = unswitch_with_shared_table(&source);
+            check_kernel_over_grid(&original, &optimized);
+        }
+    }
+
+    /// The early switch is on a zero-extended `i8`, so the cleanup after
+    /// unswitching drops its cases above 255. The late switch on `n`, sharing
+    /// its table, still takes case 300.
+    #[test]
+    fn a_narrowed_switch_leaves_the_switch_sharing_its_table_alone() {
+        let source = early_and_late_switches("  s = uext.i64 sel", "0: block7, 300: block8");
+        let (original, optimized) = unswitch_with_shared_table(&source);
+        check_kernel_over_grid(&original, &optimized);
+    }
 }

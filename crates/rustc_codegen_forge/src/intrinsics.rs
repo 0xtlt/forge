@@ -10,6 +10,7 @@ use rustc_middle::ty::layout::ValidityRequirement;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
 use rustc_middle::ty::{self, Instance};
 use rustc_middle::ty::layout::HasTypingEnv;
+use rustc_session::config::OptLevel;
 use rustc_span::{Spanned, sym};
 
 use std::num::NonZero;
@@ -174,6 +175,40 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let (s, d, c) = (src.load_scalar(fx), dst.load_scalar(fx), count.load_scalar(fx));
             let bytes = fx.bcx.imul_imm(c, elem as i64);
             fx.bcx.memop(MemOpKind::Move, d, s, bytes);
+        }
+        // `mem::swap`, lowered where rustc_codegen_ssa lowers it: values in
+        // registers (scalars, pairs, vectors) at every level, values in
+        // memory at -Copt-level=0 only. The fallback body there is
+        // `ptr::swap_nonoverlapping`: a debug-assertion precondition check,
+        // then a loop of chunk swaps, each a call. Optimized builds keep that
+        // body for values in memory, with its checks under
+        // `-Cdebug-assertions`, as LLVM's do.
+        sym::typed_swap_nonoverlapping
+            if !matches!(fx.layout_of(generic_args.type_at(0)).backend_repr, BackendRepr::Memory { .. })
+                || fx.tcx.sess.opts.optimize == OptLevel::No =>
+        {
+            args!(fx, args => (x, y));
+            let layout = fx.layout_of(generic_args.type_at(0));
+            let x = CPlace::for_ptr(Pointer::new(x.load_scalar(fx)), layout);
+            let y = CPlace::for_ptr(Pointer::new(y.load_scalar(fx)), layout);
+            // `x` is read before either write (into registers, else a stack
+            // copy), so `x == y` leaves the value as it was. A ZST moves nothing.
+            let old_x = match layout.backend_repr {
+                BackendRepr::Scalar(_) => CValue::by_val(x.to_cvalue(fx).load_scalar(fx), layout),
+                BackendRepr::ScalarPair { .. } => {
+                    let (a, b) = x.to_cvalue(fx).load_scalar_pair(fx);
+                    CValue::by_val_pair(a, b, layout)
+                }
+                _ => {
+                    let tmp = CPlace::new_stack_slot(fx, layout);
+                    let v = x.to_cvalue(fx);
+                    tmp.write_cvalue(fx, v);
+                    tmp.to_cvalue(fx)
+                }
+            };
+            let old_y = y.to_cvalue(fx);
+            x.write_cvalue(fx, old_y);
+            y.write_cvalue(fx, old_x);
         }
         sym::volatile_copy_memory | sym::volatile_copy_nonoverlapping_memory => {
             args!(fx, args => (dst, src, count));

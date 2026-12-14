@@ -22,6 +22,11 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 const RUNNING_GROUPS: usize = 128;
 
+/// How long to wait for SIGKILL to finish ending a process group before giving
+/// up (for example, a task stuck in uninterruptible sleep).
+#[cfg(unix)]
+const KILL_WAIT: Duration = Duration::from_secs(1);
+
 /// The process groups running now, by leader id (0: free). A slot is taken
 /// when a group starts and freed just before its leader is reaped, while
 /// the id is still the group's.
@@ -281,6 +286,17 @@ impl Group {
             }
             if alive {
                 self.signal(libc::SIGKILL);
+                // SIGKILL is delivered asynchronously: wait until the group has
+                // actually stopped before returning (and re-signal in case a
+                // process forked mid-signal). Bounded so a task stuck in
+                // uninterruptible sleep cannot hang shutdown.
+                let kill_deadline = Instant::now() + KILL_WAIT;
+                let mut kill_pause = Duration::from_micros(200);
+                while self.alive() && Instant::now() < kill_deadline {
+                    std::thread::sleep(kill_pause);
+                    kill_pause = (kill_pause * 2).min(Duration::from_millis(10));
+                    self.signal(libc::SIGKILL);
+                }
             }
         }
         #[cfg(not(unix))]
@@ -335,13 +351,37 @@ mod tests {
         }
     }
 
+    /// Whether `pid` is already gone (reaped) or dead/zombie waiting for init.
+    fn is_gone(pid: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_ascii_whitespace().next())
+                    .is_some_and(|state| matches!(state, "Z" | "X")),
+                Err(_) => true,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            Command::new("ps").args(["-o", "state=", "-p", &pid.to_string()]).output().ok().is_some_and(|out| {
+                let state = String::from_utf8_lossy(&out.stdout);
+                let state = state.trim();
+                state.is_empty() || state.starts_with('Z')
+            })
+        }
+    }
+
     /// Whether `pid` goes away: no longer there, or a zombie that waits
     /// for an init to reap it.
     fn goes_away(pid: i32) -> bool {
-        let zombie = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')));
         (0..500).any(|_| {
             std::thread::sleep(Duration::from_millis(2));
-            (unsafe { libc::kill(pid, 0) } != 0) || zombie()
+            is_gone(pid)
         })
     }
 
@@ -437,6 +477,28 @@ mod tests {
         SCANS.with(|scans| scans.set(0));
         assert_eq!(group.stop(Duration::from_secs(5)).unwrap().code(), Some(5));
         assert_eq!(SCANS.with(std::cell::Cell::get), 1);
+    }
+
+    /// When a background child ignores SIGTERM and has to be SIGKILLed after
+    /// the leader has already exited, `stop` does not return until the child
+    /// has actually stopped.
+    #[test]
+    fn stop_waits_for_sigkilled_grandchild() {
+        let dir = crate::private_tmp::PrivateDir::new("child-sigkill").unwrap();
+        let pid_file = dir.path().join("pid");
+        let ready = dir.path().join("ready");
+        let mut group = sh(&format!(
+            "(trap '' TERM; touch '{}'; while :; do sleep 1; done) & echo $! > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0",
+            ready.display(),
+            pid_file.display(),
+            ready.display(),
+        ));
+        let grandchild = pid_in(&pid_file);
+        wait_for_the_leader(&mut group);
+        assert!(group.alive(), "the SIGTERM-ignoring grandchild outlives its leader");
+        let status = group.stop(Duration::from_millis(50)).unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert!(is_gone(grandchild), "grandchild {grandchild} was still running after stop returned");
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use forge_codegen as codegen;
-pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, TlsModel, TlsOptions, Triple};
+pub use forge_codegen::{CodegenError, CompiledFunction, FramePointers, TargetIsa, TlsModel, TlsOptions, Triple};
 pub use forge_ir as ir;
 pub use forge_object::neutralize_unlinked_elf_addrsig;
 pub use forge_opt::{InlinePolicy, OptLevel};
@@ -61,6 +61,8 @@ pub struct CompileOptions {
     pub inline_policy: InlinePolicy,
     /// ELF thread-local models the output allows (the default, general dynamic, is always valid).
     pub tls: TlsOptions,
+    /// Which functions keep a frame record (rustc's frame-pointer policy).
+    pub frame_pointers: FramePointers,
     /// Static relocation model (`-Crelocation-model=static`): relocated
     /// read-only data on ELF can live in `.rodata` instead of `.data.rel.ro`.
     pub static_reloc: bool,
@@ -103,6 +105,7 @@ impl Default for CompileOptions {
             inline_policy: InlinePolicy::Default,
             system_alloc: None,
             tls: TlsOptions::default(),
+            frame_pointers: FramePointers::default(),
             static_reloc: false,
             no_unique_section_names: false,
             fold_identical: true,
@@ -134,6 +137,11 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
 
 /// [`lookup_isa`] for an output whose thread-locals may use the models `tls` allows.
 pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn TargetIsa>, Error> {
+    lookup_isa_with(triple, tls, FramePointers::default())
+}
+
+/// [`lookup_isa_with_tls`] with the output's frame-pointer policy.
+pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePointers) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
     // One arm per supported (architecture, OS) pair: a target without its
@@ -141,7 +149,7 @@ pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn Targ
     // another platform's conventions.
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_tls(t, tls)),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_options(t, tls, frame_pointers)),
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
@@ -224,7 +232,7 @@ pub fn compile_module_hooked(
     opts: &CompileOptions,
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
-    let isa = lookup_isa_with_tls(&opts.triple, opts.tls)?;
+    let isa = lookup_isa_with(&opts.triple, opts.tls, opts.frame_pointers)?;
     // `FORGE_TIME=1`: the wall time of each phase, to stderr.
     let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
     let mut clock = std::time::Instant::now();
@@ -366,6 +374,7 @@ pub fn compile_module_hooked(
         fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical,
         static_reloc: opts.static_reloc,
         no_unique_section_names: opts.no_unique_section_names,
+        function_sections: opts.function_sections,
     };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
@@ -661,9 +670,13 @@ fn compile_functions_with_layout(
     let mut funcs = Vec::with_capacity(work.len());
     for (k, r) in out.into_iter().enumerate() {
         let mut cf = r.unwrap()?;
-        if let Some(l) = layout {
-            cf.cold = l.is_cold.get(work[k].0.index()).copied().unwrap_or(false);
-        }
+        cf.cold = match layout {
+            Some(l) => l.is_cold.get(work[k].0.index()).copied().unwrap_or(false),
+            None => {
+                let d = module.decls.func(work[k].0);
+                d.cold || d.noreturn
+            }
+        };
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
     }
@@ -734,6 +747,7 @@ block7:
                     private_statics: Vec::new(),
                     inline_policy: Default::default(),
                     tls: Default::default(),
+                    frame_pointers: Default::default(),
                     static_reloc: false,
                     no_unique_section_names: false,
                     fold_identical: true,
@@ -931,5 +945,54 @@ block2:
         // the same one as for WASI 0.1.
         assert_eq!(&p2[..8], b"\0asm\x01\x00\x00\x00");
         assert_eq!(p2, object("wasm32-wasip1"));
+    }
+
+    #[test]
+    fn non_pgo_cold_and_noreturn_functions_emit_to_cold_text_section() {
+        use object::{Object, ObjectSection, ObjectSymbol};
+        const IR: &str = r#"
+func @hot_fn(i64) -> i64 export {
+block0(x: i64):
+  k = iconst.i64 1
+  r = iadd x, k
+  return r
+}
+func @cold_fn(i64) -> i64 export cold {
+block0(x: i64):
+  k = iconst.i64 2
+  r = iadd x, k
+  return r
+}
+"#;
+        let m = ir::parse::parse_module(IR).unwrap();
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let opts = CompileOptions { triple: triple.to_string(), opt_level: OptLevel::O3, verify: true, threads: 1, ..Default::default() };
+            let bytes = compile_module(m.clone(), &opts).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let mut saw_hot = false;
+            let mut saw_cold = false;
+            for sym in obj.symbols() {
+                let Ok(name) = sym.name() else { continue };
+                let Some(sec_idx) = sym.section_index() else { continue };
+                let sec_name = obj.section_by_index(sec_idx).unwrap().name().unwrap();
+                if name == "hot_fn" || name == "_hot_fn" {
+                    saw_hot = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text");
+                    } else {
+                        assert!(sec_name.starts_with(".text") && !sec_name.starts_with(".text.unlikely"), "{sec_name}");
+                    }
+                }
+                if name == "cold_fn" || name == "_cold_fn" {
+                    saw_cold = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text_cold", "{sec_name}");
+                    } else {
+                        assert!(sec_name.starts_with(".text.unlikely."), "{sec_name}");
+                    }
+                }
+            }
+            assert!(saw_hot && saw_cold, "{triple}: missing symbols");
+        }
     }
 }

@@ -47,6 +47,136 @@ pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
         && (forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name) || forge_ir::wasm_intrinsic::is_pure(&d.name))
 }
 
+/// Whether `callee` is a standard C99/libm deterministic floating-point math
+/// function with exact matching signature, imported and `nounwind`.
+///
+/// Such functions depend only on their scalar arguments (and the ambient FP
+/// rounding mode), read no addressable memory, and write no addressable memory
+/// (some libc implementations may set TLS `errno` on domain/range errors, so
+/// callers that CSE or hoist them must preserve `errno` / FP-environment
+/// observability by clearing across any non-math call, atomic, or fence, and
+/// opting out when the function accesses `errno` or `fenv`).
+pub(crate) fn is_pure_math_libcall(decls: &ModuleDecls, callee: FuncId) -> bool {
+    let d = decls.func(callee);
+    if d.linkage != Linkage::Import || !d.nounwind || decls.may_unwind(callee) {
+        return false;
+    }
+    let params = &d.sig.params;
+    let rets = &d.sig.returns;
+    if rets.len() != 1 {
+        return false;
+    }
+    let rty = rets[0].ty;
+    match (params.as_slice(), rty) {
+        ([AbiParam { ty: Type::F32, .. }], Type::F32) => matches!(
+            d.name.as_str(),
+            "sinf"
+                | "cosf"
+                | "tanf"
+                | "asinf"
+                | "acosf"
+                | "atanf"
+                | "sinhf"
+                | "coshf"
+                | "tanhf"
+                | "asinhf"
+                | "acoshf"
+                | "atanhf"
+                | "expf"
+                | "exp2f"
+                | "expm1f"
+                | "logf"
+                | "log2f"
+                | "log10f"
+                | "log1pf"
+                | "sqrtf"
+                | "cbrtf"
+                | "erff"
+                | "erfcf"
+                | "ceilf"
+                | "floorf"
+                | "truncf"
+                | "roundf"
+                | "rintf"
+                | "nearbyintf"
+                | "fabsf"
+        ),
+        ([AbiParam { ty: Type::F64, .. }], Type::F64) => matches!(
+            d.name.as_str(),
+            "sin"
+                | "cos"
+                | "tan"
+                | "asin"
+                | "acos"
+                | "atan"
+                | "sinh"
+                | "cosh"
+                | "tanh"
+                | "asinh"
+                | "acosh"
+                | "atanh"
+                | "exp"
+                | "exp2"
+                | "expm1"
+                | "log"
+                | "log2"
+                | "log10"
+                | "log1p"
+                | "sqrt"
+                | "cbrt"
+                | "erf"
+                | "erfc"
+                | "ceil"
+                | "floor"
+                | "trunc"
+                | "round"
+                | "rint"
+                | "nearbyint"
+                | "fabs"
+        ),
+        ([AbiParam { ty: Type::F32, .. }, AbiParam { ty: Type::F32, .. }], Type::F32) => matches!(
+            d.name.as_str(),
+            "atan2f" | "powf" | "hypotf" | "fmodf" | "remainderf" | "copysignf"
+        ),
+        ([AbiParam { ty: Type::F64, .. }, AbiParam { ty: Type::F64, .. }], Type::F64) => matches!(
+            d.name.as_str(),
+            "atan2" | "pow" | "hypot" | "fmod" | "remainder" | "copysign"
+        ),
+        ([AbiParam { ty: Type::F32, .. }, AbiParam { ty: Type::I32, .. }], Type::F32) => d.name == "__powisf2",
+        ([AbiParam { ty: Type::F64, .. }, AbiParam { ty: Type::I32, .. }], Type::F64) => d.name == "__powidf2",
+        ([AbiParam { ty: Type::F32, .. }, AbiParam { ty: Type::F32, .. }, AbiParam { ty: Type::F32, .. }], Type::F32) => {
+            d.name == "fmaf"
+        }
+        ([AbiParam { ty: Type::F64, .. }, AbiParam { ty: Type::F64, .. }, AbiParam { ty: Type::F64, .. }], Type::F64) => {
+            d.name == "fma"
+        }
+        _ => false,
+    }
+}
+
+/// Whether `callee` may inspect or mutate thread-local `errno` or the floating-
+/// point environment (rounding mode / exception flags).
+#[inline]
+pub(crate) fn is_fp_env_or_errno_call(decls: &ModuleDecls, callee: FuncId) -> bool {
+    matches!(
+        decls.func(callee).name.as_str(),
+        "__errno_location"
+            | "__error"
+            | "_errno"
+            | "___errno"
+            | "__errno"
+            | "fesetround"
+            | "fegetround"
+            | "feclearexcept"
+            | "fetestexcept"
+            | "feraiseexcept"
+            | "fegetenv"
+            | "fesetenv"
+            | "feupdateenv"
+            | "feholdexcept"
+    )
+}
+
 /// Whether `d` is an in-place backend instruction intrinsic (including
 /// memory-accessing single-instruction intrinsics such as `vbroadcastf128`,
 /// `vmaskmovps`, and `prefetch`, excluding fixed-ABI `RawCall` ops like

@@ -6,7 +6,9 @@
 //!   each command has run.
 //! - Editing one workspace crate recompiles that crate only.
 //! - What a unit does depend on still compiles it again: `--llvm`,
-//!   `--unwind`, `--host-macros`, the plugin's settings, plain `cargo`.
+//!   `--unwind`, `--no-host-macros`, the plugin's settings, plain `cargo`.
+//! - A build for this machine and a cross build (`--target`) share the
+//!   host code cargo compiles for both, as plain cargo's do.
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
@@ -26,6 +28,13 @@ fn toolchain_rustc() -> PathBuf {
     let sibling = Path::new(env!("CARGO")).parent().unwrap().join("rustc");
     if sibling.is_file() { sibling } else { PathBuf::from("rustc") }
 }
+
+/// Forge compiles proc-macros and their libraries by default on this host
+/// (`--no-host-macros` turns it off).
+const HOST_MACROS: bool = cfg!(all(
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu")),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+));
 
 fn find_matching_backend() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FORGE_BACKEND") {
@@ -217,14 +226,18 @@ const COMMANDS: [&[&str]; 3] = [&["build"], &["check"], &["test", "--no-run"]];
 
 /// `build` -> `check` -> `test --no-run`, then every switch between them:
 /// nothing is compiled again, and the build script does not run again.
-fn switching_commands_recompiles_nothing(sb: &Sandbox, backend: Option<&Path>) {
+fn switching_commands_recompiles_nothing(sb: &Sandbox, backend: Option<&Path>, extra: &[&str]) {
+    fn with<'a>(args: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+        args.iter().chain(extra).copied().collect()
+    }
     for args in COMMANDS {
-        recompiled(&args.join(" "), &sb.forge(args, backend, &[]));
+        recompiled(&args.join(" "), &sb.forge(&with(args, extra), backend, &[]));
     }
     let runs = sb.build_script_runs();
     for round in 0..2 {
         for args in [&["check"][..], &["test", "--no-run"], &["check"], &["build"], &["test", "--no-run"], &["build"], &["check"]] {
-            let out = sb.forge(args, backend, &[]);
+            let args = with(args, extra);
+            let out = sb.forge(&args, backend, &[]);
             assert_nothing_recompiled(&format!("round {round}: forge {}", args.join(" ")), &out);
         }
     }
@@ -234,14 +247,14 @@ fn switching_commands_recompiles_nothing(sb: &Sandbox, backend: Option<&Path>) {
 #[test]
 fn check_build_and_test_share_their_units_with_llvm() {
     let sb = Sandbox::new("switch-llvm", "");
-    switching_commands_recompiles_nothing(&sb, None);
+    switching_commands_recompiles_nothing(&sb, None, &[]);
 }
 
 #[test]
 fn check_build_and_test_share_their_units_with_forge() {
     let Some(plugin) = find_matching_backend() else { return };
     let sb = Sandbox::new("switch-forge", "");
-    switching_commands_recompiles_nothing(&sb, Some(&plugin));
+    switching_commands_recompiles_nothing(&sb, Some(&plugin), &[]);
     // The program is Forge's, and the test passes.
     let run = Command::new(sb.0.join("proj/target/debug/leaf")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello-8 148");
@@ -336,28 +349,34 @@ fn editing_one_crate_recompiles_no_dependency_with_forge() {
 #[test]
 fn plain_cargo_build_then_forge_build_recompiles_target_code_with_forge() {
     let Some(plugin) = find_matching_backend() else { return };
-    let sb = Sandbox::new("cargo-then-forge", "");
-    let bin = sb.0.join("proj/target/debug/leaf");
-    recompiled("cargo build", &sb.cargo(&["build"]));
-    let llvm = fs::read(&bin).unwrap();
+    for no_host_macros in [false, true] {
+        let sb = Sandbox::new(if no_host_macros { "cargo-then-forge-no-host" } else { "cargo-then-forge" }, "");
+        let bin = sb.0.join("proj/target/debug/leaf");
+        recompiled("cargo build", &sb.cargo(&["build"]));
+        let llvm = fs::read(&bin).unwrap();
 
-    // Target code is Forge's to compile again; the proc-macro and the
-    // libraries of host code only stay LLVM's.
-    let out = sb.forge(&["build"], Some(&plugin), &[]);
-    let again = recompiled("forge build after cargo build", &out);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for target in ["dep_a", "dep_b", "shared", "leaf"] {
-        assert!(again.contains(target), "`{target}` kept cargo's LLVM code:\n{stderr}");
+        // Target code is Forge's to compile again. Host code cargo
+        // compiled is LLVM's, and stays, whether or not Forge compiles host
+        // code (the default where it can): what a proc-macro expands to does
+        // not depend on who compiled it, and compiling it again would only
+        // have the next `cargo check` (rust-analyzer) compile it again too.
+        let args: &[&str] = if no_host_macros { &["build", "--no-host-macros"] } else { &["build"] };
+        let out = sb.forge(args, Some(&plugin), &[]);
+        let again = recompiled("forge build after cargo build", &out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for target in ["dep_a", "dep_b", "shared", "leaf"] {
+            assert!(again.contains(target), "{args:?}: `{target}` kept cargo's LLVM code:\n{stderr}");
+        }
+        for host in ["pm", "pm_helper", "build_helper"] {
+            assert!(!again.contains(host), "{args:?}: `{host}` is host code, and was compiled again:\n{stderr}");
+        }
+        assert!(fs::read(&bin).unwrap() != llvm, "the program is still LLVM's");
+        let run = Command::new(&bin).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello-8 148");
+        // From there, the edit loop compiles nothing again either.
+        let forge_args: &[&str] = if no_host_macros { &["--no-host-macros"] } else { &[] };
+        switching_commands_recompiles_nothing(&sb, Some(&plugin), forge_args);
     }
-    for host in ["pm", "pm_helper", "build_helper"] {
-        assert!(!again.contains(host), "`{host}` is host code, and was compiled again:\n{stderr}");
-    }
-    assert!(fs::read(&bin).unwrap() != llvm, "the program is still LLVM's");
-    let run = Command::new(&bin).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello-8 148");
-
-    // From there, the edit loop compiles nothing again either.
-    switching_commands_recompiles_nothing(&sb, Some(&plugin));
 }
 
 #[test]
@@ -430,16 +449,18 @@ fn unwind_recompiles_the_code_of_a_panic_abort_build_and_keeps_the_metadata() {
 #[test]
 fn settings_of_the_plugin_leave_host_code_and_metadata_alone() {
     let Some(plugin) = find_matching_backend() else { return };
-    // Host code is LLVM's in a `panic = "abort"` build: the proc-macro, the
-    // build script and their libraries.
+    // With `--no-host-macros`, host code is LLVM's in a `panic = "abort"`
+    // build: the proc-macro, the build script and their libraries. (By
+    // default the proc-macro and the libraries are Forge's, and its
+    // settings are theirs too.)
     let sb = Sandbox::new("plugin-settings", "[profile.dev]\npanic = \"abort\"\n");
-    recompiled("forge build", &sb.forge(&["build"], Some(&plugin), &[]));
-    recompiled("forge check", &sb.forge(&["check"], Some(&plugin), &[]));
+    recompiled("forge build", &sb.forge(&["build", "--no-host-macros"], Some(&plugin), &[]));
+    recompiled("forge check", &sb.forge(&["check", "--no-host-macros"], Some(&plugin), &[]));
     let runs = sb.build_script_runs();
 
     // A setting only the plugin reads (it changes nothing in this profile).
     for (round, env) in [&[("FORGE_LAZY_LIBS", "0")][..], &[], &[("FORGE_LAZY_LIBS", "0")]].into_iter().enumerate() {
-        let out = sb.forge(&["build"], Some(&plugin), env);
+        let out = sb.forge(&["build", "--no-host-macros"], Some(&plugin), env);
         let again = recompiled("forge build", &out);
         let stderr = String::from_utf8_lossy(&out.stderr);
         for target in ["dep_a", "dep_b", "shared", "leaf"] {
@@ -448,39 +469,52 @@ fn settings_of_the_plugin_leave_host_code_and_metadata_alone() {
         for host in ["pm", "pm_helper", "build_helper"] {
             assert!(!again.contains(host), "round {round}: `{host}` is host code, and was compiled again:\n{stderr}");
         }
-        assert_nothing_recompiled("forge check", &sb.forge(&["check"], Some(&plugin), env));
+        assert_nothing_recompiled("forge check", &sb.forge(&["check", "--no-host-macros"], Some(&plugin), env));
     }
     assert_eq!(sb.build_script_runs(), runs, "the build script ran again");
 }
 
+/// Proc-macros are Forge's by default on these hosts (`--no-host-macros`
+/// and `FORGE_HOST_MACROS=0` turn that off, `--host-macros` wins over the
+/// variable): each change of the option compiles the proc-macro again, and
+/// nothing else of what `check` shares with `build`.
 #[test]
 fn host_macros_recompiles_the_proc_macro_and_keeps_the_metadata() {
+    if !HOST_MACROS {
+        // Not a host Forge compiles proc-macros for.
+        return;
+    }
     let Some(plugin) = find_matching_backend() else { return };
     let sb = Sandbox::new("host-macros-toggle", "");
     recompiled("forge build", &sb.forge(&["build"], Some(&plugin), &[]));
     recompiled("forge check", &sb.forge(&["check"], Some(&plugin), &[]));
 
-    for (round, args) in [&["build", "--host-macros"][..], &["build"], &["build", "--host-macros"]].into_iter().enumerate() {
-        let what = format!("round {round}: forge {}", args.join(" "));
-        let out = sb.forge(args, Some(&plugin), &[]);
+    type Round<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+    let off = [("FORGE_HOST_MACROS", "0")];
+    let rounds: [Round; 4] = [
+        (&["build", "--no-host-macros"], &[]),
+        (&["build"], &[]),
+        (&["build"], &off),
+        (&["build", "--host-macros"], &off),
+    ];
+    for (round, (args, env)) in rounds.into_iter().enumerate() {
+        let what = format!("round {round}: {env:?} forge {}", args.join(" "));
+        let out = sb.forge(args, Some(&plugin), env);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("--host-macros needs") {
-            // Not a host Forge compiles proc-macros for.
-            return;
-        }
+        assert!(!stderr.contains("--host-macros needs"), "{what}:\n{stderr}");
         let again = recompiled(&what, &out);
         assert!(again.contains("pm"), "{what}: the proc-macro was not compiled again:\n{stderr}");
-        assert_nothing_recompiled(&format!("{what}, again"), &sb.forge(args, Some(&plugin), &[]));
+        assert_nothing_recompiled(&format!("{what}, again"), &sb.forge(args, Some(&plugin), env));
         // The check of the same build: the metadata of the dependencies
         // never depended on the option.
         let check: Vec<&str> = ["check"].into_iter().chain(args[1..].iter().copied()).collect();
-        let out = sb.forge(&check, Some(&plugin), &[]);
+        let out = sb.forge(&check, Some(&plugin), env);
         let checked = recompiled(&format!("{what}, then check"), &out);
         for unit in ["dep_a", "dep_b"] {
             assert!(!checked.contains(unit), "{what}: `{unit}` was checked again:\n{}", String::from_utf8_lossy(&out.stderr));
         }
-        assert_nothing_recompiled(&format!("{what}, then check again"), &sb.forge(&check, Some(&plugin), &[]));
-        assert_nothing_recompiled(&format!("{what}, after the check"), &sb.forge(args, Some(&plugin), &[]));
+        assert_nothing_recompiled(&format!("{what}, then check again"), &sb.forge(&check, Some(&plugin), env));
+        assert_nothing_recompiled(&format!("{what}, after the check"), &sb.forge(args, Some(&plugin), env));
     }
 }
 
@@ -493,9 +527,82 @@ fn rustdocflags_of_a_cargo_config_do_not_set_test_apart_from_build() {
     let sb = Sandbox::new("rustdocflags", "");
     fs::create_dir_all(sb.0.join("proj/.cargo")).unwrap();
     fs::write(sb.0.join("proj/.cargo/config.toml"), "[build]\nrustdocflags = [\"--cfg\", \"docsrs\"]\n").unwrap();
-    switching_commands_recompiles_nothing(&sb, Some(&plugin));
+    switching_commands_recompiles_nothing(&sb, Some(&plugin), &[]);
     // With the doc tests too.
     let out = sb.forge(&["test"], Some(&plugin), &[]);
     assert!(dependencies_in(&recompiled("forge test", &out)).is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_nothing_recompiled("forge build after forge test", &sb.forge(&["build"], Some(&plugin), &[]));
+}
+
+/// A target of another architecture whose standard library this toolchain
+/// has, for a cross build from this host: `None` without one.
+fn installed_cross_target() -> Option<&'static str> {
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "x86_64-apple-darwin",
+        ("macos", "x86_64") => "aarch64-apple-darwin",
+        ("linux", "x86_64") => "aarch64-unknown-linux-gnu",
+        ("linux", "aarch64") => "x86_64-unknown-linux-gnu",
+        _ => return None,
+    };
+    let out = Command::new(toolchain_rustc()).args(["--print", "sysroot"]).output().ok()?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    sysroot.join("lib/rustlib").join(target).join("lib").is_dir().then_some(target)
+}
+
+/// A build for this machine and a cross build in one target directory
+/// compile what plain cargo's do: the units they share (the proc-macro,
+/// the build script and their libraries, which cargo compiles for this
+/// machine in both) stay up to date, and a switch compiles nothing once
+/// each has run. An edit of the proc-macro's library compiles it, the
+/// proc-macro and its user again, once. (Only libraries for the other
+/// machine: no linking for it.)
+#[test]
+fn native_and_cross_builds_share_host_code_as_plain_cargo_does() {
+    let Some(plugin) = find_matching_backend() else { return };
+    let Some(cross) = installed_cross_target() else { return };
+    // Cargo shares the units of the host code between the two builds of a
+    // release profile; in a dev profile, a cross build has host code of
+    // its own (with debuginfo, unlike the build-override default of a
+    // build for this machine), and the switch compiles it once.
+    let profiles = [
+        ("cross-release", "", "release"),
+        ("cross-release-abort", "[profile.release]\npanic = \"abort\"\n", "release"),
+        ("cross-dev", "", "dev"),
+    ];
+    for (name, manifest, profile) in profiles {
+        let sb = Sandbox::new(name, manifest);
+        let plain_dir = sb.0.join("plain");
+        let plain_dir = plain_dir.to_str().unwrap();
+        let native = ["build", "--lib", "--profile", profile];
+        let other = ["build", "--lib", "--profile", profile, "--target", cross];
+        let forge = |args: &[&str]| sb.forge(args, Some(&plugin), &[]);
+        let plain = |args: &[&str]| sb.cargo(&[args, &["--target-dir", plain_dir]].concat());
+        // Each command as plain cargo compiles it, then as forge does.
+        let step = |what: &str, args: &[&str]| {
+            let expected = recompiled(&format!("{name}: cargo {what}"), &plain(args));
+            let out = forge(args);
+            assert_eq!(recompiled(&format!("{name}: forge {what}"), &out), expected, "{name}: forge {what}:\n{}", String::from_utf8_lossy(&out.stderr));
+        };
+        recompiled(&format!("{name}: cargo build"), &plain(&native));
+        recompiled(&format!("{name}: forge build"), &forge(&native));
+        step("build --target", &other);
+        for round in 0..2 {
+            for args in [&native[..], &other] {
+                assert_nothing_recompiled(&format!("{name}, round {round}: forge {}", args.join(" ")), &forge(args));
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(sb.0.join("deps/pm_helper/src/lib.rs"), "pub fn literal() -> &'static str { \"43u64\" }\n").unwrap();
+        step("build after the edit", &native);
+        step("build --target after the edit", &other);
+        for args in [&native[..], &other] {
+            assert_nothing_recompiled(&format!("{name}, after the edit: forge {}", args.join(" ")), &forge(args));
+        }
+        // The program has the proc-macro's new code.
+        recompiled(&format!("{name}: forge build of the program"), &forge(&["build", "--profile", profile]));
+        let dir = if profile == "dev" { "debug" } else { profile };
+        let run = Command::new(sb.0.join("proj/target").join(dir).join("leaf")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello-8 151", "{name}");
+    }
 }

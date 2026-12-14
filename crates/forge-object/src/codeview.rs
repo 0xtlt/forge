@@ -27,6 +27,8 @@ use crate::ObjectError;
 /// A function with code of its own in the object.
 pub(crate) struct CvFunc<'a> {
     pub sym: SymbolId,
+    /// Addend for `sym` when it names a section rather than the function.
+    pub addend: i64,
     pub size: u32,
     pub func: &'a DebugFunc,
     /// `(code offset, packed location)` rows, by increasing offset (see
@@ -119,7 +121,7 @@ fn type_record(out: &mut Vec<u8>, leaf: u16, body: &[u8]) {
 /// address goes: `(offset of a SECREL / SECTION pair, symbol)`.
 struct DebugS {
     data: Vec<u8>,
-    relocs: Vec<(usize, SymbolId)>,
+    relocs: Vec<(usize, SymbolId, i64)>,
 }
 
 impl DebugS {
@@ -129,13 +131,13 @@ impl DebugS {
 
     /// Appends a subsection of `kind` with `body`, whose address pairs are
     /// at `relocs` (offsets into `body`).
-    fn subsection(&mut self, kind: u32, body: &[u8], relocs: &[(usize, SymbolId)]) {
+    fn subsection(&mut self, kind: u32, body: &[u8], relocs: &[(usize, SymbolId, i64)]) {
         u32le(&mut self.data, kind);
         u32le(&mut self.data, body.len() as u32);
         let base = self.data.len();
         self.data.extend_from_slice(body);
         self.data.resize(self.data.len().next_multiple_of(4), 0);
-        self.relocs.extend(relocs.iter().map(|&(at, sym)| (base + at, sym)));
+        self.relocs.extend(relocs.iter().map(|&(at, sym, addend)| (base + at, sym, addend)));
     }
 
     /// Writes it to `sec`, with its relocations.
@@ -146,10 +148,11 @@ impl DebugS {
         } else {
             (pe::IMAGE_REL_ARM64_SECREL, pe::IMAGE_REL_ARM64_SECTION)
         };
-        for (at, symbol) in self.relocs {
-            for (offset, typ) in [(at, secrel), (at + 4, section)] {
+        for (at, symbol, addend) in self.relocs {
+            // Only SECREL is an offset: SECTION holds a section index.
+            for (offset, typ, addend) in [(at, secrel, addend), (at + 4, section, 0)] {
                 let flags = RelocationFlags::Coff { typ };
-                obj.add_relocation(sec, Relocation { offset: offset as u64, symbol, addend: 0, flags })
+                obj.add_relocation(sec, Relocation { offset: offset as u64, symbol, addend, flags })
                     .map_err(|e| ObjectError(e.to_string()))?;
             }
         }
@@ -159,7 +162,7 @@ impl DebugS {
 
 /// Appends `f`'s procedure records to the symbol records `syms`, and its
 /// address pair to `relocs`.
-fn proc(syms: &mut Vec<u8>, relocs: &mut Vec<(usize, SymbolId)>, f: &CvFunc<'_>, type_index: u32) {
+fn proc(syms: &mut Vec<u8>, relocs: &mut Vec<(usize, SymbolId, i64)>, f: &CvFunc<'_>, type_index: u32) {
     let name = truncate_name(&f.func.name);
     let mut body = Vec::with_capacity(40 + name.len());
     u32le(&mut body, 0); // parent
@@ -169,7 +172,7 @@ fn proc(syms: &mut Vec<u8>, relocs: &mut Vec<(usize, SymbolId)>, f: &CvFunc<'_>,
     u32le(&mut body, 0); // debug start
     u32le(&mut body, 0); // debug end
     u32le(&mut body, type_index);
-    relocs.push((syms.len() + 4 + body.len(), f.sym));
+    relocs.push((syms.len() + 4 + body.len(), f.sym, f.addend));
     u32le(&mut body, 0); // offset (SECREL)
     u16le(&mut body, 0); // section (SECTION)
     body.push(0); // flags
@@ -227,7 +230,7 @@ fn function(s: &mut DebugS, f: &CvFunc<'_>, type_index: u32, files: u32) {
     s.subsection(DEBUG_S_SYMBOLS, &syms, &relocs);
     let lines = lines(f.func, f.rows, f.size, files);
     if !lines.is_empty() {
-        s.subsection(DEBUG_S_LINES, &lines, &[(0, f.sym)]);
+        s.subsection(DEBUG_S_LINES, &lines, &[(0, f.sym, f.addend)]);
     }
 }
 

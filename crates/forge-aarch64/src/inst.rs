@@ -133,15 +133,26 @@ pub enum CryptoOp {
     Eor3,
     /// rd = rn ^ (rm & !ra) (`acc` is `ra`)
     Bcax,
+    /// xar vd.2d, vn.2d, vm.2d, #imm6: ror64(vn ^ vm, imm6) per lane
+    Xar(u8),
 }
 
 impl CryptoOp {
     /// True if the instruction updates `rd` in place (its first source).
     pub fn destructive(self) -> bool {
         use CryptoOp::*;
-        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Pmull2 | Rax1 | Eor3 | Bcax)
+        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Pmull2 | Rax1 | Eor3 | Bcax | Xar(_))
     }
     pub fn from_name(name: &str) -> Option<CryptoOp> {
+        if let Some(rest) = name.strip_prefix("xar_") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                let imm: u8 = rest.parse().ok()?;
+                if imm < 64 && rest.len() == if imm < 10 { 1 } else { 2 } {
+                    return Some(CryptoOp::Xar(imm));
+                }
+            }
+            return None;
+        }
         Some(match name {
             "sha1c" => CryptoOp::Sha1c,
             "sha1p" => CryptoOp::Sha1p,
@@ -630,6 +641,40 @@ pub enum MemKind {
     Set,
 }
 
+/// Whether `word`, with its register fields zero, is a load or store of
+/// multiple structures with no offset that [`MInst::VecLdSt`] can stand
+/// for: `ld1`/`st1` of 2..4 registers or `ld2`..`ld4`/`st2`..`st4`, and not
+/// a reserved `.1d` arrangement of the last.
+pub fn ldst_valid(word: u32) -> bool {
+    let opcode = (word >> 12) & 0xF;
+    let one_d = word & (1 << 30) == 0 && (word >> 10) & 3 == 3;
+    word & 0xBFBF_03FF == 0x0C00_0000 && matches!(opcode, 0b0000 | 0b0010 | 0b0100 | 0b0110 | 0b1000 | 0b1010) && !(one_d && opcode & 0b0011 == 0)
+}
+
+/// Whether the AdvSIMD instruction `enc` reads only the low 64 bits of
+/// each vector source: "three same" or "two-register miscellaneous" with
+/// Q=0, except the narrowing forms (`xtn`, `sqxtn`, `uqxtn`, `sqxtun`,
+/// `fcvtn`, `fcvtxn`), which read a whole 128-bit source.
+pub fn raw_reads_low64(enc: u32) -> bool {
+    let three_same = enc & 0xDF20_0400 == 0x0E20_0400;
+    let two_misc = enc & 0xDF3E_0C00 == 0x0E20_0800 && !matches!((enc >> 12) & 0x1F, 0b10010 | 0b10100 | 0b10110);
+    three_same || two_misc
+}
+
+/// Number of registers [`MInst::VecLdSt`] loads or stores.
+pub fn ldst_regs(word: u32) -> u8 {
+    match (word >> 12) & 0xF {
+        0b0000 | 0b0010 => 4,
+        0b0100 | 0b0110 => 3,
+        _ => 2,
+    }
+}
+
+/// Whether [`MInst::VecLdSt`] loads (else it stores).
+pub fn ldst_is_load(word: u32) -> bool {
+    word & (1 << 22) != 0
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MInst {
     AluRRR { op: AluOp, sz: Size, rd: Reg, rn: Reg, rm: Reg },
@@ -735,6 +780,13 @@ pub enum MInst {
     /// general, 2: vector register) says the instruction also reads its
     /// first result register, which must start as `regs[n]`.
     Raw { enc: u32, regs: [Reg; 4], shifts: [u8; 4], n: u8, ndef: u8, tied: u8 },
+    /// A load or store of 1..4 vectors in consecutive registers (`ld1`..`ld4`,
+    /// `st1`..`st4`, multiple structures, no offset) at the address in `rn`.
+    /// `word` is the encoding with its register fields zero. The vectors are
+    /// in the fixed registers `v<first>`.. (see [`ldst_regs`]): a load
+    /// defines them and a store reads them, with moves to or from the
+    /// values' own registers around it.
+    VecLdSt { word: u32, rn: Reg, first: u8 },
     /// Crypto instruction on vector registers. Destructive ops compute
     /// `rd = op(acc, rn, rm)` with `rd` (an early def) first set to `acc`;
     /// the others ignore `acc`, except `eor3`/`bcax` whose third source it
@@ -922,8 +974,15 @@ impl MInst {
                     v(r, if i < ndef { EarlyDef } else { Use });
                 }
             }
-            MInst::VecCrypto { rd, acc, rn, rm, .. } => {
-                v(rd, EarlyDef);
+            MInst::VecLdSt { word, rn, first } => {
+                let kind = if ldst_is_load(*word) { Def } else { Use };
+                for k in 0..ldst_regs(*word) {
+                    v(&mut Reg::preg(crate::regs::v(*first + k)), kind);
+                }
+                v(rn, Use)
+            }
+            MInst::VecCrypto { op, rd, acc, rn, rm } => {
+                v(rd, if op.destructive() { EarlyDef } else { Def });
                 v(acc, Use);
                 v(rn, Use);
                 v(rm, Use)
@@ -1151,8 +1210,15 @@ impl MInst {
                     v(r, if i < ndef { EarlyDef } else { Use });
                 }
             }
-            MInst::VecCrypto { rd, acc, rn, rm, .. } => {
-                v(rd, EarlyDef);
+            MInst::VecLdSt { word, rn, first } => {
+                let kind = if ldst_is_load(word) { Def } else { Use };
+                for k in 0..ldst_regs(word) {
+                    v(Reg::preg(crate::regs::v(first + k)), kind);
+                }
+                v(rn, Use)
+            }
+            MInst::VecCrypto { op, rd, acc, rn, rm } => {
+                v(rd, if op.destructive() { EarlyDef } else { Def });
                 v(acc, Use);
                 v(rn, Use);
                 v(rm, Use)

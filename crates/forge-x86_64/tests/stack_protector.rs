@@ -50,9 +50,22 @@ block0(v0: i64):
     )
 }
 
-/// The opcode byte before a rel32 call/jump field.
+/// The opcode byte before a rel32 call/jump field: `0xe8` (call) or
+/// `0xe9` (jmp), also for `call`/`jmp [rip + target@GOTPCREL]`.
 fn branch_opcode(cf: &CompiledFunction, target: RelocTarget) -> Vec<u8> {
-    cf.relocs.iter().filter(|r| r.target == target && r.kind == RelocKind::X86CallPc32).map(|r| cf.code[r.offset as usize - 1]).collect()
+    cf.relocs
+        .iter()
+        .filter(|r| r.target == target)
+        .filter_map(|r| {
+            let at = r.offset as usize;
+            match (r.kind, &cf.code[at - 2..at]) {
+                (RelocKind::X86CallPc32, &[_, op]) => Some(op),
+                (RelocKind::X86GotPcRel32, &[0xff, 0x15]) => Some(0xe8),
+                (RelocKind::X86GotPcRel32, &[0xff, 0x25]) => Some(0xe9),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 #[test]

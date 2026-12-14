@@ -8,24 +8,23 @@
 #     persist-credentials: false, builds baseline + head binaries from 0xtlt/forge
 #     and stages a self-contained bench harness artifact.
 #   - Untrusted third-party / sandboxed Stage 2 workloads (bench-shopify: wasm32-wasip1,
-#     bench-external-linux: laravel/freya, bench-poquelin-linux: poquelin,
-#     bench-worktree-stress-linux: multi-worktree stress, bench-bun: oven-sh/bun,
+#     bench-external-linux: laravel/freya, bench-rust-apps-linux: ripgrep/typst,
+#     bench-poquelin-linux: poquelin, bench-worktree-stress-linux: multi-worktree stress,
 #     bench-top500: crates.io top-N) run strictly on Linux
 #     inside unprivileged Docker containers:
 #       * --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges:true
 #       * Default isolated PID namespace (host Runner.Worker & ACTIONS_RUNTIME_TOKEN
 #         are not visible inside the container).
 #       * No Docker socket mounted; no GITHUB_* or ACTIONS_* env vars passed in.
-#       * Harness and prebuilt Forge binaries mounted :ro (host rustup toolchains
-#         mounted :ro for bench-external-linux and bench-top500; bench-bun uses an
-#         isolated writable /work/rustup inside the container to install Bun's
-#         pinned nightly). Only a dedicated per-job /work directory is writable.
+#       * Harness, prebuilt Forge binaries, and host rustup toolchains mounted :ro;
+#         only a dedicated per-job /work directory is writable.
 #       * After container exit, host-side staging copies only regular files
 #         (`find -maxdepth 1 -type f -size -100M`) from sandbox-work/results into
 #         upload/ so untrusted symlinks can never leak host files via upload-artifact.
 #   - macOS (macos-15) runs ONLY internal suites (bench-core-macos: programs,
-#     synbench, realworld from 0xtlt/forge itself). Note: bench/realworld and
-#     bench/compile/synbench resolve their crate dependencies during build.
+#     kernels, synbench, realworld from 0xtlt/forge itself). Note: bench/kernels,
+#     bench/realworld, and bench/compile/synbench resolve their crate dependencies
+#     during build.
 #   - All workflow_dispatch inputs are passed via env: variables (never interpolated
 #     into run: strings) and strictly validated before execution.
 name: Benchmark
@@ -43,9 +42,9 @@ on:
           - core
           - shopify
           - external
+          - rust-apps
           - poquelin
           - worktree-stress
-          - bun
           - top500
       baseline_ref:
         description: Baseline git ref or tag (empty = auto-detect latest semver tag)
@@ -111,7 +110,7 @@ jobs:
           spec.loader.exec_module(mod)
 
           raw_suites = os.environ.get("INPUT_SUITES", "all").strip()
-          allowed_suites = {"all", "core", "shopify", "external", "poquelin", "worktree-stress", "bun", "top500"}
+          allowed_suites = {"all", "core", "shopify", "external", "rust-apps", "poquelin", "worktree-stress", "top500"}
           if raw_suites not in allowed_suites:
               raise SystemExit(f"invalid suites input: {raw_suites!r} (expected one of {sorted(allowed_suites)})")
           mod.validate_suite_list(raw_suites)
@@ -186,7 +185,6 @@ jobs:
         env:
           INPUT_SUITES: ${{ inputs.suites }}
           INPUT_TOP_CRATES: ${{ inputs.top_crates }}
-          BASELINE_SHA: ${{ steps.refs.outputs.baseline_sha }}
           HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
         run: |
           set -euo pipefail
@@ -194,6 +192,7 @@ jobs:
           cp bench/bench.py harness/bench/bench.py
           chmod +x harness/bench/bench.py
           cp -R bench/programs harness/bench/programs
+          cp -R bench/kernels harness/bench/kernels
           cp -R bench/compile/synbench harness/bench/compile/synbench
           cp -R bench/realworld harness/bench/realworld
           cp -R benchmarks/shopify-function harness/benchmarks/shopify-function
@@ -206,11 +205,6 @@ jobs:
           spec.loader.exec_module(mod)
           mod.prepare_synbench_input(Path("."), Path("harness/bench/compile/synbench"))
           PY
-          if [ "$INPUT_SUITES" = "all" ] || [ "$INPUT_SUITES" = "bun" ]; then
-            git branch -f bench-baseline "$BASELINE_SHA"
-            git branch -f bench-head "$HEAD_SHA"
-            git bundle create harness/forge-src.bundle HEAD bench-baseline bench-head
-          fi
           if [ "$INPUT_SUITES" = "all" ] || [ "$INPUT_SUITES" = "top500" ]; then
             python3 - <<'PY'
           import importlib.util, os
@@ -327,6 +321,7 @@ jobs:
           cp bench/bench.py harness/bench/bench.py
           chmod +x harness/bench/bench.py
           cp -R bench/programs harness/bench/programs
+          cp -R bench/kernels harness/bench/kernels
           cp -R bench/compile/synbench harness/bench/compile/synbench
           cp -R bench/realworld harness/bench/realworld
           cp -R benchmarks/shopify-function harness/benchmarks/shopify-function
@@ -392,7 +387,7 @@ jobs:
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
         run: |
           python3 bench/bench.py \
-            --only programs,synbench,realworld \
+            --only programs,kernels,synbench,realworld \
             --compare cranelift \
             --cachegrind auto \
             --cachegrind-timeout 300 \
@@ -503,7 +498,7 @@ jobs:
             extra_args+=(--blaze-bin "$BLAZE_BIN")
           fi
           python3 bench/bench.py \
-            --only programs,synbench,realworld \
+            --only programs,kernels,synbench,realworld \
             --compare cranelift,blaze \
             "${extra_args[@]}" \
             --baseline-bin-dir prebuilt/baseline \
@@ -930,12 +925,12 @@ jobs:
         if: always()
         run: docker rmi -f forge-sandbox-worktree-stress >/dev/null 2>&1 || true
 
-  bench-bun:
-    name: external bun (x86_64-unknown-linux-gnu, sandboxed)
+  bench-rust-apps-linux:
+    name: rust-apps ripgrep+typst (x86_64-unknown-linux-gnu, sandboxed)
     needs: [build-forge-linux]
-    if: inputs.suites == 'all' || inputs.suites == 'bun'
+    if: inputs.suites == 'all' || inputs.suites == 'rust-apps'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     permissions: {}
     steps:
       - name: Download benchmark harness
@@ -950,24 +945,15 @@ jobs:
           name: forge-bins-x86_64-unknown-linux-gnu
           path: prebuilt
 
-      - name: Free runner disk space for Bun builds
+      - name: Install Rust toolchains on host (mounted read-only into sandbox)
         run: |
           set -euo pipefail
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
+          chmod +x prebuilt/baseline/bin/forge prebuilt/head/bin/forge harness/bench/bench.py
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' harness/rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component rustc-dev,llvm-tools,rust-src
+          rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
-      - name: Restore Forge source from git bundle (detached HEAD, no credentials)
-        run: |
-          set -euo pipefail
-          mkdir -p sandbox-work/home sandbox-work/tmp sandbox-work/cargo-home sandbox-work/rustup sandbox-work/results
-          git clone --no-checkout harness/forge-src.bundle sandbox-work/forge-repo
-          git -C sandbox-work/forge-repo checkout -q --detach origin/bench-head
-          git -C sandbox-work/forge-repo branch -f bench-baseline origin/bench-baseline
-          git -C sandbox-work/forge-repo branch -f bench-head origin/bench-head
-          cp harness/bench/bench.py sandbox-work/forge-repo/bench/bench.py
-          chmod +x sandbox-work/forge-repo/bench/bench.py prebuilt/baseline/bin/forge prebuilt/head/bin/forge
-
-      - name: Build ephemeral Bun sandbox image with pinned LLVM 23.1.1 & Bun 1.4.4
+      - name: Build ephemeral rust-apps sandbox image (before running untrusted code)
         run: |
           set -euo pipefail
           mkdir -p docker-ctx
@@ -975,90 +961,47 @@ jobs:
           FROM ubuntu:24.04
           ENV DEBIAN_FRONTEND=noninteractive
           RUN apt-get update && apt-get install -y --no-install-recommends \
-                build-essential ca-certificates curl git xz-utils unzip python3 \
-                cmake ninja-build pkg-config ccache libssl-dev patch file perl \
+                build-essential ca-certificates curl git python3 pkg-config libssl-dev zlib1g-dev \
               && rm -rf /var/lib/apt/lists/*
-          # libicu70 required by LLVM 23.1.1 Linux release lld/llvm-mt (matches oven-sh/bun ci-images/spec.ts)
-          RUN curl -fsSL -o /tmp/libicu70.deb http://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu70_70.1-2_amd64.deb \
-              && echo "58a154f6307289813da2276f900498ef536ae7c0522d2cf31a3c3c5cf62dfd9a  /tmp/libicu70.deb" | sha256sum -c - \
-              && apt-get install -y --no-install-recommends /tmp/libicu70.deb \
-              && rm -f /tmp/libicu70.deb
-          # Official LLVM 23.1.1 release (matches oven-sh/bun ci-images/spec.ts pin),
-          # trimmed in the same layer to only the tools Bun needs (~2 GB vs ~12 GB).
-          RUN curl -fsSL -o /tmp/llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/LLVM-23.1.1-Linux-X64.tar.xz \
-              && echo "832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c  /tmp/llvm.tar.xz" | sha256sum -c - \
-              && mkdir -p /opt/llvm \
-              && tar -xJf /tmp/llvm.tar.xz -C /opt/llvm --strip-components=1 \
-              && rm -f /tmp/llvm.tar.xz \
-              && find /opt/llvm/bin -mindepth 1 -maxdepth 1 \
-                   ! -name 'clang*' ! -name 'ld.lld' ! -name 'lld' ! -name 'dsymutil' \
-                   ! -name 'llvm-ar' ! -name 'llvm-ranlib' ! -name 'llvm-nm' \
-                   ! -name 'llvm-objcopy' ! -name 'llvm-objdump' ! -name 'llvm-readobj' \
-                   ! -name 'llvm-strip' ! -name 'llvm-size' ! -name 'llvm-symbolizer' \
-                   ! -name 'llvm-cxxfilt' -delete \
-              && rm -f /opt/llvm/lib/*.a \
-              && /opt/llvm/bin/clang --version \
-              && /opt/llvm/bin/ld.lld --version \
-              && /opt/llvm/bin/llvm-size --version
-          # Pinned Bun 1.4.4 release (SHA-256 verified)
-          RUN curl -fsSL -o /tmp/bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip \
-              && echo "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c  /tmp/bun.zip" | sha256sum -c - \
-              && unzip -q /tmp/bun.zip -d /tmp/bun-dist \
-              && install -m 0755 /tmp/bun-dist/bun-linux-x64/bun /usr/local/bin/bun \
-              && rm -rf /tmp/bun.zip /tmp/bun-dist \
-              && /usr/local/bin/bun --version
-          # Pinned rustup 1.28.2 (SHA-256 verified) installed for unprivileged /work/rustup usage
-          RUN curl -fsSL -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init \
-              && echo "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init" | sha256sum -c - \
-              && chmod +x /tmp/rustup-init \
-              && RUSTUP_HOME=/tmp/rustup-bootstrap CARGO_HOME=/opt/cargo-bootstrap \
-                 /tmp/rustup-init -y --no-modify-path --default-toolchain none --profile minimal \
-              && install -D -m 0755 /opt/cargo-bootstrap/bin/rustup /opt/rustup-bin/rustup \
-              && rm -rf /tmp/rustup-init /tmp/rustup-bootstrap /opt/cargo-bootstrap
           EOF
-          docker build -q -t forge-sandbox-bun docker-ctx
+          docker build -q -t forge-sandbox-rust-apps docker-ctx
 
-      - name: Run Bun benchmark suite inside unprivileged Docker sandbox
+      - name: Run ripgrep and typst inside unprivileged Docker sandbox
         env:
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
         run: |
           set -euo pipefail
+          mkdir -p sandbox-work/home sandbox-work/tmp sandbox-work/cargo-home sandbox-work/results
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             --security-opt no-new-privileges:true \
             --cap-drop ALL \
             --pids-limit 4096 \
+            -v "$PWD/harness:/harness:ro" \
             -v "$PWD/prebuilt:/prebuilt:ro" \
+            -v "$HOME/.rustup:/opt/rustup:ro" \
+            -v "$HOME/.cargo/bin:/opt/cargo-bin:ro" \
             -v "$PWD/sandbox-work:/work:rw" \
             -w /work \
             -e HOME=/work/home \
             -e TMPDIR=/work/tmp \
             -e CARGO_HOME=/work/cargo-home \
-            -e RUSTUP_HOME=/work/rustup \
-            -e PATH="/opt/llvm/bin:/work/cargo-home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            -e RUSTUP_HOME=/opt/rustup \
+            -e PATH="/opt/cargo-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             -e CARGO_TERM_COLOR=never \
             -e CARGO_INCREMENTAL=0 \
             -e NO_COLOR=1 \
             -e MAX_REGRESSION_PCT="$INPUT_MAX_REGRESSION_PCT" \
-            forge-sandbox-bun \
-            sh -c '
-              set -eu
-              mkdir -p /work/cargo-home/bin
-              for tool in rustup cargo rustc rustdoc; do
-                ln -sf /opt/rustup-bin/rustup "/work/cargo-home/bin/$tool"
-              done
-              exec python3 /work/forge-repo/bench/bench.py \
-                --only bun \
-                --baseline bench-baseline \
-                --head bench-head \
-                --baseline-bin-dir /prebuilt/baseline \
-                --head-bin-dir /prebuilt/head \
-                --time-budget 5400 \
-                --max-regression "$MAX_REGRESSION_PCT" \
-                --json /work/results/bun-x86_64-unknown-linux-gnu.json
-            '
+            forge-sandbox-rust-apps \
+            sh -c 'exec python3 /harness/bench/bench.py \
+              --only rust-apps \
+              --stable-toolchain 1.100.1 \
+              --baseline-bin-dir /prebuilt/baseline \
+              --head-bin-dir /prebuilt/head \
+              --max-regression "$MAX_REGRESSION_PCT" \
+              --json /work/results/rust-apps-x86_64-unknown-linux-gnu.json'
 
-      - name: Stage regular Bun result files (reject symlinks)
+      - name: Stage regular rust-apps result files (reject symlinks)
         if: always()
         run: |
           set -euo pipefail
@@ -1067,18 +1010,18 @@ jobs:
             find sandbox-work/results -maxdepth 1 -type f -name '*.json' -size -100M -exec cp -- {} upload/ \;
           fi
 
-      - name: Upload Bun benchmark results
+      - name: Upload rust-apps benchmark results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bench-result-bun-x86_64-unknown-linux-gnu
+          name: bench-result-rust-apps-x86_64-unknown-linux-gnu
           path: upload/*.json
           retention-days: 1
           if-no-files-found: warn
 
-      - name: Clean up ephemeral Bun sandbox image
+      - name: Clean up ephemeral rust-apps sandbox image
         if: always()
-        run: docker rmi -f forge-sandbox-bun >/dev/null 2>&1 || true
+        run: docker rmi -f forge-sandbox-rust-apps >/dev/null 2>&1 || true
 
   bench-top500:
     name: top500 shard ${{ matrix.shard }}/10 (sandboxed)
@@ -1202,9 +1145,9 @@ jobs:
       - bench-core-macos
       - bench-shopify
       - bench-external-linux
+      - bench-rust-apps-linux
       - bench-poquelin-linux
       - bench-worktree-stress-linux
-      - bench-bun
       - bench-top500
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
