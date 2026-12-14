@@ -2290,6 +2290,9 @@ mod naked_tests {
     }
 }
 
+#[path = "asm_gnu.rs"]
+pub(crate) mod gnu;
+
 #[path = "asm_x86.rs"]
 mod x86;
 pub(crate) use x86::{

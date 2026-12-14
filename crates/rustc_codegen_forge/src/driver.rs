@@ -1021,6 +1021,36 @@ pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     cmd
 }
 
+// Even on Linux, `cc` can be clang. Share the probe across codegen units
+// and reassembly after aliasing local symbols.
+fn uses_gnu_as(triple: &str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+
+    type Cache = Mutex<FxHashMap<(String, Option<OsString>), bool>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cc = target_cc(triple, |v| std::env::var_os(v));
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    *cache.entry((triple.to_owned(), cc)).or_insert_with_key(|(_, cc)| {
+        assembler_command(triple, cc.clone())
+            .env("LC_ALL", "C")
+            .args(["-c", "-x", "assembler", "-Wa,--version", "-", "-o", if cfg!(windows) { "NUL" } else { "/dev/null" }])
+            .output()
+            .is_ok_and(|out| out.stdout.starts_with(b"GNU assembler"))
+    })
+}
+
+/// Both in-place x86 templates and whole assembly files go through here.
+/// Probe the assembler only for sources that would change.
+pub(crate) fn write_assembly(triple: &str, source: &Path, text: &str) -> std::io::Result<()> {
+    if triple.starts_with("x86_64-") && triple.contains("-linux-")
+        && let Some(adapted) = crate::asm::gnu::macro_arguments(text)
+        && uses_gnu_as(triple)
+    {
+        return std::fs::write(source, adapted);
+    }
+    std::fs::write(source, text)
+}
+
 /// Assembles `source` (AT&T syntax at the start, like `as`) into `object` with
 /// the assembler for `triple`.
 pub(crate) fn run_assembler(triple: &str, source: &Path, object: &Path) -> std::io::Result<std::process::Output> {
@@ -1764,7 +1794,7 @@ fn assemble_text(
     }
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     let assemble = |text: &str| -> Result<(), String> {
-        std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
+        write_assembly(triple, &source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
         // Both errors start like a failure of Forge's own code generation, so
         // `forge` gives the crate to LLVM, whose integrated assembler takes
         // what the system one may not (#258).
