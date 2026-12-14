@@ -591,7 +591,7 @@ const LLVM_BITCODE_WRAPPER_MAGIC: &[u8; 4] = &[0xde, 0xc0, 0x17, 0x0b];
 /// * On Darwin/Mach-O, normal symbols carry a leading `_` prefix that Forge IR
 ///   omits, while verbatim non-underscored symbols carry a `\x01` marker in IR.
 /// * On ELF and 64-bit COFF, object-file and canonical IR names match directly.
-fn object_symbol_to_canonical(name: &str, darwin: bool) -> String {
+pub(crate) fn object_symbol_to_canonical(name: &str, darwin: bool) -> String {
     if darwin {
         match name.strip_prefix('_') {
             Some(stripped) => stripped.to_string(),

@@ -1437,7 +1437,16 @@ fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItem
     }
     let mut one = CodegenUnit::new(parts.codegen_units[0].name());
     for cgu in parts.codegen_units {
-        one.items_mut().extend(cgu.items().iter().map(|(k, v)| (*k, *v)));
+        one.items_mut().reserve(cgu.items().len());
+        for (&item, &data) in cgu.items() {
+            // Merging before lowering would lose which imports belong to
+            // each assembly namespace. Keep the native rlib members in
+            // this case, as for other libraries without a whole-crate IR.
+            if matches!(item, rustc_middle::mono::MonoItem::GlobalAsm(_)) && !sess.target.is_like_wasm {
+                return parts;
+            }
+            one.items_mut().insert(item, data);
+        }
     }
     one.compute_size_estimate();
     one.make_primary();

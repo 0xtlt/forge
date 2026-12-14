@@ -155,6 +155,80 @@ pub mod after {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Each CGU owns both its local entry point and the data that points to
+/// it, including when Forge links the Rust IR into one module (#1316).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn global_asm_locals_across_cgus_and_crates() {
+    let Some(plugin) = plugin() else { return };
+    let plugin = plugin.canonicalize().unwrap();
+    let dir = scratch("global-asm-locals");
+    let p = if cfg!(target_vendor = "apple") { "_" } else { "" };
+    let (abi, jump, add) = if cfg!(target_arch = "x86_64") {
+        ("sysv64", "jmp", "lea rax, [rdi + {k}]")
+    } else {
+        ("C", "b", "add x0, x0, #{k}")
+    };
+    let local = |k| format!(r#"
+core::arch::global_asm!(
+    ".text", "{p}rep_enter:", ".cfi_startproc",
+    "{jump} 1f", "1:", "{jump} .Ladd", ".Ladd:", "{add}", "ret", ".cfi_endproc",
+    ".data", ".p2align 3", "{p}ptr:", ".quad {p}rep_enter", ".text",
+    k = const {k},
+);
+unsafe extern "{abi}" {{
+    fn rep_enter(x: u64) -> u64;
+    static ptr: unsafe extern "{abi}" fn(u64) -> u64;
+}}
+#[inline(never)]
+pub fn call(x: u64) -> u64 {{
+    unsafe {{
+        let y = rep_enter(x);
+        assert_eq!(y, ptr(x));
+        y
+    }}
+}}
+"#);
+    let lib = format!(r#"
+pub mod first {{
+    {}
+    core::arch::global_asm!(".globl {p}published", "{p}published:", "{jump} {p}rep_enter");
+}}
+pub mod second {{ {} }}
+"#, local(7), local(13));
+    let main = format!(r#"
+mod a {{
+    {}
+    // This local label must not capture main's call to the library.
+    core::arch::global_asm!("{p}published:", "{jump} {p}rep_enter");
+}}
+unsafe extern "{abi}" {{ fn published(x: u64) -> u64; }}
+fn main() {{
+    assert_eq!(aux::first::call(1), 8);
+    assert_eq!(aux::second::call(1), 14);
+    assert_eq!(unsafe {{ published(1) }}, 8);
+    assert_eq!(a::call(1), 12);
+}}
+"#, local(11));
+    std::fs::write(dir.join("aux.rs"), lib).unwrap();
+    std::fs::write(dir.join("main.rs"), main).unwrap();
+    for opt in ["0", "2"] {
+        let compile = |args: &[&str]| {
+            let out = rustc().current_dir(&dir)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .args(["--edition=2021", "-Ccodegen-units=16"])
+                .args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        compile(&["--crate-type=rlib", "aux.rs"]);
+        compile(&["--extern", "aux=libaux.rlib", "main.rs"]);
+        let out = Command::new(dir.join("main")).output().unwrap();
+        assert!(out.status.success(), "-Copt-level={opt}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// GNU `as` before 2.41 also wants an architecture version for some
 /// extensions (`dotprod`, `i8mm`, `sha3`, ...): `.arch_extension` is not enough.
 fn gnu_as_before_2_41() -> bool {
