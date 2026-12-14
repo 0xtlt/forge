@@ -5690,6 +5690,21 @@ impl Emitter<'_> {
         }
     }
 
+    /// `call target` (`modrm` 0x15) or `jmp target` (0x25): `[rip + target@GOTPCREL]`
+    /// for a call through the GOT ([`CallInfo::got`]), else `rel32`.
+    fn direct_call(&mut self, target: RelocTarget, info: u32, modrm: u8) {
+        let kind = if self.infos[info as usize].got {
+            self.code.extend_from_slice(&[0xFF, modrm]);
+            RelocKind::X86GotPcRel32
+        } else {
+            self.b(if modrm == 0x15 { 0xE8 } else { 0xE9 });
+            RelocKind::X86CallPc32
+        };
+        let at = self.code.len();
+        enc::imm32(self.code, 0);
+        self.reloc(at, kind, target, 0);
+    }
+
     #[allow(clippy::only_used_in_recursion)]
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
         let inst_start = self.pos();
@@ -6840,10 +6855,7 @@ impl Emitter<'_> {
                 }
                 let start = self.pos();
                 self.line_row(info);
-                self.b(0xE8);
-                let at = self.code.len();
-                enc::imm32(self.code, 0);
-                self.reloc(at, RelocKind::X86CallPc32, target, 0);
+                self.direct_call(target, info, 0x15);
                 self.finish_call(start, self.infos[info as usize].nounwind);
             }
             // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
@@ -6975,10 +6987,7 @@ impl Emitter<'_> {
                     enc::vzeroupper(self.code);
                 }
                 self.epilogue();
-                self.b(0xE9);
-                let at = self.code.len();
-                enc::imm32(self.code, 0);
-                self.reloc(at, RelocKind::X86CallPc32, target, 0);
+                self.direct_call(target, info, 0x25);
                 self.end_epilogue();
                 self.dead_end = self.pos();
             }
@@ -8369,7 +8378,7 @@ mod tests {
         let sum2 = mk_vreg(&mut lc);
         let call_clob = PRegSet::EMPTY.with(RDI).with(RSI);
         let ci = lc.call_infos.len() as u32;
-        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: call_clob, vararg_xmm: None, nounwind: true, keeps_ymm: false });
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: call_clob, vararg_xmm: None, nounwind: true, keeps_ymm: false, got: false });
         let ret_ci = lc.call_infos.len() as u32;
         lc.call_infos.push(CallInfo {
             uses: PRegSet::EMPTY.with(RDI),
@@ -8378,6 +8387,7 @@ mod tests {
             vararg_xmm: None,
             nounwind: true,
             keeps_ymm: false,
+            got: false,
         });
         lc.insts = vec![
             MInst::Mov { rd: base, rm: Reg::preg(RDI) },
@@ -8472,6 +8482,7 @@ mod tests {
             vararg_xmm: None,
             nounwind: true,
             keeps_ymm: false,
+            got: false,
         });
         let ret_ci = lc.call_infos.len() as u32;
         lc.call_infos.push(CallInfo {
@@ -8481,6 +8492,7 @@ mod tests {
             vararg_xmm: None,
             nounwind: true,
             keeps_ymm: false,
+            got: false,
         });
         lc.insts = vec![
             MInst::Mov { rd: base, rm: Reg::preg(RDI) },

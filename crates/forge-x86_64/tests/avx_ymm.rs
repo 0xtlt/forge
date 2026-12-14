@@ -487,11 +487,12 @@ block0(src: i64, dst: i64):
         // Must emit vzeroupper before `call @w()` and before `ret`.
         assert_eq!(count_vzeroupper(&cf.code), 2, "{tag}: expected vzeroupper before call and ret");
 
-        // Verify vzeroupper immediately precedes `call rel32` (0xE8).
+        // Verify vzeroupper immediately precedes the call: `call rel32`
+        // (0xE8), or `call [rip + w@GOTPCREL]` (0xFF 0x15) on ELF.
         let call_vzero = cf
             .code
-            .windows(4)
-            .position(|w| w[..3] == VZEROUPPER && w[3] == 0xE8)
+            .windows(5)
+            .position(|w| w[..3] == VZEROUPPER && (w[3] == 0xE8 || w[3..] == [0xFF, 0x15]))
             .unwrap_or_else(|| panic!("{tag}: expected `vzeroupper; call` sequence in {:02x?}", cf.code));
         assert!(call_vzero > 0, "{tag}: expected spills before vzeroupper; call");
 

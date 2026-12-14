@@ -13,13 +13,18 @@ use std::process::Command;
 use forge_codegen::{CompiledFunction, Triple};
 
 fn compile(ir: &str) -> CompiledFunction {
+    let f = compile_for("x86_64-unknown-linux-gnu", ir);
+    assert!(f.relocs.is_empty());
+    f
+}
+
+/// The first function of `ir` compiled for `triple`, relocations and all.
+fn compile_for(triple: &str, ir: &str) -> CompiledFunction {
     let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     let (_, body) = module.defined_funcs().next().unwrap();
-    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
-    let f = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
-    assert!(f.relocs.is_empty());
-    f
+    let isa = forge_x86_64::isa(Triple::parse(triple).unwrap());
+    isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"))
 }
 
 fn count(code: &[u8], bytes: &[u8]) -> usize {
@@ -2582,4 +2587,31 @@ block0(a: i64, b: i64):
         }
     }
     run("umulhi32", &funcs.iter().zip(runs).collect::<Vec<_>>());
+}
+
+#[test]
+fn imported_functions_are_called_through_the_got_on_elf() {
+    let ir = "decl @ext(i64) -> i64 import
+func @f(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  a = call @ext(p)
+  b = iadd a, n
+  c = call @ext(b)
+  return c
+}";
+    for (triple, got) in [("x86_64-unknown-linux-gnu", true), ("x86_64-apple-darwin", false), ("x86_64-pc-windows-msvc", false)] {
+        let f = compile_for(triple, ir);
+        // A call, then (but on Windows) a tail call.
+        assert!(!f.relocs.is_empty() && f.relocs.len() <= 2, "{triple}: {:?}", f.relocs);
+        for r in &f.relocs {
+            let at = r.offset as usize;
+            if got {
+                assert_eq!(r.kind, forge_codegen::RelocKind::X86GotPcRel32, "{triple}");
+                assert!(matches!(f.code[at - 2..at], [0xff, 0x15 | 0x25]), "{triple}: {:02x?}", f.code);
+            } else {
+                assert_eq!(r.kind, forge_codegen::RelocKind::X86CallPc32, "{triple}");
+                assert!(matches!(f.code[at - 1], 0xe8 | 0xe9), "{triple}: {:02x?}", f.code);
+            }
+        }
+    }
 }
