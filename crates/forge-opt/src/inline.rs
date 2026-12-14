@@ -1985,7 +1985,10 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         };
         // A split behind a second guard only ever serves the high fan-out
         // rule below; keep it (and its dominator analysis) for that shape.
-        let guard_split = if policy == InlinePolicy::Default
+        // Only x86-64: the measured ARM64 dense regression means its cost
+        // policy stays unchanged (#313 targets x86-64).
+        let guard_split = if decls.x86_64
+            && policy == InlinePolicy::Default
             && level == OptLevel::O3
             && !decls.whole_program
             && crate::options().inline_threshold.is_none()
@@ -5372,21 +5375,18 @@ fn inline_into(
                         || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD)
                         || (moved && size + cost <= (max_size + MOVED_BODY_ROOM).min(MAX_CALLER_SIZE))
                     {
-                        let mut partial = partial;
-                        let mut split = false;
-                        let mut plan = if partial {
-                            if cold_tail { dn.cold_tail.as_ref() } else { dn.partial.as_ref() }
-                        } else {
-                            None
-                        };
+                        let admitted_partial = partial;
                         // A very widely shared looping helper that would
                         // otherwise be fully inlined here keeps only the fast
                         // side of a second replayable guard; the slow side
                         // stays an out-of-line call. Callee-only predicates
-                        // were settled when the plan was made.
-                        if !partial
+                        // were settled when the plan was made. Check the plan
+                        // first: the site checks below are common and rare.
+                        let selected = if !admitted_partial
+                            && let Some(p) = dn.guard_split.as_deref()
                             && size + cost <= max_size
                             && level == OptLevel::O3
+                            && orig_size >= LARGE_CALLER
                             && lvl_depth == 0
                             && !pgo_hot
                             && !cold
@@ -5396,32 +5396,34 @@ fn inline_into(
                             && !dropped
                             && !resolved_callback
                             && !xcrate(callee)
-                            && info.call_sites[fid.index()] < MANY_SITES
+                            && info.call_sites[fid.index()] <= O3_FEW_SITES
                             && consts.is_empty()
-                            && let Some(p) = dn.guard_split.as_deref()
                         {
-                            partial = true;
-                            split = true;
-                            plan = Some(p);
-                        }
+                            Some(p)
+                        } else if admitted_partial {
+                            if cold_tail { dn.cold_tail.as_ref() } else { dn.partial.as_ref() }
+                        } else {
+                            None
+                        };
                         // A split keeps the full copy's charge: it occupies
                         // the admission it was judged under.
                         footprint_charge = match charged {
-                            Some((c, left)) if !dropped && (split || !partial) && c == cost => left.unwrap_or(cost),
+                            Some((c, left)) if !dropped && !admitted_partial && c == cost => left.unwrap_or(cost),
                             _ => 0,
                         };
-                        pick = Some((pos, i, callee, dn, cost, partial, dropped, !consts.is_empty(), plan, split, lvl_depth));
+                        pick = Some((pos, i, callee, dn, cost, admitted_partial, dropped, !consts.is_empty(), selected, lvl_depth));
                         break;
                     }
                 }
             }
         }
-        let Some((pos, call, callee, dn, cost, partial, dropped, had_consts, plan, split, site_depth)) = pick else { continue };
+        let Some((pos, call, callee, dn, cost, admitted_partial, dropped, had_consts, plan, site_depth)) = pick else { continue };
         if block_ponly && let Some(r) = reopened.iter_mut().find(|r| r.0 == callee && r.1 > 0) {
             r.1 -= 1;
         }
         dinfo = None;
         let body = &dn.body;
+        let actual_partial = plan.is_some();
         let slow = plan.map(|p| (p, callee));
         let rep_cost = if (site_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && dn.has_loop) {
             REPEAT_NOLOOP_COST
@@ -5430,7 +5432,7 @@ fn inline_into(
         };
         if cost > rep_cost
             && !dropped
-            && !dn.is_simd_feature_leaf_site(decls.func(callee), cost, partial)
+            && !dn.is_simd_feature_leaf_site(decls.func(callee), cost, actual_partial)
             && decls.func(callee).inline != InlineHint::Always
         {
             *repeats.entry(callee).or_insert(0) += 1;
@@ -5449,7 +5451,7 @@ fn inline_into(
                 late.push(g);
             }
         }
-        if !partial {
+        if !actual_partial {
             for &g in &dn.repeat_capped {
                 if g != fid && !capped_out.contains(&g) {
                     capped_out.push(g);
@@ -5457,10 +5459,10 @@ fn inline_into(
             }
         }
         size += cost;
-        if !partial || split {
+        if !admitted_partial {
             caller_slot_bytes = caller_slot_bytes.saturating_add(dn.slot_bytes);
         }
-        if shared_copy && (!partial || split) {
+        if shared_copy && !admitted_partial {
             copies += cost;
         }
         footprint_copies += footprint_charge;
@@ -5512,7 +5514,7 @@ fn inline_into(
             && dn.has_feature_blocked_calls
             && !target_features_compatible(decls.func(callee), body, decls.func(fid), f);
         if reopen_features {
-            if !partial && crate::util::may_have_loops(body) {
+            if !actual_partial && crate::util::may_have_loops(body) {
                 let li = crate::util::analyses_loops(body);
                 for (&cb, &nb) in body.layout.iter().zip(blocks.iter()) {
                     depth[nb.index()] = d + li.li().loop_depth(cb);
@@ -5525,7 +5527,7 @@ fn inline_into(
         }
         if !dropped && !only && level >= OptLevel::O2 {
             let mut reopen_loop = false;
-            if d > 0 && !partial && !dn.repeat_capped.is_empty() {
+            if d > 0 && !actual_partial && !dn.repeat_capped.is_empty() {
                 for &g in &dn.repeat_capped {
                     if let Some(gd) = callees.get(g)
                         && gd.cost <= REPEAT_COST
@@ -5548,7 +5550,7 @@ fn inline_into(
             if had_consts {
                 let dead_cost: usize = blocks.iter().filter(|nb| !live[nb.index()]).map(|&nb| f.block_insts(nb).iter().map(|&i| inst_cost_with_decls(f, decls, i)).sum::<usize>()).sum();
                 let mut granted = false;
-                for &g in if partial { &[][..] } else { &dn.repeat_capped[..] } {
+                for &g in if actual_partial { &[][..] } else { &dn.repeat_capped[..] } {
                     let fits = dead_cost / callees.get(g).map_or(usize::MAX, |d| d.cost.max(1));
                     let n = fits.min(REPEAT_MAX as usize) as u32;
                     granted |= n > 0;
@@ -7059,9 +7061,17 @@ block20(v: i64):
 "#)
     }
 
+    fn decoder_large_work() -> String {
+        format!("{}{}", work("u", "a", "n"), work("v", "u80", "n"))
+    }
+
+    /// `c0` is a large caller (the split rule's shared-copy budget); the
+    /// remaining callers stay tiny.
     fn decoder_callers(src: &mut String, count: usize) {
-        for k in 0..count {
-            write!(src, "func @c{k}(i64, i64) -> i64 export {{\n  ss0 = slot 8 align 8\n  ss1 = slot 16 align 8\nblock0(a: i64, n: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n  store notrap n, q\n  store notrap a, q+8\n  bias = iadd a, n\n  call @helper(p, q, bias)\n  r = load.i64 notrap p\n  return r\n}}\n").unwrap();
+        let large = decoder_large_work();
+        write!(src, "func @c0(i64, i64) -> i64 export {{\n  ss0 = slot 8 align 8\n  ss1 = slot 16 align 8\nblock0(a: i64, n: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n{large}  bias = iadd u80, v80\n  store notrap n, q\n  store notrap a, q+8\n  call @helper(p, q, bias)\n  r = load.i64 notrap p\n  return r\n}}\n").unwrap();
+        for k in 1..count {
+            write!(src, "func @c{k}(i64, i64) -> i64 export {{\n  ss0 = slot 8 align 8\n  ss1 = slot 16 align 8\nblock0(a: i64, n: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n  bias = iadd a, n\n  store notrap n, q\n  store notrap a, q+8\n  call @helper(p, q, bias)\n  r = load.i64 notrap p\n  return r\n}}\n").unwrap();
         }
     }
 
@@ -7104,21 +7114,47 @@ block20(v: i64):
         }
         let mut src = decoder_helper("");
         decoder_callers(&mut src, 260);
-        let (orig, opt) = optimize_early(&src);
-        assert!(calls(&opt, "c0", "helper"), "the slow side must stay a call:\n{opt}");
+        let orig = parse_module(&src).unwrap();
+        let mut opt = orig.clone();
+        opt.decls.x86_64 = true;
+        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt).unwrap();
+        assert!(calls(&opt, "c0", "helper"), "a large caller takes the split:\n{opt}");
+        assert!(!calls(&opt, "c1", "helper"), "a small caller keeps full inlining:\n{opt}");
         let c0 = opt.body(opt.decls.func_by_name("c0").unwrap()).unwrap();
         let text = forge_ir::print::function_to_string(c0, Some(&opt.decls));
         assert_eq!(text.matches("brif").count(), 2, "entry and second guard only:\n{text}");
-        assert!(!text.contains("imul"), "the slow loop's body must not be copied:\n{text}");
         for args in [[3, 9], [20, 40], [9, 5], [0, 0], [100, 101]] {
             check_run(&orig, &opt, "c0", &args);
         }
 
-        // A caller with a known argument keeps the whole body.
+        // A large caller with a known argument keeps the whole body.
         let mut known = decoder_helper("");
         decoder_callers(&mut known, 260);
-        known.push_str("func @ck(i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 16 align 8\nblock0(a: i64, n: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n  three = iconst.i64 3\n  store notrap n, q\n  store notrap a, q+8\n  call @helper(p, q, three)\n  r = load.i64 notrap p\n  return r\n}\n");
-        let (orig_k, opt_k) = optimize_early(&known);
+        let large = decoder_large_work();
+        known.push_str(&format!(r#"func @ck(i64, i64) -> i64 export {{
+  ss0 = slot 8 align 8
+  ss1 = slot 16 align 8
+block0(a: i64, n: i64):
+  p = stack_addr ss0
+  q = stack_addr ss1
+{large}  bias = iadd u80, v80
+  three = iconst.i64 3
+  store notrap n, q
+  store notrap a, q+8
+  call @helper(p, q, three)
+  r = load.i64 notrap p
+  t = iadd r, bias
+  return t
+}}
+"#));
+        let orig_k = parse_module(&known).unwrap();
+        let ck = orig_k.body(orig_k.decls.func_by_name("ck").unwrap()).unwrap();
+        assert!(inline_cost(ck) >= LARGE_CALLER, "the known-argument caller must be large");
+        let mut opt_k = orig_k.clone();
+        opt_k.decls.x86_64 = true;
+        optimize_module_staged(&mut opt_k, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt_k).unwrap();
         assert!(!calls(&opt_k, "ck", "helper"), "a known argument keeps full inlining:\n{opt_k}");
         for args in [[3, 9], [20, 40], [9, 5], [0, 0]] {
             check_run(&orig_k, &opt_k, "ck", &args);
@@ -7127,8 +7163,31 @@ block20(v: i64):
         // Below the fan-out threshold two callers keep the whole body.
         let mut few = decoder_helper("");
         decoder_callers(&mut few, 2);
-        let (_, few_opt) = optimize_early(&few);
+        let mut few_opt = parse_module(&few).unwrap();
+        few_opt.decls.x86_64 = true;
+        optimize_module_staged(&mut few_opt, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&few_opt).unwrap();
         assert!(!calls(&few_opt, "c0", "helper"), "two callers keep full inlining:\n{few_opt}");
+    }
+
+    /// The caller must itself be called at most `O3_FEW_SITES` times: a
+    /// large wrapper shared by five callers would otherwise fan the split
+    /// out into all of them.
+    #[test]
+    fn second_guard_split_skips_shared_callers() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut src = decoder_helper("");
+        decoder_callers(&mut src, 260);
+        for k in 0..5 {
+            write!(src, "func @w{k}(i64, i64) -> i64 export {{\nblock0(a: i64, n: i64):\n  r = call @c0(a, n)\n  return r\n}}\n").unwrap();
+        }
+        let mut m = parse_module(&src).unwrap();
+        m.decls.x86_64 = true;
+        optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        assert!(!calls(&m, "c0", "helper"), "a caller with five call sites must not split:\n{m}");
     }
 
     #[test]
@@ -7138,12 +7197,16 @@ block20(v: i64):
         }
         let mut forced = decoder_helper(" alwaysinline");
         decoder_callers(&mut forced, 260);
-        let (_, forced) = optimize_early(&forced);
+        let mut forced = parse_module(&forced).unwrap();
+        forced.decls.x86_64 = true;
+        optimize_module_staged(&mut forced, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&forced).unwrap();
         assert!(!calls(&forced, "c0", "helper"), "forced inlining must not split:\n{forced}");
 
         let mut whole = decoder_helper("");
         decoder_callers(&mut whole, 260);
         let mut m = parse_module(&whole).unwrap();
+        m.decls.x86_64 = true;
         m.decls.whole_program = true;
         optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
         verify_module(&m).unwrap();
@@ -7152,9 +7215,24 @@ block20(v: i64):
         let mut shared = decoder_helper("");
         decoder_callers(&mut shared, 260);
         let mut m = parse_module(&shared).unwrap();
+        m.decls.x86_64 = true;
         optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::ShareCallees);
         verify_module(&m).unwrap();
         assert!(!calls(&m, "c0", "helper"), "ShareCallees must not split:\n{m}");
+    }
+
+    #[test]
+    fn second_guard_split_stays_off_non_x86_64() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let mut src = decoder_helper("");
+        decoder_callers(&mut src, 260);
+        let mut m = parse_module(&src).unwrap();
+        m.decls.x86_64 = false;
+        optimize_module_staged(&mut m, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        assert!(!calls(&m, "c0", "helper"), "non-x86-64 must not split:\n{m}");
     }
 
     /// `sha1_digest_round_x4(abcd, work, 0)`: a `match` on the round's
