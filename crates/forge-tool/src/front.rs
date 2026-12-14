@@ -6554,7 +6554,7 @@ fn store_s3_cmd(args: &[String]) -> i32 {
 fn store_usage(cmd: &str) -> &'static str {
     match cmd {
         "gc" => {
-            "usage: forge store gc [--older-than AGE] [--max-size N[K|M|G]] [--all]\n       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)"
+            "usage: forge store gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS]\n       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)\n       --lock-timeout SECS: wait up to this many whole seconds for each store's gc.lock (0: fail if busy; default: wait indefinitely). Does not limit collection time."
         }
         "verify" => "usage: forge store verify [--dry-run]",
         "path" => "usage: forge store path",
@@ -6564,7 +6564,8 @@ fn store_usage(cmd: &str) -> &'static str {
 
 /// The options of `forge store gc`, or None for a usage error. Each one that
 /// takes a value also takes it as `--name=VALUE`.
-fn gc_options(args: &[String]) -> Option<GcOpts> {
+fn gc_options(args: &[String]) -> Option<(GcOpts, Option<Duration>)> {
+    let mut lock_timeout = None;
     let mut opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -6572,12 +6573,14 @@ fn gc_options(args: &[String]) -> Option<GcOpts> {
             "--all" => opts.all = true,
             "--older-than" => opts.older_than = Some(parse_age(it.next()?)?),
             "--max-size" => opts.max_bytes = Some(parse_size(it.next()?)?),
+            "--lock-timeout" => lock_timeout = Some(Duration::from_secs(it.next()?.parse().ok()?)),
+            flag if flag.starts_with("--lock-timeout=") => lock_timeout = Some(Duration::from_secs(flag["--lock-timeout=".len()..].parse().ok()?)),
             flag if flag.starts_with("--older-than=") => opts.older_than = Some(parse_age(&flag["--older-than=".len()..])?),
             flag if flag.starts_with("--max-size=") => opts.max_bytes = Some(parse_size(&flag["--max-size=".len()..])?),
             _ => return None,
         }
     }
-    Some(opts)
+    Some((opts, lock_timeout))
 }
 
 /// `1 hit`, `2 hits`: a count with its noun in the singular or the plural.
@@ -6590,7 +6593,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
+                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
             );
             println!("       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)");
             println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
@@ -6747,7 +6750,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
             }
         }
         Some("gc") => {
-            let Some(mut opts) = gc_options(&args[1..]) else {
+            let Some((mut opts, lock_timeout)) = gc_options(&args[1..]) else {
                 eprintln!("{}", store_usage("gc"));
                 return 2;
             };
@@ -6758,7 +6761,11 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 opts.max_bytes = cfg.max_size;
             }
             let Ok(store) = open() else { return 1 };
-            let r = match store.gc(&opts) {
+            let collect = |store: &Store| match lock_timeout {
+                Some(timeout) => store.gc_with_lock_timeout(&opts, timeout),
+                None => store.gc(&opts),
+            };
+            let r = match collect(&store) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("forge: cannot collect the store at {}: {e}", root.display());
@@ -6789,7 +6796,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
             #[cfg(unix)]
             {
                 let native = crate::native_objects::default_root();
-                let r = match Store::new(&native).gc(&opts) {
+                let r = match collect(&Store::new(&native)) {
                     Ok(r) => r,
                     Err(e) => {
                         eprintln!("forge: cannot collect the C/C++ object cache at {}: {e}", native.display());
@@ -8132,7 +8139,7 @@ mod tests {
     #[test]
     fn gc_options_take_each_value_in_either_spelling() {
         let gc = |items: &[&str]| {
-            gc_options(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|o| (o.older_than, o.max_bytes, o.all))
+            gc_options(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|(o, _)| (o.older_than, o.max_bytes, o.all))
         };
         let days = |n: u64| Some(Duration::from_secs(n * 86400));
         assert_eq!(gc(&[]), Some((days(30), None, false)));
