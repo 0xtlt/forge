@@ -332,17 +332,18 @@ fn a_zero_store_does_not_move_past_what_may_observe_it() {
 
 #[test]
 fn volatile_and_atomic_zero_stores_keep_their_width() {
-    // One volatile immediate store keeps every immediate store of the
-    // function as written (its width and its order with the others are
-    // observable).
+    // The volatile pair stays scalar; the ordinary pair still combines.
     let volatile = on_buffer(" store volatile z, p+8\n store volatile z, p+16\n store z, p+32\n store z, p+40\n return z\n");
-    assert_eq!((imm_q_stores(&volatile), sse_stores(&volatile), xorps(&volatile)), (4, 0, 0), "{:02x?}", volatile.code);
+    assert_eq!((sse_stores(&volatile), xorps(&volatile)), (1, 1), "{:02x?}", volatile.code);
+    let barrier = on_buffer(" store z, p+8\n store volatile z, p+32\n store z, p+16\n return z\n");
+    assert_eq!((imm_q_stores(&barrier), sse_stores(&barrier)), (2, 0), "{:02x?}", barrier.code);
     let atomic = on_buffer(" k = iconst.i64 8\n a = iadd p, k\n b = iadd a, k\n atomic_store relaxed z, a\n atomic_store relaxed z, b\n return z\n");
     assert_eq!((sse_stores(&atomic), xorps(&atomic)), (0, 0), "{:02x?}", atomic.code);
     run(
         "volatile",
         &[
             (&volatile, Run::Buffer(buffer(&[(1, 0), (2, 0), (4, 0), (5, 0)]), Some(0))),
+            (&barrier, Run::Buffer(buffer(&[(1, 0), (2, 0), (4, 0)]), Some(0))),
             (&atomic, Run::Buffer(buffer(&[(1, 0), (2, 0)]), Some(0))),
         ],
     );
@@ -2716,4 +2717,103 @@ fn long_chains_of_nonnull_markers_before_a_difference_with_zero_compile() {
     let m = u64::MAX;
     let values = vec![(5, 5, 1), (5, 6, 2), (m, 1, 2), (m, m, 1)];
     run("nonnull-difference", &[(&eq, Run::Values(values.clone())), (&direct, Run::Values(values))]);
+}
+
+#[test]
+fn pair_copy_pairs_adjacent_loads_and_stores() {
+    // LLSS: two distinct `stack_addr`s name one slot; the pair copies into it.
+    let slot_dst = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(p: i64, q: i64):
+  a = stack_addr ss0
+  b = stack_addr ss0
+  l1 = load.i64 p
+  l2 = load.i64 p+8
+  store l1, a
+  store l2, b+8
+  r0 = load.i64 a
+  r1 = load.i64 b+8
+  r = bxor r0, r1
+  return r
+}",
+    );
+    // LSLS descending in both: same base, the first store misses the second load.
+    let same_base = on_buffer(" l1 = load.i64 p+8\n store l1, p+16\n l2 = load.i64 p\n store l2, p+8\n return z\n");
+    // LSLS descending from a stack slot into an entry parameter.
+    let slot_src = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(p: i64, q: i64):
+  z = iconst.i64 0
+  a = stack_addr ss0
+  k0 = iconst.i64 0x1111111111111111
+  k1 = iconst.i64 0x2222222222222222
+  store k0, a
+  store k1, a+8
+  l1 = load.i64 a+8
+  store l1, q+16
+  l2 = load.i64 a
+  store l2, q+8
+  return z
+}",
+    );
+    // The second load's address is an `iadd` constant, the rest offsets.
+    let mixed = on_buffer(" k = iconst.i64 8\n s = iadd p, k\n l1 = load.i64 p\n l2 = load.i64 s\n store l1, p+8\n store l2, p+16\n return z\n");
+    for f in [&slot_dst, &same_base, &slot_src, &mixed] {
+        assert_eq!(sse_stores(f), 1, "{:02x?}", f.code);
+    }
+
+    // First store overlaps the second load: the load must see the new data.
+    let overlap = on_buffer(" l1 = load.i64 p\n store l1, p+8\n l2 = load.i64 p+8\n store l2, p+16\n return z\n");
+    // Opposite directions would need the two halves swapped.
+    let reverse = on_buffer(" l1 = load.i64 p\n store l1, q2+8\n l2 = load.i64 p+8\n store l2, q2\n return z\n");
+    // A volatile access on either side.
+    let vol_load = on_buffer(" l1 = load.i64 volatile p\n store l1, p+8\n l2 = load.i64 p+8\n store l2, p+16\n return z\n");
+    let vol_store = on_buffer(" l1 = load.i64 p\n store volatile l1, p+8\n l2 = load.i64 p+8\n store l2, p+16\n return z\n");
+    // Two pointer parameters may alias.
+    let alias = on_buffer(" l1 = load.i64 p\n store l1, q+8\n l2 = load.i64 p+8\n store l2, q+16\n return z\n");
+    for f in [&overlap, &reverse, &vol_load, &vol_store, &alias] {
+        assert_eq!(sse_stores(f), 0, "{:02x?}", f.code);
+    }
+
+    let (w0, w1) = (word(0), word(1));
+    run("pair-copy", &[
+        (&slot_dst, Run::Buffer(buffer(&[]), Some(w0 ^ w1))),
+        (&same_base, Run::Buffer(buffer(&[(1, w0), (2, w1)]), Some(0))),
+        (&slot_src, Run::Buffer(buffer(&[(1, 0x1111_1111_1111_1111), (2, 0x2222_2222_2222_2222)]), Some(0))),
+        (&mixed, Run::Buffer(buffer(&[(1, w0), (2, w1)]), Some(0))),
+        (&overlap, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
+        (&reverse, Run::Buffer(buffer(&[(1, w0)]), Some(0))),
+        (&vol_load, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
+        (&vol_store, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
+        (&alias, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
+    ]);
+}
+
+#[test]
+fn sync_atomic_loads_end_the_copy_epoch() {
+    // Two adjacent loads copied to two adjacent words would pair. A sync
+    // load between them and the first store must keep the pair apart, so
+    // the loads cannot move below it; a relaxed load may still pair.
+    let acquire = on_buffer(
+        " l1 = load.i64 p\n l2 = load.i64 p+8\n a = atomic_load.i64 acquire p\n store l1, p+16\n store l2, p+24\n r = bxor a, z\n return r\n",
+    );
+    let seqcst = on_buffer(
+        " l1 = load.i64 p\n l2 = load.i64 p+8\n a = atomic_load.i64 seqcst p\n store l1, p+16\n store l2, p+24\n r = bxor a, z\n return r\n",
+    );
+    let relaxed = on_buffer(
+        " l1 = load.i64 p\n l2 = load.i64 p+8\n a = atomic_load.i64 relaxed p\n store l1, p+16\n store l2, p+24\n r = bxor a, z\n return r\n",
+    );
+    for f in [&acquire, &seqcst] {
+        assert_eq!(sse_stores(f), 0, "{:02x?}", f.code);
+    }
+    assert_eq!(sse_stores(&relaxed), 1, "{:02x?}", relaxed.code);
+    let (w0, w1) = (word(0), word(1));
+    let want = buffer(&[(2, w0), (3, w1)]);
+    run("sync-loads", &[
+        (&acquire, Run::Buffer(want, Some(w0))),
+        (&seqcst, Run::Buffer(want, Some(w0))),
+        (&relaxed, Run::Buffer(want, Some(w0))),
+    ]);
 }

@@ -192,6 +192,8 @@ pub enum BitOp {
     Ctz,
     ClzNonZero,
     CtzNonZero,
+    /// Index of the highest set bit of a nonzero input.
+    Bsr,
     Popcnt,
 }
 
