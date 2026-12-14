@@ -5861,9 +5861,9 @@ impl Emitter<'_> {
     }
 
     /// `call target` (`modrm` 0x15) or `jmp target` (0x25): `[rip + target@GOTPCREL]`
-    /// for a call through the GOT ([`CallInfo::got`]), else `rel32`.
+    /// for a hot call through the GOT ([`CallInfo::got`]), else 5-byte `rel32`.
     fn direct_call(&mut self, target: RelocTarget, info: u32, modrm: u8) {
-        let kind = if self.infos[info as usize].got {
+        let kind = if self.infos[info as usize].got && !self.cold {
             self.code.extend_from_slice(&[0xFF, modrm]);
             RelocKind::X86GotPcRel32
         } else {

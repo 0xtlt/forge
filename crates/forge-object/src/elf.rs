@@ -2418,6 +2418,79 @@ block0:
     }
 
     #[test]
+    fn mixed_direct_plt32_and_gotpcrelx_calls_keep_addrsig_clean() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+decl @_RNvNtCscore9panicking5panic() import
+decl @malloc() import
+decl @taken_fn() import
+func @local_helper() local {
+block0:
+  return
+}
+func @caller() export {
+block0:
+  return
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let rel = |offset, kind, n: &str| Reloc { offset, kind, target: RelocTarget::Func(d.func_by_name(n).unwrap()), addend: 0 };
+        let caller = CompiledFunction {
+            code: vec![
+                0xE8, 0, 0, 0, 0, // call local_helper (5B)
+                0xE8, 0, 0, 0, 0, // call _RNvNtCscore9panicking5panic (5B)
+                0xFF, 0x15, 0, 0, 0, 0, // call [rip + malloc@GOTPCREL] (6B)
+                0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + taken_fn@GOTPCREL] (7B)
+                0xE9, 0, 0, 0, 0, // jmp _RNvNtCscore9panicking5panic (5B)
+            ],
+            relocs: vec![
+                rel(1, K::X86CallPc32, "local_helper"),
+                rel(6, K::X86CallPc32, "_RNvNtCscore9panicking5panic"),
+                rel(12, K::X86GotPcRel32, "malloc"),
+                rel(19, K::X86GotPcRel32, "taken_fn"),
+                rel(24, K::X86CallPc32, "_RNvNtCscore9panicking5panic"),
+            ],
+            align: 16,
+            ..Default::default()
+        };
+        let local_helper = CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() };
+        let funcs = vec![
+            (d.func_by_name("local_helper").unwrap(), local_helper),
+            (d.func_by_name("caller").unwrap(), caller),
+        ];
+        let opts = ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false, ..Default::default() };
+        let bytes = write(&Triple::parse("x86_64-unknown-linux-gnu").unwrap(), d, &funcs, &opts).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+
+        let text = obj.section_by_name(".text.caller").unwrap();
+        let have: Vec<(u64, u32, String, i64)> = text
+            .relocations()
+            .map(|(off, r)| {
+                let RF::Elf { r_type } = r.flags() else { panic!() };
+                let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                (off, r_type, obj.symbol_by_index(i).unwrap().name().unwrap().to_string(), r.addend())
+            })
+            .collect();
+        let want = [
+            (1, elf::R_X86_64_PLT32, "local_helper", -4),
+            (6, elf::R_X86_64_PLT32, "_RNvNtCscore9panicking5panic", -4),
+            (12, elf::R_X86_64_GOTPCRELX, "malloc", -4),
+            (19, elf::R_X86_64_REX_GOTPCRELX, "taken_fn", -4),
+            (24, elf::R_X86_64_PLT32, "_RNvNtCscore9panicking5panic", -4),
+        ];
+        assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), want);
+
+        let addrsig = obj.section_by_name(".llvm_addrsig").unwrap();
+        let names: Vec<_> = decode_uleb_list(addrsig.data().unwrap())
+            .into_iter()
+            .map(|i| obj.symbol_by_index(object::SymbolIndex(i as usize)).unwrap().name().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["taken_fn"]);
+    }
+
+    #[test]
     fn static_reloc_places_relocated_rodata_in_rodata() {
         let m = forge_ir::parse::parse_module(
             r#"
