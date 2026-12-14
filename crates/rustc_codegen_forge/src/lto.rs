@@ -1114,12 +1114,12 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
                     Ok(None) => deps.push(ir),
                     Err(()) => match scan_opaque_rlib_refs(rlib, &tcx.sess.target) {
                         Ok(refs) => {
-                            if crate::env_flag("FORGE_TIME") {
-                                eprintln!(
-                                    "[forge] LTO: keeping crate `{}` opaque (assembly; {} boundary refs)",
+                            if forge_ir::time::enabled() {
+                                forge_ir::time::print(format_args!(
+                                    "LTO: keeping crate `{}` opaque (assembly; {} boundary refs)",
                                     tcx.crate_name(cnum),
                                     refs.len()
-                                );
+                                ));
                             }
                             boundary_refs.extend(refs);
                             opaque_crates += 1;
@@ -1133,12 +1133,12 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         } else if !(rlib.starts_with(&sysroot_libs) || tcx.is_compiler_builtins(cnum)) {
             match scan_opaque_rlib_refs(rlib, &tcx.sess.target) {
                 Ok(refs) => {
-                    if crate::env_flag("FORGE_TIME") {
-                        eprintln!(
-                            "[forge] LTO: keeping crate `{}` opaque (no Forge IR; {} boundary refs)",
+                    if forge_ir::time::enabled() {
+                        forge_ir::time::print(format_args!(
+                            "LTO: keeping crate `{}` opaque (no Forge IR; {} boundary refs)",
                             tcx.crate_name(cnum),
                             refs.len()
-                        );
+                        ));
                     }
                     boundary_refs.extend(refs);
                     opaque_crates += 1;
@@ -2480,7 +2480,7 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
         Some(Fetched { deps_key, inputs: Inputs::Fresh(result) }) => (deps_key, result?),
         Some(Fetched { deps_key, inputs: Inputs::Pruned(snapshot) }) => {
             if snapshot.roots == pruned::root_key(&own) && let Some(loaded) = snapshot.parse(paths) {
-                if crate::env_flag("FORGE_TIME") { eprintln!("[forge] reused pruned dependency modules"); }
+                if forge_ir::time::enabled() { forge_ir::time::print(format_args!("reused pruned dependency modules")); }
                 return Ok((loaded, deps_key));
             }
             drop(snapshot);
@@ -3652,6 +3652,7 @@ fn main() {
         .env("FORGE_DYLIB_LTO", "1")
         .env("FORGE_DYLIB_EXPORTS", "plugin_entry, rust_metadata_*")
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     let dylib_err = String::from_utf8_lossy(&dylib_out.stderr);
@@ -4350,7 +4351,8 @@ fn main() {
             .env("FORGE_LTO", "1")
             .env("FORGE_DYLIB_LTO", "1")
             .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*")
-            .env("FORGE_TIME", "1");
+            .env("FORGE_TIME", "1")
+            .env_remove(forge_ir::time::LOG_ENV);
         if prune {
             cmd.env("FORGE_LTO_PRUNE", "1");
         } else {
@@ -4595,6 +4597,7 @@ fn main() {
         .arg(format!("-Zcodegen-backend={}", plugin.display()))
         .env("FORGE_PGO_GEN", &prof_dir)
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     assert!(
@@ -4648,6 +4651,7 @@ fn main() {
         .arg(format!("-Zcodegen-backend={}", plugin.display()))
         .env("FORGE_PGO_USE", &prof_dir)
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     let use_err = String::from_utf8_lossy(&use_out.stderr);
@@ -4945,6 +4949,7 @@ fn main() {
         .env("FORGE_DYLIB_EXPORTS", "pgo_plugin_entry,rust_metadata_*")
         .env("FORGE_PGO_USE", &prof_dir)
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     let use_err = String::from_utf8_lossy(&use_dylib_out.stderr);
@@ -5391,6 +5396,7 @@ fn main() {
         .arg(format!("-Zcodegen-backend={}", plugin.display()))
         .env("FORGE_PGO_USE", &prof_dir)
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     let use_err = String::from_utf8_lossy(&use_out.stderr);
@@ -5865,7 +5871,8 @@ fn main() {
             .arg(&exe_rs)
             .arg("-o")
             .arg(&bin)
-            .env("FORGE_TIME", "1");
+            .env("FORGE_TIME", "1")
+            .env_remove(forge_ir::time::LOG_ENV);
         if let Some(arg) = lto_arg {
             exe_cmd.arg(format!("-Clto={arg}"));
         } else {

@@ -244,8 +244,8 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
     order.sort_by_key(|cgu| std::cmp::Reverse(cgu.size_estimate()));
     let names: Vec<Symbol> = order.iter().map(|cgu| cgu.name()).collect();
     let lowered: Vec<(Symbol, IntoDynSyncSend<ForgeModule>)> = par_map(names, |name| (name, IntoDynSyncSend(codegen_cgu(tcx, name))));
-    if crate::env_flag("FORGE_TIME") {
-        eprintln!("[forge] lowered {} CGUs ahead in {:?}", lowered.len(), t0.elapsed());
+    if forge_ir::time::enabled() {
+        forge_ir::time::print(format_args!("lowered {} CGUs ahead in {:?}", lowered.len(), t0.elapsed()));
     }
     *LOWERED.lock().unwrap() = Some(lowered.into_iter().map(|(name, m)| (name, m.0)).collect());
 }
@@ -667,8 +667,8 @@ fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, Pat
     let lto = std::env::var_os("FORGE_LTO").unwrap_or_default();
     let key = whole_program_key(module, name, id.as_encoded_bytes(), lto.as_encoded_bytes())?;
     let found = crate::lto::cache_paths(&deps, &key, crate::lto::hint());
-    if crate::env_flag("FORGE_TIME") {
-        eprintln!("[forge] {name}: whole-program key in {:?}", t.elapsed());
+    if forge_ir::time::enabled() {
+        forge_ir::time::print(format_args!("{name}: whole-program key in {:?}", t.elapsed()));
     }
     found
 }
@@ -801,8 +801,8 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
         let t = Instant::now();
         match crate::lto::native_object(module, &opts, object, wait, config.as_deref()) {
             Ok(true) => {
-                if crate::env_flag("FORGE_TIME") {
-                    eprintln!("[forge] native code of `{krate}` from {} in {:?}", module.display(), t.elapsed());
+                if forge_ir::time::enabled() {
+                    forge_ir::time::print(format_args!("native code of `{krate}` from {} in {:?}", module.display(), t.elapsed()));
                 }
             }
             Ok(false) => later.lock().unwrap().push(i),
@@ -828,8 +828,8 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
     if let Some(e) = failed.into_inner().unwrap() {
         return Err(e);
     }
-    if crate::env_flag("FORGE_TIME") {
-        eprintln!("[forge] native code of {} dependencies in {:?}", todo.len(), t0.elapsed());
+    if forge_ir::time::enabled() {
+        forge_ir::time::print(format_args!("native code of {} dependencies in {:?}", todo.len(), t0.elapsed()));
     }
     Ok(todo
         .into_iter()
@@ -877,8 +877,8 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                     level_number(module.opts.opt_level),
                     opt_size_of(module.opts.inline_policy),
                 )?;
-                if crate::env_flag("FORGE_TIME") {
-                    eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed());
+                if forge_ir::time::enabled() {
+                    forge_ir::time::print(format_args!("{name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed()));
                 }
             }
         }
@@ -904,8 +904,8 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             let (loaded, actual_key) = match crate::lto::take_or_read(&paths, &mut own) {
                 Ok(loaded) => loaded,
                 Err(e) if crate::lto::lenient() => {
-                    if crate::env_flag("FORGE_TIME") {
-                        eprintln!("[forge] {name}: no whole-program step: {e}");
+                    if forge_ir::time::enabled() {
+                        forge_ir::time::print(format_args!("{name}: no whole-program step: {e}"));
                     }
                     return Ok(());
                 }
@@ -1013,7 +1013,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             remember_merged(&paths, helpers);
             module.module = m;
             module.opts.threads = 0;
-            if crate::env_flag("FORGE_TIME") {
+            if forge_ir::time::enabled() {
                 use std::fmt::Write as _;
                 let mut kind = String::new();
                 if let Some(n) = exports.and_then(|e| e.dylib_export_count()) {
@@ -1024,11 +1024,11 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                     let noun = if *opaque_crates == 1 { "crate" } else { "crates" };
                     let _ = write!(kind, ", {opaque_crates} opaque {noun} pinning {pins} boundary symbols");
                 }
-                eprintln!(
-                    "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, linked {:?}",
+                forge_ir::time::print(format_args!(
+                    "{name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, linked {:?}",
                     module.module.defined_funcs().count(),
                     t0.elapsed()
-                );
+                ));
             }
         }
     }
@@ -1293,8 +1293,8 @@ fn link_cgus(
         }
     }
     opts.threads = 0;
-    if crate::env_flag("FORGE_TIME") {
-        eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
+    if forge_ir::time::enabled() {
+        forge_ir::time::print(format_args!("linked {} CGUs into one module in {:?}", names.len(), t0.elapsed()));
     }
     let mut fm = ForgeModule::new(module, opts);
     fm.dump_ir = dump_ir;
@@ -2236,8 +2236,8 @@ fn emit_module(
                 remember_merged(paths, helpers);
             }
             let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_objects, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
-            if crate::env_flag("FORGE_TIME") {
-                eprintln!("[forge] cgu {name}: whole program from the store, {len} bytes");
+            if forge_ir::time::enabled() {
+                forge_ir::time::print(format_args!("cgu {name}: whole program from the store, {len} bytes"));
             }
             return Ok(CompiledModule {
                 name,
@@ -2311,8 +2311,8 @@ fn emit_module(
             want_digest,
         )?;
         written_digest.set(digest);
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
+        if forge_ir::time::enabled() {
+            forge_ir::time::print(format_args!("{name}: wrote LTO module {} in {:?}", path.display(), t.elapsed()));
         }
         Ok::<_, String>(id)
     };
@@ -2320,14 +2320,14 @@ fn emit_module(
     let mut obj_written = false;
     let bytes = if let Some(bytes) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
         library = None;
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] {name}: reused optimized library IR");
+        if forge_ir::time::enabled() {
+            forge_ir::time::print(format_args!("{name}: reused optimized library IR"));
         }
         bytes
     } else if let Some(bytes) = wasm_object.as_ref().and_then(|entry| entry.read()).filter(|b| crate::lto::complete_object(b)) {
         wasm_object = None;
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] {name}: reused wasm object");
+        if forge_ir::time::enabled() {
+            forge_ir::time::print(format_args!("{name}: reused wasm object"));
         }
         bytes
     } else if let (true, Some(marker)) = (hooked, stub.as_deref()) {
@@ -2397,8 +2397,8 @@ fn emit_module(
         let _ = std::fs::remove_file(&drop_path);
     }
     let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_objects, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
-    if crate::env_flag("FORGE_TIME") {
-        eprintln!("[forge] cgu {name}: {n_funcs} fns, {} bytes, backend {:?}", bytes.len(), t0.elapsed());
+    if forge_ir::time::enabled() {
+        forge_ir::time::print(format_args!("cgu {name}: {n_funcs} fns, {} bytes, backend {:?}", bytes.len(), t0.elapsed()));
     }
     Ok(CompiledModule {
         name,
@@ -2460,8 +2460,8 @@ fn lower_cgu_with_task(tcx: TyCtxt<'_>, cgu_name: Symbol) -> (ModuleCodegen<Forg
         Some(rustc_middle::dep_graph::hash_result),
     );
     let elapsed = start_time.elapsed();
-    if crate::env_flag("FORGE_TIME") {
-        eprintln!("[forge] cgu {cgu_name}: MIR->IR {elapsed:?}");
+    if forge_ir::time::enabled() {
+        forge_ir::time::print(format_args!("cgu {cgu_name}: MIR->IR {elapsed:?}"));
     }
     (module, elapsed.as_nanos() as u64)
 }

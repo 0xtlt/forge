@@ -233,8 +233,8 @@ pub fn compile_module_hooked(
     after_inline: Option<&mut dyn FnMut(&ir::Module)>,
 ) -> Result<(Vec<u8>, CompileStats), Error> {
     let isa = lookup_isa_with(&opts.triple, opts.tls, opts.frame_pointers)?;
-    // `FORGE_TIME=1`: the wall time of each phase, to stderr.
-    let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
+    // `FORGE_TIME=1`: the wall time of each phase (see `ir::time`).
+    let time = ir::time::enabled();
     let mut clock = std::time::Instant::now();
     let mut phases: Vec<(&str, std::time::Duration)> = Vec::new();
     let mut lap = |name: &'static str| {
@@ -276,10 +276,12 @@ pub fn compile_module_hooked(
                         ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
                     }
                     if time {
-                        eprintln!(
-                            "[forge] pgo-gen: instrumented {} fns ({} counters) -> {output_path}",
-                            pgo_stats.instrumented_funcs, pgo_stats.total_counters
-                        );
+                        ir::time::print(format_args!(
+                            "pgo-gen: instrumented {} fns ({} counters) -> {}",
+                            pgo_stats.instrumented_funcs,
+                            pgo_stats.total_counters,
+                            output_path.escape_debug()
+                        ));
                     }
                 }
             }
@@ -325,10 +327,12 @@ pub fn compile_module_hooked(
                     ir::verify::verify_module(&module).map_err(|e| Error(format!("after PGO instrumentation: {e}")))?;
                 }
                 if time {
-                    eprintln!(
-                        "[forge] pgo-gen: instrumented {} fns ({} counters) -> {output_path}",
-                        pgo_stats.instrumented_funcs, pgo_stats.total_counters
-                    );
+                    ir::time::print(format_args!(
+                        "pgo-gen: instrumented {} fns ({} counters) -> {}",
+                        pgo_stats.instrumented_funcs,
+                        pgo_stats.total_counters,
+                        output_path.escape_debug()
+                    ));
                 }
             }
             None
@@ -357,10 +361,10 @@ pub fn compile_module_hooked(
             };
             let layout = forge_opt::pgo::compute_c3_layout(&module);
             if time {
-                eprintln!(
-                    "[forge] pgo: matched {}/{} fns ({} hot, {} cold, {} mismatched)",
+                ir::time::print(format_args!(
+                    "pgo: matched {}/{} fns ({} hot, {} cold, {} mismatched)",
                     pgo_stats.matched, pgo_stats.total, pgo_stats.hot, pgo_stats.cold, pgo_stats.mismatched
-                );
+                ));
             }
             Some(layout)
         }
@@ -394,7 +398,7 @@ pub fn compile_module_hooked(
     if time {
         lap("free");
         let text: Vec<String> = phases.iter().map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
-        eprintln!("[forge] phases (ms): {}", text.join(", "));
+        ir::time::print(format_args!("phases (ms): {}", text.join(", ")));
     }
     Ok((obj, stats))
 }
