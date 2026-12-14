@@ -124,6 +124,11 @@ pub struct LowerCtx {
     /// Uses other than as the condition of a `select` / `brif` in the
     /// defining block.
     non_cond_uses: Vec<u32>,
+    /// Of an integer constant: its uses as an operand of a 64-bit `band`
+    /// with a non-constant (`mask_uses`) and its other uses
+    /// (`non_mask_uses`), counted before lowering (the low-mask `band` of lower/ops.rs).
+    mask_uses: Vec<u32>,
+    non_mask_uses: Vec<u32>,
     /// Float value properties (`F_NON_NAN`, `F_NOT_NEG_ZERO`, ...).
     fprop: Vec<u8>,
     alias: Vec<u32>,
@@ -522,6 +527,10 @@ impl<'a> Lower<'a> {
         c.non_scale_uses.resize(nv, 0);
         c.non_cond_uses.clear();
         c.non_cond_uses.resize(nv, 0);
+        c.mask_uses.clear();
+        c.mask_uses.resize(nv, 0);
+        c.non_mask_uses.clear();
+        c.non_mask_uses.resize(nv, 0);
         c.fprop.clear();
         c.alias.clear();
         c.alias.resize(nv, NONE);
@@ -739,6 +748,16 @@ impl<'a> Lower<'a> {
                         c.non_cond_uses[cv.index()] += 1;
                     }
                 }
+                if let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = *d
+                    && f.value_type(f.first_result(inst)) == Type::I64
+                {
+                    let (rx, ry) = (f.resolve(x), f.resolve(y));
+                    match (is_iconst_val(f, rx), is_iconst_val(f, ry)) {
+                        (true, false) => c.mask_uses[rx.index()] += 1,
+                        (false, true) => c.mask_uses[ry.index()] += 1,
+                        _ => {}
+                    }
+                }
                 if let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } = *d {
                     let r = f.first_result(inst);
                     c.alias[r.index()] = f.resolve(arg).0;
@@ -754,6 +773,9 @@ impl<'a> Lower<'a> {
                     f.for_each_dest(inst, |bc| edge(bc.block));
                 }
             }
+        }
+        for ((nm, &m), &u) in c.non_mask_uses.iter_mut().zip(&c.mask_uses).zip(&c.uses) {
+            *nm = u.saturating_sub(m);
         }
         for (nc, &u) in c.non_cond_uses.iter_mut().zip(&c.uses) {
             *nc = u.saturating_sub(*nc);
