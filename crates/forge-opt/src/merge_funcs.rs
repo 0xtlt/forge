@@ -973,6 +973,9 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
 const MAX_EXTRA: usize = 6;
 /// Smallest body worth sharing (instructions, dead ones included).
 const MIN_PARAM_INSTS: usize = 8;
+/// A short vtable method can spend much of its time setting up a thunk's
+/// arguments and jumping to the shared body. Count live instructions only.
+const SMALL_TABLE_BODY: usize = 16;
 /// Live instructions a merge must save, net of argument setup and thunks.
 const MIN_PARAM_SAVED: isize = 6;
 /// Arguments AArch64 and x86-64 pass in registers, about.
@@ -1213,6 +1216,8 @@ impl Skeleton {
 struct Uses {
     /// Named by a data relocation, the personality, or a `symbol_addr`.
     referenced: BitSet,
+    /// Data relocations include vtable entries with no visible direct caller.
+    in_data: BitSet,
     /// Direct calls in the layout.
     sites: Vec<u32>,
     /// Direct calls and `symbol_addr`s in blocks that are not cold, of
@@ -1225,7 +1230,7 @@ struct Uses {
 impl Uses {
     fn new(m: &Module) -> Self {
         let n = m.decls.funcs.len();
-        let mut u = Uses { referenced: BitSet::new(n), sites: vec![0; n], warm: vec![0; n], calls_self: BitSet::new(n), tail_targets: BitSet::new(n) };
+        let mut u = Uses { referenced: BitSet::new(n), in_data: BitSet::new(n), sites: vec![0; n], warm: vec![0; n], calls_self: BitSet::new(n), tail_targets: BitSet::new(n) };
         if let Some(id) = m.decls.personality {
             u.referenced.insert(id.index());
         }
@@ -1233,6 +1238,7 @@ impl Uses {
             for reloc in &data.relocs {
                 if let Symbol::Func(id) = reloc.target {
                     u.referenced.insert(id.index());
+                    u.in_data.insert(id.index());
                 }
             }
         }
@@ -1386,6 +1392,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
                 || decl.name.starts_with("forge.")
                 || (!warm_ok && uses.warm[id.index()] != 0)
+                || (!warm_ok && !decl.cold && uses.in_data.contains(id.index()) && f.num_live_insts() <= SMALL_TABLE_BODY)
                 || uses.calls_self.contains(id.index())
                 || Some(id) == m.decls.personality
                 || decl.name == "rust_eh_personality"
@@ -2062,8 +2069,46 @@ block0(x: i64):
     }
 
     #[test]
-    fn escaping_entry_points_stay_behind_thunks() {
+    fn small_table_entries_avoid_thunks_unless_optimizing_for_size() {
         let mut m = variant_module(5, "i64", "", "", true);
+        let before = effect_trace(&m, 17);
+        assert!(!merge_parameterized(&mut m));
+        assert!(merge_parameterized_with_uses(&mut m, true).0);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(effect_trace(&m, 17), before);
+    }
+
+    #[test]
+    fn small_identical_table_entries_still_deduplicate() {
+        let src = variant_source(2, "i64", "", "", true)
+            .replace("symbol_addr @s1", "symbol_addr @s0")
+            .replace("iconst.i64 10", "iconst.i64 3");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        m.decls.whole_program = true;
+        let old = live_size(&m);
+        let before = effect_trace(&m, 17);
+        run(&mut m);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(live_size(&m) < old && shared_bodies(&m).is_empty(), "{m}");
+        assert_eq!(effect_trace(&m, 17), before);
+    }
+
+    #[test]
+    fn large_table_entries_can_still_share_a_body() {
+        let src = variant_source(5, "i64", "", "", true).replace(
+            "  return i",
+            "  j = imul i, x\n  l = bxor j, x\n  r = imul l, i\n  return r",
+        );
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let before = effect_trace(&m, 17);
+        assert!(merge_parameterized(&mut m));
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(effect_trace(&m, 17), before);
+    }
+
+    #[test]
+    fn cold_escaping_entry_points_stay_behind_thunks() {
+        let mut m = variant_module(5, "i64", "cold", "", true);
         let before = effect_trace(&m, 17);
         assert!(merge_parameterized(&mut m));
         forge_ir::verify::verify_module(&m).unwrap();

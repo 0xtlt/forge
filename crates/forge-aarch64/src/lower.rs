@@ -99,8 +99,8 @@ pub struct LowerCtx {
     pub(crate) loop_pgo: Vec<u64>,
     pub(crate) loop_has_call: Vec<bool>,
     /// Constants created by the lowering itself inside loops: (preheader
-    /// block, bits, vreg), materialized before the preheader's terminator.
-    late_consts: Vec<(u32, u128, Reg)>,
+    /// block, instruction), materialized before the preheader's terminator.
+    late_consts: Vec<(u32, MInst)>,
     /// Scratch of the load/store pairing pass.
     pair_gone: Vec<bool>,
     /// Reusable scratch for `fold_into_users`, `plan_emission`, `plan_constant_hoisting`.
@@ -725,7 +725,7 @@ impl<'a> Lower<'a> {
         debug_assert_eq!(c.emit_seq.first(), Some(&0));
     }
 
-    /// Materializes the lowering's own loop-invariant vector constants just
+    /// Materializes the lowering's own loop-invariant constants just
     /// before the terminator of their preheader's main machine block.
     fn insert_late_consts(&mut self) {
         let c = &mut *self.c;
@@ -743,12 +743,10 @@ impl<'a> Lower<'a> {
         for mb in c.mblocks.iter_mut() {
             let start = out.len() as u32;
             let (s, e) = (mb.start as usize, mb.end as usize);
-            let here = consts.iter().filter(|(p, _, _)| c.mblock_of[*p as usize] == mb.id);
+            let here = consts.iter().filter(|(p, _)| c.mblock_of[*p as usize] == mb.id);
             if e > s && here.clone().next().is_some() {
                 out.extend_from_slice(&old[s..e - 1]);
-                for &(_, bits, rd) in here {
-                    out.push(MInst::VecLoadConst { rd, bits: [bits as u64, (bits >> 64) as u64] });
-                }
+                out.extend(here.map(|&(_, mi)| mi));
                 out.push(old[e - 1]);
                 if dbg {
                     locs.extend_from_slice(&old_locs[s..e - 1]);
@@ -3720,10 +3718,6 @@ impl<'a> Lower<'a> {
                 }
                 _ => {}
             }
-            // `x & m` as a condition: `tst x, #m`, no `and` to make.
-            if matches!(self.f.inst(d), InstData::Binary { op: BinaryOp::Band, .. }) && self.tst_of(cond, Some(user)) {
-                return Cond::Ne;
-            }
         }
         // A compare in this block with other uses: compare again here rather
         // than test its 0/1 value (two selects on one condition become
@@ -3734,6 +3728,8 @@ impl<'a> Lower<'a> {
             && !self.c.fused[d.index()]
         {
             match *self.f.inst(d) {
+                // A mask shared by several selects can reuse one TST too.
+                InstData::Binary { op: BinaryOp::Band, .. } if self.tst_of(cv, Some(user)) => return Cond::Ne,
                 InstData::Icmp { cc, args } if self.ty(args[0]).bits() <= 64 => {
                     self.recompare(cv, args);
                     return self.emit_icmp(cc, args[0], args[1], None);

@@ -1381,19 +1381,15 @@ impl<'a> Lower<'a> {
             .then_some((d, arg))
     }
 
-    /// The 256-bit vector whose low half `v` is, when `v` is a `vhalf.lo`
-    /// of this block not yet lowered. The low half of a `ymm` register is
-    /// its `xmm` register, and a `v128` operand reads no more of its
-    /// register than that (the bits above are undefined in a `v128` value:
-    /// a `vhalf.lo` copies the whole register), so the operand reads the
-    /// vector's register. A copy would hold a second register where the
-    /// vector is still live.
+    /// The low half of a vector shares its register. A narrower operand
+    /// ignores all higher bits, even for nested low halves of a ZMM value.
+    /// Keep a single-use upper half available for `fold_quarter`, which
+    /// can select a quarter directly from its ZMM source.
     fn low_half_source(&self, v: Value) -> Option<Value> {
         let d = self.f.value_inst(v)?;
         let InstData::VHalf { hi: false, arg } = *self.f.inst(d) else { return None };
         let arg = self.f.resolve(arg);
-        (self.ty(arg) == Type::V256
-            && !self.is_half(arg)
+        (!(self.c.uses[arg.index()] == 1 && matches!(self.f.value_inst_data(arg), Some(InstData::VHalf { hi: true, .. })))
             && self.c.inst_block[d.index()] == self.cur_block
             && !self.c.fused[d.index()]
             && self.c.hoist_to[d.index()] == NONE)
@@ -1694,6 +1690,11 @@ impl<'a> Lower<'a> {
         self.c.rev = rev;
         if dbg {
             self.c.inst_locs.extend(self.c.rev_locs.iter().rev());
+        }
+        if self.c.loop_of.get(b.index()).is_some_and(|&l| l != NONE) && !f.blocks[b.index()].cold {
+            let from = start as usize;
+            let locs = if dbg { &mut self.c.inst_locs[from..] } else { &mut [][..] };
+            sink_vector_updates(&mut self.c.insts[from..], locs);
         }
         let end = self.c.insts.len() as u32;
         let p0 = self.c.params_pool.len() as u32;
@@ -2741,6 +2742,67 @@ impl<'a> Lower<'a> {
             }
             InstData::CallIndirect { .. } => before_unreachable && self.decls.unreachable_traps,
             _ => false,
+        }
+    }
+}
+
+/// Folding addresses into vector instructions can extend the life of a
+/// loop index past the add that advances it. Put that add after the last
+/// vector read so allocation can update the index in place. Otherwise a
+/// copy on the back edge can also cost a separate jump.
+///
+/// Work backwards through straight-line vector code and flag-dead adds.
+/// Only the final load's base and index are candidates, and only one
+/// dependency check scans the suffix. Never move a flag producer across
+/// its consumer or change the order of memory accesses.
+fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
+    let end = match insts {
+        [body @ .., MInst::Jump { .. }] => body.len(),
+        [body @ .., MInst::CmpImm { .. } | MInst::Cmp { .. }, MInst::CondBr { .. }] => body.len(),
+        _ => return,
+    };
+    let mut last = None;
+    for i in (0..end).rev() {
+        match insts[i] {
+            MInst::Load { op: LoadOp::V128 | LoadOp::V256 | LoadOp::V512, mem, .. }
+            | MInst::VAluMem { mem, .. }
+            | MInst::VexAluMem256 { mem, .. }
+            | MInst::EvexTernMem { mem, .. } => {
+                last.get_or_insert((i, mem));
+            }
+            MInst::VAlu { .. } | MInst::VUnImm { .. } | MInst::VAluImm { .. }
+            | MInst::VexAlu256 { .. } | MInst::Evex { .. } | MInst::EvexTern { .. } => {}
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd, rn, .. }
+                if rd.is_virtual() && rn.is_virtual() => {
+                let Some((j, mem)) = last else { continue };
+                let used = match mem {
+                    AMode::Base { base, .. } => base == rn,
+                    AMode::Index { base, index, .. } => base == rn || index == rn,
+                    AMode::SlotIndex { index, .. } => index == rn,
+                    _ => false,
+                };
+                if !used {
+                    continue;
+                }
+                // The selected instructions above have no implicit GPR
+                // operands. Keep the add before any use of its result
+                // or redefinition of either register.
+                for mi in &mut insts[i + 1..=j] {
+                    let mut conflict = false;
+                    mi.visit_operands(&[], &mut |r, k| {
+                        conflict |= *r == rd || (*r == rn && k != forge_codegen::OperandKind::Use);
+                    });
+                    if conflict {
+                        return;
+                    }
+                }
+                insts[i..=j].rotate_left(1);
+                if !locs.is_empty() {
+                    locs[i..=j].rotate_left(1);
+                }
+                return;
+            }
+            _ => break,
         }
     }
 }

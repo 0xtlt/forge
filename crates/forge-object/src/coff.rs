@@ -8,12 +8,12 @@
 //!   keys. Read-only constants with identical referrers may share a COMDAT.
 //!   Near the 16-bit COFF section limit only weak
 //!   definitions have their own sections.
-//! * On MSVC a weak function is a weak external, so that a strong definition
-//!   elsewhere overrides it; its default `.weak.<name>.default` holds the
-//!   body and keys the COMDAT, so every object names the same default and
-//!   the linker keeps one copy. Its unwind, EH and debug records name the
-//!   section, not the weak external, which may bind to the overriding
-//!   function. MinGW keeps a strong symbol in the COMDAT (GNU ld does not
+//! * On MSVC a weak definition is a weak external so that a strong definition
+//!   elsewhere overrides it. Its default `.weak.<name>.default` keys the
+//!   ANY COMDAT, so every object names the same default and the linker keeps
+//!   one copy. A weak function's unwind, EH and debug records name the body
+//!   section because the weak external may bind to the overriding function.
+//!   MinGW keeps a strong function symbol in the COMDAT (GNU ld does not
 //!   resolve a strong reference against a weak external definition).
 //! * COFF relocations have no addend field: the addend of an `adrp` / `add`
 //!   pair is written into the instructions (byte offset, 21 bits).
@@ -175,7 +175,8 @@ pub(crate) fn write(
     let defined_datas = decls.datas.iter().enumerate().filter(|(i, d)| d.linkage != Linkage::Import && dcanon[*i] as usize == *i).count();
     let mut max_sections = defined_datas + 16;
     // MSVC debug info is CodeView; GNU targets have none here yet.
-    let codeview = decls.debug.is_some() && triple.is_msvc();
+    let msvc = triple.is_msvc();
+    let codeview = decls.debug.is_some() && msvc;
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] as usize == k {
             max_sections += 1 + if opts.unwind_info && !matches!(cf.unwind, UnwindInfo::None) { 2 } else { 0 };
@@ -197,6 +198,7 @@ pub(crate) fn write(
     let mut text_by_group = rustc_hash::FxHashMap::default();
     let mut text_leader = Vec::with_capacity(funcs.len());
     let mut shared_cold_text: Option<SectionId> = None;
+    let mut weak_defaults = rustc_hash::FxHashSet::default();
     // Functions. A COMDAT section's own symbol must come before the symbol
     // that names the group.
     let mut placements: Vec<(SectionId, u64)> = Vec::with_capacity(funcs.len());
@@ -264,8 +266,13 @@ pub(crate) fn write(
         } else {
             obj.section_id(StandardSection::Text)
         };
+        let name = crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes();
+        let weak = msvc && d.linkage == Linkage::Weak;
+        if weak {
+            weak_defaults.insert(name);
+        }
         let sym = obj.add_symbol(Symbol {
-            name: crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes().to_vec(),
+            name: name.to_vec(),
             value: 0,
             size: 0,
             kind: SymbolKind::Text,
@@ -275,7 +282,7 @@ pub(crate) fn write(
             // does not resolve a strong undefined reference against a weak
             // external definition (binutils PR9687), so MinGW keeps the
             // ordinary COMDAT symbol.
-            weak: d.linkage == Linkage::Weak && triple.is_msvc(),
+            weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
@@ -298,6 +305,7 @@ pub(crate) fn write(
         }
     }
     let mut named_secs: rustc_hash::FxHashMap<&str, SectionId> = Default::default();
+    let mut shared_data = rustc_hash::FxHashMap::default();
     for (i, d) in decls.datas.iter().enumerate() {
         if d.linkage == Linkage::Import {
             continue;
@@ -309,30 +317,42 @@ pub(crate) fn write(
         }
         let tls = d.kind == DataKind::ThreadLocal;
         let align = d.align.max(1) as u64;
+        let raw_name = crate::parse_symbol_name(&d.name).0.as_bytes();
+        let weak_comdat = msvc && d.linkage == Linkage::Weak;
+        if weak_comdat {
+            weak_defaults.insert(raw_name);
+        }
         if let Some(name) = d.section.as_deref() {
             if tls || d.kind.is_macho_initializer() || name.is_empty() {
                 return err(format!("link_section \"{name}\" on `{}` is not supported for this static", d.name));
             }
-            // A section of its own name, with no COMDAT: the linker keeps it
-            // and sorts the `$` suffixes (`.CRT$XCU`) itself.
+            // Keep the exact name for linker sorting (e.g. .CRT$XCU).
+            // A shared default needs its own ANY COMDAT so discarding it
+            // cannot take other entries in the same named section with it.
             let writable = section_writable.get(name).copied().unwrap_or(false);
-            let sec = *named_secs.entry(name).or_insert_with(|| {
-                let kind = if writable { SectionKind::Data } else { SectionKind::ReadOnlyData };
-                obj.add_section(Vec::new(), name.as_bytes().to_vec(), kind)
-            });
+            let kind = if writable { SectionKind::Data } else { SectionKind::ReadOnlyData };
+            let mut add = || obj.add_section(Vec::new(), name.as_bytes().to_vec(), kind);
+            let sec = if weak_comdat {
+                let sec = add();
+                obj.section_symbol(sec);
+                sec
+            } else {
+                *named_secs.entry(name).or_insert_with(add)
+            };
             let sym = obj.add_symbol(Symbol {
-                name: crate::parse_symbol_name(&d.name).0.as_bytes().to_vec(),
+                name: raw_name.to_vec(),
                 value: 0,
                 size: 0,
                 kind: SymbolKind::Data,
                 scope: scope_of(d.linkage),
-                // No COMDAT for a link_section object: a weak one stays a weak
-                // external (object writes its default) instead of a strong copy.
                 weak: d.linkage == Linkage::Weak,
                 section: SymbolSection::Undefined,
                 flags: SymbolFlags::None,
             });
             syms.datas[i] = Some(sym);
+            if weak_comdat {
+                comdat(&mut obj, d.linkage, sym, vec![sec]);
+            }
             let off = obj.add_symbol_data(sym, sec, &d.bytes, align);
             data_place[i] = Some((sec, off));
             continue;
@@ -342,12 +362,12 @@ pub(crate) fn write(
             DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),
             DataKind::Writable => StandardSection::Data,
             DataKind::Zeroed => StandardSection::UninitializedData,
-            // One `.tls$` section: the linker lays it out between the CRT's
+            // The linker lays out `.tls$` sections between the CRT's
             // `.tls` and `.tls$ZZZ` markers. Zero-initialized variables
             // are stored too (COFF has no TLS bss).
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let own = own_section(d.linkage) && !tls;
+        let own = if tls { weak_comdat } else { own_section(d.linkage) };
         // Anonymous allocations need a COMDAT for lld's dead stripping, but
         // neither the section nor its private key needs a long IR name.
         let anon = amd64 && d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX)
@@ -359,7 +379,9 @@ pub(crate) fn write(
             sec
         } else if own {
             let compact = anon || (amd64 && decls.whole_program && decls.debug.is_none() && d.linkage != Linkage::Weak);
-            let sec = if compact {
+            let sec = if tls {
+                obj.add_subsection(std, &[])
+            } else if compact {
                 // Each strong definition already supplies its own COMDAT key.
                 // A second copy of its name in the section table is redundant.
                 let (name, kind) = match d.kind {
@@ -370,10 +392,14 @@ pub(crate) fn write(
                 };
                 obj.add_section(Vec::new(), name.to_vec(), kind)
             } else {
-                obj.add_subsection(std, crate::parse_symbol_name(&d.name).0.as_bytes())
+                obj.add_subsection(std, raw_name)
             };
             obj.section_symbol(sec);
             sec
+        } else if msvc {
+            // `section_id` can return the first section with this name,
+            // including a weak TLS or #[link_section = ".data"] COMDAT.
+            *shared_data.entry(std).or_insert_with(|| obj.add_subsection(std, &[]))
         } else {
             obj.section_id(std)
         };
@@ -385,16 +411,13 @@ pub(crate) fn write(
             continue;
         }
         let sym = obj.add_symbol(Symbol {
-            name: if anon { format!(".Ld{i:x}").into_bytes() } else { crate::parse_symbol_name(&d.name).0.as_bytes().to_vec() },
+            name: if anon { format!(".Ld{i:x}").into_bytes() } else { raw_name.to_vec() },
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
             scope: scope_of(d.linkage),
-            // Weak data is a weak external whose default symbol holds the
-            // definition (object writes both). In a COMDAT, a strong
-            // definition in another object must override it, not collide
-            // with it; thread-locals have no COMDAT, so a weak one must not
-            // become a strong copy either.
+            // Even in a COMDAT the public symbol must remain overridable
+            // by a strong definition in another object.
             weak: d.linkage == Linkage::Weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
@@ -424,6 +447,11 @@ pub(crate) fn write(
             ));
         };
         let raw_name = crate::parse_symbol_name(&alias.name).0;
+        // An alias shares its target's storage. Only an ANY COMDAT can
+        // discard duplicate definitions of the default along with it.
+        if msvc && alias.linkage == Linkage::Weak && decls.datas[target_idx].linkage == Linkage::Weak {
+            weak_defaults.insert(raw_name.as_bytes());
+        }
         let sym = obj.add_symbol(Symbol {
             name: raw_name.as_bytes().to_vec(),
             value: off,
@@ -551,7 +579,7 @@ pub(crate) fn write(
             _ => (None, None, &[]),
         };
         if let Some(info) = cxx {
-            if !amd64 || !triple.is_msvc() {
+            if !amd64 || !msvc {
                 return err(format!("{}: C++ EH tables need an x86_64 MSVC target", d.name));
             }
             if !x64_record.is_some_and(plain_x64_record) {
@@ -561,7 +589,7 @@ pub(crate) fn write(
         } else if ranges.iter().any(|r| r.handler) {
             return err(format!("{}: a funclet range has a handler but the function has no C++ EH tables", d.name));
         }
-        if !cf.lsda.is_empty() && triple.is_msvc() {
+        if !cf.lsda.is_empty() && msvc {
             return err(format!(
                 "{}: Itanium LSDA unwinding is not supported on Windows MSVC targets (MSVC requires __CxxFrameHandler3 funclets; use -Cpanic=abort)",
                 d.name
@@ -747,11 +775,14 @@ pub(crate) fn write(
     }
     // `#[used]`: the linker drops an unreferenced COMDAT of an archive
     // member, so name each used global in `/INCLUDE:` as LLVM does on MSVC.
-    if triple.is_msvc() {
+    if msvc {
         let mut directives = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         for (i, d) in decls.datas.iter().enumerate() {
-            if !d.used || d.linkage == Linkage::Import { continue; }
+            // Keep weak entries in linker tables such as .CRT$XCU live
+            // just like entries in the shared, non-COMDAT section.
+            let weak_entry = d.linkage == Linkage::Weak && d.section.is_some();
+            if !(d.used || weak_entry) || d.linkage == Linkage::Import { continue; }
             // A local symbol is invisible to the linker, which would fail
             // on its `/INCLUDE:`; its section is kept with its object anyway.
             let Some(sym) = syms.datas[i].filter(|&s| obj.symbol(s).scope != SymbolScope::Compilation) else { continue };
@@ -769,30 +800,17 @@ pub(crate) fn write(
         }
     }
 
-    let weak_funcs: rustc_hash::FxHashSet<&[u8]> = funcs
-        .iter()
-        .filter_map(|(id, _)| syms.funcs[id.index()])
-        .map(|sym| obj.symbol(sym))
-        .filter(|sym| sym.weak)
-        .map(|sym| sym.name.as_slice())
-        .collect();
     let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
-    if !weak_funcs.is_empty() {
-        name_weak_defaults(&mut bytes, &weak_funcs)?;
+    if !weak_defaults.is_empty() {
+        name_weak_defaults(&mut bytes, &weak_defaults)?;
     }
     Ok(bytes)
 }
 
-/// Names the default symbol of each weak external in `weak`
-/// `.weak.<name>.default`, as a function.
-///
 /// `object` names a default `.weak.<name>.<anchor>` after another external
-/// symbol of the object, as LLVM does. MSVC linkers require all weak
-/// externals of one name to share their default (lld reports a duplicate
-/// symbol, link.exe has no option to allow it), so two objects with the same
-/// weak function would not link. A name of the function alone is the same in
-/// every object, and the default's COMDAT (selection ANY, keyed by the
-/// default) keeps one body. No other symbol is shared between objects.
+/// in the same object. Two crates can then give the same weak external
+/// different defaults (link.exe LNK1227). Give each weak COMDAT a default
+/// keyed only by the symbol name, so ANY selection keeps one copy.
 fn name_weak_defaults(bytes: &mut Vec<u8>, weak: &rustc_hash::FxHashSet<&[u8]>) -> Result<(), ObjectError> {
     const SYMBOL: usize = pe::IMAGE_SIZEOF_SYMBOL;
     let malformed = || ObjectError("malformed COFF symbol table".into());
@@ -833,8 +851,9 @@ fn name_weak_defaults(bytes: &mut Vec<u8>, weak: &rustc_hash::FxHashSet<&[u8]>) 
                 bytes.extend_from_slice(b".default\0");
                 bytes[default..default + 4].fill(0);
                 bytes[default + 4..default + 8].copy_from_slice(&offset.to_le_bytes());
-                let function = pe::IMAGE_SYM_DTYPE_FUNCTION << pe::IMAGE_SYM_DTYPE_SHIFT;
-                bytes[default + 14..default + 16].copy_from_slice(&function.to_le_bytes());
+                // `object` sets the COFF type on the weak external only.
+                // Copy it to the definition for both functions and data.
+                bytes.copy_within(at + 14..at + 16, default + 14);
             }
         }
         i += 1 + aux;
@@ -2372,34 +2391,50 @@ block0(v0: i64):
     }
 
     #[test]
-    fn msvc_weak_functions_are_weak_externals_with_shared_defaults() {
+    fn msvc_weak_functions_and_data_share_defaults_across_objects() {
+        use forge_ir::unwind::MSVC_CATCH_TYPEINFO;
         use object::read::coff::{CoffFile, ImageSymbol as _};
-        for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        // The two objects have different strong symbols for `object` to use
+        // as anchors. Every shared weak external must agree on its default.
+        for (target, anchor) in [MSVC, "aarch64-pc-windows-msvc"].into_iter().flat_map(|t| [(t, "a"), (t, "b")]) {
             let mut m = forge_ir::Module::new();
-            let s = m.declare_func("strong_fn", Default::default(), Linkage::Export);
+            let s = m.declare_func(anchor, Default::default(), Linkage::Export);
             let w = m.declare_func("weak_fn", Default::default(), Linkage::Weak);
             let g = m.declare_func("weak_g", Default::default(), Linkage::Weak);
             let data = m.declare_data("weak_data", Linkage::Weak, DataKind::Writable);
             m.decls.define_data(data, 4, 1u32.to_le_bytes().to_vec(), Vec::new());
+            let bss = m.declare_data("weak_bss", Linkage::Weak, DataKind::Zeroed);
+            m.decls.define_data(bss, 4, vec![0; 4], vec![]);
+            let info = m.declare_data(MSVC_CATCH_TYPEINFO, Linkage::Weak, DataKind::ReadOnly);
+            let vtable = m.declare_data("??_7type_info@@6B@", Linkage::Import, DataKind::ReadOnly);
+            let descriptor = [&[0; 16][..], b"rust_panic\0"].concat();
+            let reloc = forge_ir::DataReloc { offset: 0, target: IrSymbol::Data(vtable), addend: 0 };
+            m.decls.define_data(info, 8, descriptor.clone(), vec![reloc]);
             let body = |b: u8| CompiledFunction { code: vec![b, 0, 0, 0], ..Default::default() };
             let funcs = [(s, body(1)), (w, body(2)), (g, body(3))];
             let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &ObjectOptions::default()).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
             let coff = CoffFile::<&[u8]>::parse(&*bytes).unwrap();
             let table = coff.coff_symbol_table();
-            for (name, b) in [("weak_fn", 2), ("weak_g", 3)] {
+            for (name, expected, ty) in [
+                ("weak_fn", funcs[1].1.code.as_slice(), pe::IMAGE_SYM_DTYPE_FUNCTION),
+                ("weak_g", funcs[2].1.code.as_slice(), pe::IMAGE_SYM_DTYPE_FUNCTION),
+                ("weak_data", &[1, 0, 0, 0], pe::IMAGE_SYM_DTYPE_NULL),
+                ("weak_bss", &[], pe::IMAGE_SYM_DTYPE_NULL),
+                (MSVC_CATCH_TYPEINFO, &descriptor, pe::IMAGE_SYM_DTYPE_NULL),
+            ] {
                 // A weak external, not only a COMDAT: a strong definition in
                 // another object must override it, not collide with it.
                 let weak = obj.symbol_by_name(name).unwrap();
                 assert!(weak.is_weak() && weak.section_index().is_none(), "{target}: {name}");
-                // Its default holds the body under a name of the function
-                // alone, the same in every object, as a function.
-                let default = obj.symbol_by_index(table.aux_weak_external(weak.index()).unwrap().default_symbol()).unwrap();
+                let aux = table.aux_weak_external(weak.index()).unwrap();
+                assert_eq!(aux.weak_search_type.get(object::LittleEndian), pe::IMAGE_WEAK_EXTERN_SEARCH_ALIAS);
+                let default = obj.symbol_by_index(aux.default_symbol()).unwrap();
                 assert_eq!(default.name(), Ok(format!(".weak.{name}.default").as_str()), "{target}");
                 assert!(!default.is_weak() && default.is_global(), "{target}: {name}");
-                assert_eq!(table.symbol(default.index()).unwrap().derived_type(), pe::IMAGE_SYM_DTYPE_FUNCTION);
+                assert_eq!(table.symbol(default.index()).unwrap().derived_type(), ty, "{target}: {name}");
                 let sec = default.section_index().unwrap();
-                assert_eq!(obj.section_by_index(sec).unwrap().data().unwrap(), &body(b).code[..], "{target}");
+                assert_eq!(obj.section_by_index(sec).unwrap().data().unwrap(), expected, "{target}: {name}");
                 // It keys the body's COMDAT, of which the linker keeps one.
                 let comdat = obj.comdats().find(|c| c.sections().any(|s| s == sec)).unwrap();
                 assert_eq!((comdat.kind(), comdat.symbol()), (ComdatKind::Any, default.index()), "{target}: {name}");
@@ -2407,11 +2442,7 @@ block0(v0: i64):
             // Nothing else is defined in every object: no absolute anchor.
             assert!(obj.symbol_by_name(".weak.default").is_none(), "{target}");
             assert!(!obj.symbols().any(|s| s.is_global() && s.section() == object::SymbolSection::Absolute), "{target}");
-            assert!(!obj.symbol_by_name("strong_fn").unwrap().is_weak());
-            // Weak data keeps `object`'s default name.
-            let data = obj.symbol_by_name("weak_data").unwrap();
-            let default = obj.symbol_by_index(table.aux_weak_external(data.index()).unwrap().default_symbol()).unwrap();
-            assert_eq!(default.name(), Ok(".weak.weak_data.strong_fn"), "{target}");
+            assert!(!obj.symbol_by_name(anchor).unwrap().is_weak());
         }
     }
 
@@ -2439,21 +2470,38 @@ block0(v0: i64):
         let sec = m.declare_data("weak_sec", Linkage::Weak, DataKind::Writable);
         m.decls.define_data(sec, 4, 9u32.to_le_bytes().to_vec(), vec![]);
         m.decls.datas[sec.index()].section = Some(".mysec".into());
-        let strong = m.declare_data("strong_tls", Linkage::Local, DataKind::ThreadLocal);
-        m.decls.define_data(strong, 4, 5u32.to_le_bytes().to_vec(), vec![]);
-        let target = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&target, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let weak = m.declare_data("weak_named", Linkage::Weak, DataKind::Writable);
+        m.decls.define_data(weak, 4, 1u32.to_le_bytes().to_vec(), vec![]);
+        m.decls.datas[weak.index()].section = Some(".data".into());
+        for (name, kind, section) in [
+            ("strong_tls", DataKind::ThreadLocal, None),
+            ("strong_sec", DataKind::Writable, Some(".mysec")),
+            ("strong_data", DataKind::Writable, None),
+        ] {
+            let strong = m.declare_data(name, Linkage::Export, kind);
+            m.decls.define_data(strong, 4, 5u32.to_le_bytes().to_vec(), vec![]);
+            m.decls.datas[strong.index()].section = section.map(String::from);
+        }
+        let target = Triple::parse(MSVC).unwrap();
+        let opts = ObjectOptions { function_sections: false, ..Default::default() };
+        let bytes = write(&target, &m.decls, &[], &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        // A weak definition outside a COMDAT is a weak external whose default
-        // symbol holds the definition, as LLVM writes it (not a strong copy).
-        for (name, section) in [("weak_tls", ".tls$"), ("weak_sec", ".mysec")] {
+        // Keep the exact section name, with independent storage for the
+        // default and the strong definition even for a standard name.
+        for (name, section, strong) in [
+            ("weak_tls", ".tls$", "strong_tls"),
+            ("weak_sec", ".mysec", "strong_sec"),
+            ("weak_named", ".data", "strong_data"),
+        ] {
             let sym = obj.symbol_by_name(name).unwrap();
             assert!(sym.is_weak(), "{name} must stay a weak external");
-            let default = obj.symbols().find(|s| s.name().unwrap_or("").starts_with(&format!(".weak.{name}"))).unwrap();
+            let default = obj.symbol_by_name(&format!(".weak.{name}.default")).unwrap();
             assert_eq!(obj.section_by_index(default.section_index().unwrap()).unwrap().name().unwrap(), section, "{name}");
+            assert!(obj.comdats().any(|c| c.kind() == ComdatKind::Any && c.symbol() == default.index()));
+            let strong = obj.symbol_by_name(strong).unwrap();
+            assert!(!strong.is_weak());
+            assert_ne!(default.section_index(), strong.section_index(), "{name}");
         }
-        // Strong thread-locals keep their ordinary symbol.
-        assert!(!obj.symbol_by_name("strong_tls").unwrap().is_weak());
     }
 
     #[test]
@@ -2668,6 +2716,74 @@ block0(v0: i64):
             assert_one_runtime_function_per_body(&linked, "weak + weak");
             // The COMDAT keeps one body: `a`, `b` and one `wf` without GC.
             assert_eq!(linked.entries.len(), if extra.is_empty() { 1 } else { 3 }, "{extra:?}: {:?}", linked.entries);
+        }
+    }
+
+    #[test]
+    fn msvc_weak_data_links_once_and_yields_to_a_strong_definition() {
+        use forge_ir::unwind::MSVC_CATCH_TYPEINFO;
+        // No weak functions in these objects. The data alone needs a shared
+        // default, even with function sections disabled.
+        let module = |anchor: &str, linkage, value| {
+            let mut m = forge_ir::Module::new();
+            let f = m.declare_func(anchor, Default::default(), Linkage::Export);
+            let d = m.declare_data(MSVC_CATCH_TYPEINFO, linkage, DataKind::ReadOnly);
+            m.decls.define_data(d, 1, vec![value], vec![]);
+            let body = CompiledFunction {
+                // lea rax, [rip + disp32]; ret
+                code: vec![0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3],
+                relocs: vec![Reloc { offset: 3, kind: K::X86PcRel32, target: RelocTarget::Data(d), addend: 0 }],
+                ..Default::default()
+            };
+            let opts = ObjectOptions { function_sections: false, ..Default::default() };
+            write(&Triple::parse(MSVC).unwrap(), &m.decls, &[(f, body)], &opts).unwrap()
+        };
+        let a = module("main", Linkage::Weak, 1);
+        let b = module("other", Linkage::Weak, 2);
+        let strong = module("strong", Linkage::Export, 3);
+        for objects in [[&a[..], &b[..]], [&b, &a]] {
+            let Some(image) = link("weak-data", &objects, &["/opt:noref"]) else { return };
+            let image = image.unwrap_or_else(|e| panic!("{e}"));
+            let obj = object::File::parse(&*image).unwrap();
+            assert!(matches!(obj.section_by_name(".rdata").unwrap().data().unwrap(), [1 | 2]));
+        }
+        for objects in [[&a[..], &b, &strong], [&strong, &b, &a]] {
+            let Some(image) = link("strong-data", &objects, &["/opt:ref"]) else { return };
+            let image = image.unwrap_or_else(|e| panic!("{e}"));
+            let obj = object::File::parse(&*image).unwrap();
+            assert_eq!(obj.section_by_name(".rdata").unwrap().data().unwrap(), [3]);
+        }
+    }
+
+    #[test]
+    fn msvc_weak_data_keeps_unrelated_entries_in_the_same_section() {
+        let module = |anchor: &str, value| {
+            let mut m = forge_ir::Module::new();
+            let f = m.declare_func(anchor, Default::default(), Linkage::Export);
+            for (name, linkage, byte) in [("shared", Linkage::Weak, 1), (anchor, Linkage::Local, value)] {
+                let tls = m.declare_data(&format!("tls_{name}"), linkage, DataKind::ThreadLocal);
+                m.decls.define_data(tls, 1, vec![byte], vec![]);
+                let entry = m.declare_data(&format!("entry_{name}"), linkage, DataKind::Writable);
+                m.decls.define_data(entry, 1, vec![byte], vec![]);
+                m.decls.datas[entry.index()].section = Some(".table$A".into());
+                if linkage == Linkage::Weak {
+                    m.decls.add_data_alias("entry_alias", entry, Linkage::Weak);
+                }
+            }
+            let body = CompiledFunction { code: vec![0xc3], ..Default::default() };
+            write(&Triple::parse(MSVC).unwrap(), &m.decls, &[(f, body)], &ObjectOptions::default()).unwrap()
+        };
+        let a = module("main", 2);
+        let b = module("other", 3);
+        for opt in ["/opt:ref", "/opt:noref"] {
+            let Some(image) = link("weak-sections", &[&a, &b], &[opt, "/include:tls_shared"]) else { return };
+            let image = image.unwrap_or_else(|e| panic!("{e}"));
+            let obj = object::File::parse(&*image).unwrap();
+            for name in [".tls", ".table"] {
+                let mut bytes = obj.section_by_name(name).unwrap().data().unwrap().to_vec();
+                bytes.sort_unstable();
+                assert_eq!(bytes, [1, 2, 3], "{opt}: {name}");
+            }
         }
     }
 

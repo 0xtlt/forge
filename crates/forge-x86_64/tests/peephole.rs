@@ -437,6 +437,40 @@ fn an_unsigned_three_way_compare_subtracts_the_carry() {
 }
 
 #[test]
+fn comparing_unsigned_halves_matches_the_whole_integer() {
+    type Pred = fn(u64, u64) -> bool;
+    let preds: [(&str, Pred); 4] = [
+        ("ult", |a, b| a < b),
+        ("ule", |a, b| a <= b),
+        ("ugt", |a, b| a > b),
+        ("uge", |a, b| a >= b),
+    ];
+    let mut funcs = Vec::new();
+    for (cc, pred) in preds {
+        let f = compile(&format!(r#"
+func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  n = iconst.i64 32
+  x = ushr a, n
+  y = ushr b, n
+  u = trunc.i32 a
+  v = trunc.i32 b
+  t = icmp eq y, x
+  hi = icmp {cc} x, y
+  lo = icmp {cc} u, v
+  c = select t, lo, hi
+  r = uext.i64 c
+  return r
+}}
+"#));
+        let cases = operands().into_iter().map(|(a, b)| (a, b, u64::from(pred(a, b)))).collect();
+        funcs.push((f, Run::Values(cases)));
+    }
+    let refs: Vec<_> = funcs.iter().map(|(f, r)| (f, r.clone())).collect();
+    run("unsigned-halves", &refs);
+}
+
+#[test]
 fn adding_an_unsigned_comparison_preserves_carry_operand_order() {
     let mut funcs = Vec::new();
     for (a, b) in [(0, 1), (1, 0), (0, 0)] {
@@ -2544,4 +2578,32 @@ block0(i: i64, unused: i64):
         .map(|(i, lt)| (i, 0, u64::from(lt)))
         .to_vec();
     run("stack-addr-value", &[(&f, Run::Values(cases))]);
+}
+
+#[test]
+fn constant_high_product_combines_the_shift_and_ignores_dirty_upper_bits() {
+    let mut funcs = Vec::new();
+    let mut runs = Vec::new();
+    let edges = [0u64, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    for c in edges.into_iter().chain([0x5b4f_ffcb, 0x8000_0001, 0xcccc_cccd]) {
+        for n in 0..32 {
+            let args = if n % 2 == 0 { "x, c" } else { "c, x" };
+            let result = if n == 0 { "r = uext.i64 h".to_owned() } else {
+                format!("k = iconst.i32 {n}\n  q = ushr h, k\n  r = uext.i64 q")
+            };
+            let f = compile(&format!("func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  x = trunc.i32 a
+  c = iconst.i32 {c}
+  h = umulhi {args}
+  {result}
+  return r
+}}"));
+            // shr r64, 32+n. A second shift or a 32-bit mul would miss this.
+            assert!(f.code.windows(4).any(|w| w[0] & 0xf8 == 0x48 && w[1] == 0xc1 && w[2] & 0xf8 == 0xe8 && w[3] == 32 + n), "{:02x?}", f.code);
+            funcs.push(f);
+            runs.push(Run::Values(edges.map(|x| (0xdead_beef_0000_0000 | x, 0, (x * c) >> (32 + n))).into()));
+        }
+    }
+    run("umulhi32", &funcs.iter().zip(runs).collect::<Vec<_>>());
 }

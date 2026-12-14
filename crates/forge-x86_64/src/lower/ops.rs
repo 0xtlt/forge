@@ -1255,6 +1255,9 @@ impl<'a> Lower<'a> {
         if bits >= 32 && matches!(op, BinaryOp::Imul | BinaryOp::Smulhi | BinaryOp::Umulhi) && self.mul_both_words(op, a, b, rd) {
             return Ok(());
         }
+        if ty == Type::I32 && op == BinaryOp::Umulhi && self.umulhi32_const(a, b, rd, 0) {
+            return Ok(());
+        }
         match op {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
                 if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.deferred_scale_mul(a, inst).is_none() && self.deferred_scale_mul(b, inst).is_none() && self.add_with_carry(inst, op, a, b, rd) {
@@ -1494,6 +1497,17 @@ impl<'a> Lower<'a> {
             }
             BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr => {
                 let count = self.shift_count(b, inst, bits);
+                if ty == Type::I32 && op == BinaryOp::Ushr
+                    && let Some(n) = self.iconst(count)
+                    && let Some(mul) = self.fusable(a, inst)
+                    && let InstData::Binary { op: BinaryOp::Umulhi, args: [x, y] } = *f.inst(mul)
+                    && self.mul_partner(BinaryOp::Umulhi, x, y).is_none()
+                    && self.umulhi32_const(x, y, rd, (n % 32) as u8)
+                {
+                    self.fuse(mul);
+                    self.consume(count);
+                    return Ok(());
+                }
                 let rn = self.reg(a);
                 if let Some(k) = self.iconst(count) {
                     self.consume(count);
@@ -1709,6 +1723,27 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Compute the full unsigned product without tying up RAX and RDX.
+    /// The low 64 bits of signed and unsigned multiplication agree, but
+    /// imul sign-extends imm32, so larger constants need a 32-bit move.
+    fn umulhi32_const(&mut self, a: Value, b: Value, rd: Reg, shift: u8) -> bool {
+        for (x, y) in [(a, b), (b, a)] {
+            let Some(k) = self.iconst(y) else { continue };
+            let rn = self.ext64(x, false);
+            let product = self.new_int();
+            self.consume(y);
+            if let Ok(imm) = i32::try_from(k) {
+                self.emit(MInst::AluImm { op: AluOp::Imul, sz: Sz::Q, flags: false, rd: product, rn, imm });
+            } else {
+                let rm = self.load_const(Sz::L, k);
+                self.emit(MInst::Alu { op: AluOp::Imul, sz: Sz::Q, flags: false, rd: product, rn, rm });
+            }
+            self.emit(MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rd, rn: product, amt: 32 + shift });
+            return true;
+        }
+        false
+    }
+
     /// Both words of a product from one `mul`/`imul`: this multiply and one
     /// of the same two operands just before it in the block, one the low
     /// word (`imul`) and the other the high word (`umulhi`/`smulhi`), as
@@ -1716,6 +1751,25 @@ impl<'a> Lower<'a> {
     /// word to RAX and the high word to RDX, and the low word is the same
     /// signed or unsigned.
     fn mul_both_words(&mut self, op: BinaryOp, a: Value, b: Value, rd: Reg) -> bool {
+        let Some((pi, pop)) = self.mul_partner(op, a, b) else { return false };
+        let low = op == BinaryOp::Imul;
+        let pr = self.f.first_result(pi);
+        let prd = self.vreg(pr);
+        self.c.fused[pi.index()] = true;
+        self.consume(a);
+        self.consume(b);
+        let high_op = if low { pop } else { op };
+        let (lo, hi) = if low { (rd, prd) } else { (prd, rd) };
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
+        self.emit(MInst::Mul1 { signed: high_op == BinaryOp::Smulhi, sz: op_sz(self.ty(a)), rm });
+        self.emit(MInst::Mov { rd: lo, rm: rr(RAX) });
+        self.emit(MInst::Mov { rd: hi, rm: rr(RDX) });
+        true
+    }
+
+    fn mul_partner(&self, op: BinaryOp, a: Value, b: Value) -> Option<(Inst, BinaryOp)> {
         /// Instructions before this one that are searched for its partner.
         const WINDOW: usize = 8;
         let f = self.f;
@@ -1739,10 +1793,10 @@ impl<'a> Lower<'a> {
                 break;
             }
         }
-        let Some((at, pi, pop)) = found else { return false };
+        let (at, pi, pop) = found?;
         let pr = f.first_result(pi);
         if self.c.uses[pr.index()] == 0 {
-            return false;
+            return None;
         }
         // The partner is computed here, at this multiply: nothing in between may
         // read it, fused instructions included. When this multiply is sunk into
@@ -1753,21 +1807,9 @@ impl<'a> Lower<'a> {
             f.for_each_arg(mid, |v| read |= f.resolve(v) == pr);
         }
         if read {
-            return false;
+            return None;
         }
-        let prd = self.vreg(pr);
-        self.c.fused[pi.index()] = true;
-        self.consume(a);
-        self.consume(b);
-        let high_op = if low { pop } else { op };
-        let (lo, hi) = if low { (rd, prd) } else { (prd, rd) };
-        let rn = self.reg(a);
-        let rm = self.reg(b);
-        self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
-        self.emit(MInst::Mul1 { signed: high_op == BinaryOp::Smulhi, sz: op_sz(self.ty(a)), rm });
-        self.emit(MInst::Mov { rd: lo, rm: rr(RAX) });
-        self.emit(MInst::Mov { rd: hi, rm: rr(RDX) });
-        true
+        Some((pi, pop))
     }
 
     /// Combine complementary constant shifts, or the zero-count-safe
@@ -2116,6 +2158,59 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ select
 
+    /// A lexicographic unsigned comparison needs only the borrow from
+    /// comparing the low fields. Subtracting the high fields with that
+    /// borrow sets CF iff x < y or (x == y and low_x < low_y).
+    fn lexicographic_cmp(&mut self, inst: Inst, cond: Value, a: Value, b: Value, rd: Reg) -> Option<()> {
+        let f = self.f;
+        let test = self.fusable(cond, inst)?;
+        let InstData::Icmp { cc, args: [x, y] } = *f.inst(test) else { return None };
+        let (high, low) = match cc {
+            IntCC::Eq => (b, a),
+            IntCC::Ne => (a, b),
+            _ => return None,
+        };
+        let hi = self.fusable(high, inst)?;
+        let lo = self.fusable(low, inst)?;
+        let InstData::Icmp { cc: hc, args: [mut p, mut q] } = *f.inst(hi) else { return None };
+        let InstData::Icmp { cc: lc, args: [u, v] } = *f.inst(lo) else { return None };
+        let same = |a, b| f.resolve(a) == f.resolve(b);
+        if !matches!(self.ty(p), Type::I32 | Type::I64) || self.ty(u).bits() > 64
+            || !(same(x, p) && same(y, q) || same(x, q) && same(y, p))
+        {
+            return None;
+        }
+        // The high comparison runs only on inequality. The low one
+        // determines strictness. Implement <= as the inverse of >.
+        match hc {
+            IntCC::Ult | IntCC::Ule => {}
+            IntCC::Ugt | IntCC::Uge => std::mem::swap(&mut p, &mut q),
+            _ => return None,
+        }
+        let (lhs, rhs, cc) = match lc {
+            IntCC::Ult => (u, v, Cc::B),
+            IntCC::Ugt => (v, u, Cc::B),
+            IntCC::Uge => (u, v, Cc::Ae),
+            IntCC::Ule => (v, u, Cc::Ae),
+            _ => return None,
+        };
+        if cc == Cc::Ae {
+            std::mem::swap(&mut p, &mut q);
+        }
+        self.fuse(test);
+        self.fuse(hi);
+        self.fuse(lo);
+        self.consume(x);
+        self.consume(y);
+        let (rn, rm) = (self.reg(p), self.reg(q));
+        let (left, right) = (self.reg(lhs), self.reg(rhs));
+        let tmp = self.new_int();
+        self.emit(MInst::Cmp { sz: nat_sz(self.ty(u)), rn: left, rm: right });
+        self.emit(MInst::Alu { op: AluOp::Sbb, sz: nat_sz(self.ty(p)), flags: true, rd: tmp, rn, rm });
+        self.emit(MInst::Setcc { cc, rd });
+        Some(())
+    }
+
     fn lower_select(&mut self, inst: Inst, cond: Value, a: Value, b: Value) -> R<()> {
         let f = self.f;
         let ty = self.ty(a);
@@ -2149,6 +2244,9 @@ impl<'a> Lower<'a> {
             let rm = self.reg(b);
             let cc = self.lower_cond(cond, inst);
             self.emit(MInst::FCmov { cc, rd, rn, rm });
+            return Ok(());
+        }
+        if ty == Type::I8 && self.lexicographic_cmp(inst, cond, a, b, rd).is_some() {
             return Ok(());
         }
         match (self.iconst(a), self.iconst(b)) {
@@ -3962,6 +4060,40 @@ block0(v0: i8):
         c
     }
 
+    #[test]
+    fn lexicographic_select_propagates_the_low_borrow() {
+        let lower = |test: &str, high: &str, low: &str, arms: &str| {
+            lower_defs_first(&format!(r#"
+func @cmp(i32, i32, i16, i16) -> i8 export {{
+block0(x: i32, y: i32, u: i16, v: i16):
+  t = icmp {test}
+  h = icmp {high}
+  l = icmp {low}
+  r = select t, {arms}
+  return r
+}}
+"#)).insts
+        };
+        for (test, high, low, arms, expected) in [
+            ("eq x, y", "ult x, y", "ult u, v", "l, h", Cc::B),
+            ("ne y, x", "ugt y, x", "ule u, v", "h, l", Cc::Ae),
+            ("ne x, y", "uge x, y", "ugt v, u", "h, l", Cc::B),
+            ("eq y, x", "ule x, y", "uge v, u", "l, h", Cc::Ae),
+        ] {
+            let code = lower(test, high, low, arms);
+            assert!(code.windows(3).any(|w| matches!(w, [
+                MInst::Cmp { sz: Sz::W, .. },
+                MInst::Alu { op: AluOp::Sbb, sz: Sz::L, flags: true, .. },
+                MInst::Setcc { cc, .. }
+            ] if *cc == expected)), "{code:?}");
+            assert!(!code.iter().any(|i| matches!(i, MInst::Cmov { .. })));
+        }
+        for (high, low) in [("slt x, y", "ult u, v"), ("ult x, y", "slt u, v"), ("ult x, x", "ult u, v")] {
+            let code = lower("eq x, y", high, low, "l, h");
+            assert!(!code.iter().any(|i| matches!(i, MInst::Alu { op: AluOp::Sbb, .. })), "{code:?}");
+        }
+    }
+
     /// `x.saturating_add(1)` passed to a jump: the select is sunk to the
     /// jump, and the add moves there with it to set the carry it reads
     /// (`add; cmovb`, no `setb`), its sum read by the jump after it.
@@ -4030,6 +4162,22 @@ block1(v8: i32, v9: i32):
     /// Two-operand `imul` instructions (the low word computed on its own).
     fn imul_count(c: &super::super::LowerCtx) -> usize {
         c.insts.iter().filter(|i| matches!(i, MInst::Alu { op: AluOp::Imul, .. })).count()
+    }
+
+    #[test]
+    fn shifted_constant_high_word_keeps_the_low_word_pair() {
+        for words in ["l = imul x, c\n  h = umulhi x, c", "h = umulhi c, x\n  l = imul x, c"] {
+            let c = lower_defs_first(&format!("func @f(i32) -> i32, i32 export {{
+block0(x: i32):
+  c = iconst.i32 0xcccccccd
+  {words}
+  n = iconst.i32 3
+  q = ushr h, n
+  return l, q
+}}"));
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Mul1 { sz: Sz::L, signed: false, .. })).count(), 1);
+            assert_eq!(imul_count(&c), 0);
+        }
     }
 
     /// Both words of a product passed to a jump: the low word is sunk to

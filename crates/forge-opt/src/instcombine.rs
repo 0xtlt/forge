@@ -2532,6 +2532,20 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     // Patterns on the defining instructions.
     let da = c.def(a);
     let db = c.def(b);
+    // Shifting back clears exactly the low k bits. Filling them cannot
+    // carry, and the OR overwrites those same bits of the original value.
+    if op == Iadd && (cb.is_some() || ty == Type::I128) {
+        for (shift, m, imm) in [(da, b, cb), (db, a, ca)] {
+            if let Some(InstData::Binary { op: Ishl, args: [hi, l] }) = shift
+                && let Some(InstData::Binary { op: Ushr, args: [x, r] }) = c.def(hi)
+                && let Some(k) = c.ic(l)
+                && k > 0 && k < u128::from(w) && c.ic(r) == Some(k)
+                && imm.or_else(|| const128(c.f, m, 0)) == Some((1u128 << k) - 1)
+            {
+                return Act::Rewrite(InstData::Binary { op: Bor, args: [x, m] });
+            }
+        }
+    }
     // Fields of one word put back together: `x & k1 | x & k2` is
     // `x & (k1 | k2)`, also with another field in between (`x & k1 |
     // (y | x & k2)`: a word of bitfields rebuilt with one field replaced).
@@ -3538,6 +3552,10 @@ fn const128(f: &Function, v: Value, depth: u32) -> Option<u128> {
     let v = f.resolve(v);
     if let Some((_, k)) = const_of(f, v) {
         return Some(k);
+    }
+    // The low half of a wide constant may be a zero-extended negative i64.
+    if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.value_inst_data(v)? {
+        return iconst_of(f, arg).map(|(_, bits)| bits);
     }
     let InstData::Binary { op, args: [a, b] } = *f.value_inst_data(v)? else { return None };
     let ty = f.value_type(v);
@@ -6449,6 +6467,60 @@ block0(p: i64, i: i64, j: i64):
                 let args = [Val::u64(9), Val::u64(i), Val::u64(13)];
                 forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn shift_roundtrip_plus_low_mask_sets_bits() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128] {
+            let w = ty.bits();
+            for k in 1..w {
+                let m = (1u128 << k) - 1;
+                let mask_ir = if k < 64 {
+                    format!("m = iconst.{ty} {m}")
+                } else {
+                    format!("lo = iconst.i64 -1\n  a = uext.i128 lo\n  hi = iconst.i128 {}\n  n = iconst.i128 64\n  b = ishl hi, n\n  m = bor a, b", m >> 64)
+                };
+                for args in ["s, m", "m, s"] {
+                    let src = format!("func @f({ty}) -> {ty} export {{
+block0(x: {ty}):
+  k = iconst.{ty} {k}
+  h = ushr x, k
+  s = ishl h, k
+  {mask_ir}
+  r = iadd {args}
+  return r
+}}");
+                    let cases = lane_edges(w).into_iter().chain([m - 1, m, m + 1]).map(|x| [Val::new(ty, x)]);
+                    let ir = check(&src, cases);
+                    assert!(ir.contains("bor") && !ir.contains("ushr") && !ir.contains("iadd"), "{ir}");
+                }
+                // Exhaust both small domains for every shift. For wider
+                // words also exercise bit patterns across the sign bit.
+                let mut x = 1u128;
+                for i in 0..(1u128 << w.min(16)) {
+                    x = if w <= 16 { i } else { mask(ty, x.wrapping_mul(6364136223846793005).wrapping_add(1)) };
+                    assert_eq!(((x >> k) << k) + m, x | m);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_roundtrip_requires_matching_shifts_and_mask() {
+        for (op, k, m) in [("ushr", 2, 7), ("ushr", 3, 5), ("sshr", 3, 7)] {
+            let src = format!("func @f(i32) -> i32 export {{
+block0(x: i32):
+  a = iconst.i32 {k}
+  b = iconst.i32 3
+  m = iconst.i32 {m}
+  h = {op} x, a
+  s = ishl h, b
+  r = iadd s, m
+  return r
+}}");
+            let ir = check(&src, [[Val::i32(-5)], [Val::i32(17)]]);
+            assert!(!ir.contains("bor"), "{ir}");
         }
     }
 

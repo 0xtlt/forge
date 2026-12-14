@@ -45,6 +45,11 @@ impl<'a> Lower<'a> {
             InstData::Select { cond, args } => self.lower_select(inst, cond, args[0], args[1])?,
             InstData::Load { ty, flags, addr, offset } => {
                 let rd = self.vreg(f.first_result(inst));
+                if ty == Type::I64 && !flags.contains(MemFlags::VOLATILE) && !self.c.loop_of.is_empty()
+                    && self.select_static_slot(inst, rd, addr, offset).is_some()
+                {
+                    return Ok(());
+                }
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
                 let op = self.c.sext_load[inst.index()].unwrap_or_else(|| load_op(ty));
                 self.emit_access(MInst::Load { op, rd, mem }, flags.contains(MemFlags::VOLATILE));
@@ -2533,6 +2538,55 @@ impl<'a> Lower<'a> {
         } else {
             None
         }
+    }
+
+    /// Select the contents of two constant pointer slots instead of selecting
+    /// the tables and then loading. Both addresses cost the same ADRP/ADD as
+    /// the table bases and can be materialized once before the loop.
+    fn select_static_slot(&mut self, inst: Inst, rd: Reg, addr: Value, offset: i32) -> Option<()> {
+        let f = self.f;
+        let select = self.fusable(addr, inst)?;
+        let InstData::Select { cond, args: [a, b] } = *f.inst(select) else { return None };
+        if f.ptr_32 || f.blocks[self.cur_block as usize].cold || self.c.inst_color[select.index()] != self.c.inst_color[inst.index()] {
+            return None;
+        }
+        let li = self.c.li.as_ref()?;
+        let lp = li.block_loop[self.cur_block as usize]?;
+        let pre = self.c.dt.idom(li.loops[lp as usize].header)?;
+        let slot = |v| {
+            let def = self.fusable(v, select)?;
+            let InstData::SymbolAddr { sym: Symbol::Data(id), offset: base } = *f.inst(def) else { return None };
+            let data = self.decls.data(id);
+            let start = i64::from(base) + i64::from(offset);
+            let end = start + i64::from(self.decls.ptr_bytes());
+            if !matches!(data.linkage, Linkage::Local | Linkage::Hidden) || data.kind != DataKind::ReadOnly
+                || start < 0 || end > data.bytes.len() as i64
+            {
+                return None;
+            }
+            // Require one whole pointer relocation, with no overlapping patch.
+            let mut overlapping = data.relocs.iter().filter(|r| {
+                i64::from(r.offset) < end && i64::from(r.offset) + i64::from(self.decls.ptr_bytes()) > start
+            });
+            let r = overlapping.next()?;
+            if i64::from(r.offset) != start || r.addend != 0 || overlapping.next().is_some() {
+                return None;
+            }
+            let Symbol::Func(id) = r.target else { return None };
+            matches!(self.decls.func(id).linkage, Linkage::Local | Linkage::Hidden).then_some(RelocTarget::Func(id))
+        };
+        let (left, right) = (slot(a)?, slot(b)?);
+        self.fuse(select);
+        self.consume(a);
+        self.consume(b);
+        let [rn, rm] = [left, right].map(|target| {
+            let rd = self.new_int();
+            self.c.late_consts.push((pre.0, MInst::SymbolAddr { rd, target, offset: 0, got: false }));
+            rd
+        });
+        let cond = self.cond_flags(cond, select);
+        self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd, rn, rm });
+        Some(())
     }
 
     fn lower_select(&mut self, inst: Inst, cond: Value, a: Value, b: Value) -> R<()> {
