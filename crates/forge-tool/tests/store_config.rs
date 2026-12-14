@@ -529,6 +529,78 @@ fn seed_sized_unit(store_root: &Path, n: u8, len: usize, age_secs: u64) -> PathB
 }
 
 #[test]
+fn manual_gc_lock_timeout_usage() {
+    let tmp = TempDir::new("gc-lock-usage");
+    let home = tmp.path().join("forge-home");
+    let gc = |args: &[&str]| run_forge(&home, tmp.path(), &[&["store", "gc"], args].concat(), &[]);
+    let help = gc(&["--help"]);
+    assert!(help.status.success() && combined(&help).contains("--lock-timeout SECS"));
+    for args in [
+        &["--lock-timeout"][..], &["--lock-timeout="], &["--lock-timeout", "-1"],
+        &["--lock-timeout=1.5"], &["--lock-timeout=18446744073709551616"], &["--auto", "--lock-timeout=0"],
+    ] {
+        let out = gc(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", combined(&out));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--lock-timeout SECS"));
+    }
+    assert!(!home.join("store/v2").exists());
+}
+
+#[test]
+fn manual_gc_lock_waits_for_each_store() {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("gc-lock-wait");
+    let home = tmp.path().join("forge-home");
+    for name in [
+        "store",
+        #[cfg(unix)]
+        "native-cache",
+    ] {
+        let root = home.join(name);
+        let cases: &[(&[&str], Option<&str>)] = &[
+            (&["--lock-timeout", "0"], Some("busy")),
+            (&["--lock-timeout=1"], Some("timed out")),
+            (&["--lock-timeout", "10"], None),
+            (&[], None),
+        ];
+        for &(flags, error) in cases {
+            let unit = seed_sized_unit(&root, 0x11, 4096, 60);
+            let args = [&["store", "gc", "--max-size", "1K", "--older-than", "30"], flags].concat();
+            std::thread::scope(|scope| {
+                let lock = fs::File::options().read(true).write(true).create(true).truncate(false).open(root.join("v2/gc.lock")).unwrap();
+                lock.lock_shared().unwrap();
+                let (send, recv) = mpsc::channel();
+                let started = Instant::now();
+                let run = || run_forge(&home, tmp.path(), &args, &[]);
+                scope.spawn(move || send.send(run()).unwrap());
+                // On failure unwind drops the writer before the scope joins the child runner.
+                if error.is_none() {
+                    assert!(matches!(recv.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout)));
+                    assert!(unit.exists());
+                    drop(lock);
+                }
+                let out = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+                if let Some(message) = error {
+                    assert_eq!(out.status.code(), Some(1), "{name} {args:?}: {}", combined(&out));
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(stderr.contains(name) && stderr.contains("gc.lock") && stderr.contains(message), "{stderr}");
+                    if message == "timed out" {
+                        assert!(started.elapsed() >= Duration::from_secs(1));
+                    }
+                    assert!(unit.exists());
+                } else {
+                    assert!(out.status.success(), "{name} {args:?}: {}", combined(&out));
+                    assert!(!unit.exists());
+                }
+                assert!(!root.join("v2/gc.auto").exists());
+            });
+        }
+    }
+}
+
+#[test]
 fn manual_gc_uses_the_configured_max_size_unless_given_one() {
     let tmp = TempDir::new("manual-gc-max-size");
     let home = tmp.path().join("forge-home");

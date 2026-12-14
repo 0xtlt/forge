@@ -214,7 +214,7 @@ forge doctor                      # is the installation sound?
 forge build --release             # in any Rust project, instead of cargo
 forge run / test / check / clippy / doc / install / bench ...
 forge store status                # size, units, space saved
-forge store gc [--older-than AGE] [--max-size 5G] [--all]
+forge store gc [--older-than AGE] [--max-size 5G] [--all] [--lock-timeout SECS]
 forge store verify [--dry-run]    # rehash every file, quarantine what is damaged or tampered
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
@@ -1206,6 +1206,9 @@ then the files no unit refers to, however new. It holds the store's lock
 file of a unit to its manifest, so a file no manifest names is never one a
 build is still storing, and `--max-size` bounds the whole store. A build
 never waits for that lock: a unit compiled while `gc` runs is not stored.
+Manual GC waits indefinitely unless `--lock-timeout SECS` is set. Each
+store has its own wait budget, shared by the pre-compression lock probe
+and the sweep. Zero means try once at each point and fail if busy.
 With `max_size = "8G"` under `[store]` in
 `$FORGE_HOME/config.toml` (`forge store config set --max-size 8G`), a build
 that compiled anything starts `forge store gc --auto` in the background,
