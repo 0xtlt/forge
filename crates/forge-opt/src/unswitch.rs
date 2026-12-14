@@ -33,6 +33,8 @@
 //! condition: two selectors therefore make at most four families per loop.
 
 use forge_ir::*;
+use forge_ir::analysis::{Cfg, DomTree};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
@@ -42,6 +44,8 @@ use crate::util::*;
 const MAX_BODY: usize = 64;
 /// Most distinct invariant conditions unswitched per function.
 const MAX_UNSWITCHES: usize = 2;
+/// Most block parameters added to carry loop values past the loop's exits.
+const MAX_EXPORTED_PARAMS: usize = 32;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
@@ -93,6 +97,17 @@ struct Candidate {
     edges: [usize; 2],
     /// The loop's single entry edge.
     entry: (Inst, usize),
+    /// Values the loop defines that blocks after it use, and the blocks that
+    /// carry them from the loop to those uses.
+    outs: SmallVec<[OutsideUse; 2]>,
+}
+
+/// A value the loop defines that a block after it uses, and the blocks that
+/// must pass it from the loop to that use.
+struct OutsideUse {
+    value: Value,
+    /// Blocks outside the loop, each gaining a parameter for `value`.
+    cone: SmallVec<[Block; 8]>,
 }
 
 fn value_block(f: &Function, blocks_of: &[Block], v: Value) -> Option<Block> {
@@ -196,10 +211,19 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block]) ->
             if in_loop.contains(ab.index()) || !dt.dominates(ab, entry_block) {
                 continue;
             }
-            // A value of the loop used after it would be defined by the copy
-            // too: no branch of this loop can be unswitched.
-            if !crate::peel::outside_uses(f, &l.blocks, &in_loop).is_empty() {
-                continue 'loops;
+            // A value of the loop used after it would be defined by the
+            // copy too: carry it to those uses in block parameters, unless
+            // a block is not dominated by its definition or there would be
+            // too many.
+            let mut outs: SmallVec<[OutsideUse; 2]> = SmallVec::new();
+            let mut exported = 0;
+            for v in crate::peel::outside_uses(f, &l.blocks, &in_loop) {
+                let Some(cone) = export_cone(f, &blocks_of, cfg, dt, &in_loop, v) else { continue 'loops };
+                exported += cone.len();
+                if exported > MAX_EXPORTED_PARAMS {
+                    continue 'loops;
+                }
+                outs.push(OutsideUse { value: v, cone });
             }
             return Some(Candidate {
                 header: h,
@@ -209,14 +233,128 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block]) ->
                 arg,
                 edges,
                 entry: (et, ee),
+                outs,
             });
         }
     }
     None
 }
 
+/// Blocks outside the loop that must pass `v` on their edges for a use after
+/// the loop, from each use back to the loop. `None` when a block is not
+/// dominated by the definition, or there are too many.
+fn export_cone(
+    f: &Function,
+    blocks_of: &[Block],
+    cfg: &Cfg,
+    dt: &DomTree,
+    in_loop: &BitSet,
+    v: Value,
+) -> Option<SmallVec<[Block; 8]>> {
+    let v = f.resolve(v);
+    let def = match f.value_def(v) {
+        ValueDef::Param(b, _) => b,
+        ValueDef::Result(i, _) => blocks_of[i.index()],
+        ValueDef::Alias(_) => return None,
+    };
+    let uses = |b: Block| {
+        let mut used = false;
+        let mut check = |i: Inst| {
+            f.for_each_arg(i, |a| used |= f.resolve(a) == v);
+        };
+        for &i in f.block_insts(b) {
+            check(i);
+        }
+        if let Some(t) = f.terminator(b) {
+            check(t);
+        }
+        used
+    };
+    let mut cone: SmallVec<[Block; 8]> = SmallVec::new();
+    let mut seen: FxHashMap<Block, ()> = FxHashMap::default();
+    let mut work: SmallVec<[Block; 8]> =
+        f.layout.iter().copied().filter(|&b| !in_loop.contains(b.index()) && uses(b)).collect();
+    while let Some(b) = work.pop() {
+        if seen.insert(b, ()).is_some() {
+            continue;
+        }
+        if !dt.dominates(def, b) {
+            return None;
+        }
+        if in_loop.contains(b.index()) {
+            continue;
+        }
+        cone.push(b);
+        if cone.len() > MAX_EXPORTED_PARAMS {
+            return None;
+        }
+        for &p in cfg.preds(b) {
+            work.push(p);
+        }
+    }
+    Some(cone)
+}
+
+/// Gives every block of each cone a parameter for the value, passes it on
+/// every incoming edge (the loop's own value from the loop, the
+/// predecessor's parameter from outside it) and uses it in the block.
+fn export_outside_uses(f: &mut Function, uses: &[OutsideUse], in_loop: &BitSet) {
+    let mut by_block: FxHashMap<Block, SmallVec<[(Value, Value); 2]>> = FxHashMap::default();
+    for u in uses {
+        for &b in &u.cone {
+            let p = f.append_block_param(b, f.value_type(u.value));
+            by_block.entry(b).or_default().push((u.value, p));
+        }
+    }
+    for (&b, params) in &by_block {
+        for &(v, p) in params {
+            let mut m: FxHashMap<Value, Value> = FxHashMap::default();
+            m.insert(f.resolve(v), p);
+            let insts: SmallVec<[Inst; 8]> = SmallVec::from_slice(f.block_insts(b));
+            for i in insts {
+                crate::unroll::remap_inst(f, i, &m);
+            }
+            if let Some(t) = f.terminator(b) {
+                crate::unroll::remap_inst(f, t, &m);
+            }
+        }
+    }
+    let layout = f.layout.clone();
+    for (&b, params) in &by_block {
+        let old = f.block_params(b).len() - params.len();
+        for &p in &layout {
+            let Some(t) = f.terminator(p) else { continue };
+            for e in 0..num_edges(f, t) {
+                if edge(f, t, e).block != b {
+                    continue;
+                }
+                let mut args: SmallVec<[Value; 8]> =
+                    f.list(edge(f, t, e).args).iter().copied().collect();
+                debug_assert_eq!(args.len(), old);
+                for &(v, _) in params {
+                    let pass = if in_loop.contains(p.index()) {
+                        f.resolve(v)
+                    } else {
+                        by_block[&p].iter().find(|&&(w, _)| w == v).map(|&(_, q)| q).expect("cone is predecessor-closed")
+                    };
+                    args.push(pass);
+                }
+                let args = f.make_list(&args);
+                *edge_mut(f, t, e) = BlockCall { block: b, args };
+            }
+        }
+    }
+}
+
 fn unswitch(f: &mut Function, c: &Candidate) -> Option<Block> {
     let h = c.header;
+    if !c.outs.is_empty() {
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &c.blocks {
+            in_loop.insert(b.index());
+        }
+        export_outside_uses(f, &c.outs, &in_loop);
+    }
     let orig = *f.inst(c.branch);
     let target0 = edge(f, c.branch, c.edges[0]);
     let bmap = crate::tagsplit::clone_blocks(f, &c.blocks);
@@ -559,4 +697,130 @@ block0(n: i64, sel_first: i8, sel_second: i8):
         }
     }
 
+    /// 0xtlt/forge#191: both `Values::get` selectors and the bounds checks of
+    /// the buffer arms, `buffer[i] = interpolate(buffer[i], first.get(i), second.get(i))`.
+    /// The panic exits use the induction, which used to keep the loop from
+    /// being unswitched, and so from being vectorized.
+    fn two_selector_bounds_source() -> String {
+        let mut bytes = Vec::new();
+        for j in 0..96 {
+            let x = match j / 32 {
+                0 => j as f64 * 0.25 - 2.0,
+                1 => 1.5 - (j % 32) as f64 * 0.125,
+                _ => (j % 5) as f64 - 1.0,
+            };
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        format!(
+            r#"
+decl @panic_bounds(i64, i64) import
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i64, i64, i8, i8) local {{
+block0(buf: i64, n: i64, a: i64, na: i64, b: i64, nb: i64, sel_first: i8, sel_second: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block20
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  brif sel_first, block3, block4
+block3:
+  oka = icmp ult i, na
+  brif oka, block5, block6
+block5:
+  pa = iadd a, off
+  xa = load.f64 notrap pa
+  jump block7(xa)
+block4:
+  ka = fconst.f64 0x3ff0000000000000
+  jump block7(ka)
+block6: cold
+  call @panic_bounds(i, na)
+  trap 1
+block7(x: f64):
+  brif sel_second, block8, block9
+block8:
+  okb = icmp ult i, nb
+  brif okb, block10, block11
+block10:
+  pb = iadd b, off
+  yb = load.f64 notrap pb
+  jump block12(yb)
+block9:
+  kb = fconst.f64 0x4000000000000000
+  jump block12(kb)
+block11: cold
+  call @panic_bounds(i, nb)
+  trap 1
+block12(y: f64):
+  pbuf = iadd buf, off
+  al = load.f64 notrap pbuf
+  z = fconst.f64 0x0
+  a0 = fcmp eq al, z
+  brif a0, block13, block14
+block13:
+  jump block17(x)
+block14:
+  one = fconst.f64 0x3ff0000000000000
+  a1 = fcmp eq al, one
+  brif a1, block15, block16
+block15:
+  jump block17(y)
+block16:
+  diff = fsub y, x
+  m = fmul al, diff
+  r = fadd x, m
+  jump block17(r)
+block17(v: f64):
+  store notrap v, pbuf
+  o = iconst.i64 1
+  next = iadd i, o
+  jump block1(next)
+block20:
+  return
+}}
+func @drive(i64, i64, i64, i8, i8) export {{
+block0(n: i64, na: i64, nb: i64, sel_first: i8, sel_second: i8):
+  buf = symbol_addr @mem
+  c256 = iconst.i64 256
+  a = iadd buf, c256
+  c512 = iconst.i64 512
+  b = iadd buf, c512
+  call @kernel(buf, n, a, na, b, nb, sel_first, sel_second)
+  return
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn two_selectors_with_bounds_checks_vectorize() {
+        let source = two_selector_bounds_source();
+        let (original, optimized) = optimize(&source, crate::pipeline_late(OptLevel::O2));
+        assert!(
+            vector_ops(&optimized).iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Fmul, .. })),
+            "{}",
+            kernel(&optimized)
+        );
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let mut panics = 0;
+        for sel_first in [0i8, 1] {
+            for sel_second in [0i8, 1] {
+                for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 16, 17, 31, 32] {
+                    for short in [0, 1, n / 2, n.saturating_sub(1), n, 32] {
+                        let args =
+                            [Val::i64(n), Val::i64(short), Val::i64(short), Val::i8(sel_first), Val::i8(sel_second)];
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        panics += before.result.is_err() as usize;
+                        let after = run_outcome(&optimized, driver, &args, 100_000);
+                        check_refines(&before, &after).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(panics > 0, "the grid must take the panic exits");
+    }
 }
