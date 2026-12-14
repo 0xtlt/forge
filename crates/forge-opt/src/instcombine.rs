@@ -2075,6 +2075,17 @@ fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
     None
 }
 
+/// Integer bits a float type holds exactly: the significand, including the
+/// implicit leading one.
+fn exact_int_bits(f: Type) -> u32 {
+    match f {
+        Type::F16 => 11,
+        Type::F32 => 24,
+        Type::F64 => 53,
+        _ => 0,
+    }
+}
+
 fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
     use UnaryOp::*;
     let from = c.ty(arg);
@@ -2108,6 +2119,22 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             Act::Rewrite(InstData::Unary { op: Uext, ty, arg: y })
         }
         (Sext, InstData::Unary { op: Sext, arg: y, .. }) => Act::Rewrite(InstData::Unary { op: Sext, ty, arg: y }),
+        // A signed integer that is exact in the float comes back unchanged:
+        // `ftos_sat.iN (stof.fF x)` cannot saturate or round when every value
+        // of the source type is representable in `F` and fits in `N`, so it
+        // is the input itself or its sign extension.
+        (FToSSat, InstData::Unary { op: SToF, arg: y, .. })
+            if ty.is_int()
+                && c.ty(y).is_int()
+                && c.ty(y).bits() <= exact_int_bits(from)
+                && ty.bits() >= c.ty(y).bits() =>
+        {
+            if ty == c.ty(y) {
+                Act::Replace(y)
+            } else {
+                Act::Rewrite(InstData::Unary { op: Sext, ty, arg: y })
+            }
+        }
         // Narrowed and widened again, and it fitted all along (a state id
         // taken out of a transition word: `(t >> 43) as u32 as usize`).
         (Uext, InstData::Unary { op: Trunc, arg: y, .. }) if c.ty(y) == ty && umax_of(c.f, y, 0) <= mask(from, u128::MAX) => {

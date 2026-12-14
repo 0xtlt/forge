@@ -16574,3 +16574,69 @@ block0(pc: i64, acc: i64, k: i64):
     assert!(t_arm.contains("+16"), "aarch64: load at pc+16 should stay unrebased for ldp pairing:\n{t_arm}");
     assert!(!t_arm.contains("-8"), "aarch64: entry-block bump must not hoist above pc+8:\n{t_arm}");
 }
+
+/// Every signed i32 is exact in f64, so converting back to a signed i32 or
+/// i64 cannot saturate: the round trip is the input or its sign extension.
+/// Only the signed i32 source and the f64 intermediate allow this.
+#[test]
+fn instcombine_folds_exact_i32_f64_round_trips() {
+    let src = r#"
+func @widen(i32) -> i64 export {
+block0(v0: i32):
+  v1 = stof.f64 v0
+  v2 = ftos_sat.i64 v1
+  return v2
+}
+
+func @same(i32) -> i32 export {
+block0(v0: i32):
+  v1 = stof.f64 v0
+  v2 = ftos_sat.i32 v1
+  return v2
+}
+
+func @keep_i64(i64) -> i64 export {
+block0(v0: i64):
+  v1 = stof.f64 v0
+  v2 = ftos_sat.i64 v1
+  return v2
+}
+
+func @keep_f32(i32) -> i32 export {
+block0(v0: i32):
+  v1 = stof.f32 v0
+  v2 = ftos_sat.i32 v1
+  return v2
+}
+
+func @keep_u32(i32) -> i32 export {
+block0(v0: i32):
+  v1 = utof.f64 v0
+  v2 = ftos_sat.i32 v1
+  return v2
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    let widen = text(&m, "widen");
+    assert_not(&widen, "stof");
+    assert_not(&widen, "ftos_sat");
+    assert_has(&widen, "sext.i64");
+    let same = text(&m, "same");
+    assert_not(&same, "stof");
+    assert_not(&same, "ftos_sat");
+    let keep_i64 = text(&m, "keep_i64");
+    assert_has(&keep_i64, "stof");
+    assert_has(&keep_i64, "ftos_sat");
+    let keep_f32 = text(&m, "keep_f32");
+    assert_has(&keep_f32, "stof.f32");
+    assert_has(&keep_f32, "ftos_sat");
+    let keep_u32 = text(&m, "keep_u32");
+    assert_has(&keep_u32, "utof");
+    assert_has(&keep_u32, "ftos_sat");
+    let ints = [i32::MIN, i32::MAX, -1, 0, 1, 16777217, 123456789, -123456789];
+    let widen_runs: Vec<(&str, Vec<Val>)> = ints.iter().map(|x| ("widen", vec![Val::i32(*x)])).collect();
+    let same_runs: Vec<(&str, Vec<Val>)> = ints.iter().map(|x| ("same", vec![Val::i32(*x)])).collect();
+    let mut runs = widen_runs;
+    runs.extend(same_runs);
+    check_runs(src, &m, &runs);
+}
