@@ -1339,11 +1339,16 @@ type RenameCandidate = (Block, u32, Inst, StackSlot, StackSlot);
 /// one slot and the copy disappears. Both slots must have the same size and
 /// alignment, and neither address may be kept anywhere (stored, returned or
 /// passed to a call that is not `nocapture`): a `nocapture` call that only
-/// uses the source while it runs is fine. The copy block must not be
-/// re-entered (no CFG cycle through it): a later run would restore the
-/// destination from a source that the previous run's writes to the merged
-/// slot may have changed. Bytes the source never wrote stay indeterminate
-/// in the destination, as the copy would have left them.
+/// uses the source while it runs is fine, unless either slot has lifetime
+/// markers and a call can see it: dropping the markers makes an escaped slot
+/// live from its `StackAddr` onward. The backend escapes ordinary call
+/// arguments (`nocapture` included), but ABI `sret`/byref positions are
+/// handled specially, so this guard deliberately counts every call argument
+/// instead of mirroring those ABI rules.
+/// The copy block must not be re-entered (no CFG cycle through it): a later
+/// run would restore the destination from a source that the previous run's
+/// writes to the merged slot may have changed. Bytes the source never wrote
+/// stay indeterminate in the destination, as the copy would have left them.
 fn merge_renamed_slots(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     for _ in 0..MERGE_SCANS {
@@ -1432,6 +1437,12 @@ fn merge_renamed_scan(f: &mut Function, cx: &PassCtx) -> bool {
     // can neither observe nor touch a slot.
     let mut slot_uses: Vec<Vec<(Block, u32)>> = vec![Vec::new(); ns];
     let mut observed = BitSet::new(ns);
+    // Scoped slots and slots a call can see. The backend escapes ordinary
+    // call arguments (`nocapture` included) but handles ABI `sret`/byref
+    // positions specially; counting every call argument here is deliberately
+    // conservative rather than mirroring those ABI rules.
+    let mut scoped = BitSet::new(ns);
+    let mut call_exposed = BitSet::new(ns);
     let mut ambiguous = false;
     for &ub in &f.layout {
         if !dt.is_reachable(ub) {
@@ -1439,6 +1450,9 @@ fn merge_renamed_scan(f: &mut Function, cx: &PassCtx) -> bool {
         }
         for (uk, &ui) in f.block_insts(ub).iter().enumerate() {
             let d = *f.inst(ui);
+            if let InstData::Lifetime { slot, .. } = d {
+                scoped.insert(slot.index());
+            }
             // Address arithmetic keeps the address; its users are indexed.
             let arith = matches!(d, InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. });
             if arith {
@@ -1459,6 +1473,7 @@ fn merge_renamed_scan(f: &mut Function, cx: &PassCtx) -> bool {
                 continue;
             }
             let identity = matches!(d, InstData::Icmp { .. });
+            let is_call = d.is_call();
             f.for_each_arg(ui, |v| match mapped(v) {
                 Ok(Some(s)) if identity => {
                     // `icmp eq &S, &D` is false before the merge and true
@@ -1466,7 +1481,12 @@ fn merge_renamed_scan(f: &mut Function, cx: &PassCtx) -> bool {
                     // this is the explicit guard.)
                     observed.insert(s.index());
                 }
-                Ok(Some(s)) => slot_uses[s.index()].push((ub, uk as u32)),
+                Ok(Some(s)) => {
+                    slot_uses[s.index()].push((ub, uk as u32));
+                    if is_call {
+                        call_exposed.insert(s.index());
+                    }
+                }
                 Err(()) => ambiguous = true,
                 _ => {}
             });
@@ -1493,6 +1513,10 @@ fn merge_renamed_scan(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         let (si, di) = (ss.index(), sd.index());
+        // A scoped call-exposed slot would lose its coloring range: keep it.
+        if (scoped.contains(si) || scoped.contains(di)) && (call_exposed.contains(si) || call_exposed.contains(di)) {
+            continue;
+        }
         let InstData::MemOp { args: [d, s, _], .. } = *f.inst(mc) else { continue };
         if alias.private_slot_of(f, s) != Ok(Some(ss))
             || alias.private_slot_of(f, d) != Ok(Some(sd))
@@ -2186,6 +2210,99 @@ block0(seed: i64):
         let driver = original.decls.func_by_name("driver").unwrap();
         for seed in [0i64, 1] {
             let args = [Val::i64(seed)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
+
+    fn attrs_with_touch(source: &str, name: &str) -> (Module, Module, bool) {
+        optimize_func_attrs(source, name, |m, table| {
+            let touch = m.decls.func_by_name("touch").unwrap();
+            table.set(touch, crate::fnattr::Summary { no_write: true, nocapture: 1, readonly: 1, ..Default::default() });
+        })
+    }
+
+    /// `LOOP_COPY` with lifetime markers on the chosen slots and a
+    /// `nocapture` call on the destination (or a derived destination
+    /// address) after the copy.
+    fn scoped_loop_copy(src_scoped: bool, dst_scoped: bool, derived: bool) -> String {
+        let mut s = LOOP_COPY.to_string();
+        if src_scoped {
+            s = s.replace("  tmp = stack_addr ss0", "  lifetime_start ss0\n  tmp = stack_addr ss0");
+        }
+        if dst_scoped {
+            s = s.replace("  dst = stack_addr ss1", "  lifetime_start ss1\n  dst = stack_addr ss1");
+        }
+        let call = if derived {
+            "  dp = iadd dst, eight\n  after = call @touch(dp)\n"
+        } else {
+            "  after = call @touch(dst)\n"
+        };
+        s = s.replace("  memcpy dst, src, size\n", &format!("  memcpy dst, src, size\n{call}"));
+        let mut ends = String::new();
+        if src_scoped {
+            ends.push_str("  lifetime_end ss0\n");
+        }
+        if dst_scoped {
+            ends.push_str("  lifetime_end ss1\n");
+        }
+        s = s.replace("  r = iadd a, b", &format!("{ends}  r = iadd a, b"));
+        s.replace(
+            "func @driver",
+            "func @touch(i64) -> i64 local {\nblock0(p: i64):\n  x = load.i64 p\n  return x\n}\nfunc @driver",
+        )
+    }
+
+    fn lifetime_slots(m: &Module, name: &str) -> Vec<(usize, LifetimeKind)> {
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        let mut markers = Vec::new();
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                if let InstData::Lifetime { kind, slot } = *f.inst(i) {
+                    markers.push((slot.index(), kind));
+                }
+            }
+        }
+        markers
+    }
+
+    /// Backend slot coloring keeps a scoped, call-exposed slot live from its
+    /// markers, so a sequential scope's frame is reused. Merging drops them
+    /// and makes the slot live from its `StackAddr` onward: skip when either
+    /// operand is scoped and a call can see either address.
+    #[test]
+    fn scoped_copies_exposed_to_a_nocapture_call_stay_separate() {
+        for (src_scoped, dst_scoped, derived) in
+            [(true, true, false), (true, false, false), (false, true, false), (true, true, true)]
+        {
+            let source = scoped_loop_copy(src_scoped, dst_scoped, derived);
+            let (original, optimized, _) = attrs_with_touch(&source, "loop_copy");
+            let what = format!("src={src_scoped} dst={dst_scoped} derived={derived}");
+            assert_eq!(copies(&optimized, "loop_copy"), 1, "the copy stays: {what}");
+            let before_markers = lifetime_slots(&original, "loop_copy");
+            assert!(!before_markers.is_empty(), "scoped case has markers: {what}");
+            let after_markers = lifetime_slots(&optimized, "loop_copy");
+            assert!(!after_markers.is_empty(), "markers stay: {what}");
+            assert_eq!(after_markers, before_markers, "markers stay in order: {what}");
+            let driver = original.decls.func_by_name("driver").unwrap();
+            let args = [Val::i64(1)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok(), "{what}");
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
+
+    /// The same loop-built copy without markers still merges: the guard is
+    /// only about scoped slots.
+    #[test]
+    fn unscoped_loop_copies_exposed_to_a_nocapture_call_still_merge() {
+        for derived in [false, true] {
+            let source = scoped_loop_copy(false, false, derived);
+            let (original, optimized, _) = attrs_with_touch(&source, "loop_copy");
+            assert_eq!(copies(&optimized, "loop_copy"), 0, "unscoped copy merges (derived={derived})");
+            let driver = original.decls.func_by_name("driver").unwrap();
+            let args = [Val::i64(1)];
             let before = run_outcome(&original, driver, &args, 1000);
             assert!(before.result.is_ok());
             check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
