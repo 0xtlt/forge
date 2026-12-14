@@ -366,8 +366,21 @@ impl X64Isa {
         let parent = protected.as_ref().map_or(parent, |(f, _)| f);
         let features = X86Features::of(decls, func);
         let vregs = VecRegs::of(func, features)?;
+        let mut orig_size = Vec::with_capacity(func.slots.len());
+        let mut orig_align = Vec::with_capacity(func.slots.len());
+        for s in &func.slots {
+            let mut size = s.size;
+            let mut align = s.align.max(1);
+            if align > 16 {
+                size = size.checked_add(align - 16).ok_or_else(|| CodegenError::Abi("stack slot too large".into()))?;
+                align = 16;
+            }
+            orig_size.push(size);
+            orig_align.push(align);
+        }
+        let slot_coloring = forge_codegen::stack_slots::color_stack_slots(func, decls, None, &orig_size, &orig_align);
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent, None, (features, vregs), ctx)?);
+        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent { slot_coloring }, None, (features, vregs), ctx)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
         for fl in &o.funclets[1..] {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);

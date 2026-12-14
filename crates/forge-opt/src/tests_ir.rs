@@ -15938,9 +15938,11 @@ block0(x: i64):
 }
 
 #[test]
-fn slot_merge_unscopes_a_destination_started_after_the_source_was_built() {
-    // `StorageLive(dst)` comes after the temporary is built: its writes now
-    // go to the destination before that start, which would scramble them.
+fn slot_merge_hoists_a_destination_started_after_the_source_was_built() {
+    // `StorageLive(dst)` comes after the temporary is built: hoisting
+    // `lifetime_start ss1` ahead of the first rewritten write avoids
+    // scrambling them while keeping `lifetime_end ss1` intact for slot
+    // coloring.
     let src = r#"
 func @f(i64) -> i64 export {
   ss0 = slot 16 align 8
@@ -15963,8 +15965,10 @@ block0(v0: i64):
     let m = passes(src, &["memcpyopt"]);
     let t = text(&m, "f");
     assert_not(&t, "memcpy");
-    assert_not(&t, "lifetime_start ss1");
-    assert_not(&t, "lifetime_end ss1");
+    let start_pos = t.find("lifetime_start ss1").expect("expected hoisted lifetime_start ss1");
+    let store_pos = t.find("store v0,").expect("expected rewritten store");
+    assert!(start_pos < store_pos, "lifetime_start ss1 must precede rewritten store:\n{t}");
+    assert!(t.contains("lifetime_end ss1"), "lifetime_end ss1 must be preserved:\n{t}");
     check_runs(src, &m, &[("f", vec![Val::i64(5)]), ("f", vec![Val::i64(-1)])]);
 }
 
