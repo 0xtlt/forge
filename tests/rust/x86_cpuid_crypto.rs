@@ -262,6 +262,32 @@ mod x86 {
         assert_eq!(has_sha, (l7_0.ebx & (1 << 29)) != 0, "sha std_detect vs cpuid");
         assert_eq!(has_popcnt, (l1.ecx & (1 << 23)) != 0, "popcnt std_detect vs cpuid");
         assert_eq!(has_lzcnt, (ext1.ecx & (1 << 5)) != 0, "lzcnt std_detect vs cpuid");
+
+        // `portable-atomic`'s own `cpuid`, with `rbx` saved in a named
+        // register, sees the same (masked) leaf as `__cpuid`.
+        let named = {
+            let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
+            unsafe {
+                std::arch::asm!(
+                    "mov r8, rbx",
+                    "cpuid",
+                    "xchg r8, rbx",
+                    out("r8") ebx,
+                    inout("eax") 1u32 => eax,
+                    inout("ecx") 0u32 => ecx,
+                    out("edx") edx,
+                    options(nostack, preserves_flags),
+                );
+            }
+            // `ebx` bits 24..32 are the APIC id of the core that ran it.
+            (eax, ebx & 0x00ff_ffff, ecx, edx)
+        };
+        assert_eq!(
+            named,
+            (l1.eax, l1.ebx & 0x00ff_ffff, l1.ecx, l1.edx),
+            "cpuid with rbx saved in r8 vs __cpuid"
+        );
+
         // CMPXCHG16B, MOVBE, RDRAND and F16C (leaf 1), ERMSB, RDSEED and ADX
         // (leaf 7 `ebx`), GFNI and VAES (leaf 7 `ecx`): `std_detect` reads
         // their CPUID bit alone, so raw CPUID and `is_x86_feature_detected!`
