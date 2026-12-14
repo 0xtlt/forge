@@ -21,6 +21,18 @@ fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
 }
 
+#[test]
+fn size_policy_skips_optional_function_and_loop_padding() {
+    let ir = leaf_loop(4, None);
+    let speed = compile(&ir, LINUX);
+    for policy in ["s", "z"] {
+        let sized = compile(&ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n")), LINUX);
+        assert_eq!(sized.align, 4);
+        assert!(sized.code.len() <= speed.code.len());
+    }
+    assert!(speed.align >= 16);
+}
+
 /// `n` values live around a loop that calls nothing, besides the counter
 /// and the bound, then three ways out: a tail call and two returns. With a
 /// `slot` of that many bytes, stored to on entry and read on the way out.
@@ -232,6 +244,26 @@ fn may_omit_frame_pointers_drop_the_record_of_functions_with_calls() {
 }
 
 #[test]
+fn single_slot_supplies_call_alignment() {
+    let ir = r#"
+decl @use(i64) import
+func @slot(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p
+  call @use(p)
+  r = load.i64 p
+  return r
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    // The return address and the slot already make a 16-byte frame.
+    assert_eq!(prologue_cfa(&cf), (vec![16], 0));
+    assert_eq!(cf.code[0], 0x50); // push rax
+}
+
+#[test]
 fn frame_pointer_policies_follow_rustc() {
     // Non-leaf (the default, and Darwin's policy): the record in functions
     // with calls only. Always: in leaves too.
@@ -303,6 +335,109 @@ fn narrow_ctz_of_a_tested_value_is_a_plain_bit_scan() {
     // No `cmov` fix-up for a zero input either way.
     for cf in [&tested, &any] {
         assert_eq!(count(&cf.code, &[0x0f, 0x44]) + count(&cf.code, &[0x0f, 0x45]), 0, "cmov: {:02x?}", cf.code);
+    }
+}
+
+#[test]
+fn bit_scan_uses_only_bounds_that_exclude_zero_on_its_edge() {
+    for (predicate, fixup) in [("uge x, k", 0), ("ult k, x", 0), ("ult x, k", 1), ("ne x, k", 1)] {
+        let ir = format!(r#"
+func @width(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 128
+  c = icmp {predicate}
+  brif c, block1, block2
+block1:
+  n = clz.i64 x
+  return n
+block2:
+  return k
+}}
+"#);
+        let code = compile(&ir, LINUX).code;
+        assert_eq!(count(&code, &[0x0f, 0x44]), fixup, "{predicate}: {code:02x?}");
+        if predicate == "uge x, k" {
+            assert!(!code.windows(3).any(|w| w[0] == 0x83 && w[2] == 127), "unexpected cmp imm8 at default opt: {code:02x?}");
+        }
+    }
+}
+
+#[test]
+fn imm8_compare_bound_narrowing_is_gated_to_opt_size() {
+    let cases = [
+        ("ult", 128i64, 127u8),
+        ("uge", 128i64, 127u8),
+        ("slt", 128i64, 127u8),
+        ("sge", 128i64, 127u8),
+        ("ule", -129i64, (-128i8) as u8),
+        ("ugt", -129i64, (-128i8) as u8),
+        ("sle", -129i64, (-128i8) as u8),
+        ("sgt", -129i64, (-128i8) as u8),
+    ];
+    for (pred, imm, narrowed) in cases {
+        let ir = format!(r#"
+func @bound(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 {imm}
+  c = icmp {pred} x, k
+  brif c, block1, block2
+block1:
+  a = iconst.i64 1
+  return a
+block2:
+  b = iconst.i64 2
+  return b
+}}
+"#);
+        let speed = compile(&ir, LINUX).code;
+        let orig_bytes = (imm as i32).to_le_bytes();
+        assert!(
+            speed.windows(6).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xf8 && w[2..6] == orig_bytes),
+            "{pred} {imm} default should keep imm32: {speed:02x?}"
+        );
+        assert!(
+            !speed.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xf8 == 0xf8 && w[2] == narrowed),
+            "{pred} {imm} default should not narrow to imm8: {speed:02x?}"
+        );
+        for policy in ["s", "z"] {
+            let sized_ir = ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n"));
+            let sized = compile(&sized_ir, LINUX).code;
+            assert!(
+                sized.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xf8 == 0xf8 && w[2] == narrowed),
+                "{pred} {imm} opt_size {policy} should narrow to imm8 {narrowed:#x}: {sized:02x?}"
+            );
+            assert!(
+                !sized.windows(6).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xf8 && w[2..6] == orig_bytes),
+                "{pred} {imm} opt_size {policy} should not keep imm32: {sized:02x?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bit_length_folds_the_truncated_count_only_on_the_nonzero_edge() {
+    for (pred, fixup) in [("uge", 0), ("ult", 1)] {
+        let ir = format!(r#"
+func @length(i64) -> i32 export {{
+block0(x: i64):
+  k = iconst.i64 128
+  c = icmp {pred} x, k
+  brif c, block1, block2
+block1:
+  n = clz.i64 x
+  count = trunc.i32 n
+  bias = iconst.i32 70
+  result = isub bias, count
+  return result
+block2:
+  one = iconst.i32 1
+  return one
+}}
+"#);
+        let code = compile(&ir, LINUX).code;
+        assert_eq!(count(&code, &[0x0f, 0xbd]), 1, "{code:02x?}");
+        assert_eq!(count(&code, &[0x0f, 0x44]), fixup, "{code:02x?}");
+        assert_eq!(count(&code, &[63]), fixup, "{code:02x?}");
     }
 }
 
@@ -686,6 +821,81 @@ fn frame_disps(code: &[u8]) -> (usize, usize) {
         }
     }
     (d8, d32)
+}
+
+#[test]
+fn optional_elf_frame_base_uses_both_halves_of_disp8() {
+    // The last two arguments arrive on the stack. In size-optimized builds,
+    // a 96-byte bias lets both (at rbp+112 and rbp+120) and the locals use
+    // short offsets. Default (speed) builds keep the standard rbp = rsp base.
+    let ir = leaf_loop(12, None);
+    let speed = compile_fp(&ir, FramePointers::MayOmit);
+    assert!(speed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{:02x?}", speed.code);
+    let UnwindInfo::DwarfCfi(speed_cfi) = &speed.unwind else { panic!("{:?}", speed.unwind) };
+    let speed_ops = cfi_ops(speed_cfi);
+    assert!(!speed_ops.iter().any(|(op, args)| *op == 0x0c && args.first() == Some(&6)), "unexpected biased CFA: {speed_ops:?}");
+
+    for policy in ["s", "z"] {
+        let sized_ir = ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n"));
+        let cf = compile_fp(&sized_ir, FramePointers::MayOmit);
+        assert!(cf.code.starts_with(&[0x55, 0x48, 0x8d, 0x6c, 0x24, 0xa0]), "{policy}: {:02x?}", cf.code);
+        let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
+        let ops = cfi_ops(cfi);
+        assert!(ops.contains(&(0x0c, vec![6, 112])), "{policy}: CFA = rbp + 112: {ops:?}");
+        assert!(ops.contains(&(0x0c, vec![7, 8])), "{policy}: CFA = rsp + 8 after pop rbp: {ops:?}");
+        assert_eq!(frame_disps(&cf.code).1, 0, "{policy}");
+        let fixed = compile_fp(&sized_ir, FramePointers::Always);
+        assert!(fixed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{policy}");
+        assert!(cf.code.len() < fixed.code.len(), "{policy}");
+    }
+}
+
+#[test]
+fn large_slot_fields_can_use_a_biased_base_across_a_call() {
+    let ir = r#"
+decl @use(i64) import
+func @fields(i64) -> i64 export {
+  ss0 = slot 4096 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store x, p+3888
+  store x, p+3952
+  call @use(p)
+  a = load.i64 p+3888
+  b = load.i64 p+3952
+  sum = iadd a, b
+  return sum
+}
+"#;
+    let live = ir.replace("return sum", "r = iadd sum, x\n  return r");
+
+    // Default (speed) builds keep the unbiased rbp = rsp frame base.
+    for src in [ir, live.as_str()] {
+        let speed = compile_fp(src, FramePointers::MayOmit);
+        assert!(speed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{:02x?}", speed.code);
+        let UnwindInfo::DwarfCfi(cfi) = &speed.unwind else { panic!("{:?}", speed.unwind) };
+        let ops = cfi_ops(cfi);
+        assert!(!ops.iter().any(|(op, args)| *op == 0x0c && args.first() == Some(&6)), "unexpected biased CFA: {ops:?}");
+    }
+
+    for policy in ["s", "z"] {
+        let sized_ir = ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n"));
+        let cf = compile_fp(&sized_ir, FramePointers::MayOmit);
+        let fixed = compile_fp(&sized_ir, FramePointers::NonLeaf);
+        assert!(cf.code.len() < fixed.code.len(), "{policy}: {:02x?} vs {:02x?}", cf.code, fixed.code);
+        let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
+        assert!(cfi_ops(cfi).contains(&(0x0c, vec![6, 136])), "{policy}");
+        assert!(fixed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{policy}");
+
+        // Keeping x live over the call saves a GPR. Both LEAs now fit
+        // with a 128-byte bias: -128 on entry and +120 on exit.
+        let sized_live = live.replace("export {\n", &format!("export {{\n  opt_size {policy}\n"));
+        let cf = compile_fp(&sized_live, FramePointers::MayOmit);
+        assert!(cf.code.starts_with(&[0x55, 0x48, 0x8d, 0x6c, 0x24, 0x80]), "{policy}: {:02x?}", cf.code);
+        assert_eq!(count(&cf.code, &[0x48, 0x8d, 0x65, 0x78]), 1, "{policy}");
+        let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("{:?}", cf.unwind) };
+        assert!(cfi_ops(cfi).contains(&(0x0c, vec![6, 144])), "{policy}");
+    }
 }
 
 #[test]

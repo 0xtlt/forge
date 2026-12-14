@@ -159,6 +159,8 @@ pub struct LowerCtx {
     pub(crate) loop_pgo: Vec<u64>,
     /// Function PGO entry count (`None` without PGO).
     pub(crate) pgo_entry_count: Option<u64>,
+    /// Optimize code size (`-C opt-level=s` / `z`).
+    pub(crate) opt_size: bool,
     /// Per-IR-block PGO execution counts (`empty` without PGO).
     pub(crate) pgo_block_counts: Vec<u64>,
     /// Whether the function supplied a preferred emission order (`emit_order`).
@@ -187,9 +189,6 @@ pub struct LowerCtx {
     /// System V variadic definition that reads its arguments: the scratch
     /// slot holding the register save area and the initial `va_list`.
     pub va_area: Option<u32>,
-    /// A volatile store was lowered to `StoreImm`: the emitter must leave
-    /// the width and order of this function's immediate stores alone.
-    pub volatile_imm_store: bool,
     /// Call to lower as a tail call (its block's `return` was skipped).
     pub tail_call: Option<Inst>,
     /// Invoking call of the block being lowered: its result moves are
@@ -553,6 +552,7 @@ impl<'a> Lower<'a> {
         c.loop_parent.clear();
         c.loop_pgo.clear();
         c.pgo_entry_count = f.pgo_entry_count;
+        c.opt_size = f.opt_size != forge_ir::OptSize::None;
         c.pgo_block_counts.clear();
         if !f.pgo_block_counts.is_empty() {
             c.pgo_block_counts.extend_from_slice(&f.pgo_block_counts);
@@ -576,7 +576,6 @@ impl<'a> Lower<'a> {
         c.extra_slots.clear();
         c.outgoing_size = 0;
         c.outgoing_align = 16;
-        c.volatile_imm_store = false;
         c.has_calls = false;
         c.asm_stack = false;
         c.has_v256_call_ret = false;
@@ -658,8 +657,13 @@ impl<'a> Lower<'a> {
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                // A lifetime marker emits nothing: loads fold across it.
-                if (d.writes_memory() && !pure_call(d) && !matches!(d, InstData::Lifetime { .. })) || matches!(d, InstData::Trap { .. }) {
+                // A lifetime marker emits nothing: loads fold across it. A
+                // sync barrier (an acquire/seqcst load, an atomic write or a
+                // fence) starts a new epoch: loads must not fold across it.
+                if (d.writes_memory() && !pure_call(d) && !matches!(d, InstData::Lifetime { .. }))
+                    || matches!(d, InstData::Trap { .. })
+                    || d.is_sync_barrier()
+                {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -2520,6 +2524,24 @@ impl<'a> Lower<'a> {
         let sz = nat_sz(ty);
         if let Some(imm) = self.imm(b) {
             self.consume(b);
+            // In size-optimized builds, compare against the adjacent endpoint
+            // when that turns an imm32 into a sign-extended imm8. Don't cross
+            // the sign bit of an i8 comparison (already a one-byte immediate).
+            let (cc, imm) = if self.c.opt_size {
+                match (cc, imm) {
+                    (IntCC::Ult, 128) if sz != Sz::B => (IntCC::Ule, 127),
+                    (IntCC::Uge, 128) if sz != Sz::B => (IntCC::Ugt, 127),
+                    (IntCC::Slt, 128) if sz != Sz::B => (IntCC::Sle, 127),
+                    (IntCC::Sge, 128) if sz != Sz::B => (IntCC::Sgt, 127),
+                    (IntCC::Ule, -129) => (IntCC::Ult, -128),
+                    (IntCC::Ugt, -129) => (IntCC::Uge, -128),
+                    (IntCC::Sle, -129) => (IntCC::Slt, -128),
+                    (IntCC::Sgt, -129) => (IntCC::Sge, -128),
+                    _ => (cc, imm),
+                }
+            } else {
+                (cc, imm)
+            };
             // cmp [mem], imm
             if let Some(u) = user
                 && let Some(d) = self.fusable(a, u)

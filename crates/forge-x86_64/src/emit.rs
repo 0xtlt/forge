@@ -13,6 +13,10 @@
 //!   outgoing stack args        <- rsp
 //! ```
 //!
+//! On ELF when the frame record is optional and optimizing for size, rbp
+//! can point `fp_bias` bytes below the saved rbp. Add that bias to the rbp
+//! offsets above.
+//!
 //! Leaf functions that need no stack and no callee-saved registers get no
 //! frame at all. On ELF, a function that calls nothing (tail calls aside)
 //! gets no frame record either: it pushes the callee-saved registers it
@@ -99,6 +103,7 @@ enum FixKind {
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
+    short_tables: bool,
     seh_record: Vec<u8>,
     /// End byte offset of the prologue described by `cfi_rows`.
     prologue_end: u32,
@@ -279,11 +284,13 @@ struct Frame {
     needs_vzeroupper: bool,
     xscratch: u8,
     needs_frame: bool,
-    /// The prologue builds the rbp frame record (`push rbp; mov rbp, rsp`).
+    /// The prologue saves rbp and uses it as a fixed frame base.
     /// Without it (`needs_frame` and not `fp`: an ELF leaf function), the
     /// prologue only pushes the callee-saved registers and moves rsp, which
     /// the DWARF CFI describes, and everything is addressed from rsp.
     fp: bool,
+    /// Distance from rbp up to the saved rbp. Zero for a frame record.
+    fp_bias: i32,
     /// Callee-saved registers in push order.
     saved: Vec<PReg>,
     /// Nonvolatile XMM registers and their offsets above the final rsp.
@@ -309,8 +316,8 @@ struct Frame {
 enum CfiRow {
     /// The CFA is rsp + this.
     CfaOffset(u32),
-    /// The CFA is rbp + the offset it had (`mov rbp, rsp`).
-    CfaRbp,
+    /// The CFA is rbp + this (`mov` or `lea` after `push rbp`).
+    CfaRbp(u32),
     /// The CFA is rsp + this again (`pop rbp`).
     CfaRsp(u32),
     /// The register (DWARF number) is saved at CFA - this.
@@ -388,6 +395,7 @@ struct Emitter<'a> {
     lines: &'a mut Vec<(u32, u64)>,
     remat_def: &'a [u32],
     table_values: &'a [u64],
+    short_tables: bool,
     /// The words of each `MInst::VConst512`.
     consts512: &'a [[u64; 8]],
     /// The words of each `MInst::VexAluPool256` literal.
@@ -598,7 +606,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         compact_unwind(&frame, prologue_off)
     };
     // Also at least the alignment of every `asm!` block (`place_aligned_asm`).
-    let mut align = loop_align.max(16);
+    // Size builds need only the alignment of the data and inline assembly
+    // in the function. The object writer also honors explicit function alignment.
+    let mut align = loop_align.max(if lc.opt_size { 4 } else { 16 });
     if !ec.pool.is_empty() {
         align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0xCC));
         for &(at, idx) in ec.pool_fix.iter() {
@@ -606,12 +616,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
-    } else if ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
+    } else if !lc.opt_size && ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
         // Align small functions to the next power of two of their size (4
         // to 64 bytes) so they never straddle a 16B/32B fetch block or a
         // 64B cache and op-cache line: a hot small function (a recursive
         // one, a callee in a loop) then fetches from one line.
         align = (ec.code.len() as u32).next_power_of_two().clamp(4, 64).max(loop_align);
+    }
+    if !ec.value_tables.fixups.is_empty() {
+        align = align.max(ValueTables::ALIGN as u32);
     }
     ec.value_tables.append(&mut ec.code);
     if !ec.jt_tables.is_empty() {
@@ -625,8 +638,14 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             for k in start..start + len {
                 let dst = ec.forward[lc.jt_targets[k as usize] as usize];
                 let target = ec.label_off[dst as usize];
-                let rel = (target as i64 - base as i64) as i32;
-                ec.code.extend_from_slice(&rel.to_le_bytes());
+                let rel = target as i64 - base as i64;
+                if ec.short_tables {
+                    let off = i16::try_from(rel)
+                        .map_err(|_| CodegenError::Invalid("jump table entry out of reach".into()))?;
+                    ec.code.extend_from_slice(&off.to_le_bytes());
+                } else {
+                    ec.code.extend_from_slice(&(rel as i32).to_le_bytes());
+                }
             }
         }
     }
@@ -800,7 +819,35 @@ fn emit_relaxed(
     darwin: bool,
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<(u32, EmittedCallSites, u32)> {
-    let (num_insts, mut call_sites, num_branches) = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+    // Try half-width jump tables. Before relaxation the entire function is
+    // an upper bound on every table displacement, except for up to 31 bytes
+    // of padding per loop header. Inline asm already reserved its padding.
+    // Re-emit only oversized dispatchers, before any fixups are applied.
+    ec.short_tables = !lc.jt_targets.is_empty();
+    let mut emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+    if ec.short_tables {
+        let headers = ec.loop_header_of.iter().filter(|&&l| l != NONE).count();
+        // Bound the last table's base, not its end: entries point back
+        // into the code. Include literal data and inter-table padding in
+        // the same order as final emission.
+        let mut bound = ec.code.len() + 31 * headers;
+        if let Some(align) = ec.pool.iter().map(|lit| lit.size).max() {
+            bound = bound.next_multiple_of(align as usize) + ec.pool.iter().map(|lit| lit.size as usize).sum::<usize>();
+        }
+        if !ec.value_tables.fixups.is_empty() {
+            bound = bound.next_multiple_of(ValueTables::ALIGN) + ec.value_tables.bytes.len();
+        }
+        let too_far = ec.jt_tables.iter().any(|&(_, _, len)| {
+            let base = bound.next_multiple_of(4);
+            bound = base + 2 * len as usize;
+            base > 1 << 15
+        });
+        if too_far {
+            ec.short_tables = false;
+            emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+        }
+    }
+    let (num_insts, mut call_sites, num_branches) = emitted;
     thread_jumps(ec);
     if !relax_env().0 {
         relax(ec, &mut call_sites);
@@ -900,6 +947,7 @@ fn emit_once(
         lines: &mut ec.lines,
         remat_def: &ec.remat_def,
         table_values: &lc.table_values,
+        short_tables: ec.short_tables,
         consts512: &lc.consts512,
         consts256: &lc.consts256,
         value_tables: &mut ec.value_tables,
@@ -1397,7 +1445,7 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
 /// alignment actually applied (0, 16, or 32) so the function alignment
 /// preserves those offsets at runtime.
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
-    if lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
+    if lc.opt_size || lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
         return 0;
     }
     let pgo_hot_loop = |loop_id: u32| -> bool {
@@ -2075,8 +2123,6 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
     if peepholes() {
         any |= three_way_sbb(lc, &infos, uses, dead);
         any |= narrow_ext_tests(lc, &infos, uses, dead);
-    }
-    if !lc.volatile_imm_store && peepholes() {
         any |= merge_zero_stores(lc, &infos, dead);
     }
     lc.call_infos = infos;
@@ -2263,7 +2309,7 @@ fn split_amode(m: AMode) -> Option<(AMode, i64)> {
 /// address registers, and through stores to bytes surely apart from its
 /// own. Only immediate stores and the stores of `zeros` (the vector
 /// registers this pass made) are such stores: a `Store` of another
-/// register may be an atomic one, which must stay after every plain store
+/// register may be atomic or volatile, and must stay after every plain store
 /// that precedes it.
 fn zero_partner(insts: &[MInst], dead: &[bool], infos: &[CallInfo], zeros: u32, after: std::ops::Range<usize>, base: AMode, disp: i64) -> Option<usize> {
     let apart = |m: AMode, size: i64| match split_amode(m) {
@@ -2313,9 +2359,6 @@ fn zero_partner(insts: &[MInst], dead: &[bool], infos: &[CallInfo], zeros: u32, 
 /// pass). The register serves the following pairs of the block up to the
 /// next call, and its low half the lone zero stores of four or eight bytes
 /// (`movsd` / `movss`, two or three bytes shorter than the immediate).
-///
-/// Not when the function has a volatile immediate store (the caller
-/// checks): its width and its order with the others are observable.
 fn merge_zero_stores(lc: &mut LowerCtx, infos: &[CallInfo], dead: &mut [bool]) -> bool {
     const WINDOW: usize = 16;
     let zeros = lc.vreg_class.len() as u32;
@@ -2766,12 +2809,19 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     }
     // 0: bottom window, 1: middle, 2: top window.
     let align_up_u64 = |v: u64, a: u64| v.div_ceil(a) * a;
+    // A pushed word can supply half of the final 16-byte alignment.
+    // Account for it before rounding in optional-record ELF frames.
+    let aligned_locals = |size: u64, skew: u64| {
+        if leaf { align_up_u64(size + skew, 16) - skew } else { align_up_u64(size, 16) + skew }
+    };
     let mut place = vec![1u8; items.len()];
     // The frame size as estimated from the sizes (alignment gaps may make
     // it larger).
     let est = align_up_u64(items.iter().fold(outgoing as u64, |o, it| align_up_u64(o, it.2 as u64) + it.1 as u64), 8) + canary_bytes as u64;
     // Whether a leaf goes without its record (see `fp` below).
     let mut rsp_only = leaf && align_up_u64(est, 16) < leaf_max;
+    let mut fp_bias = 0;
+    let mut bias_candidate = (0, 0);
     if !env_flag_frame_order() {
         let mut order: Vec<usize> = (0..items.len()).filter(|&i| items[i].0 > 0).collect();
         // Accesses per byte of window taken (8-byte units).
@@ -2779,7 +2829,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         // The top window loses the callee-saved pushes and the padding
         // that aligns the frame (alignment gaps may push the last items
         // out).
-        let pad = align_up_u64(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
+        let pad = aligned_locals(est, 8 * (saved.len() as u64 % 2)) - est;
         let fill = |mut top_cap: i64, place: &mut [u8]| {
             let mut bot_cap: i64 = 128 - outgoing as i64;
             for &i in &order {
@@ -2793,23 +2843,40 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
                 }
             }
         };
-        fill(if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 }, &mut place);
+        let top = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 - canary_bytes as i64 } else { 0 };
+        fill(top, &mut place);
+        // Bytes beyond [rbp + disp8]: one for an rsp SIB, three for
+        // disp32 from rbp, four for disp32 from rsp.
+        let cost = |place: &[u8], far: u64| -> u64 {
+            order.iter().map(|&i| u64::from(items[i].0) * match place[i] { 2 => 0, 0 => 1, _ => far }).sum()
+        };
         if rsp_only {
             // Without a frame record there is no window below rbp: what it
             // holds takes a 4-byte displacement from rsp. The leaf keeps
             // its record when that costs more bytes than the record itself
             // (`push rbp; mov rbp, rsp`, and a `pop rbp` in each epilogue).
-            // Bytes an access takes beyond a `[rbp + disp8]` one: 1 for
-            // `[rsp + disp8]`, 3 for `[rbp + disp32]`, 4 for `[rsp + disp32]`.
             let mut leaf_place = vec![1u8; items.len()];
             fill(0, &mut leaf_place);
-            let cost = |place: &[u8], far: u64| -> u64 {
-                order.iter().map(|&i| u64::from(items[i].0) * match place[i] { 2 => 0, 0 => 1, _ => far }).sum()
-            };
             let exits = lc.insts.iter().filter(|mi| matches!(mi, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. })).count();
             rsp_only = cost(&leaf_place, 4) <= cost(&place, 3) + 4 + exits.max(1) as u64;
             if rsp_only {
                 place = leaf_place;
+            }
+        }
+        // Only frames already using rbp in size-optimized builds. EVEX
+        // compressed displacements have a different cost model and benefit
+        // from aligned offsets.
+        if lc.opt_size && leaf && !rsp_only && est > top as u64 && est < X86_FRAME_MAX && !lc.zmm {
+            let (bias, overhead) = frame_bias(&lc.insts, saved.is_empty());
+            if bias > 0 {
+                let mut wider = vec![1u8; items.len()];
+                fill(top + i64::from(bias), &mut wider);
+                if cost(&wider, 3) + overhead < cost(&place, 3) {
+                    place = wider;
+                    fp_bias = bias;
+                } else {
+                    bias_candidate = (bias, overhead);
+                }
             }
         }
     }
@@ -2878,10 +2945,8 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     // callee-saved pushes. Without the record, the return address and the
     // pushes take `8 + 8 * saved` bytes: stack slots and calls still get a
     // 16-byte aligned rsp, a leaf without slots moves no rsp at all.
-    let mut locals = align_up_u64(off, 16);
-    if needs_frame && (if fp { saved.len() % 2 == 1 } else { (off > 0 || lc.has_calls) && saved.len() % 2 == 0 }) {
-        locals += 8;
-    }
+    let odd = if fp { saved.len() % 2 == 1 } else { (off > 0 || lc.has_calls) && saved.len() % 2 == 0 };
+    let locals = aligned_locals(off, if needs_frame && odd { 8 } else { 0 });
     if locals > X86_FRAME_MAX {
         let can_address = |o: i64| -> bool {
             let from_rsp = o >= 0 && o <= X86_FRAME_MAX as i64;
@@ -2946,6 +3011,32 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             || lc.has_v512_call_ret
             || edit_uses_ymm
             || lc.insts.iter().any(|mi| inst_uses_ymm(mi, ymm || zmm)));
+    let depth = locals + 8 * saved.len() as u64;
+    if depth > X86_FRAME_MAX {
+        fp_bias = 0;
+    } else if bias_candidate.0 != 0 && depth > 128 {
+        // A large slot may fit in neither window as a whole, but many
+        // of its individual fields can still use short displacements.
+        let (bias, overhead) = bias_candidate;
+        let saving = |off: i64| {
+            if off <= 0 || !(129..=128 + i64::from(bias)).contains(&(depth as i64 - off)) {
+                0
+            } else if off < 128 {
+                1
+            } else {
+                3
+            }
+        };
+        let mut gain: u64 = spill_off.iter().zip(&ucount).map(|(&off, &n)| saving(off as i64) * u64::from(n)).sum();
+        for mi in &lc.insts {
+            if let Some((slot, off)) = slot_access_of(mi) {
+                gain += saving(ec.slot_off[slot as usize] as i64 + i64::from(off));
+            }
+        }
+        if gain > overhead {
+            fp_bias = bias;
+        }
+    }
     Ok(Frame {
         win64: lc.win64,
         win64_abi: win64,
@@ -2959,6 +3050,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         xscratch,
         needs_frame,
         fp,
+        fp_bias,
         saved,
         saved_xmm,
         locals,
@@ -2968,6 +3060,31 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         parent_slots,
         unwind_help,
     })
+}
+
+/// When ELF permits omitting the frame record in size-optimized builds,
+/// point rbp into the locals so both signs of disp8 reach slots. Keep the
+/// setup/teardown LEAs and incoming stack arguments within disp8 too.
+fn frame_bias(insts: &[MInst], no_saves: bool) -> (i32, u64) {
+    // The prologue can encode -128; for the epilogue to encode the
+    // reverse displacement there must be at least one saved GPR.
+    let mut bias = if no_saves { 120 } else { 128 };
+    // Two more bytes for LEA instead of MOV, up to two for the CFA offset.
+    let mut cost = 4;
+    for mi in insts {
+        match mi {
+            MInst::Load { mem: AMode::InArg { off }, .. } | MInst::Lea { mem: AMode::InArg { off }, .. } => {
+                if !(0..=104).contains(off) {
+                    return (0, 0);
+                }
+                bias = bias.min(104 - off);
+            }
+            MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
+                if no_saves => cost += 1,
+            _ => {}
+        }
+    }
+    (bias, cost)
 }
 
 /// True when a non-COFF frame cannot be encoded in Apple's x86-64 RBP compact
@@ -3045,10 +3162,13 @@ fn encode_cfi_rows(rows: &[(u32, CfiRow)], code_len: u32) -> Vec<u8> {
                 out.push(0x0e); // DW_CFA_def_cfa_offset
                 cfi_uleb(&mut out, u64::from(n));
             }
-            CfiRow::CfaRbp => {
+            CfiRow::CfaRbp(n) => {
                 cfi_advance(&mut out, &mut last_pc, at);
-                out.push(0x0d); // DW_CFA_def_cfa_register
+                out.push(if n == 16 { 0x0d } else { 0x0c }); // def_cfa_register or def_cfa
                 cfi_uleb(&mut out, 6); // rbp
+                if n != 16 {
+                    cfi_uleb(&mut out, u64::from(n));
+                }
             }
             CfiRow::CfaRsp(n) => {
                 cfi_advance(&mut out, &mut last_pc, at);
@@ -3702,6 +3822,13 @@ fn emit_body(
             em.gap_flags_live = mi.reads_flags() || (flags_live && mi.keeps_flags());
             while ek < edits.len() && edits[ek].gap == i {
                 let e = edits[ek];
+                if matches!(e.from, Loc::Remat(_)) && matches!(e.to, Loc::Stack(_))
+                    && !lc.asm_regs.contains(xmm(em.frame.xscratch))
+                    && let Some(n) = em.zero_spills(&edits[ek..])
+                {
+                    ek += n;
+                    continue;
+                }
                 em.emit_edit(e.from, e.to, e.class)?;
                 ek += 1;
             }
@@ -4626,7 +4753,7 @@ impl Emitter<'_> {
     fn sp_mem(&self, off: i64) -> Mem {
         let f = self.frame;
         if f.fp && f.realign == 0 && !f.funclet {
-            let d = off - (f.locals as i64 + 8 * f.saved.len() as i64);
+            let d = off - (f.locals as i64 + 8 * f.saved.len() as i64) + i64::from(f.fp_bias);
             if (-128..=127).contains(&d) || (off > 127 && i32::try_from(d).is_ok()) {
                 return Mem::base(RBPH, d as i32);
             }
@@ -4658,7 +4785,7 @@ impl Emitter<'_> {
             AMode::InArg { off } => {
                 let f = self.frame;
                 if f.fp {
-                    Mem::base(RBPH, 16 + off)
+                    Mem::base(RBPH, 16 + f.fp_bias + off)
                 } else {
                     // Above the locals, the pushes and the return address
                     // (no locals nor pushes without a frame).
@@ -4691,9 +4818,9 @@ impl Emitter<'_> {
             self.cfi_rows.push((at, CfiRow::CfaOffset(16)));
             self.cfi_rows.push((at, CfiRow::Saved(6, 16))); // rbp = DWARF 6
         }
-        self.mov_rr(Sz::Q, RBPH, RSPH);
+        self.lea(Sz::Q, RBPH, Mem::base(RSPH, -fr.fp_bias));
         if record_cfi {
-            self.cfi_rows.push((self.pos(), CfiRow::CfaRbp));
+            self.cfi_rows.push((self.pos(), CfiRow::CfaRbp(16 + fr.fp_bias as u32)));
         }
         for (j, &p) in fr.saved.iter().enumerate() {
             self.push(hw(p));
@@ -4935,11 +5062,7 @@ impl Emitter<'_> {
             // The x64 unwinder recognizes add rsp, imm; pop...; ret.
             if fr.locals > 0 { self.grp1_ri(0, Sz::Q, RSPH, fr.locals as i32); }
         } else if fr.locals > 0 || fr.realign > 0 {
-            if fr.saved.is_empty() {
-                self.mov_rr(Sz::Q, RSPH, RBPH);
-            } else {
-                self.lea(Sz::Q, RSPH, Mem::base(RBPH, -8 * fr.saved.len() as i32));
-            }
+            self.lea(Sz::Q, RSPH, Mem::base(RBPH, fr.fp_bias - 8 * fr.saved.len() as i32));
         }
         for &p in fr.saved.iter().rev() {
             self.pop(hw(p));
@@ -4970,6 +5093,41 @@ impl Emitter<'_> {
     }
 
     // ------------------------------------------------------------ edits
+
+    /// Consecutive zero spills in one parallel move can share an XMM
+    /// zero, and adjacent spill slots can take both words in one store.
+    fn zero_spills(&mut self, edits: &[forge_codegen::Edit]) -> Option<usize> {
+        if self.xscratch_busy || edits.get(1)?.gap != edits[0].gap {
+            return None;
+        }
+        let offset = |e: &forge_codegen::Edit| {
+            let (Loc::Remat(v), Loc::Stack(s)) = (e.from, e.to) else { return None };
+            if e.gap != edits[0].gap || e.class != RegClass::Int {
+                return None;
+            }
+            let def = self.remat_def[v as usize];
+            matches!(self.insts.get(def as usize), Some(MInst::MovImm { value: 0, .. })).then(|| self.frame.spill_off[s as usize])
+        };
+        // Keep singletons as immediate stores. The XORPS leaves live
+        // flags intact but overwrites any sign mask cached in the scratch.
+        offset(&edits[0])?;
+        offset(&edits[1])?;
+        let x = self.frame.xscratch;
+        self.xscratch_mask = None;
+        self.vconst(x, [0, 0]);
+        let mut slots = edits.iter().map_while(offset).fuse().peekable();
+        let mut n = 0;
+        while let Some(a) = slots.next() {
+            if let Some(b) = slots.next_if(|&b| a.abs_diff(b) == 8) {
+                self.sse_m(sse::MOVUPS_ST, x, self.sp_mem(a.min(b) as i64));
+                n += 2;
+            } else {
+                self.sse_m(sse::MOVSD_ST, x, self.sp_mem(a as i64));
+                n += 1;
+            }
+        }
+        Some(n)
+    }
 
     fn emit_edit(&mut self, from: Loc, to: Loc, class: RegClass) -> R<()> {
         if class != RegClass::Int || (matches!(from, Loc::Stack(_)) && matches!(to, Loc::Stack(_))) {
@@ -6097,6 +6255,7 @@ impl Emitter<'_> {
                 match op {
                     BitOp::Popcnt => enc::rr(self.code, 0xF3, w, 0x0FB8, d, n, 0),
                     BitOp::CtzNonZero => enc::rr(self.code, 0, w, 0x0FBC, d, n, 0),
+                    BitOp::Bsr => enc::rr(self.code, 0, w, 0x0FBD, d, n, 0),
                     BitOp::ClzNonZero => {
                         enc::rr(self.code, 0, w, 0x0FBD, d, n, 0);
                         self.grp1_ri(6, Sz::L, d, bits as i32 - 1);
@@ -7086,8 +7245,9 @@ impl Emitter<'_> {
                 let (i, t) = (h(idx), h(tmp));
                 // lea r11, [rip + table] (patched when table is emitted after code)
                 let at = enc::rm(self.code, 0, true, 0x8D, R11H, Mem::rip(), false);
-                // movsxd tmp, dword [r11 + idx*4]; add tmp, r11; jmp tmp
-                enc::rm(self.code, 0, true, 0x63, t, Mem { base: R11H, index: i, shift: 2, disp: 0 }, false);
+                // Sign-extend into tmp, keeping a live index intact.
+                let (opcode, shift) = if self.short_tables { (0x0fbf, 1) } else { (0x63, 2) };
+                enc::rm(self.code, 0, true, opcode, t, Mem { base: R11H, index: i, shift, disp: 0 }, false);
                 self.grp1_rr(0, Sz::Q, t, R11H);
                 enc::rr(self.code, 0, false, 0xFF, 4, t, 0);
                 self.jt_tables.push((at as u32, start, len));
@@ -7675,6 +7835,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         xscratch: 15,
         needs_frame: false,
         fp: false,
+        fp_bias: 0,
         saved: Vec::new(),
         saved_xmm: Vec::new(),
         locals: 0,
@@ -7701,6 +7862,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         lines: &mut lines,
         remat_def: &[],
         table_values: &[],
+        short_tables: false,
         consts512: &[],
         consts256: &[],
         value_tables: &mut ValueTables::default(),
@@ -7992,14 +8154,50 @@ mod tests {
         assert_eq!(optimize(&non_writing, &[]), non_writing);
     }
 
-    /// `machine_dce` on one block, with `volatile` as the lowering's flag.
-    fn stores(insts: &[MInst], volatile: bool) -> Vec<MInst> {
+    #[test]
+    fn zero_spills_combine_only_within_a_free_scratch_gap() {
+        use forge_codegen::Edit;
+        let mut lc = LowerCtx::default();
+        lc.insts = vec![
+            MInst::Mov { rd: rr(RAX), rm: rr(RDI) },
+            MInst::Ret { info: 0 },
+            MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: 0 },
+        ];
+        lc.call_infos.push(CallInfo::default());
+        lc.mblocks.push(MBlock { end: 2, ir_block: NONE, ..MBlock::default() });
+        lc.num_mblock_ids = 1;
+        lc.emit_seq.push(0);
+        let f = Function::new("spills", forge_ir::Signature::new(&[], &[]));
+        let spill = |gap, s| Edit { gap, from: Loc::Remat(0), to: Loc::Stack(s), class: RegClass::Int };
+        let emit = |edits| {
+            let mut ec = EmitCtx::default();
+            ec.ra_out.edits = edits;
+            ec.ra_out.num_spill_slots = 2;
+            ec.remat_def.push(2);
+            ec.scratch_bool.resize(2, false);
+            ec.forward.push(0);
+            let frame = layout_frame(&lc, &mut ec, &reg_env(), &f, &Default::default(), false).unwrap();
+            emit_once(&lc, &mut ec, &frame, &[], &[], false, None).unwrap();
+            ec.code
+        };
+        let together = emit(vec![spill(0, 1), spill(0, 0)]);
+        assert!(together.windows(2).any(|w| w == [0x0f, 0x11]));
+        let separated = emit(vec![spill(0, 0), spill(1, 1)]);
+        let save = Edit { gap: 0, from: Loc::Reg(xmm(0)), to: Loc::Scratch, class: RegClass::Vector };
+        let restore = Edit { from: Loc::Scratch, to: Loc::Reg(xmm(1)), ..save };
+        let busy = emit(vec![save, spill(0, 0), spill(0, 1), restore]);
+        for code in [separated, busy] {
+            assert_eq!(code.iter().filter(|&&b| b == 0xc7).count(), 2, "{code:02x?}");
+        }
+    }
+
+    /// `machine_dce` on one block.
+    fn stores(insts: &[MInst]) -> Vec<MInst> {
         let mut lc = LowerCtx::default();
         lc.insts.extend_from_slice(insts);
         lc.vreg_class.resize(4, RegClass::Int);
         lc.call_infos.push(CallInfo::default());
         lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
-        lc.volatile_imm_store = volatile;
         machine_dce(&mut lc, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
         assert_eq!(lc.mblocks[0].end as usize, lc.insts.len());
         lc.insts
@@ -8017,12 +8215,12 @@ mod tests {
         let wide = |disp| MInst::Store { op: StoreOp::V128, rs: z, mem: at(disp) };
         // Both orders; the merged store is at the lower address, in the
         // place of the second one.
-        assert_eq!(stores(&[zero(8), zero(16)], false), [vconst, wide(8)]);
-        assert_eq!(stores(&[zero(16), zero(8)], false), [vconst, wide(8)]);
+        assert_eq!(stores(&[zero(8), zero(16)]), [vconst, wide(8)]);
+        assert_eq!(stores(&[zero(16), zero(8)]), [vconst, wide(8)]);
         // Later pairs reuse the register; then lone stores of 8 and 4 bytes.
         let lone4 = MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(100) };
         assert_eq!(
-            stores(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4], false),
+            stores(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4]),
             [
                 vconst,
                 wide(0),
@@ -8038,19 +8236,17 @@ mod tests {
         let one = |disp| MInst::StoreImm { sz: Sz::Q, imm: 1, mem: at(disp) };
         let phys = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Base { base: rr(RDI), disp } };
         for code in [vec![zero(8)], vec![zero(8), zero(24)], vec![narrow(8), narrow(12)], vec![one(8), one(16)], vec![phys(8), phys(16)], vec![zero(8), lone4]] {
-            assert_eq!(stores(&code, false), code);
+            assert_eq!(stores(&code), code);
         }
-        // A volatile immediate store in the function: nothing changes.
-        assert_eq!(stores(&[zero(8), zero(16)], true), [zero(8), zero(16)]);
         // What the first store may pass: pure definitions of other
         // registers, immediate stores to other bytes of the same base.
         let def = |rd| MInst::MovImm { sz: Sz::Q, rd, value: 3 };
         let used = MInst::Store { op: StoreOp::Q64, rs: other, mem: AMode::Base { base: rr(RSI), disp: 0 } };
-        assert_eq!(stores(&[zero(8), def(other), zero(16), used], false), [vconst, def(other), wide(8), used]);
-        assert_eq!(stores(&[zero(8), one(32), zero(16)], false), [vconst, one(32), wide(8)]);
+        assert_eq!(stores(&[zero(8), def(other), zero(16), used]), [vconst, def(other), wide(8), used]);
+        assert_eq!(stores(&[zero(8), one(32), zero(16)]), [vconst, one(32), wide(8)]);
         // (With the register at hand, the narrow zero stores use it too.)
         let low4 = |disp| MInst::Store { op: StoreOp::F32, rs: z, mem: at(disp) };
-        assert_eq!(stores(&[zero(8), narrow(4), narrow(16), zero(0)], false), [vconst, low4(4), low4(16), wide(0)]);
+        assert_eq!(stores(&[zero(8), narrow(4), narrow(16), zero(0)]), [vconst, low4(4), low4(16), wide(0)]);
         // What it may not pass.
         let load = |mem| MInst::Load { op: LoadOp::Q64, rd: other, mem };
         let reg_store = |mem| MInst::Store { op: StoreOp::Q64, rs: other, mem };
@@ -8077,22 +8273,22 @@ mod tests {
             MInst::CmpImm { sz: Sz::Q, rn: other, imm: 1 },
         ] {
             let code = [def(other), zero(8), barrier, zero(16), used];
-            assert_eq!(stores(&code, false), code, "{barrier:?}");
+            assert_eq!(stores(&code), code, "{barrier:?}");
         }
         // Stack slots: another slot is apart, the same bytes are not.
         let on_slot = |slot, off| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Slot { slot, off } };
         let slot_store = |op, slot| MInst::Store { op, rs: z, mem: AMode::Slot { slot, off: 0 } };
-        let got = stores(&[on_slot(0, 0), on_slot(1, 0), on_slot(0, 8)], false);
+        let got = stores(&[on_slot(0, 0), on_slot(1, 0), on_slot(0, 8)]);
         assert_eq!(got, [vconst, slot_store(StoreOp::F64, 1), slot_store(StoreOp::V128, 0)]);
         let code = [on_slot(0, 0), MInst::StoreImm { sz: Sz::L, imm: 0, mem: AMode::Slot { slot: 0, off: 4 } }, on_slot(0, 8)];
-        assert_eq!(stores(&code, false), code);
+        assert_eq!(stores(&code), code);
         // The register does not outlive a call, nor the window of the search.
         let call = MInst::CallInd { rn: other, info: 0 };
-        assert_eq!(stores(&[def(other), zero(0), zero(8), call, zero(64)], false), [def(other), vconst, wide(0), call, zero(64)]);
+        assert_eq!(stores(&[def(other), zero(0), zero(8), call, zero(64)]), [def(other), vconst, wide(0), call, zero(64)]);
         let mut far = vec![zero(8)];
         far.extend((0..20).map(|k| one(64 + 8 * k)));
         far.push(zero(16));
-        assert_eq!(stores(&far, false), far);
+        assert_eq!(stores(&far), far);
     }
 
     #[test]
