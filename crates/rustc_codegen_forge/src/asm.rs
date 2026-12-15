@@ -1269,17 +1269,20 @@ fn cli_enabled_features(flags: &str) -> Vec<&str> {
 }
 
 /// The `.arch_extension` lines that text assembled for `def_id` (or, with
-/// `None`, for the crate) needs on aarch64: its `#[target_feature]`s and
-/// `-Ctarget-feature`, less the session's own features, which the
-/// assembler's default has. Empty on other targets.
+/// `None`, for the crate) needs on aarch64: its `#[target_feature]`s,
+/// `-Ctarget-cpu` and `-Ctarget-feature`, less the target's own default
+/// features, which the assembler starts with. Empty on other targets.
 pub(crate) fn aarch64_feature_directives(tcx: rustc_middle::ty::TyCtxt<'_>, def_id: Option<rustc_hir::def_id::DefId>) -> String {
     if tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
         return String::new();
     }
-    let baseline: Vec<&str> =
-        tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id()).iter().map(|f| f.as_str()).collect();
-    let function = def_id.map(|d| tcx.asm_target_features(d));
-    let features = function.into_iter().flatten().map(|f| f.as_str()).chain(cli_enabled_features(&tcx.sess.opts.cg.target_feature));
+    let baseline = crate::aarch64_default_target_features(&tcx.sess.target);
+    let target_def = def_id.unwrap_or_else(|| rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
+    let features = tcx
+        .asm_target_features(target_def)
+        .iter()
+        .map(|f| f.as_str())
+        .chain(cli_enabled_features(&tcx.sess.opts.cg.target_feature));
     arch_extension_lines(features, &baseline)
 }
 
