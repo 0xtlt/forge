@@ -809,7 +809,7 @@ fn recoloring_does_not_add_vector_cycle_spills() {
 
     let mut ra = RegAllocator::new();
     ra.prepare(&f, &env).unwrap();
-    ra.find_loops(&f);
+    ra.find_loops(&f, &env);
     ra.build_intervals(&f, &env).unwrap();
     ra.group_pieces(f.vreg_class.len());
     // With b in r2 the edge is r0 -> r1, r2 -> r0. A tentative
@@ -2247,7 +2247,8 @@ fn loops_of(succs: &[&[u32]]) -> Vec<Option<(u32, u32)>> {
         ra.preds.extend((0..succs.len() as u32).filter(|&p| succs[p as usize].contains(&b)));
         ra.pred_start.push(ra.preds.len() as u32);
     }
-    ra.find_loops(&f);
+    let env = RegEnv { allocatable: [vec![], vec![]], callee_saved: PRegSet::EMPTY, partially_saved: PRegSet::EMPTY, vector_units: 2 };
+    ra.find_loops(&f, &env);
     (0..succs.len()).map(|b| Some(ra.loop_inner[b]).filter(|&h| h != NONE).map(|h| (h, ra.loop_end[h as usize]))).collect()
 }
 

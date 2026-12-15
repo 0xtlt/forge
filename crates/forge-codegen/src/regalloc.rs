@@ -2208,6 +2208,14 @@ pub struct RegAllocator {
     /// or more distinct non-cold in-loop successors (e.g. a switch / parser /
     /// VM dispatch loop where individual arms run less often than the header).
     loop_branching: Vec<bool>,
+    /// Per block: true for a loop header and the linear chain of single-pred
+    /// non-cold blocks directly reached from it before any in-loop branch
+    /// (e.g. a VM dispatch header spine that runs on every turn).
+    loop_spine: Vec<bool>,
+    /// Per loop header: true when the loop is branching and has more block
+    /// parameters than callee-saved integer registers, so spilling is inevitable
+    /// across calls inside the loop body.
+    loop_many_params: Vec<bool>,
     /// Per block in a loop: where the nearest jump back to the header of
     /// its innermost loop ends, at or after the block (or NONE).
     back_pos: Vec<u32>,
@@ -2315,6 +2323,8 @@ pub struct RegAllocator {
     callee_pairs: &'static [(PReg, PReg)],
     /// See [`RegAllocator::set_vector_scratch`].
     vector_scratch: bool,
+    /// See [`RegAllocator::set_branching_loop_heuristics`].
+    branching_loop_heuristics: bool,
 
     unhandled: BinaryHeap<Reverse<u64>>,
     unhandled_init: Vec<u64>,
@@ -2386,7 +2396,7 @@ impl RegAllocator {
         let now = || if stats { Some(std::time::Instant::now()) } else { None };
         let t0 = now();
         self.prepare(f, env)?;
-        self.find_loops(f);
+        self.find_loops(f, env);
         if self.fast {
             self.copy_adj_start.clear();
             self.copy_adj.clear();
@@ -2449,7 +2459,7 @@ impl RegAllocator {
 
     // ------------------------------------------------------------ prepare
 
-    fn find_loops(&mut self, f: &RaFunc) {
+    fn find_loops(&mut self, f: &RaFunc, env: &RegEnv) {
         let nb = f.blocks.len();
         self.has_loops = false;
         self.vreg_weights_ready = false;
@@ -2550,6 +2560,55 @@ impl RegAllocator {
                     }
                 }
             }
+        }
+        if self.branching_loop_heuristics {
+            // Mark each loop's header spine: the header plus any single-predecessor
+            // non-cold blocks sequentially entered before the loop fans out.
+            self.loop_spine.clear();
+            self.loop_spine.resize(nb, false);
+            self.loop_many_params.clear();
+            self.loop_many_params.resize(nb, false);
+            let callee_int = env.allocatable[RegClass::Int.bank()]
+                .iter()
+                .filter(|&&r| env.callee_saved.contains(r))
+                .count();
+            for h in 0..nb {
+                let end = self.loop_end[h];
+                if end == NONE {
+                    continue;
+                }
+                if self.loop_branching[h] && f.block_params(h).len() > callee_int {
+                    self.loop_many_params[h] = true;
+                }
+                self.loop_spine[h] = true;
+                let mut cur = h as u32;
+                loop {
+                    let mut uniq = NONE;
+                    let mut multi = false;
+                    for &s in f.block_succs(cur as usize) {
+                        if s > cur && s <= end && !f.is_block_cold(s as usize) {
+                            if uniq == NONE {
+                                uniq = s;
+                            } else if s != uniq {
+                                multi = true;
+                                break;
+                            }
+                        }
+                    }
+                    if multi
+                        || uniq == NONE
+                        || self.pred_start[uniq as usize + 1] - self.pred_start[uniq as usize] != 1
+                        || self.loop_spine[uniq as usize]
+                    {
+                        break;
+                    }
+                    self.loop_spine[uniq as usize] = true;
+                    cur = uniq;
+                }
+            }
+        } else {
+            self.loop_spine.clear();
+            self.loop_many_params.clear();
         }
         // The nearest back edge after each block. Going backwards, the
         // back edge seen last is the nearest one (kept per header, in
@@ -3602,6 +3661,20 @@ impl RegAllocator {
         self.vector_scratch = on;
     }
 
+    /// Enables branching-loop register allocation heuristics (header-spine
+    /// tracking, pre-spilling single-use non-spine header parameters that cross
+    /// calls when parameters exceed callee-saved GPRs, zero-use split-tail
+    /// trimming, and refined branching-loop eviction tiers).
+    ///
+    /// Intended for ISAs with wide register files (such as AArch64) where large
+    /// switch / VM-dispatch loops benefit from keeping header-spine state in
+    /// callee-saved registers. Off by default so narrower register files (such
+    /// as 16-GPR x86-64) avoid extra spills on vectorized loops with runtime
+    /// alias checks.
+    pub fn set_branching_loop_heuristics(&mut self, on: bool) {
+        self.branching_loop_heuristics = on;
+    }
+
     pub fn set_callee_pairs(&mut self, pairs: &'static [(PReg, PReg)], env: &RegEnv) {
         let mut seen = PRegSet::EMPTY;
         for reg in pairs.iter().flat_map(|&(a, b)| [a, b]) {
@@ -3848,6 +3921,100 @@ impl RegAllocator {
                 self.stat_inactive += self.inactive.len() as u64;
             }
             let vreg = self.intervals[id as usize].vreg;
+            // If `vreg` is already stored in its spill slot (or rematerializable)
+            // and this split child extends past its last register use (e.g. a
+            // spilled loop-carried switch value live-through subsequent arms),
+            // return the zero-use tail to its spill location immediately. This
+            // avoids holding a register with no remaining uses and prevents
+            // cascading dead reloads at the entry of later switch arms.
+            if self.branching_loop_heuristics
+                && !self.fast
+                && self.intervals[id as usize].start() > self.def_pos[vreg as usize]
+                && (self.spill_slot[vreg as usize] != NONE || self.is_remat(vreg))
+            {
+                let (istart, iend, last_use) = {
+                    let it = &self.intervals[id as usize];
+                    let lu = it.uses(&self.uses).iter().rev().filter(|&&u| u & 1 != 0).map(|&u| u >> 1).next();
+                    (it.start(), it.end(), lu)
+                };
+                match last_use {
+                    None => {
+                        self.intervals[id as usize].spilled = true;
+                        self.has_spills = true;
+                        continue;
+                    }
+                    Some(lu) => {
+                        let mut cut = (lu + 2) & !1;
+                        if cut < iend {
+                            if let Some(&b) = self.inst_block.get((cut / 2) as usize) {
+                                let mut h = self.loop_inner[b as usize];
+                                while h != NONE {
+                                    if !self.intervals[id as usize].covers(self.block_start[h as usize]) {
+                                        break;
+                                    }
+                                    let e = self.loop_end[h as usize] as usize + 1;
+                                    let loop_end_pos = self.block_start.get(e).copied().unwrap_or(u32::MAX);
+                                    if loop_end_pos > iend {
+                                        break;
+                                    }
+                                    cut = cut.max(loop_end_pos);
+                                    h = self.loop_parent[h as usize];
+                                }
+                            }
+                            if cut > istart && cut < iend {
+                                let tail = self.split(id, cut);
+                                if tail != NONE {
+                                    self.intervals[tail as usize].spilled = true;
+                                    self.has_spills = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // In a branching loop with more header parameters than callee-saved
+            // registers (e.g. a large VM dispatch switch), keep single-use
+            // non-spine parameters that cross calls in their spill slot at the
+            // loop header instead of letting `try_alloc_free` hand them scarce
+            // callee-saved registers that other arms then have to reload on
+            // every backedge.
+            if self.branching_loop_heuristics && !self.fast && bank == RegClass::Int.bank() && self.has_loops {
+                let (istart, iend) = {
+                    let it = &self.intervals[id as usize];
+                    (it.start(), it.end())
+                };
+                let cur_b = self.inst_block[(istart / 2) as usize] as usize;
+                if self.loop_many_params[cur_b] && istart == self.block_start[cur_b] {
+                    self.ensure_vreg_weights();
+                    let w_cur = self.block_weight[cur_b];
+                    let flags = self.vreg_hot_flags[vreg as usize];
+                    if flags & VREG_USED_IN_HEADER == 0
+                        && self.vreg_max_weight[vreg as usize] <= w_cur
+                        && self.vreg_use_weight[vreg as usize] <= w_cur.saturating_mul(2)
+                    {
+                        let (fu, class, crosses_call) = {
+                            let it = &self.intervals[id as usize];
+                            let fu = it.next_reg_use(&self.uses, istart);
+                            let cc = self.call_hits(&mut [], it, istart, iend).blocked() != PRegSet::EMPTY;
+                            (fu, it.class, cc)
+                        };
+                        if crosses_call && fu.is_none_or(|u| (u & !1) > istart) {
+                            self.slot_of(vreg, class);
+                            self.intervals[id as usize].spilled = true;
+                            self.has_spills = true;
+                            if let Some(u) = fu {
+                                let (sp, lazy) = self.reload_pos((istart & !1) + 2, u);
+                                let child = self.split(id, sp);
+                                if child != NONE {
+                                    self.intervals[child as usize].lazy_until = lazy;
+                                    self.push_unhandled(child);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             let regs: &[PReg] = if !self.takes_upper(vreg) {
                 &lower
             } else if !upper_first.is_empty() && self.upper_first[vreg as usize] {
@@ -4310,7 +4477,13 @@ impl RegAllocator {
                     if w > max_w {
                         max_w = w;
                     }
-                    if has_loops && self.loop_end[b] != NONE {
+                    if has_loops
+                        && if self.branching_loop_heuristics {
+                            self.loop_spine[b]
+                        } else {
+                            self.loop_end[b] != NONE
+                        }
+                    {
                         flags |= VREG_USED_IN_HEADER;
                     }
                 }
@@ -4339,11 +4512,14 @@ impl RegAllocator {
 
     /// Eviction cost tier of `v` relative to an interval starting in `cur_b`
     /// (with block weight `w_cur` and innermost loop `cur_loop`):
-    /// - `0`: rematerializable constant, or only used in strictly colder blocks
+    /// - `0`: rematerializable constant, live-through without uses in `cur_loop`,
+    ///   single-use non-spine branching-loop param, or only used in colder blocks
     /// - `1`: normal (same-depth value in a non-branching loop or loop header,
     ///   or non-hot local temporary)
-    /// - `2`: hotter than `cur_b`, or hot loop-carried value when `cur_b` is a
-    ///   non-header arm of a branching loop (avoid evicting)
+    /// - `2`: multi-arm loop-carried value in a non-header arm of a branching
+    ///   loop (or rematerializable loop value viewed from a cold block)
+    /// - `3`: loop-carried value used on a branching loop's header spine
+    /// - `4`: used in a strictly hotter block than `cur_b` (e.g. an inner loop)
     #[inline]
     fn hot_tier(&self, v: u32, w_cur: u32, cur_b: usize, cur_loop: u32, used_in_cur_loop: bool) -> u8 {
         let mw = self.vreg_max_weight[v as usize];
@@ -4363,7 +4539,7 @@ impl RegAllocator {
             return 0;
         }
         if mw > w_cur {
-            return 2;
+            return if self.branching_loop_heuristics { 4 } else { 2 };
         }
         // A value live-through `cur_loop` with no register uses anywhere inside
         // `cur_loop` (including wrapped around its backedge) costs zero reloads
@@ -4372,17 +4548,38 @@ impl RegAllocator {
         if cur_loop != NONE && !used_in_cur_loop {
             return 0;
         }
-        // Only protect same-depth loop-carried values over local temporaries
-        // when `cur_b` is a non-header block of a branching loop (e.g. a rare
-        // VM-dispatch or parser switch arm). Inside a loop header or a
-        // non-branching loop every instruction runs on every turn, so Belady's
-        // furthest-next-use rule must remain in effect to avoid spilling
-        // short-lived temporaries ahead of dormant loop-carried values.
-        if w_cur >= 4
+        if self.branching_loop_heuristics {
+            // In a branching loop (e.g. VM dispatch or parser switch), values used
+            // on the header spine run on every turn (tier 3), multi-arm loop-carried
+            // values are protected over single-arm temporaries (tier 2), and
+            // single-use loop-carried values never used on the header spine are
+            // deprioritized (tier 0) so they do not displace hot state at the header.
+            if w_cur >= 4 && cur_loop != NONE && self.loop_branching[cur_loop as usize] {
+                let flags = self.vreg_hot_flags[v as usize];
+                if flags & VREG_LOOP_CARRIED != 0 {
+                    let uw = self.vreg_use_weight[v as usize];
+                    if flags & VREG_USED_IN_HEADER != 0 {
+                        return 3;
+                    }
+                    if uw <= w_cur.saturating_mul(2) {
+                        return 0;
+                    }
+                    if cur_b != cur_loop as usize {
+                        return 2;
+                    }
+                }
+            }
+        } else if w_cur >= 4
             && cur_loop != NONE
             && cur_b != cur_loop as usize
             && self.loop_branching[cur_loop as usize]
         {
+            // Only protect same-depth loop-carried values over local temporaries
+            // when `cur_b` is a non-header block of a branching loop (e.g. a rare
+            // VM-dispatch or parser switch arm). Inside a loop header or a
+            // non-branching loop every instruction runs on every turn, so Belady's
+            // furthest-next-use rule must remain in effect to avoid spilling
+            // short-lived temporaries ahead of dormant loop-carried values.
             let flags = self.vreg_hot_flags[v as usize];
             if flags & VREG_LOOP_CARRIED != 0 {
                 let uw = self.vreg_use_weight[v as usize];
@@ -4507,11 +4704,20 @@ impl RegAllocator {
                     let cur_tier = self.hot_tier(vreg, w_cur, cur_b, cur_loop, true);
                     let cur_mw = self.vreg_max_weight[vreg as usize];
                     let cur_uw = self.vreg_use_weight[vreg as usize];
-                    cur_tier < 2
-                        || cur_mw < reg_max_weight[ri]
-                        || (cur_b != cur_loop as usize
-                            && cur_mw == reg_max_weight[ri]
-                            && cur_uw < reg_use_weight[ri])
+                    cur_tier < best_tier
+                        || (cur_tier == best_tier
+                            && (cur_mw < reg_max_weight[ri]
+                                || (cur_b != cur_loop as usize
+                                    && cur_mw == reg_max_weight[ri]
+                                    && cur_uw < reg_use_weight[ri])))
+                } else if self.branching_loop_heuristics
+                    && best_tier >= 1
+                    && self.hot_tier(vreg, w_cur, cur_b, cur_loop, true) == 0
+                {
+                    // Do not evict a hot/normal interval for a tier-0 interval
+                    // (e.g. a single-arm loop param in a branching switch loop)
+                    // that does not need a register at `start`.
+                    true
                 } else {
                     false
                 }
@@ -7450,6 +7656,171 @@ mod hotness_eviction_tests {
         ra.run(&small, &env, &mut out).unwrap();
         assert!(ra.before_float_recolor.is_empty());
         assert_eq!(out.allocs.len(), small.operands.len());
+    }
+
+    #[test]
+    fn branching_loop_spills_single_use_params_and_trims_dead_tails() {
+        // Simulate a VM dispatch loop with more header block params than
+        // callee-saved registers, where:
+        // - header spine (block 1 -> block 2) uses `hot_a` and `hot_b` on every turn,
+        // - arms (blocks 3..=6) each use at most one single-arm param and contain a call,
+        // - block 3 reloads its single-arm param `cold_0`; later arms (4..=6) never read
+        //   `cold_0` and must NOT get cascading dead reloads of `cold_0` at block entry.
+        let p = PReg;
+        let env = RegEnv {
+            allocatable: [vec![p(0), p(1), p(2), p(3)], vec![]],
+            callee_saved: PRegSet::EMPTY.with(p(2)).with(p(3)),
+            partially_saved: PRegSet::EMPTY,
+            vector_units: 2,
+        };
+        let call_clob = PRegSet::EMPTY.with(p(0)).with(p(1));
+        let mut f = RaFunc::default();
+        let clob = f.add_clobber_set(call_clob);
+
+        // Block 0 (entry): define 5 initial values -> jump to header (block 1).
+        f.begin_block();
+        let init: Vec<VReg> = (0..5).map(|_| f.new_vreg(RegClass::Int)).collect();
+        for &v in &init {
+            inst(&mut f, &[(v.into(), Def)]);
+        }
+        inst(&mut f, &[]); // jump
+        f.add_succ(1);
+        for &v in &init {
+            f.add_arg(v);
+        }
+
+        // Block 1 (header): 5 loop params (> 2 callee-saved regs):
+        // params[0]=hot_a (used in b1), params[1]=hot_b (used in b2),
+        // params[2..5]=cold_0..cold_2 (each used once in one arm).
+        f.begin_block();
+        let params: Vec<VReg> = (0..5).map(|_| f.new_vreg(RegClass::Int)).collect();
+        for &v in &params {
+            f.add_param(v);
+        }
+        let t1 = f.new_vreg(RegClass::Int);
+        inst(&mut f, &[(t1.into(), Def), (params[0].into(), Use)]);
+        inst(&mut f, &[(t1.into(), Use)]); // branch to b2 (spine)
+        f.add_succ(2);
+
+        // Block 2 (spine dispatch): uses hot_b, fans out to arms 3, 4, 5, 6.
+        f.begin_block();
+        let t2 = f.new_vreg(RegClass::Int);
+        inst(&mut f, &[(t2.into(), Def), (params[1].into(), Use)]);
+        inst(&mut f, &[(t2.into(), Use)]); // jump table -> 3, 4, 5, 6
+        for arm in 3..=6 {
+            f.add_succ(arm);
+        }
+
+        // Arm 3: uses cold_0 once, calls, jumps back to block 1.
+        f.begin_block();
+        let u3 = f.new_vreg(RegClass::Int);
+        inst(&mut f, &[(u3.into(), Def), (params[2].into(), Use)]);
+        let op_s = f.operands.len() as u32;
+        f.add_inst(op_s, 0, clob);
+        inst(&mut f, &[(u3.into(), Use)]);
+        inst(&mut f, &[]); // jump back to 1
+        f.add_succ(1);
+        for &v in &params {
+            f.add_arg(v);
+        }
+
+        // Arms 4, 5, 6: never read cold_0 (arms 4 and 5 read cold_1/cold_2, arm 6 reads hot_a).
+        for (idx, use_param) in [params[3], params[4], params[0]].into_iter().enumerate() {
+            let _ = idx;
+            f.begin_block();
+            let u = f.new_vreg(RegClass::Int);
+            inst(&mut f, &[(u.into(), Def), (use_param.into(), Use)]);
+            let op_s = f.operands.len() as u32;
+            f.add_inst(op_s, 0, clob);
+            inst(&mut f, &[(u.into(), Use)]);
+            inst(&mut f, &[]); // jump back to 1
+            f.add_succ(1);
+            for &v in &params {
+                f.add_arg(v);
+            }
+        }
+
+        let mut ra = RegAllocator::new();
+        ra.set_branching_loop_heuristics(true);
+        let mut out = RaOutput::default();
+        ra.run(&f, &env, &mut out).unwrap();
+        assert!(ra.loop_spine[1] && ra.loop_spine[2], "header spine must cover b1 and b2");
+        assert!(ra.loop_many_params[1], "b1 has more params than callee-saved GPRs");
+
+        // Both header-spine hot values (`hot_a` and `hot_b`) must keep callee-saved
+        // registers without being spilled, while single-use cold params spill.
+        assert_eq!(ra.spill_slot[params[0].0 as usize], NONE, "hot_a on header spine should stay in a register");
+        assert_eq!(ra.spill_slot[params[1].0 as usize], NONE, "hot_b on header spine should stay in a register");
+        assert_ne!(ra.spill_slot[params[2].0 as usize], NONE, "single-use cold_0 should spill at header");
+
+        // Arm 6 (which only reads hot_a and never reads cold_0..cold_2) must not
+        // have any reload at block entry (its only stack traffic is spilling its
+        // own local `u` across the call). Similarly, arms 4 and 5 must each have
+        // at most one entry reload (their own single-arm param, never an earlier
+        // arm's cold param).
+        for (arm_idx, max_entry_reloads) in [(4usize, 1usize), (5, 1), (6, 0)] {
+            let blk = &f.blocks[arm_idx];
+            let entry_reloads = out
+                .edits
+                .iter()
+                .filter(|e| e.gap == blk.inst_start && matches!(e.from, Loc::Stack(_)))
+                .count();
+            assert!(
+                entry_reloads <= max_entry_reloads,
+                "arm {arm_idx} had {entry_reloads} entry reloads (max {max_entry_reloads}): edits={:?}",
+                out.edits
+            );
+        }
+
+        // With branching-loop heuristics disabled (default, used by x86-64),
+        // header-spine/many-params tracking and tier-3/tier-0 demotion stay off.
+        let mut ra_off = RegAllocator::new();
+        let mut out_off = RaOutput::default();
+        ra_off.run(&f, &env, &mut out_off).unwrap();
+        assert!(ra_off.loop_spine.is_empty(), "loop_spine must stay empty when disabled");
+        assert!(ra_off.loop_many_params.is_empty(), "loop_many_params must stay empty when disabled");
+        assert_eq!(
+            ra_off.vreg_hot_flags[params[1].0 as usize] & VREG_USED_IN_HEADER,
+            0,
+            "spine-only param hot_b must not get VREG_USED_IN_HEADER when disabled"
+        );
+        let w_hdr = ra_off.block_weight[1];
+        assert_eq!(
+            ra_off.hot_tier(params[1].0, w_hdr, 1, 1, true),
+            1,
+            "hot_b must stay tier 1 at header when disabled"
+        );
+        assert_eq!(
+            ra_off.hot_tier(params[2].0, w_hdr, 1, 1, true),
+            1,
+            "cold_0 must not be demoted to tier 0 when disabled"
+        );
+        assert_eq!(
+            ra.hot_tier(params[1].0, ra.block_weight[1], 1, 1, true),
+            3,
+            "hot_b must be tier 3 at header when enabled"
+        );
+        assert_eq!(
+            ra.hot_tier(params[2].0, ra.block_weight[1], 1, 1, true),
+            0,
+            "cold_0 must be demoted to tier 0 when enabled"
+        );
+        // Without header pre-spilling and dead-tail trimming, the disabled path
+        // produces a strictly different allocation on this branching loop.
+        assert_ne!(
+            (out.allocs, out.edits),
+            (out_off.allocs, out_off.edits),
+            "enabled and disabled branching-loop heuristics should differ on VM-dispatch loop"
+        );
+
+        // Fast (-O0) mode must also allocate cleanly on the same branching loop
+        // even when branching-loop heuristics are enabled.
+        let mut ra_fast = RegAllocator::new();
+        ra_fast.set_branching_loop_heuristics(true);
+        ra_fast.set_fast(true);
+        let mut out_fast = RaOutput::default();
+        ra_fast.run(&f, &env, &mut out_fast).unwrap();
+        assert!(out_fast.edits.is_sorted_by_key(|e| e.gap));
     }
 }
 
