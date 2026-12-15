@@ -188,6 +188,9 @@ pub(crate) fn write(
             } else {
                 *text.get_or_insert_with(|| obj.section_id(StandardSection::Text))
             };
+            if x86 {
+                crate::pad_x86_text(&mut obj, sec, align);
+            }
             (sec, obj.append_section_data(sec, cf.code.as_slice(), align))
         };
         obj.set_symbol_data(sym, sec, off, cf.code.len() as u64);
@@ -2904,5 +2907,31 @@ block0:
         assert!(data.windows(cfi.len()).filter(|w| *w == cfi.as_slice()).count() == 2);
         // Personality slot + 2 FDE pc_begin + 1 LSDA = 4 relocations in .eh_frame.
         assert_eq!(eh.relocations().count(), 4);
+    }
+
+    #[test]
+    fn x86_shared_text_pads_between_functions_with_int3() {
+        let mut m = forge_ir::Module::default();
+        let a = m.declare_func("a", Default::default(), Linkage::Export);
+        let b = m.declare_func("b", Default::default(), Linkage::Export);
+        let cold_a = m.declare_func("cold_a", Default::default(), Linkage::Local);
+        let cold_b = m.declare_func("cold_b", Default::default(), Linkage::Local);
+        let funcs = vec![
+            (a, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 16, ..Default::default() }),
+            (b, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
+            (cold_a, CompiledFunction { code: vec![0x90, 0xC3], align: 16, cold: true, ..Default::default() }),
+            (cold_b, CompiledFunction { code: vec![0xC3], align: 16, cold: true, ..Default::default() }),
+        ];
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { function_sections: false, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let text = obj.section_by_name(".text").unwrap().data().unwrap();
+        assert_eq!(&text[0..3], &[0x90, 0x90, 0xC3]);
+        assert!(text[3..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text, got {:02x?}", &text[3..16]);
+        assert_eq!(text[16], 0xC3);
+        let cold_text = obj.section_by_name(".text.unlikely.").unwrap().data().unwrap();
+        assert_eq!(&cold_text[0..2], &[0x90, 0xC3]);
+        assert!(cold_text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text.unlikely., got {:02x?}", &cold_text[2..16]);
+        assert_eq!(cold_text[16], 0xC3);
     }
 }

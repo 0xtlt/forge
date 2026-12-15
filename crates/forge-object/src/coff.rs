@@ -289,7 +289,11 @@ pub(crate) fn write(
             flags: SymbolFlags::None,
         });
         syms.funcs[id.index()] = Some(sym);
-        let off = obj.add_symbol_data(sym, sec, &code, cf.align.max(4) as u64);
+        let align = cf.align.max(4) as u64;
+        if amd64 {
+            crate::pad_x86_text(&mut obj, sec, align);
+        }
+        let off = obj.add_symbol_data(sym, sec, &code, align);
         placements.push((sec, off));
     }
 
@@ -3292,5 +3296,23 @@ block0(v0: i64):
         assert_eq!(u16::from_le_bytes(recs[2].1[0..2].try_into().unwrap()), 0x014e); // CV_AMD64_RBP
         assert_eq!(i32::from_le_bytes(recs[2].1[4..8].try_into().unwrap()), -24);
         assert_eq!(u16::from_le_bytes(recs[2].1[14..16].try_into().unwrap()), 48);
+    }
+
+    #[test]
+    fn x86_coff_shared_text_pads_between_functions_with_int3() {
+        let mut m = forge_ir::Module::default();
+        let a = m.declare_func("a", Default::default(), Linkage::Export);
+        let b = m.declare_func("b", Default::default(), Linkage::Export);
+        let funcs = [
+            (a, CompiledFunction { code: vec![0x90, 0xC3], align: 16, ..Default::default() }),
+            (b, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
+        ];
+        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { function_sections: false, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let text = obj.section_by_name(".text").unwrap().data().unwrap();
+        assert_eq!(&text[0..2], &[0x90, 0xC3]);
+        assert!(text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text, got {:02x?}", &text[2..16]);
+        assert_eq!(text[16], 0xC3);
     }
 }

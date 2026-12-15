@@ -224,7 +224,7 @@ pub(crate) fn write(
         let (raw_symbol_name, verbatim) = crate::parse_symbol_name(symbol_name);
         let linker_private = d.linkage == Linkage::Local
             && decls.debug.is_none()
-            && (d.name.starts_with("forge.cold.args.") || d.name.starts_with("forge.shared."));
+            && (d.name.starts_with("forge_cold_args_") || d.name.starts_with("forge.shared."));
         let name = if linker_private || (verbatim && parent.is_none()) {
             Vec::new()
         } else {
@@ -421,16 +421,17 @@ pub(crate) fn write(
         } else {
             (text, &mut text_data)
         };
+        let pad_byte = if x86 { 0xCC } else { 0 };
         let align = cf.align.max(4) as usize;
         let rem = buf.len() % align;
         if rem != 0 {
-            buf.resize(buf.len() + (align - rem), 0);
+            buf.resize(buf.len() + (align - rem), pad_byte);
         }
         let off = buf.len() as u64;
         // Each symbol needs a distinct subsection, even with no instructions.
         let len = cf.code.len().max(1);
         buf.extend_from_slice(&cf.code);
-        buf.resize(off as usize + len, 0);
+        buf.resize(off as usize + len, pad_byte);
         obj.set_symbol_data(func_sym(*id), sec, off, len as u64);
         func_loc.push((sec, off, cf.code.len() as u64));
     }
@@ -1474,14 +1475,14 @@ block0(v0: i64):
     #[test]
     fn only_local_forwarders_get_linker_private_names() {
         let mut m = forge_ir::Module::default();
-        let local = m.declare_func("forge.cold.args.1", Default::default(), Linkage::Local);
+        let local = m.declare_func("forge_cold_args_1", Default::default(), Linkage::Local);
         let export = m.declare_func("forge.shared.2", Default::default(), Linkage::Export);
         let code = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
         let funcs = [(local, code.clone()), (export, code)];
         let t = Triple::parse("aarch64-apple-darwin").unwrap();
         let file = write(&t, &m.decls, &funcs, &ObjectOptions { fold_identical: false, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*file).unwrap();
-        assert!(obj.symbols().any(|s| s.name() == Ok("l_forge.cold.args.1")));
+        assert!(obj.symbols().any(|s| s.name() == Ok("l_forge_cold_args_1")));
         assert!(obj.symbols().any(|s| s.name() == Ok("_forge.shared.2")));
     }
 
@@ -2042,5 +2043,24 @@ block0:
         assert!(eii_syms[0].is_definition());
         assert_eq!(eii_syms[0].section_index(), impl_sym.section_index());
         assert_eq!(eii_syms[0].address(), impl_sym.address());
+    }
+
+    #[test]
+    fn x86_macho_text_pads_between_functions_with_int3() {
+        use object::{Object as _, ObjectSection as _};
+        let mut m = forge_ir::Module::default();
+        let a = m.declare_func("a", Default::default(), Linkage::Export);
+        let b = m.declare_func("b", Default::default(), Linkage::Export);
+        let funcs = [
+            (a, CompiledFunction { code: vec![0x90, 0xC3], align: 16, ..Default::default() }),
+            (b, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
+        ];
+        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let text = obj.section_by_name("__text").unwrap().data().unwrap();
+        assert_eq!(&text[0..2], &[0x90, 0xC3]);
+        assert!(text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in __text, got {:02x?}", &text[2..16]);
+        assert_eq!(text[16], 0xC3);
     }
 }

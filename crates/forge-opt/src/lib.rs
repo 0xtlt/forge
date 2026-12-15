@@ -95,6 +95,13 @@ pub mod vectorize;
 
 pub use inline::InlinePolicy;
 
+/// Returns whether `name` is a standalone outlined cold helper created by
+/// `cold_args` (`forge_cold_args_*`) or `cold_outline` (`forge_cold_return_*`).
+#[inline]
+pub(crate) fn is_forge_cold_helper(name: &str) -> bool {
+    name.starts_with("forge_cold_args_") || name.starts_with("forge_cold_return_")
+}
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;

@@ -535,3 +535,26 @@ fn dense_cluster_with_sparse_outlier_uses_jump_table() {
     assert!(has_jump_table(&f), "expected jump table for dense [1..=20] cluster despite 255 outlier: {:02x?}", f.code);
     run("dense_cluster_outlier", &all);
 }
+
+#[test]
+fn jump_table_alignment_padding_uses_int3() {
+    let mut saw_padding = false;
+    for arms in 5..=12 {
+        let cases: Vec<(u64, usize)> = (0..arms).map(|k| (k as u64, k)).collect();
+        let f = compile(&dispatch_ir(64, &cases, arms, false));
+        // `lea r11, [rip + disp32]` is 4C 8D 1D <rel32>.
+        let lea = f.code.windows(3).position(|w| w == [0x4C, 0x8D, 0x1D]).expect("expected jump-table lea r11");
+        let disp = i32::from_le_bytes(f.code[lea + 3..lea + 7].try_into().unwrap());
+        let jt_base = (lea as isize + 7 + disp as isize) as usize;
+        assert_eq!(jt_base % 4, 0, "jump table base {jt_base} must be 4-byte aligned");
+        // Walk backwards from `jt_base` across any alignment padding before the last `ret` (0xC3).
+        let code_end = f.code[..jt_base].iter().rposition(|&b| b == 0xC3).expect("expected ret before jump table") + 1;
+        let pad = &f.code[code_end..jt_base];
+        assert!(pad.len() < 4, "unexpected gap {pad:02x?} before jump table");
+        if !pad.is_empty() {
+            saw_padding = true;
+            assert!(pad.iter().all(|&b| b == 0xCC), "expected int3 padding before jump table, got {pad:02x?}");
+        }
+    }
+    assert!(saw_padding, "test variants should cover non-zero jump table alignment padding");
+}

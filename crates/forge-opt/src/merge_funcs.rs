@@ -654,6 +654,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 || decl.name == "rust_eh_personality"
                 || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
                 || decl.name.starts_with("forge.")
+                || crate::is_forge_cold_helper(&decl.name)
                 || uses.calls_self.contains(id.index())
                 || f.insts.len() < 16
                 || decl.sig != f.sig
@@ -1391,6 +1392,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
             if decl.linkage != Linkage::Local
                 || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
                 || decl.name.starts_with("forge.")
+                || crate::is_forge_cold_helper(&decl.name)
                 || (!warm_ok && uses.warm[id.index()] != 0)
                 || (!warm_ok && !decl.cold && uses.in_data.contains(id.index()) && f.num_live_insts() <= SMALL_TABLE_BODY)
                 || uses.calls_self.contains(id.index())
@@ -3241,5 +3243,61 @@ block0(x: i64):
         merge_direct_duplicates(&mut m);
         assert!(m.body(b).is_none(), "{m}");
         forge_interp::check_refines(&before, &forge_interp::run_outcome(&m, driver, &args, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn excludes_forge_cold_helpers_from_parameterized_and_shared_merge() {
+        let build_shared = |prefix: &str| {
+            let mut shared_src = String::from("decl @effect(i64) -> i64 import nounwind\n");
+            for k in 0..3 {
+                shared_src += &format!(
+                    "func @leaf{k}(i64, i64) -> i64 local noinline {{\nblock0(x: i64, y: i64):\n  c = iconst.i64 {}\n  scaled = imul x, c\n  diff = isub scaled, y\n  z = call @effect(diff)\n  return z\n}}\n",
+                    k + 1
+                );
+            }
+            for k in 0..3 {
+                shared_src += &format!("func @{prefix}{k}(i64) -> i64 local cold {{\nblock0(x: i64):\n  k = iconst.i64 {}\n", (k + 1) * 11);
+                shared_src += "  v0 = iadd x, k\n";
+                for j in 1..10 {
+                    shared_src += &format!("  t{j} = imul v{}, v{}\n  v{j} = iadd t{j}, k\n", j - 1, j - 1);
+                }
+                shared_src += &format!("  a = call @leaf{k}(k, v9)\n  r = call @leaf{k}(a, k)\n  return r\n}}\n");
+            }
+            shared_src += &format!(
+                "func @driver(i64) -> i64 export {{\nblock0(x: i64):\n  a = call @{prefix}0(x)\n  b = call @{prefix}1(a)\n  c = call @{prefix}2(b)\n  return c\n}}\n"
+            );
+            let mut m = forge_ir::parse::parse_module(&shared_src).unwrap();
+            m.decls.whole_program = true;
+            m
+        };
+
+        // Baseline: normal cold functions merge in both passes.
+        let mut base_param = variant_module(4, "i64", "cold", "cold", false);
+        assert!(merge_parameterized(&mut base_param));
+        let mut base_shared = build_shared("cold_fn_");
+        merge_shared_callees(&mut base_shared);
+        assert_eq!(
+            base_shared
+                .defined_funcs()
+                .filter(|(id, _)| base_shared.decls.func(*id).name.starts_with("forge.shared."))
+                .count(),
+            1
+        );
+
+        for prefix in ["forge_cold_return_", "forge_cold_args_"] {
+            let src = variant_source(4, "i64", "cold", "cold", false).replace("@fmt", &format!("@{prefix}"));
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            m.decls.whole_program = true;
+            assert!(!merge_parameterized(&mut m), "{prefix} should be excluded from merge_parameterized:\n{m}");
+            assert!(shared_bodies(&m).is_empty(), "{m}");
+
+            let mut m = build_shared(prefix);
+            merge_shared_callees(&mut m);
+            let helpers = m
+                .defined_funcs()
+                .filter(|(id, _)| m.decls.func(*id).name.starts_with("forge.shared."))
+                .count();
+            assert_eq!(helpers, 0, "{prefix} should be excluded from merge_shared_callees:\n{m}");
+        }
     }
 }
