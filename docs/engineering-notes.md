@@ -1144,14 +1144,17 @@ A unit that knows where it was compiled is never given to another checkout:
 * a unit built with the user's own `--remap-path-prefix`, or with coverage
   instrumentation, has the checkout in its key, as before.
 
-Cargo compiles workspace crates of dev builds incrementally, and the store
-takes none of those by default. So the first `build`, `run` or `test` of a
+Cargo compiles workspace crates of dev builds incrementally. For store
+lookup on the first `build`, `run` or `test` of a
 profile in a target directory that does not have it yet (or one freshly seeded
 by `forge worktree seed`, marked with `.forge-seeded` until the first build
-succeeds) is compiled without `-C incremental`. The wrapper drops the flag;
+succeeds), the wrapper drops Cargo's `-C incremental` flag;
 cargo is not told (`CARGO_INCREMENTAL=0` is in its fingerprints: the second
-build would compile everything again). The next builds are incremental as usual,
-and the first edit of a crate fills its incremental cache. This does not happen
+build would compile everything again). On a miss the Forge backend warms
+an isolated incremental session for eligible workspace units, including units
+with untracked build inputs. It installs the session locally, trading cold
+build time and disk space for faster first edits. `FORGE_STORE_INCREMENTAL=0`
+disables warming. The wrapper leaves Cargo's incremental flag alone
 when `CARGO_INCREMENTAL` is set, when the rustflags name an incremental
 directory, or when a cargo config file names the target directory.
 
@@ -1183,14 +1186,9 @@ get the cold build's `--remap-path-prefix` mapping of the workspace, which
 `FORGE_RELOCATE_WORKSPACE=0` turns all of this off (the next build compiles
 the workspace's crates again). A debugger needs to be
 told where the sources of a shared crate are (LLDB: `settings set
-target.source-map /forge-workspace $PWD`), until it is compiled
-incrementally without `FORGE_STORE_INCREMENTAL=1`, which maps nothing (when
-`FORGE_STORE_INCREMENTAL=1` is active, warm incremental edits keep
-`-Zremap-cwd-prefix=/forge-workspace`, or the cold build's
-`--remap-path-prefix` with the target directory outside the workspace, so debug
-paths remain mapped under `/forge-workspace`, except when checkout-specific
-remaps such as `build.rs` `OUT_DIR` or MSVC `/forge-objects` disable portable
-incremental). Not on Windows hosts.
+target.source-map /forge-workspace $PWD`). Warm edits retain the cold session's
+path mappings. Checkout-specific mappings such as `build.rs` `OUT_DIR` or
+MSVC `/forge-objects` allow local reuse only. Not on Windows hosts.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the

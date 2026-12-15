@@ -353,12 +353,6 @@ fn parse_bool_opt_in(v: &str) -> bool {
         || v.eq_ignore_ascii_case("on")
 }
 
-/// Whether portable cross-worktree incremental session caching is enabled
-/// (opt-in, OFF by default; enable with `FORGE_STORE_INCREMENTAL=1|true|yes|on`).
-pub(crate) fn store_incremental_enabled() -> bool {
-    std::env::var("FORGE_STORE_INCREMENTAL").is_ok_and(|v| parse_bool_opt_in(&v))
-}
-
 impl Ctx {
     /// Only allow `-Zremap-cwd-prefix` when `rustc` is nightly OR when Forge is
     /// already enabling `RUSTC_BOOTSTRAP=1` for its own codegen backend.
@@ -3652,22 +3646,21 @@ fn msvc_object_dir_remap(inv: &Invocation, remap: bool) -> Option<String> {
         .then(|| format!("--remap-path-prefix={out_dir}=/forge-objects"))
 }
 
-/// True when the cold build for this unit adds (or would add) a
-/// checkout-specific `--remap-path-prefix` (`OUT_DIR` or MSVC `/forge-objects`)
-/// that disables portable incremental sessions. Warm edits of primary packages
-/// leave `workspace` empty so `remap` is false, yet they must share this gate
-/// so they do not add a workspace remap for a session the cold build never
-/// created.
-fn blocks_portable_incremental_remap(
-    has_checkout_specific_remap: bool,
-    warm_workspace_present: bool,
+/// Use identical checkout-specific mappings for cold and warm sessions.
+/// These mappings participate in rustc's dep-tracking hash, so sessions
+/// using either one must stay local.
+fn checkout_remaps(
     inv: &Invocation,
     build_out: Option<&(String, String)>,
-) -> bool {
-    has_checkout_specific_remap
-        || (warm_workspace_present
-            && (msvc_object_dir_remap(inv, true).is_some()
-                || build_out.is_some_and(|(r, _)| template_safe_path(r))))
+    workspace: bool,
+    primary: bool,
+) -> [Option<String>; 2] {
+    let remap = workspace || !primary;
+    let generated = build_out.filter(|(real, _)| remap && template_safe_path(real) && (workspace || !real.contains(' ')));
+    [
+        msvc_object_dir_remap(inv, remap),
+        generated.map(|(real, mapped)| format!("--remap-path-prefix={real}={mapped}")),
+    ]
 }
 
 /// Codegen options accept both hyphens and underscores in their names.
@@ -5183,24 +5176,24 @@ struct IncrementalPlan<'a> {
 }
 
 impl<'a> IncrementalPlan<'a> {
-    /// The plan of a unit. `cold_portable` and `warm_portable`: the unit takes
-    /// part in incremental sessions (`FORGE_STORE_INCREMENTAL=1`) on a cold
+    /// The plan of a unit. `cold_session` and `warm_session`: the unit takes
+    /// part in incremental compilation on a cold
     /// build or on a warm edit. `use_cwd_remap`: `rustc` gets
     /// `-Zremap-cwd-prefix` and the relative `--out-dir` (`rel_out_dir`), so
     /// its session names no checkout and other checkouts can reuse it.
     fn new(
         cargo_dir: Option<&'a Path>,
-        cold_portable: bool,
-        warm_portable: bool,
+        cold_session: bool,
+        warm_session: bool,
         use_cwd_remap: bool,
         rel_out_dir: Option<(&'a str, &'a str)>,
     ) -> Self {
         IncrementalPlan {
             cargo_dir,
-            stage_pending: cold_portable && use_cwd_remap,
-            fresh_on_miss: cold_portable,
-            store_session: cold_portable && use_cwd_remap,
-            materialize_pending: warm_portable && use_cwd_remap,
+            stage_pending: cold_session && use_cwd_remap,
+            fresh_on_miss: cold_session,
+            store_session: cold_session && use_cwd_remap,
+            materialize_pending: warm_session && use_cwd_remap,
             rel_out_dir,
         }
     }
@@ -6011,8 +6004,8 @@ impl Unit<'_> {
         {
             materialize_pending_incremental(self.store, real_dir, &self.inv.output_stem());
         }
+        // Even a unit rejected by the store can warm Cargo's local session.
         let fresh_incr = if self.incr.fresh_on_miss
-            && why_not.is_none()
             && let Some(real_dir) = self.incr.cargo_dir
         {
             FreshIncrementalDir::create(real_dir).ok()
@@ -7720,7 +7713,10 @@ fn run_unit(
     } else {
         Workspace::of(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     };
-    let incr_enabled = store_incremental_enabled();
+    let setting = std::env::var_os("FORGE_STORE_INCREMENTAL");
+    let portable = setting.as_deref().and_then(OsStr::to_str).is_some_and(parse_bool_opt_in);
+    // Warm this checkout by default for Forge; sharing sessions is opt-in.
+    let incr_enabled = portable || (uses_forge && setting.is_none());
     let warm_workspace = if warm_cargo_incr && incr_enabled && !ctx.no_store && !clippy && workspace.is_none() {
         Workspace::of_relocatable(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     } else {
@@ -7735,50 +7731,31 @@ fn run_unit(
     // does not say); any other member keeps real paths, and is simply not
     // shared if the path leaks.
     let build_out = env.get("OUT_DIR").map(|real| (real.clone(), format!("/forge-out-dir/{}", inv.crate_name)));
-    let remap = !ctx.no_store && (workspace.is_some() || !env.contains_key("CARGO_PRIMARY_PACKAGE"));
-    let mut has_checkout_specific_remap = false;
-    // CodeView names each object file by its full path (`S_OBJNAME`), and
-    // rustc writes it to the unit's output directory, in the target
-    // directory: on MSVC that alone kept the units of a build with debug
-    // info out of the store. Name the objects as if from a fixed directory.
-    // (rustc applies the last mapping that matches: an `OUT_DIR` below
-    // the output directory keeps its own, given after this one.)
-    if let Some(remapped) = msvc_object_dir_remap(inv, remap) {
-        extra.push(remapped);
-        has_checkout_specific_remap = true;
-    }
-    // Preserve rustc's existing path mapping for builds under a spaced path.
-    if let (Some((real, remapped)), true) = (&build_out, remap)
-        && template_safe_path(real) && (workspace.is_some() || !real.contains(' '))
-    {
-        extra.push(format!("--remap-path-prefix={real}={remapped}"));
-        has_checkout_specific_remap = true;
-    }
-    // Crates with a checkout-specific `--remap-path-prefix` (e.g. `OUT_DIR`
-    // generated sources or MSVC `/forge-objects`) embed checkout paths in
-    // `rustc`'s `dep_tracking_hash()`, so keep standard `--remap-path-prefix`
-    // ordering for them rather than `-Zremap-cwd-prefix`. Match the same gate
-    // on warm edits of primary packages, where `workspace` is `None` and
-    // `remap` above is false.
-    let cold_has_checkout_specific_remap = blocks_portable_incremental_remap(
-        has_checkout_specific_remap,
-        warm_workspace.is_some(),
-        inv,
-        build_out.as_ref(),
-    );
-    let can_portable_incr = incr_enabled
-        && !cold_has_checkout_specific_remap
+    let can_warm = incr_enabled
         && !clippy
         && !inv.is_check()
         && inv.input_is_relative()
         && !inv.deferred_library(uses_forge)
         && !inv.has_explicit_lto()
         && ctx.can_use_remap_cwd_prefix(uses_forge);
-    let cold_portable_incr = can_portable_incr && !warm_cargo_incr && cargo_incr_dir.is_some() && workspace.is_some();
-    let warm_portable_incr = can_portable_incr && warm_cargo_incr && cargo_incr_dir.is_some() && warm_workspace.is_some();
-    let candidate_cwd_remap = if cold_portable_incr {
+    let cold_session = can_warm && !warm_cargo_incr && cargo_incr_dir.is_some() && workspace.is_some();
+    let warm_session = can_warm && warm_workspace.is_some();
+    // CodeView names each object file by its full path (`S_OBJNAME`), and
+    // rustc writes it to the unit's output directory, in the target
+    // directory: on MSVC that alone kept the units of a build with debug
+    // info out of the store. Name the objects as if from a fixed directory.
+    // (rustc applies the last mapping that matches: an `OUT_DIR` below
+    // the output directory keeps its own, given after this one.)
+    let before_remaps = extra.len();
+    if !ctx.no_store {
+        let mappings = checkout_remaps(inv, build_out.as_ref(), workspace.is_some() || warm_session, env.contains_key("CARGO_PRIMARY_PACKAGE"));
+        extra.extend(mappings.into_iter().flatten());
+    }
+    let candidate_cwd_remap = if !portable || extra.len() != before_remaps {
+        None
+    } else if cold_session {
         workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
-    } else if warm_portable_incr {
+    } else if warm_session {
         warm_workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
     } else {
         None
@@ -7879,8 +7856,8 @@ fn run_unit(
         // narrower.
         hashed_extra.push("forge:relocated-workspace".to_string());
         extra.splice(0..0, workspace_remap);
-    } else if warm_portable_incr && let Some(ws) = &warm_workspace {
-        // A warm edit with `CARGO_TARGET_DIR` outside the workspace. Its
+    } else if warm_session && let Some(ws) = &warm_workspace {
+        // A warm edit using a checkout-local session. Its
         // session comes from a cold miss (`IncrementalPlan::fresh_on_miss`)
         // that had the mapping above, and rustc throws a session away when
         // the mapping differs (it is in `dep_tracking_hash()`). Not in the
@@ -7994,12 +7971,10 @@ fn run_unit(
             }
         }
     }
-    // `cold_portable_incr` already excludes `has_checkout_specific_remap`, and
-    // `use_cwd_remap` implies `rel_out_str.is_some()`.
     let incr = IncrementalPlan::new(
         cargo_incr_dir,
-        cold_portable_incr,
-        warm_portable_incr,
+        cold_session,
+        warm_session,
         use_cwd_remap,
         rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
     );
@@ -14282,7 +14257,7 @@ mod tests {
         assert!(!warm_outside.materialize_pending && !warm_outside.fresh_on_miss);
         assert!(!warm_outside.store_session && !warm_outside.stage_pending);
 
-        // `FORGE_STORE_INCREMENTAL` unset: no unit takes part, wherever the
+        // `FORGE_STORE_INCREMENTAL=0`: no unit takes part, wherever the
         // target directory is.
         for (use_cwd_remap, rel_out_dir) in [(false, None), (true, rel)] {
             let off = IncrementalPlan::new(Some(incr), false, false, use_cwd_remap, rel_out_dir);
@@ -14335,18 +14310,17 @@ mod tests {
         let safe_out = (out_dir.to_string(), "/forge-out-dir/foo".to_string());
 
         // Warm primary package with template-safe `OUT_DIR` (`build.rs`) is gated off just like cold.
-        assert!(blocks_portable_incremental_remap(false, true, &unix_inv, Some(&safe_out)));
+        assert!(checkout_remaps(&unix_inv, Some(&safe_out), true, true)[1].is_some());
         // Template-unsafe `OUT_DIR` is not remapped on cold builds, so it does not gate warm either.
         for bad in ["$bad", "#bad", "\"bad", ": bad"] {
             let unsafe_out = (format!("{out_dir}{bad}"), "/forge-out-dir/foo".to_string());
-            assert!(!blocks_portable_incremental_remap(false, true, &unix_inv, Some(&unsafe_out)));
+            assert_eq!(checkout_remaps(&unix_inv, Some(&unsafe_out), true, true), [None, None]);
         }
         // Warm primary package on MSVC is gated off just like cold.
-        assert!(blocks_portable_incremental_remap(false, true, &msvc_inv, None));
+        assert!(checkout_remaps(&msvc_inv, None, true, true)[0].is_some());
         // Plain warm primary package without `OUT_DIR` on Unix stays eligible.
-        assert!(!blocks_portable_incremental_remap(false, true, &unix_inv, None));
-        // Direct checkout-specific remap flag always blocks.
-        assert!(blocks_portable_incremental_remap(true, false, &unix_inv, None));
+        assert_eq!(checkout_remaps(&unix_inv, None, true, true), [None, None]);
+        assert_eq!(checkout_remaps(&msvc_inv, Some(&safe_out), false, true), [None, None]);
     }
 
     #[test]
