@@ -969,6 +969,7 @@ impl InstData {
             | InstData::VBitmask { .. }
             | InstData::VConcat { .. }
             | InstData::VHalf { .. } => true,
+            InstData::TlsAddr { .. } => true,
             InstData::Binary { op, .. } => !op.can_trap(),
             _ => false,
         }
