@@ -1159,6 +1159,13 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
 // knows only what the text enables. Text that may use more gets an
 // `.arch_extension` per feature first (#1198).
 //
+// LLVM always inlines an `#[inline(always)]` function, so its blocks are
+// assembled with the features of its callers (sha2 0.10's `asm!` versions of
+// the SHA intrinsics, called from `#[target_feature(enable = "sha2")]`
+// functions). rustc gives each codegen unit that calls one its own copy, and
+// Forge assembles its blocks before inlining: they get the target features
+// of every function of the codegen unit.
+//
 // Directives only add features on LLVM/Apple assemblers: a later block of the
 // same file may be assembled with more than its function enables, never with
 // less. Turning them off again (`.arch_extension no...`) would take away what
@@ -1327,9 +1334,14 @@ fn cli_enabled_features(flags: &str) -> Vec<&str> {
 
 /// The `.arch` / `.arch_extension` lines that text assembled for `def_id` (or,
 /// with `None`, for the crate) needs on aarch64: its `#[target_feature]`s,
-/// `-Ctarget-cpu` and `-Ctarget-feature`, less the target's own default
-/// features, which the assembler starts with. Empty on other targets.
-pub(crate) fn aarch64_feature_directives(tcx: rustc_middle::ty::TyCtxt<'_>, def_id: Option<rustc_hir::def_id::DefId>) -> String {
+/// those of the functions it is inlined into (`callers`), `-Ctarget-cpu`
+/// and `-Ctarget-feature`, less the target's own default features, which
+/// the assembler starts with. Empty on other targets.
+pub(crate) fn aarch64_feature_directives(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    def_id: Option<rustc_hir::def_id::DefId>,
+    callers: &[rustc_span::Symbol],
+) -> String {
     if tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
         return String::new();
     }
@@ -1338,6 +1350,7 @@ pub(crate) fn aarch64_feature_directives(tcx: rustc_middle::ty::TyCtxt<'_>, def_
     let features: Vec<&str> = tcx
         .asm_target_features(target_def)
         .iter()
+        .chain(callers)
         .map(|f| f.as_str())
         .chain(cli_enabled_features(&tcx.sess.opts.cg.target_feature))
         .collect();
@@ -1366,7 +1379,8 @@ pub(crate) fn aarch64_feature_directives(tcx: rustc_middle::ty::TyCtxt<'_>, def_
 //     <restore>; mov sp, x29; ldp x29, x30, [sp], #F; ret
 //
 // The wrapper starts with the `.arch_extension`s of its function's target
-// features (see `aarch64_feature_directives`).
+// features, and in an `#[inline(always)]` function those of the codegen
+// unit (see `aarch64_feature_directives`).
 //
 // Explicit registers are honored as written; `reg`/`vreg` operands get
 // registers no explicit operand names (each its own). Wrappers are named by
@@ -1573,7 +1587,10 @@ pub(crate) fn codegen_out_of_line<'tcx>(
     let frame = (selector + if labels > 0 { 8 } else { 0 } + 15) & !15;
     // The function's target features first: they are part of the text the
     // name hashes, so a block assembled with other features is another wrapper.
-    let mut w = aarch64_feature_directives(fx.tcx, Some(fx.instance.def_id()));
+    use rustc_attr_ir::InlineAttr;
+    let inlined = matches!(fx.tcx.codegen_instance_attrs(fx.instance.def).inline, InlineAttr::Always | InlineAttr::Force { .. });
+    let callers: &[rustc_span::Symbol] = if inlined { &fx.mcx.cgu_target_features } else { &[] };
+    let mut w = aarch64_feature_directives(fx.tcx, Some(fx.instance.def_id()), callers);
     let saves: Vec<String> = saved_g.iter().map(|n| format!("x{n}")).chain(saved_v.iter().map(|n| format!("d{n}"))).collect();
     let seh_save = |r: &str| if r.starts_with('d') { ".seh_save_freg" } else { ".seh_save_reg" };
     if coff {
@@ -1759,7 +1776,7 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     let darwin = tcx.sess.target.is_like_darwin;
     let x86_64 = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
     // `-Ctarget-feature` (#1198).
-    let mut text = aarch64_feature_directives(tcx, None);
+    let mut text = aarch64_feature_directives(tcx, None, &[]);
     if x86_64 {
         text.push_str("\t.text\n");
         if !asm.options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX) {
@@ -1935,7 +1952,7 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         win64,
     );
     // The function's target features, as LLVM gives them to its naked body (#1198).
-    let mut text = aarch64_feature_directives(tcx, Some(instance.def_id()));
+    let mut text = aarch64_feature_directives(tcx, Some(instance.def_id()), &[]);
     if darwin {
         let _ = writeln!(text, "{section_dir}\n\t.globl {sym}");
         if hidden {

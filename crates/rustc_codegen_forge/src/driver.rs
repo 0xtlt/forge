@@ -509,12 +509,20 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mut has_global_asm = false;
     let mut is_naked: Vec<bool> = vec![false; mono_items.len()];
     let mut fn_aliases: Vec<(forge_ir::FuncId, forge_ir::FuncId)> = Vec::new();
+    let aarch64 = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
 
     // Declare all functions of this CGU with their final linkage first so
     // calls between them are direct and local.
     for (idx, &(item, data)) in mono_items.iter().enumerate() {
         if let MonoItem::Fn(instance) = item {
             let attrs = tcx.codegen_instance_attrs(instance.def);
+            if aarch64 {
+                for feature in &attrs.target_features {
+                    if !mcx.cgu_target_features.contains(&feature.name) {
+                        mcx.cgu_target_features.push(feature.name);
+                    }
+                }
+            }
             // A naked function is defined by the module's assembly.
             let id = if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
                 is_naked[idx] = true;
