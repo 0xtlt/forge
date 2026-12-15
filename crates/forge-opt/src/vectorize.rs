@@ -547,8 +547,9 @@ enum Kind {
     Vec,
     /// Two contiguous i32 loads packed into the low half of a vector.
     PackedDwords,
-    /// Lane mask (result of a compare), only used as a select condition.
-    Mask,
+    /// Lane mask (all-0s / all-1s per lane of the given bit width: 8, 16, 32, or 64).
+    /// Scalar IR type is `i8` with value 0 or 1.
+    Mask(u32),
 }
 
 type TupleVals = SmallVec<[Value; 4]>;
@@ -635,14 +636,67 @@ struct Plan {
     widen: Vec<Option<Widen>>,
     /// Emit 3-step `u8 -> u64` unsigned widening sums for SSE2/AVX2 `psadbw`.
     psadbw_widen: bool,
+    /// Targeting x86-64 (SSE2..AVX2; no native 64-bit arithmetic right shift).
+    x86_64: bool,
 }
 
 /// A reduction with input lanes narrower than its accumulator.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Widen {
     Extend { src: Value, signed: bool },
+    /// Conditional count of a narrow `Kind::Mask(mask_w)` into a wider accumulator.
+    ExtendMask { mask: Value, mask_w: u32, invert: bool },
+    /// Conditional sum `select(mask, ext(src), 0)` (or inverted) with `mask_w == src.bits() < sum.bits()`.
+    ExtendMasked { mask: Value, src: Value, signed: bool, invert: bool },
     /// Sum of an affine sequence at positions selected by byte flags.
     Masked { flags: Value, base: Value, stride: i64 },
+}
+
+/// If `x` converts an `i8` boolean to a `0`/`1` count (`uext`/`sext` of `i8`,
+/// or `select(cond, 1, 0)` / `select(cond, 0, 1)`), returns `(cond, invert)`.
+fn mask_count_arg(f: &Function, x: Value) -> Option<(Value, bool)> {
+    match *f.value_inst_data(f.resolve(x))? {
+        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } if f.value_type(arg) == Type::I8 => {
+            Some((f.resolve(arg), false))
+        }
+        InstData::Select { cond, args: [a, b] } => {
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            if iconst_of(f, a).is_some_and(|(_, k)| k == 1) && iconst_of(f, b).is_some_and(|(_, k)| k == 0) {
+                Some((f.resolve(cond), false))
+            } else if iconst_of(f, a).is_some_and(|(_, k)| k == 0) && iconst_of(f, b).is_some_and(|(_, k)| k == 1) {
+                Some((f.resolve(cond), true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// If `x` is `select(cond, ext(src), 0)` (or inverted) where `ext` widens `src`
+/// to `sum`, returns `(cond, src, signed, invert)`.
+fn widening_masked_src(f: &Function, x: Value, sum: Type) -> Option<(Value, Value, bool, bool)> {
+    let &InstData::Select { cond, args: [a, b] } = f.value_inst_data(f.resolve(x))? else { return None };
+    let cond = f.resolve(cond);
+    for (arm, zero_arm, invert) in [(a, b, false), (b, a, true)] {
+        if !iconst_of(f, f.resolve(zero_arm)).is_some_and(|(_, k)| k == 0) {
+            continue;
+        }
+        let Some(&InstData::Unary { op: ext @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. }) =
+            f.value_inst_data(f.resolve(arm))
+        else {
+            continue;
+        };
+        let src = f.resolve(arg);
+        let from = f.value_type(src);
+        let narrower = matches!(from, Type::I8 | Type::I16 | Type::I32)
+            && matches!(sum, Type::I16 | Type::I32 | Type::I64)
+            && from.bits() < sum.bits();
+        if narrower {
+            return Some((cond, src, ext == UnaryOp::Sext, invert));
+        }
+    }
+    None
 }
 
 /// The value a sum extends, if the reduction `r op x` is a sum that is wider
@@ -654,7 +708,7 @@ fn widening(f: &Function, op: BinaryOp, x: Value, sum: Type) -> Option<(Value, b
     let &InstData::Unary { op: ext @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = f.value_inst_data(f.resolve(x))? else { return None };
     let src = f.resolve(arg);
     let from = f.value_type(src);
-    // A compare is a lane mask, counted by the same-width path.
+    // Compares are handled as `Kind::Mask` (via `Widen::ExtendMask` or same-width `raw_mask_sub`).
     let narrower = matches!(from, Type::I8 | Type::I16 | Type::I32) && matches!(sum, Type::I16 | Type::I32 | Type::I64) && from.bits() < sum.bits();
     let mask = matches!(f.value_inst_data(src), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }));
     (narrower && !mask).then_some((src, ext == UnaryOp::Sext))
@@ -703,14 +757,6 @@ impl Plan {
         } else {
             ty.bytes() * self.group
         }
-    }
-}
-
-/// Operand type of an `Icmp` or `Fcmp` instruction defining `v`.
-fn cmp_operand_type(f: &Function, v: Value) -> Type {
-    match *f.value_inst_data(f.resolve(v)).expect("compare instruction") {
-        InstData::Icmp { args: [a, _], .. } | InstData::Fcmp { args: [a, _], .. } => f.value_type(a),
-        _ => unreachable!("expected icmp/fcmp for Kind::Mask"),
     }
 }
 
@@ -805,7 +851,7 @@ impl Analyzer<'_> {
     /// mask converted to `i8` 0/1, or a scalar to splat).
     fn vec_operand(&mut self, v: Value, depth: u32) -> Option<()> {
         match self.cls(v, depth + 1)? {
-            Kind::Vec | Kind::Mask => Some(()),
+            Kind::Vec | Kind::Mask(_) => Some(()),
             Kind::PackedDwords => None,
             Kind::Uni { stride, .. } => {
                 let ty = self.f.value_type(v);
@@ -860,6 +906,26 @@ impl Analyzer<'_> {
                         return Some(k);
                     }
                 }
+                // Boolean combinators on same-width `Kind::Mask` stay masks without 0/1 conversion.
+                if ty == Type::I8 && matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor) {
+                    if let (Kind::Mask(wa), Kind::Mask(wb)) = (ka, kb)
+                        && wa == wb
+                    {
+                        self.record_width(Type::int(wa)?)?;
+                        return Some(Kind::Mask(wa));
+                    }
+                    if op == BinaryOp::Bxor {
+                        let m = match (ka, kb) {
+                            (Kind::Mask(w), _) if iconst_of(f, b).is_some_and(|(_, k)| k == 1) => Some(w),
+                            (_, Kind::Mask(w)) if iconst_of(f, a).is_some_and(|(_, k)| k == 1) => Some(w),
+                            _ => None,
+                        };
+                        if let Some(w) = m {
+                            self.record_width(Type::int(w)?)?;
+                            return Some(Kind::Mask(w));
+                        }
+                    }
+                }
                 // Lane-wise vector op.
                 let shape = Self::shape(ty)?;
                 if !(self.target.widen_loads && op == BinaryOp::Imul && ty == Type::I64 && unsigned_dword(f, a) && unsigned_dword(f, b)) {
@@ -901,7 +967,7 @@ impl Analyzer<'_> {
             InstData::Unary { op, ty: rt, arg } => {
                 let ka = self.cls(arg, depth + 1)?;
                 if op == UnaryOp::Uext && rt == Type::I64 && self.target.widen_loads && self.max_w == Some(64)
-                    && matches!(ka, Kind::PackedDwords | Kind::Mask)
+                    && matches!(ka, Kind::PackedDwords | Kind::Mask(_))
                 {
                     return Some(Kind::Vec);
                 }
@@ -951,7 +1017,7 @@ impl Analyzer<'_> {
                 self.record_width(ot)?;
                 self.vec_operand(a, depth)?;
                 self.vec_operand(b, depth)?;
-                Some(Kind::Mask)
+                Some(Kind::Mask(ot.bits()))
             }
             InstData::Select { cond, args: [a, b] } => {
                 if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
@@ -973,7 +1039,19 @@ impl Analyzer<'_> {
                     (Kind::Uni { stride: 0, hoist: h0 }, Kind::Uni { stride: 0, hoist: h1 }, Kind::Uni { stride: 0, hoist: h2 }) => {
                         Some(Kind::Uni { stride: 0, hoist: h0 && h1 && h2 })
                     }
-                    (Kind::Mask, ..) => {
+                    (Kind::Mask(w), ..) => {
+                        // Boolean `&&` / `||` / `!` selects on same-width masks stay `Kind::Mask(w)`.
+                        if ty == Type::I8 {
+                            let ca = iconst_of(f, a).map(|(_, k)| k);
+                            let cb = iconst_of(f, b).map(|(_, k)| k);
+                            let keep_mask = (ka == Kind::Mask(w) && matches!(cb, Some(0 | 1)))
+                                || (kb == Kind::Mask(w) && matches!(ca, Some(0 | 1)))
+                                || matches!((ca, cb), (Some(1), Some(0)) | (Some(0), Some(1)));
+                            if keep_mask {
+                                self.record_width(Type::int(w)?)?;
+                                return Some(Kind::Mask(w));
+                            }
+                        }
                         Self::shape(ty)?;
                         self.record_width(ty)?;
                         self.vec_operand(a, depth)?;
@@ -1138,12 +1216,12 @@ fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
         });
     }
     let body_ok = plan.kinds.iter().all(|(&v, k)| {
-        if !matches!(k, Kind::Vec | Kind::Mask) {
+        if !matches!(k, Kind::Vec | Kind::Mask(_)) {
             return true;
         }
         let ValueDef::Result(i, _) = f.value_def(v) else { return true };
-        if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(i)
-            && matches!(plan.kinds.get(&f.resolve(arg)), Some(Kind::Mask | Kind::PackedDwords))
+        if let InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *f.inst(i)
+            && matches!(plan.kinds.get(&f.resolve(arg)), Some(Kind::Mask(_) | Kind::PackedDwords))
         {
             return true;
         }
@@ -1191,7 +1269,7 @@ fn avx2_v256_ok(
         return false;
     }
     let body_ok = kinds.iter().all(|(&v, k)| {
-        if !matches!(k, Kind::Vec | Kind::Mask) {
+        if !matches!(k, Kind::Vec | Kind::Mask(_)) {
             return true;
         }
         let ValueDef::Result(i, _) = f.value_def(v) else { return true };
@@ -1251,15 +1329,9 @@ fn avx2_v256_ok(
     if !body_ok {
         return false;
     }
-    params.iter().enumerate().all(|(k, pk)| match *pk {
+    params.iter().all(|pk| match *pk {
         ParamKind::Red { op, upd, .. } => {
             let t = f.value_type(upd);
-            if let Some(Widen::Extend { signed, .. }) = widen[k]
-                && signed
-                && t == Type::I64
-            {
-                return false;
-            }
             match op {
                 BinaryOp::Iadd | BinaryOp::Isub => true,
                 BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => t.bits() <= 32,
@@ -1687,7 +1759,7 @@ pub(crate) fn const_addr_diff(
 }
 
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
-    let Target { x86_64: _, avx2, widen_loads, wide_uf, quick_uf2, stream_stores, max_uf, psadbw_widen } = target;
+    let Target { x86_64, avx2, widen_loads, wide_uf, quick_uf2, stream_stores, max_uf, psadbw_widen } = target;
     let (&h, &b) = (chain.first()?, chain.last()?);
     if chain.len() > MAX_CHAIN {
         return None;
@@ -1991,28 +2063,68 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 // 32-bit loads feeding 64-bit lanes are `PackedDwords` where those are made.
                 let packs = an.target.widen_loads;
                 let packed = |src, signed: bool| packs && sum == Type::I64 && f.value_type(src) == Type::I32 && !signed;
-                if let Some((src, signed)) = widening(f, op, x, sum)
-                    .filter(|&(v, s)| !f.ptr_32 && !packed(v, s) && an.max_w.is_none_or(|mw| mw == f.value_type(v).bits()) && an.stride2_loads.is_empty())
+                let mut handled = false;
+                if matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
+                    && let Some((cand, invert)) = mask_count_arg(f, x)
+                    && let Some(Kind::Mask(mw)) = an.cls(cand, 0)
+                {
+                    if !f.ptr_32
+                        && mw < sum.bits()
+                        && matches!(sum, Type::I16 | Type::I32 | Type::I64)
+                        && an.max_w.is_none_or(|w| w == mw)
+                        && an.stride2_loads.is_empty()
+                    {
+                        widen[k] = Some(Widen::ExtendMask { mask: cand, mask_w: mw, invert });
+                        handled = true;
+                    } else if mw == sum.bits() && uses.get(&f.resolve(x)).copied().unwrap_or(0) == 1 {
+                        // Same-width mask count (`raw_mask_sub`) consumes the raw mask directly.
+                        an.record_width(sum)?;
+                        handled = true;
+                    }
+                }
+                if !handled
+                    && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
+                    && !f.ptr_32
+                    && an.stride2_loads.is_empty()
+                    && let Some((cond, src, signed, invert)) = widening_masked_src(f, x, sum)
+                    && let Some(Kind::Mask(mw)) = an.cls(cond, 0)
+                    && mw == f.value_type(src).bits()
+                    && an.max_w.is_none_or(|w| w == mw)
+                    && an.cls(src, 0).is_some_and(|k| matches!(k, Kind::Vec | Kind::Uni { .. }))
                 {
                     an.record_width(f.value_type(src))?;
                     an.vec_operand(src, 0)?;
-                    widen[k] = Some(Widen::Extend { src, signed });
-                } else if psadbw_widen && wide_uf && nstores == 0
-                    && an.max_w.is_none_or(|mw| mw == 8)
-                    && an.stride2_loads.is_empty()
-                    && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
-                    && matches!(sum, Type::I32 | Type::I64)
-                    && let Some(&InstData::Select { cond: flags, args: [base, zero] }) = f.value_inst_data(x)
-                    && matches!(iconst_of(f, f.resolve(zero)), Some((_, 0)))
-                    && matches!(f.value_inst_data(f.resolve(flags)), Some(InstData::Load { ty: Type::I8, flags, .. }) if flags.contains(MemFlags::BOOL))
-                    && let Kind::Uni { stride, .. } = an.cls(base, 0)?
-                {
-                    an.record_width(Type::I8)?;
-                    an.vec_operand(flags, 0)?;
-                    widen[k] = Some(Widen::Masked { flags, base, stride });
-                } else {
-                    an.record_width(sum)?;
-                    an.vec_operand(x, 0)?;
+                    widen[k] = Some(Widen::ExtendMasked { mask: cond, src, signed, invert });
+                    handled = true;
+                }
+                if !handled {
+                    if let Some((src, signed)) = widening(f, op, x, sum).filter(|&(v, s)| {
+                        !f.ptr_32
+                            && !packed(v, s)
+                            && !matches!(an.kinds.get(&v), Some(Kind::Mask(_)))
+                            && an.max_w.is_none_or(|mw| mw == f.value_type(v).bits())
+                            && an.stride2_loads.is_empty()
+                    }) {
+                        an.record_width(f.value_type(src))?;
+                        an.vec_operand(src, 0)?;
+                        widen[k] = Some(Widen::Extend { src, signed });
+                    } else if psadbw_widen && wide_uf && nstores == 0
+                        && an.max_w.is_none_or(|mw| mw == 8)
+                        && an.stride2_loads.is_empty()
+                        && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
+                        && matches!(sum, Type::I32 | Type::I64)
+                        && let Some(&InstData::Select { cond: flags, args: [base, zero] }) = f.value_inst_data(x)
+                        && matches!(iconst_of(f, f.resolve(zero)), Some((_, 0)))
+                        && matches!(f.value_inst_data(f.resolve(flags)), Some(InstData::Load { ty: Type::I8, flags, .. }) if flags.contains(MemFlags::BOOL))
+                        && let Kind::Uni { stride, .. } = an.cls(base, 0)?
+                    {
+                        an.record_width(Type::I8)?;
+                        an.vec_operand(flags, 0)?;
+                        widen[k] = Some(Widen::Masked { flags, base, stride });
+                    } else {
+                        an.record_width(sum)?;
+                        an.vec_operand(x, 0)?;
+                    }
                 }
                 nred += 1;
             }
@@ -2036,7 +2148,10 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         let mut changed = false;
         for (k, pk) in params.iter().enumerate() {
             let mismatch = match widen[k] {
-                Some(Widen::Extend { src, .. }) => f.value_type(src).bits() != cur_max_w || !an.stride2_loads.is_empty(),
+                Some(Widen::Extend { src, .. } | Widen::ExtendMasked { src, .. }) => {
+                    f.value_type(src).bits() != cur_max_w || !an.stride2_loads.is_empty()
+                }
+                Some(Widen::ExtendMask { mask_w, .. }) => mask_w != cur_max_w || !an.stride2_loads.is_empty(),
                 Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.stride2_loads.is_empty(),
                 None => false,
             };
@@ -2057,14 +2172,27 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     // values, and a mask for each doubling of the lane width.
     let mut nwiden = 0;
     for (k, pk) in params.iter().enumerate() {
-        if let (Some(Widen::Extend { src, signed }), ParamKind::Red { upd, .. }) = (widen[k], *pk) {
-            let sum = f.value_type(upd);
-            let steps = if psadbw_widen && !signed && f.value_type(src) == Type::I8 && matches!(sum, Type::I32 | Type::I64) {
-                0
-            } else {
-                (sum.bits() / f.value_type(src).bits()).trailing_zeros() as usize
-            };
-            nwiden = nwiden.max(2 + steps);
+        let ParamKind::Red { upd, .. } = *pk else { continue };
+        let sum = f.value_type(upd);
+        match widen[k] {
+            Some(Widen::Extend { src, signed } | Widen::ExtendMasked { src, signed, .. }) => {
+                let steps = if psadbw_widen && !signed && f.value_type(src) == Type::I8 && matches!(sum, Type::I32 | Type::I64) {
+                    0
+                } else {
+                    let base = (sum.bits() / f.value_type(src).bits()).trailing_zeros() as usize;
+                    if x86_64 && signed && sum == Type::I64 { base.max(3) } else { base }
+                };
+                nwiden = nwiden.max(2 + steps);
+            }
+            Some(Widen::ExtendMask { mask_w, .. }) => {
+                let steps = if psadbw_widen && mask_w == 8 && matches!(sum, Type::I32 | Type::I64) {
+                    0
+                } else {
+                    (sum.bits() / mask_w).trailing_zeros() as usize
+                };
+                nwiden = nwiden.max(2 + steps);
+            }
+            _ => {}
         }
     }
     let w = an.max_w?;
@@ -2403,6 +2531,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         exit,
         widen,
         psadbw_widen,
+        x86_64,
     };
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
@@ -2958,6 +3087,7 @@ fn analyze_grouped(
         exit: None,
         widen,
         psadbw_widen: false,
+        x86_64: false,
     };
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -3086,11 +3216,11 @@ impl Emitter<'_> {
         let v = f.resolve(v);
         if let Some(p) = self.vecs.get(&v) {
             let raw = p[u as usize];
-            if self.plan.kinds.get(&v) == Some(&Kind::Mask) {
+            if let Some(&Kind::Mask(mw)) = self.plan.kinds.get(&v) {
                 if let Some(&b) = self.mask_as_bool.get(&(v, u)) {
                     return b;
                 }
-                let cmp_ty = cmp_operand_type(f, v);
+                let cmp_ty = Type::int(mw).unwrap();
                 let b = self.emit_mask_as_bool(f, raw, cmp_ty, Type::I8);
                 self.mask_as_bool.insert((v, u), b);
                 return b;
@@ -3335,9 +3465,9 @@ impl Emitter<'_> {
     fn emit_mask_for_select(&mut self, f: &mut Function, cond: Value, dst_ty: Type, u: u32) -> Value {
         let cond = f.resolve(cond);
         let dst_int = Type::int(dst_ty.bits()).unwrap();
-        if self.plan.kinds.get(&cond) == Some(&Kind::Mask) {
+        if let Some(&Kind::Mask(mw)) = self.plan.kinds.get(&cond) {
             let m = self.vecs[&cond][u as usize];
-            let cmp_int = Type::int(cmp_operand_type(f, cond).bits()).unwrap();
+            let cmp_int = Type::int(mw).unwrap();
             self.emit_resize_int(f, m, cmp_int, dst_int, true)
         } else {
             let vc = self.vec(f, cond, u);
@@ -3446,17 +3576,34 @@ impl Emitter<'_> {
             let shape = VecShape::with_lane(Type::int(2 * w).expect("lane type"), vbits).expect("lane type");
             let vty = shape.vec_type();
             let by = self.vsplat_const(f, shape, w as u128);
-            let low = (!signed).then(|| self.vsplat_const(f, shape, (1u128 << w) - 1));
-            let out = &mut self.vb_insts;
-            let mut op = |f: &mut Function, op, a, b| push(f, out, InstData::VBinary { op, shape, args: [a, b] }, vty);
-            let (even, odd) = match low {
-                Some(low) => (op(f, BinaryOp::Band, v, low), op(f, BinaryOp::Ushr, v, by)),
-                None => {
-                    let up = op(f, BinaryOp::Ishl, v, by);
-                    (op(f, BinaryOp::Sshr, up, by), op(f, BinaryOp::Sshr, v, by))
-                }
-            };
-            v = op(f, BinaryOp::Iadd, even, odd);
+            if signed && w == 32 && self.plan.x86_64 {
+                // x86-64 SSE2/AVX2 has no 64-bit arithmetic right shift (`psraq`),
+                // so flip bit 31 of both 32-bit lanes, widen unsigned, add, and
+                // subtract the combined 2 * 2^31 bias:
+                //   sext(lo) + sext(hi) == ((lo ^ 0x8000_0000) + (hi ^ 0x8000_0000)) - 0x1_0000_0000.
+                let sign = self.vsplat_const(f, shape, 0x8000_0000_8000_0000);
+                let low = self.vsplat_const(f, shape, 0xffff_ffff);
+                let bias = self.vsplat_const(f, shape, 0x1_0000_0000);
+                let out = &mut self.vb_insts;
+                let mut op = |f: &mut Function, op, a, b| push(f, out, InstData::VBinary { op, shape, args: [a, b] }, vty);
+                let flipped = op(f, BinaryOp::Bxor, v, sign);
+                let even = op(f, BinaryOp::Band, flipped, low);
+                let odd = op(f, BinaryOp::Ushr, flipped, by);
+                let sum = op(f, BinaryOp::Iadd, even, odd);
+                v = op(f, BinaryOp::Isub, sum, bias);
+            } else {
+                let low = (!signed).then(|| self.vsplat_const(f, shape, (1u128 << w) - 1));
+                let out = &mut self.vb_insts;
+                let mut op = |f: &mut Function, op, a, b| push(f, out, InstData::VBinary { op, shape, args: [a, b] }, vty);
+                let (even, odd) = match low {
+                    Some(low) => (op(f, BinaryOp::Band, v, low), op(f, BinaryOp::Ushr, v, by)),
+                    None => {
+                        let up = op(f, BinaryOp::Ishl, v, by);
+                        (op(f, BinaryOp::Sshr, up, by), op(f, BinaryOp::Sshr, v, by))
+                    }
+                };
+                v = op(f, BinaryOp::Iadd, even, odd);
+            }
             w *= 2;
         }
         v
@@ -3511,7 +3658,7 @@ impl Emitter<'_> {
                 _ => {
                     if f.num_results(i) == 1 {
                         let r = f.first_result(i);
-                        if matches!(self.plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask | Kind::PackedDwords)) {
+                        if matches!(self.plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask(_) | Kind::PackedDwords)) {
                             self.emit_vec_inst(f, i, range.clone());
                         }
                     }
@@ -3586,9 +3733,30 @@ impl Emitter<'_> {
                     }
                 }
                 InstData::Binary { op, args: [a, b] } => {
-                    let shape = self.plan.shape_for(ty);
-                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
-                    push(f, &mut self.vb_insts, InstData::VBinary { op, shape, args: [va, vb] }, shape.vec_type())
+                    if let Some(&Kind::Mask(mw)) = self.plan.kinds.get(&r) {
+                        let shape = self.plan.shape_for(Type::int(mw).unwrap());
+                        let vty = shape.vec_type();
+                        let (ra, rb) = (f.resolve(a), f.resolve(b));
+                        match (self.plan.kinds.get(&ra), self.plan.kinds.get(&rb)) {
+                            (Some(&Kind::Mask(_)), Some(&Kind::Mask(_))) => {
+                                let (va, vb) = (self.vecs[&ra][u as usize], self.vecs[&rb][u as usize]);
+                                push(f, &mut self.vb_insts, InstData::VBinary { op, shape, args: [va, vb] }, vty)
+                            }
+                            (Some(&Kind::Mask(_)), _) => {
+                                let va = self.vecs[&ra][u as usize];
+                                push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: va }, vty)
+                            }
+                            (_, Some(&Kind::Mask(_))) => {
+                                let vb = self.vecs[&rb][u as usize];
+                                push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: vb }, vty)
+                            }
+                            _ => unreachable!("mask binary without mask operand"),
+                        }
+                    } else {
+                        let shape = self.plan.shape_for(ty);
+                        let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                        push(f, &mut self.vb_insts, InstData::VBinary { op, shape, args: [va, vb] }, shape.vec_type())
+                    }
                 }
                 InstData::Unary { op, ty: rt, arg } => {
                     let rarg = f.resolve(arg);
@@ -3601,10 +3769,9 @@ impl Emitter<'_> {
                             let idx = if f.ptr_32 && u == 1 { VecShape::WIDEN_HIGH_U32 } else { VecShape::WIDEN_LOW_U32 };
                             push(f, &mut self.vb_insts, InstData::Shuffle { args: [va, z], idx }, Type::V128)
                         }
-                        UnaryOp::Uext | UnaryOp::Sext if self.plan.kinds.get(&rarg) == Some(&Kind::Mask) => {
+                        UnaryOp::Uext | UnaryOp::Sext if let Some(&Kind::Mask(mw)) = self.plan.kinds.get(&rarg) => {
                             let raw = self.vecs[&rarg][u as usize];
-                            let cmp_ty = cmp_operand_type(f, rarg);
-                            self.emit_mask_as_bool(f, raw, cmp_ty, rt)
+                            self.emit_mask_as_bool(f, raw, Type::int(mw).unwrap(), rt)
                         }
                         UnaryOp::Uext => {
                             let va = self.vec(f, arg, u);
@@ -3675,7 +3842,39 @@ impl Emitter<'_> {
                     push(f, &mut self.vb_insts, InstData::VFcmp { cc, shape, args: [va, vb] }, shape.vec_type())
                 }
                 InstData::Select { cond, args: [a, b] } => {
-                    if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
+                    if let Some(&Kind::Mask(mw)) = self.plan.kinds.get(&r) {
+                        let shape = self.plan.shape_for(Type::int(mw).unwrap());
+                        let vty = shape.vec_type();
+                        let (rc, ra, rb) = (f.resolve(cond), f.resolve(a), f.resolve(b));
+                        let mc = self.vecs[&rc][u as usize];
+                        let ca = iconst_of(f, ra).map(|(_, k)| k);
+                        let cb = iconst_of(f, rb).map(|(_, k)| k);
+                        match (ca, cb) {
+                            (Some(1), Some(0)) => mc,
+                            (Some(0), Some(1)) => {
+                                push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: mc }, vty)
+                            }
+                            (_, Some(0)) => {
+                                let ma = self.vecs[&ra][u as usize];
+                                push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Band, shape, args: [mc, ma] }, vty)
+                            }
+                            (Some(1), _) => {
+                                let mb = self.vecs[&rb][u as usize];
+                                push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [mc, mb] }, vty)
+                            }
+                            (Some(0), _) => {
+                                let mb = self.vecs[&rb][u as usize];
+                                let nc = push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: mc }, vty);
+                                push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Band, shape, args: [nc, mb] }, vty)
+                            }
+                            (_, Some(1)) => {
+                                let ma = self.vecs[&ra][u as usize];
+                                let nc = push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: mc }, vty);
+                                push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Bor, shape, args: [nc, ma] }, vty)
+                            }
+                            _ => unreachable!("unexpected mask select"),
+                        }
+                    } else if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
                         let shape = self.plan.shape_for(ty);
                         let vty = shape.vec_type();
                         let (vl, vr) = (self.vec(f, lhs, u), self.vec(f, rhs, u));
@@ -4217,15 +4416,26 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 let t = lane_ty_of(f, upd);
                 let shape = red_shape(f, k);
                 let vty = shape.vec_type();
-                let (update_op, input, raw_mask_sub) = match (op, f.value_inst_data(f.resolve(x))) {
-                    (BinaryOp::Iadd | BinaryOp::Isub, Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }))
-                        if plan.kinds.get(&f.resolve(arg)) == Some(&Kind::Mask)
-                            && cmp_operand_type(f, arg).bits() == t.bits() =>
-                    {
-                        // A true vector comparison lane is -1, not 1.
-                        (if op == BinaryOp::Iadd { BinaryOp::Isub } else { BinaryOp::Iadd }, arg, true)
-                    }
-                    _ => (op, x, false),
+                // On non-x86-64 (AArch64 NEON), `ExtendMask` accumulates the signed
+                // 0/-1 mask directly with `viadd` (`sadalp` / `sdot`) and subtracts
+                // the negated total in `mid` when `op == Iadd` (adds when `op == Isub`).
+                // On x86-64 (SSE2/AVX2), it normalizes to 0/1 and widens unsigned so
+                // `u8 -> u32/u64` fuses to `psadbw`/`vpsadbw` and `i64` stays native v256.
+                let neg_acc = matches!(plan.widen[k], Some(Widen::ExtendMask { .. }))
+                    && !plan.psadbw_widen
+                    && plan.vec_bits == 128;
+                let (update_op, input, raw_mask_sub, raw_mask_inv) = if neg_acc {
+                    (BinaryOp::Iadd, x, false, false)
+                } else if plan.widen[k].is_none()
+                    && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
+                    && let Some((arg, inv)) = mask_count_arg(f, x)
+                    && let Some(&Kind::Mask(mw)) = plan.kinds.get(&arg)
+                    && mw == t.bits()
+                {
+                    // A true vector comparison lane is -1, not 1.
+                    (if op == BinaryOp::Iadd { BinaryOp::Isub } else { BinaryOp::Iadd }, arg, true, inv)
+                } else {
+                    (op, x, false, false)
                 };
                 // Initial accumulators: zero for sums (r0 added at the end),
                 // splat(r0) for min/max.
@@ -4269,9 +4479,61 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                             };
                             em.widen_pairs(f, narrow, from, to, signed)
                         }
+                        Some(Widen::ExtendMask { mask, mask_w, invert }) => {
+                            let from = Type::int(mask_w).unwrap();
+                            let mshape = em.plan.shape_for(from);
+                            let mvty = mshape.vec_type();
+                            let mut m = em.vecs[&f.resolve(mask)][u as usize];
+                            if invert {
+                                m = push(f, &mut em.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape: mshape, arg: m }, mvty);
+                            }
+                            if neg_acc {
+                                em.widen_pairs(f, m, from, t, true)
+                            } else {
+                                let ones = em.vsplat_const(f, mshape, 1);
+                                let b01 = push(
+                                    f,
+                                    &mut em.vb_insts,
+                                    InstData::VBinary { op: BinaryOp::Band, shape: mshape, args: [m, ones] },
+                                    mvty,
+                                );
+                                let to = if em.plan.psadbw_widen && from == Type::I8 && t == Type::I32 {
+                                    Type::I64
+                                } else {
+                                    t
+                                };
+                                em.widen_pairs(f, b01, from, to, false)
+                            }
+                        }
+                        Some(Widen::ExtendMasked { mask, src, signed, invert }) => {
+                            let from = f.value_type(src);
+                            let mshape = em.plan.shape_for(from);
+                            let mvty = mshape.vec_type();
+                            let mut m = em.vecs[&f.resolve(mask)][u as usize];
+                            if invert {
+                                m = push(f, &mut em.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape: mshape, arg: m }, mvty);
+                            }
+                            let vs = em.vec(f, src, u);
+                            let masked = push(
+                                f,
+                                &mut em.vb_insts,
+                                InstData::VBinary { op: BinaryOp::Band, shape: mshape, args: [vs, m] },
+                                mvty,
+                            );
+                            let to = if em.plan.psadbw_widen && !signed && from == Type::I8 && t == Type::I32 {
+                                Type::I64
+                            } else {
+                                t
+                            };
+                            em.widen_pairs(f, masked, from, to, signed)
+                        }
                         None => {
                             if raw_mask_sub {
-                                em.vecs[&f.resolve(input)][u as usize]
+                                let mut m = em.vecs[&f.resolve(input)][u as usize];
+                                if raw_mask_inv {
+                                    m = push(f, &mut em.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: m }, vty);
+                                }
+                                m
                             } else {
                                 em.vec(f, input, u)
                             }
@@ -4576,7 +4838,13 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 let comb = if op == BinaryOp::Isub { BinaryOp::Iadd } else { op };
                 let v = join(f, &mut mid_insts, comb, shape, &vacc_next[k], nacc(k));
                 let r = push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, t);
+                let neg_acc = matches!(plan.widen[k], Some(Widen::ExtendMask { .. }))
+                    && !plan.psadbw_widen
+                    && plan.vec_bits == 128;
                 let fin = match op {
+                    BinaryOp::Iadd if neg_acc => {
+                        push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Isub, args: [em.gparams[k], r] }, t)
+                    }
                     BinaryOp::Iadd | BinaryOp::Isub => {
                         push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.gparams[k], r] }, t)
                     }
@@ -7285,11 +7553,14 @@ block3:
             let args = [Val::i64(1), Val::i64(n)];
             check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
-        // A count of matches keeps the lane width of the compare.
+        // A count of i32 matches widens directly from i32 (not from i8).
         let count = widen_kernel(Type::I32, Type::I64, "uext", "iadd", 0, true).replace("  w = uext.i64 x\n", "  k = iconst.i32 100\n  c = icmp slt x, k\n  w = uext.i64 c\n");
         assert!(count.contains("c = icmp slt x, k"));
-        let (original, optimized, _) = vectorize_kernel(&count);
-        assert!(!vector_ops(&optimized).iter().any(|d| matches!(d, InstData::VBinary { op: BinaryOp::Ushr | BinaryOp::Sshr, .. })));
+        let (original, optimized, changed) = vectorize_kernel(&count);
+        assert!(changed);
+        let ops = vector_ops(&optimized);
+        assert!(ops.iter().any(|d| matches!(d, InstData::VBinary { op: BinaryOp::Ushr | BinaryOp::Sshr, shape: VecShape::I64x2, .. })));
+        assert!(!ops.iter().any(|d| matches!(d, InstData::VBinary { op: BinaryOp::Ushr | BinaryOp::Sshr, shape: VecShape::I16x8 | VecShape::I32x4, .. })));
         let driver = original.decls.func_by_name("drive").unwrap();
         for n in 0..=40 {
             let args = [Val::i64(4), Val::i64(n)];
