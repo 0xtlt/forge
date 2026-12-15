@@ -4343,9 +4343,12 @@ fn drop_info(f: &Function, decls: &ModuleDecls) -> DropInfo {
     for i in insts() {
         if f.inst(i).is_terminator() {
             f.for_each_dest(i, |bc| {
-                for (k, &a) in f.list(bc.args).iter().enumerate() {
+                // A block outside the layout can be dead code that still
+                // passes arguments to a block whose parameters a pass
+                // removed: those arguments flow nowhere.
+                for (&a, &p) in f.list(bc.args).iter().zip(f.block_params(bc.block)) {
                     let a = f.resolve(a);
-                    let e = srcs.entry(f.block_params(bc.block)[k]).or_default();
+                    let e = srcs.entry(p).or_default();
                     if !e.contains(&a) {
                         e.push(a);
                     }
@@ -12888,5 +12891,32 @@ block0(x: i64, y: i64):
 {m}");
         assert!(!calls(&m, "caller_a", "tiny_loop"), "small xcrate leaf loop should inline inside loop:
 {m}");
+    }
+
+    #[test]
+    fn drop_info_ignores_arguments_to_a_block_that_lost_its_parameters() {
+        // Dead code outside the layout can still jump with an argument to a
+        // block whose parameter a pass removed.
+        let src = "decl @__rust_dealloc(i64, i64, i64) import
+func @f(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  call @__rust_dealloc(v0, v1, v1)
+  jump block1
+block1:
+  return
+}
+";
+        let mut m = parse_module(src).unwrap();
+        let id = m.bodies.iter().position(Option::is_some).unwrap();
+        let f = m.bodies[id].as_mut().unwrap();
+        let target = f.layout[1];
+        let v0 = f.block_params(f.layout[0])[0];
+        let dead = f.create_block();
+        let dest = f.block_call(target, &[v0]);
+        let jump = f.make_inst(InstData::Jump { dest }, &[]);
+        f.append_inst(dead, jump);
+        let info = drop_info(f, &m.decls);
+        assert!(info.flows.is_empty());
     }
 }
