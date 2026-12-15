@@ -354,21 +354,48 @@ fn parse_bool_opt_in(v: &str) -> bool {
         || v.eq_ignore_ascii_case("on")
 }
 
-/// Decide `(incr_enabled, portable)` from `FORGE_STORE_INCREMENTAL`, whether
-/// the unit uses the Forge backend, and CI detection (`power::ci_env`).
+/// Whether bounded solid-zstd workspace incremental session caching
+/// (`v2/incr-packs/`) is enabled given `incr_max_size` and env lookup `var`.
 ///
-/// Outside CI, Forge dev builds warm checkout-local incremental sessions by
-/// default; in CI, warming stays off unless explicitly opted in. Portable
-/// cross-worktree session sharing (`portable`) always requires an explicit
-/// truthy value (`1`, `true`, `yes`, `on`).
+/// - Explicit `FORGE_STORE_INCREMENTAL=1|true|yes|on`: enabled (even in CI),
+///   unless `incr_max_size == 0`.
+/// - Explicit `FORGE_STORE_INCREMENTAL=0|false|no|off` (or any non-truthy
+///   value): disabled.
+/// - Unset: enabled outside CI (`!power::ci_env`) when `incr_max_size > 0`;
+///   disabled in CI so CI pays zero extra compression or storage overhead.
+pub(crate) fn store_incremental_enabled_with(
+    incr_max_size: u64,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> bool {
+    if incr_max_size == 0 {
+        return false;
+    }
+    match var("FORGE_STORE_INCREMENTAL") {
+        Some(v) => v.to_str().is_some_and(parse_bool_opt_in),
+        None => !crate::power::ci_env(|name| var(name).and_then(|v| v.into_string().ok())),
+    }
+}
+
+/// Decide `(incr_enabled, portable)` from `FORGE_STORE_INCREMENTAL`, whether
+/// the unit uses the Forge backend, `incr_max_size`, and CI detection
+/// (`power::ci_env`).
+///
+/// Outside CI with `incr_max_size > 0`, portable bounded zstd incremental
+/// caching is ON by default for eligible workspace crates (gated by
+/// `can_use_remap_cwd_prefix` so stable `--llvm` never sets
+/// `RUSTC_BOOTSTRAP=1`). In CI, both warming and session caching stay OFF
+/// unless explicitly opted in with `FORGE_STORE_INCREMENTAL=1|true|yes|on`.
 fn resolve_incremental_warming(
     uses_forge: bool,
+    incr_max_size: u64,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> (bool, bool) {
     let setting = var("FORGE_STORE_INCREMENTAL");
-    let portable = setting.as_deref().and_then(OsStr::to_str).is_some_and(parse_bool_opt_in);
+    let portable = store_incremental_enabled_with(incr_max_size, &var);
     let in_ci = || crate::power::ci_env(|name| var(name).and_then(|v| v.into_string().ok()));
-    // Warm this checkout by default for Forge outside CI; sharing sessions is opt-in.
+    // Outside CI, Forge dev builds still warm checkout-local incremental
+    // sessions when `incr_max_size == 0` disables store pack caching (unless
+    // `FORGE_STORE_INCREMENTAL` explicitly opted out).
     let incr_enabled = portable || (uses_forge && setting.is_none() && !in_ci());
     (incr_enabled, portable)
 }
@@ -1294,6 +1321,20 @@ impl Workspace {
         self.spellings().any(|(root, _)| Self::contains_root(data, root))
     }
 
+    /// Maximum byte length of any workspace path spelling checked by [`Self::leaks_into`].
+    fn max_leak_needle_len(&self) -> usize {
+        self.spellings()
+            .map(|(root, _)| {
+                if cfg!(windows) && root.contains('\\') {
+                    root.len() + root.bytes().filter(|&b| b == b'\\').count()
+                } else {
+                    root.len()
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Classifies a workspace path leak into an output, if any.
     ///
     /// When the canonical path (`real`) differs from the spelled path
@@ -1680,7 +1721,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
-    "__FORGE_FRESH_PROFILE",
+    "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
 ];
 
 /// The environment variables that go into the key: what cargo sets for the
@@ -1695,7 +1736,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // flag it becomes), and how many threads the plugin uses (what it
     // compiles does not depend on it).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
           // Where `forge timings` collects events: what is built does not depend on it.
@@ -5259,11 +5300,6 @@ fn refuses_llvm(ctx: &Ctx, inv: &Invocation) -> bool {
 /// rustc runs ([`Invocation::refused`]).
 pub(crate) const REFUSED_UNIT: &str = "refused-unit";
 
-/// Maximum total size of a workspace crate's incremental session cached in the
-/// `v2` store (256 MiB). Larger sessions are skipped without preventing normal
-/// compiled outputs from being stored.
-const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
-
 /// Directory inside `<cargo_incr_dir>` holding tiny lazy-restore pointer files
 /// written on store hits (`wt2-checkout`) and consumed right before the first
 /// warm edit invokes `rustc`.
@@ -5288,12 +5324,16 @@ struct IncrementalPlan<'a> {
     /// only warms this checkout's first edit and never enters the store.
     fresh_on_miss: bool,
     /// Also capture and store the finalized session in `v2/incr/<ab>/<k1>/<k2>`
-    /// (false when checkout-specific `--remap-path-prefix` flags prevent
-    /// cross-worktree reuse or `--out-dir` is not workspace-relative).
+    /// and `v2/incr-packs/<ab>/<sha>.zst` (false when checkout-specific
+    /// `--remap-path-prefix` flags prevent cross-worktree reuse or `--out-dir`
+    /// is not workspace-relative).
     store_session: bool,
     /// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` and
     /// materialize the cached session right before invoking `rustc`.
     materialize_pending: bool,
+    /// Configured incremental pack LRU budget (`store.incr_max_size` /
+    /// `FORGE_STORE_INCR_MAX_SIZE`, default 384 MiB).
+    max_bytes: u64,
     /// `(relative, absolute)` `--out-dir` pair when `--out-dir` was rewritten
     /// relative to `cwd` so `rustc`'s `output_filenames` query matches across worktrees.
     rel_out_dir: Option<(&'a str, &'a str)>,
@@ -5310,14 +5350,16 @@ impl<'a> IncrementalPlan<'a> {
         cold_session: bool,
         warm_session: bool,
         use_cwd_remap: bool,
+        max_bytes: u64,
         rel_out_dir: Option<(&'a str, &'a str)>,
     ) -> Self {
         IncrementalPlan {
             cargo_dir,
-            stage_pending: cold_session && use_cwd_remap,
+            stage_pending: cold_session && use_cwd_remap && max_bytes > 0,
             fresh_on_miss: cold_session,
-            store_session: cold_session && use_cwd_remap,
-            materialize_pending: warm_session && use_cwd_remap,
+            store_session: cold_session && use_cwd_remap && max_bytes > 0,
+            materialize_pending: warm_session && use_cwd_remap && max_bytes > 0,
+            max_bytes,
             rel_out_dir,
         }
     }
@@ -5383,11 +5425,13 @@ fn write_pending_incremental_ptr(incr_dir: &Path, stem: &str, k1: &str, k2: &str
 
 /// On a cold store hit, write only a tiny pointer file under
 /// `<cargo_incr_dir>/.forge-pending/<stem>.ptr` when a `v2/incr/` record exists
-/// and no finalized local session exists yet.
+/// and no finalized local session exists yet, refreshing the `v2/incr/` LRU
+/// mtime with zero pack decompression.
 fn stage_pending_incremental(store: &Store, incr_dir: &Path, stem: &str, k1: &str, k2: &str) {
     let Some(crate_dir) = store.peek_incremental_crate_dir(k1, k2) else {
         return;
     };
+    store.touch(&store.incr_path(k1, k2));
     if store::has_finalized_incremental_session(&incr_dir.join(&crate_dir)) {
         return;
     }
@@ -5397,7 +5441,7 @@ fn stage_pending_incremental(store: &Store, incr_dir: &Path, stem: &str, k1: &st
 /// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` right before
 /// invoking `rustc` and materialize the cached session from `v2/incr/`.
 /// Never clobbers an existing local finalized session and degrades gracefully
-/// if any optional incremental blob is missing or damaged.
+/// if any optional incremental pack or blob is missing or damaged.
 fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -> bool {
     let Some(ptr_path) = pending_ptr_path(incr_dir, stem) else {
         return false;
@@ -5423,7 +5467,11 @@ fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -
     if session.crate_dir != ptr.crate_dir {
         return false;
     }
-    store.restore_incremental_session(&session, incr_dir).unwrap_or(false)
+    let restored = store.restore_incremental_session(&session, incr_dir).unwrap_or(false);
+    if restored {
+        store.touch(&store.incr_path(&ptr.k1, &ptr.k2));
+    }
+    restored
 }
 
 /// The name of the incremental directories Forge gives rustc in cargo's
@@ -5464,12 +5512,6 @@ impl Drop for FreshIncrementalDir {
     }
 }
 
-struct PendingIncremental {
-    crate_dir: String,
-    session_dir: String,
-    files: Vec<(PathBuf, store::IncrementalFile, Option<store::HashedBytes>)>,
-}
-
 fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf)> {
     let mut crate_dirs = Vec::new();
     for entry in fs::read_dir(fresh_tmp).ok()? {
@@ -5498,14 +5540,19 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
     Some((crate_dir, session_dir, session_path))
 }
 
+/// Compresses and BLAKE3-hashes a finalized workspace incremental session into
+/// `<store>/v2/tmp/` completely OUTSIDE all locks.
+#[allow(clippy::too_many_arguments)]
 fn collect_incremental_session_for_store(
+    store: &Store,
     crate_dir: &str,
     session_dir: &str,
     session_path: &Path,
     fresh_tmp: &Path,
-    buffer_outputs: bool,
+    incr_max_bytes: u64,
+    max_leak_needle_len: usize,
     has_leak: impl Fn(&[u8]) -> bool,
-) -> Option<PendingIncremental> {
+) -> Option<store::StagedIncrementalPack> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>, total: &mut u64) -> Option<()> {
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
@@ -5519,9 +5566,12 @@ fn collect_incremental_session_for_store(
             if md.is_dir() {
                 walk(&path, &rel, out, total)?;
             } else if md.is_file() {
+                if out.len() >= store::MAX_INCR_FILES as usize {
+                    return None;
+                }
                 let size = md.len();
                 *total = total.checked_add(size)?;
-                if *total > MAX_INCREMENTAL_SESSION_BYTES {
+                if *total > store::MAX_INCREMENTAL_SESSION_BYTES {
                     return None;
                 }
                 out.push((rel, path, size));
@@ -5531,6 +5581,11 @@ fn collect_incremental_session_for_store(
             }
         }
         Some(())
+    }
+
+    let max_pack_bytes = store::max_incremental_pack_bytes(incr_max_bytes);
+    if max_pack_bytes == 0 {
+        return None;
     }
 
     let mut raw_files = Vec::new();
@@ -5544,38 +5599,18 @@ fn collect_incremental_session_for_store(
     let fresh_needle = fresh_tmp.as_os_str().as_encoded_bytes();
     let fresh_canon = fs::canonicalize(fresh_tmp).ok();
     let fresh_canon_needle = fresh_canon.as_deref().map(|p| p.as_os_str().as_encoded_bytes());
+    let max_needle_len = max_leak_needle_len
+        .max(fresh_needle.len())
+        .max(fresh_canon_needle.map_or(0, <[u8]>::len));
 
-    const MAX_PER_FILE_BUFFER: usize = 8 << 20;
-    const MAX_TOTAL_BUFFER: usize = 32 << 20;
-    let mut buffered_bytes = 0usize;
-    let mut files = Vec::with_capacity(raw_files.len());
-    for (rel, path, _) in raw_files {
-        let data = fs::read(&path).ok()?;
-        if contains(&data, fresh_needle)
-            || fresh_canon_needle.is_some_and(|n| contains(&data, n))
-            || has_leak(&data)
-        {
-            return None;
-        }
-        let hashed = store::HashedBytes::new(data);
-        let size = hashed.len() as u64;
-        let sha = hashed.sha().to_owned();
-        let kept = if buffer_outputs
-            && hashed.len() <= MAX_PER_FILE_BUFFER
-            && buffered_bytes.saturating_add(hashed.len()) <= MAX_TOTAL_BUFFER
-        {
-            buffered_bytes = buffered_bytes.saturating_add(hashed.len());
-            Some(hashed)
-        } else {
-            None
-        };
-        files.push((path, store::IncrementalFile { name: rel, sha, size }, kept));
-    }
-    Some(PendingIncremental {
-        crate_dir: crate_dir.to_owned(),
-        session_dir: session_dir.to_owned(),
-        files,
-    })
+    store
+        .stage_incremental_pack(crate_dir, session_dir, &raw_files, max_pack_bytes, max_needle_len, |data| {
+            contains(data, fresh_needle)
+                || fresh_canon_needle.is_some_and(|n| contains(data, n))
+                || has_leak(data)
+        })
+        .ok()
+        .flatten()
 }
 
 fn install_fresh_session(real_incr_dir: &Path, crate_dir: &str, session_dir: &str, session_path: &Path) {
@@ -6062,6 +6097,16 @@ impl Unit<'_> {
             WorkspaceHard,
             WorkspaceCheckout,
         }
+        let mut max_leak_needle_len = self.paths.target_dir.len();
+        #[cfg(windows)]
+        {
+            for n in &other_spellings {
+                max_leak_needle_len = max_leak_needle_len.max(n.len());
+            }
+        }
+        if let Some(ws) = self.paths.workspace.as_ref() {
+            max_leak_needle_len = max_leak_needle_len.max(ws.max_leak_needle_len());
+        }
         let check_leaks = |data: &[u8]| -> Option<Leak> {
             let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
             #[cfg(windows)]
@@ -6350,11 +6395,13 @@ impl Unit<'_> {
             && let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session)
         {
             collect_incremental_session_for_store(
+                self.store,
                 crate_dir,
                 session_dir,
                 session_path,
                 &fresh.tmp,
-                buffer_outputs,
+                self.incr.max_bytes,
+                max_leak_needle_len,
                 |data| check_leaks(data).is_some(),
             )
         } else {
@@ -6402,7 +6449,7 @@ impl Unit<'_> {
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         workspace_leaked: bool,
-        mut pending_incremental: Option<PendingIncremental>,
+        mut pending_incremental: Option<store::StagedIncrementalPack>,
     ) -> Result<(Method, bool), &'static str> {
         // Without `forge`'s file to take them (`forge_ir::time`), the
         // plugin's timings are in `stderr`, and the key does not hold
@@ -6580,29 +6627,14 @@ impl Unit<'_> {
         } else {
             Method::Clone
         };
-        // Optional portable incremental record stored separately in
-        // `v2/incr/<ab>/<key>/<k2>` under the same shared `v2/gc.lock` write
-        // lock BEFORE publishing `v2/units/<ab>/<key>/<k2>`.
-        if let Some(mut inc) = pending_incremental.take() {
-            let mut ok = true;
-            for (path, f, data) in &mut inc.files {
-                let ingested = match data.take() {
-                    Some(hashed) => self.store.ingest_hashed_file(path, &hashed),
-                    None => self.store.ingest_file(path, &f.sha),
-                };
-                if ingested.is_err() {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                let session = store::IncrementalSession {
-                    crate_dir: inc.crate_dir,
-                    session_dir: inc.session_dir,
-                    files: inc.files.into_iter().map(|(_, f, _)| f).collect(),
-                };
-                let _ = self.store.write_incremental(&key, &k2, &session);
-            }
+        // Optional solid-zstd portable incremental pack staged outside all
+        // locks and published under non-blocking shared `v2/incr.lock` (fixed
+        // lock order: `v2/gc.lock` -> `v2/incr.lock`) BEFORE publishing
+        // `v2/units/<ab>/<key>/<k2>`. If incremental GC holds exclusive
+        // `v2/incr.lock`, silently skip without stalling the build.
+        let mut wrote_incr_pack = false;
+        if let Some(staged) = pending_incremental.take() {
+            wrote_incr_pack = self.store.write_incremental_pack(&key, &k2, staged).unwrap_or(false);
         }
         let m = Manifest {
             crate_name: self.inv.crate_name.to_owned(),
@@ -6619,6 +6651,9 @@ impl Unit<'_> {
         self.store.write_manifest(&key, &k2, &m).map_err(io)?;
         self.record_key(&key, &k2, &m);
         drop(_lock);
+        if wrote_incr_pack {
+            self.store.maybe_gc_incremental(self.incr.max_bytes);
+        }
         self.upload_s3(&key, &k2, &m);
         Ok((method, shared))
     }
@@ -7837,7 +7872,9 @@ fn run_unit(
     } else {
         Workspace::of(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     };
-    let (incr_enabled, portable) = resolve_incremental_warming(uses_forge, |name| std::env::var_os(name));
+    let incr_max_size = store::resolve_incr_max_size(&store::forge_home());
+    let (incr_enabled, portable) =
+        resolve_incremental_warming(uses_forge, incr_max_size, |name| std::env::var_os(name));
     let warm_workspace = if warm_cargo_incr && incr_enabled && !ctx.no_store && !clippy && workspace.is_none() {
         Workspace::of_relocatable(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     } else {
@@ -8105,6 +8142,7 @@ fn run_unit(
         cold_session,
         warm_session,
         use_cwd_remap,
+        incr_max_size,
         rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
     );
     // Only with `--explain-misses`: without it, no unit hashes its key again
@@ -14278,6 +14316,7 @@ mod tests {
     #[test]
     fn forge_store_incremental_opt_in_parsing_and_key_exclusion() {
         assert!(!tracks_env("FORGE_STORE_INCREMENTAL"));
+        assert!(!tracks_env("FORGE_STORE_INCR_MAX_SIZE"));
         for on in ["1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 ", " true "] {
             assert!(parse_bool_opt_in(on), "expected opt-in for {on:?}");
         }
@@ -14384,7 +14423,8 @@ mod tests {
     #[test]
     fn incremental_plan_warms_a_local_session_with_an_outside_target_dir() {
         let incr = Path::new("/shared/target/debug/incremental");
-        let outside = IncrementalPlan::new(Some(incr), true, false, false, None);
+        let budget = store::DEFAULT_INCR_MAX_BYTES;
+        let outside = IncrementalPlan::new(Some(incr), true, false, false, budget, None);
         assert_eq!(outside.cargo_dir, Some(incr));
         assert!(outside.fresh_on_miss);
         assert!(!outside.store_session && !outside.stage_pending && !outside.materialize_pending);
@@ -14392,72 +14432,89 @@ mod tests {
 
         // A workspace-relative `--out-dir`: the portable session as before.
         let rel = Some(("target/debug/deps", "/ws/target/debug/deps"));
-        let inside = IncrementalPlan::new(Some(incr), true, false, true, rel);
+        let inside = IncrementalPlan::new(Some(incr), true, false, true, budget, rel);
         assert!(inside.fresh_on_miss && inside.store_session && inside.stage_pending);
         assert!(!inside.materialize_pending);
         assert_eq!(inside.rel_out_dir, rel);
 
+        // Zero incremental budget disables pack caching and pending pointers while preserving local warming.
+        let zero_budget = IncrementalPlan::new(Some(incr), true, false, true, 0, rel);
+        assert!(zero_budget.fresh_on_miss);
+        assert!(!zero_budget.store_session && !zero_budget.stage_pending && !zero_budget.materialize_pending);
+
         // Warm edits only consume pointers a portable session staged.
-        let warm_inside = IncrementalPlan::new(Some(incr), false, true, true, rel);
+        let warm_inside = IncrementalPlan::new(Some(incr), false, true, true, budget, rel);
         assert!(warm_inside.materialize_pending);
         assert!(!warm_inside.fresh_on_miss && !warm_inside.store_session && !warm_inside.stage_pending);
-        let warm_outside = IncrementalPlan::new(Some(incr), false, true, false, None);
+        let warm_outside = IncrementalPlan::new(Some(incr), false, true, false, budget, None);
         assert!(!warm_outside.materialize_pending && !warm_outside.fresh_on_miss);
         assert!(!warm_outside.store_session && !warm_outside.stage_pending);
 
         // `FORGE_STORE_INCREMENTAL=0`: no unit takes part, wherever the
         // target directory is.
         for (use_cwd_remap, rel_out_dir) in [(false, None), (true, rel)] {
-            let off = IncrementalPlan::new(Some(incr), false, false, use_cwd_remap, rel_out_dir);
+            let off = IncrementalPlan::new(Some(incr), false, false, use_cwd_remap, budget, rel_out_dir);
             assert!(!off.fresh_on_miss && !off.store_session && !off.stage_pending && !off.materialize_pending);
         }
     }
 
     #[test]
     fn incremental_warming_defaults_on_locally_and_off_in_ci() {
-        let resolve = |uses_forge: bool, env: &[(&str, &str)]| {
-            resolve_incremental_warming(uses_forge, |name| {
+        let budget = store::DEFAULT_INCR_MAX_BYTES;
+        let resolve = |uses_forge: bool, max_bytes: u64, env: &[(&str, &str)]| {
+            resolve_incremental_warming(uses_forge, max_bytes, |name| {
                 env.iter().find_map(|(k, v)| (*k == name).then(|| OsString::from(v)))
             })
         };
 
-        // Unset locally: Forge warms checkout-local sessions, LLVM stays off.
-        assert_eq!(resolve(true, &[]), (true, false));
-        assert_eq!(resolve(false, &[]), (false, false));
+        // Unset locally with budget > 0: portable zstd pack caching is default ON.
+        assert_eq!(resolve(true, budget, &[]), (true, true));
+        assert_eq!(resolve(false, budget, &[]), (true, true));
+
+        // Unset locally with budget == 0: store pack caching is disabled; Forge keeps local warming.
+        assert_eq!(resolve(true, 0, &[]), (true, false));
+        assert_eq!(resolve(false, 0, &[]), (false, false));
 
         // Unset with falsy CI vars still counts as local.
-        assert_eq!(resolve(true, &[("CI", "false")]), (true, false));
-        assert_eq!(resolve(true, &[("CI", "0")]), (true, false));
-        assert_eq!(resolve(true, &[("CI", "")]), (true, false));
+        assert_eq!(resolve(true, budget, &[("CI", "false")]), (true, true));
+        assert_eq!(resolve(true, budget, &[("CI", "0")]), (true, true));
+        assert_eq!(resolve(true, budget, &[("CI", "")]), (true, true));
 
-        // Unset in CI: default warming stays off for both backends.
+        // Unset in CI: default warming and pack caching stay off for both backends.
         for ci in [("CI", "true"), ("CI", "1"), ("GITHUB_ACTIONS", "true"), ("GITLAB_CI", "true")] {
-            assert_eq!(resolve(true, &[ci]), (false, false), "ci={ci:?}");
-            assert_eq!(resolve(false, &[ci]), (false, false), "ci={ci:?}");
+            assert_eq!(resolve(true, budget, &[ci]), (false, false), "ci={ci:?}");
+            assert_eq!(resolve(false, budget, &[ci]), (false, false), "ci={ci:?}");
         }
 
-        // Explicit opt-out disables warming locally (any non-true value).
+        // Explicit opt-out disables warming and pack caching everywhere (any non-true value).
         for off in ["0", "false", "no", "off", ""] {
-            assert_eq!(resolve(true, &[("FORGE_STORE_INCREMENTAL", off)]), (false, false), "off={off:?}");
+            assert_eq!(resolve(true, budget, &[("FORGE_STORE_INCREMENTAL", off)]), (false, false), "off={off:?}");
+            assert_eq!(resolve(false, budget, &[("FORGE_STORE_INCREMENTAL", off)]), (false, false), "llvm+off={off:?}");
         }
 
-        // Explicit opt-in enables portable session caching even in CI and with LLVM.
+        // Explicit opt-in enables portable session caching even in CI and with LLVM (when budget > 0),
+        // and respects `incr_max_size == 0` disabling pack caching.
         for on in ["1", "true", "TRUE", "yes", "on"] {
-            assert_eq!(resolve(true, &[("FORGE_STORE_INCREMENTAL", on)]), (true, true), "on={on:?}");
+            assert_eq!(resolve(true, budget, &[("FORGE_STORE_INCREMENTAL", on)]), (true, true), "on={on:?}");
             assert_eq!(
-                resolve(true, &[("FORGE_STORE_INCREMENTAL", on), ("CI", "true")]),
+                resolve(true, budget, &[("FORGE_STORE_INCREMENTAL", on), ("CI", "true")]),
                 (true, true),
                 "ci+on={on:?}"
             );
             assert_eq!(
-                resolve(true, &[("FORGE_STORE_INCREMENTAL", on), ("GITHUB_ACTIONS", "true")]),
+                resolve(true, budget, &[("FORGE_STORE_INCREMENTAL", on), ("GITHUB_ACTIONS", "true")]),
                 (true, true),
                 "gha+on={on:?}"
             );
             assert_eq!(
-                resolve(false, &[("FORGE_STORE_INCREMENTAL", on), ("CI", "true")]),
+                resolve(false, budget, &[("FORGE_STORE_INCREMENTAL", on), ("CI", "true")]),
                 (true, true),
                 "llvm+ci+on={on:?}"
+            );
+            assert_eq!(
+                resolve(true, 0, &[("FORGE_STORE_INCREMENTAL", on)]),
+                (false, false),
+                "zero-budget+on={on:?}"
             );
         }
     }
@@ -14668,26 +14725,35 @@ mod tests {
         assert_eq!(found_session, session_dir);
         assert_eq!(found_path, session_path);
 
+        let store = Store::open(&dir.join("store")).unwrap();
         let captured = collect_incremental_session_for_store(
+            &store,
             &found_crate,
             &found_session,
             &found_path,
             &fresh,
-            false,
+            store::DEFAULT_INCR_MAX_BYTES,
+            0,
             |_| false,
         )
         .unwrap();
-        let names: Vec<&str> = captured.files.iter().map(|(_, f, _)| f.name.as_str()).collect();
-        assert_eq!(names, vec!["dep-graph.bin", "query-cache.bin"]);
+        assert_eq!(captured.pack.file_count, 2);
+        assert_eq!(
+            captured.pack.raw_bytes,
+            (b"clean-dep-graph".len() + b"clean-query-cache".len()) as u64
+        );
+        drop(captured);
 
         // A path leak in any session file rejects storing the incremental session.
         assert!(
             collect_incremental_session_for_store(
+                &store,
                 &found_crate,
                 &found_session,
                 &found_path,
                 &fresh,
-                false,
+                store::DEFAULT_INCR_MAX_BYTES,
+                b"clean-query".len(),
                 |data| contains(data, b"clean-query"),
             )
             .is_none()
@@ -14733,7 +14799,11 @@ mod tests {
         let session = store::IncrementalSession {
             crate_dir: "foo-1abc".into(),
             session_dir: "s-1000-2000-abcdef".into(),
-            files: vec![store::IncrementalFile { name: "dep-graph.bin".into(), sha: dep_sha, size: 9 }],
+            payload: store::IncrementalPayload::V1(vec![store::IncrementalFile {
+                name: "dep-graph.bin".into(),
+                sha: dep_sha,
+                size: 9,
+            }]),
         };
         store.write_manifest(&k1, &k2, &m).unwrap();
         store.write_incremental(&k1, &k2, &session).unwrap();
@@ -14774,7 +14844,11 @@ mod tests {
         let broken_session = store::IncrementalSession {
             crate_dir: "foo-missing".into(),
             session_dir: "s-1000-2000-abcdef".into(),
-            files: vec![store::IncrementalFile { name: "dep-graph.bin".into(), sha: missing_sha, size: 10 }],
+            payload: store::IncrementalPayload::V1(vec![store::IncrementalFile {
+                name: "dep-graph.bin".into(),
+                sha: missing_sha,
+                size: 10,
+            }]),
         };
         let k2_bad = "c".repeat(64);
         store.write_manifest(&k1, &k2_bad, &m).unwrap();
@@ -14789,6 +14863,48 @@ mod tests {
         assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
         assert!(!materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()));
         assert!(!store::has_finalized_incremental_session(&incr_dir2.join("foo-missing")));
+
+        // 4. V2 solid-zstd pack lazy restore touches v2/incr/ mtime on BOTH HIT and Edit 1.
+        let src_file = f.dir.join("v2-dep-graph.bin");
+        fs::write(&src_file, b"v2-solid-zstd-dep-graph-data").unwrap();
+        let staged = store
+            .stage_incremental_pack(
+                "foo-v2",
+                "s-2000-3000-abcdef",
+                &[("dep-graph.bin".into(), src_file, 28)],
+                16 << 20,
+                0,
+                |_| false,
+            )
+            .unwrap()
+            .unwrap();
+        let k2_v2 = "d".repeat(64);
+        store.write_manifest(&k1, &k2_v2, &m).unwrap();
+        assert!(store.write_incremental_pack(&k1, &k2_v2, staged).unwrap());
+        let v2_incr_record = store.incr_path(&k1, &k2_v2);
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(600);
+        fs::File::options().write(true).open(&v2_incr_record).unwrap().set_modified(old_time).unwrap();
+
+        let v2_manifest_path = f.ctx.store_root.join("v2/units/aa").join(&k1).join(&k2_v2);
+        let incr_dir3 = f.dir.join("proj3/target/release/incremental");
+        let unit3 = Unit {
+            incr: IncrementalPlan { cargo_dir: Some(&incr_dir3), stage_pending: true, ..IncrementalPlan::default() },
+            ..unit2
+        };
+        assert!(unit3.restore(&k1, &v2_manifest_path, &m).unwrap());
+        let hit_mtime = fs::metadata(&v2_incr_record).unwrap().modified().unwrap();
+        assert!(hit_mtime > old_time, "store HIT must refresh v2/incr/ LRU mtime");
+        assert!(!store::has_finalized_incremental_session(&incr_dir3.join("foo-v2")));
+
+        // Backdate again before Edit 1 materialization and verify materialize refreshes mtime too.
+        fs::File::options().write(true).open(&v2_incr_record).unwrap().set_modified(old_time).unwrap();
+        assert!(materialize_pending_incremental(&store, &incr_dir3, &inv.output_stem()));
+        let edit_mtime = fs::metadata(&v2_incr_record).unwrap().modified().unwrap();
+        assert!(edit_mtime > old_time, "Edit 1 materialization must refresh v2/incr/ LRU mtime");
+        assert_eq!(
+            fs::read(incr_dir3.join("foo-v2/s-2000-3000-abcdef/dep-graph.bin")).unwrap(),
+            b"v2-solid-zstd-dep-graph-data"
+        );
     }
 
     #[test]
