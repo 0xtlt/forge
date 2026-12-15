@@ -1125,12 +1125,13 @@ identified (not in `PATH`, or a rustup proxy).
 The first build in a new git worktree takes the workspace crates that did
 not change from the store. In their keys, the workspace root is
 `/forge-workspace`: in the working directory, `CARGO_MANIFEST_DIR`,
-`CARGO_MANIFEST_PATH` and the source path. rustc writes the same in debug
-info and `file!()` (`--remap-path-prefix`, for both spellings when the root
-is reached through a symbolic link); a build script's `OUT_DIR` is
-`/forge-out-dir/<crate>`, wherever the target directory is. A hit gets
-dep-info and diagnostics with the paths of its own checkout, so cargo notices
-the next edit there.
+`CARGO_MANIFEST_PATH` and the source path. In debug info and `file!()`, rustc
+remaps the workspace root to `.` when invoked from the workspace root
+(`--remap-path-prefix`, for both spellings when the root is reached through a
+symbolic link, falling back to `/forge-workspace` only when invoked directly
+from a subdirectory); a build script's `OUT_DIR` is `/forge-out-dir/<crate>`,
+wherever the target directory is. A hit gets dep-info and diagnostics with
+the paths of its own checkout, so cargo notices the next edit there.
 
 A unit that knows where it was compiled is never given to another checkout:
 
@@ -1165,7 +1166,7 @@ target directory.
 With opt-in `FORGE_STORE_INCREMENTAL=1` (off by default; also accepts `true`,
 `yes`, `on`, and applies in CI as well), eligible workspace crates whose
 `--out-dir` is workspace-relative
-are compiled with `-Zremap-cwd-prefix=/forge-workspace` and a relative
+are compiled with `-Zremap-cwd-prefix=.` and a relative
 `--out-dir` on nightly toolchains (or when Forge's plugin already sets
 `RUSTC_BOOTSTRAP=1`, respecting `RUSTC_BOOTSTRAP=-1`; ordinary stable `--llvm`
 builds never enable `RUSTC_BOOTSTRAP=1`). On a cold miss, `rustc` runs in an
@@ -1189,14 +1190,22 @@ get the cold build's `--remap-path-prefix` mapping of the workspace, which
 `rustc` requires to keep the session.
 
 `FORGE_RELOCATE_WORKSPACE=0` turns all of this off (the next build compiles
-the workspace's crates again). A debugger needs to be told where the sources of
-a shared crate are (LLDB: `settings set target.source-map /forge-workspace
-$PWD`). While incremental warming is active (default for local Forge dev builds
-outside CI, or with `FORGE_STORE_INCREMENTAL=1`), warm edits retain the cold
-session's path mappings so debug paths remain mapped under `/forge-workspace`
-across warm edits (set `FORGE_STORE_INCREMENTAL=0` to revert warm edits to
-unmapped local paths). Checkout-specific mappings such as `build.rs` `OUT_DIR`
-or MSVC `/forge-objects` allow local reuse only. Not on Windows hosts.
+the workspace's crates again). Because `DW_AT_comp_dir` is `.` and cacheable
+macOS in-workspace links strip the workspace root with `-Wl,-oso_prefix,.`
+(leaving `target/debug/deps/...` in `N_OSO` stabs, while warm incremental
+links omit `-oso_prefix` to retain absolute `N_OSO` paths), LLDB, GDB,
+CodeLLDB and `dsymutil` resolve workspace sources and debug maps from the
+workspace root with zero configuration (no `.lldbinit` or `source-map`
+needed). Launching a debugger from outside the workspace root can point at
+the checkout with `settings set target.source-map . <ws>` in LLDB or
+`dir <ws>` in GDB, and `dsymutil --oso-prepend-path=<CARGO_TARGET_DIR>`
+when `CARGO_TARGET_DIR` lies outside the workspace. While incremental warming
+is active (default for local Forge dev builds outside CI, or with
+`FORGE_STORE_INCREMENTAL=1`), warm edits retain the cold session's `.` path
+mapping across warm edits (set `FORGE_STORE_INCREMENTAL=0` to revert warm
+edits to unmapped local paths). Checkout-specific mappings such as `build.rs`
+`OUT_DIR` or MSVC `/forge-objects` allow local reuse only. Not on Windows
+hosts.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the

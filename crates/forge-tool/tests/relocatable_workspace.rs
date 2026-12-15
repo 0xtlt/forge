@@ -593,7 +593,7 @@ fn debug_info_names_the_workspace_not_the_checkout() {
         let args = ["build", "-p", "tool", "--manifest-path", manifest.to_str().unwrap()];
         let _ = fs::remove_dir_all(root.join("target"));
         let (_, misses) = sandbox.build(&sandbox.0, &args, &[("FORGE_HOME", home.to_str().unwrap())]);
-        for (name, source) in [("base", "/forge-workspace/crates/base/src/lib.rs"), ("generated", "/forge-out-dir/generated/gen.rs")] {
+        for (name, source) in [("base", "crates/base/src/lib.rs"), ("generated", "/forge-out-dir/generated/gen.rs")] {
             assert!(misses.iter().any(|m| m == &(name.into(), "stored".into())), "{misses:?}");
             // Apple's own `dwarfdump` refuses `.rlib` archives on macOS 15
             // and up. Extract one of the archive's object files and dump
@@ -609,7 +609,7 @@ fn debug_info_names_the_workspace_not_the_checkout() {
             };
             let (info, lines) = (dump("--debug-info"), dump("--debug-line"));
             let dirs: BTreeSet<&str> = info.lines().filter_map(|l| l.trim().strip_prefix("DW_AT_comp_dir")).collect();
-            assert_eq!(dirs, BTreeSet::from(["\t(\"/forge-workspace\")"]), "{info}");
+            assert_eq!(dirs, BTreeSet::from(["\t(\".\")"]), "{info}");
             if std::env::var_os("FORGE_BACKEND").is_some() {
                 assert!(info.contains("forge (rustc_codegen_forge)"), "not Forge's: {info}");
             }
@@ -618,6 +618,7 @@ fn debug_info_names_the_workspace_not_the_checkout() {
                 let path = path.to_str().unwrap();
                 assert!(!info.contains(path) && !lines.contains(path), "{path}: {info}{lines}");
             }
+            assert!(!info.contains("/forge-workspace") && !lines.contains("/forge-workspace"), "{info}{lines}");
         }
     }
 }
@@ -1617,10 +1618,10 @@ fn untracked_build_script_still_warms_the_first_edit() {
 
 /// Regression test: warm incremental compile errors in a file included via
 /// `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"))` must
-/// report the real workspace path and never leak `/forge-workspace/` in either
-/// rendered stderr or `--message-format=json` (`--error-format=json`)
-/// `spans[].file_name`, for both external and internal target directories and
-/// for primary packages with `build.rs`.
+/// report a valid relative (`./src/included.rs`) or real path and never leak
+/// `/forge-workspace/` in either rendered stderr or `--message-format=json`
+/// (`--error-format=json`) `spans[].file_name`, for both external and internal
+/// target directories and for primary packages with `build.rs`.
 #[test]
 fn warm_incremental_error_unmaps_included_workspace_path() {
     let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
@@ -1692,14 +1693,15 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
         fs::write(&included, "pub fn answer() -> u32 { \"not-a-u32\" }\n").unwrap();
         let expected_buf = included.canonicalize().unwrap();
         let expected_path = expected_buf.to_str().unwrap();
+        let expected_rel = "./src/included.rs";
 
-        // 1. Rendered stderr must show the real path and never `/forge-workspace`.
+        // 1. Rendered stderr must show a valid relative or real path and never `/forge-workspace`.
         let human = sandbox.forge(&ws, &["build"], &env);
         assert!(!human.status.success(), "{label}: expected warm compile error");
         let human_stderr = String::from_utf8_lossy(&human.stderr);
         assert!(
-            human_stderr.contains(expected_path),
-            "{label}: expected real path `{expected_path}` in rendered stderr:\n{human_stderr}"
+            human_stderr.contains(expected_rel) || human_stderr.contains(expected_path),
+            "{label}: expected `{expected_rel}` or `{expected_path}` in rendered stderr:\n{human_stderr}"
         );
         assert!(
             !human_stderr.contains("/forge-workspace"),
@@ -1707,7 +1709,7 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
         );
 
         // 2. JSON diagnostics (`--message-format=json` -> rustc `--error-format=json`)
-        //    must unmap `spans[].file_name` and `rendered` too.
+        //    must report a valid relative or real path in `spans[].file_name` and never `/forge-workspace`.
         let json_out = sandbox.forge(&ws, &["build", "--message-format=json"], &env);
         assert!(!json_out.status.success(), "{label}: expected warm JSON compile error");
         let json_stdout = String::from_utf8_lossy(&json_out.stdout);
@@ -1736,7 +1738,10 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
                             "{label}: `/forge-workspace` leaked in span file_name: {file_name}"
                         );
                         if file_name.ends_with("src/included.rs") {
-                            assert_eq!(file_name, expected_path, "{label}: unexpected span file_name");
+                            assert!(
+                                file_name == expected_rel || file_name == expected_path,
+                                "{label}: unexpected span file_name `{file_name}`"
+                            );
                             saw_included_span = true;
                         }
                     }
@@ -1745,12 +1750,12 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
         }
         assert!(
             saw_included_span,
-            "{label}: expected JSON span naming `{expected_path}`, got:\n{json_stdout}"
+            "{label}: expected JSON span naming `{expected_rel}` or `{expected_path}`, got:\n{json_stdout}"
         );
 
         // 3. Fix the included file and verify a successful warm edit does not
         //    leave `/forge-workspace` in the emitted `.d` dep-info file, and
-        //    for `build.rs` packages retains the cold workspace mapping.
+        //    for `build.rs` packages retains the cold `.` workspace mapping.
         fs::write(&included, "pub fn answer() -> &'static str { file!() }\n").unwrap();
         let ok = sandbox.forge(&ws, &["build"], &env);
         assert!(ok.status.success(), "{label} warm fix failed:\n{}", String::from_utf8_lossy(&ok.stderr));
@@ -1763,8 +1768,13 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
             let rlib = find_hashed_rlib(&profile_dir, "incl_diag").unwrap();
             let data = fs::read(&rlib).unwrap();
             assert!(
-                contains_bytes(&data, b"/forge-workspace"),
-                "{label}: warm edit with build.rs lost the cold workspace mapping"
+                contains_bytes(&data, b"./src/included.rs"),
+                "{label}: warm edit with build.rs lost the cold `.` workspace mapping"
+            );
+            let ws_real = ws.canonicalize().unwrap();
+            assert!(
+                !contains_bytes(&data, ws_real.to_str().unwrap().as_bytes()),
+                "{label}: warm edit with build.rs leaked checkout path into rlib"
             );
         }
         let mut dep_files = Vec::new();
@@ -1819,9 +1829,267 @@ fn debug_info_with_store_incremental_has_no_checkout_path_leak() {
     };
     let (info, lines) = (dump("--debug-info"), dump("--debug-line"));
     let dirs: BTreeSet<&str> = info.lines().filter_map(|l| l.trim().strip_prefix("DW_AT_comp_dir")).collect();
-    assert_eq!(dirs, BTreeSet::from(["\t(\"/forge-workspace\")"]), "{info}");
+    assert_eq!(dirs, BTreeSet::from(["\t(\".\")"]), "{info}");
     let root_str = root.to_str().unwrap();
     assert!(!info.contains(root_str) && !lines.contains(root_str), "{root_str}: {info}{lines}");
+    assert!(!info.contains("/forge-workspace") && !lines.contains("/forge-workspace"), "{info}{lines}");
+}
+
+/// End-to-end verification of zero-config debug paths across worktrees and warm
+/// incremental edits:
+/// (a) Stored `.rlib` and `.rmeta` artifacts contain zero real-worktree path
+///     leaks across `wt1` -> `wt2` and never emit `/forge-workspace`.
+/// (b) On macOS, both cold store-hit binaries and warm incremental edits have
+///     valid `N_OSO` debug map paths (`nm -pa`), pass `dsymutil` cleanly, and
+///     resolve absolute-path breakpoints + `source list` in `lldb` from `wt2`
+///     with zero `.lldbinit` and zero `source-map`.
+#[test]
+fn zero_config_debug_paths_across_worktrees_and_warm_edits() {
+    let sandbox = Sandbox::new("zero-config-debug");
+    let wt1 = sandbox.0.join("wt1");
+    let wt2 = sandbox.0.join("wt2");
+    let write_debug_ws = |root: &Path| {
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
+            ("crates/base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "crates/base/src/lib.rs",
+                "#[inline(never)]\npub fn compute(x: i32) -> i32 {\n    let doubled = x * 2; // COLD_BASE_LINE\n    doubled + 1\n}\n",
+            ),
+            (
+                "crates/tool/Cargo.toml",
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nbase = { path = \"../base\" }\n",
+            ),
+            (
+                "crates/tool/src/main.rs",
+                "fn main() {\n    let val = base::compute(21); // COLD_MAIN_LINE\n    println!(\"{val}\");\n}\n",
+            ),
+        ];
+        for (rel, body) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+    };
+    write_debug_ws(&wt1);
+    write_debug_ws(&wt2);
+    let wt1_real = wt1.canonicalize().unwrap();
+    let wt2_real = wt2.canonicalize().unwrap();
+
+    // 1. Cold build in wt1 populates the store.
+    let (hits1, misses1) = sandbox.build(&wt1, &["build"], &[]);
+    assert!(hits1.is_empty(), "{hits1:?}");
+    for name in ["base", "tool"] {
+        assert!(misses1.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses1:?}");
+    }
+
+    // 2. Store hit in wt2.
+    let (hits2, misses2) = sandbox.build(&wt2, &["build"], &[]);
+    assert!(hits2.is_superset(&set(&["base", "tool"])), "{hits2:?} {misses2:?}");
+    assert!(misses2.is_empty(), "{misses2:?}");
+    assert_eq!(run(&wt2.join("target/debug/tool")), "43");
+
+    // (a) Verify zero real-worktree path leaks and zero `/forge-workspace` in
+    //     both `.rlib` and `.rmeta` artifacts of `base` in `wt2` (layout-agnostic
+    //     across both Cargo `deps/` and per-unit `build/<crate>/<hash>/out/`).
+    let debug_dir = wt2.join("target/debug");
+    let mut checked_rlib = false;
+    let mut checked_rmeta = false;
+    let mut stack = vec![debug_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.starts_with("libbase-") {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str());
+            if !matches!(ext, Some("rlib" | "rmeta")) {
+                continue;
+            }
+            if ext == Some("rlib") {
+                checked_rlib = true;
+            } else {
+                checked_rmeta = true;
+            }
+            let data = fs::read(&path).unwrap();
+            for forbidden in [
+                wt1.to_str().unwrap(),
+                wt1_real.to_str().unwrap(),
+                wt2.to_str().unwrap(),
+                wt2_real.to_str().unwrap(),
+                "/forge-workspace",
+            ] {
+                assert!(
+                    !contains_bytes(&data, forbidden.as_bytes()),
+                    "forbidden path `{forbidden}` leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(checked_rlib, "expected libbase-*.rlib under {}", debug_dir.display());
+    assert!(checked_rmeta, "expected libbase-*.rmeta under {}", debug_dir.display());
+
+    // (b) macOS N_OSO, dsymutil, and zero-config lldb breakpoint verification.
+    #[cfg(target_os = "macos")]
+    {
+        let oso_entries = |bin: &Path| -> Vec<String> {
+            let out = Command::new("nm").args(["-pa"]).arg(bin).output().unwrap();
+            assert!(out.status.success(), "nm failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.contains(" OSO "))
+                .filter_map(|l| l.split_whitespace().last())
+                .filter(|p| !p.contains("/.rustup/") && !p.contains("/lib/rustlib/"))
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+
+        let check_dsymutil = |cwd: &Path, bin: &Path, dsym_out: &Path| {
+            let _ = fs::remove_dir_all(dsym_out);
+            let out = Command::new("dsymutil")
+                .arg(bin)
+                .arg("-o")
+                .arg(dsym_out)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "dsymutil failed: {stderr}");
+            assert!(
+                !stderr.contains("unable to open object file") && !stderr.contains("warning:"),
+                "dsymutil emitted warnings for {}:\n{stderr}",
+                bin.display()
+            );
+        };
+
+        let check_lldb = |cwd: &Path, bin: &Path, base_file: &Path, main_file: &Path, expected_base_marker: &str| {
+            let out = Command::new("lldb")
+                .args([
+                    "-b",
+                    "--no-lldbinit",
+                    "-o",
+                    &format!("breakpoint set --file {} --line 3", base_file.display()),
+                    "-o",
+                    &format!("breakpoint set --file {} --line 2", main_file.display()),
+                    "-o",
+                    "process launch",
+                    "-o",
+                    "continue",
+                    "-o",
+                    "source list",
+                    "-o",
+                    "continue",
+                ])
+                .arg(bin)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "lldb failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            assert!(
+                !stdout.contains("no locations (pending)"),
+                "lldb left breakpoint unresolved (zero source-map):\n{stdout}\n{stderr}"
+            );
+            assert!(
+                stdout.contains(expected_base_marker),
+                "lldb `source list` did not show `{expected_base_marker}`:\n{stdout}\n{stderr}"
+            );
+        };
+
+        // Cold store-hit binary in wt2: N_OSO entries must start with `target/debug/`.
+        let wt2_bin = wt2_real.join("target/debug/tool");
+        let cold_osos = oso_entries(&wt2_bin);
+        assert!(!cold_osos.is_empty(), "expected workspace N_OSO entries in {}", wt2_bin.display());
+        for entry in &cold_osos {
+            assert!(
+                entry.starts_with("target/debug/"),
+                "cold store-hit N_OSO must be relative to workspace root (`target/debug/...`), got: {entry}"
+            );
+            let obj_path = entry.split('(').next().unwrap();
+            assert!(
+                wt2_real.join(obj_path).exists(),
+                "N_OSO object `{obj_path}` does not exist under {}",
+                wt2_real.display()
+            );
+        }
+        check_dsymutil(&wt2_real, Path::new("target/debug/tool"), &sandbox.0.join("cold.dSYM"));
+        check_lldb(
+            &wt2_real,
+            Path::new("target/debug/tool"),
+            &wt2_real.join("crates/base/src/lib.rs"),
+            &wt2_real.join("crates/tool/src/main.rs"),
+            "COLD_BASE_LINE",
+        );
+
+        // Custom in-workspace CARGO_TARGET_DIR (`target-alt`) must not collide
+        // with `target/`'s N_OSO prefix and must resolve cleanly in dsymutil.
+        let alt_target = wt2_real.join("target-alt");
+        let (alt_hits, alt_misses) = sandbox.build(
+            &wt2_real,
+            &["build"],
+            &[("CARGO_TARGET_DIR", alt_target.to_str().unwrap())],
+        );
+        assert!(alt_hits.contains("base"), "library rlib should still hit: {alt_hits:?} {alt_misses:?}");
+        assert!(alt_misses.iter().any(|m| m.0 == "tool"), "binary should relink for target-alt N_OSO: {alt_misses:?}");
+        let alt_osos = oso_entries(&alt_target.join("debug/tool"));
+        assert!(!alt_osos.is_empty());
+        for entry in &alt_osos {
+            assert!(
+                entry.starts_with("target-alt/debug/"),
+                "expected `target-alt/debug/...` N_OSO, got: {entry}"
+            );
+        }
+        check_dsymutil(&wt2_real, Path::new("target-alt/debug/tool"), &sandbox.0.join("alt.dSYM"));
+
+        // Warm local incremental edit in wt2: omit `-oso_prefix` so N_OSO holds
+        // valid absolute paths debuggable from any CWD, and lldb resolves
+        // breakpoints cleanly with zero source-map.
+        fs::write(
+            wt2_real.join("crates/base/src/lib.rs"),
+            "#[inline(never)]\npub fn compute(x: i32) -> i32 {\n    let doubled = x * 3; // WARM_BASE_LINE\n    doubled + 1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            wt2_real.join("crates/tool/src/main.rs"),
+            "fn main() {\n    let val = base::compute(21); // WARM_MAIN_LINE\n    println!(\"{val}\");\n}\n",
+        )
+        .unwrap();
+        let (warm_hits, warm_misses) = sandbox.build(&wt2_real, &["build"], &[]);
+        assert!(warm_hits.is_empty(), "{warm_hits:?}");
+        assert_eq!(names(&warm_misses), set(&["base", "tool"]), "{warm_misses:?}");
+        assert!(warm_misses.iter().all(|(_, why)| why == "incremental"), "{warm_misses:?}");
+        assert_eq!(run(&wt2_bin), "64");
+
+        let warm_osos = oso_entries(&wt2_bin);
+        assert!(!warm_osos.is_empty(), "expected workspace N_OSO entries on warm link");
+        let expected_abs_prefix = format!("{}/target/debug/", wt2_real.display());
+        for entry in &warm_osos {
+            assert!(
+                entry.starts_with(&expected_abs_prefix),
+                "warm incremental N_OSO should keep valid absolute path under `{expected_abs_prefix}`, got: {entry}"
+            );
+            let obj_path = entry.split('(').next().unwrap();
+            assert!(Path::new(obj_path).exists(), "warm N_OSO object `{obj_path}` does not exist");
+        }
+        // Absolute N_OSO works in dsymutil even from outside wt2!
+        check_dsymutil(&sandbox.0, &wt2_bin, &sandbox.0.join("warm.dSYM"));
+        check_lldb(
+            &wt2_real,
+            Path::new("target/debug/tool"),
+            &wt2_real.join("crates/base/src/lib.rs"),
+            &wt2_real.join("crates/tool/src/main.rs"),
+            "WARM_BASE_LINE",
+        );
+    }
 }
 
 /// The files of dumped line tables, as their whole paths.
@@ -1831,8 +2099,8 @@ fn table_files(dump: &str) -> Vec<String> {
     let (mut dirs, mut files, mut name) = (Vec::new(), Vec::new(), String::new());
     for line in dump.lines().map(str::trim) {
         if line.starts_with("debug_line[") {
-            // Before DWARF 5, directory 0 is the compilation directory.
-            dirs = vec![(0, "/forge-workspace".to_owned())];
+            // Before DWARF 5, directory 0 is the compilation directory (`.`).
+            dirs = vec![(0, String::new())];
         } else if let Some(rest) = line.strip_prefix("include_directories[") {
             let index: usize = rest.split(']').next().unwrap().trim().parse().unwrap();
             dirs.retain(|(i, _)| *i != index);
@@ -1842,7 +2110,12 @@ fn table_files(dump: &str) -> Vec<String> {
         } else if let Some(index) = line.strip_prefix("dir_index:") {
             let index: usize = index.trim().parse().unwrap();
             let dir = dirs.iter().find(|(i, _)| *i == index).map_or("", |(_, d)| d);
-            files.push(Path::new("/forge-workspace").join(dir).join(&name).to_str().unwrap().to_owned());
+            let joined = if dir.is_empty() || dir == "." {
+                name.clone()
+            } else {
+                Path::new(dir).join(&name).to_str().unwrap().to_owned()
+            };
+            files.push(joined.strip_prefix("./").unwrap_or(&joined).to_owned());
         }
     }
     files
