@@ -117,6 +117,7 @@ impl<'a> Lower<'a> {
                     self.consume(src_dup);
                     let rn = self.reg(src);
                     self.emit(MInst::VexUn256 { op, rd, rn });
+                } else if self.try_vconcat_shuffle(inst, lo, hi, rd) {
                 } else if self.c.avx
                     && rlo != rhi
                     && let Some(mem) = self.mem_operand(hi, inst, Type::V128)
@@ -225,6 +226,9 @@ impl<'a> Lower<'a> {
                 if let Some((x, bits)) = self.byte_rotate(inst, op, shape, args) {
                     let rn = self.reg(x);
                     self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.bits() == 256 });
+                    return Ok(());
+                }
+                if self.try_fuse_disjoint_shuffles(inst, op, shape, args, rd) {
                     return Ok(());
                 }
                 if let Some(src) = self.widen_u8_sum_psadbw(inst, op, shape, args) {
@@ -526,112 +530,7 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::Shuffle { args, idx } => {
-                if self.widens_low_dwords(args, idx) {
-                    self.consume(args[1]);
-                    self.widen_low_dwords(rd, args[0], inst);
-                    return Ok(());
-                }
-                if let Some(op) = self.pmovzx_shuffle(args, idx) {
-                    self.consume(args[1]);
-                    let rn = self.reg(args[0]);
-                    self.emit(MInst::VUn { op, rd, rn });
-                    return Ok(());
-                }
-                let same = f.resolve(args[0]) == f.resolve(args[1]);
-                // PSHUFD selects any four intact dwords from a single input.
-                let source = usize::from(idx[0] >= 16);
-                if (same || idx.iter().all(|&i| usize::from(i >= 16) == source))
-                    && (0..16).all(|i| idx[i & !3] % 4 == 0 && idx[i] == idx[i & !3] + (i & 3) as u8)
-                {
-                    self.consume(args[1 - source]);
-                    let rn = self.reg(args[source]);
-                    let imm = (0..4).fold(0, |k, i| k | ((idx[i * 4] / 4) & 3) << (2 * i));
-                    if imm == 0xe4 {
-                        self.emit(MInst::VMov { rd, rn });
-                    } else {
-                        self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm });
-                    }
-                    return Ok(());
-                }
-                let a = self.reg(args[0]);
-                let b = self.reg(args[1]);
-                // SHUFPS selects two intact dwords from `a` (lanes 0, 1) and two from `b` (lanes 2, 3),
-                // or reversed (`b` into lanes 0, 1 and `a` into lanes 2, 3).
-                if (0..16).all(|i| idx[i & !3] % 4 == 0 && idx[i] == idx[i & !3] + (i & 3) as u8) {
-                    let s0 = idx[0] >= 16;
-                    let s1 = idx[4] >= 16;
-                    let s2 = idx[8] >= 16;
-                    let s3 = idx[12] >= 16;
-                    if s0 == s1 && s2 == s3 && s0 != s2 {
-                        let (rn, rm) = if !s0 { (a, b) } else { (b, a) };
-                        let imm = ((idx[0] / 4) & 3)
-                            | (((idx[4] / 4) & 3) << 2)
-                            | (((idx[8] / 4) & 3) << 4)
-                            | (((idx[12] / 4) & 3) << 6);
-                        self.emit(MInst::VAluImm { op: sse::SHUFPS, rd, rn, rm, imm });
-                        return Ok(());
-                    }
-                }
-                // The low (or high) 64-bit lane of each input.
-                if (0..16).all(|i| idx[i] == idx[i & 8] + (i as u8 & 7)) && idx[0] % 8 == 0 && idx[8] % 8 == 0 {
-                    let (l0, l1) = (idx[0] / 8, idx[8] / 8);
-                    if l0 & 1 == l1 & 1 {
-                        let op = if l0 & 1 == 0 { sse::PUNPCKLQDQ } else { sse::PUNPCKHQDQ };
-                        let (rn, rm) = if l0 < 2 { (a, b) } else { (b, a) };
-                        self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
-                        return Ok(());
-                    }
-                }
-                // PALIGNR: concatenate (hi:lo) and shift right by k bytes (1..=15).
-                let k0 = idx[0];
-                if (1..16).contains(&k0) && (0..16).all(|i| idx[i] == k0 + i as u8) {
-                    self.emit(MInst::VAluImm { op: sse::PALIGNR, rd, rn: b, rm: a, imm: k0 });
-                    return Ok(());
-                }
-                if (17..32).contains(&k0) && (0..16).all(|i| idx[i] == (k0 + i as u8) & 31) {
-                    self.emit(MInst::VAluImm { op: sse::PALIGNR, rd, rn: a, rm: b, imm: k0 - 16 });
-                    return Ok(());
-                }
-                if same {
-                    let k = k0 & 15;
-                    if (1..16).contains(&k) && (0..16).all(|i| (idx[i] & 15) == ((k + i as u8) & 15)) {
-                        self.emit(MInst::VAluImm { op: sse::PALIGNR, rd, rn: a, rm: a, imm: k });
-                        return Ok(());
-                    }
-                }
-                let mut ma = [0x80u8; 16];
-                let mut mb = [0x80u8; 16];
-                for i in 0..16 {
-                    if idx[i] < 16 || same {
-                        ma[i] = idx[i] & 15;
-                    } else {
-                        mb[i] = idx[i] - 16;
-                    }
-                }
-                let bits = |m: [u8; 16]| [u64::from_le_bytes(m[..8].try_into().unwrap()), u64::from_le_bytes(m[8..].try_into().unwrap())];
-                let uses_a = ma.iter().any(|&x| x < 16);
-                let uses_b = mb.iter().any(|&x| x < 16);
-                let ta = if uses_a || !uses_b {
-                    let c = self.new_vec();
-                    self.emit(MInst::VConst { rd: c, bits: bits(ma) });
-                    let t = if uses_b { self.new_vec() } else { rd };
-                    self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: t, rn: a, rm: c });
-                    Some(t)
-                } else {
-                    None
-                };
-                if uses_b {
-                    let c = self.new_vec();
-                    self.emit(MInst::VConst { rd: c, bits: bits(mb) });
-                    match ta {
-                        Some(ta) => {
-                            let t = self.new_vec();
-                            self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: t, rn: b, rm: c });
-                            self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: ta, rm: t });
-                        }
-                        None => self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd, rn: b, rm: c }),
-                    }
-                }
+                self.lower_shuffle128(inst, args, idx, rd);
             }
             InstData::VBitmask { shape, arg } => {
                 if self.fuse_blend_bitmask(shape, arg, inst, rd) {
@@ -879,7 +778,7 @@ impl<'a> Lower<'a> {
         Some((shl[0], [u64::from_le_bytes(m[..8].try_into().unwrap()), u64::from_le_bytes(m[8..].try_into().unwrap())]))
     }
 
-    fn widens_low_dwords(&self, args: [Value; 2], idx: [u8; 16]) -> bool {
+    pub(super) fn widens_low_dwords(&self, args: [Value; 2], idx: [u8; 16]) -> bool {
         idx == VecShape::WIDEN_LOW_U32 && self.splat_const(args[1], VecShape::I64x2) == Some(0)
     }
 
@@ -910,15 +809,6 @@ impl<'a> Lower<'a> {
             (4, 8) => Some(sse::PMOVZXDQ),
             _ => None,
         }
-    }
-
-    /// Matches `Shuffle([src, zero], idx)` zero-extending low lanes via `pmovzx*`.
-    fn pmovzx_shuffle(&self, args: [Value; 2], idx: [u8; 16]) -> Option<SseOp> {
-        if self.splat_const(args[1], VecShape::I64x2) != Some(0) {
-            return None;
-        }
-        let (from_b, to_b) = Self::zext_shuffle_kind(idx, 0)?;
-        Self::pmovzx_op(from_b, to_b)
     }
 
     /// Matches `VConcat(Shuffle([src, 0], lo), Shuffle([src, 0], hi))` into one AVX2 `vpmovzx* ymm, xmm`.
@@ -1025,7 +915,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The 64-bit words of a constant vector: two of a `v128`, four of a `v256`.
-    fn const_qwords(&self, v: Value) -> Option<SmallVec<[u64; 4]>> {
+    pub(super) fn const_qwords(&self, v: Value) -> Option<SmallVec<[u64; 4]>> {
         let half = |h: Value| match *self.f.value_inst_data(self.f.resolve(h))? {
             InstData::Vconst { bits } => Some(bits),
             InstData::Splat { shape, arg } if shape.bits() == 128 => Some(Self::lane_splat(shape, self.iconst(arg)?)),
@@ -1036,6 +926,14 @@ impl<'a> Lower<'a> {
             InstData::VConcat { args: [lo, hi] } => {
                 let (lo, hi) = (half(lo)?, half(hi)?);
                 Some(SmallVec::from_slice(&[lo[0], lo[1], hi[0], hi[1]]))
+            }
+            InstData::VHalf { hi, arg } if self.ty(arg) == Type::V256 => {
+                let q = self.const_qwords(arg)?;
+                if q.len() == 4 {
+                    Some(SmallVec::from_slice(if hi { &q[2..4] } else { &q[0..2] }))
+                } else {
+                    None
+                }
             }
             _ => half(v).map(|bits| SmallVec::from_slice(&bits)),
         }
@@ -1157,7 +1055,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn widen_low_dwords(&mut self, rd: Reg, src: Value, inst: Inst) {
+    pub(super) fn widen_low_dwords(&mut self, rd: Reg, src: Value, inst: Inst) {
         if let Some(splat) = self.fusable(src, inst)
             && let InstData::Splat { shape: VecShape::I64x2, arg } = *self.f.inst(splat)
         {
@@ -1464,9 +1362,8 @@ impl<'a> Lower<'a> {
             VecShape::I64x2 | VecShape::F64x2 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPD, rd, rn }),
             VecShape::I16x8 => {
                 // The high byte of every lane to the low 8 bytes, the rest zero.
-                let c = self.vconst([0x0F0D_0B09_0705_0301, 0x8080_8080_8080_8080]);
                 let t = self.new_vec();
-                self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: t, rn, rm: c });
+                self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd: t, rn, bits: [0x0F0D_0B09_0705_0301, 0x8080_8080_8080_8080], wide: false });
                 self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn: t });
             }
             _ => unreachable!("128-bit shape expected"),
@@ -1492,7 +1389,7 @@ impl<'a> Lower<'a> {
         (a_hi || b_hi).then_some((a, a_hi, b, b_hi))
     }
 
-    fn vconst(&mut self, bits: [u64; 2]) -> Reg {
+    pub(super) fn vconst(&mut self, bits: [u64; 2]) -> Reg {
         let c = self.new_vec();
         self.emit(MInst::VConst { rd: c, bits });
         c
@@ -1635,7 +1532,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn vconst256(&mut self, bits: [u64; 4]) -> Reg {
+    pub(super) fn vconst256(&mut self, bits: [u64; 4]) -> Reg {
         let c = self.new_vec();
         self.emit(MInst::VConst256 { rd: c, bits });
         c

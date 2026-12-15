@@ -2859,6 +2859,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PSHUFB && self.try_lower_const_vpshufb_256(args[0], args[1], rd) {
+                    return Ok(true);
+                }
                 let a = self.reg(args[0]);
                 let b = self.reg(args[1]);
                 let (rn, rm) = if swap { (b, a) } else { (a, b) };
@@ -2886,6 +2889,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary immediate intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PALIGNR && self.try_lower_vpalignr_256_edge(args[0], args[1], imm, rd) {
+                    return Ok(true);
+                }
                 // `vpalignr` of a value with itself by whole dwords rotates
                 // the dwords of each 128-bit lane: `vpshufd` does the same
                 // from one input, in 1 cycle where `vpalignr` takes 2 on
@@ -3339,6 +3345,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("SSE binary intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PSHUFB && self.try_lower_const_pshufb_128(args[0], args[1], rd) {
+                    return Ok(true);
+                }
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 // Operand order matters for shifts, NaNs and signed zero. Scalar forms

@@ -4030,6 +4030,11 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::CVTDQ2PD
         | sse::CVTPS2PD
         | sse::CVTPD2PS
+        | sse::PMOVZXBW
+        | sse::PMOVZXBD
+        | sse::PMOVZXBQ
+        | sse::PMOVZXWD
+        | sse::PMOVZXWQ
         | sse::PMOVZXDQ
         | sse::PHMINPOSUW
         | sse::PSHUFD
@@ -4175,6 +4180,7 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::PACKSSDW
         | sse::PACKUSWB
         | sse::PALIGNR
+        | sse::PBLENDW
         | sse::PSLLW
         | sse::PSLLD
         | sse::PSLLQ
