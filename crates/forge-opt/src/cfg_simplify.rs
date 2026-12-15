@@ -63,7 +63,7 @@ fn cleanup_code(f: &Function) -> Vec<bool> {
 /// into a catch handler: the cleanup runs as a funclet of its own, which
 /// ends by resuming, and the CRT then enters the handler's funclet. (The
 /// cleanups that inlining puts under a catching call are catch handlers
-/// themselves, and still jump.)
+/// themselves, and still jump, unless that call's pad is a terminate pad.)
 ///
 /// With WebAssembly exception handling
 /// ([`WasmFeatures::EXCEPTION_HANDLING`]) no resume under a catching call

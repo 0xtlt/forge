@@ -1062,6 +1062,78 @@ fn msvc_cleanup_funclets_copy_the_panic_path_they_share() {
     }
 }
 
+/// For `x86_64-pc-windows-msvc`, on any host: a body with a cleanup inlined
+/// under a call whose pad is a terminate pad (a function that cannot
+/// unwind) keeps its cleanup a cleanup, inside the try block of that pad.
+/// Before, the cleanup became a catch handler that resumes ("a catch
+/// handler resumes unwinding").
+#[test]
+fn msvc_cleanups_inlined_under_a_catching_call_stay_cleanups() {
+    let test = "msvc_cleanups_inlined_under_a_catching_call_stay_cleanups";
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let ir = "unwind
+decl @work(i64) import
+decl @note(i64) import nounwind
+decl @drop_it(i64) import
+decl @cannot_unwind() import cold noreturn
+decl @_Unwind_Resume(ptr) import cold
+func @guarded(i64) local alwaysinline {
+block0(v0: i64):
+  call @work(v0)
+  invoke block1, unwind block2
+block1:
+  call @note(v0)
+  return
+block2: cold
+  v1 = landingpad
+  call @drop_it(v0)
+  call @_Unwind_Resume(v1)
+  trap 1
+}
+func @hook(i64) export noinline {
+block0(v0: i64):
+  call @guarded(v0)
+  invoke block1, catch block2
+block1:
+  return
+block2: cold
+  v1 = landingpad
+  call @cannot_unwind()
+  trap 1
+}
+";
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O1, forge::OptLevel::O2, forge::OptLevel::O3] {
+        let m = forge::ir::parse::parse_module(ir).unwrap();
+        let opts = forge::CompileOptions { triple: "x86_64-pc-windows-msvc".to_string(), opt_level: opt, verify: true, threads: 1, ..Default::default() };
+        let obj = forge::compile_module(m, &opts).unwrap_or_else(|e| panic!("{opt:?}: {e}"));
+        let file = object::File::parse(&*obj).unwrap();
+        let named = |r: &object::Relocation, name: &str| {
+            let RelocationTarget::Symbol(s) = r.target() else { return false };
+            file.symbol_by_index(s).ok().and_then(|s| s.name().ok()) == Some(name)
+        };
+        let relocs = |prefix: &str, name: &str| {
+            file.sections()
+                .filter(|s| s.name().is_ok_and(|n| n.starts_with(prefix)))
+                .flat_map(|s| s.relocations().collect::<Vec<_>>())
+                .filter(|(_, r)| named(r, name))
+                .count()
+        };
+        // `guarded` is inlined: its cleanup runs in a funclet of `hook`.
+        assert_eq!(relocs(".text", "work"), 1, "{opt:?}");
+        assert!(relocs(".text", "drop_it") >= 1, "{opt:?}");
+        assert!(relocs(".xdata", "__CxxFrameHandler3") >= 1, "{opt:?}");
+    }
+}
+
 /// A weak function defined in two objects links once, and a strong
 /// definition overrides both, with the platform's linker (`link.exe` for
 /// the MSVC target in CI). On MSVC a weak function is a weak external, and

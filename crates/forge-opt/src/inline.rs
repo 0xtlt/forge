@@ -2735,6 +2735,40 @@ fn catches_in_pad(f: &Function, b: Block, body: &Function, decls: &ModuleDecls) 
     decls.msvc_eh && forge_ir::unwind::catches(body) && forge_ir::unwind::cleanup_blocks(f).get(b.index()).copied().unwrap_or(false)
 }
 
+/// Does code read the exception that the landing pad `pad` produces (as
+/// `catch_unwind` does), directly or through the block parameters it is
+/// passed to? Blocks outside the layout count: an unknown pad reads it.
+fn reads_exception(f: &Function, pad: Block) -> bool {
+    let Some(e) = f.block_insts(pad).iter().find(|&&i| matches!(*f.inst(i), InstData::LandingPad)).map(|&i| f.first_result(i)) else {
+        return true;
+    };
+    let mut held = vec![e];
+    let mut k = 0;
+    while k < held.len() {
+        let v = held[k];
+        k += 1;
+        for i in f.blocks.iter().flat_map(|b| b.insts.iter().copied()) {
+            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+            f.for_each_arg(i, |a| args.push(f.resolve(a)));
+            f.for_each_dest(i, |d| {
+                for (&p, &a) in f.block_params(d.block).iter().zip(f.list(d.args)) {
+                    let a = f.resolve(a);
+                    if let Some(j) = args.iter().position(|&x| x == a) {
+                        args.swap_remove(j);
+                    }
+                    if a == v && !held.contains(&p) {
+                        held.push(p);
+                    }
+                }
+            });
+            if args.contains(&v) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
@@ -5982,6 +6016,12 @@ fn inline_call_ex(
         && f.invoking_call(cont).is_none()
     {
         f.insts[t.index()] = InstData::Jump { dest: normal };
+        // With MSVC C++ EH a pad that does not read the exception is
+        // `catch (...)` alone: a terminate pad (a function that cannot
+        // unwind). Its try block covers the states of the body's cleanups,
+        // so the CRT finds it without them catching, and a catch handler
+        // that resumes is not something `forge_codegen::wineh` can build.
+        let promote = catch && !(decls.is_some_and(|d| d.msvc_eh) && !reads_exception(f, unwind.block));
         let mut k = 0;
         while k < blocks.len() {
             let nb = blocks[k];
@@ -5990,7 +6030,7 @@ fn inline_call_ex(
             // under a catching call, the body's own cleanups (which end by
             // resuming, to that pad) must stop the search themselves, or it
             // walks past the frame that catches.
-            if catch
+            if promote
                 && let Some(&last) = f.blocks[nb.index()].insts.last()
                 && let InstData::Invoke { catch: inner, .. } = &mut f.insts[last.index()]
             {
