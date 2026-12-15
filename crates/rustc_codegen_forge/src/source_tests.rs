@@ -1824,3 +1824,68 @@ pub unsafe fn caller(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Multiple `extern "C"` declarations sharing a `#[link_name]` with different
+/// signatures across CGUs (e.g. `fastly-sys` wasm host imports compiled for a
+/// native target) must lower cleanly at both `-O0` and `-O2` when CGUs are
+/// merged into one IR module.
+#[test]
+fn clashing_extern_call_signatures_across_cgus() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("clashing-extern-calls");
+    let src = dir.join("clashing_extern.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![allow(clashing_extern_declarations)]
+
+pub mod m1 {
+    extern "C" {
+        #[link_name = "shared_ext_lookup"]
+        fn lookup(a: u32, b: u32, c: *const u8, d: *mut u32) -> u32;
+    }
+    pub unsafe fn call_four(a: u32, b: u32, c: *const u8, d: *mut u32) -> u32 {
+        unsafe { lookup(a, b, c, d) }
+    }
+}
+
+pub mod m2 {
+    extern "C" {
+        #[link_name = "shared_ext_lookup"]
+        fn lookup(a: *const u8, b: usize, c: u32, d: *const u8, e: *mut u32) -> u32;
+    }
+    pub unsafe fn call_five(a: *const u8, b: usize, c: u32, d: *const u8, e: *mut u32) -> u32 {
+        unsafe { lookup(a, b, c, d, e) }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    for opt in ["0", "2"] {
+        for cgus in ["1", "4"] {
+            let out = rustc()
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .args([
+                    "--edition=2021",
+                    "--crate-type=rlib",
+                    "--crate-name=clashing_extern",
+                    &format!("-Copt-level={opt}"),
+                    &format!("-Ccodegen-units={cgus}"),
+                    "--out-dir",
+                ])
+                .arg(&dir)
+                .arg(&src)
+                .env("FORGE_VERIFY_EACH_PASS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "-O{opt} -Ccodegen-units={cgus} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

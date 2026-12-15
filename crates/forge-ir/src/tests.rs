@@ -2244,3 +2244,105 @@ fn debug_vars_sorting_invariant_and_lookup_above_32() {
         assert_eq!(names, [format!("v{i}")]);
     }
 }
+
+#[test]
+fn merge_modules_indirects_clashing_extern_call_signatures() {
+    // Two CGUs declaring the same external symbol with different arities
+    // (as happens when multiple wasm_import_module blocks share a link_name
+    // on a native target). The second module's direct call must become
+    // `symbol_addr` + `call_indirect` with its own call-site signature,
+    // including across an `invoke` terminator.
+    let m1 = parse_module(
+        r#"
+unwind
+decl @lookup(i32, i32, i64, i64) -> i32 import
+func @call_four(i32, i32, i64, i64) -> i32 export {
+block0(v0: i32, v1: i32, v2: i64, v3: i64):
+  v4 = call @lookup(v0, v1, v2, v3)
+  invoke block1, unwind block2
+block1:
+  return v4
+block2: cold
+  v5 = landingpad
+  trap 1
+}
+"#,
+    )
+    .unwrap();
+    let m2 = parse_module(
+        r#"
+unwind
+decl @lookup(i64, i64, i32, i64, i64) -> i32 import
+func @call_five(i64, i64, i32, i64, i64) -> i32 export {
+block0(v0: i64, v1: i64, v2: i32, v3: i64, v4: i64):
+  v5 = call @lookup(v0, v1, v2, v3, v4)
+  invoke block1, unwind block2
+block1:
+  return v5
+block2: cold
+  v6 = landingpad
+  trap 1
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, parts) in [("4-then-5", vec![m1.clone(), m2.clone()]), ("5-then-4", vec![m2, m1])] {
+        let merged = crate::try_merge_modules(parts).unwrap();
+        verify_module(&merged).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let four = merged.body(merged.decls.func_by_name("call_four").unwrap()).unwrap();
+        let five = merged.body(merged.decls.func_by_name("call_five").unwrap()).unwrap();
+        let has_indirect = |f: &Function| f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::CallIndirect { .. }));
+        let has_direct = |f: &Function| f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Call { .. }));
+        if label == "4-then-5" {
+            assert!(has_direct(four) && !has_indirect(four));
+            assert!(has_indirect(five) && !has_direct(five));
+        } else {
+            assert!(has_direct(five) && !has_indirect(five));
+            assert!(has_indirect(four) && !has_direct(four));
+        }
+    }
+}
+
+#[test]
+fn merge_modules_indirects_previously_merged_calls_when_sig_is_superseded() {
+    // Module 0 imports `@shared` with 1 arg and calls it directly; Module 1
+    // defines `@shared` with 2 args, superseding the import's signature.
+    // Module 0's already-merged call must become `symbol_addr` + `call_indirect`
+    // with the 1-arg signature, while Module 1's own call stays direct.
+    let m0 = parse_module(
+        r#"
+decl @shared(i32) -> i32 import
+func @from_import(i32) -> i32 export {
+block0(v0: i32):
+  v1 = call @shared(v0)
+  return v1
+}
+"#,
+    )
+    .unwrap();
+    let m1 = parse_module(
+        r#"
+func @shared(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iadd v0, v1
+  return v2
+}
+func @from_def(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = call @shared(v0, v1)
+  return v2
+}
+"#,
+    )
+    .unwrap();
+
+    let merged = crate::try_merge_modules(vec![m0, m1]).unwrap();
+    verify_module(&merged).unwrap();
+    let from_import = merged.body(merged.decls.func_by_name("from_import").unwrap()).unwrap();
+    let from_def = merged.body(merged.decls.func_by_name("from_def").unwrap()).unwrap();
+    assert!(from_import.layout_insts().any(|(_, i)| matches!(from_import.inst(i), InstData::CallIndirect { .. })));
+    assert!(!from_import.layout_insts().any(|(_, i)| matches!(from_import.inst(i), InstData::Call { .. })));
+    assert!(from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::Call { .. })));
+    assert!(!from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::CallIndirect { .. })));
+}
