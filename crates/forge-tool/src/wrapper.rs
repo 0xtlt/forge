@@ -175,6 +175,11 @@ pub(super) fn is_wasm32(target: &str) -> bool {
     target.starts_with("wasm32-")
 }
 
+/// Does a `-C panic=<value>` / profile `panic` strategy abort without unwinding?
+pub(super) fn is_panic_abort(value: &str) -> bool {
+    matches!(value, "abort" | "immediate-abort")
+}
+
 /// May Forge compile a unit for `target` that panics this way? wasm32 code
 /// only unwinds with WebAssembly exception handling (`wasm_eh`,
 /// [`wasm_exception_handling`]): without the feature it is LLVM's.
@@ -635,7 +640,7 @@ impl<'a> Invocation<'a> {
                         _ if same_flag_name(k, "extra-filename") => inv.extra_filename = v,
                         "panic" => {
                             let abort_before = inv.panic_abort || inv.abort_overridden;
-                            inv.panic_abort = v == "abort";
+                            inv.panic_abort = is_panic_abort(v);
                             inv.abort_overridden = abort_before && !inv.panic_abort;
                         }
                         "incremental" => {
@@ -10198,6 +10203,8 @@ mod tests {
             let abort = format!("{} --target {target}", f.cmdline());
             let default = abort.replace("-C panic=abort", "");
             assert!(parse_invocation(&abort).unwrap().uses_forge(&ctx));
+            assert!(parse_invocation(&format!("{abort} -Cpanic=immediate-abort")).unwrap().uses_forge(&ctx));
+            assert!(parse_invocation(&format!("{default} -Cpanic=immediate-abort")).unwrap().uses_forge(&ctx));
             assert!(!parse_invocation(&default).unwrap().uses_forge(&ctx));
             assert!(!parse_invocation(&format!("{abort} -Cpanic=unwind")).unwrap().uses_forge(&ctx));
         }

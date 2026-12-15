@@ -652,7 +652,7 @@ pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsSt
         if let Some(option) = codegen {
             codegen_options.push(("-C", option));
             if let Some(value) = option.strip_prefix("panic=") {
-                panic_abort = value == "abort";
+                panic_abort = crate::wrapper::is_panic_abort(value);
             }
         }
     }
@@ -5685,6 +5685,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             let profile = profile_settings(manifest.as_deref(), &parsed.profile);
             let configured = std::env::var(&var).ok();
             let panic = configured.as_deref().or(profile.panic).unwrap_or("unwind");
+            let panic_abort = crate::wrapper::is_panic_abort(panic);
             let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
             // Doc tests: rustdoc compiles them itself, without the wrapper.
             let doc_flags = (kind == Kind::Tests).then(|| {
@@ -5699,7 +5700,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             let mut llvm_units: Vec<&str> = Vec::new();
             // wasm32 code that unwinds is Forge's with exception handling:
             // the wrapper decides for each unit when the flags may enable it.
-            let wasm_unwind = wasm_target && (panic != "abort" || kind == Kind::Tests);
+            let wasm_unwind = wasm_target && (!panic_abort || kind == Kind::Tests);
             let wasm_eh = wasm_unwind && wasm_exception_handling_possible(&cwd, &parsed.cargo);
             if generates_code && wasm_unwind && !wasm_eh {
                 llvm_units.push("wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
@@ -5788,7 +5789,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                     }
                 }
             }
-            if panic != "abort" || kind == Kind::Tests || parsed.unwind {
+            if !panic_abort || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
             } else {
                 cmd.env_remove("__FORGE_UNWIND");
@@ -5866,7 +5867,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 }
             }
             if generates_code && !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
-                match build_std_args(parsed, &tc, &targets, wasm_eh && panic != "abort") {
+                match build_std_args(parsed, &tc, &targets, wasm_eh && !panic_abort) {
                     Ok(args) => cargo_args = args,
                     Err(why) => note(&format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
                 }
@@ -8695,6 +8696,9 @@ mod tests {
         assert!(mentions_wasm_exception_handling("rustflags = [\"-Ctarget-cpu=bleeding-edge\"]"));
         assert!(!mentions_wasm_exception_handling("-Cpanic=unwind -Ctarget-feature=-exception-handling"));
         assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=immediate-abort"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "-Cpanic=immediate-abort"]));
+        assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=immediate-abort", "--codegen=panic=unwind"]));
         assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "--codegen=panic=unwind"]));
         // So are the ones that ask for WebAssembly 1.0 (MVP) code.
         let wasm = |flags: &[&str]| keeps_backend(gnu, &[&["--target=wasm32-wasip1", "-Cpanic=abort"], flags].concat());

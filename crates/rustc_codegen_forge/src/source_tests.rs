@@ -1889,3 +1889,55 @@ pub mod m2 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `-Zunstable-options -Cpanic=immediate-abort` lowers MIR `Assert` and panic
+/// calls directly to `trap` without emitting `core::panicking` calls.
+#[test]
+fn panic_immediate_abort_emits_trap_without_panic_calls() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("panic-immediate-abort");
+    let src = dir.join("imm_abort.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![no_std]
+
+#[unsafe(no_mangle)]
+pub fn idx(s: &[u8], i: usize) -> u8 {
+    s[i]
+}
+
+#[unsafe(no_mangle)]
+pub fn div(a: u32, b: u32) -> u32 {
+    a / b
+}
+"#,
+    )
+    .unwrap();
+
+    let ir_path = dir.join("imm_abort.ll");
+    let obj_path = dir.join("imm_abort.o");
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=imm_abort",
+            "-Zunstable-options",
+            "-Cpanic=immediate-abort",
+            "-Copt-level=2",
+            "--emit=llvm-ir,obj",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rustc failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(&ir_path).unwrap();
+    assert!(ir.contains("trap"), "expected trap in immediate-abort IR:\n{ir}");
+    assert!(!ir.contains("panicking"), "unexpected panicking call in immediate-abort IR:\n{ir}");
+    assert!(obj_path.is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1834,6 +1834,10 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             }
             fx.bcx.switch_to_block(failure);
             fx.bcx.seal_block(failure);
+            if matches!(fx.tcx.sess.panic_strategy(), rustc_target::spec::PanicStrategy::ImmediateAbort) {
+                fx.bcx.trap(2);
+                return;
+            }
             match &**msg {
                 AssertKind::BoundsCheck { len, index } => {
                     let len = codegen_operand(fx, len).load_scalar(fx);
@@ -2424,6 +2428,10 @@ pub(crate) fn codegen_panic_nounwind<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ms
 pub(crate) fn codegen_panic_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lang_item: LangItem, args: &[Value], span: Span) {
     let cur = fx.bcx.current_block().unwrap();
     fx.bcx.set_cold(cur);
+    if matches!(fx.tcx.sess.panic_strategy(), rustc_target::spec::PanicStrategy::ImmediateAbort) {
+        fx.bcx.trap(2);
+        return;
+    }
     let def_id = fx.tcx.require_lang_item(lang_item, span);
     let instance = Instance::mono(fx.tcx, def_id);
     if rustc_codegen_ssa::base::is_call_from_compiler_builtins_to_upstream_monomorphization(fx.tcx, instance) {
