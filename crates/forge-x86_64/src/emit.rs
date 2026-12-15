@@ -5373,10 +5373,18 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// Stores a 64-bit immediate without a temp register or flag changes.
+    /// Stores a 64-bit immediate without flag changes.
+    ///
+    /// When `v` does not fit in a sign-extended 32-bit immediate and the
+    /// integer scratch register (`r11`) is free, materializes `v` into `r11`
+    /// and emits one 64-bit store instead of two 32-bit stores, avoiding a
+    /// store-forwarding stall on a subsequent 64-bit reload.
     fn store_imm64(&mut self, m: Mem, v: u64) {
         if v as i64 == (v as i64 as i32) as i64 {
             self.store_imm(Sz::Q, m, v as i64 as i32);
+        } else if !self.scratch_busy {
+            self.mov_ri(R11H, v);
+            self.store64(R11H, m);
         } else {
             self.store_imm(Sz::L, m, v as u32 as i32);
             let mut hi = m;
@@ -8296,6 +8304,78 @@ mod tests {
         for code in [separated, busy] {
             assert_eq!(code.iter().filter(|&&b| b == 0xc7).count(), 2, "{code:02x?}");
         }
+    }
+
+    #[test]
+    fn remat_non_simm32_to_spill_slot_uses_single_64bit_store_when_r11_free() {
+        use forge_codegen::Edit;
+        let emit_for = |val: u64, busy_scratch: bool| {
+            let mut lc = LowerCtx::default();
+            lc.insts = vec![
+                MInst::Mov { rd: rr(RAX), rm: rr(RDI) },
+                MInst::Ret { info: 0 },
+                MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: val },
+            ];
+            lc.call_infos.push(CallInfo::default());
+            lc.mblocks.push(MBlock { end: 2, ir_block: NONE, ..MBlock::default() });
+            lc.num_mblock_ids = 1;
+            lc.emit_seq.push(0);
+            let f = Function::new("imm_spill", forge_ir::Signature::new(&[], &[]));
+            let mut ec = EmitCtx::default();
+            let spill = Edit { gap: 0, from: Loc::Remat(0), to: Loc::Stack(0), class: RegClass::Int };
+            ec.ra_out.edits = if busy_scratch {
+                vec![
+                    Edit { gap: 0, from: Loc::Reg(RAX), to: Loc::Scratch, class: RegClass::Int },
+                    spill,
+                    Edit { gap: 0, from: Loc::Scratch, to: Loc::Reg(RCX), class: RegClass::Int },
+                ]
+            } else {
+                vec![spill]
+            };
+            ec.ra_out.num_spill_slots = 1;
+            ec.remat_def.push(2);
+            ec.scratch_bool.resize(2, false);
+            ec.forward.push(0);
+            let frame = layout_frame(&lc, &mut ec, &reg_env(), &f, &Default::default(), false).unwrap();
+            emit_once(&lc, &mut ec, &frame, &[], &[], false, None).unwrap();
+            ec.code
+        };
+
+        // 0xffff_fffe (Peekable None sentinel) does not fit in simm32.
+        // When r11 is free, store_imm64 must load r11d (41 bb fe ff ff ff) and
+        // emit one 64-bit store (movq %r11, mem: opcode 0x89 with REX.WR), not
+        // two 32-bit movl imm, mem stores (0xc7).
+        let free_u32 = emit_for(0xffff_fffe, false);
+        assert!(
+            free_u32.windows(6).any(|w| w == [0x41, 0xbb, 0xfe, 0xff, 0xff, 0xff]),
+            "expected movl $0xfffffffe, %r11d: {free_u32:02x?}"
+        );
+        assert_eq!(
+            free_u32.iter().filter(|&&b| b == 0xc7).count(),
+            0,
+            "must not emit split 32-bit movl imm stores when r11 is free: {free_u32:02x?}"
+        );
+
+        // Full 64-bit immediate when r11 is free: movabsq imm64, %r11 (49 bb ...) + one 64-bit store.
+        let free_u64 = emit_for(0x0123_4567_89ab_cdef, false);
+        assert!(
+            free_u64.windows(2).any(|w| w == [0x49, 0xbb]),
+            "expected movabsq imm64, %r11: {free_u64:02x?}"
+        );
+        assert_eq!(
+            free_u64.iter().filter(|&&b| b == 0xc7).count(),
+            0,
+            "must not emit split 32-bit movl imm stores for u64 when r11 is free: {free_u64:02x?}"
+        );
+
+        // When r11 is busy (holding a parallel-move cycle scratch value), fall
+        // back to two 32-bit movl imm stores (two 0xc7 opcodes) without clobbering r11.
+        let busy_u32 = emit_for(0xffff_fffe, true);
+        assert_eq!(
+            busy_u32.iter().filter(|&&b| b == 0xc7).count(),
+            2,
+            "expected two 32-bit movl imm fallback stores when r11 is busy: {busy_u32:02x?}"
+        );
     }
 
     /// `machine_dce` on one block.
