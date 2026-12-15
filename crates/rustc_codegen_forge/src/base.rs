@@ -93,6 +93,10 @@ pub(crate) struct ModuleCx<'tcx> {
     /// Functions and statics the assembly names (`sym` operands): they
     /// must stay visible to the linker, the assembly being its own object.
     pub asm_syms: Vec<String>,
+    /// AArch64: the `#[target_feature]`s of this CGU's functions, for the
+    /// `asm!` blocks of its `#[inline(always)]` functions
+    /// (`asm::aarch64_feature_directives`).
+    pub cgu_target_features: Vec<rustc_span::Symbol>,
 }
 
 impl<'tcx> ModuleCx<'tcx> {
@@ -182,6 +186,7 @@ impl<'tcx> ModuleCx<'tcx> {
             msvc_eh: unwind && msvc,
             asm: Vec::new(),
             asm_syms: Vec::new(),
+            cgu_target_features: Vec::new(),
             module,
             instances: FxHashMap::default(),
             statics: FxHashMap::default(),

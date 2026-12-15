@@ -308,6 +308,85 @@ pub fn plain(acc: core::arch::aarch64::uint32x4_t, a: core::arch::aarch64::uint8
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `asm!` in `#[inline(always)]` functions without target features of their
+/// own, called from functions that enable them, as sha2 0.10 writes the
+/// SHA-256 (`sha2`) and SHA-512 (`sha3`) intrinsics: LLVM assembles the
+/// blocks inside their callers. The system assembler's default (armv8-a)
+/// has neither feature, and `-Ctarget-cpu=neoverse-n1` has no `sha3`.
+#[test]
+fn aarch64_inline_always_asm_is_assembled_with_its_callers_target_features() {
+    let Some(plugin) = plugin() else { return };
+    let target = "aarch64-unknown-linux-gnu";
+    // Natively, or cross with the target's `core` installed.
+    let has_core = rustc()
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libcore-")));
+    if !has_core {
+        eprintln!("skipped: no {target} standard library");
+        return;
+    }
+    if cfg!(target_os = "linux") && gnu_as_before_2_41() {
+        eprintln!("skipped: GNU as before 2.41");
+        return;
+    }
+    let dir = scratch("aarch64-inline-always-asm");
+    let lib = dir.join("lib.rs");
+    std::fs::write(
+        &lib,
+        r#"
+#![no_std]
+use core::arch::aarch64::{uint32x4_t, uint64x2_t};
+use core::arch::asm;
+
+#[inline(always)]
+unsafe fn sha256h(mut abcd: uint32x4_t, efgh: uint32x4_t, wk: uint32x4_t) -> uint32x4_t {
+    asm!("SHA256H {:q}, {:q}, {:v}.4S", inout(vreg) abcd, in(vreg) efgh, in(vreg) wk, options(pure, nomem, nostack, preserves_flags));
+    abcd
+}
+
+#[inline(always)]
+unsafe fn sha512h(mut ef: uint64x2_t, gh: uint64x2_t, kw: uint64x2_t) -> uint64x2_t {
+    asm!("SHA512H {:q}, {:q}, {:v}.2D", inout(vreg) ef, in(vreg) gh, in(vreg) kw, options(pure, nomem, nostack, preserves_flags));
+    ef
+}
+
+#[target_feature(enable = "sha2")]
+pub unsafe fn sha256_round(abcd: uint32x4_t, efgh: uint32x4_t, wk: uint32x4_t) -> uint32x4_t {
+    sha256h(abcd, efgh, wk)
+}
+
+#[target_feature(enable = "sha3")]
+pub unsafe fn sha512_round(ef: uint64x2_t, gh: uint64x2_t, kw: uint64x2_t) -> uint64x2_t {
+    sha512h(ef, gh, kw)
+}
+"#,
+    )
+    .unwrap();
+    let obj = dir.join("lib.o");
+    for flags in [
+        &["-Copt-level=0"][..],
+        &["-Copt-level=2"],
+        &["-Copt-level=0", "-Ctarget-cpu=neoverse-n1"],
+        &["-Copt-level=2", "-Ctarget-cpu=neoverse-n1"],
+    ] {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=lib", "--emit=obj", "--target", target])
+            .args(flags)
+            .arg(&lib)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flags:?}:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `cfg(target_feature)` for the x86-64 levels, with and without
 /// `-Ctarget-feature`, is LLVM's, but for the AVX-512 features of
 /// `x86-64-v4` that Forge does not report.
