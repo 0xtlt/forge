@@ -61,11 +61,12 @@
 //!
 //! The front-end names the workspace root (`__FORGE_WORKSPACE_ROOT`, unless
 //! `FORGE_RELOCATE_WORKSPACE=0`). In the key of a unit that can be stored,
-//! the root becomes [`WORKSPACE`] in the working directory, the manifest
-//! path and the source path, and rustc is told to do the same in what it
-//! writes (`--remap-path-prefix`): another checkout of the workspace (a git
-//! worktree) finds the unit, and gets dep-info and diagnostics with its own
-//! paths. Three things keep a unit in its checkout:
+//! the root becomes [`WORKSPACE_KEY`] in the working directory, the manifest
+//! path and the source path, and rustc is told to remap the root to `.` when
+//! run from the workspace root (or [`WORKSPACE_KEY`] from a subdirectory):
+//! another checkout of the workspace (a git worktree) finds the unit, gets
+//! dep-info and diagnostics with valid paths, and gets zero-config relative
+//! debug paths. Three things keep a unit in its checkout:
 //!
 //! * an output that still holds the root's path is not stored;
 //! * a crate that read `env!("CARGO_MANIFEST_DIR")` has the value in its
@@ -706,6 +707,19 @@ impl<'a> Invocation<'a> {
         last == Some("native")
     }
 
+    /// Returns `true` when the effective `-C strip` option drops debuginfo
+    /// (`debuginfo` or `symbols`), so Mach-O `N_OSO` debug map entries are
+    /// stripped from linked outputs.
+    fn strips_debuginfo(&self) -> bool {
+        let mut last: Option<&str> = None;
+        for (key, value) in codegen_options(self.hashed.iter().copied()) {
+            if key.as_ref() == "strip" {
+                last = value;
+            }
+        }
+        matches!(last, Some("debuginfo" | "symbols"))
+    }
+
     /// Does this unit panic as the build's target code does? Any unit of an
     /// unwinding build does; in a `panic = "abort"` build, a unit with
     /// cargo's `-C panic=abort`, even when a `-C panic=unwind` from RUSTFLAGS
@@ -1193,8 +1207,14 @@ impl<'a> Invocation<'a> {
     }
 }
 
-/// What the workspace root is called in keys and in rustc's outputs.
-const WORKSPACE: &str = "/forge-workspace";
+/// What the workspace root is called in store keys (and as a fallback remap
+/// target when rustc is invoked from a subdirectory below the workspace root).
+const WORKSPACE_KEY: &str = "/forge-workspace";
+
+/// What the workspace root is remapped to in rustc outputs when `cwd` is the
+/// workspace root, so debuggers (LLDB, GDB, CodeLLDB, `dsymutil`) resolve
+/// DWARF source paths directly from the checkout with zero configuration.
+const WORKSPACE_REMAP_REL: &str = ".";
 
 /// The root of the workspace a shareable unit belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1291,21 +1311,40 @@ impl Workspace {
         }
     }
 
-    fn remap_args(&self) -> impl Iterator<Item = String> {
-        self.spellings().map(|(root, _)| format!("--remap-path-prefix={root}={WORKSPACE}"))
+    /// True when `cwd` canonicalizes to the workspace root (all Cargo builds).
+    /// When false (a direct `rustc` invocation from a subdirectory), remapping
+    /// the root to `.` would resolve relative paths against the wrong `cwd`,
+    /// so callers fall back to [`WORKSPACE_KEY`].
+    fn cwd_is_root(&self, cwd: &Path) -> bool {
+        cwd.canonicalize().ok().is_some_and(|c| c == Path::new(&self.real))
+    }
+
+    fn remap_target(&self, cwd: &Path) -> &'static str {
+        if self.cwd_is_root(cwd) {
+            WORKSPACE_REMAP_REL
+        } else {
+            WORKSPACE_KEY
+        }
+    }
+
+    fn remap_args(&self, cwd: &Path) -> impl Iterator<Item = String> {
+        let target = self.remap_target(cwd);
+        self.spellings().map(move |(root, _)| format!("--remap-path-prefix={root}={target}"))
     }
 
     /// `-Zremap-cwd-prefix=<remapped>` for `cwd` below the workspace root.
     /// Keeps `rustc`'s `dep_tracking_hash()` identical across worktrees so
     /// incremental sessions can be reused without embedding checkout paths.
-    fn remap_cwd_arg(&self, cwd: &Path) -> Option<String> {
+    /// Returns `(flag, uses_rel_remap)` where `uses_rel_remap` is true when
+    /// remapped to `.` (so `/forge-workspace` unmapping is not needed).
+    fn remap_cwd_arg(&self, cwd: &Path) -> Option<(String, bool)> {
         let cwd_canon = cwd.canonicalize().ok()?;
         let rel = cwd_canon.strip_prefix(&self.real).ok()?;
         if rel.as_os_str().is_empty() {
-            Some(format!("-Zremap-cwd-prefix={WORKSPACE}"))
+            Some((format!("-Zremap-cwd-prefix={WORKSPACE_REMAP_REL}"), true))
         } else {
             let rel_str = rel.to_str()?;
-            Some(format!("-Zremap-cwd-prefix={WORKSPACE}/{rel_str}"))
+            Some((format!("-Zremap-cwd-prefix={WORKSPACE_KEY}/{rel_str}"), false))
         }
     }
 }
@@ -1320,8 +1359,8 @@ pub struct Paths {
     /// Set for a unit that can be shared between checkouts.
     pub workspace: Option<Workspace>,
     /// Spelled workspace root for unmapping `/forge-workspace` in diagnostics
-    /// and dep-info when a warm incremental edit remaps the workspace without
-    /// entering the store (`workspace` is `None`).
+    /// and dep-info when the `/forge-workspace` subdirectory fallback remap is
+    /// active. `None` when workspace paths are remapped relative to `.`.
     pub unmap_workspace: Option<String>,
 }
 
@@ -1331,12 +1370,7 @@ impl Paths {
     /// in cargo's fingerprints, and their diagnostics are not shown.)
     fn remapped(&self) -> impl Iterator<Item = (&str, &str)> {
         let out = self.build_out.as_ref().map(|(real, remapped)| (remapped.as_str(), real.as_str()));
-        let ws = self
-            .workspace
-            .as_ref()
-            .map(|ws| ws.spelled.as_str())
-            .or(self.unmap_workspace.as_deref())
-            .map(|spelled| (WORKSPACE, spelled));
+        let ws = self.unmap_workspace.as_deref().map(|spelled| (WORKSPACE_KEY, spelled));
         out.into_iter().chain(ws)
     }
 
@@ -1363,7 +1397,7 @@ impl Paths {
     fn norm_workspace<'a>(&self, path: &'a str) -> Cow<'a, str> {
         match (self.norm(path), &self.workspace) {
             (Cow::Borrowed(path), Some(ws)) => match ws.relative(path) {
-                Some(rest) => Cow::Owned(format!("{WORKSPACE}{rest}")),
+                Some(rest) => Cow::Owned(format!("{WORKSPACE_KEY}{rest}")),
                 None => Cow::Borrowed(path),
             },
             (other, _) => other,
@@ -3032,7 +3066,7 @@ fn explain_source(path: &str, manifest_dir: &str, paths: &Paths) -> String {
         return rest.replace('\\', "/");
     }
     let spelled = paths.norm_workspace(path);
-    if !Path::new(spelled.as_ref()).is_absolute() || spelled.starts_with(WORKSPACE) {
+    if !Path::new(spelled.as_ref()).is_absolute() || spelled.starts_with(WORKSPACE_KEY) {
         return spelled.into_owned();
     }
     format!("external:{}", &hash::hex_of(path.as_bytes())[..16])
@@ -4108,6 +4142,77 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         extra.push(format!("-Clinker={cc}"));
     }
     sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
+}
+
+/// Choose the macOS linker `-Wl,-oso_prefix` flag and optional K1 cache-key
+/// tag for a cacheable link.
+///
+/// Apple's linker embeds the path of every input object as an `N_OSO` stab,
+/// and `lldb` / `dsymutil` resolve relative `N_OSO` paths against CWD (the
+/// workspace root):
+/// - Uncacheable and warm-incremental links omit `-oso_prefix` so they keep
+///   valid absolute `N_OSO` paths debuggable from any CWD.
+/// - Cacheable links whose `target_dir` lies strictly inside the workspace
+///   root (or `cwd` when workspace relocation is off) strip that root (`.`
+///   when at the root, else `{root}/`), preserving `target/debug/deps/...` so
+///   `lldb` and `dsymutil` work zero-config from the workspace root. Keying
+///   `forge:oso-rel=<rel>` on unstripped links prevents `target/` vs
+///   `target-alt/` or external `CARGO_TARGET_DIR` collisions while sharing
+///   standard `target/` worktrees and stripped `--release` builds.
+/// - External `CARGO_TARGET_DIR` links strip `target_dir/` so cross-target-dir
+///   caching stays intact.
+fn macos_oso_prefix(
+    inv: &Invocation,
+    no_store: bool,
+    target_dir: Option<&str>,
+    workspace: Option<&Workspace>,
+    cwd: &Path,
+    rel_out_str: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    if !cfg!(target_os = "macos")
+        || no_store
+        || inv.uncacheable.is_some()
+        || !inv.is_link()
+        || inv.crate_types.contains(&"proc-macro")
+        || !inv.target.is_none_or(|t| t.contains("-apple-"))
+    {
+        return None;
+    }
+    let t = target_dir?;
+    let t_canon = fs::canonicalize(t).ok();
+    let in_root = if let Some(ws) = workspace {
+        t_canon
+            .as_deref()
+            .and_then(|tc| tc.strip_prefix(&ws.real).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .and_then(|rel| rel.to_str())
+            .map(|rel| (ws.cwd_is_root(cwd), ws.real.as_str(), rel))
+    } else {
+        let cwd_canon = cwd.canonicalize().ok();
+        cwd_canon.as_deref().and_then(|cc| {
+            let rel = t_canon.as_deref()?.strip_prefix(cc).ok()?;
+            (!rel.as_os_str().is_empty()).then_some(rel)?.to_str().map(|rel| (true, "", rel))
+        })
+    };
+    if let Some((at_root, root_real, rel_target)) = in_root {
+        let flag = if at_root {
+            "-Clink-arg=-Wl,-oso_prefix,.".to_string()
+        } else {
+            format!("-Clink-arg=-Wl,-oso_prefix,{root_real}/")
+        };
+        let key_tag = (!inv.strips_debuginfo()).then(|| {
+            let rel = rel_target.replace('\\', "/");
+            format!("forge:oso-rel={rel}")
+        });
+        return Some((flag, key_tag));
+    }
+    let oso_dir = if rel_out_str.is_some() {
+        t_canon.and_then(|p| p.into_os_string().into_string().ok())
+    } else {
+        None
+    };
+    let prefix = oso_dir.as_deref().unwrap_or(t);
+    Some((format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"), None))
 }
 
 /// Where the front-end leaves what `xcrun` answered: the path of the
@@ -7739,7 +7844,6 @@ fn run_unit(
         None
     };
     let cwd = cwd_path.to_string_lossy().into_owned();
-    let workspace_remap: Vec<String> = workspace.iter().flat_map(Workspace::remap_args).collect();
     // Generated sources are included by absolute path. Remapping the build
     // script's OUT_DIR keeps that path out of the outputs of dependencies,
     // so they can be shared. The same for a member of a workspace that is
@@ -7779,7 +7883,7 @@ fn run_unit(
     let out_dir = inv.out_dir.to_string_lossy().into_owned();
     let rewritten_args;
     let mut rel_out_str: Option<String> = None;
-    let mut cwd_remap_arg: Option<String> = None;
+    let mut cwd_remap_arg: Option<(String, bool)> = None;
     // Only enable portable incremental (and `-Zremap-cwd-prefix`) when `--out-dir`
     // is workspace-relative (`rel_out_str.is_some()`); skip when `CARGO_TARGET_DIR`
     // lies outside the workspace. A cold miss there still warms this
@@ -7836,50 +7940,59 @@ fn run_unit(
         // link units never collide in the store.
         hashed_extra.push(tag.to_string());
     }
-    // Apple's linker embeds the absolute path of every input object in the
-    // final binary as an N_OSO stab (the debug map Mach-O uses to point at
-    // the `.o` files rustc produced). Those paths are rooted at the target
-    // directory, so a debug binary is otherwise not portable. Tell the
-    // linker to strip the target directory prefix from every OSO entry;
-    // the option is ignored by rustc when no linker is invoked (rlib and
-    // rmeta), and the prefix itself is not part of the key: a stored unit
-    // stays reusable from another checkout's target directory.
-    if cfg!(target_os = "macos")
-        && !ctx.no_store
-        && !inv.crate_types.contains(&"proc-macro")
-        && inv.target.is_none_or(|t| t.contains("-apple-"))
-        && let Some(t) = target_dir.as_deref()
-    {
-        let oso_dir = if rel_out_str.is_some() {
-            fs::canonicalize(t).ok().and_then(|p| p.into_os_string().into_string().ok())
-        } else {
-            None
-        };
-        let prefix = oso_dir.as_deref().unwrap_or(t);
-        extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"));
+    // Apple's linker embeds the path of every input object in the final binary
+    // as an N_OSO stab (the Mach-O debug map `lldb` and `dsymutil` read).
+    // Relative N_OSO paths resolve against CWD (the workspace root), so
+    // cacheable in-workspace links strip the workspace root (leaving
+    // `target/debug/deps/...`), external `CARGO_TARGET_DIR` links strip
+    // `target_dir/`, and uncacheable/warm-incremental links omit `-oso_prefix`
+    // so they keep valid absolute paths debuggable from any CWD.
+    if let Some((oso_flag, oso_key_tag)) = macos_oso_prefix(
+        inv,
+        ctx.no_store,
+        target_dir.as_deref(),
+        workspace.as_ref(),
+        &cwd_path,
+        rel_out_str.as_deref(),
+    ) {
+        extra.push(oso_flag);
+        if let Some(tag) = oso_key_tag {
+            hashed_extra.push(tag);
+        }
     }
     let mut unmap_workspace = None;
-    if let Some(cwd_flag) = cwd_remap_arg {
-        if workspace.is_some() {
-            hashed_extra.push("forge:relocated-workspace".to_string());
-        } else if let Some(ws) = &warm_workspace {
+    if let Some((cwd_flag, uses_rel)) = cwd_remap_arg {
+        if let Some(ws) = &workspace {
+            hashed_extra.push(if uses_rel { "forge:relocated-workspace=." } else { "forge:relocated-workspace" }.to_string());
+            if !uses_rel {
+                unmap_workspace = Some(ws.spelled.clone());
+            }
+        } else if let Some(ws) = &warm_workspace
+            && !uses_rel
+        {
             unmap_workspace = Some(ws.spelled.clone());
         }
         extra.push(cwd_flag);
-    } else if workspace.is_some() {
+    } else if let Some(ws) = &workspace {
         // How the root is spelled is not part of the key. Before the other
         // mapping: rustc uses the last one that fits, and OUT_DIR's is
         // narrower.
-        hashed_extra.push("forge:relocated-workspace".to_string());
-        extra.splice(0..0, workspace_remap);
+        let uses_rel = ws.cwd_is_root(&cwd_path);
+        hashed_extra.push(if uses_rel { "forge:relocated-workspace=." } else { "forge:relocated-workspace" }.to_string());
+        if !uses_rel {
+            unmap_workspace = Some(ws.spelled.clone());
+        }
+        extra.splice(0..0, ws.remap_args(&cwd_path));
     } else if warm_session && let Some(ws) = &warm_workspace {
         // A warm edit using a checkout-local session. Its
         // session comes from a cold miss (`IncrementalPlan::fresh_on_miss`)
         // that had the mapping above, and rustc throws a session away when
         // the mapping differs (it is in `dep_tracking_hash()`). Not in the
         // key: like any warm edit, the unit is not stored.
-        unmap_workspace = Some(ws.spelled.clone());
-        extra.splice(0..0, ws.remap_args());
+        if !ws.cwd_is_root(&cwd_path) {
+            unmap_workspace = Some(ws.spelled.clone());
+        }
+        extra.splice(0..0, ws.remap_args(&cwd_path));
     }
     if uses_forge {
         extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
@@ -12173,7 +12286,17 @@ mod tests {
         let root = c.root.to_str().unwrap().to_owned();
         let same = Workspace { real: root.clone(), spelled: root.clone(), manifest_dir: format!("{root}/crates/foo") };
         assert_eq!(c.workspace(&c.cmd), Some(same.clone()));
-        assert_eq!(same.remap_args().collect::<Vec<_>>(), [format!("--remap-path-prefix={root}=/forge-workspace")]);
+        assert_eq!(same.remap_args(&c.root).collect::<Vec<_>>(), [format!("--remap-path-prefix={root}=.")]);
+        assert_eq!(same.remap_cwd_arg(&c.root), Some(("-Zremap-cwd-prefix=.".into(), true)));
+        let subdir = c.root.join("crates/foo");
+        assert_eq!(
+            same.remap_args(&subdir).collect::<Vec<_>>(),
+            [format!("--remap-path-prefix={root}=/forge-workspace")]
+        );
+        assert_eq!(
+            same.remap_cwd_arg(&subdir),
+            Some(("-Zremap-cwd-prefix=/forge-workspace/crates/foo".into(), false))
+        );
         for flag in ["--remap-path-prefix=/x=/y", "-C instrument-coverage", "-C incremental=/x", "-Zremap-cwd-prefix=."] {
             assert_eq!(c.workspace(&format!("{} {flag}", c.cmd)), None, "{flag}");
         }
@@ -12182,7 +12305,10 @@ mod tests {
         c.f.env.insert("CARGO_MANIFEST_DIR".into(), link.join("crates/foo").to_str().unwrap().into());
         let linked = c.workspace(&c.cmd).unwrap();
         assert_eq!(linked, Workspace { real: root, spelled: link.to_str().unwrap().into(), manifest_dir: link.join("crates/foo").to_str().unwrap().into() });
-        assert_eq!(linked.remap_args().count(), 2);
+        let linked_args: Vec<_> = linked.remap_args(&c.root).collect();
+        assert_eq!(linked_args.len(), 2);
+        assert!(linked_args.iter().all(|a| a.ends_with("=.")), "{linked_args:?}");
+        assert_eq!(linked.remap_cwd_arg(&link), Some(("-Zremap-cwd-prefix=.".into(), true)));
         c.f.paths.workspace = Some(linked);
         c.f.env.insert("CARGO_MANIFEST_PATH".into(), link.join("crates/foo/Cargo.toml").to_str().unwrap().into());
         assert_eq!(key, c.key_in(&c.cmd, &c.root), "the spelling is not in the key");
@@ -12223,8 +12349,14 @@ mod tests {
         assert_eq!(p.norm_input("/w/one/target/g.rs"), "$TARGET/g.rs");
         assert_eq!(p.norm_input("/w/one-more/src/lib.rs"), "/w/one-more/src/lib.rs");
         assert_eq!(p.resolve_input("$WORKSPACE/src/lib.rs").unwrap().as_ref(), Path::new("/w/one/src/lib.rs"));
-        // What rustc remapped is real again for cargo and the reader.
-        let p = Paths { build_out: Some(("/t d/build/x/out".into(), "/forge-out-dir/x".into())), ..p };
+        // Relative workspace remapping (`unmap_workspace: None`) does not
+        // rewrite `/forge-workspace`, while `OUT_DIR` is still unmapped.
+        let p_rel = Paths { build_out: Some(("/t d/build/x/out".into(), "/forge-out-dir/x".into())), ..p };
+        assert_eq!(p_rel.unmap("--> /forge-workspace/target/g.rs:1:2"), "--> /forge-workspace/target/g.rs:1:2");
+        assert_eq!(p_rel.unmap("--> /forge-out-dir/x/g.rs:1:2 /forge-out-dir/xy/g.rs"), "--> /t d/build/x/out/g.rs:1:2 /forge-out-dir/xy/g.rs");
+        // Subdirectory fallback remapping (`unmap_workspace: Some(...)`) unmaps
+        // `/forge-workspace` back to the checkout for cargo and the reader.
+        let p = Paths { unmap_workspace: Some("/w/one".into()), ..p_rel };
         assert_eq!(p.unmap("--> /forge-workspace/target/g.rs:1:2"), "--> /w/one/target/g.rs:1:2");
         assert_eq!(p.unmap("--> /forge-out-dir/x/g.rs:1:2 /forge-out-dir/xy/g.rs"), "--> /t d/build/x/out/g.rs:1:2 /forge-out-dir/xy/g.rs");
         assert_eq!(
@@ -12232,7 +12364,7 @@ mod tests {
             "x: /w/one/a.rs /t\\ d/build/x/out/g.rs\n\n/t\\ d/build/x/out/g.rs:\n# env-dep:A=/forge-workspace\n"
         );
         // A checkout whose own name is the placeholder's.
-        let p = paths("/w/forge-workspace", "/w/forge-workspace");
+        let p = Paths { unmap_workspace: Some("/w/forge-workspace".into()), ..paths("/w/forge-workspace", "/w/forge-workspace") };
         assert_eq!(p.unmap_depinfo("/w/forge-workspace/t/x: /forge-workspace/a.rs\n"), "/w/forge-workspace/t/x: /w/forge-workspace/a.rs\n");
     }
 
@@ -12264,7 +12396,7 @@ mod tests {
                 spelled: r"C:\work\repo".into(),
                 manifest_dir: r"C:\work\repo".into(),
             }),
-            unmap_workspace: None,
+            unmap_workspace: Some(r"C:\work\repo".into()),
         };
         assert_eq!(p.unmap(r"--> /forge-workspace\sub\mod.rs:1:2"), r"--> C:\work\repo\sub\mod.rs:1:2");
         assert_eq!(p.unmap(r"--> /forge-out-dir/x\gen.rs:1:2"), r"--> C:\t d\build\x\out\gen.rs:1:2");
@@ -12500,8 +12632,8 @@ mod tests {
                 target_dir: format!(r"{s}\target"),
                 out_dir: format!(r"{s}\target\release\deps"),
                 build_out: None,
-                workspace: Some(Workspace { real: s.clone(), spelled: s.clone(), manifest_dir: s }),
-                unmap_workspace: None,
+                workspace: Some(Workspace { real: s.clone(), spelled: s.clone(), manifest_dir: s.clone() }),
+                unmap_workspace: Some(s),
             }
         };
         a.paths = make_paths(&root_a);
@@ -14358,6 +14490,94 @@ mod tests {
         assert_eq!(warm.norm_input("/w/one/src/lib.rs"), "/w/one/src/lib.rs");
         assert!(warm.resolve_input("$WORKSPACE/src/lib.rs").is_none());
         assert_eq!(warm.to_template("/w/one/src/lib.rs").unwrap(), "/w/one/src/lib.rs");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_oso_prefix_keeps_target_dir_for_in_workspace_links_and_omits_warm() {
+        let dir = std::env::temp_dir().join(format!("forge-macos-oso-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws_root = dir.join("ws");
+        let subdir = ws_root.join("crates/app");
+        let target_in = ws_root.join("target");
+        let target_alt = ws_root.join("target-alt");
+        let target_out = dir.join("outside-target");
+        for p in [&subdir, &target_in, &target_alt, &target_out] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let ws_real = ws_root.canonicalize().unwrap();
+        let ws = Workspace {
+            real: ws_real.to_str().unwrap().to_owned(),
+            spelled: ws_root.to_str().unwrap().to_owned(),
+            manifest_dir: subdir.to_str().unwrap().to_owned(),
+        };
+
+        let debug_bin_line = format!(
+            "--crate-name app --crate-type bin --emit=dep-info,link -C debuginfo=2 --out-dir {}/debug/deps src/main.rs",
+            target_in.display()
+        );
+        let debug_bin = parse_invocation(&debug_bin_line).unwrap();
+        // In-workspace target at root: strips `.`, keys `forge:oso-rel=target`.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+        );
+        // Custom in-workspace target-alt: distinct `forge:oso-rel=target-alt` key.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_alt.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target-alt".into())))
+        );
+        // Subdirectory CWD: strips canonical workspace root explicitly.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &subdir, None),
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", ws.real), Some("forge:oso-rel=target".into())))
+        );
+        // Non-relocated build (workspace=None) with target inside cwd: strips `.`.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), None, &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+        );
+        // External CARGO_TARGET_DIR: strips target_dir with no oso-rel key tag.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), None))
+        );
+        // Stripped --release link: strips `.` without oso-rel key tag so it shares across external targets.
+        let release_bin_line = format!(
+            "--crate-name app --crate-type bin --emit=dep-info,link -C opt-level=3 -C strip=debuginfo --out-dir {}/release/deps src/main.rs",
+            target_in.display()
+        );
+        let release_bin = parse_invocation(&release_bin_line).unwrap();
+        assert_eq!(
+            macos_oso_prefix(&release_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), None))
+        );
+        // Warm incremental link: omitted completely (keeps absolute N_OSO paths).
+        let warm_bin_line = format!(
+            "--crate-name app --crate-type bin --emit=dep-info,link -C debuginfo=2 -C incremental={}/debug/incremental --out-dir {}/debug/deps src/main.rs",
+            target_in.display(),
+            target_in.display()
+        );
+        let warm_bin = parse_invocation(&warm_bin_line).unwrap();
+        assert_eq!(warm_bin.uncacheable, Some("incremental"));
+        assert_eq!(
+            macos_oso_prefix(&warm_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            None
+        );
+        // Non-link rlib and proc-macro: omitted.
+        let rlib_line = format!(
+            "--crate-name base --crate-type lib --emit=dep-info,metadata,link -C debuginfo=2 --out-dir {}/debug/deps src/lib.rs",
+            target_in.display()
+        );
+        let rlib = parse_invocation(&rlib_line).unwrap();
+        assert_eq!(macos_oso_prefix(&rlib, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        let proc_macro_line = format!(
+            "--crate-name pm --crate-type proc-macro --emit=dep-info,link --out-dir {}/debug/deps src/lib.rs",
+            target_in.display()
+        );
+        let proc_macro = parse_invocation(&proc_macro_line).unwrap();
+        assert_eq!(macos_oso_prefix(&proc_macro, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
