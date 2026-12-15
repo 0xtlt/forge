@@ -7927,3 +7927,98 @@ block2:
     std::fs::remove_dir_all(&tmp).unwrap();
     assert!(run.status.success(), "node failed: {}", String::from_utf8_lossy(&run.stderr));
 }
+
+#[test]
+fn immutable_entry_param_offsets_rematerialize_across_calls_without_locals() {
+    let count_non_param_locals = |code: &[u8]| -> u32 {
+        // Wasm function body starts with LEB128 group count, then (count, valtype) pairs.
+        let mut p = 0;
+        let groups = code[p] as usize;
+        p += 1;
+        let mut total = 0u32;
+        for _ in 0..groups {
+            total += code[p] as u32;
+            p += 2;
+        }
+        total
+    };
+
+    let ir = r#"
+ptr32
+decl @sink(i32) -> i32 import
+func @f(i32) -> i32 export {
+block0(base: i32):
+  c4 = iconst.i32 4
+  c8 = iconst.i32 8
+  c12 = iconst.i32 12
+  p1 = iadd base, c4
+  p2 = iadd base, c8
+  p3 = iadd base, c12
+  r1 = call @sink(p1)
+  r2 = call @sink(p2)
+  r3 = call @sink(p3)
+  s1 = iadd r1, r2
+  s2 = iadd s1, r3
+  return s2
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    let compiled = crate::lower::compile_function(&m.decls, f).unwrap();
+    // Only the two intermediate call results (`r1`, `r2`) need locals — none for `p1`/`p2`/`p3`.
+    let non_param_locals = count_non_param_locals(&compiled.code);
+    assert!(non_param_locals <= 2, "expected <= 2 locals for call results, got {non_param_locals}");
+
+    // When `block0` is a loop header (has a back-edge modifying `base`), `base + 4` must NOT
+    // rematerialize after `base` is updated on the back-edge.
+    let loop_ir = r#"
+ptr32
+decl @sink(i32) -> i32 import
+func @g(i32) -> i32 export {
+block0(base: i32):
+  c4 = iconst.i32 4
+  p = iadd base, c4
+  r = call @sink(p)
+  z = iconst.i32 0
+  done = icmp eq r, z
+  brif done, block1, block0(r)
+block1:
+  return p
+}
+"#;
+    let m2 = forge_ir::parse::parse_module(loop_ir).unwrap();
+    let f2 = m2.body(m2.decls.func_by_name("g").unwrap()).unwrap();
+    let compiled2 = crate::lower::compile_function(&m2.decls, f2).unwrap();
+    let non_param_locals2 = count_non_param_locals(&compiled2.code);
+    assert!(non_param_locals2 >= 1, "looping entry param offset must keep a local");
+
+    // A hoisted `base + 4` in the entry block used inside a deeper loop must NOT
+    // rematerialize (would execute `local.get; i32.const; i32.add` every iteration).
+    let hoisted_ir = r#"
+ptr32
+decl @sink(i32) -> i32 import
+func @h(i32, i32) -> i32 export {
+block0(base: i32, n: i32):
+  c4 = iconst.i32 4
+  p = iadd base, c4
+  jump block1(n)
+block1(i: i32):
+  r = call @sink(p)
+  one = iconst.i32 1
+  next = isub i, one
+  z = iconst.i32 0
+  more = icmp ne next, z
+  brif more, block1(next), block2(r)
+block2(res: i32):
+  return res
+}
+"#;
+    let m3 = forge_ir::parse::parse_module(hoisted_ir).unwrap();
+    let f3 = m3.body(m3.decls.func_by_name("h").unwrap()).unwrap();
+    let compiled3 = crate::lower::compile_function(&m3.decls, f3).unwrap();
+    let non_param_locals3 = count_non_param_locals(&compiled3.code);
+    assert!(non_param_locals3 >= 1, "hoisted entry param offset used in a loop must keep a local");
+    // Also verify the loop body contains no `i32.add` (0x6a) after `loop` (0x03).
+    let loop_pos = compiled3.code.iter().position(|&b| b == 0x03).expect("expected wasm loop");
+    assert!(!compiled3.code[loop_pos..].contains(&0x6a), "hoisted i32.add must not sink into loop");
+}
