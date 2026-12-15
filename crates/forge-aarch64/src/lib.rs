@@ -140,6 +140,7 @@ impl TargetIsa for Aarch64Isa {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             s.lower.darwin = self.apple_silicon;
             s.lower.canary_slot = canary_slot;
+            s.lower.fast = ctx.fast;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, dotprod: self.dotprod, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)

@@ -2355,6 +2355,9 @@ pub struct RegAllocator {
     has_splits: bool,
     has_spills: bool,
     has_vectors: bool,
+    /// Fast `-O0` mode: skip loop analysis, copy coalescing/recoloring, and
+    /// post-allocation reload/store optimizations.
+    fast: bool,
     stat_n: u64,
     stat_active: u64,
     stat_inactive: u64,
@@ -2363,6 +2366,11 @@ pub struct RegAllocator {
 impl RegAllocator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables or disables fast `-O0` register allocation mode.
+    pub fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
     }
 
     /// Allocates registers for `f`. Results go to `out` (cleared first).
@@ -2377,7 +2385,12 @@ impl RegAllocator {
         let t0 = now();
         self.prepare(f, env)?;
         self.find_loops(f);
-        self.build_copy_adj(f.vreg_class.len());
+        if self.fast {
+            self.copy_adj_start.clear();
+            self.copy_adj.clear();
+        } else {
+            self.build_copy_adj(f.vreg_class.len());
+        }
         let t1 = now();
         self.build_intervals(f, env)?;
         let t2 = now();
@@ -2386,7 +2399,7 @@ impl RegAllocator {
         }
         let t3 = now();
         self.resolve(f, env, out)?;
-        if forward_enabled() {
+        if !self.fast && forward_enabled() {
             if self.has_spills {
                 let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
                 forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), out);
@@ -2395,7 +2408,10 @@ impl RegAllocator {
                 sink_spill_stores_with(f, env, &self.block_weight, !self.callee_pairs.is_empty(), out);
             }
         }
-        if out.num_spill_slots > 0 {
+        // Keep spill-slot coloring at -O0 only for large spill counts so huge
+        // functions do not blow their stack frames.
+        const FAST_SPILL_COLOR_THRESHOLD: u32 = 32;
+        if out.num_spill_slots > if self.fast { FAST_SPILL_COLOR_THRESHOLD } else { 0 } {
             color_spill_slots(f, env, &self.block_weight, out);
         }
         debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
@@ -2470,7 +2486,7 @@ impl RegAllocator {
         } else {
             self.block_weight.extend((0..nb).map(|b| u32::from(!f.is_block_cold(b))));
         }
-        if !(0..nb).any(|b| f.block_succs(b).iter().any(|&s| s as usize <= b)) {
+        if self.fast || !(0..nb).any(|b| f.block_succs(b).iter().any(|&s| s as usize <= b)) {
             return;
         }
         self.find_loop_edges(f);
@@ -6025,7 +6041,7 @@ impl RegAllocator {
     fn build_raw_edits(&mut self, f: &RaFunc) -> Result<(), String> {
         let nv = f.vreg_class.len();
         self.piece_read.clear();
-        if self.has_spills {
+        if !self.fast && self.has_spills {
             self.piece_read.resize(self.intervals.len(), false);
         }
         let mut slot_read = if self.has_remat_base && self.num_slots > 0 {
@@ -6234,10 +6250,12 @@ impl RegAllocator {
             if !self.has_splits {
                 self.group_pieces(nv);
             }
-            self.share_slots(f);
-            self.params_wait_in_slot(f);
-            if self.trim_reloads(f) {
-                self.group_pieces(nv);
+            if !self.fast {
+                self.share_slots(f);
+                self.params_wait_in_slot(f);
+                if self.trim_reloads(f) {
+                    self.group_pieces(nv);
+                }
             }
         }
         let mut used = PRegSet::EMPTY;
@@ -6250,18 +6268,24 @@ impl RegAllocator {
         }
         if !self.has_splits && !self.has_spills && f.args.is_empty() {
             self.transfers.clear();
-            if !self.copy_insts.is_empty() {
+            if !self.fast && !self.copy_insts.is_empty() {
                 self.recolor(f, env, used);
             }
             out.edits.clear();
         } else {
             self.collect_transfers(f);
-            self.recolor(f, env, used);
+            if !self.fast {
+                self.recolor(f, env, used);
+            }
             self.resolve_edits(f, &mut out.edits)?;
         }
-        for it in &self.intervals {
-            if it.reg != NO_REG {
-                out.used.insert(PReg(it.reg));
+        if self.fast {
+            out.used = used;
+        } else {
+            for it in &self.intervals {
+                if it.reg != NO_REG {
+                    out.used.insert(PReg(it.reg));
+                }
             }
         }
 
@@ -7293,6 +7317,57 @@ mod hotness_eviction_tests {
             "adjacent spill stores must sink into cold B2 when has_pairs=false: {:?}",
             out.edits
         );
+    }
+
+    #[test]
+    fn fast_mode_allocates_and_colors_large_spill_frames() {
+        // Build a function with sequential non-overlapping phases that each
+        // spill across a clobber, exceeding the 32-slot fast-mode coloring
+        // threshold so spill-slot coloring still bounds frame growth at -O0.
+        let env = int_env(3);
+        let mut f = RaFunc::default();
+        let mut clob_set = PRegSet::EMPTY;
+        for r in 0..3 {
+            clob_set.insert(PReg(r));
+        }
+        let clobber = f.add_clobber_set(clob_set);
+        f.begin_block();
+        for _ in 0..40 {
+            let v = f.new_vreg(RegClass::Int);
+            inst(&mut f, &[(v.into(), Def)]);
+            let op_start = f.operands.len() as u32;
+            f.add_inst(op_start, 0, clobber);
+            inst(&mut f, &[(v.into(), Use)]);
+        }
+
+        let mut ra = RegAllocator::new();
+        ra.set_fast(true);
+        let mut out = RaOutput::default();
+        ra.run(&f, &env, &mut out).unwrap();
+        assert_eq!(out.allocs.len(), f.operands.len());
+        assert!(out.edits.is_sorted_by_key(|e| e.gap));
+        assert!(
+            out.num_spill_slots <= 4,
+            "fast mode must still color large spill counts (>32), got {} slots",
+            out.num_spill_slots
+        );
+
+        // Reuse the same allocator with a small spill count (<=32) and verify
+        // it allocates cleanly and resets fast-mode state without stale data.
+        let mut small = RaFunc::default();
+        let clobber_s = small.add_clobber_set(clob_set);
+        small.begin_block();
+        let a = small.new_vreg(RegClass::Int);
+        let b = small.new_vreg(RegClass::Int);
+        inst(&mut small, &[(a.into(), Def)]);
+        inst(&mut small, &[(b.into(), Def)]);
+        let op_start = small.operands.len() as u32;
+        small.add_inst(op_start, 0, clobber_s);
+        inst(&mut small, &[(a.into(), Use), (b.into(), Use)]);
+        ra.run(&small, &env, &mut out).unwrap();
+        assert_eq!(out.allocs.len(), small.operands.len());
+        assert!(out.edits.is_sorted_by_key(|e| e.gap));
+        assert!(out.num_spill_slots >= 2);
     }
 }
 

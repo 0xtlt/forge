@@ -581,6 +581,9 @@ pub struct CodegenContext {
     isa_scratch: Option<Box<dyn Any + Send>>,
     /// Scratch for the i128 legalizer.
     pub legalize: crate::legalize::LegalizeScratch,
+    /// Fast `-O0` codegen mode: skip non-essential machine optimization passes
+    /// while preserving ABI, unwind info, debug line tables, and frame safety.
+    pub fast: bool,
 }
 
 impl CodegenContext {

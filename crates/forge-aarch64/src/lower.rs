@@ -175,6 +175,8 @@ pub struct LowerCtx {
     /// The stack-protector canary slot (`forge_codegen::stack_protect`):
     /// the frame layout puts it above every other slot.
     pub canary_slot: Option<u32>,
+    /// Fast `-O0` codegen mode: skip non-essential machine optimization passes.
+    pub fast: bool,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -434,7 +436,9 @@ impl<'a> Lower<'a> {
                 c.order.push(b);
             }
         }
-        rotate_loops(f, &mut c.order, &mut c.stack);
+        if !c.fast {
+            rotate_loops(f, &mut c.order, &mut c.stack);
+        }
         for (i, &b) in c.order.iter().enumerate() {
             c.mblock_of[b.index()] = i as u32;
         }
@@ -576,51 +580,60 @@ impl<'a> Lower<'a> {
         } else {
             self.c.high_vector.clear();
         }
-        self.plan_constant_hoisting();
+        if !self.c.fast {
+            self.plan_constant_hoisting();
 
-        self.find_sext_loads();
+            self.find_sext_loads();
 
-        self.c.range_facts.clear();
-        self.c.range_checks.clear();
-        self.c.range_live = false;
-        self.find_zext_params();
-        if has_icmp {
-            // Flip high-half `i8` range-check adds (`x + 0x40 <= 0x1f`) to
-            // `sub w, x, #0xc0` before range facts so no `uxtb` is needed.
-            self.find_range_sub();
-        }
-        if has_icmp && has_brif {
-            // Again with the range facts: a param that only receives values
-            // bounded by range checks is zero-extended too. (The facts only
-            // grow the second fixpoint: they stay true.)
-            self.find_range_facts();
-            if !self.c.range_checks.is_empty() {
-                self.find_zext_params();
+            self.c.range_facts.clear();
+            self.c.range_checks.clear();
+            self.c.range_live = false;
+            self.find_zext_params();
+            if has_icmp {
+                // Flip high-half `i8` range-check adds (`x + 0x40 <= 0x1f`) to
+                // `sub w, x, #0xc0` before range facts so no `uxtb` is needed.
+                self.find_range_sub();
             }
-        }
-        if has_icmp || has_fcmp {
-            self.find_flag_only_compares();
-        } else {
-            self.c.flag_uses.clear();
-        }
+            if has_icmp && has_brif {
+                // Again with the range facts: a param that only receives values
+                // bounded by range checks is zero-extended too. (The facts only
+                // grow the second fixpoint: they stay true.)
+                self.find_range_facts();
+                if !self.c.range_checks.is_empty() {
+                    self.find_zext_params();
+                }
+            }
+            if has_icmp || has_fcmp {
+                self.find_flag_only_compares();
+            } else {
+                self.c.flag_uses.clear();
+            }
 
-        // A zero-extension of a value whose register already holds it
-        // zero-extended is that register (no copy for the allocator to
-        // coalesce, or not: the byte just loaded is often still live).
-        if has_uext {
-            for k in 0..self.c.order.len() {
-                let b = self.c.order[k];
-                for &inst in self.f.block_insts(b) {
-                    if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(inst)
-                        && self.known_zext(arg)
-                    {
-                        let r = self.f.first_result(inst);
-                        self.c.alias[r.index()] = if has_aliases { self.f.resolve(arg).0 } else { arg.0 };
+            // A zero-extension of a value whose register already holds it
+            // zero-extended is that register (no copy for the allocator to
+            // coalesce, or not: the byte just loaded is often still live).
+            if has_uext {
+                for k in 0..self.c.order.len() {
+                    let b = self.c.order[k];
+                    for &inst in self.f.block_insts(b) {
+                        if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(inst)
+                            && self.known_zext(arg)
+                        {
+                            let r = self.f.first_result(inst);
+                            self.c.alias[r.index()] = if has_aliases { self.f.resolve(arg).0 } else { arg.0 };
+                        }
                     }
                 }
             }
+            self.plan_sink_cold(entry);
+        } else {
+            self.c.range_facts.clear();
+            self.c.range_checks.clear();
+            self.c.range_live = false;
+            self.c.zext_param.clear();
+            self.c.zext64_param.clear();
+            self.c.flag_uses.clear();
         }
-        self.plan_sink_cold(entry);
 
         // Lower blocks.
         self.c.range_live = !self.c.range_facts.is_empty();
@@ -634,19 +647,21 @@ impl<'a> Lower<'a> {
         self.c.range_live = false;
         self.insert_late_consts();
         let c = &mut *self.c;
-        // (The passes that remove instructions leave their mask in
-        // `pair_gone`: the instructions' source locations follow.)
-        reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
-        compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
-        combine_extracts(c);
-        // (Before `sink_edge_increments`: an increment goes after the
-        // instructions that read the old value, including the folded ones.)
-        fold_into_users(c);
-        merge_zero_stores(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &c.call_infos);
-        compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
-        pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class, &c.call_infos);
-        compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
-        sink_edge_increments(c);
+        if !c.fast {
+            // (The passes that remove instructions leave their mask in
+            // `pair_gone`: the instructions' source locations follow.)
+            reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
+            compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
+            combine_extracts(c);
+            // (Before `sink_edge_increments`: an increment goes after the
+            // instructions that read the old value, including the folded ones.)
+            fold_into_users(c);
+            merge_zero_stores(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &c.call_infos);
+            compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
+            pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class, &c.call_infos);
+            compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
+            sink_edge_increments(c);
+        }
         self.plan_emission(entry);
         Ok(())
     }

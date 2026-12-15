@@ -337,6 +337,14 @@ fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
     merge != rustc_target::spec::MergeFunctions::Disabled
 }
 
+/// Proc-macros and their support crates (those linking the sysroot `proc_macro`
+/// crate, such as `proc-macro2`, `quote`, `syn`) execute inside `rustc` during
+/// downstream compilation, so keep full `-O0` backend codegen for them.
+fn is_proc_macro_crate(tcx: TyCtxt<'_>) -> bool {
+    tcx.crate_types().contains(&crate::CrateType::ProcMacro)
+        || tcx.crates(()).iter().any(|&c| tcx.crate_name(c).as_str() == "proc_macro")
+}
+
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
@@ -355,6 +363,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
         fold_identical: merge_functions_enabled(tcx),
         pgo: crate::pgo_mode().unwrap_or_default(),
+        fast_o0: !is_proc_macro_crate(tcx),
     }
 }
 
@@ -690,7 +699,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical, o.fast_o0)).as_bytes());
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
