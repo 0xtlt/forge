@@ -1537,6 +1537,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     if m.decls.whole_program && !keep_dead {
         remove_dead_functions(m);
     }
+    // Merge identical local helpers before counting call sites. Otherwise a
+    // large match can inline a separate single-use copy into every arm before
+    // the pre-late merge gets a chance to share the body.
+    if level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ICF").is_none() {
+        crate::merge_funcs::merge_dispatch_helpers(m);
+    }
     // Indirect calls of known functions become direct calls before the
     // call graph is built, so that they are edges of it: the scheduler then
     // finishes the callee first. (Done per function at its turn, such a
@@ -4088,7 +4094,7 @@ const O3_NONLEAF_CALL_PENALTY: usize = 25;
 const O3_NONLEAF_HINT_LIMIT: usize = 180;
 const O3_NONHOT_NONLEAF_HINT_LIMIT: usize = 140;
 const O3_FEW_LOOP_THRESHOLD: usize = 165;
-const O3_FEW_SITES: u32 = 4;
+pub(crate) const O3_FEW_SITES: u32 = 4;
 const O3_FEW_LOOP_THRESHOLD_WIDE: usize = 250;
 const O3_FEW_SITES_WIDE: u32 = 8;
 
@@ -10426,6 +10432,41 @@ block1:
         assert!(!calls(&opt4, "seq", "finish"), "straight-line tail after sequential 4-arm matches must stay hot:\n{opt4}");
         for tg in [0, 2, 9] {
             check_run(&orig4, &opt4, "seq", &[tg, 4, 1]);
+        }
+    }
+
+    #[test]
+    fn hot_dispatcher_shares_identical_helpers_before_inlining() {
+        if crate::options().inline_threshold.is_some() || std::env::var_os("FORGE_NO_ICF").is_some() {
+            return;
+        }
+        let mut src = String::new();
+        let body = chain("v", "x", "y", 75);
+        let mut cases = Vec::new();
+        let mut arms = String::new();
+        for k in 0..16 {
+            writeln!(src, "func @h{k}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{body}  return v75\n}}").unwrap();
+            cases.push(format!("{}: block{}", k * 3, k + 1));
+            writeln!(arms, "block{}:\n  c{k} = iconst.i64 {k}\n  r{k} = call @h{k}(x, y)\n  t{k} = iadd r{k}, c{k}\n  return t{k}", k + 1).unwrap();
+        }
+        writeln!(src, "func @route(i64, i64, i64) -> i64 export noinline {{\nblock0(tag: i64, x: i64, y: i64):\n  switch tag, block17 [{}]\n{arms}block17:\n  return x\n}}", cases.join(", ")).unwrap();
+        src += "func @serve(i64, i64) -> i64 export {
+block0(tag: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(n, n)
+block1(acc: i64, i: i64):
+  r = call @route(tag, acc, i)
+  next = isub i, one
+  brif next, block1(r, next), block2
+block2:
+  return r
+}\n";
+        let (orig, opt) = optimize_early(&src);
+        let route = opt.body(opt.decls.func_by_name("route").unwrap()).unwrap();
+        let helper = opt.decls.func_by_name("h0").unwrap();
+        assert_eq!(direct_callees(route).filter(|&id| id == helper).count(), 16, "{opt}");
+        for tag in (0..16).map(|k| k * 3).chain([1, u64::MAX]) {
+            check_run(&orig, &opt, "serve", &[tag, 3]);
         }
     }
 

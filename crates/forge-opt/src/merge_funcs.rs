@@ -278,15 +278,46 @@ fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
     }
 }
 
+/// Only compare direct callees of wide switch arms (the 1/16 tier in
+/// `rare_blocks`). Multiple cases may target the same block.
+pub(crate) fn merge_dispatch_helpers(m: &mut Module) {
+    let mut helpers = BitSet::new(m.decls.funcs.len());
+    for (_, f) in m.defined_funcs() {
+        if f.layout.len() < 16 || f.switches.is_empty() {
+            continue;
+        }
+        let mut seen = BitSet::new(f.blocks.len());
+        for &b in &f.layout {
+            let Some(InstData::Switch { table, .. }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
+            let cases = &f.switches[table.index()].cases;
+            if cases.len() < 16 {
+                continue;
+            }
+            for (_, arm) in cases {
+                if seen.insert(arm.block.index()) {
+                    for &i in f.block_insts(arm.block) {
+                        if let InstData::Call { callee, .. } = *f.inst(i) && m.body(callee).is_some() {
+                            helpers.insert(callee.index());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if helpers.count() > crate::inline::O3_FEW_SITES as usize {
+        merge_direct_duplicates_impl(m, true, Some(&helpers));
+    }
+}
+
 pub(crate) fn merge_direct_duplicates_pre_late(m: &mut Module) {
-    merge_direct_duplicates_impl(m, true);
+    merge_direct_duplicates_impl(m, true, None);
 }
 
 fn merge_direct_duplicates(m: &mut Module) {
-    merge_direct_duplicates_impl(m, false);
+    merge_direct_duplicates_impl(m, false, None);
 }
 
-fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
+fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, helpers: Option<&BitSet>) {
     // These entry points may be named by something other than a direct
     // call, even when they have local linkage.
     let nf = m.decls.funcs.len();
@@ -343,11 +374,14 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
             }
         }
     }
-    let whole = m.decls.whole_program;
+    // Before inlining, leave address-taken entries and noinline bodies
+    // alone even in whole-program mode; never introduce forwarding thunks.
+    let whole = m.decls.whole_program && helpers.is_none();
     let personality = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality"));
     let candidates: Vec<_> = m.defined_funcs().filter_map(|(id, f)| {
         let decl = m.decls.func(id);
         (decl.linkage == Linkage::Local
+            && helpers.is_none_or(|set| set.contains(id.index()))
             && Some(id) != personality
             && decl.name != "rust_eh_personality"
             // Outside whole-program mode, keep individually named no-inline
@@ -504,6 +538,11 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool) {
         if !split_any || multi.is_empty() {
             break;
         }
+    }
+    // Leave small groups to the normal merge: they may still qualify for
+    // the inliner's few-site budget. Only count groups after refinement.
+    if helpers.is_some() {
+        multi.retain(|g| g.len() > crate::inline::O3_FEW_SITES as usize);
     }
     if multi.is_empty() {
         return;
