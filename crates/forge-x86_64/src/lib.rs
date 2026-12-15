@@ -327,6 +327,7 @@ impl TargetIsa for X64Isa {
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             s.lower.frame_pointers = self.frame_pointers;
             s.lower.fast = ctx.fast;
+            s.emit.relocatable_jump_tables = self.elf() && ctx.relocatable_jump_tables;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), vregs, upper::enabled(&features));

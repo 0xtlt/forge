@@ -429,6 +429,15 @@ pub enum DebugFrameBase {
     StackPointer,
 }
 
+/// A table of signed offsets from the table base, laid out by the ELF writer.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JumpTable {
+    /// Function-relative offset of the RIP-relative LEA displacement.
+    pub lea: u32,
+    /// Function-relative byte offsets of the destinations after relaxation.
+    pub targets: Vec<u32>,
+}
+
 /// The output of compiling one function.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct CompiledFunction {
@@ -459,6 +468,8 @@ pub struct CompiledFunction {
     /// `(slot, offset)` sorted by `slot`. Empty when the function has no debug variables.
     #[serde(default)]
     pub debug_slots: Vec<(u32, i64)>,
+    #[serde(default)]
+    pub jump_tables: Vec<JumpTable>,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.
@@ -603,6 +614,8 @@ pub struct CodegenContext {
     /// Fast `-O0` codegen mode: skip non-essential machine optimization passes
     /// while preserving ABI, unwind info, debug line tables, and frame safety.
     pub fast: bool,
+    /// Preserve x86-64 ELF jump-table references for post-link tools.
+    pub relocatable_jump_tables: bool,
 }
 
 impl CodegenContext {

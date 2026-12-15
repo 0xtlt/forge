@@ -369,6 +369,11 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         fold_identical: merge_functions_enabled(tcx),
         pgo: crate::pgo_mode().unwrap_or_default(),
         fast_o0: fast_o0_for(opt, is_proc_macro_crate(tcx)),
+        // Post-link optimizers need relocations for both the dispatch and
+        // the table. Otherwise keep compact function-local tables.
+        relocatable_jump_tables: tcx.sess.opts.cg.link_args.iter().any(|arg| {
+            arg.strip_prefix("-Wl,").unwrap_or(arg).split(',').any(|s| matches!(s, "--emit-relocs" | "-q"))
+        }),
     }
 }
 
@@ -716,6 +721,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
+    k.field(&[o.relocatable_jump_tables as u8]);
     k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical, o.fast_o0)).as_bytes());
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {

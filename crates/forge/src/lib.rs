@@ -79,6 +79,8 @@ pub struct CompileOptions {
     /// Enabled by `rustc_codegen_forge` for non-proc-macro `-O0` crates; defaults
     /// to `false` so direct IR callers and disassembly tests keep full backend passes.
     pub fast_o0: bool,
+    /// Emit x86-64 ELF jump tables in read-only data with PC32 relocations.
+    pub relocatable_jump_tables: bool,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -115,6 +117,7 @@ impl Default for CompileOptions {
             fold_identical: true,
             pgo: PgoMode::Off,
             fast_o0: false,
+            relocatable_jump_tables: false,
         }
     }
 }
@@ -392,7 +395,7 @@ pub fn compile_module_hooked(
     lap("prepare");
     let started = phase_start();
     let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();
-    let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref(), fast)?;
+    let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref(), fast, opts.relocatable_jump_tables)?;
     lap("codegen");
     let object_opts = forge_object::ObjectOptions {
         unwind_info: true,
@@ -642,7 +645,7 @@ pub fn compile_functions(
     module: &ir::Module,
     threads: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    compile_functions_with_layout(isa, module, threads, None, false)
+    compile_functions_with_layout(isa, module, threads, None, false, false)
 }
 
 /// Compiles every defined function of `module`, emitting them in `layout.order`
@@ -654,6 +657,7 @@ fn compile_functions_with_layout(
     threads: usize,
     layout: Option<&forge_opt::pgo::PgoLayout>,
     fast: bool,
+    relocatable_jump_tables: bool,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
     let work: Vec<(ir::FuncId, &ir::Function)> = match layout {
         Some(l) => l.order.iter().filter_map(|&id| module.body(id).map(|f| (id, f))).collect(),
@@ -673,7 +677,7 @@ fn compile_functions_with_layout(
         None
     } else {
         isa.cache_features().and_then(|features| {
-            ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features, fast))
+            ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features, fast, relocatable_jump_tables))
         })
     };
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
@@ -683,6 +687,7 @@ fn compile_functions_with_layout(
             && let Some(compiled) = c.restore(id, key) {
             return Ok(compiled);
         }
+        ctx.relocatable_jump_tables = relocatable_jump_tables;
         let mut compiled = isa.compile_function(decls, f, ctx)?;
         compiled.align = compiled.align.max(decls.func(id).align);
         if let (Some(c), Some(key)) = (&cache, key) {
@@ -745,6 +750,47 @@ fn compile_functions_with_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x86_elf_relocatable_switch_places_the_table_outside_the_function() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+        let mut src = String::from("func @dispatch(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n");
+        let cases: Vec<_> = (0..12).map(|k| format!("{k}: block{}", k + 1)).collect();
+        src += &format!("  switch x, block13 [{}]\n", cases.join(", "));
+        for k in 1..=13 {
+            src += &format!("block{k}:\n  c{k} = iconst.i64 {k}\n  r{k} = imul y, c{k}\n  return r{k}\n");
+        }
+        src += "}\n";
+        for enabled in [false, true] {
+            let opts = CompileOptions {
+                triple: "x86_64-unknown-linux-gnu".into(),
+                relocatable_jump_tables: enabled,
+                ..Default::default()
+            };
+            let bytes = compile_module(ir::parse::parse_module(&src).unwrap(), &opts).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let text = obj.section_by_name(".text.dispatch").unwrap();
+            let ro = obj.section_by_name(".rodata.dispatch");
+            if !enabled {
+                assert!(ro.is_none() && text.relocations().next().is_none());
+                continue;
+            }
+            let ro = ro.unwrap();
+            assert_eq!(ro.kind(), object::SectionKind::ReadOnlyData);
+            assert_eq!((ro.size(), ro.relocations().count()), (12 * 4, 12));
+            assert_eq!(obj.symbol_by_name("dispatch").unwrap().size(), text.size());
+            assert_eq!(text.relocations().count(), 1);
+            let (at, lea) = text.relocations().next().unwrap();
+            assert_eq!(lea.addend(), -4);
+            // RIP-relative lea r11 followed by a sign-extending dword load.
+            let code = text.data().unwrap();
+            assert_eq!(&code[at as usize - 3..at as usize], &[0x4c, 0x8d, 0x1d]);
+            assert_eq!(code[at as usize + 5], 0x63);
+            for (offset, r) in ro.relocations() {
+                assert!((0..text.size() as i64).contains(&(r.addend() - offset as i64)));
+            }
+        }
+    }
 
     /// `syn` 2's `PrivateIter::advance_back_by` after inlining: `promote`
     /// left the `brif` condition an alias, `compact` mapped it to no value
@@ -811,6 +857,7 @@ block7:
                     fold_identical: true,
                     pgo: PgoMode::Off,
                     fast_o0: false,
+                    relocatable_jump_tables: false,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());

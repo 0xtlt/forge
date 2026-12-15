@@ -126,7 +126,7 @@ pub fn write_object(
         return Err(ObjectError(format!("weak imports require ELF or Wasm (target format {:?})", triple.format)));
     }
     if triple.format != BinaryFormat::Wasm {
-        check_bounds(decls, funcs)?;
+        check_bounds(triple, decls, funcs)?;
     }
     match triple.format {
         BinaryFormat::MachO => macho::write(triple, decls, funcs, opts),
@@ -149,7 +149,7 @@ pub fn write_object(
 /// or emit an object whose relocations patch bytes outside their section:
 /// function and data ids must name declarations, and every relocated field
 /// must lie inside its function's code or its data object's bytes.
-fn check_bounds(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Result<(), ObjectError> {
+fn check_bounds(triple: &Triple, decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Result<(), ObjectError> {
     let func_ok = |f: FuncId| f.index() < decls.funcs.len();
     let data_ok = |d: forge_ir::DataId| d.index() < decls.datas.len();
     let inside = |offset: u32, width: u64, len: usize| u64::from(offset) + width <= len as u64;
@@ -158,6 +158,14 @@ fn check_bounds(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Re
             return Err(ObjectError(format!("compiled function {} is not declared", id.index())));
         }
         let name = &decls.func(*id).name;
+        for table in &cf.jump_tables {
+            if triple.format != BinaryFormat::Elf || triple.arch != forge_codegen::Arch::X86_64 {
+                return Err(ObjectError(format!("{name}: out-of-line jump tables require x86-64 ELF")));
+            }
+            if !inside(table.lea, 4, cf.code.len()) || table.targets.iter().any(|&t| !inside(t, 1, cf.code.len())) {
+                return Err(ObjectError(format!("{name}: jump table reference outside the function")));
+            }
+        }
         for r in &cf.relocs {
             let width = if r.kind == RelocKind::Abs64 { 8 } else { 4 };
             if !inside(r.offset, width, cf.code.len()) {

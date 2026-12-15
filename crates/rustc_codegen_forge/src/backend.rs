@@ -67,6 +67,7 @@ mod stub {
         pub fold_identical: bool,
         pub pgo: PgoMode,
         pub fast_o0: bool,
+        pub relocatable_jump_tables: bool,
     }
 
     #[derive(Copy, Clone, Debug, Default)]

@@ -194,6 +194,33 @@ pub(crate) fn write(
             (sec, obj.append_section_data(sec, cf.code.as_slice(), align))
         };
         obj.set_symbol_data(sym, sec, off, cf.code.len() as u64);
+        if !cf.jump_tables.is_empty() {
+            let ro = if split {
+                obj.add_subsection(StandardSection::ReadOnlyData, &unique(crate::parse_symbol_name(&d.name).0.as_bytes()))
+            } else {
+                obj.section_id(StandardSection::ReadOnlyData)
+            };
+            // Section symbols keep references local even for interposable
+            // functions. The two directions also keep section GC paired.
+            let code = obj.section_symbol(sec);
+            let tables = obj.section_symbol(ro);
+            let flags = RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 };
+            for table in &cf.jump_tables {
+                let base = obj.append_section_data(ro, &vec![0; 4 * table.targets.len()], 4);
+                // The LEA's RIP is just past its four-byte field.
+                obj.add_relocation(sec, Relocation {
+                    offset: off + u64::from(table.lea), symbol: tables, addend: base as i64 - 4, flags,
+                }).map_err(|e| ObjectError(e.to_string()))?;
+                for (i, &target) in table.targets.iter().enumerate() {
+                    // PC32 subtracts the entry address, not the table base:
+                    // cancel the entry's offset so every word is BB - base.
+                    let delta = 4 * i as u64;
+                    obj.add_relocation(ro, Relocation {
+                        offset: base + delta, symbol: code, addend: (off + u64::from(target) + delta) as i64, flags,
+                    }).map_err(|e| ObjectError(e.to_string()))?;
+                }
+            }
+        }
         func_sec.push(sec);
         func_off.push(off);
     }
@@ -1464,6 +1491,41 @@ block0(v0: i64):
         let obj = ElfFile64::<object::Endianness>::parse(&*plain).unwrap();
         let text: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".text")).map(|s| s.index()).collect();
         assert_eq!(text.len(), 3, "{:?}", obj.sections().map(|s| s.name().unwrap().to_string()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn jump_tables_use_section_relative_bases_and_participate_in_folding() {
+        let m = forge_ir::parse::parse_module("func @f() export {\nblock0:\n  return\n}\nfunc @g() export {\nblock0:\n  return\n}\n").unwrap();
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        // Identical code bytes, different dispatch maps. Two tables per
+        // function exercise both a nonzero table base and a nonzero text base.
+        let body = |last| CompiledFunction {
+            code: vec![0; 16],
+            jump_tables: vec![
+                forge_codegen::JumpTable { lea: 0, targets: vec![8, 12] },
+                forge_codegen::JumpTable { lea: 4, targets: vec![12, last] },
+            ],
+            ..Default::default()
+        };
+        let funcs = [(m.decls.func_by_name("f").unwrap(), body(8)), (m.decls.func_by_name("g").unwrap(), body(10))];
+        let opts = ObjectOptions { function_sections: false, fold_identical: true, unwind_info: false, ..Default::default() };
+        let bytes = crate::write_object(&triple, &m.decls, &funcs, &opts).unwrap();
+        let obj = ElfFile64::<object::LittleEndian>::parse(&*bytes).unwrap();
+        let text = obj.section_by_name(".text").unwrap();
+        let ro = obj.section_by_name(".rodata").unwrap();
+        assert_eq!((text.size(), ro.size(), ro.align()), (32, 32, 4));
+        let pc32 = |r: object::Relocation, target| {
+            assert_eq!(r.flags(), RF::Elf { r_type: elf::R_X86_64_PC32 });
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            let sym = obj.symbol_by_index(sym).unwrap();
+            assert_eq!(sym.kind(), SymbolKind::Section);
+            assert_eq!(sym.section_index(), Some(target));
+            r.addend()
+        };
+        let leas: Vec<_> = text.relocations().map(|(off, r)| (off, pc32(r, ro.index()) + 4)).collect();
+        assert_eq!(leas, [(0, 0), (4, 8), (16, 16), (20, 24)]);
+        let targets: Vec<_> = ro.relocations().map(|(off, r)| pc32(r, text.index()) - (off % 8) as i64).collect();
+        assert_eq!(targets, [8, 12, 12, 8, 24, 28, 28, 26]);
     }
 
     /// `-Zfunction-sections=no`: every function and data object of a kind
