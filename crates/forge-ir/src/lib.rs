@@ -13,6 +13,7 @@
 //! * `forge-aarch64`, ...: instruction selection and encoding per ISA.
 //! * `forge-object`: object file emission (Mach-O, ...).
 
+pub mod a64_intrinsic;
 pub mod analysis;
 pub mod body_cache;
 pub mod builder;

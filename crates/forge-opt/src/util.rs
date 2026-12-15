@@ -44,7 +44,9 @@ pub(crate) fn is_musttail_call(f: &Function, decls: &ModuleDecls, i: Inst) -> bo
 #[inline]
 pub(crate) fn is_pure_backend_intrinsic(d: &FuncDecl) -> bool {
     d.linkage == Linkage::Import
-        && (forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name) || forge_ir::wasm_intrinsic::is_pure(&d.name))
+        && (forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&d.name)
+            || forge_ir::wasm_intrinsic::is_pure(&d.name)
+            || forge_ir::a64_intrinsic::is_pure(&d.name))
 }
 
 /// Whether `callee` is a standard C99/libm deterministic floating-point math
@@ -186,7 +188,8 @@ pub(crate) fn is_backend_intrinsic(d: &FuncDecl) -> bool {
     d.linkage == Linkage::Import
         && (forge_ir::x86_intrinsic::lookup_x86_intrinsic(&d.name)
             .is_some_and(|(s, _)| s.kind != forge_ir::x86_intrinsic::X86IntrinsicKind::RawCall)
-            || forge_ir::wasm_intrinsic::is_pure(&d.name))
+            || forge_ir::wasm_intrinsic::is_pure(&d.name)
+            || forge_ir::a64_intrinsic::is_intrinsic(&d.name))
 }
 
 thread_local! {
@@ -1882,6 +1885,52 @@ block2: cold
         for sym in ["__forge_wasm_memory_grow", "__forge_wasm_relaxed_bogus", "__forge_wasm_"] {
             let id = decls.declare_func(sym, Signature::new(&[], &[]), Linkage::Import);
             assert!(!is_pure_backend_intrinsic(decls.func(id)), "`{sym}` must not be pure");
+        }
+    }
+
+    #[test]
+    fn pure_backend_intrinsic_agrees_with_a64_registry() {
+        use forge_ir::a64_intrinsic::{A64_INTRINSIC_PREFIX, A64_INTRINSICS};
+
+        let mut decls = ModuleDecls::default();
+        for entry in A64_INTRINSICS {
+            let sym = format!("{A64_INTRINSIC_PREFIX}{}", entry.name);
+            let id = decls.declare_func(&sym, Signature::new(&[], &[]), Linkage::Import);
+            assert_eq!(is_pure_backend_intrinsic(decls.func(id)), entry.pure, "purity mismatch for `{sym}`");
+            assert!(is_backend_intrinsic(decls.func(id)), "`{sym}`");
+            let local_id = decls.declare_func(&format!("{sym}_local"), Signature::new(&[], &[]), Linkage::Local);
+            assert!(!is_pure_backend_intrinsic(decls.func(local_id)));
+        }
+        let exported = decls.declare_func("__forge_a64_sha256h", Signature::new(&[], &[]), Linkage::Export);
+        assert!(!is_pure_backend_intrinsic(decls.func(exported)) && !is_backend_intrinsic(decls.func(exported)));
+
+        for (sym, pure) in [
+            ("__forge_a64_xar_13", true),
+            ("__forge_a64_raw_1f000000_dnma_f32f32f32f32", true),
+            ("__forge_a64_raw_4e200c00_dnm_v128v128v128", true),
+            ("__forge_a64_raw_7f415400_dnt_f64f64f64", true),
+            ("__forge_a64_raw_6e408400_dnmt_v128v128v128v128", true),
+            ("__forge_a64_ldst_4c407000", false),
+            ("__forge_a64_raw_f9400000_dn", false),
+            ("__forge_a64_raw_d503201f_x", false),
+            ("__forge_a64_raw_d53b4200_dn", false),
+        ] {
+            let id = decls.declare_func(sym, Signature::new(&[], &[]), Linkage::Import);
+            assert_eq!(is_pure_backend_intrinsic(decls.func(id)), pure, "`{sym}`");
+            assert!(is_backend_intrinsic(decls.func(id)), "`{sym}` is a backend intrinsic");
+        }
+
+        for sym in [
+            "__forge_a64_asm_1f000000_dnma_f32f32f32f32",
+            "__forge_a64_xar_00",
+            "__forge_a64_xar_64",
+            "__forge_a64_raw_1f000000",
+            "__forge_a64_ldst_4c40000",
+            "__forge_a64_unknown",
+        ] {
+            let id = decls.declare_func(sym, Signature::new(&[], &[]), Linkage::Import);
+            assert!(!is_pure_backend_intrinsic(decls.func(id)), "`{sym}`");
+            assert!(!is_backend_intrinsic(decls.func(id)), "`{sym}`");
         }
     }
 
