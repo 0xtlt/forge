@@ -3935,6 +3935,7 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecMla { rd, .. }
         | MInst::VecMull { rd, .. }
         | MInst::VecAccum { rd, .. }
+        | MInst::VecDotMmla { rd, .. }
         | MInst::VecCrypto { rd, .. }
         | MInst::VecEorMul { rd, .. }
         | MInst::VecLoadConst { rd, .. }
@@ -8514,6 +8515,24 @@ impl Emitter<'_> {
                         VecAccOp::Uadalp | VecAccOp::Sadalp => enc_vec_adalp(signed, size, d, n),
                         VecAccOp::Udot | VecAccOp::Sdot => enc_vec_dot(signed, d, n, m),
                     });
+                }
+            }
+            MInst::VecDotMmla { op, rd, acc, rn, rm } => {
+                let (d, a, n, m) = (h(rd), h(acc), h(rn), h(rm));
+                if d == a {
+                    self.put(enc_vec_dot_mmla(op, d, n, m));
+                } else if d != n && d != m {
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_vec_dot_mmla(op, d, n, m));
+                } else {
+                    // rd aliases rn or rm while rd != acc: save acc in scratch
+                    // GPRs x16/x17, accumulate in acc, copy to rd, restore acc.
+                    self.put(enc_umov(3, 16, a, 0));
+                    self.put(enc_umov(3, 17, a, 1));
+                    self.put(enc_vec_dot_mmla(op, a, n, m));
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_ins_gpr(3, a, 16, 0));
+                    self.put(enc_ins_gpr(3, a, 17, 1));
                 }
             }
             MInst::VecLdSt { word, rn, first } => self.put(word | (h(rn) << 5) | u32::from(first)),

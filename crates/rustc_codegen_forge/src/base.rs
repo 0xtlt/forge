@@ -2764,7 +2764,7 @@ fn codegen_inline_asm<'tcx>(
     // aarch64: straight-line templates are assembled instruction by instruction.
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
         && !options.contains(rustc_ast::InlineAsmOptions::MAY_UNWIND)
-        && crate::asm::try_codegen_aarch64(fx, template, operands)
+        && crate::asm::try_codegen_aarch64(fx, template, operands, options)
     {
         leave_inline_asm(fx, operands, options, targets, None);
         return;

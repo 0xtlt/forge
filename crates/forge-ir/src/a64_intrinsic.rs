@@ -29,8 +29,9 @@ const fn spec(name: &'static str) -> A64IntrinsicSpec {
 }
 
 /// Canonical table of the pure static `__forge_a64_<mnemonic>` pseudo-ops:
-/// fused half-precision multiply-add, JavaScript conversion, CRC32, and the
-/// crypto extension instructions.
+/// fused half-precision multiply-add, JavaScript conversion, CRC32, crypto
+/// extension, NEON dot product, and 8-bit integer matrix multiply-accumulate
+/// instructions.
 ///
 /// The remaining backend pseudo-ops are the encoded forms handled by
 /// [`is_intrinsic`]: `xar_<imm>`, `ldst_<hex8>`, and `raw_<hex8>_<fields...>`.
@@ -67,6 +68,15 @@ pub const A64_INTRINSICS: &[A64IntrinsicSpec] = &[
     spec("rax1"),
     spec("eor3"),
     spec("bcax"),
+    spec("sdot_2s"),
+    spec("sdot_4s"),
+    spec("udot_2s"),
+    spec("udot_4s"),
+    spec("usdot_2s"),
+    spec("usdot_4s"),
+    spec("smmla"),
+    spec("ummla"),
+    spec("usmmla"),
 ];
 
 /// Whether `symbol` names an AArch64 backend pseudo-op intrinsic.
@@ -150,7 +160,7 @@ mod tests {
             assert_eq!(is_pure(&symbol), entry.pure, "`{symbol}`");
             assert!(!is_intrinsic(entry.name), "`{}` is not an intrinsic", entry.name);
         }
-        assert_eq!(A64_INTRINSICS.len(), 32);
+        assert_eq!(A64_INTRINSICS.len(), 41);
     }
 
     #[test]
