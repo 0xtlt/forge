@@ -1159,12 +1159,15 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
 // knows only what the text enables. Text that may use more gets an
 // `.arch_extension` per feature first (#1198).
 //
-// Directives only add features: a later block of the same file may be
-// assembled with more than its function enables, never with less. Turning
-// them off again (`.arch_extension no...`) would take away what the
-// assembler's default has and rustc's baseline does not name (`dotprod` on
+// Directives only add features on LLVM/Apple assemblers: a later block of the
+// same file may be assembled with more than its function enables, never with
+// less. Turning them off again (`.arch_extension no...`) would take away what
+// the assembler's default has and rustc's baseline does not name (`dotprod` on
 // macOS), and LLVM's assembler turns off with a feature every feature that
-// implies it.
+// implies it. On GNU `as`, when a feature requires `.arch armv8.X-a`
+// (`AARCH64_GNU_AS_MIN_ARCH`), `.arch` resets the assembler's architecture
+// state first, so `arch_extension_lines` emits `.arch` strictly before
+// re-emitting all active non-`neon` `.arch_extension` directives for the block.
 
 /// The `.arch_extension` names of rustc's aarch64 target features, for the
 /// features whose name both LLVM's assembler (Apple's clang too) and GNU
@@ -1172,16 +1175,18 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
 /// the assembler does not know fails the whole file, even when no
 /// instruction needs it. `feature_tests` assembles every name, and an
 /// instruction of each stable feature, with clang and with GNU `as`, where
-/// they are installed. Not here, so their functions get no directive:
-/// - `fcma`, `flagm2`, `frintts`, `jsconv`, `rcpc2`, `wfxt`: GNU `as` names
-///   only.
-/// - `dpb`, `dpb2`, `sme-fa64`: LLVM names only.
+/// they are installed. Not here (common table), handled separately or omitted:
+/// - `vh`, `dpb`, `fcma`, `jsconv`, `dit`, `rcpc2`, `dpb2`, `flagm2`,
+///   `frintts`, `wfxt`: either have no GNU `as` `.arch_extension` name or use
+///   names rejected by binutils 2.38/2.40; enabled via `.arch armv8.X-a` when
+///   `uses_gnu_as` is true (`AARCH64_GNU_AS_MIN_ARCH`).
+/// - `sme-fa64`: LLVM name only.
 /// - `faminmax`, `fp8`, `fp8dot2`, `fp8dot4`, `fp8fma`, `lut`, `sme-b16b16`,
 ///   `sme-f16f16`, `sme-f8f16`, `sme-f8f32`, `sme-lutv2`, `sme2p1`,
 ///   `ssve-fp8dot2`, `ssve-fp8dot4`, `ssve-fp8fma`, `sve-b16b16`, `sve2p1`:
 ///   newer than GNU `as` 2.42, which rejects them.
-/// - `bti`, `dit`, `lse2`, `pauth-lr`, `v8.2a`, ...: no extension of their
-///   own.
+/// - `bti`, `lse2`, `pauth-lr`, `v8.2a`, ...: no extension of their own
+///   needed for assembly.
 ///
 /// Before binutils 2.41, GNU `as` also wants an architecture version for
 /// some of them (armv8.2-a for `dotprod`, `i8mm`, `sha3`; armv8.5-a for
@@ -1232,13 +1237,65 @@ const AARCH64_ARCH_EXTENSIONS: &[(&str, &str)] = &[
     ("sve2-sm4", "sve2-sm4"),
 ];
 
-/// `.arch_extension` lines for the rustc features in `features` that are not
-/// in `baseline` and have an extension: each extension once, in order.
-fn arch_extension_lines<'a>(features: impl IntoIterator<Item = &'a str>, baseline: &[&str]) -> String {
+/// Minimum `.arch` level GNU `as` needs for rustc features that either have no
+/// `.arch_extension` name (`vh`, `dpb`, `dit`, `dpb2`) or whose
+/// `.arch_extension` name (`fcma`, `flagm2`, `frintts`, `jscvt`, `rcpc2`,
+/// `wfxt`) is not recognized by older GNU `as` releases such as binutils
+/// 2.38/2.40 (Ubuntu 22.04 / Debian 12). Emitting `.arch armv8.X-a` works
+/// across binutils 2.38, 2.40, 2.42, and 2.44.
+const AARCH64_GNU_AS_MIN_ARCH: &[(&str, u8, &str)] = &[
+    ("vh", 1, "armv8.1-a"),
+    ("dpb", 2, "armv8.2-a"),
+    ("fcma", 3, "armv8.3-a"),
+    ("jsconv", 3, "armv8.3-a"),
+    ("dit", 4, "armv8.4-a"),
+    ("rcpc2", 4, "armv8.4-a"),
+    ("dpb2", 5, "armv8.5-a"),
+    ("flagm2", 5, "armv8.5-a"),
+    ("frintts", 5, "armv8.5-a"),
+    ("wfxt", 7, "armv8.7-a"),
+];
+
+fn gnu_as_min_arch(feature: &str) -> Option<(u8, &'static str)> {
+    AARCH64_GNU_AS_MIN_ARCH.iter().find(|&&(f, _, _)| f == feature).map(|&(_, level, arch)| (level, arch))
+}
+
+/// `.arch` / `.arch_extension` lines for the rustc features in `features` that
+/// are not in `baseline` and have an extension: each extension once, in order.
+/// When `gnu_as` is true and any non-baseline feature appears in
+/// [`AARCH64_GNU_AS_MIN_ARCH`], emits a single highest `.arch armv8.X-a`
+/// strictly before all `.arch_extension` lines. Because `.arch` resets the
+/// assembler's architecture (clearing earlier optional extensions), all active
+/// non-`neon` `.arch_extension` directives in `features` (including baseline
+/// ones) are re-emitted after it.
+fn arch_extension_lines<'a>(features: impl IntoIterator<Item = &'a str>, baseline: &[&str], gnu_as: bool) -> String {
+    let features: Vec<&'a str> = features.into_iter().collect();
+    let arch = if gnu_as {
+        features
+            .iter()
+            .filter(|f| !baseline.contains(f))
+            .filter_map(|f| gnu_as_min_arch(f))
+            .max_by_key(|&(level, _)| level)
+            .map(|(_, name)| name)
+    } else {
+        None
+    };
     let mut seen: Vec<&str> = Vec::new();
     let mut lines = String::new();
+    if let Some(arch) = arch {
+        lines.push_str("\t.arch ");
+        lines.push_str(arch);
+        lines.push('\n');
+    }
     for feature in features {
-        if baseline.contains(&feature) {
+        // `.arch armv8.X-a` resets previously enabled optional extensions back
+        // to the architecture default (which always includes `simd` / `neon`),
+        // so only skip `neon` when `.arch` was emitted.
+        if arch.is_some() {
+            if feature == "neon" {
+                continue;
+            }
+        } else if baseline.contains(&feature) {
             continue;
         }
         let Some(&(_, ext)) = AARCH64_ARCH_EXTENSIONS.iter().find(|(f, _)| *f == feature) else { continue };
@@ -1268,8 +1325,8 @@ fn cli_enabled_features(flags: &str) -> Vec<&str> {
     on
 }
 
-/// The `.arch_extension` lines that text assembled for `def_id` (or, with
-/// `None`, for the crate) needs on aarch64: its `#[target_feature]`s,
+/// The `.arch` / `.arch_extension` lines that text assembled for `def_id` (or,
+/// with `None`, for the crate) needs on aarch64: its `#[target_feature]`s,
 /// `-Ctarget-cpu` and `-Ctarget-feature`, less the target's own default
 /// features, which the assembler starts with. Empty on other targets.
 pub(crate) fn aarch64_feature_directives(tcx: rustc_middle::ty::TyCtxt<'_>, def_id: Option<rustc_hir::def_id::DefId>) -> String {
@@ -1278,12 +1335,16 @@ pub(crate) fn aarch64_feature_directives(tcx: rustc_middle::ty::TyCtxt<'_>, def_
     }
     let baseline = crate::aarch64_default_target_features(&tcx.sess.target);
     let target_def = def_id.unwrap_or_else(|| rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
-    let features = tcx
+    let features: Vec<&str> = tcx
         .asm_target_features(target_def)
         .iter()
         .map(|f| f.as_str())
-        .chain(cli_enabled_features(&tcx.sess.opts.cg.target_feature));
-    arch_extension_lines(features, &baseline)
+        .chain(cli_enabled_features(&tcx.sess.opts.cg.target_feature))
+        .collect();
+    let gnu_as = !tcx.sess.target.is_like_darwin
+        && features.iter().any(|f| !baseline.contains(f) && gnu_as_min_arch(f).is_some())
+        && crate::driver::uses_gnu_as(&tcx.sess.target.llvm_target);
+    arch_extension_lines(features, &baseline, gnu_as)
 }
 
 // ===================================================== out-of-line assembly
@@ -2139,24 +2200,81 @@ pub(crate) mod label_tests {
 #[cfg(test)]
 mod feature_tests {
     use super::label_tests::clang_result;
-    use super::{AARCH64_ARCH_EXTENSIONS, arch_extension_lines, cli_enabled_features};
+    use super::{AARCH64_ARCH_EXTENSIONS, AARCH64_GNU_AS_MIN_ARCH, arch_extension_lines, cli_enabled_features};
 
     #[test]
     fn features_beyond_the_baseline_get_an_arch_extension() {
         // rten-gemm's int8 kernels (#1198).
-        assert_eq!(arch_extension_lines(["i8mm"], &[]), "\t.arch_extension i8mm\n");
+        assert_eq!(arch_extension_lines(["i8mm"], &[], false), "\t.arch_extension i8mm\n");
         // The assemblers' names, each once, none for the session's features.
         assert_eq!(
-            arch_extension_lines(["neon", "fp16", "fhm", "paca", "pacg", "rand", "mte", "spe", "dotprod"], &["neon", "fp-armv8", "fp16"]),
+            arch_extension_lines(["neon", "fp16", "fhm", "paca", "pacg", "rand", "mte", "spe", "dotprod"], &["neon", "fp-armv8", "fp16"], false),
             "\t.arch_extension fp16fml\n\t.arch_extension pauth\n\t.arch_extension rng\n\t.arch_extension memtag\n\t.arch_extension profile\n\t.arch_extension dotprod\n"
         );
-        // No name both assemblers take, or no extension at all.
-        assert_eq!(arch_extension_lines(["fcma", "jsconv", "frintts", "rcpc2", "dpb", "bti", "v8.2a", "outline-atomics"], &[]), "");
+        // Non-GNU-as path (Apple clang / LLVM): no GNU-as `.arch` directives.
+        assert_eq!(
+            arch_extension_lines(
+                ["fcma", "flagm2", "jsconv", "frintts", "rcpc2", "wfxt", "dpb", "dpb2", "dit", "vh", "bti", "v8.2a", "outline-atomics"],
+                &[],
+                false,
+            ),
+            ""
+        );
         // Newer than GNU `as` 2.42.
-        assert_eq!(arch_extension_lines(["sve2p1", "sme2p1", "fp8", "faminmax", "lut"], &[]), "");
+        assert_eq!(arch_extension_lines(["sve2p1", "sme2p1", "fp8", "faminmax", "lut"], &[], false), "");
+        assert_eq!(arch_extension_lines(["sve2p1", "sme2p1", "fp8", "faminmax", "lut"], &[], true), "");
         for (feature, ext) in AARCH64_ARCH_EXTENSIONS {
             assert!(!ext.is_empty() && !ext.starts_with("no"), "{feature}: {ext}");
         }
+        for &(feature, level, arch) in AARCH64_GNU_AS_MIN_ARCH {
+            assert_eq!(arch, format!("armv8.{level}-a"), "{feature}: {arch}");
+            assert!(
+                !AARCH64_ARCH_EXTENSIONS.iter().any(|&(f, _)| f == feature),
+                "{feature} must not appear in both AARCH64_ARCH_EXTENSIONS and AARCH64_GNU_AS_MIN_ARCH"
+            );
+            assert!(
+                GNU_AS_PROBES.iter().any(|&(f, _)| f == feature),
+                "{feature} in AARCH64_GNU_AS_MIN_ARCH is missing a probe in GNU_AS_PROBES"
+            );
+        }
+    }
+
+    #[test]
+    fn gnu_as_emits_arch_before_extensions() {
+        // Each GNU `as` minimum architecture level emits `.arch armv8.X-a`
+        // (compatible with binutils 2.38/2.40/2.42/2.44).
+        assert_eq!(arch_extension_lines(["vh"], &["neon", "fp-armv8"], true), "\t.arch armv8.1-a\n");
+        assert_eq!(arch_extension_lines(["dpb"], &["neon", "fp-armv8"], true), "\t.arch armv8.2-a\n");
+        assert_eq!(arch_extension_lines(["jsconv"], &["neon", "fp-armv8"], true), "\t.arch armv8.3-a\n");
+        assert_eq!(arch_extension_lines(["fcma"], &["neon", "fp-armv8"], true), "\t.arch armv8.3-a\n");
+        assert_eq!(arch_extension_lines(["dit"], &["neon", "fp-armv8"], true), "\t.arch armv8.4-a\n");
+        assert_eq!(arch_extension_lines(["rcpc2"], &["neon", "fp-armv8"], true), "\t.arch armv8.4-a\n");
+        assert_eq!(arch_extension_lines(["dpb2"], &["neon", "fp-armv8"], true), "\t.arch armv8.5-a\n");
+        assert_eq!(arch_extension_lines(["flagm2"], &["neon", "fp-armv8"], true), "\t.arch armv8.5-a\n");
+        assert_eq!(arch_extension_lines(["frintts"], &["neon", "fp-armv8"], true), "\t.arch armv8.5-a\n");
+        assert_eq!(arch_extension_lines(["wfxt"], &["neon", "fp-armv8"], true), "\t.arch armv8.7-a\n");
+        // Single `.arch` emitted strictly BEFORE `.arch_extension` so nothing is reset.
+        assert_eq!(
+            arch_extension_lines(["i8mm", "dpb", "jsconv"], &["neon", "fp-armv8"], true),
+            "\t.arch armv8.3-a\n\t.arch_extension i8mm\n"
+        );
+        // Highest required `.arch` wins (`dpb2`/`flagm2`/`frintts` -> armv8.5-a; `wfxt` -> armv8.7-a).
+        assert_eq!(
+            arch_extension_lines(["neon", "vh", "dpb", "jsconv", "dit", "dpb2", "aes", "rcpc2"], &["neon", "fp-armv8"], true),
+            "\t.arch armv8.5-a\n\t.arch_extension aes\n"
+        );
+        assert_eq!(
+            arch_extension_lines(["jsconv", "rcpc2", "flagm2", "fcma", "frintts", "wfxt", "i8mm"], &["neon", "fp-armv8"], true),
+            "\t.arch armv8.7-a\n\t.arch_extension i8mm\n"
+        );
+        // Baseline features do not trigger `.arch`.
+        assert_eq!(arch_extension_lines(["neon", "dpb", "jsconv"], &["neon", "dpb", "jsconv"], true), "");
+        // When `.arch` is emitted, non-neon baseline extensions are re-emitted
+        // after `.arch` so `.arch` cannot drop them.
+        assert_eq!(
+            arch_extension_lines(["neon", "aes", "jsconv"], &["neon", "aes"], true),
+            "\t.arch armv8.3-a\n\t.arch_extension aes\n"
+        );
     }
 
     #[test]
@@ -2202,10 +2320,32 @@ mod feature_tests {
         ("sve2-sm4", "sm4e z0.s, z0.s, z1.s"),
     ];
 
+    /// Instructions requiring GNU-as `.arch armv8.X-a` directives.
+    const GNU_AS_PROBES: &[(&str, &str)] = &[
+        ("vh", "mrs x0, sctlr_el12"),
+        ("dpb", "dc cvap, x0"),
+        ("fcma", "fcmla v0.4s, v1.4s, v2.4s, #0"),
+        ("jsconv", "fjcvtzs w0, d0"),
+        ("dit", "msr dit, #1"),
+        ("rcpc2", "ldapur x0, [x1, #8]"),
+        ("dpb2", "dc cvadp, x0"),
+        ("flagm2", "axflag"),
+        ("frintts", "frint32z d0, d1"),
+        ("wfxt", "wfet x0"),
+    ];
+
     /// Every extension of the table, in a file of its own: the assembler
     /// reports each name it does not know.
-    fn every_extension() -> String {
-        let all = arch_extension_lines(AARCH64_ARCH_EXTENSIONS.iter().map(|(feature, _)| *feature), &[]);
+    fn every_extension(gnu_as: bool) -> String {
+        let arch_features = if gnu_as { AARCH64_GNU_AS_MIN_ARCH } else { &[] };
+        let all = arch_extension_lines(
+            AARCH64_ARCH_EXTENSIONS
+                .iter()
+                .map(|&(feature, _)| feature)
+                .chain(arch_features.iter().map(|&(feature, _, _)| feature)),
+            &[],
+            gnu_as,
+        );
         format!("{all}\t.text\n\tnop\n")
     }
 
@@ -2216,12 +2356,12 @@ mod feature_tests {
             let ummla = "\t.text\n\tummla v16.4s, v17.16b, v18.16b\n";
             let Some(without) = clang_result(triple, ummla) else { continue };
             assert!(without.is_err_and(|e| e.contains("i8mm")), "{triple}: ummla assembled without i8mm");
-            let all = every_extension();
+            let all = every_extension(false);
             if let Some(Err(e)) = clang_result(triple, &all) {
                 panic!("{triple}: clang rejects an extension of the table:\n{all}{e}");
             }
             for (feature, instruction) in PROBES {
-                let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[]));
+                let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[], false));
                 if let Some(Err(e)) = clang_result(triple, &text) {
                     panic!("{triple}: {feature}:\n{text}{e}");
                 }
@@ -2231,9 +2371,8 @@ mod feature_tests {
 
     /// `text` assembled by GNU `as` for aarch64 (`aarch64-linux-gnu-as`, or
     /// `as` on an aarch64 Linux host), with its errors when it rejects it.
-    /// `None` without one, or with one older than 2.42, the oldest the table
-    /// is written for.
-    fn gnu_as_result(text: &str) -> Option<Result<(), String>> {
+    /// `None` without one, or with one older than `min_version`.
+    fn gnu_as_result(text: &str, min_version: (u32, u32)) -> Option<Result<(), String>> {
         use std::process::Command;
         let native = cfg!(all(target_os = "linux", target_arch = "aarch64"));
         let (program, banner) = ["aarch64-linux-gnu-as"].into_iter().chain(native.then_some("as")).find_map(|program| {
@@ -2244,7 +2383,7 @@ mod feature_tests {
         // "GNU assembler (GNU Binutils for Ubuntu) 2.42", "... version 2.41-37.fc40".
         let mut version = banner.split_whitespace().last()?.split(|c: char| !c.is_ascii_digit()).map(str::parse::<u32>);
         if let (Some(Ok(major)), Some(Ok(minor))) = (version.next(), version.next())
-            && (major, minor) < (2, 42)
+            && (major, minor) < min_version
         {
             return None;
         }
@@ -2257,14 +2396,32 @@ mod feature_tests {
 
     #[test]
     fn gnu_as_takes_every_extension_and_its_instructions() {
-        let all = every_extension();
-        let Some(result) = gnu_as_result(&all) else { return };
+        // `.arch armv8.X-a` directives work on binutils 2.38/2.40+ (Ubuntu 22.04 / Debian 12).
+        for (feature, instruction) in GNU_AS_PROBES {
+            let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[], true));
+            let Some(result) = gnu_as_result(&text, (2, 38)) else { return };
+            if let Err(e) = result {
+                panic!("GNU `as`: {feature}:\n{text}{e}");
+            }
+        }
+        // `.arch` emitted before `.arch_extension` preserves extensions like `i8mm`
+        // and enables `i8mm` even on binutils 2.38/2.40 (which require >= armv8.2-a).
+        let combined = format!(
+            "\t.text\n{}\tdc cvadp, x0\n\tfjcvtzs w0, d0\n\tldapur x0, [x1, #8]\n\twfet x0\n\tummla v16.4s, v17.16b, v18.16b\n",
+            arch_extension_lines(["i8mm", "dpb", "dpb2", "jsconv", "rcpc2", "wfxt"], &["neon", "fp-armv8"], true)
+        );
+        if let Some(Err(e)) = gnu_as_result(&combined, (2, 38)) {
+            panic!("GNU `as`: combined wfxt+i8mm:\n{combined}{e}");
+        }
+        // The full `.arch_extension` table targets GNU `as` 2.42+.
+        let all = every_extension(true);
+        let Some(result) = gnu_as_result(&all, (2, 42)) else { return };
         if let Err(e) = result {
             panic!("GNU `as` rejects an extension of the table:\n{all}{e}");
         }
         for (feature, instruction) in PROBES {
-            let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[]));
-            if let Some(Err(e)) = gnu_as_result(&text) {
+            let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[], true));
+            if let Some(Err(e)) = gnu_as_result(&text, (2, 42)) {
                 panic!("GNU `as`: {feature}:\n{text}{e}");
             }
         }

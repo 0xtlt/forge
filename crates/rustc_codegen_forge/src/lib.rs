@@ -260,7 +260,7 @@ impl CodegenBackend for ForgeCodegenBackend {
             // implements (`AARCH64_CFG_FEATURES`).
             Arch::AArch64 => {
                 let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
-                let host_native = if cpu.trim().eq_ignore_ascii_case("native") {
+                let host_native = if cpu == "native" {
                     host_aarch64_native_features()
                 } else {
                     Vec::new()
@@ -278,7 +278,11 @@ impl CodegenBackend for ForgeCodegenBackend {
             // implications, that Forge implements (`X86_CFG_FEATURES`).
             Arch::X86_64 => {
                 let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
-                let host_native = host_x86_native_features();
+                let host_native = if cpu == "native" {
+                    host_x86_native_features()
+                } else {
+                    Vec::new()
+                };
                 let rust_features = sess.target.rust_target_features();
                 let implied = |feature: &str| {
                     rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
@@ -1074,8 +1078,7 @@ fn x86_target_config_features(
             }
         }
     };
-    let cpu = cpu.trim().to_ascii_lowercase();
-    let cpu_features = match cpu.as_str() {
+    let cpu_features = match cpu {
         "native" => [host_native, &[][..]],
         cpu => x86_cpu_features(cpu),
     };
@@ -1237,8 +1240,7 @@ fn aarch64_target_config_features(
             }
         }
     };
-    let cpu = cpu.trim().to_ascii_lowercase();
-    let cpu_features = match cpu.as_str() {
+    let cpu_features = match cpu {
         "native" => [host_native, &[][..]],
         cpu => aarch64_cpu_features(cpu),
     };
@@ -3916,10 +3918,13 @@ fn main() {
                 assert!(!cfg.contains(&feature), "{cpu} {target_feature}: {feature} in {cfg:?}");
             }
         }
-        // CPU names are matched trimmed and case-insensitively; unknown CPUs
-        // keep the baseline; names without `+` or `-` (rustc warns about
-        // them) and unknown features change nothing.
-        assert_eq!(x86_cfg(" X86-64-V3", "", &[]), x86_cfg("x86-64-v3", "", &[]));
+        // CPU names are matched exact (case-sensitive and untrimmed, matching
+        // LLVM); wrong-case, padded, or unknown CPUs keep the baseline; names
+        // without `+` or `-` (rustc warns about them) and unknown features
+        // change nothing.
+        assert_eq!(x86_cfg(" X86-64-V3", "", &[]), ["x87", "fxsr", "sse", "sse2"]);
+        assert_eq!(x86_cfg("X86-64-V3", "", &[]), ["x87", "fxsr", "sse", "sse2"]);
+        assert_eq!(x86_cfg("NATIVE", "", &["avx2"]), ["x87", "fxsr", "sse", "sse2"]);
         assert_eq!(x86_cfg("not-a-cpu", "avx2,+not-a-feature,-not-a-feature", &[]), ["x87", "fxsr", "sse", "sse2"]);
     }
 
@@ -4085,10 +4090,10 @@ fn main() {
                 assert!(!cfg.contains(&feature), "{triple} {cpu:?} {flags}: {feature} in {cfg:?}");
             }
         }
-        assert_eq!(
-            aarch64_cfg("aarch64-apple-darwin", Some(" Apple-M1 "), "", &[]),
-            aarch64_cfg("aarch64-apple-darwin", Some("apple-m1"), "", &[])
-        );
+        // CPU names are matched exact (case-sensitive and untrimmed, matching LLVM).
+        assert_eq!(aarch64_cfg("aarch64-apple-darwin", Some(" Apple-M1 "), "", &[]), ["neon", "fp-armv8"]);
+        assert_eq!(aarch64_cfg("aarch64-apple-darwin", Some("Apple-M1"), "", &[]), ["neon", "fp-armv8"]);
+        assert_eq!(aarch64_cfg("aarch64-apple-darwin", Some("NATIVE"), "", &["jsconv"]), ["neon", "fp-armv8"]);
         assert_eq!(
             aarch64_cfg("aarch64-unknown-linux-gnu", Some("not-a-cpu"), "crc,+not-a-feature,-not-a-feature", &[]),
             ["neon", "fp-armv8"]

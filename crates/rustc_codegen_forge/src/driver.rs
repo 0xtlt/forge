@@ -1107,7 +1107,7 @@ pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
 
 // Even on Linux, `cc` can be clang. Share the probe across codegen units
 // and reassembly after aliasing local symbols.
-fn uses_gnu_as(triple: &str) -> bool {
+pub(crate) fn uses_gnu_as(triple: &str) -> bool {
     use std::sync::{Mutex, OnceLock};
 
     type Cache = Mutex<FxHashMap<(String, Option<OsString>), bool>>;
