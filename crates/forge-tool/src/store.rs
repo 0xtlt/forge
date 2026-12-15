@@ -3,7 +3,10 @@
 //! ```text
 //! <store>/v2/blobs/ab/<blake3>[.zst]  one file per distinct output content (cold unshared blobs may be zstd-compressed)
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
-//! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record
+//! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record (mtime = LRU)
+//! <store>/v2/incr-packs/ab/<pack>.zst   solid zstd-compressed workspace incremental session pack
+//! <store>/v2/incr.lock                  dedicated lock for incremental packs and incremental LRU gc
+//! <store>/v2/incr.gc                    when the last opportunistic incremental LRU sweep ran
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
 //! <store>/v2/keys/<blake3(pkg)>/<K1>    opt-in: what went into K1 (see `explain.rs`)
 //! <store>/v2/stats.log                  one line per hit / stored unit
@@ -947,6 +950,44 @@ const MAX_LOCAL_BLOB_DECOMPRESSED: u64 = 1 << 30;
 /// untouched before `gc` compresses it at rest.
 pub const COLD_BLOB_AGE: Duration = Duration::from_secs(24 * 3600);
 
+/// Default LRU disk budget for workspace incremental session packs in
+/// `v2/incr-packs/` (384 MiB). Set `store.incr_max_size = "0"` or
+/// `FORGE_STORE_INCR_MAX_SIZE=0` to disable incremental pack caching.
+pub const DEFAULT_INCR_MAX_BYTES: u64 = 384 << 20;
+
+/// Maximum uncompressed raw file bytes of a single workspace incremental
+/// session accepted for caching or restore (256 MiB).
+pub const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
+
+/// Maximum number of files permitted inside one `FINCR002` incremental pack.
+pub const MAX_INCR_FILES: u32 = 4096;
+
+/// Maximum byte length of a relative subpath inside a `FINCR002` pack.
+const MAX_INCR_NAME_LEN: usize = 4096;
+
+/// Fast zstd compression level used for workspace incremental session packs.
+pub const INCR_ZSTD_LEVEL: i32 = 1;
+
+/// Magic header for deterministic solid-zstd workspace incremental packs.
+const INCR_PACK_MAGIC: [u8; 8] = *b"FINCR002";
+
+/// Minimum interval between opportunistic inline incremental LRU sweeps.
+const INCR_GC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Per-pack compressed size cap derived from `incr_max_bytes` so one mega-crate
+/// cannot thrash the entire incremental LRU pool.
+pub fn max_incremental_pack_bytes(incr_max_bytes: u64) -> u64 {
+    if incr_max_bytes == 0 {
+        return 0;
+    }
+    (incr_max_bytes / 4).clamp(16 << 20, 128 << 20)
+}
+
+/// Target byte count for incremental LRU eviction (85% watermark).
+pub fn incr_gc_target(max_bytes: u64) -> u64 {
+    ((max_bytes as u128 * 85) / 100) as u64
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BlobEntry<'a> {
     Raw(&'a str),
@@ -1458,54 +1499,152 @@ pub struct IncrementalFile {
     pub size: u64,
 }
 
+/// A solid-zstd incremental session pack stored under
+/// `v2/incr-packs/<ab>/<sha>.zst`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalPack {
+    /// BLAKE3 hex digest of the deterministic uncompressed `FINCR002` stream.
+    pub sha: String,
+    /// Compressed `.zst` pack file size in bytes.
+    pub compressed_bytes: u64,
+    /// Sum of uncompressed file payload bytes inside the pack.
+    pub raw_bytes: u64,
+    /// Number of files stored inside the pack.
+    pub file_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IncrementalPayload {
+    /// Legacy `forge-incr\t1`: individual per-file blobs in `v2/blobs/`.
+    V1(Vec<IncrementalFile>),
+    /// Current `forge-incr\t2`: single solid-zstd pack in `v2/incr-packs/`.
+    V2(IncrementalPack),
+}
+
 /// A portable finalized rustc incremental compilation session stored in
-/// `v2/incr/<ab>/<k1>/<k2>`, referencing blobs in `v2/blobs/`.
+/// `v2/incr/<ab>/<k1>/<k2>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncrementalSession {
     /// Crate-specific directory under `<incremental_dir>` (e.g. `foo-1r88w697il4xo`).
     pub crate_dir: String,
     /// Finalized session directory name (e.g. `s-<ts>-<id>-<hash>`).
     pub session_dir: String,
-    /// Regular files inside `<crate_dir>/<session_dir>`, excluding `*.lock` and `*-working`.
-    pub files: Vec<IncrementalFile>,
+    /// Either legacy V1 per-file blobs or a V2 solid-zstd pack.
+    pub payload: IncrementalPayload,
 }
 
-const INCR_RECORD_HEADER: &str = "forge-incr\t1";
+/// A compressed `FINCR002` pack staged in `<store>/v2/tmp/` outside all locks,
+/// ready to publish under non-blocking shared `v2/incr.lock`. Removed
+/// automatically on drop if not published.
+pub struct StagedIncrementalPack {
+    tmp_path: PathBuf,
+    pub crate_dir: String,
+    pub session_dir: String,
+    pub pack: IncrementalPack,
+    armed: bool,
+}
+
+impl StagedIncrementalPack {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedIncrementalPack {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+const INCR_RECORD_HEADER_V1: &str = "forge-incr\t1";
+const INCR_RECORD_HEADER_V2: &str = "forge-incr\t2";
+
+fn valid_incr_rel_path(name: &str) -> bool {
+    if name.len() > MAX_INCR_NAME_LEN || !valid_rel_subpath(name) {
+        return false;
+    }
+    name.split('/').all(|comp| !comp.ends_with(".lock") && !comp.ends_with("-working"))
+}
 
 impl IncrementalSession {
     pub fn is_valid(&self) -> bool {
-        valid_single_component(&self.crate_dir)
-            && valid_single_component(&self.session_dir)
-            && is_finalized_session_name(&self.session_dir)
-            && !self.files.is_empty()
-            && self.files.iter().all(|f| {
-                valid_blob_id(&f.sha) && valid_rel_subpath(&f.name) && !f.name.ends_with(".lock")
-            })
+        if !valid_single_component(&self.crate_dir)
+            || !valid_single_component(&self.session_dir)
+            || !is_finalized_session_name(&self.session_dir)
+        {
+            return false;
+        }
+        match &self.payload {
+            IncrementalPayload::V1(files) => {
+                if files.is_empty() {
+                    return false;
+                }
+                let mut seen = std::collections::HashSet::with_capacity(files.len());
+                files.iter().all(|f| {
+                    valid_blob_id(&f.sha)
+                        && valid_incr_rel_path(&f.name)
+                        && seen.insert(f.name.as_str())
+                })
+            }
+            IncrementalPayload::V2(pack) => {
+                valid_blob_id(&pack.sha)
+                    && pack.compressed_bytes > 0
+                    && pack.raw_bytes <= MAX_INCREMENTAL_SESSION_BYTES
+                    && pack.file_count > 0
+                    && pack.file_count <= MAX_INCR_FILES
+            }
+        }
     }
 
     pub fn to_text(&self) -> String {
-        let mut s = String::with_capacity(256 + self.files.len() * 100);
-        writeln!(s, "{INCR_RECORD_HEADER}").unwrap();
-        writeln!(s, "crate-dir\t{}", esc(&self.crate_dir)).unwrap();
-        writeln!(s, "session-dir\t{}", esc(&self.session_dir)).unwrap();
-        for f in &self.files {
-            writeln!(s, "file\t{}\t{}\t{}", f.sha, f.size, esc(&f.name)).unwrap();
+        match &self.payload {
+            IncrementalPayload::V1(files) => {
+                let mut s = String::with_capacity(256 + files.len() * 100);
+                writeln!(s, "{INCR_RECORD_HEADER_V1}").unwrap();
+                writeln!(s, "crate-dir\t{}", esc(&self.crate_dir)).unwrap();
+                writeln!(s, "session-dir\t{}", esc(&self.session_dir)).unwrap();
+                for f in files {
+                    writeln!(s, "file\t{}\t{}\t{}", f.sha, f.size, esc(&f.name)).unwrap();
+                }
+                writeln!(s, "end").unwrap();
+                s
+            }
+            IncrementalPayload::V2(pack) => {
+                let mut s = String::with_capacity(256);
+                writeln!(s, "{INCR_RECORD_HEADER_V2}").unwrap();
+                writeln!(s, "crate-dir\t{}", esc(&self.crate_dir)).unwrap();
+                writeln!(s, "session-dir\t{}", esc(&self.session_dir)).unwrap();
+                writeln!(
+                    s,
+                    "pack\t{}\t{}\t{}\t{}",
+                    pack.sha, pack.compressed_bytes, pack.raw_bytes, pack.file_count
+                )
+                .unwrap();
+                writeln!(s, "end").unwrap();
+                s
+            }
         }
-        writeln!(s, "end").unwrap();
-        s
     }
 
     pub fn parse(text: &str) -> Option<Self> {
         let mut lines = text.lines();
-        if lines.next()? != INCR_RECORD_HEADER {
-            return None;
-        }
+        let is_v2 = match lines.next()? {
+            INCR_RECORD_HEADER_V1 => false,
+            INCR_RECORD_HEADER_V2 => true,
+            _ => return None,
+        };
         let mut crate_dir: Option<String> = None;
         let mut session_dir: Option<String> = None;
         let mut files: Vec<IncrementalFile> = Vec::new();
+        let mut pack: Option<IncrementalPack> = None;
         let mut seen = std::collections::HashSet::new();
         let mut ended = false;
         for line in lines {
+            if ended {
+                return None;
+            }
             let mut fields = line.split('\t');
             match fields.next()? {
                 "crate-dir" => {
@@ -1528,18 +1667,40 @@ impl IncrementalSession {
                     }
                     session_dir = Some(dir);
                 }
-                "file" => {
+                "file" if !is_v2 => {
                     let sha = fields.next()?.to_string();
                     let size = fields.next()?.parse().ok()?;
                     let name = unesc(fields.next()?);
                     if !valid_blob_id(&sha)
-                        || !valid_rel_subpath(&name)
-                        || name.ends_with(".lock")
+                        || !valid_incr_rel_path(&name)
                         || !seen.insert(name.clone())
                     {
                         return None;
                     }
                     files.push(IncrementalFile { name, sha, size });
+                }
+                "pack" if is_v2 => {
+                    if pack.is_some() {
+                        return None;
+                    }
+                    let sha = fields.next()?.to_string();
+                    let compressed_bytes: u64 = fields.next()?.parse().ok()?;
+                    let raw_bytes: u64 = fields.next()?.parse().ok()?;
+                    let file_count: u32 = fields.next()?.parse().ok()?;
+                    if !valid_blob_id(&sha)
+                        || compressed_bytes == 0
+                        || raw_bytes > MAX_INCREMENTAL_SESSION_BYTES
+                        || file_count == 0
+                        || file_count > MAX_INCR_FILES
+                    {
+                        return None;
+                    }
+                    pack = Some(IncrementalPack {
+                        sha,
+                        compressed_bytes,
+                        raw_bytes,
+                        file_count,
+                    });
                 }
                 "end" => ended = true,
                 _ => return None,
@@ -1548,19 +1709,292 @@ impl IncrementalSession {
                 return None;
             }
         }
-        if !ended || files.is_empty() {
+        if !ended {
             return None;
         }
+        let payload = if is_v2 {
+            IncrementalPayload::V2(pack?)
+        } else {
+            if files.is_empty() {
+                return None;
+            }
+            IncrementalPayload::V1(files)
+        };
         Some(Self {
             crate_dir: crate_dir?,
             session_dir: session_dir?,
-            files,
+            payload,
         })
     }
 
+    /// Returns `v2/blobs/` digests referenced by legacy V1 records (empty for V2 packs).
     pub fn into_blob_ids(self) -> Vec<String> {
-        self.files.into_iter().map(|f| f.sha).collect()
+        match self.payload {
+            IncrementalPayload::V1(files) => files.into_iter().map(|f| f.sha).collect(),
+            IncrementalPayload::V2(_) => Vec::new(),
+        }
     }
+
+    /// Returns the `v2/incr-packs/` digest if this is a V2 solid-zstd pack record.
+    pub fn pack_sha(&self) -> Option<&str> {
+        match &self.payload {
+            IncrementalPayload::V1(_) => None,
+            IncrementalPayload::V2(pack) => Some(&pack.sha),
+        }
+    }
+}
+
+enum PackSink<'a> {
+    VerifyOnly,
+    ExtractTo(&'a Path),
+}
+
+/// Hard upper bound on total uncompressed `FINCR002` stream framing + payload bytes.
+const MAX_INCR_PACK_STREAM_BYTES: u64 = MAX_INCREMENTAL_SESSION_BYTES
+    + (MAX_INCR_FILES as u64) * (MAX_INCR_NAME_LEN as u64 + 16)
+    + 64;
+
+struct HashingLimitedReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+    total_read: u64,
+    limit: u64,
+}
+
+impl<R: Read> HashingLimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            total_read: 0,
+            limit,
+        }
+    }
+
+    fn read_exact_checked(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.read(buf)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected EOF in incremental pack",
+                ));
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for HashingLimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.total_read = self.total_read.saturating_add(n as u64);
+            if self.total_read > self.limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incremental pack exceeds maximum decompressed stream size",
+                ));
+            }
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Streams a `FINCR002` `.zst` pack through zstd + BLAKE3, enforcing window
+/// limits, file-count cap, raw byte cap, canonical sorted relative paths,
+/// strict EOF, and exact BLAKE3 match.
+fn decode_incremental_pack_stream(
+    file: fs::File,
+    expected_sha: &str,
+    expected_raw_bytes: Option<u64>,
+    expected_file_count: Option<u32>,
+    sink: PackSink<'_>,
+) -> io::Result<(u64, u32)> {
+    if !valid_blob_id(expected_sha) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid incremental pack hash"));
+    }
+    if expected_raw_bytes.is_some_and(|r| r > MAX_INCREMENTAL_SESSION_BYTES) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "incremental pack exceeds maximum session size"));
+    }
+    if expected_file_count.is_some_and(|c| c == 0 || c > MAX_INCR_FILES) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "incremental pack exceeds maximum file count"));
+    }
+    if file.metadata()?.len() == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty incremental pack"));
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(io::BufReader::new(TrackReadError::new(file)))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("corrupt incremental pack: {e}")))?;
+    decoder
+        .window_log_max(MAX_LOCAL_ZSTD_WINDOW_LOG)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid zstd window limit: {e}")))?;
+
+    let mut reader = HashingLimitedReader::new(decoder, MAX_INCR_PACK_STREAM_BYTES);
+    let map_read_err = |e: io::Error, reader: &mut HashingLimitedReader<zstd::stream::read::Decoder<'_, io::BufReader<TrackReadError<fs::File>>>>| -> io::Error {
+        if let Some(io_err) = reader.inner.get_mut().get_mut().io_err.take() {
+            return io_err;
+        }
+        if e.kind() == io::ErrorKind::InvalidData {
+            return e;
+        }
+        io::Error::new(io::ErrorKind::InvalidData, format!("corrupt incremental pack: {e}"))
+    };
+
+    let mut magic = [0u8; 8];
+    if let Err(e) = reader.read_exact_checked(&mut magic) {
+        return Err(map_read_err(e, &mut reader));
+    }
+    if magic != INCR_PACK_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad incremental pack magic"));
+    }
+
+    let mut count_buf = [0u8; 4];
+    if let Err(e) = reader.read_exact_checked(&mut count_buf) {
+        return Err(map_read_err(e, &mut reader));
+    }
+    let file_count = u32::from_le_bytes(count_buf);
+    if file_count == 0 || file_count > MAX_INCR_FILES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid incremental pack file count"));
+    }
+    if expected_file_count.is_some_and(|c| c != file_count) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "incremental pack file count mismatch"));
+    }
+
+    let mut prev_name: Option<String> = None;
+    let mut total_raw: u64 = 0;
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+
+    for _ in 0..file_count {
+        let mut name_len_buf = [0u8; 2];
+        if let Err(e) = reader.read_exact_checked(&mut name_len_buf) {
+            return Err(map_read_err(e, &mut reader));
+        }
+        let name_len = u16::from_le_bytes(name_len_buf) as usize;
+        if name_len == 0 || name_len > MAX_INCR_NAME_LEN {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid incremental pack filename length"));
+        }
+        let mut name_bytes = vec![0u8; name_len];
+        if let Err(e) = reader.read_exact_checked(&mut name_bytes) {
+            return Err(map_read_err(e, &mut reader));
+        }
+        let name = String::from_utf8(name_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 incremental pack filename"))?;
+        if !valid_incr_rel_path(&name) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid incremental pack subpath"));
+        }
+        if let Some(prev) = &prev_name
+            && name.as_str() <= prev.as_str()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incremental pack entries are unsorted or duplicated",
+            ));
+        }
+
+        let mut data_len_buf = [0u8; 8];
+        if let Err(e) = reader.read_exact_checked(&mut data_len_buf) {
+            return Err(map_read_err(e, &mut reader));
+        }
+        let data_len = u64::from_le_bytes(data_len_buf);
+        total_raw = total_raw
+            .checked_add(data_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "incremental pack size overflow"))?;
+        if total_raw > MAX_INCREMENTAL_SESSION_BYTES
+            || expected_raw_bytes.is_some_and(|r| total_raw > r)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incremental pack exceeds maximum session size",
+            ));
+        }
+
+        let mut out_file = match sink {
+            PackSink::VerifyOnly => None,
+            PackSink::ExtractTo(dir) => {
+                let dest = dir.join(&name);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut opts = fs::File::options();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
+                Some(io::BufWriter::new(opts.open(&dest)?))
+            }
+        };
+
+        let mut remaining = data_len;
+        while remaining > 0 {
+            let chunk = remaining.min(buf.len() as u64) as usize;
+            let n = match reader.read(&mut buf[..chunk]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated file payload in incremental pack",
+                    ));
+                }
+                Ok(n) => n,
+                Err(e) => return Err(map_read_err(e, &mut reader)),
+            };
+            if let Some(w) = out_file.as_mut() {
+                w.write_all(&buf[..n])?;
+            }
+            remaining -= n as u64;
+        }
+        if let Some(mut w) = out_file {
+            w.flush()?;
+        }
+        prev_name = Some(name);
+    }
+
+    // Strict EOF check: reject any trailing bytes after the declared entries.
+    let mut trailing = [0u8; 1];
+    match reader.read(&mut trailing) {
+        Ok(0) => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes after incremental pack entries",
+            ));
+        }
+        Err(e) => return Err(map_read_err(e, &mut reader)),
+    }
+
+    if expected_raw_bytes.is_some_and(|r| total_raw != r) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incremental pack raw byte count mismatch",
+        ));
+    }
+    if reader.hasher.finalize().to_hex().as_str() != expected_sha {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incremental pack does not match its BLAKE3 digest",
+        ));
+    }
+    Ok((total_raw, file_count))
+}
+
+fn verify_incremental_pack(
+    path: &Path,
+    sha: &str,
+    expected_compressed: Option<u64>,
+    expected_raw: Option<u64>,
+    expected_files: Option<u32>,
+) -> io::Result<(u64, u64, u32)> {
+    let file = open_regular(path)?;
+    let compressed_len = file.metadata()?.len();
+    if compressed_len == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty incremental pack"));
+    }
+    if expected_compressed.is_some_and(|c| c != compressed_len) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "incremental pack compressed size mismatch"));
+    }
+    let (raw_bytes, file_count) =
+        decode_incremental_pack_stream(file, sha, expected_raw, expected_files, PackSink::VerifyOnly)?;
+    Ok((compressed_len, raw_bytes, file_count))
 }
 
 pub(crate) fn is_finalized_session_name(name: &str) -> bool {
@@ -2223,11 +2657,61 @@ pub struct StoreConfig {
     /// `store.max_size`: after a build, a store above this many bytes is
     /// collected in the background to 90% of it (see [`Store::auto_gc`]).
     pub max_size: Option<u64>,
+    /// `store.incr_max_size`: maximum bytes kept in `v2/incr-packs/`
+    /// (default: [`DEFAULT_INCR_MAX_BYTES`]; `0` disables incremental pack caching).
+    pub incr_max_size: Option<u64>,
     /// `[store.s3]`: optional S3-compatible remote L2 build cache settings.
     pub s3: Option<crate::s3::S3StoreConfig>,
     /// Parse error from `[store.s3]`, kept isolated so `[store]` (`path`,
-    /// `projects`, `max_size`) remains active even if `[store.s3]` is invalid.
+    /// `projects`, `max_size`, `incr_max_size`) remains active even if `[store.s3]` is invalid.
     pub s3_error: Option<String>,
+}
+
+/// Where the effective `incr_max_size` budget came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncrMaxSizeSource {
+    Env,
+    Config,
+    Default,
+}
+
+impl IncrMaxSizeSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Env => "env FORGE_STORE_INCR_MAX_SIZE",
+            Self::Config => "config",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Resolves the effective incremental pack LRU budget (in bytes) and its source.
+/// Precedence: `FORGE_STORE_INCR_MAX_SIZE` > trusted `config.toml` (`store.incr_max_size`) > [`DEFAULT_INCR_MAX_BYTES`].
+pub fn resolve_incr_max_size_with(home: &Path, env_val: Option<&str>) -> (u64, IncrMaxSizeSource) {
+    if let Some(v) = env_val.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(bytes) = parse_size(v)
+    {
+        return (bytes, IncrMaxSizeSource::Env);
+    }
+    if let Ok(Some((_, cfg))) = load_trusted_config_strict(home)
+        && let Some(bytes) = cfg.incr_max_size
+    {
+        return (bytes, IncrMaxSizeSource::Config);
+    }
+    (DEFAULT_INCR_MAX_BYTES, IncrMaxSizeSource::Default)
+}
+
+/// Resolves the effective incremental pack LRU budget (in bytes) from the
+/// current environment and trusted `$FORGE_HOME/config.toml`.
+pub fn resolve_incr_max_size(home: &Path) -> u64 {
+    let env_val = std::env::var("FORGE_STORE_INCR_MAX_SIZE").ok();
+    resolve_incr_max_size_with(home, env_val.as_deref()).0
+}
+
+/// Resolves both the effective incremental pack LRU budget and its source.
+pub fn resolve_incr_max_size_with_source(home: &Path) -> (u64, IncrMaxSizeSource) {
+    let env_val = std::env::var("FORGE_STORE_INCR_MAX_SIZE").ok();
+    resolve_incr_max_size_with(home, env_val.as_deref())
 }
 
 /// `N[K|M|G]` (decimal units, fractions allowed) in bytes.
@@ -2326,6 +2810,17 @@ impl StoreConfig {
                 _ => return Err("`store.max_size` must be a size above 0 such as \"8G\", \"500M\" or a number of bytes".to_string()),
             }
         }
+        if let Some(item) = store_table.get("incr_max_size") {
+            let bytes = match (item.as_str(), item.as_integer()) {
+                (Some(text), _) => parse_size(text),
+                (_, Some(n)) => u64::try_from(n).ok(),
+                _ => None,
+            };
+            match bytes {
+                Some(bytes) => cfg.incr_max_size = Some(bytes),
+                None => return Err("`store.incr_max_size` must be a size such as \"384M\", \"1G\", \"0\" or a number of bytes".to_string()),
+            }
+        }
         if let Some(s3_item) = store_table.get("s3") {
             match s3_item.as_table_like() {
                 Some(s3_table) => match crate::s3::S3StoreConfig::parse_table(s3_table) {
@@ -2348,7 +2843,7 @@ impl StoreConfig {
 
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
-        if self.path.is_some() || self.max_size.is_some() {
+        if self.path.is_some() || self.max_size.is_some() || self.incr_max_size.is_some() {
             out.push_str("[store]\n");
         }
         if let Some(path) = &self.path {
@@ -2356,6 +2851,9 @@ impl StoreConfig {
         }
         if let Some(bytes) = self.max_size {
             let _ = writeln!(out, "max_size = \"{}\"", format_size(bytes));
+        }
+        if let Some(bytes) = self.incr_max_size {
+            let _ = writeln!(out, "incr_max_size = \"{}\"", format_size(bytes));
         }
         if !self.projects.is_empty() {
             if !out.is_empty() {
@@ -3064,7 +3562,18 @@ impl Store {
     /// `None` when `wait` is false and another process holds the lock in a
     /// mode that excludes this one.
     fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<FileLock>> {
-        let file = self.open_control_file("gc.lock")?;
+        self.lock_control("gc.lock", exclusive, wait)
+    }
+
+    /// Dedicated lock guarding `v2/incr/` and `v2/incr-packs/` independently of
+    /// `v2/gc.lock`. Whenever both locks are needed, `gc.lock` MUST always be
+    /// acquired before `incr.lock` (never reversed).
+    fn incr_lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<FileLock>> {
+        self.lock_control("incr.lock", exclusive, wait)
+    }
+
+    fn lock_control(&self, name: &str, exclusive: bool, wait: bool) -> io::Result<Option<FileLock>> {
+        let file = self.open_control_file(name)?;
         let locked = match (exclusive, wait) {
             (true, true) => file.lock(),
             (false, true) => file.lock_shared(),
@@ -3078,6 +3587,26 @@ impl Store {
             },
         };
         locked.map(|()| Some(FileLock(file)))
+    }
+
+    fn try_incr_lock_shared_bounded(&self, timeout: Duration) -> io::Result<Option<FileLock>> {
+        let file = self.open_control_file("incr.lock")?;
+        let deadline = Instant::now() + timeout;
+        let mut delay = Duration::from_millis(2);
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(Some(FileLock(file))),
+                Err(fs::TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(delay.min(deadline - now));
+                    delay = (delay * 2).min(Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
     }
 
     /// The regular file `name` at the top of the store (`gc.lock`,
@@ -3279,6 +3808,16 @@ impl Store {
         self.root.join("blobs").join(shard).join(format!("{sha}{COMPRESSED_BLOB_SUFFIX}"))
     }
 
+    /// Where a solid-zstd workspace incremental session pack `sha` lives
+    /// (`v2/incr-packs/<ab>/<sha>.zst`).
+    pub fn incr_pack_path(&self, sha: &str) -> PathBuf {
+        let shard = sha.get(..2).filter(|_| valid_blob_id(sha)).unwrap_or("invalid");
+        self.root
+            .join("incr-packs")
+            .join(shard)
+            .join(format!("{sha}{COMPRESSED_BLOB_SUFFIX}"))
+    }
+
     /// Where damaged or tampered entries are moved to (see [`Store::verify`]).
     pub fn quarantine_dir(&self) -> PathBuf {
         self.root.join("quarantine")
@@ -3339,6 +3878,7 @@ impl Store {
     }
 
     /// Adds `file`, whose content hash is `sha`, to the store.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ingest_file(&self, file: &Path, sha: &str) -> io::Result<Method> {
         self.ingest_file_inner(file, sha, None, IngestPolicy::NoHardlink, None)
     }
@@ -3362,6 +3902,7 @@ impl Store {
     /// still cloned and verified so the output and store share blocks. When
     /// cloning is unavailable, `data` is written directly to a private staging
     /// file and published without re-reading or re-hashing `file`.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
     pub fn ingest_hashed_file(&self, file: &Path, data: &HashedBytes) -> io::Result<Method> {
         self.ingest_file_inner(file, data.sha(), Some(data.bytes()), IngestPolicy::NoHardlink, None)
     }
@@ -4273,8 +4814,8 @@ impl Store {
     }
 
     /// Restores a cached portable incremental session into
-    /// `<incremental_dir>/<crate_dir>/<session_dir>/`, verifying every blob via
-    /// reflink or single-pass copy (`0644`, never hardlinked).
+    /// `<incremental_dir>/<crate_dir>/<session_dir>/`, verifying every file or
+    /// pack via BLAKE3 before publishing atomically (`0644`, never hardlinked).
     ///
     /// Returns `Ok(false)` without modifying anything if `<crate_dir>` already
     /// contains a finalized session directory (never clobbers an active local
@@ -4284,11 +4825,7 @@ impl Store {
         session: &IncrementalSession,
         incremental_dir: &Path,
     ) -> io::Result<bool> {
-        if !valid_single_component(&session.crate_dir)
-            || !valid_single_component(&session.session_dir)
-            || !is_finalized_session_name(&session.session_dir)
-            || session.files.is_empty()
-        {
+        if !session.is_valid() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid incremental session"));
         }
         let crate_path = incremental_dir.join(&session.crate_dir);
@@ -4324,50 +4861,78 @@ impl Store {
         };
         let mut staging = StagingDir { path: staging_path, published: false };
 
-        let restore_one = |f: &IncrementalFile, scratch: &mut Vec<u8>| -> io::Result<()> {
-            if !valid_rel_subpath(&f.name) || f.name.ends_with(".lock") {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid incremental file name"));
-            }
-            let out = Output { rel: f.name.clone(), sha: f.sha.clone(), size: f.size, exec: false };
-            let dest = staging.path.join(&f.name);
-            let staged = self.stage_output_with_policy(&out, dest, scratch, RestorePolicy::NoHardlink, None)?;
-            staged.publish_with_metadata()?;
-            Ok(())
-        };
+        match &session.payload {
+            IncrementalPayload::V1(files) => {
+                let restore_one = |f: &IncrementalFile, scratch: &mut Vec<u8>| -> io::Result<()> {
+                    if !valid_incr_rel_path(&f.name) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid incremental file name"));
+                    }
+                    let out = Output { rel: f.name.clone(), sha: f.sha.clone(), size: f.size, exec: false };
+                    let dest = staging.path.join(&f.name);
+                    let staged = self.stage_output_with_policy(&out, dest, scratch, RestorePolicy::NoHardlink, None)?;
+                    staged.publish_with_metadata()?;
+                    Ok(())
+                };
 
-        let total_bytes = session.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
-        if session.files.len() >= 4 && total_bytes >= 256 * 1024 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
-            let workers = session.files.len().min(4);
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        let mut scratch = Vec::new();
-                        loop {
-                            if err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() {
-                                break;
-                            }
-                            let k = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(f) = session.files.get(k) else { break };
-                            if let Err(e) = restore_one(f, &mut scratch) {
-                                let mut slot = err.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if slot.is_none() {
-                                    *slot = Some(e);
+                let total_bytes = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+                if files.len() >= 4 && total_bytes >= 256 * 1024 {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
+                    let workers = files.len().min(4);
+                    std::thread::scope(|s| {
+                        for _ in 0..workers {
+                            s.spawn(|| {
+                                let mut scratch = Vec::new();
+                                loop {
+                                    if err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() {
+                                        break;
+                                    }
+                                    let k = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some(f) = files.get(k) else { break };
+                                    if let Err(e) = restore_one(f, &mut scratch) {
+                                        let mut slot = err.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        if slot.is_none() {
+                                            *slot = Some(e);
+                                        }
+                                        break;
+                                    }
                                 }
-                                break;
-                            }
+                            });
                         }
                     });
+                    if let Some(e) = err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                        return Err(e);
+                    }
+                } else {
+                    let mut scratch = Vec::new();
+                    for f in files {
+                        restore_one(f, &mut scratch)?;
+                    }
                 }
-            });
-            if let Some(e) = err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-                return Err(e);
             }
-        } else {
-            let mut scratch = Vec::new();
-            for f in &session.files {
-                restore_one(f, &mut scratch)?;
+            IncrementalPayload::V2(pack) => {
+                // Hold shared `v2/incr.lock` across open + streaming decode so
+                // concurrent `gc_incremental` cannot unlink the pack on Windows
+                // (STATUS_DELETE_PENDING) or race a rebuild.
+                let Some(_incr_lock) = self.try_incr_lock_shared_bounded(Duration::from_secs(2))? else {
+                    return Ok(false);
+                };
+                let pack_path = self.incr_pack_path(&pack.sha);
+                self.check_parent(&pack_path)?;
+                let file = open_regular(&pack_path)?;
+                if file.metadata()?.len() != pack.compressed_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "incremental pack compressed size mismatch",
+                    ));
+                }
+                decode_incremental_pack_stream(
+                    file,
+                    &pack.sha,
+                    Some(pack.raw_bytes),
+                    Some(pack.file_count),
+                    PackSink::ExtractTo(&staging.path),
+                )?;
             }
         }
 
@@ -4888,6 +5453,188 @@ impl Store {
         self.incr_dir(k1).join(k2)
     }
 
+    /// Compresses and BLAKE3-hashes a finalized workspace incremental session
+    /// into `<store>/v2/tmp/` completely OUTSIDE all locks.
+    ///
+    /// Returns `Ok(None)` (and deletes the temporary file) if any file leaks a
+    /// forbidden path (`has_leak`), exceeds size/file-count caps, changes size
+    /// concurrently, or compresses larger than `max_pack_bytes`.
+    pub fn stage_incremental_pack(
+        &self,
+        crate_dir: &str,
+        session_dir: &str,
+        files: &[(String, PathBuf, u64)],
+        max_pack_bytes: u64,
+        max_needle_len: usize,
+        has_leak: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Option<StagedIncrementalPack>> {
+        if max_pack_bytes == 0
+            || !valid_single_component(crate_dir)
+            || !valid_single_component(session_dir)
+            || !is_finalized_session_name(session_dir)
+            || files.is_empty()
+            || files.len() > MAX_INCR_FILES as usize
+        {
+            return Ok(None);
+        }
+
+        let mut sorted: Vec<(&str, &Path, u64)> = Vec::with_capacity(files.len());
+        let mut raw_bytes: u64 = 0;
+        let mut stream_bytes: u64 = 8 + 4;
+        for (rel, path, size) in files {
+            if !valid_incr_rel_path(rel) || rel.len() > u16::MAX as usize {
+                return Ok(None);
+            }
+            let Some(next_raw) = raw_bytes.checked_add(*size) else {
+                return Ok(None);
+            };
+            if next_raw > MAX_INCREMENTAL_SESSION_BYTES {
+                return Ok(None);
+            }
+            raw_bytes = next_raw;
+            let entry_overhead = 2u64
+                .saturating_add(rel.len() as u64)
+                .saturating_add(8);
+            let Some(next_stream) = stream_bytes
+                .checked_add(entry_overhead)
+                .and_then(|s| s.checked_add(*size))
+            else {
+                return Ok(None);
+            };
+            stream_bytes = next_stream;
+            sorted.push((rel.as_str(), path.as_path(), *size));
+        }
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Ok(None);
+        }
+
+        let mut tmp_guard = TempFileGuard::new(self.tmp_path());
+        let tmp_file = self.with_store_parent(&tmp_guard.path, || create_private_file(&tmp_guard.path))?;
+        let mut encoder = zstd::stream::write::Encoder::new(io::BufWriter::new(tmp_file), INCR_ZSTD_LEVEL)?;
+        encoder.set_pledged_src_size(Some(stream_bytes))?;
+        let mut hasher = blake3::Hasher::new();
+
+        let write_both = |hasher: &mut blake3::Hasher,
+                          encoder: &mut zstd::stream::write::Encoder<'_, io::BufWriter<fs::File>>,
+                          bytes: &[u8]|
+         -> io::Result<()> {
+            hasher.update(bytes);
+            encoder.write_all(bytes)
+        };
+
+        write_both(&mut hasher, &mut encoder, &INCR_PACK_MAGIC)?;
+        write_both(&mut hasher, &mut encoder, &(sorted.len() as u32).to_le_bytes())?;
+
+        const CHUNK: usize = 256 * 1024;
+        let overlap = max_needle_len.saturating_sub(1);
+        let Some(buf_len) = overlap.checked_add(CHUNK) else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; buf_len];
+
+        for &(rel, path, expected_size) in &sorted {
+            write_both(&mut hasher, &mut encoder, &(rel.len() as u16).to_le_bytes())?;
+            write_both(&mut hasher, &mut encoder, rel.as_bytes())?;
+            write_both(&mut hasher, &mut encoder, &expected_size.to_le_bytes())?;
+
+            let mut src = match open_regular(path) {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
+            let mut read_total: u64 = 0;
+            let mut carry: usize = 0;
+            loop {
+                let n = src.read(&mut buf[carry..carry + CHUNK])?;
+                if n == 0 {
+                    break;
+                }
+                let filled = carry + n;
+                if has_leak(&buf[..filled]) {
+                    return Ok(None);
+                }
+                read_total = read_total.saturating_add(n as u64);
+                if read_total > expected_size {
+                    return Ok(None);
+                }
+                write_both(&mut hasher, &mut encoder, &buf[carry..filled])?;
+                let next_carry = filled.min(overlap);
+                buf.copy_within(filled - next_carry..filled, 0);
+                carry = next_carry;
+            }
+            if read_total != expected_size {
+                return Ok(None);
+            }
+        }
+
+        let mut writer = encoder.finish()?;
+        writer.flush()?;
+        let tmp_file = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
+        let compressed_bytes = tmp_file.metadata()?.len();
+        drop(tmp_file);
+        if compressed_bytes == 0 || compressed_bytes > max_pack_bytes {
+            return Ok(None);
+        }
+
+        let sha = hasher.finalize().to_hex().to_string();
+        tmp_guard.disarm();
+        Ok(Some(StagedIncrementalPack {
+            tmp_path: tmp_guard.path.clone(),
+            crate_dir: crate_dir.to_owned(),
+            session_dir: session_dir.to_owned(),
+            pack: IncrementalPack {
+                sha,
+                compressed_bytes,
+                raw_bytes,
+                file_count: sorted.len() as u32,
+            },
+            armed: true,
+        }))
+    }
+
+    /// Publishes a pre-compressed [`StagedIncrementalPack`] into
+    /// `v2/incr-packs/<ab>/<sha>.zst` and `v2/incr/<ab>/<k1>/<k2>` under a
+    /// non-blocking shared `v2/incr.lock`.
+    ///
+    /// Returns `Ok(false)` without stalling if incremental GC currently holds
+    /// exclusive `v2/incr.lock`.
+    pub fn write_incremental_pack(
+        &self,
+        k1: &str,
+        k2: &str,
+        mut staged: StagedIncrementalPack,
+    ) -> io::Result<bool> {
+        if !valid_blob_id(k1) || !valid_blob_id(k2) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad incremental store key"));
+        }
+        let Some(_incr_lock) = self.incr_lock(false, false)? else {
+            return Ok(false);
+        };
+        let pack_dest = self.incr_pack_path(&staged.pack.sha);
+        match self.with_store_parent(&pack_dest, || fs::hard_link(&staged.tmp_path, &pack_dest)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Content-addressed dedup: keep an existing non-empty regular
+                // pack without touching it (avoids Windows sharing conflicts).
+                if !fs::symlink_metadata(&pack_dest).is_ok_and(|md| md.is_file() && md.len() > 0) {
+                    self.with_store_parent(&pack_dest, || fs::rename(&staged.tmp_path, &pack_dest))?;
+                    staged.disarm();
+                }
+            }
+            Err(_) => {
+                self.with_store_parent(&pack_dest, || fs::rename(&staged.tmp_path, &pack_dest))?;
+                staged.disarm();
+            }
+        }
+        let session = IncrementalSession {
+            crate_dir: staged.crate_dir.clone(),
+            session_dir: staged.session_dir.clone(),
+            payload: IncrementalPayload::V2(staged.pack.clone()),
+        };
+        self.write_incremental(k1, k2, &session)?;
+        Ok(true)
+    }
+
     pub fn write_incremental(&self, k1: &str, k2: &str, session: &IncrementalSession) -> io::Result<()> {
         if !valid_blob_id(k1) || !valid_blob_id(k2) || !session.is_valid() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad incremental store record"));
@@ -4906,8 +5653,8 @@ impl Store {
     }
 
     /// Lightweight peek used on store hits: verifies a `v2/incr/<ab>/<k1>/<k2>`
-    /// record exists safely (`O_NOFOLLOW`) and reads its `crate-dir` name
-    /// without parsing the file list or materializing any blobs.
+    /// record (`forge-incr\t1` or `forge-incr\t2`) exists safely (`O_NOFOLLOW`)
+    /// and reads its `crate-dir` name with zero pack or blob I/O.
     pub fn peek_incremental_crate_dir(&self, k1: &str, k2: &str) -> Option<String> {
         if !valid_blob_id(k1) || !valid_blob_id(k2) {
             return None;
@@ -4918,7 +5665,8 @@ impl Store {
         let mut reader = io::BufReader::new(file.take(4096));
         let mut line1 = String::new();
         reader.read_line(&mut line1).ok()?;
-        if line1.trim_end_matches(['\r', '\n']) != INCR_RECORD_HEADER {
+        let header = line1.trim_end_matches(['\r', '\n']);
+        if header != INCR_RECORD_HEADER_V1 && header != INCR_RECORD_HEADER_V2 {
             return None;
         }
         let mut line2 = String::new();
@@ -5029,6 +5777,10 @@ impl Store {
 
     fn incr_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.root.join("incr")).flat_map(child_entries)
+    }
+
+    fn incr_pack_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.root.join("incr-packs"))
     }
 
     /// The key records of every package (`keys/<blake3(package)>/<K1>`).
@@ -5194,9 +5946,40 @@ impl Store {
                 }
             }
         }
+        // Audit `v2/incr-packs/<ab>/<sha>.zst` via streaming zstd + BLAKE3
+        // decode independently so damaged packs quarantine ONLY themselves and
+        // their `v2/incr/` records, leaving compiled units intact.
+        let mut good_packs: HashMap<String, (u64, u64, u32)> = HashMap::new();
+        for (shard, entries) in self.shards("incr-packs", &mut report, &mut flag, &unreadable) {
+            for entry in entries {
+                let path = entry.path();
+                let name = entry.file_name().into_string().unwrap_or_default();
+                let Some(sha) = name.strip_suffix(COMPRESSED_BLOB_SUFFIX) else {
+                    flag(&mut report, &path, "not an incremental pack name");
+                    continue;
+                };
+                if !valid_blob_id(sha) || !sha.starts_with(&shard) {
+                    flag(&mut report, &path, "not an incremental pack name");
+                    continue;
+                }
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    flag(&mut report, &path, "not a regular file");
+                    continue;
+                }
+                match verify_incremental_pack(&path, sha, None, None, None) {
+                    Ok(meta) => {
+                        good_packs.insert(sha.to_owned(), meta);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        flag(&mut report, &path, "incremental pack is corrupt or does not match its BLAKE3 digest");
+                    }
+                }
+            }
+        }
         // Audit optional `v2/incr/<ab>/<k1>/<k2>` records independently so a
-        // missing or damaged optional incremental blob quarantines ONLY the
-        // incremental record, leaving the compiled unit in `v2/units/` intact.
+        // missing or damaged optional incremental blob/pack quarantines ONLY
+        // the incremental record, leaving the compiled unit in `v2/units/` intact.
         for (shard, entries) in self.shards("incr", &mut report, &mut flag, &unreadable) {
             for unit in entries {
                 let dir = unit.path();
@@ -5236,8 +6019,31 @@ impl Store {
                         flag(&mut report, &path, "incremental record has no matching unit manifest");
                         continue;
                     }
-                    if let Some(f) = inc.files.iter().find(|f| verified_blob_size(&f.sha) != Some(f.size)) {
-                        flag(&mut report, &path, &format!("incremental file {} is missing or damaged", f.name));
+                    match &inc.payload {
+                        IncrementalPayload::V1(files) => {
+                            if let Some(f) = files.iter().find(|f| verified_blob_size(&f.sha) != Some(f.size)) {
+                                flag(&mut report, &path, &format!("incremental file {} is missing or damaged", f.name));
+                            }
+                        }
+                        IncrementalPayload::V2(pack) => {
+                            let expected = (pack.compressed_bytes, pack.raw_bytes, pack.file_count);
+                            let ok = good_packs.get(&pack.sha).copied() == Some(expected)
+                                || verify_incremental_pack(
+                                    &self.incr_pack_path(&pack.sha),
+                                    &pack.sha,
+                                    Some(pack.compressed_bytes),
+                                    Some(pack.raw_bytes),
+                                    Some(pack.file_count),
+                                )
+                                .is_ok();
+                            if !ok {
+                                flag(
+                                    &mut report,
+                                    &path,
+                                    &format!("incremental pack {} is missing or damaged", pack.sha),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -5314,7 +6120,11 @@ impl Store {
             st.manifest_bytes += len;
         }
         for len in self.incr_entries().filter_map(|e| entry_size(&e)) {
+            st.incr_sessions += 1;
             st.manifest_bytes += len;
+        }
+        for len in self.incr_pack_entries().filter_map(|e| entry_size(&e)) {
+            st.incr_bytes += len;
         }
         // Not followed: a quarantined entry may be a link.
         for entry in root_entries(&self.quarantine_dir()) {
@@ -5395,26 +6205,234 @@ impl Store {
     /// Above `max_bytes`, final links ([`Manifest::final_link`]) go first,
     /// least recently used first, then the other units, whole-program
     /// objects and quarantined files in one least-recently-used order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn gc(&self, opts: &GcOpts) -> io::Result<GcReport> {
-        Ok(self.collect(opts, None, false)?.expect("blocking gc waits for the lock"))
+        match self.collect(opts, None, None, false)? {
+            CollectOutcome::Done(report) => Ok(report),
+            CollectOutcome::Busy(_) => unreachable!("blocking gc waits for the lock"),
+        }
+    }
+
+    /// [`Store::gc`] with an explicit incremental pack budget (`incr_max_bytes`).
+    pub fn gc_with_incr_budget(&self, opts: &GcOpts, incr_max_bytes: u64) -> io::Result<GcReport> {
+        match self.collect(opts, Some(incr_max_bytes), None, false)? {
+            CollectOutcome::Done(report) => Ok(report),
+            CollectOutcome::Busy(_) => unreachable!("blocking gc waits for the lock"),
+        }
     }
 
     /// Bound the time waiting for this store's lock, not the collection itself.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn gc_with_lock_timeout(&self, opts: &GcOpts, timeout: Duration) -> io::Result<GcReport> {
-        self.collect(opts, Some(timeout), false)?.ok_or_else(|| {
-            if timeout.is_zero() {
-                io::Error::new(io::ErrorKind::WouldBlock, "gc.lock is busy")
+        self.gc_with_lock_timeout_and_incr(opts, None, timeout)
+    }
+
+    /// [`Store::gc_with_lock_timeout`] with an explicit incremental pack budget.
+    pub fn gc_with_lock_timeout_and_incr(
+        &self,
+        opts: &GcOpts,
+        incr_max_bytes: Option<u64>,
+        timeout: Duration,
+    ) -> io::Result<GcReport> {
+        match self.collect(opts, incr_max_bytes, Some(timeout), false)? {
+            CollectOutcome::Done(report) => Ok(report),
+            CollectOutcome::Busy(lock_name) => Err(if timeout.is_zero() {
+                io::Error::new(io::ErrorKind::WouldBlock, format!("{lock_name} is busy"))
             } else {
-                io::Error::new(io::ErrorKind::TimedOut, format!("timed out after {timeout:?} waiting for gc.lock"))
-            }
-        })
+                io::Error::new(io::ErrorKind::TimedOut, format!("timed out after {timeout:?} waiting for {lock_name}"))
+            }),
+        }
     }
 
     /// [`Store::gc`], or `None` at once while a build is storing a unit or
     /// another `gc` runs.
     #[cfg(test)]
     pub fn try_gc(&self, opts: &GcOpts) -> io::Result<Option<GcReport>> {
-        self.collect(opts, Some(Duration::ZERO), false)
+        match self.collect(opts, None, Some(Duration::ZERO), false)? {
+            CollectOutcome::Done(report) => Ok(Some(report)),
+            CollectOutcome::Busy(_) => Ok(None),
+        }
+    }
+
+    /// Whether an opportunistic incremental LRU sweep is due (`v2/incr.gc`
+    /// missing or older than 30 seconds) and there are incremental directories
+    /// to inspect.
+    pub fn incr_gc_due(&self) -> bool {
+        if fs::symlink_metadata(self.root.join("incr-packs")).is_err()
+            && fs::symlink_metadata(self.root.join("incr")).is_err()
+        {
+            return false;
+        }
+        let stamp = fs::symlink_metadata(self.root.join("incr.gc"))
+            .and_then(|md| md.modified())
+            .ok();
+        stamp
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_none_or(|age| age >= INCR_GC_INTERVAL)
+    }
+
+    /// Opportunistically enforces `max_bytes` on `v2/incr-packs/` when
+    /// `v2/incr.gc` is missing or older than 30 seconds. Non-blocking.
+    pub fn maybe_gc_incremental(&self, max_bytes: u64) {
+        if !self.incr_gc_due() {
+            return;
+        }
+        let _ = self.gc_incremental(max_bytes);
+    }
+
+    /// Dedicated incremental-only LRU garbage collection.
+    ///
+    /// Acquires ONLY non-blocking exclusive `v2/incr.lock` (never touches
+    /// `v2/gc.lock`, `v2/units/`, or `v2/blobs/`). If total unique referenced
+    /// pack bytes in `v2/incr-packs/` exceed `max_bytes`, evicts oldest
+    /// `v2/incr/` records by mtime down to the 85% watermark
+    /// (`incr_gc_target(max_bytes)`), then deletes unreferenced `.zst` packs
+    /// and empty shard directories.
+    ///
+    /// Returns `Ok(None)` immediately if another process holds `v2/incr.lock`.
+    pub fn gc_incremental(&self, max_bytes: u64) -> io::Result<Option<IncrGcReport>> {
+        if self.check_dirs(&self.root).is_err() {
+            return Ok(Some(IncrGcReport::default()));
+        }
+        if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Ok(Some(IncrGcReport::default()));
+        }
+        if fs::symlink_metadata(self.root.join("incr-packs")).is_err()
+            && fs::symlink_metadata(self.root.join("incr")).is_err()
+        {
+            return Ok(Some(IncrGcReport::default()));
+        }
+        let Some(_incr_lock) = self.incr_lock(true, false)? else {
+            return Ok(None);
+        };
+        let mut report = IncrGcReport::default();
+
+        // Inventory packs currently on disk in `v2/incr-packs/`.
+        let mut pack_disk: HashMap<String, (PathBuf, u64)> = HashMap::new();
+        for (path, len, _) in self.incr_pack_entries().filter_map(cache_file) {
+            let parsed_sha = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(COMPRESSED_BLOB_SUFFIX))
+                .filter(|sha| valid_blob_id(sha))
+                .map(str::to_owned);
+            if let Some(sha) = parsed_sha {
+                pack_disk.insert(sha, (path, len));
+            }
+        }
+
+        // Scan `v2/incr/` records.
+        struct Rec {
+            path: PathBuf,
+            len: u64,
+            mtime: SystemTime,
+            pack_sha: String,
+        }
+        let mut v2_records: Vec<Rec> = Vec::new();
+        let mut v1_kept: u64 = 0;
+        for (path, len, mtime) in self.incr_entries().filter_map(cache_file) {
+            let Some(inc) = read_manifest_text(&path).ok().and_then(|s| IncrementalSession::parse(&s)) else {
+                if fs::remove_file(&path).is_ok() {
+                    report.sessions_removed += 1;
+                    report.bytes_freed += len;
+                }
+                continue;
+            };
+            match inc.payload {
+                IncrementalPayload::V2(pack) => {
+                    if pack_disk.contains_key(&pack.sha) {
+                        v2_records.push(Rec {
+                            path,
+                            len,
+                            mtime,
+                            pack_sha: pack.sha,
+                        });
+                    } else if fs::remove_file(&path).is_ok() {
+                        report.sessions_removed += 1;
+                        report.bytes_freed += len;
+                    }
+                }
+                IncrementalPayload::V1(_) => {
+                    if max_bytes == 0 {
+                        if fs::remove_file(&path).is_ok() {
+                            report.sessions_removed += 1;
+                            report.bytes_freed += len;
+                        }
+                    } else {
+                        v1_kept += 1;
+                    }
+                }
+            }
+        }
+
+        // Compute unique referenced pack bytes.
+        let mut pack_refs: HashMap<String, (usize, u64)> = HashMap::new();
+        for rec in &v2_records {
+            let sz = pack_disk.get(&rec.pack_sha).map_or(0, |(_, sz)| *sz);
+            pack_refs.entry(rec.pack_sha.clone()).or_insert((0, sz)).0 += 1;
+        }
+        let mut total_pack_bytes: u64 = pack_refs.values().map(|(_, sz)| *sz).sum();
+
+        let kept_records = if total_pack_bytes > max_bytes {
+            let target = incr_gc_target(max_bytes);
+            v2_records.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+            let mut kept = Vec::with_capacity(v2_records.len());
+            let mut iter = v2_records.into_iter();
+            for rec in iter.by_ref() {
+                if total_pack_bytes <= target {
+                    kept.push(rec);
+                    break;
+                }
+                if fs::remove_file(&rec.path).is_ok() {
+                    report.sessions_removed += 1;
+                    report.bytes_freed += rec.len;
+                    if let Some((count, sz)) = pack_refs.get_mut(&rec.pack_sha) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
+                        }
+                    }
+                } else {
+                    kept.push(rec);
+                }
+            }
+            kept.extend(iter);
+            kept
+        } else {
+            v2_records
+        };
+
+        let live_packs: std::collections::HashSet<&str> =
+            kept_records.iter().map(|r| r.pack_sha.as_str()).collect();
+        for (sha, (path, sz)) in pack_disk {
+            if live_packs.contains(sha.as_str()) {
+                report.bytes_left += sz;
+            } else if fs::remove_file(&path).is_ok() {
+                report.packs_removed += 1;
+                report.bytes_freed += sz;
+            } else {
+                report.bytes_left += sz;
+            }
+        }
+        report.sessions_kept = kept_records.len() as u64 + v1_kept;
+
+        // Prune empty unit and shard directories under `v2/incr/` and `v2/incr-packs/`.
+        for unit in shard_entries(&self.root.join("incr")).filter(is_directory) {
+            let _ = fs::remove_dir(unit.path());
+        }
+        for shard in root_entries(&self.root.join("incr")).into_iter().filter(is_directory) {
+            let _ = fs::remove_dir(shard.path());
+        }
+        for shard in root_entries(&self.root.join("incr-packs")).into_iter().filter(is_directory) {
+            let _ = fs::remove_dir(shard.path());
+        }
+
+        // Stamp `v2/incr.gc` mtime so opportunistic inline sweeps throttle for 30s.
+        if let Ok(stamp) = self.open_control_file("incr.gc") {
+            let _ = touch_file_now(&stamp);
+        }
+
+        Ok(Some(report))
     }
 
     /// Where an older Forge kept this store: the legacy `v1/` beside `v2/`,
@@ -5460,7 +6478,13 @@ impl Store {
     /// most once per [`AUTO_GC_INTERVAL`], and when the store is above `max`,
     /// collects it down to [`auto_gc_target`] without waiting for the lock.
     /// Reclaims the legacy `v1/` beside it either way (see `gc_legacy_v1`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn auto_gc(&self, max: u64) -> io::Result<AutoGc> {
+        self.auto_gc_with_incr(max, None)
+    }
+
+    /// [`Store::auto_gc`], also applying an explicit incremental pack LRU budget.
+    pub fn auto_gc_with_incr(&self, max: u64, incr_max_bytes: Option<u64>) -> io::Result<AutoGc> {
         // Within any budget, and nothing to create the layout for.
         if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             gc_legacy_v1(&self.legacy_dir(), SystemTime::now(), &mut GcReport::default());
@@ -5490,9 +6514,9 @@ impl Store {
             return Ok(AutoGc::WithinBudget);
         }
         let opts = GcOpts { older_than: None, max_bytes: Some(auto_gc_target(max)), all: false };
-        match self.collect(&opts, Some(Duration::ZERO), true)? {
-            Some(_) => Ok(AutoGc::Collected),
-            None => {
+        match self.collect(&opts, incr_max_bytes, Some(Duration::ZERO), true)? {
+            CollectOutcome::Done(_) => Ok(AutoGc::Collected),
+            CollectOutcome::Busy(_) => {
                 // Due again, with a time every filesystem can record.
                 stamp.set_modified(SystemTime::now().checked_sub(AUTO_GC_INTERVAL).unwrap_or(UNIX_EPOCH))?;
                 Ok(AutoGc::Busy)
@@ -5842,7 +6866,18 @@ impl Store {
         try_lock_bounded(self.open_control_file("gc.lock")?, timeout)
     }
 
-    fn collect(&self, opts: &GcOpts, mut lock_timeout: Option<Duration>, compress_stop_at_budget: bool) -> io::Result<Option<GcReport>> {
+    fn incr_gc_lock(&self, timeout: Option<Duration>) -> io::Result<Option<FileLock>> {
+        let Some(timeout) = timeout else { return self.incr_lock(true, true) };
+        try_lock_bounded(self.open_control_file("incr.lock")?, timeout)
+    }
+
+    fn collect(
+        &self,
+        opts: &GcOpts,
+        incr_max_bytes: Option<u64>,
+        mut lock_timeout: Option<Duration>,
+        compress_stop_at_budget: bool,
+    ) -> io::Result<CollectOutcome> {
         let now = SystemTime::now();
         let mut report = GcReport::default();
         // Never sweep through a `v2` that leads somewhere else.
@@ -5852,7 +6887,7 @@ impl Store {
         // the lock held or `v2/` not created yet.
         gc_legacy_v1(&self.legacy_dir(), now, &mut report);
         if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-            return Ok(Some(report));
+            return Ok(CollectOutcome::Done(report));
         }
         // Compress cold, unshared raw blobs BEFORE acquiring exclusive
         // `gc.lock` for sweep/eviction, so shrinking cold blobs can keep units
@@ -5865,13 +6900,17 @@ impl Store {
             if let Some(timeout) = lock_timeout {
                 let started = Instant::now();
                 if self.gc_lock(lock_timeout)?.is_none() {
-                    return Ok(None);
+                    return Ok(CollectOutcome::Busy("gc.lock"));
                 }
                 lock_timeout = Some(timeout.saturating_sub(started.elapsed()));
             }
             self.compress_cold_blobs_unlocked(opts, now, compress_stop_at_budget, &mut report)?;
         }
-        let Some(_lock) = self.gc_lock(lock_timeout)? else { return Ok(None) };
+        // Fixed lock order: `v2/gc.lock` -> `v2/incr.lock` (never reversed).
+        let gc_started = Instant::now();
+        let Some(_lock) = self.gc_lock(lock_timeout)? else { return Ok(CollectOutcome::Busy("gc.lock")) };
+        let incr_timeout = lock_timeout.map(|t| t.saturating_sub(gc_started.elapsed()));
+        let Some(_incr_lock) = self.incr_gc_lock(incr_timeout)? else { return Ok(CollectOutcome::Busy("incr.lock")) };
         let unit_incr_path = |unit_path: &Path| -> Option<PathBuf> {
             let k2 = unit_path.file_name()?.to_str()?;
             let k1 = unit_path.parent()?.file_name()?.to_str()?;
@@ -5888,12 +6927,18 @@ impl Store {
                 report.bytes_freed += md.len();
             }
         };
+        struct KeptIncr {
+            path: PathBuf,
+            len: u64,
+            mtime: SystemTime,
+            pack_sha: Option<String>,
+        }
         struct KeptUnit {
             path: PathBuf,
             mtime: SystemTime,
             final_link: bool,
             len: u64,
-            incr: Option<(PathBuf, u64)>,
+            incr: Option<KeptIncr>,
             blobs: Vec<String>,
         }
         let mut kept: Vec<KeptUnit> = Vec::new();
@@ -5915,10 +6960,12 @@ impl Store {
                     match fs::symlink_metadata(&ip) {
                         Ok(md) if md.is_file() => {
                             let ilen = md.len();
+                            let imtime = md.modified().unwrap_or(UNIX_EPOCH);
                             if let Some(inc) = read_manifest_text(&ip).ok().and_then(|s| IncrementalSession::parse(&s)) {
+                                let pack_sha = inc.pack_sha().map(str::to_owned);
                                 blobs.extend(inc.into_blob_ids());
                                 report.bytes_left += ilen;
-                                incr = Some((ip, ilen));
+                                incr = Some(KeptIncr { path: ip, len: ilen, mtime: imtime, pack_sha });
                             } else {
                                 match fs::remove_file(&ip) {
                                     Ok(()) => report.bytes_freed += ilen,
@@ -5999,6 +7046,96 @@ impl Store {
                 objects.push((path, len, mtime, false));
             }
         }
+        // Inventory `v2/incr-packs/` on disk and drop packs already unreferenced
+        // by any surviving unit's `v2/incr/` record.
+        let referenced_packs: std::collections::HashSet<&str> = kept
+            .iter()
+            .filter_map(|u| u.incr.as_ref().and_then(|i| i.pack_sha.as_deref()))
+            .collect();
+        let mut incr_pack_map: HashMap<String, (PathBuf, u64)> = HashMap::new();
+        for (path, len, _) in self.incr_pack_entries().filter_map(cache_file) {
+            let parsed_sha = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(COMPRESSED_BLOB_SUFFIX))
+                .filter(|sha| valid_blob_id(sha))
+                .map(str::to_owned);
+            match parsed_sha {
+                Some(sha) if referenced_packs.contains(sha.as_str()) => {
+                    incr_pack_map.insert(sha, (path, len));
+                }
+                _ => {
+                    if fs::remove_file(&path).is_ok() {
+                        report.bytes_freed += len;
+                    } else {
+                        report.bytes_left += len;
+                    }
+                }
+            }
+        }
+        drop(referenced_packs);
+        // Remove any surviving V2 `v2/incr/` record whose pack file is missing.
+        for unit in &mut kept {
+            if let Some(inc) = &unit.incr
+                && let Some(sha) = inc.pack_sha.as_deref()
+                && !incr_pack_map.contains_key(sha)
+            {
+                if fs::remove_file(&inc.path).is_ok() {
+                    report.bytes_left = report.bytes_left.saturating_sub(inc.len);
+                    report.bytes_freed += inc.len;
+                }
+                unit.incr = None;
+            }
+        }
+        // Enforce `incr_max_bytes` LRU eviction on V2 incremental packs BEFORE
+        // considering compiled unit eviction.
+        let mut pack_refs: HashMap<String, (usize, u64)> = HashMap::new();
+        for unit in &kept {
+            if let Some(sha) = unit.incr.as_ref().and_then(|i| i.pack_sha.as_deref()) {
+                let sz = incr_pack_map.get(sha).map_or(0, |(_, sz)| *sz);
+                pack_refs.entry(sha.to_owned()).or_insert((0, sz)).0 += 1;
+            }
+        }
+        let mut total_pack_bytes: u64 = pack_refs.values().map(|(_, sz)| *sz).sum();
+        let incr_cap = if opts.all || opts.max_bytes == Some(0) {
+            0
+        } else {
+            incr_max_bytes.unwrap_or(DEFAULT_INCR_MAX_BYTES)
+        };
+        if total_pack_bytes > incr_cap {
+            let target = incr_gc_target(incr_cap);
+            let mut v2_order: Vec<(usize, SystemTime, PathBuf)> = kept
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, u)| {
+                    let inc = u.incr.as_ref()?;
+                    inc.pack_sha.as_ref()?;
+                    Some((idx, inc.mtime, inc.path.clone()))
+                })
+                .collect();
+            v2_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            for (idx, _, _) in v2_order {
+                if total_pack_bytes <= target {
+                    break;
+                }
+                if let Some(inc) = kept[idx].incr.take() {
+                    if fs::remove_file(&inc.path).is_ok() {
+                        report.bytes_left = report.bytes_left.saturating_sub(inc.len);
+                        report.bytes_freed += inc.len;
+                        if let Some(sha) = inc.pack_sha
+                            && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
+                        {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
+                            }
+                        }
+                    } else {
+                        kept[idx].incr = Some(inc);
+                    }
+                }
+            }
+        }
         // Inventory blobs on disk, sweep blobs already unreferenced by any
         // surviving unit, and deduplicate any dual `(raw, .zst)` pairs before
         // evaluating `max_bytes`.
@@ -6067,9 +7204,10 @@ impl Store {
             }
         }
         if let Some(max) = opts.max_bytes {
-            // Evict final links first, then the other units and whole-program
-            // objects in the same LRU order. A program a later build asks for
-            // again is linked from the libraries still stored.
+            // Evict optional V2 incremental packs first when `store.max_size`
+            // is tight so compiled libraries and binaries stay cached as long
+            // as possible, then evict final links, then other units and
+            // whole-program objects in LRU order.
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let record_ref = |k1: &str| format!("keys/{k1}");
             for unit in &kept {
@@ -6083,7 +7221,43 @@ impl Store {
                     refs.entry(record_ref(&k1)).or_insert((0, len)).0 += 1;
                 }
             }
-            let mut total = refs.values().map(|r| r.1).sum::<u64>() + report.bytes_left;
+            let mut total = refs.values().map(|r| r.1).sum::<u64>() + total_pack_bytes + report.bytes_left;
+            if total > max {
+                let mut v2_order: Vec<(usize, SystemTime, PathBuf)> = kept
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, u)| {
+                        let inc = u.incr.as_ref()?;
+                        inc.pack_sha.as_ref()?;
+                        Some((idx, inc.mtime, inc.path.clone()))
+                    })
+                    .collect();
+                v2_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+                for (idx, _, _) in v2_order {
+                    if total <= max {
+                        break;
+                    }
+                    if let Some(inc) = kept[idx].incr.take() {
+                        if fs::remove_file(&inc.path).is_ok() {
+                            total = total.saturating_sub(inc.len);
+                            report.bytes_left = report.bytes_left.saturating_sub(inc.len);
+                            report.bytes_freed += inc.len;
+                            if let Some(sha) = inc.pack_sha
+                                && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
+                            {
+                                *cnt = cnt.saturating_sub(1);
+                                if *cnt == 0 {
+                                    total = total.saturating_sub(*sz);
+                                    total_pack_bytes = total_pack_bytes.saturating_sub(*sz);
+                                }
+                            }
+                        } else {
+                            kept[idx].incr = Some(inc);
+                        }
+                    }
+                }
+            }
+            let _ = total_pack_bytes;
             objects.sort_by_key(|entry| entry.2);
             kept.sort_by_key(|entry| (!entry.final_link, entry.mtime));
             let mut objects = objects.into_iter().peekable();
@@ -6107,12 +7281,20 @@ impl Store {
                 total -= unit.len;
                 report.bytes_left -= unit.len;
                 report.bytes_freed += unit.len;
-                if let Some((ip, ilen)) = unit.incr
-                    && fs::remove_file(&ip).is_ok()
+                if let Some(inc) = unit.incr
+                    && fs::remove_file(&inc.path).is_ok()
                 {
-                    total -= ilen;
-                    report.bytes_left -= ilen;
-                    report.bytes_freed += ilen;
+                    total = total.saturating_sub(inc.len);
+                    report.bytes_left = report.bytes_left.saturating_sub(inc.len);
+                    report.bytes_freed += inc.len;
+                    if let Some(sha) = inc.pack_sha
+                        && let Some((cnt, sz)) = pack_refs.get_mut(&sha)
+                    {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            total = total.saturating_sub(*sz);
+                        }
+                    }
                 }
                 let record = unit_key(&unit.path).map(|k1| record_ref(&k1)).filter(|id| refs.contains_key(id));
                 for sha in unit.blobs.into_iter().chain(record) {
@@ -6130,11 +7312,25 @@ impl Store {
         // Sweep any orphan `v2/incr/` records whose parent unit no longer exists.
         let live_incr: std::collections::HashSet<&Path> = kept
             .iter()
-            .filter_map(|u| u.incr.as_ref().map(|(p, _)| p.as_path()))
+            .filter_map(|u| u.incr.as_ref().map(|i| i.path.as_path()))
             .collect();
         for (path, len, _) in self.incr_entries().filter_map(cache_file) {
             if !live_incr.contains(path.as_path()) && fs::remove_file(&path).is_ok() {
                 report.bytes_freed += len;
+            }
+        }
+        // Sweep any orphan `v2/incr-packs/*.zst` files no longer referenced by a live record.
+        let live_packs: std::collections::HashSet<&str> = kept
+            .iter()
+            .filter_map(|u| u.incr.as_ref().and_then(|i| i.pack_sha.as_deref()))
+            .collect();
+        for (sha, (path, len)) in incr_pack_map {
+            if live_packs.contains(sha.as_str()) {
+                report.bytes_left += len;
+            } else if fs::remove_file(&path).is_ok() {
+                report.bytes_freed += len;
+            } else {
+                report.bytes_left += len;
             }
         }
         let live: std::collections::HashSet<&str> = kept.iter().flat_map(|u| u.blobs.iter().map(String::as_str)).collect();
@@ -6160,6 +7356,9 @@ impl Store {
             let _ = fs::remove_dir(unit.path());
         }
         for shard in root_entries(&self.root.join("incr")).into_iter().filter(is_directory) {
+            let _ = fs::remove_dir(shard.path());
+        }
+        for shard in root_entries(&self.root.join("incr-packs")).into_iter().filter(is_directory) {
             let _ = fs::remove_dir(shard.path());
         }
         // A key record lives as long as a unit stored under its key.
@@ -6203,10 +7402,12 @@ impl Store {
         if opts.all {
             let _ = fs::remove_dir(self.quarantine_dir());
             let _ = fs::remove_dir(self.root.join("incr"));
+            let _ = fs::remove_dir(self.root.join("incr-packs"));
+            let _ = fs::remove_file(self.root.join("incr.gc"));
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
-        Ok(Some(report))
+        Ok(CollectOutcome::Done(report))
     }
 }
 
@@ -6507,6 +7708,10 @@ pub struct Status {
     /// in `blobs` and `blob_bytes`.
     pub compressed_blobs: u64,
     pub compressed_blob_bytes: u64,
+    /// Cached workspace incremental sessions (`v2/incr/`) and solid-zstd pack
+    /// bytes (`v2/incr-packs/`).
+    pub incr_sessions: u64,
+    pub incr_bytes: u64,
     /// What verification moved to `quarantine/` (see [`Store::quarantine`]).
     pub quarantine_bytes: u64,
     /// Files of an older Forge's `v1/` layout beside `v2/`, which `gc`
@@ -6530,8 +7735,18 @@ pub struct Status {
 impl Status {
     /// What `gc --max-size` (and `store.max_size`) holds to its budget.
     pub fn bytes(&self) -> u64 {
-        self.manifest_bytes + self.blob_bytes + self.quarantine_bytes
+        self.manifest_bytes + self.blob_bytes + self.incr_bytes + self.quarantine_bytes
     }
+}
+
+/// Summary of a dedicated incremental LRU collection ([`Store::gc_incremental`]).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncrGcReport {
+    pub sessions_removed: u64,
+    pub sessions_kept: u64,
+    pub packs_removed: u64,
+    pub bytes_freed: u64,
+    pub bytes_left: u64,
 }
 
 /// The least time between two automatic collections of a store (see
@@ -6544,6 +7759,12 @@ pub const AUTO_GC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// pushing it over again at once.
 pub fn auto_gc_target(max: u64) -> u64 {
     max - max / 10
+}
+
+/// Outcome of [`Store::collect`].
+enum CollectOutcome {
+    Done(GcReport),
+    Busy(&'static str),
 }
 
 /// Outcome of [`Store::promote_compressed_blob`].
@@ -9354,7 +10575,11 @@ mod tests {
         let session = |name: &str, bytes: &[u8]| IncrementalSession {
             crate_dir: format!("{name}-1abc"),
             session_dir: "s-1000-2000-abcdef".into(),
-            files: vec![IncrementalFile { name: "dep-graph.bin".into(), sha: store.ingest_bytes(bytes).unwrap(), size: bytes.len() as u64 }],
+            payload: IncrementalPayload::V1(vec![IncrementalFile {
+                name: "dep-graph.bin".into(),
+                sha: store.ingest_bytes(bytes).unwrap(),
+                size: bytes.len() as u64,
+            }]),
         };
         put(&store, &dir, &lib_k1, &k2, "lib", &[1; 100]);
         let lib_session = session("lib", &[2; 100]);
@@ -9379,9 +10604,15 @@ mod tests {
         let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(total - 1), all: false }).unwrap();
         assert_eq!((r.units_removed, r.units_kept, r.blobs_removed), (1, 1, 2));
         assert!(!store.unit_dir(&bin_k1).join(&k2).exists() && !store.incr_path(&bin_k1, &k2).exists());
-        assert!(store.read_blob(&bin_session.files[0].sha).is_err());
+        fn first_sha(s: &IncrementalSession) -> &str {
+            match &s.payload {
+                IncrementalPayload::V1(files) => files[0].sha.as_str(),
+                IncrementalPayload::V2(_) => unreachable!(),
+            }
+        }
+        assert!(store.read_blob(first_sha(&bin_session)).is_err());
         assert_eq!(store.read_incremental(&lib_k1, &k2), Some(lib_session.clone()));
-        assert!(store.read_blob(&lib_session.files[0].sha).is_ok());
+        assert!(store.read_blob(first_sha(&lib_session)).is_ok());
         assert_eq!(on_disk(), r.bytes_left);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -9434,7 +10665,11 @@ mod tests {
         let session = IncrementalSession {
             crate_dir: "foo-1abc".into(),
             session_dir: "s-1000-2000-abcdef".into(),
-            files: vec![IncrementalFile { name: "dep-graph.bin".into(), sha: sha.clone(), size: content.len() as u64 }],
+            payload: IncrementalPayload::V1(vec![IncrementalFile {
+                name: "dep-graph.bin".into(),
+                sha: sha.clone(),
+                size: content.len() as u64,
+            }]),
         };
         store.write_incremental(&k1, &k2, &session).unwrap();
         let incr_dir = store.incr_path(&k1, &k2).parent().unwrap().to_path_buf();
@@ -10659,10 +11894,10 @@ mod tests {
         let session = IncrementalSession {
             crate_dir: "foo-1r88w697il4xo".into(),
             session_dir: "s-howcaw3rsk-0zdx1xt-b5how2pned5yt0iaelvcgkj5w".into(),
-            files: vec![
+            payload: IncrementalPayload::V1(vec![
                 IncrementalFile { name: "dep-graph.bin".into(), sha: sha1.clone(), size: 15 },
                 IncrementalFile { name: "cgu0.o".into(), sha: sha2.clone(), size: 16 },
-            ],
+            ]),
         };
         let text = session.to_text();
         assert_eq!(IncrementalSession::parse(&text), Some(session.clone()));
@@ -10718,10 +11953,10 @@ mod tests {
         let session = IncrementalSession {
             crate_dir: "foo-1abc234".into(),
             session_dir: "s-1000-2000-abcdef".into(),
-            files: vec![
+            payload: IncrementalPayload::V1(vec![
                 IncrementalFile { name: "dep-graph.bin".into(), sha: dep_sha.clone(), size: dep_bytes.len() as u64 },
                 IncrementalFile { name: "cgu0.o".into(), sha: obj_sha.clone(), size: obj_bytes.len() as u64 },
-            ],
+            ]),
         };
         let m = Manifest {
             crate_name: "foo".into(),
@@ -11734,5 +12969,595 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Helper to encode raw bytes into a valid zstd frame for malformed-pack tests.
+    fn zstd_compress_raw(raw: &[u8]) -> Vec<u8> {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), INCR_ZSTD_LEVEL).unwrap();
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn fincr002_pack_round_trip_corruption_caps_and_v1_compat() {
+        let dir = test_dir("fincr002-pack");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        let dep_data = b"dep-graph-content-repeated-".repeat(256);
+        let obj_data = b"object-code-payload-".repeat(512);
+        let sub_data = b"nested-file-data";
+        let f_dep = src.join("dep-graph.bin");
+        let f_obj = src.join("cgu0.o");
+        let f_sub = src.join("nested/work-products.bin");
+        fs::write(&f_dep, &dep_data).unwrap();
+        fs::write(&f_obj, &obj_data).unwrap();
+        fs::write(&f_sub, sub_data).unwrap();
+
+        let files = vec![
+            ("nested/work-products.bin".to_string(), f_sub.clone(), sub_data.len() as u64),
+            ("dep-graph.bin".to_string(), f_dep.clone(), dep_data.len() as u64),
+            ("cgu0.o".to_string(), f_obj.clone(), obj_data.len() as u64),
+        ];
+
+        // 1. Deterministic solid-zstd staging outside all locks + publish under shared incr.lock.
+        let k1 = "1".repeat(64);
+        let k2 = "2".repeat(64);
+        put(&store, &dir, &k1, &k2, "demo", b"compiled-rlib-bytes");
+        let staged = store
+            .stage_incremental_pack(
+                "demo-1abc",
+                "s-1000-2000-abcdef",
+                &files,
+                max_incremental_pack_bytes(DEFAULT_INCR_MAX_BYTES),
+                0,
+                |_| false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged.pack.file_count, 3);
+        let expected_raw = (dep_data.len() + obj_data.len() + sub_data.len()) as u64;
+        assert_eq!(staged.pack.raw_bytes, expected_raw);
+        assert!(
+            staged.pack.compressed_bytes < expected_raw,
+            "solid zstd must compress repetitive session data ({} vs {})",
+            staged.pack.compressed_bytes,
+            expected_raw
+        );
+        let pack_sha = staged.pack.sha.clone();
+        let pack_meta = staged.pack.clone();
+
+        // Identical files in different input order hash to the exact same pack_sha.
+        let reversed: Vec<_> = files.iter().rev().cloned().collect();
+        let staged_dup = store
+            .stage_incremental_pack(
+                "demo-1abc",
+                "s-1000-2000-abcdef",
+                &reversed,
+                max_incremental_pack_bytes(DEFAULT_INCR_MAX_BYTES),
+                0,
+                |_| false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged_dup.pack.sha, pack_sha);
+        drop(staged_dup);
+
+        // Publish under shared incr.lock.
+        assert!(store.write_incremental_pack(&k1, &k2, staged).unwrap());
+        assert!(store.incr_pack_path(&pack_sha).is_file());
+        // Verify record format is `forge-incr\t2`.
+        let rec_text = fs::read_to_string(store.incr_path(&k1, &k2)).unwrap();
+        assert!(rec_text.starts_with("forge-incr\t2\n"), "{rec_text}");
+        assert!(rec_text.contains(&format!("pack\t{pack_sha}\t")), "{rec_text}");
+
+        // O(1) peek accepts both V2 and V1.
+        assert_eq!(store.peek_incremental_crate_dir(&k1, &k2).as_deref(), Some("demo-1abc"));
+        let session = store.read_incremental(&k1, &k2).unwrap();
+        assert_eq!(session.payload, IncrementalPayload::V2(pack_meta.clone()));
+        assert!(session.clone().into_blob_ids().is_empty());
+
+        // Restore into a fresh incremental directory and verify files, mode 0644, nlink == 1, .lock.
+        let incr_dir = dir.join("wt2/incremental");
+        assert!(store.restore_incremental_session(&session, &incr_dir).unwrap());
+        let restored = incr_dir.join("demo-1abc/s-1000-2000-abcdef");
+        assert_eq!(fs::read(restored.join("dep-graph.bin")).unwrap(), dep_data);
+        assert_eq!(fs::read(restored.join("cgu0.o")).unwrap(), obj_data);
+        assert_eq!(fs::read(restored.join("nested/work-products.bin")).unwrap(), sub_data);
+        assert!(incr_dir.join("demo-1abc/s-1000-2000.lock").is_file());
+        #[cfg(unix)]
+        {
+            let md = fs::symlink_metadata(restored.join("cgu0.o")).unwrap();
+            assert_eq!(md.permissions().mode() & 0o777, 0o644);
+            assert_eq!(md.nlink(), 1);
+        }
+
+        // Verify passes cleanly on V2 pack.
+        let v = store.verify(true);
+        assert_eq!((v.units_ok, v.units_bad, v.problems.len()), (1, 0, 0), "{v:?}");
+
+        // Status tracks incr_sessions and incr_bytes accurately.
+        let st = store.status();
+        assert_eq!(st.incr_sessions, 1);
+        assert_eq!(st.incr_bytes, pack_meta.compressed_bytes);
+
+        // 2. Non-blocking write_incremental_pack skips silently when exclusive incr.lock is held.
+        let excl = store.incr_lock(true, true).unwrap().unwrap();
+        let staged_blocked = store
+            .stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 16 << 20, 0, |_| false)
+            .unwrap()
+            .unwrap();
+        let blocked_tmp = staged_blocked.tmp_path.clone();
+        assert!(!store.write_incremental_pack(&k1, &k2, staged_blocked).unwrap());
+        assert!(!blocked_tmp.exists(), "skipped pack temp file must be cleaned up on drop");
+        // While exclusive incr.lock is held, collect reports incr.lock (not gc.lock) as busy.
+        let noop_opts = GcOpts { older_than: None, max_bytes: None, all: false };
+        let busy_err = store
+            .gc_with_lock_timeout_and_incr(&noop_opts, None, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(busy_err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(busy_err.to_string(), "incr.lock is busy");
+        let timeout_err = store
+            .gc_with_lock_timeout_and_incr(&noop_opts, None, Duration::from_millis(10))
+            .unwrap_err();
+        assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+        assert!(timeout_err.to_string().contains("incr.lock"), "{timeout_err}");
+        drop(excl);
+
+        // 3. Per-pack cap rejection cleans up temp file and returns None.
+        assert!(
+            store
+                .stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| false)
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Leak detection across 256 KiB chunk boundaries rejects staging,
+        //    including needles longer than 4096 bytes (e.g. long Windows/UTF-16 paths).
+        let big_file = src.join("big.bin");
+        let mut big_bytes = vec![b'x'; 260 * 1024];
+        let marker = b"/leaked/checkout/path";
+        big_bytes[256 * 1024 - 7..256 * 1024 - 7 + marker.len()].copy_from_slice(marker);
+        fs::write(&big_file, &big_bytes).unwrap();
+        assert!(
+            store
+                .stage_incremental_pack(
+                    "demo-1abc",
+                    "s-1000-2000-abcdef",
+                    &[("big.bin".into(), big_file.clone(), big_bytes.len() as u64)],
+                    16 << 20,
+                    marker.len(),
+                    |chunk| chunk.windows(marker.len()).any(|w| w == marker),
+                )
+                .unwrap()
+                .is_none()
+        );
+        let mut long_marker = vec![b'A'; 5000];
+        long_marker[0] = b'<';
+        long_marker[4999] = b'>';
+        let mut long_bytes = vec![b'x'; 264 * 1024];
+        let start = 256 * 1024 - 4500;
+        long_bytes[start..start + long_marker.len()].copy_from_slice(&long_marker);
+        fs::write(&big_file, &long_bytes).unwrap();
+        assert!(
+            store
+                .stage_incremental_pack(
+                    "demo-1abc",
+                    "s-1000-2000-abcdef",
+                    &[("big.bin".into(), big_file, long_bytes.len() as u64)],
+                    16 << 20,
+                    long_marker.len(),
+                    |chunk| chunk.windows(long_marker.len()).any(|w| w == long_marker.as_slice()),
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. BLAKE3 mismatch, corrupt zstd, bad magic, file-count cap, size cap,
+        //    invalid subpath, duplicate/unsorted names, and trailing bytes are all rejected
+        //    and leave zero staging dirs behind.
+        let test_bad_pack = |label: &str, zst_bytes: &[u8], claimed_sha: &str, raw_len: u64, count: u32| {
+            let p = store.incr_pack_path(claimed_sha);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, zst_bytes).unwrap();
+            let bad_sess = IncrementalSession {
+                crate_dir: format!("bad-{label}"),
+                session_dir: "s-1000-2000-abcdef".into(),
+                payload: IncrementalPayload::V2(IncrementalPack {
+                    sha: claimed_sha.into(),
+                    compressed_bytes: zst_bytes.len() as u64,
+                    raw_bytes: raw_len,
+                    file_count: count,
+                }),
+            };
+            let target = dir.join(format!("bad-out-{label}"));
+            let res = store.restore_incremental_session(&bad_sess, &target);
+            assert!(res.is_err(), "{label}: expected error, got {res:?}");
+            let crate_dir_path = target.join(format!("bad-{label}"));
+            assert!(!has_finalized_incremental_session(&crate_dir_path), "{label}: must not publish session");
+            let leftover_tmps = fs::read_dir(&crate_dir_path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".forge-incr-tmp-"))
+                .count();
+            assert_eq!(leftover_tmps, 0, "{label}: temp staging dir leaked");
+            let _ = fs::remove_file(&p);
+        };
+
+        // 5a. BLAKE3 mismatch on valid pack bytes.
+        let valid_zst = fs::read(store.incr_pack_path(&pack_sha)).unwrap();
+        test_bad_pack("sha-mismatch", &valid_zst, &"f".repeat(64), expected_raw, 3);
+
+        // 5b. Corrupt zstd framing.
+        test_bad_pack("corrupt-zstd", b"not-a-valid-zstd-frame", &"e".repeat(64), 10, 1);
+
+        // 5c. Bad magic.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"BADMAGIC");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        let bad_magic_sha = hash::hex_of(&raw);
+        test_bad_pack("bad-magic", &zstd_compress_raw(&raw), &bad_magic_sha, 0, 1);
+
+        // 5d. Invalid subpath (`../escape`, `.lock`, `-working`).
+        for (tag, bad_name) in [("traversal", "../escape.bin"), ("lock", "foo.lock"), ("working", "s-1-working/a")] {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&INCR_PACK_MAGIC);
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&(bad_name.len() as u16).to_le_bytes());
+            raw.extend_from_slice(bad_name.as_bytes());
+            raw.extend_from_slice(&1u64.to_le_bytes());
+            raw.push(b'a');
+            let sha = hash::hex_of(&raw);
+            test_bad_pack(tag, &zstd_compress_raw(&raw), &sha, 1, 1);
+        }
+
+        // 5e. Duplicate / unsorted filenames.
+        let mut dup_raw = Vec::new();
+        dup_raw.extend_from_slice(&INCR_PACK_MAGIC);
+        dup_raw.extend_from_slice(&2u32.to_le_bytes());
+        for name in ["a.bin", "a.bin"] {
+            dup_raw.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            dup_raw.extend_from_slice(name.as_bytes());
+            dup_raw.extend_from_slice(&1u64.to_le_bytes());
+            dup_raw.push(b'x');
+        }
+        let dup_sha = hash::hex_of(&dup_raw);
+        test_bad_pack("dup-name", &zstd_compress_raw(&dup_raw), &dup_sha, 2, 2);
+
+        // 5f. Trailing bytes after declared entries.
+        let mut trail_raw = Vec::new();
+        trail_raw.extend_from_slice(&INCR_PACK_MAGIC);
+        trail_raw.extend_from_slice(&1u32.to_le_bytes());
+        trail_raw.extend_from_slice(&(5u16).to_le_bytes());
+        trail_raw.extend_from_slice(b"a.bin");
+        trail_raw.extend_from_slice(&1u64.to_le_bytes());
+        trail_raw.push(b'x');
+        trail_raw.push(b'!'); // extra trailing byte
+        let trail_sha = hash::hex_of(&trail_raw);
+        test_bad_pack("trailing", &zstd_compress_raw(&trail_raw), &trail_sha, 1, 1);
+
+        // 5g. File-count cap & raw-size cap in stream + record parser.
+        let mut huge_count_raw = Vec::new();
+        huge_count_raw.extend_from_slice(&INCR_PACK_MAGIC);
+        huge_count_raw.extend_from_slice(&(MAX_INCR_FILES + 1).to_le_bytes());
+        let huge_count_sha = hash::hex_of(&huge_count_raw);
+        let huge_zst = zstd_compress_raw(&huge_count_raw);
+        let huge_path = dir.join("huge-count.zst");
+        fs::write(&huge_path, &huge_zst).unwrap();
+        assert!(verify_incremental_pack(&huge_path, &huge_count_sha, None, None, None).is_err());
+
+        let mut bomb_raw = Vec::new();
+        bomb_raw.extend_from_slice(&INCR_PACK_MAGIC);
+        bomb_raw.extend_from_slice(&1u32.to_le_bytes());
+        bomb_raw.extend_from_slice(&(5u16).to_le_bytes());
+        bomb_raw.extend_from_slice(b"a.bin");
+        bomb_raw.extend_from_slice(&(MAX_INCREMENTAL_SESSION_BYTES + 1).to_le_bytes());
+        let bomb_sha = hash::hex_of(&bomb_raw);
+        let bomb_zst = zstd_compress_raw(&bomb_raw);
+        let bomb_path = dir.join("bomb.zst");
+        fs::write(&bomb_path, &bomb_zst).unwrap();
+        assert!(verify_incremental_pack(&bomb_path, &bomb_sha, None, None, None).is_err());
+
+        // 5h. Parser rejects over-cap V2 records.
+        assert!(IncrementalSession::parse(&format!(
+            "forge-incr\t2\ncrate-dir\tx\nsession-dir\ts-1-2-abc\npack\t{pack_sha}\t10\t{}\t1\nend\n",
+            MAX_INCREMENTAL_SESSION_BYTES + 1
+        )).is_none());
+        assert!(IncrementalSession::parse(&format!(
+            "forge-incr\t2\ncrate-dir\tx\nsession-dir\ts-1-2-abc\npack\t{pack_sha}\t10\t10\t{}\nend\n",
+            MAX_INCR_FILES + 1
+        )).is_none());
+        assert!(IncrementalSession::parse(&format!(
+            "forge-incr\t2\ncrate-dir\tx\nsession-dir\ts-1-2-abc\npack\t{pack_sha}\t0\t10\t1\nend\n"
+        )).is_none());
+
+        // 6. Legacy V1 backward compatibility alongside V2.
+        let v1_k1 = "3".repeat(64);
+        put(&store, &dir, &v1_k1, &k2, "legacy", b"legacy-rlib");
+        let v1_blob = store.ingest_bytes(b"v1-dep-graph").unwrap();
+        let v1_sess = IncrementalSession {
+            crate_dir: "legacy-1abc".into(),
+            session_dir: "s-1000-2000-abcdef".into(),
+            payload: IncrementalPayload::V1(vec![IncrementalFile {
+                name: "dep-graph.bin".into(),
+                sha: v1_blob,
+                size: 12,
+            }]),
+        };
+        store.write_incremental(&v1_k1, &k2, &v1_sess).unwrap();
+        assert_eq!(store.peek_incremental_crate_dir(&v1_k1, &k2).as_deref(), Some("legacy-1abc"));
+        assert_eq!(store.read_incremental(&v1_k1, &k2), Some(v1_sess.clone()));
+        let v1_out = dir.join("wt-v1/incremental");
+        assert!(store.restore_incremental_session(&v1_sess, &v1_out).unwrap());
+        assert_eq!(fs::read(v1_out.join("legacy-1abc/s-1000-2000-abcdef/dep-graph.bin")).unwrap(), b"v1-dep-graph");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_incremental_lru_85_percent_watermark_and_units_untouched() {
+        let dir = test_dir("gc-incr-lru");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k2 = "9".repeat(64);
+
+        // Generate 4 incompressible-ish sessions (~16 KiB each compressed) so sizes are predictable.
+        let make_unit_with_pack = |idx: u8| -> (String, String, u64) {
+            let k1 = format!("{:02x}", idx + 0x10).repeat(32);
+            put(&store, &dir, &k1, &k2, &format!("crate{idx}"), &vec![idx + 1; 4096]);
+            let mut payload = Vec::with_capacity(20_000);
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((idx as u64) + 1);
+            for _ in 0..(20_000 / 8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                payload.extend_from_slice(&state.to_le_bytes());
+            }
+            let f = dir.join(format!("sess-{idx}.bin"));
+            fs::write(&f, &payload).unwrap();
+            let staged = store
+                .stage_incremental_pack(
+                    &format!("crate{idx}-1abc"),
+                    "s-1000-2000-abcdef",
+                    &[("dep-graph.bin".into(), f, payload.len() as u64)],
+                    16 << 20,
+                    0,
+                    |_| false,
+                )
+                .unwrap()
+                .unwrap();
+            let pack_sha = staged.pack.sha.clone();
+            let pack_len = staged.pack.compressed_bytes;
+            assert!(store.write_incremental_pack(&k1, &k2, staged).unwrap());
+            (k1, pack_sha, pack_len)
+        };
+
+        let entries: Vec<_> = (0..4).map(make_unit_with_pack).collect();
+        let now = SystemTime::now();
+        // Set mtimes: 0 oldest (-400s), 1 (-300s), 2 (-200s), 3 newest (-100s).
+        for (i, (k1, _, _)) in entries.iter().enumerate() {
+            let when = now - Duration::from_secs(((4 - i) * 100) as u64);
+            fs::File::options()
+                .write(true)
+                .open(store.incr_path(k1, &k2))
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        // Touch entry 0 to simulate HIT/Edit 1 LRU refresh: entry 0 is now newest,
+        // so eviction order must be: 1 (oldest), then 2, preserving 3 and 0.
+        store.touch(&store.incr_path(&entries[0].0, &k2));
+
+        // Plant an orphan pack in `v2/incr-packs/`.
+        let orphan_sha = "c".repeat(64);
+        let orphan_path = store.incr_pack_path(&orphan_sha);
+        fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        fs::write(&orphan_path, b"orphan-pack").unwrap();
+
+        let pack_sz = entries[0].2;
+        // Budget fits ~2.5 packs; 85% watermark (~2.125 packs) evicts 2 oldest packs (entries 1 and 2)
+        // and leaves the 2 hottest packs (entries 0 and 3).
+        let budget = pack_sz * 2 + pack_sz / 2;
+        let report = store.gc_incremental(budget).unwrap().unwrap();
+        assert_eq!(report.sessions_removed, 2, "{report:?}");
+        assert_eq!(report.sessions_kept, 2, "{report:?}");
+        assert_eq!(report.packs_removed, 3, "2 evicted packs + 1 orphan pack: {report:?}");
+        assert!(report.bytes_left <= incr_gc_target(budget), "{report:?} vs target {}", incr_gc_target(budget));
+        assert!(!orphan_path.exists());
+
+        // Entries 1 and 2 evicted; hot entries 0 and 3 preserved.
+        assert!(store.read_incremental(&entries[0].0, &k2).is_some());
+        assert!(store.read_incremental(&entries[3].0, &k2).is_some());
+        assert!(store.read_incremental(&entries[1].0, &k2).is_none());
+        assert!(store.read_incremental(&entries[2].0, &k2).is_none());
+        assert!(store.incr_pack_path(&entries[0].1).is_file());
+        assert!(store.incr_pack_path(&entries[3].1).is_file());
+        assert!(!store.incr_pack_path(&entries[1].1).exists());
+        assert!(!store.incr_pack_path(&entries[2].1).exists());
+
+        // CRITICAL: ALL 4 compiled units in `v2/units/` and their blobs in `v2/blobs/` are 100% untouched!
+        assert_eq!(store.status().units, 4);
+        for (k1, _, _) in &entries {
+            assert_eq!(store.manifests(k1).count(), 1, "unit {k1} must never be evicted by gc_incremental");
+        }
+        assert!(store.verify(true).problems.is_empty());
+
+        // Now test full `Store::gc` under a tight `max_bytes`: optional V2 packs
+        // MUST be shed BEFORE evicting compiled units in `v2/units/`.
+        let st_before = store.status();
+        let tight_budget = st_before.bytes() - st_before.incr_bytes;
+        let gc = store
+            .gc(&GcOpts { older_than: None, max_bytes: Some(tight_budget), all: false })
+            .unwrap();
+        assert_eq!(gc.units_removed, 0, "packs must be shed before evicting compiled units: {gc:?}");
+        assert_eq!(gc.units_kept, 4);
+        assert_eq!(store.status().incr_sessions, 0);
+        assert_eq!(store.status().incr_bytes, 0);
+        assert_eq!(store.status().bytes(), gc.bytes_left);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_incremental_and_collect_preserve_shared_pack_until_all_records_evicted() {
+        let dir = test_dir("gc-incr-shared-pack");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k2 = "9".repeat(64);
+        let k1_a = "a1".repeat(32);
+        let k1_b = "b2".repeat(32);
+        let k1_c = "c3".repeat(32);
+
+        let make_payload = |seed: u64| -> Vec<u8> {
+            let mut payload = Vec::with_capacity(20_000);
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed);
+            for _ in 0..(20_000 / 8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                payload.extend_from_slice(&state.to_le_bytes());
+            }
+            payload
+        };
+
+        let shared_payload = make_payload(1);
+        let other_payload = make_payload(2);
+        let shared_src = dir.join("shared.bin");
+        let other_src = dir.join("other.bin");
+        fs::write(&shared_src, &shared_payload).unwrap();
+        fs::write(&other_src, &other_payload).unwrap();
+
+        put(&store, &dir, &k1_a, &k2, "crate_a", b"unit-a");
+        put(&store, &dir, &k1_b, &k2, "crate_b", b"unit-b");
+        put(&store, &dir, &k1_c, &k2, "crate_c", b"unit-c");
+
+        let stage = |name: &str, src: &Path, len: u64| {
+            store
+                .stage_incremental_pack(
+                    name,
+                    "s-1000-2000-abcdef",
+                    &[("dep-graph.bin".into(), src.to_path_buf(), len)],
+                    16 << 20,
+                    0,
+                    |_| false,
+                )
+                .unwrap()
+                .unwrap()
+        };
+
+        let s_a = stage("cratea-1abc", &shared_src, shared_payload.len() as u64);
+        let s_b = stage("crateb-1abc", &shared_src, shared_payload.len() as u64);
+        let s_c = stage("cratec-1abc", &other_src, other_payload.len() as u64);
+        assert_eq!(s_a.pack.sha, s_b.pack.sha);
+        assert_ne!(s_a.pack.sha, s_c.pack.sha);
+        let shared_sha = s_a.pack.sha.clone();
+        let other_sha = s_c.pack.sha.clone();
+        let shared_sz = s_a.pack.compressed_bytes;
+        let other_sz = s_c.pack.compressed_bytes;
+
+        assert!(store.write_incremental_pack(&k1_a, &k2, s_a).unwrap());
+        assert!(store.write_incremental_pack(&k1_b, &k2, s_b).unwrap());
+        assert!(store.write_incremental_pack(&k1_c, &k2, s_c).unwrap());
+
+        let now = SystemTime::now();
+        let set_mtime = |k1: &str, age_secs: u64| {
+            fs::File::options()
+                .write(true)
+                .open(store.incr_path(k1, &k2))
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age_secs))
+                .unwrap();
+        };
+        // Eviction order: k1_a (shared, oldest), k1_c (other), k1_b (shared, newest).
+        set_mtime(&k1_a, 300);
+        set_mtime(&k1_c, 200);
+        set_mtime(&k1_b, 100);
+
+        // Budget above shared_sz (with 85% target > shared_sz) evicts k1_a and k1_c,
+        // leaving k1_b referencing shared_sha: shared pack must NOT be deleted.
+        let budget = shared_sz + other_sz / 2;
+        assert!(incr_gc_target(budget) >= shared_sz);
+        let report = store.gc_incremental(budget).unwrap().unwrap();
+        assert_eq!(report.sessions_removed, 2, "{report:?}");
+        assert_eq!(report.sessions_kept, 1, "{report:?}");
+        assert_eq!(report.packs_removed, 1, "only other_sha should be removed: {report:?}");
+        assert!(store.read_incremental(&k1_a, &k2).is_none());
+        assert!(store.read_incremental(&k1_c, &k2).is_none());
+        assert!(store.read_incremental(&k1_b, &k2).is_some());
+        assert!(!store.incr_pack_path(&other_sha).exists());
+        assert!(store.incr_pack_path(&shared_sha).is_file(), "shared pack must survive while k1_b still references it");
+
+        // Evicting the second (final) record deletes the shared pack.
+        let report2 = store.gc_incremental(0).unwrap().unwrap();
+        assert_eq!(report2.sessions_removed, 1, "{report2:?}");
+        assert_eq!(report2.sessions_kept, 0, "{report2:?}");
+        assert_eq!(report2.packs_removed, 1, "{report2:?}");
+        assert!(store.read_incremental(&k1_b, &k2).is_none());
+        assert!(!store.incr_pack_path(&shared_sha).exists(), "shared pack must be deleted once both records are evicted");
+
+        // Also verify full `Store::gc` (`collect`) preserves a shared pack when only 1 of 2 records is evicted.
+        let s_a2 = stage("cratea-1abc", &shared_src, shared_payload.len() as u64);
+        let s_b2 = stage("crateb-1abc", &shared_src, shared_payload.len() as u64);
+        assert!(store.write_incremental_pack(&k1_a, &k2, s_a2).unwrap());
+        assert!(store.write_incremental_pack(&k1_b, &k2, s_b2).unwrap());
+        let (unit_a_manifest, _) = store.manifests(&k1_a).next().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&unit_a_manifest)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(7200))
+            .unwrap();
+        let gc1 = store
+            .gc(&GcOpts { older_than: Some(Duration::from_secs(3600)), max_bytes: None, all: false })
+            .unwrap();
+        assert_eq!(gc1.units_removed, 1);
+        assert!(store.read_incremental(&k1_a, &k2).is_none());
+        assert!(store.read_incremental(&k1_b, &k2).is_some());
+        assert!(store.incr_pack_path(&shared_sha).is_file(), "shared pack must survive collect when k1_b remains");
+
+        let gc2 = store
+            .gc(&GcOpts { older_than: None, max_bytes: None, all: true })
+            .unwrap();
+        assert_eq!(gc2.units_removed, 2);
+        assert!(store.read_incremental(&k1_b, &k2).is_none());
+        assert!(!store.incr_pack_path(&shared_sha).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_config_incr_max_size_parsing_serialization_and_precedence() {
+        let dir = test_dir("incr-max-size-cfg");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Default when unset.
+        assert_eq!(resolve_incr_max_size_with(&home, None), (DEFAULT_INCR_MAX_BYTES, IncrMaxSizeSource::Default));
+
+        // TOML parse & round-trip (including 0 to disable).
+        let cfg = StoreConfig::parse("[store]\nincr_max_size = \"512M\"\n").unwrap();
+        assert_eq!(cfg.incr_max_size, Some(512_000_000));
+        assert_eq!(StoreConfig::parse(&cfg.to_toml()).unwrap(), cfg);
+
+        let cfg_zero = StoreConfig::parse("[store]\nincr_max_size = \"0\"\n").unwrap();
+        assert_eq!(cfg_zero.incr_max_size, Some(0));
+        assert_eq!(StoreConfig::parse(&cfg_zero.to_toml()).unwrap(), cfg_zero);
+        assert_eq!(StoreConfig::parse("[store]\nincr_max_size = 0\n").unwrap().incr_max_size, Some(0));
+        assert!(StoreConfig::parse("[store]\nincr_max_size = \"bogus\"\n").is_err());
+
+        // Save config and verify precedence: env > config > default.
+        save_store_config(&home, &cfg).unwrap();
+        assert_eq!(resolve_incr_max_size_with(&home, None), (512_000_000, IncrMaxSizeSource::Config));
+        assert_eq!(resolve_incr_max_size_with(&home, Some("128M")), (128_000_000, IncrMaxSizeSource::Env));
+        assert_eq!(resolve_incr_max_size_with(&home, Some("0")), (0, IncrMaxSizeSource::Env));
+
+        // Per-pack cap helper clamps to [16 MiB, 128 MiB] and returns 0 when disabled.
+        assert_eq!(max_incremental_pack_bytes(0), 0);
+        assert_eq!(max_incremental_pack_bytes(1_000_000), 16 << 20);
+        assert_eq!(max_incremental_pack_bytes(DEFAULT_INCR_MAX_BYTES), 96 << 20);
+        assert_eq!(max_incremental_pack_bytes(4 << 30), 128 << 20);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

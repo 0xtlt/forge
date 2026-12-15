@@ -1151,43 +1151,60 @@ profile in a target directory that does not have it yet (or one freshly seeded
 by `forge worktree seed`, marked with `.forge-seeded` until the first build
 succeeds), the wrapper drops Cargo's `-C incremental` flag;
 cargo is not told (`CARGO_INCREMENTAL=0` is in its fingerprints: the second
-build would compile everything again). On a miss outside CI, the Forge backend
-warms an isolated incremental session for eligible workspace units by default,
-including units with untracked build inputs. It installs the session locally,
-trading cold build time and disk space for faster first edits. In CI (when a
-standard CI environment variable is set), default warming stays off. Setting
-`FORGE_STORE_INCREMENTAL=0` (or any non-true value) disables warming
-everywhere; setting `FORGE_STORE_INCREMENTAL=1` (or `true`, `yes`, `on`)
-enables portable cross-worktree session caching even in CI. The wrapper leaves
-Cargo's incremental flag alone when `CARGO_INCREMENTAL` is set, when the
-rustflags name an incremental directory, or when a cargo config file names the
-target directory.
+build would compile everything again). Outside CI (when no standard CI
+environment variable is set and `incr_max_size > 0`), portable solid-zstd
+incremental session caching is ON by default for eligible workspace crates on
+nightly toolchains or when Forge's plugin already sets `RUSTC_BOOTSTRAP=1`
+(respecting `RUSTC_BOOTSTRAP=-1`; ordinary stable `--llvm` builds never enable
+`RUSTC_BOOTSTRAP=1`). In CI, both warming and pack caching stay OFF by default
+so CI pays zero extra compression or storage overhead. Setting
+`FORGE_STORE_INCREMENTAL=0` (or `false`, `no`, `off`) disables warming and pack
+caching everywhere; setting `FORGE_STORE_INCREMENTAL=1` (or `true`, `yes`,
+`on`) enables it even in CI (unless `incr_max_size == 0`). Setting
+`store.incr_max_size = "0"` or `FORGE_STORE_INCR_MAX_SIZE=0` disables pack
+caching in `v2/incr-packs/` while allowing Forge local warming outside CI. The
+wrapper leaves Cargo's incremental flag alone when `CARGO_INCREMENTAL` is set,
+when the rustflags name an incremental directory, or when a cargo config file
+names the target directory.
 
-With opt-in `FORGE_STORE_INCREMENTAL=1` (off by default; also accepts `true`,
-`yes`, `on`, and applies in CI as well), eligible workspace crates whose
-`--out-dir` is workspace-relative
-are compiled with `-Zremap-cwd-prefix=.` and a relative
-`--out-dir` on nightly toolchains (or when Forge's plugin already sets
-`RUSTC_BOOTSTRAP=1`, respecting `RUSTC_BOOTSTRAP=-1`; ordinary stable `--llvm`
-builds never enable `RUSTC_BOOTSTRAP=1`). On a cold miss, `rustc` runs in an
-isolated temporary incremental directory and stores the finalized session
-separately under `v2/incr/<ab>/<k1>/<k2>` referencing blobs in `v2/blobs/`
-(leaving `v2/units/` manifests unchanged). On a store hit in another worktree,
-restore is lazy: Forge writes only a small pointer under
-`<incremental>/.forge-pending/<crate>-<extra>.ptr` and materializes the cached
-session right before `rustc` runs on the first warm edit of that crate (never
-clobbering an existing local finalized session, and degrading gracefully if any
-optional incremental blob is missing). `forge store verify` checks `v2/incr/`
-independently and quarantines only a broken incremental record while leaving
-the compiled unit in `v2/units/` intact; `forge store gc` evicts `v2/incr/`
-records alongside their parent units so no orphan blobs remain.
+Eligible workspace crates whose `--out-dir` is workspace-relative are compiled
+with `-Zremap-cwd-prefix=.` and a relative `--out-dir`. Registry dependencies
+never pass `-C incremental` and never enter `v2/incr/` or `v2/incr-packs/`. On
+a cold miss, `rustc` runs in an isolated temporary incremental directory. After
+leak scanning, the finalized session is streamed outside all locks through
+BLAKE3 and zstd level 1 into a deterministic `FINCR002` pack in `v2/tmp/`, then
+published under a non-blocking shared `v2/incr.lock` to
+`v2/incr-packs/<ab>/<pack_blake3>.zst` with a `forge-incr\t2` record under
+`v2/incr/<ab>/<k1>/<k2>` (leaving `v2/units/` manifests and `v2/blobs/`
+unchanged, while retaining read compatibility with legacy `forge-incr\t1`
+records). Packs larger than `(incr_max_size / 4).clamp(16 MiB, 128 MiB)` or
+sessions over 256 MiB raw / 4096 files are skipped without affecting normal
+unit storage.
+
+On a store hit in another worktree, restore is lazy: Forge peeks `crate-dir`
+from `v2/incr/<ab>/<k1>/<k2>` (zero pack I/O), refreshes its LRU mtime, writes
+only a small pointer under `<incremental>/.forge-pending/<crate>-<extra>.ptr`,
+and materializes the cached session via streaming zstd + BLAKE3 verification
+under shared `v2/incr.lock` right before `rustc` runs on the first warm edit of
+that crate (never clobbering an existing local finalized session, refreshing
+LRU mtime again, and degrading gracefully if a pack is missing or damaged). A
+dedicated incremental-only LRU sweep (`v2/incr.lock`, throttled by `v2/incr.gc`
+to 30 s inline and also run after builds) evicts oldest `v2/incr/` records down
+to 85% of `store.incr_max_size` (default 384 MiB) and unlinks unreferenced
+`.zst` packs without ever touching `v2/units/` or `v2/blobs/`. `forge store
+verify` audits `v2/incr-packs/` and `v2/incr/` independently via streaming zstd
++ BLAKE3 decode and quarantines only damaged incremental packs/records while
+leaving compiled units intact; `forge store gc` acquires `v2/gc.lock` then
+`v2/incr.lock`, enforces `incr_max_size`, sheds optional V2 incremental packs
+before evicting compiled units when `store.max_size` is tight, and sweeps
+orphan records and packs.
 When `CARGO_TARGET_DIR` lies outside the workspace, `--out-dir` cannot be made
 workspace-relative and the session would name the checkout: a cold miss still
 runs `rustc` in a fresh incremental directory and installs the session in the
 checkout's own `<incremental>/`, so the first edit there is incremental, but
-nothing goes to `v2/incr/` and store hits stage no pointer. Warm edits there
-get the cold build's `--remap-path-prefix` mapping of the workspace, which
-`rustc` requires to keep the session.
+nothing goes to `v2/incr/` or `v2/incr-packs/` and store hits stage no pointer.
+Warm edits there get the cold build's `--remap-path-prefix` mapping of the
+workspace, which `rustc` requires to keep the session.
 
 `FORGE_RELOCATE_WORKSPACE=0` turns all of this off (the next build compiles
 the workspace's crates again). Because `DW_AT_comp_dir` is `.` and cacheable

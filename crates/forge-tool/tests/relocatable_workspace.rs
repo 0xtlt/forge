@@ -963,6 +963,25 @@ fn collect_store_incr_records(store_root: &Path) -> Vec<String> {
     collect_store_records(store_root, "incr")
 }
 
+fn collect_store_incr_packs(store_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let packs = store_root.join("v2/incr-packs");
+    let Ok(shards) = fs::read_dir(packs) else {
+        return out;
+    };
+    for shard in shards.flatten() {
+        if let Ok(entries) = fs::read_dir(shard.path()) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_file()) {
+                    out.push(entry.path());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn pending_ptrs_under(incr_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(incr_root.join(".forge-pending")) else {
@@ -1047,27 +1066,50 @@ fn run_portable_incremental_e2e(label: &str, forge_cargo: Option<&str>, check_ru
         "{label}: v2/units/ manifests must remain free of incremental lines"
     );
     let incr_records = collect_store_incr_records(&store_root);
-    let mut incr_blob_shas = Vec::new();
+    let mut incr_packs = Vec::new();
     for text in &incr_records {
+        assert!(
+            text.starts_with("forge-incr\t2\n"),
+            "{label}: expected forge-incr v2 record, got:\n{text}"
+        );
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("file\t")
-                && let Some(sha) = rest.split('\t').next()
-            {
-                incr_blob_shas.push(sha.to_string());
+            if let Some(rest) = line.strip_prefix("pack\t") {
+                let parts: Vec<&str> = rest.split('\t').collect();
+                assert_eq!(parts.len(), 4, "{label}: malformed pack line: {line}");
+                let sha = parts[0].to_string();
+                let compressed: u64 = parts[1].parse().unwrap();
+                let raw: u64 = parts[2].parse().unwrap();
+                let count: u32 = parts[3].parse().unwrap();
+                assert!(compressed > 0 && raw > 0 && count > 0, "{label}: {line}");
+                assert!(
+                    compressed < raw,
+                    "{label}: expected solid zstd pack to compress session ({compressed} vs {raw})"
+                );
+                incr_packs.push(sha);
             }
         }
     }
-    assert!(!incr_blob_shas.is_empty(), "{label}: expected incremental session blobs in v2/incr/");
+    assert!(!incr_packs.is_empty(), "{label}: expected solid-zstd packs in v2/incr/");
+    let pack_files = collect_store_incr_packs(&store_root);
+    assert!(!pack_files.is_empty(), "{label}: expected .zst files in v2/incr-packs/");
 
-    // 2. Verify ZERO wt1 checkout path leaks inside any stored incremental blob.
+    // 2. Verify ZERO wt1 checkout path leaks inside any stored solid-zstd pack
+    //    and that packs live in `v2/incr-packs/` (not `v2/blobs/`).
     let wt1_spelled = wt1.to_str().unwrap().as_bytes();
     let wt1_real_buf = wt1.canonicalize().unwrap();
     let wt1_real = wt1_real_buf.to_str().unwrap().as_bytes();
-    for sha in &incr_blob_shas {
-        let blob = store_root.join("v2/blobs").join(&sha[..2]).join(sha);
-        let data = fs::read(&blob).unwrap();
-        assert!(!contains_bytes(&data, wt1_spelled), "{label}: wt1 path leaked into incremental blob {sha}");
-        assert!(!contains_bytes(&data, wt1_real), "{label}: canonical wt1 path leaked into incremental blob {sha}");
+    for sha in &incr_packs {
+        let pack_path = store_root.join("v2/incr-packs").join(&sha[..2]).join(format!("{sha}.zst"));
+        assert!(pack_path.is_file(), "{label}: missing pack {}", pack_path.display());
+        assert!(
+            !store_root.join("v2/blobs").join(&sha[..2]).join(sha).exists(),
+            "{label}: incremental pack must stay isolated from v2/blobs/"
+        );
+        let compressed = fs::read(&pack_path).unwrap();
+        let data = zstd::stream::decode_all(compressed.as_slice()).unwrap();
+        assert!(data.starts_with(b"FINCR002"), "{label}: bad pack magic in {sha}");
+        assert!(!contains_bytes(&data, wt1_spelled), "{label}: wt1 path leaked into incremental pack {sha}");
+        assert!(!contains_bytes(&data, wt1_real), "{label}: canonical wt1 path leaked into incremental pack {sha}");
     }
 
     // 3. Cold dev build in wt2 hits store and uses LAZY restore:
@@ -1166,6 +1208,7 @@ fn run_portable_incremental_e2e(label: &str, forge_cargo: Option<&str>, check_ru
     assert_eq!(count_store_blobs(&store_root), 0, "{label}: expected 0 orphan blobs after gc --max-size 0");
     assert!(collect_store_manifests(&store_root).is_empty(), "{label}: expected 0 manifests after gc --max-size 0");
     assert!(collect_store_incr_records(&store_root).is_empty(), "{label}: expected 0 v2/incr records after gc --max-size 0");
+    assert!(collect_store_incr_packs(&store_root).is_empty(), "{label}: expected 0 v2/incr-packs files after gc --max-size 0");
 }
 
 #[test]
@@ -1279,6 +1322,14 @@ fn stable_llvm_with_store_incremental_never_enables_rustc_bootstrap() {
 #[test]
 fn forge_store_incremental_default_local_and_explicit_modes_interoperate() {
     let plugin = std::env::var_os("FORGE_BACKEND").is_some();
+    let rustc_vv = Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let can_remap_cwd = plugin || rustc_vv.contains("nightly") || rustc_vv.contains("dev");
+
     let sandbox = Sandbox::new("store-incr-modes");
     let wt1 = sandbox.0.join("wt1");
     let wt2 = sandbox.0.join("wt2");
@@ -1287,81 +1338,68 @@ fn forge_store_incremental_default_local_and_explicit_modes_interoperate() {
     let wt5 = sandbox.0.join("wt5");
     let wt_off = sandbox.0.join("wt-off");
     let wt_ci = sandbox.0.join("wt-ci");
-    for wt in [&wt1, &wt2, &wt3, &wt4, &wt5, &wt_off, &wt_ci] {
+    let wt_zero = sandbox.0.join("wt-zero");
+    for wt in [&wt1, &wt2, &wt3, &wt4, &wt5, &wt_off, &wt_ci, &wt_zero] {
         write_multi_mod(wt);
     }
 
-    // Outside CI, the plugin warms local sessions by default, while sharing
-    // sessions across worktrees remains opt-in.
+    // 1. Default outside CI (FORGE_STORE_INCREMENTAL unset, CI env cleared):
+    //    bounded solid-zstd incremental packs are ON by default for eligible
+    //    workspace crates (nightly or Forge plugin; stable `--llvm` stays off).
     let (hits1, misses1) = sandbox.build(&wt1, &["build"], &[]);
     assert!(hits1.is_empty());
     assert!(misses1.iter().any(|m| m == &("big".into(), "stored".into())), "{misses1:?}");
     let wt1_incr = wt1.join("target/debug/incremental");
-    assert_eq!(session_object_files(&wt1_incr, "big").is_empty(), !plugin);
+    assert_eq!(session_object_files(&wt1_incr, "big").is_empty(), !can_remap_cwd);
     let store_root = sandbox.0.join("home/store");
     assert!(collect_store_manifests(&store_root).iter().all(|t| !t.contains("incr-dir\t")));
-    assert!(collect_store_incr_records(&store_root).is_empty());
+    assert_eq!(!collect_store_incr_records(&store_root).is_empty(), can_remap_cwd);
+    assert_eq!(!collect_store_incr_packs(&store_root).is_empty(), can_remap_cwd);
 
-    // Second checkout with default settings hits the store with zero local
-    // sessions or pending pointers.
+    // 2. Second checkout with default settings hits the store and lazily stages
+    //    `.forge-pending/` pointers with ZERO pack decompression on hit.
     let (hits2, misses2) = sandbox.build(&wt2, &["build"], &[]);
     assert!(hits2.is_superset(&set(&["big", "app"])), "{hits2:?} {misses2:?}");
     assert!(misses2.is_empty(), "{misses2:?}");
     assert!(finalized_sessions_under(&wt2.join("target/debug/incremental")).is_empty());
-    assert!(pending_ptrs_under(&wt2.join("target/debug/incremental")).is_empty());
+    assert_eq!(
+        pending_ptrs_under(&wt2.join("target/debug/incremental")).iter().any(|p| p.starts_with("big")),
+        can_remap_cwd
+    );
 
-    // Explicit opt-out (=0) also hits the store populated by default warming.
+    // 3. Edit 1 on wt2 with default settings materializes the cached zstd pack
+    //    and advances the incremental session cleanly.
+    if can_remap_cwd {
+        fs::write(
+            wt2.join("crates/big/src/a.rs"),
+            "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 99 }\n",
+        )
+        .unwrap();
+        let out = sandbox.forge(&wt2, &["build"], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            !stderr.contains("could not create session directory lock file")
+                && !stderr.contains("completely ignoring cache"),
+            "wt2 Edit 1 failed to reuse restored incremental pack:\n{stderr}"
+        );
+        assert!(
+            stderr.lines().any(|l| l.starts_with("forge:   miss big ") && l.ends_with(" incremental")),
+            "expected incremental Edit 1 for `big`:\n{stderr}"
+        );
+        assert!(!finalized_sessions_under(&wt2.join("target/debug/incremental")).is_empty());
+        assert_eq!(run(&wt2.join("target/debug/app")), "crates/big/src/lib.rs 109 37");
+    }
+
+    // 4. Explicit opt-out (=0) still gets store hits from a default-populated
+    //    store without staging any pending pointers or local sessions.
     let (hits5, misses5) = sandbox.build(&wt5, &["build"], &[("FORGE_STORE_INCREMENTAL", "0")]);
     assert!(hits5.is_superset(&set(&["big", "app"])), "{hits5:?} {misses5:?}");
     assert!(misses5.is_empty(), "{misses5:?}");
     assert!(finalized_sessions_under(&wt5.join("target/debug/incremental")).is_empty());
     assert!(pending_ptrs_under(&wt5.join("target/debug/incremental")).is_empty());
 
-    // With default local settings (FORGE_STORE_INCREMENTAL unset, CI env cleared),
-    // the warm edit on wt1 reuses the cold local session without discarding cache.
-    if plugin {
-        let cold_sessions = finalized_sessions_under(&wt1_incr);
-        let (big_crate_dir, cold_big_session, _) = cold_sessions
-            .iter()
-            .find(|(c, _, _)| c.starts_with("big-"))
-            .cloned()
-            .unwrap_or_else(|| panic!("expected cold finalized session for `big`: {cold_sessions:?}"));
-        fs::write(
-            wt1.join("crates/big/src/a.rs"),
-            "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 99 }\n",
-        )
-        .unwrap();
-        let out = sandbox.forge(&wt1, &["build"], &[]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{stderr}");
-        assert!(
-            !stderr.contains("could not create session directory lock file"),
-            "rustc could not lock local warmed session:\n{stderr}"
-        );
-        assert!(
-            !stderr.contains("completely ignoring cache"),
-            "rustc discarded local warmed incremental cache:\n{stderr}"
-        );
-        assert!(
-            stderr.lines().any(|l| l.starts_with("forge:   miss big ") && l.ends_with(" incremental")),
-            "expected incremental warm edit for `big`:\n{stderr}"
-        );
-        let warm_sessions = finalized_sessions_under(&wt1_incr);
-        let (_, warm_big_session, _) = warm_sessions
-            .iter()
-            .find(|(c, _, _)| c == &big_crate_dir)
-            .cloned()
-            .unwrap_or_else(|| panic!("missing updated `big` session after warm edit: {warm_sessions:?}"));
-        assert_ne!(
-            cold_big_session, warm_big_session,
-            "expected warm edit to advance the cold local incremental session"
-        );
-        assert!(!session_object_files(&wt1_incr, "big").is_empty());
-        assert_eq!(run(&wt1.join("target/debug/app")), "crates/big/src/lib.rs 109 37");
-        assert!(collect_store_incr_records(&store_root).is_empty());
-    }
-
-    // Explicit opt-out (=0) leaves no local session on a cold miss.
+    // 5. Explicit opt-out (=0) leaves no local session or store pack on a cold miss.
     let home_off = sandbox.0.join("home-off");
     let (_, misses_off) = sandbox.build(
         &wt_off,
@@ -1371,9 +1409,10 @@ fn forge_store_incremental_default_local_and_explicit_modes_interoperate() {
     assert!(misses_off.iter().any(|m| m == &("big".into(), "stored".into())), "{misses_off:?}");
     assert!(finalized_sessions_under(&wt_off.join("target/debug/incremental")).is_empty());
     assert!(collect_store_incr_records(&home_off.join("store")).is_empty());
+    assert!(collect_store_incr_packs(&home_off.join("store")).is_empty());
 
-    // In CI (GITHUB_ACTIONS=true, without CI so Cargo still passes -C incremental),
-    // default warming stays off on a cold miss.
+    // 6. In CI (GITHUB_ACTIONS=true, without CI so Cargo still passes -C incremental),
+    //    default warming and pack caching stay OFF on a cold miss.
     let home_ci = sandbox.0.join("home-ci");
     let (_, misses_ci) = sandbox.build(
         &wt_ci,
@@ -1383,23 +1422,97 @@ fn forge_store_incremental_default_local_and_explicit_modes_interoperate() {
     assert!(misses_ci.iter().any(|m| m == &("big".into(), "stored".into())), "{misses_ci:?}");
     assert!(finalized_sessions_under(&wt_ci.join("target/debug/incremental")).is_empty());
     assert!(collect_store_incr_records(&home_ci.join("store")).is_empty());
+    assert!(collect_store_incr_packs(&home_ci.join("store")).is_empty());
 
-    // Conversely, a store populated with FORGE_STORE_INCREMENTAL=1 still gives
-    // store hits when a checkout builds with default settings (unset), without
-    // writing pending pointers or restoring incremental sessions.
+    // 7. Explicit FORGE_STORE_INCREMENTAL=1 overrides CI default-off and caches packs.
     let home2 = sandbox.0.join("home2");
     let h2 = home2.to_str().unwrap();
-    let (hits3, misses3) = sandbox.build(&wt3, &["build"], &[("FORGE_HOME", h2), ("FORGE_STORE_INCREMENTAL", "1")]);
+    let (hits3, misses3) = sandbox.build(
+        &wt3,
+        &["build"],
+        &[("FORGE_HOME", h2), ("GITHUB_ACTIONS", "true"), ("FORGE_STORE_INCREMENTAL", "1")],
+    );
     assert!(hits3.is_empty());
     assert!(misses3.iter().any(|m| m == &("big".into(), "stored".into())));
-    assert!(!finalized_sessions_under(&wt3.join("target/debug/incremental")).is_empty());
-    assert!(!collect_store_incr_records(&home2.join("store")).is_empty());
+    assert_eq!(!finalized_sessions_under(&wt3.join("target/debug/incremental")).is_empty(), can_remap_cwd);
+    assert_eq!(!collect_store_incr_records(&home2.join("store")).is_empty(), can_remap_cwd);
+    assert_eq!(!collect_store_incr_packs(&home2.join("store")).is_empty(), can_remap_cwd);
 
-    let (hits4, misses4) = sandbox.build(&wt4, &["build"], &[("FORGE_HOME", h2)]);
+    // Another CI checkout without opt-in gets store hits and writes no pending pointers.
+    let (hits4, misses4) = sandbox.build(&wt4, &["build"], &[("FORGE_HOME", h2), ("GITHUB_ACTIONS", "true")]);
     assert!(hits4.is_superset(&set(&["big", "app"])), "{hits4:?} {misses4:?}");
     assert!(misses4.is_empty(), "{misses4:?}");
     assert!(finalized_sessions_under(&wt4.join("target/debug/incremental")).is_empty());
     assert!(pending_ptrs_under(&wt4.join("target/debug/incremental")).is_empty());
+
+    // 8. `FORGE_STORE_INCR_MAX_SIZE=0` disables pack caching even outside CI and with `=1`.
+    let home_zero = sandbox.0.join("home-zero");
+    let (_, misses_zero) = sandbox.build(
+        &wt_zero,
+        &["build"],
+        &[
+            ("FORGE_HOME", home_zero.to_str().unwrap()),
+            ("FORGE_STORE_INCR_MAX_SIZE", "0"),
+            ("FORGE_STORE_INCREMENTAL", "1"),
+        ],
+    );
+    assert!(misses_zero.iter().any(|m| m == &("big".into(), "stored".into())), "{misses_zero:?}");
+    assert!(collect_store_incr_records(&home_zero.join("store")).is_empty());
+    assert!(collect_store_incr_packs(&home_zero.join("store")).is_empty());
+}
+
+/// Non-workspace dependencies (path deps outside the workspace and registry
+/// deps) MUST NEVER enter `v2/incr/` or `v2/incr-packs/`.
+#[test]
+fn non_workspace_dependencies_never_enter_incr_packs() {
+    let plugin = std::env::var_os("FORGE_BACKEND").is_some();
+    let rustc_vv = Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if !plugin && !(rustc_vv.contains("nightly") || rustc_vv.contains("dev")) {
+        return;
+    }
+    let sandbox = Sandbox::new("ws-only-incr");
+    let ext = sandbox.0.join("ext_dep");
+    fs::create_dir_all(ext.join("src")).unwrap();
+    fs::write(
+        ext.join("Cargo.toml"),
+        "[package]\nname = \"ext_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ext.join("src/lib.rs"), "pub fn ext_val() -> u32 { 7 }\n").unwrap();
+
+    let ws = sandbox.0.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"ws_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\next_dep = {{ path = \"{}\" }}\n",
+            ext.display()
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("src/main.rs"), "fn main() { println!(\"{}\", ext_dep::ext_val()); }\n").unwrap();
+
+    let (_, misses) = sandbox.build(&ws, &["build"], &[]);
+    assert!(misses.iter().any(|(c, why)| c == "ws_app" && why == "stored"), "{misses:?}");
+    assert!(misses.iter().any(|(c, why)| c == "ext_dep" && why == "stored"), "{misses:?}");
+
+    let store_root = sandbox.0.join("home/store");
+    let incr_records = collect_store_incr_records(&store_root);
+    assert!(!incr_records.is_empty(), "expected workspace crate ws_app in v2/incr/");
+    assert!(
+        incr_records.iter().any(|r| r.contains("crate-dir\tws_app-")),
+        "expected ws_app record in v2/incr/, got {incr_records:?}"
+    );
+    assert!(
+        incr_records.iter().all(|r| !r.contains("ext_dep")),
+        "non-workspace dep ext_dep must NEVER enter v2/incr/: {incr_records:?}"
+    );
+    assert_eq!(collect_store_incr_packs(&store_root).len(), 1);
 }
 
 #[test]
