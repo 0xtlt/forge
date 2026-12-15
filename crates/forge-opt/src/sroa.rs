@@ -2354,13 +2354,42 @@ fn copy_pieces(mut cuts: SmallVec<[i64; 8]>) -> Pieces {
 /// regions, or overlapping loop-interior accesses at least as wide as the
 /// copy (leaving `ppv_lite86`'s word-wide copies from `rand_chacha`'s
 /// 32-word state to [`expand_memops`]).
+fn f32_half_types(su: &SlotUses, a: &Access) -> Option<[Type; 2]> {
+    if a.ty != Type::I64 {
+        return None;
+    }
+    let mut halves: [Option<Type>; 2] = [None; 2];
+    let mut has_f32 = false;
+    for b in &su.accesses {
+        let b_len = i64::from(b.ty.bytes());
+        if b_len >= 8 || b.off + b_len <= a.off || b.off >= a.off + 8 {
+            continue;
+        }
+        let rel = b.off - a.off;
+        if b_len != 4 || (rel != 0 && rel != 4) {
+            return None;
+        }
+        let h = (rel / 4) as usize;
+        match (halves[h], b.ty) {
+            (None, Type::F32) => {
+                halves[h] = Some(Type::F32);
+                has_f32 = true;
+            }
+            (None, Type::I32) => {
+                halves[h] = Some(Type::I32);
+            }
+            (Some(t), ty) if t == ty => {}
+            _ => return None,
+        }
+    }
+    has_f32.then(|| [halves[0].unwrap_or(Type::I32), halves[1].unwrap_or(Type::I32)])
+}
+
 fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
-    let ana = analyses_loops(f);
-    let li = ana.li();
+    let mut ana = None;
     let mut iblock: Option<Vec<Block>> = None;
-    // (load, store) of each copy to split, with the cuts of the slot sides
-    // (relative to the copy).
-    type Plan = (Inst, Inst, SmallVec<[i64; 8]>);
+    // (load, store, cuts, optional F32/I32 half types for 8-byte float-pair copies).
+    type Plan = (Inst, Inst, SmallVec<[i64; 8]>, Option<[Type; 2]>);
     let mut plans: Vec<Plan> = Vec::new();
     let mut uses: Option<Vec<u32>> = None;
     let mut store_of: Option<std::collections::HashMap<Value, Inst>> = None;
@@ -2372,16 +2401,23 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
             if !matches!(a.ty, Type::I16 | Type::I32 | Type::I64) {
                 continue;
             }
-            if li.loops.is_empty() {
-                return false;
-            }
-            let iblock = iblock.get_or_insert_with(|| inst_blocks(f));
-            let block_of = |i: Inst| iblock.get(i.index()).copied().filter(|b| b.is_valid());
-            let Some(at) = block_of(a.inst) else { continue };
-            let oftener = |i: Inst| {
-                block_of(i).and_then(|b| li.block_loop[b.index()]).is_some_and(|k| !li.loops[k as usize].blocks.contains(&at))
+            let f32_halves = f32_half_types(su, a);
+            let cuts = if f32_halves.is_some() {
+                SmallVec::from_slice(&[0, 4, 8])
+            } else {
+                let li = ana.get_or_insert_with(|| analyses_loops(f)).li();
+                if li.loops.is_empty() {
+                    continue;
+                }
+                let iblock = iblock.get_or_insert_with(|| inst_blocks(f));
+                let block_of = |i: Inst| iblock.get(i.index()).copied().filter(|b| b.is_valid());
+                let Some(at) = block_of(a.inst) else { continue };
+                let oftener = |i: Inst| {
+                    block_of(i).and_then(|b| li.block_loop[b.index()]).is_some_and(|k| !li.loops[k as usize].blocks.contains(&at))
+                };
+                let Some(cuts) = narrower_cuts(su, a, oftener) else { continue };
+                cuts
             };
-            let Some(cuts) = narrower_cuts(su, a, oftener) else { continue };
             let uses = uses.get_or_insert_with(|| use_counts(f));
             let pair = if a.store {
                 let InstData::Store { flags, value, .. } = *f.inst(a.inst) else { continue };
@@ -2418,15 +2454,32 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
                 }
             };
             match plans.iter_mut().find(|p| p.0 == pair.0) {
-                Some(p) => p.2.extend(cuts),
-                None => plans.push((pair.0, pair.1, cuts)),
+                Some(p) => {
+                    p.2.extend(cuts);
+                    if let Some(ht) = f32_halves {
+                        p.3 = match p.3 {
+                            None => Some(ht),
+                            Some([a0, a1]) => Some([
+                                if a0 == Type::F32 || ht[0] == Type::F32 { Type::F32 } else { Type::I32 },
+                                if a1 == Type::F32 || ht[1] == Type::F32 { Type::F32 } else { Type::I32 },
+                            ]),
+                        };
+                    }
+                }
+                None => plans.push((pair.0, pair.1, cuts, f32_halves)),
             }
         }
     }
     // Pieces per plan; a copy that stays whole is dropped.
     let mut todo: Vec<(Inst, Inst, Pieces)> = Vec::new();
-    for (l, st, cuts) in plans {
-        let pieces = copy_pieces(cuts);
+    for (l, st, cuts, f32_halves) in plans {
+        let mut pieces = copy_pieces(cuts);
+        if let Some([t0, t1]) = f32_halves
+            && pieces.as_slice() == [(0, Type::I32), (4, Type::I32)]
+        {
+            pieces[0].1 = t0;
+            pieces[1].1 = t1;
+        }
         let (InstData::Load { addr: la, offset: lo, .. }, InstData::Store { addr: sa, offset: so, .. }) = (*f.inst(l), *f.inst(st)) else { continue };
         // Between two slots, keep the copy whole when either side has memops
         // (`expand_memops` cuts a `memcpy` by its wide copies), aliases the
@@ -2441,6 +2494,7 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
             let ssu = &an.slots[ss.index()];
             let copy_len = pieces.last().map_or(0, |&(p, ty)| p + i64::from(ty.bytes()));
             let has_loop_wide = |su: &SlotUses, base_off: i64| {
+                let Some(li) = ana.as_ref().map(|a| a.li()) else { return false };
                 su.accesses.iter().any(|acc| {
                     let alen = i64::from(acc.ty.bytes());
                     alen >= copy_len
@@ -4843,6 +4897,57 @@ block3:
     /// right before the copy aligns the copy cuts to the narrow store so we do
     /// not emit an overlapping 8-byte load (STLF stall) and CSE/DCE can forward
     /// the field and drop trailing padding.
+    #[test]
+    fn splits_f32_backed_i64_copies_outside_loops() {
+        // `[f32; 2]` copied via a single-use `i64` load/store to `sret` outside any loop
+        // splits into two `f32` stores with zero `bitcast`/`bor`.
+        let src = r#"
+data @out local data align 4 = "\00\00\00\00\00\00\00\00"
+func @f(f32, f32) export {
+  ss0 = slot 8 align 4
+block0(x: f32, y: f32):
+  p = stack_addr ss0
+  store notrap stack x, p
+  store notrap stack y, p+4
+  w = load.i64 notrap stack p
+  out = symbol_addr @out
+  store notrap w, out
+  return
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0, "{f}");
+        assert_eq!(
+            count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::F32)),
+            2,
+            "{f}"
+        );
+        let args = [Val::f32(-0.0), Val::f32(f32::from_bits(0x7fc0_1234))];
+        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+
+        // Negative: plain `[i32; 2]` copy outside any loop stays a single `i64` store.
+        let int_src = r#"
+func @f(i64, i32, i32) export {
+  ss0 = slot 8 align 4
+block0(out: i64, x: i32, y: i32):
+  p = stack_addr ss0
+  store notrap stack x, p
+  store notrap stack y, p+4
+  w = load.i64 notrap stack p
+  store notrap w, out
+  return
+}
+"#;
+        let (_, after_int, id_int) = scalarize(int_src);
+        let fi = after_int.body(id_int).unwrap();
+        assert_eq!(
+            count_insts(fi, |d| matches!(d, InstData::Store { value, .. } if fi.value_type(*value) == Type::I64)),
+            1,
+            "plain i32 pair outside loops should stay one i64 store:\n{fi}"
+        );
+    }
+
     #[test]
     fn copy_from_escaped_slot_with_narrow_store_aligns_cuts() {
         use forge_interp::{check_refines, run_outcome};
