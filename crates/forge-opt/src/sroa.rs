@@ -226,14 +226,16 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
                     let r = f.first_result(i);
                     let (dx, dy) = (a.derived_of::<RESOLVED>(f, x), a.derived_of::<RESOLVED>(f, y));
+                    let norm = |off: i64| if f.ptr_32 { i64::from(off as i32) } else { off };
                     match (dx, dy) {
                         (None, None) => {}
                         (Some((s, o)), None) if let Some((_, k)) = iconst_of(f, y) => {
                             let k = k as u64 as i64;
-                            a.derived[r.index()] = (s, if op == BinaryOp::Iadd { o.wrapping_add(k) } else { o.wrapping_sub(k) });
+                            let off = if op == BinaryOp::Iadd { o.wrapping_add(k) } else { o.wrapping_sub(k) };
+                            a.derived[r.index()] = (s, norm(off));
                         }
                         (None, Some((s, o))) if op == BinaryOp::Iadd && let Some((_, k)) = iconst_of(f, x) => {
-                            a.derived[r.index()] = (s, o.wrapping_add(k as u64 as i64));
+                            a.derived[r.index()] = (s, norm(o.wrapping_add(k as u64 as i64)));
                         }
                         _ => {
                             for (s, _) in [dx, dy].into_iter().flatten() {
@@ -1134,9 +1136,11 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
         Val(Value),
     }
 
+    let ptr_32 = f.ptr_32;
+    let norm_off = |off: i64| if ptr_32 { i64::from(off as i32) } else { off };
     let norm_addr = |f: &Function, addr: Value, offset: i32| -> (AddrBase, i64) {
         if let Some((slot, off)) = an.derived(f, addr) {
-            return (AddrBase::Slot(slot), off.wrapping_add(i64::from(offset)));
+            return (AddrBase::Slot(slot), norm_off(off.wrapping_add(i64::from(offset))));
         }
         let mut cur = f.resolve(addr);
         let mut off = i64::from(offset);
@@ -1165,31 +1169,26 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 _ => break,
             }
         }
-        (AddrBase::Val(cur), off)
+        (AddrBase::Val(cur), norm_off(off))
     };
 
+    let ranges_disjoint = |a_off: i64, a_len: i64, b_off: i64, b_len: i64| -> bool {
+        if a_len <= 0 || b_len <= 0 {
+            return true;
+        }
+        let distance = |from: i64, to: i64| {
+            let d = to.wrapping_sub(from);
+            if ptr_32 { u64::from(d as u32) } else { d as u64 }
+        };
+        distance(a_off, b_off) >= a_len as u64 && distance(b_off, a_off) >= b_len as u64
+    };
     let disjoint_ranges = |a_base: AddrBase, a_off: i64, a_len: i64, b_base: AddrBase, b_off: i64, b_len: i64| -> bool {
         match (a_base, b_base) {
-            (AddrBase::Slot(s1), AddrBase::Slot(s2)) => {
-                if s1 != s2 {
-                    true
-                } else {
-                    match (a_off.checked_add(a_len), b_off.checked_add(b_len)) {
-                        (Some(a_end), Some(b_end)) => a_end <= b_off || b_end <= a_off,
-                        _ => false,
-                    }
-                }
-            }
+            (AddrBase::Slot(s1), AddrBase::Slot(s2)) => s1 != s2 || ranges_disjoint(a_off, a_len, b_off, b_len),
             (AddrBase::Slot(s), AddrBase::Val(_)) | (AddrBase::Val(_), AddrBase::Slot(s)) => {
                 an.slots[s.index()].escapes.is_empty()
             }
-            (AddrBase::Val(v1), AddrBase::Val(v2)) => {
-                v1 == v2
-                    && match (a_off.checked_add(a_len), b_off.checked_add(b_len)) {
-                        (Some(a_end), Some(b_end)) => a_end <= b_off || b_end <= a_off,
-                        _ => false,
-                    }
-            }
+            (AddrBase::Val(v1), AddrBase::Val(v2)) => v1 == v2 && ranges_disjoint(a_off, a_len, b_off, b_len),
         }
     };
 
@@ -4480,6 +4479,39 @@ block0(v: v256, x: i64):
     /// `f(a, b)`: fields of `widths` bytes (`i64`/`i32`) of `ss0` set from
     /// `a`, the whole slot copied (`op` of `len` bytes) to `ss1` (twice, in
     /// a loop, with `in_loop`), then folded in order with `b`.
+    #[test]
+    fn wide_copy_coalesce_respects_ptr32_wrapping_overwrite() {
+        let src = r#"
+ptr32
+func @f(i32) -> v256 export {
+  ss0 = slot 32 align 32
+block0(p: i32):
+  w0 = load.i64 notrap p
+  w1 = load.i64 notrap p+8
+  w2 = load.i64 notrap p+16
+  w3 = load.i64 notrap p+24
+  c_neg8 = iconst.i32 0xfffffff8
+  c_8 = iconst.i32 8
+  q = iadd p, c_neg8
+  r = iadd q, c_8
+  poison = iconst.i64 0xdeadbeefcafebabe
+  store notrap poison, r
+  dst = stack_addr ss0
+  store notrap stack w0, dst
+  store notrap stack w1, dst+8
+  store notrap stack w2, dst+16
+  store notrap stack w3, dst+24
+  v = load.v256 notrap stack dst
+  return v
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(!sroa(m.bodies[id.index()].as_mut().unwrap()), "wrapped ptr32 store aliases p; must not coalesce");
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
     fn wide_copy(widths: &[u32], op: &str, len: u32, in_loop: bool) -> String {
         let size: u32 = widths.iter().sum();
         let mut s = format!(
