@@ -604,14 +604,14 @@ block0(a: i64, b: i64):
 }
 
 #[test]
-fn raw_inline_asm_stores_are_not_paired_into_stp() {
+fn asm_inline_asm_stores_are_not_paired_into_stp() {
     let ir = r#"
-decl @__forge_a64_raw_b9000000_dn(i32, i64) import
-decl @__forge_a64_raw_b9000400_dn(i32, i64) import
+decl @__forge_a64_asm_b9000000_dn(i32, i64) import
+decl @__forge_a64_asm_b9000400_dn(i32, i64) import
 func @mmio(i64, i32, i32, i64) -> i64 export {
 block0(p: i64, a: i32, b: i32, c: i64):
-  call @__forge_a64_raw_b9000000_dn(a, p)
-  call @__forge_a64_raw_b9000400_dn(b, p)
+  call @__forge_a64_asm_b9000000_dn(a, p)
+  call @__forge_a64_asm_b9000400_dn(b, p)
   brif c, block1, block2
 block1:
   k = iconst.i64 7

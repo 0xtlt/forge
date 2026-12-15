@@ -1,8 +1,8 @@
 //! Inline assembly on aarch64: a small assembler for straight-line templates.
 //!
 //! Each instruction of the template becomes a call to
-//! `__forge_a64_raw_<encoding>_<fields>_<types>`, which the aarch64 backend
-//! replaces by that one instruction (`forge_aarch64::A64_INTRINSIC_PREFIX`):
+//! `__forge_a64_asm_<encoding>_<fields>_<types>`, which the aarch64 backend
+//! replaces by that one instruction (`forge_ir::a64_intrinsic::A64_ASM_PREFIX`):
 //! `<encoding>` is the instruction word with its register fields zero, and
 //! `<fields>` names the field of each result (upper case) and argument
 //! (lower case): `d` bits 0-4, `n` 5-9, `a` 10-14, `m` 16-20; a last
@@ -398,7 +398,7 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
             params.push(carrier);
             vals.push(v);
         }
-        let name = format!("__forge_a64_raw_{:08x}_{fields}_{types}", enc.word);
+        let name = format!("{}{:08x}_{fields}_{types}", forge_ir::a64_intrinsic::A64_ASM_PREFIX, enc.word);
         let results = fx.lib_call(&name, &params, &rets, &vals);
         for (&(_, op), r) in enc.defs.iter().zip(results) {
             let Slot::Reg { value, .. } = &mut slots[op] else { unreachable!() };

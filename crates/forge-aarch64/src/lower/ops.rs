@@ -2730,13 +2730,14 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------- calls
 
-    /// `__forge_a64_raw_<encoding>_<fields>[_<types>]`: the instruction with
-    /// that encoding (8 hex digits, register fields zero). `<fields>` names
-    /// the register field of each result (upper case) and each argument
+    /// `__forge_a64_<raw|asm>_<encoding>_<fields>[_<types>]`: the instruction
+    /// with that encoding (8 hex digits, register fields zero). `<fields>`
+    /// names the register field of each result (upper case) and each argument
     /// (lower case), in order: `d` bits 0-4, `n` 5-9, `a` 10-14, `m` 16-20.
     /// A last argument `t` is the value the first result's register holds
     /// before the instruction (which reads and writes that register).
-    /// The Rust frontend assembles inline assembly into these.
+    /// The Rust frontend emits compiler-generated instructions as `raw_` and
+    /// inline assembly as `asm_`.
     fn lower_a64_raw(&mut self, inst: Inst, spec: &str, args: &[Value]) -> R<()> {
         let mut parts = spec.split('_');
         let (Some(hex), Some(fields)) = (parts.next(), parts.next()) else {
@@ -2861,7 +2862,7 @@ impl<'a> Lower<'a> {
             if !self.fp16 { self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(FSize::H), sz: FSize::S, rd, rn: regs[0] }); }
             return Ok(());
         }
-        if let Some(spec) = name.strip_prefix("raw_") {
+        if let Some(spec) = name.strip_prefix("raw_").or_else(|| name.strip_prefix("asm_")) {
             return self.lower_a64_raw(inst, spec, args);
         }
         if let Some(hex) = name.strip_prefix("ldst_") {
