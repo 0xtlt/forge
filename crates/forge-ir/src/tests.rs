@@ -1050,10 +1050,11 @@ fn target_features_roundtrip_subset_wire_merge_and_cache() {
     assert!(!aes.is_subset_of(&neon));
     assert!(!neon.is_subset_of(&avx2_vaes));
 
-    // Text parse/print roundtrip (including canonical sorting and deduplication).
+    // Text parse/print roundtrip (including canonical sorting, deduplication,
+    // and explicit_target_features).
     let src = r#"
 decl @ext_aes(i64) -> i64 import target_features "vaes,aes,aes"
-func @helper(i64) -> i64 local alwaysinline target_features "avx2, aes" {
+func @helper(i64) -> i64 local alwaysinline target_features "avx2, aes" explicit_target_features {
 block0(v0: i64):
   return v0
 }
@@ -1069,29 +1070,46 @@ block0(v0: i64):
     let helper = m.decls.func_by_name("helper").unwrap();
     let plain = m.decls.func_by_name("plain").unwrap();
     assert_eq!(m.decls.func(ext).target_features(), &["aes", "vaes"]);
+    assert!(!m.decls.func(ext).explicit_target_features);
     assert_eq!(m.decls.func(helper).target_features(), &["aes", "avx2"]);
+    assert!(m.decls.func(helper).explicit_target_features);
     assert!(m.decls.func(plain).target_features().is_empty());
+    assert!(!m.decls.func(plain).explicit_target_features);
     assert!(!m.decls.func(helper).target_features_compatible_with(m.decls.func(plain)));
     assert!(m.decls.func(plain).target_features_compatible_with(m.decls.func(helper)));
     assert!(m.decls.func(helper).target_features_compatible_with(m.decls.func(helper)));
 
     let text = module_to_string(&m);
     assert!(text.contains("target_features \"aes,vaes\""), "{text}");
-    assert!(text.contains("target_features \"aes,avx2\""), "{text}");
+    assert!(!text.contains("target_features \"aes,vaes\" explicit_target_features"), "{text}");
+    assert!(text.contains("target_features \"aes,avx2\" explicit_target_features"), "{text}");
     assert_eq!(module_to_string(&parse_module(&text).unwrap()), text);
 
-    // Reject empty or invalid feature lists in text IR.
+    // Reject empty, invalid, or dangling explicit_target_features in text IR and verifier.
     assert!(parse_module("decl @bad() import target_features \"\"\n").is_err());
     assert!(parse_module("decl @bad() import target_features \", ,\"\n").is_err());
     assert!(parse_module("decl @bad() import target_features \"bad feat\"\n").is_err());
+    assert!(parse_module("decl @bad() import explicit_target_features\n").is_err());
+    {
+        let mut bad_mod = parse_module("decl @bad() import\n").unwrap();
+        let bad_id = bad_mod.decls.func_by_name("bad").unwrap();
+        bad_mod.decls.funcs[bad_id.index()].explicit_target_features = true;
+        assert!(crate::verify::verify_module(&bad_mod).is_err());
+    }
 
     // Wire (`forge-lto 7`) roundtrip + pruning.
     let payload = crate::sidecar::encode_wire_module(&m).unwrap();
     let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
     assert_eq!(module_to_string(&decoded), text);
-    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("helper").unwrap()).target_features(), &["aes", "avx2"]);
-    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("ext_aes").unwrap()).target_features(), &["aes", "vaes"]);
-    assert!(decoded.decls.func(decoded.decls.func_by_name("plain").unwrap()).target_features().is_empty());
+    let dec_helper = decoded.decls.func(decoded.decls.func_by_name("helper").unwrap());
+    let dec_ext = decoded.decls.func(decoded.decls.func_by_name("ext_aes").unwrap());
+    let dec_plain = decoded.decls.func(decoded.decls.func_by_name("plain").unwrap());
+    assert_eq!(dec_helper.target_features(), &["aes", "avx2"]);
+    assert!(dec_helper.explicit_target_features);
+    assert_eq!(dec_ext.target_features(), &["aes", "vaes"]);
+    assert!(!dec_ext.explicit_target_features);
+    assert!(dec_plain.target_features().is_empty());
+    assert!(!dec_plain.explicit_target_features);
 
     // Legacy `forge-lto 3` rejects target_features rather than silently dropping them.
     assert!(crate::sidecar::encode_binary_module(&m).is_err());
@@ -1100,6 +1118,14 @@ block0(v0: i64):
     let mut plain_bytes = Vec::new();
     crate::wire::write_func_decl(&mut crate::wire::Writer::new(&mut plain_bytes), m.decls.func(plain));
     assert_eq!(*plain_bytes.last().unwrap() & 0x40, 0);
+
+    // Wire decoder rejects `explicit_target_features` (linkage bit 6) when `target_features` is absent.
+    {
+        let mut dangling = plain_bytes.clone();
+        let linkage_pos = dangling.len() - 2;
+        dangling[linkage_pos] |= 0x40;
+        assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&dangling)).is_err());
+    }
 
     // Wire decoder rejects malformed `target_features` payloads (count 0, unsorted, duplicate, invalid name).
     let make_bad = |feats: &[&str]| {
@@ -1122,7 +1148,8 @@ block0(v0: i64):
         assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bad)).is_err());
     }
 
-    // `merge_modules` preserves definition target_features across Import + Export in either order.
+    // `merge_modules` preserves definition target_features and explicit_target_features
+    // across Import + Export in either order.
     let caller_mod = parse_module(r#"
 decl @aes_fn(i64) -> i64 import
 func @main(i64) -> i64 export {
@@ -1132,7 +1159,7 @@ block0(v0: i64):
 }
 "#).unwrap();
     let callee_mod = parse_module(r#"
-func @aes_fn(i64) -> i64 export target_features "aes" {
+func @aes_fn(i64) -> i64 export target_features "aes" explicit_target_features {
 block0(v0: i64):
   return v0
 }
@@ -1141,12 +1168,132 @@ block0(v0: i64):
         let merged = crate::try_merge_modules(pair).unwrap();
         let id = merged.decls.func_by_name("aes_fn").unwrap();
         assert_eq!(merged.decls.func(id).target_features(), &["aes"]);
+        assert!(merged.decls.func(id).explicit_target_features);
     }
 
-    // Body cache digest distinguishes target_features.
-    let no_tf = parse_module(&src.replace(" target_features \"vaes,aes,aes\"", "").replace(" target_features \"avx2, aes\"", "")).unwrap();
+    // Body cache digest distinguishes target_features and explicit_target_features.
+    let no_tf = parse_module(
+        &src.replace(" target_features \"vaes,aes,aes\"", "")
+            .replace(" target_features \"avx2, aes\" explicit_target_features", ""),
+    )
+    .unwrap();
+    let session_only = parse_module(&src.replace(" explicit_target_features", "")).unwrap();
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&no_tf));
+    assert_ne!(digest(&m), digest(&session_only));
+}
+
+#[test]
+fn target_features_implications_and_soundness() {
+    use crate::{TargetArch, TargetFeatures};
+    let tf = |fs: &[&str]| TargetFeatures::new(fs.iter().map(|s| (*s).to_string()).collect()).unwrap();
+
+    // x86-64 positive implications (transitive chain).
+    let avx2 = tf(&["avx2"]);
+    let avx = tf(&["avx"]);
+    let sse42 = tf(&["sse4.2"]);
+    let sse41 = tf(&["sse4.1"]);
+    let ssse3 = tf(&["ssse3"]);
+    let sse3 = tf(&["sse3"]);
+    let sse2 = tf(&["sse2"]);
+    let fma = tf(&["fma"]);
+    let f16c = tf(&["f16c"]);
+    let avx512f = tf(&["avx512f"]);
+    let avx512bw = tf(&["avx512bw"]);
+    let avx512vbmi = tf(&["avx512vbmi"]);
+    let vaes = tf(&["vaes"]);
+    let aes = tf(&["aes"]);
+    let sm4 = tf(&["sm4"]);
+    let vpclmulqdq = tf(&["vpclmulqdq"]);
+    let pclmulqdq = tf(&["pclmulqdq"]);
+    let bmi2 = tf(&["bmi2"]);
+    let unknown = tf(&["custom_isa_v9"]);
+
+    for sub in [&avx, &sse42, &sse41, &ssse3, &sse3, &sse2] {
+        assert!(sub.is_subset_of(&avx2), "{sub:?} must be implied by avx2");
+    }
+    assert!(avx.is_subset_of(&fma));
+    assert!(sse41.is_subset_of(&fma));
+    assert!(avx2.is_subset_of(&avx512f));
+    assert!(fma.is_subset_of(&avx512f));
+    assert!(f16c.is_subset_of(&avx512f));
+    assert!(avx512f.is_subset_of(&avx512bw));
+    assert!(avx512bw.is_subset_of(&avx512vbmi));
+    assert!(avx2.is_subset_of(&avx512vbmi));
+    assert!(avx2.is_subset_of(&vaes));
+    assert!(aes.is_subset_of(&vaes));
+    assert!(avx.is_subset_of(&vpclmulqdq));
+    assert!(pclmulqdq.is_subset_of(&vpclmulqdq));
+    assert!(sse2.is_subset_of_arch(&aes, Some(TargetArch::X86_64)));
+    assert!(!sse2.is_subset_of_arch(&aes, Some(TargetArch::AArch64)));
+    assert!(!sse2.is_subset_of(&aes));
+    assert!(avx2.is_subset_of_arch(&sm4, Some(TargetArch::X86_64)));
+    assert!(sse2.is_subset_of_arch(&sm4, Some(TargetArch::X86_64)));
+    assert!(!avx2.is_subset_of_arch(&sm4, Some(TargetArch::AArch64)));
+    assert!(!avx2.is_subset_of(&sm4));
+
+    // x86-64 negative / soundness checks.
+    assert!(!avx2.is_subset_of(&avx));
+    assert!(!avx2.is_subset_of(&fma));
+    assert!(!fma.is_subset_of(&avx2));
+    assert!(!f16c.is_subset_of(&avx2));
+    assert!(!avx512f.is_subset_of(&avx2));
+    assert!(!avx512bw.is_subset_of(&avx512f));
+    assert!(!bmi2.is_subset_of(&avx2));
+    assert!(!aes.is_subset_of(&avx2));
+    assert!(!unknown.is_subset_of(&avx2));
+    assert!(!avx.is_subset_of(&unknown));
+
+    // Negative / disabled feature markers never imply and block disabled features.
+    let neg_avx = tf(&["-avx", "avx2"]);
+    assert!(!avx.is_subset_of(&neg_avx));
+    assert!(!sse41.is_subset_of(&neg_avx));
+    let neg_avx2 = tf(&["-avx2", "avx2"]);
+    assert!(!avx2.is_subset_of(&neg_avx2));
+
+    // aarch64 positive implications.
+    let neon = tf(&["neon"]);
+    let dotprod = tf(&["dotprod"]);
+    let sha2 = tf(&["sha2"]);
+    let sha3 = tf(&["sha3"]);
+    let crc = tf(&["crc"]);
+    let fp16 = tf(&["fp16"]);
+    let fhm = tf(&["fhm"]);
+    let sve = tf(&["sve"]);
+    let sve2 = tf(&["sve2"]);
+    let rcpc = tf(&["rcpc"]);
+    let rcpc2 = tf(&["rcpc2"]);
+    let bf16 = tf(&["bf16"]);
+    let i8mm = tf(&["i8mm"]);
+
+    for sup in [&dotprod, &sha2, &sha3, &fp16, &fhm, &sve, &sve2] {
+        assert!(neon.is_subset_of(sup), "neon must be implied by {sup:?}");
+    }
+    assert!(sha2.is_subset_of(&sha3));
+    assert!(fp16.is_subset_of(&fhm));
+    assert!(fp16.is_subset_of(&sve));
+    assert!(sve.is_subset_of(&sve2));
+    assert!(rcpc.is_subset_of(&rcpc2));
+    assert!(neon.is_subset_of_arch(&aes, Some(TargetArch::AArch64)));
+    assert!(!neon.is_subset_of_arch(&aes, Some(TargetArch::X86_64)));
+    assert!(!neon.is_subset_of(&aes));
+    assert!(neon.is_subset_of_arch(&sm4, Some(TargetArch::AArch64)));
+    assert!(!neon.is_subset_of_arch(&sm4, Some(TargetArch::X86_64)));
+    assert!(!neon.is_subset_of(&sm4));
+
+    // aarch64 negative / soundness checks (neither bf16 nor i8mm implies neon).
+    for arch in [None, Some(TargetArch::AArch64), Some(TargetArch::X86_64)] {
+        assert!(!neon.is_subset_of_arch(&bf16, arch), "bf16 must NOT imply neon ({arch:?})");
+        assert!(!neon.is_subset_of_arch(&i8mm, arch), "i8mm must NOT imply neon ({arch:?})");
+    }
+    assert!(!sha3.is_subset_of(&sha2));
+    assert!(!sha2.is_subset_of(&neon));
+    assert!(!dotprod.is_subset_of(&neon));
+    assert!(!aes.is_subset_of(&neon));
+    assert!(!sm4.is_subset_of(&neon));
+    assert!(!crc.is_subset_of(&neon));
+    assert!(!dotprod.is_subset_of(&aes));
+    assert!(!sve2.is_subset_of(&sve));
 }
 
 #[test]

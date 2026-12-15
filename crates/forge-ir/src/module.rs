@@ -261,6 +261,11 @@ pub struct FuncDecl {
     /// by the callee is also enabled on the caller.
     #[serde(skip)]
     pub target_features: Option<Box<TargetFeatures>>,
+    /// True when the function has explicit per-function `#[target_feature]`
+    /// attributes (as opposed to session-wide features such as
+    /// `-C target-cpu=x86-64-v3` copied onto every function).
+    #[serde(skip)]
+    pub explicit_target_features: bool,
     /// Explicit minimum function code alignment in bytes (`#[align(N)]`), or
     /// `0` when unspecified (use the backend default).
     #[serde(default)]
@@ -275,14 +280,83 @@ impl FuncDecl {
     }
 
     /// True when every target feature required by `self` (as a callee) is also
-    /// enabled on `caller`, allowing `self` to be inlined into `caller`.
+    /// enabled on `caller` (directly or via target-feature implication),
+    /// allowing `self` to be inlined into `caller`.
     #[inline]
     pub fn target_features_compatible_with(&self, caller: &FuncDecl) -> bool {
+        self.target_features_compatible_with_arch(caller, None)
+    }
+
+    /// Like [`Self::target_features_compatible_with`], taking an optional
+    /// target architecture to resolve shared feature names such as `"aes"`
+    /// (`sse2` on x86-64, `neon` on aarch64) and `"sm4"` (`avx2` on x86-64,
+    /// `neon` on aarch64).
+    #[inline]
+    pub fn target_features_compatible_with_arch(&self, caller: &FuncDecl, arch: Option<TargetArch>) -> bool {
         match (&self.target_features, &caller.target_features) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(callee), Some(caller)) => callee.is_subset_of(caller),
+            (Some(callee), Some(caller)) => callee.is_subset_of_arch(caller, arch),
         }
+    }
+}
+
+/// Target architecture for target-feature implication checks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TargetArch {
+    X86_64,
+    AArch64,
+}
+
+/// Direct target features implied by `feature` on the given architecture.
+/// `arch` is `Some(TargetArch::X86_64)` on x86-64, `Some(TargetArch::AArch64)`
+/// on aarch64, or `None` on wasm32/architecture-agnostic checks (only
+/// unambiguous arch-specific features imply).
+fn direct_implied_target_features(feature: &str, arch: Option<TargetArch>) -> &'static [&'static str] {
+    match feature {
+        // Unambiguous x86-64 feature implications (matching rustc / LLVM X86).
+        "sse2" => &["sse"],
+        "sse3" => &["sse2"],
+        "ssse3" => &["sse3"],
+        "sse4.1" => &["ssse3"],
+        "sse4.2" => &["sse4.1"],
+        "sse4a" => &["sse3"],
+        "pclmulqdq" => &["sse2"],
+        "avx" => &["sse4.2"],
+        "avx2" => &["avx"],
+        "fma" => &["avx"],
+        "f16c" => &["avx"],
+        "vaes" => &["avx2", "aes"],
+        "vpclmulqdq" => &["avx", "pclmulqdq"],
+        "avx512f" => &["avx2", "fma", "f16c"],
+        "avx512bw" | "avx512cd" | "avx512dq" | "avx512vl" | "avx512ifma" | "avx512vnni" | "avx512vpopcntdq" => {
+            &["avx512f"]
+        }
+        "avx512vbmi" | "avx512vbmi2" | "avx512bitalg" | "avx512bf16" | "avx512fp16" => &["avx512bw"],
+
+        // Unambiguous aarch64 feature implications (matching rustc / LLVM AArch64).
+        "sha2" | "dotprod" | "rdm" | "fp16" | "fcma" | "jsconv" => &["neon"],
+        "sha3" => &["sha2"],
+        "fhm" => &["fp16"],
+        "sve" => &["fp16"],
+        "sve2" => &["sve"],
+        "rcpc2" => &["rcpc"],
+
+        // Shared feature names across x86-64 and aarch64:
+        // - "aes": AES-NI -> sse2 on x86-64, AES -> neon on aarch64.
+        // - "sm4": SM4 -> avx2 on x86-64, SM4 -> neon on aarch64.
+        "aes" => match arch {
+            Some(TargetArch::X86_64) => &["sse2"],
+            Some(TargetArch::AArch64) => &["neon"],
+            None => &[],
+        },
+        "sm4" => match arch {
+            Some(TargetArch::X86_64) => &["avx2"],
+            Some(TargetArch::AArch64) => &["neon"],
+            None => &[],
+        },
+
+        _ => &[],
     }
 }
 
@@ -324,20 +398,62 @@ impl TargetFeatures {
         &self.0
     }
 
-    /// True if every feature in `self` is also present in `other`.
-    pub fn is_subset_of(&self, other: &Self) -> bool {
-        if self.0.len() > other.0.len() {
+    #[inline]
+    fn contains_literal(&self, feature: &str) -> bool {
+        self.0.binary_search_by(|f| f.as_str().cmp(feature)).is_ok()
+    }
+
+    /// True if `other` satisfies `req` either literally or through transitive
+    /// feature implications. Negative features (`-foo`) never imply or get
+    /// implied, and if `other` contains any negative feature, implication
+    /// expansion is disabled conservatively.
+    fn satisfied_by(&self, req: &str, arch: Option<TargetArch>, allow_implied: bool) -> bool {
+        if self.contains_literal(req) {
+            return true;
+        }
+        if !allow_implied || req.starts_with('-') {
             return false;
         }
-        let mut j = 0;
-        for f in &self.0 {
-            while j < other.0.len() && other.0[j].as_str() < f.as_str() {
-                j += 1;
+        let mut stack: SmallVec<[&str; 16]> = self
+            .0
+            .iter()
+            .map(String::as_str)
+            .filter(|f| !f.starts_with('-'))
+            .collect();
+        let mut seen: SmallVec<[&str; 16]> = stack.clone();
+        while let Some(feat) = stack.pop() {
+            for &imp in direct_implied_target_features(feat, arch) {
+                if imp == req {
+                    return true;
+                }
+                if !seen.contains(&imp) {
+                    seen.push(imp);
+                    stack.push(imp);
+                }
             }
-            if j == other.0.len() || other.0[j].as_str() != f.as_str() {
+        }
+        false
+    }
+
+    /// True if every feature in `self` is enabled by `other` (directly or via
+    /// unambiguous target-feature implications).
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        self.is_subset_of_arch(other, None)
+    }
+
+    /// Like [`Self::is_subset_of`], using `arch` to disambiguate shared
+    /// feature names (`"aes"`, `"sm4"`).
+    pub fn is_subset_of_arch(&self, other: &Self, arch: Option<TargetArch>) -> bool {
+        let has_negative = other.0.iter().any(|f| f.starts_with('-'));
+        let allow_implied = !has_negative;
+        for f in &self.0 {
+            let req = f.as_str();
+            if has_negative && other.0.iter().any(|o| o.strip_prefix('-') == Some(req)) {
                 return false;
             }
-            j += 1;
+            if !other.satisfied_by(req, arch, allow_implied) {
+                return false;
+            }
         }
         true
     }
@@ -664,6 +780,10 @@ pub struct ModuleDecls {
     /// Enables x86-64-specific cost decisions in the optimizer.
     #[serde(skip)]
     pub x86_64: bool,
+    /// Marks an AArch64 target (used for arch-specific target-feature
+    /// implications such as `aes -> neon` and `sm4 -> neon`).
+    #[serde(skip)]
+    pub aarch64: bool,
     /// Unwinding goes through MSVC C++ EH funclets (`*-windows-msvc`): the
     /// backend runs handler and cleanup code as separate funclets
     /// (`forge_codegen::wineh`), and the optimizer keeps to the shapes they
@@ -685,6 +805,20 @@ impl ModuleDecls {
     #[inline]
     pub fn ptr_ty(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }
+    }
+
+    /// Target architecture for target-feature implication checks.
+    /// Returns `Some(TargetArch::X86_64)` on x86-64, `Some(TargetArch::AArch64)`
+    /// on aarch64, and `None` on wasm32 or unknown targets.
+    #[inline]
+    pub fn target_arch(&self) -> Option<TargetArch> {
+        if self.x86_64 {
+            Some(TargetArch::X86_64)
+        } else if self.aarch64 {
+            Some(TargetArch::AArch64)
+        } else {
+            None
+        }
     }
 
     /// wasm32: the module may use SIMD128 beyond what its source asked for
@@ -738,6 +872,7 @@ impl ModuleDecls {
             nocapture: 0,
             wasm_import: None,
             target_features: None,
+            explicit_target_features: false,
             align: 0,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);
@@ -1158,6 +1293,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         if !ed.linkage.is_definition() {
                             if ed.target_features.is_none() {
                                 ed.target_features = d.target_features;
+                                ed.explicit_target_features = d.explicit_target_features;
+                            } else if d.target_features.is_some() {
+                                ed.explicit_target_features |= d.explicit_target_features;
                             }
                             if let Some(import) = d.wasm_import {
                                 if ed.wasm_import.as_ref().is_some_and(|old| *old != import) {

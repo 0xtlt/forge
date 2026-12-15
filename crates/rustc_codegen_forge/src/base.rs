@@ -262,7 +262,8 @@ impl<'tcx> ModuleCx<'tcx> {
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let id = self.module.declare_func(name, sig, linkage);
-        let target_features = if !attrs.target_features.is_empty() {
+        let has_explicit_target_features = !attrs.target_features.is_empty();
+        let target_features = if has_explicit_target_features {
             let sess_feats = tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
             let sess_avx = self.sess_x86_avx_feats.as_deref();
             self.target_feature_defs
@@ -322,6 +323,7 @@ impl<'tcx> ModuleCx<'tcx> {
         }
         if target_features.is_some() || linkage.is_definition() {
             decl.target_features = target_features;
+            decl.explicit_target_features = has_explicit_target_features && decl.target_features.is_some();
         }
         if self.unwind {
             // A diverging function may still unwind into its caller's
