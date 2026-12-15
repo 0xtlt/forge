@@ -15,7 +15,8 @@ use smallvec::SmallVec;
 
 use crate::{
     AbiParam, ArgExt, ArgPurpose, AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall,
-    BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
+    BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, DebugTypeKind,
+    DebugVar, FloatCC,
     FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
     SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
@@ -1323,9 +1324,11 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
     // `simd128` is bit 7 above, as it was before the other wasm features
     // existed: a module without them encodes as it always did.
     let wasm_ext = decls.wasm_features.bits() & !WasmFeatures::SIMD128.bits();
+    let has_debug_vars = decls.debug.as_ref().is_some_and(|d| !d.vars.is_empty());
     let flags2 = (decls.commute_float_nans as u8)
         | ((!decls.data_aliases.is_empty() as u8) << 1)
-        | (((wasm_ext != 0) as u8) << 2);
+        | (((wasm_ext != 0) as u8) << 2)
+        | ((has_debug_vars as u8) << 3);
     w.u8(flags2);
     if wasm_ext != 0 {
         w.u8(wasm_ext);
@@ -1358,6 +1361,24 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
             w.varu32(df.file);
             w.varu32(df.line);
         }
+        if has_debug_vars {
+            w.len(dbg.vars.len());
+            for dv in &dbg.vars {
+                w.varu32(dv.func.0);
+                w.str(&dv.name);
+                w.str(&dv.type_name);
+                w.varu32(dv.type_size);
+                w.u8(dv.type_kind as u8);
+                w.varu32(dv.file);
+                w.varu32(dv.line);
+                let var_flags = (dv.arg as u8) | ((dv.slot.is_some() as u8) << 1);
+                w.u8(var_flags);
+                if let Some(slot) = dv.slot {
+                    w.varu32(slot);
+                }
+                w.vars64(dv.offset);
+            }
+        }
     }
 }
 
@@ -1373,7 +1394,11 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
     let flags2 = r.u8()?;
-    if flags2 & !0x07 != 0 {
+    if flags2 & !0x0f != 0 {
+        return Err(invalid());
+    }
+    let has_debug_vars = (flags2 & 0x08) != 0;
+    if has_debug_vars && (flags & 0x20) == 0 {
         return Err(invalid());
     }
     // 0x04: a byte of the wasm features other than `simd128` follows
@@ -1420,7 +1445,36 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
             let line = r.varu32()?;
             dfuncs.push(DebugFunc { func, name, linkage_name, file, line });
         }
-        Some(Box::new(DebugInfo { producer, name, comp_dir, files, funcs: dfuncs }))
+        let dvars = if has_debug_vars {
+            let (nvars, mut dvars) = r.vec(9)?;
+            for _ in 0..nvars {
+                let func = FuncId(r.varu32()?);
+                if func.index() >= funcs.len() {
+                    return Err(invalid());
+                }
+                let name = r.string()?;
+                let type_name = r.string()?;
+                let type_size = r.varu32()?;
+                let type_kind = DebugTypeKind::from_u8(r.u8()?).ok_or_else(invalid)?;
+                let file = r.varu32()?;
+                let line = r.varu32()?;
+                let var_flags = r.u8()?;
+                if var_flags & !0x03 != 0 {
+                    return Err(invalid());
+                }
+                let arg = (var_flags & 0x01) != 0;
+                let slot = if (var_flags & 0x02) != 0 { Some(r.varu32()?) } else { None };
+                let offset = r.vars64()?;
+                dvars.push(DebugVar { func, name, type_name, type_size, type_kind, file, line, arg, slot, offset });
+            }
+            if !dvars.is_sorted_by_key(|v| v.func) {
+                dvars.sort_by_key(|v| v.func);
+            }
+            dvars
+        } else {
+            Vec::new()
+        };
+        Some(Box::new(DebugInfo { producer, name, comp_dir, files, funcs: dfuncs, vars: dvars }))
     } else {
         None
     };

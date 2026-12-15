@@ -447,7 +447,7 @@ impl DataDecl {
 }
 
 /// Source-level debug information of a module: what the object writer
-/// turns into DWARF line tables.
+/// turns into DWARF line tables, variable DIEs, or CodeView symbols.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct DebugInfo {
     pub producer: String,
@@ -458,6 +458,45 @@ pub struct DebugInfo {
     pub files: Vec<String>,
     /// Sorted by function.
     pub funcs: Vec<DebugFunc>,
+    /// Arguments and local variables, sorted by function.
+    #[serde(default)]
+    pub vars: Vec<DebugVar>,
+}
+
+impl DebugInfo {
+    /// Returns whether `vars` contains any entry for `func`.
+    pub fn has_vars_for(&self, func: FuncId) -> bool {
+        if self.vars.is_empty() {
+            return false;
+        }
+        if self.vars.len() <= 32 {
+            return self.vars.iter().any(|v| v.func == func);
+        }
+        let i = self.vars.partition_point(|v| v.func < func);
+        self.vars.get(i).is_some_and(|v| v.func == func)
+    }
+
+    /// Invokes `f` for every debug variable belonging to `func`.
+    pub fn for_each_var(&self, func: FuncId, mut f: impl FnMut(&DebugVar)) {
+        if self.vars.is_empty() {
+            return;
+        }
+        if self.vars.len() <= 32 {
+            for v in &self.vars {
+                if v.func == func {
+                    f(v);
+                }
+            }
+            return;
+        }
+        let start = self.vars.partition_point(|v| v.func < func);
+        for v in &self.vars[start..] {
+            if v.func != func {
+                break;
+            }
+            f(v);
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -470,6 +509,71 @@ pub struct DebugFunc {
     pub file: u32,
     /// Line of the definition (1-based; 0: unknown).
     pub line: u32,
+}
+
+/// Source-level type category for debug variable emission across DWARF and
+/// CodeView.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DebugTypeKind {
+    /// Signed integer (`i8`..`i128`, `isize`).
+    Signed = 0,
+    /// Unsigned integer (`u8`..`u128`, `usize`).
+    Unsigned = 1,
+    /// IEEE floating-point (`f16`, `f32`, `f64`, `f128`).
+    Float = 2,
+    /// Boolean (`bool`).
+    Bool = 3,
+    /// Unicode scalar value (`char`).
+    Char = 4,
+    /// Thin pointer, reference, or function pointer.
+    Pointer = 5,
+    /// Zero-sized unit or empty type.
+    Unit = 6,
+    /// Composite aggregate (struct, enum, tuple, array, wide pointer).
+    Composite = 7,
+}
+
+impl DebugTypeKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Signed),
+            1 => Some(Self::Unsigned),
+            2 => Some(Self::Float),
+            3 => Some(Self::Bool),
+            4 => Some(Self::Char),
+            5 => Some(Self::Pointer),
+            6 => Some(Self::Unit),
+            7 => Some(Self::Composite),
+            _ => None,
+        }
+    }
+}
+
+/// An argument or local variable of a function: its source name and type,
+/// and the stack slot it lives in (the backend turns the slot into a
+/// frame offset when the object is written).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DebugVar {
+    pub func: FuncId,
+    /// Source-level name.
+    pub name: String,
+    /// Source-level type name.
+    pub type_name: String,
+    /// Size of the type in bytes.
+    pub type_size: u32,
+    /// Source-level type category.
+    pub type_kind: DebugTypeKind,
+    /// Index into [`DebugInfo::files`].
+    pub file: u32,
+    /// Line of the declaration (1-based; 0: unknown).
+    pub line: u32,
+    /// `true` for a function argument.
+    pub arg: bool,
+    /// Index of the stack slot holding the variable (none: no location).
+    pub slot: Option<u32>,
+    /// Byte offset of the variable in that slot.
+    pub offset: i64,
 }
 
 /// A source location in 64 bits: file index (28 bits: a whole program has
@@ -1266,15 +1370,30 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         }
         if let (Some(d), Some(od)) = (debug, out.decls.debug.as_deref_mut()) {
             for df in &d.funcs {
-                if keep[df.func.index()] {
+                let idx = df.func.index();
+                if idx >= keep.len() {
+                    return Err(format!("debug function {} out of range", df.func));
+                }
+                if keep[idx] {
                     let file = merged_file(od, &mut files, &mut file_map, &d, df.file);
-                    od.funcs.push(DebugFunc { func: fmap[df.func.index()], file, ..df.clone() });
+                    od.funcs.push(DebugFunc { func: fmap[idx], file, ..df.clone() });
+                }
+            }
+            for dv in &d.vars {
+                let idx = dv.func.index();
+                if idx >= keep.len() {
+                    return Err(format!("debug variable `{}` references out-of-range function {}", dv.name, dv.func));
+                }
+                if keep[idx] {
+                    let file = merged_file(od, &mut files, &mut file_map, &d, dv.file);
+                    od.vars.push(DebugVar { func: fmap[idx], file, ..dv.clone() });
                 }
             }
         }
     }
     if let Some(od) = out.decls.debug.as_deref_mut() {
         od.funcs.sort_by_key(|f| f.func);
+        od.vars.sort_by_key(|v| v.func);
     }
     let n = out.decls.funcs.len();
     out.bodies.resize_with(n, || None);

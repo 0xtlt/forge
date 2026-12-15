@@ -1321,3 +1321,144 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression test for debuginfo locals:
+/// - Functions with an uninhabited argument do not panic at `-Copt-level=0 -Cdebuginfo=2`.
+/// - Local functions keep bare DWARF names (no undocumented crate prefix), so
+///   `b small_leaf` resolves and `.debug_info` omits variable DIEs at non-full
+///   debuginfo or `-O1+`.
+/// - `prologue_end` lands after prelude argument spills so breaking by function
+///   name (`b small_leaf`) shows exact argument values in `lldb`.
+#[test]
+fn debuginfo_uninhabited_arg_bare_names_and_entry_breakpoint() {
+    use object::{Object as _, ObjectSection as _};
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("debuginfo-locals-reg");
+    let src = dir.join("vars.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+pub enum Void {}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn absurd(a: u64, v: Void) -> u64 {
+    let _ = v;
+    a
+}
+
+#[inline(never)]
+fn small_leaf(a: i64, b: i64) -> i64 {
+    let x = a + b;
+    x * 2
+}
+
+fn main() {
+    let r = small_leaf(black_box(5), black_box(9));
+    assert_eq!(r, 28);
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Full debuginfo at -O0: uninhabited arg must compile cleanly, bare name
+    //    `small_leaf` must appear in DWARF (not `vars::small_leaf`), and
+    //    `b small_leaf` in lldb must show exact argument values `a = 5, b = 9`.
+    let exe_o0 = dir.join("vars-o0");
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cdebuginfo=2", "-Csplit-debuginfo=unpacked"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe_o0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "-O0 -g2 failed:\n{}", String::from_utf8_lossy(&out.stderr));
+
+    // Check object DWARF directly (distinct stem so unpacked `.rcgu.o` of `vars-o0` is preserved).
+    let obj_o0 = dir.join("vars-o0-obj.o");
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cdebuginfo=2", "-Ccodegen-units=1", "--emit=obj"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj_o0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "-O0 -g2 --emit=obj failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let obj_bytes = std::fs::read(&obj_o0).unwrap();
+    let parsed = object::File::parse(&*obj_bytes).unwrap();
+    let info_o0 = parsed
+        .sections()
+        .find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info"))
+        .unwrap()
+        .data()
+        .unwrap();
+    assert!(info_o0.windows(b"small_leaf\0".len()).any(|w| w == b"small_leaf\0"), "missing bare small_leaf in .debug_info");
+    assert!(
+        !info_o0.windows(b"vars::small_leaf\0".len()).any(|w| w == b"vars::small_leaf\0"),
+        "unexpected crate-prefixed vars::small_leaf in .debug_info"
+    );
+
+    if Command::new("dwarfdump").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let v = Command::new("dwarfdump").args(["--verify"]).arg(&obj_o0).output().unwrap();
+        assert!(v.status.success(), "dwarfdump --verify failed:\n{}\n{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
+    }
+
+    // 2. Non-full debuginfo (-Cdebuginfo=1, line-tables-only) and -O2 -Cdebuginfo=2:
+    //    bare name `small_leaf` and zero variable DIEs (abbrev only has tags 1 and 2).
+    for (label, flags) in [
+        ("g1-o0", vec!["-Copt-level=0", "-Cdebuginfo=1"]),
+        ("lt-o0", vec!["-Copt-level=0", "-Cdebuginfo=line-tables-only"]),
+        ("g2-o2", vec!["-Copt-level=2", "-Cdebuginfo=2"]),
+    ] {
+        let obj = dir.join(format!("vars-{label}.o"));
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Ccodegen-units=1", "--emit=obj"])
+            .args(&flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj);
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{label} failed:\n{}", String::from_utf8_lossy(&o.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let parsed = object::File::parse(&*bytes).unwrap();
+        let abbrev = parsed
+            .sections()
+            .find(|s| s.name().is_ok_and(|n| n == ".debug_abbrev" || n == "__debug_abbrev"))
+            .unwrap()
+            .data()
+            .unwrap();
+        // No DW_TAG_formal_parameter (0x05) or DW_TAG_variable (0x34) in abbrev.
+        assert!(!abbrev.windows(3).any(|w| w == [4, 0x05, 0]), "{label}: unexpected formal_parameter abbrev");
+        assert!(!abbrev.windows(3).any(|w| w == [5, 0x34, 0]), "{label}: unexpected variable abbrev");
+        let info = parsed
+            .sections()
+            .find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info"))
+            .unwrap()
+            .data()
+            .unwrap();
+        assert!(
+            !info.windows(b"vars::small_leaf\0".len()).any(|w| w == b"vars::small_leaf\0"),
+            "{label}: unexpected crate-prefixed vars::small_leaf in .debug_info"
+        );
+    }
+
+    // 3. Live lldb check on macOS/host: `b small_leaf` stops after argument spills.
+    if cfg!(target_os = "macos") && Command::new("lldb").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let lldb = Command::new("lldb")
+            .args(["-b", "-o", "b small_leaf", "-o", "run", "-o", "frame variable", "-o", "continue"])
+            .arg(&exe_o0)
+            .output()
+            .unwrap();
+        let out = format!("{}\n{}", String::from_utf8_lossy(&lldb.stdout), String::from_utf8_lossy(&lldb.stderr));
+        assert!(lldb.status.success(), "lldb failed:\n{out}");
+        assert!(out.contains("a = 5"), "lldb missing `a = 5` on `b small_leaf`:\n{out}");
+        assert!(out.contains("b = 9"), "lldb missing `b = 9` on `b small_leaf`:\n{out}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

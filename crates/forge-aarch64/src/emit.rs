@@ -878,6 +878,57 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 lines.dedup_by_key(|l| l.0);
                 lines.reverse();
             }
+            let has_debug_vars = decls
+                .debug
+                .as_ref()
+                .zip(decls.func_by_name(&f.name))
+                .is_some_and(|(d, fid)| d.has_vars_for(fid));
+            let (debug_frame_base, debug_slots) = if has_debug_vars {
+                let nir = f.slots.len().min(ec.slot_off.len());
+                if frame.ms {
+                    if !frame.needs_frame || frame.realign > 0 {
+                        let slots = ec.slot_off[..nir]
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &off)| (slot as u32, off as i64))
+                            .collect();
+                        (forge_codegen::DebugFrameBase::StackPointer, slots)
+                    } else {
+                        let fp_above_locals = frame.locals as i64 + frame.cs_size as i64;
+                        let slots = ec.slot_off[..nir]
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &off)| (slot as u32, off as i64 - fp_above_locals))
+                            .collect();
+                        (forge_codegen::DebugFrameBase::FramePointer, slots)
+                    }
+                } else if frame.realign > 0 {
+                    let slots = ec.slot_off[..nir]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &off)| (slot as u32, off as i64))
+                        .collect();
+                    (forge_codegen::DebugFrameBase::StackPointer, slots)
+                } else if frame.needs_frame {
+                    let cfa_above_locals =
+                        frame.locals as i64 + frame.cs_size as i64 + 16 + frame.varargs_home as i64;
+                    let slots = ec.slot_off[..nir]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &off)| (slot as u32, off as i64 - cfa_above_locals))
+                        .collect();
+                    (forge_codegen::DebugFrameBase::Cfa, slots)
+                } else {
+                    let slots = ec.slot_off[..nir]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &off)| (slot as u32, off as i64))
+                        .collect();
+                    (forge_codegen::DebugFrameBase::Cfa, slots)
+                }
+            } else {
+                (forge_codegen::DebugFrameBase::Cfa, Vec::new())
+            };
             return Ok(CompiledFunction {
                 lines,
                 code: std::mem::take(&mut ec.code),
@@ -887,6 +938,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 num_insts,
                 lsda,
                 cold: false,
+                debug_frame_base,
+                debug_slots,
             });
         }
         if long == 2 {
@@ -5489,12 +5542,17 @@ fn emit_body(
         // prologue keeps the function's line.)
         if dbg || !lc.block_locs.is_empty() {
             em.cur_row = 0;
-            let loc = match lc.block_locs.get(mb.id as usize) {
-                Some(&loc) if loc != 0 => loc,
-                _ => inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
-            };
-            if !em.code.is_empty() {
-                em.row(loc);
+            // The entry block starts with `lower_params` and debug-variable prelude
+            // stores at loc == 0; keep them on the function's own line so
+            // `prologue_end` lands on the first body statement after argument spills.
+            if mb.id != entry_id || !dbg {
+                let loc = match lc.block_locs.get(mb.id as usize) {
+                    Some(&loc) if loc != 0 => loc,
+                    _ => inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
+                };
+                if !em.code.is_empty() {
+                    em.row(loc);
+                }
             }
         }
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);

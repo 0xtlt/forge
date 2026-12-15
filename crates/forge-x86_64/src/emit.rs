@@ -703,6 +703,53 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         });
         lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
     }
+    let has_debug_vars = !frame.funclet
+        && decls
+            .debug
+            .as_ref()
+            .zip(decls.func_by_name(&f.name))
+            .is_some_and(|(d, fid)| d.has_vars_for(fid));
+    let (debug_frame_base, debug_slots) = if has_debug_vars {
+        let nir = f.slots.len().min(ec.slot_off.len());
+        if frame.win64 {
+            if !frame.needs_frame || frame.realign > 0 {
+                let slots = ec.slot_off[..nir]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(slot, _)| f.slots[slot].align <= 16)
+                    .map(|(slot, &off)| (slot as u32, off as i64))
+                    .collect();
+                (forge_codegen::DebugFrameBase::StackPointer, slots)
+            } else {
+                let rbp_above_locals = frame.locals as i64 + 8 * frame.saved.len() as i64;
+                let slots = ec.slot_off[..nir]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(slot, _)| f.slots[slot].align <= 16)
+                    .map(|(slot, &off)| (slot as u32, off as i64 - rbp_above_locals))
+                    .collect();
+                (forge_codegen::DebugFrameBase::FramePointer, slots)
+            }
+        } else if frame.realign > 0 {
+            let slots = ec.slot_off[..nir]
+                .iter()
+                .enumerate()
+                .map(|(slot, &off)| (slot as u32, off as i64))
+                .collect();
+            (forge_codegen::DebugFrameBase::StackPointer, slots)
+        } else {
+            let cfa_above_locals =
+                frame.locals as i64 + 8 * frame.saved.len() as i64 + if frame.fp { 16 } else { 8 };
+            let slots = ec.slot_off[..nir]
+                .iter()
+                .enumerate()
+                .map(|(slot, &off)| (slot as u32, off as i64 - cfa_above_locals))
+                .collect();
+            (forge_codegen::DebugFrameBase::Cfa, slots)
+        }
+    } else {
+        (forge_codegen::DebugFrameBase::Cfa, Vec::new())
+    };
     Ok(CompiledFunction {
         lines: std::mem::take(&mut ec.lines),
         code: std::mem::take(&mut ec.code),
@@ -713,6 +760,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         num_insts,
         lsda,
         cold: false,
+        debug_frame_base,
+        debug_slots,
     })
 }
 
@@ -3847,9 +3896,14 @@ fn emit_body(
         // keeps the function's line.)
         if dbg {
             em.cur_row = 0;
-            let loc = inst_locs[mb.start as usize..mb.end as usize].iter().copied().find(|&l| l != 0).unwrap_or(0);
-            if !em.code.is_empty() {
-                em.row(loc);
+            // The entry block starts with `lower_params` and debug-variable prelude
+            // stores at loc == 0; keep them on the function's own line so
+            // `prologue_end` lands on the first body statement after argument spills.
+            if li != 0 {
+                let loc = inst_locs[mb.start as usize..mb.end as usize].iter().copied().find(|&l| l != 0).unwrap_or(0);
+                if !em.code.is_empty() {
+                    em.row(loc);
+                }
             }
         }
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);

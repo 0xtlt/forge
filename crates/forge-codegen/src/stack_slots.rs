@@ -326,12 +326,35 @@ pub fn color_stack_slots(
         return SlotColoring::identity(slot_size, slot_align);
     }
 
-    // Any unreferenced, zero-size, or canary slot is excluded from sharing.
+    // Any unreferenced, zero-size, canary, or debug-variable slot of this
+    // function is excluded from sharing (each gets its own frame slot).
+    // Non-debug slots in the same function, and all slots in functions
+    // without debug variables, still share frame space normally.
     // When more active slots remain than fit in the bitset budget (`slot_cap`),
     // keep the largest slots so large aggregates still share frame space while
     // the remaining smallest slots stay in singleton groups.
+    let mut debug_pinned = Vec::new();
+    if let Some(dbg) = decls.debug.as_deref()
+        && !dbg.vars.is_empty()
+        && let Some(fid) = decls.func_by_name(&f.name)
+        && dbg.has_vars_for(fid)
+    {
+        debug_pinned.resize(nslots, false);
+        dbg.for_each_var(fid, |dv| {
+            if let Some(slot) = dv.slot
+                && (slot as usize) < nslots
+            {
+                debug_pinned[slot as usize] = true;
+            }
+        });
+    }
     let mut active_slots: Vec<usize> = (0..nslots)
-        .filter(|&s| referenced[s] && slot_size[s] > 0 && canary != Some(s as u32))
+        .filter(|&s| {
+            referenced[s]
+                && slot_size[s] > 0
+                && canary != Some(s as u32)
+                && !debug_pinned.get(s).copied().unwrap_or(false)
+        })
         .collect();
     if active_slots.len() > slot_cap {
         active_slots.select_nth_unstable_by(slot_cap, |&a, &b| {
@@ -2070,5 +2093,90 @@ mod tests {
 
         let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
         assert_ne!(c.group_of[0], c.group_of[1], "s0 is live across invoke into unwind pad");
+    }
+
+    #[test]
+    fn debug_vars_pin_only_their_own_function_and_slots() {
+        let mut decls = ModuleDecls::default();
+        let big_id = decls.declare_func("big_frame", Signature::new(&[Type::I64], &[Type::I64]), Linkage::Export);
+        let other_id = decls.declare_func("other_fn", Signature::new(&[Type::I64], &[Type::I64]), Linkage::Export);
+        let mixed_id = decls.declare_func("mixed_frame", Signature::new(&[Type::I64], &[Type::I64]), Linkage::Export);
+
+        let build_sequential_big = |name: &str, extra_debug_slots: usize| {
+            let mut f = Function::new(name, Signature::new(&[Type::I64], &[Type::I64]));
+            let mut big_slots = Vec::new();
+            for _ in 0..8 {
+                big_slots.push(f.create_stack_slot(1024, 8));
+            }
+            let mut dbg_slots = Vec::new();
+            for _ in 0..extra_debug_slots {
+                dbg_slots.push(f.create_stack_slot(8, 8));
+            }
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let mut acc = b.append_block_param(entry, Type::I64);
+            b.switch_to_block(entry);
+            for s in &dbg_slots {
+                let p = b.stack_addr(*s, 0);
+                b.store(MemFlags::trusted(), acc, p, 0);
+                acc = b.load(Type::I64, MemFlags::trusted(), p, 0);
+            }
+            for s in &big_slots {
+                let p = b.stack_addr(*s, 0);
+                b.lifetime(LifetimeKind::Start, *s);
+                b.store(MemFlags::trusted(), acc, p, 0);
+                let v = b.load(Type::I64, MemFlags::trusted(), p, 0);
+                b.lifetime(LifetimeKind::End, *s);
+                acc = b.iadd(acc, v);
+            }
+            b.ret(&[acc]);
+            f
+        };
+
+        let dv = |func, name: &str, slot| DebugVar {
+            func,
+            name: name.into(),
+            type_name: "i64".into(),
+            type_size: 8,
+            type_kind: DebugTypeKind::Signed,
+            file: 0,
+            line: 1,
+            arg: false,
+            slot: Some(slot),
+            offset: 0,
+        };
+        decls.debug = Some(Box::new(DebugInfo {
+            producer: "test".into(),
+            name: "u".into(),
+            comp_dir: "/".into(),
+            files: vec!["a.rs".into()],
+            funcs: Vec::new(),
+            vars: vec![
+                dv(other_id, "x", 0),
+                dv(mixed_id, "d0", 8),
+                dv(mixed_id, "d1", 9),
+            ],
+        }));
+
+        // `big_frame` has NO debug vars of its own even though `other_fn` and
+        // `mixed_frame` do: all 8 x 1 KiB non-overlapping slots share 1 group.
+        let big = build_sequential_big("big_frame", 0);
+        let sizes = vec![1024; 8];
+        let aligns = vec![8; 8];
+        let c_big = color_stack_slots(&big, &decls, None, &sizes, &aligns);
+        let total_big: u32 = c_big.groups.iter().map(|g| g.0).sum();
+        assert_eq!(total_big, 1024, "unrelated big_frame must share all 8 x 1 KiB slots");
+        assert_eq!(big_id.index(), 0);
+
+        // `mixed_frame` pins ONLY slots 8 and 9 (its own debug vars); slots 0..8
+        // still collapse into 1 x 1 KiB group!
+        let mixed = build_sequential_big("mixed_frame", 2);
+        let mixed_sizes = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 8, 8];
+        let mixed_aligns = [8; 10];
+        let c_mixed = color_stack_slots(&mixed, &decls, None, &mixed_sizes, &mixed_aligns);
+        assert_ne!(c_mixed.group_of[8], c_mixed.group_of[9], "debug slots must stay distinct");
+        let total_mixed: u32 = c_mixed.groups.iter().map(|g| g.0).sum();
+        assert_eq!(total_mixed, 1024 + 8 + 8, "non-debug 1 KiB slots must still share");
     }
 }

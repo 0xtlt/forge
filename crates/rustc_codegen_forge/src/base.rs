@@ -28,7 +28,7 @@ use rustc_span::{BytePos, SourceFile, Span, Spanned};
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
 
-use crate::place::{CPlace, CValue, Pointer, bug};
+use crate::place::{CPlace, CValue, Pointer, PointerBase, bug};
 
 // ============================================================== module context
 
@@ -156,6 +156,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 comp_dir: tcx.sess.source_map().working_dir().path(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string_lossy().into_owned(),
                 files: Vec::new(),
                 funcs: Vec::new(),
+                vars: Vec::new(),
             }));
         }
         let sess_x86_avx_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
@@ -398,6 +399,10 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub storage_slots: IndexVec<Local, Option<StackSlot>>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
     last_debug_span: Option<(Span, u64)>,
+    /// Named arguments and locals live in stack slots (full debug info at
+    /// `-Copt-level=0` on targets emitting variable debug info), so their
+    /// debug locations are frame offsets.
+    pub debug_locals: bool,
     /// The x86 widen, compute and narrow chains of the body, lowered to one
     /// packed instruction each (`crate::simd::find_chains`).
     pub widening: Option<Box<crate::simd::WideningChains>>,
@@ -998,6 +1003,64 @@ fn codeview_name<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> String {
     name
 }
 
+fn debug_type_kind(ty: Ty<'_>, size: u32, ptr_bytes: u32) -> forge_ir::DebugTypeKind {
+    use forge_ir::DebugTypeKind;
+    if ty.is_bool() {
+        DebugTypeKind::Bool
+    } else if ty.is_char() {
+        DebugTypeKind::Char
+    } else if ty.is_floating_point() {
+        DebugTypeKind::Float
+    } else if matches!(ty.kind(), ty::Int(_)) {
+        DebugTypeKind::Signed
+    } else if matches!(ty.kind(), ty::Uint(_)) {
+        DebugTypeKind::Unsigned
+    } else if matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)) && size == ptr_bytes {
+        DebugTypeKind::Pointer
+    } else if size == 0 {
+        DebugTypeKind::Unit
+    } else {
+        DebugTypeKind::Composite
+    }
+}
+
+/// Collects named arguments and locals of `fx` that live in stack slots
+/// (see [`FunctionCx::debug_locals`]).
+fn collect_debug_vars(fx: &mut FunctionCx<'_, '_, '_>, func: FuncId) -> Vec<forge_ir::DebugVar> {
+    if !fx.debug_locals || fx.local_map.is_empty() {
+        return Vec::new();
+    }
+    let ptr_bytes = fx.tcx.data_layout.pointer_size().bytes() as u32;
+    let mut vars = Vec::new();
+    for var in &fx.mir.var_debug_info {
+        let VarDebugInfoContents::Place(place) = &var.value else { continue };
+        if !place.projection.is_empty() {
+            continue;
+        }
+        let Some(ptr) = fx.local_map.get(place.local).and_then(|p| p.try_to_ptr()) else { continue };
+        let PointerBase::Stack(slot) = ptr.base else { continue };
+        let span = var.source_info.span;
+        let layout = fx.layout_of(fx.monomorphize(fx.mir.local_decls[place.local].ty));
+        let Ok(type_size) = u32::try_from(layout.size.bytes()) else { continue };
+        let Some((file, line, _)) = debug_loc(fx.mcx, span) else { continue };
+        let type_name = rustc_codegen_ssa::debuginfo::type_names::compute_debuginfo_type_name(fx.tcx, layout.ty, true);
+        let type_kind = debug_type_kind(layout.ty, type_size, ptr_bytes);
+        vars.push(forge_ir::DebugVar {
+            func,
+            name: var.name.to_string(),
+            type_name,
+            type_size,
+            type_kind,
+            file,
+            line,
+            arg: var.argument_index.is_some(),
+            slot: Some(slot.index() as u32),
+            offset: ptr.offset,
+        });
+    }
+    vars
+}
+
 fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, func: FuncId, symbol_name: &str, span: Span) {
     let Some((file, line, _)) = debug_loc(mcx, span) else { return };
     let tcx = mcx.tcx;
@@ -1052,7 +1115,16 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         func.locs.reserve(est_insts);
         record_debug_fn(mcx, instance, func_id, &func.name, mir.span);
     }
+    let target_supports_debug_vars = matches!(
+        tcx.sess.target.arch,
+        rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
+    ) && (!tcx.sess.target.is_like_windows || tcx.sess.target.is_like_msvc);
+    let debug_locals = mcx.module.decls.debug.is_some()
+        && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::Full
+        && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+        && target_supports_debug_vars;
     let mut ssa = std::mem::take(&mut mcx.ssa);
+    let debug_vars;
     {
         let mut bcx = FunctionBuilder::new(&mut func, &mut ssa);
         let block_map: IndexVec<BasicBlock, Block> = mir.basic_blocks.indices().map(|_| bcx.create_block()).collect();
@@ -1076,10 +1148,17 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             exc_var: None,
             storage_slots: IndexVec::new(),
             last_debug_span: None,
+            debug_locals,
             widening: None,
         };
         codegen_fn_body(&mut fx, start_block);
+        debug_vars = collect_debug_vars(&mut fx, func_id);
         fx.bcx.finalize();
+    }
+    if !debug_vars.is_empty()
+        && let Some(dbg) = mcx.module.decls.debug.as_mut()
+    {
+        dbg.vars.extend(debug_vars);
     }
     if mcx.unwind {
         // One landing-pad block per unwind edge, without block arguments:

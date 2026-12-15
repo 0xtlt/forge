@@ -449,7 +449,15 @@ pub(crate) fn write(
             .filter_map(|f| {
                 let k = *at.get(&f.func)?;
                 let sym = syms.funcs[f.func.index()]?;
-                Some(crate::dwarf::DebugRange { sym, addend: 0, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
+                Some(crate::dwarf::DebugRange {
+                    sym,
+                    addend: 0,
+                    size: funcs[k].1.code.len() as u64,
+                    func: f,
+                    rows: &funcs[k].1.lines,
+                    frame_base: funcs[k].1.debug_frame_base,
+                    slots: &funcs[k].1.debug_slots,
+                })
             })
             .collect();
         crate::dwarf::emit(&mut obj, dbg, &ranges, &[])?;
@@ -1194,8 +1202,9 @@ block0(v0: i64):
             num_insts: 12,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
-        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
+        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false, ..Default::default() };
         let funcs = vec![
             (func("f"), f),
             (func("g"), leaf(UnwindInfo::CompactUnwind(0x0200_0000))),
@@ -1245,6 +1254,7 @@ block0(v0: i64):
             num_insts: words.len() as u32,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let load = |alloc: &str| {
             let target = RelocTarget::Data(d.data_by_name(alloc).unwrap());
@@ -1326,6 +1336,7 @@ block0(v0: i64):
             lsda: Vec::new(),
             lines: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let caller = CompiledFunction {
             code: code(&[0x9400_0000, 0xD65F_03C0]),
@@ -1336,6 +1347,7 @@ block0(v0: i64):
             lsda: Vec::new(),
             lines: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let funcs = vec![(func("exp"), leaf()), (func("loc"), leaf()), (func("caller"), caller)];
         let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
@@ -1493,6 +1505,7 @@ block0(v0: i64):
             num_insts: words.len() as u32,
             lsda: Vec::new(),
             cold,
+            ..Default::default()
         };
         let anon = RelocTarget::Data(d.data_by_name("__forge_alloc.0").unwrap());
         let funcs = vec![
@@ -1728,7 +1741,7 @@ block0(v0: i64):
         let m = forge_ir::parse::parse_module(IR).unwrap();
         let d = &m.decls;
         let f = d.func_by_name("f").unwrap();
-        let ret = CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
+        let ret = CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false, ..Default::default() };
         let with = |offset, kind, target| {
             let mut cf = ret.clone();
             cf.relocs.push(Reloc { offset, kind, target, addend: 0 });
@@ -1831,6 +1844,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             num_insts: 11,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
         let bytes = write(&triple, d, &[(func("f"), f)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
@@ -1985,6 +1999,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             num_insts: 1,
             lsda: lsda.to_vec(),
             cold: false,
+            ..Default::default()
         };
         let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00];
         let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table)), (func("l"), cf(&table))];
@@ -2064,6 +2079,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             num_insts: 1,
             lsda: lsda.to_vec(),
             cold: false,
+            ..Default::default()
         };
         let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00];
         let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table))];
@@ -2862,6 +2878,7 @@ block0:
                     lsda: Vec::new(),
                     lines: Vec::new(),
                     cold: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -2875,6 +2892,7 @@ block0:
                     lsda: vec![0xff, 0xff, 0x01, 0x00],
                     lines: Vec::new(),
                     cold: false,
+                    ..Default::default()
                 },
             ),
         ];

@@ -759,14 +759,25 @@ pub(crate) fn write(
             let (Some(&k), Some(sym)) = (at.get(&f.func), syms.funcs[f.func.index()]) else { continue };
             let linkage = decls.func(f.func).linkage;
             let (sym, addend) = body(&mut obj, sym, k);
+            let size = funcs[k].1.code.len() as u32;
+            // On Windows x64 with C++ EH funclets, trailing funclets set rbp to
+            // the establisher's rsp rather than the parent's rbp, so clamp
+            // parent-frame S_DEFRANGE_REGISTER_REL ranges to the parent body.
+            let var_range_len = match funcs[k].1.unwind {
+                UnwindInfo::WindowsX64 { code_len, .. } if code_len > 0 => code_len.min(size),
+                _ => size,
+            };
             cv.push(crate::codeview::CvFunc {
                 sym,
                 addend,
-                size: funcs[k].1.code.len() as u32,
+                size,
+                var_range_len,
                 func: f,
                 rows: &funcs[k].1.lines,
                 global: linkage != Linkage::Local,
                 comdat: text_leader[k] == k && own_section(linkage),
+                frame_base: funcs[k].1.debug_frame_base,
+                slots: &funcs[k].1.debug_slots,
             });
             index.push(k);
         }
@@ -1203,6 +1214,7 @@ mod tests {
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13, ranges: vec![], cxx: None },
             lsda: vec![0xff, 0xff, 1, 0],
             cold: false,
+            ..Default::default()
         };
         let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
         let bytes = write(&t, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
@@ -1772,8 +1784,9 @@ block0(v0: i64):
             num_insts: 6,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
-        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
+        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false, ..Default::default() };
         let triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
         let bytes = write(&triple, d, &[(func("f"), f), (func("g"), g)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
@@ -1902,6 +1915,7 @@ block0(v0: i64):
             unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 24, ranges: vec![], cxx: None },
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let w_body = CompiledFunction {
             code: vec![0xc3],
@@ -2005,6 +2019,7 @@ block0(v0: i64):
             files: vec!["src/t.rs".into(), r"C:\rust\core\src\fmt\mod.rs".into()],
             // `u` has no debug info; `w` is a second copy of a name.
             funcs: vec![dbg(f, "t::f"), dbg(g, "t::g<u8>"), dbg(w, "t::f")],
+            vars: Vec::new(),
         }));
         let body = |n, lines| CompiledFunction { code: vec![0x90; n], lines, unwind: UnwindInfo::None, ..Default::default() };
         // `f`: line 1, then line 3 of the other file from offset 2.
@@ -2139,6 +2154,7 @@ block0(v0: i64):
             comp_dir: r"D:\w".into(),
             files: Vec::new(),
             funcs: Vec::new(),
+            vars: Vec::new(),
         }));
         let funcs = [(f, CompiledFunction { code: vec![0xc3], unwind: UnwindInfo::None, ..Default::default() })];
         for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
@@ -2177,6 +2193,7 @@ block0(v0: i64):
             comp_dir: r"D:\w".into(),
             files: vec!["src/long.rs".into()],
             funcs: vec![dbg(f1, name1), dbg(f2, name2), dbg(f3, name3)],
+            vars: Vec::new(),
         }));
         let body = || CompiledFunction { code: vec![0x90; 8], unwind: UnwindInfo::None, ..Default::default() };
         let funcs = [(f1, body()), (f2, body()), (f3, body())];
@@ -3026,5 +3043,254 @@ block0(v0: i64):
             assert!(targets.iter().any(|t| t == ".text$wf"), "{target}: {targets:?}");
             assert!(!targets.iter().any(|t| t == "wf"), "{target}: {targets:?}");
         }
+    }
+
+    #[test]
+    fn msvc_codeview_emits_locals_params_types_and_chunked_ranges() {
+        use forge_codegen::DebugFrameBase;
+        use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar};
+
+        for (target, fp_reg, sp_reg, secrel, section) in [
+            ("x86_64-pc-windows-msvc", 0x014eu16, 0x014fu16, pe::IMAGE_REL_AMD64_SECREL, pe::IMAGE_REL_AMD64_SECTION),
+            ("aarch64-pc-windows-msvc", 0x004fu16, 0x0051u16, pe::IMAGE_REL_ARM64_SECREL, pe::IMAGE_REL_ARM64_SECTION),
+        ] {
+            let mut m = forge_ir::Module::new();
+            let f_fp = m.declare_func("with_fp", Default::default(), Linkage::Export);
+            let f_sp = m.declare_func("with_sp_large", Default::default(), Linkage::Local);
+            m.decls.debug = Some(Box::new(DebugInfo {
+                producer: "forge test".into(),
+                name: "vars".into(),
+                comp_dir: r"D:\w".into(),
+                files: vec!["src/vars.rs".into()],
+                funcs: vec![
+                    DebugFunc { func: f_fp, name: "vars::with_fp".into(), linkage_name: "with_fp".into(), file: 0, line: 1 },
+                    DebugFunc { func: f_sp, name: "vars::with_sp_large".into(), linkage_name: "with_sp_large".into(), file: 0, line: 20 },
+                ],
+                vars: vec![
+                    DebugVar {
+                        func: f_fp, name: "a".into(), type_name: "i32".into(), type_size: 4,
+                        type_kind: DebugTypeKind::Signed, file: 0, line: 1, arg: true, slot: Some(0), offset: 0,
+                    },
+                    DebugVar {
+                        func: f_fp, name: "b".into(), type_name: "f64".into(), type_size: 8,
+                        type_kind: DebugTypeKind::Float, file: 0, line: 1, arg: true, slot: Some(1), offset: 0,
+                    },
+                    DebugVar {
+                        func: f_fp, name: "flag".into(), type_name: "bool".into(), type_size: 1,
+                        type_kind: DebugTypeKind::Bool, file: 0, line: 2, arg: false, slot: Some(2), offset: 0,
+                    },
+                    DebugVar {
+                        func: f_fp, name: "ptr".into(), type_name: "*const u8".into(), type_size: 8,
+                        type_kind: DebugTypeKind::Pointer, file: 0, line: 3, arg: false, slot: Some(3), offset: 0,
+                    },
+                    DebugVar {
+                        func: f_fp, name: "st".into(), type_name: "vars::MyStruct".into(), type_size: 24,
+                        type_kind: DebugTypeKind::Composite, file: 0, line: 4, arg: false, slot: Some(4), offset: 0,
+                    },
+                    DebugVar {
+                        func: f_sp, name: "big".into(), type_name: "vars::BigBuf".into(), type_size: 0x9000,
+                        type_kind: DebugTypeKind::Composite, file: 0, line: 21, arg: false, slot: Some(0), offset: 8,
+                    },
+                ],
+            }));
+            let cf_fp = CompiledFunction {
+                code: vec![0x90; 32],
+                unwind: UnwindInfo::None,
+                debug_frame_base: DebugFrameBase::FramePointer,
+                debug_slots: vec![(0, -16), (1, -24), (2, -25), (3, -40), (4, -64)],
+                ..Default::default()
+            };
+            // > 0xf000 bytes to test chunked S_DEFRANGE_REGISTER_REL.
+            let cf_sp = CompiledFunction {
+                code: vec![0x90; 0x12000],
+                unwind: UnwindInfo::None,
+                debug_frame_base: DebugFrameBase::StackPointer,
+                debug_slots: vec![(0, 32)],
+                ..Default::default()
+            };
+            let bytes = write(
+                &Triple::parse(target).unwrap(),
+                &m.decls,
+                &[(f_fp, cf_fp), (f_sp, cf_sp)],
+                &ObjectOptions::default(),
+            )
+            .unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+
+            // Check `.debug$T` has LF_STRUCTURE (0x1505) entries for MyStruct and BigBuf.
+            let tdata = obj.section_by_name(".debug$T").unwrap().data().unwrap();
+            assert_eq!(tdata[..4], 4u32.to_le_bytes());
+            let mut structs: Vec<(u32, u32, String)> = Vec::new();
+            let mut ti = 0x1000u32;
+            let mut at = 4;
+            while at < tdata.len() {
+                let len = u16::from_le_bytes([tdata[at], tdata[at + 1]]) as usize;
+                let leaf = u16::from_le_bytes([tdata[at + 2], tdata[at + 3]]);
+                let body = &tdata[at + 4..at + 2 + len];
+                if leaf == 0x1505 {
+                    let count = u16::from_le_bytes([body[0], body[1]]);
+                    let props = u16::from_le_bytes([body[2], body[3]]);
+                    assert_eq!(count, 0, "{target}: opaque LF_STRUCTURE must have count 0");
+                    assert_eq!(props, 0x0080, "{target}: opaque LF_STRUCTURE must set ForwardReference (0x0080)");
+                    let raw = u16::from_le_bytes([body[16], body[17]]);
+                    let (sz, name_at) = if raw < 0x8000 {
+                        (u32::from(raw), 18)
+                    } else if raw == 0x8002 {
+                        (u32::from(u16::from_le_bytes([body[18], body[19]])), 20)
+                    } else {
+                        assert_eq!(raw, 0x8004);
+                        (u32::from_le_bytes(body[18..22].try_into().unwrap()), 22)
+                    };
+                    structs.push((ti, sz, cstr_at(body, name_at).to_string()));
+                }
+                ti += 1;
+                at += 2 + len;
+            }
+            assert_eq!(structs.len(), 2, "{target}: {structs:?}");
+            assert_eq!((structs[0].1, structs[0].2.as_str()), (24, "vars::MyStruct"));
+            assert_eq!((structs[1].1, structs[1].2.as_str()), (0x9000, "vars::BigBuf"));
+
+            // Parse `.debug$S` sections for the two functions.
+            let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
+            assert_eq!(debug_s.len(), 3, "{target}");
+
+            // 1. with_fp: S_GPROC32_ID, 5 x (S_LOCAL + S_DEFRANGE_REGISTER_REL), S_PROC_ID_END.
+            let subs_fp = codeview_subsections(debug_s[1].data().unwrap());
+            let recs_fp = codeview_symbols(subs_fp[0].2);
+            assert_eq!(recs_fp[0].0, 0x1147);
+            assert_eq!(recs_fp.last().unwrap().0, 0x114f);
+            let mut locals = Vec::new();
+            let mut ranges = Vec::new();
+            for (kind, body) in &recs_fp[1..recs_fp.len() - 1] {
+                match *kind {
+                    0x113e => {
+                        let vtype = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                        let flags = u16::from_le_bytes(body[4..6].try_into().unwrap());
+                        locals.push((cstr_at(body, 6).to_string(), vtype, flags));
+                    }
+                    0x1145 => {
+                        let reg = u16::from_le_bytes(body[0..2].try_into().unwrap());
+                        let off = i32::from_le_bytes(body[4..8].try_into().unwrap());
+                        let cb = u16::from_le_bytes(body[14..16].try_into().unwrap());
+                        ranges.push((reg, off, cb));
+                    }
+                    other => panic!("unexpected symbol {other:#x}"),
+                }
+            }
+            assert_eq!(
+                locals,
+                [
+                    ("a".into(), 0x0074, 1),
+                    ("b".into(), 0x0041, 1),
+                    ("flag".into(), 0x0030, 0),
+                    ("ptr".into(), 0x0603, 0),
+                    ("st".into(), structs[0].0, 0),
+                ],
+                "{target}"
+            );
+            assert_eq!(
+                ranges,
+                [(fp_reg, -16, 32), (fp_reg, -24, 32), (fp_reg, -25, 32), (fp_reg, -40, 32), (fp_reg, -64, 32)],
+                "{target}"
+            );
+            // Verify SECREL/SECTION relocations on proc + 5 defranges + lines = 14 relocs.
+            let rel_types: Vec<u16> = debug_s[1]
+                .relocations()
+                .map(|(_, r)| match r.flags() {
+                    RF::Coff { typ } => typ,
+                    _ => panic!(),
+                })
+                .collect();
+            assert_eq!(rel_types.len(), 14, "{target}");
+            for pair in rel_types.as_chunks::<2>().0 {
+                assert_eq!(*pair, [secrel, section], "{target}");
+            }
+
+            // 2. with_sp_large: 1 S_LOCAL + 2 chunked S_DEFRANGE_REGISTER_REL (0xf000 + 0x3000).
+            let subs_sp = codeview_subsections(debug_s[2].data().unwrap());
+            let recs_sp = codeview_symbols(subs_sp[0].2);
+            assert_eq!(recs_sp.len(), 5, "{target}"); // LPROC + LOCAL + 2 DEFRANGE + PROC_END
+            assert_eq!(recs_sp[1].0, 0x113e);
+            assert_eq!(u32::from_le_bytes(recs_sp[1].1[0..4].try_into().unwrap()), structs[1].0);
+            let r0 = &recs_sp[2].1;
+            let r1 = &recs_sp[3].1;
+            assert_eq!(u16::from_le_bytes(r0[0..2].try_into().unwrap()), sp_reg);
+            assert_eq!(i32::from_le_bytes(r0[4..8].try_into().unwrap()), 40); // slot 32 + var offset 8
+            assert_eq!(u16::from_le_bytes(r0[14..16].try_into().unwrap()), 0xf000);
+            assert_eq!(u16::from_le_bytes(r1[0..2].try_into().unwrap()), sp_reg);
+            assert_eq!(i32::from_le_bytes(r1[4..8].try_into().unwrap()), 40);
+            assert_eq!(u16::from_le_bytes(r1[14..16].try_into().unwrap()), 0x3000);
+        }
+    }
+
+    #[test]
+    fn codeview_funclet_defrange_clamped_to_parent_body() {
+        use forge_codegen::{CxxFuncInfo, DebugFrameBase, Win64Range};
+        use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar, Module};
+
+        let mut m = Module::new();
+        let f = m.declare_func("with_drop", Default::default(), Linkage::Export);
+        m.decls.debug = Some(Box::new(DebugInfo {
+            producer: "forge test".into(),
+            name: "drop_cv".into(),
+            comp_dir: r"D:\w".into(),
+            files: vec!["src/drop.rs".into()],
+            funcs: vec![DebugFunc {
+                func: f,
+                name: "drop_cv::with_drop".into(),
+                linkage_name: "with_drop".into(),
+                file: 0,
+                line: 1,
+            }],
+            vars: vec![DebugVar {
+                func: f,
+                name: "x".into(),
+                type_name: "i64".into(),
+                type_size: 8,
+                type_kind: DebugTypeKind::Signed,
+                file: 0,
+                line: 2,
+                arg: true,
+                slot: Some(0),
+                offset: 0,
+            }],
+        }));
+        // 48-byte parent body + 16-byte 0xCC padding + 48-byte cleanup funclet = 112 bytes total.
+        let cf = CompiledFunction {
+            code: vec![0x90; 112],
+            unwind: UnwindInfo::WindowsX64 {
+                record: vec![1, 4, 1, 0, 4, 0x42, 0, 0],
+                code_len: 48,
+                ranges: vec![Win64Range { start: 64, end: 112, record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], handler: false }],
+                cxx: Some(Box::new(CxxFuncInfo {
+                    unwind_map: Vec::new(),
+                    try_blocks: Vec::new(),
+                    ip_to_state: vec![(0, -1)],
+                    unwind_help: 32,
+                })),
+            },
+            debug_frame_base: DebugFrameBase::FramePointer,
+            debug_slots: vec![(0, -24)],
+            ..Default::default()
+        };
+        let bytes = write(
+            &Triple::parse("x86_64-pc-windows-msvc").unwrap(),
+            &m.decls,
+            &[(f, cf)],
+            &ObjectOptions::default(),
+        )
+        .unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
+        let subs = codeview_subsections(debug_s[1].data().unwrap());
+        let recs = codeview_symbols(subs[0].2);
+        // S_GPROC32_ID covers the full 112 bytes (parent + trailing funclet).
+        assert_eq!(recs[0].0, 0x1147);
+        assert_eq!(u32::from_le_bytes(recs[0].1[12..16].try_into().unwrap()), 112);
+        // S_DEFRANGE_REGISTER_REL is strictly clamped to the 48-byte parent body.
+        assert_eq!(recs[2].0, 0x1145);
+        assert_eq!(u16::from_le_bytes(recs[2].1[0..2].try_into().unwrap()), 0x014e); // CV_AMD64_RBP
+        assert_eq!(i32::from_le_bytes(recs[2].1[4..8].try_into().unwrap()), -24);
+        assert_eq!(u16::from_le_bytes(recs[2].1[14..16].try_into().unwrap()), 48);
     }
 }
