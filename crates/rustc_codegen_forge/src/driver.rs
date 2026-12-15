@@ -617,6 +617,10 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         }
     }
 
+    if let Some(dbg) = mcx.module.decls.debug.as_mut() {
+        dbg.funcs.sort_by_key(|f| f.func);
+        dbg.vars.sort_by_key(|v| v.func);
+    }
     let whole_crate = tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
     let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
     m.has_global_asm = has_global_asm;

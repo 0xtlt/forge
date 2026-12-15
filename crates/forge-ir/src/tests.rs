@@ -845,9 +845,12 @@ fn wire_module_decls_reject_malformed_wasm_features() {
     assert!(read(&with(0x80 | WasmFeatures::TAIL_CALL.bits())).is_err());
     // Truncated before the byte.
     assert!(read(&bytes[..at]).is_err());
-    // A reserved bit of `flags2` is still rejected.
+    // Debug-vars bit (0x08) without debug section and reserved bit (0x10) are rejected.
+    let mut no_dbg = bytes.clone();
+    no_dbg[at - 1] |= 0x08;
+    assert!(read(&no_dbg).is_err());
     let mut reserved = bytes.clone();
-    reserved[at - 1] |= 0x08;
+    reserved[at - 1] |= 0x10;
     assert!(read(&reserved).is_err());
 
     // With `simd128` too: one bit in each place.
@@ -1919,4 +1922,178 @@ fn lifetime_markers_roundtrip_through_text_and_binary() {
     let bad = src.replace("lifetime_start ss1", "lifetime_start ss2");
     let m = parse_module(&bad);
     assert!(m.is_err() || verify_module(&m.unwrap()).is_err());
+}
+
+#[test]
+fn debug_vars_wire_compat_i64_offsets_and_bounds_checks() {
+    use crate::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar, FuncId};
+
+    let mut m = parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+    let f = m.decls.func_by_name("f").unwrap();
+    m.decls.debug = Some(Box::new(DebugInfo {
+        producer: "forge".into(),
+        name: "u".into(),
+        comp_dir: "/src".into(),
+        files: vec!["lib.rs".into()],
+        funcs: vec![DebugFunc { func: f, name: "u::f".into(), linkage_name: "f".into(), file: 0, line: 1 }],
+        vars: Vec::new(),
+    }));
+
+    // Empty vars keep flags2 bit 0x08 cleared so existing forge-lto 7 payloads
+    // stay byte-identical and backward-compatible.
+    let mut no_vars_bytes = Vec::new();
+    crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut no_vars_bytes), &m.decls);
+    let back = crate::wire::read_module_decls(&mut crate::wire::Reader::new(&no_vars_bytes)).unwrap();
+    assert!(back.debug.as_ref().unwrap().vars.is_empty());
+
+    // Round-trip full signed i64 offsets without i32 truncation.
+    let offsets = [0i64, -1, 16, 1i64 << 31, -(1i64 << 40), 1i64 << 33, i64::MIN, i64::MAX];
+    let kinds = [
+        DebugTypeKind::Signed,
+        DebugTypeKind::Unsigned,
+        DebugTypeKind::Float,
+        DebugTypeKind::Bool,
+        DebugTypeKind::Char,
+        DebugTypeKind::Pointer,
+        DebugTypeKind::Unit,
+        DebugTypeKind::Composite,
+    ];
+    let vars: Vec<DebugVar> = offsets
+        .iter()
+        .zip(kinds.iter())
+        .enumerate()
+        .map(|(i, (&offset, &type_kind))| DebugVar {
+            func: f,
+            name: format!("v{i}"),
+            type_name: format!("T{i}"),
+            type_size: (i as u32) * 4,
+            type_kind,
+            file: 0,
+            line: (i + 1) as u32,
+            arg: i % 2 == 0,
+            slot: if i == 6 { None } else { Some(i as u32) },
+            offset,
+        })
+        .collect();
+    m.decls.debug.as_mut().unwrap().vars = vars.clone();
+    verify_module(&m).unwrap();
+
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    assert_eq!(decoded.decls.debug.as_ref().unwrap().vars, vars);
+
+    // Out-of-range DebugVar function index (999): rejected cleanly in wire
+    // decode, verify_module, and try_merge_modules with zero panic.
+    let mut bad = m.clone();
+    bad.decls.debug.as_mut().unwrap().vars[0].func = FuncId(999);
+    assert!(verify_module(&bad).is_err());
+    let mut bad_bytes = Vec::new();
+    crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut bad_bytes), &bad.decls);
+    assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&bad_bytes)).is_err());
+    assert!(crate::try_merge_modules(vec![bad]).is_err());
+
+    // Merging two modules remaps DebugVar func and file indices cleanly.
+    let mut m2 = parse_module("func @g() export {\nblock0:\n  return\n}\n").unwrap();
+    let g = m2.decls.func_by_name("g").unwrap();
+    m2.decls.debug = Some(Box::new(DebugInfo {
+        producer: "forge".into(),
+        name: "u2".into(),
+        comp_dir: "/src".into(),
+        files: vec!["other.rs".into()],
+        funcs: vec![DebugFunc { func: g, name: "u2::g".into(), linkage_name: "g".into(), file: 0, line: 5 }],
+        vars: vec![DebugVar {
+            func: g,
+            name: "x".into(),
+            type_name: "i64".into(),
+            type_size: 8,
+            type_kind: DebugTypeKind::Signed,
+            file: 0,
+            line: 5,
+            arg: true,
+            slot: Some(0),
+            offset: 0,
+        }],
+    }));
+    let merged = crate::try_merge_modules(vec![m, m2]).unwrap();
+    verify_module(&merged).unwrap();
+    let mdbg = merged.decls.debug.as_ref().unwrap();
+    let mf = merged.decls.func_by_name("f").unwrap();
+    let mg = merged.decls.func_by_name("g").unwrap();
+    assert_eq!(mdbg.vars.len(), vars.len() + 1);
+    let gvar = mdbg.vars.iter().find(|v| v.func == mg).unwrap();
+    assert_eq!(gvar.name, "x");
+    assert_eq!(mdbg.files[gvar.file as usize], "other.rs");
+    assert!(mdbg.has_vars_for(mf));
+    assert!(mdbg.has_vars_for(mg));
+}
+
+#[test]
+fn debug_vars_sorting_invariant_and_lookup_above_32() {
+    const N: usize = 40;
+    let mut src = String::new();
+    for i in 0..N {
+        src.push_str(&format!("func @f{i}() export {{\nblock0:\n  return\n}}\n"));
+    }
+    let mut m = parse_module(&src).unwrap();
+    let fids: Vec<FuncId> = (0..N).map(|i| m.decls.func_by_name(&format!("f{i}")).unwrap()).collect();
+    // Insert >32 DebugVar entries in reverse FuncId order (unsorted).
+    let unsorted_vars: Vec<DebugVar> = fids
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, &func)| DebugVar {
+            func,
+            name: format!("v{i}"),
+            type_name: "i64".into(),
+            type_size: 8,
+            type_kind: DebugTypeKind::Signed,
+            file: 0,
+            line: (i + 1) as u32,
+            arg: true,
+            slot: Some(0),
+            offset: 0,
+        })
+        .collect();
+    m.decls.debug = Some(Box::new(DebugInfo {
+        producer: "forge".into(),
+        name: "sort_test".into(),
+        comp_dir: "/src".into(),
+        files: vec!["a.rs".into()],
+        funcs: fids
+            .iter()
+            .enumerate()
+            .map(|(i, &func)| DebugFunc { func, name: format!("f{i}"), linkage_name: format!("f{i}"), file: 0, line: (i + 1) as u32 })
+            .collect(),
+        vars: unsorted_vars,
+    }));
+
+    // verify_module must reject unsorted DebugVar entries rather than letting
+    // binary-search lookups silently drop entries past the 32-item threshold.
+    assert!(verify_module(&m).is_err());
+
+    // Wire decode sorts vars so every entry is reachable via has_vars_for / for_each_var.
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    verify_module(&decoded).unwrap();
+    let ddbg = decoded.decls.debug.as_ref().unwrap();
+    assert!(ddbg.vars.is_sorted_by_key(|v| v.func));
+    for (i, &fid) in fids.iter().enumerate() {
+        assert!(ddbg.has_vars_for(fid), "wire decode dropped f{i}");
+        let mut names = Vec::new();
+        ddbg.for_each_var(fid, |v| names.push(v.name.clone()));
+        assert_eq!(names, [format!("v{i}")]);
+    }
+
+    // try_merge_modules also sorts vars across modules so none are dropped.
+    let merged = crate::try_merge_modules(vec![m]).unwrap();
+    verify_module(&merged).unwrap();
+    let mdbg = merged.decls.debug.as_ref().unwrap();
+    assert!(mdbg.vars.is_sorted_by_key(|v| v.func));
+    for i in 0..N {
+        let fid = merged.decls.func_by_name(&format!("f{i}")).unwrap();
+        assert!(mdbg.has_vars_for(fid), "merge dropped f{i}");
+        let mut names = Vec::new();
+        mdbg.for_each_var(fid, |v| names.push(v.name.clone()));
+        assert_eq!(names, [format!("v{i}")]);
+    }
 }

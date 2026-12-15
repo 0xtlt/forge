@@ -972,7 +972,15 @@ pub(crate) fn write(
                     });
                     (dbg_text, lo)
                 };
-                Some(crate::dwarf::DebugRange { sym, addend, size, func: f, rows: &funcs[k].1.lines })
+                Some(crate::dwarf::DebugRange {
+                    sym,
+                    addend,
+                    size,
+                    func: f,
+                    rows: &funcs[k].1.lines,
+                    frame_base: funcs[k].1.debug_frame_base,
+                    slots: &funcs[k].1.debug_slots,
+                })
             })
             .collect();
         let mut cu_ranges: Vec<(SymbolId, i64, u64)> = Vec::new();
@@ -1152,6 +1160,7 @@ block0(v0: i64):
             num_insts: words.len() as u32,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let load = |alloc: &str| {
             vec![
@@ -1566,6 +1575,7 @@ block0(v0: i64):
                 num_insts: nops as u32 + 1,
                 lsda: Vec::new(),
                 cold: false,
+                ..Default::default()
             };
             (d.func_by_name(n).unwrap(), cf)
         };
@@ -1803,6 +1813,7 @@ data @u local rodata align 1 = "de"
                 forge_ir::DebugFunc { func: hot, name: "hot_fn".into(), linkage_name: "hot_fn".into(), file: 0, line: 10 },
                 forge_ir::DebugFunc { func: cold, name: "cold_fn".into(), linkage_name: "cold_fn".into(), file: 0, line: 20 },
             ],
+            vars: Vec::new(),
         }));
         let hot_cf = CompiledFunction {
             code: [0xD503_201Fu32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
@@ -1890,6 +1901,7 @@ block0:
                     lsda: Vec::new(),
                     lines: Vec::new(),
                     cold: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -1903,6 +1915,7 @@ block0:
                     lsda: vec![0xff, 0xff, 0x01, 0x00],
                     lines: Vec::new(),
                     cold: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -1916,6 +1929,7 @@ block0:
                     lsda: Vec::new(),
                     lines: Vec::new(),
                     cold: true,
+                    ..Default::default()
                 },
             ),
         ];

@@ -636,6 +636,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         lsda: Vec::new(),
         lines: Vec::new(),
         cold: false,
+        ..Default::default()
     })
 }
 

@@ -451,6 +451,7 @@ mod tests {
             num_insts: nops as u32 + 2,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         (d.func_by_name(name).unwrap(), cf)
     }

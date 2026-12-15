@@ -62,6 +62,12 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
     if d.debug.as_ref().is_some_and(|dbg| dbg.funcs.iter().any(|f| f.func.index() >= nf)) {
         return Err("debug function out of range".into());
     }
+    if d.debug.as_ref().is_some_and(|dbg| dbg.vars.iter().any(|v| v.func.index() >= nf)) {
+        return Err("debug variable function out of range".into());
+    }
+    if d.debug.as_ref().is_some_and(|dbg| !dbg.vars.is_sorted_by_key(|v| v.func)) {
+        return Err("debug variables not sorted by function".into());
+    }
     for data in &d.datas {
         if !data.align.is_power_of_two() {
             return Err(format!("@{}: alignment {} is not a power of two", data.name, data.align));

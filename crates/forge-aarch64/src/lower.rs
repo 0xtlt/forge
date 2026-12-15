@@ -2488,7 +2488,12 @@ impl<'a> Lower<'a> {
                 }
                 last
             }));
-            if let Some(k) = locs.iter().position(|&l| l != 0) {
+            // In the entry block, leading loc == 0 instructions are prelude
+            // argument spills (before the first body statement) and stay on
+            // the function's own line so `prologue_end` lands after them.
+            if !is_entry
+                && let Some(k) = locs.iter().position(|&l| l != 0)
+            {
                 let first = locs[k];
                 locs[..k].fill(first);
             }

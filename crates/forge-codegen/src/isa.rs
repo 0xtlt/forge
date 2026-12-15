@@ -417,6 +417,18 @@ pub fn intern_literal512(pool: &mut Vec<Literal>, words: [u128; 4], size: u32) -
     index as u32
 }
 
+/// Base location that [`CompiledFunction::debug_slots`] offsets are relative to.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebugFrameBase {
+    /// DWARF Canonical Frame Address (`DW_OP_call_frame_cfa`).
+    #[default]
+    Cfa,
+    /// Frame pointer register (`rbp` on x86-64, `x29` on AArch64).
+    FramePointer,
+    /// Stack pointer register (`rsp` on x86-64, `sp` on AArch64).
+    StackPointer,
+}
+
 /// The output of compiling one function.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct CompiledFunction {
@@ -440,6 +452,13 @@ pub struct CompiledFunction {
     /// `.text.unlikely` on ELF, `.text$cold` on COFF).
     #[serde(default)]
     pub cold: bool,
+    /// Base register or CFA that [`Self::debug_slots`] offsets are relative to.
+    #[serde(default)]
+    pub debug_frame_base: DebugFrameBase,
+    /// Frame offset of each IR stack slot, relative to [`Self::debug_frame_base`]:
+    /// `(slot, offset)` sorted by `slot`. Empty when the function has no debug variables.
+    #[serde(default)]
+    pub debug_slots: Vec<(u32, i64)>,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.
