@@ -53,7 +53,9 @@
 //! Cargo runs `forge clippy-driver rustc <args>` for the crates of the
 //! workspace ([`split_compiler`]). These units are stored like any other,
 //! under a key that also holds the driver, the environment it reads and its
-//! configuration files ([`clippy_key`]).
+//! configuration files ([`clippy_key`]). Any other `RUSTC_WORKSPACE_WRAPPER`
+//! is wrapped the same way, but is opaque: its units are not stored and its
+//! probes are not cached.
 //!
 //! ## Workspace crates
 //!
@@ -3339,17 +3341,48 @@ fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, de
 }
 
 /// Splits the wrapper's arguments into the compiler and the compiler's
-/// arguments. The compiler is `rustc`, or the two programs of cargo's
-/// `RUSTC_WORKSPACE_WRAPPER=clippy-driver`: `clippy-driver path/to/rustc`.
+/// arguments. The compiler is `rustc`, or the two programs of a
+/// `RUSTC_WORKSPACE_WRAPPER` chain: `clippy-driver path/to/rustc` or
+/// `<wrapper> path/to/rustc`.
 fn split_compiler(args: &[String]) -> Option<(&[String], &[String])> {
-    // The test clippy-driver itself makes to skip its first argument.
-    let wrapped = args.len() > 1 && is_clippy_driver(&args[0]) && Path::new(&args[1]).file_stem().is_some_and(|n| n == "rustc");
+    // The test clippy-driver itself makes to skip its first argument, also
+    // kept for a bare `[clippy-driver, rustc]`.
+    let clippy = args.len() > 1 && is_clippy_driver(&args[0]) && is_rustc_program(&args[1]);
+    let wrapped = clippy || is_wrapper_invocation(args);
     (!args.is_empty()).then(|| args.split_at(1 + wrapped as usize))
+}
+
+/// Whether Cargo gives us a `RUSTC_WORKSPACE_WRAPPER` chain other than the
+/// lone compiler: `<wrapper> <rustc> <args...>`. Any wrapper name qualifies
+/// (even `rustc` at another path) as long as it differs from the compiler.
+pub(crate) fn is_wrapper_invocation(args: &[String]) -> bool {
+    args.len() >= 3
+        && args[0] != args[1]
+        && is_rustc_program(&args[1])
+        && (args[2].starts_with('-') || args[2].starts_with('@'))
+}
+
+fn is_rustc_program(program: &str) -> bool {
+    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if cfg!(windows) { name.eq_ignore_ascii_case("rustc.exe") } else { name == "rustc" }
 }
 
 fn is_clippy_driver(program: &str) -> bool {
     let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
     if cfg!(windows) { name.eq_ignore_ascii_case("clippy-driver.exe") } else { name == "clippy-driver" }
+}
+
+/// A workspace wrapper other than clippy-driver is opaque: it can read any
+/// file or environment variable and rewrite the compiler's arguments, so its
+/// outputs must not enter the store.
+fn opaque_wrapper(compiler: &[String]) -> bool {
+    compiler.len() == 2 && !is_clippy_driver(&compiler[0])
+}
+
+/// Whether `rustc -vV` / `--print` answers may be cached. A wrapper can alter
+/// them, so only a lone compiler is probed through the cache.
+fn probe_cacheable(compiler: &[String]) -> bool {
+    compiler.len() == 1 && !is_clippy_driver(&compiler[0])
 }
 
 /// Whether a lint flag or a source file can enable one of the lints that
@@ -6985,19 +7018,19 @@ fn undirect_rustc_mismatched(rustc: &str) -> bool {
     vh.hex() != expected_hash
 }
 
-/// Entry point: `args` is `<rustc> <rustc args...>` or
-/// `<clippy-driver> <rustc> <rustc args...>`, as cargo runs a
-/// `RUSTC_WRAPPER`. Returns the exit code.
+/// Entry point: `args` is `<rustc> <rustc args...>`, or a
+/// `RUSTC_WORKSPACE_WRAPPER` chain `<wrapper> <rustc> <rustc args...>`, as
+/// cargo runs a `RUSTC_WRAPPER`. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let Some((compiler, rargs)) = split_compiler(args) else { return 2 };
     let Some(mut ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
     let undirect_mismatch = compiler.last().is_some_and(|rustc| undirect_rustc_mismatched(rustc));
-    if undirect_mismatch {
+    if undirect_mismatch || opaque_wrapper(compiler) {
         ctx.no_store = true;
     }
-    // What clippy-driver answers also depends on the driver.
+    // What a wrapper answers also depends on the wrapper.
     if !undirect_mismatch
-        && !is_clippy_driver(&compiler[0])
+        && probe_cacheable(compiler)
         && let Some(code) = probe(&ctx, &compiler[0], rargs)
     {
         return code;
@@ -9694,6 +9727,40 @@ mod tests {
         assert!(is_clippy_driver(&driver) && !is_clippy_driver(&rustc));
         assert!(!is_clippy_driver("/tc/bin/clippy-driver-old"));
         assert_eq!(is_clippy_driver("Clippy-Driver.EXE"), cfg!(windows));
+
+        // Any other RUSTC_WORKSPACE_WRAPPER is the same chain, even named rustc,
+        // and is opaque: not stored and not probe-cached.
+        for wrapper in [format!("/tc/bin/my-wrapper{exe}"), format!("/tc/.cargo/rustc{exe}")] {
+            let argv = with(&[&wrapper, &rustc]);
+            let (compiler, rest) = split_compiler(&argv).unwrap();
+            assert_eq!(compiler, [wrapper.clone(), rustc.clone()]);
+            assert_eq!(rest, line);
+            assert!(is_wrapper_invocation(&argv));
+            assert!(opaque_wrapper(compiler) && !probe_cacheable(compiler));
+            let (cmd, _argfile) = command(compiler, rest, &["--extra".into()], None, false);
+            assert_eq!(cmd.get_program(), wrapper.as_str());
+            let ran: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(ran[0], rustc);
+            assert_eq!(*ran.last().unwrap(), "--extra");
+            let argv = [wrapper.clone(), rustc.clone(), "@args".to_string()];
+            assert_eq!(split_compiler(&argv).unwrap().0.len(), 2);
+        }
+        // Not a wrapper without compiler flags, or with the same program twice.
+        let wrapper = format!("/tc/bin/my-wrapper{exe}");
+        let argv = [wrapper.clone(), rustc.clone()];
+        assert_eq!(split_compiler(&argv).unwrap().0.len(), 1);
+        let argv = [wrapper.clone(), rustc.clone(), "src/lib.rs".to_string()];
+        assert_eq!(split_compiler(&argv).unwrap().0.len(), 1);
+        // The plain compiler is probe-cached; clippy is not.
+        let argv = with(&[&rustc]);
+        let (compiler, _) = split_compiler(&argv).unwrap();
+        assert!(!opaque_wrapper(compiler) && probe_cacheable(compiler));
+        let argv = with(&[&driver, &rustc]);
+        let (compiler, _) = split_compiler(&argv).unwrap();
+        assert!(!opaque_wrapper(compiler) && !probe_cacheable(compiler));
+        assert!(is_rustc_program(&rustc) && !is_rustc_program(&driver));
+        assert!(!is_rustc_program("/tc/bin/rustc.exe.bak"));
+        assert_eq!(is_rustc_program("Rustc.EXE"), cfg!(windows));
     }
 
     #[test]

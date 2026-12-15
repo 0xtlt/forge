@@ -787,12 +787,35 @@ fn rustc_like(arg: &str) -> bool {
     }
 }
 
+/// Whether Cargo runs us as a `RUSTC_WRAPPER`, with or without a
+/// `RUSTC_WORKSPACE_WRAPPER` in front of the compiler.
+fn wrapped_invocation(argv: &[String]) -> bool {
+    argv.first().is_some_and(|arg| rustc_like(arg)) || wrapper::is_wrapper_invocation(argv)
+}
+
 #[test]
 fn wrapper_recognizes_native_compiler_names() {
     assert!(rustc_like(&format!("bin/rustc{}", std::env::consts::EXE_SUFFIX)));
     assert_eq!(rustc_like("bin/Rustc.EXE"), cfg!(windows));
     assert_eq!(rustc_like("bin/CLIPPY-driver.Exe"), cfg!(windows));
     assert!(!rustc_like("bin/rustc.exe.bak"));
+}
+
+#[test]
+fn wrapper_recognizes_workspace_wrappers_with_any_name() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let exe = std::env::consts::EXE_SUFFIX;
+    let rustc = format!("/tc/bin/rustc{exe}");
+    assert!(wrapped_invocation(&args(&[&rustc, "--crate-name", "x"])));
+    assert!(wrapped_invocation(&args(&["clippy-driver", &rustc, "--crate-name", "x"])));
+    assert!(wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "--crate-name", "x"])));
+    assert!(wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "@args"])));
+    assert!(wrapped_invocation(&args(&["/w/rustc", &rustc, "-vV"])));
+    // Not a cargo subcommand or a malformed wrapper line.
+    assert!(!wrapped_invocation(&args(&["build", "--release"])));
+    assert!(!wrapped_invocation(&[]));
+    assert!(!wrapped_invocation(&args(&["/w/my-wrapper", &rustc])));
+    assert!(!wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "src/lib.rs"])));
 }
 
 fn child_exit_code(code: i32) -> ExitCode {
@@ -1011,8 +1034,9 @@ fn main() -> ExitCode {
         let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
-    // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
-    if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.first().is_some_and(|arg| rustc_like(arg)) {
+    // Cargo runs us as `forge <rustc> <args>` or
+    // `forge <workspace-wrapper> <rustc> <args>` during a `forge build`.
+    if std::env::var_os("__FORGE_WRAPPER").is_some() && wrapped_invocation(&argv) {
         return child_exit_code(wrapper::run(&argv));
     }
     let argv = help_for_forge_command(&argv).unwrap_or(argv);
