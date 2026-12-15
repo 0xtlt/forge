@@ -36,6 +36,18 @@ const FILES: &[(&str, &str)] = &[
     ("crates/locate/src/main.rs", "fn main() { println!(\"{} {} {}\", middle::place(), length::LENGTH, reader::note!()); }\n"),
 ];
 
+const CI_VARS: &[&str] = &[
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "BUILDKITE",
+    "CIRCLECI",
+    "JENKINS_URL",
+    "TF_BUILD",
+    "TRAVIS",
+    "BITBUCKET_BUILD_NUMBER",
+];
+
 struct Sandbox(PathBuf);
 
 impl Sandbox {
@@ -67,7 +79,9 @@ impl Sandbox {
                 cmd.env_remove(name);
             }
         }
-        cmd.env_remove("CI");
+        for name in CI_VARS {
+            cmd.env_remove(name);
+        }
         cmd.args(args).current_dir(cwd);
         match backend {
             Some(plugin) => drop(cmd.env("FORGE_BACKEND", plugin)),
@@ -87,7 +101,9 @@ impl Sandbox {
                 cmd.env_remove(name);
             }
         }
-        cmd.env_remove("CI");
+        for name in CI_VARS {
+            cmd.env_remove(name);
+        }
         cmd.args(args).current_dir(cwd);
         cmd.env("FORGE_HOME", self.0.join("home")).env("FORGE_NATIVE_CACHE", "0");
         cmd.envs(env.iter().copied()).output().unwrap()
@@ -564,6 +580,9 @@ fn max_size_evicts_programs_and_test_harnesses_before_the_libraries_checkouts_sh
 fn debug_info_names_the_workspace_not_the_checkout() {
     let sandbox = Sandbox::new("dwarf");
     let root = sandbox.checkout("ws").canonicalize().unwrap();
+    // Keep the fixture in one source file: incremental CGUs can otherwise
+    // put part.rs rather than lib.rs in the first archive member.
+    fs::write(root.join("crates/base/src/lib.rs"), "pub mod part { pub fn part() -> &'static str { \"part one\" } }\npub fn source() -> &'static str { file!() }\n").unwrap();
     let link = root.parent().unwrap().join("link");
     std::os::unix::fs::symlink(&root, &link).unwrap();
     let dwarfdump = dwarfdump_bin();
@@ -1257,32 +1276,112 @@ fn stable_llvm_with_store_incremental_never_enables_rustc_bootstrap() {
 }
 
 #[test]
-fn forge_store_incremental_default_off_and_opt_in_interoperate() {
-    let sandbox = Sandbox::new("store-incr-default-off");
+fn forge_store_incremental_default_local_and_explicit_modes_interoperate() {
+    let plugin = std::env::var_os("FORGE_BACKEND").is_some();
+    let sandbox = Sandbox::new("store-incr-modes");
     let wt1 = sandbox.0.join("wt1");
     let wt2 = sandbox.0.join("wt2");
     let wt3 = sandbox.0.join("wt3");
     let wt4 = sandbox.0.join("wt4");
-    for wt in [&wt1, &wt2, &wt3, &wt4] {
+    let wt5 = sandbox.0.join("wt5");
+    let wt_off = sandbox.0.join("wt-off");
+    let wt_ci = sandbox.0.join("wt-ci");
+    for wt in [&wt1, &wt2, &wt3, &wt4, &wt5, &wt_off, &wt_ci] {
         write_multi_mod(wt);
     }
 
-    // Default (FORGE_STORE_INCREMENTAL unset): cold build strips incremental,
-    // stores outputs with NO v2/incr records, and second checkout hits the store
-    // with zero incremental or pending-pointer overhead.
+    // Outside CI, the plugin warms local sessions by default, while sharing
+    // sessions across worktrees remains opt-in.
     let (hits1, misses1) = sandbox.build(&wt1, &["build"], &[]);
     assert!(hits1.is_empty());
     assert!(misses1.iter().any(|m| m == &("big".into(), "stored".into())), "{misses1:?}");
-    assert!(finalized_sessions_under(&wt1.join("target/debug/incremental")).is_empty());
+    let wt1_incr = wt1.join("target/debug/incremental");
+    assert_eq!(session_object_files(&wt1_incr, "big").is_empty(), !plugin);
     let store_root = sandbox.0.join("home/store");
     assert!(collect_store_manifests(&store_root).iter().all(|t| !t.contains("incr-dir\t")));
     assert!(collect_store_incr_records(&store_root).is_empty());
 
+    // Second checkout with default settings hits the store with zero local
+    // sessions or pending pointers.
     let (hits2, misses2) = sandbox.build(&wt2, &["build"], &[]);
     assert!(hits2.is_superset(&set(&["big", "app"])), "{hits2:?} {misses2:?}");
     assert!(misses2.is_empty(), "{misses2:?}");
     assert!(finalized_sessions_under(&wt2.join("target/debug/incremental")).is_empty());
     assert!(pending_ptrs_under(&wt2.join("target/debug/incremental")).is_empty());
+
+    // Explicit opt-out (=0) also hits the store populated by default warming.
+    let (hits5, misses5) = sandbox.build(&wt5, &["build"], &[("FORGE_STORE_INCREMENTAL", "0")]);
+    assert!(hits5.is_superset(&set(&["big", "app"])), "{hits5:?} {misses5:?}");
+    assert!(misses5.is_empty(), "{misses5:?}");
+    assert!(finalized_sessions_under(&wt5.join("target/debug/incremental")).is_empty());
+    assert!(pending_ptrs_under(&wt5.join("target/debug/incremental")).is_empty());
+
+    // With default local settings (FORGE_STORE_INCREMENTAL unset, CI env cleared),
+    // the warm edit on wt1 reuses the cold local session without discarding cache.
+    if plugin {
+        let cold_sessions = finalized_sessions_under(&wt1_incr);
+        let (big_crate_dir, cold_big_session, _) = cold_sessions
+            .iter()
+            .find(|(c, _, _)| c.starts_with("big-"))
+            .cloned()
+            .unwrap_or_else(|| panic!("expected cold finalized session for `big`: {cold_sessions:?}"));
+        fs::write(
+            wt1.join("crates/big/src/a.rs"),
+            "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 99 }\n",
+        )
+        .unwrap();
+        let out = sandbox.forge(&wt1, &["build"], &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            !stderr.contains("could not create session directory lock file"),
+            "rustc could not lock local warmed session:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("completely ignoring cache"),
+            "rustc discarded local warmed incremental cache:\n{stderr}"
+        );
+        assert!(
+            stderr.lines().any(|l| l.starts_with("forge:   miss big ") && l.ends_with(" incremental")),
+            "expected incremental warm edit for `big`:\n{stderr}"
+        );
+        let warm_sessions = finalized_sessions_under(&wt1_incr);
+        let (_, warm_big_session, _) = warm_sessions
+            .iter()
+            .find(|(c, _, _)| c == &big_crate_dir)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing updated `big` session after warm edit: {warm_sessions:?}"));
+        assert_ne!(
+            cold_big_session, warm_big_session,
+            "expected warm edit to advance the cold local incremental session"
+        );
+        assert!(!session_object_files(&wt1_incr, "big").is_empty());
+        assert_eq!(run(&wt1.join("target/debug/app")), "crates/big/src/lib.rs 109 37");
+        assert!(collect_store_incr_records(&store_root).is_empty());
+    }
+
+    // Explicit opt-out (=0) leaves no local session on a cold miss.
+    let home_off = sandbox.0.join("home-off");
+    let (_, misses_off) = sandbox.build(
+        &wt_off,
+        &["build"],
+        &[("FORGE_HOME", home_off.to_str().unwrap()), ("FORGE_STORE_INCREMENTAL", "0")],
+    );
+    assert!(misses_off.iter().any(|m| m == &("big".into(), "stored".into())), "{misses_off:?}");
+    assert!(finalized_sessions_under(&wt_off.join("target/debug/incremental")).is_empty());
+    assert!(collect_store_incr_records(&home_off.join("store")).is_empty());
+
+    // In CI (GITHUB_ACTIONS=true, without CI so Cargo still passes -C incremental),
+    // default warming stays off on a cold miss.
+    let home_ci = sandbox.0.join("home-ci");
+    let (_, misses_ci) = sandbox.build(
+        &wt_ci,
+        &["build"],
+        &[("FORGE_HOME", home_ci.to_str().unwrap()), ("GITHUB_ACTIONS", "true")],
+    );
+    assert!(misses_ci.iter().any(|m| m == &("big".into(), "stored".into())), "{misses_ci:?}");
+    assert!(finalized_sessions_under(&wt_ci.join("target/debug/incremental")).is_empty());
+    assert!(collect_store_incr_records(&home_ci.join("store")).is_empty());
 
     // Conversely, a store populated with FORGE_STORE_INCREMENTAL=1 still gives
     // store hits when a checkout builds with default settings (unset), without
@@ -1369,7 +1468,7 @@ fn session_object_files(incr_root: &Path, name: &str) -> BTreeSet<(u64, u64)> {
 /// subsequent edits reuse that session: rustc links unchanged CGU `.o` files
 /// from the previous session into the new one. The session names the checkout,
 /// so nothing of it goes to the store, and another checkout still hits the
-/// units. Without the option, the cold build leaves no session, as before.
+/// units. Explicitly disabling the option leaves no session.
 #[test]
 fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
     let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
@@ -1456,17 +1555,64 @@ fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
     let (hits, misses) = build(&wt1, &on(&target1));
     assert!(hits.is_empty() && misses.is_empty(), "{hits:?} {misses:?}");
 
-    // Without `FORGE_STORE_INCREMENTAL`, the cold build has no session.
+    // Explicit opt-out also disables local warming.
     let wt3 = sandbox.0.join("wt3");
     write_multi_mod(&wt3);
     let target3 = outside.join("target3");
     let home3 = sandbox.0.join("home3");
-    let off = [("FORGE_HOME", home3.to_str().unwrap().to_string()), ("CARGO_TARGET_DIR", target3.to_str().unwrap().to_string())];
+    let off = [("FORGE_STORE_INCREMENTAL", "0".to_string()), ("FORGE_HOME", home3.to_str().unwrap().to_string()), ("CARGO_TARGET_DIR", target3.to_str().unwrap().to_string())];
     let (hits, misses) = build(&wt3, &off);
     assert!(hits.is_empty(), "{hits:?}");
     assert!(misses.iter().any(|m| m == &("big".into(), "stored".into())), "{misses:?}");
     assert!(finalized_sessions_under(&target3.join("debug/incremental")).is_empty());
     assert!(collect_store_incr_records(&home3.join("store")).is_empty());
+}
+
+#[test]
+fn untracked_build_script_still_warms_the_first_edit() {
+    let plugin = std::env::var_os("FORGE_BACKEND").is_some();
+    if !plugin && !Command::new("rustc").arg("-vV").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nightly")) {
+        return;
+    }
+    let sandbox = Sandbox::new("untracked-incr");
+    let ws = sandbox.0.join("ws");
+    write_multi_mod(&ws);
+    // Watching the workspace includes the target directory, so the store
+    // cannot safely fingerprint this crate.
+    fs::write(ws.join("crates/big/build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=../..\"); }\n").unwrap();
+    let env: &[(&str, &str)] = if plugin { &[] } else { &[("FORGE_STORE_INCREMENTAL", "1")] };
+    let (_, misses) = sandbox.build(&ws, &["build"], env);
+    assert!(misses.contains(&("big".into(), "untracked build input".into())), "{misses:?}");
+    let incr = ws.join("target/debug/incremental");
+    let cold_sessions = finalized_sessions_under(&incr);
+    let (big_crate_dir, cold_big_session, _) = cold_sessions
+        .iter()
+        .find(|(c, _, _)| c.starts_with("big-"))
+        .cloned()
+        .unwrap_or_else(|| panic!("expected cold finalized session for `big`: {cold_sessions:?}"));
+    let cold = session_object_files(&incr, "big");
+    assert!(!cold.is_empty());
+    fs::write(ws.join("crates/big/src/a.rs"), "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 99 }\n").unwrap();
+    let warm = sandbox.forge(&ws, &["build"], env);
+    let stderr = String::from_utf8_lossy(&warm.stderr);
+    assert!(warm.status.success(), "{stderr}");
+    assert!(!stderr.contains("could not create session directory lock file"), "{stderr}");
+    assert!(!stderr.contains("completely ignoring cache"), "{stderr}");
+    assert!(
+        stderr.lines().any(|l| l.starts_with("forge:   miss big ") && l.ends_with(" incremental")),
+        "expected incremental warm edit for `big`:\n{stderr}"
+    );
+    let warm_sessions = finalized_sessions_under(&incr);
+    let (_, warm_big_session, _) = warm_sessions
+        .iter()
+        .find(|(c, _, _)| c == &big_crate_dir)
+        .cloned()
+        .unwrap_or_else(|| panic!("missing updated `big` session after warm edit: {warm_sessions:?}"));
+    assert_ne!(cold_big_session, warm_big_session, "expected warm edit to advance the cold local session");
+    if !plugin {
+        assert!(!cold.is_disjoint(&session_object_files(&incr, "big")), "unchanged object not reused");
+    }
+    assert_eq!(run(&ws.join("target/debug/app")), "crates/big/src/lib.rs 109 37");
 }
 
 /// Regression test: warm incremental compile errors in a file included via
@@ -1516,7 +1662,8 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
         }
 
         let target = outside.join(format!("target-{label}"));
-        let mut env: Vec<(&str, &str)> = vec![("FORGE_STORE_INCREMENTAL", "1")];
+        let home = sandbox.0.join(format!("home-{label}"));
+        let mut env = vec![("FORGE_STORE_INCREMENTAL", "1"), ("FORGE_HOME", home.to_str().unwrap())];
         if external_target {
             env.push(("CARGO_TARGET_DIR", target.to_str().unwrap()));
         }
@@ -1535,8 +1682,8 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
                 .filter(|(c, _, _)| c.starts_with("incl_diag-"))
                 .collect();
             assert!(
-                incl_sessions.is_empty(),
-                "{label}: cold build with build.rs must not create a portable incremental session for incl_diag: {incl_sessions:?}"
+                !incl_sessions.is_empty(),
+                "{label}: expected a checkout-local session on a cold miss: {}", String::from_utf8_lossy(&cold.stderr)
             );
         }
 
@@ -1603,7 +1750,7 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
 
         // 3. Fix the included file and verify a successful warm edit does not
         //    leave `/forge-workspace` in the emitted `.d` dep-info file, and
-        //    for `build.rs` packages passes no workspace remap at all.
+        //    for `build.rs` packages retains the cold workspace mapping.
         fs::write(&included, "pub fn answer() -> &'static str { file!() }\n").unwrap();
         let ok = sandbox.forge(&ws, &["build"], &env);
         assert!(ok.status.success(), "{label} warm fix failed:\n{}", String::from_utf8_lossy(&ok.stderr));
@@ -1616,8 +1763,8 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
             let rlib = find_hashed_rlib(&profile_dir, "incl_diag").unwrap();
             let data = fs::read(&rlib).unwrap();
             assert!(
-                !contains_bytes(&data, b"/forge-workspace"),
-                "{label}: warm edit with build.rs must not pass a `/forge-workspace` remap"
+                contains_bytes(&data, b"/forge-workspace"),
+                "{label}: warm edit with build.rs lost the cold workspace mapping"
             );
         }
         let mut dep_files = Vec::new();
