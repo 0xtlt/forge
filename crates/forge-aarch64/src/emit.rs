@@ -477,6 +477,7 @@ fn align_up(v: u32, a: u32) -> u32 {
 
 /// Runs register allocation on the lowered function and emits machine code.
 pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, decls: &forge_ir::ModuleDecls) -> R<CompiledFunction> {
+    let fast = lc.fast;
     if dump_enabled() {
         eprintln!("== machine code of {} (before register allocation)", f.name);
         for mb in &lc.mblocks {
@@ -491,29 +492,32 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
         }
     }
-    machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
-    if fold_lsr_pow2_cmp(lc, &mut ec.dce_uses) {
+    if !fast {
         machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
-    }
-    reuse_branch_compare(lc, &mut ec.dce_uses);
-    if sched::enabled() && !lc.loop_of.is_empty() {
-        // Blocks of a loop that are not cold (the lowering's own blocks,
-        // such as edge moves, are left alone).
-        ec.scratch_bool.clear();
-        let mut any_sched = false;
-        for mb in &lc.mblocks {
-            let yes = !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)
-                && lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE);
-            any_sched |= yes;
-            ec.scratch_bool.push(yes);
+        if fold_lsr_pow2_cmp(lc, &mut ec.dce_uses) {
+            machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
         }
-        if any_sched {
-            let locs = if lc.inst_locs.len() == lc.insts.len() { &mut lc.inst_locs[..] } else { &mut [] };
-            sched::schedule(&mut lc.insts, locs, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
+        reuse_branch_compare(lc, &mut ec.dce_uses);
+        if sched::enabled() && !lc.loop_of.is_empty() {
+            // Blocks of a loop that are not cold (the lowering's own blocks,
+            // such as edge moves, are left alone).
+            ec.scratch_bool.clear();
+            let mut any_sched = false;
+            for mb in &lc.mblocks {
+                let yes = !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)
+                    && lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE);
+                any_sched |= yes;
+                ec.scratch_bool.push(yes);
+            }
+            if any_sched {
+                let locs = if lc.inst_locs.len() == lc.insts.len() { &mut lc.inst_locs[..] } else { &mut [] };
+                sched::schedule(&mut lc.insts, locs, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
+            }
         }
     }
-    build_ra_func(lc, ec)?;
+    build_ra_func(lc, ec, fast)?;
     ec.regalloc.set_callee_pairs(CALLEE_PAIRS, env);
+    ec.regalloc.set_fast(fast);
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     // Rewrite virtual registers.
     {
@@ -531,26 +535,30 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lc.call_infos = infos;
         debug_assert_eq!(k, allocs.len());
     }
-    elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
-    fold_result_copies(lc, &mut ec.ra_out.edits);
+    if !fast {
+        elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
+        fold_result_copies(lc, &mut ec.ra_out.edits);
+    }
     let frame = layout_frame(lc, ec, f, decls)?;
     compute_forwarding(lc, ec);
     // Moves of edge blocks into the branches before them; the blocks no
     // branch goes to any more are then skipped.
     let mut cached_live: Option<Vec<u64>> = None;
-    if edge_hoist::enabled() {
-        let mut dropped = Vec::new();
-        if edge_hoist::hoist_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut cached_live) > 0 {
-            edge_hoist::drop_blocks(&mut ec.forward, &dropped);
-        }
-    }
-    // Moves of edge blocks whose registers are live on the branch's other
-    // side: selects before the branch.
     ec.selects.clear();
-    if edge_csel::enabled() {
-        let mut dropped = Vec::new();
-        if edge_csel::convert_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut ec.selects, cached_live.as_deref()) > 0 {
-            edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+    if !fast {
+        if edge_hoist::enabled() {
+            let mut dropped = Vec::new();
+            if edge_hoist::hoist_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut cached_live) > 0 {
+                edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+            }
+        }
+        // Moves of edge blocks whose registers are live on the branch's other
+        // side: selects before the branch.
+        if edge_csel::enabled() {
+            let mut dropped = Vec::new();
+            if edge_csel::convert_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut ec.selects, cached_live.as_deref()) > 0 {
+                edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+            }
         }
     }
     let fn_cold = decls.func_by_name(&f.name).is_some_and(|id| {
@@ -561,11 +569,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.live_blocks.extend(
         lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || ec.forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id),
     );
-    place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
-    sink_spill_stores_for_pairing(lc, &frame, &mut ec.ra_out.edits);
-    hoist_spill_reloads(lc, &mut ec.ra_out.edits);
-    sink_zero_offset_load_for_writeback(lc, &ec.ra_out.edits);
-    let shrink = shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.selects, &ec.live_blocks);
+    let shrink = if !fast {
+        place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
+        sink_spill_stores_for_pairing(lc, &frame, &mut ec.ra_out.edits);
+        hoist_spill_reloads(lc, &mut ec.ra_out.edits);
+        sink_zero_offset_load_for_writeback(lc, &ec.ra_out.edits);
+        shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.selects, &ec.live_blocks)
+    } else {
+        None
+    };
     let total_labels = shrink.as_ref().map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
     if ec.forward.len() < total_labels {
         let from = ec.forward.len() as u32;
@@ -691,21 +703,23 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.slot_off = slot_off;
         let min_off = r?;
         let all_long = long != 0;
-        if !ec.fixups.is_empty() || ec.dead_ends.len() >= 2 {
-            num_insts -= merge_jump_tails(ec, all_long);
+        if !fast {
+            if !ec.fixups.is_empty() || ec.dead_ends.len() >= 2 {
+                num_insts -= merge_jump_tails(ec, all_long);
+            }
+            if !lc.jt_targets.is_empty() {
+                num_insts -= fold_uniform_jump_tables(ec);
+                num_insts -= value_tables::fold(ec, !frame.needs_frame, !no_pool);
+                fold_small_jump_tables(ec, !lc.has_calls, &mut num_insts);
+            }
+            if !all_long && !ec.fixups.is_empty() {
+                num_insts -= remove_fallthrough_jumps(ec);
+            }
+            if !frame.needs_frame && !ec.fixups.is_empty() {
+                num_insts -= fold_leaf_returns(ec);
+            }
         }
-        if !lc.jt_targets.is_empty() {
-            num_insts -= fold_uniform_jump_tables(ec);
-            num_insts -= value_tables::fold(ec, !frame.needs_frame, !no_pool);
-            fold_small_jump_tables(ec, !lc.has_calls, &mut num_insts);
-        }
-        if !all_long && !ec.fixups.is_empty() {
-            num_insts -= remove_fallthrough_jumps(ec);
-        }
-        if !frame.needs_frame && !ec.fixups.is_empty() {
-            num_insts -= fold_leaf_returns(ec);
-        }
-        let loop_align = if !fn_cold {
+        let loop_align = if !fast && !fn_cold {
             let (la, added) = align_loops(lc, ec, min_off);
             num_insts += added;
             la
@@ -4048,7 +4062,7 @@ fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
     }
 }
 
-fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
+fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, fast: bool) -> R<()> {
     let ra = &mut ec.ra;
     ra.clear();
     ra.vreg_class.extend_from_slice(&lc.vreg_class);
@@ -4059,7 +4073,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     ec.remat_def.resize(nv, NONE);
     ec.arg_only.clear();
     ec.arg_only.resize(nv, false);
-    let ext_remat = forge_codegen::regalloc::ext_remat_enabled();
+    let ext_remat = !fast && forge_codegen::regalloc::ext_remat_enabled();
     for (i, mi) in lc.insts.iter().enumerate() {
         match *mi {
             MInst::LoadConst { rd, .. }
@@ -4069,7 +4083,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
                 if let Some(v) = rd.as_vreg() {
                     ra.remat[v.index()] = true;
                     ec.remat_def[v.index()] = i as u32;
-                    ec.arg_only[v.index()] = matches!(mi, MInst::LoadConst { .. });
+                    ec.arg_only[v.index()] = !fast && matches!(mi, MInst::LoadConst { .. });
                 }
             }
             MInst::AluRRImm12 { op: AluOp::Add | AluOp::Sub, rd, rn, .. } if ext_remat => {
@@ -4194,6 +4208,7 @@ fn elide_dead_remat_defs(lc: &mut LowerCtx, remat_def: &mut [u32], dead: &[(u32,
 const PAIR_REACH: u32 = 512;
 
 fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir::ModuleDecls) -> R<Frame> {
+    let fast = lc.fast;
     let used = ec.ra_out.used;
     let mut pairs = Vec::new();
     for (a, b) in [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)] {
@@ -4241,7 +4256,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let mut store_align = std::mem::take(&mut ec.scratch_u32);
     store_align.clear();
     store_align.resize(f.slots.len(), 1);
-    if crate::narrow_peephole() {
+    if !fast && crate::narrow_peephole() {
         for mi in &lc.insts {
             if let MInst::Store { op: op @ (StoreOp::H16 | StoreOp::W32 | StoreOp::X64), mem: AMode::Slot { slot, off }, .. } = *mi {
                 let size = 1u32 << op.log2();
@@ -4258,7 +4273,16 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let canary = lc.canary_slot.map(|c| c as usize);
     let slot_size: Vec<u32> = f.slots.iter().map(|s| s.size).collect();
     let slot_align: Vec<u32> = (0..f.slots.len()).map(align_of).collect();
-    let coloring = forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &slot_size, &slot_align);
+    // Skip CFG stack-slot lifetime coloring at -O0 when all local slots fit
+    // comfortably in 4 KiB; keep coloring for larger frames to avoid blowing
+    // stack limits on functions with big temporary arrays/structs.
+    const FAST_SLOT_COLOR_BYTES: u64 = 4096;
+    let total_slot_bytes: u64 = if fast { slot_size.iter().map(|&s| u64::from(s)).sum() } else { u64::MAX };
+    let coloring = if fast && total_slot_bytes <= FAST_SLOT_COLOR_BYTES {
+        forge_codegen::stack_slots::SlotColoring::identity(&slot_size, &slot_align)
+    } else {
+        forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &slot_size, &slot_align)
+    };
     let ng = coloring.groups.len();
     let canary_group = canary.map(|c| coloring.group_of[c] as usize);
     let mut group_off = vec![0u64; ng];
@@ -4290,7 +4314,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     if !fits(off) && !(off > PAIR_REACH as u64 && ng > 1) {
         return too_big();
     }
-    if off > PAIR_REACH as u64 && ng > 1 {
+    if (!fast || !fits(off)) && off > PAIR_REACH as u64 && ng > 1 {
         // `ldp`/`stp` reach 504 bytes above sp (a pair further away is two
         // accesses): the slot groups with most pair accesses per byte go lowest.
         let weight = &mut ec.scratch_u32;

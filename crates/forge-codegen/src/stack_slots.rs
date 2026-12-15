@@ -51,7 +51,7 @@ pub struct SlotColoring {
 }
 
 impl SlotColoring {
-    fn identity(slot_size: &[u32], slot_align: &[u32]) -> Self {
+    pub fn identity(slot_size: &[u32], slot_align: &[u32]) -> Self {
         let n = slot_size.len();
         SlotColoring {
             group_of: (0..n as u32).collect(),
