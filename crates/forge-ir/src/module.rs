@@ -1100,22 +1100,63 @@ fn is_mangled(name: &str) -> bool {
     name.starts_with("_R") || name.starts_with("_ZN")
 }
 
+/// Rewrites live direct `Call`s whose callee's original signature differs from
+/// the merged declaration's signature into `symbol_addr` + `call_indirect`
+/// carrying the original call-site signature, preserving instruction indices
+/// (results, uses, and `invoke` adjacency).
+fn indirect_mismatched_calls(
+    body: &mut Function,
+    mut target_and_sig: impl FnMut(FuncId) -> Option<(FuncId, Signature)>,
+) {
+    let ptr_ty = body.ptr_ty();
+    for bi in 0..body.layout.len() {
+        let b = body.layout[bi];
+        let mut k = 0;
+        while k < body.blocks[b.index()].insts.len() {
+            let inst = body.blocks[b.index()].insts[k];
+            if let crate::InstData::Call { callee, args } = *body.inst(inst)
+                && let Some((target, sig)) = target_and_sig(callee)
+            {
+                let sig_ref = body.import_signature(sig);
+                let addr_inst = body.make_inst(
+                    crate::InstData::SymbolAddr { sym: Symbol::Func(target), offset: 0 },
+                    &[ptr_ty],
+                );
+                body.copy_loc(inst, addr_inst);
+                let addr = body.first_result(addr_inst);
+                *body.inst_mut(inst) = crate::InstData::CallIndirect { sig: sig_ref, callee: addr, args };
+                body.blocks[b.index()].insts.insert(k, addr_inst);
+                k += 2;
+                continue;
+            }
+            k += 1;
+        }
+    }
+}
+
 fn remap_body(
     body: &mut Function,
     target_name: &str,
     fmap: &[FuncId],
     dmap: &[DataId],
     identity_map: bool,
+    mismatched_in: &FxHashMap<FuncId, Signature>,
     placed: &mut BitSet,
 ) {
+    let orig_insts_len = body.insts.len();
+    let live_insts: usize = body.layout.iter().map(|b| body.blocks[b.index()].insts.len()).sum();
+    if !mismatched_in.is_empty() {
+        indirect_mismatched_calls(body, |callee| {
+            mismatched_in.get(&callee).map(|sig| (fmap[callee.index()], sig.clone()))
+        });
+    }
     let map_sym = |s: Symbol| match s {
         Symbol::Func(f) => Symbol::Func(fmap[f.index()]),
         Symbol::Data(d) => Symbol::Data(dmap[d.index()]),
     };
-    let live_insts: usize = body.layout.iter().map(|b| body.blocks[b.index()].insts.len()).sum();
-    if live_insts == body.insts.len() {
+    if live_insts == orig_insts_len {
         if !identity_map {
-            for inst in &mut body.insts {
+            for inst in &mut body.insts[..orig_insts_len] {
                 match inst {
                     crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
                     crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
@@ -1127,13 +1168,15 @@ fn remap_body(
     } else {
         // DCE leaves instruction slots behind. Their symbols may already
         // have been removed from the declaration tables.
-        placed.reset(body.insts.len());
+        placed.reset(orig_insts_len);
         for &b in &body.layout {
             for &inst in &body.blocks[b.index()].insts {
-                placed.insert(inst.index());
+                if inst.index() < orig_insts_len {
+                    placed.insert(inst.index());
+                }
             }
         }
-        for (slot, inst) in body.insts.iter_mut().enumerate() {
+        for (slot, inst) in body.insts[..orig_insts_len].iter_mut().enumerate() {
             if !placed.contains(slot) {
                 if matches!(
                     inst,
@@ -1222,10 +1265,20 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         let mut fmap = Vec::with_capacity(funcs.len());
         let mut fmap_is_identity = true;
         let mut keep = vec![false; funcs.len()];
+        // Clashing declarations of the same external symbol with different
+        // signatures (e.g. multiple `extern "C"` blocks sharing a `#[link_name]`
+        // across CGUs): keep each call site's original signature via
+        // `symbol_addr` + `call_indirect`.
+        let mut mismatched_in: FxHashMap<FuncId, Signature> = FxHashMap::default();
+        let mut superseded: FxHashMap<FuncId, Signature> = FxHashMap::default();
         for (i, d) in funcs.into_iter().enumerate() {
             let defined = bodies[i].is_some();
             let hash = hash_name(&d.name);
             let existing = out.decls.func_names.get_with_hash(&d.name, hash, |idx| out.decls.funcs[idx].name.as_str()).map(FuncId);
+            let sig_diff = existing.and_then(|e| {
+                let prev = &out.decls.funcs[e.index()].sig;
+                (prev != &d.sig).then(|| (e, prev.clone(), d.sig.clone()))
+            });
             let id = match existing {
                 None => {
                     keep[i] = defined;
@@ -1361,6 +1414,17 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                     }
                 }
             };
+            if let Some((e, old_sig, in_sig)) = sig_diff
+                && id == e
+            {
+                let final_sig = &out.decls.funcs[e.index()].sig;
+                if *final_sig != old_sig {
+                    superseded.insert(e, old_sig);
+                }
+                if *final_sig != in_sig {
+                    mismatched_in.insert(FuncId::new(i), in_sig);
+                }
+            }
             home.resize(out.decls.funcs.len(), u32::MAX);
             if keep[i] {
                 home[id.index()] = number as u32;
@@ -1469,6 +1533,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         if kept.len() >= 128 && crate::threads::limit() > 1 {
             let funcs = &out.decls.funcs;
             let file_map_ref = &file_map;
+            let mismatched_ref = &mismatched_in;
             let num_chunks = kept.len().div_ceil(32);
             let chunks = Mutex::new(kept.chunks_mut(32));
             crate::threads::run(num_chunks, || {
@@ -1476,7 +1541,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 loop {
                     let Some(chunk) = chunks.lock().unwrap().next() else { break };
                     for (id, body) in chunk {
-                        remap_body(body, &funcs[id.index()].name, &fmap, &dmap, identity_map, &mut local_placed);
+                        remap_body(body, &funcs[id.index()].name, &fmap, &dmap, identity_map, mismatched_ref, &mut local_placed);
                         if remap_debug_locs {
                             for l in body.locs.iter_mut().filter(|l| **l != 0) {
                                 let (file, line, col) = unpack_loc(*l);
@@ -1491,7 +1556,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
             });
         } else {
             for (id, body) in &mut kept {
-                remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, identity_map, &mut placed);
+                remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, identity_map, &mismatched_in, &mut placed);
                 if remap_debug_locs {
                     for l in body.locs.iter_mut().filter(|l| **l != 0) {
                         let (file, line, col) = unpack_loc(*l);
@@ -1501,6 +1566,13 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 } else if !body.locs.is_empty() {
                     body.locs = Vec::new();
                 }
+            }
+        }
+        if !superseded.is_empty() {
+            for body in out.bodies.iter_mut().flatten() {
+                indirect_mismatched_calls(body, |callee| {
+                    superseded.get(&callee).map(|sig| (callee, sig.clone()))
+                });
             }
         }
         for (id, body) in kept {
