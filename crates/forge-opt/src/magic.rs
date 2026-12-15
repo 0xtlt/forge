@@ -15,6 +15,26 @@ fn ceil_log2(d: u128) -> u32 {
     128 - (d - 1).leading_zeros()
 }
 
+/// A reciprocal small enough for a low multiply, with no product overflow.
+/// For p = 2^shift and e = m*d - p, x*m/p = x/d + x*e/(p*d).
+/// Keeping max*e < p therefore cannot round up to the next quotient.
+/// Use the actual bound: for x <= 70, division by 7 needs only 37/256.
+pub fn low_product(d: u128, width: u32, max: u128) -> Option<(u128, u32)> {
+    debug_assert!(width <= 64 && d > 1 && d < 1u128 << width && !d.is_power_of_two());
+    // e >= 1, so the first possible p is strictly greater than max.
+    for shift in 128 - max.leading_zeros()..width {
+        let p = 1u128 << shift;
+        let m = p.div_ceil(d);
+        if m > i32::MAX as u128 || max * m >= 1u128 << width {
+            break;
+        }
+        if max * (m * d - p) < p {
+            return Some((m, shift));
+        }
+    }
+    None
+}
+
 /// Finds `(m, s)` with `m < 2^n` such that `floor(x * m / 2^(n+s)) == x / d`
 /// for all `x < 2^input_bits`.
 fn find_simple(d: u128, n: u32, input_bits: u32) -> Option<(u128, u32)> {
@@ -139,6 +159,25 @@ mod tests {
     }
 
     #[test]
+    fn low_product_respects_rounding_and_register_width() {
+        assert_eq!(low_product(7, 32, 70), Some((37, 8)));
+        assert_ne!(low_product(7, 32, 90), Some((37, 8))); // 90*37 >> 8 = 13, not 12
+        for d in 3..256u128 {
+            if d.is_power_of_two() {
+                continue;
+            }
+            for max in d..256 {
+                if let Some((m, shift)) = low_product(d, 8, max) {
+                    assert!(max * m <= 255);
+                    for x in 0..=max {
+                        assert_eq!((x * m) >> shift, x / d);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unsigned_exhaustive_8_and_16() {
         for n in [8u32, 16] {
             let lim = 1u64 << n;
@@ -172,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_quotient_and_remainder_share_a_single_halfword_reciprocal() {
+    fn byte_quotient_and_remainder_share_a_single_reciprocal() {
         use forge_interp::{Interpreter, Trap, Val};
         use forge_ir::{BinaryOp, InstData};
         for ty in [forge_ir::Type::I32, forge_ir::Type::I64] {
@@ -196,13 +235,22 @@ block0(byte: i8):
                     assert_eq!(Interpreter::new(&m).call("digits", &[Val::i8(1)]), Err(Trap::DivByZero));
                     continue;
                 }
-                let muls: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                // A bounded dividend uses the short multiply-high form; the
+                // full-width form has the halfword multiplier. Either way
+                // one reciprocal feeds the quotient and, through it, the
+                // remainder (the exhaustive check below).
+                let umulhi: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
                     InstData::Binary { op: BinaryOp::Umulhi, args: [_, k] } => f.iconst_value(k),
                     _ => None,
                 }).collect();
-                assert_eq!(muls.len(), 1);
-                let k = muls[0] as u64;
-                assert_eq!((0..4).filter(|i| (k >> (16 * i)) & 0xffff != 0).count(), 1);
+                let imuls = f.layout_insts().filter(|(_, i)| matches!(*f.inst(*i), InstData::Binary { op: BinaryOp::Imul, .. })).count();
+                assert!(umulhi.len() <= 1, "{f}");
+                if let [k] = umulhi[..] {
+                    let k = k as u64;
+                    assert_eq!((0..4).filter(|i| (k >> (16 * i)) & 0xffff != 0).count(), 1, "{f}");
+                } else {
+                    assert!(imuls <= 2, "{f}");
+                }
                 for x in 0..=255 {
                     let qr = Interpreter::new(&m).call("digits", &[Val::i8(x as i8)]).unwrap();
                     assert_eq!(qr, [Val::new(ty, x / d), Val::new(ty, x % d)]);

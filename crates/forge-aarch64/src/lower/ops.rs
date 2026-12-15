@@ -2730,13 +2730,14 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------- calls
 
-    /// `__forge_a64_raw_<encoding>_<fields>[_<types>]`: the instruction with
-    /// that encoding (8 hex digits, register fields zero). `<fields>` names
-    /// the register field of each result (upper case) and each argument
+    /// `__forge_a64_<raw|asm>_<encoding>_<fields>[_<types>]`: the instruction
+    /// with that encoding (8 hex digits, register fields zero). `<fields>`
+    /// names the register field of each result (upper case) and each argument
     /// (lower case), in order: `d` bits 0-4, `n` 5-9, `a` 10-14, `m` 16-20.
     /// A last argument `t` is the value the first result's register holds
     /// before the instruction (which reads and writes that register).
-    /// The Rust frontend assembles inline assembly into these.
+    /// The Rust frontend emits compiler-generated instructions as `raw_` and
+    /// inline assembly as `asm_`.
     fn lower_a64_raw(&mut self, inst: Inst, spec: &str, args: &[Value]) -> R<()> {
         let mut parts = spec.split('_');
         let (Some(hex), Some(fields)) = (parts.next(), parts.next()) else {
@@ -2842,10 +2843,14 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Calls to `__forge_a64_<mnemonic>`: one instruction of the CRC32 or
-    /// crypto extensions each, emitted by the Rust frontend for the
+    /// Calls to `__forge_a64_<mnemonic>`: one AArch64 extension instruction
+    /// each, emitted by the Rust frontend for the
     /// `llvm.aarch64.*` intrinsics behind `core::arch`.
     fn lower_a64_intrinsic(&mut self, inst: Inst, name: &str, args: &[Value]) -> R<()> {
+        if name == "fjcvtzs" {
+            // FJCVTZS Wd, Dn implements JavaScript ToInt32, including wraparound.
+            return self.lower_a64_raw(inst, "1e7e0000_Dn", args);
+        }
         if name == "fma16" {
             let rd = self.vreg(self.f.first_result(inst));
             let mut regs = [rd, self.reg(args[0]), self.reg(args[1]), self.reg(args[2])];
@@ -2857,7 +2862,7 @@ impl<'a> Lower<'a> {
             if !self.fp16 { self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(FSize::H), sz: FSize::S, rd, rn: regs[0] }); }
             return Ok(());
         }
-        if let Some(spec) = name.strip_prefix("raw_") {
+        if let Some(spec) = name.strip_prefix("raw_").or_else(|| name.strip_prefix("asm_")) {
             return self.lower_a64_raw(inst, spec, args);
         }
         if let Some(hex) = name.strip_prefix("ldst_") {
@@ -2876,6 +2881,19 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let tys: SmallVec<[Type; 4]> = args.iter().map(|&a| self.ty(a)).collect();
+        if let Some(op) = DotMmlaOp::from_name(name) {
+            if tys[..] != [Type::V128, Type::V128, Type::V128] || self.ty(res) != Type::V128 {
+                return unsupported(format!("aarch64 intrinsic {name} with operands {tys:?}"));
+            }
+            let rd = self.vreg(res);
+            let (acc, rn, rm) = if op.is_64bit() {
+                (self.low64_src(args[0], inst), self.low64_src(args[1], inst), self.low64_src(args[2], inst))
+            } else {
+                (self.reg(args[0]), self.reg(args[1]), self.reg(args[2]))
+            };
+            self.emit(MInst::VecDotMmla { op, rd, acc, rn, rm });
+            return Ok(());
+        }
         if let Some(op) = crc {
             let wide = matches!(op, AluOp::Crc32x | AluOp::Crc32cx);
             if tys[..] != [Type::I32, if wide { Type::I64 } else { Type::I32 }] {

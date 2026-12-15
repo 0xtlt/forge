@@ -2215,3 +2215,66 @@ fn directory_flag_uses_target_projects_toolchain_in_test_fast() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains(&format!("CARGO={}", expected_cargo.display())), "{}{}", out.stdout, out.stderr);
 }
+
+#[test]
+fn plus_toolchain_doctor_selects_explicit_toolchain_over_env() {
+    let f = Fixture::new("plus-tc-doctor");
+    f.setup();
+
+    // `+nightly-2026-11-13` overrides `RUSTUP_TOOLCHAIN=nightly` and passes doctor.
+    let out = f.forge(&[&format!("+{PINNED}"), "doctor"], &[("RUSTUP_TOOLCHAIN", "nightly")]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(line(&out, "pass", "toolchain").contains(&format!("{PINNED} (+toolchain)")), "{}", out.stdout);
+    assert!(line(&out, "pass", "plugin").contains("built for this rustc"), "{}", out.stdout);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+
+    // `+nightly` overrides `RUSTUP_TOOLCHAIN=nightly-2026-11-13` and reports the plugin mismatch.
+    let out = f.forge(&["+nightly", "doctor"], &[("RUSTUP_TOOLCHAIN", PINNED)]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(line(&out, "pass", "toolchain").contains("nightly (+toolchain)"), "{}", out.stdout);
+    assert!(line(&out, "FAIL", "plugin").contains("built for"), "{}", out.stdout);
+    assert!(out.stdout.contains("+toolchain, RUSTUP_TOOLCHAIN, FORGE_CARGO"), "{}", out.stdout);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+
+    // Unknown toolchain fails inside `forge doctor`, never forwarding `doctor` to cargo.
+    let out = f.forge(&["+does-not-exist", "doctor"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(line(&out, "FAIL", "toolchain").contains("toolchain `does-not-exist` not found"), "{}", out.stdout);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+
+    // Flags to `doctor` after `+toolchain` still reach doctor's parser.
+    let out = f.forge(&[&format!("+{PINNED}"), "doctor", "--json"], &[]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stderr.trim(), "usage: forge doctor");
+
+    // Cargo subcommands with `+toolchain` keep working identically.
+    let build = f.forge(&[&format!("+{PINNED}"), "build", "--no-store"], &[("RUSTUP_TOOLCHAIN", "nightly")]);
+    assert_eq!(build.code, 0, "{}{}", build.stdout, build.stderr);
+    assert!(build.stdout.contains(&format!("toolchain={PINNED}-{HOST} ")), "{}", build.stdout);
+    assert!(build.stdout.contains("-Zcodegen-backend="), "{}", build.stdout);
+
+    // When the pinned toolchain's cargo breaks, `+nightly doctor` still checks `nightly`
+    // and `+{PINNED} doctor` reports the chosen toolchain's missing cargo.
+    let cargo = f.toolchain_dir(PINNED).join("bin/cargo");
+    fs::write(&cargo, "#!/bin/sh\nexit 1\n").unwrap();
+    let other = f.forge(&["+nightly", "doctor"], &[]);
+    assert_eq!(other.code, 1, "{}{}", other.stdout, other.stderr);
+    assert!(line(&other, "pass", "toolchain").contains("nightly (+toolchain)"), "{}", other.stdout);
+    let broken_tc = f.forge(&[&format!("+{PINNED}"), "doctor"], &[]);
+    assert_eq!(broken_tc.code, 1, "{}{}", broken_tc.stdout, broken_tc.stderr);
+    assert!(line(&broken_tc, "FAIL", "toolchain").contains(&format!("toolchain `{PINNED}` has no working cargo")), "{}", broken_tc.stdout);
+}
+
+#[test]
+fn missing_plugin_under_forge_home_hints_about_forge_store() {
+    let f = Fixture::new("forge-home-hint");
+    let doc = f.doctor(&[]);
+    assert_eq!(doc.code, 1, "{}{}", doc.stdout, doc.stderr);
+    let plugin_line = line(&doc, "FAIL", "plugin");
+    assert!(
+        plugin_line.contains("FORGE_HOME") && plugin_line.contains("FORGE_STORE"),
+        "{plugin_line}"
+    );
+    let build = f.forge(&["build", "--no-store"], &[]);
+    broken(&build, "the Forge plugin is missing under FORGE_HOME (use FORGE_STORE to move only the build store)");
+}

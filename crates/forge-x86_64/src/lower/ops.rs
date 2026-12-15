@@ -12,6 +12,12 @@ use forge_codegen::{LibCall, TlsModel};
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyBase {
+    Slot(u32),
+    Reg(Value),
+}
+
 impl<'a> Lower<'a> {
     pub(super) fn lower_inst(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
@@ -63,12 +69,15 @@ impl<'a> Lower<'a> {
                 if !flags.contains(MemFlags::VOLATILE) && self.store_update(inst, value, addr, offset) => {}
             InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
-                if ty.is_int()
+                // Keep volatile constants on the register-store path.
+                // Like atomic stores they then stop zero-store merging
+                // at this instruction, rather than for the whole function.
+                if !flags.contains(MemFlags::VOLATILE)
+                    && ty.is_int()
                     && let Some(imm) = self.imm(value)
                 {
                     self.consume(value);
                     let mem = self.amode(addr, offset as i64, inst);
-                    self.c.volatile_imm_store |= flags.contains(MemFlags::VOLATILE);
                     self.emit(MInst::StoreImm { sz: nat_sz(ty), imm, mem });
                 } else if !flags.contains(MemFlags::VOLATILE)
                     && let Some((bits, bytes)) = self.fconst_bits(value)
@@ -382,19 +391,57 @@ impl<'a> Lower<'a> {
         matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && matches!(l, Linkage::Export | Linkage::WeakImport))
     }
 
+    /// Whether an imported ELF symbol name belongs to a statically linked Rust
+    /// or runtime-shim function rather than a dynamic shared library.
+    ///
+    /// Calling locally-bound symbols through `call [rip + f@GOTPCREL]` (6
+    /// bytes, `R_X86_64_GOTPCRELX`) forces linkers to relax them to 6-byte
+    /// `addr32 call rel32` (`67 e8`) or `jmp rel32; nop` (`e9 ... 90`),
+    /// inflating `.text` by 1 byte per call site and shifting loop alignment
+    /// with zero runtime benefit. Plain 5-byte `call rel32` (`R_X86_64_PLT32`)
+    /// is sound in every ELF relocation model (static, PIE, and PIC/DSO):
+    /// linkers resolve it directly when non-preemptible and through a PLT stub
+    /// if the symbol happens to be dynamically linked.
+    fn is_rust_local_symbol(name: &str) -> bool {
+        name.starts_with("_R")
+            || name.starts_with("_ZN")
+            || name.starts_with("__rust_")
+            || name.starts_with("__rdl_")
+            || name.starts_with("__rg_")
+            || matches!(
+                name,
+                "rust_eh_personality" | "rust_begin_unwind" | "rust_oom" | "rust_panic" | "_Unwind_Resume"
+            )
+    }
+
     /// Is a direct call of `t` made through its GOT entry (see
-    /// [`CallInfo::got`])? On ELF, for a function the module only declares,
-    /// and for the runtime library's.
+    /// [`CallInfo::got`])? On ELF, only for hot calls to external C/FFI
+    /// imports and libc memory routines that are likely resolved through a
+    /// dynamic shared library.
     fn call_via_got(&self, t: RelocTarget) -> bool {
-        if self.c.win64 || self.darwin {
+        if self.c.win64 || self.darwin || self.c.opt_size {
+            return false;
+        }
+        if self.f.blocks.get(self.cur_block as usize).is_some_and(|b| b.cold) {
+            return false;
+        }
+        if self.decls.func_by_name(&self.f.name).is_some_and(|id| self.decls.func(id).cold) {
             return false;
         }
         match t {
             RelocTarget::Func(id) => {
                 let d = self.decls.func(id);
-                d.linkage == Linkage::Import && !d.name.starts_with(crate::X86_INTRINSIC_PREFIX)
+                d.linkage == Linkage::Import
+                    && !d.cold
+                    && !d.noreturn
+                    && !d.drop_glue
+                    && !d.name.starts_with(crate::X86_INTRINSIC_PREFIX)
+                    && !Self::is_rust_local_symbol(&d.name)
             }
-            RelocTarget::LibCall(_) => true,
+            // Only libc memory routines come from a dynamic shared library;
+            // compiler-builtins (`__udivti3`, etc.) bind locally and
+            // `__stack_chk_fail` is cold/noreturn.
+            RelocTarget::LibCall(lc) => matches!(lc, LibCall::Memcpy | LibCall::Memmove | LibCall::Memset),
             _ => false,
         }
     }
@@ -456,6 +503,29 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ helpers
 
+    /// Compare the addresses that would be selected, without consuming a
+    /// use or fusing a definition. Distinct stack_addr instructions can
+    /// name consecutive fields of the same slot.
+    fn copy_addr(&self, mut addr: Value, mut off: i32) -> (CopyBase, i32) {
+        for _ in 0..4 {
+            match self.f.value_inst_data(addr) {
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => addr = self.f.resolve(arg),
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args }) if self.ty(addr) == Type::I64 => {
+                    let (x, k) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
+                    let Some(delta) = self.iconst(k).and_then(|c| i32::try_from(c as i64).ok()) else { break };
+                    let Some(sum) = off.checked_add(delta) else { break };
+                    addr = self.f.resolve(x);
+                    off = sum;
+                }
+                _ => break,
+            }
+        }
+        match self.frame_slot(addr, off) {
+            Some((slot, off)) => (CopyBase::Slot(slot), off),
+            None => (CopyBase::Reg(addr), off),
+        }
+    }
+
     /// 8-byte loads from `[s + o]`, `[s + o + 8]` stored only to `[d + p]`,
     /// `[d + p + 8]`: one 16-byte `movups` load and store (8 bytes of code
     /// instead of 16), as a copy of 16 bytes or more is.
@@ -496,31 +566,45 @@ impl<'a> Lower<'a> {
             }
         };
         let color = |me: &Self, i: Inst| me.c.inst_color[i.index()];
-        let Some((v_last, d, _)) = store(self, last) else { return false };
+        let Some((v_last, d, o)) = store(self, last) else { return false };
+        let Some((l2, la2, lo2)) = load(self, v_last) else { return false };
+        let (dst, o2) = self.copy_addr(d, o);
+        let (src, lo2) = self.copy_addr(la2, lo2);
+        // Address arithmetic between stores has no memory effects. Never
+        // skip an access, a call or a lifetime boundary.
+        let mut prev = insts[..k].iter().rev().take(48).copied().filter(|&i| !matches!(f.inst(i),
+            InstData::StackAddr { .. } | InstData::Iconst { .. }
+            | InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. }));
+        let pair = |a: i32, b: i32, c: i32, d: i32| {
+            let delta = i64::from(c) - i64::from(a);
+            delta.abs() == 8 && i64::from(d) - i64::from(b) == delta
+        };
         // (store, load, store offset, load offset), last store first.
         let mut run: SmallVec<[(Inst, Inst, i32, i32); 8]> = SmallVec::new();
-        let mut src = None;
-        let mut j = k + 1;
-        while j > 0 && run.len() < 16 {
-            let si = insts[j - 1];
+        run.push((last, l2, o2, lo2));
+        for si in prev.clone().take(15) {
             let Some((v, sd, so)) = store(self, si) else { break };
             let Some((li, ls, lo)) = load(self, v) else { break };
-            if sd != d || *src.get_or_insert(ls) != ls {
+            let (db, so) = self.copy_addr(sd, so);
+            let (sb, lo) = self.copy_addr(ls, lo);
+            if db != dst || sb != src {
                 break;
             }
             run.push((si, li, so, lo));
-            j -= 1;
         }
         run.reverse();
         let pairs = |run: &[(Inst, Inst, i32, i32)]| {
-            let mut out: SmallVec<[(usize, bool); 8]> = SmallVec::new();
+            let mut out: SmallVec<[(usize, Option<usize>); 8]> = SmallVec::new();
             let mut i = 0;
             while i < run.len() {
-                let pair = i + 1 < run.len()
-                    && run[i].2.checked_add(8) == Some(run[i + 1].2)
-                    && run[i].3.checked_add(8) == Some(run[i + 1].3);
-                out.push((i, pair));
-                i += if pair { 2 } else { 1 };
+                if i + 1 < run.len() && pair(run[i].2, run[i].3, run[i + 1].2, run[i + 1].3) {
+                    let (low, high) = if run[i].2 < run[i + 1].2 { (i, i + 1) } else { (i + 1, i) };
+                    out.push((low, Some(high)));
+                    i += 2;
+                } else {
+                    out.push((i, None));
+                    i += 1;
+                }
             }
             out
         };
@@ -530,62 +614,62 @@ impl<'a> Lower<'a> {
                 run.remove(0);
             }
             let groups = pairs(&run);
-            if run.len() >= 2 && groups.iter().any(|g| g.1) {
-                let (s, n) = (src.unwrap(), run.len());
+            if groups.iter().any(|g| g.1.is_some()) {
                 for &(_, li, _, _) in &run {
                     self.fuse(li);
                 }
-                for &(si, ..) in &run[..n - 1] {
+                for &(si, ..) in &run[..run.len() - 1] {
                     self.c.fused[si.index()] = true;
                 }
-                for _ in 1..n {
-                    self.consume(s);
-                    self.consume(d);
-                }
-                let (so0, lo0) = (run[0].2, run[0].3);
-                let lm = self.amode(s, lo0 as i64, run[0].1);
-                let sm = self.amode(d, so0 as i64, run[0].0);
+                let address = |i: Inst| match *f.inst(i) {
+                    InstData::Store { addr, offset, .. } | InstData::Load { addr, offset, .. } => (addr, i64::from(offset)),
+                    _ => unreachable!(),
+                };
                 let mut regs: SmallVec<[Reg; 8]> = SmallVec::new();
-                for &(i, pair) in &groups {
-                    let (op, rd) = if pair { (LoadOp::V128, self.new_vec()) } else { (load_op(Type::I64), self.new_int()) };
-                    self.emit(MInst::Load { op, rd, mem: shift_amode(lm, run[i].3 - lo0) });
+                for &(i, high) in &groups {
+                    let (op, rd) = if let Some(h) = high {
+                        self.consume(address(run[h].0).0);
+                        self.consume(address(run[h].1).0);
+                        (LoadOp::V128, self.new_vec())
+                    } else {
+                        (load_op(Type::I64), self.new_int())
+                    };
+                    let (a, off) = address(run[i].1);
+                    let mem = self.amode(a, off, run[i].1);
+                    self.emit(MInst::Load { op, rd, mem });
                     regs.push(rd);
                 }
-                for (&(i, pair), &rs) in groups.iter().zip(&regs) {
-                    let op = if pair { StoreOp::V128 } else { store_op(Type::I64) };
-                    self.emit(MInst::Store { op, rs, mem: shift_amode(sm, run[i].2 - so0) });
+                for (&(i, high), &rs) in groups.iter().zip(&regs) {
+                    let op = if high.is_some() { StoreOp::V128 } else { store_op(Type::I64) };
+                    let (a, off) = address(run[i].0);
+                    let mem = self.amode(a, off, run[i].0);
+                    self.emit(MInst::Store { op, rs, mem });
                 }
                 return true;
             }
         }
         // Alternating: load, store `s1`, load (right before `last`), `last`.
-        if k < 2 || f.value_inst(v_last) != Some(insts[k - 1]) {
+        if prev.next() != Some(l2) {
             return false;
         }
-        let s1 = insts[k - 2];
+        let Some(s1) = prev.next() else { return false };
         let Some((v1, a1, o1)) = store(self, s1) else { return false };
-        let o2 = match *f.inst(last) {
-            InstData::Store { offset, .. } => offset,
-            _ => return false,
-        };
-        if a1 != d || o1.checked_add(8) != Some(o2) {
-            return false;
-        }
-        let (Some((l1, la1, lo1)), Some((l2, la2, lo2))) = (load(self, v1), load(self, v_last)) else { return false };
-        if la1 != la2 || lo1.checked_add(8) != Some(lo2) {
+        let Some((l1, la1, lo1)) = load(self, v1) else { return false };
+        let (db, do1) = self.copy_addr(a1, o1);
+        let (sb, so1) = self.copy_addr(la1, lo1);
+        if db != dst || sb != src || !pair(do1, so1, o2, lo2) {
             return false;
         }
         // The second load moves above the first store.
         if color(self, l1) + 1 != color(self, s1) || color(self, l2) != color(self, s1) {
             return false;
         }
-        let disjoint = if la2 == a1 {
-            lo2 as i64 >= o1 as i64 + 8 || lo2 as i64 + 8 <= o1 as i64
-        } else {
-            match (f.value_inst_data(la2), f.value_inst_data(a1)) {
-                (Some(&InstData::StackAddr { slot: x, .. }), Some(&InstData::StackAddr { slot: y, .. })) => x != y,
-                _ => false,
-            }
+        let disjoint = match (src, dst) {
+            _ if src == dst => lo2.abs_diff(do1) >= 8,
+            (CopyBase::Slot(_), CopyBase::Slot(_)) => true,
+            (CopyBase::Slot(_), CopyBase::Reg(v)) | (CopyBase::Reg(v), CopyBase::Slot(_)) =>
+                matches!(f.value_def(v), ValueDef::Param(b, _) if Some(b) == f.entry_block()),
+            _ => false,
         };
         if !disjoint {
             return false;
@@ -593,13 +677,13 @@ impl<'a> Lower<'a> {
         self.fuse(l1);
         self.fuse(l2);
         self.c.fused[s1.index()] = true;
-        // The second users of both addresses (the other load, the other store).
-        self.consume(la1);
-        self.consume(a1);
+        self.consume(la2);
+        self.consume(d);
         let x = self.new_vec();
-        let lm = self.amode(la1, lo1 as i64, l1);
+        let delta = if do1 < o2 { 0 } else { -8 };
+        let lm = self.amode(la1, i64::from(lo1) + delta, l1);
         self.emit(MInst::Load { op: LoadOp::V128, rd: x, mem: lm });
-        let sm = self.amode(a1, o1 as i64, s1);
+        let sm = self.amode(a1, i64::from(o1) + delta, s1);
         self.emit(MInst::Store { op: StoreOp::V128, rs: x, mem: sm });
         true
     }
@@ -1046,8 +1130,22 @@ impl<'a> Lower<'a> {
         let cond = f.resolve(cond);
         if cond == arg { return then_dest.block == b }
         let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) else { return false };
-        let checks_arg = (f.resolve(x) == arg && self.iconst(y) == Some(0)) || (f.resolve(y) == arg && self.iconst(x) == Some(0));
-        checks_arg && ((cc == IntCC::Ne && then_dest.block == b) || (cc == IntCC::Eq && else_dest.block == b))
+        // Normalize to the predicate true on this edge, with arg on the
+        // left. In particular, falling through `x < 128` proves x != 0.
+        let cc = if else_dest.block == b { cc.inverse() } else { cc };
+        let (cc, bound) = if f.resolve(x) == arg {
+            (cc, y)
+        } else if f.resolve(y) == arg {
+            (cc.swap(), x)
+        } else {
+            return false;
+        };
+        match cc {
+            IntCC::Ugt => true,
+            IntCC::Uge | IntCC::Eq => self.iconst(bound).is_some_and(|k| k != 0),
+            IntCC::Ne => self.iconst(bound) == Some(0),
+            _ => false,
+        }
     }
 
     /// `rd = op(rn)` on registers; `rn` holds a value of type `aty` (upper
@@ -1246,10 +1344,45 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ binary
 
+    /// For x != 0, K - clz(x) = bsr(x) + (K - (width - 1)).
+    /// Rust's `leading_zeros` truncates the count of an i64 to i32 first.
+    fn bit_length(&mut self, inst: Inst, a: Value, b: Value, rd: Reg) -> Option<()> {
+        let k = self.iconst(a)?;
+        let d = self.fusable(b, inst)?;
+        let scan = match *self.f.inst(d) {
+            InstData::Unary { op: UnaryOp::Trunc, arg, .. } => self.fusable(arg, d)?,
+            _ => d,
+        };
+        let InstData::Unary { op: UnaryOp::Clz, arg, .. } = *self.f.inst(scan) else { return None };
+        let width = self.ty(arg).bits();
+        let bias = i32::try_from(k).ok()?.checked_sub(width as i32 - 1)?;
+        if !matches!(width, 32 | 64) || !self.nonzero_at(scan, arg) {
+            return None;
+        }
+        self.consume(a);
+        if d != scan {
+            self.fuse(d);
+        }
+        self.fuse(scan);
+        let rn = self.reg(arg);
+        let index = if bias == 0 { rd } else { self.new_int() };
+        self.emit(MInst::Bit { op: BitOp::Bsr, sz: op_sz(self.ty(arg)), rd: index, rn });
+        if bias != 0 {
+            self.emit(MInst::AluImm { op: AluOp::Add, sz: op_sz(self.ty(a)), flags: false, rd, rn: index, imm: bias });
+        }
+        Some(())
+    }
+
     fn lower_binary(&mut self, inst: Inst, op: BinaryOp, a: Value, b: Value) -> R<()> {
         let f = self.f;
         let ty = self.ty(a);
         let rd = self.vreg(f.first_result(inst));
+        if op == BinaryOp::Band && let Some(rn) = self.c.rotated_payloads.remove(&inst) {
+            self.consume(a);
+            self.consume(b);
+            self.emit(MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rd, rn, amt: 16 });
+            return Ok(());
+        }
         if forge_codegen::legalize::is_v128_concat(f, inst) {
             // (lo, hi) i64 halves -> v128 (legalized `bitcast.v128`).
             let lo = self.reg(a);
@@ -1277,6 +1410,9 @@ impl<'a> Lower<'a> {
         }
         match op {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
+                if op == BinaryOp::Isub && bits >= 32 && self.bit_length(inst, a, b, rd).is_some() {
+                    return Ok(());
+                }
                 if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.deferred_scale_mul(a, inst).is_none() && self.deferred_scale_mul(b, inst).is_none() && self.add_with_carry(inst, op, a, b, rd) {
                     return Ok(());
                 }
@@ -1302,6 +1438,28 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut b);
                 }
                 if let Some(c) = self.iconst(b) {
+                    // A low mask wider than an immediate, `x & (2^n - 1)` for 32 < n < 63: `shl 64-n; shr 64-n`,
+                    // 8 bytes instead of movabs + and (13), when every use of the constant is such a mask and there are
+                    // at most two (with two, the shifts are no longer than movabs and two register `and`s: 2 * 8 =
+                    // 10 + 2 * 3). A constant with other uses is materialized anyway and stays an `and` (3 bytes).
+                    // n = 63 keeps its form. The shifts set CF unlike `and`: machine_dce elides a later `test` only
+                    // after an ALU `and` / `or` / `xor` / `add` / `sub`, so a flag reader keeps its own.
+                    // Uses are counted on the constant, through its `nonnull` / `trunc` aliases.
+                    if op == BinaryOp::Band
+                        && ty == Type::I64
+                        && c > u32::MAX as u64
+                        && c.leading_zeros() >= 2
+                        && c & (c + 1) == 0
+                        && self.const_root(b).is_some_and(|k| self.c.non_mask_uses[k.index()] == 0 && self.c.mask_uses[k.index()] <= 2)
+                    {
+                        self.consume(b);
+                        let amt = c.leading_zeros() as u8;
+                        let rn = self.reg(a);
+                        let t = self.new_int();
+                        self.emit(MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: t, rn, amt });
+                        self.emit(MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rd, rn: t, amt });
+                        return Ok(());
+                    }
                     // Zero-extending masks.
                     if op == BinaryOp::Band && matches!(c, 0xff | 0xffff | 0xffff_ffff) && c != ty.mask() {
                         self.consume(b);
@@ -2701,6 +2859,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PSHUFB && self.try_lower_const_vpshufb_256(args[0], args[1], rd) {
+                    return Ok(true);
+                }
                 let a = self.reg(args[0]);
                 let b = self.reg(args[1]);
                 let (rn, rm) = if swap { (b, a) } else { (a, b) };
@@ -2728,6 +2889,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary immediate intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PALIGNR && self.try_lower_vpalignr_256_edge(args[0], args[1], imm, rd) {
+                    return Ok(true);
+                }
                 // `vpalignr` of a value with itself by whole dwords rotates
                 // the dwords of each 128-bit lane: `vpshufd` does the same
                 // from one input, in 1 cycle where `vpalignr` takes 2 on
@@ -3181,6 +3345,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("SSE binary intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PSHUFB && self.try_lower_const_pshufb_128(args[0], args[1], rd) {
+                    return Ok(true);
+                }
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 // Operand order matters for shifts, NaNs and signed zero. Scalar forms
@@ -3950,18 +4117,6 @@ pub(crate) fn palignr_self_dword_rotation(op: SseOp, imm: u8) -> Option<u8> {
     }
     let k = imm / 4;
     Some((0..4u8).fold(0, |sel, j| sel | (((j + k) & 3) << (2 * j))))
-}
-
-/// `m` moved `d` bytes up.
-fn shift_amode(m: AMode, d: i32) -> AMode {
-    match m {
-        AMode::Base { base, disp } => AMode::Base { base, disp: disp + d },
-        AMode::Index { base, index, shift, disp } => AMode::Index { base, index, shift, disp: disp + d },
-        AMode::Slot { slot, off } => AMode::Slot { slot, off: off + d },
-        AMode::SlotIndex { slot, off, index, shift } => AMode::SlotIndex { slot, off: off + d, index, shift },
-        AMode::OutArg { off } => AMode::OutArg { off: off + d },
-        AMode::InArg { off } => AMode::InArg { off: off + d },
-    }
 }
 
 #[cfg(test)]
@@ -5447,6 +5602,60 @@ block0(s: f64, v: v128):
     }
 
     #[test]
+    fn high_tag_and_guarded_payload_share_a_rotate() {
+        let ir = "func @tagged(i64) -> i64 export {
+block0(x: i64):
+  n = iconst.i64 48
+  tag = ushr x, n
+  k = iconst.i64 65532
+  ok = icmp eq tag, k
+  brif ok, block1, block2
+block1:
+  m = iconst.i64 281474976710655
+  p = band x, m
+  v = load.i64 p+16
+  return v
+block2:
+  return x
+}";
+        let inverted = ir.replace("eq tag, k", "ne k, tag")
+            .replace("block1, block2", "block2, block1")
+            .replace("band x, m", "band m, x");
+        for (src, expected) in [(ir, Cc::E), (inverted.as_str(), Cc::Ne)] {
+            let c = lower_ir(src);
+            let block = |i: usize| {
+                let b = &c.mblocks[i];
+                &c.insts[b.start as usize..b.end as usize]
+            };
+            let [.., MInst::ShiftImm { op: ShOp::Rol, sz: Sz::Q, rd, amt: 16, .. },
+                MInst::CmpImm { sz: Sz::W, rn, imm: 65532 }, MInst::CondBr { cc, .. }] = block(0)
+            else {
+                panic!("expected a rotate and a word compare: {:?}", c.insts);
+            };
+            assert_eq!(*cc, expected);
+            assert_eq!(rd, rn);
+            assert!(matches!(block(1), [
+                MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rn, amt: 16, .. },
+                MInst::Load { .. }, ..
+            ] if rn == rd), "{:?}", c.insts);
+        }
+
+        for src in [
+            ir.replace("65532", "65536"),
+            ir.replace("281474976710655", "281474976710654"),
+            ir.replace("band x, m", "band k, m"),
+            ir.replace("return v", "r = iadd v, m\n  return r"),
+            ir.replace("return v", "r = iadd v, p\n  return r"),
+            ir.replace("return x", "return tag"),
+            ir.replace("block1, block2", "block2, block1"),
+            ir.replace("return x", "jump block1"),
+        ] {
+            let c = lower_ir(&src);
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Rol, .. })), "{src}");
+        }
+    }
+
+    #[test]
     fn cond_flags_folds_single_use_load_into_cmp_mem_imm() {
         let c = lower_ir(
             "func @f(i64) -> i64 export {
@@ -5594,5 +5803,215 @@ block2:
             "full-domain i8 switch must omit bounds-check ja: {:?}",
             c.insts
         );
+    }
+
+    #[test]
+    fn elf_local_rust_and_cold_calls_use_5byte_rel32() {
+        use forge_codegen::{RelocKind, Triple};
+
+        let compile_elf = |ir: &str| {
+            let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let isa = crate::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+            let mut ctx = forge_codegen::CodegenContext::default();
+            let id = m.decls.func_by_name("caller").unwrap();
+            let body = m.bodies[id.index()].as_ref().unwrap();
+            let cf = isa.compile_function(&m.decls, body, &mut ctx).unwrap();
+            (m.decls, cf)
+        };
+
+        let assert_rel32 = |decls: &forge_ir::ModuleDecls, cf: &forge_codegen::CompiledFunction, label: &str| {
+            assert!(!cf.relocs.is_empty(), "{label}: expected relocations");
+            for r in &cf.relocs {
+                let at = r.offset as usize;
+                assert_eq!(r.kind, RelocKind::X86CallPc32, "{label}: target {:?} ({:?}) should use 5-byte call rel32", r.target, match r.target {
+                    RelocTarget::Func(id) => decls.func(id).name.as_str(),
+                    RelocTarget::LibCall(lc) => lc.symbol_name(),
+                    _ => "",
+                });
+                assert!(matches!(cf.code[at - 1], 0xe8 | 0xe9), "{label}: expected e8/e9 before rel32 at {at}, got {:02x?}", cf.code);
+            }
+        };
+
+        let assert_got = |decls: &forge_ir::ModuleDecls, cf: &forge_codegen::CompiledFunction, label: &str| {
+            assert!(!cf.relocs.is_empty(), "{label}: expected relocations");
+            for r in &cf.relocs {
+                let at = r.offset as usize;
+                assert_eq!(r.kind, RelocKind::X86GotPcRel32, "{label}: target {:?} ({:?}) should use GOT call", r.target, match r.target {
+                    RelocTarget::Func(id) => decls.func(id).name.as_str(),
+                    RelocTarget::LibCall(lc) => lc.symbol_name(),
+                    _ => "",
+                });
+                assert!(matches!(cf.code[at - 2..at], [0xff, 0x15 | 0x25]), "{label}: expected ff 15/25 before rel32 at {at}, got {:02x?}", cf.code);
+            }
+        };
+
+        // 1. Same-module definitions (local, hidden, export, weak), mangled
+        // Rust imports (v0 and legacy), Rust allocator/runtime shims, and
+        // cold/noreturn C imports must all emit 5-byte `call rel32` / `jmp rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @_RNvNtCscore9panicking5panic(i64) -> i64 import
+decl @_ZN4core9panicking5panic17h0123456789abcdefE(i64) -> i64 import
+decl @__rust_alloc(i64) -> i64 import
+decl @__rdl_dealloc(i64) -> i64 import
+decl @__rg_realloc(i64) -> i64 import
+decl @rust_begin_unwind(i64) -> i64 import
+decl @_Unwind_Resume(i64) -> i64 import
+decl @cold_ext(i64) -> i64 import cold
+decl @noreturn_ext(i64) import noreturn
+
+func @local_fn(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+
+func @export_fn(i64) -> i64 export {
+block0(x: i64):
+  return x
+}
+
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  a = call @local_fn(x)
+  b = call @export_fn(a)
+  c = call @_RNvNtCscore9panicking5panic(b)
+  d = call @_ZN4core9panicking5panic17h0123456789abcdefE(c)
+  e = call @__rust_alloc(d)
+  f = call @__rdl_dealloc(e)
+  g = call @__rg_realloc(f)
+  h = call @rust_begin_unwind(g)
+  i = call @_Unwind_Resume(h)
+  j = call @cold_ext(i)
+  z = iconst.i64 0
+  cond = icmp eq j, z
+  brif cond, block1, block2
+block1:
+  call @noreturn_ext(j)
+  trap
+block2:
+  r = call @_RNvNtCscore9panicking5panic(j)
+  return r
+}
+"#,
+        );
+        assert_eq!(cf.relocs.len(), 12);
+        assert_rel32(&decls, &cf, "rust/local/cold/noreturn calls");
+
+        // 2. Hot C import called from a cold block stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @malloc(i64) -> i64 import
+func @caller(i64, i64) -> i64 export {
+block0(flag: i64, n: i64):
+  z = iconst.i64 0
+  c = icmp ne flag, z
+  brif c, block1, block2
+block1: cold
+  p = call @malloc(n)
+  return p
+block2:
+  return n
+}
+"#,
+        );
+        assert_rel32(&decls, &cf, "hot C import in cold block");
+
+        // 3. Hot C import inside a cold function stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @malloc(i64) -> i64 import
+func @caller(i64) -> i64 export cold {
+block0(n: i64):
+  p = call @malloc(n)
+  return p
+}
+"#,
+        );
+        assert_rel32(&decls, &cf, "hot C import in cold function");
+
+        // 4. Hot C import inside an `opt_size` function stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @malloc(i64) -> i64 import
+func @caller(i64) -> i64 export {
+  opt_size s
+block0(n: i64):
+  p = call @malloc(n)
+  return p
+}
+"#,
+        );
+        assert_rel32(&decls, &cf, "hot C import in opt_size function");
+
+        // 5. Compiler-builtins LibCall (`udiv.i128` -> `__udivti3`) stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+func @caller(i128, i128) -> i128 export {
+block0(a: i128, b: i128):
+  q = udiv a, b
+  return q
+}
+"#,
+        );
+        assert!(cf.relocs.iter().any(|r| r.target == RelocTarget::LibCall(LibCall::Udivti3)));
+        assert_rel32(&decls, &cf, "compiler-builtins udivti3");
+
+        // 6. Hot C/FFI imports (`malloc`, `free`) and hot libc memory LibCall
+        // (`memcpy`) continue to use 6-byte GOT calls (`FF 15`/`FF 25`) on ELF.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @malloc(i64) -> i64 import
+decl @free(i64) import
+func @caller(i64, i64, i64) export {
+block0(src: i64, n: i64, _unused: i64):
+  dst = call @malloc(n)
+  memcpy dst, src, n
+  call @free(dst)
+  return
+}
+"#,
+        );
+        assert_eq!(cf.relocs.len(), 3);
+        assert!(cf.relocs.iter().any(|r| r.target == RelocTarget::LibCall(LibCall::Memcpy)));
+        assert_got(&decls, &cf, "hot C imports and libc memcpy");
+
+        // 7. `memcpy` inside a cold block stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+func @caller(i64, i64, i64, i64) export {
+block0(flag: i64, dst: i64, src: i64, n: i64):
+  z = iconst.i64 0
+  c = icmp ne flag, z
+  brif c, block1, block2
+block1: cold
+  memcpy dst, src, n
+  return
+block2:
+  return
+}
+"#,
+        );
+        assert!(cf.relocs.iter().any(|r| r.target == RelocTarget::LibCall(LibCall::Memcpy)));
+        assert_rel32(&decls, &cf, "cold libc memcpy");
+
+        // 8. `drop_glue` imported function stays 5-byte `call rel32`.
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+decl @custom_drop(i64) import
+func @caller(i64) export {
+block0(p: i64):
+  call @custom_drop(p)
+  return
+}
+"#,
+        )
+        .unwrap();
+        let drop_id = m.decls.func_by_name("custom_drop").unwrap();
+        m.decls.funcs[drop_id.index()].drop_glue = true;
+        let isa = crate::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+        let caller_id = m.decls.func_by_name("caller").unwrap();
+        let cf = isa.compile_function(&m.decls, m.bodies[caller_id.index()].as_ref().unwrap(), &mut Default::default()).unwrap();
+        assert_rel32(&m.decls, &cf, "drop_glue import");
     }
 }

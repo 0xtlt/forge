@@ -196,6 +196,8 @@ pub(crate) fn assemble(
         .collect();
     let unwind_map = o.states.iter().map(|s| CxxUnwindEntry { to_state: s.to_state, action: s.cleanup.map(|sel| action[sel as usize]) }).collect();
     let cxx = CxxFuncInfo { unwind_map, try_blocks, ip_to_state, unwind_help: parent.unwind_help as i32 };
+    let debug_frame_base = pieces[0].0.debug_frame_base;
+    let debug_slots = pieces[0].0.debug_slots.clone();
     Ok(CompiledFunction {
         code,
         relocs,
@@ -205,5 +207,8 @@ pub(crate) fn assemble(
         lsda: Vec::new(),
         lines,
         cold: false,
+        debug_frame_base,
+        debug_slots,
+        jump_tables: Vec::new(),
     })
 }

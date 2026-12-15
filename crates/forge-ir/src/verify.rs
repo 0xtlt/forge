@@ -53,6 +53,9 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
         if func.align != 0 && (!func.align.is_power_of_two() || func.align > (1 << 29)) {
             return Err(format!("@{}: function alignment {} is not a power of two up to 2^29", func.name, func.align));
         }
+        if func.explicit_target_features && func.target_features.is_none() {
+            return Err(format!("@{}: explicit_target_features requires target_features", func.name));
+        }
         if let Some(tf) = &func.target_features
             && let Some(bad) = tf.as_slice().iter().find(|name| !TargetFeatures::is_valid_name(name))
         {
@@ -61,6 +64,12 @@ pub fn check_decls(d: &ModuleDecls) -> Result<(), String> {
     }
     if d.debug.as_ref().is_some_and(|dbg| dbg.funcs.iter().any(|f| f.func.index() >= nf)) {
         return Err("debug function out of range".into());
+    }
+    if d.debug.as_ref().is_some_and(|dbg| dbg.vars.iter().any(|v| v.func.index() >= nf)) {
+        return Err("debug variable function out of range".into());
+    }
+    if d.debug.as_ref().is_some_and(|dbg| !dbg.vars.is_sorted_by_key(|v| v.func)) {
+        return Err("debug variables not sorted by function".into());
     }
     for data in &d.datas {
         if !data.align.is_power_of_two() {

@@ -29,6 +29,7 @@ use crate::regs::*;
 mod asm;
 mod evex;
 mod ops;
+mod shuffle;
 mod switch;
 mod v512;
 mod vec;
@@ -124,6 +125,17 @@ pub struct LowerCtx {
     /// Uses other than as the condition of a `select` / `brif` in the
     /// defining block.
     non_cond_uses: Vec<u32>,
+    /// Of an integer constant: its uses as an operand of a 64-bit `band`
+    /// with a non-constant (`mask_uses`) and its other uses
+    /// (`non_mask_uses`), counted before lowering (the low-mask `band` of lower/ops.rs).
+    /// Uses through a register alias (`nonnull`, `trunc`) are the constant's.
+    mask_uses: Vec<u32>,
+    non_mask_uses: Vec<u32>,
+    /// The `iconst` each value is through value aliases (`ValueDef::Alias`)
+    /// and register aliases (`nonnull`, `trunc`), or NONE: `iconst_root` of
+    /// every value, found in one linear pass before lowering
+    /// (`plan_const_roots`).
+    const_root: Vec<u32>,
     /// Float value properties (`F_NON_NAN`, `F_NOT_NEG_ZERO`, ...).
     fprop: Vec<u8>,
     alias: Vec<u32>,
@@ -131,6 +143,8 @@ pub struct LowerCtx {
     fused: Vec<bool>,
     inst_block: Vec<u32>,
     inst_color: Vec<u32>,
+    /// Payload masks that can read a rotate emitted by their sole predecessor.
+    rotated_payloads: rustc_hash::FxHashMap<Inst, Reg>,
     // per block
     in_edges: Vec<u32>,
     last_pred: Vec<Block>,
@@ -159,6 +173,8 @@ pub struct LowerCtx {
     pub(crate) loop_pgo: Vec<u64>,
     /// Function PGO entry count (`None` without PGO).
     pub(crate) pgo_entry_count: Option<u64>,
+    /// Optimize code size (`-C opt-level=s` / `z`).
+    pub(crate) opt_size: bool,
     /// Per-IR-block PGO execution counts (`empty` without PGO).
     pub(crate) pgo_block_counts: Vec<u64>,
     /// Whether the function supplied a preferred emission order (`emit_order`).
@@ -187,9 +203,6 @@ pub struct LowerCtx {
     /// System V variadic definition that reads its arguments: the scratch
     /// slot holding the register save area and the initial `va_list`.
     pub va_area: Option<u32>,
-    /// A volatile store was lowered to `StoreImm`: the emitter must leave
-    /// the width and order of this function's immediate stores alone.
-    pub volatile_imm_store: bool,
     /// Call to lower as a tail call (its block's `return` was skipped).
     pub tail_call: Option<Inst>,
     /// Invoking call of the block being lowered: its result moves are
@@ -201,6 +214,8 @@ pub struct LowerCtx {
     /// The stack-protector canary slot (`forge_codegen::stack_protect`):
     /// the frame layout puts it above every other slot.
     pub canary_slot: Option<u32>,
+    /// Fast `-O0` codegen mode: skip non-essential machine optimization passes.
+    pub fast: bool,
     /// The function is an MSVC funclet (`forge_codegen::wineh::outline`):
     /// its calls are never tail calls.
     pub funclet: bool,
@@ -445,12 +460,101 @@ pub(super) fn odd_shift_scale_def(f: &Function, v: Value) -> Option<(Value, u8, 
 }
 
 fn is_iconst_val(f: &Function, v: Value) -> bool {
-    let v = f.resolve(v);
-    match f.value_inst_data(v) {
-        Some(InstData::Iconst { .. }) => true,
-        Some(InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. }) => is_iconst_val(f, *arg),
-        _ => false,
+    iconst_root(f, v).is_some()
+}
+
+/// One step from a value toward its `iconst`, read from that value's own
+/// definition: a chain of value aliases is stepped through once, never
+/// resolved again from each of its values.
+enum ConstStep {
+    /// The value is an `iconst`.
+    Iconst,
+    /// The value is a value alias (`ValueDef::Alias`, as `replace_uses`
+    /// leaves it) or a register alias (`trunc`, `nonnull`) of this value.
+    Through(Value),
+    /// The value is anything else.
+    Other,
+}
+
+fn const_step(f: &Function, v: Value) -> ConstStep {
+    match f.values.get(v.index()).map(|d| d.def) {
+        Some(ValueDef::Alias(next)) => ConstStep::Through(next),
+        Some(ValueDef::Result(i, _)) => match f.insts[i.index()] {
+            InstData::Iconst { .. } => ConstStep::Iconst,
+            InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => ConstStep::Through(arg),
+            _ => ConstStep::Other,
+        },
+        _ => ConstStep::Other,
     }
+}
+
+/// The `iconst` that `v` is, through value aliases (`ValueDef::Alias`) and
+/// register aliases (`trunc`, `nonnull`). A loop of one step per value, so a
+/// chain of any length fits any stack and is walked once: a longer walk is a
+/// cycle, which only unreachable code can hold.
+fn iconst_root(f: &Function, mut v: Value) -> Option<Value> {
+    for _ in 0..f.values.len() {
+        match const_step(f, v) {
+            ConstStep::Iconst => return Some(v),
+            ConstStep::Through(next) => v = next,
+            ConstStep::Other => return None,
+        }
+    }
+    None
+}
+
+/// Fills `root` with `iconst_root` of every value (NONE for none) in O(n)
+/// for n values, without recursion. Value aliases (`ValueDef::Alias`) and
+/// register aliases are steps of one walk: a chain is walked down once, to
+/// its `iconst`, to a value already resolved, or to anything else, and then
+/// once more to give each of its values that root. A chain of n aliases of
+/// either kind costs 2n steps, where `iconst_root` (or `Function::resolve`)
+/// of each value would cost n^2 / 2. A cycle (unreachable code) has no root.
+fn plan_const_roots(f: &Function, root: &mut Vec<u32>) {
+    const UNSEEN: u32 = NONE - 1;
+    const ON_PATH: u32 = NONE - 2;
+    root.clear();
+    root.resize(f.values.len(), UNSEEN);
+    for i in 0..root.len() {
+        if root[i] != UNSEEN {
+            continue;
+        }
+        let start = Value(i as u32);
+        let mut v = start;
+        let r = loop {
+            match root[v.index()] {
+                UNSEEN => {}
+                ON_PATH => break NONE,
+                r => break r,
+            }
+            match const_step(f, v) {
+                ConstStep::Iconst => {
+                    root[v.index()] = v.0;
+                    break v.0;
+                }
+                ConstStep::Through(next) if next.index() < root.len() => {
+                    root[v.index()] = ON_PATH;
+                    v = next;
+                }
+                _ => {
+                    root[v.index()] = NONE;
+                    break NONE;
+                }
+            }
+        };
+        let mut v = start;
+        while root[v.index()] == ON_PATH {
+            root[v.index()] = r;
+            let ConstStep::Through(next) = const_step(f, v) else { break };
+            v = next;
+        }
+    }
+}
+
+/// An entry of `plan_const_roots`.
+fn root_of(root: &[u32], v: Value) -> Option<Value> {
+    let r = root[v.index()];
+    (r != NONE).then_some(Value(r))
 }
 
 pub(crate) fn load_op(ty: Type) -> LoadOp {
@@ -522,6 +626,10 @@ impl<'a> Lower<'a> {
         c.non_scale_uses.resize(nv, 0);
         c.non_cond_uses.clear();
         c.non_cond_uses.resize(nv, 0);
+        c.mask_uses.clear();
+        c.mask_uses.resize(nv, 0);
+        c.non_mask_uses.clear();
+        c.non_mask_uses.resize(nv, 0);
         c.fprop.clear();
         c.alias.clear();
         c.alias.resize(nv, NONE);
@@ -531,6 +639,7 @@ impl<'a> Lower<'a> {
         c.inst_block.resize(ni, NONE);
         c.inst_color.clear();
         c.inst_color.resize(ni, 0);
+        c.rotated_payloads.clear();
         c.in_edges.clear();
         c.in_edges.resize(nb, 0);
         c.last_pred.clear();
@@ -553,6 +662,7 @@ impl<'a> Lower<'a> {
         c.loop_parent.clear();
         c.loop_pgo.clear();
         c.pgo_entry_count = f.pgo_entry_count;
+        c.opt_size = f.opt_size != forge_ir::OptSize::None;
         c.pgo_block_counts.clear();
         if !f.pgo_block_counts.is_empty() {
             c.pgo_block_counts.extend_from_slice(&f.pgo_block_counts);
@@ -576,7 +686,6 @@ impl<'a> Lower<'a> {
         c.extra_slots.clear();
         c.outgoing_size = 0;
         c.outgoing_align = 16;
-        c.volatile_imm_store = false;
         c.has_calls = false;
         c.asm_stack = false;
         c.has_v256_call_ret = false;
@@ -600,6 +709,8 @@ impl<'a> Lower<'a> {
             || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         c.aux.clear();
         c.aux_insts.clear();
+
+        plan_const_roots(f, &mut c.const_root);
 
         let Some(entry) = f.entry_block() else { return Err(CodegenError::Invalid("function without blocks".into())) };
         // Reachability (DFS).
@@ -635,7 +746,9 @@ impl<'a> Lower<'a> {
                 c.order.push(b);
             }
         }
-        rotate_loops(f, &mut c.order, &mut c.stack);
+        if !c.fast {
+            rotate_loops(f, &mut c.order, &mut c.stack);
+        }
         for (i, &b) in c.order.iter().enumerate() {
             c.mblock_of[b.index()] = i as u32;
         }
@@ -658,8 +771,13 @@ impl<'a> Lower<'a> {
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                // A lifetime marker emits nothing: loads fold across it.
-                if (d.writes_memory() && !pure_call(d) && !matches!(d, InstData::Lifetime { .. })) || matches!(d, InstData::Trap { .. }) {
+                // A lifetime marker emits nothing: loads fold across it. A
+                // sync barrier (an acquire/seqcst load, an atomic write or a
+                // fence) starts a new epoch: loads must not fold across it.
+                if (d.writes_memory() && !pure_call(d) && !matches!(d, InstData::Lifetime { .. }))
+                    || matches!(d, InstData::Trap { .. })
+                    || d.is_sync_barrier()
+                {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -685,7 +803,7 @@ impl<'a> Lower<'a> {
                     && f.value_type(f.first_result(inst)) == Type::I64
                 {
                     let (rx, ry) = (f.resolve(x), f.resolve(y));
-                    if rx != ry && !is_iconst_val(f, rx) && !is_iconst_val(f, ry) {
+                    if rx != ry && root_of(&c.const_root, rx).is_none() && root_of(&c.const_root, ry).is_none() {
                         let sx = is_pow2_scale_def(f, rx) || odd_shift_scale_def(f, rx).is_some();
                         let sy = is_pow2_scale_def(f, ry) || odd_shift_scale_def(f, ry).is_some();
                         if !(sx && sy) {
@@ -739,6 +857,12 @@ impl<'a> Lower<'a> {
                         c.non_cond_uses[cv.index()] += 1;
                     }
                 }
+                if let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = *d
+                    && f.value_type(f.first_result(inst)) == Type::I64
+                    && let (Some(k), None) | (None, Some(k)) = (root_of(&c.const_root, x), root_of(&c.const_root, y))
+                {
+                    c.mask_uses[k.index()] += 1;
+                }
                 if let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } = *d {
                     let r = f.first_result(inst);
                     c.alias[r.index()] = f.resolve(arg).0;
@@ -754,6 +878,18 @@ impl<'a> Lower<'a> {
                     f.for_each_dest(inst, |bc| edge(bc.block));
                 }
             }
+        }
+        // A register alias of a constant is one use of it; the alias's own
+        // uses are the constant's.
+        c.non_mask_uses.copy_from_slice(&c.uses);
+        for (a, &p) in c.alias.iter().enumerate() {
+            if p != NONE && let Some(k) = root_of(&c.const_root, Value(p)) {
+                let nm = &mut c.non_mask_uses[k.index()];
+                *nm = (*nm + c.uses[a]).saturating_sub(1);
+            }
+        }
+        for (nm, &m) in c.non_mask_uses.iter_mut().zip(&c.mask_uses) {
+            *nm = nm.saturating_sub(m);
         }
         for (nc, &u) in c.non_cond_uses.iter_mut().zip(&c.uses) {
             *nc = u.saturating_sub(*nc);
@@ -792,22 +928,27 @@ impl<'a> Lower<'a> {
             };
             self.c.sret = Some(r);
         }
-        self.compute_fprop(entry);
+        if !self.c.fast {
+            self.compute_fprop(entry);
 
-        let has_loop = self.c.order.iter().any(|&b| {
-            let p = self.c.mblock_of[b.index()];
-            f.successors(b).iter().any(|s| self.c.mblock_of[s.index()] <= p)
-        });
-        if has_loop {
-            let cfg = forge_ir::analysis::Cfg::compute(f);
-            let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
-            let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
-            self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
-            self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
-            if !f.pgo_block_counts.is_empty() {
-                self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+            let has_loop = self.c.order.iter().any(|&b| {
+                let p = self.c.mblock_of[b.index()];
+                f.successors(b).iter().any(|s| self.c.mblock_of[s.index()] <= p)
+            });
+            if has_loop {
+                let cfg = forge_ir::analysis::Cfg::compute(f);
+                let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+                let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+                self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
+                self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+                if !f.pgo_block_counts.is_empty() {
+                    self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+                }
+                self.plan_constant_hoisting(&dt, &li);
+                self.keep_looped_masks(&li);
+            } else if self.c.has_emit_order {
+                self.c.loop_of.resize(f.blocks.len(), NONE);
             }
-            self.plan_constant_hoisting(&dt, &li);
         } else if self.c.has_emit_order {
             self.c.loop_of.resize(f.blocks.len(), NONE);
         }
@@ -894,6 +1035,35 @@ impl<'a> Lower<'a> {
         }
         c.emit_seq.extend(deferred);
         debug_assert_eq!(c.emit_seq.len(), c.mblocks.len());
+    }
+
+    /// A low mask used by a `band` in a deeper loop than where the mask is
+    /// materialized (its block, or the preheader it is hoisted to) keeps its
+    /// constant for every use: two shifts in the loop would lengthen the
+    /// chain through the masked value, and the outer uses' rewrite would not
+    /// remove the constant's load (the low-mask `band` of lower/ops.rs).
+    fn keep_looped_masks(&mut self, li: &forge_ir::analysis::LoopInfo) {
+        let f = self.f;
+        let depth_of = |b: u32| if (b as usize) < li.block_loop.len() { li.loop_depth(Block::new(b as usize)) } else { 0 };
+        for &b in &self.c.order {
+            let bd = depth_of(b.0);
+            if bd == 0 {
+                continue;
+            }
+            for &inst in f.block_insts(b) {
+                let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = *f.inst(inst) else { continue };
+                if f.value_type(f.first_result(inst)) != Type::I64 {
+                    continue;
+                }
+                // The constant itself, not a `nonnull` / `trunc` alias of it: the alias is its register.
+                let ((Some(k), None) | (None, Some(k))) = (self.const_root(x), self.const_root(y)) else { continue };
+                let Some(d) = f.value_inst(k) else { continue };
+                let at = if self.c.hoist_to[d.index()] != NONE { self.c.hoist_to[d.index()] } else { self.c.inst_block[d.index()] };
+                if bd > depth_of(at) {
+                    self.c.non_mask_uses[k.index()] += 1;
+                }
+            }
+        }
     }
 
     /// Loop-invariant constant hoisting (forge-opt leaves constants in
@@ -1200,20 +1370,19 @@ impl<'a> Lower<'a> {
         r
     }
 
-    /// Integer constant value of `v` (bit pattern masked to its type).
+    /// Integer constant value of `v` (bit pattern masked to its type). On
+    /// the way from its `iconst`, `trunc` narrows and `nonnull` keeps the
+    /// type, so the type of `v` is the narrowest of the chain.
     fn iconst(&self, v: Value) -> Option<u64> {
-        // A loop and not a call per `trunc` or `nonnull`, so a long chain of
-        // them cannot overflow the stack. Each link masks to its own type.
-        let mut v = self.f.resolve(v);
-        let mut mask = u64::MAX;
-        loop {
-            mask &= self.ty(v).mask();
-            match *self.f.value_inst_data(v)? {
-                InstData::Iconst { imm, .. } => return Some(imm as u64 & mask),
-                InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => v = self.f.resolve(arg),
-                _ => return None,
-            }
-        }
+        let k = self.const_root(v)?;
+        let InstData::Iconst { imm, .. } = *self.f.value_inst_data(k)? else { return None };
+        Some(imm as u64 & self.ty(k).mask() & self.ty(v).mask())
+    }
+
+    /// The `iconst` that `v` is through value and register aliases (`plan_const_roots`).
+    #[inline]
+    fn const_root(&self, v: Value) -> Option<Value> {
+        root_of(&self.c.const_root, v)
     }
 
     /// Scalar `f32`/`f64` constant bit pattern and byte width (4 or 8).
@@ -1620,7 +1789,12 @@ impl<'a> Lower<'a> {
                 }
                 last
             }));
-            if let Some(k) = locs.iter().position(|&l| l != 0) {
+            // In the entry block, leading loc == 0 instructions are prelude
+            // argument spills (before the first body statement) and stay on
+            // the function's own line so `prologue_end` lands after them.
+            if !is_entry
+                && let Some(k) = locs.iter().position(|&l| l != 0)
+            {
                 let first = locs[k];
                 locs[..k].fill(first);
             }
@@ -2520,6 +2694,24 @@ impl<'a> Lower<'a> {
         let sz = nat_sz(ty);
         if let Some(imm) = self.imm(b) {
             self.consume(b);
+            // In size-optimized builds, compare against the adjacent endpoint
+            // when that turns an imm32 into a sign-extended imm8. Don't cross
+            // the sign bit of an i8 comparison (already a one-byte immediate).
+            let (cc, imm) = if self.c.opt_size {
+                match (cc, imm) {
+                    (IntCC::Ult, 128) if sz != Sz::B => (IntCC::Ule, 127),
+                    (IntCC::Uge, 128) if sz != Sz::B => (IntCC::Ugt, 127),
+                    (IntCC::Slt, 128) if sz != Sz::B => (IntCC::Sle, 127),
+                    (IntCC::Sge, 128) if sz != Sz::B => (IntCC::Sgt, 127),
+                    (IntCC::Ule, -129) => (IntCC::Ult, -128),
+                    (IntCC::Ugt, -129) => (IntCC::Uge, -128),
+                    (IntCC::Sle, -129) => (IntCC::Slt, -128),
+                    (IntCC::Sgt, -129) => (IntCC::Sge, -128),
+                    _ => (cc, imm),
+                }
+            } else {
+                (cc, imm)
+            };
             // cmp [mem], imm
             if let Some(u) = user
                 && let Some(d) = self.fusable(a, u)
@@ -2647,6 +2839,62 @@ impl<'a> Lower<'a> {
         c
     }
 
+    /// For a tagged pointer, rol(x, 16) puts the tag in the low word and
+    /// leaves the payload one logical shift away. Keep that shift on the
+    /// matching edge, where it replaces a movabs and an and.
+    fn rotate_tag(&mut self, cmp: Inst, cc: IntCC, [mut tag, mut k]: [Value; 2], branch: Inst) -> Option<Cc> {
+        let f = self.f;
+        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(branch) else { return None };
+        let hit = match cc {
+            IntCC::Eq => then_dest.block,
+            IntCC::Ne => else_dest.block,
+            _ => return None,
+        };
+        if self.ty(tag) != Type::I64 {
+            return None;
+        }
+        if self.iconst(tag).is_some() {
+            std::mem::swap(&mut tag, &mut k);
+        }
+        let shift = self.fusable(tag, cmp)?;
+        let InstData::Binary { op: BinaryOp::Ushr, args: [x, n] } = *f.inst(shift) else { return None };
+        let imm = u16::try_from(self.iconst(k)?).ok()?;
+        if self.iconst(n) != Some(48)
+            || self.c.in_edges[hit.index()] != 1
+            || self.mblock(hit) <= self.mblock(Block(self.cur_block))
+        {
+            return None;
+        }
+
+        // Only carry the rotate into a later block that immediately masks
+        // the same value for a memory address. Leave shared or hoisted
+        // constants alone.
+        let &band = f.block_insts(hit).iter().find(|&&i| !matches!(f.inst(i), InstData::Iconst { .. }))?;
+        let InstData::Binary { op: BinaryOp::Band, args: [a, b] } = *f.inst(band) else { return None };
+        let mask = if f.resolve(a) == f.resolve(x) {
+            b
+        } else if f.resolve(b) == f.resolve(x) {
+            a
+        } else {
+            return None;
+        };
+        let payload = f.first_result(band).index();
+        if self.c.uses[payload] != 1 || self.c.other_uses[payload] != 0 || self.iconst(mask) != Some(u64::MAX >> 16) {
+            return None;
+        }
+        self.fusable(mask, band)?;
+
+        self.fuse(shift);
+        self.consume(n);
+        self.consume(k);
+        let rn = self.reg(x);
+        let rotated = self.new_int();
+        self.emit(MInst::ShiftImm { op: ShOp::Rol, sz: Sz::Q, rd: rotated, rn, amt: 16 });
+        self.emit(MInst::CmpImm { sz: Sz::W, rn: rotated, imm: i32::from(imm) });
+        self.c.rotated_payloads.insert(band, rotated);
+        Some(int_cc(cc))
+    }
+
     /// Sets flags for a select/branch condition value; returns the condition
     /// that is true when `cond` is nonzero.
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cc {
@@ -2681,6 +2929,9 @@ impl<'a> Lower<'a> {
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
                     self.fuse(d);
+                    if let Some(flags) = self.rotate_tag(d, cc, args, user) {
+                        return flags;
+                    }
                     return self.emit_icmp(cc, args[0], args[1], Some(d), user);
                 }
                 InstData::Fcmp { cc, args } => {

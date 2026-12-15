@@ -12,7 +12,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-#[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -213,7 +212,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
     let mut out = CargoArgs { profile: "dev".into(), ..CargoArgs::default() };
     let mut args = args;
     let mut install_path = None;
-    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')) {
+    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
         out.toolchain = Some(t.to_string());
         args = &args[1..];
     }
@@ -2772,7 +2771,7 @@ fn forge_backend(args: &CargoArgs, tc: &Toolchain) -> Result<(PathBuf, Vec<Strin
     if let Some(t) = targets.iter().find(|t| !crate::wrapper::supported_target(t)) {
         return Err(Llvm::Expected(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", "))));
     }
-    let plugin = find_plugin_for(tc).ok_or_else(|| Llvm::Broken("the Forge plugin is missing".into()))?;
+    let plugin = find_plugin_for(tc).ok_or_else(|| Llvm::Broken(missing_plugin_reason()))?;
     // rustc runs the plugin's code: one that another user could have
     // replaced is not loaded unless the user says so. rustc gets the path
     // that was checked, with no link left in it that could be swapped.
@@ -2837,6 +2836,21 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String], wasm_u
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args.splice(end..end, extra);
     Ok(args)
+}
+
+fn missing_plugin_reason_with(forge_backend_set: bool, forge_home_set: bool) -> String {
+    if !forge_backend_set && forge_home_set {
+        "the Forge plugin is missing under FORGE_HOME (use FORGE_STORE to move only the build store)".into()
+    } else {
+        "the Forge plugin is missing".into()
+    }
+}
+
+fn missing_plugin_reason() -> String {
+    missing_plugin_reason_with(
+        std::env::var_os("FORGE_BACKEND").is_some(),
+        std::env::var_os("FORGE_HOME").is_some_and(|v| !v.is_empty()),
+    )
 }
 
 /// The line that says a whole build is LLVM's because the installation is
@@ -3286,12 +3300,16 @@ fn auto_gc_due(roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| Store::new(root).auto_gc_due())
 }
 
-/// With `store.max_size` set, starts `forge store gc --auto` on the store
-/// the build used, and returns without waiting for it. Not while each store
-/// it collects is within [`store::AUTO_GC_INTERVAL`] of its last one:
-/// back-to-back builds start no process.
+/// Runs throttled incremental pack LRU eviction (`v2/incr-packs/` via
+/// `v2/incr.gc`, even when `store.max_size` is unset), and with
+/// `store.max_size` set, starts `forge store gc --auto` on the store the build
+/// used without waiting for it. Back-to-back builds start no background
+/// process while within [`store::AUTO_GC_INTERVAL`].
 fn collect_after_build(store_root: &Path) {
-    let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home()) else { return };
+    let home = store::forge_home();
+    let incr_max = store::resolve_incr_max_size(&home);
+    Store::new(store_root).maybe_gc_incremental(incr_max);
+    let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&home) else { return };
     if cfg.max_size.is_none() || !auto_gc_due(&auto_gc_roots(store_root)) {
         return;
     }
@@ -3406,7 +3424,7 @@ struct RawHead {
 fn scan_raw_head(args: &[String]) -> Option<RawHead> {
     let mut head = RawHead::default();
     let mut i = 0;
-    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')) {
+    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
         head.toolchain = Some(t.to_string());
         i = 1;
     }
@@ -4129,6 +4147,79 @@ fn windows_session(path: &Path) -> std::io::Result<fs::File> {
     fs::File::options().write(true).create_new(true)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path)
         .or_else(|_| fs::File::create_new(path))
+}
+
+/// `FORGE_TIME`'s file in a build's session (`forge_ir::time`): the lines
+/// the plugin appends to it, copied to this process's stderr.
+struct TimeLines {
+    path: PathBuf,
+    file: fs::File,
+    /// The start of a line not written in full yet.
+    partial: Vec<u8>,
+}
+
+/// [`TimeLines`] being copied.
+enum TimeCopy {
+    /// By a thread, every 100 ms until `finish`.
+    Streaming(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>),
+    /// All at once in `finish`.
+    AtEnd(TimeLines),
+}
+
+impl TimeLines {
+    /// The file `time.log` in the session `dir`, empty, open for reading.
+    fn create(dir: &crate::private_tmp::PrivateDir) -> Option<TimeLines> {
+        dir.create_file("time.log").ok()?;
+        let path = dir.path().join("time.log");
+        let file = fs::File::open(&path).ok()?;
+        Some(TimeLines { path, file, partial: Vec::new() })
+    }
+
+    /// Writes to `out` the lines appended since the last call, and with
+    /// `end` the rest, ended.
+    fn copy(&mut self, out: &mut impl Write, end: bool) {
+        let _ = self.file.read_to_end(&mut self.partial);
+        let upto = if end { self.partial.len() } else { self.partial.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1) };
+        if upto == 0 {
+            return;
+        }
+        let mut lines: Vec<u8> = self.partial.drain(..upto).collect();
+        if !lines.ends_with(b"\n") {
+            lines.push(b'\n');
+        }
+        let _ = out.write_all(&lines);
+        let _ = out.flush();
+    }
+
+    fn copy_to_stderr(mut self, streaming: bool) -> TimeCopy {
+        if !streaming {
+            return TimeCopy::AtEnd(self);
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                self.copy(&mut io::stderr(), false);
+                std::thread::park_timeout(Duration::from_millis(100));
+            }
+            self.copy(&mut io::stderr(), true);
+        });
+        TimeCopy::Streaming(stop, thread)
+    }
+}
+
+impl TimeCopy {
+    /// Cargo is done: what is left of the file, then nothing more.
+    fn finish(self) {
+        match self {
+            TimeCopy::Streaming(stop, thread) => {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                thread.thread().unpark();
+                let _ = thread.join();
+            }
+            TimeCopy::AtEnd(mut lines) => lines.copy(&mut io::stderr(), true),
+        }
+    }
 }
 
 /// A fresh private directory for one build's session, and the log in it.
@@ -5453,6 +5544,14 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
+    // `FORGE_TIME`: the plugin's lines go to a file of the session, which
+    // this process copies to its own stderr, and never to rustc's
+    // (`forge_ir::time`). Also when only cargo's `[env]` sets the variable.
+    let time_lines = session_dir.as_ref().and_then(|(dir, _)| TimeLines::create(dir));
+    match &time_lines {
+        Some(lines) => cmd.env(forge::ir::time::LOG_ENV, &lines.path),
+        None => cmd.env_remove(forge::ir::time::LOG_ENV),
+    };
     let mut cargo_args = parsed.cargo.clone();
     // Run the toolchain's binaries directly: no rustup proxy in front of
     // each of the hundreds of rustc processes.
@@ -5950,6 +6049,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         let status = cargo.child.wait()?;
         read.transpose().map(|_| status)
     };
+    // With `FORGE_TIME` on here, as the plugin prints them; otherwise
+    // (cargo's `[env]`), once cargo is done.
+    let time_copy = time_lines.map(|lines| lines.copy_to_stderr(forge::ir::time::enabled()));
     let mut status = spawn(&mut cmd);
     let mut fallbacks = 0;
     let mut warned: Vec<String> = Vec::new();
@@ -5989,6 +6091,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
         status = spawn(&mut cmd);
         log = read_log();
+    }
+    if let Some(copy) = time_copy {
+        copy.finish();
     }
     if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
         for marker in seeded_markers {
@@ -6160,7 +6265,11 @@ fn store_config_usage(to_stderr: bool) {
         forge store config unset [--project [DIR]]        remove global or per-project store override\n  \
         forge store config set --max-size <N[K|M|G]>      after a build, collect a store above this size\n  \
         \x20                                                 in the background to 90% of it (store.max_size)\n  \
-        forge store config unset --max-size               stop collecting the store after builds";
+        forge store config unset --max-size               stop collecting the store after builds\n  \
+        forge store config set incr-max-size <N[K|M|G]>   set incremental session pack LRU budget\n  \
+        \x20                                                 (store.incr_max_size; default: 384 MiB, 0 disables)\n  \
+        forge store config get incr-max-size              show active incremental session pack LRU budget\n  \
+        forge store config unset incr-max-size            reset incremental pack budget to default (384 MiB)";
     if to_stderr {
         eprintln!("{text}");
     } else {
@@ -6214,6 +6323,47 @@ fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
     0
 }
 
+/// Sets (`Some`) or removes `store.incr_max_size` in `config.toml`.
+fn update_incr_max_size(home: &Path, cfg_file: &Path, incr_max_size: Option<u64>) -> i32 {
+    if !home.is_absolute() {
+        eprintln!("forge: cannot update {}: FORGE_HOME ({}) must be an absolute path", cfg_file.display(), home.display());
+        return 1;
+    }
+    let mut cfg = match store::load_trusted_config_strict(home) {
+        Ok(Some((_, cfg))) => cfg,
+        Ok(None) => store::StoreConfig::default(),
+        Err(why) => {
+            eprintln!("forge: cannot update {}: {why}", cfg_file.display());
+            return 1;
+        }
+    };
+    if incr_max_size.is_none() && cfg.incr_max_size.is_none() {
+        println!("no store incr_max_size configured (default: {})", human(store::DEFAULT_INCR_MAX_BYTES));
+        return 0;
+    }
+    if check_s3_preservable(&cfg, cfg_file).is_err() {
+        return 1;
+    }
+    cfg.incr_max_size = incr_max_size;
+    if let Err(e) = store::save_store_config(home, &cfg) {
+        eprintln!("forge: cannot write {}: {e}", cfg_file.display());
+        return 1;
+    }
+    match incr_max_size {
+        Some(0) => println!("store incr_max_size set to 0 (0 B): incremental pack caching disabled"),
+        Some(bytes) => println!(
+            "store incr_max_size set to {} ({}): incremental packs are LRU-evicted above this budget",
+            store::format_size(bytes),
+            human(bytes)
+        ),
+        None => println!("removed store incr_max_size (default: {})", human(store::DEFAULT_INCR_MAX_BYTES)),
+    }
+    if std::env::var_os("FORGE_STORE_INCR_MAX_SIZE").is_some_and(|v| !v.is_empty()) {
+        eprintln!("forge: note: FORGE_STORE_INCR_MAX_SIZE is set in the environment and overrides {}", cfg_file.display());
+    }
+    0
+}
+
 fn store_config_cmd(args: &[String]) -> i32 {
     let home = store::forge_home();
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -6259,11 +6409,51 @@ fn store_config_cmd(args: &[String]) -> i32 {
             store_config_usage(false);
             0
         }
+        Some("get") => {
+            let rest = &args[1..];
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                store_config_usage(false);
+                return 0;
+            }
+            match rest {
+                [key] if matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size") => {
+                    let (bytes, source) = store::resolve_incr_max_size_with_source(&home);
+                    if bytes == 0 {
+                        println!("0 (0 B; {}, disabled)", source.label());
+                    } else {
+                        println!("{} ({}; {})", store::format_size(bytes), human(bytes), source.label());
+                    }
+                    0
+                }
+                _ => {
+                    store_config_usage(true);
+                    2
+                }
+            }
+        }
         Some("set") => {
             let rest = &args[1..];
             if rest.iter().any(|a| a == "-h" || a == "--help") {
                 store_config_usage(false);
                 return 0;
+            }
+            let incr_max_size = match rest {
+                [key, size] if matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size") => {
+                    Some(size.as_str())
+                }
+                [flag] if flag.starts_with("--incr-max-size=") => Some(&flag["--incr-max-size=".len()..]),
+                [key, ..] if matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size") => {
+                    store_config_usage(true);
+                    return 2;
+                }
+                _ => None,
+            };
+            if let Some(size) = incr_max_size {
+                let Some(bytes) = parse_size(size) else {
+                    eprintln!("forge: invalid size `{size}`: expected N[K|M|G] or 0, such as 384M");
+                    return 2;
+                };
+                return update_incr_max_size(&home, &cfg_file, Some(bytes));
             }
             let max_size = match rest {
                 [flag, size] if flag == "--max-size" => Some(size.as_str()),
@@ -6359,6 +6549,11 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 && flag == "--max-size"
             {
                 return update_max_size(&home, &cfg_file, None);
+            }
+            if let [key] = rest
+                && matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size")
+            {
+                return update_incr_max_size(&home, &cfg_file, None);
             }
             let project_dir = match rest {
                 [] => None,
@@ -6593,7 +6788,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | export DIR | import DIR | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
+                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | export DIR | import DIR | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size | set|get|unset incr-max-size [N[K|M|G]]] | s3 check"
             );
             println!("       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)");
             println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
@@ -6696,6 +6891,21 @@ pub fn store_cmd(args: &[String]) -> i32 {
             } else {
                 println!("files            {} ({})", st.blobs, human(st.blob_bytes));
             }
+            let incr_budget = store::resolve_incr_max_size(&store::forge_home());
+            if incr_budget == 0 {
+                println!(
+                    "incremental      {} / 0 B ({}, disabled)",
+                    human(st.incr_bytes),
+                    counted(st.incr_sessions, "session", "sessions"),
+                );
+            } else {
+                println!(
+                    "incremental      {} / {} ({})",
+                    human(st.incr_bytes),
+                    human(incr_budget),
+                    counted(st.incr_sessions, "session", "sessions"),
+                );
+            }
             if st.quarantine_bytes > 0 {
                 println!("quarantined      {} (failed verification; collected with units as old)", human(st.quarantine_bytes));
             }
@@ -6771,10 +6981,12 @@ pub fn store_cmd(args: &[String]) -> i32 {
         // set (see `collect_after_build`). It waits for nothing: a build
         // storing a unit, or another collection, and it leaves.
         Some("gc") if args[1..] == ["--auto"] => {
-            let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home()) else { return 0 };
+            let home = store::forge_home();
+            let incr_max = store::resolve_incr_max_size(&home);
+            let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&home) else { return 0 };
             let Some(max) = cfg.max_size else { return 0 };
             for root in auto_gc_roots(&root) {
-                if let Err(e) = Store::new(&root).auto_gc(max) {
+                if let Err(e) = Store::new(&root).auto_gc_with_incr(max, Some(incr_max)) {
                     eprintln!("forge: cannot collect the store at {}: {e}", root.display());
                     return 1;
                 }
@@ -6785,16 +6997,18 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 eprintln!("{}", store_usage("gc"));
                 return 2;
             };
+            let home = store::forge_home();
+            let incr_max = store::resolve_incr_max_size(&home);
             // Without `--max-size`, the configured `store.max_size` bounds it.
             if opts.max_bytes.is_none()
-                && let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home())
+                && let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&home)
             {
                 opts.max_bytes = cfg.max_size;
             }
             let Ok(store) = open() else { return 1 };
             let collect = |store: &Store| match lock_timeout {
-                Some(timeout) => store.gc_with_lock_timeout(&opts, timeout),
-                None => store.gc(&opts),
+                Some(timeout) => store.gc_with_lock_timeout_and_incr(&opts, Some(incr_max), timeout),
+                None => store.gc_with_incr_budget(&opts, incr_max),
             };
             let r = match collect(&store) {
                 Ok(r) => r,
@@ -7200,7 +7414,12 @@ fn install_release_toolchain(tc: &str) {
 /// installs the plugin(s) (and this binary) under `~/.forge`, and records the
 /// toolchain each plugin was built for. With no plugin to install, it
 /// downloads the backend of the release this forge is.
+#[cfg(test)]
 pub fn setup_cmd(args: &[String]) -> i32 {
+    setup_cmd_with_toolchain(None, args)
+}
+
+pub fn setup_cmd_with_toolchain(explicit_toolchain: Option<&str>, args: &[String]) -> i32 {
     let (explicit, download) = match parse_setup_args(args) {
         Ok(parsed) => parsed,
         Err(e) if e.is_empty() => {
@@ -7303,7 +7522,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         // toolchain of another rustc, whatever is selected here. When a
         // rustc_driver hash is present, prefer a pinned rustup toolchain over
         // a floating `stable`/`nightly` alias with the same driver.
-        let mut tc = find_toolchain_for(None, std::slice::from_ref(&plugin), None, None);
+        let mut tc = find_toolchain_for(explicit_toolchain, std::slice::from_ref(&plugin), None, None);
         if let Some(driver) = plugin_driver(&plugin) {
             let matches_driver = tc.as_ref().is_ok_and(|tc| tc.has_driver(&driver));
             let floating = tc.as_ref().ok().and_then(Toolchain::name).is_some_and(|n| matches!(n.as_str(), "stable" | "nightly" | "beta"));
@@ -7935,6 +8154,26 @@ mod tests {
         assert_eq!(frontend_threads(1, false, false), None);
         let warning = broken_warning("the Forge plugin is missing");
         assert!(warning.contains("forge doctor") && warning.contains("forge setup") && !warning.contains('\n'));
+        let home_reason = missing_plugin_reason_with(false, true);
+        assert!(home_reason.contains("the Forge plugin is missing") && home_reason.contains("FORGE_HOME") && home_reason.contains("FORGE_STORE"));
+        assert_eq!(missing_plugin_reason_with(false, false), "the Forge plugin is missing");
+        assert_eq!(missing_plugin_reason_with(true, true), "the Forge plugin is missing");
+    }
+
+    #[test]
+    fn parse_cargo_args_handles_plus_toolchain_edge_cases() {
+        let p = parse("+nightly-2026-11-13 build");
+        assert_eq!(p.toolchain.as_deref(), Some("nightly-2026-11-13"));
+        assert_eq!(p.subcommand.as_deref(), Some("build"));
+
+        let bare = parse("+ build");
+        assert_eq!(bare.toolchain, None);
+        assert_eq!(bare.subcommand.as_deref(), Some("+"));
+
+        let after_sep = parse("-- +nightly build");
+        assert_eq!(after_sep.toolchain, None);
+        assert_eq!(after_sep.subcommand, None);
+        assert_eq!(after_sep.cargo, vec!["--", "+nightly", "build"]);
     }
 
     #[test]
@@ -8265,6 +8504,9 @@ mod tests {
             ("FORGE_THREADS", "4"),
             ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_SCHEDULER_MEM", "0"),
             ("FORGE_MAX_MEMORY", "4G"), ("FORGE_SINGLE_FLIGHT", "0"), ("FORGE_CODEGEN_THREADS", "2"),
+            // Timings, and the file they go to: cargo must not compile
+            // everything again because they are on (#1347).
+            ("FORGE_TIME", "1"), ("__FORGE_TIME_LOG", "/tmp/forge-session-0/time.log"),
         ] {
             assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
@@ -8298,6 +8540,34 @@ mod tests {
         for version in [v1_90, v1_90_beta, v1_100, v2_0] {
             assert_eq!(linux_gnu_no_lld_env("x86_64-unknown-linux-gnu", version, true), Some("disable-rustc"), "{version}");
         }
+    }
+
+    /// What the plugin appends to `FORGE_TIME`'s file reaches stderr a
+    /// whole line at a time, and the last one even unended (#1347).
+    #[test]
+    fn time_lines_are_copied_whole() {
+        let dir = crate::private_tmp::PrivateDir::new("time-lines-test").unwrap();
+        let mut lines = TimeLines::create(&dir).unwrap();
+        assert_eq!(lines.path, dir.path().join("time.log"));
+        let append = |text: &str| {
+            let mut f = fs::File::options().append(true).open(dir.path().join("time.log")).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let mut out = Vec::new();
+        lines.copy(&mut out, false);
+        assert!(out.is_empty());
+        append("[forge] cgu a: 1 fns\n[forge] cgu b");
+        lines.copy(&mut out, false);
+        assert_eq!(String::from_utf8_lossy(&out), "[forge] cgu a: 1 fns\n");
+        append(": 2 fns\n[forge] phases");
+        lines.copy(&mut out, false);
+        assert_eq!(String::from_utf8_lossy(&out), "[forge] cgu a: 1 fns\n[forge] cgu b: 2 fns\n");
+        lines.copy(&mut out, true);
+        assert_eq!(String::from_utf8_lossy(&out), "[forge] cgu a: 1 fns\n[forge] cgu b: 2 fns\n[forge] phases\n");
+        lines.copy(&mut out, true);
+        assert_eq!(String::from_utf8_lossy(&out), "[forge] cgu a: 1 fns\n[forge] cgu b: 2 fns\n[forge] phases\n");
+        // Never a file that is already there.
+        assert!(TimeLines::create(&dir).is_none());
     }
 
     #[test]

@@ -1017,3 +1017,39 @@ block0(src_p: i64, idx_p: i64, out: i64):
     let err = compile_named("x86_64-unknown-linux-gnu", &ir("avx"), "permps").unwrap_err();
     assert!(matches!(err, CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
 }
+
+#[test]
+fn avx2_v256_utof_varshift_vpmovzx_and_shufps_disassemble_cleanly() {
+    let ir = r#"
+func @dequant_v256(v128, v256, v256, v256) -> v256 export target_features "avx2" {
+block0(bytes8: v128, shl: v256, shr: v256, sra: v256):
+  z = vconst 0, 0
+  lo = shuffle bytes8, z, [0, 16, 16, 16, 1, 16, 16, 16, 2, 16, 16, 16, 3, 16, 16, 16]
+  hi = shuffle bytes8, z, [4, 16, 16, 16, 5, 16, 16, 16, 6, 16, 16, 16, 7, 16, 16, 16]
+  w = vconcat lo, hi
+  a = vishl.i32x8 w, shl
+  b = vushr.i32x8 a, shr
+  c = vsshr.i32x8 b, sra
+  f = vutof.f32x8 c
+  return f
+}
+func @deinterleave_v128(v128, v128) -> v128 export target_features "avx2" {
+block0(a: v128, b: v128):
+  r = shuffle a, b, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+  return r
+}
+"#;
+    let cf = compile_named("x86_64-unknown-linux-gnu", ir, "dequant_v256").unwrap();
+    if let Some(asm) = disasm_x86_64("avx2-dequant-v256", &cf.code) {
+        assert!(!asm.contains("<bad>"), "invalid encoding:\n{asm}");
+        for want in ["vpmovzxbd", "vpsllvd", "vpsrlvd", "vpsravd", "vcvtdq2ps", "ymm"] {
+            assert!(asm.contains(want), "expected `{want}` in disassembly:\n{asm}");
+        }
+    }
+
+    let cf_shuf = compile_named("x86_64-unknown-linux-gnu", ir, "deinterleave_v128").unwrap();
+    if let Some(asm) = disasm_x86_64("avx2-shufps-v128", &cf_shuf.code) {
+        assert!(!asm.contains("<bad>"), "invalid encoding:\n{asm}");
+        assert!(asm.contains("vshufps"), "expected `vshufps` in disassembly:\n{asm}");
+    }
+}

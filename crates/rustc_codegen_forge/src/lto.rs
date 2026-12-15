@@ -774,14 +774,28 @@ fn self_contained_helpers(bytes: &[u8]) -> bool {
     }
     // A helper must have no references into the Rust code or data being
     // merged. Its unwind records may refer back to its own text sections.
+    // Some assemblers (including Zig cc) emit DWARF even in release builds.
+    // References between those non-allocated sections, or back to the
+    // helper's own code, do not require keeping the enclosing rlib opaque.
+    let is_debug = |section: &object::Section<'_, '_>| {
+        matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(elf::SHF_ALLOC) == 0)
+            && section.name().is_ok_and(|s| s.starts_with(".debug_"))
+    };
     !text.is_empty() && file.sections().all(|section| {
         let name = section.name().ok();
         let alloc = matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(elf::SHF_ALLOC) != 0);
         (!alloc || section.size() == 0 || text.contains(&section.index()) || matches!(name, Some(".eh_frame" | ".note.gnu.property")))
-            && section.relocations().all(|(_, reloc)| name == Some(".eh_frame") && match reloc.target() {
-                RelocationTarget::Section(index) => text.contains(&index),
-                RelocationTarget::Symbol(index) => file.symbol_by_index(index).ok().and_then(|s| s.section_index()).is_some_and(|s| text.contains(&s)),
-                _ => false,
+            && section.relocations().all(|(_, reloc)| {
+                let target = match reloc.target() {
+                    RelocationTarget::Section(index) => Some(index),
+                    RelocationTarget::Symbol(index) => file.symbol_by_index(index).ok().and_then(|s| s.section_index()),
+                    _ => None,
+                };
+                let Some(index) = target else { return false };
+                if name == Some(".eh_frame") {
+                    return text.contains(&index);
+                }
+                is_debug(&section) && (text.contains(&index) || file.section_by_index(index).is_ok_and(|s| is_debug(&s)))
             })
     })
 }
@@ -1114,12 +1128,12 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
                     Ok(None) => deps.push(ir),
                     Err(()) => match scan_opaque_rlib_refs(rlib, &tcx.sess.target) {
                         Ok(refs) => {
-                            if crate::env_flag("FORGE_TIME") {
-                                eprintln!(
-                                    "[forge] LTO: keeping crate `{}` opaque (assembly; {} boundary refs)",
+                            if forge_ir::time::enabled() {
+                                forge_ir::time::print(format_args!(
+                                    "LTO: keeping crate `{}` opaque (assembly; {} boundary refs)",
                                     tcx.crate_name(cnum),
                                     refs.len()
-                                );
+                                ));
                             }
                             boundary_refs.extend(refs);
                             opaque_crates += 1;
@@ -1133,12 +1147,12 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         } else if !(rlib.starts_with(&sysroot_libs) || tcx.is_compiler_builtins(cnum)) {
             match scan_opaque_rlib_refs(rlib, &tcx.sess.target) {
                 Ok(refs) => {
-                    if crate::env_flag("FORGE_TIME") {
-                        eprintln!(
-                            "[forge] LTO: keeping crate `{}` opaque (no Forge IR; {} boundary refs)",
+                    if forge_ir::time::enabled() {
+                        forge_ir::time::print(format_args!(
+                            "LTO: keeping crate `{}` opaque (no Forge IR; {} boundary refs)",
                             tcx.crate_name(cnum),
                             refs.len()
-                        );
+                        ));
                     }
                     boundary_refs.extend(refs);
                     opaque_crates += 1;
@@ -1399,7 +1413,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8, base.relocatable_jump_tables as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
@@ -2480,7 +2494,7 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
         Some(Fetched { deps_key, inputs: Inputs::Fresh(result) }) => (deps_key, result?),
         Some(Fetched { deps_key, inputs: Inputs::Pruned(snapshot) }) => {
             if snapshot.roots == pruned::root_key(&own) && let Some(loaded) = snapshot.parse(paths) {
-                if crate::env_flag("FORGE_TIME") { eprintln!("[forge] reused pruned dependency modules"); }
+                if forge_ir::time::enabled() { forge_ir::time::print(format_args!("reused pruned dependency modules")); }
                 return Ok((loaded, deps_key));
             }
             drop(snapshot);
@@ -3652,6 +3666,7 @@ fn main() {
         .env("FORGE_DYLIB_LTO", "1")
         .env("FORGE_DYLIB_EXPORTS", "plugin_entry, rust_metadata_*")
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     let dylib_err = String::from_utf8_lossy(&dylib_out.stderr);
@@ -4350,7 +4365,8 @@ fn main() {
             .env("FORGE_LTO", "1")
             .env("FORGE_DYLIB_LTO", "1")
             .env("FORGE_DYLIB_EXPORTS", "plugin_entry,rust_metadata_*")
-            .env("FORGE_TIME", "1");
+            .env("FORGE_TIME", "1")
+            .env_remove(forge_ir::time::LOG_ENV);
         if prune {
             cmd.env("FORGE_LTO_PRUNE", "1");
         } else {
@@ -4595,6 +4611,7 @@ fn main() {
         .arg(format!("-Zcodegen-backend={}", plugin.display()))
         .env("FORGE_PGO_GEN", &prof_dir)
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     assert!(
@@ -4648,6 +4665,7 @@ fn main() {
         .arg(format!("-Zcodegen-backend={}", plugin.display()))
         .env("FORGE_PGO_USE", &prof_dir)
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     let use_err = String::from_utf8_lossy(&use_out.stderr);
@@ -4945,6 +4963,7 @@ fn main() {
         .env("FORGE_DYLIB_EXPORTS", "pgo_plugin_entry,rust_metadata_*")
         .env("FORGE_PGO_USE", &prof_dir)
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     let use_err = String::from_utf8_lossy(&use_dylib_out.stderr);
@@ -5391,6 +5410,7 @@ fn main() {
         .arg(format!("-Zcodegen-backend={}", plugin.display()))
         .env("FORGE_PGO_USE", &prof_dir)
         .env("FORGE_TIME", "1")
+        .env_remove(forge_ir::time::LOG_ENV)
         .output()
         .unwrap();
     let use_err = String::from_utf8_lossy(&use_out.stderr);
@@ -5445,6 +5465,44 @@ fn make_test_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[test]
+fn generated_helper_allows_only_local_debug_relocations() {
+    use object::{Architecture, BinaryFormat, ComdatKind, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf, write};
+    let mut obj = write::Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let name = "__forge_asm_x86_test";
+    let text = obj.add_section(Vec::new(), format!(".text.{name}").into_bytes(), SectionKind::Text);
+    obj.section_mut(text).flags = object::SectionFlags::Elf {
+        sh_flags: u64::from(elf::SHF_GROUP | elf::SHF_ALLOC | elf::SHF_EXECINSTR),
+    };
+    obj.append_section_data(text, &[0; 8], 1);
+    let symbol = obj.add_symbol(write::Symbol {
+        name: name.as_bytes().to_vec(),
+        value: 0,
+        size: 8,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Linkage,
+        weak: true,
+        section: write::SymbolSection::Section(text),
+        flags: SymbolFlags::None,
+    });
+    obj.add_comdat(write::Comdat { kind: ComdatKind::Any, symbol, sections: vec![text] });
+    let info = obj.add_section(Vec::new(), b".debug_info".to_vec(), SectionKind::Debug);
+    let line = obj.add_section(Vec::new(), b".debug_line".to_vec(), SectionKind::Debug);
+    obj.append_section_data(info, &[0; 16], 1);
+    obj.append_section_data(line, &[0; 8], 1);
+    let reloc = |offset, symbol| write::Relocation {
+        offset, symbol, addend: 0, flags: RelocationFlags::Elf { r_type: elf::R_X86_64_64 },
+    };
+    let line_sym = obj.section_symbol(line);
+    let text_sym = obj.section_symbol(text);
+    obj.add_relocation(info, reloc(0, line_sym)).unwrap();
+    obj.add_relocation(info, reloc(8, text_sym)).unwrap();
+    assert!(self_contained_helpers(&obj.write().unwrap()));
+    // The reverse direction would make code depend on a discarded section.
+    obj.add_relocation(text, reloc(0, line_sym)).unwrap();
+    assert!(!self_contained_helpers(&obj.write().unwrap()));
 }
 
 #[test]
@@ -5865,7 +5923,8 @@ fn main() {
             .arg(&exe_rs)
             .arg("-o")
             .arg(&bin)
-            .env("FORGE_TIME", "1");
+            .env("FORGE_TIME", "1")
+            .env_remove(forge_ir::time::LOG_ENV);
         if let Some(arg) = lto_arg {
             exe_cmd.arg(format!("-Clto={arg}"));
         } else {

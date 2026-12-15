@@ -27,7 +27,7 @@ fn has_bt(f: &CompiledFunction) -> bool {
     has(&f.code, &[0x0f, 0xa3])
 }
 
-/// The `movsxd` / `add` / `jmp` of a jump table (an indirect jump).
+/// The indirect jump of a jump table.
 fn has_jump_table(f: &CompiledFunction) -> bool {
     f.code.windows(2).any(|w| w[0] == 0xff && w[1] & 0xf8 == 0xe0)
 }
@@ -195,13 +195,45 @@ fn ranges_and_jump_tables() {
         let f = check_dispatch(&mut all, bits, &digits, 1);
         assert!(!has_bt(&f) && !has_jump_table(&f), "{:02x?}", f.code);
         let many: Vec<_> = (3..30).filter(|k| k % 7 != 0).map(|k| (k, (k % 5) as usize)).collect();
-        assert!(has_jump_table(&check_dispatch(&mut all, bits, &many, 5)));
+        let table = check_dispatch(&mut all, bits, &many, 5);
+        assert!(has_jump_table(&table) && has(&table.code, &[0x0f, 0xbf]));
         let sparse: Vec<_> = [0, 1, 2, 60, 61, 90, 110, 127].iter().enumerate().map(|(i, &k)| (k, i / 2)).collect();
         check_dispatch(&mut all, bits, &sparse, 4);
     }
     let wide: Vec<_> = [1u64 << 40, (1 << 40) + 1, (1 << 40) + 2, 1 << 63, u64::MAX].into_iter().enumerate().map(|(i, k)| (k, i % 3)).collect();
     check_dispatch(&mut all, 64, &wide, 3);
     run("ranges_and_jump_tables", &all);
+}
+
+#[test]
+fn literal_pool_can_push_a_jump_table_out_of_reach() {
+    let cases: Vec<_> = (0..32).map(|k| (k, (k % 5) as usize)).collect();
+    // The adds alone fit in 32 KiB; the constants between the code and
+    // the table put the first arms outside the signed 16-bit range.
+    let mut body = String::from(" t0 = bitcast.f64 y\n");
+    for i in 1..=2150 {
+        writeln!(body, " c{i} = fconst.f64 {:#x}\n t{i} = fadd t{}, c{i}", (i as f64 + 0.25).to_bits(), i - 1).unwrap();
+    }
+    body += " v = bitcast.i64 t2150\n z1 = bxor v, v";
+    let ir = dispatch_ir(64, &cases, 5, false).replace(" z1 = bxor y, y", &body);
+    let f = compile(&ir);
+    assert!(f.code.len() > i16::MAX as usize && has_jump_table(&f));
+    run("table_after_literals", &vec![(f, vec![(0, 100), (4, 500), (31, 200), (32, 600)])]);
+}
+
+#[test]
+fn distant_switch_arms_keep_wide_offsets() {
+    let cases: Vec<_> = (0..32).map(|k| (k, (k % 5) as usize)).collect();
+    let mut body = String::from(" t0 = iconst.i64 17\n");
+    for i in 1..=6000 {
+        writeln!(body, " m{i} = imul t{}, y\n t{i} = iadd m{i}, y", i - 1).unwrap();
+    }
+    body += " z1 = bxor t6000, t6000";
+    let ir = dispatch_ir(64, &cases, 5, false).replace(" z1 = bxor y, y", &body);
+    let f = compile(&ir);
+    assert!(f.code.len() > i16::MAX as usize && has_jump_table(&f));
+    assert!(!has(&f.code, &[0x0f, 0xbf]));
+    run("wide_offsets", &vec![(f, vec![(0, 100), (4, 500), (31, 200), (32, 600)])]);
 }
 
 /// Arms that jump to a join with a constant (or return it), by case.
@@ -502,4 +534,27 @@ fn dense_cluster_with_sparse_outlier_uses_jump_table() {
     let f = check_dispatch(&mut all, 8, &cases, cases.len());
     assert!(has_jump_table(&f), "expected jump table for dense [1..=20] cluster despite 255 outlier: {:02x?}", f.code);
     run("dense_cluster_outlier", &all);
+}
+
+#[test]
+fn jump_table_alignment_padding_uses_int3() {
+    let mut saw_padding = false;
+    for arms in 5..=12 {
+        let cases: Vec<(u64, usize)> = (0..arms).map(|k| (k as u64, k)).collect();
+        let f = compile(&dispatch_ir(64, &cases, arms, false));
+        // `lea r11, [rip + disp32]` is 4C 8D 1D <rel32>.
+        let lea = f.code.windows(3).position(|w| w == [0x4C, 0x8D, 0x1D]).expect("expected jump-table lea r11");
+        let disp = i32::from_le_bytes(f.code[lea + 3..lea + 7].try_into().unwrap());
+        let jt_base = (lea as isize + 7 + disp as isize) as usize;
+        assert_eq!(jt_base % 4, 0, "jump table base {jt_base} must be 4-byte aligned");
+        // Walk backwards from `jt_base` across any alignment padding before the last `ret` (0xC3).
+        let code_end = f.code[..jt_base].iter().rposition(|&b| b == 0xC3).expect("expected ret before jump table") + 1;
+        let pad = &f.code[code_end..jt_base];
+        assert!(pad.len() < 4, "unexpected gap {pad:02x?} before jump table");
+        if !pad.is_empty() {
+            saw_padding = true;
+            assert!(pad.iter().all(|&b| b == 0xCC), "expected int3 padding before jump table, got {pad:02x?}");
+        }
+    }
+    assert!(saw_padding, "test variants should cover non-zero jump table alignment padding");
 }

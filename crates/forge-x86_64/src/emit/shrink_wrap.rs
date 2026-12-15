@@ -1328,6 +1328,7 @@ mod tests {
             xscratch: 15,
             needs_frame: true,
             fp: true,
+            fp_bias: 0,
             saved: vec![regs::RBX],
             saved_xmm: Vec::new(),
             locals: 0,

@@ -787,12 +787,35 @@ fn rustc_like(arg: &str) -> bool {
     }
 }
 
+/// Whether Cargo runs us as a `RUSTC_WRAPPER`, with or without a
+/// `RUSTC_WORKSPACE_WRAPPER` in front of the compiler.
+fn wrapped_invocation(argv: &[String]) -> bool {
+    argv.first().is_some_and(|arg| rustc_like(arg)) || wrapper::is_wrapper_invocation(argv)
+}
+
 #[test]
 fn wrapper_recognizes_native_compiler_names() {
     assert!(rustc_like(&format!("bin/rustc{}", std::env::consts::EXE_SUFFIX)));
     assert_eq!(rustc_like("bin/Rustc.EXE"), cfg!(windows));
     assert_eq!(rustc_like("bin/CLIPPY-driver.Exe"), cfg!(windows));
     assert!(!rustc_like("bin/rustc.exe.bak"));
+}
+
+#[test]
+fn wrapper_recognizes_workspace_wrappers_with_any_name() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let exe = std::env::consts::EXE_SUFFIX;
+    let rustc = format!("/tc/bin/rustc{exe}");
+    assert!(wrapped_invocation(&args(&[&rustc, "--crate-name", "x"])));
+    assert!(wrapped_invocation(&args(&["clippy-driver", &rustc, "--crate-name", "x"])));
+    assert!(wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "--crate-name", "x"])));
+    assert!(wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "@args"])));
+    assert!(wrapped_invocation(&args(&["/w/rustc", &rustc, "-vV"])));
+    // Not a cargo subcommand or a malformed wrapper line.
+    assert!(!wrapped_invocation(&args(&["build", "--release"])));
+    assert!(!wrapped_invocation(&[]));
+    assert!(!wrapped_invocation(&args(&["/w/my-wrapper", &rustc])));
+    assert!(!wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "src/lib.rs"])));
 }
 
 fn child_exit_code(code: i32) -> ExitCode {
@@ -818,18 +841,50 @@ fn child_status_preserves_the_windows_exit_code() {
     }
 }
 
+/// Splits a leading rustup `+TOOLCHAIN` selector from `argv`, returning the
+/// raw `+TOOLCHAIN` token, the toolchain name without `+`, and the remaining
+/// arguments. A bare `+` (empty toolchain name) is not a valid selector.
+fn split_leading_toolchain(argv: &[String]) -> Option<(&str, &str, &[String])> {
+    let (first, rest) = argv.split_first()?;
+    let name = first.strip_prefix('+').filter(|t| !t.is_empty())?;
+    Some((first.as_str(), name, rest))
+}
+
 fn dist_or_cross_args(argv: &[String]) -> Option<(&str, Vec<String>)> {
     match argv {
         [cmd, rest @ ..] if matches!(cmd.as_str(), "dist" | "cross") => {
             Some((cmd.as_str(), rest.to_vec()))
         }
-        [tc, cmd, rest @ ..] if tc.len() > 1 && tc.starts_with('+') && matches!(cmd.as_str(), "dist" | "cross") => {
-            let mut args = Vec::with_capacity(rest.len() + 1);
-            args.push(tc.clone());
-            args.extend(rest.iter().cloned());
+        _ => {
+            let (tc, _, rest) = split_leading_toolchain(argv)?;
+            let (cmd, tail) = rest.split_first()?;
+            if !matches!(cmd.as_str(), "dist" | "cross") {
+                return None;
+            }
+            let mut args = Vec::with_capacity(tail.len() + 1);
+            args.push(tc.to_string());
+            args.extend(tail.iter().cloned());
             Some((cmd.as_str(), args))
         }
-        _ => None,
+    }
+}
+
+#[test]
+fn leading_toolchain_splits_non_empty_plus_selectors_only() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let doctor = args(&["+nightly-2026-11-13", "doctor", "--help"]);
+    assert_eq!(
+        split_leading_toolchain(&doctor),
+        Some(("+nightly-2026-11-13", "nightly-2026-11-13", &doctor[1..]))
+    );
+    let help = args(&["+nightly-2026-11-13", "--help"]);
+    assert_eq!(
+        split_leading_toolchain(&help),
+        Some(("+nightly-2026-11-13", "nightly-2026-11-13", &help[1..]))
+    );
+    for none in [&[][..], &["+"], &["+", "doctor"], &["--", "+nightly", "build"], &["doctor"]] {
+        let v = args(none);
+        assert_eq!(split_leading_toolchain(&v), None, "{none:?}");
     }
 }
 
@@ -931,10 +986,21 @@ fn version(argv: &[String], verbose: bool) -> ExitCode {
 }
 
 fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
-    match argv {
+    let rest = split_leading_toolchain(argv).map_or(argv, |(_, _, rest)| rest);
+    match rest {
         [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => Some(vec![cmd.clone(), "--help".into()]),
         _ => None,
     }
+}
+
+#[test]
+fn help_for_forge_command_handles_leading_toolchain() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    assert_eq!(help_for_forge_command(&args(&["help", "doctor"])), Some(args(&["doctor", "--help"])));
+    assert_eq!(help_for_forge_command(&args(&["+nightly-2026-11-13", "help", "doctor"])), Some(args(&["doctor", "--help"])));
+    assert_eq!(help_for_forge_command(&args(&["+nightly-2026-11-13", "help", "build"])), None);
+    assert_eq!(help_for_forge_command(&args(&["+", "help", "doctor"])), None);
+    assert_eq!(help_for_forge_command(&args(&["--", "help", "doctor"])), None);
 }
 
 fn main() -> ExitCode {
@@ -968,8 +1034,9 @@ fn main() -> ExitCode {
         let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
-    // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
-    if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.first().is_some_and(|arg| rustc_like(arg)) {
+    // Cargo runs us as `forge <rustc> <args>` or
+    // `forge <workspace-wrapper> <rustc> <args>` during a `forge build`.
+    if std::env::var_os("__FORGE_WRAPPER").is_some() && wrapped_invocation(&argv) {
         return child_exit_code(wrapper::run(&argv));
     }
     let argv = help_for_forge_command(&argv).unwrap_or(argv);
@@ -983,46 +1050,52 @@ fn main() -> ExitCode {
     if let Some(verbose) = version_request(&argv) {
         return version(&argv, verbose);
     }
-    match argv.first().map(String::as_str) {
-        None => return usage(),
-        Some("-h" | "--help") => return help(),
-        Some("help") if argv.len() == 1 => return help(),
-        Some("compile" | "disasm" | "opt" | "gen") => {}
+    if argv.is_empty() {
+        return usage();
+    }
+    let (tc_arg, tc_name, rest) = match split_leading_toolchain(&argv) {
+        Some((raw, name, rest)) => (Some(raw), Some(name), rest),
+        None => (None, None, argv.as_slice()),
+    };
+    match rest.first().map(String::as_str) {
+        None => return child_exit_code(front::cargo(&argv)),
+        Some("-h" | "--help") if tc_name.is_none() || rest.len() == 1 => return help(),
+        Some("help") if rest.len() == 1 => return help(),
+        Some("compile" | "disasm" | "opt" | "gen") if tc_name.is_none() => {}
         // `forge bench x.fir` benchmarks the code generator; `forge bench`
         // is `cargo bench`. The file can come after flags (`bench -O2 x.fir`),
         // but not after `--`, which hands the rest to Cargo.
-        Some("bench") if argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
-        Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
+        Some("bench") if tc_name.is_none() && argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
+        Some("store") => return child_exit_code(front::store_cmd(&rest[1..])),
         #[cfg(unix)]
-        Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
+        Some("worktree") => return child_exit_code(worktree::cmd(&rest[1..])),
         // Not cargo's either: cargo would only say it has no such command.
         #[cfg(not(unix))]
         Some("worktree") => {
             eprintln!("forge: `forge worktree seed` is only available on Unix");
             return ExitCode::FAILURE;
         }
-        Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
-        Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
-        Some("audit") => return child_exit_code(audit::run(&argv[1..])),
-        Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),
-        Some("outdated") => return child_exit_code(deps::outdated_cmd(&argv[1..])),
-        Some("docker") => return child_exit_code(docker::cmd(&argv[1..])),
-        Some("self-update") => return child_exit_code(self_update::cmd(&argv[1..])),
-        Some("--forge-version") => {
+        Some("du") => return child_exit_code(front::du_cmd(&rest[1..])),
+        Some("doctor") => return child_exit_code(doctor::run_with_toolchain(tc_name, &rest[1..])),
+        Some("audit") => return child_exit_code(audit::run(&rest[1..])),
+        Some("unused") => return child_exit_code(deps::unused_cmd(&rest[1..])),
+        Some("outdated") => return child_exit_code(deps::outdated_cmd(&rest[1..])),
+        Some("docker") => return child_exit_code(docker::cmd_with_toolchain(tc_name, &rest[1..])),
+        Some("self-update") => return child_exit_code(self_update::cmd(&rest[1..])),
+        Some("--forge-version") if tc_name.is_none() || rest.len() == 1 => {
             println!("{}", self_update::BuildInfo::current().describe());
             return ExitCode::SUCCESS;
         }
-        Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
-        Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),
-        Some(tc) if tc.len() > 1 && tc.starts_with('+') && matches!(argv.get(1).map(String::as_str), Some("size" | "bloat")) => {
-            return child_exit_code(size::cmd_with_toolchain(Some(tc), &argv[2..]));
+        Some("setup") => return child_exit_code(front::setup_cmd_with_toolchain(tc_name, &rest[1..])),
+        Some("size" | "bloat") => return child_exit_code(size::cmd_with_toolchain(tc_arg, &rest[1..])),
+        Some("timings") => {
+            if let Some(tc) = tc_arg {
+                let args: Vec<String> = std::iter::once(tc.to_string()).chain(rest[1..].iter().cloned()).collect();
+                return child_exit_code(timings::cmd(&args));
+            }
+            return child_exit_code(timings::cmd(&rest[1..]));
         }
-        Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
-        Some(tc) if tc.len() > 1 && tc.starts_with('+') && argv.get(1).map(String::as_str) == Some("timings") => {
-            let args: Vec<String> = std::iter::once(tc.to_string()).chain(argv[2..].iter().cloned()).collect();
-            return child_exit_code(timings::cmd(&args));
-        }
-        Some("watch") => return child_exit_code(watch::cmd(&argv[1..])),
+        Some("watch") => return child_exit_code(watch::cmd_with_toolchain(tc_name, &rest[1..])),
         Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }

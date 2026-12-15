@@ -188,9 +188,39 @@ pub(crate) fn write(
             } else {
                 *text.get_or_insert_with(|| obj.section_id(StandardSection::Text))
             };
+            if x86 {
+                crate::pad_x86_text(&mut obj, sec, align);
+            }
             (sec, obj.append_section_data(sec, cf.code.as_slice(), align))
         };
         obj.set_symbol_data(sym, sec, off, cf.code.len() as u64);
+        if !cf.jump_tables.is_empty() {
+            let ro = if split {
+                obj.add_subsection(StandardSection::ReadOnlyData, &unique(crate::parse_symbol_name(&d.name).0.as_bytes()))
+            } else {
+                obj.section_id(StandardSection::ReadOnlyData)
+            };
+            // Section symbols keep references local even for interposable
+            // functions. The two directions also keep section GC paired.
+            let code = obj.section_symbol(sec);
+            let tables = obj.section_symbol(ro);
+            let flags = RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 };
+            for table in &cf.jump_tables {
+                let base = obj.append_section_data(ro, &vec![0; 4 * table.targets.len()], 4);
+                // The LEA's RIP is just past its four-byte field.
+                obj.add_relocation(sec, Relocation {
+                    offset: off + u64::from(table.lea), symbol: tables, addend: base as i64 - 4, flags,
+                }).map_err(|e| ObjectError(e.to_string()))?;
+                for (i, &target) in table.targets.iter().enumerate() {
+                    // PC32 subtracts the entry address, not the table base:
+                    // cancel the entry's offset so every word is BB - base.
+                    let delta = 4 * i as u64;
+                    obj.add_relocation(ro, Relocation {
+                        offset: base + delta, symbol: code, addend: (off + u64::from(target) + delta) as i64, flags,
+                    }).map_err(|e| ObjectError(e.to_string()))?;
+                }
+            }
+        }
         func_sec.push(sec);
         func_off.push(off);
     }
@@ -449,7 +479,15 @@ pub(crate) fn write(
             .filter_map(|f| {
                 let k = *at.get(&f.func)?;
                 let sym = syms.funcs[f.func.index()]?;
-                Some(crate::dwarf::DebugRange { sym, addend: 0, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
+                Some(crate::dwarf::DebugRange {
+                    sym,
+                    addend: 0,
+                    size: funcs[k].1.code.len() as u64,
+                    func: f,
+                    rows: &funcs[k].1.lines,
+                    frame_base: funcs[k].1.debug_frame_base,
+                    slots: &funcs[k].1.debug_slots,
+                })
             })
             .collect();
         crate::dwarf::emit(&mut obj, dbg, &ranges, &[])?;
@@ -1194,8 +1232,9 @@ block0(v0: i64):
             num_insts: 12,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
-        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
+        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false, ..Default::default() };
         let funcs = vec![
             (func("f"), f),
             (func("g"), leaf(UnwindInfo::CompactUnwind(0x0200_0000))),
@@ -1245,6 +1284,7 @@ block0(v0: i64):
             num_insts: words.len() as u32,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let load = |alloc: &str| {
             let target = RelocTarget::Data(d.data_by_name(alloc).unwrap());
@@ -1326,6 +1366,7 @@ block0(v0: i64):
             lsda: Vec::new(),
             lines: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let caller = CompiledFunction {
             code: code(&[0x9400_0000, 0xD65F_03C0]),
@@ -1336,6 +1377,7 @@ block0(v0: i64):
             lsda: Vec::new(),
             lines: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let funcs = vec![(func("exp"), leaf()), (func("loc"), leaf()), (func("caller"), caller)];
         let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
@@ -1451,6 +1493,41 @@ block0(v0: i64):
         assert_eq!(text.len(), 3, "{:?}", obj.sections().map(|s| s.name().unwrap().to_string()).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn jump_tables_use_section_relative_bases_and_participate_in_folding() {
+        let m = forge_ir::parse::parse_module("func @f() export {\nblock0:\n  return\n}\nfunc @g() export {\nblock0:\n  return\n}\n").unwrap();
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        // Identical code bytes, different dispatch maps. Two tables per
+        // function exercise both a nonzero table base and a nonzero text base.
+        let body = |last| CompiledFunction {
+            code: vec![0; 16],
+            jump_tables: vec![
+                forge_codegen::JumpTable { lea: 0, targets: vec![8, 12] },
+                forge_codegen::JumpTable { lea: 4, targets: vec![12, last] },
+            ],
+            ..Default::default()
+        };
+        let funcs = [(m.decls.func_by_name("f").unwrap(), body(8)), (m.decls.func_by_name("g").unwrap(), body(10))];
+        let opts = ObjectOptions { function_sections: false, fold_identical: true, unwind_info: false, ..Default::default() };
+        let bytes = crate::write_object(&triple, &m.decls, &funcs, &opts).unwrap();
+        let obj = ElfFile64::<object::LittleEndian>::parse(&*bytes).unwrap();
+        let text = obj.section_by_name(".text").unwrap();
+        let ro = obj.section_by_name(".rodata").unwrap();
+        assert_eq!((text.size(), ro.size(), ro.align()), (32, 32, 4));
+        let pc32 = |r: object::Relocation, target| {
+            assert_eq!(r.flags(), RF::Elf { r_type: elf::R_X86_64_PC32 });
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            let sym = obj.symbol_by_index(sym).unwrap();
+            assert_eq!(sym.kind(), SymbolKind::Section);
+            assert_eq!(sym.section_index(), Some(target));
+            r.addend()
+        };
+        let leas: Vec<_> = text.relocations().map(|(off, r)| (off, pc32(r, ro.index()) + 4)).collect();
+        assert_eq!(leas, [(0, 0), (4, 8), (16, 16), (20, 24)]);
+        let targets: Vec<_> = ro.relocations().map(|(off, r)| pc32(r, text.index()) - (off % 8) as i64).collect();
+        assert_eq!(targets, [8, 12, 12, 8, 24, 28, 28, 26]);
+    }
+
     /// `-Zfunction-sections=no`: every function and data object of a kind
     /// shares one section, as LLVM lays them out; symbols, relocations and
     /// unwind entries point into it.
@@ -1493,6 +1570,7 @@ block0(v0: i64):
             num_insts: words.len() as u32,
             lsda: Vec::new(),
             cold,
+            ..Default::default()
         };
         let anon = RelocTarget::Data(d.data_by_name("__forge_alloc.0").unwrap());
         let funcs = vec![
@@ -1728,7 +1806,7 @@ block0(v0: i64):
         let m = forge_ir::parse::parse_module(IR).unwrap();
         let d = &m.decls;
         let f = d.func_by_name("f").unwrap();
-        let ret = CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
+        let ret = CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false, ..Default::default() };
         let with = |offset, kind, target| {
             let mut cf = ret.clone();
             cf.relocs.push(Reloc { offset, kind, target, addend: 0 });
@@ -1831,6 +1909,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             num_insts: 11,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
         let bytes = write(&triple, d, &[(func("f"), f)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
@@ -1985,6 +2064,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             num_insts: 1,
             lsda: lsda.to_vec(),
             cold: false,
+            ..Default::default()
         };
         let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00];
         let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table)), (func("l"), cf(&table))];
@@ -2064,6 +2144,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             num_insts: 1,
             lsda: lsda.to_vec(),
             cold: false,
+            ..Default::default()
         };
         let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00];
         let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table))];
@@ -2415,6 +2496,79 @@ block0:
             .collect();
         names.sort();
         assert_eq!(names, ["called_and_loaded", "got_load", "got_push"]);
+    }
+
+    #[test]
+    fn mixed_direct_plt32_and_gotpcrelx_calls_keep_addrsig_clean() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+decl @_RNvNtCscore9panicking5panic() import
+decl @malloc() import
+decl @taken_fn() import
+func @local_helper() local {
+block0:
+  return
+}
+func @caller() export {
+block0:
+  return
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let rel = |offset, kind, n: &str| Reloc { offset, kind, target: RelocTarget::Func(d.func_by_name(n).unwrap()), addend: 0 };
+        let caller = CompiledFunction {
+            code: vec![
+                0xE8, 0, 0, 0, 0, // call local_helper (5B)
+                0xE8, 0, 0, 0, 0, // call _RNvNtCscore9panicking5panic (5B)
+                0xFF, 0x15, 0, 0, 0, 0, // call [rip + malloc@GOTPCREL] (6B)
+                0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + taken_fn@GOTPCREL] (7B)
+                0xE9, 0, 0, 0, 0, // jmp _RNvNtCscore9panicking5panic (5B)
+            ],
+            relocs: vec![
+                rel(1, K::X86CallPc32, "local_helper"),
+                rel(6, K::X86CallPc32, "_RNvNtCscore9panicking5panic"),
+                rel(12, K::X86GotPcRel32, "malloc"),
+                rel(19, K::X86GotPcRel32, "taken_fn"),
+                rel(24, K::X86CallPc32, "_RNvNtCscore9panicking5panic"),
+            ],
+            align: 16,
+            ..Default::default()
+        };
+        let local_helper = CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() };
+        let funcs = vec![
+            (d.func_by_name("local_helper").unwrap(), local_helper),
+            (d.func_by_name("caller").unwrap(), caller),
+        ];
+        let opts = ObjectOptions { unwind_info: false, fold_identical: false, static_reloc: false, ..Default::default() };
+        let bytes = write(&Triple::parse("x86_64-unknown-linux-gnu").unwrap(), d, &funcs, &opts).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+
+        let text = obj.section_by_name(".text.caller").unwrap();
+        let have: Vec<(u64, u32, String, i64)> = text
+            .relocations()
+            .map(|(off, r)| {
+                let RF::Elf { r_type } = r.flags() else { panic!() };
+                let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                (off, r_type, obj.symbol_by_index(i).unwrap().name().unwrap().to_string(), r.addend())
+            })
+            .collect();
+        let want = [
+            (1, elf::R_X86_64_PLT32, "local_helper", -4),
+            (6, elf::R_X86_64_PLT32, "_RNvNtCscore9panicking5panic", -4),
+            (12, elf::R_X86_64_GOTPCRELX, "malloc", -4),
+            (19, elf::R_X86_64_REX_GOTPCRELX, "taken_fn", -4),
+            (24, elf::R_X86_64_PLT32, "_RNvNtCscore9panicking5panic", -4),
+        ];
+        assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), want);
+
+        let addrsig = obj.section_by_name(".llvm_addrsig").unwrap();
+        let names: Vec<_> = decode_uleb_list(addrsig.data().unwrap())
+            .into_iter()
+            .map(|i| obj.symbol_by_index(object::SymbolIndex(i as usize)).unwrap().name().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["taken_fn"]);
     }
 
     #[test]
@@ -2789,6 +2943,7 @@ block0:
                     lsda: Vec::new(),
                     lines: Vec::new(),
                     cold: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -2802,6 +2957,7 @@ block0:
                     lsda: vec![0xff, 0xff, 0x01, 0x00],
                     lines: Vec::new(),
                     cold: false,
+                    ..Default::default()
                 },
             ),
         ];
@@ -2813,5 +2969,31 @@ block0:
         assert!(data.windows(cfi.len()).filter(|w| *w == cfi.as_slice()).count() == 2);
         // Personality slot + 2 FDE pc_begin + 1 LSDA = 4 relocations in .eh_frame.
         assert_eq!(eh.relocations().count(), 4);
+    }
+
+    #[test]
+    fn x86_shared_text_pads_between_functions_with_int3() {
+        let mut m = forge_ir::Module::default();
+        let a = m.declare_func("a", Default::default(), Linkage::Export);
+        let b = m.declare_func("b", Default::default(), Linkage::Export);
+        let cold_a = m.declare_func("cold_a", Default::default(), Linkage::Local);
+        let cold_b = m.declare_func("cold_b", Default::default(), Linkage::Local);
+        let funcs = vec![
+            (a, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 16, ..Default::default() }),
+            (b, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
+            (cold_a, CompiledFunction { code: vec![0x90, 0xC3], align: 16, cold: true, ..Default::default() }),
+            (cold_b, CompiledFunction { code: vec![0xC3], align: 16, cold: true, ..Default::default() }),
+        ];
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { function_sections: false, ..Default::default() }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let text = obj.section_by_name(".text").unwrap().data().unwrap();
+        assert_eq!(&text[0..3], &[0x90, 0x90, 0xC3]);
+        assert!(text[3..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text, got {:02x?}", &text[3..16]);
+        assert_eq!(text[16], 0xC3);
+        let cold_text = obj.section_by_name(".text.unlikely.").unwrap().data().unwrap();
+        assert_eq!(&cold_text[0..2], &[0x90, 0xC3]);
+        assert!(cold_text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text.unlikely., got {:02x?}", &cold_text[2..16]);
+        assert_eq!(cold_text[16], 0xC3);
     }
 }

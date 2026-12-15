@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
-type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, u32);
+type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, u32, &'a [forge_codegen::JumpTable]);
 
 /// A hash-map key over a borrowed relocation list. Normalizing its targets
 /// on traversal avoids allocating and retaining a copy of every list.
@@ -121,7 +121,7 @@ fn refine(
                 };
                 r
             }));
-            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k))).or_insert(k as u32);
+            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), &cf.jump_tables[..])).or_insert(k as u32);
         }
     }
     {
@@ -265,7 +265,7 @@ fn fixed_point(
                         r
                     })
                     .collect();
-                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k))) {
+                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), &cf.jump_tables[..])) {
                     Entry::Occupied(e) => {
                         fcanon[k] = *e.get();
                         changed = true;
@@ -451,6 +451,7 @@ mod tests {
             num_insts: nops as u32 + 2,
             lsda: Vec::new(),
             cold: false,
+            ..Default::default()
         };
         (d.func_by_name(name).unwrap(), cf)
     }

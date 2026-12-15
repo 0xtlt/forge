@@ -44,6 +44,9 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
         InstData::Load { flags, .. } => {
             flags.contains(MemFlags::READONLY) && flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)
         }
+        // Hoisting a thread-local address makes every function pay for it up
+        // front, even when its uses are cold; it is pure for CSE, not LICM.
+        InstData::TlsAddr { .. } => false,
         _ => d.is_pure(),
     }
 }
@@ -63,6 +66,9 @@ fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
         }
         // A lifetime marker neither traps nor leaves.
         InstData::Lifetime { .. } => true,
+        // See `hoistable`: a thread-local lookup may call the runtime and
+        // should stay on the path that uses it.
+        InstData::TlsAddr { .. } => false,
         _ => d.is_pure(),
     }
 }

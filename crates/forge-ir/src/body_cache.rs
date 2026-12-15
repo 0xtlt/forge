@@ -336,8 +336,9 @@ impl FunctionCache {
             w.u8(flags);
             // The flags byte above is full. Bit 0: x86-64-specific cost
             // decisions (`tagsplit` in the early pipeline, the vectorizers
-            // in the late one, both cached per function).
-            w.u8(d.x86_64 as u8);
+            // in the late one, both cached per function). Bit 1: aarch64
+            // target (arch-dependent target-feature implications).
+            w.u8((d.x86_64 as u8) | ((d.aarch64 as u8) << 1));
             if let Some(p) = d.personality {
                 w.varu32(p.0);
             }
@@ -955,7 +956,7 @@ mod tests {
         // on the same body: each must give the body another key, or the body
         // recorded above is restored for a module it was not optimized for.
         type Flip = (&'static str, fn(&mut Module));
-        let flips: [Flip; 9] = [
+        let flips: [Flip; 10] = [
             ("unwind", |m| m.decls.unwind = true),
             ("unreachable_traps", |m| m.decls.unreachable_traps = true),
             ("no_trap_after_noreturn", |m| m.decls.no_trap_after_noreturn = true),
@@ -965,6 +966,7 @@ mod tests {
             ("wasm_simd", |m| m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128)),
             ("msvc_eh", |m| m.decls.msvc_eh = true),
             ("x86_64", |m| m.decls.x86_64 = true),
+            ("aarch64", |m| m.decls.aarch64 = true),
         ];
         for (name, flip) in flips {
             let mut changed = m.clone();

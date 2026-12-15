@@ -1291,7 +1291,7 @@ fn is_bool(f: &Function, v: Value) -> bool {
 }
 
 /// The bits of `v` that may be set.
-fn possible_bits(f: &Function, v: Value, depth: u32) -> u128 {
+pub(crate) fn possible_bits(f: &Function, v: Value, depth: u32) -> u128 {
     let ty = f.value_type(v);
     let full = mask(ty, u128::MAX);
     if !ty.is_int() {
@@ -1540,6 +1540,12 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
                     if m == 0 { 0 } else { full >> (m.leading_zeros() - (128 - ty.bits())) }
                 }
             }
+            // A constant minus a bounded count (e.g. width - clz) cannot
+            // wrap if the count is at most the constant.
+            BinaryOp::Isub => match iconst_of(f, a) {
+                Some((_, k)) if umax_of(f, b, depth + 1) <= k => k,
+                _ => full,
+            },
             BinaryOp::Iadd => {
                 let x = umax_of(f, a, depth + 1);
                 if x >= full {
@@ -3322,7 +3328,7 @@ fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstDa
     Act::Keep
 }
 
-/// `a / k` (unsigned, k not a power of two, k > 1) via multiply-high.
+/// `a / k` (unsigned, k not a power of two, k > 1) via a reciprocal.
 fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
     let ty = c.ty(a);
     let w = ty.bits();
@@ -3341,13 +3347,12 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
         let q = udiv_magic(c, x, k as u64, 32, w)?;
         return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
-    let bits = w.min(umax_bits(c.f, a));
-    udiv_magic(c, a, k as u64, w, bits)
-}
-
-fn umax_bits(f: &Function, v: Value) -> u32 {
-    let m = umax_of(f, v, 0);
-    128 - m.leading_zeros()
+    let max = umax_of(c.f, a, 0);
+    if let Some((m, shift)) = magic::low_product(k, w, max) {
+        let product = c.bin_imm(BinaryOp::Imul, a, m)?;
+        return c.bin_imm(BinaryOp::Ushr, product, shift as u128);
+    }
+    udiv_magic(c, a, k as u64, w, w.min(128 - max.leading_zeros()))
 }
 
 fn udiv_magic(c: &mut Cx, x: Value, k: u64, n: u32, input_bits: u32) -> Option<Value> {
@@ -5334,6 +5339,26 @@ block0(p: i32, x: i32):
             }
         }
         assert_eq!(accesses, 3);
+    }
+
+    #[test]
+    fn short_reciprocal_requires_a_bounded_product() {
+        for (limit, short) in [(127, true), (65535, false)] {
+            let src = format!(r#"
+func @f(i32) -> i32 export {{
+block0(x: i32):
+  k = iconst.i32 {limit}
+  masked = band x, k
+  n = isub k, masked
+  d = iconst.i32 7
+  q = udiv n, d
+  return q
+}}
+"#);
+            let ir = check(&src, (0..=255).chain([limit - 1, limit]).map(|x| [Val::new(Type::I32, x)]));
+            assert_eq!(ir.contains("imul "), short, "{ir}");
+            assert_eq!(ir.contains("umulhi "), !short, "{ir}");
+        }
     }
 
     #[test]

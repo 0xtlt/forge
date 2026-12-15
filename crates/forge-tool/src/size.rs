@@ -599,6 +599,7 @@ fn build(o: &Opts) -> Result<PathBuf, i32> {
     }
 }
 
+#[cfg(test)]
 pub fn cmd(args: &[String]) -> i32 {
     cmd_with_toolchain(None, args)
 }

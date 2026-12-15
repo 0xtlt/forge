@@ -53,17 +53,20 @@
 //! Cargo runs `forge clippy-driver rustc <args>` for the crates of the
 //! workspace ([`split_compiler`]). These units are stored like any other,
 //! under a key that also holds the driver, the environment it reads and its
-//! configuration files ([`clippy_key`]).
+//! configuration files ([`clippy_key`]). Any other `RUSTC_WORKSPACE_WRAPPER`
+//! is wrapped the same way, but is opaque: its units are not stored and its
+//! probes are not cached.
 //!
 //! ## Workspace crates
 //!
 //! The front-end names the workspace root (`__FORGE_WORKSPACE_ROOT`, unless
 //! `FORGE_RELOCATE_WORKSPACE=0`). In the key of a unit that can be stored,
-//! the root becomes [`WORKSPACE`] in the working directory, the manifest
-//! path and the source path, and rustc is told to do the same in what it
-//! writes (`--remap-path-prefix`): another checkout of the workspace (a git
-//! worktree) finds the unit, and gets dep-info and diagnostics with its own
-//! paths. Three things keep a unit in its checkout:
+//! the root becomes [`WORKSPACE_KEY`] in the working directory, the manifest
+//! path and the source path, and rustc is told to remap the root to `.` when
+//! run from the workspace root (or [`WORKSPACE_KEY`] from a subdirectory):
+//! another checkout of the workspace (a git worktree) finds the unit, gets
+//! dep-info and diagnostics with valid paths, and gets zero-config relative
+//! debug paths. Three things keep a unit in its checkout:
 //!
 //! * an output that still holds the root's path is not stored;
 //! * a crate that read `env!("CARGO_MANIFEST_DIR")` has the value in its
@@ -351,10 +354,50 @@ fn parse_bool_opt_in(v: &str) -> bool {
         || v.eq_ignore_ascii_case("on")
 }
 
-/// Whether portable cross-worktree incremental session caching is enabled
-/// (opt-in, OFF by default; enable with `FORGE_STORE_INCREMENTAL=1|true|yes|on`).
-pub(crate) fn store_incremental_enabled() -> bool {
-    std::env::var("FORGE_STORE_INCREMENTAL").is_ok_and(|v| parse_bool_opt_in(&v))
+/// Whether bounded solid-zstd workspace incremental session caching
+/// (`v2/incr-packs/`) is enabled given `incr_max_size` and env lookup `var`.
+///
+/// - Explicit `FORGE_STORE_INCREMENTAL=1|true|yes|on`: enabled (even in CI),
+///   unless `incr_max_size == 0`.
+/// - Explicit `FORGE_STORE_INCREMENTAL=0|false|no|off` (or any non-truthy
+///   value): disabled.
+/// - Unset: enabled outside CI (`!power::ci_env`) when `incr_max_size > 0`;
+///   disabled in CI so CI pays zero extra compression or storage overhead.
+pub(crate) fn store_incremental_enabled_with(
+    incr_max_size: u64,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> bool {
+    if incr_max_size == 0 {
+        return false;
+    }
+    match var("FORGE_STORE_INCREMENTAL") {
+        Some(v) => v.to_str().is_some_and(parse_bool_opt_in),
+        None => !crate::power::ci_env(|name| var(name).and_then(|v| v.into_string().ok())),
+    }
+}
+
+/// Decide `(incr_enabled, portable)` from `FORGE_STORE_INCREMENTAL`, whether
+/// the unit uses the Forge backend, `incr_max_size`, and CI detection
+/// (`power::ci_env`).
+///
+/// Outside CI with `incr_max_size > 0`, portable bounded zstd incremental
+/// caching is ON by default for eligible workspace crates (gated by
+/// `can_use_remap_cwd_prefix` so stable `--llvm` never sets
+/// `RUSTC_BOOTSTRAP=1`). In CI, both warming and session caching stay OFF
+/// unless explicitly opted in with `FORGE_STORE_INCREMENTAL=1|true|yes|on`.
+fn resolve_incremental_warming(
+    uses_forge: bool,
+    incr_max_size: u64,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> (bool, bool) {
+    let setting = var("FORGE_STORE_INCREMENTAL");
+    let portable = store_incremental_enabled_with(incr_max_size, &var);
+    let in_ci = || crate::power::ci_env(|name| var(name).and_then(|v| v.into_string().ok()));
+    // Outside CI, Forge dev builds still warm checkout-local incremental
+    // sessions when `incr_max_size == 0` disables store pack caching (unless
+    // `FORGE_STORE_INCREMENTAL` explicitly opted out).
+    let incr_enabled = portable || (uses_forge && setting.is_none() && !in_ci());
+    (incr_enabled, portable)
 }
 
 impl Ctx {
@@ -689,6 +732,19 @@ impl<'a> Invocation<'a> {
             }
         }
         last == Some("native")
+    }
+
+    /// Returns `true` when the effective `-C strip` option drops debuginfo
+    /// (`debuginfo` or `symbols`), so Mach-O `N_OSO` debug map entries are
+    /// stripped from linked outputs.
+    fn strips_debuginfo(&self) -> bool {
+        let mut last: Option<&str> = None;
+        for (key, value) in codegen_options(self.hashed.iter().copied()) {
+            if key.as_ref() == "strip" {
+                last = value;
+            }
+        }
+        matches!(last, Some("debuginfo" | "symbols"))
     }
 
     /// Does this unit panic as the build's target code does? Any unit of an
@@ -1178,8 +1234,14 @@ impl<'a> Invocation<'a> {
     }
 }
 
-/// What the workspace root is called in keys and in rustc's outputs.
-const WORKSPACE: &str = "/forge-workspace";
+/// What the workspace root is called in store keys (and as a fallback remap
+/// target when rustc is invoked from a subdirectory below the workspace root).
+const WORKSPACE_KEY: &str = "/forge-workspace";
+
+/// What the workspace root is remapped to in rustc outputs when `cwd` is the
+/// workspace root, so debuggers (LLDB, GDB, CodeLLDB, `dsymutil`) resolve
+/// DWARF source paths directly from the checkout with zero configuration.
+const WORKSPACE_REMAP_REL: &str = ".";
 
 /// The root of the workspace a shareable unit belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1259,6 +1321,20 @@ impl Workspace {
         self.spellings().any(|(root, _)| Self::contains_root(data, root))
     }
 
+    /// Maximum byte length of any workspace path spelling checked by [`Self::leaks_into`].
+    fn max_leak_needle_len(&self) -> usize {
+        self.spellings()
+            .map(|(root, _)| {
+                if cfg!(windows) && root.contains('\\') {
+                    root.len() + root.bytes().filter(|&b| b == b'\\').count()
+                } else {
+                    root.len()
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Classifies a workspace path leak into an output, if any.
     ///
     /// When the canonical path (`real`) differs from the spelled path
@@ -1276,21 +1352,40 @@ impl Workspace {
         }
     }
 
-    fn remap_args(&self) -> impl Iterator<Item = String> {
-        self.spellings().map(|(root, _)| format!("--remap-path-prefix={root}={WORKSPACE}"))
+    /// True when `cwd` canonicalizes to the workspace root (all Cargo builds).
+    /// When false (a direct `rustc` invocation from a subdirectory), remapping
+    /// the root to `.` would resolve relative paths against the wrong `cwd`,
+    /// so callers fall back to [`WORKSPACE_KEY`].
+    fn cwd_is_root(&self, cwd: &Path) -> bool {
+        cwd.canonicalize().ok().is_some_and(|c| c == Path::new(&self.real))
+    }
+
+    fn remap_target(&self, cwd: &Path) -> &'static str {
+        if self.cwd_is_root(cwd) {
+            WORKSPACE_REMAP_REL
+        } else {
+            WORKSPACE_KEY
+        }
+    }
+
+    fn remap_args(&self, cwd: &Path) -> impl Iterator<Item = String> {
+        let target = self.remap_target(cwd);
+        self.spellings().map(move |(root, _)| format!("--remap-path-prefix={root}={target}"))
     }
 
     /// `-Zremap-cwd-prefix=<remapped>` for `cwd` below the workspace root.
     /// Keeps `rustc`'s `dep_tracking_hash()` identical across worktrees so
     /// incremental sessions can be reused without embedding checkout paths.
-    fn remap_cwd_arg(&self, cwd: &Path) -> Option<String> {
+    /// Returns `(flag, uses_rel_remap)` where `uses_rel_remap` is true when
+    /// remapped to `.` (so `/forge-workspace` unmapping is not needed).
+    fn remap_cwd_arg(&self, cwd: &Path) -> Option<(String, bool)> {
         let cwd_canon = cwd.canonicalize().ok()?;
         let rel = cwd_canon.strip_prefix(&self.real).ok()?;
         if rel.as_os_str().is_empty() {
-            Some(format!("-Zremap-cwd-prefix={WORKSPACE}"))
+            Some((format!("-Zremap-cwd-prefix={WORKSPACE_REMAP_REL}"), true))
         } else {
             let rel_str = rel.to_str()?;
-            Some(format!("-Zremap-cwd-prefix={WORKSPACE}/{rel_str}"))
+            Some((format!("-Zremap-cwd-prefix={WORKSPACE_KEY}/{rel_str}"), false))
         }
     }
 }
@@ -1304,6 +1399,10 @@ pub struct Paths {
     pub build_out: Option<(String, String)>,
     /// Set for a unit that can be shared between checkouts.
     pub workspace: Option<Workspace>,
+    /// Spelled workspace root for unmapping `/forge-workspace` in diagnostics
+    /// and dep-info when the `/forge-workspace` subdirectory fallback remap is
+    /// active. `None` when workspace paths are remapped relative to `.`.
+    pub unmap_workspace: Option<String>,
 }
 
 impl Paths {
@@ -1312,7 +1411,7 @@ impl Paths {
     /// in cargo's fingerprints, and their diagnostics are not shown.)
     fn remapped(&self) -> impl Iterator<Item = (&str, &str)> {
         let out = self.build_out.as_ref().map(|(real, remapped)| (remapped.as_str(), real.as_str()));
-        let ws = self.workspace.as_ref().map(|ws| (WORKSPACE, ws.spelled.as_str()));
+        let ws = self.unmap_workspace.as_deref().map(|spelled| (WORKSPACE_KEY, spelled));
         out.into_iter().chain(ws)
     }
 
@@ -1339,7 +1438,7 @@ impl Paths {
     fn norm_workspace<'a>(&self, path: &'a str) -> Cow<'a, str> {
         match (self.norm(path), &self.workspace) {
             (Cow::Borrowed(path), Some(ws)) => match ws.relative(path) {
-                Some(rest) => Cow::Owned(format!("{WORKSPACE}{rest}")),
+                Some(rest) => Cow::Owned(format!("{WORKSPACE_KEY}{rest}")),
                 None => Cow::Borrowed(path),
             },
             (other, _) => other,
@@ -1622,7 +1721,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
-    "__FORGE_FRESH_PROFILE",
+    "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
 ];
 
 /// The environment variables that go into the key: what cargo sets for the
@@ -1637,11 +1736,16 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // flag it becomes), and how many threads the plugin uses (what it
     // compiles does not depend on it).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
           // Where `forge timings` collects events: what is built does not depend on it.
-          crate::timings::ENV];
+          crate::timings::ENV,
+          // The plugin's wall times, and nothing else: no output depends on
+          // it, and its lines never reach the unit's stderr (`forge_ir::time`).
+          // With it in the key, turning it on to see why a rebuild is slow
+          // compiled everything again (#1347).
+          forge::ir::time::ENV];
     if crate::s3::is_s3_env(name) {
         return false;
     }
@@ -3003,7 +3107,7 @@ fn explain_source(path: &str, manifest_dir: &str, paths: &Paths) -> String {
         return rest.replace('\\', "/");
     }
     let spelled = paths.norm_workspace(path);
-    if !Path::new(spelled.as_ref()).is_absolute() || spelled.starts_with(WORKSPACE) {
+    if !Path::new(spelled.as_ref()).is_absolute() || spelled.starts_with(WORKSPACE_KEY) {
         return spelled.into_owned();
     }
     format!("external:{}", &hash::hex_of(path.as_bytes())[..16])
@@ -3325,17 +3429,48 @@ fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, de
 }
 
 /// Splits the wrapper's arguments into the compiler and the compiler's
-/// arguments. The compiler is `rustc`, or the two programs of cargo's
-/// `RUSTC_WORKSPACE_WRAPPER=clippy-driver`: `clippy-driver path/to/rustc`.
+/// arguments. The compiler is `rustc`, or the two programs of a
+/// `RUSTC_WORKSPACE_WRAPPER` chain: `clippy-driver path/to/rustc` or
+/// `<wrapper> path/to/rustc`.
 fn split_compiler(args: &[String]) -> Option<(&[String], &[String])> {
-    // The test clippy-driver itself makes to skip its first argument.
-    let wrapped = args.len() > 1 && is_clippy_driver(&args[0]) && Path::new(&args[1]).file_stem().is_some_and(|n| n == "rustc");
+    // The test clippy-driver itself makes to skip its first argument, also
+    // kept for a bare `[clippy-driver, rustc]`.
+    let clippy = args.len() > 1 && is_clippy_driver(&args[0]) && is_rustc_program(&args[1]);
+    let wrapped = clippy || is_wrapper_invocation(args);
     (!args.is_empty()).then(|| args.split_at(1 + wrapped as usize))
+}
+
+/// Whether Cargo gives us a `RUSTC_WORKSPACE_WRAPPER` chain other than the
+/// lone compiler: `<wrapper> <rustc> <args...>`. Any wrapper name qualifies
+/// (even `rustc` at another path) as long as it differs from the compiler.
+pub(crate) fn is_wrapper_invocation(args: &[String]) -> bool {
+    args.len() >= 3
+        && args[0] != args[1]
+        && is_rustc_program(&args[1])
+        && (args[2].starts_with('-') || args[2].starts_with('@'))
+}
+
+fn is_rustc_program(program: &str) -> bool {
+    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if cfg!(windows) { name.eq_ignore_ascii_case("rustc.exe") } else { name == "rustc" }
 }
 
 fn is_clippy_driver(program: &str) -> bool {
     let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
     if cfg!(windows) { name.eq_ignore_ascii_case("clippy-driver.exe") } else { name == "clippy-driver" }
+}
+
+/// A workspace wrapper other than clippy-driver is opaque: it can read any
+/// file or environment variable and rewrite the compiler's arguments, so its
+/// outputs must not enter the store.
+fn opaque_wrapper(compiler: &[String]) -> bool {
+    compiler.len() == 2 && !is_clippy_driver(&compiler[0])
+}
+
+/// Whether `rustc -vV` / `--print` answers may be cached. A wrapper can alter
+/// them, so only a lone compiler is probed through the cache.
+fn probe_cacheable(compiler: &[String]) -> bool {
+    compiler.len() == 1 && !is_clippy_driver(&compiler[0])
 }
 
 /// Whether a lint flag or a source file can enable one of the lints that
@@ -3491,15 +3626,91 @@ fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(
 /// Why a unit that can run the `clippy::cargo` lints is not stored.
 const CARGO_LINTS: &str = "clippy::cargo lints read the whole workspace";
 
-fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> Command {
+/// The longest command line Windows starts a process with is 32 767 UTF-16
+/// units; this leaves room for any wrapper overhead.
+const WINDOWS_COMMAND_LINE: usize = 30_000;
+
+/// UTF-16 units `arg` takes on a Windows command line after Rust std's
+/// `CommandLineToArgvW` quoting.
+fn windows_quoted_utf16_len(arg: &str, force_quote: bool) -> usize {
+    let quote = force_quote || arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
+    let base = arg.encode_utf16().count();
+    if !quote {
+        return base;
+    }
+    let mut extra = 2;
+    let mut backslashes = 0usize;
+    for b in arg.bytes() {
+        match b {
+            b'\\' => backslashes += 1,
+            b'"' => {
+                extra += backslashes + 1;
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+    }
+    base + extra + backslashes
+}
+
+/// UTF-16 length of the Windows command line for `compiler` followed by `args`.
+fn windows_command_line_utf16_len(compiler: &[&str], args: &[&str]) -> usize {
+    let mut total = 0usize;
+    for (idx, &part) in compiler.iter().chain(args.iter()).enumerate() {
+        if idx > 0 {
+            total += 1;
+        }
+        total += windows_quoted_utf16_len(part, idx == 0);
+    }
+    total
+}
+
+/// An argfile holding `args`, one a line as rustc reads `@file`, and the
+/// `@path` argument that names it, when `compiler` plus `args` take more than
+/// `limit` UTF-16 units on a Windows command line. None when they fit, when an
+/// argument is not a single line, or when an argument starts with `@` (rustc
+/// does not expand nested `@file` references inside an argfile). The file goes
+/// with the directory.
+fn long_args_file(compiler: &[&str], args: &[&str], limit: usize) -> Option<(crate::private_tmp::PrivateDir, String)> {
+    if args.is_empty()
+        || windows_command_line_utf16_len(compiler, args) <= limit
+        || args.iter().any(|a| a.contains('\n') || a.ends_with('\r') || a.starts_with('@'))
+    {
+        return None;
+    }
+    let dir = crate::private_tmp::PrivateDir::new("rustc-args").ok()?;
+    let mut text = String::new();
+    for arg in args {
+        text.push_str(arg);
+        text.push('\n');
+    }
+    dir.create_file("args").ok()?.write_all(text.as_bytes()).ok()?;
+    let at = format!("@{}", dir.path().join("args").to_str()?);
+    Some((dir, at))
+}
+
+/// The compiler's command, and the argfile it reads its arguments from
+/// when they are too long for a Windows command line: Cargo starts the
+/// wrapper with a command line that fits, and what Forge adds can push it
+/// over (`os error 206`). The file must outlive the compiler.
+fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> (Command, Option<crate::private_tmp::PrivateDir>) {
     let mut cmd = Command::new(&compiler[0]);
     cmd.args(&compiler[1..]);
     // After `--` rustc reads only file names: what we add goes before it.
-    if let Some(end) = args.iter().position(|arg| arg == "--") {
-        cmd.args(&args[..end]).args(extra).args(&args[end..]);
-    } else {
-        cmd.args(args).args(extra);
-    }
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let all: Vec<&str> = args[..end].iter().chain(extra).chain(&args[end..]).map(String::as_str).collect();
+    let compiler_parts: Vec<&str> = compiler.iter().map(String::as_str).collect();
+    let file = if cfg!(windows) { long_args_file(&compiler_parts, &all, WINDOWS_COMMAND_LINE) } else { None };
+    let file = match file {
+        Some((dir, at)) => {
+            cmd.arg(at);
+            Some(dir)
+        }
+        None => {
+            cmd.args(&all);
+            None
+        }
+    };
     if bootstrap {
         debug_assert!(extra.iter().any(|a| a.starts_with("-Zcodegen-backend=")));
         cmd.env("RUSTC_BOOTSTRAP", "1");
@@ -3518,7 +3729,7 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     // or the codegen plugin; the wrapper keeps them in its own process env.
     // AWS_* variables are preserved so option_env!("AWS_*") matches cargo.
     crate::s3::strip_child_env(&mut cmd);
-    if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
+    (if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }, file)
 }
 
 /// `--remap-path-prefix=<output directory>=/forge-objects` for a unit that
@@ -3527,6 +3738,23 @@ fn msvc_object_dir_remap(inv: &Invocation, remap: bool) -> Option<String> {
     let out_dir = inv.out_dir.to_str()?;
     (remap && inv.effective_target().ends_with("-windows-msvc") && template_safe_path(out_dir) && !out_dir.contains(' '))
         .then(|| format!("--remap-path-prefix={out_dir}=/forge-objects"))
+}
+
+/// Use identical checkout-specific mappings for cold and warm sessions.
+/// These mappings participate in rustc's dep-tracking hash, so sessions
+/// using either one must stay local.
+fn checkout_remaps(
+    inv: &Invocation,
+    build_out: Option<&(String, String)>,
+    workspace: bool,
+    primary: bool,
+) -> [Option<String>; 2] {
+    let remap = workspace || !primary;
+    let generated = build_out.filter(|(real, _)| remap && template_safe_path(real) && (workspace || !real.contains(' ')));
+    [
+        msvc_object_dir_remap(inv, remap),
+        generated.map(|(real, mapped)| format!("--remap-path-prefix={real}={mapped}")),
+    ]
 }
 
 /// Codegen options accept both hyphens and underscores in their names.
@@ -3957,6 +4185,77 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
 }
 
+/// Choose the macOS linker `-Wl,-oso_prefix` flag and optional K1 cache-key
+/// tag for a cacheable link.
+///
+/// Apple's linker embeds the path of every input object as an `N_OSO` stab,
+/// and `lldb` / `dsymutil` resolve relative `N_OSO` paths against CWD (the
+/// workspace root):
+/// - Uncacheable and warm-incremental links omit `-oso_prefix` so they keep
+///   valid absolute `N_OSO` paths debuggable from any CWD.
+/// - Cacheable links whose `target_dir` lies strictly inside the workspace
+///   root (or `cwd` when workspace relocation is off) strip that root (`.`
+///   when at the root, else `{root}/`), preserving `target/debug/deps/...` so
+///   `lldb` and `dsymutil` work zero-config from the workspace root. Keying
+///   `forge:oso-rel=<rel>` on unstripped links prevents `target/` vs
+///   `target-alt/` or external `CARGO_TARGET_DIR` collisions while sharing
+///   standard `target/` worktrees and stripped `--release` builds.
+/// - External `CARGO_TARGET_DIR` links strip `target_dir/` so cross-target-dir
+///   caching stays intact.
+fn macos_oso_prefix(
+    inv: &Invocation,
+    no_store: bool,
+    target_dir: Option<&str>,
+    workspace: Option<&Workspace>,
+    cwd: &Path,
+    rel_out_str: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    if !cfg!(target_os = "macos")
+        || no_store
+        || inv.uncacheable.is_some()
+        || !inv.is_link()
+        || inv.crate_types.contains(&"proc-macro")
+        || !inv.target.is_none_or(|t| t.contains("-apple-"))
+    {
+        return None;
+    }
+    let t = target_dir?;
+    let t_canon = fs::canonicalize(t).ok();
+    let in_root = if let Some(ws) = workspace {
+        t_canon
+            .as_deref()
+            .and_then(|tc| tc.strip_prefix(&ws.real).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .and_then(|rel| rel.to_str())
+            .map(|rel| (ws.cwd_is_root(cwd), ws.real.as_str(), rel))
+    } else {
+        let cwd_canon = cwd.canonicalize().ok();
+        cwd_canon.as_deref().and_then(|cc| {
+            let rel = t_canon.as_deref()?.strip_prefix(cc).ok()?;
+            (!rel.as_os_str().is_empty()).then_some(rel)?.to_str().map(|rel| (true, "", rel))
+        })
+    };
+    if let Some((at_root, root_real, rel_target)) = in_root {
+        let flag = if at_root {
+            "-Clink-arg=-Wl,-oso_prefix,.".to_string()
+        } else {
+            format!("-Clink-arg=-Wl,-oso_prefix,{root_real}/")
+        };
+        let key_tag = (!inv.strips_debuginfo()).then(|| {
+            let rel = rel_target.replace('\\', "/");
+            format!("forge:oso-rel={rel}")
+        });
+        return Some((flag, key_tag));
+    }
+    let oso_dir = if rel_out_str.is_some() {
+        t_canon.and_then(|p| p.into_os_string().into_string().ok())
+    } else {
+        None
+    };
+    let prefix = oso_dir.as_deref().unwrap_or(t);
+    Some((format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"), None))
+}
+
 /// Where the front-end leaves what `xcrun` answered: the path of the
 /// compiler driver, then the path of the macOS SDK, one per line (empty:
 /// leave the question to rustc).
@@ -3977,7 +4276,8 @@ fn exec_plain_with_job(
     job: Option<crate::scheduler::JobProfile>,
 ) -> i32 {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
-    let spawned = lease.spawn(&mut command(compiler, args, extra, sdkroot, bootstrap));
+    let (mut cmd, _args_file) = command(compiler, args, extra, sdkroot, bootstrap);
+    let spawned = lease.spawn(&mut cmd);
     match spawned.and_then(|child| lease.wait_and_record(child)) {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
@@ -4095,7 +4395,7 @@ fn run_rustc<T>(
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
-    let mut cmd = command(compiler, args, extra, sdkroot, bootstrap);
+    let (mut cmd, _args_file) = command(compiler, args, extra, sdkroot, bootstrap);
     if forward.llvm_codegen {
         cmd.env(LLVM_CODEGEN_ENV, "1");
     }
@@ -5000,11 +5300,6 @@ fn refuses_llvm(ctx: &Ctx, inv: &Invocation) -> bool {
 /// rustc runs ([`Invocation::refused`]).
 pub(crate) const REFUSED_UNIT: &str = "refused-unit";
 
-/// Maximum total size of a workspace crate's incremental session cached in the
-/// `v2` store (256 MiB). Larger sessions are skipped without preventing normal
-/// compiled outputs from being stored.
-const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
-
 /// Directory inside `<cargo_incr_dir>` holding tiny lazy-restore pointer files
 /// written on store hits (`wt2-checkout`) and consumed right before the first
 /// warm edit invokes `rustc`.
@@ -5024,17 +5319,50 @@ struct IncrementalPlan<'a> {
     stage_pending: bool,
     /// Run `rustc` with a fresh, isolated temporary `-C incremental=<tmp>` on
     /// cold store miss and move its finalized session into `cargo_dir`.
+    /// Also when `--out-dir` is not workspace-relative (`CARGO_TARGET_DIR`
+    /// outside the workspace): the session then names this checkout, so it
+    /// only warms this checkout's first edit and never enters the store.
     fresh_on_miss: bool,
     /// Also capture and store the finalized session in `v2/incr/<ab>/<k1>/<k2>`
-    /// (false when checkout-specific `--remap-path-prefix` flags prevent
-    /// cross-worktree reuse or `--out-dir` is not workspace-relative).
+    /// and `v2/incr-packs/<ab>/<sha>.zst` (false when checkout-specific
+    /// `--remap-path-prefix` flags prevent cross-worktree reuse or `--out-dir`
+    /// is not workspace-relative).
     store_session: bool,
     /// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` and
     /// materialize the cached session right before invoking `rustc`.
     materialize_pending: bool,
+    /// Configured incremental pack LRU budget (`store.incr_max_size` /
+    /// `FORGE_STORE_INCR_MAX_SIZE`, default 384 MiB).
+    max_bytes: u64,
     /// `(relative, absolute)` `--out-dir` pair when `--out-dir` was rewritten
     /// relative to `cwd` so `rustc`'s `output_filenames` query matches across worktrees.
     rel_out_dir: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> IncrementalPlan<'a> {
+    /// The plan of a unit. `cold_session` and `warm_session`: the unit takes
+    /// part in incremental compilation on a cold
+    /// build or on a warm edit. `use_cwd_remap`: `rustc` gets
+    /// `-Zremap-cwd-prefix` and the relative `--out-dir` (`rel_out_dir`), so
+    /// its session names no checkout and other checkouts can reuse it.
+    fn new(
+        cargo_dir: Option<&'a Path>,
+        cold_session: bool,
+        warm_session: bool,
+        use_cwd_remap: bool,
+        max_bytes: u64,
+        rel_out_dir: Option<(&'a str, &'a str)>,
+    ) -> Self {
+        IncrementalPlan {
+            cargo_dir,
+            stage_pending: cold_session && use_cwd_remap && max_bytes > 0,
+            fresh_on_miss: cold_session,
+            store_session: cold_session && use_cwd_remap && max_bytes > 0,
+            materialize_pending: warm_session && use_cwd_remap && max_bytes > 0,
+            max_bytes,
+            rel_out_dir,
+        }
+    }
 }
 
 struct PendingIncrementalPtr {
@@ -5097,11 +5425,13 @@ fn write_pending_incremental_ptr(incr_dir: &Path, stem: &str, k1: &str, k2: &str
 
 /// On a cold store hit, write only a tiny pointer file under
 /// `<cargo_incr_dir>/.forge-pending/<stem>.ptr` when a `v2/incr/` record exists
-/// and no finalized local session exists yet.
+/// and no finalized local session exists yet, refreshing the `v2/incr/` LRU
+/// mtime with zero pack decompression.
 fn stage_pending_incremental(store: &Store, incr_dir: &Path, stem: &str, k1: &str, k2: &str) {
     let Some(crate_dir) = store.peek_incremental_crate_dir(k1, k2) else {
         return;
     };
+    store.touch(&store.incr_path(k1, k2));
     if store::has_finalized_incremental_session(&incr_dir.join(&crate_dir)) {
         return;
     }
@@ -5111,7 +5441,7 @@ fn stage_pending_incremental(store: &Store, incr_dir: &Path, stem: &str, k1: &st
 /// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` right before
 /// invoking `rustc` and materialize the cached session from `v2/incr/`.
 /// Never clobbers an existing local finalized session and degrades gracefully
-/// if any optional incremental blob is missing or damaged.
+/// if any optional incremental pack or blob is missing or damaged.
 fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -> bool {
     let Some(ptr_path) = pending_ptr_path(incr_dir, stem) else {
         return false;
@@ -5137,7 +5467,11 @@ fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -
     if session.crate_dir != ptr.crate_dir {
         return false;
     }
-    store.restore_incremental_session(&session, incr_dir).unwrap_or(false)
+    let restored = store.restore_incremental_session(&session, incr_dir).unwrap_or(false);
+    if restored {
+        store.touch(&store.incr_path(&ptr.k1, &ptr.k2));
+    }
+    restored
 }
 
 /// The name of the incremental directories Forge gives rustc in cargo's
@@ -5178,12 +5512,6 @@ impl Drop for FreshIncrementalDir {
     }
 }
 
-struct PendingIncremental {
-    crate_dir: String,
-    session_dir: String,
-    files: Vec<(PathBuf, store::IncrementalFile, Option<store::HashedBytes>)>,
-}
-
 fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf)> {
     let mut crate_dirs = Vec::new();
     for entry in fs::read_dir(fresh_tmp).ok()? {
@@ -5212,14 +5540,19 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
     Some((crate_dir, session_dir, session_path))
 }
 
+/// Compresses and BLAKE3-hashes a finalized workspace incremental session into
+/// `<store>/v2/tmp/` completely OUTSIDE all locks.
+#[allow(clippy::too_many_arguments)]
 fn collect_incremental_session_for_store(
+    store: &Store,
     crate_dir: &str,
     session_dir: &str,
     session_path: &Path,
     fresh_tmp: &Path,
-    buffer_outputs: bool,
+    incr_max_bytes: u64,
+    max_leak_needle_len: usize,
     has_leak: impl Fn(&[u8]) -> bool,
-) -> Option<PendingIncremental> {
+) -> Option<store::StagedIncrementalPack> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>, total: &mut u64) -> Option<()> {
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
@@ -5233,9 +5566,12 @@ fn collect_incremental_session_for_store(
             if md.is_dir() {
                 walk(&path, &rel, out, total)?;
             } else if md.is_file() {
+                if out.len() >= store::MAX_INCR_FILES as usize {
+                    return None;
+                }
                 let size = md.len();
                 *total = total.checked_add(size)?;
-                if *total > MAX_INCREMENTAL_SESSION_BYTES {
+                if *total > store::MAX_INCREMENTAL_SESSION_BYTES {
                     return None;
                 }
                 out.push((rel, path, size));
@@ -5245,6 +5581,11 @@ fn collect_incremental_session_for_store(
             }
         }
         Some(())
+    }
+
+    let max_pack_bytes = store::max_incremental_pack_bytes(incr_max_bytes);
+    if max_pack_bytes == 0 {
+        return None;
     }
 
     let mut raw_files = Vec::new();
@@ -5258,38 +5599,18 @@ fn collect_incremental_session_for_store(
     let fresh_needle = fresh_tmp.as_os_str().as_encoded_bytes();
     let fresh_canon = fs::canonicalize(fresh_tmp).ok();
     let fresh_canon_needle = fresh_canon.as_deref().map(|p| p.as_os_str().as_encoded_bytes());
+    let max_needle_len = max_leak_needle_len
+        .max(fresh_needle.len())
+        .max(fresh_canon_needle.map_or(0, <[u8]>::len));
 
-    const MAX_PER_FILE_BUFFER: usize = 8 << 20;
-    const MAX_TOTAL_BUFFER: usize = 32 << 20;
-    let mut buffered_bytes = 0usize;
-    let mut files = Vec::with_capacity(raw_files.len());
-    for (rel, path, _) in raw_files {
-        let data = fs::read(&path).ok()?;
-        if contains(&data, fresh_needle)
-            || fresh_canon_needle.is_some_and(|n| contains(&data, n))
-            || has_leak(&data)
-        {
-            return None;
-        }
-        let hashed = store::HashedBytes::new(data);
-        let size = hashed.len() as u64;
-        let sha = hashed.sha().to_owned();
-        let kept = if buffer_outputs
-            && hashed.len() <= MAX_PER_FILE_BUFFER
-            && buffered_bytes.saturating_add(hashed.len()) <= MAX_TOTAL_BUFFER
-        {
-            buffered_bytes = buffered_bytes.saturating_add(hashed.len());
-            Some(hashed)
-        } else {
-            None
-        };
-        files.push((path, store::IncrementalFile { name: rel, sha, size }, kept));
-    }
-    Some(PendingIncremental {
-        crate_dir: crate_dir.to_owned(),
-        session_dir: session_dir.to_owned(),
-        files,
-    })
+    store
+        .stage_incremental_pack(crate_dir, session_dir, &raw_files, max_pack_bytes, max_needle_len, |data| {
+            contains(data, fresh_needle)
+                || fresh_canon_needle.is_some_and(|n| contains(data, n))
+                || has_leak(data)
+        })
+        .ok()
+        .flatten()
 }
 
 fn install_fresh_session(real_incr_dir: &Path, crate_dir: &str, session_dir: &str, session_path: &Path) {
@@ -5776,6 +6097,16 @@ impl Unit<'_> {
             WorkspaceHard,
             WorkspaceCheckout,
         }
+        let mut max_leak_needle_len = self.paths.target_dir.len();
+        #[cfg(windows)]
+        {
+            for n in &other_spellings {
+                max_leak_needle_len = max_leak_needle_len.max(n.len());
+            }
+        }
+        if let Some(ws) = self.paths.workspace.as_ref() {
+            max_leak_needle_len = max_leak_needle_len.max(ws.max_leak_needle_len());
+        }
         let check_leaks = |data: &[u8]| -> Option<Leak> {
             let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
             #[cfg(windows)]
@@ -5842,8 +6173,8 @@ impl Unit<'_> {
         {
             materialize_pending_incremental(self.store, real_dir, &self.inv.output_stem());
         }
+        // Even a unit rejected by the store can warm Cargo's local session.
         let fresh_incr = if self.incr.fresh_on_miss
-            && why_not.is_none()
             && let Some(real_dir) = self.incr.cargo_dir
         {
             FreshIncrementalDir::create(real_dir).ok()
@@ -6064,11 +6395,13 @@ impl Unit<'_> {
             && let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session)
         {
             collect_incremental_session_for_store(
+                self.store,
                 crate_dir,
                 session_dir,
                 session_path,
                 &fresh.tmp,
-                buffer_outputs,
+                self.incr.max_bytes,
+                max_leak_needle_len,
                 |data| check_leaks(data).is_some(),
             )
         } else {
@@ -6116,8 +6449,14 @@ impl Unit<'_> {
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         workspace_leaked: bool,
-        mut pending_incremental: Option<PendingIncremental>,
+        mut pending_incremental: Option<store::StagedIncrementalPack>,
     ) -> Result<(Method, bool), &'static str> {
+        // Without `forge`'s file to take them (`forge_ir::time`), the
+        // plugin's timings are in `stderr`, and the key does not hold
+        // `FORGE_TIME`: stored, they would come back in builds without it.
+        if forge::ir::time::on_stderr() {
+            return Err("FORGE_TIME prints timings to rustc's stderr");
+        }
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
@@ -6288,29 +6627,14 @@ impl Unit<'_> {
         } else {
             Method::Clone
         };
-        // Optional portable incremental record stored separately in
-        // `v2/incr/<ab>/<key>/<k2>` under the same shared `v2/gc.lock` write
-        // lock BEFORE publishing `v2/units/<ab>/<key>/<k2>`.
-        if let Some(mut inc) = pending_incremental.take() {
-            let mut ok = true;
-            for (path, f, data) in &mut inc.files {
-                let ingested = match data.take() {
-                    Some(hashed) => self.store.ingest_hashed_file(path, &hashed),
-                    None => self.store.ingest_file(path, &f.sha),
-                };
-                if ingested.is_err() {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                let session = store::IncrementalSession {
-                    crate_dir: inc.crate_dir,
-                    session_dir: inc.session_dir,
-                    files: inc.files.into_iter().map(|(_, f, _)| f).collect(),
-                };
-                let _ = self.store.write_incremental(&key, &k2, &session);
-            }
+        // Optional solid-zstd portable incremental pack staged outside all
+        // locks and published under non-blocking shared `v2/incr.lock` (fixed
+        // lock order: `v2/gc.lock` -> `v2/incr.lock`) BEFORE publishing
+        // `v2/units/<ab>/<key>/<k2>`. If incremental GC holds exclusive
+        // `v2/incr.lock`, silently skip without stalling the build.
+        let mut wrote_incr_pack = false;
+        if let Some(staged) = pending_incremental.take() {
+            wrote_incr_pack = self.store.write_incremental_pack(&key, &k2, staged).unwrap_or(false);
         }
         let m = Manifest {
             crate_name: self.inv.crate_name.to_owned(),
@@ -6327,6 +6651,9 @@ impl Unit<'_> {
         self.store.write_manifest(&key, &k2, &m).map_err(io)?;
         self.record_key(&key, &k2, &m);
         drop(_lock);
+        if wrote_incr_pack {
+            self.store.maybe_gc_incremental(self.incr.max_bytes);
+        }
         self.upload_s3(&key, &k2, &m);
         Ok((method, shared))
     }
@@ -6843,19 +7170,19 @@ fn undirect_rustc_mismatched(rustc: &str) -> bool {
     vh.hex() != expected_hash
 }
 
-/// Entry point: `args` is `<rustc> <rustc args...>` or
-/// `<clippy-driver> <rustc> <rustc args...>`, as cargo runs a
-/// `RUSTC_WRAPPER`. Returns the exit code.
+/// Entry point: `args` is `<rustc> <rustc args...>`, or a
+/// `RUSTC_WORKSPACE_WRAPPER` chain `<wrapper> <rustc> <rustc args...>`, as
+/// cargo runs a `RUSTC_WRAPPER`. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let Some((compiler, rargs)) = split_compiler(args) else { return 2 };
     let Some(mut ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
     let undirect_mismatch = compiler.last().is_some_and(|rustc| undirect_rustc_mismatched(rustc));
-    if undirect_mismatch {
+    if undirect_mismatch || opaque_wrapper(compiler) {
         ctx.no_store = true;
     }
-    // What clippy-driver answers also depends on the driver.
+    // What a wrapper answers also depends on the wrapper.
     if !undirect_mismatch
-        && !is_clippy_driver(&compiler[0])
+        && probe_cacheable(compiler)
         && let Some(code) = probe(&ctx, &compiler[0], rargs)
     {
         return code;
@@ -7545,14 +7872,15 @@ fn run_unit(
     } else {
         Workspace::of(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     };
-    let incr_enabled = store_incremental_enabled();
+    let incr_max_size = store::resolve_incr_max_size(&store::forge_home());
+    let (incr_enabled, portable) =
+        resolve_incremental_warming(uses_forge, incr_max_size, |name| std::env::var_os(name));
     let warm_workspace = if warm_cargo_incr && incr_enabled && !ctx.no_store && !clippy && workspace.is_none() {
         Workspace::of_relocatable(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     } else {
         None
     };
     let cwd = cwd_path.to_string_lossy().into_owned();
-    let workspace_remap: Vec<String> = workspace.iter().flat_map(Workspace::remap_args).collect();
     // Generated sources are included by absolute path. Remapping the build
     // script's OUT_DIR keeps that path out of the outputs of dependencies,
     // so they can be shared. The same for a member of a workspace that is
@@ -7560,42 +7888,31 @@ fn run_unit(
     // does not say); any other member keeps real paths, and is simply not
     // shared if the path leaks.
     let build_out = env.get("OUT_DIR").map(|real| (real.clone(), format!("/forge-out-dir/{}", inv.crate_name)));
-    let remap = !ctx.no_store && (workspace.is_some() || !env.contains_key("CARGO_PRIMARY_PACKAGE"));
-    let mut has_checkout_specific_remap = false;
-    // CodeView names each object file by its full path (`S_OBJNAME`), and
-    // rustc writes it to the unit's output directory, in the target
-    // directory: on MSVC that alone kept the units of a build with debug
-    // info out of the store. Name the objects as if from a fixed directory.
-    // (rustc applies the last mapping that matches: an `OUT_DIR` below
-    // the output directory keeps its own, given after this one.)
-    if let Some(remapped) = msvc_object_dir_remap(inv, remap) {
-        extra.push(remapped);
-        has_checkout_specific_remap = true;
-    }
-    // Preserve rustc's existing path mapping for builds under a spaced path.
-    if let (Some((real, remapped)), true) = (&build_out, remap)
-        && template_safe_path(real) && (workspace.is_some() || !real.contains(' '))
-    {
-        extra.push(format!("--remap-path-prefix={real}={remapped}"));
-        has_checkout_specific_remap = true;
-    }
-    // Crates with a checkout-specific `--remap-path-prefix` (e.g. `OUT_DIR`
-    // generated sources or MSVC `/forge-objects`) embed checkout paths in
-    // `rustc`'s `dep_tracking_hash()`, so keep standard `--remap-path-prefix`
-    // ordering for them rather than `-Zremap-cwd-prefix`.
-    let can_portable_incr = incr_enabled
-        && !has_checkout_specific_remap
+    let can_warm = incr_enabled
         && !clippy
         && !inv.is_check()
         && inv.input_is_relative()
         && !inv.deferred_library(uses_forge)
         && !inv.has_explicit_lto()
         && ctx.can_use_remap_cwd_prefix(uses_forge);
-    let cold_portable_incr = can_portable_incr && !warm_cargo_incr && cargo_incr_dir.is_some() && workspace.is_some();
-    let warm_portable_incr = can_portable_incr && warm_cargo_incr && cargo_incr_dir.is_some() && warm_workspace.is_some();
-    let candidate_cwd_remap = if cold_portable_incr {
+    let cold_session = can_warm && !warm_cargo_incr && cargo_incr_dir.is_some() && workspace.is_some();
+    let warm_session = can_warm && warm_workspace.is_some();
+    // CodeView names each object file by its full path (`S_OBJNAME`), and
+    // rustc writes it to the unit's output directory, in the target
+    // directory: on MSVC that alone kept the units of a build with debug
+    // info out of the store. Name the objects as if from a fixed directory.
+    // (rustc applies the last mapping that matches: an `OUT_DIR` below
+    // the output directory keeps its own, given after this one.)
+    let before_remaps = extra.len();
+    if !ctx.no_store {
+        let mappings = checkout_remaps(inv, build_out.as_ref(), workspace.is_some() || warm_session, env.contains_key("CARGO_PRIMARY_PACKAGE"));
+        extra.extend(mappings.into_iter().flatten());
+    }
+    let candidate_cwd_remap = if !portable || extra.len() != before_remaps {
+        None
+    } else if cold_session {
         workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
-    } else if warm_portable_incr {
+    } else if warm_session {
         warm_workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
     } else {
         None
@@ -7603,10 +7920,12 @@ fn run_unit(
     let out_dir = inv.out_dir.to_string_lossy().into_owned();
     let rewritten_args;
     let mut rel_out_str: Option<String> = None;
-    let mut cwd_remap_arg: Option<String> = None;
+    let mut cwd_remap_arg: Option<(String, bool)> = None;
     // Only enable portable incremental (and `-Zremap-cwd-prefix`) when `--out-dir`
     // is workspace-relative (`rel_out_str.is_some()`); skip when `CARGO_TARGET_DIR`
-    // lies outside the workspace.
+    // lies outside the workspace. A cold miss there still warms this
+    // checkout's own session (`IncrementalPlan::fresh_on_miss`), which is
+    // never stored.
     let rargs = if let Some(cwd_flag) = candidate_cwd_remap
         && !is_response_file
         && let Some(rel) = relative_out_dir(&cwd_path, inv.out_dir)
@@ -7658,39 +7977,59 @@ fn run_unit(
         // link units never collide in the store.
         hashed_extra.push(tag.to_string());
     }
-    // Apple's linker embeds the absolute path of every input object in the
-    // final binary as an N_OSO stab (the debug map Mach-O uses to point at
-    // the `.o` files rustc produced). Those paths are rooted at the target
-    // directory, so a debug binary is otherwise not portable. Tell the
-    // linker to strip the target directory prefix from every OSO entry;
-    // the option is ignored by rustc when no linker is invoked (rlib and
-    // rmeta), and the prefix itself is not part of the key: a stored unit
-    // stays reusable from another checkout's target directory.
-    if cfg!(target_os = "macos")
-        && !ctx.no_store
-        && !inv.crate_types.contains(&"proc-macro")
-        && inv.target.is_none_or(|t| t.contains("-apple-"))
-        && let Some(t) = target_dir.as_deref()
-    {
-        let oso_dir = if rel_out_str.is_some() {
-            fs::canonicalize(t).ok().and_then(|p| p.into_os_string().into_string().ok())
-        } else {
-            None
-        };
-        let prefix = oso_dir.as_deref().unwrap_or(t);
-        extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"));
+    // Apple's linker embeds the path of every input object in the final binary
+    // as an N_OSO stab (the Mach-O debug map `lldb` and `dsymutil` read).
+    // Relative N_OSO paths resolve against CWD (the workspace root), so
+    // cacheable in-workspace links strip the workspace root (leaving
+    // `target/debug/deps/...`), external `CARGO_TARGET_DIR` links strip
+    // `target_dir/`, and uncacheable/warm-incremental links omit `-oso_prefix`
+    // so they keep valid absolute paths debuggable from any CWD.
+    if let Some((oso_flag, oso_key_tag)) = macos_oso_prefix(
+        inv,
+        ctx.no_store,
+        target_dir.as_deref(),
+        workspace.as_ref(),
+        &cwd_path,
+        rel_out_str.as_deref(),
+    ) {
+        extra.push(oso_flag);
+        if let Some(tag) = oso_key_tag {
+            hashed_extra.push(tag);
+        }
     }
-    if let Some(cwd_flag) = cwd_remap_arg {
-        if workspace.is_some() {
-            hashed_extra.push("forge:relocated-workspace".to_string());
+    let mut unmap_workspace = None;
+    if let Some((cwd_flag, uses_rel)) = cwd_remap_arg {
+        if let Some(ws) = &workspace {
+            hashed_extra.push(if uses_rel { "forge:relocated-workspace=." } else { "forge:relocated-workspace" }.to_string());
+            if !uses_rel {
+                unmap_workspace = Some(ws.spelled.clone());
+            }
+        } else if let Some(ws) = &warm_workspace
+            && !uses_rel
+        {
+            unmap_workspace = Some(ws.spelled.clone());
         }
         extra.push(cwd_flag);
-    } else if workspace.is_some() {
+    } else if let Some(ws) = &workspace {
         // How the root is spelled is not part of the key. Before the other
         // mapping: rustc uses the last one that fits, and OUT_DIR's is
         // narrower.
-        hashed_extra.push("forge:relocated-workspace".to_string());
-        extra.splice(0..0, workspace_remap);
+        let uses_rel = ws.cwd_is_root(&cwd_path);
+        hashed_extra.push(if uses_rel { "forge:relocated-workspace=." } else { "forge:relocated-workspace" }.to_string());
+        if !uses_rel {
+            unmap_workspace = Some(ws.spelled.clone());
+        }
+        extra.splice(0..0, ws.remap_args(&cwd_path));
+    } else if warm_session && let Some(ws) = &warm_workspace {
+        // A warm edit using a checkout-local session. Its
+        // session comes from a cold miss (`IncrementalPlan::fresh_on_miss`)
+        // that had the mapping above, and rustc throws a session away when
+        // the mapping differs (it is in `dep_tracking_hash()`). Not in the
+        // key: like any warm edit, the unit is not stored.
+        if !ws.cwd_is_root(&cwd_path) {
+            unmap_workspace = Some(ws.spelled.clone());
+        }
+        extra.splice(0..0, ws.remap_args(&cwd_path));
     }
     if uses_forge {
         extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
@@ -7744,7 +8083,13 @@ fn run_unit(
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
     }
-    let paths = Paths { target_dir: target_dir.unwrap_or_else(|| out_dir.clone()), out_dir: out_dir.clone(), build_out, workspace };
+    let paths = Paths {
+        target_dir: target_dir.unwrap_or_else(|| out_dir.clone()),
+        out_dir: out_dir.clone(),
+        build_out,
+        workspace,
+        unmap_workspace,
+    };
     if !template_safe_path(&paths.target_dir) || !template_safe_path(&paths.out_dir) || paths.build_out.as_ref().is_some_and(|b| !template_safe_path(&b.0)) {
         why_not = why_not.or(Some("special characters in the target path"));
     }
@@ -7792,14 +8137,14 @@ fn run_unit(
             }
         }
     }
-    let incr = IncrementalPlan {
-        cargo_dir: cargo_incr_dir,
-        stage_pending: cold_portable_incr && use_cwd_remap,
-        fresh_on_miss: cold_portable_incr && use_cwd_remap,
-        store_session: cold_portable_incr && use_cwd_remap && !has_checkout_specific_remap && rel_out_str.is_some(),
-        materialize_pending: warm_portable_incr && use_cwd_remap,
-        rel_out_dir: rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
-    };
+    let incr = IncrementalPlan::new(
+        cargo_incr_dir,
+        cold_session,
+        warm_session,
+        use_cwd_remap,
+        incr_max_size,
+        rel_out_str.as_deref().map(|rel| (rel, out_dir.as_str())),
+    );
     // Only with `--explain-misses`: without it, no unit hashes its key again
     // or writes a key record.
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
@@ -8312,7 +8657,7 @@ mod tests {
                     no_llvm_fallback: false,
                     explain: false,
                 },
-                paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None },
+                paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
                 dir,
             }
@@ -8823,6 +9168,7 @@ mod tests {
                 out_dir: f.paths.out_dir.clone(),
                 build_out: Some((out.to_str().unwrap().to_owned(), "/forge-out-dir/foo".into())),
                 workspace: None,
+                unmap_workspace: None,
             };
             let listed = out.join("generated.rs");
             let stored = paths.norm_input(listed.to_str().unwrap()).into_owned();
@@ -9326,7 +9672,7 @@ mod tests {
     fn only_a_retry_gives_the_plugin_its_llvm_switch() {
         // Not passed on from the environment: LLVM's code would be stored
         // under the keys of Forge's.
-        let cmd = command(&["rustc".into()], &[], &[], None, false);
+        let (cmd, _) = command(&["rustc".into()], &[], &[], None, false);
         assert!(cmd.get_envs().any(|(name, value)| name == LLVM_CODEGEN_ENV && value.is_none()));
     }
 
@@ -9502,7 +9848,7 @@ mod tests {
         let inv = Invocation::parse(rest.iter().map(String::as_str)).unwrap();
         assert_eq!(inv.crate_name, "foo");
         // Both programs run on a miss, in cargo's order.
-        let cmd = command(compiler, rest, &["--extra".into()], None, false);
+        let (cmd, _) = command(compiler, rest, &["--extra".into()], None, false);
         assert_eq!(cmd.get_program(), driver.as_str());
         let ran: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(ran[0], rustc);
@@ -9523,6 +9869,40 @@ mod tests {
         assert!(is_clippy_driver(&driver) && !is_clippy_driver(&rustc));
         assert!(!is_clippy_driver("/tc/bin/clippy-driver-old"));
         assert_eq!(is_clippy_driver("Clippy-Driver.EXE"), cfg!(windows));
+
+        // Any other RUSTC_WORKSPACE_WRAPPER is the same chain, even named rustc,
+        // and is opaque: not stored and not probe-cached.
+        for wrapper in [format!("/tc/bin/my-wrapper{exe}"), format!("/tc/.cargo/rustc{exe}")] {
+            let argv = with(&[&wrapper, &rustc]);
+            let (compiler, rest) = split_compiler(&argv).unwrap();
+            assert_eq!(compiler, [wrapper.clone(), rustc.clone()]);
+            assert_eq!(rest, line);
+            assert!(is_wrapper_invocation(&argv));
+            assert!(opaque_wrapper(compiler) && !probe_cacheable(compiler));
+            let (cmd, _argfile) = command(compiler, rest, &["--extra".into()], None, false);
+            assert_eq!(cmd.get_program(), wrapper.as_str());
+            let ran: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(ran[0], rustc);
+            assert_eq!(*ran.last().unwrap(), "--extra");
+            let argv = [wrapper.clone(), rustc.clone(), "@args".to_string()];
+            assert_eq!(split_compiler(&argv).unwrap().0.len(), 2);
+        }
+        // Not a wrapper without compiler flags, or with the same program twice.
+        let wrapper = format!("/tc/bin/my-wrapper{exe}");
+        let argv = [wrapper.clone(), rustc.clone()];
+        assert_eq!(split_compiler(&argv).unwrap().0.len(), 1);
+        let argv = [wrapper.clone(), rustc.clone(), "src/lib.rs".to_string()];
+        assert_eq!(split_compiler(&argv).unwrap().0.len(), 1);
+        // The plain compiler is probe-cached; clippy is not.
+        let argv = with(&[&rustc]);
+        let (compiler, _) = split_compiler(&argv).unwrap();
+        assert!(!opaque_wrapper(compiler) && probe_cacheable(compiler));
+        let argv = with(&[&driver, &rustc]);
+        let (compiler, _) = split_compiler(&argv).unwrap();
+        assert!(!opaque_wrapper(compiler) && !probe_cacheable(compiler));
+        assert!(is_rustc_program(&rustc) && !is_rustc_program(&driver));
+        assert!(!is_rustc_program("/tc/bin/rustc.exe.bak"));
+        assert_eq!(is_rustc_program("Rustc.EXE"), cfg!(windows));
     }
 
     #[test]
@@ -11662,7 +12042,7 @@ mod tests {
             fs::create_dir_all(member.join("src")).unwrap();
             fs::write(member.join("src/lib.rs"), "pub fn foo() {}\n").unwrap();
             let target = root.join("target").to_str().unwrap().to_owned();
-            f.paths = Paths { out_dir: format!("{target}/release/deps"), target_dir: target, build_out: None, workspace: None };
+            f.paths = Paths { out_dir: format!("{target}/release/deps"), target_dir: target, build_out: None, workspace: None, unmap_workspace: None };
             fs::remove_file(Path::new(&f.paths.out_dir).join("libdep-1.rmeta")).unwrap();
             f.ctx.workspace_root = Some(root.clone());
             f.env.insert("CARGO_MANIFEST_DIR".into(), member.to_str().unwrap().into());
@@ -11875,6 +12255,27 @@ mod tests {
         assert!(tracks_env("FORGE_OPT") && tracks_env("FORGE_LTO"));
     }
 
+    /// `FORGE_TIME=1` only prints timings: turning it on to see why a
+    /// rebuild is slow must not change the key of any unit, nor must the
+    /// file `forge` gives the plugin for them (#1347).
+    #[test]
+    fn timings_are_not_in_the_key() {
+        for name in [forge::ir::time::ENV, forge::ir::time::LOG_ENV] {
+            assert!(!tracks_env(name) && !keys_env(name), "{name}");
+        }
+        let f = Fixture::new("forge-time-key");
+        let cmdline = f.cmdline();
+        let inv = parse_invocation(&cmdline).unwrap();
+        let key = |extra: Option<(&str, &str)>| {
+            let vars = [("FORGE_LTO", "auto"), ("CARGO_PKG_VERSION", "1.2.3")];
+            let env = key_env(vars.into_iter().chain(extra).map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            level1_key(&f.ctx, &inv, "/reg/foo-1.2.3", &f.paths, &env, &[], true).0
+        };
+        assert_eq!(key(None), key(Some(("FORGE_TIME", "1"))));
+        assert_eq!(key(None), key(Some(("__FORGE_TIME_LOG", "/tmp/forge-session-0/time.log"))));
+        assert_ne!(key(None), key(Some(("FORGE_OPT", "1"))));
+    }
+
     /// `FORGE_LAZY_LIBS` reaches a key as `forge:deferred-native-code`,
     /// for the libraries whose native code it defers: not as a variable
     /// that would give every other unit (proc-macros first) a key per value.
@@ -11923,7 +12324,17 @@ mod tests {
         let root = c.root.to_str().unwrap().to_owned();
         let same = Workspace { real: root.clone(), spelled: root.clone(), manifest_dir: format!("{root}/crates/foo") };
         assert_eq!(c.workspace(&c.cmd), Some(same.clone()));
-        assert_eq!(same.remap_args().collect::<Vec<_>>(), [format!("--remap-path-prefix={root}=/forge-workspace")]);
+        assert_eq!(same.remap_args(&c.root).collect::<Vec<_>>(), [format!("--remap-path-prefix={root}=.")]);
+        assert_eq!(same.remap_cwd_arg(&c.root), Some(("-Zremap-cwd-prefix=.".into(), true)));
+        let subdir = c.root.join("crates/foo");
+        assert_eq!(
+            same.remap_args(&subdir).collect::<Vec<_>>(),
+            [format!("--remap-path-prefix={root}=/forge-workspace")]
+        );
+        assert_eq!(
+            same.remap_cwd_arg(&subdir),
+            Some(("-Zremap-cwd-prefix=/forge-workspace/crates/foo".into(), false))
+        );
         for flag in ["--remap-path-prefix=/x=/y", "-C instrument-coverage", "-C incremental=/x", "-Zremap-cwd-prefix=."] {
             assert_eq!(c.workspace(&format!("{} {flag}", c.cmd)), None, "{flag}");
         }
@@ -11932,7 +12343,10 @@ mod tests {
         c.f.env.insert("CARGO_MANIFEST_DIR".into(), link.join("crates/foo").to_str().unwrap().into());
         let linked = c.workspace(&c.cmd).unwrap();
         assert_eq!(linked, Workspace { real: root, spelled: link.to_str().unwrap().into(), manifest_dir: link.join("crates/foo").to_str().unwrap().into() });
-        assert_eq!(linked.remap_args().count(), 2);
+        let linked_args: Vec<_> = linked.remap_args(&c.root).collect();
+        assert_eq!(linked_args.len(), 2);
+        assert!(linked_args.iter().all(|a| a.ends_with("=.")), "{linked_args:?}");
+        assert_eq!(linked.remap_cwd_arg(&link), Some(("-Zremap-cwd-prefix=.".into(), true)));
         c.f.paths.workspace = Some(linked);
         c.f.env.insert("CARGO_MANIFEST_PATH".into(), link.join("crates/foo/Cargo.toml").to_str().unwrap().into());
         assert_eq!(key, c.key_in(&c.cmd, &c.root), "the spelling is not in the key");
@@ -11950,6 +12364,7 @@ mod tests {
             out_dir: format!("{spelled}/target/release/deps"),
             build_out: None,
             workspace: Some(Workspace { real: root.into(), spelled: spelled.into(), manifest_dir: spelled.into() }),
+            unmap_workspace: None,
         };
         let rule = |root: &str, spelled: &str| {
             let esc = |s: &str| s.replace(' ', "\\ ");
@@ -11972,8 +12387,14 @@ mod tests {
         assert_eq!(p.norm_input("/w/one/target/g.rs"), "$TARGET/g.rs");
         assert_eq!(p.norm_input("/w/one-more/src/lib.rs"), "/w/one-more/src/lib.rs");
         assert_eq!(p.resolve_input("$WORKSPACE/src/lib.rs").unwrap().as_ref(), Path::new("/w/one/src/lib.rs"));
-        // What rustc remapped is real again for cargo and the reader.
-        let p = Paths { build_out: Some(("/t d/build/x/out".into(), "/forge-out-dir/x".into())), ..p };
+        // Relative workspace remapping (`unmap_workspace: None`) does not
+        // rewrite `/forge-workspace`, while `OUT_DIR` is still unmapped.
+        let p_rel = Paths { build_out: Some(("/t d/build/x/out".into(), "/forge-out-dir/x".into())), ..p };
+        assert_eq!(p_rel.unmap("--> /forge-workspace/target/g.rs:1:2"), "--> /forge-workspace/target/g.rs:1:2");
+        assert_eq!(p_rel.unmap("--> /forge-out-dir/x/g.rs:1:2 /forge-out-dir/xy/g.rs"), "--> /t d/build/x/out/g.rs:1:2 /forge-out-dir/xy/g.rs");
+        // Subdirectory fallback remapping (`unmap_workspace: Some(...)`) unmaps
+        // `/forge-workspace` back to the checkout for cargo and the reader.
+        let p = Paths { unmap_workspace: Some("/w/one".into()), ..p_rel };
         assert_eq!(p.unmap("--> /forge-workspace/target/g.rs:1:2"), "--> /w/one/target/g.rs:1:2");
         assert_eq!(p.unmap("--> /forge-out-dir/x/g.rs:1:2 /forge-out-dir/xy/g.rs"), "--> /t d/build/x/out/g.rs:1:2 /forge-out-dir/xy/g.rs");
         assert_eq!(
@@ -11981,7 +12402,7 @@ mod tests {
             "x: /w/one/a.rs /t\\ d/build/x/out/g.rs\n\n/t\\ d/build/x/out/g.rs:\n# env-dep:A=/forge-workspace\n"
         );
         // A checkout whose own name is the placeholder's.
-        let p = paths("/w/forge-workspace", "/w/forge-workspace");
+        let p = Paths { unmap_workspace: Some("/w/forge-workspace".into()), ..paths("/w/forge-workspace", "/w/forge-workspace") };
         assert_eq!(p.unmap_depinfo("/w/forge-workspace/t/x: /forge-workspace/a.rs\n"), "/w/forge-workspace/t/x: /w/forge-workspace/a.rs\n");
     }
 
@@ -11992,6 +12413,7 @@ mod tests {
             out_dir: "/t/release/deps".into(),
             build_out: Some(("/t d/build/x/out".into(), "/forge-out-dir/x".into())),
             workspace: None,
+            unmap_workspace: None,
         };
         assert_eq!(p.unmap("--> /forge-out-dir/x/g.rs:1:2 /forge-out-dir/xy/g.rs"), "--> /t d/build/x/out/g.rs:1:2 /forge-out-dir/xy/g.rs");
         assert_eq!(
@@ -12012,6 +12434,7 @@ mod tests {
                 spelled: r"C:\work\repo".into(),
                 manifest_dir: r"C:\work\repo".into(),
             }),
+            unmap_workspace: Some(r"C:\work\repo".into()),
         };
         assert_eq!(p.unmap(r"--> /forge-workspace\sub\mod.rs:1:2"), r"--> C:\work\repo\sub\mod.rs:1:2");
         assert_eq!(p.unmap(r"--> /forge-out-dir/x\gen.rs:1:2"), r"--> C:\t d\build\x\out\gen.rs:1:2");
@@ -12210,6 +12633,7 @@ mod tests {
             out_dir: r"C:\work\link_a\target\release\deps".into(),
             build_out: None,
             workspace: Some(ws),
+            unmap_workspace: None,
         };
         let paths_b = Paths {
             target_dir: r"C:\work\repo_b\target".into(),
@@ -12220,6 +12644,7 @@ mod tests {
                 spelled: r"C:\work\repo_b".into(),
                 manifest_dir: r"C:\work\repo_b".into(),
             }),
+            unmap_workspace: None,
         };
         let msg_a = r#"{"file_name":"C:\\work\\link_a\\sub\\mod.rs","other":"C:\\work\\real_a\\sub\\other.rs"}"#;
         let templated = paths_a.to_template(msg_a).unwrap();
@@ -12245,7 +12670,8 @@ mod tests {
                 target_dir: format!(r"{s}\target"),
                 out_dir: format!(r"{s}\target\release\deps"),
                 build_out: None,
-                workspace: Some(Workspace { real: s.clone(), spelled: s.clone(), manifest_dir: s }),
+                workspace: Some(Workspace { real: s.clone(), spelled: s.clone(), manifest_dir: s.clone() }),
+                unmap_workspace: Some(s),
             }
         };
         a.paths = make_paths(&root_a);
@@ -12333,7 +12759,7 @@ mod tests {
         }
         // The same through dep-info as a whole: nothing is lost or moved.
         let ws = Workspace { real: "/tmp/proj".into(), spelled: "/tmp/proj".into(), manifest_dir: "/tmp/proj".into() };
-        let paths = Paths { target_dir: "/out".into(), out_dir: "/out/deps".into(), build_out: None, workspace: Some(ws) };
+        let paths = Paths { target_dir: "/out".into(), out_dir: "/out/deps".into(), build_out: None, workspace: Some(ws), unmap_workspace: None };
         let text = "/out/deps/x.d: /tmp/proj/a.rs /tmp/proj~shared/input.rs\n\n/tmp/proj/a.rs:\n/tmp/proj~shared/input.rs:\n";
         let saved = paths.depinfo_paths(text, false).unwrap();
         assert_eq!(saved, "$FORGE{OUT}/x.d: $FORGE{WORKSPACE}/a.rs /tmp/proj~shared/input.rs\n\n$FORGE{WORKSPACE}/a.rs:\n/tmp/proj~shared/input.rs:\n");
@@ -12347,6 +12773,7 @@ mod tests {
             out_dir: format!("{spelled}/target/release/deps"),
             build_out: None,
             workspace: Some(Workspace { real: real.into(), spelled: spelled.into(), manifest_dir: spelled.into() }),
+            unmap_workspace: None,
         };
         let rule = |real: &str, spelled: &str| format!("{spelled}/target/release/deps/x.d: {spelled}/a.rs {real}/b.rs\n\n{spelled}/a.rs:\n{real}/b.rs:\n");
         let message = |real: &str, spelled: &str| format!("{{\"file\":\"{spelled}/a.rs\",\"other\":\"{real}/b.rs\"}}\n");
@@ -12964,12 +13391,14 @@ mod tests {
             out_dir: "/a/target/release/deps".into(),
             build_out: Some(("/a/target/release/build/x/out".into(), "/forge-out-dir/x".into())),
             workspace: None,
+            unmap_workspace: None,
         };
         let q = Paths {
             target_dir: "/b/t".into(),
             out_dir: "/b/t/release/deps".into(),
             build_out: Some(("/b/t/release/build/x/out".into(), "/forge-out-dir/x".into())),
             workspace: None,
+            unmap_workspace: None,
         };
         let text = "/a/target/release/deps/libx.rmeta: /reg/x/lib.rs /a/target/release/build/x/out/gen.rs\n";
         let t = p.to_template(text).unwrap();
@@ -12986,7 +13415,7 @@ mod tests {
 
     #[test]
     fn depinfo_relocates_between_plain_and_space_containing_targets() {
-        let paths = |root: &str| Paths { target_dir: root.into(), out_dir: format!("{root}/deps"), build_out: None, workspace: None };
+        let paths = |root: &str| Paths { target_dir: root.into(), out_dir: format!("{root}/deps"), build_out: None, workspace: None, unmap_workspace: None };
         let rule = |root: &str| {
             let src = format!("{}/gen.rs", root.replace(' ', r"\ "));
             format!("{root}/deps/lib.rmeta: {src} src/a\\ b.rs\n\n{src}:\n# env-dep:OUT_DIR={root}\n")
@@ -13463,10 +13892,49 @@ mod tests {
         let compiler = [String::from("rustc")];
         let extra = ["-Zcodegen-backend=/plugin.dylib".to_string()];
         let ran = |args: &[String]| -> Vec<String> {
-            command(&compiler, args, &extra, None, false).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+            command(&compiler, args, &extra, None, false).0.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         assert_eq!(ran(&args("a.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib"]);
         assert_eq!(ran(&args("a.rs -- b.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib", "--", "b.rs"]);
+    }
+
+    #[test]
+    fn arguments_too_long_for_a_windows_command_line_go_in_an_argfile() {
+        let compiler = ["C:\\toolchains\\bin\\rustc.exe"];
+        let args: Vec<String> = (0..2000).map(|k| format!("--extern=dep{k}=C:\\target\\release\\deps\\libdep{k}.rlib")).collect();
+        let all: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(long_args_file(&compiler, &all[..10], WINDOWS_COMMAND_LINE).is_none(), "a short command line stays as it is");
+        let (dir, at) = long_args_file(&compiler, &all, WINDOWS_COMMAND_LINE).unwrap();
+        let path = at.strip_prefix('@').unwrap();
+        assert!(Path::new(path).starts_with(dir.path()));
+        let text = fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), all, "one argument a line, in order");
+        let two_lines = ["a\nb"; 2000];
+        assert!(long_args_file(&compiler, &two_lines, WINDOWS_COMMAND_LINE).is_none(), "an argument of two lines cannot go in the file");
+    }
+
+    #[test]
+    fn long_args_file_skips_nested_at_argfiles_and_counts_compiler_and_quoting() {
+        let compiler = ["C:\\toolchains\\bin\\rustc.exe"];
+        let args: Vec<String> = (0..2000).map(|k| format!("--extern=dep{k}=C:\\target\\release\\deps\\libdep{k}.rlib")).collect();
+        let mut with_at: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(windows_command_line_utf16_len(&compiler, &with_at) > WINDOWS_COMMAND_LINE);
+        assert!(long_args_file(&compiler, &with_at, WINDOWS_COMMAND_LINE).is_some());
+        with_at.push("@C:\\extra\\rustc.rsp");
+        assert!(
+            long_args_file(&compiler, &with_at, WINDOWS_COMMAND_LINE).is_none(),
+            "rustc does not expand @file inside an argfile"
+        );
+        // Verify exact Windows quoting length (quotes, escaped quotes, trailing backslashes)
+        // and inclusion of the compiler path in the limit check.
+        assert_eq!(windows_quoted_utf16_len("plain", false), 5);
+        assert_eq!(windows_quoted_utf16_len("plain", true), 7);
+        assert_eq!(windows_quoted_utf16_len("a\\\"b", false), 8); // "a\\\"b"
+        assert_eq!(windows_quoted_utf16_len("dir with space\\", false), 18); // "dir with space\\"
+        let short_args = ["--cfg=foo"];
+        let exact = windows_command_line_utf16_len(&compiler, &short_args);
+        assert!(long_args_file(&compiler, &short_args, exact).is_none());
+        assert!(long_args_file(&compiler, &short_args, exact - 1).is_some());
     }
 
     #[test]
@@ -13813,6 +14281,7 @@ mod tests {
                 spelled: f.dir.to_string_lossy().into_owned(),
                 manifest_dir: f.dir.join("wt1").to_string_lossy().into_owned(),
             }),
+            unmap_workspace: None,
         };
 
         let make_cmd = |src: &Path| {
@@ -13847,6 +14316,7 @@ mod tests {
     #[test]
     fn forge_store_incremental_opt_in_parsing_and_key_exclusion() {
         assert!(!tracks_env("FORGE_STORE_INCREMENTAL"));
+        assert!(!tracks_env("FORGE_STORE_INCR_MAX_SIZE"));
         for on in ["1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 ", " true "] {
             assert!(parse_bool_opt_in(on), "expected opt-in for {on:?}");
         }
@@ -13946,6 +14416,255 @@ mod tests {
         assert_eq!(run(&nightly, &big, true), (boot(&inherited), vec!["-Zthreads=4".to_string()]));
     }
 
+    /// #1346: with `FORGE_STORE_INCREMENTAL=1` and `CARGO_TARGET_DIR` outside
+    /// the workspace (no relative `--out-dir`, so no `-Zremap-cwd-prefix`), a
+    /// cold miss still warms the checkout's own incremental directory, and
+    /// nothing of that session (which names the checkout) enters the store.
+    #[test]
+    fn incremental_plan_warms_a_local_session_with_an_outside_target_dir() {
+        let incr = Path::new("/shared/target/debug/incremental");
+        let budget = store::DEFAULT_INCR_MAX_BYTES;
+        let outside = IncrementalPlan::new(Some(incr), true, false, false, budget, None);
+        assert_eq!(outside.cargo_dir, Some(incr));
+        assert!(outside.fresh_on_miss);
+        assert!(!outside.store_session && !outside.stage_pending && !outside.materialize_pending);
+        assert!(outside.rel_out_dir.is_none());
+
+        // A workspace-relative `--out-dir`: the portable session as before.
+        let rel = Some(("target/debug/deps", "/ws/target/debug/deps"));
+        let inside = IncrementalPlan::new(Some(incr), true, false, true, budget, rel);
+        assert!(inside.fresh_on_miss && inside.store_session && inside.stage_pending);
+        assert!(!inside.materialize_pending);
+        assert_eq!(inside.rel_out_dir, rel);
+
+        // Zero incremental budget disables pack caching and pending pointers while preserving local warming.
+        let zero_budget = IncrementalPlan::new(Some(incr), true, false, true, 0, rel);
+        assert!(zero_budget.fresh_on_miss);
+        assert!(!zero_budget.store_session && !zero_budget.stage_pending && !zero_budget.materialize_pending);
+
+        // Warm edits only consume pointers a portable session staged.
+        let warm_inside = IncrementalPlan::new(Some(incr), false, true, true, budget, rel);
+        assert!(warm_inside.materialize_pending);
+        assert!(!warm_inside.fresh_on_miss && !warm_inside.store_session && !warm_inside.stage_pending);
+        let warm_outside = IncrementalPlan::new(Some(incr), false, true, false, budget, None);
+        assert!(!warm_outside.materialize_pending && !warm_outside.fresh_on_miss);
+        assert!(!warm_outside.store_session && !warm_outside.stage_pending);
+
+        // `FORGE_STORE_INCREMENTAL=0`: no unit takes part, wherever the
+        // target directory is.
+        for (use_cwd_remap, rel_out_dir) in [(false, None), (true, rel)] {
+            let off = IncrementalPlan::new(Some(incr), false, false, use_cwd_remap, budget, rel_out_dir);
+            assert!(!off.fresh_on_miss && !off.store_session && !off.stage_pending && !off.materialize_pending);
+        }
+    }
+
+    #[test]
+    fn incremental_warming_defaults_on_locally_and_off_in_ci() {
+        let budget = store::DEFAULT_INCR_MAX_BYTES;
+        let resolve = |uses_forge: bool, max_bytes: u64, env: &[(&str, &str)]| {
+            resolve_incremental_warming(uses_forge, max_bytes, |name| {
+                env.iter().find_map(|(k, v)| (*k == name).then(|| OsString::from(v)))
+            })
+        };
+
+        // Unset locally with budget > 0: portable zstd pack caching is default ON.
+        assert_eq!(resolve(true, budget, &[]), (true, true));
+        assert_eq!(resolve(false, budget, &[]), (true, true));
+
+        // Unset locally with budget == 0: store pack caching is disabled; Forge keeps local warming.
+        assert_eq!(resolve(true, 0, &[]), (true, false));
+        assert_eq!(resolve(false, 0, &[]), (false, false));
+
+        // Unset with falsy CI vars still counts as local.
+        assert_eq!(resolve(true, budget, &[("CI", "false")]), (true, true));
+        assert_eq!(resolve(true, budget, &[("CI", "0")]), (true, true));
+        assert_eq!(resolve(true, budget, &[("CI", "")]), (true, true));
+
+        // Unset in CI: default warming and pack caching stay off for both backends.
+        for ci in [("CI", "true"), ("CI", "1"), ("GITHUB_ACTIONS", "true"), ("GITLAB_CI", "true")] {
+            assert_eq!(resolve(true, budget, &[ci]), (false, false), "ci={ci:?}");
+            assert_eq!(resolve(false, budget, &[ci]), (false, false), "ci={ci:?}");
+        }
+
+        // Explicit opt-out disables warming and pack caching everywhere (any non-true value).
+        for off in ["0", "false", "no", "off", ""] {
+            assert_eq!(resolve(true, budget, &[("FORGE_STORE_INCREMENTAL", off)]), (false, false), "off={off:?}");
+            assert_eq!(resolve(false, budget, &[("FORGE_STORE_INCREMENTAL", off)]), (false, false), "llvm+off={off:?}");
+        }
+
+        // Explicit opt-in enables portable session caching even in CI and with LLVM (when budget > 0),
+        // and respects `incr_max_size == 0` disabling pack caching.
+        for on in ["1", "true", "TRUE", "yes", "on"] {
+            assert_eq!(resolve(true, budget, &[("FORGE_STORE_INCREMENTAL", on)]), (true, true), "on={on:?}");
+            assert_eq!(
+                resolve(true, budget, &[("FORGE_STORE_INCREMENTAL", on), ("CI", "true")]),
+                (true, true),
+                "ci+on={on:?}"
+            );
+            assert_eq!(
+                resolve(true, budget, &[("FORGE_STORE_INCREMENTAL", on), ("GITHUB_ACTIONS", "true")]),
+                (true, true),
+                "gha+on={on:?}"
+            );
+            assert_eq!(
+                resolve(false, budget, &[("FORGE_STORE_INCREMENTAL", on), ("CI", "true")]),
+                (true, true),
+                "llvm+ci+on={on:?}"
+            );
+            assert_eq!(
+                resolve(true, 0, &[("FORGE_STORE_INCREMENTAL", on)]),
+                (false, false),
+                "zero-budget+on={on:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_unmap_workspace_restores_paths_without_affecting_keys() {
+        let plain = Paths {
+            target_dir: "/t".into(),
+            out_dir: "/t/debug/deps".into(),
+            build_out: None,
+            workspace: None,
+            unmap_workspace: None,
+        };
+        let warm = Paths {
+            unmap_workspace: Some("/w/one".into()),
+            ..plain
+        };
+        // Diagnostics (rendered and JSON) and dep-info unmap `/forge-workspace`.
+        assert_eq!(warm.unmap(" --> /forge-workspace/src/included.rs:1:26"), " --> /w/one/src/included.rs:1:26");
+        assert_eq!(
+            warm.unmap(r#"{"spans":[{"file_name":"/forge-workspace/src/included.rs"}]}"#),
+            r#"{"spans":[{"file_name":"/w/one/src/included.rs"}]}"#
+        );
+        assert_eq!(
+            warm.unmap_depinfo("/t/debug/deps/libx.d: /forge-workspace/src/included.rs\n\n/forge-workspace/src/included.rs:\n"),
+            "/t/debug/deps/libx.d: /w/one/src/included.rs\n\n/w/one/src/included.rs:\n"
+        );
+        // Key normalization and store templating stay unchanged (`workspace` is None).
+        assert_eq!(warm.norm_workspace("/w/one/src/lib.rs"), "/w/one/src/lib.rs");
+        assert_eq!(warm.norm_input("/w/one/src/lib.rs"), "/w/one/src/lib.rs");
+        assert!(warm.resolve_input("$WORKSPACE/src/lib.rs").is_none());
+        assert_eq!(warm.to_template("/w/one/src/lib.rs").unwrap(), "/w/one/src/lib.rs");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_oso_prefix_keeps_target_dir_for_in_workspace_links_and_omits_warm() {
+        let dir = std::env::temp_dir().join(format!("forge-macos-oso-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws_root = dir.join("ws");
+        let subdir = ws_root.join("crates/app");
+        let target_in = ws_root.join("target");
+        let target_alt = ws_root.join("target-alt");
+        let target_out = dir.join("outside-target");
+        for p in [&subdir, &target_in, &target_alt, &target_out] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let ws_real = ws_root.canonicalize().unwrap();
+        let ws = Workspace {
+            real: ws_real.to_str().unwrap().to_owned(),
+            spelled: ws_root.to_str().unwrap().to_owned(),
+            manifest_dir: subdir.to_str().unwrap().to_owned(),
+        };
+
+        let debug_bin_line = format!(
+            "--crate-name app --crate-type bin --emit=dep-info,link -C debuginfo=2 --out-dir {}/debug/deps src/main.rs",
+            target_in.display()
+        );
+        let debug_bin = parse_invocation(&debug_bin_line).unwrap();
+        // In-workspace target at root: strips `.`, keys `forge:oso-rel=target`.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+        );
+        // Custom in-workspace target-alt: distinct `forge:oso-rel=target-alt` key.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_alt.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target-alt".into())))
+        );
+        // Subdirectory CWD: strips canonical workspace root explicitly.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &subdir, None),
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", ws.real), Some("forge:oso-rel=target".into())))
+        );
+        // Non-relocated build (workspace=None) with target inside cwd: strips `.`.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), None, &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+        );
+        // External CARGO_TARGET_DIR: strips target_dir with no oso-rel key tag.
+        assert_eq!(
+            macos_oso_prefix(&debug_bin, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), None))
+        );
+        // Stripped --release link: strips `.` without oso-rel key tag so it shares across external targets.
+        let release_bin_line = format!(
+            "--crate-name app --crate-type bin --emit=dep-info,link -C opt-level=3 -C strip=debuginfo --out-dir {}/release/deps src/main.rs",
+            target_in.display()
+        );
+        let release_bin = parse_invocation(&release_bin_line).unwrap();
+        assert_eq!(
+            macos_oso_prefix(&release_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), None))
+        );
+        // Warm incremental link: omitted completely (keeps absolute N_OSO paths).
+        let warm_bin_line = format!(
+            "--crate-name app --crate-type bin --emit=dep-info,link -C debuginfo=2 -C incremental={}/debug/incremental --out-dir {}/debug/deps src/main.rs",
+            target_in.display(),
+            target_in.display()
+        );
+        let warm_bin = parse_invocation(&warm_bin_line).unwrap();
+        assert_eq!(warm_bin.uncacheable, Some("incremental"));
+        assert_eq!(
+            macos_oso_prefix(&warm_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            None
+        );
+        // Non-link rlib and proc-macro: omitted.
+        let rlib_line = format!(
+            "--crate-name base --crate-type lib --emit=dep-info,metadata,link -C debuginfo=2 --out-dir {}/debug/deps src/lib.rs",
+            target_in.display()
+        );
+        let rlib = parse_invocation(&rlib_line).unwrap();
+        assert_eq!(macos_oso_prefix(&rlib, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        let proc_macro_line = format!(
+            "--crate-name pm --crate-type proc-macro --emit=dep-info,link --out-dir {}/debug/deps src/lib.rs",
+            target_in.display()
+        );
+        let proc_macro = parse_invocation(&proc_macro_line).unwrap();
+        assert_eq!(macos_oso_prefix(&proc_macro, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_portable_incremental_matches_cold_checkout_remap_gate() {
+        // `Invocation::parse` requires an absolute `--out-dir`.
+        let out_dir = if cfg!(windows) { r"C:\t\debug\deps" } else { "/t/debug/deps" };
+        let unix_args = [
+            "--crate-name", "foo", "--target", "x86_64-unknown-linux-gnu", "--out-dir", out_dir, "src/lib.rs",
+        ];
+        let unix_inv = Invocation::parse(unix_args).unwrap();
+        let msvc_args = [
+            "--crate-name", "foo", "--target", "x86_64-pc-windows-msvc", "--out-dir", out_dir, "src/lib.rs",
+        ];
+        let msvc_inv = Invocation::parse(msvc_args).unwrap();
+        let safe_out = (out_dir.to_string(), "/forge-out-dir/foo".to_string());
+
+        // Warm primary package with template-safe `OUT_DIR` (`build.rs`) is gated off just like cold.
+        assert!(checkout_remaps(&unix_inv, Some(&safe_out), true, true)[1].is_some());
+        // Template-unsafe `OUT_DIR` is not remapped on cold builds, so it does not gate warm either.
+        for bad in ["$bad", "#bad", "\"bad", ": bad"] {
+            let unsafe_out = (format!("{out_dir}{bad}"), "/forge-out-dir/foo".to_string());
+            assert_eq!(checkout_remaps(&unix_inv, Some(&unsafe_out), true, true), [None, None]);
+        }
+        // Warm primary package on MSVC is gated off just like cold.
+        assert!(checkout_remaps(&msvc_inv, None, true, true)[0].is_some());
+        // Plain warm primary package without `OUT_DIR` on Unix stays eligible.
+        assert_eq!(checkout_remaps(&unix_inv, None, true, true), [None, None]);
+        assert_eq!(checkout_remaps(&msvc_inv, Some(&safe_out), false, true), [None, None]);
+    }
+
     #[test]
     fn relative_out_dir_and_expansion_helpers() {
         let dir = store::test_dir("rel-out-dir");
@@ -14006,26 +14725,35 @@ mod tests {
         assert_eq!(found_session, session_dir);
         assert_eq!(found_path, session_path);
 
+        let store = Store::open(&dir.join("store")).unwrap();
         let captured = collect_incremental_session_for_store(
+            &store,
             &found_crate,
             &found_session,
             &found_path,
             &fresh,
-            false,
+            store::DEFAULT_INCR_MAX_BYTES,
+            0,
             |_| false,
         )
         .unwrap();
-        let names: Vec<&str> = captured.files.iter().map(|(_, f, _)| f.name.as_str()).collect();
-        assert_eq!(names, vec!["dep-graph.bin", "query-cache.bin"]);
+        assert_eq!(captured.pack.file_count, 2);
+        assert_eq!(
+            captured.pack.raw_bytes,
+            (b"clean-dep-graph".len() + b"clean-query-cache".len()) as u64
+        );
+        drop(captured);
 
         // A path leak in any session file rejects storing the incremental session.
         assert!(
             collect_incremental_session_for_store(
+                &store,
                 &found_crate,
                 &found_session,
                 &found_path,
                 &fresh,
-                false,
+                store::DEFAULT_INCR_MAX_BYTES,
+                b"clean-query".len(),
                 |data| contains(data, b"clean-query"),
             )
             .is_none()
@@ -14071,7 +14799,11 @@ mod tests {
         let session = store::IncrementalSession {
             crate_dir: "foo-1abc".into(),
             session_dir: "s-1000-2000-abcdef".into(),
-            files: vec![store::IncrementalFile { name: "dep-graph.bin".into(), sha: dep_sha, size: 9 }],
+            payload: store::IncrementalPayload::V1(vec![store::IncrementalFile {
+                name: "dep-graph.bin".into(),
+                sha: dep_sha,
+                size: 9,
+            }]),
         };
         store.write_manifest(&k1, &k2, &m).unwrap();
         store.write_incremental(&k1, &k2, &session).unwrap();
@@ -14112,7 +14844,11 @@ mod tests {
         let broken_session = store::IncrementalSession {
             crate_dir: "foo-missing".into(),
             session_dir: "s-1000-2000-abcdef".into(),
-            files: vec![store::IncrementalFile { name: "dep-graph.bin".into(), sha: missing_sha, size: 10 }],
+            payload: store::IncrementalPayload::V1(vec![store::IncrementalFile {
+                name: "dep-graph.bin".into(),
+                sha: missing_sha,
+                size: 10,
+            }]),
         };
         let k2_bad = "c".repeat(64);
         store.write_manifest(&k1, &k2_bad, &m).unwrap();
@@ -14127,6 +14863,48 @@ mod tests {
         assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
         assert!(!materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()));
         assert!(!store::has_finalized_incremental_session(&incr_dir2.join("foo-missing")));
+
+        // 4. V2 solid-zstd pack lazy restore touches v2/incr/ mtime on BOTH HIT and Edit 1.
+        let src_file = f.dir.join("v2-dep-graph.bin");
+        fs::write(&src_file, b"v2-solid-zstd-dep-graph-data").unwrap();
+        let staged = store
+            .stage_incremental_pack(
+                "foo-v2",
+                "s-2000-3000-abcdef",
+                &[("dep-graph.bin".into(), src_file, 28)],
+                16 << 20,
+                0,
+                |_| false,
+            )
+            .unwrap()
+            .unwrap();
+        let k2_v2 = "d".repeat(64);
+        store.write_manifest(&k1, &k2_v2, &m).unwrap();
+        assert!(store.write_incremental_pack(&k1, &k2_v2, staged).unwrap());
+        let v2_incr_record = store.incr_path(&k1, &k2_v2);
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(600);
+        fs::File::options().write(true).open(&v2_incr_record).unwrap().set_modified(old_time).unwrap();
+
+        let v2_manifest_path = f.ctx.store_root.join("v2/units/aa").join(&k1).join(&k2_v2);
+        let incr_dir3 = f.dir.join("proj3/target/release/incremental");
+        let unit3 = Unit {
+            incr: IncrementalPlan { cargo_dir: Some(&incr_dir3), stage_pending: true, ..IncrementalPlan::default() },
+            ..unit2
+        };
+        assert!(unit3.restore(&k1, &v2_manifest_path, &m).unwrap());
+        let hit_mtime = fs::metadata(&v2_incr_record).unwrap().modified().unwrap();
+        assert!(hit_mtime > old_time, "store HIT must refresh v2/incr/ LRU mtime");
+        assert!(!store::has_finalized_incremental_session(&incr_dir3.join("foo-v2")));
+
+        // Backdate again before Edit 1 materialization and verify materialize refreshes mtime too.
+        fs::File::options().write(true).open(&v2_incr_record).unwrap().set_modified(old_time).unwrap();
+        assert!(materialize_pending_incremental(&store, &incr_dir3, &inv.output_stem()));
+        let edit_mtime = fs::metadata(&v2_incr_record).unwrap().modified().unwrap();
+        assert!(edit_mtime > old_time, "Edit 1 materialization must refresh v2/incr/ LRU mtime");
+        assert_eq!(
+            fs::read(incr_dir3.join("foo-v2/s-2000-3000-abcdef/dep-graph.bin")).unwrap(),
+            b"v2-solid-zstd-dep-graph-data"
+        );
     }
 
     #[test]

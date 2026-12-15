@@ -942,3 +942,86 @@ fn a_build_collects_the_object_cache_when_only_it_is_due() {
     gc_done(&cache);
     assert!(newest.exists());
 }
+
+#[test]
+fn store_config_incr_max_size_set_get_unset_and_status() {
+    let tmp = TempDir::new("incr-max-size-cli");
+    let home = tmp.path().join("forge-home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    // 1. Default before config exists (must not create $FORGE_HOME).
+    let get_default = run_forge(&home, &repo, &["store", "config", "get", "incr-max-size"], &[]);
+    assert!(get_default.status.success(), "{}", combined(&get_default));
+    let out = String::from_utf8_lossy(&get_default.stdout);
+    assert!(out.contains("402.7 MB") && out.contains("default"), "{out}");
+    assert!(!home.exists(), "read-only `config get` must not create $FORGE_HOME");
+
+    // 2. `set incr-max-size 256M` persists `store.incr_max_size` and shows in `get` and `status`.
+    let set = run_forge(&home, &repo, &["store", "config", "set", "incr-max-size", "256M"], &[]);
+    assert!(set.status.success(), "{}", combined(&set));
+    let get_cfg = run_forge(&home, &repo, &["store", "config", "get", "incr-max-size"], &[]);
+    assert!(get_cfg.status.success(), "{}", combined(&get_cfg));
+    let out = String::from_utf8_lossy(&get_cfg.stdout);
+    assert!(out.contains("256M") && out.contains("config"), "{out}");
+
+    let status = run_forge(&home, &repo, &["store", "status"], &[]);
+    assert!(status.status.success(), "{}", combined(&status));
+    let st_out = String::from_utf8_lossy(&status.stdout);
+    assert!(st_out.contains("incremental      0 B / 256.0 MB (0 sessions)"), "{st_out}");
+
+    // 3. `FORGE_STORE_INCR_MAX_SIZE` overrides config.
+    let get_env = run_forge(
+        &home,
+        &repo,
+        &["store", "config", "get", "incr-max-size"],
+        &[("FORGE_STORE_INCR_MAX_SIZE", "128M")],
+    );
+    assert!(get_env.status.success(), "{}", combined(&get_env));
+    let out = String::from_utf8_lossy(&get_env.stdout);
+    assert!(out.contains("128M") && out.contains("env FORGE_STORE_INCR_MAX_SIZE"), "{out}");
+
+    // 4. `set incr-max-size 0` disables incremental pack caching.
+    let set_zero = run_forge(&home, &repo, &["store", "config", "set", "incr-max-size", "0"], &[]);
+    assert!(set_zero.status.success(), "{}", combined(&set_zero));
+    let st_disabled = run_forge(&home, &repo, &["store", "status"], &[]);
+    assert!(st_disabled.status.success(), "{}", combined(&st_disabled));
+    assert!(
+        String::from_utf8_lossy(&st_disabled.stdout).contains("incremental      0 B / 0 B (0 sessions, disabled)"),
+        "{}",
+        combined(&st_disabled)
+    );
+
+    // 5. `unset incr-max-size` restores default.
+    let unset = run_forge(&home, &repo, &["store", "config", "unset", "incr-max-size"], &[]);
+    assert!(unset.status.success(), "{}", combined(&unset));
+    let get_after = run_forge(&home, &repo, &["store", "config", "get", "incr-max-size"], &[]);
+    assert!(get_after.status.success(), "{}", combined(&get_after));
+    assert!(String::from_utf8_lossy(&get_after.stdout).contains("default"), "{}", combined(&get_after));
+
+    // 6. Invalid size and missing size exit with code 2 without modifying the store path.
+    let bad = run_forge(&home, &repo, &["store", "config", "set", "incr-max-size", "not-a-size"], &[]);
+    assert_eq!(bad.status.code(), Some(2), "{}", combined(&bad));
+
+    let expected_store = home.join("store").to_str().unwrap().to_owned();
+    for bare in ["incr-max-size", "incr_max_size", "--incr-max-size"] {
+        let out = run_forge(&home, &repo, &["store", "config", "set", bare], &[]);
+        assert_eq!(out.status.code(), Some(2), "bare `{bare}`: {}", combined(&out));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"), "bare `{bare}`: {}", combined(&out));
+        let path_out = run_forge(&home, &repo, &["store", "path"], &[]);
+        assert!(path_out.status.success(), "{}", combined(&path_out));
+        assert_eq!(
+            String::from_utf8_lossy(&path_out.stdout).trim(),
+            expected_store,
+            "bare `{bare}` must not modify the global store path"
+        );
+    }
+
+    // Bare `incr-max-size` / `incr_max_size` on a fresh FORGE_HOME must not create config.toml either.
+    let fresh_home = tmp.path().join("fresh-home");
+    for bare in ["incr-max-size", "incr_max_size"] {
+        let out = run_forge(&fresh_home, &repo, &["store", "config", "set", bare], &[]);
+        assert_eq!(out.status.code(), Some(2), "fresh bare `{bare}`: {}", combined(&out));
+        assert!(!fresh_home.exists(), "bare `{bare}` must not create $FORGE_HOME");
+    }
+}

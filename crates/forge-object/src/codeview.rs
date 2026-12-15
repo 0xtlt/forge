@@ -17,12 +17,15 @@
 //!   `LF_ARGLIST`, one `void ()` procedure type that refers to it, and an
 //!   `LF_FUNC_ID` per name.
 
-use forge_ir::{DebugFunc, DebugInfo};
+use forge_codegen::DebugFrameBase;
+use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar, FuncId};
 use object::pe;
 use object::write::{Object, Relocation, SectionId, SymbolId};
 use object::{RelocationFlags, SectionKind};
+use rustc_hash::FxHashMap;
 
 use crate::ObjectError;
+use crate::dwarf::lookup_slot;
 
 /// A function with code of its own in the object.
 pub(crate) struct CvFunc<'a> {
@@ -30,6 +33,10 @@ pub(crate) struct CvFunc<'a> {
     /// Addend for `sym` when it names a section rather than the function.
     pub addend: i64,
     pub size: u32,
+    /// Byte length from function start covered by `slots` (equals `size` except
+    /// for Win64 C++ EH functions with trailing funclets whose `rbp` holds the
+    /// establisher's `rsp` rather than the parent frame pointer).
+    pub var_range_len: u32,
     pub func: &'a DebugFunc,
     /// `(code offset, packed location)` rows, by increasing offset (see
     /// [`forge_ir::pack_loc`]); the function's own line covers the code
@@ -39,6 +46,10 @@ pub(crate) struct CvFunc<'a> {
     pub global: bool,
     /// In a COMDAT: its records go to a `.debug$S` of its own.
     pub comdat: bool,
+    /// Base register that `slots` offsets are relative to.
+    pub frame_base: DebugFrameBase,
+    /// Frame offset of each IR stack slot, sorted by slot index.
+    pub slots: &'a [(u32, i64)],
 }
 
 const CV_SIGNATURE_C13: u32 = 4;
@@ -49,16 +60,49 @@ const DEBUG_S_FILECHKSMS: u32 = 0xf4;
 
 const S_OBJNAME: u16 = 0x1101;
 const S_COMPILE3: u16 = 0x113c;
+const S_LOCAL: u16 = 0x113e;
+const S_DEFRANGE_REGISTER_REL: u16 = 0x1145;
 const S_LPROC32_ID: u16 = 0x1146;
 const S_GPROC32_ID: u16 = 0x1147;
 const S_PROC_ID_END: u16 = 0x114f;
 
 const LF_PROCEDURE: u16 = 0x1008;
 const LF_ARGLIST: u16 = 0x1201;
+const LF_STRUCTURE: u16 = 0x1505;
 const LF_FUNC_ID: u16 = 0x1601;
+/// `CV_prop_t::fwdref`: opaque forward declaration with zero fields and no field list.
+const CV_PROP_FWDREF: u16 = 0x0080;
+const LF_USHORT: u16 = 0x8002;
+const LF_ULONG: u16 = 0x8004;
 /// The first type index of an object's own records.
 const FIRST_TYPE: u32 = 0x1000;
 const T_VOID: u32 = 0x0003;
+const T_BOOL08: u32 = 0x0030;
+const T_REAL32: u32 = 0x0040;
+const T_REAL64: u32 = 0x0041;
+const T_REAL128: u32 = 0x0045;
+const T_REAL16: u32 = 0x0046;
+const T_INT1: u32 = 0x0068;
+const T_UINT1: u32 = 0x0069;
+const T_INT2: u32 = 0x0072;
+const T_UINT2: u32 = 0x0073;
+const T_INT4: u32 = 0x0074;
+const T_UINT4: u32 = 0x0075;
+const T_INT8: u32 = 0x0076;
+const T_UINT8: u32 = 0x0077;
+const T_INT16: u32 = 0x0078;
+const T_UINT16: u32 = 0x0079;
+const T_CHAR32: u32 = 0x007b;
+const T_32PVOID: u32 = 0x0403;
+const T_64PVOID: u32 = 0x0603;
+
+const CV_AMD64_RBP: u16 = 0x014e;
+const CV_AMD64_RSP: u16 = 0x014f;
+const CV_ARM64_FP: u16 = 0x004f;
+const CV_ARM64_SP: u16 = 0x0051;
+
+/// Maximum byte span covered by a single `CV_LVAR_ADDR_RANGE` (`u16` cap).
+const MAX_DEFRANGE: u32 = 0xf000;
 
 /// `CV_CFL_RUST`.
 const LANGUAGE_RUST: u32 = 0x15;
@@ -160,9 +204,64 @@ impl DebugS {
     }
 }
 
-/// Appends `f`'s procedure records to the symbol records `syms`, and its
-/// address pair to `relocs`.
-fn proc(syms: &mut Vec<u8>, relocs: &mut Vec<(usize, SymbolId, i64)>, f: &CvFunc<'_>, type_index: u32) {
+fn cv_basic_type(kind: DebugTypeKind, size: u32) -> Option<u32> {
+    Some(match (kind, size) {
+        (DebugTypeKind::Signed, 1) => T_INT1,
+        (DebugTypeKind::Signed, 2) => T_INT2,
+        (DebugTypeKind::Signed, 4) => T_INT4,
+        (DebugTypeKind::Signed, 8) => T_INT8,
+        (DebugTypeKind::Signed, 16) => T_INT16,
+        (DebugTypeKind::Unsigned, 1) => T_UINT1,
+        (DebugTypeKind::Unsigned, 2) => T_UINT2,
+        (DebugTypeKind::Unsigned, 4) => T_UINT4,
+        (DebugTypeKind::Unsigned, 8) => T_UINT8,
+        (DebugTypeKind::Unsigned, 16) => T_UINT16,
+        (DebugTypeKind::Float, 2) => T_REAL16,
+        (DebugTypeKind::Float, 4) => T_REAL32,
+        (DebugTypeKind::Float, 8) => T_REAL64,
+        (DebugTypeKind::Float, 16) => T_REAL128,
+        (DebugTypeKind::Bool, 1) => T_BOOL08,
+        (DebugTypeKind::Char, 4) => T_CHAR32,
+        (DebugTypeKind::Pointer, 4) => T_32PVOID,
+        (DebugTypeKind::Pointer, 8) => T_64PVOID,
+        (DebugTypeKind::Unit, _) => T_VOID,
+        _ => return None,
+    })
+}
+
+fn cv_base_reg(base: DebugFrameBase, amd64: bool) -> Option<u16> {
+    match (base, amd64) {
+        (DebugFrameBase::FramePointer, true) => Some(CV_AMD64_RBP),
+        (DebugFrameBase::StackPointer, true) => Some(CV_AMD64_RSP),
+        (DebugFrameBase::FramePointer, false) => Some(CV_ARM64_FP),
+        (DebugFrameBase::StackPointer, false) => Some(CV_ARM64_SP),
+        (DebugFrameBase::Cfa, _) => None,
+    }
+}
+
+fn write_numeric_leaf(out: &mut Vec<u8>, size: u32) {
+    if size < 0x8000 {
+        u16le(out, size as u16);
+    } else if size <= u16::MAX as u32 {
+        u16le(out, LF_USHORT);
+        u16le(out, size as u16);
+    } else {
+        u16le(out, LF_ULONG);
+        u32le(out, size);
+    }
+}
+
+/// Appends `f`'s procedure records (plus `S_LOCAL` and `S_DEFRANGE_REGISTER_REL`
+/// for its variables) to the symbol records `syms`, and address pairs to `relocs`.
+fn proc(
+    syms: &mut Vec<u8>,
+    relocs: &mut Vec<(usize, SymbolId, i64)>,
+    f: &CvFunc<'_>,
+    type_index: u32,
+    vars: &[&DebugVar],
+    struct_types: &FxHashMap<(&str, u32), u32>,
+    amd64: bool,
+) {
     let name = truncate_name(&f.func.name);
     let mut body = Vec::with_capacity(40 + name.len());
     u32le(&mut body, 0); // parent
@@ -178,6 +277,40 @@ fn proc(syms: &mut Vec<u8>, relocs: &mut Vec<(usize, SymbolId, i64)>, f: &CvFunc
     body.push(0); // flags
     cstr(&mut body, name);
     symbol(syms, if f.global { S_GPROC32_ID } else { S_LPROC32_ID }, &body);
+    if !vars.is_empty()
+        && let Some(reg) = cv_base_reg(f.frame_base, amd64)
+    {
+        let mut local_body = Vec::new();
+        let mut range_body = [0u8; 16];
+        for &v in vars {
+            let Some(slot) = v.slot else { continue };
+            let Some(base_off) = lookup_slot(f.slots, slot) else { continue };
+            let Some(offset) = base_off.checked_add(v.offset).and_then(|o| i32::try_from(o).ok()) else { continue };
+            let vtype = cv_basic_type(v.type_kind, v.type_size)
+                .or_else(|| struct_types.get(&(truncate_name(&v.type_name), v.type_size)).copied())
+                .unwrap_or(T_VOID);
+            local_body.clear();
+            u32le(&mut local_body, vtype);
+            u16le(&mut local_body, u16::from(v.arg)); // CV_LVARFLAGS::fIsParam
+            cstr(&mut local_body, truncate_name(&v.name));
+            symbol(syms, S_LOCAL, &local_body);
+            // Emit one or more S_DEFRANGE_REGISTER_REL chunks covering the parent body.
+            let range_end = f.var_range_len.min(f.size);
+            let mut start = 0u32;
+            while start < range_end {
+                let len = (range_end - start).min(MAX_DEFRANGE);
+                range_body[0..2].copy_from_slice(&reg.to_le_bytes());
+                range_body[2..4].copy_from_slice(&0u16.to_le_bytes());
+                range_body[4..8].copy_from_slice(&offset.to_le_bytes());
+                range_body[8..12].copy_from_slice(&0u32.to_le_bytes());
+                range_body[12..14].copy_from_slice(&0u16.to_le_bytes());
+                range_body[14..16].copy_from_slice(&(len as u16).to_le_bytes());
+                relocs.push((syms.len() + 4 + 8, f.sym, f.addend + i64::from(start)));
+                symbol(syms, S_DEFRANGE_REGISTER_REL, &range_body);
+                start += len;
+            }
+        }
+    }
     symbol(syms, S_PROC_ID_END, &[]);
 }
 
@@ -224,9 +357,17 @@ fn lines(func: &DebugFunc, locs: &[(u32, u64)], size: u32, files: u32) -> Vec<u8
 }
 
 /// Appends the subsections of `f` (its procedure and line table) to `s`.
-fn function(s: &mut DebugS, f: &CvFunc<'_>, type_index: u32, files: u32) {
+fn function(
+    s: &mut DebugS,
+    f: &CvFunc<'_>,
+    type_index: u32,
+    files: u32,
+    vars: &[&DebugVar],
+    struct_types: &FxHashMap<(&str, u32), u32>,
+    amd64: bool,
+) {
     let (mut syms, mut relocs) = (Vec::new(), Vec::new());
-    proc(&mut syms, &mut relocs, f, type_index);
+    proc(&mut syms, &mut relocs, f, type_index, vars, struct_types, amd64);
     s.subsection(DEBUG_S_SYMBOLS, &syms, &relocs);
     let lines = lines(f.func, f.rows, f.size, files);
     if !lines.is_empty() {
@@ -287,7 +428,7 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
     u16le(&mut procedure, 0); // parameters
     u32le(&mut procedure, FIRST_TYPE);
     type_record(&mut types, LF_PROCEDURE, &procedure);
-    let mut ids: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::default();
+    let mut ids: FxHashMap<&str, u32> = FxHashMap::default();
     let mut type_of = Vec::with_capacity(funcs.len());
     for f in funcs {
         let name = truncate_name(&f.func.name);
@@ -300,6 +441,34 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
             type_record(&mut types, LF_FUNC_ID, &body);
             next
         }));
+    }
+    // Group variables by function once in O(V) and emit opaque LF_STRUCTURE
+    // records in `.debug$T` for composite variable types.
+    let mut vars_by_func: FxHashMap<FuncId, Vec<&DebugVar>> = FxHashMap::default();
+    let mut struct_types: FxHashMap<(&str, u32), u32> = FxHashMap::default();
+    if !dbg.vars.is_empty() {
+        let mut next_type = FIRST_TYPE + 2 + ids.len() as u32;
+        vars_by_func.reserve(funcs.len().min(dbg.vars.len()));
+        for v in &dbg.vars {
+            vars_by_func.entry(v.func).or_default().push(v);
+            if cv_basic_type(v.type_kind, v.type_size).is_none() {
+                let name = truncate_name(&v.type_name);
+                struct_types.entry((name, v.type_size)).or_insert_with(|| {
+                    let ti = next_type;
+                    next_type += 1;
+                    let mut body = Vec::with_capacity(24 + name.len());
+                    u16le(&mut body, 0); // count
+                    u16le(&mut body, CV_PROP_FWDREF); // properties: forward reference (no field list)
+                    u32le(&mut body, 0); // field list
+                    u32le(&mut body, 0); // derived
+                    u32le(&mut body, 0); // vshape
+                    write_numeric_leaf(&mut body, v.type_size);
+                    cstr(&mut body, name);
+                    type_record(&mut types, LF_STRUCTURE, &body);
+                    ti
+                });
+            }
+        }
     }
 
     let files = dbg.files.len() as u32;
@@ -322,16 +491,17 @@ pub(crate) fn emit(obj: &mut Object<'_>, dbg: &DebugInfo, funcs: &[CvFunc<'_>], 
 
     let mut own = Vec::with_capacity(funcs.len());
     for (f, &type_index) in funcs.iter().zip(&type_of) {
+        let vars = vars_by_func.get(&f.func.func).map(Vec::as_slice).unwrap_or(&[]);
         if f.comdat {
             let sec = obj.add_section(Vec::new(), b".debug$S".to_vec(), SectionKind::Debug);
             // A COMDAT's sections each need a symbol.
             obj.section_symbol(sec);
             let mut s = DebugS::new();
-            function(&mut s, f, type_index, files);
+            function(&mut s, f, type_index, files, vars, &struct_types, amd64);
             s.write(obj, sec, amd64)?;
             own.push(Some(sec));
         } else {
-            function(&mut head, f, type_index, files);
+            function(&mut head, f, type_index, files, vars, &struct_types, amd64);
             own.push(None);
         }
     }
@@ -446,5 +616,66 @@ mod tests {
     fn type_record_rejects_oversized_record() {
         let mut out = Vec::new();
         type_record(&mut out, LF_FUNC_ID, &vec![0u8; 0x10000]);
+    }
+
+    #[test]
+    fn codeview_emission_scales_linearly_for_40k_functions() {
+        use object::{Architecture, BinaryFormat, Endianness};
+
+        const NF: usize = 40_000;
+        const NV: usize = 5;
+        let mut obj = Object::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);
+        let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+        let sym = obj.section_symbol(text);
+        let mut funcs = Vec::with_capacity(NF);
+        let mut vars = Vec::with_capacity(NF * NV);
+        for i in 0..NF {
+            let fid = FuncId::new(i);
+            funcs.push(DebugFunc { func: fid, name: format!("m::f{i}"), linkage_name: format!("f{i}"), file: 0, line: 1 });
+            for j in 0..NV {
+                vars.push(DebugVar {
+                    func: fid,
+                    name: format!("v{j}"),
+                    type_name: if j == 4 { "m::Pair".into() } else { "i64".into() },
+                    type_size: if j == 4 { 16 } else { 8 },
+                    type_kind: if j == 4 { DebugTypeKind::Composite } else { DebugTypeKind::Signed },
+                    file: 0,
+                    line: 2 + j as u32,
+                    arg: j == 0,
+                    slot: Some(j as u32),
+                    offset: 0,
+                });
+            }
+        }
+        let dbg = DebugInfo {
+            producer: "forge".into(),
+            name: "big".into(),
+            comp_dir: r"D:\w".into(),
+            files: vec!["a.rs".into()],
+            funcs,
+            vars,
+        };
+        let slots: Vec<(u32, i64)> = (0..NV as u32).map(|j| (j, -8 - 8 * i64::from(j))).collect();
+        let cv: Vec<CvFunc<'_>> = dbg
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(i, func)| CvFunc {
+                sym,
+                addend: (i * 16) as i64,
+                size: 16,
+                var_range_len: 16,
+                func,
+                rows: &[],
+                global: true,
+                comdat: false,
+                frame_base: DebugFrameBase::FramePointer,
+                slots: &slots,
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        emit(&mut obj, &dbg, &cv, true).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(elapsed.as_secs_f64() < 5.0, "codeview::emit took {elapsed:?} for {NF} funcs x {NV} vars");
     }
 }

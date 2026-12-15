@@ -1,7 +1,10 @@
 //! DWARF line tables (version 4): `.debug_line`, and a compile unit in
 //! `.debug_info` / `.debug_abbrev` with one subprogram per function (name,
-//! address range, declaration line). Strings are inline (`DW_FORM_string`),
-//! so no `.debug_str` and no relocations into it.
+//! address range, declaration line). With variable debug info (full debug
+//! info at `-Copt-level=0`) subprograms also emit `DW_AT_frame_base`,
+//! `DW_TAG_formal_parameter` and `DW_TAG_variable` children with
+//! `DW_OP_fbreg` locations, plus base and structure type DIEs. Strings are
+//! inline (`DW_FORM_string`), so no `.debug_str` and no relocations into it.
 //!
 //! On ELF each function is its own line-table sequence (its own section:
 //! the linker is free to move or drop it). On Mach-O, where the functions
@@ -13,9 +16,11 @@
 //! `prologue_end`, where a debugger stops for a breakpoint on the function.
 //! Rows have file, line and column.
 
-use forge_ir::{DebugFunc, DebugInfo};
+use forge_codegen::DebugFrameBase;
+use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar, FuncId};
 use object::write::{Object, Relocation, SectionId, SymbolId};
-use object::{BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
+use object::{Architecture, BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
+use rustc_hash::FxHashMap;
 
 use crate::ObjectError;
 
@@ -32,6 +37,46 @@ pub(crate) struct DebugRange<'a> {
     /// [`forge_ir::pack_loc`]); the function's own line covers the code
     /// before the first row.
     pub rows: &'a [(u32, u64)],
+    /// Base location that `slots` offsets are relative to.
+    pub frame_base: DebugFrameBase,
+    /// Frame offset of each IR stack slot, sorted by slot index.
+    pub slots: &'a [(u32, i64)],
+}
+
+#[inline]
+pub(crate) fn lookup_slot(slots: &[(u32, i64)], slot: u32) -> Option<i64> {
+    if let Some(&(s, off)) = slots.get(slot as usize)
+        && s == slot
+    {
+        return Some(off);
+    }
+    slots.binary_search_by_key(&slot, |&(s, _)| s).ok().map(|i| slots[i].1)
+}
+
+fn frame_base_op(arch: Architecture, base: DebugFrameBase) -> u8 {
+    match base {
+        DebugFrameBase::Cfa => 0x9c, // DW_OP_call_frame_cfa
+        DebugFrameBase::FramePointer => match arch {
+            Architecture::Aarch64 => 0x6d, // DW_OP_reg29 (x29)
+            _ => 0x56,                     // DW_OP_reg6 (rbp)
+        },
+        DebugFrameBase::StackPointer => match arch {
+            Architecture::Aarch64 => 0x6f, // DW_OP_reg31 (sp)
+            _ => 0x57,                     // DW_OP_reg7 (rsp)
+        },
+    }
+}
+
+fn dwarf_base_encoding(kind: DebugTypeKind) -> Option<u8> {
+    match kind {
+        DebugTypeKind::Signed => Some(0x05),   // DW_ATE_signed
+        DebugTypeKind::Unsigned => Some(0x07), // DW_ATE_unsigned
+        DebugTypeKind::Float => Some(0x04),    // DW_ATE_float
+        DebugTypeKind::Bool => Some(0x02),     // DW_ATE_boolean
+        DebugTypeKind::Char => Some(0x10),     // DW_ATE_UTF
+        DebugTypeKind::Pointer => Some(0x01),  // DW_ATE_address
+        DebugTypeKind::Unit | DebugTypeKind::Composite => None,
+    }
 }
 
 fn uleb(out: &mut Vec<u8>, mut v: u64) {
@@ -279,6 +324,7 @@ pub(crate) fn emit(
     } else if use_range_list {
         abbrev.extend_from_slice(&[0x11, 0x01, 0x55, 0x17]); // low_pc, addr (0); ranges, sec_offset
     }
+    let has_vars = !dbg.vars.is_empty();
     #[rustfmt::skip]
     abbrev.extend_from_slice(&[
         0, 0,
@@ -291,8 +337,50 @@ pub(crate) fn emit(
         0x3a, 0x0f, // decl_file, udata
         0x3b, 0x0f, // decl_line, udata
         0, 0,
-        0,
     ]);
+    if has_vars {
+        #[rustfmt::skip]
+        abbrev.extend_from_slice(&[
+            // 3: DW_TAG_subprogram, has children
+            3, 0x2e, 1,
+            0x11, 0x01, // low_pc, addr
+            0x12, 0x06, // high_pc, data4 (size)
+            0x03, 0x08, // name, string
+            0x6e, 0x08, // linkage_name, string
+            0x3a, 0x0f, // decl_file, udata
+            0x3b, 0x0f, // decl_line, udata
+            0x40, 0x18, // frame_base, exprloc
+            0, 0,
+            // 4: DW_TAG_formal_parameter
+            4, 0x05, 0,
+            0x03, 0x08, // name, string
+            0x49, 0x13, // type, ref4
+            0x02, 0x18, // location, exprloc
+            0x3a, 0x0f, // decl_file, udata
+            0x3b, 0x0f, // decl_line, udata
+            0, 0,
+            // 5: DW_TAG_variable
+            5, 0x34, 0,
+            0x03, 0x08, // name, string
+            0x49, 0x13, // type, ref4
+            0x02, 0x18, // location, exprloc
+            0x3a, 0x0f, // decl_file, udata
+            0x3b, 0x0f, // decl_line, udata
+            0, 0,
+            // 6: DW_TAG_base_type
+            6, 0x24, 0,
+            0x03, 0x08, // name, string
+            0x0b, 0x0f, // byte_size, udata
+            0x3e, 0x0b, // encoding, data1
+            0, 0,
+            // 7: DW_TAG_structure_type (composite / unit)
+            7, 0x13, 0,
+            0x03, 0x08, // name, string
+            0x0b, 0x0f, // byte_size, udata
+            0, 0,
+        ]);
+    }
+    abbrev.push(0);
     obj.append_section_data(abbrev_sec, &abbrev, 1);
 
     // ---- .debug_line
@@ -341,11 +429,30 @@ pub(crate) fn emit(
     }
 
     // ---- .debug_info
+    // Group debug variables by function once in O(V) and deduplicate type DIEs
+    // with a hash map so emission stays strictly O(F + V).
+    let mut vars_by_func: FxHashMap<FuncId, Vec<&DebugVar>> = FxHashMap::default();
+    let mut type_keys: Vec<(&str, u32, DebugTypeKind)> = Vec::new();
+    let mut type_index: FxHashMap<(&str, u32, DebugTypeKind), usize> = FxHashMap::default();
+    if has_vars {
+        vars_by_func.reserve(fns.len().min(dbg.vars.len()));
+        for v in &dbg.vars {
+            vars_by_func.entry(v.func).or_default().push(v);
+            let key = (v.type_name.as_str(), v.type_size, v.type_kind);
+            type_index.entry(key).or_insert_with(|| {
+                let idx = type_keys.len();
+                type_keys.push(key);
+                idx
+            });
+        }
+    }
     let info_cap = 128
         + dbg.producer.len()
         + dbg.name.len()
         + dbg.comp_dir.len()
-        + fns.iter().map(|r| 24 + r.func.name.len() + r.func.linkage_name.len()).sum::<usize>();
+        + fns.iter().map(|r| 28 + r.func.name.len() + r.func.linkage_name.len()).sum::<usize>()
+        + type_keys.iter().map(|t| t.0.len() + 8).sum::<usize>()
+        + dbg.vars.iter().map(|v| 24 + v.name.len()).sum::<usize>();
     let mut info = Vec::with_capacity(info_cap);
     info.extend_from_slice(&[0; 4]); // unit_length
     info.extend_from_slice(&4u16.to_le_bytes());
@@ -371,8 +478,38 @@ pub(crate) fn emit(
         ranges_at = Some(info.len() as u64);
         info.extend_from_slice(&[0; 4]);
     }
+    // Type DIEs, and their CU-relative offsets (`DW_FORM_ref4`).
+    let mut type_at = Vec::with_capacity(type_keys.len());
+    for &(name, size, kind) in &type_keys {
+        type_at.push(info.len() as u32);
+        if let Some(encoding) = dwarf_base_encoding(kind) {
+            info.push(6); // DW_TAG_base_type
+            cstr(&mut info, name);
+            uleb(&mut info, u64::from(size));
+            info.push(encoding);
+        } else {
+            info.push(7); // DW_TAG_structure_type
+            cstr(&mut info, name);
+            uleb(&mut info, u64::from(size));
+        }
+    }
+    let arch = obj.architecture();
+    let mut resolved: Vec<(&DebugVar, i64)> = Vec::new();
+    let mut expr: Vec<u8> = Vec::with_capacity(16);
     for r in fns {
-        info.push(2);
+        resolved.clear();
+        if let Some(vars) = vars_by_func.get(&r.func.func) {
+            for &v in vars {
+                if let Some(slot) = v.slot
+                    && let Some(base_off) = lookup_slot(r.slots, slot)
+                    && let Some(total) = base_off.checked_add(v.offset)
+                {
+                    resolved.push((v, total));
+                }
+            }
+        }
+        let has_children = !resolved.is_empty();
+        info.push(if has_children { 3 } else { 2 });
         info_relocs.push((info.len() as u64, r.sym, r.addend));
         info.extend_from_slice(&[0; 8]);
         info.extend_from_slice(&(r.size as u32).to_le_bytes());
@@ -381,6 +518,23 @@ pub(crate) fn emit(
         // (0: no file, for an index that is none of the unit's files.)
         uleb(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
         uleb(&mut info, r.func.line as u64);
+        if has_children {
+            info.extend_from_slice(&[1, frame_base_op(arch, r.frame_base)]);
+            for &(v, fb_off) in &resolved {
+                info.push(if v.arg { 4 } else { 5 });
+                cstr(&mut info, &v.name);
+                let tidx = type_index[&(v.type_name.as_str(), v.type_size, v.type_kind)];
+                info.extend_from_slice(&type_at[tidx].to_le_bytes());
+                expr.clear();
+                expr.push(0x91); // DW_OP_fbreg
+                sleb(&mut expr, fb_off);
+                uleb(&mut info, expr.len() as u64);
+                info.extend_from_slice(&expr);
+                uleb(&mut info, if (v.file as usize) < dbg.files.len() { v.file as u64 + 1 } else { 0 });
+                uleb(&mut info, v.line as u64);
+            }
+            info.push(0); // end of the subprogram's children
+        }
     }
     info.push(0); // end of the unit's children
     let len = (info.len() - 4) as u32;
@@ -627,10 +781,10 @@ mod tests {
         // A at 0 (12 bytes), B at 16 (10, after padding), C at 26 (no line
         // of its own), D at 40. Listed out of address order.
         let fns = [
-            DebugRange { sym, addend: 16, size: 10, func: &f20, rows: &b },
-            DebugRange { sym, addend: 0, size: 12, func: &f7, rows: &a },
-            DebugRange { sym, addend: 40, size: 8, func: &f20, rows: &d },
-            DebugRange { sym, addend: 26, size: 6, func: &f0, rows: &c },
+            DebugRange { sym, addend: 16, size: 10, func: &f20, rows: &b, frame_base: DebugFrameBase::Cfa, slots: &[] },
+            DebugRange { sym, addend: 0, size: 12, func: &f7, rows: &a, frame_base: DebugFrameBase::Cfa, slots: &[] },
+            DebugRange { sym, addend: 40, size: 8, func: &f20, rows: &d, frame_base: DebugFrameBase::Cfa, slots: &[] },
+            DebugRange { sym, addend: 26, size: 6, func: &f0, rows: &c, frame_base: DebugFrameBase::Cfa, slots: &[] },
         ];
         // Every row at its address, and the ends of the sequences.
         let decode_program = |p: &[u8], relocs: &[(u64, SymbolId, i64)]| {
@@ -680,14 +834,14 @@ mod tests {
             let funcs: Vec<_> = (0..sizes.len())
                 .map(|k| DebugFunc { func: forge_ir::FuncId::new(k), name: format!("f{k}"), linkage_name: format!("f{k}"), file: 0, line: 3 })
                 .collect();
-            let dbg = DebugInfo { producer: "p".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs: funcs.clone() };
+            let dbg = DebugInfo { producer: "p".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs: funcs.clone(), vars: Vec::new() };
             let fns: Vec<_> = sizes
                 .iter()
                 .zip(&funcs)
                 .map(|(&size, func)| {
                     let sec = obj.add_section(Vec::new(), format!(".text.{}", func.name).into_bytes(), SectionKind::Text);
                     obj.append_section_data(sec, &vec![0xc3; size as usize], 16);
-                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, rows: &[] }
+                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[] }
                 })
                 .collect();
             emit(&mut obj, &dbg, &fns, &[]).unwrap();
@@ -705,5 +859,136 @@ mod tests {
         let (abbrev, ranges) = unit(&[5, 9]);
         assert!(unit_attrs(&abbrev).ends_with(&[0x11, 0x01, 0x55, 0x17]), "{abbrev:x?}");
         assert_eq!(ranges, Some((48, 4)));
+    }
+
+    #[test]
+    fn subprograms_emit_scalar_composite_and_frame_base_variants() {
+        use object::{Object as _, ObjectSection as _};
+
+        for (arch, sp_op) in [(Architecture::X86_64, 0x57u8), (Architecture::Aarch64, 0x6fu8)] {
+            let mut obj = Object::new(BinaryFormat::Elf, arch, object::Endianness::Little);
+            let t0 = obj.add_section(Vec::new(), b".text.f0".to_vec(), SectionKind::Text);
+            let t1 = obj.add_section(Vec::new(), b".text.f1".to_vec(), SectionKind::Text);
+            let s0 = obj.section_symbol(t0);
+            let s1 = obj.section_symbol(t1);
+            let funcs = vec![
+                DebugFunc { func: FuncId::new(0), name: "m::f0".into(), linkage_name: "f0".into(), file: 0, line: 3 },
+                DebugFunc { func: FuncId::new(1), name: "m::f1".into(), linkage_name: "f1".into(), file: 0, line: 9 },
+            ];
+            let dbg = DebugInfo {
+                producer: "forge".into(),
+                name: "unit".into(),
+                comp_dir: "/src".into(),
+                files: vec!["lib.rs".into()],
+                funcs,
+                vars: vec![
+                    DebugVar {
+                        func: FuncId::new(0),
+                        name: "n".into(),
+                        type_name: "u32".into(),
+                        type_size: 4,
+                        type_kind: DebugTypeKind::Unsigned,
+                        file: 0,
+                        line: 3,
+                        arg: true,
+                        slot: Some(0),
+                        offset: 0,
+                    },
+                    DebugVar {
+                        func: FuncId::new(1),
+                        name: "pair".into(),
+                        type_name: "m::Pair".into(),
+                        type_size: 24,
+                        type_kind: DebugTypeKind::Composite,
+                        file: 0,
+                        line: 10,
+                        arg: false,
+                        slot: Some(0),
+                        offset: 0,
+                    },
+                ],
+            };
+            let fns = [
+                DebugRange { sym: s0, addend: 0, size: 8, func: &dbg.funcs[0], rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[(0, -24)] },
+                DebugRange { sym: s1, addend: 0, size: 8, func: &dbg.funcs[1], rows: &[], frame_base: DebugFrameBase::StackPointer, slots: &[(0, 16)] },
+            ];
+            emit(&mut obj, &dbg, &fns, &[]).unwrap();
+            let bytes = obj.write().unwrap();
+            let file = object::File::parse(&*bytes).unwrap();
+            let info = file.section_by_name(".debug_info").unwrap().data().unwrap();
+            // Base type (abbrev 6) for u32 and structure type (abbrev 7) for m::Pair.
+            let u32_at = info.windows(4).position(|w| w == b"u32\0").unwrap();
+            assert_eq!(info[u32_at - 1], 6, "u32 must be DW_TAG_base_type");
+            let pair_at = info.windows(8).position(|w| w == b"m::Pair\0").unwrap();
+            assert_eq!(info[pair_at - 1], 7, "composite must be DW_TAG_structure_type");
+            // Parameter "n" (abbrev 4) with DW_OP_fbreg(-24 = 0x68).
+            let n_at = info.windows(2).position(|w| w == b"n\0").unwrap();
+            assert_eq!(info[n_at - 1], 4, "arg must use DW_TAG_formal_parameter");
+            assert_eq!(info[n_at + 2 + 4..n_at + 2 + 7], [2, 0x91, 0x68]);
+            // Local "pair" (abbrev 5) with DW_OP_fbreg(+16 = 0x10).
+            let p_at = info.windows(5).position(|w| w == b"pair\0").unwrap();
+            assert_eq!(info[p_at - 1], 5, "local must use DW_TAG_variable");
+            assert_eq!(info[p_at + 5 + 4..p_at + 5 + 7], [2, 0x91, 0x10]);
+            // Both DW_OP_call_frame_cfa (0x9c) and target SP register frame_base are present.
+            assert!(info.windows(2).any(|w| w == [1, 0x9c]), "missing DW_OP_call_frame_cfa");
+            assert!(info.windows(2).any(|w| w == [1, sp_op]), "missing SP DW_AT_frame_base");
+        }
+    }
+
+    #[test]
+    fn dwarf_emission_scales_linearly_for_40k_functions() {
+        const NF: usize = 40_000;
+        const NV: usize = 5;
+        let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, object::Endianness::Little);
+        let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+        let sym = obj.section_symbol(text);
+        let mut funcs = Vec::with_capacity(NF);
+        let mut vars = Vec::with_capacity(NF * NV);
+        for i in 0..NF {
+            let fid = FuncId::new(i);
+            funcs.push(DebugFunc { func: fid, name: format!("f{i}"), linkage_name: format!("f{i}"), file: 0, line: 1 });
+            for j in 0..NV {
+                vars.push(DebugVar {
+                    func: fid,
+                    name: format!("v{j}"),
+                    type_name: "u64".into(),
+                    type_size: 8,
+                    type_kind: DebugTypeKind::Unsigned,
+                    file: 0,
+                    line: 2 + j as u32,
+                    arg: j == 0,
+                    slot: Some(j as u32),
+                    offset: 0,
+                });
+            }
+        }
+        let dbg = DebugInfo {
+            producer: "forge".into(),
+            name: "big".into(),
+            comp_dir: "/".into(),
+            files: vec!["a.rs".into()],
+            funcs,
+            vars,
+        };
+        let slots: Vec<(u32, i64)> = (0..NV as u32).map(|j| (j, -16 - 8 * i64::from(j))).collect();
+        let ranges: Vec<DebugRange<'_>> = dbg
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(i, func)| DebugRange {
+                sym,
+                addend: (i * 16) as i64,
+                size: 16,
+                func,
+                rows: &[],
+                frame_base: DebugFrameBase::Cfa,
+                slots: &slots,
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        emit(&mut obj, &dbg, &ranges, &[(sym, 0, (NF * 16) as u64)]).unwrap();
+        let elapsed = t0.elapsed();
+        // O(F * V) would take many seconds; O(F + V) finishes in tens of ms.
+        assert!(elapsed.as_secs_f64() < 5.0, "dwarf::emit took {elapsed:?} for {NF} funcs x {NV} vars");
     }
 }

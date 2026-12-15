@@ -789,6 +789,11 @@ pub fn enc_vec_dot(signed: bool, rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E80_9400 | ((!signed as u32) << 29) | (rm << 16) | (rn << 5) | rd
 }
 
+/// sdot / udot / usdot (2s or 4s) and smmla / ummla / usmmla (4s).
+pub fn enc_vec_dot_mmla(op: DotMmlaOp, rd: u32, rn: u32, rm: u32) -> u32 {
+    op.base_encoding() | (rm << 16) | (rn << 5) | rd
+}
+
 /// tbx vd.16b, {vn.16b}, vm.16b
 pub fn enc_tbx(rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E00_1000 | (rm << 16) | (rn << 5) | rd

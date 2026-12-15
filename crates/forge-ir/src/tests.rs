@@ -845,9 +845,12 @@ fn wire_module_decls_reject_malformed_wasm_features() {
     assert!(read(&with(0x80 | WasmFeatures::TAIL_CALL.bits())).is_err());
     // Truncated before the byte.
     assert!(read(&bytes[..at]).is_err());
-    // A reserved bit of `flags2` is still rejected.
+    // Debug-vars bit (0x08) without debug section and reserved bit (0x10) are rejected.
+    let mut no_dbg = bytes.clone();
+    no_dbg[at - 1] |= 0x08;
+    assert!(read(&no_dbg).is_err());
     let mut reserved = bytes.clone();
-    reserved[at - 1] |= 0x08;
+    reserved[at - 1] |= 0x10;
     assert!(read(&reserved).is_err());
 
     // With `simd128` too: one bit in each place.
@@ -1047,10 +1050,11 @@ fn target_features_roundtrip_subset_wire_merge_and_cache() {
     assert!(!aes.is_subset_of(&neon));
     assert!(!neon.is_subset_of(&avx2_vaes));
 
-    // Text parse/print roundtrip (including canonical sorting and deduplication).
+    // Text parse/print roundtrip (including canonical sorting, deduplication,
+    // and explicit_target_features).
     let src = r#"
 decl @ext_aes(i64) -> i64 import target_features "vaes,aes,aes"
-func @helper(i64) -> i64 local alwaysinline target_features "avx2, aes" {
+func @helper(i64) -> i64 local alwaysinline target_features "avx2, aes" explicit_target_features {
 block0(v0: i64):
   return v0
 }
@@ -1066,29 +1070,46 @@ block0(v0: i64):
     let helper = m.decls.func_by_name("helper").unwrap();
     let plain = m.decls.func_by_name("plain").unwrap();
     assert_eq!(m.decls.func(ext).target_features(), &["aes", "vaes"]);
+    assert!(!m.decls.func(ext).explicit_target_features);
     assert_eq!(m.decls.func(helper).target_features(), &["aes", "avx2"]);
+    assert!(m.decls.func(helper).explicit_target_features);
     assert!(m.decls.func(plain).target_features().is_empty());
+    assert!(!m.decls.func(plain).explicit_target_features);
     assert!(!m.decls.func(helper).target_features_compatible_with(m.decls.func(plain)));
     assert!(m.decls.func(plain).target_features_compatible_with(m.decls.func(helper)));
     assert!(m.decls.func(helper).target_features_compatible_with(m.decls.func(helper)));
 
     let text = module_to_string(&m);
     assert!(text.contains("target_features \"aes,vaes\""), "{text}");
-    assert!(text.contains("target_features \"aes,avx2\""), "{text}");
+    assert!(!text.contains("target_features \"aes,vaes\" explicit_target_features"), "{text}");
+    assert!(text.contains("target_features \"aes,avx2\" explicit_target_features"), "{text}");
     assert_eq!(module_to_string(&parse_module(&text).unwrap()), text);
 
-    // Reject empty or invalid feature lists in text IR.
+    // Reject empty, invalid, or dangling explicit_target_features in text IR and verifier.
     assert!(parse_module("decl @bad() import target_features \"\"\n").is_err());
     assert!(parse_module("decl @bad() import target_features \", ,\"\n").is_err());
     assert!(parse_module("decl @bad() import target_features \"bad feat\"\n").is_err());
+    assert!(parse_module("decl @bad() import explicit_target_features\n").is_err());
+    {
+        let mut bad_mod = parse_module("decl @bad() import\n").unwrap();
+        let bad_id = bad_mod.decls.func_by_name("bad").unwrap();
+        bad_mod.decls.funcs[bad_id.index()].explicit_target_features = true;
+        assert!(crate::verify::verify_module(&bad_mod).is_err());
+    }
 
     // Wire (`forge-lto 7`) roundtrip + pruning.
     let payload = crate::sidecar::encode_wire_module(&m).unwrap();
     let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
     assert_eq!(module_to_string(&decoded), text);
-    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("helper").unwrap()).target_features(), &["aes", "avx2"]);
-    assert_eq!(decoded.decls.func(decoded.decls.func_by_name("ext_aes").unwrap()).target_features(), &["aes", "vaes"]);
-    assert!(decoded.decls.func(decoded.decls.func_by_name("plain").unwrap()).target_features().is_empty());
+    let dec_helper = decoded.decls.func(decoded.decls.func_by_name("helper").unwrap());
+    let dec_ext = decoded.decls.func(decoded.decls.func_by_name("ext_aes").unwrap());
+    let dec_plain = decoded.decls.func(decoded.decls.func_by_name("plain").unwrap());
+    assert_eq!(dec_helper.target_features(), &["aes", "avx2"]);
+    assert!(dec_helper.explicit_target_features);
+    assert_eq!(dec_ext.target_features(), &["aes", "vaes"]);
+    assert!(!dec_ext.explicit_target_features);
+    assert!(dec_plain.target_features().is_empty());
+    assert!(!dec_plain.explicit_target_features);
 
     // Legacy `forge-lto 3` rejects target_features rather than silently dropping them.
     assert!(crate::sidecar::encode_binary_module(&m).is_err());
@@ -1097,6 +1118,14 @@ block0(v0: i64):
     let mut plain_bytes = Vec::new();
     crate::wire::write_func_decl(&mut crate::wire::Writer::new(&mut plain_bytes), m.decls.func(plain));
     assert_eq!(*plain_bytes.last().unwrap() & 0x40, 0);
+
+    // Wire decoder rejects `explicit_target_features` (linkage bit 6) when `target_features` is absent.
+    {
+        let mut dangling = plain_bytes.clone();
+        let linkage_pos = dangling.len() - 2;
+        dangling[linkage_pos] |= 0x40;
+        assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&dangling)).is_err());
+    }
 
     // Wire decoder rejects malformed `target_features` payloads (count 0, unsorted, duplicate, invalid name).
     let make_bad = |feats: &[&str]| {
@@ -1119,7 +1148,8 @@ block0(v0: i64):
         assert!(crate::wire::read_func_decl(&mut crate::wire::Reader::new(&bad)).is_err());
     }
 
-    // `merge_modules` preserves definition target_features across Import + Export in either order.
+    // `merge_modules` preserves definition target_features and explicit_target_features
+    // across Import + Export in either order.
     let caller_mod = parse_module(r#"
 decl @aes_fn(i64) -> i64 import
 func @main(i64) -> i64 export {
@@ -1129,7 +1159,7 @@ block0(v0: i64):
 }
 "#).unwrap();
     let callee_mod = parse_module(r#"
-func @aes_fn(i64) -> i64 export target_features "aes" {
+func @aes_fn(i64) -> i64 export target_features "aes" explicit_target_features {
 block0(v0: i64):
   return v0
 }
@@ -1138,12 +1168,132 @@ block0(v0: i64):
         let merged = crate::try_merge_modules(pair).unwrap();
         let id = merged.decls.func_by_name("aes_fn").unwrap();
         assert_eq!(merged.decls.func(id).target_features(), &["aes"]);
+        assert!(merged.decls.func(id).explicit_target_features);
     }
 
-    // Body cache digest distinguishes target_features.
-    let no_tf = parse_module(&src.replace(" target_features \"vaes,aes,aes\"", "").replace(" target_features \"avx2, aes\"", "")).unwrap();
+    // Body cache digest distinguishes target_features and explicit_target_features.
+    let no_tf = parse_module(
+        &src.replace(" target_features \"vaes,aes,aes\"", "")
+            .replace(" target_features \"avx2, aes\" explicit_target_features", ""),
+    )
+    .unwrap();
+    let session_only = parse_module(&src.replace(" explicit_target_features", "")).unwrap();
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&no_tf));
+    assert_ne!(digest(&m), digest(&session_only));
+}
+
+#[test]
+fn target_features_implications_and_soundness() {
+    use crate::{TargetArch, TargetFeatures};
+    let tf = |fs: &[&str]| TargetFeatures::new(fs.iter().map(|s| (*s).to_string()).collect()).unwrap();
+
+    // x86-64 positive implications (transitive chain).
+    let avx2 = tf(&["avx2"]);
+    let avx = tf(&["avx"]);
+    let sse42 = tf(&["sse4.2"]);
+    let sse41 = tf(&["sse4.1"]);
+    let ssse3 = tf(&["ssse3"]);
+    let sse3 = tf(&["sse3"]);
+    let sse2 = tf(&["sse2"]);
+    let fma = tf(&["fma"]);
+    let f16c = tf(&["f16c"]);
+    let avx512f = tf(&["avx512f"]);
+    let avx512bw = tf(&["avx512bw"]);
+    let avx512vbmi = tf(&["avx512vbmi"]);
+    let vaes = tf(&["vaes"]);
+    let aes = tf(&["aes"]);
+    let sm4 = tf(&["sm4"]);
+    let vpclmulqdq = tf(&["vpclmulqdq"]);
+    let pclmulqdq = tf(&["pclmulqdq"]);
+    let bmi2 = tf(&["bmi2"]);
+    let unknown = tf(&["custom_isa_v9"]);
+
+    for sub in [&avx, &sse42, &sse41, &ssse3, &sse3, &sse2] {
+        assert!(sub.is_subset_of(&avx2), "{sub:?} must be implied by avx2");
+    }
+    assert!(avx.is_subset_of(&fma));
+    assert!(sse41.is_subset_of(&fma));
+    assert!(avx2.is_subset_of(&avx512f));
+    assert!(fma.is_subset_of(&avx512f));
+    assert!(f16c.is_subset_of(&avx512f));
+    assert!(avx512f.is_subset_of(&avx512bw));
+    assert!(avx512bw.is_subset_of(&avx512vbmi));
+    assert!(avx2.is_subset_of(&avx512vbmi));
+    assert!(avx2.is_subset_of(&vaes));
+    assert!(aes.is_subset_of(&vaes));
+    assert!(avx.is_subset_of(&vpclmulqdq));
+    assert!(pclmulqdq.is_subset_of(&vpclmulqdq));
+    assert!(sse2.is_subset_of_arch(&aes, Some(TargetArch::X86_64)));
+    assert!(!sse2.is_subset_of_arch(&aes, Some(TargetArch::AArch64)));
+    assert!(!sse2.is_subset_of(&aes));
+    assert!(avx2.is_subset_of_arch(&sm4, Some(TargetArch::X86_64)));
+    assert!(sse2.is_subset_of_arch(&sm4, Some(TargetArch::X86_64)));
+    assert!(!avx2.is_subset_of_arch(&sm4, Some(TargetArch::AArch64)));
+    assert!(!avx2.is_subset_of(&sm4));
+
+    // x86-64 negative / soundness checks.
+    assert!(!avx2.is_subset_of(&avx));
+    assert!(!avx2.is_subset_of(&fma));
+    assert!(!fma.is_subset_of(&avx2));
+    assert!(!f16c.is_subset_of(&avx2));
+    assert!(!avx512f.is_subset_of(&avx2));
+    assert!(!avx512bw.is_subset_of(&avx512f));
+    assert!(!bmi2.is_subset_of(&avx2));
+    assert!(!aes.is_subset_of(&avx2));
+    assert!(!unknown.is_subset_of(&avx2));
+    assert!(!avx.is_subset_of(&unknown));
+
+    // Negative / disabled feature markers never imply and block disabled features.
+    let neg_avx = tf(&["-avx", "avx2"]);
+    assert!(!avx.is_subset_of(&neg_avx));
+    assert!(!sse41.is_subset_of(&neg_avx));
+    let neg_avx2 = tf(&["-avx2", "avx2"]);
+    assert!(!avx2.is_subset_of(&neg_avx2));
+
+    // aarch64 positive implications.
+    let neon = tf(&["neon"]);
+    let dotprod = tf(&["dotprod"]);
+    let sha2 = tf(&["sha2"]);
+    let sha3 = tf(&["sha3"]);
+    let crc = tf(&["crc"]);
+    let fp16 = tf(&["fp16"]);
+    let fhm = tf(&["fhm"]);
+    let sve = tf(&["sve"]);
+    let sve2 = tf(&["sve2"]);
+    let rcpc = tf(&["rcpc"]);
+    let rcpc2 = tf(&["rcpc2"]);
+    let bf16 = tf(&["bf16"]);
+    let i8mm = tf(&["i8mm"]);
+
+    for sup in [&dotprod, &sha2, &sha3, &fp16, &fhm, &sve, &sve2] {
+        assert!(neon.is_subset_of(sup), "neon must be implied by {sup:?}");
+    }
+    assert!(sha2.is_subset_of(&sha3));
+    assert!(fp16.is_subset_of(&fhm));
+    assert!(fp16.is_subset_of(&sve));
+    assert!(sve.is_subset_of(&sve2));
+    assert!(rcpc.is_subset_of(&rcpc2));
+    assert!(neon.is_subset_of_arch(&aes, Some(TargetArch::AArch64)));
+    assert!(!neon.is_subset_of_arch(&aes, Some(TargetArch::X86_64)));
+    assert!(!neon.is_subset_of(&aes));
+    assert!(neon.is_subset_of_arch(&sm4, Some(TargetArch::AArch64)));
+    assert!(!neon.is_subset_of_arch(&sm4, Some(TargetArch::X86_64)));
+    assert!(!neon.is_subset_of(&sm4));
+
+    // aarch64 negative / soundness checks (neither bf16 nor i8mm implies neon).
+    for arch in [None, Some(TargetArch::AArch64), Some(TargetArch::X86_64)] {
+        assert!(!neon.is_subset_of_arch(&bf16, arch), "bf16 must NOT imply neon ({arch:?})");
+        assert!(!neon.is_subset_of_arch(&i8mm, arch), "i8mm must NOT imply neon ({arch:?})");
+    }
+    assert!(!sha3.is_subset_of(&sha2));
+    assert!(!sha2.is_subset_of(&neon));
+    assert!(!dotprod.is_subset_of(&neon));
+    assert!(!aes.is_subset_of(&neon));
+    assert!(!sm4.is_subset_of(&neon));
+    assert!(!crc.is_subset_of(&neon));
+    assert!(!dotprod.is_subset_of(&aes));
+    assert!(!sve2.is_subset_of(&sve));
 }
 
 #[test]
@@ -1919,4 +2069,280 @@ fn lifetime_markers_roundtrip_through_text_and_binary() {
     let bad = src.replace("lifetime_start ss1", "lifetime_start ss2");
     let m = parse_module(&bad);
     assert!(m.is_err() || verify_module(&m.unwrap()).is_err());
+}
+
+#[test]
+fn debug_vars_wire_compat_i64_offsets_and_bounds_checks() {
+    use crate::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar, FuncId};
+
+    let mut m = parse_module("func @f() export {\nblock0:\n  return\n}\n").unwrap();
+    let f = m.decls.func_by_name("f").unwrap();
+    m.decls.debug = Some(Box::new(DebugInfo {
+        producer: "forge".into(),
+        name: "u".into(),
+        comp_dir: "/src".into(),
+        files: vec!["lib.rs".into()],
+        funcs: vec![DebugFunc { func: f, name: "u::f".into(), linkage_name: "f".into(), file: 0, line: 1 }],
+        vars: Vec::new(),
+    }));
+
+    // Empty vars keep flags2 bit 0x08 cleared so existing forge-lto 7 payloads
+    // stay byte-identical and backward-compatible.
+    let mut no_vars_bytes = Vec::new();
+    crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut no_vars_bytes), &m.decls);
+    let back = crate::wire::read_module_decls(&mut crate::wire::Reader::new(&no_vars_bytes)).unwrap();
+    assert!(back.debug.as_ref().unwrap().vars.is_empty());
+
+    // Round-trip full signed i64 offsets without i32 truncation.
+    let offsets = [0i64, -1, 16, 1i64 << 31, -(1i64 << 40), 1i64 << 33, i64::MIN, i64::MAX];
+    let kinds = [
+        DebugTypeKind::Signed,
+        DebugTypeKind::Unsigned,
+        DebugTypeKind::Float,
+        DebugTypeKind::Bool,
+        DebugTypeKind::Char,
+        DebugTypeKind::Pointer,
+        DebugTypeKind::Unit,
+        DebugTypeKind::Composite,
+    ];
+    let vars: Vec<DebugVar> = offsets
+        .iter()
+        .zip(kinds.iter())
+        .enumerate()
+        .map(|(i, (&offset, &type_kind))| DebugVar {
+            func: f,
+            name: format!("v{i}"),
+            type_name: format!("T{i}"),
+            type_size: (i as u32) * 4,
+            type_kind,
+            file: 0,
+            line: (i + 1) as u32,
+            arg: i % 2 == 0,
+            slot: if i == 6 { None } else { Some(i as u32) },
+            offset,
+        })
+        .collect();
+    m.decls.debug.as_mut().unwrap().vars = vars.clone();
+    verify_module(&m).unwrap();
+
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    assert_eq!(decoded.decls.debug.as_ref().unwrap().vars, vars);
+
+    // Out-of-range DebugVar function index (999): rejected cleanly in wire
+    // decode, verify_module, and try_merge_modules with zero panic.
+    let mut bad = m.clone();
+    bad.decls.debug.as_mut().unwrap().vars[0].func = FuncId(999);
+    assert!(verify_module(&bad).is_err());
+    let mut bad_bytes = Vec::new();
+    crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut bad_bytes), &bad.decls);
+    assert!(crate::wire::read_module_decls(&mut crate::wire::Reader::new(&bad_bytes)).is_err());
+    assert!(crate::try_merge_modules(vec![bad]).is_err());
+
+    // Merging two modules remaps DebugVar func and file indices cleanly.
+    let mut m2 = parse_module("func @g() export {\nblock0:\n  return\n}\n").unwrap();
+    let g = m2.decls.func_by_name("g").unwrap();
+    m2.decls.debug = Some(Box::new(DebugInfo {
+        producer: "forge".into(),
+        name: "u2".into(),
+        comp_dir: "/src".into(),
+        files: vec!["other.rs".into()],
+        funcs: vec![DebugFunc { func: g, name: "u2::g".into(), linkage_name: "g".into(), file: 0, line: 5 }],
+        vars: vec![DebugVar {
+            func: g,
+            name: "x".into(),
+            type_name: "i64".into(),
+            type_size: 8,
+            type_kind: DebugTypeKind::Signed,
+            file: 0,
+            line: 5,
+            arg: true,
+            slot: Some(0),
+            offset: 0,
+        }],
+    }));
+    let merged = crate::try_merge_modules(vec![m, m2]).unwrap();
+    verify_module(&merged).unwrap();
+    let mdbg = merged.decls.debug.as_ref().unwrap();
+    let mf = merged.decls.func_by_name("f").unwrap();
+    let mg = merged.decls.func_by_name("g").unwrap();
+    assert_eq!(mdbg.vars.len(), vars.len() + 1);
+    let gvar = mdbg.vars.iter().find(|v| v.func == mg).unwrap();
+    assert_eq!(gvar.name, "x");
+    assert_eq!(mdbg.files[gvar.file as usize], "other.rs");
+    assert!(mdbg.has_vars_for(mf));
+    assert!(mdbg.has_vars_for(mg));
+}
+
+#[test]
+fn debug_vars_sorting_invariant_and_lookup_above_32() {
+    const N: usize = 40;
+    let mut src = String::new();
+    for i in 0..N {
+        src.push_str(&format!("func @f{i}() export {{\nblock0:\n  return\n}}\n"));
+    }
+    let mut m = parse_module(&src).unwrap();
+    let fids: Vec<FuncId> = (0..N).map(|i| m.decls.func_by_name(&format!("f{i}")).unwrap()).collect();
+    // Insert >32 DebugVar entries in reverse FuncId order (unsorted).
+    let unsorted_vars: Vec<DebugVar> = fids
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, &func)| DebugVar {
+            func,
+            name: format!("v{i}"),
+            type_name: "i64".into(),
+            type_size: 8,
+            type_kind: DebugTypeKind::Signed,
+            file: 0,
+            line: (i + 1) as u32,
+            arg: true,
+            slot: Some(0),
+            offset: 0,
+        })
+        .collect();
+    m.decls.debug = Some(Box::new(DebugInfo {
+        producer: "forge".into(),
+        name: "sort_test".into(),
+        comp_dir: "/src".into(),
+        files: vec!["a.rs".into()],
+        funcs: fids
+            .iter()
+            .enumerate()
+            .map(|(i, &func)| DebugFunc { func, name: format!("f{i}"), linkage_name: format!("f{i}"), file: 0, line: (i + 1) as u32 })
+            .collect(),
+        vars: unsorted_vars,
+    }));
+
+    // verify_module must reject unsorted DebugVar entries rather than letting
+    // binary-search lookups silently drop entries past the 32-item threshold.
+    assert!(verify_module(&m).is_err());
+
+    // Wire decode sorts vars so every entry is reachable via has_vars_for / for_each_var.
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    verify_module(&decoded).unwrap();
+    let ddbg = decoded.decls.debug.as_ref().unwrap();
+    assert!(ddbg.vars.is_sorted_by_key(|v| v.func));
+    for (i, &fid) in fids.iter().enumerate() {
+        assert!(ddbg.has_vars_for(fid), "wire decode dropped f{i}");
+        let mut names = Vec::new();
+        ddbg.for_each_var(fid, |v| names.push(v.name.clone()));
+        assert_eq!(names, [format!("v{i}")]);
+    }
+
+    // try_merge_modules also sorts vars across modules so none are dropped.
+    let merged = crate::try_merge_modules(vec![m]).unwrap();
+    verify_module(&merged).unwrap();
+    let mdbg = merged.decls.debug.as_ref().unwrap();
+    assert!(mdbg.vars.is_sorted_by_key(|v| v.func));
+    for i in 0..N {
+        let fid = merged.decls.func_by_name(&format!("f{i}")).unwrap();
+        assert!(mdbg.has_vars_for(fid), "merge dropped f{i}");
+        let mut names = Vec::new();
+        mdbg.for_each_var(fid, |v| names.push(v.name.clone()));
+        assert_eq!(names, [format!("v{i}")]);
+    }
+}
+
+#[test]
+fn merge_modules_indirects_clashing_extern_call_signatures() {
+    // Two CGUs declaring the same external symbol with different arities
+    // (as happens when multiple wasm_import_module blocks share a link_name
+    // on a native target). The second module's direct call must become
+    // `symbol_addr` + `call_indirect` with its own call-site signature,
+    // including across an `invoke` terminator.
+    let m1 = parse_module(
+        r#"
+unwind
+decl @lookup(i32, i32, i64, i64) -> i32 import
+func @call_four(i32, i32, i64, i64) -> i32 export {
+block0(v0: i32, v1: i32, v2: i64, v3: i64):
+  v4 = call @lookup(v0, v1, v2, v3)
+  invoke block1, unwind block2
+block1:
+  return v4
+block2: cold
+  v5 = landingpad
+  trap 1
+}
+"#,
+    )
+    .unwrap();
+    let m2 = parse_module(
+        r#"
+unwind
+decl @lookup(i64, i64, i32, i64, i64) -> i32 import
+func @call_five(i64, i64, i32, i64, i64) -> i32 export {
+block0(v0: i64, v1: i64, v2: i32, v3: i64, v4: i64):
+  v5 = call @lookup(v0, v1, v2, v3, v4)
+  invoke block1, unwind block2
+block1:
+  return v5
+block2: cold
+  v6 = landingpad
+  trap 1
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, parts) in [("4-then-5", vec![m1.clone(), m2.clone()]), ("5-then-4", vec![m2, m1])] {
+        let merged = crate::try_merge_modules(parts).unwrap();
+        verify_module(&merged).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let four = merged.body(merged.decls.func_by_name("call_four").unwrap()).unwrap();
+        let five = merged.body(merged.decls.func_by_name("call_five").unwrap()).unwrap();
+        let has_indirect = |f: &Function| f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::CallIndirect { .. }));
+        let has_direct = |f: &Function| f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Call { .. }));
+        if label == "4-then-5" {
+            assert!(has_direct(four) && !has_indirect(four));
+            assert!(has_indirect(five) && !has_direct(five));
+        } else {
+            assert!(has_direct(five) && !has_indirect(five));
+            assert!(has_indirect(four) && !has_direct(four));
+        }
+    }
+}
+
+#[test]
+fn merge_modules_indirects_previously_merged_calls_when_sig_is_superseded() {
+    // Module 0 imports `@shared` with 1 arg and calls it directly; Module 1
+    // defines `@shared` with 2 args, superseding the import's signature.
+    // Module 0's already-merged call must become `symbol_addr` + `call_indirect`
+    // with the 1-arg signature, while Module 1's own call stays direct.
+    let m0 = parse_module(
+        r#"
+decl @shared(i32) -> i32 import
+func @from_import(i32) -> i32 export {
+block0(v0: i32):
+  v1 = call @shared(v0)
+  return v1
+}
+"#,
+    )
+    .unwrap();
+    let m1 = parse_module(
+        r#"
+func @shared(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iadd v0, v1
+  return v2
+}
+func @from_def(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = call @shared(v0, v1)
+  return v2
+}
+"#,
+    )
+    .unwrap();
+
+    let merged = crate::try_merge_modules(vec![m0, m1]).unwrap();
+    verify_module(&merged).unwrap();
+    let from_import = merged.body(merged.decls.func_by_name("from_import").unwrap()).unwrap();
+    let from_def = merged.body(merged.decls.func_by_name("from_def").unwrap()).unwrap();
+    assert!(from_import.layout_insts().any(|(_, i)| matches!(from_import.inst(i), InstData::CallIndirect { .. })));
+    assert!(!from_import.layout_insts().any(|(_, i)| matches!(from_import.inst(i), InstData::Call { .. })));
+    assert!(from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::Call { .. })));
+    assert!(!from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::CallIndirect { .. })));
 }

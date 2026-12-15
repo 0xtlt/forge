@@ -192,6 +192,8 @@ pub enum BitOp {
     Ctz,
     ClzNonZero,
     CtzNonZero,
+    /// Index of the highest set bit of a nonzero input.
+    Bsr,
     Popcnt,
 }
 
@@ -611,10 +613,13 @@ pub struct CallInfo {
     /// Call passes a `v256` or `v512` argument in `ymm`/`zmm`, or the return
     /// produces one, so `vzeroupper` must not precede this instruction.
     pub keeps_ymm: bool,
-    /// A direct call (or tail call) of a function outside the module on
-    /// ELF: through its GOT entry (`call [rip + f@GOTPCREL]`), as rustc
-    /// asks of LLVM by default, rather than through a PLT stub. The linker
-    /// turns it into a direct call when `f` binds locally.
+    /// A hot direct call (or tail call) of a likely-dynamic external C/FFI
+    /// function or libc memory routine on ELF: through its GOT entry
+    /// (`call [rip + f@GOTPCREL]`, 6 bytes, `R_X86_64_GOTPCRELX`) to skip the
+    /// PLT stub. Locally-bound Rust/runtime symbols, compiler-builtins
+    /// libcalls, cold calls, and size-optimized builds stay 5-byte `call rel32`
+    /// (`R_X86_64_PLT32`) to avoid 6-byte `addr32 call` bloat after linker
+    /// relaxation.
     pub got: bool,
 }
 

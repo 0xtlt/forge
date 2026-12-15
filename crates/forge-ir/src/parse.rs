@@ -561,6 +561,8 @@ impl<'a> P<'a> {
                     return self.err("invalid target feature name");
                 }
                 d.target_features = crate::TargetFeatures::new(feats);
+            } else if self.eat_ident("explicit_target_features") {
+                d.explicit_target_features = true;
             } else if self.eat_ident("align") {
                 let align = self.alignment()?;
                 if align > (1 << 29) {
@@ -572,6 +574,9 @@ impl<'a> P<'a> {
             } else {
                 break;
             }
+        }
+        if d.explicit_target_features && d.target_features.is_none() {
+            return self.err("explicit_target_features requires target_features");
         }
         Ok(())
     }

@@ -32,6 +32,8 @@
 //!   invalidate them;
 //! * function-index renumbering and ICF are skipped when index-bearing custom
 //!   sections (such as `name`) are present so symbol/name tables stay valid;
+//!   per-body peepholes still run unless a `name` section carries local or
+//!   label names, whose indices they would change;
 //! * type deduplication is skipped when a `name` section has a type-indexed
 //!   subsection (type, field, or parameter names), which it does not rewrite;
 //! * type dedup, ICF and renumbering are skipped when the module has a
@@ -120,6 +122,7 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut sections: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut allow_func_remap = true;
     let mut allow_type_dedup = true;
+    let mut allow_body_opt = true;
     let mut r = Reader { b: bytes, p: 8 };
     while !r.done() {
         let id = r.byte()?;
@@ -138,10 +141,11 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
             {
                 return Ok(bytes.to_vec());
             }
-            if name == b"name"
-                && name_section_has_type_indices(Reader { b: payload, p: c.p }).unwrap_or(true)
-            {
-                allow_type_dedup = false;
+            if name == b"name" {
+                let (types, bodies) =
+                    name_section_index_kinds(Reader { b: payload, p: c.p }).unwrap_or((true, true));
+                allow_type_dedup &= !types;
+                allow_body_opt &= !bodies;
             }
             if name != b"producers" && name != b"target_features" {
                 // Keep function indices intact when `name` or an unrecognized
@@ -172,17 +176,22 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
 
     // Pass 2.5, 3, and 4: per-body peepholes + whole-module ICF/trampolines/
     // dead-param trimming/single-caller inlining + frequency sorting, iterated
-    // to a fixed point so Pass 4 LEB shifts never break idempotency.
+    // to a fixed point so Pass 4 LEB shifts never break idempotency. When
+    // index-bearing custom sections block whole-module remapping, per-body
+    // peepholes still run unless local or label names would go stale.
     if all_bodies_decoded
-        && allow_func_remap
         && let Some(ref mut func_bodies) = bodies
     {
         let mut memo = ShrinkMemo::new(func_bodies.len());
-        for _ in 0..3 {
-            let _ = optimize_code_bodies(&sections, func_bodies, &mut memo);
-            if !fold_and_sort_funcs(&mut sections, func_bodies, &mut memo).unwrap_or(false) {
-                break;
+        if allow_func_remap {
+            for _ in 0..3 {
+                let _ = optimize_code_bodies(&sections, func_bodies, &mut memo);
+                if !fold_and_sort_funcs(&mut sections, func_bodies, &mut memo).unwrap_or(false) {
+                    break;
+                }
             }
+        } else if allow_body_opt {
+            let _ = optimize_code_bodies(&sections, func_bodies, &mut memo);
         }
     }
 
@@ -206,17 +215,20 @@ pub fn shrink_wasm(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Whether the subsections following a `name` custom section's name string
-/// include a map keyed by type indices: type names (4), field names (10), or
-/// parameter names (12). `None` when the subsection sequence is malformed.
-fn name_section_has_type_indices(mut r: Reader<'_>) -> Option<bool> {
-    let mut found = false;
+/// include a map keyed by type indices (type names 4, field names 10, or
+/// parameter names 12) and one keyed by body indices (local names 2, label
+/// names 3). `None` when the subsection sequence is malformed.
+fn name_section_index_kinds(mut r: Reader<'_>) -> Option<(bool, bool)> {
+    let mut types = false;
+    let mut bodies = false;
     while !r.done() {
         let id = r.byte().ok()?;
         let size = r.u32().ok()? as usize;
         r.take(size).ok()?;
-        found |= matches!(id, 4 | 10 | 12);
+        types |= matches!(id, 4 | 10 | 12);
+        bodies |= matches!(id, 2 | 3);
     }
-    Some(found)
+    Some((types, bodies))
 }
 
 // ------------------------------------------------------------------ sanity check
@@ -2908,6 +2920,61 @@ mod tests {
         let shrunk = shrink_wasm(&functions).unwrap();
         assert_eq!(shrunk, expected);
         check_shrunk(&functions, &shrunk).unwrap();
+    }
+
+    #[test]
+    fn body_peepholes_run_with_custom_sections() {
+        let custom = |name: &[u8], rest: &[u8]| {
+            let mut p = Vec::new();
+            uleb(&mut p, name.len() as u64);
+            p.extend_from_slice(name);
+            p.extend_from_slice(rest);
+            p
+        };
+        let name_sub = |id: u8, body: &[u8]| {
+            let mut p = vec![id];
+            uleb(&mut p, body.len() as u64);
+            p.extend_from_slice(body);
+            p
+        };
+        let types = vec![1, 0x60, 0, 0];
+        let funcs = vec![1, 0];
+        let body = vec![0, 0x01, 0x0B]; // nop; end
+        let shrunk = vec![0, 0x0B];
+        let module_with = |extra: Vec<u8>, body: &[u8]| {
+            module(&[
+                (1, types.clone()),
+                (3, funcs.clone()),
+                (10, encode_code_section(&[body.to_vec()])),
+                (0, extra),
+            ])
+        };
+
+        // An unrecognized custom section blocks whole-module remapping but
+        // not purely per-body peepholes, and is copied verbatim.
+        let meta = custom(b"custom_meta", b"payload");
+        let m = module_with(meta.clone(), &body);
+        let s = shrink_wasm(&m).unwrap();
+        assert_eq!(s, module_with(meta, &shrunk));
+        check_shrunk(&m, &s).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+
+        // A `name` section only naming functions (subsection 1) stays valid.
+        let func_names = custom(b"name", &name_sub(1, &[0]));
+        let m = module_with(func_names.clone(), &body);
+        let s = shrink_wasm(&m).unwrap();
+        assert_eq!(s, module_with(func_names, &shrunk));
+        check_shrunk(&m, &s).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
+
+        // Local names (2) or label names (3) would go stale: skip peepholes.
+        for id in [2, 3] {
+            let named = custom(b"name", &name_sub(id, &[0]));
+            let m = module_with(named, &body);
+            let s = shrink_wasm(&m).unwrap();
+            assert_eq!(s, m, "name subsection {id}");
+            check_shrunk(&m, &s).unwrap();
+        }
     }
 
     #[test]

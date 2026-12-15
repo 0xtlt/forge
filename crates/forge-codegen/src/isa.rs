@@ -417,6 +417,27 @@ pub fn intern_literal512(pool: &mut Vec<Literal>, words: [u128; 4], size: u32) -
     index as u32
 }
 
+/// Base location that [`CompiledFunction::debug_slots`] offsets are relative to.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebugFrameBase {
+    /// DWARF Canonical Frame Address (`DW_OP_call_frame_cfa`).
+    #[default]
+    Cfa,
+    /// Frame pointer register (`rbp` on x86-64, `x29` on AArch64).
+    FramePointer,
+    /// Stack pointer register (`rsp` on x86-64, `sp` on AArch64).
+    StackPointer,
+}
+
+/// A table of signed offsets from the table base, laid out by the ELF writer.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JumpTable {
+    /// Function-relative offset of the RIP-relative LEA displacement.
+    pub lea: u32,
+    /// Function-relative byte offsets of the destinations after relaxation.
+    pub targets: Vec<u32>,
+}
+
 /// The output of compiling one function.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct CompiledFunction {
@@ -440,6 +461,15 @@ pub struct CompiledFunction {
     /// `.text.unlikely` on ELF, `.text$cold` on COFF).
     #[serde(default)]
     pub cold: bool,
+    /// Base register or CFA that [`Self::debug_slots`] offsets are relative to.
+    #[serde(default)]
+    pub debug_frame_base: DebugFrameBase,
+    /// Frame offset of each IR stack slot, relative to [`Self::debug_frame_base`]:
+    /// `(slot, offset)` sorted by `slot`. Empty when the function has no debug variables.
+    #[serde(default)]
+    pub debug_slots: Vec<(u32, i64)>,
+    #[serde(default)]
+    pub jump_tables: Vec<JumpTable>,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.
@@ -581,6 +611,11 @@ pub struct CodegenContext {
     isa_scratch: Option<Box<dyn Any + Send>>,
     /// Scratch for the i128 legalizer.
     pub legalize: crate::legalize::LegalizeScratch,
+    /// Fast `-O0` codegen mode: skip non-essential machine optimization passes
+    /// while preserving ABI, unwind info, debug line tables, and frame safety.
+    pub fast: bool,
+    /// Preserve x86-64 ELF jump-table references for post-link tools.
+    pub relocatable_jump_tables: bool,
 }
 
 impl CodegenContext {

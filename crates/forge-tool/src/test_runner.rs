@@ -251,7 +251,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             // The runner needs cargo's JSON.
             "--message-format" => drop(value()?),
             _ if arg.len() > 2 && arg.starts_with("-j") && arg[2..].bytes().all(|b| b.is_ascii_digit()) => o.jobs = Some(number("-j", &arg[2..])?),
-            _ if first && arg.starts_with('+') => {
+            _ if first && arg.len() > 1 && arg.starts_with('+') => {
                 o.toolchain = Some(arg[1..].to_string());
                 o.cargo.push(arg.to_string());
             }

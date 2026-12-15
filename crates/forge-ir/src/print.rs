@@ -257,6 +257,9 @@ fn write_func_attrs(s: &mut String, f: &FuncDecl) {
         s.push_str(" target_features ");
         write_bytes(s, tf.as_slice().join(",").as_bytes());
     }
+    if f.explicit_target_features {
+        s.push_str(" explicit_target_features");
+    }
     if f.align != 0 {
         let _ = write!(s, " align {}", f.align);
     }
