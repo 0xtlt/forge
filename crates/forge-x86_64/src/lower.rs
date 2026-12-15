@@ -29,6 +29,7 @@ use crate::regs::*;
 mod asm;
 mod evex;
 mod ops;
+mod shuffle;
 mod switch;
 mod v512;
 mod vec;
