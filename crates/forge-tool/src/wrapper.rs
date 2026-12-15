@@ -3505,15 +3505,91 @@ fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(
 /// Why a unit that can run the `clippy::cargo` lints is not stored.
 const CARGO_LINTS: &str = "clippy::cargo lints read the whole workspace";
 
-fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> Command {
+/// The longest command line Windows starts a process with is 32 767 UTF-16
+/// units; this leaves room for any wrapper overhead.
+const WINDOWS_COMMAND_LINE: usize = 30_000;
+
+/// UTF-16 units `arg` takes on a Windows command line after Rust std's
+/// `CommandLineToArgvW` quoting.
+fn windows_quoted_utf16_len(arg: &str, force_quote: bool) -> usize {
+    let quote = force_quote || arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
+    let base = arg.encode_utf16().count();
+    if !quote {
+        return base;
+    }
+    let mut extra = 2;
+    let mut backslashes = 0usize;
+    for b in arg.bytes() {
+        match b {
+            b'\\' => backslashes += 1,
+            b'"' => {
+                extra += backslashes + 1;
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+    }
+    base + extra + backslashes
+}
+
+/// UTF-16 length of the Windows command line for `compiler` followed by `args`.
+fn windows_command_line_utf16_len(compiler: &[&str], args: &[&str]) -> usize {
+    let mut total = 0usize;
+    for (idx, &part) in compiler.iter().chain(args.iter()).enumerate() {
+        if idx > 0 {
+            total += 1;
+        }
+        total += windows_quoted_utf16_len(part, idx == 0);
+    }
+    total
+}
+
+/// An argfile holding `args`, one a line as rustc reads `@file`, and the
+/// `@path` argument that names it, when `compiler` plus `args` take more than
+/// `limit` UTF-16 units on a Windows command line. None when they fit, when an
+/// argument is not a single line, or when an argument starts with `@` (rustc
+/// does not expand nested `@file` references inside an argfile). The file goes
+/// with the directory.
+fn long_args_file(compiler: &[&str], args: &[&str], limit: usize) -> Option<(crate::private_tmp::PrivateDir, String)> {
+    if args.is_empty()
+        || windows_command_line_utf16_len(compiler, args) <= limit
+        || args.iter().any(|a| a.contains('\n') || a.ends_with('\r') || a.starts_with('@'))
+    {
+        return None;
+    }
+    let dir = crate::private_tmp::PrivateDir::new("rustc-args").ok()?;
+    let mut text = String::new();
+    for arg in args {
+        text.push_str(arg);
+        text.push('\n');
+    }
+    dir.create_file("args").ok()?.write_all(text.as_bytes()).ok()?;
+    let at = format!("@{}", dir.path().join("args").to_str()?);
+    Some((dir, at))
+}
+
+/// The compiler's command, and the argfile it reads its arguments from
+/// when they are too long for a Windows command line: Cargo starts the
+/// wrapper with a command line that fits, and what Forge adds can push it
+/// over (`os error 206`). The file must outlive the compiler.
+fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> (Command, Option<crate::private_tmp::PrivateDir>) {
     let mut cmd = Command::new(&compiler[0]);
     cmd.args(&compiler[1..]);
     // After `--` rustc reads only file names: what we add goes before it.
-    if let Some(end) = args.iter().position(|arg| arg == "--") {
-        cmd.args(&args[..end]).args(extra).args(&args[end..]);
-    } else {
-        cmd.args(args).args(extra);
-    }
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let all: Vec<&str> = args[..end].iter().chain(extra).chain(&args[end..]).map(String::as_str).collect();
+    let compiler_parts: Vec<&str> = compiler.iter().map(String::as_str).collect();
+    let file = if cfg!(windows) { long_args_file(&compiler_parts, &all, WINDOWS_COMMAND_LINE) } else { None };
+    let file = match file {
+        Some((dir, at)) => {
+            cmd.arg(at);
+            Some(dir)
+        }
+        None => {
+            cmd.args(&all);
+            None
+        }
+    };
     if bootstrap {
         debug_assert!(extra.iter().any(|a| a.starts_with("-Zcodegen-backend=")));
         cmd.env("RUSTC_BOOTSTRAP", "1");
@@ -3532,7 +3608,7 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     // or the codegen plugin; the wrapper keeps them in its own process env.
     // AWS_* variables are preserved so option_env!("AWS_*") matches cargo.
     crate::s3::strip_child_env(&mut cmd);
-    if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
+    (if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }, file)
 }
 
 /// `--remap-path-prefix=<output directory>=/forge-objects` for a unit that
@@ -4009,7 +4085,8 @@ fn exec_plain_with_job(
     job: Option<crate::scheduler::JobProfile>,
 ) -> i32 {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
-    let spawned = lease.spawn(&mut command(compiler, args, extra, sdkroot, bootstrap));
+    let (mut cmd, _args_file) = command(compiler, args, extra, sdkroot, bootstrap);
+    let spawned = lease.spawn(&mut cmd);
     match spawned.and_then(|child| lease.wait_and_record(child)) {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
@@ -4127,7 +4204,7 @@ fn run_rustc<T>(
     mut after_line: impl FnMut(T),
 ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire_for(job);
-    let mut cmd = command(compiler, args, extra, sdkroot, bootstrap);
+    let (mut cmd, _args_file) = command(compiler, args, extra, sdkroot, bootstrap);
     if forward.llvm_codegen {
         cmd.env(LLVM_CODEGEN_ENV, "1");
     }
@@ -9420,7 +9497,7 @@ mod tests {
     fn only_a_retry_gives_the_plugin_its_llvm_switch() {
         // Not passed on from the environment: LLVM's code would be stored
         // under the keys of Forge's.
-        let cmd = command(&["rustc".into()], &[], &[], None, false);
+        let (cmd, _) = command(&["rustc".into()], &[], &[], None, false);
         assert!(cmd.get_envs().any(|(name, value)| name == LLVM_CODEGEN_ENV && value.is_none()));
     }
 
@@ -9596,7 +9673,7 @@ mod tests {
         let inv = Invocation::parse(rest.iter().map(String::as_str)).unwrap();
         assert_eq!(inv.crate_name, "foo");
         // Both programs run on a miss, in cargo's order.
-        let cmd = command(compiler, rest, &["--extra".into()], None, false);
+        let (cmd, _) = command(compiler, rest, &["--extra".into()], None, false);
         assert_eq!(cmd.get_program(), driver.as_str());
         let ran: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(ran[0], rustc);
@@ -13587,10 +13664,49 @@ mod tests {
         let compiler = [String::from("rustc")];
         let extra = ["-Zcodegen-backend=/plugin.dylib".to_string()];
         let ran = |args: &[String]| -> Vec<String> {
-            command(&compiler, args, &extra, None, false).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+            command(&compiler, args, &extra, None, false).0.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         assert_eq!(ran(&args("a.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib"]);
         assert_eq!(ran(&args("a.rs -- b.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib", "--", "b.rs"]);
+    }
+
+    #[test]
+    fn arguments_too_long_for_a_windows_command_line_go_in_an_argfile() {
+        let compiler = ["C:\\toolchains\\bin\\rustc.exe"];
+        let args: Vec<String> = (0..2000).map(|k| format!("--extern=dep{k}=C:\\target\\release\\deps\\libdep{k}.rlib")).collect();
+        let all: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(long_args_file(&compiler, &all[..10], WINDOWS_COMMAND_LINE).is_none(), "a short command line stays as it is");
+        let (dir, at) = long_args_file(&compiler, &all, WINDOWS_COMMAND_LINE).unwrap();
+        let path = at.strip_prefix('@').unwrap();
+        assert!(Path::new(path).starts_with(dir.path()));
+        let text = fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), all, "one argument a line, in order");
+        let two_lines = ["a\nb"; 2000];
+        assert!(long_args_file(&compiler, &two_lines, WINDOWS_COMMAND_LINE).is_none(), "an argument of two lines cannot go in the file");
+    }
+
+    #[test]
+    fn long_args_file_skips_nested_at_argfiles_and_counts_compiler_and_quoting() {
+        let compiler = ["C:\\toolchains\\bin\\rustc.exe"];
+        let args: Vec<String> = (0..2000).map(|k| format!("--extern=dep{k}=C:\\target\\release\\deps\\libdep{k}.rlib")).collect();
+        let mut with_at: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(windows_command_line_utf16_len(&compiler, &with_at) > WINDOWS_COMMAND_LINE);
+        assert!(long_args_file(&compiler, &with_at, WINDOWS_COMMAND_LINE).is_some());
+        with_at.push("@C:\\extra\\rustc.rsp");
+        assert!(
+            long_args_file(&compiler, &with_at, WINDOWS_COMMAND_LINE).is_none(),
+            "rustc does not expand @file inside an argfile"
+        );
+        // Verify exact Windows quoting length (quotes, escaped quotes, trailing backslashes)
+        // and inclusion of the compiler path in the limit check.
+        assert_eq!(windows_quoted_utf16_len("plain", false), 5);
+        assert_eq!(windows_quoted_utf16_len("plain", true), 7);
+        assert_eq!(windows_quoted_utf16_len("a\\\"b", false), 8); // "a\\\"b"
+        assert_eq!(windows_quoted_utf16_len("dir with space\\", false), 18); // "dir with space\\"
+        let short_args = ["--cfg=foo"];
+        let exact = windows_command_line_utf16_len(&compiler, &short_args);
+        assert!(long_args_file(&compiler, &short_args, exact).is_none());
+        assert!(long_args_file(&compiler, &short_args, exact - 1).is_some());
     }
 
     #[test]
