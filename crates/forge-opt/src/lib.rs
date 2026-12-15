@@ -268,12 +268,11 @@ impl FuncFlags {
             bits |= Self::LOOP;
         }
         let check_unwind = cx.decls.unwind;
-        let check_load = !f.ro_args.is_empty();
         const CALL_FLAGS: u16 = FuncFlags::ALLOC | FuncFlags::DEALLOC | FuncFlags::MEMCMP;
         for &b in &f.layout {
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
-                    InstData::Load { .. } | InstData::AtomicLoad { .. } if check_load => bits |= Self::LOAD,
+                    InstData::Load { .. } | InstData::AtomicLoad { .. } => bits |= Self::LOAD,
                     InstData::Store { .. } | InstData::AtomicStore { .. } => bits |= Self::STORE,
                     InstData::MemOp { kind, .. } => {
                         bits |= Self::MEMOP | Self::STORE;
@@ -397,7 +396,7 @@ impl Requirement {
             Self::HasMemcmp => flags.unwrap().has(FuncFlags::MEMCMP),
             Self::HasRoArgs => !f.ro_args.is_empty() && flags.unwrap().has(FuncFlags::LOAD),
             Self::HasUnwind => cx.decls.unwind && flags.unwrap().has(FuncFlags::INVOKE),
-            Self::HasLoopOrStore => flags.unwrap().has(FuncFlags::LOOP | FuncFlags::STORE),
+            Self::HasLoopOrStore => flags.unwrap().has(FuncFlags::LOOP | FuncFlags::STORE | FuncFlags::LOAD),
             Self::HasLoopAndStore => flags.unwrap().has_all(FuncFlags::LOOP | FuncFlags::STORE),
             Self::HasFpHeavy => flags.unwrap().has(FuncFlags::FP_HEAVY),
             // Layout clears a previously set emission order even when the
