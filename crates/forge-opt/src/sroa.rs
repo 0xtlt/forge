@@ -1632,18 +1632,24 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 continue;
             }
             // 2. Verify nothing between `min_load` and `store_last` writes to
-            // `src` so loading `src` at `store_last` reads the exact same bytes.
+            // `src` (or synchronizes with another thread when `src` is not a
+            // private stack slot) so loading `src` at `store_last` reads the
+            // exact same bytes.
             if any_same_block_load {
                 let src_private = matches!(c0.src_base, AddrBase::Slot(s) if an.slots[s.index()].escapes.is_empty());
-                let src_immutable_in_b = load_flags.contains(MemFlags::READONLY)
-                    || matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
-                if !src_immutable_in_b {
+                let src_entry_const = matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
+                let src_readonly = load_flags.contains(MemFlags::READONLY);
+                if !src_entry_const {
                     for (pos, &inst) in insts.iter().enumerate().take(store_last + 1).skip(min_load + 1) {
                         if store_positions.contains(&pos) {
                             continue;
                         }
                         let d = f.inst(inst);
-                        if !d.writes_memory() {
+                        if !src_private && d.is_sync_barrier() {
+                            safe = false;
+                            break;
+                        }
+                        if src_readonly || !d.writes_memory() {
                             continue;
                         }
                         match *d {
@@ -4226,6 +4232,48 @@ block1:
         let a = run_outcome(&before, id, &[v, Val::i64(0x7777_7777_7777_7777)], 1000);
         let b = run_outcome(&after, id, &[v, Val::i64(0x7777_7777_7777_7777)], 1000);
         assert_eq!(a.result.unwrap(), b.result.unwrap());
+    }
+
+    #[test]
+    fn wide_copy_coalesce_does_not_sink_loads_across_sync_barrier() {
+        for flag in ["notrap", "notrap readonly"] {
+            let src = format!(
+                r#"
+func @f(i64, i64) -> v256, i32 export {{
+  ss0 = slot 32 align 32
+block0(src: i64, lock: i64):
+  w0 = load.i64 {flag} src
+  w1 = load.i64 {flag} src+8
+  w2 = load.i64 {flag} src+16
+  w3 = load.i64 {flag} src+24
+  tok = atomic_load.i32 acquire lock
+  p = stack_addr ss0
+  store notrap stack w0, p
+  store notrap stack w1, p+8
+  store notrap stack w2, p+16
+  store notrap stack w3, p+24
+  v = load.v256 notrap stack p
+  return v, tok
+}}
+"#
+            );
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            assert!(!sroa(m.bodies[id.index()].as_mut().unwrap()), "must not coalesce across sync barrier ({flag})");
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            let src_val = f.blocks[f.layout[0].index()].params[0];
+            let insts = f.block_insts(f.layout[0]);
+            let acq_pos = insts
+                .iter()
+                .position(|&i| matches!(*f.inst(i), InstData::AtomicLoad { .. }))
+                .expect("acquire load kept");
+            assert!(
+                !insts[acq_pos + 1..].iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if f.resolve(addr) == src_val)),
+                "source load sunk past acquire barrier ({flag}):\n{f}"
+            );
+        }
     }
 
     #[test]
