@@ -1146,8 +1146,13 @@ pub(crate) fn same_program(a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
     // Hard links (how rustup installs its proxies) are one file: no need
     // to read twice the ~20 MB of `rustup` in every build to know it.
-    #[cfg(unix)]
-    if (ma.dev(), ma.ino()) == (mb.dev(), mb.ino()) {
+    if ma.len() == mb.len()
+        && let (Some(ia), Some(ib)) = (
+            store::FileIdentity::from_path_with_metadata(a, &ma),
+            store::FileIdentity::from_path_with_metadata(b, &mb),
+        )
+        && ia.same_file(&ib)
+    {
         return true;
     }
     ma.len() == mb.len() && std::fs::read(a).ok().is_some_and(|da| std::fs::read(b).ok().is_some_and(|db| da == db))
@@ -1968,23 +1973,15 @@ fn scan_plugin_driver(data: &[u8]) -> Option<String> {
     find_in(&data[..head]).or_else(|| if head < data.len() { find_in(data) } else { None })
 }
 
-fn plugin_meta_key(canon: &Path, md: &fs::Metadata) -> Option<String> {
-    #[cfg(unix)]
-    {
-        let mut h = Hasher::derive_key("forge store v2 plugin meta");
-        h.field(canon.as_os_str().as_encoded_bytes());
-        h.field(md.dev().to_string());
-        h.field(md.ino().to_string());
-        h.field(md.len().to_string());
-        h.field(format!("{}:{}", md.mtime(), md.mtime_nsec()));
-        h.field(format!("{}:{}", md.ctime(), md.ctime_nsec()));
-        Some(h.hex())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (canon, md);
-        None
-    }
+fn plugin_meta_key(canon: &Path, id: &store::FileIdentity) -> String {
+    let mut h = Hasher::derive_key("forge store v2 plugin meta");
+    h.field(canon.as_os_str().as_encoded_bytes());
+    h.field(id.dev.to_string());
+    h.field(id.ino.to_string());
+    h.field(id.len.to_string());
+    h.field(format!("{}:{}", id.mtime, id.mtime_nsec));
+    h.field(format!("{}:{}", id.ctime, id.ctime_nsec));
+    h.hex()
 }
 
 fn valid_plugin_digest(digest: &str) -> bool {
@@ -2005,8 +2002,8 @@ fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
     let started = SystemTime::now();
     let canon = plugin.canonicalize().unwrap_or_else(|_| plugin.to_path_buf());
     let md = fs::metadata(&canon)?;
-    let settled = store::settled(&md, started);
-    let meta_key = if settled { plugin_meta_key(&canon, &md) } else { None };
+    let id = store::FileIdentity::from_path_with_metadata(&canon, &md);
+    let meta_key = id.filter(|id| id.settled(started)).map(|id| plugin_meta_key(&canon, &id));
     let cache_file = |key: &str| store::forge_home().join("cache").join(format!("plugin-meta-v1-{}", &key[..24.min(key.len())]));
     if let Some(ref key) = meta_key {
         if let Some(entry) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(key)).cloned() {
@@ -2033,7 +2030,7 @@ fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
     let driver = scan_plugin_driver(&data);
     let digest = compute_plugin_digest(&data);
     if let Some(key) = meta_key
-        && fs::metadata(&canon).ok().and_then(|now| plugin_meta_key(&canon, &now)).as_deref() == Some(key.as_str())
+        && store::FileIdentity::from_path(&canon).map(|now| plugin_meta_key(&canon, &now)).as_deref() == Some(key.as_str())
     {
         CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), (driver.clone(), digest.clone()));
         let cache_path = cache_file(&key);
@@ -4350,72 +4347,43 @@ fn profile_dir_name(profile: &str) -> Option<&str> {
 }
 
 const FP_SCAN_CACHE_FILE: &str = ".forge-fp-scan";
-#[cfg(unix)]
-const FP_SCAN_CACHE_MAGIC: &[u8; 5] = b"FFPS\x02";
+const FP_SCAN_CACHE_MAGIC: &[u8; 5] = b"FFPS\x03";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
+fn encode_file_identity(id: &store::FileIdentity, out: &mut Vec<u8>) {
+    out.extend_from_slice(&id.dev.to_le_bytes());
+    out.extend_from_slice(&id.ino.to_le_bytes());
+    out.extend_from_slice(&id.len.to_le_bytes());
+    out.extend_from_slice(&id.mtime.to_le_bytes());
+    out.extend_from_slice(&id.mtime_nsec.to_le_bytes());
+    out.extend_from_slice(&id.ctime.to_le_bytes());
+    out.extend_from_slice(&id.ctime_nsec.to_le_bytes());
 }
 
-impl FileStamp {
-    #[cfg(unix)]
-    fn from_metadata(md: &fs::Metadata) -> Option<Self> {
-        Some(Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            len: md.len(),
-            mtime: md.mtime(),
-            mtime_nsec: md.mtime_nsec(),
-            ctime: md.ctime(),
-            ctime_nsec: md.ctime_nsec(),
-        })
-    }
-
-    #[cfg(not(unix))]
-    fn from_metadata(_md: &fs::Metadata) -> Option<Self> {
-        None
-    }
-
-    #[cfg(unix)]
-    fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.dev.to_le_bytes());
-        out.extend_from_slice(&self.ino.to_le_bytes());
-        out.extend_from_slice(&self.len.to_le_bytes());
-        out.extend_from_slice(&self.mtime.to_le_bytes());
-        out.extend_from_slice(&self.mtime_nsec.to_le_bytes());
-        out.extend_from_slice(&self.ctime.to_le_bytes());
-        out.extend_from_slice(&self.ctime_nsec.to_le_bytes());
-    }
-
-    #[cfg(unix)]
-    fn decode(bytes: &[u8], pos: &mut usize) -> Option<Self> {
-        let take_u64 = |pos: &mut usize| -> Option<u64> {
-            let slice: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
-            *pos += 8;
-            Some(u64::from_le_bytes(slice))
-        };
-        let take_i64 = |pos: &mut usize| -> Option<i64> {
-            let slice: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
-            *pos += 8;
-            Some(i64::from_le_bytes(slice))
-        };
-        Some(Self {
-            dev: take_u64(pos)?,
-            ino: take_u64(pos)?,
-            len: take_u64(pos)?,
-            mtime: take_i64(pos)?,
-            mtime_nsec: take_i64(pos)?,
-            ctime: take_i64(pos)?,
-            ctime_nsec: take_i64(pos)?,
-        })
-    }
+fn decode_file_identity(bytes: &[u8], pos: &mut usize) -> Option<store::FileIdentity> {
+    let take_u64 = |pos: &mut usize| -> Option<u64> {
+        let slice: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
+        *pos += 8;
+        Some(u64::from_le_bytes(slice))
+    };
+    let take_u128 = |pos: &mut usize| -> Option<u128> {
+        let slice: [u8; 16] = bytes.get(*pos..*pos + 16)?.try_into().ok()?;
+        *pos += 16;
+        Some(u128::from_le_bytes(slice))
+    };
+    let take_i64 = |pos: &mut usize| -> Option<i64> {
+        let slice: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
+        *pos += 8;
+        Some(i64::from_le_bytes(slice))
+    };
+    Some(store::FileIdentity {
+        dev: take_u64(pos)?,
+        ino: take_u128(pos)?,
+        len: take_u64(pos)?,
+        mtime: take_i64(pos)?,
+        mtime_nsec: take_i64(pos)?,
+        ctime: take_i64(pos)?,
+        ctime_nsec: take_i64(pos)?,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4428,7 +4396,6 @@ enum WatchedDirKind {
     FpClassic = 4,
 }
 
-#[cfg(unix)]
 impl WatchedDirKind {
     fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -4442,28 +4409,46 @@ impl WatchedDirKind {
     }
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 struct WatchedDir {
     kind: WatchedDirKind,
     rel_path: OsString,
-    stamp: Option<FileStamp>,
+    stamp: Option<store::FileIdentity>,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 struct WatchedUnit {
     dir_idx: u32,
     dep_name: OsString,
-    stamp: FileStamp,
+    stamp: store::FileIdentity,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 struct FpScanCache {
     non_forge_lib_hashes: Vec<u64>,
     dirs: Vec<WatchedDir>,
     units: Vec<WatchedUnit>,
 }
 
-#[cfg(unix)]
+fn encode_os_str(s: &OsStr) -> Option<&[u8]> {
+    #[cfg(unix)]
+    {
+        Some(s.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        s.to_str().map(str::as_bytes)
+    }
+}
+
+fn decode_os_str(raw: &[u8]) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        Some(OsString::from_vec(raw.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(raw).ok().map(OsString::from)
+    }
+}
+
 impl FpScanCache {
     fn encode(&self) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(self.dirs.len() * 96 + self.units.len() * 80 + 64);
@@ -4475,24 +4460,24 @@ impl FpScanCache {
         out.extend_from_slice(&u32::try_from(self.dirs.len()).ok()?.to_le_bytes());
         for d in &self.dirs {
             out.push(d.kind as u8);
-            let raw = d.rel_path.as_bytes();
+            let raw = encode_os_str(&d.rel_path)?;
             out.extend_from_slice(&u16::try_from(raw.len()).ok()?.to_le_bytes());
             out.extend_from_slice(raw);
             match d.stamp {
                 None => out.push(0),
                 Some(st) => {
                     out.push(1);
-                    st.encode(&mut out);
+                    encode_file_identity(&st, &mut out);
                 }
             }
         }
         out.extend_from_slice(&u32::try_from(self.units.len()).ok()?.to_le_bytes());
         for u in &self.units {
             out.extend_from_slice(&u.dir_idx.to_le_bytes());
-            let raw = u.dep_name.as_bytes();
+            let raw = encode_os_str(&u.dep_name)?;
             out.extend_from_slice(&u16::try_from(raw.len()).ok()?.to_le_bytes());
             out.extend_from_slice(raw);
-            u.stamp.encode(&mut out);
+            encode_file_identity(&u.stamp, &mut out);
         }
         Some(out)
     }
@@ -4534,10 +4519,10 @@ impl FpScanCache {
             let path_len = take_u16(&mut pos)? as usize;
             let raw = bytes.get(pos..pos + path_len)?;
             pos += path_len;
-            let rel_path = OsString::from_vec(raw.to_vec());
+            let rel_path = decode_os_str(raw)?;
             let stamp = match take_u8(&mut pos)? {
                 0 => None,
-                1 => Some(FileStamp::decode(bytes, &mut pos)?),
+                1 => Some(decode_file_identity(bytes, &mut pos)?),
                 _ => return None,
             };
             dirs.push(WatchedDir { kind, rel_path, stamp });
@@ -4552,8 +4537,8 @@ impl FpScanCache {
             let name_len = take_u16(&mut pos)? as usize;
             let raw = bytes.get(pos..pos + name_len)?;
             pos += name_len;
-            let dep_name = OsString::from_vec(raw.to_vec());
-            let stamp = FileStamp::decode(bytes, &mut pos)?;
+            let dep_name = decode_os_str(raw)?;
+            let stamp = decode_file_identity(bytes, &mut pos)?;
             units.push(WatchedUnit { dir_idx, dep_name, stamp });
         }
         if pos != bytes.len() {
@@ -4563,7 +4548,6 @@ impl FpScanCache {
     }
 }
 
-#[cfg(unix)]
 fn write_fp_scan_cache(profile_dir: &Path, cache: &FpScanCache) {
     let Some(bytes) = cache.encode() else { return };
     let path = profile_dir.join(FP_SCAN_CACHE_FILE);
@@ -4584,9 +4568,6 @@ fn write_fp_scan_cache(profile_dir: &Path, cache: &FpScanCache) {
         let _ = fs::remove_file(tmp);
     }
 }
-
-#[cfg(not(unix))]
-fn write_fp_scan_cache(_profile_dir: &Path, _cache: &FpScanCache) {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ScanOutcome {
@@ -4621,7 +4602,7 @@ struct DiscoveredUnit {
     layout: UnitLayout,
     dir_idx: u32,
     dep_name: OsString,
-    dep_stamp: Option<FileStamp>,
+    dep_stamp: Option<store::FileIdentity>,
 }
 
 struct FingerprintMeta {
@@ -4809,11 +4790,8 @@ fn discover_units_in_fp_dir(
         if read_small_file(&mut f, &mut dep_bytes).is_err() {
             continue;
         }
-        let dep_stamp = f
-            .metadata()
-            .ok()
-            .filter(|m| dep_bytes.len() as u64 == m.len() && store::settled(m, state.scan_started))
-            .and_then(|m| FileStamp::from_metadata(&m));
+        let dep_stamp = store::FileIdentity::from_file(&f)
+            .filter(|id| dep_bytes.len() as u64 == id.len && id.settled(state.scan_started));
         if dep_stamp.is_none() {
             state.all_settled = false;
         }
@@ -4834,7 +4812,6 @@ fn discover_units_in_fp_dir(
     }
 }
 
-#[cfg(unix)]
 fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
     let cache_path = profile_dir.join(FP_SCAN_CACHE_FILE);
     let Ok(raw) = fs::read(&cache_path) else { return false };
@@ -4858,9 +4835,8 @@ fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
                         _ => return None,
                     },
                     Some(expected) => {
-                        let matched = fs::metadata(&path_buf).ok().is_some_and(|md| {
-                            store::settled(&md, scan_started) && FileStamp::from_metadata(&md) == Some(expected)
-                        });
+                        let matched = store::FileIdentity::from_path(&path_buf)
+                            .is_some_and(|id| id.settled(scan_started) && id == expected);
                         if !matched {
                             match dir.kind {
                                 WatchedDirKind::Root | WatchedDirKind::Pkg | WatchedDirKind::OtherHashDir => return None,
@@ -4874,9 +4850,8 @@ fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
                 let dir_idx = unit.dir_idx as usize;
                 path_buf.push(&cache.dirs[dir_idx].rel_path);
                 path_buf.push(&unit.dep_name);
-                let matched = fs::metadata(&path_buf).ok().is_some_and(|md| {
-                    store::settled(&md, scan_started) && FileStamp::from_metadata(&md) == Some(unit.stamp)
-                });
+                let matched = store::FileIdentity::from_path(&path_buf)
+                    .is_some_and(|id| id.settled(scan_started) && id == unit.stamp);
                 if !matched {
                     changed.push(dir_idx);
                 }
@@ -4904,7 +4879,7 @@ fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
     let non_forge_lib_set: HashSet<u64> = cache.non_forge_lib_hashes.iter().copied().collect();
     let empty_classic_depfiles: HashMap<(bool, String), PathBuf> = HashMap::new();
     let mut all_settled = true;
-    let mut new_dir_stamps: HashMap<usize, FileStamp> = HashMap::with_capacity(changed_fp_dirs.len());
+    let mut new_dir_stamps: HashMap<usize, store::FileIdentity> = HashMap::with_capacity(changed_fp_dirs.len());
     let mut new_units: Vec<WatchedUnit> = Vec::new();
 
     for &dir_idx in &changed_fp_dirs {
@@ -4914,8 +4889,8 @@ fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
         if !md.is_dir() {
             return false;
         }
-        let Some(new_stamp) = FileStamp::from_metadata(&md) else { return false };
-        if !store::settled(&md, scan_started) {
+        let Some(new_stamp) = store::FileIdentity::from_path_with_metadata(&fp_dir, &md) else { return false };
+        if !new_stamp.settled(scan_started) {
             all_settled = false;
         }
         new_dir_stamps.insert(dir_idx, new_stamp);
@@ -4975,11 +4950,6 @@ fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
         write_fp_scan_cache(profile_dir, &cache);
     }
     true
-}
-
-#[cfg(not(unix))]
-fn try_fp_scan_cache(_profile_dir: &Path, _scan_started: SystemTime) -> bool {
-    false
 }
 
 fn index_classic_depfiles(dir: &Path, is_example: bool, map: &mut HashMap<(bool, String), PathBuf>) {
@@ -5074,25 +5044,20 @@ struct ScanPart {
 
 impl ScanPart {
     fn new(scan_started: SystemTime) -> ScanPart {
-        ScanPart { dirs: Vec::new(), found: DiscoverState { scan_started, all_settled: cfg!(unix), units: Vec::new() } }
+        ScanPart {
+            dirs: Vec::new(),
+            found: DiscoverState { scan_started, all_settled: cfg!(any(unix, windows)), units: Vec::new() },
+        }
     }
 
-    /// Watches the directory `rel_path` (`md`: its metadata, `None` when it
-    /// does not exist), and returns its index.
-    fn record(&mut self, kind: WatchedDirKind, rel_path: OsString, md: Option<&fs::Metadata>) -> u32 {
-        let stamp = match md {
-            Some(m) => {
-                if !store::settled(m, self.found.scan_started) {
-                    self.found.all_settled = false;
-                }
-                let st = FileStamp::from_metadata(m);
-                if st.is_none() {
-                    self.found.all_settled = false;
-                }
-                st
-            }
-            None => None,
-        };
+    /// Watches the directory `rel_path` (`entry`: its path and metadata, `None`
+    /// when it does not exist), and returns its index.
+    fn record(&mut self, kind: WatchedDirKind, rel_path: OsString, entry: Option<(&Path, &fs::Metadata)>) -> u32 {
+        let stamp = entry.and_then(|(path, md)| {
+            let id = store::FileIdentity::from_path_with_metadata(path, md);
+            self.found.all_settled &= id.is_some_and(|id| id.settled(self.found.scan_started));
+            id
+        });
         let idx = self.dirs.len() as u32;
         self.dirs.push(WatchedDir { kind, rel_path, stamp });
         idx
@@ -5126,7 +5091,7 @@ fn scan_fine_grained_pkgs(pkgs: &[(PathBuf, OsString)], scan_started: SystemTime
         }
         let mut pkg_rel = PathBuf::from("build");
         pkg_rel.push(pkg_name);
-        part.record(WatchedDirKind::Pkg, pkg_rel.clone().into_os_string(), Some(&pkg_md));
+        part.record(WatchedDirKind::Pkg, pkg_rel.clone().into_os_string(), Some((pkg_path, &pkg_md)));
         let Ok(hashes) = fs::read_dir(pkg_path) else { continue };
         for hash_entry in hashes.flatten() {
             let hash_name = hash_entry.file_name();
@@ -5136,14 +5101,14 @@ fn scan_fine_grained_pkgs(pkgs: &[(PathBuf, OsString)], scan_started: SystemTime
             match fs::metadata(&fp_dir) {
                 Ok(fp_md) if fp_md.is_dir() => {
                     let fp_rel = pkg_rel.join(&hash_name).join("fingerprint");
-                    let dir_idx = part.record(WatchedDirKind::FpFineGrained, fp_rel.into_os_string(), Some(&fp_md));
+                    let dir_idx = part.record(WatchedDirKind::FpFineGrained, fp_rel.into_os_string(), Some((&fp_dir, &fp_md)));
                     discover_units_in_fp_dir(&fp_dir, Some(hash_path.join("out")), unit_hash, UnitLayout::FineGrained, dir_idx, &mut part.found);
                 }
                 _ => {
                     if let Ok(hash_md) = fs::metadata(&hash_path)
                         && hash_md.is_dir()
                     {
-                        part.record(WatchedDirKind::OtherHashDir, pkg_rel.join(&hash_name).into_os_string(), Some(&hash_md));
+                        part.record(WatchedDirKind::OtherHashDir, pkg_rel.join(&hash_name).into_os_string(), Some((&hash_path, &hash_md)));
                     }
                 }
             }
@@ -5167,7 +5132,7 @@ fn scan_classic_fp_dirs(entries: &[(PathBuf, OsString)], scan_started: SystemTim
             continue;
         }
         let fp_rel = Path::new(".fingerprint").join(name);
-        let dir_idx = part.record(WatchedDirKind::FpClassic, fp_rel.into_os_string(), Some(&dir_md));
+        let dir_idx = part.record(WatchedDirKind::FpClassic, fp_rel.into_os_string(), Some((dir_path, &dir_md)));
         discover_units_in_fp_dir(dir_path, None, unit_hash, UnitLayout::Classic, dir_idx, &mut part.found);
     }
     part
@@ -5181,7 +5146,7 @@ fn discover_profile_units(profile_dir: &Path, scan_started: SystemTime) -> ScanP
         let root_dir = profile_dir.join(root);
         match fs::metadata(&root_dir) {
             Ok(md) if md.is_dir() => {
-                scan.record(WatchedDirKind::Root, OsString::from(root), Some(&md));
+                scan.record(WatchedDirKind::Root, OsString::from(root), Some((&root_dir, &md)));
                 let entries = dir_entries(&root_dir);
                 let parts = par_ranges(entries.len(), |range| {
                     if classic {
@@ -9037,7 +9002,6 @@ mod tests {
             b"main.rs",
             &[("app", b"bin"), ("app.d", b"")],
         );
-        #[cfg_attr(not(unix), allow(unused_variables))]
         let (target_bin_forge, target_bin_forge_dep) = add_fg(
             "other", "8888888888888888", "bin-other", 80,
             r#"{"profile":300,"deps":[]}"#,
@@ -9057,7 +9021,7 @@ mod tests {
         assert!(!target_bin_cargo.exists() && !target_bin_dep.exists(), "plain-cargo target bin hash+dep must be invalidated");
 
         // Second clean pass writes `.forge-fp-scan`, and third pass hits it directly.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             std::thread::sleep(Duration::from_millis(25));
             assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CleanWritten);
@@ -9247,7 +9211,7 @@ mod tests {
             assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::NeedsPostBuildRefresh);
             kept(&units);
 
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let mut units = units;
                 std::thread::sleep(Duration::from_millis(25));
@@ -9336,6 +9300,30 @@ mod tests {
         fs::remove_file(&program).unwrap();
         fs::write(&program, b"program-old").unwrap();
         assert!(!same_program(&program, &link));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn plugin_meta_key_tracks_identity_and_changes() {
+        let dir = store::test_dir("plugin-meta-key");
+        let plugin = dir.join("plugin.dll");
+        fs::write(&plugin, b"fake-plugin-v1-rustc_driver-0123456789abcdef.dll").unwrap();
+        let canon = plugin.canonicalize().unwrap();
+        let id1 = store::FileIdentity::from_path(&canon).unwrap();
+        let key1 = plugin_meta_key(&canon, &id1);
+        assert_eq!(key1.len(), 64);
+
+        // Same-length rewrite restoring mtime must still invalidate the plugin cache key.
+        let old_mtime = fs::metadata(&canon).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        let mut f = fs::File::options().write(true).truncate(true).open(&canon).unwrap();
+        f.write_all(b"fake-plugin-v2-rustc_driver-fedcba9876543210.dll").unwrap();
+        f.set_modified(old_mtime).unwrap();
+        drop(f);
+        let id2 = store::FileIdentity::from_path(&canon).unwrap();
+        let key2 = plugin_meta_key(&canon, &id2);
+        assert_ne!(key1, key2);
+
         fs::remove_dir_all(dir).unwrap();
     }
 
