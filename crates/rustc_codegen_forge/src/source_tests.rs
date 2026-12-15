@@ -944,6 +944,143 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Over-aligned locals are native stack slots: a pure `#[repr(C, align(32))]`
+/// local is promoted away, and escaped `align(64)` locals stay aligned with a
+/// realigned frame instead of a dynamically rounded pointer.
+#[test]
+fn over_aligned_locals_match_llvm_and_promote() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("over-aligned");
+    let src = dir.join("over_aligned.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+#[repr(C, align(32))]
+#[derive(Copy, Clone)]
+struct A32 {
+    lo: [u64; 2],
+    hi: [u64; 2],
+}
+
+#[repr(C, align(64))]
+#[derive(Copy, Clone)]
+struct A64 {
+    a: [u64; 4],
+    b: [u64; 4],
+}
+
+#[inline(never)]
+fn promoted32(seed: u64) -> u64 {
+    let mut s = A32 { lo: [seed, seed.wrapping_mul(3)], hi: [seed ^ 7, seed.wrapping_add(1)] };
+    let p = &mut s;
+    p.lo[0] = p.hi[1].wrapping_add(7);
+    p.hi[1] ^= p.lo[1];
+    s.lo[0] ^ s.lo[1] ^ s.hi[0] ^ s.hi[1]
+}
+
+#[inline(never)]
+extern "C" fn touch32(p: *mut A32) -> u64 {
+    assert_eq!(p as usize % 32, 0);
+    unsafe {
+        (*p).lo[0] = (*p).lo[0].wrapping_add((*p).hi[1]);
+        (*p).lo[1] ^= (*p).hi[0];
+        (*p).hi[1]
+    }
+}
+
+#[inline(never)]
+fn local32(seed: u64) -> u64 {
+    let mut s = A32 { lo: [seed, seed.wrapping_mul(5)], hi: [seed ^ 11, seed.wrapping_add(3)] };
+    let r = touch32(&mut s);
+    r ^ s.lo[0] ^ s.lo[1] ^ s.hi[0] ^ s.hi[1]
+}
+
+#[inline(never)]
+fn escaped64(seed: u64) -> usize {
+    let mut s = A64 { a: [seed; 4], b: [seed.wrapping_mul(3); 4] };
+    s.a[0] = s.b[1].wrapping_add(7);
+    let p = &mut s;
+    p.a[1] ^= p.b[2];
+    black_box(p) as *mut A64 as usize
+}
+
+fn main() {
+    let x = black_box(0x1234_5678_9abc_def0u64);
+    let p = escaped64(x);
+    assert_eq!(p % 64, 0);
+    println!("{} {} {}", promoted32(x), local32(x), p % 64);
+}
+"#,
+    )
+    .unwrap();
+    for opt in ["0", "2"] {
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+            let mut cmd = rustc();
+            if forge {
+                cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+            }
+            let out = cmd
+                .args(["--edition=2021", &format!("-Copt-level={opt}")])
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "forge: {forge}, -O{opt}:\n{}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(true), run(false), "-O{opt}");
+    }
+    if cfg!(target_arch = "aarch64") {
+        let obj = dir.join("over_aligned.o");
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "-Copt-level=2", "--emit=obj"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        if let Ok(out) = Command::new("objdump").args(["-d", "--no-show-raw-insn"]).arg(&obj).output()
+            && out.status.success()
+        {
+            let asm = String::from_utf8_lossy(&out.stdout);
+            let func = |name: &str| {
+                let mut body = String::new();
+                let mut in_fn = false;
+                for line in asm.lines() {
+                    if line.ends_with(">:") {
+                        in_fn = line.contains(name);
+                    } else if in_fn {
+                        body.push_str(line);
+                        body.push('\n');
+                    }
+                }
+                body
+            };
+            let promoted = func("promoted32");
+            assert!(!promoted.is_empty(), "no promoted32:\n{asm}");
+            assert!(
+                !promoted.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "sp" || t == "and"),
+                "promoted32 still has a frame or realignment:\n{promoted}"
+            );
+            for name in ["local32", "escaped64"] {
+                let body = func(name);
+                let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(body.contains("and sp,"), "{name} did not realign sp natively:\n{body}");
+                assert!(!body.contains("and x"), "{name} still rounds a slot pointer at run time:\n{body}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `f32::clamp` / `f64::clamp`, the hand-written selects they become
 /// (`if x < y { x } else { y }` and the like), and the oscillator loop of
 /// #1248 give LLVM's bits at every level, natively and, on an Apple silicon
