@@ -2108,7 +2108,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         an.record_width(f.value_type(src))?;
                         an.vec_operand(src, 0)?;
                         widen[k] = Some(Widen::Extend { src, signed });
-                    } else if psadbw_widen && wide_uf && nstores == 0
+                    } else if wide_uf && nstores == 0
                         && an.max_w.is_none_or(|mw| mw == 8)
                         && an.stride2_loads.is_empty()
                         && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
@@ -7483,40 +7483,42 @@ block3:
   return result
 }}
 "#);
-            let vectorize = |src: &str| {
-                let mut m = parse_module(src).unwrap();
-                m.decls.x86_64 = true;
-                verify_module(&m).unwrap();
-                let id = m.decls.func_by_name("kernel").unwrap();
-                let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-                let changed = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
-                verify_module(&m).unwrap();
-                (m, id, changed)
-            };
-            let original = parse_module(&src).unwrap();
-            let (m, id, changed) = vectorize(&src);
-            assert!(changed, "{src}");
-            let f = m.body(id).unwrap();
-            assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VReduce { shape: VecShape::I8x16, .. })));
-            for n in 0..=100 {
-                let args = [Val::i64(n)];
-                let before = run_outcome(&original, id, &args, 10000);
-                assert!(before.result.is_ok());
-                check_refines(&before, &run_outcome(&m, id, &args, 10000)).unwrap_or_else(|e| panic!("{n}: {e}\n{m}"));
+            for x86_64 in [true, false] {
+                let vectorize = |src: &str| {
+                    let mut m = parse_module(src).unwrap();
+                    m.decls.x86_64 = x86_64;
+                    verify_module(&m).unwrap();
+                    let id = m.decls.func_by_name("kernel").unwrap();
+                    let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+                    let changed = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+                    verify_module(&m).unwrap();
+                    (m, id, changed)
+                };
+                let original = parse_module(&src).unwrap();
+                let (m, id, changed) = vectorize(&src);
+                assert!(changed, "x86_64={x86_64}\n{src}");
+                let f = m.body(id).unwrap();
+                assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VReduce { shape: VecShape::I8x16, .. })));
+                for n in 0..=100 {
+                    let args = [Val::i64(n)];
+                    let before = run_outcome(&original, id, &args, 10000);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&m, id, &args, 10000)).unwrap_or_else(|e| panic!("x86_64={x86_64} n={n}: {e}\n{m}"));
+                }
+                // Without `bool`, `Widen::Masked` (which assumes 0/1 flags and reduces in i8x16)
+                // must not fire; if mixed-width vectorization handles it, it must stay sound for any byte value.
+                let plain_src = src.replace("load.i8 bool", "load.i8");
+                let plain_orig = parse_module(&plain_src).unwrap();
+                let (m_plain, id_plain, _) = vectorize(&plain_src);
+                let f_plain = m_plain.body(id_plain).unwrap();
+                assert!(!f_plain.layout_insts().any(|(_, i)| matches!(f_plain.inst(i), InstData::VReduce { shape: VecShape::I8x16, .. })));
+                for n in [0, 1, 7, 16, 33, 100] {
+                    let args = [Val::i64(n)];
+                    let before = run_outcome(&plain_orig, id_plain, &args, 10000);
+                    check_refines(&before, &run_outcome(&m_plain, id_plain, &args, 10000)).unwrap();
+                }
+                assert!(!vectorize(&src.replace("load.i8 bool", "load.i8 bool volatile")).2);
             }
-            // Without `bool`, `Widen::Masked` (which assumes 0/1 flags and reduces in i8x16)
-            // must not fire; if mixed-width vectorization handles it, it must stay sound for any byte value.
-            let plain_src = src.replace("load.i8 bool", "load.i8");
-            let plain_orig = parse_module(&plain_src).unwrap();
-            let (m_plain, id_plain, _) = vectorize(&plain_src);
-            let f_plain = m_plain.body(id_plain).unwrap();
-            assert!(!f_plain.layout_insts().any(|(_, i)| matches!(f_plain.inst(i), InstData::VReduce { shape: VecShape::I8x16, .. })));
-            for n in [0, 1, 7, 16, 33, 100] {
-                let args = [Val::i64(n)];
-                let before = run_outcome(&plain_orig, id_plain, &args, 10000);
-                check_refines(&before, &run_outcome(&m_plain, id_plain, &args, 10000)).unwrap();
-            }
-            assert!(!vectorize(&src.replace("load.i8 bool", "load.i8 bool volatile")).2);
         }
     }
 
