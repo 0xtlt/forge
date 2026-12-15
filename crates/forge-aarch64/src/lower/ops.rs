@@ -2842,10 +2842,14 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Calls to `__forge_a64_<mnemonic>`: one instruction of the CRC32 or
-    /// crypto extensions each, emitted by the Rust frontend for the
+    /// Calls to `__forge_a64_<mnemonic>`: one AArch64 extension instruction
+    /// each, emitted by the Rust frontend for the
     /// `llvm.aarch64.*` intrinsics behind `core::arch`.
     fn lower_a64_intrinsic(&mut self, inst: Inst, name: &str, args: &[Value]) -> R<()> {
+        if name == "fjcvtzs" {
+            // FJCVTZS Wd, Dn implements JavaScript ToInt32, including wraparound.
+            return self.lower_a64_raw(inst, "1e7e0000_Dn", args);
+        }
         if name == "fma16" {
             let rd = self.vreg(self.f.first_result(inst));
             let mut regs = [rd, self.reg(args[0]), self.reg(args[1]), self.reg(args[2])];

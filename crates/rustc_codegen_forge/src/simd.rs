@@ -5180,7 +5180,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     }
 }
 
-/// CRC32 and crypto extension intrinsics (`__crc32d`, `vsha256hq_u32`,
+/// AArch64 extension intrinsics (`__jcvt`, `__crc32d`, `vsha256hq_u32`,
 /// `vaeseq_u8`, `vmull_p64`, ...): single instructions without an IR
 /// operation. Each becomes a call to `__forge_a64_<mnemonic>`, which the
 /// aarch64 backend replaces by the instruction; the optimizer sees an
@@ -5222,6 +5222,7 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         return true;
     }
     let (params, result): (&[Type], Type) = match base {
+        "fjcvtzs" if has_a64_feature(fx, "jsconv") => (&[Type::F64], Type::I32),
         "crc32b" | "crc32h" | "crc32w" | "crc32cb" | "crc32ch" | "crc32cw" => (&[Type::I32, Type::I32], Type::I32),
         "crc32x" | "crc32cx" => (&[Type::I32, Type::I64], Type::I32),
         "sha256h" | "sha256h2" | "sha256su1" | "sha1su0" | "sha512h" | "sha512h2" | "sha512su1" | "eor3" | "bcax" => (&[V, V, V], V),
