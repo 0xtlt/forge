@@ -1291,7 +1291,7 @@ fn is_bool(f: &Function, v: Value) -> bool {
 }
 
 /// The bits of `v` that may be set.
-fn possible_bits(f: &Function, v: Value, depth: u32) -> u128 {
+pub(crate) fn possible_bits(f: &Function, v: Value, depth: u32) -> u128 {
     let ty = f.value_type(v);
     let full = mask(ty, u128::MAX);
     if !ty.is_int() {

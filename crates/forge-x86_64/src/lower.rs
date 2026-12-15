@@ -213,6 +213,8 @@ pub struct LowerCtx {
     /// The stack-protector canary slot (`forge_codegen::stack_protect`):
     /// the frame layout puts it above every other slot.
     pub canary_slot: Option<u32>,
+    /// Fast `-O0` codegen mode: skip non-essential machine optimization passes.
+    pub fast: bool,
     /// The function is an MSVC funclet (`forge_codegen::wineh::outline`):
     /// its calls are never tail calls.
     pub funclet: bool,
@@ -743,7 +745,9 @@ impl<'a> Lower<'a> {
                 c.order.push(b);
             }
         }
-        rotate_loops(f, &mut c.order, &mut c.stack);
+        if !c.fast {
+            rotate_loops(f, &mut c.order, &mut c.stack);
+        }
         for (i, &b) in c.order.iter().enumerate() {
             c.mblock_of[b.index()] = i as u32;
         }
@@ -923,23 +927,27 @@ impl<'a> Lower<'a> {
             };
             self.c.sret = Some(r);
         }
-        self.compute_fprop(entry);
+        if !self.c.fast {
+            self.compute_fprop(entry);
 
-        let has_loop = self.c.order.iter().any(|&b| {
-            let p = self.c.mblock_of[b.index()];
-            f.successors(b).iter().any(|s| self.c.mblock_of[s.index()] <= p)
-        });
-        if has_loop {
-            let cfg = forge_ir::analysis::Cfg::compute(f);
-            let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
-            let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
-            self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
-            self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
-            if !f.pgo_block_counts.is_empty() {
-                self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+            let has_loop = self.c.order.iter().any(|&b| {
+                let p = self.c.mblock_of[b.index()];
+                f.successors(b).iter().any(|s| self.c.mblock_of[s.index()] <= p)
+            });
+            if has_loop {
+                let cfg = forge_ir::analysis::Cfg::compute(f);
+                let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+                let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+                self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
+                self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
+                if !f.pgo_block_counts.is_empty() {
+                    self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
+                }
+                self.plan_constant_hoisting(&dt, &li);
+                self.keep_looped_masks(&li);
+            } else if self.c.has_emit_order {
+                self.c.loop_of.resize(f.blocks.len(), NONE);
             }
-            self.plan_constant_hoisting(&dt, &li);
-            self.keep_looped_masks(&li);
         } else if self.c.has_emit_order {
             self.c.loop_of.resize(f.blocks.len(), NONE);
         }

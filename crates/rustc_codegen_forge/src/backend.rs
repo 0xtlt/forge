@@ -66,6 +66,7 @@ mod stub {
         pub no_unique_section_names: bool,
         pub fold_identical: bool,
         pub pgo: PgoMode,
+        pub fast_o0: bool,
     }
 
     #[derive(Copy, Clone, Debug, Default)]

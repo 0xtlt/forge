@@ -75,6 +75,10 @@ pub struct CompileOptions {
     pub fold_identical: bool,
     /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
     pub pgo: PgoMode,
+    /// Enable the fast `-O0` backend codegen path (ignored above `OptLevel::O0`).
+    /// Enabled by `rustc_codegen_forge` for non-proc-macro `-O0` crates; defaults
+    /// to `false` so direct IR callers and disassembly tests keep full backend passes.
+    pub fast_o0: bool,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -110,6 +114,7 @@ impl Default for CompileOptions {
             no_unique_section_names: false,
             fold_identical: true,
             pgo: PgoMode::Off,
+            fast_o0: false,
         }
     }
 }
@@ -386,7 +391,8 @@ pub fn compile_module_hooked(
     }
     lap("prepare");
     let started = phase_start();
-    let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref())?;
+    let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();
+    let (funcs, mut stats) = compile_functions_with_layout(&*isa, &module, opts.threads, pgo_layout.as_ref(), fast)?;
     lap("codegen");
     let object_opts = forge_object::ObjectOptions {
         unwind_info: true,
@@ -618,6 +624,16 @@ impl CompileStats {
     }
 }
 
+/// `FORGE_NO_FAST_O0=1` disables the fast `-O0` backend codegen path.
+fn fast_o0_disabled_value(val: Option<&str>) -> bool {
+    val.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn fast_o0_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| fast_o0_disabled_value(std::env::var("FORGE_NO_FAST_O0").ok().as_deref()))
+}
+
 /// Compiles every defined function of `module` (in parallel when worth it).
 /// Results are in `FuncId` order.
 pub fn compile_functions(
@@ -625,7 +641,7 @@ pub fn compile_functions(
     module: &ir::Module,
     threads: usize,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    compile_functions_with_layout(isa, module, threads, None)
+    compile_functions_with_layout(isa, module, threads, None, false)
 }
 
 /// Compiles every defined function of `module`, emitting them in `layout.order`
@@ -636,6 +652,7 @@ fn compile_functions_with_layout(
     module: &ir::Module,
     threads: usize,
     layout: Option<&forge_opt::pgo::PgoLayout>,
+    fast: bool,
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
     let work: Vec<(ir::FuncId, &ir::Function)> = match layout {
         Some(l) => l.order.iter().filter_map(|&id| module.body(id).map(|f| (id, f))).collect(),
@@ -655,7 +672,7 @@ fn compile_functions_with_layout(
         None
     } else {
         isa.cache_features().and_then(|features| {
-            ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
+            ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features, fast))
         })
     };
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
@@ -674,6 +691,7 @@ fn compile_functions_with_layout(
     };
     if nthreads <= 1 {
         let mut ctx = codegen::CodegenContext::new();
+        ctx.fast = fast;
         for (k, result) in out.iter_mut().enumerate() {
             *result = Some(compile(k, &mut ctx));
         }
@@ -685,6 +703,7 @@ fn compile_functions_with_layout(
         let results = std::sync::Mutex::new(Vec::with_capacity(work.len()));
         let worker = || {
             let mut ctx = codegen::CodegenContext::new();
+            ctx.fast = fast;
             let mut local = Vec::new();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -790,6 +809,7 @@ block7:
                     no_unique_section_names: false,
                     fold_identical: true,
                     pgo: PgoMode::Off,
+                    fast_o0: false,
                 };
                 let object = compile_module(module, &opts).unwrap_or_else(|e| panic!("{triple} {opt_level:?}: {e}"));
                 assert!(!object.is_empty());
@@ -1065,6 +1085,157 @@ block0(x: i64):
                 }
             }
             assert!(saw_hot && saw_cold, "{triple}: missing symbols");
+        }
+    }
+
+    #[test]
+    fn fast_o0_preserves_debug_lines_and_colors_large_stack_frames() {
+        // Function with debug locations and >4 KiB of sequential non-overlapping
+        // stack slots so fast -O0 keeps line tables intact and still colors large frames.
+        let mut ir = String::from(
+            "debug \"forge\" \"unit\" \"/src\"\ndfile \"demo.rs\"\ndfunc @big_frame \"big_frame\" 0 1\nfunc @big_frame(i64) -> i64 export {\n",
+        );
+        for i in 0..8 {
+            ir.push_str(&format!("  ss{i} = slot 1024 align 8\n"));
+        }
+        ir.push_str("block0(x: i64):\n");
+        let mut acc = "x".to_string();
+        for i in 0..8 {
+            let line = 10 + i;
+            ir.push_str(&format!(
+                "  loc 0 {line} 1\n  lifetime_start ss{i}\n  p{i} = stack_addr ss{i}\n  store {acc}, p{i}\n  v{i} = load.i64 p{i}\n  lifetime_end ss{i}\n"
+            ));
+            acc = format!("v{i}");
+        }
+        ir.push_str(&format!("  loc 0 30 1\n  return {acc}\n}}\n"));
+
+        let module = ir::parse::parse_module(&ir).unwrap();
+        let isa = lookup_isa("aarch64-apple-darwin").unwrap();
+        let mut fast_ctx = codegen::CodegenContext::new();
+        fast_ctx.fast = true;
+        let mut full_ctx = codegen::CodegenContext::new();
+        let func = module.body(ir::FuncId(0)).unwrap();
+
+        let fast_cf = isa.compile_function(&module.decls, func, &mut fast_ctx).unwrap();
+        let full_cf = isa.compile_function(&module.decls, func, &mut full_ctx).unwrap();
+        assert!(!fast_cf.code.is_empty());
+        assert!(!fast_cf.lines.is_empty(), "fast -O0 must preserve debug line entries");
+        let fast_lines: Vec<u32> = fast_cf.lines.iter().map(|&(_, raw)| ir::unpack_loc(raw).1).collect();
+        assert!(
+            fast_lines.contains(&10) && fast_lines.contains(&30),
+            "fast -O0 line entries must cover entry and return lines: {fast_lines:?}"
+        );
+        // Sequential 8 x 1024-byte slots (>4 KiB total) must still be colored
+        // into ~1 KiB, producing the same compact unwind/frame size as full -O0.
+        assert_eq!(fast_cf.unwind, full_cf.unwind);
+        let sub_sp_bytes = fast_cf.code.as_chunks::<4>().0.iter().take(6).find_map(|&c| {
+            let inst = u32::from_le_bytes(c);
+            // `sub sp, sp, #imm12` (unshifted): bits [31:22]=0b1101000100, rn=31, rd=31.
+            ((inst & 0xffc0_03ff) == 0xd100_03ff).then_some((inst >> 10) & 0xfff)
+        });
+        assert!(
+            sub_sp_bytes.is_some_and(|b| b <= 2048),
+            "fast -O0 must still color >4 KiB frames into a single <=2 KiB sub sp, got {sub_sp_bytes:?}"
+        );
+
+        // CompileOptions::fast_o0 toggles cleanly for both true and false at O0.
+        for fast_o0 in [true, false] {
+            let opts = CompileOptions {
+                triple: "aarch64-apple-darwin".to_string(),
+                opt_level: OptLevel::O0,
+                verify: true,
+                threads: 1,
+                fast_o0,
+                ..Default::default()
+            };
+            let bytes = compile_module(module.clone(), &opts).unwrap();
+            assert!(!bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn fast_o0_disabled_treats_empty_and_zero_as_unset() {
+        assert!(!fast_o0_disabled_value(None));
+        assert!(!fast_o0_disabled_value(Some("")));
+        assert!(!fast_o0_disabled_value(Some("0")));
+        assert!(fast_o0_disabled_value(Some("1")));
+        assert!(fast_o0_disabled_value(Some("yes")));
+    }
+
+    #[test]
+    fn fast_o0_x86_64_preserves_lines_large_frames_and_o1_plus_byte_identity() {
+        let mut ir = String::from(
+            "debug \"forge\" \"unit\" \"/src\"\ndfile \"demo.rs\"\ndfunc @big_x86 \"big_x86\" 0 1\nfunc @big_x86(i64, i64) -> i64 export {\n",
+        );
+        for i in 0..8 {
+            ir.push_str(&format!("  ss{i} = slot 1024 align 8\n"));
+        }
+        ir.push_str("block0(x: i64, y: i64):\n");
+        let mut acc = "x".to_string();
+        for i in 0..8 {
+            let line = 10 + i;
+            ir.push_str(&format!(
+                "  loc 0 {line} 1\n  lifetime_start ss{i}\n  p{i} = stack_addr ss{i}\n  store {acc}, p{i}\n  v{i} = load.i64 p{i}\n  lifetime_end ss{i}\n"
+            ));
+            acc = format!("v{i}");
+        }
+        ir.push_str(&format!(
+            "  loc 0 30 1\n  s = ishl {acc}, y\n  d = sdiv s, y\n  r = iadd d, y\n  return r\n}}\n"
+        ));
+
+        let module = ir::parse::parse_module(&ir).unwrap();
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+            let isa = lookup_isa(triple).unwrap();
+            let func = module.body(ir::FuncId(0)).unwrap();
+            let mut fast_ctx = codegen::CodegenContext::new();
+            fast_ctx.fast = true;
+            let mut full_ctx = codegen::CodegenContext::new();
+
+            let fast_cf = isa.compile_function(&module.decls, func, &mut fast_ctx).unwrap();
+            let full_cf = isa.compile_function(&module.decls, func, &mut full_ctx).unwrap();
+            assert!(!fast_cf.code.is_empty(), "{triple}: empty code");
+            let fast_lines: Vec<u32> = fast_cf.lines.iter().map(|&(_, raw)| ir::unpack_loc(raw).1).collect();
+            assert!(
+                fast_lines.contains(&10) && fast_lines.contains(&30),
+                "{triple}: fast -O0 line entries must cover entry and return lines: {fast_lines:?}"
+            );
+
+            // Reusing the same CodegenContext from fast=true back to fast=false
+            // must produce byte-identical output to a fresh fast=false context.
+            fast_ctx.fast = false;
+            let reset_cf = isa.compile_function(&module.decls, func, &mut fast_ctx).unwrap();
+            assert_eq!(reset_cf.code, full_cf.code, "{triple}: stale fast state leaked into full mode");
+            assert_eq!(reset_cf.unwind, full_cf.unwind, "{triple}: stale unwind state leaked");
+
+            // At O0, fast_o0 compiles cleanly for both true and false.
+            for fast_o0 in [true, false] {
+                let opts = CompileOptions {
+                    triple: triple.to_string(),
+                    opt_level: OptLevel::O0,
+                    verify: true,
+                    threads: 1,
+                    fast_o0,
+                    ..Default::default()
+                };
+                let bytes = compile_module(module.clone(), &opts).unwrap();
+                assert!(!bytes.is_empty(), "{triple} fast_o0={fast_o0}");
+            }
+
+            // Above O0, fast_o0 is ignored so objects are 100% byte-identical.
+            for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+                let mut opts = CompileOptions {
+                    triple: triple.to_string(),
+                    opt_level: level,
+                    verify: true,
+                    threads: 1,
+                    fast_o0: false,
+                    ..Default::default()
+                };
+                let obj_false = compile_module(module.clone(), &opts).unwrap();
+                opts.fast_o0 = true;
+                let obj_true = compile_module(module.clone(), &opts).unwrap();
+                assert_eq!(obj_false, obj_true, "{triple} {level:?}: fast_o0 must not perturb O1+ output");
+            }
         }
     }
 }

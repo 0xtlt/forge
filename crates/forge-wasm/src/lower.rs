@@ -8221,10 +8221,10 @@ impl<'a> LowerCx<'a> {
         let sb = self.slot(b);
         let dst = self.slot(res);
         let minmax = match (shape, bop) {
-            (VecShape::F32x4, BinaryOp::Fmin) => Some((66, 232)),
-            (VecShape::F32x4, BinaryOp::Fmax) => Some((66, 233)),
-            (VecShape::F64x2, BinaryOp::Fmin) => Some((72, 244)),
-            (VecShape::F64x2, BinaryOp::Fmax) => Some((72, 245)),
+            (VecShape::F32x4, BinaryOp::Fmin) => Some((66, op::FD_F32X4_MIN)),
+            (VecShape::F32x4, BinaryOp::Fmax) => Some((66, op::FD_F32X4_MAX)),
+            (VecShape::F64x2, BinaryOp::Fmin) => Some((72, op::FD_F64X2_MIN)),
+            (VecShape::F64x2, BinaryOp::Fmax) => Some((72, op::FD_F64X2_MAX)),
             _ => None,
         };
         if let Some((ne, minmax)) = minmax {

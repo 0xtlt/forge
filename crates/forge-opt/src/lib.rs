@@ -238,7 +238,8 @@ enum Requirement {
     HasMemcmp,
     HasRoArgs,
     HasUnwind,
-    HasLoopOrStore,
+    /// Loop, load, store, or float multi-value / packed-i128 return seed for `slp`.
+    HasSlpSeed,
     HasLoopAndStore,
     HasFpHeavy,
     BlockLayout,
@@ -261,6 +262,8 @@ impl FuncFlags {
     const DEALLOC: u16 = 1 << 8;
     const CALL_INDIRECT: u16 = 1 << 9;
     const MEMCOPY: u16 = 1 << 10;
+    const MULTI_RET: u16 = 1 << 11;
+    const FLOAT: u16 = 1 << 12;
 
     fn compute(f: &Function, cx: &PassCtx) -> Self {
         let mut bits = 0u16;
@@ -268,12 +271,14 @@ impl FuncFlags {
             bits |= Self::LOOP;
         }
         let check_unwind = cx.decls.unwind;
-        let check_load = !f.ro_args.is_empty();
         const CALL_FLAGS: u16 = FuncFlags::ALLOC | FuncFlags::DEALLOC | FuncFlags::MEMCMP;
         for &b in &f.layout {
             for &i in f.block_insts(b) {
+                if bits & Self::FLOAT == 0 && f.num_results(i) == 1 && f.value_type(f.first_result(i)).is_float() {
+                    bits |= Self::FLOAT;
+                }
                 match *f.inst(i) {
-                    InstData::Load { .. } | InstData::AtomicLoad { .. } if check_load => bits |= Self::LOAD,
+                    InstData::Load { .. } | InstData::AtomicLoad { .. } => bits |= Self::LOAD,
                     InstData::Store { .. } | InstData::AtomicStore { .. } => bits |= Self::STORE,
                     InstData::MemOp { kind, .. } => {
                         bits |= Self::MEMOP | Self::STORE;
@@ -284,7 +289,21 @@ impl FuncFlags {
                     InstData::Invoke { .. } | InstData::LandingPad if check_unwind => bits |= Self::INVOKE,
                     InstData::Binary { op: forge_ir::BinaryOp::Fdiv, .. }
                     | InstData::Unary { op: forge_ir::UnaryOp::Sqrt, .. } => bits |= Self::FP_HEAVY,
+                    InstData::Unary { op: forge_ir::UnaryOp::Bitcast, arg, .. }
+                        if bits & Self::FLOAT == 0 && f.value_type(arg).is_float() =>
+                    {
+                        bits |= Self::FLOAT;
+                    }
                     InstData::CallIndirect { .. } => bits |= Self::CALL_INDIRECT,
+                    InstData::Return { args } => {
+                        let r = f.list(args);
+                        if r.len() >= 2 || r.first().is_some_and(|&v| f.value_type(v) == forge_ir::Type::I128) {
+                            bits |= Self::MULTI_RET;
+                        }
+                        if bits & Self::FLOAT == 0 && r.iter().any(|&v| f.value_type(v).is_float()) {
+                            bits |= Self::FLOAT;
+                        }
+                    }
                     InstData::Call { callee, .. } if bits & CALL_FLAGS != CALL_FLAGS => {
                         let d = cx.decls.func(callee);
                         let last = d.name.as_bytes().last().copied().unwrap_or(0);
@@ -342,7 +361,7 @@ impl Requirement {
             "slice_cmp" => Self::HasMemcmp,
             "ro_args" => Self::HasRoArgs,
             "chain_resumes" => Self::HasUnwind,
-            "slp" => Self::HasLoopOrStore,
+            "slp" => Self::HasSlpSeed,
             "slp_pairs" => Self::HasFpHeavy,
             "layout" => Self::BlockLayout,
             _ => Self::None,
@@ -373,7 +392,7 @@ impl Requirement {
                 | Self::HasMemcmp
                 | Self::HasRoArgs
                 | Self::HasUnwind
-                | Self::HasLoopOrStore
+                | Self::HasSlpSeed
                 | Self::HasLoopAndStore
                 | Self::HasFpHeavy
         )
@@ -397,7 +416,11 @@ impl Requirement {
             Self::HasMemcmp => flags.unwrap().has(FuncFlags::MEMCMP),
             Self::HasRoArgs => !f.ro_args.is_empty() && flags.unwrap().has(FuncFlags::LOAD),
             Self::HasUnwind => cx.decls.unwind && flags.unwrap().has(FuncFlags::INVOKE),
-            Self::HasLoopOrStore => flags.unwrap().has(FuncFlags::LOOP | FuncFlags::STORE),
+            Self::HasSlpSeed => {
+                let fl = flags.unwrap();
+                fl.has(FuncFlags::LOOP | FuncFlags::STORE | FuncFlags::LOAD)
+                    || fl.has_all(FuncFlags::MULTI_RET | FuncFlags::FLOAT)
+            }
             Self::HasLoopAndStore => flags.unwrap().has_all(FuncFlags::LOOP | FuncFlags::STORE),
             Self::HasFpHeavy => flags.unwrap().has(FuncFlags::FP_HEAVY),
             // Layout clears a previously set emission order even when the

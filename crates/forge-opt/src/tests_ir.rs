@@ -16265,17 +16265,22 @@ block8: cold
     assert_eq!(count(&t, "call @panic_bounds"), 2, "{t}");
     assert_eq!(count(&t, "load.i64"), 4, "{t}");
     let entry = &t[..t.find("\nblock1(").unwrap()];
-    assert_eq!(count(entry, "icmp ule"), 4, "the guard: {t}");
+    // `b[i]` starts at 0 so its guard is a single `n <= blen`; `a[i + 1]` needs `1 <= alen && n <= alen - 1`.
+    assert_eq!(count(entry, "icmp ule"), 3, "the guard: {t}");
     for level in [OptLevel::O2, OptLevel::O3] {
         opt(&src, level, &runs);
     }
+    let stride2 = src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iadd v9, v9\n  v10 = icmp ult v30, v1\n");
+    let m2 = passes_at(&stride2, &["range_version"], OptLevel::O3);
+    assert_ne!(text(&m2, "mix"), text(&parse(&stride2), "mix"), "stride 2 should version");
+    check_runs(&stride2, &m2, &runs);
     let unchanged = |s: &str, what: &str| {
         let before = text(&parse(s), "mix");
         let m = passes_at(s, &["range_version"], OptLevel::O3);
         assert_eq!(text(&m, "mix"), before, "{what}");
         check_runs(s, &m, &runs);
     };
-    unchanged(&src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iadd v9, v9\n  v10 = icmp ult v30, v1\n"), "stride 2");
+    unchanged(&src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iconst.i64 3\n  v31 = imul v9, v30\n  v10 = icmp ult v31, v1\n"), "stride 3");
     unchanged(&src.replace("block6:\n  return v4\n", "block6:\n  return v6\n"), "loop value after it");
     // `i32` indexes: `x = i + (k << 32)` is `i + k`, not `i`.
     let narrow = r#"

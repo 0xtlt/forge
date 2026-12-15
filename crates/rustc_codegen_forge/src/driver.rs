@@ -337,10 +337,23 @@ fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
     merge != rustc_target::spec::MergeFunctions::Disabled
 }
 
+/// Proc-macros and their support crates (those linking the sysroot `proc_macro`
+/// crate, such as `proc-macro2`, `quote`, `syn`) execute inside `rustc` during
+/// downstream compilation, so keep full `-O0` backend codegen for them.
+fn is_proc_macro_crate(tcx: TyCtxt<'_>) -> bool {
+    tcx.crate_types().contains(&crate::CrateType::ProcMacro)
+        || tcx.crates(()).iter().any(|&c| tcx.crate_name(c).as_str() == "proc_macro")
+}
+
+fn fast_o0_for(opt: crate::backend::OptLevel, is_proc_macro: bool) -> bool {
+    matches!(opt, crate::backend::OptLevel::O0) && !is_proc_macro
+}
+
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
+    let opt = opt_level(tcx);
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
-        opt_level: opt_level(tcx),
+        opt_level: opt,
         verify: cfg!(debug_assertions) || crate::env_flag("FORGE_VERIFY"),
         // rustc already runs one worker per CGU; keep per-module work on this thread.
         threads: 1,
@@ -355,6 +368,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
         fold_identical: merge_functions_enabled(tcx),
         pgo: crate::pgo_mode().unwrap_or_default(),
+        fast_o0: fast_o0_for(opt, is_proc_macro_crate(tcx)),
     }
 }
 
@@ -690,7 +704,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical, o.fast_o0)).as_bytes());
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
@@ -1093,7 +1107,7 @@ pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
 
 // Even on Linux, `cc` can be clang. Share the probe across codegen units
 // and reassembly after aliasing local symbols.
-fn uses_gnu_as(triple: &str) -> bool {
+pub(crate) fn uses_gnu_as(triple: &str) -> bool {
     use std::sync::{Mutex, OnceLock};
 
     type Cache = Mutex<FxHashMap<(String, Option<OsString>), bool>>;
@@ -1845,6 +1859,17 @@ fn interleave_largest_smallest_matches_rustc_cgu_order() {
     assert_eq!(got_tied, vec![1, 4, 2, 3]);
     assert_eq!(batch_size_for(2), 4);
     assert_eq!(batch_size_for(4), 8);
+}
+
+#[test]
+fn fast_o0_only_enabled_at_o0_for_non_proc_macro_crates() {
+    use crate::backend::OptLevel;
+    assert!(fast_o0_for(OptLevel::O0, false));
+    assert!(!fast_o0_for(OptLevel::O0, true));
+    for opt in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        assert!(!fast_o0_for(opt, false), "fast_o0 must be false at {opt:?}");
+        assert!(!fast_o0_for(opt, true), "fast_o0 must be false at {opt:?}");
+    }
 }
 
 /// Parallel batched `-O0` CGU lowering runs for both non-incremental and

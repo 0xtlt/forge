@@ -153,6 +153,23 @@ fn core_arch_simd128() {
         hex(i32x4_extadd_pairwise_i16x8(a16)),
         hex(i32x4_extadd_pairwise_u16x8(u16a)),
     );
+
+    // Check both operand orders: preserve the zero sign and allow any NaN payload.
+    let a = bb(f32x4(0.0, f32::NAN, 3.0, -4.0));
+    let b = bb(f32x4(-0.0, 1.0, -2.0, 5.0));
+    for v in [f32x4_min(a, b), f32x4_min(b, a), f32x4_max(a, b), f32x4_max(b, a)] {
+        println!(
+            "arch f32x4 minmax {:x} {} {:x}",
+            u32x4_extract_lane::<0>(v),
+            f32x4_extract_lane::<1>(v).is_nan(),
+            u64x2_extract_lane::<1>(v),
+        );
+    }
+    let a = bb(f64x2(0.0, f64::NAN));
+    let b = bb(f64x2(-0.0, 1.0));
+    for v in [f64x2_min(a, b), f64x2_min(b, a), f64x2_max(a, b), f64x2_max(b, a)] {
+        println!("arch f64x2 minmax {:x} {}", u64x2_extract_lane::<0>(v), f64x2_extract_lane::<1>(v).is_nan());
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
