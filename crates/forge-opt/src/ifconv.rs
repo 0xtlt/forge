@@ -196,7 +196,11 @@ fn is_float_diamond(f: &Function, cond: Value, a: &[Value], b: &[Value]) -> bool
 /// Pure and safe to speculate unconditionally (`NonNull` is UB on zero and
 /// must never be speculated across a guard).
 fn speculatable_pure(d: &InstData) -> bool {
-    d.is_pure() && !matches!(d, InstData::Unary { op: UnaryOp::NonNull, .. })
+    d.is_pure()
+        && !matches!(
+            d,
+            InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::TlsAddr { .. }
+        )
 }
 
 /// Weighted cost of a pure instruction when deciding whether to speculate a
@@ -843,6 +847,12 @@ block3(a: i64, b: i64):
   return b, a
 }
 "#;
+
+    #[test]
+    fn tls_addr_is_not_speculated() {
+        assert!(!speculatable_pure(&InstData::TlsAddr { data: forge_ir::DataId::new(0) }));
+        assert!(speculatable_pure(&InstData::Iconst { ty: forge_ir::Type::I64, imm: 1 }));
+    }
 
     #[test]
     fn shared_return_keeps_other_edges_and_reorders_results() {

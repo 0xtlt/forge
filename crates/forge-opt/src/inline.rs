@@ -1330,6 +1330,7 @@ fn break_cycles(
     succ: Vec<Vec<FuncId>>,
     sizes: &[usize],
     single: &[bool],
+    always: &[bool],
 ) -> (Vec<u32>, BitSet, Vec<Vec<FuncId>>) {
     let mut head = BitSet::new(nf);
     let mut cur = succ;
@@ -1347,7 +1348,12 @@ fn break_cycles(
         for &c in &scc {
             count[c as usize] += 1;
         }
-        let big: Vec<bool> = (0..nf).map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL && !(single[f] && sizes[f] <= SINGLE)).collect();
+        // Never cut an `#[inline(always)]` member: its callers still need
+        // its body. Cutting another member of its cycle keeps the remaining
+        // graph acyclic without blocking the requested inlining.
+        let big: Vec<bool> = (0..nf)
+            .map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL && !(single[f] && sizes[f] <= SINGLE) && !always[f])
+            .collect();
         for (f, &is_big) in big.iter().enumerate() {
             if is_big {
                 head.insert(f);
@@ -1372,7 +1378,14 @@ fn break_cycles(
             if count[c] < 2 {
                 continue;
             }
-            if pick[c].is_none_or(|g| sizes[f] > sizes[g] || (sizes[f] == sizes[g] && f < g)) {
+            // When a small cycle still needs a cut, prefer a member without
+            // the always-inline hint so an always member can stay ordered.
+            let better = match pick[c] {
+                None => true,
+                Some(g) if always[g] != always[f] => !always[f],
+                Some(g) => sizes[f] > sizes[g] || (sizes[f] == sizes[g] && f < g),
+            };
+            if better {
                 pick[c] = Some(f);
             }
         }
@@ -1771,7 +1784,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         propagate_wrappers(&mut loop_called);
     }
-    let (scc, head, mut succ) = break_cycles(nf, succ, &sizes, &single);
+    let always: Vec<bool> = (0..nf).map(|i| decls.funcs[i].inline == InlineHint::Always).collect();
+    let (scc, head, mut succ) = break_cycles(nf, succ, &sizes, &single, &always);
     // AttrView hides all address-taken functions. Callees can also check
     // the caller's exact dependencies, so it can still inline a known
     // direct call to a function whose address is taken elsewhere.
