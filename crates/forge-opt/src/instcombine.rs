@@ -1420,6 +1420,9 @@ fn narrow_demanded(c: &mut Cx, v: Value, want: u128, depth: u32) -> Option<Value
     if depth > 8 || !c.f.value_type(v).is_int() {
         return None;
     }
+    if possible_bits(c.f, v, 0) & want == 0 {
+        return (c.ic(v) != Some(0)).then(|| c.konst(c.ty(v), 0)).flatten();
+    }
     let d = c.def(v)?;
     // An operand that leaves the wanted bits as they are: no new node.
     if let InstData::Binary { op: op @ (BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Band), args: [x, y] } = d
@@ -1450,7 +1453,27 @@ fn narrow_demanded(c: &mut Cx, v: Value, want: u128, depth: u32) -> Option<Value
             if nx.is_none() && ny.is_none() {
                 return None;
             }
-            Some(c.bin(op, x_after, ny.unwrap_or(y)))
+            let y_after = ny.unwrap_or(y);
+            match op {
+                BinaryOp::Bor | BinaryOp::Bxor => {
+                    if c.ic(x_after) == Some(0) {
+                        return Some(y_after);
+                    }
+                    if c.ic(y_after) == Some(0) {
+                        return Some(x_after);
+                    }
+                    Some(c.bin(op, x_after, y_after))
+                }
+                BinaryOp::Band => {
+                    if let Some(k) = c.ic(y_after)
+                        && possible_bits(c.f, x_after, 0) & !k == 0
+                    {
+                        return Some(x_after);
+                    }
+                    Some(c.bin(op, x_after, y_after))
+                }
+                _ => unreachable!(),
+            }
         }
         InstData::Unary { op: UnaryOp::Bnot, ty, arg } => {
             let n = narrow_demanded(c, arg, want, depth + 1)?;
@@ -7208,5 +7231,84 @@ block2:
         verify_module(&m).unwrap();
         let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
         assert!(!ir.contains("icmp ne"), "multi-use decrement should keep direct brif for flag reuse:\n{ir}");
+    }
+
+    #[test]
+    fn narrow_demanded_drops_dead_prior_value_on_complete_byte_overwrite() {
+        // Complete 4-byte overwrite of `old` (as emitted by SROA when packing RGBA bytes).
+        let src = r#"
+func @pack_rgba(i32, i8, i8, i8, i8) -> i32 export {
+block0(old: i32, r: i8, g: i8, b: i8, a: i8):
+  r32 = uext.i32 r
+  g32 = uext.i32 g
+  b32 = uext.i32 b
+  a32 = uext.i32 a
+  c8 = iconst.i32 8
+  c16 = iconst.i32 16
+  c24 = iconst.i32 24
+  m0 = iconst.i32 0xffffff00
+  m1 = iconst.i32 0xffff00ff
+  m2 = iconst.i32 0xff00ffff
+  m3 = iconst.i32 0x00ffffff
+  gs = ishl g32, c8
+  bs = ishl b32, c16
+  as_ = ishl a32, c24
+  t0 = band old, m0
+  v1 = bor t0, r32
+  t1 = band v1, m1
+  v2 = bor t1, gs
+  t2 = band v2, m2
+  v3 = bor t2, bs
+  t3 = band v3, m3
+  v4 = bor t3, as_
+  return v4
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("pack_rgba").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
+        assert!(!ir.contains("band"), "complete 4-byte overwrite should drop all masks and `old`:\n{ir}");
+        for old in [0i32, -1, 0x1234_5678] {
+            let args = [Val::i32(old), Val::new(Type::I8, 0x11), Val::new(Type::I8, 0x22), Val::new(Type::I8, 0x33), Val::new(Type::I8, 0x44)];
+            forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+
+        // Partial 3-byte overwrite must keep byte 3 of `old`.
+        let partial_src = r#"
+func @pack_rgb(i32, i8, i8, i8) -> i32 export {
+block0(old: i32, r: i8, g: i8, b: i8):
+  r32 = uext.i32 r
+  g32 = uext.i32 g
+  b32 = uext.i32 b
+  c8 = iconst.i32 8
+  c16 = iconst.i32 16
+  m0 = iconst.i32 0xffffff00
+  m1 = iconst.i32 0xffff00ff
+  m2 = iconst.i32 0xff00ffff
+  gs = ishl g32, c8
+  bs = ishl b32, c16
+  t0 = band old, m0
+  v1 = bor t0, r32
+  t1 = band v1, m1
+  v2 = bor t1, gs
+  t2 = band v2, m2
+  v3 = bor t2, bs
+  return v3
+}
+"#;
+        let orig_p = parse_module(partial_src).unwrap();
+        let mut mp = orig_p.clone();
+        let idp = mp.decls.func_by_name("pack_rgb").unwrap();
+        let cxp = PassCtx { decls: &mp.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], mp.bodies[idp.index()].as_mut().unwrap(), &cxp);
+        verify_module(&mp).unwrap();
+        for old in [0i32, -1, 0x7a00_0000, 0x1234_5678] {
+            let args = [Val::i32(old), Val::new(Type::I8, 0xaa), Val::new(Type::I8, 0xbb), Val::new(Type::I8, 0xcc)];
+            forge_interp::check_refines(&run_outcome(&orig_p, idp, &args, 100), &run_outcome(&mp, idp, &args, 100)).unwrap();
+        }
     }
 }
