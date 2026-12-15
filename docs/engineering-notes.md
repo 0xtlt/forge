@@ -93,6 +93,10 @@ on the other side of the `b.cond` before it keeps its moves and `b`,
 instead of becoming `csel` / `csinc` / `csinv` before the branch, which
 then goes straight to the target; empty or `0` leaves it on, see
 `crates/forge-aarch64/src/emit/edge_csel.rs`),
+`FORGE_NO_FAST_O0=1` (disable the fast `-O0` backend codegen path so `-O0`
+runs the full register allocator and AArch64/x86-64 machine optimization
+passes; empty or `0` leaves fast `-O0` on for non-proc-macro crates, see
+`fast_o0_disabled` in `crates/forge/src/lib.rs`),
 `FORGE_X86_NO_PEEPHOLE=1` (x86-64: two adjacent stores of eight zero bytes
 stay two `mov qword [..], 0` instead of one `movups` of a zeroed vector
 register, and `setcc` keeps its `movzx` instead of an `xor` of its register

@@ -625,9 +625,13 @@ impl CompileStats {
 }
 
 /// `FORGE_NO_FAST_O0=1` disables the fast `-O0` backend codegen path.
+fn fast_o0_disabled_value(val: Option<&str>) -> bool {
+    val.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 fn fast_o0_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("FORGE_NO_FAST_O0").is_ok_and(|v| v != "0"))
+    *OFF.get_or_init(|| fast_o0_disabled_value(std::env::var("FORGE_NO_FAST_O0").ok().as_deref()))
 }
 
 /// Compiles every defined function of `module` (in parallel when worth it).
@@ -1146,6 +1150,92 @@ block0(x: i64):
             };
             let bytes = compile_module(module.clone(), &opts).unwrap();
             assert!(!bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn fast_o0_disabled_treats_empty_and_zero_as_unset() {
+        assert!(!fast_o0_disabled_value(None));
+        assert!(!fast_o0_disabled_value(Some("")));
+        assert!(!fast_o0_disabled_value(Some("0")));
+        assert!(fast_o0_disabled_value(Some("1")));
+        assert!(fast_o0_disabled_value(Some("yes")));
+    }
+
+    #[test]
+    fn fast_o0_x86_64_preserves_lines_large_frames_and_o1_plus_byte_identity() {
+        let mut ir = String::from(
+            "debug \"forge\" \"unit\" \"/src\"\ndfile \"demo.rs\"\ndfunc @big_x86 \"big_x86\" 0 1\nfunc @big_x86(i64, i64) -> i64 export {\n",
+        );
+        for i in 0..8 {
+            ir.push_str(&format!("  ss{i} = slot 1024 align 8\n"));
+        }
+        ir.push_str("block0(x: i64, y: i64):\n");
+        let mut acc = "x".to_string();
+        for i in 0..8 {
+            let line = 10 + i;
+            ir.push_str(&format!(
+                "  loc 0 {line} 1\n  lifetime_start ss{i}\n  p{i} = stack_addr ss{i}\n  store {acc}, p{i}\n  v{i} = load.i64 p{i}\n  lifetime_end ss{i}\n"
+            ));
+            acc = format!("v{i}");
+        }
+        ir.push_str(&format!(
+            "  loc 0 30 1\n  s = ishl {acc}, y\n  d = sdiv s, y\n  r = iadd d, y\n  return r\n}}\n"
+        ));
+
+        let module = ir::parse::parse_module(&ir).unwrap();
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+            let isa = lookup_isa(triple).unwrap();
+            let func = module.body(ir::FuncId(0)).unwrap();
+            let mut fast_ctx = codegen::CodegenContext::new();
+            fast_ctx.fast = true;
+            let mut full_ctx = codegen::CodegenContext::new();
+
+            let fast_cf = isa.compile_function(&module.decls, func, &mut fast_ctx).unwrap();
+            let full_cf = isa.compile_function(&module.decls, func, &mut full_ctx).unwrap();
+            assert!(!fast_cf.code.is_empty(), "{triple}: empty code");
+            let fast_lines: Vec<u32> = fast_cf.lines.iter().map(|&(_, raw)| ir::unpack_loc(raw).1).collect();
+            assert!(
+                fast_lines.contains(&10) && fast_lines.contains(&30),
+                "{triple}: fast -O0 line entries must cover entry and return lines: {fast_lines:?}"
+            );
+
+            // Reusing the same CodegenContext from fast=true back to fast=false
+            // must produce byte-identical output to a fresh fast=false context.
+            fast_ctx.fast = false;
+            let reset_cf = isa.compile_function(&module.decls, func, &mut fast_ctx).unwrap();
+            assert_eq!(reset_cf.code, full_cf.code, "{triple}: stale fast state leaked into full mode");
+            assert_eq!(reset_cf.unwind, full_cf.unwind, "{triple}: stale unwind state leaked");
+
+            // At O0, fast_o0 compiles cleanly for both true and false.
+            for fast_o0 in [true, false] {
+                let opts = CompileOptions {
+                    triple: triple.to_string(),
+                    opt_level: OptLevel::O0,
+                    verify: true,
+                    threads: 1,
+                    fast_o0,
+                    ..Default::default()
+                };
+                let bytes = compile_module(module.clone(), &opts).unwrap();
+                assert!(!bytes.is_empty(), "{triple} fast_o0={fast_o0}");
+            }
+
+            // Above O0, fast_o0 is ignored so objects are 100% byte-identical.
+            for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+                let mut opts = CompileOptions {
+                    triple: triple.to_string(),
+                    opt_level: level,
+                    verify: true,
+                    threads: 1,
+                    fast_o0: false,
+                    ..Default::default()
+                };
+                let obj_false = compile_module(module.clone(), &opts).unwrap();
+                opts.fast_o0 = true;
+                let obj_true = compile_module(module.clone(), &opts).unwrap();
+                assert_eq!(obj_false, obj_true, "{triple} {level:?}: fast_o0 must not perturb O1+ output");
+            }
         }
     }
 }

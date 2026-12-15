@@ -2371,6 +2371,7 @@ impl RegAllocator {
     /// Enables or disables fast `-O0` register allocation mode.
     pub fn set_fast(&mut self, fast: bool) {
         self.fast = fast;
+        self.before_float_recolor.clear();
     }
 
     /// Allocates registers for `f`. Results go to `out` (cleared first).
@@ -2380,6 +2381,7 @@ impl RegAllocator {
         out.dead_remat_defs.clear();
         out.num_spill_slots = 0;
         out.used = PRegSet::EMPTY;
+        self.before_float_recolor.clear();
         let stats = stats_enabled();
         let now = || if stats { Some(std::time::Instant::now()) } else { None };
         let t0 = now();
@@ -7368,6 +7370,86 @@ mod hotness_eviction_tests {
         assert_eq!(out.allocs.len(), small.operands.len());
         assert!(out.edits.is_sorted_by_key(|e| e.gap));
         assert!(out.num_spill_slots >= 2);
+    }
+
+    #[test]
+    fn fast_mode_clears_stale_float_recolor_state() {
+        // First run in full mode on a function with vectors and copy affinities
+        // so `before_float_recolor` is populated with many interval ids.
+        let mut env = int_env(2);
+        env.allocatable[RegClass::Float.bank()] = vec![PReg(16), PReg(17)];
+
+        let mut big = RaFunc::default();
+        big.begin_block();
+        let a = big.new_vreg(RegClass::Vector);
+        let b = big.new_vreg(RegClass::Vector);
+        inst(&mut big, &[(a.into(), Def)]);
+        inst(&mut big, &[(b.into(), Def)]);
+        // Force a copy from `a` to a fresh vreg `c` while `b` stays live, and
+        // constrain `a` and `b` to opposite fixed regs at the end so affinities exist.
+        let mut chain = vec![a, b];
+        for _ in 0..4 {
+            let next = big.new_vreg(RegClass::Vector);
+            let prev = *chain.last().unwrap();
+            let op_start = big.operands.len() as u32;
+            big.operands.push(Operand::new(next.into(), Def));
+            big.operands.push(Operand::new(prev.into(), Use));
+            big.add_inst(op_start, INST_IS_MOVE, NO_CLOBBER);
+            chain.push(next);
+        }
+        inst(&mut big, &[(PReg(16).into(), Def), (chain[0].into(), Use)]);
+        inst(&mut big, &[(PReg(17).into(), Def), (chain[1].into(), Use)]);
+        let last = *chain.last().unwrap();
+        let op_start = big.operands.len() as u32;
+        big.operands.push(Operand::new(PReg(16).into(), Def));
+        big.operands.push(Operand::new(last.into(), Use));
+        big.add_inst(op_start, INST_IS_MOVE, NO_CLOBBER);
+
+        let mut ra = RegAllocator::new();
+        ra.set_fast(false);
+        let mut out = RaOutput::default();
+        ra.run(&big, &env, &mut out).unwrap();
+        assert!(!ra.before_float_recolor.is_empty(), "full mode should record pre-recolor float state");
+
+        // Switch to fast mode: stale state must be cleared immediately and across
+        // runs on a smaller function that forces a vector-swap cycle in resolve_edits.
+        ra.set_fast(true);
+        assert!(ra.before_float_recolor.is_empty());
+
+        let mut small = RaFunc::default();
+        small.begin_block();
+        let a = small.new_vreg(RegClass::Vector);
+        let b = small.new_vreg(RegClass::Vector);
+        let op_start = small.operands.len() as u32;
+        small.operands.push(Operand::new(a.into(), Def));
+        small.operands.push(Operand::new(PReg(16).into(), Use));
+        small.add_inst(op_start, INST_IS_MOVE, NO_CLOBBER);
+        let op_start = small.operands.len() as u32;
+        small.operands.push(Operand::new(b.into(), Def));
+        small.operands.push(Operand::new(PReg(17).into(), Use));
+        small.add_inst(op_start, INST_IS_MOVE, NO_CLOBBER);
+        inst(&mut small, &[]);
+        small.add_succ(1);
+        small.add_arg(b);
+        small.add_arg(a);
+
+        small.begin_block();
+        let p0 = small.new_vreg(RegClass::Vector);
+        let p1 = small.new_vreg(RegClass::Vector);
+        small.add_param(p0);
+        small.add_param(p1);
+        let op_start = small.operands.len() as u32;
+        small.operands.push(Operand::new(PReg(16).into(), Def));
+        small.operands.push(Operand::new(p0.into(), Use));
+        small.add_inst(op_start, INST_IS_MOVE, NO_CLOBBER);
+        let op_start = small.operands.len() as u32;
+        small.operands.push(Operand::new(PReg(17).into(), Def));
+        small.operands.push(Operand::new(p1.into(), Use));
+        small.add_inst(op_start, INST_IS_MOVE, NO_CLOBBER);
+
+        ra.run(&small, &env, &mut out).unwrap();
+        assert!(ra.before_float_recolor.is_empty());
+        assert_eq!(out.allocs.len(), small.operands.len());
     }
 }
 
