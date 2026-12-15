@@ -436,7 +436,7 @@ impl<'a> Lower<'a> {
                 c.order.push(b);
             }
         }
-        if !c.fast {
+        if !c.fast && f.emit_order.is_empty() {
             rotate_loops(f, &mut c.order, &mut c.stack);
         }
         for (i, &b) in c.order.iter().enumerate() {
@@ -2443,6 +2443,13 @@ impl<'a> Lower<'a> {
 
     /// Finishes an auxiliary block whose code is in `cur`.
     fn push_aux(&mut self, id: u32, args: (u32, u32)) {
+        let pos = self.c.aux.len();
+        self.push_aux_at(id, args, pos);
+    }
+
+    /// Finishes an auxiliary block and inserts it at `pos` in `self.c.aux`
+    /// so fallthrough dispatch blocks can stay directly after their guard.
+    fn push_aux_at(&mut self, id: u32, args: (u32, u32), pos: usize) {
         if self.f.blocks[self.cur_block as usize].cold {
             self.set_cold(id);
         }
@@ -2452,7 +2459,7 @@ impl<'a> Lower<'a> {
         self.c.cur = cur;
         self.c.cur.clear();
         let end = self.c.aux_insts.len() as u32;
-        self.c.aux.push(AuxBlock { id, start, end, args, loc: self.c.cur_loc });
+        self.c.aux.insert(pos, AuxBlock { id, start, end, args, loc: self.c.cur_loc });
     }
 
     fn lower_block(&mut self, b: Block, is_entry: bool) -> R<()> {
@@ -2942,7 +2949,7 @@ impl<'a> Lower<'a> {
         if let Some(kind) = self.shared_bit_test(IntCC::Ne, cond, None) {
             return kind;
         }
-        self.test_nonzero(cond)
+        self.test_nonzero(cond, user)
     }
 
     /// The overflow operation whose flag is `cond`, when it can be computed
@@ -3169,16 +3176,44 @@ impl<'a> Lower<'a> {
         true
     }
 
-    fn test_nonzero(&mut self, v: Value) -> CondBrKind {
+    /// Emits `tst` for a narrow (`i8`/`i16`) equality/inequality test against
+    /// zero, folding a fusable `trunc(ushr(x, k))` into `tst x, #(mask << k)`.
+    fn emit_narrow_tst_zero(&mut self, v: Value, bits: u32, user: Option<Inst>) {
+        if let Some(u) = user
+            && let Some(d) = self.fusable(v, u)
+            && let InstData::Unary { op: UnaryOp::Trunc, arg, .. } = *self.f.inst(d)
+            && let Some(d2) = self.fusable(arg, d)
+            && let InstData::Binary { op: BinaryOp::Ushr, args: [x, shift] } = *self.f.inst(d2)
+            && let Some(k) = self.iconst(shift)
+        {
+            let xty = self.ty(x);
+            let xbits = xty.bits();
+            if matches!(xbits, 32 | 64)
+                && k < xbits as u64
+                && k + bits as u64 <= xbits as u64
+                && let Some(imm) = logical_imm(((1u64 << bits) - 1) << k, xbits)
+            {
+                self.fuse(d);
+                self.fuse(d2);
+                self.consume(shift);
+                let rn = self.reg(x);
+                self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: size_of(xty), rd: zr(), rn, bits: imm });
+                return;
+            }
+        }
+        let r = self.reg(v);
+        let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
+        self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: Size::W, rd: zr(), rn: r, bits: mask });
+    }
+
+    fn test_nonzero(&mut self, v: Value, user: Inst) -> CondBrKind {
         let ty = self.ty(v);
         match ty.bits() {
             64 => CondBrKind::NotZero(self.reg(v), Size::X),
             32 => CondBrKind::NotZero(self.reg(v), Size::W),
             _ if self.known_zext32(v) => CondBrKind::NotZero(self.reg(v), Size::W),
             bits => {
-                let r = self.reg(v);
-                let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
-                self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: Size::W, rd: zr(), rn: r, bits: mask });
+                self.emit_narrow_tst_zero(v, bits, Some(user));
                 CondBrKind::Cond(Cond::Ne)
             }
         }
@@ -3302,9 +3337,7 @@ impl<'a> Lower<'a> {
                     let r = self.reg(a);
                     return if cc == IntCC::Eq { CondBrKind::Zero(r, Size::W) } else { CondBrKind::NotZero(r, Size::W) };
                 }
-                let r = self.reg(a);
-                let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
-                self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: Size::W, rd: zr(), rn: r, bits: mask });
+                self.emit_narrow_tst_zero(a, bits, Some(icmp));
                 return CondBrKind::Cond(int_cond(cc));
             } else if matches!(cc, IntCC::Slt | IntCC::Sge) {
                 self.consume(b);
@@ -3537,6 +3570,13 @@ impl<'a> Lower<'a> {
         {
             std::mem::swap(&mut a, &mut b);
             cc = cc.swap();
+        }
+        // Narrow equality against 0 without known zero-extension: `tst w, #mask`
+        // (or `tst x, #(mask << k)` for `trunc(ushr(x, k))`) replaces `uxtb; cmp #0`.
+        if !exact && matches!(cc, IntCC::Eq | IntCC::Ne) && self.iconst(b) == Some(0) && !self.known_zext(a) {
+            self.consume(b);
+            self.emit_narrow_tst_zero(a, bits, a_user);
+            return int_cond(cc);
         }
         let ra = if !exact && self.is_range_check(cc, a, b) {
             self.reg(a)
@@ -4067,17 +4107,18 @@ impl<'a> Lower<'a> {
 
     /// Split the bounds check from the indexed dispatch. Variable shifts
     /// wrap their count and table loads must stay within the table.
-    fn switch_guard(&mut self, idx: Reg, sz: Size, span: u64, default: BlockCall, split: bool) -> (u32, Vec<MInst>) {
+    fn switch_guard(&mut self, idx: Reg, sz: Size, span: u64, default: BlockCall, split: bool) -> (u32, usize, Vec<MInst>) {
+        let aux_pos = self.c.aux.len();
         let taken = self.edge_target_ex(default, split);
         let dispatch = self.new_mblock_id();
         self.cmp_imm(idx, span, sz);
         self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken, not_taken: dispatch });
-        (dispatch, std::mem::take(&mut self.c.cur))
+        (dispatch, aux_pos, std::mem::take(&mut self.c.cur))
     }
 
-    fn finish_switch_guard(&mut self, guard: Option<(u32, Vec<MInst>)>) {
-        if let Some((dispatch, cur)) = guard {
-            self.push_aux(dispatch, (0, 0));
+    fn finish_switch_guard(&mut self, guard: Option<(u32, usize, Vec<MInst>)>) {
+        if let Some((dispatch, aux_pos, cur)) = guard {
+            self.push_aux_at(dispatch, (0, 0), aux_pos);
             self.c.cur = cur;
         }
     }
@@ -4095,6 +4136,7 @@ impl<'a> Lower<'a> {
     /// `cases`; the first test goes into the current (main) block, the others
     /// into auxiliary blocks.
     fn switch_tree(&mut self, sel: Reg, sz: Size, ranges: &[SwitchRange], default: BlockCall) {
+        let aux_start = self.c.aux.len();
         let mut nodes = Vec::new();
         // With more than one leaf chain, several blocks fall back to default.
         let force = ranges.len() > 3;
@@ -4130,7 +4172,11 @@ impl<'a> Lower<'a> {
                             Some(std::mem::take(&mut self.c.cur))
                         };
                         self.emit(MInst::JumpTable { idx, sz, start, len });
-                        self.push_aux(dispatch, (0, 0));
+                        if id == NONE {
+                            self.push_aux_at(dispatch, (0, 0), aux_start);
+                        } else {
+                            self.push_aux(dispatch, (0, 0));
+                        }
                         if let Some(main_cur) = guard_cur {
                             self.c.cur = main_cur;
                         } else if let Some(saved) = saved {
@@ -5655,8 +5701,9 @@ fn rotate_loops(f: &Function, order: &mut Vec<Block>, scratch: &mut Vec<Block>) 
     for (i, &b) in order.iter().enumerate() {
         pos[b.index()] = i as u32;
     }
-    // header -> position of its last latch
+    // header -> position of its last latch, and latch count
     let mut move_after = vec![u32::MAX; n];
+    let mut latches = vec![0u32; n];
     let mut any = false;
     for (li, &l) in order.iter().enumerate() {
         let Some(t) = f.terminator(l) else { continue };
@@ -5666,6 +5713,7 @@ fn rotate_loops(f: &Function, order: &mut Vec<Block>, scratch: &mut Vec<Block>) 
         if hp == 0 || hp >= li as u32 || f.blocks[h.index()].cold {
             continue;
         }
+        latches[h.index()] += 1;
         let Some(ht) = f.terminator(h) else { continue };
         let InstData::Brif { then_dest, else_dest, .. } = *f.inst(ht) else { continue };
         // The header must fall into the loop body (the block after it).
@@ -5683,7 +5731,15 @@ fn rotate_loops(f: &Function, order: &mut Vec<Block>, scratch: &mut Vec<Block>) 
             any = true;
         }
     }
-    if !any {
+    // Multi-latch loops (e.g. switch/VM dispatch loops) only eliminate at most
+    // one backedge jump when rotated while moving the header's param defs after
+    // the body for linear-scan allocation; keep them header-first.
+    for h in 0..n {
+        if latches[h] > 2 {
+            move_after[h] = u32::MAX;
+        }
+    }
+    if !any || move_after.iter().all(|&m| m == u32::MAX) {
         return;
     }
     scratch.clear();
@@ -6250,6 +6306,66 @@ mod pair_tests {
         let out = paired(&block);
         let z = zeroed(&out[1..]);
         assert_eq!(out, [zpair(at(base, 0)), MInst::VecLoadConst { rd: z, bits: [0, 0] }, qpair(z, at(base, 0)), qpair(z, at(base, 32))]);
+    }
+
+    #[test]
+    fn rotate_loops_rotates_single_latch_and_keeps_multi_latch_header_first() {
+        let single_ir = r#"
+func @single(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return i
+}
+"#;
+        let m1 = forge_ir::parse::parse_module(single_ir).unwrap();
+        let f1 = m1.bodies[0].as_ref().unwrap();
+        let mut ord1 = f1.layout.clone();
+        let mut scratch = Vec::new();
+        rotate_loops(f1, &mut ord1, &mut scratch);
+        // Header block1 moves right after its single latch block2.
+        assert_eq!(ord1, vec![Block::new(0), Block::new(2), Block::new(1), Block::new(3)]);
+
+        let multi_ir = r#"
+func @multi(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block6
+block2:
+  switch i, block5 [0: block3, 1: block4]
+block3:
+  one = iconst.i64 1
+  i1 = iadd i, one
+  jump block1(i1)
+block4:
+  two = iconst.i64 2
+  i2 = iadd i, two
+  jump block1(i2)
+block5:
+  three = iconst.i64 3
+  i3 = iadd i, three
+  jump block1(i3)
+block6:
+  return i
+}
+"#;
+        let m2 = forge_ir::parse::parse_module(multi_ir).unwrap();
+        let f2 = m2.bodies[0].as_ref().unwrap();
+        let mut ord2 = f2.layout.clone();
+        rotate_loops(f2, &mut ord2, &mut scratch);
+        // Three latches back to block1: keep header-first for linear scan.
+        assert_eq!(ord2, f2.layout);
     }
 }
 
