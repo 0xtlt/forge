@@ -357,7 +357,11 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
                 if dist.add_scaled(&lo0, u64::MAX).is_none() {
                     continue;
                 }
-                (dist.sorted(), sh, Some((lo0, f.resolve(hi), signed)))
+                let start = (lo0, f.resolve(hi), signed);
+                if start_truth(f, ty, &start.0, start.1, signed) == Some(false) {
+                    continue;
+                }
+                (dist.sorted(), sh, Some(start))
             }
             _ => continue,
         };
@@ -460,6 +464,42 @@ fn outside_users(f: &Function) -> Vec<SmallVec<[Block; 2]>> {
     users
 }
 
+/// Whether the ordered start guard `lo0 <= hi` is already decided by
+/// constants: `Some(true)` if it always holds (omit it), `Some(false)` if
+/// it never holds (do not version), `None` if it depends on entry values.
+fn start_truth(f: &Function, ty: Type, lo0: &Lin, hi: Value, signed: bool) -> Option<bool> {
+    let cc = if signed { IntCC::Sle } else { IntCC::Ule };
+    let lo = lo0.terms.is_empty().then(|| mask(ty, u128::from(lo0.k)));
+    let hi_bits = iconst_of(f, hi).map(|(_, bits)| bits);
+    if let (Some(a), Some(b)) = (lo, hi_bits) {
+        return Some(crate::fold::icmp(cc, ty, a, b));
+    }
+    let full = mask(ty, u128::MAX);
+    let taut = if signed {
+        let smin = -(1i128 << (ty.bits() - 1));
+        let smax = (1i128 << (ty.bits() - 1)) - 1;
+        lo.is_some_and(|a| sext(ty, a) == smin) || hi_bits.is_some_and(|b| sext(ty, b) == smax)
+    } else {
+        lo == Some(0) || hi_bits == Some(full)
+    };
+    taut.then_some(true)
+}
+
+/// If `dist` is exactly `base << shift` and that shift cannot lose any
+/// bits of `base` (so `(base << shift) >>u shift == base`), returns
+/// `base`: the step count is then `base` itself.
+fn shift_base(f: &Function, ty: Type, dist: &Lin, shift: u32) -> Option<Value> {
+    if shift == 0 || shift >= ty.bits() || mask(ty, u128::from(dist.k)) != 0 || dist.terms.len() != 1 {
+        return None;
+    }
+    let (base, coef) = dist.terms[0];
+    if mask(ty, u128::from(coef)) != (1u128 << shift) {
+        return None;
+    }
+    let full = mask(ty, u128::MAX);
+    (crate::instcombine::umax_of(f, base, 0) <= full >> shift).then_some(base)
+}
+
 /// Emits `l` (of type `ty`) at the end of `b`.
 fn emit_lin(f: &mut Function, b: Block, l: &Lin, ty: Type) -> Value {
     let emit = |f: &mut Function, d: InstData| {
@@ -469,17 +509,18 @@ fn emit_lin(f: &mut Function, b: Block, l: &Lin, ty: Type) -> Value {
     };
     let mut acc: Option<Value> = None;
     for &(v, c) in &l.terms {
-        let term = if c == 1 {
+        let cm = mask(ty, u128::from(c));
+        if cm == 0 {
+            continue;
+        }
+        let term = if cm == 1 {
             v
+        } else if cm.is_power_of_two() && cm.trailing_zeros() < ty.bits() {
+            let sh = emit(f, const_data(ty, u128::from(cm.trailing_zeros())).expect("integer constant"));
+            emit(f, InstData::Binary { op: BinaryOp::Ishl, args: [v, sh] })
         } else {
-            let cm = mask(ty, u128::from(c));
-            if cm != 0 && cm.is_power_of_two() && cm.trailing_zeros() < ty.bits() {
-                let sh = emit(f, const_data(ty, u128::from(cm.trailing_zeros())).expect("integer constant"));
-                emit(f, InstData::Binary { op: BinaryOp::Ishl, args: [v, sh] })
-            } else {
-                let k = emit(f, const_data(ty, cm).expect("integer constant"));
-                emit(f, InstData::Binary { op: BinaryOp::Imul, args: [v, k] })
-            }
+            let k = emit(f, const_data(ty, cm).expect("integer constant"));
+            emit(f, InstData::Binary { op: BinaryOp::Imul, args: [v, k] })
         };
         acc = Some(match acc {
             None => term,
@@ -531,41 +572,57 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
         f.append_inst(guard_blk, i);
         v
     };
-    let dist = emit_lin(f, guard_blk, &c.dist, ty);
+    let folded_n = shift_base(f, ty, &c.dist, c.step_shift);
+    let emitted_dist = folded_n.is_none().then(|| emit_lin(f, guard_blk, &c.dist, ty));
     let mut ok: Option<Value> = None;
-    let mut and = |f: &mut Function, x: Value| {
-        ok = Some(match ok {
-            None => x,
-            Some(o) => emit(f, InstData::Binary { op: BinaryOp::Band, args: [o, x] }, Type::I8),
-        });
+    let mut and = |f: &mut Function, x: Value| match iconst_of(f, x).map(|(_, bits)| bits) {
+        Some(0) => ok = Some(x),
+        Some(_) => {}
+        None => {
+            if ok.is_some_and(|o| iconst_of(f, o).is_some_and(|(_, bits)| bits == 0)) {
+                return;
+            }
+            ok = Some(match ok {
+                None => x,
+                Some(o) => emit(f, InstData::Binary { op: BinaryOp::Band, args: [o, x] }, Type::I8),
+            });
+        }
     };
-    if let Some((lo0, hi, signed)) = &c.start {
+    if let Some((lo0, hi, signed)) = &c.start
+        && start_truth(f, ty, lo0, *hi, *signed) != Some(true)
+    {
         let lo0 = emit_lin(f, guard_blk, lo0, ty);
         let cc = if *signed { IntCC::Sle } else { IntCC::Ule };
         let ge = emit(f, InstData::Icmp { cc, args: [lo0, *hi] }, Type::I8);
         and(f, ge);
     }
-    let n = if c.step_shift == 0 {
-        dist
+    let n = if let Some(base) = folded_n {
+        base
     } else {
-        let step_mask = (1u64 << c.step_shift) - 1;
-        let always_aligned =
-            (c.dist.k & step_mask) == 0 && c.dist.terms.iter().all(|&(_, coef)| (coef & step_mask) == 0);
-        if !always_aligned {
-            let m = emit(f, const_data(ty, u128::from(step_mask)).expect("integer constant"), ty);
-            let rem = emit(f, InstData::Binary { op: BinaryOp::Band, args: [dist, m] }, ty);
-            let zero = emit(f, const_data(ty, 0).expect("integer constant"), ty);
-            let aligned = emit(f, InstData::Icmp { cc: IntCC::Eq, args: [rem, zero] }, Type::I8);
-            and(f, aligned);
+        let dist = emitted_dist.expect("distance emitted when not folded");
+        if c.step_shift == 0 {
+            dist
+        } else {
+            let step_mask = (1u64 << c.step_shift) - 1;
+            let always_aligned =
+                (c.dist.k & step_mask) == 0 && c.dist.terms.iter().all(|&(_, coef)| (coef & step_mask) == 0);
+            if !always_aligned {
+                let m = emit(f, const_data(ty, u128::from(step_mask)).expect("integer constant"), ty);
+                let rem = emit(f, InstData::Binary { op: BinaryOp::Band, args: [dist, m] }, ty);
+                let zero = emit(f, const_data(ty, 0).expect("integer constant"), ty);
+                let aligned = emit(f, InstData::Icmp { cc: IntCC::Eq, args: [rem, zero] }, Type::I8);
+                and(f, aligned);
+            }
+            let sh = emit(f, const_data(ty, u128::from(c.step_shift)).expect("integer constant"), ty);
+            emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [dist, sh] }, ty)
         }
-        let sh = emit(f, const_data(ty, u128::from(c.step_shift)).expect("integer constant"), ty);
-        emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [dist, sh] }, ty)
     };
     let mut n_zero: Option<Value> = None;
     let mut n_minus_one: Option<Value> = None;
     let mut one_val: Option<Value> = None;
     for ch in &c.checks {
-        if matches!(ch.step, CheckStep::Forward(0)) && ch.x0.terms.is_empty() && mask(ty, u128::from(ch.x0.k)) == 0 {
+        let x0_zero = ch.x0.terms.is_empty() && mask(ty, u128::from(ch.x0.k)) == 0;
+        if matches!(ch.step, CheckStep::Forward(0)) && x0_zero {
             let all = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [n, ch.len] }, Type::I8);
             and(f, all);
             continue;
@@ -588,7 +645,11 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
                 let nm1 = *n_minus_one.get_or_insert_with(|| emit(f, InstData::Binary { op: BinaryOp::Isub, args: [n, one] }, ty));
                 let in0 = emit(f, InstData::Icmp { cc: IntCC::Ult, args: [x0, ch.len] }, Type::I8);
                 let len_m1 = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [ch.len, one] }, ty);
-                let room = emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, ty);
+                let room = if x0_zero {
+                    len_m1
+                } else {
+                    emit(f, InstData::Binary { op: BinaryOp::Isub, args: [len_m1, x0] }, ty)
+                };
                 let sh = emit(f, const_data(ty, u128::from(k)).expect("integer constant"), ty);
                 let max_steps = emit(f, InstData::Binary { op: BinaryOp::Ushr, args: [room, sh] }, ty);
                 let fits = emit(f, InstData::Icmp { cc: IntCC::Ule, args: [nm1, max_steps] }, Type::I8);
@@ -613,7 +674,11 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
     }
     let args: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
     let then_dest = f.block_call(copy, &args);
-    let guard = f.make_inst(InstData::Brif { cond: ok.expect("at least one check"), then_dest, else_dest: dest }, &[]);
+    let guard = match ok {
+        Some(cond) => f.make_inst(InstData::Brif { cond, then_dest, else_dest: dest }, &[]),
+        // Every guard was trivially true: the check-free copy always runs.
+        None => f.make_inst(InstData::Jump { dest: then_dest }, &[]),
+    };
     f.append_inst(guard_blk, guard);
     f.emit_order.clear();
     pipe_fast_mark_cfg_dirty();
@@ -951,5 +1016,123 @@ block6(res: i64):
             );
             verify_module(&m).unwrap();
         }
+    }
+
+    /// Unsigned `0 <=u hi` is always true and omitted from the guard;
+    /// signed `0 <=s hi` is not, since `hi < 0` means no trips.
+    #[test]
+    fn unsigned_zero_start_guard_omitted_signed_kept() {
+        let make = |cc: &str| {
+            format!(
+                r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @loop(i64, i64) -> i64 export {{
+block0(n: i64, len: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp {cc} i, n
+  brif go, block2, block5
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block4
+block3:
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext)
+block4: cold
+  call @panic_bounds(i, len)
+  trap 1
+block5:
+  return z
+}}
+"#
+            )
+        };
+        let run = |src: &str, cases: &[(i64, i64)]| {
+            let orig = parse_module(src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("loop").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx));
+            verify_module(&m).unwrap();
+            let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            for &(n, len) in cases {
+                let args = [Val::i64(n), Val::i64(len)];
+                check_refines(&run_outcome(&orig, id, &args, 50_000), &run_outcome(&m, id, &args, 50_000))
+                    .unwrap_or_else(|e| panic!("{src}\nn={n} len={len}: {e}"));
+            }
+            text
+        };
+
+        // Only the check's `n <=u len`; `0 <=u n` is gone.
+        let unsigned = run(&make("ult"), &[(0, 0), (1, 0), (3, 4), (4, 3), (3, 3)]);
+        assert_eq!(unsigned.matches("icmp ule").count(), 1, "{unsigned}");
+        assert_eq!(unsigned.matches("icmp sle").count(), 0, "{unsigned}");
+
+        // `0 <=s n` stays alongside the check's `n <=u len`.
+        let signed = run(&make("slt"), &[(-2, 0), (-1, 4), (0, 0), (1, 0), (3, 4), (4, 3)]);
+        assert_eq!(signed.matches("icmp sle").count(), 1, "{signed}");
+        assert_eq!(signed.matches("icmp ule").count(), 1, "{signed}");
+    }
+
+    /// `(base << 2) >>u 2` folds to `base` only when `base` is known to
+    /// fit the shift; an unbounded base keeps the shift, which masks off
+    /// the top bits (the actual trip count of the wrapping loop).
+    #[test]
+    fn shift_round_trip_folds_only_without_overflow() {
+        let make = |setup: &str, base: &str| {
+            format!(
+                r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @loop(i64, i64, i64) -> i64 export {{
+block0(buf: i64, n: i64, len: i64):
+  z = iconst.i64 0
+{setup}  sh = iconst.i64 2
+  bytes = ishl {base}, sh
+  end = iadd buf, bytes
+  jump block1(buf, z)
+block1(p: i64, i: i64):
+  pnn = nonnull.i64 p
+  done = icmp eq end, pnn
+  brif done, block5, block2
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block6
+block3:
+  one = iconst.i64 1
+  inext = iadd i, one
+  four = iconst.i64 4
+  pnext = iadd pnn, four
+  jump block1(pnext, inext)
+block5:
+  r = iconst.i64 0
+  return r
+block6: cold
+  call @panic_bounds(i, len)
+  trap 1
+}}
+"#
+            )
+        };
+        let text = |src: &str| {
+            let mut m = parse_module(src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("loop").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx));
+            verify_module(&m).unwrap();
+            forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls))
+        };
+
+        // `band n, 255` fits `<< 2`: the guard uses `bounded` directly.
+        let folded = text(&make("  m = iconst.i64 255\n  bounded = band n, m\n", "bounded"));
+        assert!(!folded.contains("ushr"), "{folded}");
+        assert_eq!(folded.matches("ishl").count(), 1, "{folded}");
+
+        // An unbounded `n` can overflow `<< 2`, so the mask stays.
+        let kept = text(&make("", "n"));
+        assert_eq!(kept.matches("ushr").count(), 1, "{kept}");
     }
 }
