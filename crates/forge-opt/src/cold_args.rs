@@ -32,8 +32,8 @@ fn thunk(m: &mut Module, callee: FuncId, fixed: &[(u8, InstData)], cold: bool) -
         .filter(|&(idx, _)| fixed_mask & (1u16 << idx) == 0)
         .map(|(_, p)| *p)
         .collect();
-    let prefix = if cold { "forge.cold.args" } else { "forge.dealloc" };
-    let mut name = format!("{prefix}.{}", m.decls.funcs.len());
+    let prefix = if cold { "forge_cold_args_" } else { "forge.dealloc." };
+    let mut name = format!("{prefix}{}", m.decls.funcs.len());
     while m.decls.func_by_name(&name).is_some() || m.decls.data_by_name(&name).is_some() {
         name.push('_');
     }
@@ -104,7 +104,7 @@ pub fn run(m: &mut Module) {
                     || d.sig.params.len() > 8
                     || d.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal || p.ty.bits() > 64)
                     || d.name.starts_with("__forge_")
-                    || d.name.starts_with("forge.cold.args.")
+                    || d.name.starts_with("forge_cold_args_")
                 {
                     continue;
                 }
@@ -240,7 +240,7 @@ pub fn share_dealloc_alignments(m: &mut Module) {
     }) else { return };
     let mut groups = FxHashMap::<InstData, Vec<(FuncId, Inst)>>::default();
     for (id, f) in m.defined_funcs() {
-        if crate::pgo::has_hot_pgo(f) || m.decls.func(id).name.starts_with("forge.cold.args.") {
+        if crate::pgo::has_hot_pgo(f) || m.decls.func(id).name.starts_with("forge_cold_args_") {
             continue;
         }
         for (_, i) in f.layout_insts() {
@@ -423,9 +423,10 @@ block0(v0: i64):
         // location argument stays a 1-arg parameter on the helper.
         let helper = m
             .defined_funcs()
-            .find(|(id, _)| m.decls.func(*id).name.starts_with("forge.cold."))
+            .find(|(id, _)| m.decls.func(*id).name.starts_with("forge_cold_args_"))
             .map(|(id, _)| id)
             .expect("helper created");
+        assert!(!m.decls.func(helper).name.contains(".cold"));
         assert_eq!(m.decls.func(helper).sig.params.len(), 1);
         assert_eq!(call(&m), expected);
     }

@@ -125,6 +125,7 @@ pub fn run(m: &mut Module) -> PgoSplitStats {
                 && f.layout.len() >= 3
                 && f.sig.variadic_from.is_none()
                 && !m.decls.funcs[i].name.contains(".cold.")
+                && !crate::is_forge_cold_helper(&m.decls.funcs[i].name)
             {
                 Some(FuncId::new(i))
             } else {
@@ -269,6 +270,7 @@ fn find_cold_regions(f: &Function, decls: &ModuleDecls, proven_nounwind: &[bool]
                     let d = decls.func(callee);
                     if d.name == "_Unwind_Resume"
                         || d.name.contains(".cold.")
+                        || crate::is_forge_cold_helper(&d.name)
                         || crate::util::is_inline_asm_call(decls, callee)
                     {
                         has_forbidden[b.index()] = true;
@@ -1373,5 +1375,68 @@ block4:
         let cid = m.decls.func_by_name("hot_priv.cold.0").unwrap();
         assert!(m.body(cid).unwrap().slots.is_empty(), "cold helper must not privatize ss1");
         assert_eq!(eval(&m), before);
+    }
+
+    #[test]
+    fn skips_forge_cold_helpers_as_split_targets_and_callees() {
+        let make_ir = |func_name: &str, callee_name: &str| {
+            format!(
+                r#"
+decl @{callee_name}(i64) -> i64 import
+func @{func_name}(i64, i8) -> i64 export {{
+block0(x: i64, fail: i8):
+  brif fail, block1, block2
+block1:
+  k = iconst.i64 5
+  a1 = iadd x, k
+  a2 = imul a1, k
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  a9 = iadd a8, k
+  r = call @{callee_name}(a9)
+  return r
+block2:
+  return x
+}}
+"#
+            )
+        };
+        let run_case = |func_name: &str, callee_name: &str| -> PgoSplitStats {
+            let mut m = parse_module(&make_ir(func_name, callee_name)).unwrap();
+            verify_module(&m).unwrap();
+            let fid = m.decls.func_by_name(func_name).unwrap();
+            let f = m.bodies[fid.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![0u64; f.blocks.len()];
+            let by_layout = [1000, 0, 1000];
+            for (i, &b) in f.layout.iter().enumerate() {
+                counts[b.index()] = by_layout[i];
+            }
+            f.pgo_block_counts = counts;
+            let stats = run(&mut m);
+            verify_module(&m).unwrap();
+            stats
+        };
+
+        // Baseline: normal names outline the cold region.
+        assert_eq!(run_case("hot_fn", "cold_sink").regions_outlined, 1);
+
+        // Standalone forge cold helpers must neither be split nor re-outlined as callees.
+        for helper in ["forge_cold_return_0", "forge_cold_args_0"] {
+            assert_eq!(
+                run_case(helper, "cold_sink").regions_outlined,
+                0,
+                "{helper} must not be split by pgo_split"
+            );
+            assert_eq!(
+                run_case("hot_fn", helper).regions_outlined,
+                0,
+                "cold block calling {helper} must not be re-outlined by pgo_split"
+            );
+        }
     }
 }

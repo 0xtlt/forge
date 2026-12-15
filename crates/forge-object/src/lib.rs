@@ -92,6 +92,23 @@ fn lsda_align(table: &[u8]) -> u64 {
     if table.starts_with(&[0xff, 0xff, 0x01]) { 1 } else { 4 }
 }
 
+/// Pads an x86-64 executable section to `align` bytes with `int3` (`0xCC`) so
+/// gaps between functions in a shared `.text` section never decode as
+/// zero-byte `add [rax], al`.
+pub(crate) fn pad_x86_text(obj: &mut object::write::Object<'_>, sec: object::write::SectionId, align: u64) {
+    const INT3: [u8; 64] = [0xCC; 64];
+    let align = align.max(1) as usize;
+    let rem = obj.section_mut(sec).data().len() % align;
+    if rem != 0 {
+        let mut pad = align - rem;
+        while pad > 0 {
+            let chunk = pad.min(INT3.len());
+            obj.append_section_data(sec, &INT3[..chunk], 1);
+            pad -= chunk;
+        }
+    }
+}
+
 /// Writes an object file for `triple` containing the compiled `funcs` and
 /// every data object defined in `decls`. Function declarations absent from
 /// `funcs` become undefined (imported) symbols only when referenced;
