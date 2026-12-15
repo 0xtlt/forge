@@ -125,13 +125,18 @@ const CI_VARS: &[&str] = &[
     "BITBUCKET_BUILD_NUMBER",
 ];
 
-fn ci_env(var: impl Fn(&str) -> Option<String>) -> bool {
+pub(crate) fn ci_env(var: impl Fn(&str) -> Option<String>) -> bool {
     CI_VARS.iter().any(|name| {
         var(name).is_some_and(|v| {
             let v = v.trim();
             !v.is_empty() && !v.eq_ignore_ascii_case("false") && v != "0"
         })
     })
+}
+
+/// True when running under a headless CI runner (`CI_VARS`).
+pub(crate) fn in_ci() -> bool {
+    ci_env(|name| std::env::var(name).ok())
 }
 
 /// On Linux, a host or container without a graphical session (`DISPLAY` /
@@ -152,7 +157,7 @@ pub struct Host;
 
 impl Machine for Host {
     fn in_ci(&self) -> bool {
-        ci_env(|name| std::env::var(name).ok())
+        in_ci()
     }
 
     fn headless(&self) -> bool {
