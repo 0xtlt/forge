@@ -3230,8 +3230,14 @@ const O1_THRESHOLD: usize = 16;
 /// At O1, unhinted acyclic zero-slot leaf helpers (comparators, small slice
 /// steps) inline up to this budget without causing transitive inlining.
 const O1_LEAF_THRESHOLD: usize = 28;
-/// At O1, `#[inline]` callees with loops or several non-cold calls stay capped.
+/// At O1, `#[inline]` callees with loops or several non-cold calls stay capped
+/// outside loops and when their stack frame exceeds `O1_HINT_LEAF_MAX_SLOTS`.
 const O1_HINT_THRESHOLD: usize = 55;
+/// At O1, `#[inline]` callees with small stack frames (`<= O1_HINT_LEAF_MAX_SLOTS`)
+/// called inside a loop use the same base budget as hinted leaves (receiving the
+/// standard O1 +25% loop bonus on top) so hot loops stop paying a call per
+/// element without bloating non-loop callers or caller stack frames.
+const O1_HINT_LOOP_THRESHOLD: usize = 95;
 /// At O1, acyclic `#[inline]` leaf and single-call helpers (e.g. `core`/`alloc`
 /// iterator steps, UTF-8 encoders/decoders, `String::push`, `Vec::push`,
 /// `char::is_whitespace`, `precondition_check`) inline up to this hot-cost
@@ -3239,7 +3245,7 @@ const O1_HINT_THRESHOLD: usize = 55;
 /// eliminates abstraction overhead even with debug assertions enabled.
 const O1_HINT_LEAF_THRESHOLD: usize = 95;
 const O1_HINT_LEAF_MAX_TOTAL: usize = 160;
-/// Maximum stack slot bytes for an O1 `#[inline]` leaf/single-call helper.
+/// Maximum stack slot bytes for an O1 `#[inline]` leaf/single-call or loop helper.
 const O1_HINT_LEAF_MAX_SLOTS: u32 = 64;
 /// Caller growth cap at O1 (for non-`Always` inlines) to bound compile time.
 const O1_MAX_CALLER_SIZE: usize = 8_000;
@@ -3772,6 +3778,11 @@ fn should_inline(
         && !cd.has_indirect_call
         && cd.non_cold_calls <= 1
         && cd.slot_bytes <= O1_HINT_LEAF_MAX_SLOTS;
+    let o1_hint_loop = level == OptLevel::O1
+        && d.inline == InlineHint::Hint
+        && !o1_hint_leaf
+        && loop_depth > 0
+        && cd.slot_bytes <= O1_HINT_LEAF_MAX_SLOTS;
     let eff_sites = info.effective_sites(callee, d);
     let base = match level {
         OptLevel::O0 => return None,
@@ -3805,6 +3816,8 @@ fn should_inline(
         if level == OptLevel::O1 {
             threshold = if o1_hint_leaf {
                 O1_HINT_LEAF_THRESHOLD
+            } else if o1_hint_loop {
+                O1_HINT_LOOP_THRESHOLD
             } else {
                 O1_HINT_THRESHOLD
             };
@@ -9427,6 +9440,166 @@ block0(x: i64, y: i64):
             assert!(calls(&opt, "caller", kept), "expected @{kept} kept out of line at O1:\n{opt}");
         }
         check_run(&orig, &opt, "caller", &[11, 3]);
+    }
+
+    #[test]
+    fn o1_inlines_small_stack_hint_helper_only_inside_loops() {
+        // Cost ~80: above O1_HINT_THRESHOLD (55) and its loop bonus (68),
+        // within O1_HINT_LOOP_THRESHOLD (95), with a live 64-byte stack slot.
+        let loop_body = chain("q", "acc", "i", 32);
+        let src = format!(
+            r#"func @hint_loop_helper(i64, i64) -> i64 local inlinehint {{
+  ss0 = slot 64 align 8
+block0(x: i64, n: i64):
+  p0 = stack_addr ss0
+  k56 = iconst.i64 56
+  one = iconst.i64 1
+  off0 = band x, k56
+  ptr0 = iadd p0, off0
+  store notrap x, ptr0
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+{loop_body}  off = band i, k56
+  qp = iadd p0, off
+  store notrap q32, qp
+  ld = load.i64 notrap qp
+  a2 = iadd acc, ld
+  i2 = isub i, one
+  brif i2, block1(a2, i2), block2
+block2:
+  return a2
+}}
+func @loop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r = call @hint_loop_helper(acc, i)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block2
+block2:
+  return r
+}}
+func @nonloop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  r = call @hint_loop_helper(x, n)
+  return r
+}}
+func @nonloop_other(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  r = call @hint_loop_helper(x, n)
+  return r
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O1);
+        verify_module(&opt).unwrap();
+        let helper_id = opt.decls.func_by_name("hint_loop_helper").unwrap();
+        let helper_body = opt.body(helper_id).unwrap();
+        let helper_cost = callee_cost(helper_body, &opt.decls, 0, &[]);
+        assert!(
+            helper_cost > O1_HINT_THRESHOLD + O1_HINT_THRESHOLD / 4 && helper_cost <= O1_HINT_LOOP_THRESHOLD,
+            "expected helper cost in (68, 95], got {helper_cost}"
+        );
+        assert!(
+            !calls(&opt, "loop_caller", "hint_loop_helper"),
+            "expected small-stack #[inline] helper inlined inside loop at O1:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "nonloop_caller", "hint_loop_helper"),
+            "expected same #[inline] helper kept out of line outside loops at O1:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "nonloop_other", "hint_loop_helper"),
+            "expected same #[inline] helper kept out of line outside loops at O1:\n{opt}"
+        );
+        check_run(&orig, &opt, "loop_caller", &[11, 3]);
+        check_run(&orig, &opt, "nonloop_caller", &[11, 3]);
+    }
+
+    #[test]
+    fn o1_keeps_large_stack_hint_helper_out_of_line_in_loops() {
+        // Same ~80-op hinted loop helper, but with a live 64 KiB stack slot
+        // (> O1_HINT_LEAF_MAX_SLOTS): must not get the raised loop budget.
+        let loop_body = chain("q", "acc", "i", 32);
+        let src = format!(
+            r#"func @big_stack_hint(i64, i64) -> i64 local inlinehint {{
+  ss0 = slot 65536 align 16
+block0(x: i64, n: i64):
+  p0 = stack_addr ss0
+  mask = iconst.i64 65528
+  one = iconst.i64 1
+  off0 = band x, mask
+  ptr0 = iadd p0, off0
+  store notrap x, ptr0
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+{loop_body}  off = band i, mask
+  qp = iadd p0, off
+  store notrap q32, qp
+  ld = load.i64 notrap qp
+  a2 = iadd acc, ld
+  i2 = isub i, one
+  brif i2, block1(a2, i2), block2
+block2:
+  return a2
+}}
+func @loop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r = call @big_stack_hint(acc, i)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block2
+block2:
+  return r
+}}
+func @other_loop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r = call @big_stack_hint(acc, i)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block2
+block2:
+  return r
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O1);
+        verify_module(&opt).unwrap();
+        let helper_id = opt.decls.func_by_name("big_stack_hint").unwrap();
+        let helper_body = opt.body(helper_id).unwrap();
+        assert!(
+            helper_body.slots.iter().any(|s| s.size == 65536)
+                && helper_body.layout_insts().any(|(_, i)| matches!(helper_body.inst(i), InstData::StackAddr { .. })),
+            "big_stack_hint must retain its 64 KiB stack slot so slot_bytes > O1_HINT_LEAF_MAX_SLOTS is exercised"
+        );
+        let helper_cost = callee_cost(helper_body, &opt.decls, 0, &[]);
+        assert!(
+            helper_cost > O1_HINT_THRESHOLD + O1_HINT_THRESHOLD / 4 && helper_cost <= O1_HINT_LOOP_THRESHOLD,
+            "expected big_stack_hint cost in (68, 95], got {helper_cost}"
+        );
+        assert!(
+            calls(&opt, "loop_caller", "big_stack_hint"),
+            "expected large-stack #[inline] helper kept out of line in loop at O1:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "other_loop_caller", "big_stack_hint"),
+            "expected large-stack #[inline] helper kept out of line in loop at O1:\n{opt}"
+        );
+        let caller_body = opt.body(opt.decls.func_by_name("loop_caller").unwrap()).unwrap();
+        let caller_slot_bytes: u32 = caller_body.slots.iter().fold(0u32, |acc, s| acc.saturating_add(s.size));
+        assert_eq!(caller_slot_bytes, 0, "loop_caller stack frame must not inherit 64 KiB slot");
+        check_run(&orig, &opt, "loop_caller", &[11, 3]);
     }
 
     #[test]
