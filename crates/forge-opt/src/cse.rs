@@ -1048,8 +1048,9 @@ impl State<'_> {
     /// that dominate each back edge):
     /// * `p <=u B` for a parameter `p` and a bound `B` defined above `h`,
     ///   when each entry value is at most `B` and each back edge passes
-    ///   `p` itself, a value it tested `<= B` / `< B`, or `p + 1` after
-    ///   `p < B` or `p != B` (with `p <= B` assumed, `p != B` is `p < B`).
+    ///   `p` itself, a value it tested `<= B` / `< B`, `p + 1` after
+    ///   `p < B` or `p != B` (with `p <= B` assumed, `p != B` is `p < B`),
+    ///   or `p - k` (non-wrapping) after a guard `p >= k`.
     /// * `p >=u c` when every entry value is a constant of at least `c`
     ///   and each back edge passes `p` or `p + 1` after a test `p < X`
     ///   (for some `X`) or `p != B` with `p <= B`: the `+ 1` cannot wrap.
@@ -1135,8 +1136,28 @@ impl State<'_> {
             }
             let has = |conds: &[(Value, Kind, Value)], l: Value, kind: Kind, r: Value| conds.contains(&(l, kind, r));
             let plus_one = |a: Value| unsigned_offset(f, a) == Some((p, 1));
-            // Candidate bounds, from the first back edge.
+            // `a` is `p - k` modulo the type's width, with `k >= 1`.
+            let minus_k = |a: Value| -> Option<u128> {
+                let (base, add) = unsigned_offset(f, a)?;
+                if base != p {
+                    return None;
+                }
+                let max = mask(ty, u128::MAX);
+                // `p + add` is `p - (2^w - add)`.
+                Some(max - (add & max) + 1)
+            };
+            // Candidate bounds: entry invariants first (a countdown from an
+            // invariant entry value stays at most it), then bounds tested on
+            // the first back edge.
             let mut bounds: SmallVec<[Value; 4]> = SmallVec::new();
+            for (i, e) in edges.iter().enumerate() {
+                if !e.1 {
+                    let a = args[i];
+                    if a != p && f.value_type(a) == ty && !bounds.contains(&a) && invariant(joins, a) {
+                        bounds.push(a);
+                    }
+                }
+            }
             if let Some((i, e)) = edges.iter().enumerate().find(|(_, e)| e.1) {
                 let a = args[i];
                 for &(l, kind, r) in &e.2 {
@@ -1158,6 +1179,7 @@ impl State<'_> {
                             || has(&e.2, a, Kind::Le, b)
                             || has(&e.2, a, Kind::Lt, b)
                             || (plus_one(a) && (has(&e.2, p, Kind::Lt, b) || has(&e.2, p, Kind::Ne, b)))
+                            || minus_k(a).is_some_and(|k| guards_ge(f, &e.2, p, k))
                     }
                 });
                 if holds {
@@ -1411,14 +1433,18 @@ enum Kind {
     Lt,
     Le,
     Ne,
+    /// The value is nonzero (branched on directly); the right operand is
+    /// unused.
+    NonZero,
 }
 
 /// Comparisons known on an edge, as [`edge_conditions`] lists them.
 type EdgeConds = SmallVec<[(Value, Kind, Value); 8]>;
 
-/// The unsigned comparisons that hold when `cond` is `truth`, as
-/// `(lhs, kind, rhs)`: `a > b` is `(b, Lt, a)`, `a == b` both `a <= b`
-/// and `b <= a`; a true AND (a false OR) holds both of its operands.
+/// The unsigned comparisons and nonzero facts that hold when `cond` is
+/// `truth`, as `(lhs, kind, rhs)`: `a > b` is `(b, Lt, a)`, `a == b` both
+/// `a <= b` and `b <= a`, a direct branch on `v` gives `NonZero(v)`; a
+/// true AND (a false OR) holds both of its operands.
 fn edge_conditions(f: &Function, cond: Value, truth: bool, out: &mut EdgeConds, depth: u8) {
     let cond = f.resolve(cond);
     match f.value_inst_data(cond).copied() {
@@ -1443,6 +1469,24 @@ fn edge_conditions(f: &Function, cond: Value, truth: bool, out: &mut EdgeConds, 
                     push((x, Kind::Le, y));
                     push((y, Kind::Le, x));
                 }
+                // A signed comparison against a non-negative constant also
+                // proves the non-constant side nonzero (`p > 0`, `p >= 1`):
+                // the value lies above zero in the signed range, so its bit
+                // pattern is nonzero in the unsigned domain too.
+                IntCC::Sgt | IntCC::Sge if iconst_of(f, y).is_some_and(|(ty, k)| {
+                    let c = sext(ty, k);
+                    c >= if cc == IntCC::Sgt { 0 } else { 1 }
+                }) =>
+                {
+                    push((x, Kind::NonZero, x));
+                }
+                IntCC::Slt | IntCC::Sle if iconst_of(f, x).is_some_and(|(ty, k)| {
+                    let c = sext(ty, k);
+                    c >= if cc == IntCC::Slt { 0 } else { 1 }
+                }) =>
+                {
+                    push((y, Kind::NonZero, y));
+                }
                 _ => {}
             }
         }
@@ -1451,8 +1495,29 @@ fn edge_conditions(f: &Function, cond: Value, truth: bool, out: &mut EdgeConds, 
                 edge_conditions(f, a, truth, out, depth - 1);
             }
         }
+        _ if truth && f.value_type(cond).is_int() && out.len() < out.inline_size() * 2 => {
+            out.push((cond, Kind::NonZero, cond));
+        }
         _ => {}
     }
+}
+
+/// Whether `conds` (unsigned facts holding on an edge) prove `p >= k` for
+/// a constant `k` of `p`'s type.
+fn guards_ge(f: &Function, conds: &EdgeConds, p: Value, k: u128) -> bool {
+    if k == 0 {
+        return true;
+    }
+    conds.iter().any(|&(l, kind, r)| match kind {
+        Kind::NonZero => l == p && k <= 1,
+        Kind::Ne => {
+            k <= 1
+                && ((l == p && iconst_of(f, r).is_some_and(|(_, c)| c == 0))
+                    || (r == p && iconst_of(f, l).is_some_and(|(_, c)| c == 0)))
+        }
+        Kind::Le => r == p && iconst_of(f, l).is_some_and(|(_, c)| c >= k),
+        Kind::Lt => r == p && iconst_of(f, l).is_some_and(|(_, c)| c + 1 >= k),
+    })
 }
 
 /// A nonzero constant offset, represented modulo the result's width.
@@ -4293,6 +4358,204 @@ block5:
 }
 "#;
         check_brif(src, 3, Some(1), &[0]);
+    }
+
+    #[test]
+    fn countdown_induction_stays_below_its_entry_bound() {
+        // `let mut j = start; while j != 0 { if j >= len { panic } j -= 1 }`:
+        // `j <= start < len` inside the loop when the entry is guarded, and
+        // no relation without a guard or when start may equal len.
+        for (entry_guard, expected) in [
+            ("ok = icmp ult start, len\n  brif ok, block1, block6", Some(1)),
+            ("jump block1", None),
+            ("ok = icmp ule start, len\n  brif ok, block1, block6", None),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(start: i8, len: i8):
+  zero = iconst.i8 0
+  {entry_guard}
+block1:
+  jump block2(start)
+block2(j: i8):
+  brif j, block3, block6
+block3:
+  r = icmp ult j, len
+  brif r, block4, block5
+block4:
+  m1 = iconst.i8 -1
+  n = iadd j, m1
+  jump block2(n)
+block5:
+  bad = iconst.i8 99
+  return bad
+block6:
+  return zero
+}}
+"#);
+            check_brif(&src, 3, expected, &[0, 1, 2, 3, 7, 127, -128, -2, -1]);
+        }
+        // A decrement with no nonzero guard can wrap from 0 to MAX, so the
+        // check must remain even when the loop eventually exits through an
+        // unrelated condition.
+        let src = r#"
+func @f(i8, i8) -> i8 export {
+block0(start: i8, len: i8):
+  zero = iconst.i8 0
+  jump block1(start)
+block1(j: i8):
+  c = icmp ne j, len
+  brif c, block2, block4
+block2:
+  r = icmp ult j, len
+  brif r, block3, block5
+block3:
+  m1 = iconst.i8 -1
+  n = iadd j, m1
+  jump block1(n)
+block4:
+  return zero
+block5:
+  bad = iconst.i8 99
+  return bad
+}
+"#;
+        check_brif(src, 2, None, &[0, 1, 2, 3, 7, -128, -2, -1]);
+
+        // A constant entry bound is invariant under a guarded countdown.
+        let src = r#"
+func @f(i8, i8) -> i8 export {
+block0(start: i8, len: i8):
+  zero = iconst.i8 0
+  five = iconst.i8 5
+  jump block1(five)
+block1(j: i8):
+  brif j, block2, block4
+block2:
+  r = icmp ule j, five
+  brif r, block3, block5
+block3:
+  m1 = iconst.i8 -1
+  n = iadd j, m1
+  jump block1(n)
+block4:
+  return zero
+block5:
+  bad = iconst.i8 99
+  return bad
+}
+"#;
+        check_brif(src, 2, Some(1), &[0, 1, 2, 3, 7, -128, -2, -1]);
+    }
+
+    #[test]
+    fn non_unit_countdown_steps_need_a_matching_guard() {
+        for (guard, step, expected) in [
+            ("two = iconst.i8 2\n  go = icmp uge j, two\n  brif go, block3, block6", -2, Some(1)),
+            // `j != 0` alone does not prove `j >= 2`: `j = 1` wraps to MAX.
+            ("brif j, block3, block6", -2, None),
+            // A signed `j >= 0` also allows `j = 0`, which wraps on `- 1`.
+            ("z = iconst.i8 0\n  go = icmp sge j, z\n  brif go, block3, block6", -1, None),
+            // A signed `j > 0` does prove `j >= 1`.
+            ("z = iconst.i8 0\n  go = icmp sgt j, z\n  brif go, block3, block6", -1, Some(1)),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(start: i8, len: i8):
+  zero = iconst.i8 0
+  ok = icmp ult start, len
+  brif ok, block1, block6
+block1:
+  jump block2(start)
+block2(j: i8):
+  {guard}
+block3:
+  r = icmp ult j, len
+  brif r, block4, block5
+block4:
+  m = iconst.i8 {step}
+  n = iadd j, m
+  jump block2(n)
+block5:
+  bad = iconst.i8 99
+  return bad
+block6:
+  return zero
+}}
+"#);
+            check_brif(&src, 3, expected, &[0, 1, 2, 3, 7, 127, -128, -2, -1]);
+        }
+        // `j = 1` stepping down by two wraps to 255 on the second trip: the
+        // check must not be folded away even though the loop terminates after
+        // a fixed number of trips. The second header parameter is the trip
+        // count; the decrement is not guarded by `j >= 2`.
+        let src = r#"
+func @f(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  zero = iconst.i8 0
+  one = iconst.i8 1
+  two = iconst.i8 2
+  jump block1(one, two)
+block1(j: i8, cnt: i8):
+  brif cnt, block2, block6
+block2:
+  r = icmp ule j, one
+  brif r, block3, block5
+block3:
+  m2 = iconst.i8 -2
+  n = iadd j, m2
+  m1 = iconst.i8 -1
+  c = iadd cnt, m1
+  jump block1(n, c)
+block5:
+  bad = iconst.i8 99
+  return bad
+block6:
+  return zero
+}
+"#;
+        check_brif(src, 2, None, &[0, 1, 2, 3, 7, -128, -2, -1]);
+    }
+
+    #[test]
+    fn countdown_bounds_check_keeps_traps_when_index_can_equal_length() {
+        let src = r#"
+func @f(i8, i8) -> i8 export {
+block0(start: i8, len: i8):
+  zero = iconst.i8 0
+  ok = icmp ule start, len
+  brif ok, block1, block6
+block1:
+  jump block2(start)
+block2(j: i8):
+  brif j, block3, block6
+block3:
+  r = icmp ult j, len
+  brif r, block4, block5
+block4:
+  m1 = iconst.i8 -1
+  n = iadd j, m1
+  jump block2(n)
+block5:
+  trap 1
+block6:
+  return zero
+}
+"#;
+        let original = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = original.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        let term = f.terminator(f.layout[3]).unwrap();
+        let InstData::Brif { cond, .. } = *f.inst(term) else { panic!("{f}") };
+        assert_eq!(iconst_of(f, f.resolve(cond)), None, "{f}");
+        // `start == len` reaches the trap; it must still be reached.
+        let args = [Val::i8(5), Val::i8(5)];
+        let before = run_outcome(&original, id, &args, 200).result;
+        let after = run_outcome(&m, id, &args, 200).result;
+        assert!(before.is_err() && after == before, "trap must be preserved: {after:?}");
     }
 
     #[test]
