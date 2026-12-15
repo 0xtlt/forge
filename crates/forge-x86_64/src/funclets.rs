@@ -209,5 +209,6 @@ pub(crate) fn assemble(
         cold: false,
         debug_frame_base,
         debug_slots,
+        jump_tables: Vec::new(),
     })
 }

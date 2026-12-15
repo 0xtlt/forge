@@ -103,6 +103,7 @@ enum FixKind {
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
+    pub(crate) relocatable_jump_tables: bool,
     short_tables: bool,
     seh_record: Vec<u8>,
     /// End byte offset of the prologue described by `cfi_rows`.
@@ -144,8 +145,8 @@ pub struct EmitCtx {
     pool: Vec<Literal>,
     pool_fix: Vec<(u32, u32)>,
     value_tables: ValueTables,
-    /// Deferred jump tables `(lea_disp_off, jt_start, jt_len)` emitted after
-    /// the function body (out of the hot `.text` instruction stream).
+    /// Deferred jump tables `(lea_disp_off, jt_start, jt_len)` resolved
+    /// after relaxation, either locally or by the ELF writer.
     jt_tables: Vec<(u32, u32, u32)>,
     /// Calls, TLS sequences and explicit traps, in emission order. Branch
     /// relaxation remaps these offsets along with the protected calls.
@@ -649,17 +650,22 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         align = align.max(ValueTables::ALIGN as u32);
     }
     ec.value_tables.append(&mut ec.code);
+    let mut jump_tables = Vec::new();
     if !ec.jt_tables.is_empty() {
         for &(lea_at, start, len) in &ec.jt_tables {
+            let targets = lc.jt_targets[start as usize..(start + len) as usize].iter()
+                .map(|&b| ec.label_off[ec.forward[b as usize] as usize]);
+            if ec.relocatable_jump_tables {
+                jump_tables.push(forge_codegen::JumpTable { lea: lea_at, targets: targets.collect() });
+                continue;
+            }
             while !ec.code.len().is_multiple_of(4) {
                 ec.code.push(0xCC);
             }
             let base = ec.code.len() as u32;
             let lea_disp = (base as i64 - (lea_at as i64 + 4)) as i32;
             ec.code[lea_at as usize..lea_at as usize + 4].copy_from_slice(&lea_disp.to_le_bytes());
-            for k in start..start + len {
-                let dst = ec.forward[lc.jt_targets[k as usize] as usize];
-                let target = ec.label_off[dst as usize];
+            for target in targets {
                 let rel = target as i64 - base as i64;
                 if ec.short_tables {
                     let off = i16::try_from(rel)
@@ -762,6 +768,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         cold: false,
         debug_frame_base,
         debug_slots,
+        jump_tables,
     })
 }
 
@@ -895,7 +902,8 @@ fn emit_relaxed(
     // an upper bound on every table displacement, except for up to 31 bytes
     // of padding per loop header. Inline asm already reserved its padding.
     // Re-emit only oversized dispatchers, before any fixups are applied.
-    ec.short_tables = !fast && !lc.jt_targets.is_empty();
+    // A table in another section has no function-local distance bound.
+    ec.short_tables = !ec.relocatable_jump_tables && !fast && !lc.jt_targets.is_empty();
     let mut emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
     if ec.short_tables {
         let headers = ec.loop_header_of.iter().filter(|&&l| l != NONE).count();
@@ -7350,7 +7358,7 @@ impl Emitter<'_> {
             }
             MInst::JumpTable { idx, tmp, start, len } => {
                 let (i, t) = (h(idx), h(tmp));
-                // lea r11, [rip + table] (patched when table is emitted after code)
+                // lea r11, [rip + table] (patched locally or by an ELF relocation)
                 let at = enc::rm(self.code, 0, true, 0x8D, R11H, Mem::rip(), false);
                 // Sign-extend into tmp, keeping a live index intact.
                 let (opcode, shift) = if self.short_tables { (0x0fbf, 1) } else { (0x63, 2) };
