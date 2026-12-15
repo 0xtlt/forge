@@ -345,10 +345,15 @@ fn is_proc_macro_crate(tcx: TyCtxt<'_>) -> bool {
         || tcx.crates(()).iter().any(|&c| tcx.crate_name(c).as_str() == "proc_macro")
 }
 
+fn fast_o0_for(opt: crate::backend::OptLevel, is_proc_macro: bool) -> bool {
+    matches!(opt, crate::backend::OptLevel::O0) && !is_proc_macro
+}
+
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
+    let opt = opt_level(tcx);
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
-        opt_level: opt_level(tcx),
+        opt_level: opt,
         verify: cfg!(debug_assertions) || crate::env_flag("FORGE_VERIFY"),
         // rustc already runs one worker per CGU; keep per-module work on this thread.
         threads: 1,
@@ -363,7 +368,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
         fold_identical: merge_functions_enabled(tcx),
         pgo: crate::pgo_mode().unwrap_or_default(),
-        fast_o0: !is_proc_macro_crate(tcx),
+        fast_o0: fast_o0_for(opt, is_proc_macro_crate(tcx)),
     }
 }
 
@@ -1854,6 +1859,17 @@ fn interleave_largest_smallest_matches_rustc_cgu_order() {
     assert_eq!(got_tied, vec![1, 4, 2, 3]);
     assert_eq!(batch_size_for(2), 4);
     assert_eq!(batch_size_for(4), 8);
+}
+
+#[test]
+fn fast_o0_only_enabled_at_o0_for_non_proc_macro_crates() {
+    use crate::backend::OptLevel;
+    assert!(fast_o0_for(OptLevel::O0, false));
+    assert!(!fast_o0_for(OptLevel::O0, true));
+    for opt in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        assert!(!fast_o0_for(opt, false), "fast_o0 must be false at {opt:?}");
+        assert!(!fast_o0_for(opt, true), "fast_o0 must be false at {opt:?}");
+    }
 }
 
 /// Parallel batched `-O0` CGU lowering runs for both non-incremental and
