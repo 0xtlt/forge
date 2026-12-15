@@ -52,7 +52,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use forge_ir::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::{OptLevel, PassCtx, run_passes};
@@ -2735,6 +2735,183 @@ fn catches_in_pad(f: &Function, b: Block, body: &Function, decls: &ModuleDecls) 
     decls.msvc_eh && forge_ir::unwind::catches(body) && forge_ir::unwind::cleanup_blocks(f).get(b.index()).copied().unwrap_or(false)
 }
 
+/// Does code read the exception that the landing pad `pad` produces (as
+/// `catch_unwind` does), directly or through the block parameters it is
+/// passed to? An unknown pad (one without a `landingpad`) is treated as
+/// reading it.
+fn reads_exception(f: &Function, pad: Block) -> bool {
+    let Some(e) = f.block_insts(pad).iter().find(|&&i| matches!(*f.inst(i), InstData::LandingPad)).map(|&i| f.first_result(i)) else {
+        return true;
+    };
+    // Every use of `e` (or a block parameter it flows into) is dominated by its
+    // definition, so it must be reachable from `pad`.
+    let mut reach = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![pad];
+    while let Some(b) = stack.pop() {
+        if seen.insert(b) {
+            reach.push(b);
+            stack.extend(f.successors(b));
+        }
+    }
+    let mut held = vec![e];
+    let mut k = 0;
+    while k < held.len() {
+        let v = held[k];
+        k += 1;
+        for &b in &reach {
+            for &i in f.block_insts(b) {
+                let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                f.for_each_arg(i, |a| args.push(f.resolve(a)));
+                f.for_each_dest(i, |d| {
+                    for (&p, &a) in f.block_params(d.block).iter().zip(f.list(d.args)) {
+                        let a = f.resolve(a);
+                        if let Some(j) = args.iter().position(|&x| x == a) {
+                            args.swap_remove(j);
+                        }
+                        if a == v && !held.contains(&p) {
+                            held.push(p);
+                        }
+                    }
+                });
+                if args.contains(&v) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_resume(f: &Function, decls: &ModuleDecls, inst: Inst) -> bool {
+    matches!(*f.inst(inst), InstData::Call { callee, .. } if decls.func(callee).name == "_Unwind_Resume")
+}
+
+fn normal_successors(f: &Function, b: Block) -> SmallVec<[Block; 2]> {
+    match f.terminator(b).map(|t| *f.inst(t)) {
+        Some(InstData::Invoke { normal, .. }) => smallvec::smallvec![normal.block],
+        _ => f.successors(b),
+    }
+}
+
+/// If the handler of catch pad `pad` cannot continue (it neither returns,
+/// resumes, nor joins non-dead-end code reached from outside the handler),
+/// returns the blocks normally reachable from `pad`. Mirrors
+/// `forge_codegen::wineh::handler_continues` after `split_unwind_edges`:
+/// sibling unwind edges into `pad` become joins into `pad` (minus its
+/// `landingpad`) unless every block reachable from `pad` is a dead end.
+fn handler_region_if_not_continuing(f: &Function, decls: &ModuleDecls, pad: Block) -> Option<FxHashSet<Block>> {
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![pad];
+    while let Some(b) = stack.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        // Every block reachable from `pad` must be a dead end (no return,
+        // invoke, resume, or nested landingpad, and must have a terminator):
+        // once `split_unwind_edges` splits `pad`, sibling unwind edges jump to
+        // `pad` minus its `landingpad`, which `wineh::handler_continues` counts
+        // as a join unless `pad` itself is a dead end (and dead ends are closed
+        // under successors).
+        if f.terminator(b).is_none()
+            || f.block_insts(b).iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Return { .. } | InstData::Invoke { .. })
+                    || (b != pad && matches!(*f.inst(i), InstData::LandingPad))
+                    || is_resume(f, decls, i)
+            })
+        {
+            return None;
+        }
+        stack.extend(f.successors(b));
+    }
+    Some(seen)
+}
+
+/// Per-function cache for MSVC terminate-pad checks during inlining.
+#[derive(Default)]
+struct TerminatePadCache {
+    pads: FxHashMap<Block, Option<Vec<Block>>>,
+    /// Blocks in the normal-reachable region of any cached terminate pad;
+    /// inlining into one of them invalidates the cache.
+    watched: FxHashSet<Block>,
+    /// Handler region blocks of any terminate pad already committed to keep an
+    /// inlined cleanup unpromoted; inlining into these cold blocks is refused
+    /// for the rest of the function so a later inline cannot retroactively
+    /// break the committed IR.
+    committed: FxHashSet<Block>,
+}
+
+impl TerminatePadCache {
+    /// Seeds `committed` with the handler region of any terminate pad already
+    /// targeted by a non-resume catching invoke in cleanup code (e.g. left by
+    /// an earlier inlining pass before `inline_tiny`).
+    fn for_function(f: &Function, decls: &ModuleDecls) -> Self {
+        let mut cache = Self::default();
+        if !decls.msvc_eh || !f.has_invoke() {
+            return cache;
+        }
+        let mut cleanup = FxHashSet::default();
+        let mut stack: Vec<Block> = f
+            .layout
+            .iter()
+            .filter_map(|&b| match f.terminator(b).map(|t| *f.inst(t)) {
+                Some(InstData::Invoke { unwind, catch: false, .. }) => Some(unwind.block),
+                _ => None,
+            })
+            .collect();
+        while let Some(b) = stack.pop() {
+            if cleanup.insert(b) {
+                stack.extend(normal_successors(f, b));
+            }
+        }
+        for &b in &cleanup {
+            let Some(t) = f.terminator(b) else { continue };
+            let InstData::Invoke { unwind, catch: true, .. } = *f.inst(t) else { continue };
+            if f.invoking_call(b).is_some_and(|c| is_resume(f, decls, c)) {
+                continue;
+            }
+            if let Some(region) = handler_region_if_not_continuing(f, decls, unwind.block) {
+                cache.committed.extend(region);
+            }
+        }
+        cache
+    }
+
+    fn is_committed(&self, b: Block) -> bool {
+        self.committed.contains(&b)
+    }
+
+    fn on_inline(&mut self, b: Block) {
+        if !self.watched.is_empty() && self.watched.contains(&b) {
+            self.pads.clear();
+            self.watched.clear();
+        }
+    }
+
+    /// With MSVC C++ EH, is `pad` a terminate pad (`catch (...)` that neither
+    /// reads the exception nor can continue)? Matches `forge_codegen::wineh`.
+    fn is_terminate_pad(&mut self, f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
+        if let Some(entry) = self.pads.get(&pad) {
+            return entry.is_some();
+        }
+        let region = handler_region_if_not_continuing(f, decls, pad)
+            .filter(|_| !reads_exception(f, pad))
+            .map(|seen| {
+                self.watched.extend(seen.iter().copied());
+                seen.into_iter().collect::<Vec<_>>()
+            });
+        let res = region.is_some();
+        self.pads.insert(pad, region);
+        res
+    }
+
+    fn commit(&mut self, pad: Block) {
+        if let Some(Some(region)) = self.pads.get(&pad) {
+            self.committed.extend(region.iter().copied());
+        }
+    }
+}
+
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
@@ -2764,11 +2941,15 @@ fn inline_calls_of<'a>(
         Vec::new()
     };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
+    let mut terminate_pads = TerminatePadCache::for_function(f, decls);
     let mut work: Vec<(Block, u8)> = f.layout.iter().rev().map(|&b| (b, 0)).collect();
     let mut count = 0usize;
     while let Some((b, depth)) = work.pop() {
         if max_caller_size.is_some_and(|limit| caller_size >= limit) {
             break;
+        }
+        if terminate_pads.is_committed(b) {
+            continue;
         }
         if skip_cold
             && (is_cold_block(f, b, decls)
@@ -2797,7 +2978,7 @@ fn inline_calls_of<'a>(
         });
         let Some((pos, call, body)) = pick else { continue };
         let body_cost = if max_caller_size.is_some() { inline_cost(body) } else { 0 };
-        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls));
+        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls), Some(&mut terminate_pads));
         if max_caller_size.is_some() {
             caller_size = caller_size.saturating_add(body_cost);
         }
@@ -2914,6 +3095,14 @@ pub fn inline_always(m: &mut Module) -> bool {
             // Unoptimized code keeps every variable in a place of its own,
             // as without inlining (rustc gives `-O0` no lifetime markers).
             crate::util::drop_lifetimes_where(&mut f, |_| true);
+            // With MSVC C++ EH, inlining a cleanup under a non-terminate catch
+            // pad promotes the cleanup to a catch handler whose `_Unwind_Resume`
+            // targets the outer pad; `wineh` rejects a catch handler that
+            // resumes, so chain those resumes into jumps even at O0.
+            if m.decls.msvc_eh && m.decls.unwind {
+                let cx = PassCtx { decls: &m.decls, level: OptLevel::O0, attrs: None };
+                crate::cfg_simplify::chain_resumes(&mut f, &cx);
+            }
             inlined = true;
         }
         m.bodies[i] = Some(f);
@@ -4562,6 +4751,7 @@ fn inline_into(
     };
     let mut in_pad: Vec<bool> = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
+    let mut terminate_pads = TerminatePadCache::for_function(f, decls);
     // Visit hotter blocks before rare/conditional switch arms so caller growth
     // and `REPEAT_MAX` budgets go to hot sites first. Within each tier, keep
     // layout order.
@@ -4743,7 +4933,7 @@ fn inline_into(
             work.extend(all.into_iter().rev());
             continue;
         };
-        if !live[b.index()] {
+        if !live[b.index()] || terminate_pads.is_committed(b) {
             continue;
         }
         let pgo_site = classify_pgo_site(f, b, info);
@@ -5444,7 +5634,7 @@ fn inline_into(
                 run_copies.push(run);
             }
         }
-        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
+        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls), Some(&mut terminate_pads));
         // What follows the call runs when the call returns.
         runs.insert(cont, run_of(&runs, b));
         // The calls of the body that are waiting for `inline_late_calls`
@@ -5623,7 +5813,7 @@ fn inline_into(
 /// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
 /// cloned blocks (in callee layout order) and the continuation block.
 pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &Function) -> (SmallVec<[Block; 4]>, Block) {
-    inline_call_ex(f, b, pos, call, callee, None, None)
+    inline_call_ex(f, b, pos, call, callee, None, None, None)
 }
 
 #[derive(Default)]
@@ -5645,6 +5835,7 @@ thread_local! {
     };
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_call_ex(
     f: &mut Function,
     b: Block,
@@ -5653,7 +5844,11 @@ fn inline_call_ex(
     callee: &Function,
     partial: Option<(&Partial, FuncId)>,
     decls: Option<&ModuleDecls>,
+    mut terminate_pads: Option<&mut TerminatePadCache>,
 ) -> (SmallVec<[Block; 4]>, Block) {
+    if let Some(cache) = terminate_pads.as_mut() {
+        cache.on_inline(b);
+    }
     let InstData::Call { args, .. } = *f.inst(call) else { unreachable!() };
     let skip = |cb: Block| partial.is_some_and(|(p, _)| p.region[cb.index()]);
     let args: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
@@ -5985,6 +6180,24 @@ fn inline_call_ex(
         && f.invoking_call(cont).is_none()
     {
         f.insts[t.index()] = InstData::Jump { dest: normal };
+        // With MSVC C++ EH a pad that neither reads the exception nor can
+        // continue is `catch (...)` alone: a terminate pad (a function that
+        // cannot unwind). Its try block covers the states of the body's
+        // cleanups, so the CRT finds it without them catching, and a catch
+        // handler that resumes is not something `forge_codegen::wineh` can
+        // build. A catch-all pad that continues (swallows the exception) is
+        // not a terminate pad, so cleanups inlined under it must still be
+        // promoted.
+        let is_term = catch
+            && decls.is_some_and(|d| {
+                d.msvc_eh
+                    && match terminate_pads.as_mut() {
+                        Some(cache) => cache.is_terminate_pad(f, d, unwind.block),
+                        None => TerminatePadCache::default().is_terminate_pad(f, d, unwind.block),
+                    }
+            });
+        let promote = catch && !is_term;
+        let mut kept_cleanup = false;
         let mut k = 0;
         while k < blocks.len() {
             let nb = blocks[k];
@@ -5993,11 +6206,14 @@ fn inline_call_ex(
             // under a catching call, the body's own cleanups (which end by
             // resuming, to that pad) must stop the search themselves, or it
             // walks past the frame that catches.
-            if catch
-                && let Some(&last) = f.blocks[nb.index()].insts.last()
+            if let Some(&last) = f.blocks[nb.index()].insts.last()
                 && let InstData::Invoke { catch: inner, .. } = &mut f.insts[last.index()]
             {
-                *inner = true;
+                if promote {
+                    *inner = true;
+                } else if is_term && !*inner {
+                    kept_cleanup = true;
+                }
             }
             let own = f.invoking_call(nb);
             let insts = &f.blocks[nb.index()].insts;
@@ -6026,6 +6242,11 @@ fn inline_call_ex(
             );
             f.append_inst(nb, inv);
             blocks.insert(k, rest);
+        }
+        if kept_cleanup
+            && let Some(cache) = terminate_pads.as_mut()
+        {
+            cache.commit(unwind.block);
         }
     }
     if [bmap.capacity(), vmap.capacity(), smap.capacity(), sigmap.capacity()].into_iter().all(|cap| cap <= 1 << 16) {
