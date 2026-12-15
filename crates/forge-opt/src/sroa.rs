@@ -1617,13 +1617,24 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 if d.is_pure() {
                     continue;
                 }
-                if let InstData::Load { ty, flags, addr, offset } = *d
-                    && !flags.contains(MemFlags::VOLATILE)
-                {
-                    let (lb, lo) = norm_addr(f, addr, offset);
-                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), c0.dst_base, min_dst, w) {
-                        continue;
+                match *d {
+                    InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                        let (lb, lo) = norm_addr(f, addr, offset);
+                        if disjoint_ranges(lb, lo, i64::from(ty.bytes()), c0.dst_base, min_dst, w) {
+                            continue;
+                        }
                     }
+                    InstData::Store { flags, value, addr, offset }
+                        if !flags.contains(MemFlags::VOLATILE)
+                            && store_flags.contains(MemFlags::NOTRAP)
+                            && flags.contains(MemFlags::NOTRAP) =>
+                    {
+                        let (sb, so) = norm_addr(f, addr, offset);
+                        if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), c0.dst_base, min_dst, w) {
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
                 safe = false;
                 break;
@@ -1875,13 +1886,24 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 if d.is_pure() {
                     continue;
                 }
-                if let InstData::Load { ty, flags: lf, addr, offset } = *d
-                    && !lf.contains(MemFlags::VOLATILE)
-                {
-                    let (lb, lo) = norm_addr(f, addr, offset);
-                    if disjoint_ranges(lb, lo, i64::from(ty.bytes()), AddrBase::Slot(c0.slot), voff, w) {
-                        continue;
+                match *d {
+                    InstData::Load { ty, flags: lf, addr, offset } if !lf.contains(MemFlags::VOLATILE) => {
+                        let (lb, lo) = norm_addr(f, addr, offset);
+                        if disjoint_ranges(lb, lo, i64::from(ty.bytes()), AddrBase::Slot(c0.slot), voff, w) {
+                            continue;
+                        }
                     }
+                    InstData::Store { flags: sf, value, addr, offset }
+                        if !sf.contains(MemFlags::VOLATILE)
+                            && flags.contains(MemFlags::NOTRAP)
+                            && sf.contains(MemFlags::NOTRAP) =>
+                    {
+                        let (sb, so) = norm_addr(f, addr, offset);
+                        if disjoint_ranges(sb, so, i64::from(f.value_type(value).bytes()), AddrBase::Slot(c0.slot), voff, w) {
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
                 safe = false;
                 break;
@@ -4697,6 +4719,71 @@ block0(a: i64, b: i64):
 
     /// `_mm512_castsi128_si512` stores its `__m128i` and zero quarters: one
     /// `v512` store of the parts joined, and the slot goes.
+    #[test]
+    fn coalesces_interleaved_wide_copies_and_const_stores_across_disjoint_stores() {
+        // Interleaved copies into two disjoint v256 slots coalesce across rounds.
+        let src = r#"
+func @f(i64, i64) -> v256, v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(p: i64, q: i64):
+  d0 = stack_addr ss0
+  d1 = stack_addr ss1
+  a0 = load.i64 notrap p
+  store notrap stack a0, d0
+  b0 = load.i64 notrap q
+  store notrap stack b0, d1
+  a1 = load.i64 notrap p+8
+  store notrap stack a1, d0+8
+  b1 = load.i64 notrap q+8
+  store notrap stack b1, d1+8
+  a2 = load.i64 notrap p+16
+  store notrap stack a2, d0+16
+  b2 = load.i64 notrap q+16
+  store notrap stack b2, d1+16
+  a3 = load.i64 notrap p+24
+  store notrap stack a3, d0+24
+  b3 = load.i64 notrap q+24
+  store notrap stack b3, d1+24
+  v0 = load.v256 notrap stack d0
+  v1 = load.v256 notrap stack d1
+  return v0, v1
+}
+"#;
+        let (_, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { ty: Type::V256, .. })), 2, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 0, "{f}");
+
+        // Interleaved constant stores into two disjoint v256 slots also coalesce.
+        let csrc = r#"
+func @f() -> v256, v256 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0:
+  d0 = stack_addr ss0
+  d1 = stack_addr ss1
+  k0 = iconst.i64 1
+  k1 = iconst.i64 2
+  store notrap stack k0, d0
+  store notrap stack k1, d1
+  store notrap stack k0, d0+8
+  store notrap stack k1, d1+8
+  store notrap stack k0, d0+16
+  store notrap stack k1, d1+16
+  store notrap stack k0, d0+24
+  store notrap stack k1, d1+24
+  v0 = load.v256 notrap stack d0
+  v1 = load.v256 notrap stack d1
+  return v0, v1
+}
+"#;
+        let (cbefore, cafter, cid) = scalarize(csrc);
+        let cf = cafter.body(cid).unwrap();
+        assert_eq!(count_insts(cf, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{cf}");
+        assert_eq!(run_outcome(&cbefore, cid, &[], 100), run_outcome(&cafter, cid, &[], 100));
+    }
+
     #[test]
     fn v512_written_in_vector_parts_is_one_store_of_their_concatenation() {
         let src = r#"
