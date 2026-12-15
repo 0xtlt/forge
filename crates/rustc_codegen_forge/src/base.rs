@@ -669,11 +669,18 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     }
 
     pub fn create_stack_slot(&mut self, size: u32, align: u32) -> Pointer {
-        // Keep x86 vector slots visible to promotion and copy propagation.
-        // The backend aligns surviving slots inside a fixed frame on Win64
-        // (for SEH), and realigns the frame on System V.
-        let native_slot = self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-            && (align <= 4096 || (!self.tcx.sess.target.is_like_windows && align <= (1 << 29)));
+        // Keep over-aligned locals visible to promotion and copy propagation.
+        // The x86-64 backend aligns surviving slots inside a fixed frame on
+        // Win64 (for SEH), and realigns the frame on System V. AArch64
+        // realigns the frame on every target (Windows ARM64 SEH restores sp
+        // from x29) up to the IR's 2^29 alignment limit.
+        let native_slot = match self.tcx.sess.target.arch {
+            rustc_target::spec::Arch::X86_64 => {
+                align <= 4096 || (!self.tcx.sess.target.is_like_windows && align <= (1 << 29))
+            }
+            rustc_target::spec::Arch::AArch64 => align <= (1 << 29),
+            _ => false,
+        };
         if align <= 16 || native_slot {
             let ss = self.bcx.func.create_stack_slot(size.max(1), align);
             Pointer::stack_slot(ss)
