@@ -318,6 +318,10 @@ pub mod op {
     pub const FD_I64X2_EXTEND_HIGH_I32X4_U: u32 = 202;
     pub const FD_I64X2_EXTMUL_LOW_I32X4_U: u32 = 222;
     pub const FD_I64X2_EXTMUL_HIGH_I32X4_U: u32 = 223;
+    pub const FD_F32X4_MIN: u32 = 232;
+    pub const FD_F32X4_MAX: u32 = 233;
+    pub const FD_F64X2_MIN: u32 = 244;
+    pub const FD_F64X2_MAX: u32 = 245;
 
     // 0xFD prefix, 0x100..=0x113: relaxed SIMD (`relaxed-simd`). The
     // subopcode is a two-byte ULEB (`0x100` is `80 02`).

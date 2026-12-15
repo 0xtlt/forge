@@ -221,11 +221,20 @@ fn wasm_memory_index<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>
 }
 
 /// The `__forge_wasm_*` import (`forge_ir::wasm_intrinsic`) of a baseline
-/// WebAssembly SIMD128 LLVM intrinsic (`llvm.wasm.*`, the `link_name`s of
+/// WebAssembly SIMD128 LLVM intrinsic (the `link_name`s of
 /// `core::arch::wasm32` functions without a target-independent IR op): the
 /// wasm backend emits the instruction in place of calls to it, with the
 /// operands in the order of the LLVM intrinsic's.
 pub(crate) fn wasm_simd128_import(llvm_name: &str) -> Option<&'static str> {
+    // LLVM's minimum/maximum propagate a lone NaN, as wasm min/max do.
+    // Forge IR's vfmin/vfmax would select the numeric lane instead.
+    match llvm_name {
+        "llvm.minimum.v4f32" => return Some("__forge_wasm_f32x4_min"),
+        "llvm.maximum.v4f32" => return Some("__forge_wasm_f32x4_max"),
+        "llvm.minimum.v2f64" => return Some("__forge_wasm_f64x2_min"),
+        "llvm.maximum.v2f64" => return Some("__forge_wasm_f64x2_max"),
+        _ => {}
+    }
     Some(match llvm_name.strip_prefix("llvm.wasm.")? {
         "anytrue.v16i8" => "__forge_wasm_v128_any_true",
         "alltrue.v16i8" => "__forge_wasm_i8x16_all_true",
@@ -261,6 +270,10 @@ fn wasm_simd128_imports_are_the_registered_instructions() {
         ("llvm.wasm.alltrue.v4i32", 0xA3, 1, true),
         ("llvm.wasm.dot", 0xBA, 2, false),
         ("llvm.wasm.alltrue.v2i64", 0xC3, 1, true),
+        ("llvm.minimum.v4f32", 0xE8, 2, false),
+        ("llvm.maximum.v4f32", 0xE9, 2, false),
+        ("llvm.minimum.v2f64", 0xF4, 2, false),
+        ("llvm.maximum.v2f64", 0xF5, 2, false),
     ];
     for (llvm, opcode, arity, ret_i32) in table {
         let import = wasm_simd128_import(llvm).unwrap_or_else(|| panic!("`{llvm}` has no import"));
@@ -275,6 +288,8 @@ fn wasm_simd128_imports_are_the_registered_instructions() {
     assert_eq!(registered, table.len());
     for other in [
         "llvm.wasm.bitmask.v16i8",
+        "llvm.minnum.v4f32",
+        "llvm.maxnum.v2f64",
         "llvm.wasm.bitselect.v16i8",
         "llvm.wasm.swizzle",
         "llvm.wasm.q15mulr.sat.signed",
