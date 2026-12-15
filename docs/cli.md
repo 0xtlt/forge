@@ -533,6 +533,31 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 
 `forge bench x.fir` benchmarks the code generator. `forge bench` without a `.fir` file is `cargo bench`. To dump a crate's IR from rustc, set `FORGE_DUMP_IR=1` (see [Architecture](architecture.md#debug-knobs)).
 
+## Packed relative relocations (RELR)
+
+`FORGE_RELR=1` asks the linker to pack an x86-64 Linux GNU program's dynamic relative relocations into `SHT_RELR` / `DT_RELR` tables instead of one `R_X86_64_RELATIVE` entry per pointer. The tables cover the same relocations: this changes how the loader reads them, not what the program does.
+
+```sh
+FORGE_RELR=1 forge build --release --target x86_64-unknown-linux-gnu
+```
+
+Scope:
+
+- Dynamically linked x86-64 GNU/Linux target outputs only: executables, test binaries, `cdylib`s and `dylib`s. `rlib`s and `staticlib`s are untouched. So is host code: build scripts run as ordinary host programs on the build machine, proc-macros are loaded by the compiler, and host libraries are linked into them, so a cross build leaves every unit without `--target` alone.
+- `-Ctarget-feature=+crt-static`, `-static` and `-static-pie` outputs are untouched: they do not use a dynamic loader.
+- Other targets are untouched, including `x86_64-unknown-linux-musl`, `x86_64-unknown-linux-gnux32`, macOS and Windows.
+- If the link already names a RELR option (`-Wl,-z,pack-relative-relocs`, `-Wl,--pack-dyn-relocs=relr`, ...) or its opt-out (`-Wl,-z,nopack-relative-relocs`, `-Wl,--pack-dyn-relocs=none`), Forge adds nothing and keeps the user's choice.
+- Off by default; `FORGE_RELR=0` leaves it off. The setting is part of the target units' configuration and store key, so turning it on or off recompiles and relinks the affected outputs instead of reusing bytes linked the other way.
+
+Requirements and caveats:
+
+- **glibc 2.36 or later** on the machine that runs the program. The first glibc loader that implements `DT_RELR` is 2.36; an older loader cannot apply the packed relocations.
+- Link against a glibc 2.36 or later sysroot. Such a `libc.so.6` advertises `GLIBC_ABI_DT_RELR`, and the linker records that requirement in the executable, so an older loader refuses it with a version error rather than starting with unapplied relocations. A binary linked against an older sysroot may have `DT_RELR` without that marker: check `readelf -d` for `DT_RELR` and `readelf --version-info` for `GLIBC_ABI_DT_RELR` before shipping it.
+- **Linkers:** one that implements `-z pack-relative-relocs`: GNU `ld` from binutils 2.38, LLVM `lld` 15 or later, or `mold`. GNU `gold` does not support the option; Forge leaves a link that selects it alone, including through `-Clinker=.../ld.gold`, `-Clink-arg=-fuse-ld=gold` or `-Clink-arg=--ld-path=.../ld.gold`. A C compiler driver receives `-Wl,-z,pack-relative-relocs`; a direct linker receives `-z` and `pack-relative-relocs` separately. Forge follows rustc's own flavor inference: `ld`, `*-ld`, `rust-lld` and `ld.lld` (whose file stem is `ld`) are direct; `cc`/`gcc`/`clang` and unknown names such as `mold` are compiler drivers. To use `mold` or a custom direct wrapper, pass `-Clinker-flavor=gnu` (or `ld.lld`) so rustc and Forge agree. Forge's default native Linux GNU link (rustup's `rust-lld` through the C compiler) is supported; `FORGE_NO_LLD=1` selects the system `ld`, which must then be new enough.
+- Static-pie or custom linker scripts that do not create `PT_DYNAMIC` are outside this option's scope.
+
+Rust nightly has no dedicated `-C` option for this, so Forge forwards the linker flag with `-C link-arg`, the same mechanism it uses for its other linker flags; it does not add a new compiler option.
+
 ## Environment variables
 
 | Variable | Effect |
@@ -564,6 +589,7 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
 | `FORGE_NO_LLD=1` | Do not default native Linux GNU links to rustup's bundled `rust-lld` (on `x86_64-unknown-linux-gnu` with Rust 1.90+, also passes `-Clinker-features=-lld` to disable `rustc`'s own default; `-Clinker-features=-lld` is unstable on other Linux GNU targets). GCC <= 8 (e.g. RHEL/Rocky/Alma 8) does not accept `-fuse-ld=lld`, so users there should set `FORGE_NO_LLD=1` |
+| `FORGE_RELR=1` | Pack dynamic relative relocations (`DT_RELR`) in dynamically linked x86-64 Linux GNU outputs. Off by default; needs glibc 2.36+ at run time and a linker that supports it (see [Packed relative relocations](#packed-relative-relocations-relr)) |
 | `FORGE_NO_PROBE_CACHE=1` | Send Cargo's `rustc -vV` / `--print=cfg` probes to rustc every time instead of `$FORGE_HOME/cache` |
 | `FORGE_VERBOSE=1` | One line per rustc invocation: store hit or miss, and why a unit was not stored |
 | `FORGE_KEY_TRACE=<dir>` | Write what went into each store key |

@@ -3600,7 +3600,7 @@ fn compilation_config<'a>(
         ConfigScope::Target => (
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_NO_LLVM_FALLBACK"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_RELR", "__FORGE_NO_LLVM_FALLBACK"],
             true,
         ),
         ConfigScope::Host => (
@@ -5633,6 +5633,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     cmd.env_remove("FORGE_NO_LLD").env_remove("__FORGE_NO_LLD");
     if let Some(mode) = linux_gnu_no_lld_env(tc.host(), &tc.version, no_lld) {
         cmd.env("__FORGE_NO_LLD", mode);
+    }
+    let relr = std::env::var("FORGE_RELR").is_ok_and(|v| crate::wrapper::parse_bool_opt_in(&v));
+    cmd.env_remove("FORGE_RELR").env_remove("__FORGE_RELR");
+    if relr {
+        cmd.env("__FORGE_RELR", "1");
     }
     cmd.env_remove("__FORGE_CROSS");
     // Proc-macros and host libraries through Forge too (see `wrapper.rs`,
@@ -8346,6 +8351,7 @@ mod tests {
             ("__FORGE_NO_LLVM_FALLBACK", "1"),
             ("FORGE_OPT", "0"),
             ("FORGE_LTO", "0"),
+            ("__FORGE_RELR", "1"),
         ] {
             assert_ne!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
@@ -8456,7 +8462,7 @@ mod tests {
         // What the plugin is, and what it is told: target code only.
         let plugin = [
             ("__FORGE_BACKEND_ID", "forge:new"), ("__FORGE_EAGER_CRATES", "syn"), ("__FORGE_NO_LLVM_FALLBACK", "1"),
-            ("FORGE_LTO", "0"), ("FORGE_LAZY_LIBS", "0"), ("FORGE_OPT", "0"),
+            ("FORGE_LTO", "0"), ("FORGE_LAZY_LIBS", "0"), ("FORGE_OPT", "0"), ("__FORGE_RELR", "1"),
         ];
         for extra in plugin {
             assert_ne!(key(ConfigScope::Target, &base), key(ConfigScope::Target, &with(extra)), "{extra:?}");
