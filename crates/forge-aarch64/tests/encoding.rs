@@ -3114,3 +3114,258 @@ block0(a: i64, b: i64, c: i64):
     // Either an AND, or an ANDS whose result register is live.
     assert!(w.iter().any(|&w| is_and_imm(w) || (w & 0x7f80_0000 == 0x7200_0000 && w & 31 != 31)), "{w:08x?}");
 }
+
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+struct ExecBuf {
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+impl ExecBuf {
+    fn new(words: &[u32]) -> Self {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+            #[cfg(target_os = "macos")]
+            fn pthread_jit_write_protect_np(enabled: i32);
+            #[cfg(target_os = "macos")]
+            fn sys_icache_invalidate(start: *mut c_void, len: usize);
+            #[cfg(target_os = "linux")]
+            fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        }
+        let byte_len = words.len() * 4;
+        let len = byte_len.max(1).next_multiple_of(65536);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            const PROT_RWX: i32 = 1 | 2 | 4;
+            const MAP_PRIVATE_ANON_JIT: i32 = 0x0002 | 0x1000 | 0x0800;
+            let ptr = mmap(std::ptr::null_mut(), len, PROT_RWX, MAP_PRIVATE_ANON_JIT, -1, 0);
+            assert!(!ptr.is_null() && ptr as isize != -1, "mmap failed");
+            pthread_jit_write_protect_np(0);
+            std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, ptr as *mut u8, byte_len);
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(ptr, byte_len);
+            Self { ptr: ptr as *mut u8, len }
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            const PROT_RW: i32 = 1 | 2;
+            const PROT_RX: i32 = 1 | 4;
+            const MAP_PRIVATE_ANON: i32 = 0x02 | 0x20;
+            let ptr = mmap(std::ptr::null_mut(), len, PROT_RW, MAP_PRIVATE_ANON, -1, 0);
+            assert!(!ptr.is_null() && ptr as isize != -1, "mmap failed");
+            std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, ptr as *mut u8, byte_len);
+            assert_eq!(mprotect(ptr, len, PROT_RX), 0, "mprotect failed");
+            let mut p = ptr as usize;
+            let end = p + byte_len;
+            while p < end {
+                std::arch::asm!("dc cvau, {p}", p = in(reg) p, options(nostack, preserves_flags));
+                p += 4;
+            }
+            std::arch::asm!("dsb ish", options(nostack, preserves_flags));
+            let mut p = ptr as usize;
+            while p < end {
+                std::arch::asm!("ic ivau, {p}", p = in(reg) p, options(nostack, preserves_flags));
+                p += 4;
+            }
+            std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+            Self { ptr: ptr as *mut u8, len }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+impl Drop for ExecBuf {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        unsafe { munmap(self.ptr as *mut _, self.len) };
+    }
+}
+
+/// `__forge_a64_fjcvtzs` lowers to `FJCVTZS Wd, Dn` (`0x1e7e0000 | (rn << 5) | rd`)
+/// and executes JavaScript ToInt32 semantics natively when `jsconv` is present.
+#[test]
+fn fjcvtzs_encoding_and_execution() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::verify_module;
+
+    const FJCVTZS_BASE: u32 = 0x1e7e_0000;
+    const RET: u32 = 0xD65F_03C0;
+
+    // Cross-check the bit encoding against the system assembler when available.
+    if let Some(got) = assemble(".arch armv8.3-a\nfjcvtzs w0, d0\nfjcvtzs w0, d2\nfjcvtzs w7, d15\nfjcvtzs w29, d31\n") {
+        assert_eq!(
+            got,
+            vec![
+                FJCVTZS_BASE,
+                FJCVTZS_BASE | (2 << 5),
+                FJCVTZS_BASE | (15 << 5) | 7,
+                FJCVTZS_BASE | (31 << 5) | 29,
+            ]
+        );
+    }
+
+    let ir = "\
+decl @__forge_a64_fjcvtzs(f64) -> i32 import
+func @jcvt0(f64) -> i32 export {
+block0(x: f64):
+  r = call @__forge_a64_fjcvtzs(x)
+  return r
+}
+func @jcvt2(f64, f64, f64) -> i32 export {
+block0(_a: f64, _b: f64, x: f64):
+  r = call @__forge_a64_fjcvtzs(x)
+  return r
+}
+";
+    let m = parse_module(ir).unwrap();
+    verify_module(&m).unwrap();
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+
+    let f0 = m.body(m.decls.func_by_name("jcvt0").unwrap()).unwrap();
+    let w0 = code_words(&isa.compile_function(&m.decls, f0, &mut CodegenContext::default()).unwrap().code);
+    assert_eq!(w0, vec![FJCVTZS_BASE, RET], "expected `fjcvtzs w0, d0; ret`, got {w0:08x?}");
+
+    let f2 = m.body(m.decls.func_by_name("jcvt2").unwrap()).unwrap();
+    let w2 = code_words(&isa.compile_function(&m.decls, f2, &mut CodegenContext::default()).unwrap().code);
+    assert_eq!(w2, vec![FJCVTZS_BASE | (2 << 5), RET], "expected `fjcvtzs w0, d2; ret`, got {w2:08x?}");
+
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    if std::arch::is_aarch64_feature_detected!("jsconv") {
+        let buf0 = ExecBuf::new(&w0);
+        let buf2 = ExecBuf::new(&w2);
+        let fn0: extern "C" fn(f64) -> i32 = unsafe { std::mem::transmute(buf0.ptr) };
+        let fn2: extern "C" fn(f64, f64, f64) -> i32 = unsafe { std::mem::transmute(buf2.ptr) };
+        for (x, expected) in [
+            (-0.0_f64, 0_i32),
+            (0.0, 0),
+            (42.0, 42),
+            (42.75, 42),
+            (-42.75, -42),
+            (2_147_483_648.0, i32::MIN),
+            (-2_147_483_649.0, i32::MAX),
+            (4_294_967_297.5, 1),
+            (-4_294_967_297.5, -1),
+            (f64::MAX, 0),
+            (f64::INFINITY, 0),
+            (f64::NEG_INFINITY, 0),
+            (f64::NAN, 0),
+        ] {
+            assert_eq!(fn0(x), expected, "jcvt0({x})");
+            assert_eq!(fn2(1.25, -3.5, x), expected, "jcvt2({x})");
+        }
+    }
+}
+
+/// `FJCVTZS` overwrites NZCV (`Z=1` on exact conversion, `Z=0` otherwise, `N=C=V=0`).
+/// A compare feeding selects and branches across `__forge_a64_fjcvtzs` must never
+/// reuse pre-`FJCVTZS` flags (tested in both fast/O0 and optimized codegen).
+#[test]
+fn fjcvtzs_clobbers_nzcv_flags_safely() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::verify_module;
+
+    let is_fjcvtzs = |w: u32| (w & 0xffff_fc00) == 0x1e7e_0000;
+    // Flag-setting compare/test (`subs`/`adds`/`ands`) or materialized boolean branch (`cbz`/`cbnz`/`tbz`/`tbnz`).
+    let is_flag_setter = |w: u32| {
+        let op24_30 = (w >> 24) & 0x7f;
+        matches!(op24_30, 0x2b | 0x6b | 0x31 | 0x71 | 0x6a | 0x72)
+    };
+    let is_cond_select_or_br = |w: u32| {
+        (w & 0x7fe0_0c00) == 0x1a80_0000 // CSEL/CSINC/CSINV/CSNEG
+            || (w & 0xff00_0010) == 0x5400_0000 // B.cond
+    };
+
+    for (name, cmp_op, expect_cmp) in [
+        ("eq_clobber", "icmp eq", (|a: i64, b: i64| a == b) as fn(i64, i64) -> bool),
+        ("slt_clobber", "icmp slt", (|a: i64, b: i64| a < b) as fn(i64, i64) -> bool),
+    ] {
+        let ir = format!(
+            "\
+decl @__forge_a64_fjcvtzs(f64) -> i32 import
+func @{name}(i64, i64, f64) -> i64 export {{
+block0(a: i64, b: i64, x: f64):
+  c = {cmp_op} a, b
+  k1 = iconst.i64 100
+  k2 = iconst.i64 200
+  pre = select c, k1, k2
+  j = call @__forge_a64_fjcvtzs(x)
+  je = sext.i64 j
+  k3 = iconst.i64 1000
+  k4 = iconst.i64 2000
+  post = select c, k3, k4
+  brif c, block1, block2
+block1:
+  s1 = iadd pre, post
+  r1 = iadd s1, je
+  t1 = iconst.i64 10000
+  out1 = iadd r1, t1
+  return out1
+block2:
+  s2 = iadd pre, post
+  r2 = iadd s2, je
+  t2 = iconst.i64 20000
+  out2 = iadd r2, t2
+  return out2
+}}
+"
+        );
+        let m = parse_module(&ir).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+
+        for fast in [true, false] {
+            let mut ctx = CodegenContext::default();
+            ctx.fast = fast;
+            let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap();
+            assert!(cf.relocs.is_empty(), "{name} fast={fast}: unexpected relocs");
+            let w = code_words(&cf.code);
+            let fj_idx = w.iter().position(|&ins| is_fjcvtzs(ins))
+                .unwrap_or_else(|| panic!("{name} fast={fast}: missing FJCVTZS in {w:08x?}"));
+
+            // Any CSEL / B.cond after FJCVTZS must be preceded by a fresh
+            // flag-setting instruction after FJCVTZS (never reusing stale flags).
+            let mut flags_recomputed = false;
+            for &ins in &w[fj_idx + 1..] {
+                if is_flag_setter(ins) {
+                    flags_recomputed = true;
+                } else if is_cond_select_or_br(ins) {
+                    assert!(
+                        flags_recomputed,
+                        "{name} fast={fast}: cond op {ins:08x} after FJCVTZS without recomputed flags in {w:08x?}"
+                    );
+                }
+            }
+
+            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+            if std::arch::is_aarch64_feature_detected!("jsconv") {
+                let buf = ExecBuf::new(&w);
+                let func: extern "C" fn(i64, i64, f64) -> i64 = unsafe { std::mem::transmute(buf.ptr) };
+                for (a, b) in [(5, 5), (5, 6), (6, 5), (-3, 2), (2, -3)] {
+                    let cond = expect_cmp(a, b);
+                    let branch_sum = if cond { 100 + 1000 + 10000 } else { 200 + 2000 + 20000 };
+                    for (x, j_want) in [
+                        (42.0_f64, 42_i64),            // exact: FJCVTZS sets Z=1
+                        (42.5, 42),                    // inexact: FJCVTZS sets Z=0
+                        (-0.0, 0),                     // -0.0: FJCVTZS sets Z=0
+                        (2_147_483_648.0, i32::MIN as i64),
+                        (f64::NAN, 0),                 // NaN: FJCVTZS sets Z=0
+                    ] {
+                        assert_eq!(
+                            func(a, b, x),
+                            branch_sum + j_want,
+                            "{name} fast={fast} a={a} b={b} x={x}"
+                        );
+                    }
+                }
+            }
+            let _ = expect_cmp;
+        }
+    }
+}

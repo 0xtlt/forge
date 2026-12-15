@@ -436,14 +436,113 @@ fn aarch64_target_features_match_llvm() {
         );
         assert_eq!(forge, expected, "--target=aarch64-apple-darwin -Ctarget-cpu=native");
 
-        // On virtualized macOS CI runners (or Apple Silicon chips unknown to
-        // LLVM), LLVM's `getHostCPUName()` falls back to `"generic"`
-        // (`["neon"]`), while Forge probes host hardware directly. Only require
-        // exact parity with LLVM when LLVM recognized the host CPU.
+        // Forge must always include every Forge-reported feature LLVM enables
+        // for `-Ctarget-cpu=native` (`llvm ⊆ forge`), even on virtualized
+        // macOS CI runners (or Apple Silicon chips unknown to LLVM) where
+        // LLVM's `getHostCPUName()` falls back to `"generic"` (`["neon"]`).
+        // Require exact parity when LLVM recognized the host CPU.
+        for f in &llvm {
+            assert!(
+                forge.contains(f),
+                "--target=aarch64-apple-darwin -Ctarget-cpu=native: missing LLVM feature {f} (forge={forge:?}, llvm={llvm:?})"
+            );
+        }
         if llvm.as_slice() != ["neon"] {
             assert_eq!(forge, llvm, "--target=aarch64-apple-darwin -Ctarget-cpu=native");
         }
     }
+}
+
+/// For every AArch64 CPU listed by `rustc --print=target-cpus` (plus LLVM's
+/// Apple/Cyclone aliases), Forge's reported feature set is always a subset of
+/// LLVM's (`forge ⊆ llvm`) so Forge never claims an unsupported feature.
+#[test]
+fn aarch64_cpu_table_is_subset_of_llvm() {
+    let target_name = "aarch64-unknown-linux-gnu";
+    let list = rustc()
+        .args(["--print=target-cpus", &format!("--target={target_name}")])
+        .env("RUSTC_BOOTSTRAP", "1")
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "--print=target-cpus failed: {}", String::from_utf8_lossy(&list.stderr));
+    let mut cpus: Vec<String> = String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .filter(|l| l.starts_with("    "))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|&cpu| cpu != "native")
+        .map(str::to_owned)
+        .collect();
+    assert!(!cpus.is_empty(), "expected non-empty AArch64 CPU list from --print=target-cpus");
+    for alias in ["apple-a8", "apple-a9", "apple-m1", "apple-m2", "apple-m3", "cyclone"] {
+        if !cpus.iter().any(|c| c == alias) {
+            cpus.push(alias.to_owned());
+        }
+    }
+    let target = rustc_target::spec::Target::expect_builtin(
+        &rustc_target::spec::TargetTuple::from_tuple(target_name),
+    );
+    let rust_features = target.rust_target_features();
+    let implied = |feature: &str| {
+        rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+    };
+    for cpu in &cpus {
+        let out = rustc()
+            .args(["--print=cfg", &format!("--target={target_name}"), &format!("-Ctarget-cpu={cpu}")])
+            .env("RUSTC_BOOTSTRAP", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cpu}: {}", String::from_utf8_lossy(&out.stderr));
+        let llvm: Vec<&str> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("target_feature=\"")?.strip_suffix('"'))
+            .collect();
+        let forge: Vec<&str> = crate::aarch64_target_config_features(cpu, &target.features, "", &[], &implied)
+            .into_iter()
+            .filter(|&f| f != "fp-armv8")
+            .collect();
+        for f in &forge {
+            assert!(
+                llvm.contains(f),
+                "--target={target_name} -Ctarget-cpu={cpu}: Forge reported `{f}` not in LLVM ({llvm:?})"
+            );
+        }
+    }
+}
+
+/// End-to-end `core::arch::aarch64::__jcvt` (`FJCVTZS`) lowering and NZCV
+/// flag-clobber safety across O0..O3.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_fjcvtzs_o0_to_o3() {
+    let Some(plugin) = plugin() else { return };
+    if !std::arch::is_aarch64_feature_detected!("jsconv") {
+        return;
+    }
+    let dir = scratch("aarch64-fjcvtzs");
+    let src = workspace_root().join("tests/rust/aarch64_fjcvtzs.rs");
+    for opt in ["0", "1", "2", "3"] {
+        let bin = dir.join(format!("fjcvtzs_O{opt}"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(format!("-Copt-level={opt}"))
+            .arg("-Ctarget-feature=+jsconv")
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "rustc -O{opt} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "fjcvtzs -O{opt} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `core::arch::x86_64::cmpxchg16b` is `lock cmpxchg16b`, not a call to
