@@ -291,23 +291,27 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         // Range checks must live in a loop block other than the header, and
         // every body exit edge (`bb != h`) must be a trap/panic exit so
         // early-exit search loops (e.g. DFA match/dead exits) are not cloned.
-        let mut has_body_brif = false;
+        let mut body_trap_brifs = 0usize;
         for &bb in &l.blocks {
             if bb == h {
                 continue;
             }
             let Some(t) = f.terminator(bb) else { continue 'loops };
-            if matches!(*f.inst(t), InstData::Brif { .. }) {
-                has_body_brif = true;
-            }
+            let mut exits = 0usize;
             for e in 0..num_edges(f, t) {
                 let target = edge(f, t, e).block;
-                if !in_loop.contains(target.index()) && !is_trap_exit(f, decls, target) {
-                    continue 'loops;
+                if !in_loop.contains(target.index()) {
+                    if !is_trap_exit(f, decls, target) {
+                        continue 'loops;
+                    }
+                    exits += 1;
                 }
             }
+            if matches!(*f.inst(t), InstData::Brif { .. }) && exits > 0 {
+                body_trap_brifs += 1;
+            }
         }
-        if !has_body_brif {
+        if body_trap_brifs == 0 {
             continue;
         }
         let latch_args: SmallVec<[Value; 8]> = f.list(edge(f, lt, be).args).iter().copied().collect();
@@ -400,7 +404,11 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
             }
             checks.push(Check { block: bb, keep, x0, step, len });
         }
-        if checks.is_empty() {
+        // Only version when every trap-exit check in the loop body is proven
+        // by the guard: leaving uneliminated panic checks inside the cloned
+        // copy still blocks loop vectorization while paying guard + code-size
+        // overhead on every loop entry (e.g. short inner match-copy loops).
+        if checks.is_empty() || checks.len() != body_trap_brifs {
             continue;
         }
         // What the guard computes is made of values of the preheader's
@@ -507,10 +515,16 @@ fn emit_lin(f: &mut Function, b: Block, l: &Lin, ty: Type) -> Value {
         f.append_inst(b, i);
         v
     };
+    let neg1 = mask(ty, u128::from(u64::MAX));
     let mut acc: Option<Value> = None;
+    let mut subs: SmallVec<[Value; 4]> = SmallVec::new();
     for &(v, c) in &l.terms {
         let cm = mask(ty, u128::from(c));
         if cm == 0 {
+            continue;
+        }
+        if cm == neg1 {
+            subs.push(v);
             continue;
         }
         let term = if cm == 1 {
@@ -528,14 +542,20 @@ fn emit_lin(f: &mut Function, b: Block, l: &Lin, ty: Type) -> Value {
         });
     }
     let k = mask(ty, u128::from(l.k));
-    match acc {
-        None => emit(f, const_data(ty, k).expect("integer constant")),
-        Some(a) if k == 0 => a,
-        Some(a) => {
-            let kv = emit(f, const_data(ty, k).expect("integer constant"));
-            emit(f, InstData::Binary { op: BinaryOp::Iadd, args: [a, kv] })
-        }
+    if k != 0 {
+        let kv = emit(f, const_data(ty, k).expect("integer constant"));
+        acc = Some(match acc {
+            None => kv,
+            Some(a) => emit(f, InstData::Binary { op: BinaryOp::Iadd, args: [a, kv] }),
+        });
     }
+    for v in subs {
+        acc = Some(match acc {
+            None => emit(f, InstData::Unary { op: UnaryOp::Ineg, ty, arg: v }),
+            Some(a) => emit(f, InstData::Binary { op: BinaryOp::Isub, args: [a, v] }),
+        });
+    }
+    acc.unwrap_or_else(|| emit(f, const_data(ty, 0).expect("integer constant")))
 }
 
 fn version(f: &mut Function, c: &Candidate) -> Block {
@@ -1134,5 +1154,97 @@ block6: cold
         // An unbounded `n` can overflow `<< 2`, so the mask stays.
         let kept = text(&make("", "n"));
         assert_eq!(kept.matches("ushr").count(), 1, "{kept}");
+    }
+
+    /// Loops that would still keep an uneliminated trap-exit check in the
+    /// cloned copy (such as a short step-4 match-copy loop with an extra
+    /// wrap-around check) must not be partially versioned; loops whose
+    /// non-trap body branch stays internal while all trap checks are proven
+    /// still version, and `hi - lo0` emits `isub` rather than `imul -1`.
+    #[test]
+    fn skips_partial_trap_versioning_and_emits_isub_for_distance() {
+        let partial = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @copy4(i64, i64, i64, i64, i64) export {
+block0(buf: i64, out0: i64, end: i64, src0: i64, len: i64):
+  jump block1(out0, src0)
+block1(out_p: i64, src_p: i64):
+  go = icmp ult out_p, end
+  brif go, block2, block6
+block2:
+  three = iconst.i64 3
+  s3 = iadd src_p, three
+  ok1 = icmp ult s3, len
+  brif ok1, block3, block5
+block3:
+  four = iconst.i64 4
+  s4 = iadd src_p, four
+  ok2 = icmp ule src_p, s4
+  brif ok2, block4, block5
+block4:
+  p_src = iadd buf, src_p
+  v = load.i32 notrap p_src
+  p_out = iadd buf, out_p
+  store notrap v, p_out
+  onext = iadd out_p, four
+  jump block1(onext, s4)
+block5: cold
+  z = iconst.i64 0
+  call @panic_bounds(z, len)
+  trap 1
+block6:
+  return
+}
+"#;
+        let mut m = parse_module(partial).unwrap();
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("copy4").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        assert!(
+            !run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx),
+            "partial trap-exit versioning must be skipped"
+        );
+        verify_module(&m).unwrap();
+
+        // A loop with a non-trap internal branch plus one provable trap check
+        // versions cleanly and computes `end - start` via `isub` (no `imul`).
+        let full = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @fill_nonzero(i64, i64, i64, i64, i8) export {
+block0(buf: i64, start: i64, end: i64, len: i64, flag: i8):
+  jump block1(start)
+block1(i: i64):
+  go = icmp ult i, end
+  brif go, block2, block7
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block6
+block3:
+  brif flag, block4, block5
+block4:
+  p = iadd buf, i
+  one8 = iconst.i8 1
+  store notrap one8, p
+  jump block5
+block5:
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext)
+block6: cold
+  call @panic_bounds(i, len)
+  trap 1
+block7:
+  return
+}
+"#;
+        let mut m2 = parse_module(full).unwrap();
+        verify_module(&m2).unwrap();
+        let id2 = m2.decls.func_by_name("fill_nonzero").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: OptLevel::O3, attrs: None };
+        assert!(run_pass("range_version", m2.bodies[id2.index()].as_mut().unwrap(), &cx2));
+        verify_module(&m2).unwrap();
+        let ir = forge_ir::print::function_to_string(m2.body(id2).unwrap(), Some(&m2.decls));
+        assert!(ir.contains("isub"), "expected isub in guard:\n{ir}");
+        assert!(!ir.contains("imul"), "unexpected imul in guard:\n{ir}");
     }
 }
