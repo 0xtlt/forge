@@ -1221,8 +1221,8 @@ is active (default for local Forge dev builds outside CI, or with
 `FORGE_STORE_INCREMENTAL=1`), warm edits retain the cold session's `.` path
 mapping across warm edits (set `FORGE_STORE_INCREMENTAL=0` to revert warm
 edits to unmapped local paths). Checkout-specific mappings such as `build.rs`
-`OUT_DIR` or MSVC `/forge-objects` allow local reuse only. Not on Windows
-hosts.
+`OUT_DIR` or MSVC `/forge-objects` allow local reuse only; portable
+`v2/incr-packs/` stay Unix-only.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the

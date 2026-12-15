@@ -5878,7 +5878,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         cmd.env("__FORGE_FRESH_PROFILE", "1");
     }
-    let relocate = cfg!(unix) && !elsewhere && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
+    let relocate = !elsewhere && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
     if relocate {
         // What rustc writes depends on it: cargo must compile again when it
         // changes (see `compilation_config`).

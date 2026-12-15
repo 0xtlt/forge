@@ -2,7 +2,6 @@
 //! nothing that knows where it was compiled.
 //!
 //! Compiles with LLVM, or with the plugin `FORGE_BACKEND` names.
-#![cfg(unix)]
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -84,7 +83,11 @@ impl Sandbox {
         }
         cmd.args(args).current_dir(cwd);
         match backend {
-            Some(plugin) => drop(cmd.env("FORGE_BACKEND", plugin)),
+            Some(plugin) => {
+                cmd.env("FORGE_BACKEND", plugin);
+                #[cfg(windows)]
+                cmd.env("FORGE_EXPERIMENTAL_WINDOWS", "1");
+            }
             None => drop(cmd.arg("--llvm")),
         }
         cmd.env("FORGE_CARGO", std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into()));
@@ -92,6 +95,7 @@ impl Sandbox {
         cmd.envs(env.iter().copied()).output().unwrap()
     }
 
+    #[cfg(unix)]
     fn forge_cmd(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
         for (name, _) in std::env::vars_os() {
@@ -143,9 +147,40 @@ fn names(misses: &[(String, String)]) -> BTreeSet<String> {
     misses.iter().map(|(n, _)| n.clone()).collect()
 }
 
+fn plain_canonical(path: &Path) -> PathBuf {
+    let canon = path.canonicalize().unwrap();
+    #[cfg(windows)]
+    if let Some(rest) = canon.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && !rest.starts_with(r"UNC\")
+    {
+        return PathBuf::from(rest);
+    }
+    canon
+}
+
+/// Spelling Cargo receives from `current_dir(path)`: Unix `chdir` resolves
+/// symlinks (such as macOS `/var` -> `/private/var`), whereas Windows keeps
+/// junctions and 8.3 short `%TEMP%` names (such as `RUNNER~1`) unexpanded.
+fn cwd_spelling(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        path.canonicalize().unwrap()
+    }
+    #[cfg(windows)]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn norm_slashes(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
 fn run(program: &Path) -> String {
-    let out = Command::new(program).output().unwrap();
-    assert!(out.status.success());
+    let mut name = program.as_os_str().to_os_string();
+    name.push(std::env::consts::EXE_SUFFIX);
+    let out = Command::new(name).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
@@ -158,34 +193,85 @@ fn a_second_checkout_reuses_unchanged_crates_and_never_another_s_path() {
     let (hits, misses) = sandbox.build(&a, &["build", "--release"], &[]);
     assert_eq!(hits, set(&[]));
     let fate = |name: &str| misses.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name}: {misses:?}")).1.as_str();
-    for name in ["base", "generated", "build_script_build", "tool", "reader"] {
+    let msvc = cfg!(target_env = "msvc");
+    // On MSVC, regular release binaries embed their PDB path inside target_dir,
+    // and default `link.exe` also embeds target_dir in proc-macro `.dll.exp`
+    // (`lld-link` / `rust-lld` does not).
+    let reader_shared = if msvc {
+        let f = fate("reader");
+        assert!(matches!(f, "stored" | "output embeds the target directory"), "reader: {f}");
+        f == "stored"
+    } else {
+        true
+    };
+    let mut shared = vec!["base", "generated", "build_script_build"];
+    if !msvc {
+        shared.push("tool");
+    }
+    if reader_shared {
+        shared.push("reader");
+    }
+    for &name in &shared {
         assert_eq!(fate(name), "stored", "{name}");
     }
     assert_eq!(fate("place"), "stored for this checkout only");
     assert_ne!(fate("length"), "stored");
-    assert_eq!(fate("locate"), "stored for this checkout only");
+    if msvc {
+        assert_eq!(fate("tool"), "output embeds the target directory");
+        assert_eq!(fate("locate"), "output embeds the target directory");
+    } else {
+        assert_eq!(fate("locate"), "stored for this checkout only");
+    }
 
     // Rebuilding checkout A into a fresh target directory reuses its
     // checkout-scoped units too.
     let fresh_a = sandbox.0.join("fresh-a-target");
     let (hits_a, misses_a) = sandbox.build(&a, &["build", "--release"], &[("CARGO_TARGET_DIR", fresh_a.to_str().unwrap())]);
-    assert!(hits_a.is_superset(&set(&["place", "middle", "length", "locate"])), "{hits_a:?} {misses_a:?}");
-    assert!(misses_a.is_empty(), "{misses_a:?}");
+    if msvc {
+        let mut expected_hits = vec!["base", "generated", "build_script_build", "place", "middle", "length"];
+        let mut expected_misses = vec!["tool", "locate"];
+        if reader_shared {
+            expected_hits.push("reader");
+        } else {
+            expected_misses.push("reader");
+        }
+        assert_eq!(hits_a, set(&expected_hits), "{hits_a:?} {misses_a:?}");
+        assert_eq!(names(&misses_a), set(&expected_misses), "{misses_a:?}");
+        assert!(misses_a.iter().all(|(_, why)| why == "output embeds the target directory"), "{misses_a:?}");
+    } else {
+        assert!(hits_a.is_superset(&set(&["place", "middle", "length", "locate"])), "{hits_a:?} {misses_a:?}");
+        assert!(misses_a.is_empty(), "{misses_a:?}");
+    }
 
     // From another directory, through a path that is not canonical.
     let manifest = b.join("Cargo.toml");
     let build_b = ["build", "--release", "--manifest-path", manifest.to_str().unwrap()];
     let (hits, misses) = sandbox.build(&sandbox.0, &build_b, &[]);
-    assert!(hits.is_superset(&set(&["base", "generated", "build_script_build", "tool", "reader"])), "{hits:?} {misses:?}");
-    assert_eq!(names(&misses), set(&["place", "middle", "length", "locate"]), "{misses:?}");
+    if msvc {
+        assert_eq!(hits, set(&shared), "{hits:?} {misses:?}");
+        let mut expected_misses = vec!["place", "middle", "length", "tool", "locate"];
+        if !reader_shared {
+            expected_misses.push("reader");
+        }
+        assert_eq!(names(&misses), set(&expected_misses), "{misses:?}");
+    } else {
+        assert!(hits.is_superset(&set(&shared)), "{hits:?} {misses:?}");
+        assert_eq!(names(&misses), set(&["place", "middle", "length", "locate"]), "{misses:?}");
+    }
 
-    let (tool_a, tool_b) = (run(&a.join("target/release/tool")), run(&b.join("target/release/tool")));
+    let (tool_a, tool_b) = (norm_slashes(&run(&a.join("target/release/tool"))), norm_slashes(&run(&b.join("target/release/tool"))));
     assert_eq!(tool_a, "crates/base/src/lib.rs part one 42");
     assert_eq!(tool_a, tool_b);
-    let a_real = a.canonicalize().unwrap();
-    assert_eq!(run(&a.join("target/release/locate")), format!("{} {} note A", a_real.join("crates/place").display(), a_real.join("crates/length").as_os_str().len()));
+    let a_cwd = cwd_spelling(&a);
+    assert_eq!(
+        run(&a.join("target/release/locate")),
+        format!("{} {} note A", a_cwd.join("crates").join("place").display(), a_cwd.join("crates").join("length").as_os_str().len())
+    );
     // Cargo was given this spelling of B, and env! says what cargo says.
-    assert_eq!(run(&b.join("target/release/locate")), format!("{} {} note B", b.join("crates/place").display(), b.join("crates/length").as_os_str().len()));
+    assert_eq!(
+        run(&b.join("target/release/locate")),
+        format!("{} {} note B", b.join("crates").join("place").display(), b.join("crates").join("length").as_os_str().len())
+    );
 
     // Cargo believes what came from the store: nothing to do, until a file
     // of this checkout changes.
@@ -193,14 +279,19 @@ fn a_second_checkout_reuses_unchanged_crates_and_never_another_s_path() {
     fs::write(b.join("crates/base/src/part.rs"), "pub fn part() -> &'static str { \"part two\" }\n").unwrap();
     let (hits, misses) = sandbox.build(&sandbox.0, &build_b, &[]);
     assert_eq!((hits, names(&misses)), (set(&[]), set(&["base", "tool"])));
-    assert_eq!(run(&b.join("target/release/tool")), "crates/base/src/lib.rs part two 42");
+    assert_eq!(norm_slashes(&run(&b.join("target/release/tool"))), "crates/base/src/lib.rs part two 42");
     // The other checkout is as it was, and takes that edit from the store.
     assert_eq!(sandbox.build(&a, &["build", "--release"], &[]), (set(&[]), vec![]));
-    assert_eq!(run(&a.join("target/release/tool")), "crates/base/src/lib.rs part one 42");
+    assert_eq!(norm_slashes(&run(&a.join("target/release/tool"))), "crates/base/src/lib.rs part one 42");
     fs::write(a.join("crates/base/src/part.rs"), "pub fn part() -> &'static str { \"part two\" }\n").unwrap();
     let (hits, misses) = sandbox.build(&a, &["build", "--release"], &[]);
-    assert_eq!((hits, misses), (set(&["base", "tool"]), vec![]));
-    assert_eq!(run(&a.join("target/release/tool")), "crates/base/src/lib.rs part two 42");
+    if msvc {
+        assert_eq!(hits, set(&["base"]), "{hits:?} {misses:?}");
+        assert_eq!(misses, vec![("tool".into(), "output embeds the target directory".into())]);
+    } else {
+        assert_eq!((hits, misses), (set(&["base", "tool"]), vec![]));
+    }
+    assert_eq!(norm_slashes(&run(&a.join("target/release/tool"))), "crates/base/src/lib.rs part two 42");
 
     // Off: crates are tied to their checkout, as they were.
     let c = sandbox.checkout("third");
@@ -211,6 +302,7 @@ fn a_second_checkout_reuses_unchanged_crates_and_never_another_s_path() {
 /// The macro, not build.rs, embeds the directory listing. Neither the
 /// transcript, OUT_DIR nor rustc's list of source files changes between builds.
 #[test]
+#[cfg(unix)]
 fn warm_store_tracks_added_renamed_and_removed_migrations() {
     // `store::settled` uses Unix ctime, which backdating mtime cannot
     // change. Wait past the latest deadline, including coarse filesystems.
@@ -306,14 +398,14 @@ fn the_first_dev_build_of_a_checkout_uses_the_store_and_the_next_ones_are_increm
     let (hits, misses) = sandbox.build(&b, &args, &[]);
     assert!(hits.is_superset(&set(&["base"])), "{hits:?} {misses:?}");
     assert!(!names(&misses).contains("base"));
-    assert_eq!(run(&b.join("target/debug/tool")), "crates/base/src/lib.rs part one 42");
+    assert_eq!(norm_slashes(&run(&b.join("target/debug/tool"))), "crates/base/src/lib.rs part one 42");
     // Same units for cargo: nothing is compiled again.
     assert_eq!(sandbox.build(&b, &args, &[]), (set(&[]), vec![]));
     fs::write(b.join("crates/base/src/part.rs"), "pub fn part() -> &'static str { \"part two\" }\n").unwrap();
     let (hits, misses) = sandbox.build(&b, &args, &[]);
     assert_eq!((hits, names(&misses)), (set(&[]), set(&["base", "tool"])));
     assert!(misses.iter().all(|(_, why)| why == "incremental"), "{misses:?}");
-    assert_eq!(run(&b.join("target/debug/tool")), "crates/base/src/lib.rs part two 42");
+    assert_eq!(norm_slashes(&run(&b.join("target/debug/tool"))), "crates/base/src/lib.rs part two 42");
 
     // The user's choice, and the option.
     for (name, env) in [("chosen", ("CARGO_INCREMENTAL", "1")), ("off", ("FORGE_RELOCATE_WORKSPACE", "0"))] {
@@ -323,6 +415,7 @@ fn the_first_dev_build_of_a_checkout_uses_the_store_and_the_next_ones_are_increm
 }
 
 #[test]
+#[cfg(unix)]
 fn cold_dev_builds_keep_incremental_for_checkout_only_units_while_shareable_crates_hit_store() {
     let sandbox = Sandbox::new("dev-cold-incremental");
     let (a, b) = (sandbox.checkout("first"), sandbox.checkout("second"));
@@ -398,9 +491,49 @@ fn a_generated_source_has_one_name_wherever_the_target_directory_is() {
                 // The generated source is where cargo looks for it.
                 assert_eq!(sandbox.build(root, package, &env), (set(&[]), vec![]), "{}", root.display());
             }
-            assert_eq!(run(&target.join("release/tool")), "/forge-out-dir/generated/gen.rs part one", "{}", root.display());
+            assert_eq!(norm_slashes(&run(&target.join("release/tool"))), "/forge-out-dir/generated/gen.rs part one", "{}", root.display());
         }
     }
+}
+
+#[test]
+fn non_workspace_build_script_dependency_is_shared_across_spaces() {
+    let sandbox = Sandbox::new("ext-generated-space");
+    let ext = sandbox.0.join("ext_gen");
+    fs::create_dir_all(ext.join("src")).unwrap();
+    fs::write(ext.join("Cargo.toml"), "[package]\nname = \"ext_gen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    fs::write(
+        ext.join("build.rs"),
+        "fn main() { std::fs::write(format!(\"{}/gen.rs\", std::env::var(\"OUT_DIR\").unwrap()), \"pub fn source() -> &'static str { file!() }\").unwrap(); println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+    )
+    .unwrap();
+    fs::write(ext.join("src/lib.rs"), "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n").unwrap();
+
+    let make_app = |name: &str| {
+        let root = sandbox.0.join(name);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\next_gen = {{ path = {:?} }}\n[workspace]\n",
+                ext.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() { println!(\"{}\", ext_gen::source()); }\n").unwrap();
+        root
+    };
+    let a = make_app("plain");
+    let b = make_app("with space/app");
+
+    let (hits_a, misses_a) = sandbox.build(&a, &["build", "--release"], &[]);
+    assert_eq!(hits_a, set(&[]));
+    assert!(misses_a.iter().any(|(n, why)| n == "ext_gen" && why == "stored"), "{misses_a:?}");
+
+    let (hits_b, misses_b) = sandbox.build(&b, &["build", "--release"], &[]);
+    assert!(hits_b.contains("ext_gen"), "{hits_b:?} {misses_b:?}");
+    assert_eq!(sandbox.build(&b, &["build", "--release"], &[]), (set(&[]), vec![]));
+    assert_eq!(norm_slashes(&run(&b.join("target/release/app"))), "/forge-out-dir/ext_gen/gen.rs");
 }
 
 #[test]
@@ -416,12 +549,12 @@ fn the_option_takes_effect_in_a_target_directory_that_exists() {
     for round in 0..2 {
         let (hits, misses) = sandbox.build(&root, &args, &[]);
         assert!(hits.contains("generated") == (round > 0) && names(&misses).contains("generated") == (round == 0), "{hits:?} {misses:?}");
-        assert_eq!(run(&tool), shared);
+        assert_eq!(norm_slashes(&run(&tool)), shared);
         assert_eq!(sandbox.build(&root, &args, &[]), (set(&[]), vec![]));
 
         let (hits, misses) = sandbox.build(&root, &args, &off);
         assert!(names(&misses).contains("generated"), "{hits:?} {misses:?}");
-        assert!(run(&tool).starts_with(root.canonicalize().unwrap().to_str().unwrap()), "{}", run(&tool));
+        assert!(norm_slashes(&run(&tool)).starts_with(&norm_slashes(cwd_spelling(&root).to_str().unwrap())), "{}", run(&tool));
         assert_eq!(sandbox.build(&root, &args, &off), (set(&[]), vec![]));
     }
     // Any other value is the default.
@@ -446,6 +579,7 @@ fn the_first_dev_build_keeps_the_user_s_incremental_directory() {
 }
 
 /// A unit in the store: its manifest, crate, mark, and the blobs it names.
+#[cfg(unix)]
 struct StoredUnit {
     path: PathBuf,
     crate_name: String,
@@ -453,6 +587,7 @@ struct StoredUnit {
     blobs: BTreeSet<String>,
 }
 
+#[cfg(unix)]
 fn stored_units(store: &Path) -> Vec<StoredUnit> {
     let mut units = Vec::new();
     for shard in fs::read_dir(store.join("v2/units")).unwrap().flatten() {
@@ -480,6 +615,7 @@ fn stored_units(store: &Path) -> Vec<StoredUnit> {
 }
 
 /// Bytes of the files under `dir`, at any depth.
+#[cfg(unix)]
 fn bytes_under(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else { return 0 };
     entries.flatten().map(|e| if e.file_type().unwrap().is_dir() { bytes_under(&e.path()) } else { e.metadata().unwrap().len() }).sum()
@@ -488,6 +624,7 @@ fn bytes_under(dir: &Path) -> u64 {
 /// Bytes of the whole-program objects `--max-size` counts
 /// (`v2/lto/<key>/<file>` of the kinds `Store::lto_objects` names), and not
 /// the hints next to them.
+#[cfg(unix)]
 fn lto_object_bytes(store: &Path) -> u64 {
     const KINDS: [&str; 7] = ["o", "bodies", "codegen", "early", "pruned", "library", "linked-drop"];
     let Ok(dirs) = fs::read_dir(store.join("v2/lto")) else { return 0 };
@@ -502,18 +639,21 @@ fn lto_object_bytes(store: &Path) -> u64 {
 
 /// What `--max-size` counts for these units: their manifests and the blobs
 /// they name, each once.
+#[cfg(unix)]
 fn footprint(store: &Path, units: &[&StoredUnit]) -> u64 {
     let blobs: BTreeSet<&String> = units.iter().flat_map(|u| &u.blobs).collect();
     units.iter().map(|u| fs::metadata(&u.path).unwrap().len()).sum::<u64>()
         + blobs.iter().map(|id| fs::metadata(store.join("v2/blobs").join(&id[..2]).join(id)).unwrap().len()).sum::<u64>()
 }
 
+#[cfg(unix)]
 fn set_mtime(path: &Path, seconds_ago: u64) {
     let at = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago);
     fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
 }
 
 #[test]
+#[cfg(unix)]
 fn max_size_evicts_programs_and_test_harnesses_before_the_libraries_checkouts_share() {
     let sandbox = Sandbox::new("gc-final-links");
     let (a, b) = (sandbox.checkout("first"), sandbox.checkout("second"));
@@ -711,6 +851,7 @@ fn find_hashed_rlib(dir: &Path, name: &str) -> Option<PathBuf> {
     })
 }
 
+#[cfg(unix)]
 fn find_dylib(dir: &Path, name: &str) -> Option<PathBuf> {
     fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find_map(|path| {
         if path.is_dir() {
@@ -732,6 +873,7 @@ fn find_dylib(dir: &Path, name: &str) -> Option<PathBuf> {
     })
 }
 
+#[cfg(unix)]
 fn set_tree_mtime(root: &Path, mtime: std::time::SystemTime) {
     for entry in fs::read_dir(root).unwrap().flatten() {
         let path = entry.path();
@@ -748,6 +890,7 @@ fn set_tree_mtime(root: &Path, mtime: std::time::SystemTime) {
 /// freshly copied (`0644`/`0755`), so Cargo's first no-op rebuild in `wt3` and
 /// `wt4` sees 0 stale units even when source mtimes predate the shared blob.
 #[test]
+#[cfg(unix)]
 fn fourth_worktree_hardlink_noop_rebuild_is_fresh() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::time::{Duration, SystemTime};
@@ -825,6 +968,7 @@ fn fourth_worktree_hardlink_noop_rebuild_is_fresh() {
 /// its `.manifest-reader` sidecar as `1` so downstream crates stay
 /// checkout-scoped and reflect `Cargo.toml` changes.
 #[test]
+#[cfg(unix)]
 fn rust_dylib_reexporting_manifest_reader_is_tracked_and_invalidates() {
     const WORKSPACE: &[(&str, &str)] = &[
         ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
@@ -935,6 +1079,7 @@ fn finalized_sessions_under(incr_root: &Path) -> Vec<(String, String, PathBuf)> 
     found
 }
 
+#[cfg(unix)]
 fn collect_store_records(store_root: &Path, kind: &str) -> Vec<String> {
     let mut out = Vec::new();
     let dir = store_root.join("v2").join(kind);
@@ -955,14 +1100,17 @@ fn collect_store_records(store_root: &Path, kind: &str) -> Vec<String> {
     out
 }
 
+#[cfg(unix)]
 fn collect_store_manifests(store_root: &Path) -> Vec<String> {
     collect_store_records(store_root, "units")
 }
 
+#[cfg(unix)]
 fn collect_store_incr_records(store_root: &Path) -> Vec<String> {
     collect_store_records(store_root, "incr")
 }
 
+#[cfg(unix)]
 fn collect_store_incr_packs(store_root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let packs = store_root.join("v2/incr-packs");
@@ -982,6 +1130,7 @@ fn collect_store_incr_packs(store_root: &Path) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(unix)]
 fn pending_ptrs_under(incr_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(incr_root.join(".forge-pending")) else {
@@ -999,6 +1148,7 @@ fn pending_ptrs_under(incr_root: &Path) -> Vec<String> {
     out
 }
 
+#[cfg(unix)]
 fn count_store_blobs(store_root: &Path) -> usize {
     let mut count = 0;
     let blobs = store_root.join("v2/blobs");
@@ -1017,6 +1167,7 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
+#[cfg(unix)]
 const MULTI_MOD_WORKSPACE: &[(&str, &str)] = &[
     ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
     ("crates/big/Cargo.toml", "[package]\nname = \"big\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
@@ -1027,6 +1178,7 @@ const MULTI_MOD_WORKSPACE: &[(&str, &str)] = &[
     ("crates/app/src/main.rs", "fn main() { println!(\"{} {} {}\", big::origin(), big::a::fa(10), big::b::fb(10)); }\n"),
 ];
 
+#[cfg(unix)]
 fn write_multi_mod(root: &Path) {
     for (file, text) in MULTI_MOD_WORKSPACE {
         let path = root.join(file);
@@ -1035,6 +1187,7 @@ fn write_multi_mod(root: &Path) {
     }
 }
 
+#[cfg(unix)]
 fn run_portable_incremental_e2e(label: &str, forge_cargo: Option<&str>, check_rustc_log_cgu_reuse: bool) {
     let sandbox = Sandbox::new(&format!("portable-incr-{label}"));
     let wt1 = sandbox.0.join("wt1");
@@ -1212,6 +1365,7 @@ fn run_portable_incremental_e2e(label: &str, forge_cargo: Option<&str>, check_ru
 }
 
 #[test]
+#[cfg(unix)]
 fn portable_incremental_warm_first_edit_across_worktrees() {
     let default_rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let is_nightly = default_rustc_vv.contains("nightly") || default_rustc_vv.contains("dev");
@@ -1227,6 +1381,7 @@ fn portable_incremental_warm_first_edit_across_worktrees() {
 /// no lazy `.forge-pending` incremental pointer is staged. The same build
 /// without the option stages one there.
 #[test]
+#[cfg(unix)]
 fn no_llvm_fallback_refused_build_stages_no_pending_incremental() {
     let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     // `-Zcodegen-backend` and the portable sessions' `-Zremap-cwd-prefix`.
@@ -1285,6 +1440,7 @@ fn no_llvm_fallback_refused_build_stages_no_pending_incremental() {
 }
 
 #[test]
+#[cfg(unix)]
 fn stable_llvm_with_store_incremental_never_enables_rustc_bootstrap() {
     let stable_cargo = Command::new("rustup")
         .args(["which", "--toolchain", "1.100.1", "cargo"])
@@ -1320,6 +1476,7 @@ fn stable_llvm_with_store_incremental_never_enables_rustc_bootstrap() {
 }
 
 #[test]
+#[cfg(unix)]
 fn forge_store_incremental_default_local_and_explicit_modes_interoperate() {
     let plugin = std::env::var_os("FORGE_BACKEND").is_some();
     let rustc_vv = Command::new("rustc")
@@ -1464,6 +1621,7 @@ fn forge_store_incremental_default_local_and_explicit_modes_interoperate() {
 /// Non-workspace dependencies (path deps outside the workspace and registry
 /// deps) MUST NEVER enter `v2/incr/` or `v2/incr-packs/`.
 #[test]
+#[cfg(unix)]
 fn non_workspace_dependencies_never_enter_incr_packs() {
     let plugin = std::env::var_os("FORGE_BACKEND").is_some();
     let rustc_vv = Command::new("rustc")
@@ -1516,6 +1674,7 @@ fn non_workspace_dependencies_never_enter_incr_packs() {
 }
 
 #[test]
+#[cfg(unix)]
 fn store_hit_never_clobbers_existing_local_incremental_session() {
     let sandbox = Sandbox::new("no-clobber-incr");
     let wt1 = sandbox.0.join("wt1");
@@ -1559,6 +1718,7 @@ fn store_hit_never_clobbers_existing_local_incremental_session() {
 
 /// The `.o` object files of the finalized sessions of the crates named
 /// `<name>-<hash>` under `incr_root`, by device and inode.
+#[cfg(unix)]
 fn session_object_files(incr_root: &Path, name: &str) -> BTreeSet<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let prefix = format!("{name}-");
@@ -1584,6 +1744,7 @@ fn session_object_files(incr_root: &Path, name: &str) -> BTreeSet<(u64, u64)> {
 /// so nothing of it goes to the store, and another checkout still hits the
 /// units. Explicitly disabling the option leaves no session.
 #[test]
+#[cfg(unix)]
 fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
     let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let is_nightly = rustc_vv.contains("nightly") || rustc_vv.contains("dev");
@@ -1683,6 +1844,7 @@ fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
 }
 
 #[test]
+#[cfg(unix)]
 fn untracked_build_script_still_warms_the_first_edit() {
     let plugin = std::env::var_os("FORGE_BACKEND").is_some();
     if !plugin && !Command::new("rustc").arg("-vV").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nightly")) {
@@ -1745,7 +1907,7 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
     }
 
     let sandbox = Sandbox::new("warm-incr-diag-unmap");
-    let outside = sandbox.0.canonicalize().unwrap();
+    let outside = plain_canonical(&sandbox.0);
 
     for (label, external_target, with_build_script) in [
         ("external-plain", true, false),
@@ -1804,16 +1966,18 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
         // Introduce a compile error in the included file so the next build is a
         // warm incremental edit.
         fs::write(&included, "pub fn answer() -> u32 { \"not-a-u32\" }\n").unwrap();
-        let expected_buf = included.canonicalize().unwrap();
+        let expected_buf = cwd_spelling(&included);
         let expected_path = expected_buf.to_str().unwrap();
+        let expected_norm = norm_slashes(expected_path);
         let expected_rel = "./src/included.rs";
 
         // 1. Rendered stderr must show a valid relative or real path and never `/forge-workspace`.
         let human = sandbox.forge(&ws, &["build"], &env);
         assert!(!human.status.success(), "{label}: expected warm compile error");
         let human_stderr = String::from_utf8_lossy(&human.stderr);
+        let human_norm = norm_slashes(&human_stderr);
         assert!(
-            human_stderr.contains(expected_rel) || human_stderr.contains(expected_path),
+            human_norm.contains(expected_rel) || human_norm.contains(&expected_norm),
             "{label}: expected `{expected_rel}` or `{expected_path}` in rendered stderr:\n{human_stderr}"
         );
         assert!(
@@ -1850,9 +2014,10 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
                             !file_name.contains("/forge-workspace"),
                             "{label}: `/forge-workspace` leaked in span file_name: {file_name}"
                         );
-                        if file_name.ends_with("src/included.rs") {
+                        let file_norm = norm_slashes(file_name);
+                        if file_norm.ends_with("src/included.rs") {
                             assert!(
-                                file_name == expected_rel || file_name == expected_path,
+                                file_norm == expected_rel || file_norm == expected_norm,
                                 "{label}: unexpected span file_name `{file_name}`"
                             );
                             saw_included_span = true;
@@ -1881,12 +2046,15 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
             let rlib = find_hashed_rlib(&profile_dir, "incl_diag").unwrap();
             let data = fs::read(&rlib).unwrap();
             assert!(
-                contains_bytes(&data, b"./src/included.rs"),
+                contains_bytes(&data, b"./src/included.rs")
+                    || contains_bytes(&data, br".\src/included.rs")
+                    || contains_bytes(&data, br".\src\included.rs"),
                 "{label}: warm edit with build.rs lost the cold `.` workspace mapping"
             );
-            let ws_real = ws.canonicalize().unwrap();
+            let ws_real = plain_canonical(&ws);
             assert!(
-                !contains_bytes(&data, ws_real.to_str().unwrap().as_bytes()),
+                !contains_bytes(&data, ws.to_str().unwrap().as_bytes())
+                    && !contains_bytes(&data, ws_real.to_str().unwrap().as_bytes()),
                 "{label}: warm edit with build.rs leaked checkout path into rlib"
             );
         }
@@ -1913,7 +2081,7 @@ fn warm_incremental_error_unmaps_included_workspace_path() {
                 "{label}: `/forge-workspace` leaked into dep-info {}:\n{text}",
                 path.display()
             );
-            if text.contains(expected_path) {
+            if norm_slashes(&text).contains(&expected_norm) {
                 saw_included_dep = true;
             }
         }
@@ -1957,6 +2125,7 @@ fn debug_info_with_store_incremental_has_no_checkout_path_leak() {
 ///     resolve absolute-path breakpoints + `source list` in `lldb` from `wt2`
 ///     with zero `.lldbinit` and zero `source-map`.
 #[test]
+#[cfg(unix)]
 fn zero_config_debug_paths_across_worktrees_and_warm_edits() {
     let sandbox = Sandbox::new("zero-config-debug");
     let wt1 = sandbox.0.join("wt1");
