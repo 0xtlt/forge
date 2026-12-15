@@ -2870,7 +2870,7 @@ fn simd128_imports_are_the_instructions() {
     use forge_ir::WasmFeatures;
     use forge_ir::wasm_intrinsic::{WASM_INTRINSIC_PREFIX, WASM_INTRINSICS, WasmIntrinsicKind, lookup};
 
-    let table: [(&str, u32, &[u8], usize, bool); 12] = [
+    let table: [(&str, u32, &[u8], usize, bool); 16] = [
         ("v128_any_true", op::FD_V128_ANY_TRUE, &[0xFD, 0x53], 1, true),
         ("i8x16_all_true", op::FD_I8X16_ALL_TRUE, &[0xFD, 0x63], 1, true),
         ("i8x16_avgr_u", op::FD_I8X16_AVGR_U, &[0xFD, 0x7B], 2, false),
@@ -2883,6 +2883,10 @@ fn simd128_imports_are_the_instructions() {
         ("i32x4_all_true", op::FD_I32X4_ALL_TRUE, &[0xFD, 0xA3, 0x01], 1, true),
         ("i32x4_dot_i16x8_s", op::FD_I32X4_DOT_I16X8_S, &[0xFD, 0xBA, 0x01], 2, false),
         ("i64x2_all_true", op::FD_I64X2_ALL_TRUE, &[0xFD, 0xC3, 0x01], 1, true),
+        ("f32x4_min", op::FD_F32X4_MIN, &[0xFD, 0xE8, 0x01], 2, false),
+        ("f32x4_max", op::FD_F32X4_MAX, &[0xFD, 0xE9, 0x01], 2, false),
+        ("f64x2_min", op::FD_F64X2_MIN, &[0xFD, 0xF4, 0x01], 2, false),
+        ("f64x2_max", op::FD_F64X2_MAX, &[0xFD, 0xF5, 0x01], 2, false),
     ];
     let registered = WASM_INTRINSICS.iter().filter(|i| matches!(i.kind, WasmIntrinsicKind::Simd128 { .. })).count();
     assert_eq!(registered, table.len());
