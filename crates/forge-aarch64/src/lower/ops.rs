@@ -2881,6 +2881,19 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let tys: SmallVec<[Type; 4]> = args.iter().map(|&a| self.ty(a)).collect();
+        if let Some(op) = DotMmlaOp::from_name(name) {
+            if tys[..] != [Type::V128, Type::V128, Type::V128] || self.ty(res) != Type::V128 {
+                return unsupported(format!("aarch64 intrinsic {name} with operands {tys:?}"));
+            }
+            let rd = self.vreg(res);
+            let (acc, rn, rm) = if op.is_64bit() {
+                (self.low64_src(args[0], inst), self.low64_src(args[1], inst), self.low64_src(args[2], inst))
+            } else {
+                (self.reg(args[0]), self.reg(args[1]), self.reg(args[2]))
+            };
+            self.emit(MInst::VecDotMmla { op, rd, acc, rn, rm });
+            return Ok(());
+        }
         if let Some(op) = crc {
             let wide = matches!(op, AluOp::Crc32x | AluOp::Crc32cx);
             if tys[..] != [Type::I32, if wide { Type::I64 } else { Type::I32 }] {

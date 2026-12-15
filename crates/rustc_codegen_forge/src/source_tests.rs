@@ -1678,3 +1678,149 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// AArch64 NEON dotprod intrinsics, inline `smmla`/`ummla`/`usmmla` lowering
+/// (zero `__forge_asm_*` thunks), and out-of-line `.arch_extension` propagation
+/// for `#[inline(always)]` helpers that omit `#[target_feature]`.
+#[test]
+fn aarch64_dotprod_and_inline_smmla_match_llvm() {
+    if !cfg!(target_arch = "aarch64") {
+        eprintln!("skipped: not an aarch64 host");
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("aarch64-dotprod-smmla");
+    let compile = |forge: bool, args: &[&str]| {
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        let out = cmd.arg("--edition=2021").env("RUSTC_BOOTSTRAP", "1").args(args).output().unwrap();
+        assert!(out.status.success(), "forge: {forge}, {args:?}:\n{}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    // 1. Differential execution of tests/rust/aarch64_dotprod_smmla.rs at -O0 and -O2.
+    let src = workspace_root().join("tests/rust/aarch64_dotprod_smmla.rs");
+    for opt in ["0", "2"] {
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}", if forge { "forge" } else { "llvm" }));
+            compile(forge, &[&format!("-Copt-level={opt}"), src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (run(false), run(true));
+        assert!(!llvm.is_empty());
+        assert_eq!(forge, llvm, "-Copt-level={opt}");
+    }
+
+    // 2. Verify zero `__forge_asm_*` thunks in object output for inline smmla/ummla/usmmla.
+    use object::{Object, ObjectSymbol};
+    let obj = dir.join("inline_smmla.o");
+    compile(true, &["-Copt-level=2", "-Ccodegen-units=1", "--emit=obj", src.to_str().unwrap(), "-o", obj.to_str().unwrap()]);
+    let obj_bytes = std::fs::read(&obj).unwrap();
+    let parsed = object::File::parse(&*obj_bytes).unwrap();
+    for sym in parsed.symbols() {
+        if let Ok(name) = sym.name() {
+            assert!(!name.contains("__forge_asm_"), "unexpected out-of-line asm thunk: {name}");
+        }
+    }
+
+    // 3. Differential execution of unstable i8mm intrinsics (vusdot*, vsudot*, vmmlaq*, vusmmlaq*).
+    let i8mm_src = dir.join("i8mm_intrinsics.rs");
+    std::fs::write(
+        &i8mm_src,
+        r#"
+#![feature(stdarch_neon_i8mm)]
+use core::arch::aarch64::*;
+use std::arch::is_aarch64_feature_detected as has;
+
+#[target_feature(enable = "i8mm")]
+unsafe fn run() {
+    let ua = vld1q_u8([255, 254, 128, 1, 0, 255, 200, 100, 255, 255, 255, 255, 10, 20, 30, 40].as_ptr());
+    let ub = vld1q_u8([255, 1, 2, 3, 255, 254, 253, 252, 5, 6, 7, 8, 255, 0, 255, 128].as_ptr());
+    let sa = vld1q_s8([-128, 127, -1, 1, -128, 127, -64, 63, -128, -128, -128, -128, 127, 127, 127, 127].as_ptr());
+    let sb = vld1q_s8([-128, -1, 127, 2, 127, -128, 3, -5, 1, -1, 2, -2, -128, 127, -128, 127].as_ptr());
+    let ua8 = vld1_u8([255, 254, 128, 1, 0, 255, 200, 100].as_ptr());
+    let sb8 = vld1_s8([-128, -1, 127, 2, 127, -128, 3, -5].as_ptr());
+    let sacc = vld1q_s32([i32::MAX - 10, i32::MIN + 10, -1, 42].as_ptr());
+    let sacc2 = vld1_s32([i32::MAX - 5, i32::MIN + 5].as_ptr());
+    let uacc = vld1q_u32([u32::MAX - 50, 0, 1234, u32::MAX].as_ptr());
+
+    let mut out4 = [0i32; 4];
+    let mut out2 = [0i32; 2];
+    let mut uout4 = [0u32; 4];
+
+    vst1q_s32(out4.as_mut_ptr(), vusdotq_s32(sacc, ua, sb));
+    println!("vusdotq_s32 {out4:?}");
+    vst1_s32(out2.as_mut_ptr(), vusdot_s32(sacc2, ua8, sb8));
+    println!("vusdot_s32 {out2:?}");
+    vst1q_s32(out4.as_mut_ptr(), vusdotq_laneq_s32::<3>(sacc, ua, sb));
+    println!("vusdotq_laneq_s32 {out4:?}");
+    vst1q_s32(out4.as_mut_ptr(), vsudotq_laneq_s32::<2>(sacc, sb, ua));
+    println!("vsudotq_laneq_s32 {out4:?}");
+    vst1q_s32(out4.as_mut_ptr(), vmmlaq_s32(sacc, sa, sb));
+    println!("vmmlaq_s32 {out4:?}");
+    vst1q_u32(uout4.as_mut_ptr(), vmmlaq_u32(uacc, ua, ub));
+    println!("vmmlaq_u32 {uout4:?}");
+    vst1q_s32(out4.as_mut_ptr(), vusmmlaq_s32(sacc, ua, sb));
+    println!("vusmmlaq_s32 {out4:?}");
+}
+
+fn main() {
+    if has!("i8mm") {
+        unsafe { run() };
+    } else {
+        println!("i8mm: unavailable");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let run_i8mm = |forge: bool| {
+        let exe = dir.join(if forge { "i8mm-forge" } else { "i8mm-llvm" });
+        compile(forge, &["-Copt-level=2", i8mm_src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run_i8mm(true), run_i8mm(false));
+
+    // 4. Out-of-line asm wrapper in an `#[inline(always)]` helper without `#[target_feature]`:
+    //    explicit register operands force `codegen_out_of_line`, which inherits
+    //    `.arch_extension i8mm` from its caller in the same CGU.
+    if !(cfg!(target_os = "linux") && gnu_as_before_2_41()) {
+        let ool_src = dir.join("ool_caller_i8mm.rs");
+        std::fs::write(
+            &ool_src,
+            r#"
+use core::arch::aarch64::*;
+use core::arch::asm;
+
+#[inline(always)]
+unsafe fn smmla_ool(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    unsafe {
+        asm!(
+            "smmla v0.4s, v1.16b, v2.16b",
+            inout("v0") acc,
+            in("v1") a,
+            in("v2") b,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+#[target_feature(enable = "i8mm")]
+pub unsafe fn caller(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    unsafe { smmla_ool(acc, a, b) }
+}
+"#,
+        )
+        .unwrap();
+        let ool_obj = dir.join("ool_caller_i8mm.o");
+        compile(true, &["--crate-type=lib", "--emit=obj", ool_src.to_str().unwrap(), "-o", ool_obj.to_str().unwrap()]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

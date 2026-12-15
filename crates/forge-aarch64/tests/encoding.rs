@@ -3369,3 +3369,90 @@ block2:
         }
     }
 }
+
+#[test]
+fn dot_mmla_encodings_match_system_assembler() {
+    let cases = [
+        ("sdot v0.2s, v0.8b, v0.8b", enc_vec_dot_mmla(DotMmlaOp::Sdot2s, 0, 0, 0)),
+        ("sdot v1.2s, v2.8b, v3.8b", enc_vec_dot_mmla(DotMmlaOp::Sdot2s, 1, 2, 3)),
+        ("sdot v31.2s, v30.8b, v29.8b", enc_vec_dot_mmla(DotMmlaOp::Sdot2s, 31, 30, 29)),
+        ("sdot v0.4s, v0.16b, v0.16b", enc_vec_dot_mmla(DotMmlaOp::Sdot4s, 0, 0, 0)),
+        ("sdot v1.4s, v2.16b, v3.16b", enc_vec_dot_mmla(DotMmlaOp::Sdot4s, 1, 2, 3)),
+        ("sdot v31.4s, v30.16b, v29.16b", enc_vec_dot_mmla(DotMmlaOp::Sdot4s, 31, 30, 29)),
+        ("udot v0.2s, v0.8b, v0.8b", enc_vec_dot_mmla(DotMmlaOp::Udot2s, 0, 0, 0)),
+        ("udot v1.2s, v2.8b, v3.8b", enc_vec_dot_mmla(DotMmlaOp::Udot2s, 1, 2, 3)),
+        ("udot v31.2s, v30.8b, v29.8b", enc_vec_dot_mmla(DotMmlaOp::Udot2s, 31, 30, 29)),
+        ("udot v0.4s, v0.16b, v0.16b", enc_vec_dot_mmla(DotMmlaOp::Udot4s, 0, 0, 0)),
+        ("udot v1.4s, v2.16b, v3.16b", enc_vec_dot_mmla(DotMmlaOp::Udot4s, 1, 2, 3)),
+        ("udot v31.4s, v30.16b, v29.16b", enc_vec_dot_mmla(DotMmlaOp::Udot4s, 31, 30, 29)),
+        ("usdot v0.2s, v0.8b, v0.8b", enc_vec_dot_mmla(DotMmlaOp::Usdot2s, 0, 0, 0)),
+        ("usdot v1.2s, v2.8b, v3.8b", enc_vec_dot_mmla(DotMmlaOp::Usdot2s, 1, 2, 3)),
+        ("usdot v31.2s, v30.8b, v29.8b", enc_vec_dot_mmla(DotMmlaOp::Usdot2s, 31, 30, 29)),
+        ("usdot v0.4s, v0.16b, v0.16b", enc_vec_dot_mmla(DotMmlaOp::Usdot4s, 0, 0, 0)),
+        ("usdot v1.4s, v2.16b, v3.16b", enc_vec_dot_mmla(DotMmlaOp::Usdot4s, 1, 2, 3)),
+        ("usdot v31.4s, v30.16b, v29.16b", enc_vec_dot_mmla(DotMmlaOp::Usdot4s, 31, 30, 29)),
+        ("smmla v0.4s, v0.16b, v0.16b", enc_vec_dot_mmla(DotMmlaOp::Smmla, 0, 0, 0)),
+        ("smmla v1.4s, v2.16b, v3.16b", enc_vec_dot_mmla(DotMmlaOp::Smmla, 1, 2, 3)),
+        ("smmla v31.4s, v30.16b, v29.16b", enc_vec_dot_mmla(DotMmlaOp::Smmla, 31, 30, 29)),
+        ("ummla v0.4s, v0.16b, v0.16b", enc_vec_dot_mmla(DotMmlaOp::Ummla, 0, 0, 0)),
+        ("ummla v1.4s, v2.16b, v3.16b", enc_vec_dot_mmla(DotMmlaOp::Ummla, 1, 2, 3)),
+        ("ummla v31.4s, v30.16b, v29.16b", enc_vec_dot_mmla(DotMmlaOp::Ummla, 31, 30, 29)),
+        ("usmmla v0.4s, v0.16b, v0.16b", enc_vec_dot_mmla(DotMmlaOp::Usmmla, 0, 0, 0)),
+        ("usmmla v1.4s, v2.16b, v3.16b", enc_vec_dot_mmla(DotMmlaOp::Usmmla, 1, 2, 3)),
+        ("usmmla v31.4s, v30.16b, v29.16b", enc_vec_dot_mmla(DotMmlaOp::Usmmla, 31, 30, 29)),
+    ];
+    let mut asm = String::from(".arch_extension dotprod\n.arch_extension i8mm\n.text\n");
+    for (text, _) in &cases {
+        asm.push_str(text);
+        asm.push('\n');
+    }
+    let Some(expected) = assemble(&asm) else { return };
+    assert_eq!(expected.len(), cases.len());
+    for ((text, got), want) in cases.iter().zip(expected) {
+        assert_eq!(*got, want, "encoding mismatch for `{text}`: got 0x{got:08x}, want 0x{want:08x}");
+    }
+}
+
+#[test]
+fn dot_mmla_ir_lowering_and_low64() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::verify_module;
+
+    // 8-byte sdot_2s skips `dup v.2d, v.d[0]` via low64_src,
+    // and 16-byte smmla coalesces rd == acc with zero mov instructions.
+    let src = "
+decl @__forge_a64_sdot_2s(v128, v128, v128) -> v128 import
+decl @__forge_a64_smmla(v128, v128, v128) -> v128 import
+func @dot2s(f64, f64, f64) -> f64 export {
+block0(acc: f64, a: f64, b: f64):
+  va = splat.f64x2 acc
+  vb = splat.f64x2 a
+  vc = splat.f64x2 b
+  r = call @__forge_a64_sdot_2s(va, vb, vc)
+  out = extractlane.f64x2 r, 0
+  return out
+}
+func @smmla_reuse(v128, v128, v128) -> v128 export {
+block0(acc: v128, a: v128, b: v128):
+  r = call @__forge_a64_smmla(acc, a, b)
+  return r
+}
+";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+
+    let f_dot = m.body(m.decls.func_by_name("dot2s").unwrap()).unwrap();
+    let cf_dot = isa.compile_function(&m.decls, f_dot, &mut CodegenContext::default()).unwrap();
+    assert!(cf_dot.relocs.is_empty());
+    let w_dot = code_words(&cf_dot.code);
+    assert_eq!(w_dot.iter().filter(|&&w| w & 0xFFE0_FC00 == 0x0E80_9400).count(), 1, "{w_dot:08x?}");
+    assert!(!w_dot.iter().any(|&w| w & 0xBFE0_FC00 == 0x0E00_0400), "unexpected dup in dot2s: {w_dot:08x?}");
+
+    let f_mmla = m.body(m.decls.func_by_name("smmla_reuse").unwrap()).unwrap();
+    let cf_mmla = isa.compile_function(&m.decls, f_mmla, &mut CodegenContext::default()).unwrap();
+    assert!(cf_mmla.relocs.is_empty());
+    let w_mmla = code_words(&cf_mmla.code);
+    assert_eq!(w_mmla, [enc_vec_dot_mmla(DotMmlaOp::Smmla, 0, 1, 2), 0xD65F_03C0], "{w_mmla:08x?}");
+}

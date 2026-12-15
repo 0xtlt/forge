@@ -5202,6 +5202,9 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
 /// opaque external call. Returns false (having emitted nothing) for other
 /// intrinsics or unexpected operand types.
 fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    if try_native_dot_mmla(fx, base, args, ret) {
+        return true;
+    }
     const V: Type = Type::V128;
     // `eor3s.v16i8` / `eor3u.v2i64`, `bcaxs` / `bcaxu`: one instruction each.
     let base = match base {
@@ -5258,6 +5261,61 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
     let name = format!("__forge_a64_{base}");
     let r = fx.lib_call(&name, params, &[result], &vals)[0];
     ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+    true
+}
+
+/// NEON dot product (`llvm.aarch64.neon.{sdot,udot,usdot}.{v2i32.v8i8,v4i32.v16i8}`)
+/// and 8-bit integer matrix multiply-accumulate (`llvm.aarch64.neon.{smmla,ummla,usmmla}.v4i32.v16i8`).
+/// Lowered to pure `__forge_a64_*` intrinsics emitted as `MInst::VecDotMmla`.
+fn try_native_dot_mmla<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    base: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    if !matches!(base, "sdot" | "udot" | "usdot" | "smmla" | "ummla" | "usmmla") || args.len() != 3 {
+        return false;
+    }
+    let arg_ty = |i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let (Some(rt), Some(t0), Some(t1), Some(t2)) = (
+        vec_ty(fx, ret.layout().ty),
+        vec_ty(fx, arg_ty(0)),
+        vec_ty(fx, arg_ty(1)),
+        vec_ty(fx, arg_ty(2)),
+    ) else {
+        return false;
+    };
+    let is_mmla = matches!(base, "smmla" | "ummla" | "usmmla");
+    let valid_bytes = if is_mmla { rt.bytes == 16 } else { rt.bytes == 8 || rt.bytes == 16 };
+    if !valid_bytes
+        || t0.bytes != rt.bytes
+        || t1.bytes != rt.bytes
+        || t2.bytes != rt.bytes
+        || rt.shape != VecShape::I32x4
+        || t0.shape != VecShape::I32x4
+        || t1.shape != VecShape::I8x16
+        || t2.shape != VecShape::I8x16
+    {
+        return false;
+    }
+    let sym = match (base, rt.bytes) {
+        ("sdot", 8) => "__forge_a64_sdot_2s",
+        ("sdot", 16) => "__forge_a64_sdot_4s",
+        ("udot", 8) => "__forge_a64_udot_2s",
+        ("udot", 16) => "__forge_a64_udot_4s",
+        ("usdot", 8) => "__forge_a64_usdot_2s",
+        ("usdot", 16) => "__forge_a64_usdot_4s",
+        ("smmla", 16) => "__forge_a64_smmla",
+        ("ummla", 16) => "__forge_a64_ummla",
+        ("usmmla", 16) => "__forge_a64_usmmla",
+        _ => return false,
+    };
+    let acc = codegen_operand(fx, &args[0].node);
+    let a = codegen_operand(fx, &args[1].node);
+    let b = codegen_operand(fx, &args[2].node);
+    let vals = [load_v(fx, acc, t0), load_v(fx, a, t1), load_v(fx, b, t2)];
+    let r = fx.lib_call(sym, &[Type::V128; 3], &[Type::V128], &vals)[0];
+    store_v(fx, ret, r, rt);
     true
 }
 

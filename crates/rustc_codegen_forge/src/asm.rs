@@ -268,6 +268,7 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     template: &[InlineAsmTemplatePiece],
     operands: &[InlineAsmOperand<'tcx>],
+    options: rustc_ast::InlineAsmOptions,
 ) -> bool {
     // Template text with placeholders marked, comments removed.
     let mut text = String::new();
@@ -375,8 +376,49 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
         };
         slots.push(slot);
     }
+    // Validate carrier widths for dotprod / i8mm instructions before emitting
+    // any IR so a mismatched width falls back cleanly to out-of-line assembly.
+    for enc in &encs {
+        if let Some((_, is_64)) = dot_mmla_intrinsic(enc.word) {
+            for &(_, op) in enc.defs.iter().chain(&enc.uses) {
+                let Slot::Reg { carrier, .. } = slots[op] else { return false };
+                let ok = if is_64 { matches!(carrier, Type::F64 | Type::V128) } else { carrier == Type::V128 };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    let nomem = options.contains(rustc_ast::InlineAsmOptions::NOMEM);
     // One call per instruction.
     for enc in encs {
+        if nomem && let Some((sym, is_64)) = dot_mmla_intrinsic(enc.word) {
+            let od = enc.defs[0].1;
+            let on = enc.uses[0].1;
+            let om = enc.uses[1].1;
+            let load_arg = |fx: &mut FunctionCx<'_, '_, 'tcx>, slots: &[Slot<'tcx>], op: usize| -> Value {
+                let Slot::Reg { carrier, value, .. } = slots[op] else { unreachable!() };
+                let v = match value {
+                    Some(v) => v,
+                    None => zero(fx, carrier),
+                };
+                if is_64 && carrier == Type::F64 {
+                    fx.bcx.splat(forge_ir::VecShape::F64x2, v)
+                } else {
+                    v
+                }
+            };
+            let acc = load_arg(fx, &slots, od);
+            let a = load_arg(fx, &slots, on);
+            let b = load_arg(fx, &slots, om);
+            let mut r = fx.lib_call(sym, &[Type::V128; 3], &[Type::V128], &[acc, a, b])[0];
+            let Slot::Reg { carrier, value, .. } = &mut slots[od] else { unreachable!() };
+            if is_64 && *carrier == Type::F64 {
+                r = fx.bcx.extract_lane(forge_ir::VecShape::F64x2, r, 0);
+            }
+            *value = Some(r);
+            continue;
+        }
         let mut fields = String::new();
         let mut types = String::new();
         let (mut params, mut rets, mut vals) = (Vec::new(), Vec::new(), Vec::new());
@@ -829,6 +871,28 @@ fn assemble(mn: &str, args: &[Arg], class_of: &dyn Fn(usize) -> Option<Class>) -
                 uses: vec![('n', on), ('m', om)],
             })
         }
+        ("smmla" | "ummla" | "usmmla", [d, n, m]) => {
+            let ((od, qd, sd), (on, qn, sn), (om, qm, sm)) = (vec(d)?, vec(n)?, vec(m)?);
+            ((qd, sd) == (1, 2) && (qn, sn) == (1, 0) && (qm, sm) == (1, 0)).then(|| {
+                let word = match mn {
+                    "smmla" => 0x4E80_A400,
+                    "ummla" => 0x6E80_A400,
+                    _ => 0x4E80_AC00,
+                };
+                Enc { word, defs: vec![('d', od)], uses: vec![('n', on), ('m', om), ('t', od)] }
+            })
+        }
+        ("sdot" | "udot" | "usdot", [d, n, m]) => {
+            let ((od, qd, sd), (on, qn, sn), (om, qm, sm)) = (vec(d)?, vec(n)?, vec(m)?);
+            (sd == 2 && sn == 0 && sm == 0 && qn == qd && qm == qd).then(|| {
+                let base = match mn {
+                    "sdot" => 0x0E80_9400,
+                    "udot" => 0x2E80_9400,
+                    _ => 0x0E80_9C00,
+                };
+                Enc { word: base | (qd << 30), defs: vec![('d', od)], uses: vec![('n', on), ('m', om), ('t', od)] }
+            })
+        }
         ("shrn", [d, n, Arg::Imm(k)]) => {
             let ((od, qd, sd), (on, qn, sn)) = (vec(d)?, vec(n)?);
             let esize = 8i64 << sd;
@@ -1075,6 +1139,24 @@ fn assemble(mn: &str, args: &[Arg], class_of: &dyn Fn(usize) -> Option<Class>) -
         }
         _ => None,
     }
+}
+
+/// Maps a dotprod / i8mm base encoding produced by [`assemble`] to the pure
+/// `__forge_a64_*` intrinsic lowered by `MInst::VecDotMmla` (and whether it is
+/// a 64-bit `.2s` form).
+fn dot_mmla_intrinsic(word: u32) -> Option<(&'static str, bool)> {
+    Some(match word {
+        0x0E80_9400 => ("__forge_a64_sdot_2s", true),
+        0x4E80_9400 => ("__forge_a64_sdot_4s", false),
+        0x2E80_9400 => ("__forge_a64_udot_2s", true),
+        0x6E80_9400 => ("__forge_a64_udot_4s", false),
+        0x0E80_9C00 => ("__forge_a64_usdot_2s", true),
+        0x4E80_9C00 => ("__forge_a64_usdot_4s", false),
+        0x4E80_A400 => ("__forge_a64_smmla", false),
+        0x6E80_A400 => ("__forge_a64_ummla", false),
+        0x4E80_AC00 => ("__forge_a64_usmmla", false),
+        _ => return None,
+    })
 }
 
 /// The carrier type of a value of this layout in a register of `class`.
@@ -2217,7 +2299,7 @@ pub(crate) mod label_tests {
 #[cfg(test)]
 mod feature_tests {
     use super::label_tests::clang_result;
-    use super::{AARCH64_ARCH_EXTENSIONS, AARCH64_GNU_AS_MIN_ARCH, arch_extension_lines, cli_enabled_features};
+    use super::{AARCH64_ARCH_EXTENSIONS, AARCH64_GNU_AS_MIN_ARCH, Arg, Class, arch_extension_lines, assemble, cli_enabled_features};
 
     #[test]
     fn features_beyond_the_baseline_get_an_arch_extension() {
@@ -2442,6 +2524,34 @@ mod feature_tests {
                 panic!("GNU `as`: {feature}:\n{text}{e}");
             }
         }
+    }
+
+    #[test]
+    fn assemble_dot_and_mmla_instructions() {
+        let vreg = |op: usize, suffix: &str| Arg::Reg { op, modifier: Some('v'), suffix: suffix.to_string() };
+        let class_of = |_: usize| Some(Class::Vreg);
+        let cases = [
+            ("smmla", ".4s", ".16b", ".16b", 0x4E80_A400u32),
+            ("ummla", ".4s", ".16b", ".16b", 0x6E80_A400),
+            ("usmmla", ".4s", ".16b", ".16b", 0x4E80_AC00),
+            ("sdot", ".2s", ".8b", ".8b", 0x0E80_9400),
+            ("sdot", ".4s", ".16b", ".16b", 0x4E80_9400),
+            ("udot", ".2s", ".8b", ".8b", 0x2E80_9400),
+            ("udot", ".4s", ".16b", ".16b", 0x6E80_9400),
+            ("usdot", ".2s", ".8b", ".8b", 0x0E80_9C00),
+            ("usdot", ".4s", ".16b", ".16b", 0x4E80_9C00),
+        ];
+        for (mn, sd, sn, sm, want) in cases {
+            let enc = assemble(mn, &[vreg(0, sd), vreg(1, sn), vreg(2, sm)], &class_of)
+                .unwrap_or_else(|| panic!("failed to assemble {mn} {sd}, {sn}, {sm}"));
+            assert_eq!(enc.word, want, "{mn} {sd}");
+            assert_eq!(enc.defs, vec![('d', 0)]);
+            assert_eq!(enc.uses, vec![('n', 1), ('m', 2), ('t', 0)]);
+        }
+        // Invalid arrangements must be rejected cleanly.
+        assert!(assemble("smmla", &[vreg(0, ".2s"), vreg(1, ".8b"), vreg(2, ".8b")], &class_of).is_none());
+        assert!(assemble("sdot", &[vreg(0, ".4s"), vreg(1, ".8b"), vreg(2, ".16b")], &class_of).is_none());
+        assert!(assemble("udot", &[vreg(0, ".2s"), vreg(1, ".16b"), vreg(2, ".16b")], &class_of).is_none());
     }
 }
 
