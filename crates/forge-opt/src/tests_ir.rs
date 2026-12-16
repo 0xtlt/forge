@@ -724,6 +724,31 @@ block0(v0: i64, v1: i32, v2: i8, v3: i64):
 }
 
 #[test]
+fn wide_division_by_constants_is_strength_reduced() {
+    let src = r#"
+func @f(i128, i128) -> i128, i128 export {
+block0(v0: i128, v1: i128):
+  v2 = iconst.i128 10
+  v3 = udiv v0, v2
+  v4 = iconst.i128 7
+  v5 = urem v1, v4
+  return v3, v5
+}
+"#;
+    let runs = [
+        ("f", vec![Val::i128(0), Val::i128(0)]),
+        ("f", vec![Val::i128(123456789012345678901234567890), Val::i128(-7)]),
+        ("f", vec![Val::i128(-1), Val::i128(i128::MIN)]),
+        ("f", vec![Val::i128(i128::MAX), Val::i128(i128::MAX)]),
+    ];
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "= udiv ");
+    assert_not(&t, "= urem ");
+    assert_has(&t, "umulhi");
+}
+
+#[test]
 fn licm_hoists_invariant_computation() {
     let src = r#"
 decl @sink(i64) import
