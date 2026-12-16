@@ -2268,6 +2268,48 @@ block3:
 }
 
 #[test]
+fn sroa_keeps_fields_in_ssa_across_a_nocapture_call_in_a_loop() {
+    // The call may read and write the slot, but it does not keep its
+    // address: the fields are stored before it and loaded after it, and the
+    // loop carries them in SSA instead of keeping the whole loop in memory.
+    let src = r#"
+func @touch(i64) local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  one = iconst.i64 1
+  n = iadd v, one
+  store notrap n, p
+  return
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  store notrap z, p
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  call @touch(p)
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  r = load.i64 notrap p
+  return r
+}
+"#;
+    let m = attr_passes(src, &["sroa"]);
+    check_runs(src, &m, &[("f", vec![Val::i64(5)])]);
+    let t = text(&m, "f");
+    let header = block_text(&t, "block1");
+    assert_eq!(count(&header, ": i64"), 2, "the loop carries the slot value:\n{t}");
+    assert_not(block_text(&t, "block3"), "load.i64");
+}
+
+#[test]
 fn sroa_store_back_merges_values_from_both_paths() {
     // The slot is written on two paths that join before it escapes, and it is
     // never loaded before: the store-back must see the merged value.

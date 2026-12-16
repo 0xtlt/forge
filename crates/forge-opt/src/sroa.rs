@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 
 use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
@@ -37,7 +38,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // no whole-function constant-copy analysis.
     let c = f.layout_insts().any(|(_, i)| crate::slotfwd::is_const_copy_candidate(f, i)) && crate::slotfwd::const_copies(f, cx);
     let a = crate::slotfwd::run(f, cx);
-    let changed = sroa(f) | a | c;
+    let changed = sroa_with_cx(f, cx) | a | c;
     // The markers of the slots promoted away: barriers to the passes until
     // `compact`, and nothing to scope.
     if changed {
@@ -125,6 +126,10 @@ struct SlotUses {
     /// (the "escaped region") keeps using memory; the rest is promoted and
     /// the values are stored back on edges entering the escaped region.
     escapes: SmallVec<[Block; 2]>,
+    /// Calls that may touch the slot but do not keep its address
+    /// (`nocapture`): the fields are stored before the call and read back
+    /// after it, instead of keeping the whole reachable region in memory.
+    syncs: SmallVec<[(Inst, Block); 2]>,
     accesses: SmallVec<[Access; 4]>,
     memops: Vec<(Inst, Block)>,
     lifetimes: SmallVec<[(Inst, Block, u32); 2]>,
@@ -172,15 +177,15 @@ impl Analysis {
     }
 }
 
-fn analyze(f: &Function, rpo: &[Block], derived: Vec<(StackSlot, i64)>) -> Analysis {
+fn analyze(f: &Function, rpo: &[Block], derived: Vec<(StackSlot, i64)>, cx: Option<&PassCtx>) -> Analysis {
     if crate::util::pipe_operands_resolved(f) {
-        analyze_inner::<true>(f, rpo, derived)
+        analyze_inner::<true>(f, rpo, derived, cx)
     } else {
-        analyze_inner::<false>(f, rpo, derived)
+        analyze_inner::<false>(f, rpo, derived, cx)
     }
 }
 
-fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> Analysis {
+fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>, cx: Option<&PassCtx>) -> Analysis {
     derived.clear();
     derived.resize(f.values.len(), (StackSlot::INVALID, 0));
     let mut a = Analysis {
@@ -285,6 +290,39 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                                 }
                             } else {
                                 su.escape(b);
+                            }
+                        }
+                    }
+                }
+                InstData::Call { callee, args } => {
+                    let summary = cx.and_then(|cx| crate::fnattr::summary_of(cx, callee));
+                    let invoking = invoke_normal_after(f, b, i).is_some();
+                    for (k, &v) in f.list(args).iter().enumerate() {
+                        if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
+                            if summary.is_some_and(|s| s.arg_nocapture(k) && (!invoking || s.arg_readonly(k))) {
+                                let su = &mut a.slots[s.index()];
+                                if !su.syncs.contains(&(i, b)) {
+                                    su.syncs.push((i, b));
+                                }
+                            } else {
+                                a.slots[s.index()].escape(b);
+                            }
+                        }
+                    }
+                }
+                InstData::CallIndirect { sig, callee, args } => {
+                    bad(&mut a, callee);
+                    let nocapture = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                    let invoking = invoke_normal_after(f, b, i).is_some();
+                    for (k, &v) in f.list(args).iter().enumerate() {
+                        if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
+                            if !invoking && nocapture >> k & 1 != 0 {
+                                let su = &mut a.slots[s.index()];
+                                if !su.syncs.contains(&(i, b)) {
+                                    su.syncs.push((i, b));
+                                }
+                            } else {
+                                a.slots[s.index()].escape(b);
                             }
                         }
                     }
@@ -614,6 +652,14 @@ fn restrict(f: &Function, cfg: &Cfg, entry: Block, an: &mut Analysis, reach: &mu
 }
 
 pub fn sroa(f: &mut Function) -> bool {
+    sroa_inner(f, None)
+}
+
+fn sroa_with_cx(f: &mut Function, cx: &PassCtx) -> bool {
+    sroa_inner(f, Some(cx))
+}
+
+fn sroa_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     if f.slots.is_empty() {
         return false;
     }
@@ -642,7 +688,7 @@ pub fn sroa(f: &mut Function) -> bool {
     let rpo = ana.rpo();
     let entry = rpo.first().copied().unwrap_or(Block::INVALID);
     let mut kept_derived = DERIVED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    let mut an = analyze(f, rpo, kept_derived);
+    let mut an = analyze(f, rpo, kept_derived, cx);
     // Local slots seen only through ordinary loads, stores and fixed-size
     // byte copies need at most the alignment of the widest native load.
     // Keep the declared alignment wherever the address itself is observable.
@@ -670,7 +716,7 @@ pub fn sroa(f: &mut Function) -> bool {
     let mut ir_changed = removed;
     if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     for _ in 0..8 {
@@ -681,7 +727,7 @@ pub fn sroa(f: &mut Function) -> bool {
             if coalesce_wide_copies(f, &an, vt) {
                 crate::dce::dce(f);
                 any = true;
-                an = analyze(f, rpo, an.derived);
+                an = analyze(f, rpo, an.derived, cx);
                 regions = restrict(f, cfg, entry, &mut an, &mut reach);
             }
         }
@@ -692,22 +738,22 @@ pub fn sroa(f: &mut Function) -> bool {
     }
     if split_wide_copies(f, &an, &regions) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_wide_const_stores(f, &an, &regions) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_overlapping_words(f, &an, &regions) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_i128_halves(f, &an) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     let dom_ana = crate::util::analyses_dom(f);
@@ -2807,6 +2853,86 @@ fn reset<T: Clone>(v: &mut Vec<T>, n: usize, x: T) -> &mut Vec<T> {
     v
 }
 
+/// One promoted field around a `nocapture` call: stored to the slot before
+/// the call and loaded back after it.
+#[derive(Copy, Clone)]
+struct SyncField {
+    slot: StackSlot,
+    var: u32,
+    off: i64,
+    ty: Type,
+}
+
+struct SyncSite {
+    inst: Inst,
+    block: Block,
+    reload: Block,
+    fields: SmallVec<[SyncField; 4]>,
+}
+
+fn invoke_normal_after(f: &Function, b: Block, i: Inst) -> Option<Block> {
+    let insts = f.block_insts(b);
+    let k = insts.iter().position(|&x| x == i)?;
+    match *f.inst(*insts.get(k + 1)?) {
+        InstData::Invoke { normal, .. } => Some(normal.block),
+        _ => None,
+    }
+}
+
+fn push_sync_stores(f: &mut Function, out: &mut Vec<Inst>, fields: &[SyncField], cur: &[Value]) {
+    let mut addr: Option<(StackSlot, Value)> = None;
+    for sf in fields {
+        let a = match addr {
+            Some((s, a)) if s == sf.slot => a,
+            _ => {
+                let ptr_ty = f.ptr_ty();
+                let (ai, a) = make1(f, InstData::StackAddr { slot: sf.slot, offset: 0 }, ptr_ty);
+                out.push(ai);
+                addr = Some((sf.slot, a));
+                a
+            }
+        };
+        let width = sf.ty.bytes();
+        let mut flags = MemFlags::NOTRAP.with(MemFlags::STACK);
+        if f.slots[sf.slot.index()].align >= width && sf.off % i64::from(width) == 0 {
+            flags = flags.with(MemFlags::ALIGNED);
+        }
+        let st = f.make_inst(InstData::Store { flags, value: cur[sf.var as usize], addr: a, offset: sf.off as i32 }, &[]);
+        out.push(st);
+    }
+}
+
+fn push_sync_loads(
+    f: &mut Function,
+    out: &mut Vec<Inst>,
+    fields: &[SyncField],
+    cur: &mut [Value],
+    log: &mut Vec<(u32, Value)>,
+) {
+    let mut addr: Option<(StackSlot, Value)> = None;
+    for sf in fields {
+        let a = match addr {
+            Some((s, a)) if s == sf.slot => a,
+            _ => {
+                let ptr_ty = f.ptr_ty();
+                let (ai, a) = make1(f, InstData::StackAddr { slot: sf.slot, offset: 0 }, ptr_ty);
+                out.push(ai);
+                addr = Some((sf.slot, a));
+                a
+            }
+        };
+        let width = sf.ty.bytes();
+        let mut flags = MemFlags::NOTRAP.with(MemFlags::STACK);
+        if f.slots[sf.slot.index()].align >= width && sf.off % i64::from(width) == 0 {
+            flags = flags.with(MemFlags::ALIGNED);
+        }
+        let (li, lv) = make1(f, InstData::Load { ty: sf.ty, flags, addr: a, offset: sf.off as i32 }, sf.ty);
+        out.push(li);
+        log.push((sf.var, cur[sf.var as usize]));
+        cur[sf.var as usize] = lv;
+    }
+}
+
 fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[Option<BitSet>]) -> bool {
     let mut kept = Kept::take();
     let Scratch { acc_of, live, defb, placed, df, phis, out, def_blocks, ue_blocks, def_stamp, use_stamp, log, work } = &mut kept.0;
@@ -2820,6 +2946,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let mut written: Vec<u128> = Vec::new();
     // Slots promoted only outside their escaped region: (slot, first var, fields).
     let mut partial: Vec<(StackSlot, u32, Vec<Field>)> = Vec::new();
+    // Calls that touch a promoted slot without keeping its address.
+    let mut sync_sites: Vec<SyncSite> = Vec::new();
     // Every edge into a slot's escaped region stores every field back, and
     // keeps the fields alive up to it. Slots that the cleanup code of a
     // function with thousands of unwinding calls drops have thousands of
@@ -2897,8 +3025,50 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         if !fits_param_budget(max_params, var_ty.len(), fields.len()) {
             continue;
         }
+        // Calls whose address use does not outlive them are synchronized in
+        // place. If one cannot be (its continuation has other predecessors),
+        // leave the slot in memory rather than promote only part of it.
+        let mut sync_plan: SmallVec<[(Inst, Block, Block); 2]> = SmallVec::new();
+        let mut sync_ok = true;
+        for &(call, cb) in &su.syncs {
+            let reload = invoke_normal_after(f, cb, call).unwrap_or(cb);
+            if let Some(m) = &regions[si] {
+                if m.contains(cb.index()) {
+                    continue;
+                }
+                if m.contains(reload.index()) {
+                    sync_ok = false;
+                    break;
+                }
+            }
+            if reload != cb {
+                let preds = cfg.preds(reload);
+                if preds.len() != 1 || preds[0] != cb {
+                    sync_ok = false;
+                    break;
+                }
+            }
+            sync_plan.push((call, cb, reload));
+        }
+        if !sync_ok {
+            continue;
+        }
         let base = var_ty.len() as u32;
         var_ty.extend(fields.iter().map(|fl| fl.ty));
+        for &(call, cb, reload) in &sync_plan {
+            let mut sync_fields: SmallVec<[SyncField; 4]> = SmallVec::new();
+            for (k, fl) in fields.iter().enumerate() {
+                sync_fields.push(SyncField { slot: StackSlot::new(si), var: base + k as u32, off: fl.off, ty: fl.ty });
+            }
+            if sync_fields.is_empty() {
+                continue;
+            }
+            if let Some(site) = sync_sites.iter_mut().find(|s| s.inst == call && s.reload == reload) {
+                site.fields.extend(sync_fields);
+            } else {
+                sync_sites.push(SyncSite { inst: call, block: cb, reload, fields: sync_fields });
+            }
+        }
         if regions[si].is_some() {
             partial.push((StackSlot::new(si), base, fields.clone()));
         }
@@ -2948,6 +3118,18 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     }
     let nvars = var_ty.len();
     let nb = f.blocks.len();
+    let mut sync_stores: FxHashMap<Inst, SmallVec<[SyncField; 4]>> = FxHashMap::default();
+    let mut sync_reloads_after: FxHashMap<Inst, SmallVec<[SyncField; 4]>> = FxHashMap::default();
+    let mut sync_reloads_at: Vec<SmallVec<[SyncField; 4]>> = vec![SmallVec::new(); nb];
+    for site in &sync_sites {
+        sync_stores.entry(site.inst).or_default().extend_from_slice(&site.fields);
+        acc_blocks.insert(site.block.index());
+        if site.reload == site.block {
+            sync_reloads_after.entry(site.inst).or_default().extend_from_slice(&site.fields);
+        } else {
+            sync_reloads_at[site.reload.index()].extend_from_slice(&site.fields);
+        }
+    }
 
     // Per-var def blocks and upward-exposed use blocks.
     // Within each slot, `su.accesses` is already in `(rpo_block, inst)` order,
@@ -2985,6 +3167,19 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         if a.store && def_stamp[v] != bs {
             def_stamp[v] = bs;
             def_blocks[v].push(b);
+        }
+    }
+    // A `nocapture` call reads the fields (they are stored before it) and
+    // defines them again (they are loaded after it).
+    for site in &sync_sites {
+        for sf in &site.fields {
+            let v = sf.var as usize;
+            if !ue_blocks[v].contains(&site.block) {
+                ue_blocks[v].push(site.block);
+            }
+            if !def_blocks[v].contains(&site.reload) {
+                def_blocks[v].push(site.reload);
+            }
         }
     }
 
@@ -3181,7 +3376,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             }
             // Fast path: when this block has no promoted accesses (and no entry
             // prefix to prepend), avoid taking/copying `insts` or querying `acc_of`.
-            if !acc_blocks.contains(b.index()) && !(b == entry && !entry_prefix.is_empty()) {
+            if !acc_blocks.contains(b.index())
+                && sync_reloads_at[b.index()].is_empty()
+                && !(b == entry && !entry_prefix.is_empty())
+            {
                 if alias_bloom != 0 {
                     let n_insts = f.blocks[b.index()].insts.len();
                     for k in 0..n_insts {
@@ -3257,6 +3455,13 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 out.reserve(old.len() + entry_prefix.len());
                 out.append(&mut entry_prefix);
             }
+            if !sync_reloads_at[b.index()].is_empty() {
+                if !dirty_out {
+                    dirty_out = true;
+                    out.clear();
+                }
+                push_sync_loads(f, out, &sync_reloads_at[b.index()], &mut cur, log);
+            }
             let last_idx = old.len().saturating_sub(1);
             for (idx, &i) in old.iter().enumerate() {
                 let ai = acc_of[i.index()];
@@ -3321,8 +3526,19 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                             }
                         }
                     }
+                    if let Some(fields) = sync_stores.get(&i) {
+                        if !dirty_out {
+                            dirty_out = true;
+                            out.clear();
+                            out.extend_from_slice(&old[..idx]);
+                        }
+                        push_sync_stores(f, out, fields, &cur);
+                    }
                     if dirty_out {
                         out.push(i);
+                    }
+                    if let Some(fields) = sync_reloads_after.get(&i) {
+                        push_sync_loads(f, out, fields, &mut cur, log);
                     }
                     continue;
                 }
@@ -3887,7 +4103,7 @@ block0(v0: i64, v1: i64):
 "#).unwrap();
         let f = module.bodies[0].as_mut().unwrap();
         let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
-        let an = analyze(f, &rpo, Vec::new());
+        let an = analyze(f, &rpo, Vec::new(), None);
         assert!(expand_memops(f, &an));
         let mut seen = Vec::new();
         for (_, i) in f.layout_insts() {
@@ -3938,7 +4154,7 @@ block0(a: v256, p: i64):
 "#).unwrap();
         let f = module.bodies[0].as_mut().unwrap();
         let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
-        let an = analyze(f, &rpo, Vec::new());
+        let an = analyze(f, &rpo, Vec::new(), None);
         assert!(expand_memops(f, &an));
         let mut p0 = None;
         let mut aligned_chunks = 0;
