@@ -344,6 +344,12 @@ enum NK {
     Splat(Value),
     /// Broadcast a scalar `i8` condition (`!= 0`) into an all-0s / all-1s lane mask.
     SplatMask(Value),
+    /// Broadcast lane `lane` of the already-packed vector node `src` across all
+    /// lanes. Used when a scalar is both a lane of an existing vector bundle
+    /// (e.g. one element of a packed load) and the splat operand of another
+    /// bundle: `extractlane` + `splat` would move the value through a GPR, while
+    /// a shuffle broadcasts it in the vector domain.
+    SplatLane { src: u32, lane: u8 },
     Const(u128),
     Gather,
     /// `[a0 + a1, b0 + b1]` of two f64x2 vectors: the lanes are the
@@ -557,6 +563,15 @@ impl<'a> Graph<'a> {
     }
 
     fn own(&mut self, i: Inst, v: Value, id: u32, lane: u8) {
+        // A lane instruction already owned by another vector bundle may be
+        // rebuilt into a second bundle (shared scalar subexpressions across
+        // bundles, e.g. one dot-product tap reused by two output lanes). Its
+        // first owner keeps the scalar mapping; the rebuilt node only reuses
+        // the lane values through its own vector SSA, and `memo` finds the
+        // first node when the same lane bundle is requested again.
+        if self.owner.contains_key(&i) {
+            return;
+        }
         self.owner.insert(i, id);
         self.lane_of.insert(v, (id, lane));
         self.log.push((None, Some(i), Some(v)));
@@ -613,8 +628,16 @@ impl<'a> Graph<'a> {
         // One scalar: splat (or a constant).
         if lanes.iter().all(|&v| v == lanes[0]) {
             let v = lanes[0];
-            if self.lane_of.contains_key(&v) {
-                return None;
+            if let Some(&(src, lane)) = self.lane_of.get(&v) {
+                // The scalar is already a lane of a packed node: broadcast that
+                // lane in the vector domain instead of refusing to build.
+                let w = ty.bits();
+                if f.value_type(v).bits() != w || self.nodes[src as usize].ty.bits() != w {
+                    return None;
+                }
+                let id = self.leaf(lanes, NK::SplatLane { src, lane }, ty);
+                self.nodes[id as usize].ops.push(src);
+                return Some(id);
             }
             if let Some((_, bits)) = const_of(f, v) {
                 return Some(self.leaf(lanes, NK::Const(crate::fold::vsplat(shape, bits)), ty));
@@ -638,7 +661,7 @@ impl<'a> Graph<'a> {
     fn build_op(&mut self, lanes: &Lanes, ty: Type, shape: VecShape, depth: u32) -> Option<u32> {
         let f = self.f;
         let insts: SmallVec<[Inst; 4]> = lanes.iter().map(|&v| self.local(v)).collect::<Option<_>>()?;
-        if insts.iter().any(|i| self.owner.contains_key(i) || self.hroots.contains(i) || f.num_results(*i) != 1) {
+        if insts.iter().any(|i| self.hroots.contains(i) || f.num_results(*i) != 1) {
             return None;
         }
         if !self.no_pack.is_empty() && lanes.iter().any(|v| self.no_pack.contains(v)) {
@@ -1245,6 +1268,10 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
                 let at = [*a, *b].iter().filter_map(|&v| g.local(v)).map(|i| g.pos[&i] + 1).max().unwrap_or(0);
                 (at, false)
             }
+            NK::SplatLane { src, .. } => {
+                let s = &g.nodes[*src as usize];
+                (s.at, s.hoist)
+            }
             NK::Op(_) => (n.ops.iter().map(|&o| g.nodes[o as usize].at).max().unwrap_or(0), false),
             NK::Load { addr, offset, loads, .. } => {
                 let ps: SmallVec<[u32; 4]> = loads.iter().map(|i| g.pos[i]).collect();
@@ -1334,12 +1361,12 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
         let nd = &g.nodes[id];
         let movable = match nd.nk {
             NK::Op(_) | NK::PairAdd(..) => true,
-            NK::Splat(_) | NK::SplatMask(_) | NK::Gather | NK::BitcastI128(_) => !nd.hoist,
+            NK::Splat(_) | NK::SplatMask(_) | NK::Gather | NK::BitcastI128(_) | NK::SplatLane { .. } => !nd.hoist,
             _ => false,
         };
         if movable {
             let desired = match nd.nk {
-                NK::Op(_) => nd.lanes.iter().filter_map(|&v| g.local(v)).map(|i| g.pos[&i]).max().unwrap_or(0),
+                NK::Op(_) | NK::SplatLane { .. } => nd.lanes.iter().filter_map(|&v| g.local(v)).map(|i| g.pos[&i]).max().unwrap_or(0),
                 _ => u32::MAX,
             };
             let late = desired.min(limit[id]).min(term);
@@ -1533,6 +1560,7 @@ fn plan_extracts(g: &Graph, extracts: Ext, aux_dead: usize) -> Option<Plan> {
         added += match n.nk {
             NK::Op(_) | NK::Load { .. } | NK::Splat(_) | NK::PairAdd(..) | NK::BitcastI128(_) => 1,
             NK::SplatMask(_) => 3,
+            NK::SplatLane { .. } => 1,
             NK::Param(_) => 0,
             NK::Const(_) => usize::from(g.lp.is_some()),
             NK::Gather => n.lanes.len(),
@@ -1599,6 +1627,7 @@ fn rough_profit(g: &Graph) -> bool {
             NK::BitcastI128(v) if g.outside_loop(v) => 0,
             NK::Splat(_) | NK::BitcastI128(_) => 1,
             NK::SplatMask(_) => 3,
+            NK::SplatLane { .. } => 1,
             NK::Gather => n.lanes.len(),
             NK::Param(_) | NK::Const(_) => 0,
         };
@@ -1648,6 +1677,16 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
                     put(&mut ins, &mut hoisted, n.at, n.hoist, i);
                 }
                 vs
+            }
+            NK::SplatLane { src, lane } => {
+                // Broadcast byte range of lane `lane` of the source vector: a
+                // single shuffle (`vpshufd`/`vpermilps` for 32-bit lanes).
+                let lane_bytes = nodes[*src as usize].ty.bits() as usize / 8;
+                let idx: [u8; 16] = std::array::from_fn(|i| (*lane as usize * lane_bytes + i % lane_bytes) as u8);
+                let s = vecs[*src as usize];
+                let (i, v) = make1(f, InstData::Shuffle { args: [s, s], idx }, Type::V128);
+                put(&mut ins, &mut hoisted, n.at, n.hoist, i);
+                v
             }
             NK::Gather => {
                 let (i, mut v) = make1(f, InstData::Splat { shape, arg: n.lanes[0] }, Type::V128);
@@ -5222,6 +5261,136 @@ block8:
             check_refines(&run_outcome(&orig, p18_f, &fargs, 500), &run_outcome(&m, p18_f, &fargs, 500)).unwrap();
             let w128 = Val::new(Type::I128, (w0 as u128) | ((w1 as u128) << 64));
             check_refines(&run_outcome(&orig, i128_fn, &[w128], 500), &run_outcome(&m, i128_fn, &[w128], 500)).unwrap();
+        }
+    }
+
+    /// 4-lane `true_peak` shape: the four scalar loads of one group pack into
+    /// one `v128` load (the peak update), and the same loaded lanes are the
+    /// splat operands of the four dot products. A lane that already belongs to
+    /// the packed load must be broadcast from the vector (`SplatLane`) instead
+    /// of being refused (leaving the dots scalar) or extracted to a GPR and
+    /// re-inserted. The loop-carried peaks stay one `v128` param.
+    #[test]
+    fn slp_vectorizes_true_peak_lane_shapes() {
+        let src = r#"
+func @tp(i64) -> f32 export {
+  ss0 = slot 32 align 4
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  four = iconst.i64 4
+  p = stack_addr ss0
+  z = fconst.f32 0x00000000
+  f1 = fconst.f32 0x3f800000
+  f2 = fconst.f32 0x40000000
+  f3 = fconst.f32 0x40400000
+  f4 = fconst.f32 0xc0800000
+  store f1, p
+  store f2, p+4
+  store f3, p+8
+  store f4, p+12
+  store f2, p+16
+  store f3, p+20
+  store f4, p+24
+  store f1, p+28
+  jump block1(zero, p, z, z, z, z)
+block1(i: i64, q: i64, p0: f32, p1: f32, p2: f32, p3: f32):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  l0 = load.f32 notrap q
+  l1 = load.f32 notrap q+4
+  l2 = load.f32 notrap q+8
+  l3 = load.f32 notrap q+12
+  a0 = fabs.f32 l0
+  a1 = fabs.f32 l1
+  a2 = fabs.f32 l2
+  a3 = fabs.f32 l3
+  b0 = fcmp gt p0, a0
+  s0 = select b0, p0, a0
+  b1 = fcmp gt p1, a1
+  s1 = select b1, p1, a1
+  b2 = fcmp gt p2, a2
+  s2 = select b2, p2, a2
+  b3 = fcmp gt p3, a3
+  s3 = select b3, p3, a3
+  k0 = fconst.f32 0x3f800000
+  k1 = fconst.f32 0x3f000000
+  k2 = fconst.f32 0x40000000
+  k3 = fconst.f32 0xbf800000
+  k4 = fconst.f32 0x3e800000
+  k5 = fconst.f32 0xbf000000
+  k6 = fconst.f32 0x3f400000
+  k7 = fconst.f32 0xbe800000
+  t00 = fmul l0, k0
+  t01 = fmul l1, k1
+  u0 = fadd t00, t01
+  t02 = fmul l2, k2
+  v0 = fadd u0, t02
+  t03 = fmul l3, k3
+  o0 = fadd v0, t03
+  t10 = fmul l0, k4
+  t11 = fmul l1, k1
+  u1 = fadd t10, t11
+  t12 = fmul l2, k5
+  v1 = fadd u1, t12
+  t13 = fmul l3, k6
+  o1 = fadd v1, t13
+  t20 = fmul l0, k7
+  t21 = fmul l1, k2
+  u2 = fadd t20, t21
+  t22 = fmul l2, k0
+  v2 = fadd u2, t22
+  t23 = fmul l3, k4
+  o2 = fadd v2, t23
+  t30 = fmul l0, k6
+  t31 = fmul l1, k5
+  u3 = fadd t30, t31
+  t32 = fmul l2, k3
+  v3 = fadd u3, t32
+  t33 = fmul l3, k7
+  o3 = fadd v3, t33
+  c0 = fabs.f32 o0
+  e0 = fcmp gt s0, c0
+  r0 = select e0, s0, c0
+  c1 = fabs.f32 o1
+  e1 = fcmp gt s1, c1
+  r1 = select e1, s1, c1
+  c2 = fabs.f32 o2
+  e2 = fcmp gt s2, c2
+  r2 = select e2, s2, c2
+  c3 = fabs.f32 o3
+  e3 = fcmp gt s3, c3
+  r3 = select e3, s3, c3
+  i2 = iadd i, one
+  qn = iadd q, four
+  jump block1(i2, qn, r0, r1, r2, r3)
+block3:
+  h0 = fmax p0, p1
+  h1 = fmax h0, p2
+  h2 = fmax h1, p3
+  return h2
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("tp").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        let changed = crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        let text = format!("{f}");
+        assert!(changed, "expected SLP to pack the loop:\n{text}");
+        assert!(text.contains("vfmul.f32x4"), "expected vector dot products:\n{text}");
+        assert!(text.contains("vselect") && text.contains("vfcmp.f32x4"), "expected vector max/select:\n{text}");
+        assert!(
+            text.contains("shuffle") || text.contains("splat.f32x4"),
+            "expected the four loaded lanes to be broadcast into the dot products:\n{text}"
+        );
+        for n in [0u64, 1, 2] {
+            let args = [Val::u64(n)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
         }
     }
 }
