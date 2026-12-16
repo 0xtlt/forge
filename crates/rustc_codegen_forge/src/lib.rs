@@ -41,6 +41,8 @@ extern crate rustc_index;
 extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
+#[cfg(test)]
+extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 #[cfg(forge_rustc_1_100)]

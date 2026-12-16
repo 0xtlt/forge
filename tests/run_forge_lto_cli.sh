@@ -189,6 +189,40 @@ for ty in staticlib cdylib; do
         cat "$ty.log"; fail "-Clto $ty: build"
     fi
 done
+# A single-type staticlib with a `global_asm!` dependency must preserve the
+# upstream `*.rcgu.asm.o` object listed in `lib.rmeta-link` under both
+# `-Clto=fat` and `-Clto=thin`.
+cat > sl_asm.rs <<'RS'
+#[no_mangle]
+pub extern "C" fn forge_sl_asm_run() -> u64 {
+    let mut x = 1u64;
+    for i in 0..1000 { x = asm::add(plain::mix(x, i), i); }
+    x
+}
+RS
+cat > sl_asm_main.c <<'C'
+#include <inttypes.h>
+#include <stdio.h>
+extern uint64_t forge_sl_asm_run(void);
+int main(void) {
+    printf("%" PRIu64 "\n", forge_sl_asm_run());
+    return 0;
+}
+C
+case "$(uname -s)" in Darwin) SL_LIBS="" ;; *) SL_LIBS="-lpthread -ldl -lm" ;; esac
+for lto in fat thin; do
+    if rustc -Clto=$lto --crate-type staticlib sl_asm.rs -L . --extern plain=libplain.rlib --extern asm=libasm.rlib -o "libsl_asm_$lto.a" 2> "sl_asm_$lto.log"; then
+        if "${CC:-cc}" sl_asm_main.c "libsl_asm_$lto.a" $SL_LIBS -o "sl_asm_$lto" 2> "sl_asm_cc_$lto.log" && [ "$(./"sl_asm_$lto")" = "$want" ]; then
+            ok "-Clto=$lto staticlib with global_asm! dep: links and runs"
+        else
+            cat "sl_asm_cc_$lto.log"
+            fail "-Clto=$lto staticlib with global_asm! dep: link or output"
+        fi
+    else
+        cat "sl_asm_$lto.log"
+        fail "-Clto=$lto staticlib with global_asm! dep: build"
+    fi
+done
 # Multi-crate-type combinations and dylib stay refused.
 if rustc -Clto --crate-type staticlib --crate-type cdylib lib.rs --extern plain=libplain.rlib --out-dir . 2> multi.log; then
     fail "-Clto staticlib+cdylib: accepted"

@@ -558,7 +558,7 @@ pub(crate) fn cli_requested(sess: &rustc_session::Session) -> bool {
 /// The crate types `-C lto` is supported for: an executable (or rlib), a
 /// single-type `cdylib`, and a single-type `staticlib`.
 ///
-/// Under `-C lto` rustc links no Rust `.rcgu.o` object of an rlib and omits
+/// Under `-C lto` rustc links no Rust object of an rlib and omits
 /// `symbols.o`:
 /// * An executable links unmerged rlibs via [`relink_upstream_objects`].
 /// * A `wasm32` `cdylib` passes `--export` flags to `wasm-ld`.
@@ -568,7 +568,8 @@ pub(crate) fn cli_requested(sess: &rustc_session::Session) -> bool {
 ///   than silently dropping unreferenced `#[no_mangle]`, `#[export_name]`,
 ///   `#[used]`, or constructor items.
 /// * A `staticlib` has no linker invocation, so [`upstream_archive_objects`]
-///   adds unmerged upstream `.rcgu.o` objects as modules of its archive.
+///   adds unmerged upstream Rust objects (from `lib.rmeta-link`) as modules of
+///   its archive.
 ///
 /// Multi-type lists combining `staticlib` or `cdylib` with other crate types
 /// (such as `["staticlib", "cdylib"]` or `["staticlib", "rlib"]`) are rejected
@@ -1117,17 +1118,20 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         };
     }
     let dylib = types == [CrateType::Dylib] && dylib_enabled();
+    let drops_upstream = drops_upstream_objects(tcx.sess);
     // A WebAssembly `cdylib` (a module whose exports JavaScript or a host
     // calls) is a whole program under the contract of its exports. A native
-    // `cdylib` only enters whole-program LTO under `-C lto`, where rustc omits
-    // upstream `.rcgu.o` objects and `symbols.o`.
+    // `cdylib` only enters whole-program LTO when rustc drops upstream Rust
+    // objects and `symbols.o` (fat LTO, or thin LTO without
+    // `-C linker-plugin-lto`).
     let wasm = tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
-    let cdylib = types == [CrateType::Cdylib] && (wasm || cli_requested(tcx.sess));
-    let native_cdylib_cli_lto = cdylib && !wasm && drops_upstream_objects(tcx.sess);
-    // A `staticlib` under `-C lto`: rustc bundles no Rust object of an rlib
-    // into the archive, so the whole-program step is what puts the
+    let cdylib = types == [CrateType::Cdylib] && (wasm || drops_upstream);
+    let native_cdylib_cli_lto = cdylib && !wasm;
+    // A `staticlib` when rustc drops upstream Rust objects (fat LTO, or thin
+    // LTO without `-C linker-plugin-lto`): rustc bundles no Rust object of an
+    // rlib into the archive, so the whole-program step is what puts the
     // dependencies' code in the crate's own object.
-    let staticlib = types == [CrateType::StaticLib] && cli_requested(tcx.sess);
+    let staticlib = types == [CrateType::StaticLib] && drops_upstream;
     if !dylib && !cdylib && !staticlib && (types != [CrateType::Executable] || (auto() && tcx.sess.opts.test)) {
         return Role::None;
     }
@@ -6353,20 +6357,33 @@ pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut 
     Ok(())
 }
 
-/// Whether an `.rlib` archive member is a rustc codegen-unit object file
-/// (`*.rcgu.o`), matching `rustc_codegen_ssa`'s `skip_objects` filter under
-/// `-C lto`. Non-CGU objects bundled into an `.rlib` (such as C objects from
-/// `cc` or `#[link(kind = "static", modifiers = "+bundle")]`) are still copied
-/// into a `staticlib` by rustc itself and must not be duplicated.
-fn is_rlib_cgu_object(name: &[u8]) -> bool {
-    name.ends_with(b".rcgu.o")
+fn read_rmeta_link(
+    data: &[u8],
+    rlib: &Path,
+    is_like_aix: bool,
+) -> Option<rustc_codegen_ssa::back::rmeta_link::RmetaLink> {
+    #[cfg(forge_rustc_1_102)]
+    {
+        rustc_codegen_ssa::back::rmeta_link::read_from_data(data, rlib, is_like_aix)
+    }
+    #[cfg(not(forge_rustc_1_102))]
+    {
+        let _ = is_like_aix;
+        rustc_codegen_ssa::back::rmeta_link::read_from_data(data, rlib)
+    }
 }
 
-/// Reads every rustc CGU object (`*.rcgu.o`) out of an unmerged `.rlib`
-/// archive. Rejects thin archives and bitcode-only `-C linker-plugin-lto`
-/// members rather than silently omitting code or emitting raw bitcode into a
-/// native `staticlib`.
-fn extract_rlib_cgu_objects(rlib: &Path) -> Result<Vec<Vec<u8>>, String> {
+/// Reads the Rust object members listed in an unmerged `.rlib`'s
+/// `lib.rmeta-link` (`RmetaLink::rust_object_files`), matching the exact
+/// `ArchiveEntryKind::RustObj` entries that `rustc_codegen_ssa`'s
+/// `link_staticlib` skips under `-C lto` (including `*.rcgu.o` and
+/// `*.rcgu.asm.o`, while leaving bundled native C objects untouched so they
+/// are never duplicated).
+///
+/// Rejects thin archives, archives missing valid `lib.rmeta-link` metadata,
+/// and bitcode-only `-C linker-plugin-lto` members rather than silently
+/// omitting code or emitting raw bitcode into a native `staticlib`.
+fn extract_rlib_cgu_objects(rlib: &Path, is_like_aix: bool) -> Result<Vec<Vec<u8>>, String> {
     let data = std::fs::read(rlib).map_err(|e| format!("rustc_codegen_forge: reading {}: {e}", rlib.display()))?;
     let archive = object::read::archive::ArchiveFile::parse(&*data)
         .map_err(|e| format!("rustc_codegen_forge: {} is not an archive: {e}", rlib.display()))?;
@@ -6376,10 +6393,18 @@ fn extract_rlib_cgu_objects(rlib: &Path) -> Result<Vec<Vec<u8>>, String> {
             rlib.display(),
         ));
     }
+    let Some(rmeta_link) = read_rmeta_link(&data, rlib, is_like_aix) else {
+        return Err(format!(
+            "rustc_codegen_forge: {} is missing valid `lib.rmeta-link` metadata and cannot be bundled into a `staticlib` under `-C lto`",
+            rlib.display(),
+        ));
+    };
+    let rust_objects: rustc_hash::FxHashSet<&[u8]> =
+        rmeta_link.rust_object_files.iter().map(String::as_bytes).collect();
     let mut objects = Vec::new();
     for member in archive.members() {
         let member = member.map_err(|e| format!("rustc_codegen_forge: reading {}: {e}", rlib.display()))?;
-        if !is_rlib_cgu_object(member.name()) {
+        if !rust_objects.contains(member.name()) {
             continue;
         }
         let bytes = member
@@ -6398,11 +6423,11 @@ fn extract_rlib_cgu_objects(rlib: &Path) -> Result<Vec<Vec<u8>>, String> {
     Ok(objects)
 }
 
-/// Under `-C lto` rustc archives no Rust `.rcgu.o` object of upstream rlibs:
-/// the ones the whole-program step did not merge are handed to the linker from
-/// their rlibs ([`relink_upstream_objects`]). A `staticlib` has no linker
-/// invocation, so its archive takes those `.rcgu.o` objects as modules of its
-/// own.
+/// Under `-C lto` rustc archives no Rust object listed in `lib.rmeta-link` of
+/// upstream rlibs: the ones the whole-program step did not merge are handed to
+/// the linker from their rlibs ([`relink_upstream_objects`]). A `staticlib`
+/// has no linker invocation, so its archive takes those Rust objects as
+/// modules of its own.
 ///
 /// Only the plain `staticlib` output (`crate-type = ["staticlib"]`): a
 /// multi-type compilation is rejected by [`check_cli_crate_types`].
@@ -6423,9 +6448,12 @@ pub(crate) fn upstream_archive_objects(
     let merged = crate::driver::merged();
     let mut rlibs: Vec<PathBuf> = Vec::new();
     for &cnum in &info.used_crates {
+        // Match `rustc_codegen_ssa::back::link::ignored_for_lto`: when the
+        // target lowers builtins, rustc keeps `compiler_builtins` and
+        // `no_builtins` crates in the staticlib archive itself.
         if list.get(cnum) != Some(&Linkage::Static)
-            || info.compiler_builtins == Some(cnum)
-            || info.is_no_builtins.contains(&cnum)
+            || (!sess.target.no_builtins
+                && (info.compiler_builtins == Some(cnum) || info.is_no_builtins.contains(&cnum)))
         {
             continue;
         }
@@ -6439,7 +6467,7 @@ pub(crate) fn upstream_archive_objects(
     }
     let mut modules = Vec::new();
     for rlib in &rlibs {
-        for bytes in extract_rlib_cgu_objects(rlib)? {
+        for bytes in extract_rlib_cgu_objects(rlib, sess.target.is_like_aix)? {
             let i = modules.len();
             let path = outputs.temp_path_for_cgu(OutputType::Object, &format!("forge-upstream.{i}"));
             std::fs::write(&path, &bytes).map_err(|e| format!("rustc_codegen_forge: writing {}: {e}", path.display()))?;
@@ -6486,32 +6514,64 @@ fn check_cli_crate_types_rejects_multi_type_and_unsupported() {
     }
 }
 
+#[cfg(test)]
+fn make_test_rmeta_link(rust_objects: &[&str], native_libs: &[Option<&str>]) -> Vec<u8> {
+    use rustc_serialize::Encodable as _;
+    use rustc_serialize::opaque::MAGIC_END_BYTES;
+    use rustc_serialize::opaque::mem_encoder::MemEncoder;
+    let rust_object_files: Vec<String> = rust_objects.iter().map(|s| (*s).to_string()).collect();
+    let native_lib_filenames: Vec<Option<String>> =
+        native_libs.iter().map(|s| s.map(str::to_string)).collect();
+    let mut encoder = MemEncoder::new();
+    rust_object_files.encode(&mut encoder);
+    native_lib_filenames.encode(&mut encoder);
+    let mut data = encoder.finish();
+    data.extend_from_slice(MAGIC_END_BYTES);
+    data
+}
+
 #[test]
 fn extract_rlib_cgu_objects_selects_only_rcgu_members() {
     let dir = std::env::temp_dir().join(format!("forge-rlib-cgu-extract-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Includes Wasm (`\0asm`), COFF bigobj, COFF ARMNT, COFF ARM64EC, ELF, and Mach-O
-    // `*.rcgu.o` members, plus bundled C / asm `.o` objects and metadata that must be skipped.
+    // Includes Wasm (`\0asm`), COFF bigobj, COFF ARMNT, COFF ARM64EC, ELF,
+    // Mach-O, and global_asm `*.rcgu.asm.o` members listed in `lib.rmeta-link`,
+    // plus bundled C / unlisted `.o` objects and metadata that must be skipped.
     let wasm_obj = b"\0asm\x01\x00\x00\x00";
     let coff_bigobj = b"\x00\x00\xff\xff\x02\x00\x64\x86";
     let coff_armnt = b"\xc4\x01\x00\x00";
     let coff_arm64ec = b"\x41\xa6\x00\x00";
     let elf_obj = b"\x7fELF\x02\x01\x01\x00";
     let macho_obj = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01";
+    let asm_obj = b"\x7fELFglobal-asm-object";
     let bundled_c_obj = b"\x7fELFbundled-c-object";
+
+    let rmeta_link = make_test_rmeta_link(
+        &[
+            "g.rcgu.asm.o",
+            "w.rcgu.o",
+            "b.rcgu.o",
+            "a.rcgu.o",
+            "e.rcgu.o",
+            "l.rcgu.o",
+            "m.rcgu.o",
+        ],
+        &[Some("c_helper.o")],
+    );
 
     let rlib = dir.join("libmixed.rlib");
     std::fs::write(
         &rlib,
         make_test_archive(&[
             ("lib.rmeta", b"meta"),
-            ("lib.rmeta-link", b"link-meta"),
+            ("lib.rmeta-link", &rmeta_link),
             ("meta.bin", b"old-meta"),
             ("c_helper.o", bundled_c_obj),
             ("c_helper.obj", coff_bigobj),
-            ("mod.asm.o", elf_obj),
+            ("unlisted.rcgu.o", bundled_c_obj),
+            ("g.rcgu.asm.o", asm_obj),
             ("w.rcgu.o", wasm_obj),
             ("b.rcgu.o", coff_bigobj),
             ("a.rcgu.o", coff_armnt),
@@ -6521,10 +6581,11 @@ fn extract_rlib_cgu_objects_selects_only_rcgu_members() {
         ]),
     )
     .unwrap();
-    let extracted = extract_rlib_cgu_objects(&rlib).unwrap();
+    let extracted = extract_rlib_cgu_objects(&rlib, false).unwrap();
     assert_eq!(
         extracted,
         vec![
+            asm_obj.to_vec(),
             wasm_obj.to_vec(),
             coff_bigobj.to_vec(),
             coff_armnt.to_vec(),
@@ -6534,19 +6595,60 @@ fn extract_rlib_cgu_objects_selects_only_rcgu_members() {
         ]
     );
 
-    // Raw and wrapped LLVM bitcode inside `*.rcgu.o` must fail cleanly.
+    // Missing or corrupt `lib.rmeta-link` must fail cleanly.
+    let missing_rmeta_link = dir.join("libno_rmeta_link.rlib");
+    std::fs::write(
+        &missing_rmeta_link,
+        make_test_archive(&[("lib.rmeta", b"meta"), ("cgu0.rcgu.o", elf_obj)]),
+    )
+    .unwrap();
+    let err = extract_rlib_cgu_objects(&missing_rmeta_link, false).unwrap_err();
+    assert!(err.contains("lib.rmeta-link"), "unexpected error for missing lib.rmeta-link: {err}");
+
+    let corrupt_rmeta_link = dir.join("libcorrupt_rmeta_link.rlib");
+    std::fs::write(
+        &corrupt_rmeta_link,
+        make_test_archive(&[
+            ("lib.rmeta", b"meta"),
+            ("lib.rmeta-link", b"not-valid-rmeta-link"),
+            ("cgu0.rcgu.o", elf_obj),
+        ]),
+    )
+    .unwrap();
+    let err = extract_rlib_cgu_objects(&corrupt_rmeta_link, false).unwrap_err();
+    assert!(err.contains("lib.rmeta-link"), "unexpected error for corrupt lib.rmeta-link: {err}");
+
+    // Raw and wrapped LLVM bitcode inside a listed Rust object must fail cleanly.
+    let bc_rmeta_link = make_test_rmeta_link(&["cgu0.rcgu.o"], &[]);
     let raw_bc = dir.join("libraw_bc.rlib");
-    std::fs::write(&raw_bc, make_test_archive(&[("cgu0.rcgu.o", b"BC\xc0\xde\x35\x14\x00\x00")])).unwrap();
-    assert!(extract_rlib_cgu_objects(&raw_bc).is_err());
+    std::fs::write(
+        &raw_bc,
+        make_test_archive(&[
+            ("lib.rmeta-link", &bc_rmeta_link),
+            ("cgu0.rcgu.o", b"BC\xc0\xde\x35\x14\x00\x00"),
+        ]),
+    )
+    .unwrap();
+    let err = extract_rlib_cgu_objects(&raw_bc, false).unwrap_err();
+    assert!(err.contains("LLVM bitcode"), "unexpected error for raw bitcode: {err}");
 
     let wrapped_bc = dir.join("libwrapped_bc.rlib");
-    std::fs::write(&wrapped_bc, make_test_archive(&[("cgu0.rcgu.o", b"\xde\xc0\x17\x0b\x00\x00\x00\x00")])).unwrap();
-    assert!(extract_rlib_cgu_objects(&wrapped_bc).is_err());
+    std::fs::write(
+        &wrapped_bc,
+        make_test_archive(&[
+            ("lib.rmeta-link", &bc_rmeta_link),
+            ("cgu0.rcgu.o", b"\xde\xc0\x17\x0b\x00\x00\x00\x00"),
+        ]),
+    )
+    .unwrap();
+    let err = extract_rlib_cgu_objects(&wrapped_bc, false).unwrap_err();
+    assert!(err.contains("LLVM bitcode"), "unexpected error for wrapped bitcode: {err}");
 
     // Thin archives must fail cleanly.
     let thin = dir.join("libthin.rlib");
     std::fs::write(&thin, b"!<thin>\n").unwrap();
-    assert!(extract_rlib_cgu_objects(&thin).is_err());
+    let err = extract_rlib_cgu_objects(&thin, false).unwrap_err();
+    assert!(err.contains("thin archive"), "unexpected error for thin archive: {err}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6679,6 +6781,7 @@ int main(int argc, char **argv) {
         ("unwind-thin", &["-Clto=thin"][..]),
         ("abort-thin", &["-Cpanic=abort", "-Clto=thin"][..]),
         ("abort-fat", &["-Cpanic=abort", "-Clto=fat"][..]),
+        ("thin-linker-plugin-lto", &["-Clto=thin", "-Clinker-plugin-lto"][..]),
     ] {
         let sub = dir.join(label);
         std::fs::create_dir_all(&sub).unwrap();
@@ -6716,13 +6819,15 @@ int main(int argc, char **argv) {
             String::from_utf8_lossy(&sl_out.stderr)
         );
 
-        // Verify symbols and ensure the bundled C object is not duplicated.
+        // Verify symbols and ensure neither the bundled C object nor Rust
+        // dependency symbols are duplicated.
         use object::read::{ReadCache, archive::ArchiveFile};
         use object::{Object as _, ObjectSymbol as _};
         let file = ReadCache::new(std::fs::File::open(&archive).unwrap());
         let members = ArchiveFile::parse(&file).unwrap();
         let mut syms: Vec<String> = Vec::new();
         let mut c_helper_defs = 0usize;
+        let mut dep_export_defs = 0usize;
         for member in members.members() {
             let Ok(member) = member else { continue };
             let Ok(data) = member.data(&file) else { continue };
@@ -6732,6 +6837,9 @@ int main(int argc, char **argv) {
                     if name == "forge_c_helper_add" || name == "_forge_c_helper_add" {
                         c_helper_defs += 1;
                     }
+                    if name == "forge_dep_export" || name == "_forge_dep_export" {
+                        dep_export_defs += 1;
+                    }
                     syms.push(name.to_owned());
                 }
             }
@@ -6740,6 +6848,7 @@ int main(int argc, char **argv) {
             assert!(syms.iter().any(|s| s.contains(sym)), "{label}: {sym} missing from archive");
         }
         assert_eq!(c_helper_defs, 1, "{label}: bundled C object was duplicated ({c_helper_defs} definitions)");
+        assert_eq!(dep_export_defs, 1, "{label}: Rust dependency export was duplicated ({dep_export_defs} definitions)");
 
         // Link and execute with a runtime argument so `std::format!` / `Vec` are not constant-folded.
         let exe = sub.join("forge_sl_prog");
