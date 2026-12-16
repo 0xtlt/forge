@@ -2109,13 +2109,42 @@ fn installed_plugins(backend_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Plugins discovered from an explicit `FORGE_BACKEND` path: either a direct
+/// plugin file or a backend directory containing `PLUGIN` directly and/or
+/// under `<toolchain>/<PLUGIN>`. Always returns regular file paths.
+pub(crate) fn plugins_from_backend_path(path: &Path) -> Vec<PathBuf> {
+    if path.is_file() {
+        return vec![path.to_path_buf()];
+    }
+    if path.is_dir() {
+        let mut found = installed_plugins(path);
+        let mut seen = HashSet::new();
+        found.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
+        return found;
+    }
+    Vec::new()
+}
+
+/// Error message when `FORGE_BACKEND` points to `path` and yields no plugin.
+pub(crate) fn forge_backend_error(path: &Path) -> String {
+    if path.is_dir() {
+        format!(
+            "FORGE_BACKEND: no {PLUGIN} found in {}; expected {PLUGIN} or <toolchain>/{PLUGIN} inside it, or a direct path to {PLUGIN}",
+            path.display()
+        )
+    } else {
+        format!("FORGE_BACKEND: {} is not a file or backend directory", path.display())
+    }
+}
+
 /// Every discovered Forge plugin, in priority order: `FORGE_BACKEND` alone if
-/// set, otherwise installed plugins under `$FORGE_HOME/backend/` and any
-/// plugin built next to the `forge` binary. An explicit `FORGE_HOME` prefers
-/// its installed plugins over a sibling next to `forge`.
+/// set (as a file or backend directory), otherwise installed plugins under
+/// `$FORGE_HOME/backend/` and any plugin built next to the `forge` binary. An
+/// explicit `FORGE_HOME` prefers its installed plugins over a sibling next to
+/// `forge`.
 pub(crate) fn find_plugins() -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("FORGE_BACKEND").map(PathBuf::from) {
-        return p.is_file().then_some(p).into_iter().collect();
+        return plugins_from_backend_path(&p);
     }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf));
     let sibling = exe_dir.as_ref().map(|d| d.join(PLUGIN)).filter(|p| p.is_file());
@@ -2136,24 +2165,42 @@ pub(crate) fn find_plugins() -> Vec<PathBuf> {
     all
 }
 
-/// The best Forge plugin for `tc`: one whose marker and `rustc_driver-<hash>`
-/// match `tc`, falling back to the primary installed plugin so callers can
-/// report a clear mismatch.
-pub(crate) fn find_plugin_for(tc: &Toolchain) -> Option<PathBuf> {
-    let plugins = find_plugins();
+/// The best Forge plugin for `tc` from `plugins`: one whose marker and
+/// `rustc_driver-<hash>` match `tc`, falling back to the primary installed
+/// plugin so callers can report a clear mismatch.
+pub(crate) fn select_plugin_for(plugins: &[PathBuf], tc: &Toolchain) -> Option<PathBuf> {
     let matching: Vec<&PathBuf> = plugins.iter().filter(|p| plugin_mismatch(p, tc).is_none()).collect();
     if let Some(&with_marker) = matching.iter().find(|p| Marker::read(p).is_some()) {
         return Some(with_marker.clone());
     }
+    let parent_is = |p: &Path, tag: &str| p.parent().and_then(Path::file_name).and_then(OsStr::to_str) == Some(tag);
     if let Some(release) = tc.release()
-        && let Some(&by_dir) = matching.iter().find(|p| p.parent().and_then(Path::file_name).and_then(OsStr::to_str) == Some(release))
+        && let Some(&by_dir) = matching.iter().find(|p| parent_is(p, release))
+    {
+        return Some(by_dir.clone());
+    }
+    if let Some(pinned) = tc.pinned_name()
+        && let Some(&by_dir) = matching.iter().find(|p| parent_is(p, &pinned))
+    {
+        return Some(by_dir.clone());
+    }
+    if let Some(name) = tc.name()
+        && let Some(&by_dir) = matching.iter().find(|p| parent_is(p, &name))
     {
         return Some(by_dir.clone());
     }
     if let Some(&matched) = matching.first() {
         return Some(matched.clone());
     }
-    plugins.into_iter().next()
+    plugins.first().cloned()
+}
+
+/// The best Forge plugin for `tc`: one whose marker and `rustc_driver-<hash>`
+/// match `tc`, falling back to the primary installed plugin so callers can
+/// report a clear mismatch.
+pub(crate) fn find_plugin_for(tc: &Toolchain) -> Option<PathBuf> {
+    let plugins = find_plugins();
+    select_plugin_for(&plugins, tc)
 }
 
 pub(crate) fn allow_untrusted_plugin() -> bool {
@@ -2846,8 +2893,14 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String], wasm_u
     Ok(args)
 }
 
-fn missing_plugin_reason_with(forge_backend_set: bool, forge_home_set: bool) -> String {
-    if !forge_backend_set && forge_home_set {
+fn missing_plugin_reason_with(forge_backend: Option<&Path>, forge_home_set: bool) -> String {
+    if let Some(p) = forge_backend {
+        if p.is_dir() {
+            return forge_backend_error(p);
+        }
+        return "the Forge plugin is missing".into();
+    }
+    if forge_home_set {
         "the Forge plugin is missing under FORGE_HOME (use FORGE_STORE to move only the build store)".into()
     } else {
         "the Forge plugin is missing".into()
@@ -2855,8 +2908,9 @@ fn missing_plugin_reason_with(forge_backend_set: bool, forge_home_set: bool) -> 
 }
 
 fn missing_plugin_reason() -> String {
+    let backend = std::env::var_os("FORGE_BACKEND").map(PathBuf::from);
     missing_plugin_reason_with(
-        std::env::var_os("FORGE_BACKEND").is_some(),
+        backend.as_deref(),
         std::env::var_os("FORGE_HOME").is_some_and(|v| !v.is_empty()),
     )
 }
@@ -7666,7 +7720,7 @@ fn download_release(home: &Path, download: &Download) -> Result<crate::self_upda
         Download::Never => return Err(format!("no {PLUGIN} to install, and --no-download is set:\n{}", no_plugin_hints())),
         Download::Always(requested) => requested.as_ref(),
         Download::IfMissing => match std::env::var_os("FORGE_BACKEND") {
-            Some(p) => return Err(format!("FORGE_BACKEND: {} is not a file", Path::new(&p).display())),
+            Some(p) => return Err(forge_backend_error(Path::new(&p))),
             None => None,
         },
     };
@@ -8464,10 +8518,10 @@ mod tests {
         assert_eq!(frontend_threads(1, false, false), None);
         let warning = broken_warning("the Forge plugin is missing");
         assert!(warning.contains("forge doctor") && warning.contains("forge setup") && !warning.contains('\n'));
-        let home_reason = missing_plugin_reason_with(false, true);
+        let home_reason = missing_plugin_reason_with(None, true);
         assert!(home_reason.contains("the Forge plugin is missing") && home_reason.contains("FORGE_HOME") && home_reason.contains("FORGE_STORE"));
-        assert_eq!(missing_plugin_reason_with(false, false), "the Forge plugin is missing");
-        assert_eq!(missing_plugin_reason_with(true, true), "the Forge plugin is missing");
+        assert_eq!(missing_plugin_reason_with(None, false), "the Forge plugin is missing");
+        assert_eq!(missing_plugin_reason_with(Some(Path::new("/nowhere")), true), "the Forge plugin is missing");
     }
 
     #[test]
@@ -9769,6 +9823,98 @@ mod tests {
         assert_eq!(plugin_mismatch(&plugin, &tc("x86_64-apple-darwin")), None);
         let why = plugin_mismatch(&plugin, &tc("aarch64-apple-darwin")).unwrap();
         assert!(why.ends_with("on x86_64-apple-darwin, not on aarch64-apple-darwin"), "{why}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forge_backend_resolves_file_or_directory_layouts() {
+        let dir = store::test_dir("backend-dir-resolve");
+        let direct_dir = dir.join("direct");
+        fs::create_dir_all(&direct_dir).unwrap();
+        let direct_plugin = direct_dir.join(PLUGIN);
+        fs::write(&direct_plugin, b"\0@rpath/librustc_driver-1111111111111111.dylib\0").unwrap();
+
+        // 1. Direct plugin file path (existing behavior).
+        assert_eq!(plugins_from_backend_path(&direct_plugin), vec![direct_plugin.clone()]);
+
+        // 2. Directory directly containing the plugin file.
+        let resolved_direct = plugins_from_backend_path(&direct_dir);
+        assert_eq!(resolved_direct, vec![direct_plugin.clone()]);
+        assert!(resolved_direct.iter().all(|p| p.is_file()));
+
+        // 3. Root backend/ directory containing <toolchain>/<PLUGIN> subdirs.
+        let root_backend = dir.join("backend");
+        let stable_slot = root_backend.join("1.100.1");
+        let nightly_slot = root_backend.join("nightly-2026-11-13");
+        fs::create_dir_all(&stable_slot).unwrap();
+        fs::create_dir_all(&nightly_slot).unwrap();
+        let stable_plugin = stable_slot.join(PLUGIN);
+        let nightly_plugin = nightly_slot.join(PLUGIN);
+        fs::write(&stable_plugin, b"\0@rpath/librustc_driver-aaaaaaaaaaaaaaaa.dylib\0").unwrap();
+        fs::write(&nightly_plugin, b"\0@rpath/librustc_driver-bbbbbbbbbbbbbbbb.dylib\0").unwrap();
+
+        let from_root = plugins_from_backend_path(&root_backend);
+        assert_eq!(from_root, vec![stable_plugin.clone(), nightly_plugin.clone()]);
+        assert!(from_root.iter().all(|p| p.is_file()));
+
+        // Create matching fake toolchain sysroots so select_plugin_for picks by active toolchain.
+        let tc_root = dir.join("rustup/toolchains");
+        let make_tc = |folder: &str, release: &str, driver_hex: &str| {
+            let sysroot = tc_root.join(format!("{folder}-{HOST_TARGET}"));
+            fs::create_dir_all(sysroot.join("bin")).unwrap();
+            fs::create_dir_all(sysroot.join("lib")).unwrap();
+            let lib_ext = if cfg!(target_os = "macos") { "dylib" } else if cfg!(windows) { "dll" } else { "so" };
+            let lib_prefix = if cfg!(windows) { "" } else { "lib" };
+            fs::write(sysroot.join("lib").join(format!("{lib_prefix}rustc_driver-{driver_hex}.{lib_ext}")), "").unwrap();
+            Toolchain {
+                cargo: sysroot.join("bin/cargo"),
+                rustc: sysroot.join("bin/rustc"),
+                version: format!("rustc {release}\nhost: {HOST_TARGET}\nrelease: {release}\n"),
+                source: Source::Default,
+                dir: None,
+                direct_rustc: None,
+            }
+        };
+        let stable_tc = make_tc("1.100.1", "1.100.1", "aaaaaaaaaaaaaaaa");
+        let nightly_tc = make_tc("nightly-2026-11-13", "1.102.0-nightly", "bbbbbbbbbbbbbbbb");
+        assert_eq!(select_plugin_for(&from_root, &stable_tc), Some(stable_plugin.clone()));
+        assert_eq!(select_plugin_for(&from_root, &nightly_tc), Some(nightly_plugin.clone()));
+        assert_eq!(select_plugin_for(&plugins_from_backend_path(&stable_slot), &stable_tc), Some(stable_plugin.clone()));
+
+        // Without driver symbols, select_plugin_for still breaks ties by toolchain directory name.
+        let untyped = dir.join("untyped-backend");
+        let untyped_stable = untyped.join("1.100.1").join(PLUGIN);
+        let untyped_nightly = untyped.join("nightly-2026-11-13").join(PLUGIN);
+        fs::create_dir_all(untyped_stable.parent().unwrap()).unwrap();
+        fs::create_dir_all(untyped_nightly.parent().unwrap()).unwrap();
+        fs::write(&untyped_stable, "plain").unwrap();
+        fs::write(&untyped_nightly, "plain").unwrap();
+        let from_untyped = plugins_from_backend_path(&untyped);
+        assert_eq!(select_plugin_for(&from_untyped, &stable_tc), Some(untyped_stable));
+        assert_eq!(select_plugin_for(&from_untyped, &nightly_tc), Some(untyped_nightly));
+
+        // 4. Empty or wrong directory returns no plugins and an actionable error.
+        let empty_dir = dir.join("empty");
+        fs::create_dir_all(empty_dir.join("other")).unwrap();
+        fs::write(empty_dir.join("not-a-plugin.txt"), "nope").unwrap();
+        assert!(plugins_from_backend_path(&empty_dir).is_empty());
+        let dir_err = forge_backend_error(&empty_dir);
+        assert!(dir_err.contains("FORGE_BACKEND:") && dir_err.contains(PLUGIN) && dir_err.contains(&format!("<toolchain>/{PLUGIN}")), "{dir_err}");
+        assert!(dir_err.contains(&empty_dir.display().to_string()), "{dir_err}");
+        assert_eq!(missing_plugin_reason_with(Some(&empty_dir), false), dir_err);
+        assert_eq!(missing_plugin_reason_with(Some(&empty_dir), true), dir_err);
+
+        // 5. Nonexistent path reports clear error.
+        let missing = dir.join("does-not-exist");
+        assert!(plugins_from_backend_path(&missing).is_empty());
+        let missing_err = forge_backend_error(&missing);
+        assert!(missing_err.contains("is not a file or backend directory"), "{missing_err}");
+
+        // 6. Directory named PLUGIN is never returned as a plugin file.
+        let bogus_dir = dir.join("bogus");
+        fs::create_dir_all(bogus_dir.join(PLUGIN)).unwrap();
+        assert!(plugins_from_backend_path(&bogus_dir).is_empty());
+
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -2278,3 +2278,115 @@ fn missing_plugin_under_forge_home_hints_about_forge_store() {
     let build = f.forge(&["build", "--no-store"], &[]);
     broken(&build, "the Forge plugin is missing under FORGE_HOME (use FORGE_STORE to move only the build store)");
 }
+
+#[test]
+fn forge_backend_accepts_directory_layouts_in_doctor_and_build() {
+    let f = Fixture::new("backend-dir");
+    f.setup();
+
+    let installed_plugin = f.home().join("backend").join(PLUGIN);
+    let installed_marker = f.marker();
+    let plugin_bytes = fs::read(&installed_plugin).unwrap();
+    let marker_text = fs::read_to_string(&installed_marker).unwrap();
+
+    // 1. Directory directly containing the plugin file (and marker).
+    let flat_dir = f.0.join("flat-backend");
+    fs::create_dir_all(&flat_dir).unwrap();
+    fs::set_permissions(&flat_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let flat_plugin = flat_dir.join(PLUGIN);
+    fs::write(&flat_plugin, &plugin_bytes).unwrap();
+    fs::write(flat_plugin.with_extension("rustc-version"), &marker_text).unwrap();
+
+    let flat_doc = f.doctor(&[("FORGE_BACKEND", flat_dir.to_str().unwrap())]);
+    assert_eq!(flat_doc.code, 0, "{}{}", flat_doc.stdout, flat_doc.stderr);
+    assert!(
+        line(&flat_doc, "pass", "plugin").contains(&flat_plugin.display().to_string()),
+        "{}",
+        flat_doc.stdout
+    );
+    let flat_build = f.forge(&["build", "--no-store"], &[("FORGE_BACKEND", flat_dir.to_str().unwrap())]);
+    assert_eq!(flat_build.code, 0, "{}{}", flat_build.stdout, flat_build.stderr);
+    assert!(warnings(&flat_build).is_empty(), "{}", flat_build.stderr);
+    let canon_flat_plugin = flat_plugin.canonicalize().unwrap();
+    assert!(
+        flat_build.stdout.contains(&format!("backend={} ", canon_flat_plugin.display())),
+        "{}",
+        flat_build.stdout
+    );
+    assert!(
+        flat_build.stdout.contains(&format!("-Zcodegen-backend={}", canon_flat_plugin.display())),
+        "{}",
+        flat_build.stdout
+    );
+
+    // 2. Root backend/ directory containing <toolchain>/<PLUGIN> subdirectories.
+    let multi_dir = f.0.join("multi-backend");
+    let matching_slot = multi_dir.join(PINNED);
+    let other_slot = multi_dir.join("1.99.1");
+    fs::create_dir_all(&matching_slot).unwrap();
+    fs::create_dir_all(&other_slot).unwrap();
+    fs::set_permissions(&multi_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&matching_slot, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&other_slot, fs::Permissions::from_mode(0o700)).unwrap();
+    let slot_plugin = matching_slot.join(PLUGIN);
+    fs::write(&slot_plugin, &plugin_bytes).unwrap();
+    fs::write(slot_plugin.with_extension("rustc-version"), &marker_text).unwrap();
+    fs::write(other_slot.join(PLUGIN), b"\0@rpath/librustc_driver-0011223344556677.dylib\0").unwrap();
+
+    let multi_doc = f.doctor(&[("FORGE_BACKEND", multi_dir.to_str().unwrap())]);
+    assert_eq!(multi_doc.code, 0, "{}{}", multi_doc.stdout, multi_doc.stderr);
+    assert!(
+        line(&multi_doc, "pass", "plugin").contains(&slot_plugin.display().to_string()),
+        "{}",
+        multi_doc.stdout
+    );
+    let multi_build = f.forge(&["build", "--no-store"], &[("FORGE_BACKEND", multi_dir.to_str().unwrap())]);
+    assert_eq!(multi_build.code, 0, "{}{}", multi_build.stdout, multi_build.stderr);
+    assert!(warnings(&multi_build).is_empty(), "{}", multi_build.stderr);
+    let canon_slot_plugin = slot_plugin.canonicalize().unwrap();
+    assert!(
+        multi_build.stdout.contains(&format!("backend={} ", canon_slot_plugin.display())),
+        "{}",
+        multi_build.stdout
+    );
+    assert!(
+        multi_build.stdout.contains(&format!("-Zcodegen-backend={}", canon_slot_plugin.display())),
+        "{}",
+        multi_build.stdout
+    );
+
+    // 3. Empty directory produces an actionable error in doctor, build, and setup.
+    let empty_dir = f.0.join("empty-backend");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let empty_str = empty_dir.to_str().unwrap();
+
+    let empty_doc = f.doctor(&[("FORGE_BACKEND", empty_str)]);
+    assert_eq!(empty_doc.code, 1, "{}{}", empty_doc.stdout, empty_doc.stderr);
+    let fail_line = line(&empty_doc, "FAIL", "plugin");
+    assert!(
+        fail_line.contains(&format!("FORGE_BACKEND: no {PLUGIN} found in {empty_str}"))
+            && fail_line.contains(&format!("<toolchain>/{PLUGIN}")),
+        "{fail_line}"
+    );
+
+    let empty_build = f.forge(&["build", "--no-store"], &[("FORGE_BACKEND", empty_str)]);
+    broken(&empty_build, &format!("FORGE_BACKEND: no {PLUGIN} found in {empty_str}"));
+
+    let empty_strict = f.forge(&["build", "--no-store", "--no-llvm-fallback"], &[("FORGE_BACKEND", empty_str)]);
+    assert_eq!(empty_strict.code, 101, "{}{}", empty_strict.stdout, empty_strict.stderr);
+    assert!(
+        empty_strict.stderr.contains(&format!("FORGE_BACKEND: no {PLUGIN} found in {empty_str}"))
+            && empty_strict.stderr.contains(&format!("<toolchain>/{PLUGIN}")),
+        "{}",
+        empty_strict.stderr
+    );
+
+    let empty_setup = f.forge(&["setup"], &[("FORGE_BACKEND", empty_str)]);
+    assert_eq!(empty_setup.code, 1, "{}{}", empty_setup.stdout, empty_setup.stderr);
+    assert!(
+        empty_setup.stderr.contains(&format!("FORGE_BACKEND: no {PLUGIN} found in {empty_str}"))
+            && empty_setup.stderr.contains(&format!("<toolchain>/{PLUGIN}")),
+        "{}",
+        empty_setup.stderr
+    );
+}
