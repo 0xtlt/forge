@@ -766,6 +766,8 @@ pub enum MInst {
     VexAluImm256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// 256-bit non-destructive VEX 2-operand op: `rd = op(rn)` (`L=1`).
     VexUn256 { op: SseOp, rd: Reg, rn: Reg },
+    /// 256-bit non-destructive VEX 2-operand op with unaligned memory operand: `rd = op([mem])` (`L=1`).
+    VexUnMem256 { op: SseOp, rd: Reg, mem: AMode },
     /// 256-bit non-destructive VEX 2-operand op with immediate: `rd = op(rn, imm)` (`L=1`).
     VexUnImm256 { op: SseOp, rd: Reg, rn: Reg, imm: u8 },
     /// 256-bit non-destructive VEX shift-by-immediate (`VEX.NDD.256`, `op` is PSHIFT group, `ext` is `/n`).
@@ -835,6 +837,8 @@ pub enum MInst {
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
+    /// SSE op with unaligned memory operand: rd = op([mem]).
+    VUnMem { op: SseOp, rd: Reg, mem: AMode },
     /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
     VAluImm { op: SseOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// SHA-NI `sha256rnds2 rd, rm, <xmm0>`: `rd = sha256rnds2(rn, rm, xmm0)`
@@ -1143,7 +1147,7 @@ impl MInst {
                 v(rm, Use);
                 if amt.is_none() { v(&mut rr(RCX), Use); }
             }
-            MInst::Lea { rd, mem, .. } | MInst::ImulMemImm { rd, mem, .. } | MInst::Load { rd, mem, .. } | MInst::VexBroadcastMem { rd, mem, .. } => {
+            MInst::Lea { rd, mem, .. } | MInst::ImulMemImm { rd, mem, .. } | MInst::Load { rd, mem, .. } | MInst::VexBroadcastMem { rd, mem, .. } | MInst::VUnMem { rd, mem, .. } | MInst::VexUnMem256 { rd, mem, .. } => {
                 v(rd, Def);
                 amode(mem, &mut v)
             }
@@ -1383,6 +1387,8 @@ impl MInst {
                 | MInst::VexAluMem256 { .. }
                 | MInst::VexAluImm256 { .. }
                 | MInst::VexUn256 { .. }
+                | MInst::VexUnMem256 { .. }
+                | MInst::VUnMem { .. }
                 | MInst::VexUnImm256 { .. }
                 | MInst::VexShiftImm256 { .. }
                 | MInst::VexBlendv256 { .. }

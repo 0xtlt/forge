@@ -159,6 +159,8 @@ fn rewrite_pre_inst(
         | MInst::VConcatMem { mem, .. }
         | MInst::VHalfHiStore { mem, .. }
         | MInst::VexAluMem256 { mem, .. }
+        | MInst::VexUnMem256 { mem, .. }
+        | MInst::VUnMem { mem, .. }
         | MInst::VexBroadcastMem { mem, .. }
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
@@ -597,6 +599,8 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::VConcatMem { mem, .. }
             | MInst::VHalfHiStore { mem, .. }
             | MInst::VexAluMem256 { mem, .. }
+            | MInst::VexUnMem256 { mem, .. }
+            | MInst::VUnMem { mem, .. }
             | MInst::VexBroadcastMem { mem, .. }
             | MInst::VexMaskLoad { mem, .. }
             | MInst::VexMaskStore { mem, .. }
@@ -703,6 +707,8 @@ pub(super) fn plan(
                 | MInst::VConcatMem { mem, .. }
                 | MInst::VHalfHiStore { mem, .. }
                 | MInst::VexAluMem256 { mem, .. }
+                | MInst::VexUnMem256 { mem, .. }
+                | MInst::VUnMem { mem, .. }
                 | MInst::VexBroadcastMem { mem, .. }
                 | MInst::VexMaskLoad { mem, .. }
                 | MInst::VexMaskStore { mem, .. }

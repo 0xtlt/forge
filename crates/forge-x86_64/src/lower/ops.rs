@@ -2862,6 +2862,13 @@ impl<'a> Lower<'a> {
                 if op == sse::PSHUFB && self.try_lower_const_vpshufb_256(args[0], args[1], rd) {
                     return Ok(true);
                 }
+                if op == sse::VPERMD
+                    && let Some(src) = self.vpermd_low_half_source(args[0], args[1], inst)
+                {
+                    let idx = self.reg(args[1]);
+                    self.emit(MInst::VexAlu256 { op, rd, rn: idx, rm: src });
+                    return Ok(true);
+                }
                 let a = self.reg(args[0]);
                 let b = self.reg(args[1]);
                 let (rn, rm) = if swap { (b, a) } else { (a, b) };
@@ -3079,6 +3086,12 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 128-to-256 widen intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if let Some(read_bytes) = Self::pmovzx_read_bytes_256(op)
+                    && let Some(mem) = self.pmovzx_mem_operand(args[0], inst, read_bytes)
+                {
+                    self.emit(MInst::VexUnMem256 { op, rd, mem });
+                    return Ok(true);
+                }
                 let rn = self.reg(args[0]);
                 self.emit(MInst::VexUn256 { op, rd, rn });
             }
