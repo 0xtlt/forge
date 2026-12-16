@@ -2293,6 +2293,470 @@ block3:
 }
 
 #[test]
+fn sroa_keeps_fields_in_ssa_across_a_nocapture_call_in_a_loop() {
+    // The call may read and write the slot, but it does not keep its
+    // address: when the loop accesses the slot enough to outweigh the sync
+    // traffic, the fields are stored before the call and loaded after it, and
+    // the loop carries them in SSA instead of keeping the whole loop in memory.
+    let src = r#"
+func @touch(i64) local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  one = iconst.i64 1
+  n = iadd v, one
+  store notrap n, p
+  return
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  store notrap z, p
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  cur = load.i64 notrap p
+  next = iadd cur, i
+  store notrap next, p
+  call @touch(p)
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  r = load.i64 notrap p
+  return r
+}
+"#;
+    let m = attr_passes(src, &["sroa"]);
+    check_runs(src, &m, &[("f", vec![Val::i64(5)])]);
+    let t = text(&m, "f");
+    let header = block_text(&t, "block1");
+    assert_eq!(count(header, ": i64"), 2, "the loop carries the slot value:\n{t}");
+    assert_not(block_text(&t, "block3"), "load.i64");
+}
+
+#[test]
+fn sroa_nocapture_callee_written_bits_preserved_in_i64_and_v128() {
+    // Item 1a: partial i32 store -> nocapture callee writes high 32 bits ->
+    // partial i32 store -> i64 load must preserve the callee-written high bits.
+    let src_i64 = r#"
+func @hi(i64) local noinline {
+block0(p: i64):
+  v = iconst.i32 0x12345678
+  store notrap v, p+4
+  return
+}
+func @f() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  c1 = iconst.i32 1
+  store notrap c1, p
+  call @hi(p)
+  c9 = iconst.i32 9
+  store notrap c9, p
+  r = load.i64 notrap p
+  return r
+}
+"#;
+    let m = attr_passes(src_i64, &["sroa"]);
+    check_runs(src_i64, &m, &[("f", vec![])]);
+    let id = m.decls.func_by_name("f").unwrap();
+    assert_eq!(run_outcome(&m, id, &[], 100_000).result, Ok(vec![Val::i64(0x1234_5678_0000_0009)]));
+    let m_o2 = opt(src_i64, OptLevel::O2, &[("f", vec![])]);
+    assert_eq!(run_outcome(&m_o2, id, &[], 100_000).result, Ok(vec![Val::i64(0x1234_5678_0000_0009)]));
+
+    // Item 1b: V128 lane variant: only lane 0 is stored in the caller while
+    // the nocapture callee writes lanes 1..3.
+    let src_v128 = r#"
+func @hi_lanes(i64) local noinline {
+block0(p: i64):
+  v1 = iconst.i32 0x11111111
+  v2 = iconst.i32 0x22222222
+  v3 = iconst.i32 0x33333333
+  store notrap v1, p+4
+  store notrap v2, p+8
+  store notrap v3, p+12
+  return
+}
+func @f() -> i64, i64 export {
+  ss0 = slot 16 align 16
+block0:
+  p = stack_addr ss0
+  c1 = iconst.i32 1
+  store notrap c1, p
+  call @hi_lanes(p)
+  c9 = iconst.i32 9
+  store notrap c9, p
+  v = load.v128 notrap p
+  lo = extractlane.i64x2 v, 0
+  hi = extractlane.i64x2 v, 1
+  return lo, hi
+}
+"#;
+    let mv = attr_passes(src_v128, &["sroa"]);
+    check_runs(src_v128, &mv, &[("f", vec![])]);
+    let idv = mv.decls.func_by_name("f").unwrap();
+    let expected = vec![Val::i64(0x1111_1111_0000_0009), Val::i64(0x3333_3333_2222_2222)];
+    assert_eq!(run_outcome(&mv, idv, &[], 100_000).result, Ok(expected.clone()));
+    let mv_o2 = opt(src_v128, OptLevel::O2, &[("f", vec![])]);
+    assert_eq!(run_outcome(&mv_o2, idv, &[], 100_000).result, Ok(expected));
+}
+
+#[test]
+fn sroa_wide_copy_coalescing_respects_nocapture_clobber_calls() {
+    // Item 2a: 4x i64 loads from ss0, then a nocapture call clobbering ss0,
+    // then 4x i64 stores into a v256 slot ss1 must not sink the loads past the call.
+    let src_sink = r#"
+func @clobber(i64) local noinline {
+block0(p: i64):
+  neg = iconst.i64 -1
+  store notrap neg, p
+  store notrap neg, p+8
+  store notrap neg, p+16
+  store notrap neg, p+24
+  return
+}
+func @f() -> i64, i64, i64, i64 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0:
+  s = stack_addr ss0
+  d = stack_addr ss1
+  k1 = iconst.i64 1
+  k2 = iconst.i64 2
+  k3 = iconst.i64 3
+  k4 = iconst.i64 4
+  store notrap aligned k1, s
+  store notrap aligned k2, s+8
+  store notrap aligned k3, s+16
+  store notrap aligned k4, s+24
+  a0 = load.i64 notrap aligned s
+  a1 = load.i64 notrap aligned s+8
+  a2 = load.i64 notrap aligned s+16
+  a3 = load.i64 notrap aligned s+24
+  call @clobber(s)
+  store notrap aligned a0, d
+  store notrap aligned a1, d+8
+  store notrap aligned a2, d+16
+  store notrap aligned a3, d+24
+  v = load.v256 notrap aligned d
+  lo = vhalf.lo v
+  hi = vhalf.hi v
+  r0 = extractlane.i64x2 lo, 0
+  r1 = extractlane.i64x2 lo, 1
+  r2 = extractlane.i64x2 hi, 0
+  r3 = extractlane.i64x2 hi, 1
+  return r0, r1, r2, r3
+}
+"#;
+    let expected = vec![Val::i64(1), Val::i64(2), Val::i64(3), Val::i64(4)];
+    let m = attr_passes(src_sink, &["sroa"]);
+    check_runs(src_sink, &m, &[("f", vec![])]);
+    let id = m.decls.func_by_name("f").unwrap();
+    assert_eq!(run_outcome(&m, id, &[], 100_000).result, Ok(expected.clone()));
+    let m_o2 = opt(src_sink, OptLevel::O2, &[("f", vec![])]);
+    assert_eq!(run_outcome(&m_o2, id, &[], 100_000).result, Ok(expected));
+
+    // Item 2b: live_v256 must be invalidated across a nocapture clobber call.
+    let src_live = r#"
+func @clobber(i64) local noinline {
+block0(p: i64):
+  v = iconst.i64 99
+  store notrap v, p+8
+  return
+}
+func @f(i64) -> i64, i64, i64, i64 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(x: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  v0 = splat.i64x4 x
+  store notrap aligned v0, s
+  call @clobber(s)
+  a0 = load.i64 notrap aligned s
+  a1 = load.i64 notrap aligned s+8
+  a2 = load.i64 notrap aligned s+16
+  a3 = load.i64 notrap aligned s+24
+  store notrap aligned a0, d
+  store notrap aligned a1, d+8
+  store notrap aligned a2, d+16
+  store notrap aligned a3, d+24
+  v = load.v256 notrap aligned d
+  lo = vhalf.lo v
+  hi = vhalf.hi v
+  r0 = extractlane.i64x2 lo, 0
+  r1 = extractlane.i64x2 lo, 1
+  r2 = extractlane.i64x2 hi, 0
+  r3 = extractlane.i64x2 hi, 1
+  return r0, r1, r2, r3
+}
+"#;
+    let expected_live = vec![Val::i64(7), Val::i64(99), Val::i64(7), Val::i64(7)];
+    let ml = attr_passes(src_live, &["sroa"]);
+    check_runs(src_live, &ml, &[("f", vec![Val::i64(7)])]);
+    let idl = ml.decls.func_by_name("f").unwrap();
+    assert_eq!(run_outcome(&ml, idl, &[Val::i64(7)], 100_000).result, Ok(expected_live.clone()));
+    let ml_o2 = opt(src_live, OptLevel::O2, &[("f", vec![Val::i64(7)])]);
+    assert_eq!(run_outcome(&ml_o2, idl, &[Val::i64(7)], 100_000).result, Ok(expected_live));
+
+    // Item 2c: slot_only_written_in_entry must not treat a slot clobbered by a
+    // nocapture call in a loop as loop-invariant.
+    let src_entry = r#"
+func @bump(i64) local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  one = iconst.i64 1
+  n = iadd v, one
+  store notrap n, p
+  return
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(n: i64):
+  s = stack_addr ss0
+  d = stack_addr ss1
+  z = iconst.i64 0
+  v0 = splat.i64x4 z
+  store notrap aligned v0, s
+  a0 = load.i64 notrap aligned s
+  a1 = load.i64 notrap aligned s+8
+  a2 = load.i64 notrap aligned s+16
+  a3 = load.i64 notrap aligned s+24
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  call @bump(s)
+  store notrap aligned a0, d
+  store notrap aligned a1, d+8
+  store notrap aligned a2, d+16
+  store notrap aligned a3, d+24
+  v = load.v256 notrap aligned d
+  lo = vhalf.lo v
+  x = extractlane.i64x2 lo, 0
+  nacc = iadd acc, x
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, nacc)
+block3:
+  return acc
+}
+"#;
+    let me = attr_passes(src_entry, &["sroa"]);
+    check_runs(src_entry, &me, &[("f", vec![Val::i64(4)])]);
+    let ide = me.decls.func_by_name("f").unwrap();
+    assert_eq!(run_outcome(&me, ide, &[Val::i64(4)], 100_000).result, Ok(vec![Val::i64(0)]));
+    let me_o2 = opt(src_entry, OptLevel::O2, &[("f", vec![Val::i64(4)])]);
+    assert_eq!(run_outcome(&me_o2, ide, &[Val::i64(4)], 100_000).result, Ok(vec![Val::i64(0)]));
+}
+
+#[test]
+fn sroa_keeps_declared_alignment_for_nocapture_callee() {
+    // Item 3: a slot with align 32 passed to a nocapture callee that may issue
+    // aligned 32-byte accesses must keep align 32 even when the caller only
+    // accesses it with i64 loads and stores.
+    let src = r#"
+func @read_aligned_v256(i64) -> i64 local noinline {
+block0(p: i64):
+  v = load.v256 notrap aligned p
+  lo = vhalf.lo v
+  r = extractlane.i64x2 lo, 0
+  return r
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 32
+block0(x: i64):
+  p = stack_addr ss0
+  store notrap x, p
+  store notrap x, p+8
+  store notrap x, p+16
+  store notrap x, p+24
+  r = call @read_aligned_v256(p)
+  return r
+}
+"#;
+    let m = attr_passes(src, &["sroa"]);
+    check_runs(src, &m, &[("f", vec![Val::i64(42)])]);
+    let id = m.decls.func_by_name("f").unwrap();
+    let f = m.body(id).unwrap();
+    assert_eq!(f.slots[0].align, 32, "alignment must not shrink for nocapture callee:\n{f}");
+    assert_eq!(run_outcome(&m, id, &[Val::i64(42)], 100_000).result, Ok(vec![Val::i64(42)]));
+}
+
+#[test]
+fn sroa_partial_store_before_reading_nocapture_call_not_zero_seeded() {
+    // Item 4: in a loop body that overwrites all bytes of a slot around a
+    // reading nocapture call (partial store low -> call -> partial store high),
+    // the upward-exposed kill scan must treat the call as a read so the first
+    // partial store is not zero-seeded and the prior high 32 bits survive.
+    let src_ro = r#"
+func @read_both(i64) -> i64 local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  return v
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  init = iconst.i64 0x0000000100000000
+  store notrap init, p
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  lo = trunc.i32 i
+  store notrap lo, p
+  seen = call @read_both(p)
+  one32 = iconst.i32 1
+  hi = iadd lo, one32
+  store notrap hi, p+4
+  nacc = iadd acc, seen
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, nacc)
+block3:
+  r = load.i64 notrap p
+  out = iadd acc, r
+  return out
+}
+"#;
+    // Iter 0: store lo=0, read_both sees (1<<32)|0, store hi=1
+    // Iter 1: store lo=1, read_both sees (1<<32)|1, store hi=2
+    // Iter 2: store lo=2, read_both sees (2<<32)|2, store hi=3
+    // Exit:   r = (3<<32)|2
+    // Sum:    (1+1+2+3)<<32 + (0+1+2+2) = 0x0000_0007_0000_0005
+    let expected_ro = vec![Val::i64(0x0000_0007_0000_0005)];
+    let m_ro = attr_passes(src_ro, &["sroa"]);
+    check_runs(src_ro, &m_ro, &[("f", vec![Val::i64(3)])]);
+    let id_ro = m_ro.decls.func_by_name("f").unwrap();
+    assert_eq!(run_outcome(&m_ro, id_ro, &[Val::i64(3)], 100_000).result, Ok(expected_ro.clone()));
+    let m_ro_o2 = opt(src_ro, OptLevel::O2, &[("f", vec![Val::i64(3)])]);
+    assert_eq!(run_outcome(&m_ro_o2, id_ro, &[Val::i64(3)], 100_000).result, Ok(expected_ro));
+
+    // Same pattern with a writable nocapture callee (reads full i64 and bumps high half).
+    let src_rw = r#"
+func @bump_hi(i64) -> i64 local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  hi = load.i32 notrap p+4
+  ten = iconst.i32 10
+  nhi = iadd hi, ten
+  store notrap nhi, p+4
+  return v
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  init = iconst.i64 0x0000000500000000
+  store notrap init, p
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  lo = trunc.i32 i
+  store notrap lo, p
+  seen = call @bump_hi(p)
+  store notrap lo, p+4
+  nacc = iadd acc, seen
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, nacc)
+block3:
+  r = load.i64 notrap p
+  out = iadd acc, r
+  return out
+}
+"#;
+    // Iter 0: store lo=0, bump_hi sees (5<<32)|0, then caller stores hi=0
+    // Iter 1: store lo=1, bump_hi sees (0<<32)|1, then caller stores hi=1
+    // Iter 2: store lo=2, bump_hi sees (1<<32)|2, then caller stores hi=2
+    // Exit:   r = (2<<32)|2
+    // Sum:    (5+0+1+2)<<32 + (0+1+2+2) = 0x0000_0008_0000_0005
+    let expected_rw = vec![Val::i64(0x0000_0008_0000_0005)];
+    let m_rw = attr_passes(src_rw, &["sroa"]);
+    check_runs(src_rw, &m_rw, &[("f", vec![Val::i64(3)])]);
+    let id_rw = m_rw.decls.func_by_name("f").unwrap();
+    assert_eq!(run_outcome(&m_rw, id_rw, &[Val::i64(3)], 100_000).result, Ok(expected_rw.clone()));
+    let m_rw_o2 = opt(src_rw, OptLevel::O2, &[("f", vec![Val::i64(3)])]);
+    assert_eq!(run_outcome(&m_rw_o2, id_rw, &[Val::i64(3)], 100_000).result, Ok(expected_rw));
+}
+
+#[test]
+fn sroa_nocapture_readonly_skips_reload_and_3byte_field_stays_in_bounds() {
+    // A readonly nocapture call stores fields before the call and keeps the
+    // SSA value live after it without emitting a redundant reload.
+    let src_ro = r#"
+func @peek(i64) -> i64 local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  return v
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store notrap x, p
+  a = call @peek(p)
+  b = load.i64 notrap p
+  r = iadd a, b
+  return r
+}
+"#;
+    let m_ro = attr_passes(src_ro, &["sroa"]);
+    check_runs(src_ro, &m_ro, &[("f", vec![Val::i64(21)])]);
+    let t = text(&m_ro, "f");
+    assert_eq!(count(&t, "load.i64"), 0, "readonly nocapture call should not reload:\n{t}");
+
+    // A 3-byte overlapping group in a 3-byte slot passed to a nocapture call
+    // must not be rounded up to an out-of-bounds 4-byte sync store/load.
+    let src_3b = r#"
+func @bump_b2(i64) local noinline {
+block0(p: i64):
+  b = load.i8 notrap p+2
+  one = iconst.i8 1
+  nb = iadd b, one
+  store notrap nb, p+2
+  return
+}
+func @f() -> i32 export {
+  ss0 = slot 3 align 2
+block0:
+  p = stack_addr ss0
+  lo = iconst.i16 0x0201
+  hi = iconst.i16 0x0302
+  store notrap lo, p
+  store notrap hi, p+1
+  call @bump_b2(p)
+  a = load.i16 notrap p
+  b = load.i8 notrap p+2
+  au = uext.i32 a
+  bu = uext.i32 b
+  sh = iconst.i32 16
+  bs = ishl bu, sh
+  r = bor au, bs
+  return r
+}
+"#;
+    let m_3b = attr_passes(src_3b, &["sroa"]);
+    check_runs(src_3b, &m_3b, &[("f", vec![])]);
+    let id_3b = m_3b.decls.func_by_name("f").unwrap();
+    assert_eq!(run_outcome(&m_3b, id_3b, &[], 100_000).result, Ok(vec![Val::i32(0x0004_0201)]));
+}
+
+#[test]
 fn sroa_store_back_merges_values_from_both_paths() {
     // The slot is written on two paths that join before it escapes, and it is
     // never loaded before: the store-back must see the merged value.

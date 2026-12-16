@@ -37,7 +37,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // no whole-function constant-copy analysis.
     let c = f.layout_insts().any(|(_, i)| crate::slotfwd::is_const_copy_candidate(f, i)) && crate::slotfwd::const_copies(f, cx);
     let a = crate::slotfwd::run(f, cx);
-    let changed = sroa(f) | a | c;
+    let changed = sroa_with_cx(f, cx) | a | c;
     // The markers of the slots promoted away: barriers to the passes until
     // `compact`, and nothing to scope.
     if changed {
@@ -107,6 +107,17 @@ const MAX_PAD_STORE_BACKS: usize = 32;
 /// Many slots that are each below the limits above add up.
 const MAX_PRIVATE_STORE_BACKS: usize = 32;
 
+/// Profitability caps for promoting a slot across `nocapture` call sync sites.
+///
+/// A `readonly` sync only needs pre-call stores (0 reloads), whereas a writing
+/// (`!readonly`) sync needs both pre-call stores and post-call reloads of every
+/// field (`2 * fields.len()` ops per call) and extends live ranges across calls.
+/// Slots that exceed these limits fall back to ordinary escaped-region handling.
+const MAX_RO_SYNC_FIELDS: usize = 4;
+const MAX_RO_SYNC_OPS: usize = 16;
+const MAX_RW_SYNC_FIELDS: usize = 2;
+const MAX_RW_SYNC_OPS: usize = 8;
+
 #[derive(Copy, Clone, Debug)]
 struct Access {
     inst: Inst,
@@ -117,6 +128,15 @@ struct Access {
     order: u32,
 }
 
+/// A call that may touch a slot without capturing its address (`nocapture`).
+#[derive(Copy, Clone)]
+struct SyncUse {
+    inst: Inst,
+    block: Block,
+    order: u32,
+    readonly: bool,
+}
+
 #[derive(Default)]
 struct SlotUses {
     /// Not promotable at all (volatile or out-of-bounds accesses).
@@ -125,6 +145,11 @@ struct SlotUses {
     /// (the "escaped region") keeps using memory; the rest is promoted and
     /// the values are stored back on edges entering the escaped region.
     escapes: SmallVec<[Block; 2]>,
+    /// Calls that may touch the slot but do not keep its address
+    /// (`nocapture`): the fields are stored before the call and, unless
+    /// `readonly`, read back after it, instead of keeping the whole reachable
+    /// region in memory.
+    syncs: Vec<SyncUse>,
     accesses: SmallVec<[Access; 4]>,
     memops: Vec<(Inst, Block)>,
     lifetimes: SmallVec<[(Inst, Block, u32); 2]>,
@@ -135,6 +160,12 @@ impl SlotUses {
         if !self.escapes.contains(&b) {
             self.escapes.push(b);
         }
+    }
+
+    /// True when no external code can observe the slot's address, read it,
+    /// or write it.
+    fn private(&self) -> bool {
+        self.escapes.is_empty() && self.syncs.is_empty()
     }
 }
 
@@ -172,15 +203,15 @@ impl Analysis {
     }
 }
 
-fn analyze(f: &Function, rpo: &[Block], derived: Vec<(StackSlot, i64)>) -> Analysis {
+fn analyze(f: &Function, rpo: &[Block], derived: Vec<(StackSlot, i64)>, cx: Option<&PassCtx>) -> Analysis {
     if crate::util::pipe_operands_resolved(f) {
-        analyze_inner::<true>(f, rpo, derived)
+        analyze_inner::<true>(f, rpo, derived, cx)
     } else {
-        analyze_inner::<false>(f, rpo, derived)
+        analyze_inner::<false>(f, rpo, derived, cx)
     }
 }
 
-fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>) -> Analysis {
+fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived: Vec<(StackSlot, i64)>, cx: Option<&PassCtx>) -> Analysis {
     derived.clear();
     derived.resize(f.values.len(), (StackSlot::INVALID, 0));
     let mut a = Analysis {
@@ -189,10 +220,13 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
         v256_slots: BitSet::new(f.slots.len()),
         alias_args: std::cell::Cell::new(false),
     };
+    let has_invoke = f.has_invoke();
+    let entry = rpo.first().copied().unwrap_or(Block::INVALID);
     let mut has_der = false;
     let mut order = 0u32;
     for &b in rpo {
-        for &i in f.block_insts(b) {
+        let insts = f.block_insts(b);
+        for (idx, &i) in insts.iter().enumerate() {
             order += 1;
             let bad = |a: &mut Analysis, v: Value| {
                 if let Some((s, _)) = a.derived_of::<RESOLVED>(f, v) {
@@ -282,6 +316,62 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                             if small {
                                 if !su.memops.iter().any(|&(m, _)| m == i) {
                                     su.memops.push((i, b));
+                                }
+                            } else {
+                                su.escape(b);
+                            }
+                        }
+                    }
+                }
+                InstData::Call { callee, args } => {
+                    if cx.is_none() {
+                        for &v in f.list(args) {
+                            bad(&mut a, v);
+                        }
+                    } else {
+                        let mut summary: Option<Option<crate::fnattr::Summary>> = None;
+                        let mut invoking: Option<bool> = None;
+                        for (k, &v) in f.list(args).iter().enumerate() {
+                            if let Some((s, off)) = a.derived_of::<RESOLVED>(f, v) {
+                                let su = &mut a.slots[s.index()];
+                                if su.bad || su.escapes.contains(&entry) {
+                                    continue;
+                                }
+                                let sum = *summary.get_or_insert_with(|| cx.and_then(|cx| crate::fnattr::summary_of(cx, callee)));
+                                let inv = has_invoke && *invoking.get_or_insert_with(|| invoke_normal_at(f, insts, idx).is_some());
+                                if let Some(sum) = sum
+                                    && sum.arg_nocapture(k)
+                                    && (!sum.arg_null_tested(k) || off == 0)
+                                    && (!inv || sum.arg_readonly(k))
+                                {
+                                    let ro = sum.arg_readonly(k);
+                                    if let Some(prev) = su.syncs.last_mut().filter(|x| x.inst == i) {
+                                        prev.readonly &= ro;
+                                    } else {
+                                        su.syncs.push(SyncUse { inst: i, block: b, order, readonly: ro });
+                                    }
+                                } else {
+                                    su.escape(b);
+                                }
+                            }
+                        }
+                    }
+                }
+                InstData::CallIndirect { sig, callee, args } => {
+                    bad(&mut a, callee);
+                    let mut nocapture: Option<u32> = None;
+                    let mut invoking: Option<bool> = None;
+                    for (k, &v) in f.list(args).iter().enumerate() {
+                        if let Some((s, off)) = a.derived_of::<RESOLVED>(f, v) {
+                            let su = &mut a.slots[s.index()];
+                            if su.bad || su.escapes.contains(&entry) {
+                                continue;
+                            }
+                            let nc = *nocapture.get_or_insert_with(|| crate::fnattr::abi_nocapture(&f.sigs[sig.index()]));
+                            let inv = has_invoke && *invoking.get_or_insert_with(|| invoke_normal_at(f, insts, idx).is_some());
+                            if !inv && off == 0 && k < crate::fnattr::MAX_ARGS && nc >> k & 1 != 0 {
+                                if !su.syncs.last().is_some_and(|x| x.inst == i) {
+                                    su.syncs.push(SyncUse { inst: i, block: b, order, readonly: false });
                                 }
                             } else {
                                 su.escape(b);
@@ -559,8 +649,188 @@ fn escaped_region(f: &Function, cfg: &Cfg, su: &SlotUses, escape_counts: &[u8], 
     Some(m)
 }
 
+/// Falls back from `nocapture` syncs to ordinary escapes on `su`.
+fn demote_syncs_to_escapes(su: &mut SlotUses) {
+    for sync in su.syncs.drain(..) {
+        if !su.escapes.contains(&sync.block) {
+            su.escapes.push(sync.block);
+        }
+    }
+}
+
+/// Demotes `nocapture` syncs that cannot be profitable regardless of later
+/// access splitting (e.g. `sret`/out-param slots with no direct caller stores
+/// or slots exceeding the static sync-count caps), so `restrict` can take its
+/// entry-escape fast path and skip unnecessary analysis work.
+fn prefilter_hopeless_syncs(f: &Function, an: &mut Analysis) {
+    for si in 0..an.slots.len() {
+        let (bad, has_escapes, sync_len, has_rw, has_accesses, has_memops) = {
+            let su = &an.slots[si];
+            if su.bad || !su.escapes.is_empty() || su.syncs.is_empty() {
+                continue;
+            }
+            (
+                su.bad,
+                !su.escapes.is_empty(),
+                su.syncs.len(),
+                su.syncs.iter().any(|s| !s.readonly),
+                !su.accesses.is_empty(),
+                !su.memops.is_empty(),
+            )
+        };
+        if bad || has_escapes {
+            continue;
+        }
+        if !has_accesses && !has_memops {
+            demote_syncs_to_escapes(&mut an.slots[si]);
+            continue;
+        }
+        if has_rw {
+            if sync_len > MAX_RW_SYNC_OPS / 2 {
+                demote_syncs_to_escapes(&mut an.slots[si]);
+                continue;
+            }
+            let has_store = an.slots[si].accesses.iter().any(|a| a.store)
+                || (has_memops && an.slots[si].memops.iter().any(|&(m, _)| {
+                    matches!(*f.inst(m), InstData::MemOp { args: [dst, ..], .. }
+                        if an.derived_of::<false>(f, dst).is_some_and(|(s, _)| s.index() == si))
+                }));
+            if !has_store {
+                demote_syncs_to_escapes(&mut an.slots[si]);
+            }
+        } else if sync_len > MAX_RO_SYNC_OPS {
+            demote_syncs_to_escapes(&mut an.slots[si]);
+        }
+    }
+}
+
+/// Loop-depth weight for a block when comparing direct scalar accesses saved
+/// against `nocapture` sync memory operations emitted.
+#[inline]
+fn sync_block_weight(f: &Function, li: &forge_ir::analysis::LoopInfo, b: Block) -> u64 {
+    let depth = li.loop_depth(b).min(4);
+    let w = 1u64 << (depth * 3);
+    if f.blocks[b.index()].cold { (w >> 3).max(1) } else { w }
+}
+
+/// Checks each synced slot against the field-count, static sync-op, and
+/// loop-depth-weighted profitability caps. Unprofitable slots demote their
+/// `syncs` into `escapes` and fall back to standard escaped-region handling.
+fn filter_unprofitable_syncs(
+    f: &Function,
+    cfg: &Cfg,
+    entry: Block,
+    an: &mut Analysis,
+    regions: &mut [Option<BitSet>],
+    reach: &mut Option<Reach>,
+) {
+    if !an.slots.iter().any(|su| !su.bad && !su.syncs.is_empty() && su.memops.is_empty() && !su.accesses.is_empty()) {
+        return;
+    }
+    let mut loops = None;
+    let mut demoted: SmallVec<[usize; 4]> = SmallVec::new();
+    for (si, su) in an.slots.iter_mut().enumerate() {
+        if su.bad || su.syncs.is_empty() || !su.memops.is_empty() || su.accesses.is_empty() {
+            continue;
+        }
+        let mut sync_plan: SmallVec<[SyncUse; 4]> = SmallVec::new();
+        for &sync in &su.syncs {
+            if regions[si].as_ref().is_some_and(|m| m.contains(sync.block.index())) {
+                continue;
+            }
+            sync_plan.push(sync);
+        }
+        if sync_plan.is_empty() {
+            continue;
+        }
+        let (fields, map) = partition(&su.accesses, true);
+        if fields.is_empty() {
+            demote_syncs_to_escapes(su);
+            demoted.push(si);
+            continue;
+        }
+        let nfields = fields.len();
+        let rw_syncs = sync_plan.iter().filter(|s| !s.readonly).count();
+        let ro_syncs = sync_plan.len() - rw_syncs;
+        let static_ops = nfields.saturating_mul(ro_syncs + 2 * rw_syncs);
+        let static_ok = if rw_syncs > 0 {
+            let has_store = map.iter().any(|&(idx, _, _)| su.accesses[idx].store);
+            has_store && nfields <= MAX_RW_SYNC_FIELDS && static_ops <= MAX_RW_SYNC_OPS
+        } else {
+            nfields <= MAX_RO_SYNC_FIELDS && static_ops <= MAX_RO_SYNC_OPS
+        };
+        if !static_ok {
+            demote_syncs_to_escapes(su);
+            demoted.push(si);
+            continue;
+        }
+        // Fast path avoiding LoopInfo construction when weights are trivial:
+        // - all accesses and syncs in a single block (weights cancel out),
+        // - all syncs in `entry` (weight 1) and `static_ops < map.len()`,
+        // - all accesses in `entry` (weight 1) and `static_ops >= map.len()`.
+        let first_blk = sync_plan[0].block;
+        let same_block = sync_plan.iter().all(|s| s.block == first_blk)
+            && map.iter().all(|&(idx, _, _)| su.accesses[idx].block == first_blk);
+        if same_block {
+            if static_ops >= map.len() {
+                demote_syncs_to_escapes(su);
+                demoted.push(si);
+            }
+            continue;
+        }
+        if static_ops < map.len() && sync_plan.iter().all(|s| s.block == entry) {
+            continue;
+        }
+        if static_ops >= map.len() && map.iter().all(|&(idx, _, _)| su.accesses[idx].block == entry) {
+            demote_syncs_to_escapes(su);
+            demoted.push(si);
+            continue;
+        }
+        let li = loops.get_or_insert_with(|| crate::util::analyses_loops(f)).li();
+        let mut acc_weight = 0u64;
+        for &(idx, _, _) in &map {
+            acc_weight = acc_weight.saturating_add(sync_block_weight(f, li, su.accesses[idx].block));
+        }
+        let mut sync_weight = 0u64;
+        for &sync in &sync_plan {
+            let ops = if sync.readonly { nfields } else { 2 * nfields } as u64;
+            sync_weight = sync_weight.saturating_add(ops.saturating_mul(sync_block_weight(f, li, sync.block)));
+        }
+        if sync_weight >= acc_weight {
+            demote_syncs_to_escapes(su);
+            demoted.push(si);
+        }
+    }
+    if demoted.is_empty() {
+        return;
+    }
+    // Update `regions` only for the demoted slots without recomputing BFS for
+    // already-restricted slots in large functions.
+    let mut escape_counts: Option<Vec<u8>> = None;
+    for si in demoted {
+        let su = &mut an.slots[si];
+        if su.escapes.contains(&entry)
+            || (su.escapes.len() == 1 && su.accesses.iter().all(|a| a.block == su.escapes[0]))
+        {
+            su.accesses.clear();
+            su.lifetimes.clear();
+            regions[si] = None;
+            continue;
+        }
+        let reach = reach.get_or_insert_with(|| Reach::new(f.blocks.len()));
+        let counts = escape_counts.get_or_insert_with(|| vec![0u8; f.blocks.len()]);
+        let r = escaped_region(f, cfg, su, counts, reach);
+        if let Some(m) = &r {
+            su.accesses.retain(|a| !m.contains(a.block.index()));
+            su.lifetimes.retain(|&mut (_, b, _)| !m.contains(b.index()));
+        }
+        regions[si] = r;
+    }
+}
+
 /// Restricts each slot to the accesses outside its escaped region.
 fn restrict(f: &Function, cfg: &Cfg, entry: Block, an: &mut Analysis, reach: &mut Option<Reach>) -> Vec<Option<BitSet>> {
+    prefilter_hopeless_syncs(f, an);
     if !an.slots.iter().any(|su| !su.bad && !su.escapes.is_empty() && (!su.accesses.is_empty() || !su.memops.is_empty())) {
         return vec![None; an.slots.len()];
     }
@@ -614,6 +884,14 @@ fn restrict(f: &Function, cfg: &Cfg, entry: Block, an: &mut Analysis, reach: &mu
 }
 
 pub fn sroa(f: &mut Function) -> bool {
+    sroa_inner(f, None)
+}
+
+fn sroa_with_cx(f: &mut Function, cx: &PassCtx) -> bool {
+    sroa_inner(f, Some(cx))
+}
+
+fn sroa_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     if f.slots.is_empty() {
         return false;
     }
@@ -642,7 +920,7 @@ pub fn sroa(f: &mut Function) -> bool {
     let rpo = ana.rpo();
     let entry = rpo.first().copied().unwrap_or(Block::INVALID);
     let mut kept_derived = DERIVED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    let mut an = analyze(f, rpo, kept_derived);
+    let mut an = analyze(f, rpo, kept_derived, cx);
     // Local slots seen only through ordinary loads, stores and fixed-size
     // byte copies need at most the alignment of the widest native load.
     // Keep the declared alignment wherever the address itself is observable.
@@ -653,7 +931,7 @@ pub fn sroa(f: &mut Function) -> bool {
             Some(32) => 32,
             _ => 16,
         };
-        if slot.align > max_align && !uses.bad && uses.escapes.is_empty() {
+        if slot.align > max_align && !uses.bad && uses.private() {
             slot.align = max_align;
             relaxed = true;
         }
@@ -670,7 +948,7 @@ pub fn sroa(f: &mut Function) -> bool {
     let mut ir_changed = removed;
     if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     for _ in 0..8 {
@@ -681,7 +959,7 @@ pub fn sroa(f: &mut Function) -> bool {
             if coalesce_wide_copies(f, &an, vt) {
                 crate::dce::dce(f);
                 any = true;
-                an = analyze(f, rpo, an.derived);
+                an = analyze(f, rpo, an.derived, cx);
                 regions = restrict(f, cfg, entry, &mut an, &mut reach);
             }
         }
@@ -692,26 +970,29 @@ pub fn sroa(f: &mut Function) -> bool {
     }
     if split_wide_copies(f, &an, &regions) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_wide_const_stores(f, &an, &regions) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_overlapping_words(f, &an, &regions) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
     if split_i128_halves(f, &an) {
         ir_changed = true;
-        an = analyze(f, rpo, an.derived);
+        an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
     }
-    let dom_ana = crate::util::analyses_dom(f);
-    ir_changed |= promote(f, &an, &dom_ana.cfg, dom_ana.dt(), &regions);
+    filter_unprofitable_syncs(f, cfg, entry, &mut an, &mut regions, &mut reach);
+    if !an.slots.iter().all(|s| s.bad || s.accesses.is_empty()) {
+        let dom_ana = crate::util::analyses_dom(f);
+        ir_changed |= promote(f, &an, &dom_ana.cfg, dom_ana.dt(), &regions);
+    }
     kept_derived = an.derived;
     if kept_derived.capacity() <= (1 << 16) {
         let _ = DERIVED_SCRATCH.try_with(|s| *s.borrow_mut() = kept_derived);
@@ -1186,7 +1467,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
         match (a_base, b_base) {
             (AddrBase::Slot(s1), AddrBase::Slot(s2)) => s1 != s2 || ranges_disjoint(a_off, a_len, b_off, b_len),
             (AddrBase::Slot(s), AddrBase::Val(_)) | (AddrBase::Val(_), AddrBase::Slot(s)) => {
-                an.slots[s.index()].escapes.is_empty()
+                an.slots[s.index()].private()
             }
             (AddrBase::Val(v1), AddrBase::Val(v2)) => v1 == v2 && ranges_disjoint(a_off, a_len, b_off, b_len),
         }
@@ -1265,7 +1546,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
     let slot_only_written_in_entry = |s: StackSlot| -> bool {
         let su = &an.slots[s.index()];
         !su.bad
-            && su.escapes.is_empty()
+            && su.private()
             && su.memops.is_empty()
             && su.accesses.iter().all(|a| !a.store || a.block == entry)
     };
@@ -1332,14 +1613,14 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                         live_v256.retain(|&mut (eb, _, _)| match (mb, eb) {
                             (AddrBase::Slot(s1), AddrBase::Slot(s2)) => s1 != s2,
                             (AddrBase::Slot(s), AddrBase::Val(_)) | (AddrBase::Val(_), AddrBase::Slot(s)) => {
-                                an.slots[s.index()].escapes.is_empty()
+                                an.slots[s.index()].private()
                             }
                             _ => false,
                         });
                     }
                 }
                 _ if d.writes_memory() || d.is_sync_barrier() => {
-                    live_v256.retain(|&mut (eb, _, _)| matches!(eb, AddrBase::Slot(s) if an.slots[s.index()].escapes.is_empty()));
+                    live_v256.retain(|&mut (eb, _, _)| matches!(eb, AddrBase::Slot(s) if an.slots[s.index()].private()));
                 }
                 _ => {}
             }
@@ -1674,7 +1955,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
             // private stack slot) so loading `src` at `store_last` reads the
             // exact same bytes.
             if any_same_block_load {
-                let src_private = matches!(c0.src_base, AddrBase::Slot(s) if an.slots[s.index()].escapes.is_empty());
+                let src_private = matches!(c0.src_base, AddrBase::Slot(s) if an.slots[s.index()].private());
                 let src_entry_const = matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
                 let src_readonly = load_flags.contains(MemFlags::READONLY);
                 if !src_entry_const {
@@ -2634,7 +2915,7 @@ fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<Bi
         if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128 {
             continue;
         }
-        let (_, map) = partition(&su.accesses, false);
+        let (_, map) = partition(&su.accesses, !su.syncs.is_empty());
         if map.len() == su.accesses.len() {
             continue;
         }
@@ -2956,6 +3237,96 @@ fn reset<T: Clone>(v: &mut Vec<T>, n: usize, x: T) -> &mut Vec<T> {
     v
 }
 
+/// One promoted field around a `nocapture` call: stored to the slot before
+/// the call and, unless `readonly`, loaded back after it.
+#[derive(Copy, Clone)]
+struct SyncField {
+    slot: StackSlot,
+    var: u32,
+    off: i64,
+    ty: Type,
+}
+
+/// Sync fields attached to a single `nocapture` call instruction, indexed by
+/// `SYNC_TAG | site_idx` in `acc_of` so non-sync instructions do zero lookups.
+#[derive(Default)]
+struct SyncSite {
+    stores: SmallVec<[SyncField; 4]>,
+    reloads: SmallVec<[SyncField; 4]>,
+}
+
+#[inline]
+fn invoke_normal_at(f: &Function, insts: &[Inst], idx: usize) -> Option<Block> {
+    match insts.get(idx + 1).map(|&next| *f.inst(next)) {
+        Some(InstData::Invoke { normal, .. }) => Some(normal.block),
+        _ => None,
+    }
+}
+
+fn push_sync_stores(
+    f: &mut Function,
+    out: &mut Vec<Inst>,
+    fields: &[(SyncField, Value)],
+    block_stamp: u32,
+    mem_clean: &mut [(u32, Value)],
+) {
+    let mut addr: Option<(StackSlot, Value)> = None;
+    for &(sf, val) in fields {
+        let a = match addr {
+            Some((s, a)) if s == sf.slot => a,
+            _ => {
+                let ptr_ty = f.ptr_ty();
+                let (ai, a) = make1(f, InstData::StackAddr { slot: sf.slot, offset: 0 }, ptr_ty);
+                out.push(ai);
+                addr = Some((sf.slot, a));
+                a
+            }
+        };
+        let width = sf.ty.bytes();
+        let mut flags = MemFlags::NOTRAP.with(MemFlags::STACK);
+        if f.slots[sf.slot.index()].align >= width && sf.off % i64::from(width) == 0 {
+            flags = flags.with(MemFlags::ALIGNED);
+        }
+        let st = f.make_inst(InstData::Store { flags, value: val, addr: a, offset: sf.off as i32 }, &[]);
+        out.push(st);
+        mem_clean[sf.var as usize] = (block_stamp, val);
+    }
+}
+
+fn push_sync_loads(
+    f: &mut Function,
+    out: &mut Vec<Inst>,
+    fields: &[SyncField],
+    cur: &mut [Value],
+    log: &mut Vec<(u32, Value)>,
+    block_stamp: u32,
+    mem_clean: &mut [(u32, Value)],
+) {
+    let mut addr: Option<(StackSlot, Value)> = None;
+    for sf in fields {
+        let a = match addr {
+            Some((s, a)) if s == sf.slot => a,
+            _ => {
+                let ptr_ty = f.ptr_ty();
+                let (ai, a) = make1(f, InstData::StackAddr { slot: sf.slot, offset: 0 }, ptr_ty);
+                out.push(ai);
+                addr = Some((sf.slot, a));
+                a
+            }
+        };
+        let width = sf.ty.bytes();
+        let mut flags = MemFlags::NOTRAP.with(MemFlags::STACK);
+        if f.slots[sf.slot.index()].align >= width && sf.off % i64::from(width) == 0 {
+            flags = flags.with(MemFlags::ALIGNED);
+        }
+        let (li, lv) = make1(f, InstData::Load { ty: sf.ty, flags, addr: a, offset: sf.off as i32 }, sf.ty);
+        out.push(li);
+        log.push((sf.var, cur[sf.var as usize]));
+        cur[sf.var as usize] = lv;
+        mem_clean[sf.var as usize] = (block_stamp, lv);
+    }
+}
+
 fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[Option<BitSet>]) -> bool {
     let mut kept = Kept::take();
     let Scratch { acc_of, live, defb, placed, df, phis, out, def_blocks, ue_blocks, def_stamp, use_stamp, log, work } = &mut kept.0;
@@ -2969,6 +3340,9 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let mut written: Vec<u128> = Vec::new();
     // Slots promoted only outside their escaped region: (slot, first var, fields).
     let mut partial: Vec<(StackSlot, u32, Vec<Field>)> = Vec::new();
+    // Calls that touch a promoted slot without keeping its address.
+    let mut sync_sites: Vec<SyncSite> = Vec::new();
+    let mut synced_slots = BitSet::new(an.slots.len());
     // Every edge into a slot's escaped region stores every field back, and
     // keeps the fields alive up to it. Slots that the cleanup code of a
     // function with thousands of unwinding calls drops have thousands of
@@ -3016,6 +3390,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let over_budget = total > MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST * f.insts.len());
     let max_params = (0..f.blocks.len()).map(|b| f.block_params(Block::new(b)).len()).max().unwrap_or(0);
     const LIFE_TAG: u32 = 1u32 << 31;
+    const SYNC_TAG: u32 = 1u32 << 30;
+    const EV_KIND_MASK: u32 = LIFE_TAG | SYNC_TAG;
+    const EV_SYNC_RO: u32 = SYNC_TAG;
+    const EV_SYNC_RW: u32 = LIFE_TAG | SYNC_TAG;
     let mut slot_vars: Vec<(u32, u32)> = vec![(0, 0); an.slots.len()];
     let mut acc_blocks = BitSet::new(f.blocks.len());
     let mut acc_list: Vec<(Block, u32)> = Vec::new();
@@ -3023,7 +3401,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
             continue;
         }
-        let (fields, mut map) = partition(&su.accesses, regions[si].is_some());
+        let needs_store_back = regions[si].is_some() || !su.syncs.is_empty();
+        let (fields, mut map) = partition(&su.accesses, needs_store_back);
         if fields.is_empty() {
             continue;
         }
@@ -3046,8 +3425,41 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         if !fits_param_budget(max_params, var_ty.len(), fields.len()) {
             continue;
         }
+        // Calls outside the escaped region whose address use does not outlive
+        // them are synchronized in place: fields are stored before the call
+        // and, unless `readonly`, reloaded immediately after it.
+        let mut sync_plan: SmallVec<[SyncUse; 2]> = SmallVec::new();
+        for &sync in &su.syncs {
+            if regions[si].as_ref().is_some_and(|m| m.contains(sync.block.index())) {
+                continue;
+            }
+            sync_plan.push(sync);
+        }
         let base = var_ty.len() as u32;
         var_ty.extend(fields.iter().map(|fl| fl.ty));
+        if !sync_plan.is_empty() {
+            synced_slots.insert(si);
+            for &sync in &sync_plan {
+                acc_blocks.insert(sync.block.index());
+                let cur_tag = acc_of[sync.inst.index()];
+                let site_idx = if cur_tag != u32::MAX && cur_tag & SYNC_TAG != 0 {
+                    (cur_tag & !SYNC_TAG) as usize
+                } else {
+                    let idx = sync_sites.len();
+                    sync_sites.push(SyncSite::default());
+                    acc_of[sync.inst.index()] = SYNC_TAG | idx as u32;
+                    idx
+                };
+                let site = &mut sync_sites[site_idx];
+                for (k, fl) in fields.iter().enumerate() {
+                    let sf = SyncField { slot: StackSlot::new(si), var: base + k as u32, off: fl.off, ty: fl.ty };
+                    site.stores.push(sf);
+                    if !sync.readonly {
+                        site.reloads.push(sf);
+                    }
+                }
+            }
+        }
         if regions[si].is_some() {
             partial.push((StackSlot::new(si), base, fields.clone()));
         }
@@ -3058,12 +3470,43 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
         slot_vars[si] = (base, fields.len() as u32);
         written.resize(var_ty.len(), 0);
+        if !sync_plan.is_empty() {
+            // A `nocapture` callee can read or write any byte of the slot, so
+            // partial stores in this function must preserve all other bits.
+            for (k, fl) in fields.iter().enumerate() {
+                written[base as usize + k] = full_written_mask(fl.ty);
+            }
+        }
         let partial_slot = regions[si].is_some();
         let lts: &[(Inst, Block, u32)] = &su.lifetimes;
         let mut li = 0usize;
-        for (index, fi, shift) in map {
-            let a = &su.accesses[index];
-            while li < lts.len() && lts[li].2 < a.order {
+        if sync_plan.is_empty() {
+            for (index, fi, shift) in map {
+                let a = &su.accesses[index];
+                while li < lts.len() && lts[li].2 < a.order {
+                    let (linst, lb, _) = lts[li];
+                    if partial_slot || matches!(*f.inst(linst), InstData::Lifetime { kind: LifetimeKind::Start, .. }) {
+                        let tag = LIFE_TAG | si as u32;
+                        acc_of[linst.index()] = tag;
+                        acc_blocks.insert(lb.index());
+                        acc_list.push((lb, tag));
+                    }
+                    li += 1;
+                }
+                let ai = accs.len() as u32;
+                acc_of[a.inst.index()] = ai;
+                acc_blocks.insert(a.block.index());
+                acc_list.push((a.block, ai));
+                accs.push(AccInfo { var: base + fi as u32, shift, ty: a.ty, store: a.store });
+                if a.store {
+                    if fields[fi].ty == Type::V256 {
+                        written[base as usize + fi] |= v256_half_mask(a.ty, shift);
+                    } else {
+                        written[base as usize + fi] |= bits_mask(a.ty) << shift;
+                    }
+                }
+            }
+            while li < lts.len() {
                 let (linst, lb, _) = lts[li];
                 if partial_slot || matches!(*f.inst(linst), InstData::Lifetime { kind: LifetimeKind::Start, .. }) {
                     let tag = LIFE_TAG | si as u32;
@@ -3073,28 +3516,54 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 }
                 li += 1;
             }
-            let ai = accs.len() as u32;
-            acc_of[a.inst.index()] = ai;
-            acc_blocks.insert(a.block.index());
-            acc_list.push((a.block, ai));
-            accs.push(AccInfo { var: base + fi as u32, shift, ty: a.ty, store: a.store });
-            if a.store {
-                if fields[fi].ty == Type::V256 {
-                    written[base as usize + fi] |= v256_half_mask(a.ty, shift);
-                } else {
-                    written[base as usize + fi] |= bits_mask(a.ty) << shift;
+        } else {
+            let mut syi = 0usize;
+            let drain_before = |limit: u32,
+                                li: &mut usize,
+                                syi: &mut usize,
+                                acc_of: &mut [u32],
+                                acc_blocks: &mut BitSet,
+                                acc_list: &mut Vec<(Block, u32)>| {
+                loop {
+                    let l_ord = lts.get(*li).map_or(u32::MAX, |x| x.2);
+                    let s_ord = sync_plan.get(*syi).map_or(u32::MAX, |x| x.order);
+                    if l_ord >= limit && s_ord >= limit {
+                        break;
+                    }
+                    if l_ord < s_ord {
+                        let (linst, lb, _) = lts[*li];
+                        if partial_slot || matches!(*f.inst(linst), InstData::Lifetime { kind: LifetimeKind::Start, .. }) {
+                            let tag = LIFE_TAG | si as u32;
+                            acc_of[linst.index()] = tag;
+                            acc_blocks.insert(lb.index());
+                            acc_list.push((lb, tag));
+                        }
+                        *li += 1;
+                    } else {
+                        let sync = sync_plan[*syi];
+                        let tag = if sync.readonly { EV_SYNC_RO | si as u32 } else { EV_SYNC_RW | si as u32 };
+                        acc_list.push((sync.block, tag));
+                        *syi += 1;
+                    }
+                }
+            };
+            for (index, fi, shift) in map {
+                let a = &su.accesses[index];
+                drain_before(a.order, &mut li, &mut syi, acc_of, &mut acc_blocks, &mut acc_list);
+                let ai = accs.len() as u32;
+                acc_of[a.inst.index()] = ai;
+                acc_blocks.insert(a.block.index());
+                acc_list.push((a.block, ai));
+                accs.push(AccInfo { var: base + fi as u32, shift, ty: a.ty, store: a.store });
+                if a.store {
+                    if fields[fi].ty == Type::V256 {
+                        written[base as usize + fi] |= v256_half_mask(a.ty, shift);
+                    } else {
+                        written[base as usize + fi] |= bits_mask(a.ty) << shift;
+                    }
                 }
             }
-        }
-        while li < lts.len() {
-            let (linst, lb, _) = lts[li];
-            if partial_slot || matches!(*f.inst(linst), InstData::Lifetime { kind: LifetimeKind::Start, .. }) {
-                let tag = LIFE_TAG | si as u32;
-                acc_of[linst.index()] = tag;
-                acc_blocks.insert(lb.index());
-                acc_list.push((lb, tag));
-            }
-            li += 1;
+            drain_before(u32::MAX, &mut li, &mut syi, acc_of, &mut acc_blocks, &mut acc_list);
         }
     }
     if var_ty.is_empty() {
@@ -3104,10 +3573,11 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let nb = f.blocks.len();
 
     // Per-var def blocks and upward-exposed use blocks.
-    // Within each slot, `su.accesses` is already in `(rpo_block, inst)` order,
-    // and distinct slots map to disjoint variable indices `v`, so iterating
-    // `acc_list` visits every variable's accesses in exact RPO + block order
-    // without scanning non-access instructions across the function.
+    // Within each slot, `su.accesses`, `su.lifetimes`, and `su.syncs` are
+    // merged in exact `(rpo_block, inst)` order, and distinct slots map to
+    // disjoint variable indices `v`, so iterating `acc_list` visits every
+    // variable's events in exact RPO + block order without scanning
+    // non-access instructions across the function.
     let def_blocks = reset(def_blocks, nvars, SmallVec::new());
     let ue_blocks = reset(ue_blocks, nvars, SmallVec::new());
     let def_stamp = reset(def_stamp, nvars, u32::MAX);
@@ -3141,10 +3611,36 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         read_before_kill[v] = false;
         first_store_in_blk[v] = u32::MAX;
     };
-    for &(b, ai) in &acc_list {
+    for &(b, ev) in &acc_list {
         let bs = b.0;
-        if ai & LIFE_TAG != 0 {
-            let (base, cnt) = slot_vars[(ai & !LIFE_TAG) as usize];
+        let kind = ev & EV_KIND_MASK;
+        if kind == 0 {
+            let a = accs[ev as usize];
+            let v = a.var as usize;
+            if use_stamp[v] != bs {
+                flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
+                use_stamp[v] = bs;
+            }
+            if a.store {
+                if first_store_in_blk[v] == u32::MAX && kill_mask[v] == 0 {
+                    first_store_in_blk[v] = ev;
+                }
+                let smask = if var_ty[v] == Type::V256 { v256_half_mask(a.ty, a.shift) } else { bits_mask(a.ty) << a.shift };
+                kill_mask[v] |= smask;
+                if def_stamp[v] != bs {
+                    def_stamp[v] = bs;
+                    def_blocks[v].push(b);
+                }
+            } else {
+                let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
+                if !killed {
+                    read_before_kill[v] = true;
+                }
+            }
+            continue;
+        }
+        let (base, cnt) = slot_vars[(ev & !EV_KIND_MASK) as usize];
+        if kind == LIFE_TAG {
             for v in base as usize..(base + cnt) as usize {
                 if use_stamp[v] != bs {
                     flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
@@ -3156,28 +3652,32 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                     def_blocks[v].push(b);
                 }
             }
-            continue;
-        }
-        let a = accs[ai as usize];
-        let v = a.var as usize;
-        if use_stamp[v] != bs {
-            flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-            use_stamp[v] = bs;
-        }
-        if a.store {
-            if first_store_in_blk[v] == u32::MAX && kill_mask[v] == 0 {
-                first_store_in_blk[v] = ai;
-            }
-            let smask = if var_ty[v] == Type::V256 { v256_half_mask(a.ty, a.shift) } else { bits_mask(a.ty) << a.shift };
-            kill_mask[v] |= smask;
-            if def_stamp[v] != bs {
-                def_stamp[v] = bs;
-                def_blocks[v].push(b);
+        } else if kind == EV_SYNC_RO {
+            for v in base as usize..(base + cnt) as usize {
+                if use_stamp[v] != bs {
+                    flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
+                    use_stamp[v] = bs;
+                }
+                let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
+                if !killed {
+                    read_before_kill[v] = true;
+                }
             }
         } else {
-            let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
-            if !killed {
-                read_before_kill[v] = true;
+            for v in base as usize..(base + cnt) as usize {
+                if use_stamp[v] != bs {
+                    flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
+                    use_stamp[v] = bs;
+                }
+                let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
+                if !killed {
+                    read_before_kill[v] = true;
+                }
+                kill_mask[v] = u128::MAX;
+                if def_stamp[v] != bs {
+                    def_stamp[v] = bs;
+                    def_blocks[v].push(b);
+                }
             }
         }
     }
@@ -3367,6 +3867,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     // Operands only need resolving once one is an alias: one from before
     // the pass, or a load replaced earlier in this walk.
     let mut alias_bloom = if an.alias_args.get() { u64::MAX } else { 0u64 };
+    // Per-block memory state for promoted sync fields so repeated sync calls
+    // in the same block skip storing a field whose value is already in memory.
+    let mut mem_clean: Vec<(u32, Value)> = if sync_sites.is_empty() {
+        Vec::new()
+    } else {
+        vec![(u32::MAX, Value::INVALID); nvars]
+    };
+    let mut pending_sync_stores: SmallVec<[(SyncField, Value); 4]> = SmallVec::new();
     loop {
         if let Some(b) = pending.take() {
             let mark = log.len();
@@ -3528,8 +4036,47 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                     for v in base..(base + cnt) {
                         log.push((v, cur[v as usize]));
                         cur[v as usize] = zero_of[var_ty[v as usize] as usize].unwrap();
+                        if !mem_clean.is_empty() {
+                            mem_clean[v as usize].0 = u32::MAX;
+                        }
                     }
                     if dirty_out {
+                        out.push(i);
+                    }
+                    continue;
+                }
+                if ai & SYNC_TAG != 0 {
+                    if alias_bloom != 0 {
+                        resolve_args_bloom(f, i, alias_bloom);
+                    }
+                    let site = &sync_sites[(ai & !SYNC_TAG) as usize];
+                    pending_sync_stores.clear();
+                    for &sf in &site.stores {
+                        let fv = sf.var as usize;
+                        let val = f.resolve(cur[fv]);
+                        if zero_of[var_ty[fv] as usize] == Some(val) {
+                            continue;
+                        }
+                        if mem_clean[fv] == (b.0, val) {
+                            continue;
+                        }
+                        pending_sync_stores.push((sf, val));
+                    }
+                    if !pending_sync_stores.is_empty() || !site.reloads.is_empty() {
+                        if !dirty_out {
+                            dirty_out = true;
+                            out.clear();
+                            out.reserve(old.len() + pending_sync_stores.len() + site.reloads.len() + 2);
+                            out.extend_from_slice(&old[..idx]);
+                        }
+                        if !pending_sync_stores.is_empty() {
+                            push_sync_stores(f, out, &pending_sync_stores, b.0, &mut mem_clean);
+                        }
+                        out.push(i);
+                        if !site.reloads.is_empty() {
+                            push_sync_loads(f, out, &site.reloads, &mut cur, log, b.0, &mut mem_clean);
+                        }
+                    } else if dirty_out {
                         out.push(i);
                     }
                     continue;
@@ -3618,11 +4165,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
     }
     insert_store_backs(f, shareable);
-    // The store-backs run on every edge into a region, where a scoped
-    // slot need not be live (on a path that ended it, or that never
-    // started it): those slots are made unscoped.
-    if !partial.is_empty() {
-        crate::util::drop_lifetimes_where(f, |s| partial.iter().any(|p| p.0 == s));
+    // The store-backs run on every edge into a region (and sync stores/loads
+    // run around `nocapture` calls), where a scoped slot need not be live (on
+    // a path that ended it, or that never started it): those slots are made
+    // unscoped.
+    if !partial.is_empty() || !synced_slots.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| {
+            synced_slots.contains(s.index()) || partial.iter().any(|p| p.0 == s)
+        });
     }
     true
 }
@@ -3778,6 +4328,12 @@ fn extract_bits(f: &mut Function, out: &mut Vec<Inst>, field: Value, shift: u32,
 #[inline]
 fn bits_mask(ty: Type) -> u128 {
     if ty.bits() >= 128 { u128::MAX } else { (1u128 << ty.bits()) - 1 }
+}
+
+/// Full written-bits mask for a field of type `ty`.
+#[inline]
+fn full_written_mask(ty: Type) -> u128 {
+    if ty == Type::V256 { 0b11 } else { bits_mask(ty) }
 }
 
 /// 2-bit half-lane mask for a `V256` field (bit 0 = low 128b, bit 1 = high 128b).
@@ -4131,7 +4687,7 @@ block0(v0: i64, v1: i64):
 "#).unwrap();
         let f = module.bodies[0].as_mut().unwrap();
         let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
-        let an = analyze(f, &rpo, Vec::new());
+        let an = analyze(f, &rpo, Vec::new(), None);
         assert!(expand_memops(f, &an));
         let mut seen = Vec::new();
         for (_, i) in f.layout_insts() {
@@ -4182,7 +4738,7 @@ block0(a: v256, p: i64):
 "#).unwrap();
         let f = module.bodies[0].as_mut().unwrap();
         let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
-        let an = analyze(f, &rpo, Vec::new());
+        let an = analyze(f, &rpo, Vec::new(), None);
         assert!(expand_memops(f, &an));
         let mut p0 = None;
         let mut aligned_chunks = 0;
@@ -5971,5 +6527,292 @@ block0(x: i8):
         assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
         assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: VecShape::I8x16, .. })), 1, "{f}");
         assert_eq!(run_outcome(&before, id, &[Val::i8(0x5a)], 100), run_outcome(&after, id, &[Val::i8(0x5a)], 100));
+    }
+
+    fn run_sroa_with_attrs(src: &str) -> (Module, Module, FuncId) {
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        let mut after = before.clone();
+        let decls = after.decls.clone();
+        let table = crate::fnattr::solve_module(&after.bodies, &decls).unwrap();
+        let cx = PassCtx {
+            decls: &decls,
+            level: crate::OptLevel::O2,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+        let id = after.decls.func_by_name("f").unwrap();
+        let f = after.bodies[id.index()].as_mut().unwrap();
+        run(f, &cx);
+        verify::verify_function(f, Some(&decls)).unwrap_or_else(|e| panic!("verify failed: {e}\n{f}"));
+        if let Some((blk, i, v)) = crate::util::find_aliased_operand(f) {
+            panic!("aliased operand {v} in {i} ({blk})\n{f}");
+        }
+        (before, after, id)
+    }
+
+    #[test]
+    fn nocapture_sync_cap_skips_unprofitable_writing_loops_and_sret() {
+        // 1. Multi-field [u64; 4] writing nocapture call in a loop where the
+        // caller only reads 1 field per iteration must NOT promote across the
+        // call (emitting 4 stores + 4 loads per iteration vs 1 load).
+        let risk_u64x4_read1 = r#"
+func @mut_helper(i64, i64) local noinline {
+block0(p: i64, i: i64):
+  v0 = load.i64 notrap p
+  n0 = iadd v0, i
+  store notrap n0, p
+  v1 = load.i64 notrap p+8
+  n1 = iadd v1, n0
+  store notrap n1, p+8
+  store notrap i, p+16
+  store notrap n1, p+24
+  return
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  c1 = iconst.i64 1
+  c2 = iconst.i64 2
+  c3 = iconst.i64 3
+  c4 = iconst.i64 4
+  store notrap c1, p
+  store notrap c2, p+8
+  store notrap c3, p+16
+  store notrap c4, p+24
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  call @mut_helper(p, i)
+  x = load.i64 notrap p
+  nacc = iadd acc, x
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, nacc)
+block3:
+  return acc
+}
+"#;
+        let (before, after, id) = run_sroa_with_attrs(risk_u64x4_read1);
+        assert_eq!(run_outcome(&before, id, &[Val::i64(6)], 10_000), run_outcome(&after, id, &[Val::i64(6)], 10_000));
+        let f = after.body(id).unwrap();
+        let loop_body = f.layout.iter().copied().find(|&b| {
+            f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { .. }))
+        }).unwrap();
+        let loop_stores = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Store { .. })).count();
+        let loop_loads = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. })).count();
+        assert_eq!(loop_stores, 0, "multi-field writing sync in loop must not emit sync stores:\n{f}");
+        assert_eq!(loop_loads, 1, "multi-field writing sync in loop must keep single load:\n{f}");
+
+        // 2. Write-only out-param (sret-style: 0 direct caller stores, 3 fields)
+        // must NOT emit pre-call stores or force reloads of unused fields.
+        let sret_like = r#"
+func @fill3(i64, i64) local noinline {
+block0(p: i64, x: i64):
+  one = iconst.i64 1
+  two = iconst.i64 2
+  y = iadd x, one
+  z = iadd x, two
+  store notrap x, p
+  store notrap y, p+8
+  store notrap z, p+16
+  return
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  call @fill3(p, x)
+  a = load.i64 notrap p
+  b = load.i64 notrap p+8
+  r = iadd a, b
+  return r
+}
+"#;
+        let (before, after, id) = run_sroa_with_attrs(sret_like);
+        assert_eq!(run_outcome(&before, id, &[Val::i64(10)], 10_000), run_outcome(&after, id, &[Val::i64(10)], 10_000));
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 0, "sret-like slot must not gain sync stores:\n{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. })), 2, "sret-like slot must not reload unread field:\n{f}");
+
+        // 3. Single-field writing nocapture call in a loop with zero direct
+        // loop accesses must stay in memory instead of adding 2*N sync ops.
+        let loop_only_call = r#"
+func @touch(i64) local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  one = iconst.i64 1
+  n = iadd v, one
+  store notrap n, p
+  return
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  store notrap z, p
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  call @touch(p)
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  r = load.i64 notrap p
+  return r
+}
+"#;
+        let (before, after, id) = run_sroa_with_attrs(loop_only_call);
+        assert_eq!(run_outcome(&before, id, &[Val::i64(5)], 10_000), run_outcome(&after, id, &[Val::i64(5)], 10_000));
+        let f = after.body(id).unwrap();
+        let loop_body = f.layout.iter().copied().find(|&b| {
+            f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { .. }))
+        }).unwrap();
+        let loop_mem = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count();
+        assert_eq!(loop_mem, 0, "zero-access loop must not gain per-iter sync ops:\n{f}");
+    }
+
+    #[test]
+    fn nocapture_readonly_sync_promoted_and_skips_clean_stores() {
+        // 1. Profitable readonly nocapture call in a loop ([u64; 2]): promoted
+        // with pre-call stores and zero post-call reloads.
+        let ro_loop = r#"
+func @ro_peek(i64) -> i64 local noinline {
+block0(p: i64):
+  a = load.i64 notrap p
+  b = load.i64 notrap p+8
+  r = bxor a, b
+  return r
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  c1 = iconst.i64 1
+  c2 = iconst.i64 2
+  store notrap c1, p
+  store notrap c2, p+8
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  a = load.i64 notrap p
+  na = iadd a, i
+  store notrap na, p
+  b = load.i64 notrap p+8
+  nb = iadd b, na
+  store notrap nb, p+8
+  s = call @ro_peek(p)
+  a2 = load.i64 notrap p
+  b2 = load.i64 notrap p+8
+  t = bxor a2, b2
+  nacc1 = iadd acc, s
+  nacc = iadd nacc1, t
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, nacc)
+block3:
+  return acc
+}
+"#;
+        let (before, after, id) = run_sroa_with_attrs(ro_loop);
+        assert_eq!(run_outcome(&before, id, &[Val::i64(8)], 10_000), run_outcome(&after, id, &[Val::i64(8)], 10_000));
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. })), 0, "readonly nocapture loop must eliminate all loads:\n{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 2, "readonly nocapture loop needs only the 2 pre-call stores:\n{f}");
+
+        // 2. Two consecutive readonly nocapture calls in the same block with
+        // no intervening writes emit only one store per field (clean-field skip).
+        let dedup_ro = r#"
+func @ro_peek(i64) -> i64 local noinline {
+block0(p: i64):
+  v = load.i64 notrap p
+  return v
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store notrap x, p
+  a = call @ro_peek(p)
+  b = call @ro_peek(p)
+  c = load.i64 notrap p
+  d = load.i64 notrap p
+  t1 = iadd a, b
+  t2 = iadd c, d
+  r = iadd t1, t2
+  return r
+}
+"#;
+        let (before, after, id) = run_sroa_with_attrs(dedup_ro);
+        assert_eq!(run_outcome(&before, id, &[Val::i64(7)], 10_000), run_outcome(&after, id, &[Val::i64(7)], 10_000));
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. })), 0, "readonly calls must not reload:\n{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 1, "second same-block readonly call must skip redundant store:\n{f}");
+
+        // 3. Hot loop before a multi-field writing nocapture call at exit falls
+        // back to escaped-region handling so the loop itself is still promoted.
+        let loop_then_exit_rw = r#"
+func @consume4(i64) -> i64 local noinline {
+block0(p: i64):
+  a = load.i64 notrap p
+  b = load.i64 notrap p+8
+  c = load.i64 notrap p+16
+  d = load.i64 notrap p+24
+  z = iconst.i64 0
+  store notrap z, p
+  s1 = iadd a, b
+  s2 = iadd c, d
+  r = iadd s1, s2
+  return r
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  store notrap z, p
+  store notrap z, p+8
+  store notrap z, p+16
+  store notrap z, p+24
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  v0 = load.i64 notrap p
+  nv0 = iadd v0, i
+  store notrap nv0, p
+  v1 = load.i64 notrap p+8
+  nv1 = iadd v1, nv0
+  store notrap nv1, p+8
+  v2 = load.i64 notrap p+16
+  nv2 = bxor v2, nv1
+  store notrap nv2, p+16
+  v3 = load.i64 notrap p+24
+  nv3 = iadd v3, nv2
+  store notrap nv3, p+24
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  r = call @consume4(p)
+  return r
+}
+"#;
+        let (before, after, id) = run_sroa_with_attrs(loop_then_exit_rw);
+        assert_eq!(run_outcome(&before, id, &[Val::i64(6)], 10_000), run_outcome(&after, id, &[Val::i64(6)], 10_000));
+        let f = after.body(id).unwrap();
+        let loop_body = Block::new(2);
+        let loop_mem = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count();
+        assert_eq!(loop_mem, 0, "demoted sync at exit must still promote the preceding hot loop:\n{f}");
     }
 }
