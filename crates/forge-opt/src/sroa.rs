@@ -675,9 +675,9 @@ pub fn sroa(f: &mut Function) -> bool {
     }
     for _ in 0..8 {
         let mut any = false;
-        // The 64-byte rewrite first: a 256-bit half of a `V512` copy is not
-        // a `V256` value of its own.
-        for vt in [Type::V512, Type::V256] {
+        // Widest first: a 256-bit half of a `V512` copy is not a `V256` value
+        // of its own, and a 128-bit half of a `V256` copy is not a `V128` one.
+        for vt in [Type::V512, Type::V256, Type::V128] {
             if coalesce_wide_copies(f, &an, vt) {
                 crate::dce::dce(f);
                 any = true;
@@ -1108,12 +1108,12 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
 /// may use `zmm` registers (an AVX512F body, or the `__m512` ABI of one), so
 /// the rewrite never brings 512-bit operations into any other function.
 fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
-    debug_assert!(matches!(vt, Type::V256 | Type::V512));
+    debug_assert!(matches!(vt, Type::V128 | Type::V256 | Type::V512));
     // The vector's width in bytes, and the mask of all its bytes.
     let w = i64::from(vt.bytes());
     let full: u64 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
     // A chunk is a scalar or narrower vector part of one copy.
-    let narrow = |bytes: u32| matches!(bytes, 4 | 8 | 16) || (w == 64 && bytes == 32);
+    let narrow = |bytes: u32| bytes < w as u32 && matches!(bytes, 4 | 8 | 16 | 32);
     let mut v256_ranges: SmallVec<[(StackSlot, i64); 8]> = SmallVec::new();
     for (si, su) in an.slots.iter().enumerate() {
         if su.bad {
@@ -1198,6 +1198,30 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
             .iter()
             .find(|&&(vs, voff)| vs == s && off >= voff && off + stride <= voff + w)
             .map(|&(_, voff)| voff)
+    };
+    // For `V128`, only widen a copy touching a promotable stack slot if every
+    // existing access overlapping `[off, off + 16)` on that slot stays
+    // promotable as a `V128` field (whole 16-byte access or aligned 4/8-byte
+    // lane). Otherwise (e.g. byte-filled `[u8; 16]`), keeping two `i64` copies
+    // lets SROA promote the slot as two `i64` fields instead of leaving it on
+    // the stack.
+    let v128_slot_promotable = |base: AddrBase, off: i64| -> bool {
+        if vt != Type::V128 {
+            return true;
+        }
+        let AddrBase::Slot(s) = base else { return true };
+        let su = &an.slots[s.index()];
+        if su.bad {
+            return true;
+        }
+        su.accesses.iter().all(|acc| {
+            let a_end = acc.off + i64::from(acc.ty.bytes());
+            if a_end <= off || acc.off >= off + 16 {
+                return true;
+            }
+            (acc.off == off && acc.ty.bytes() == 16)
+                || (acc.off >= off && a_end <= off + 16 && lane_shape(acc.ty, acc.off - off).is_some())
+        })
     };
 
     struct Chunk {
@@ -1411,6 +1435,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
             // single `store.v256 v_val, dst` directly.
             if let Some((v_val, lane_off0)) = c0.v256_origin
                 && let Some(min_dst) = Some(c0.dst_off.wrapping_sub(lane_off0)).filter(|d| d.checked_add(w).is_some())
+                && v128_slot_promotable(c0.dst_base, min_dst)
             {
                 let byte_mask = |off: i64, len: u32| -> u64 { ((1u64 << len) - 1) << (off as u32) };
                 let mut covered = byte_mask(lane_off0, c0.ty.bytes());
@@ -1523,6 +1548,9 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
             };
             let min_dst = min_src.wrapping_add(delta);
             if min_src.checked_add(w).is_none() || min_dst.checked_add(w).is_none() {
+                continue;
+            }
+            if !v128_slot_promotable(c0.src_base, min_src) || !v128_slot_promotable(c0.dst_base, min_dst) {
                 continue;
             }
             if (c0.src_off - min_src) % stride != 0 {
@@ -1777,11 +1805,12 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
         off: i32,
         flags: MemFlags,
     }
+    let min_cstores = (w / 8) as usize;
     let mut cstores: Vec<ConstStore> = Vec::new();
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let insts = f.block_insts(b);
-        if insts.len() < 4 {
+        if insts.len() < min_cstores {
             continue;
         }
         cstores.clear();
@@ -1793,10 +1822,12 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 continue;
             }
             let ty = f.value_type(value);
-            if !matches!(ty, Type::I64 | Type::I32) {
+            if !(matches!(ty, Type::I64 | Type::I32 | Type::F64 | Type::F32)
+                || (w == 16 && matches!(ty, Type::I16 | Type::I8)))
+            {
                 continue;
             }
-            let Some((_, bits)) = iconst_of(f, value) else { continue };
+            let Some((_, bits)) = const_of(f, value) else { continue };
             let (AddrBase::Slot(slot), off) = norm_addr(f, addr, offset) else {
                 continue;
             };
@@ -1814,7 +1845,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 inst_off: offset,
             });
         }
-        if cstores.len() < 4 {
+        if cstores.len() < min_cstores {
             continue;
         }
         let mut used_cs = vec![false; cstores.len()];
@@ -2032,6 +2063,12 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
         }
         let lane_shape = |ty: Type| -> Option<VecShape> {
             Some(match (ty, w) {
+                (Type::I8, 16) => VecShape::I8x16,
+                (Type::I16, 16) => VecShape::I16x8,
+                (Type::I32, 16) => VecShape::I32x4,
+                (Type::I64, 16) => VecShape::I64x2,
+                (Type::F32, 16) => VecShape::F32x4,
+                (Type::F64, 16) => VecShape::F64x2,
                 (Type::I32, 32) => VecShape::I32x8,
                 (Type::I64, 32) => VecShape::I64x4,
                 (Type::F32, 32) => VecShape::F32x8,
@@ -5698,5 +5735,241 @@ block2:
         assert_eq!(b_out, a_out);
         let q = u128::from_le_bytes([171u8; 16]);
         assert_eq!(a_out.result, Ok(vec![Val::v512([q, q, q, q])]));
+    }
+
+    #[test]
+    fn coalesces_v128_copies_splats_and_keeps_byte_slots_promoted() {
+        // 1. `[f32; 4]` copied via two `i64` chunks into a `v128`-read slot
+        //    coalesces to `v128` and promotes directly to `insertlane.f32x4`.
+        let cast_src = r#"
+func @f(f32, f32, f32, f32) -> v128 export {
+  ss0 = slot 16 align 4
+  ss1 = slot 16 align 1
+block0(a: f32, b: f32, c: f32, d: f32):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store notrap stack a, p0
+  store notrap stack b, p0+4
+  store notrap stack c, p0+8
+  store notrap stack d, p0+12
+  w0 = load.i64 notrap p0
+  store notrap stack w0, p1
+  w1 = load.i64 notrap p0+8
+  store notrap stack w1, p1+8
+  v = load.v128 notrap stack p1
+  return v
+}
+"#;
+        let (before, after, id) = scalarize(cast_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0, "{f}");
+        assert!(count_insts(f, |d| matches!(d, InstData::InsertLane { shape: VecShape::F32x4, .. })) >= 1, "{f}");
+        let args = [Val::f32(1.25), Val::f32(-0.0), Val::f32(f32::INFINITY), Val::f32(f32::from_bits(0x7fc0_00ab))];
+        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+
+        // 2. Uniform `[x; 4]` copied via two `i64` chunks joins into one `splat.f32x4`.
+        let splat_src = r#"
+func @f(f32) -> v128 export {
+  ss0 = slot 16 align 4
+  ss1 = slot 16 align 1
+block0(x: f32):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store notrap stack x, p0
+  store notrap stack x, p0+4
+  store notrap stack x, p0+8
+  store notrap stack x, p0+12
+  w0 = load.i64 notrap p0
+  store notrap stack w0, p1
+  w1 = load.i64 notrap p0+8
+  store notrap stack w1, p1+8
+  v = load.v128 notrap stack p1
+  return v
+}
+"#;
+        let (before, after, id) = scalarize(splat_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: VecShape::F32x4, .. })), 1, "{f}");
+        let args = [Val::f32(-3.5)];
+        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+
+        // 3. Negative (promotability guard): a byte-filled `[u8; 16]` slot copied via
+        //    two `i64` chunks into a `v128` slot must stay promoted (not widened onto
+        //    `ss0`, where `i8` lanes would block `V128` promotion).
+        let byte_src = r#"
+func @f(i8, i8) -> v128 export {
+  ss0 = slot 16 align 1
+  ss1 = slot 16 align 1
+block0(a: i8, b: i8):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store notrap stack a, p0
+  store notrap stack b, p0+1
+  store notrap stack a, p0+2
+  store notrap stack b, p0+3
+  store notrap stack a, p0+4
+  store notrap stack b, p0+5
+  store notrap stack a, p0+6
+  store notrap stack b, p0+7
+  store notrap stack a, p0+8
+  store notrap stack b, p0+9
+  store notrap stack a, p0+10
+  store notrap stack b, p0+11
+  store notrap stack a, p0+12
+  store notrap stack b, p0+13
+  store notrap stack a, p0+14
+  store notrap stack b, p0+15
+  w0 = load.i64 notrap p0
+  store notrap stack w0, p1
+  w1 = load.i64 notrap p0+8
+  store notrap stack w1, p1+8
+  v = load.v128 notrap stack p1
+  return v
+}
+"#;
+        let (before, after, id) = scalarize(byte_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(
+            count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })),
+            0,
+            "byte-filled slot must remain promoted:\n{f}"
+        );
+        let args = [Val::i8(0x12), Val::i8(0x34)];
+        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+
+        // 4. Negative (non-SIMD soundness): without an existing `v128` access,
+        //    no `v128` instructions are introduced.
+        let scalar_src = r#"
+func @f(f32) -> f32 export {
+  ss0 = slot 16 align 4
+  ss1 = slot 16 align 4
+block0(x: f32):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store notrap stack x, p0
+  store notrap stack x, p0+4
+  store notrap stack x, p0+8
+  store notrap stack x, p0+12
+  w0 = load.i64 notrap p0
+  store notrap stack w0, p1
+  w1 = load.i64 notrap p0+8
+  store notrap stack w1, p1+8
+  r = load.f32 notrap stack p1+12
+  return r
+}
+"#;
+        let (before, after, id) = scalarize(scalar_src);
+        let f = after.body(id).unwrap();
+        assert!(!f.values.iter().any(|v| v.ty == Type::V128), "unexpected v128 in scalar function:\n{f}");
+        assert_eq!(run_outcome(&before, id, &[Val::f32(2.5)], 100), run_outcome(&after, id, &[Val::f32(2.5)], 100));
+    }
+
+    #[test]
+    fn coalesces_narrow_i8_and_i16_v128_constants_and_splats() {
+        // 1. 16x `store.i8` constant LUT into a v128-read slot becomes one `vconst`.
+        let lut_src = r#"
+func @f() -> v128 export {
+  ss0 = slot 16 align 16
+block0:
+  p = stack_addr ss0
+  c0 = iconst.i8 0
+  c1 = iconst.i8 1
+  c2 = iconst.i8 2
+  c3 = iconst.i8 3
+  c4 = iconst.i8 4
+  c5 = iconst.i8 5
+  c6 = iconst.i8 6
+  c7 = iconst.i8 7
+  c8 = iconst.i8 8
+  c9 = iconst.i8 9
+  c10 = iconst.i8 10
+  c11 = iconst.i8 11
+  c12 = iconst.i8 12
+  c13 = iconst.i8 13
+  c14 = iconst.i8 14
+  c15 = iconst.i8 15
+  store notrap stack c0, p
+  store notrap stack c1, p+1
+  store notrap stack c2, p+2
+  store notrap stack c3, p+3
+  store notrap stack c4, p+4
+  store notrap stack c5, p+5
+  store notrap stack c6, p+6
+  store notrap stack c7, p+7
+  store notrap stack c8, p+8
+  store notrap stack c9, p+9
+  store notrap stack c10, p+10
+  store notrap stack c11, p+11
+  store notrap stack c12, p+12
+  store notrap stack c13, p+13
+  store notrap stack c14, p+14
+  store notrap stack c15, p+15
+  v = load.v128 notrap stack p
+  return v
+}
+"#;
+        let (before, after, id) = scalarize(lut_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Vconst { .. })), 1, "{f}");
+        assert_eq!(run_outcome(&before, id, &[], 100), run_outcome(&after, id, &[], 100));
+
+        // 2. 8x `store.i16` uniform dynamic value becomes one `splat.i16x8`.
+        let splat16_src = r#"
+func @f(i16) -> v128 export {
+  ss0 = slot 16 align 16
+block0(x: i16):
+  p = stack_addr ss0
+  store notrap stack x, p
+  store notrap stack x, p+2
+  store notrap stack x, p+4
+  store notrap stack x, p+6
+  store notrap stack x, p+8
+  store notrap stack x, p+10
+  store notrap stack x, p+12
+  store notrap stack x, p+14
+  v = load.v128 notrap stack p
+  return v
+}
+"#;
+        let (before, after, id) = scalarize(splat16_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: VecShape::I16x8, .. })), 1, "{f}");
+        assert_eq!(run_outcome(&before, id, &[Val::i16(255)], 100), run_outcome(&after, id, &[Val::i16(255)], 100));
+
+        // 3. 16x `store.i8` uniform dynamic value becomes one `splat.i8x16`.
+        let splat8_src = r#"
+func @f(i8) -> v128 export {
+  ss0 = slot 16 align 16
+block0(x: i8):
+  p = stack_addr ss0
+  store notrap stack x, p
+  store notrap stack x, p+1
+  store notrap stack x, p+2
+  store notrap stack x, p+3
+  store notrap stack x, p+4
+  store notrap stack x, p+5
+  store notrap stack x, p+6
+  store notrap stack x, p+7
+  store notrap stack x, p+8
+  store notrap stack x, p+9
+  store notrap stack x, p+10
+  store notrap stack x, p+11
+  store notrap stack x, p+12
+  store notrap stack x, p+13
+  store notrap stack x, p+14
+  store notrap stack x, p+15
+  v = load.v128 notrap stack p
+  return v
+}
+"#;
+        let (before, after, id) = scalarize(splat8_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: VecShape::I8x16, .. })), 1, "{f}");
+        assert_eq!(run_outcome(&before, id, &[Val::i8(0x5a)], 100), run_outcome(&after, id, &[Val::i8(0x5a)], 100));
     }
 }
