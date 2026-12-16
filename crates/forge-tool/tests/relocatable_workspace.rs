@@ -1845,6 +1845,293 @@ fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
 
 #[test]
 #[cfg(unix)]
+fn cargo_config_comments_do_not_disable_cold_detection_or_incr_packs() {
+    let default_rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let is_nightly = default_rustc_vv.contains("nightly") || default_rustc_vv.contains("dev");
+    let use_llvm_only = std::env::var_os("FORGE_BACKEND").is_none();
+    let expect_packs = is_nightly || !use_llvm_only;
+
+    for (label, in_cargo_home) in [("cargo-home-comment", true), ("workspace-comment", false)] {
+        let sandbox = Sandbox::new(label);
+        let cargo_home = sandbox.0.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        let wt1 = sandbox.0.join("wt1");
+        let wt2 = sandbox.0.join("wt2");
+        write_multi_mod(&wt1);
+        write_multi_mod(&wt2);
+
+        let comment_cfg = "[build]\n# note: build-dir is not set on this machine\n# target-dir = \"/unused\"\n# dir-name = \"unused\"\n";
+        if in_cargo_home {
+            fs::write(cargo_home.join("config.toml"), comment_cfg).unwrap();
+        } else {
+            for wt in [&wt1, &wt2] {
+                fs::create_dir_all(wt.join(".cargo")).unwrap();
+                fs::write(wt.join(".cargo/config.toml"), comment_cfg).unwrap();
+            }
+        }
+
+        let env = [
+            ("CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("FORGE_STORE_INCREMENTAL", "1"),
+        ];
+        let out = sandbox.forge(&wt1, &["build"], &env);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{label}:\n{stderr}");
+        assert!(!stderr.contains("incremental packs off:"), "{label}:\n{stderr}");
+        assert!(stderr.lines().any(|l| l.starts_with("forge:   miss big ") && l.ends_with(" stored")), "{label}:\n{stderr}");
+        assert!(stderr.lines().any(|l| l.starts_with("forge:   miss app ") && l.ends_with(" stored")), "{label}:\n{stderr}");
+
+        let store_root = sandbox.0.join("home/store");
+        if expect_packs {
+            let packs = collect_store_incr_packs(&store_root);
+            assert!(!packs.is_empty(), "{label}: expected v2/incr-packs files with comment-only config");
+            let (hits2, misses2) = sandbox.build(&wt2, &["build"], &env);
+            assert!(hits2.is_superset(&set(&["big", "app"])), "{label}: {hits2:?} {misses2:?}");
+            assert!(misses2.is_empty(), "{label}: {misses2:?}");
+            assert!(
+                !pending_ptrs_under(&wt2.join("target/debug/incremental")).is_empty(),
+                "{label}: expected lazy pending incremental pointers in wt2"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn build_dir_in_cargo_config_and_env_resolves_for_cold_detection_and_incr_packs() {
+    let default_rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let is_nightly = default_rustc_vv.contains("nightly") || default_rustc_vv.contains("dev");
+    let use_llvm_only = std::env::var_os("FORGE_BACKEND").is_none();
+    let expect_packs = is_nightly || !use_llvm_only;
+
+    // 1. In-workspace `build.build-dir = "custom-bd"` and `"{workspace-root}/bd/{workspace-path-hash}"`
+    //    both resolve cleanly, store compiled units, and write `v2/incr-packs/`.
+    for (label, cfg_in_home, build_dir_val) in [
+        ("bd-ws-literal", false, "custom-bd"),
+        ("bd-ws-hash", true, "{workspace-root}/bd/{workspace-path-hash}"),
+    ] {
+        let sandbox = Sandbox::new(label);
+        let cargo_home = sandbox.0.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        let ws = sandbox.0.join("ws");
+        write_multi_mod(&ws);
+        let cfg_text = format!("[build]\nbuild-dir = \"{build_dir_val}\"\n");
+        if cfg_in_home {
+            fs::write(cargo_home.join("config.toml"), &cfg_text).unwrap();
+        } else {
+            fs::create_dir_all(ws.join(".cargo")).unwrap();
+            fs::write(ws.join(".cargo/config.toml"), &cfg_text).unwrap();
+        }
+        let env = [
+            ("CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("FORGE_STORE_INCREMENTAL", "1"),
+        ];
+        let (hits1, misses1) = sandbox.build(&ws, &["build"], &env);
+        assert!(hits1.is_empty(), "{label}: {hits1:?}");
+        for name in ["big", "app"] {
+            assert!(misses1.iter().any(|m| m == &(name.into(), "stored".into())), "{label}: {name}: {misses1:?}");
+        }
+        let store_root = sandbox.0.join("home/store");
+        if expect_packs {
+            assert!(
+                !collect_store_incr_packs(&store_root).is_empty(),
+                "{label}: expected .zst packs in v2/incr-packs/"
+            );
+            assert!(
+                !collect_store_incr_records(&store_root).is_empty(),
+                "{label}: expected v2/incr/ records"
+            );
+        }
+        if build_dir_val.contains("{workspace-path-hash}") {
+            let cache_entries: Vec<_> = fs::read_dir(sandbox.0.join("home/cache"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("build-dir-v1-"))
+                .collect();
+            assert!(!cache_entries.is_empty(), "{label}: expected cached build-dir metadata entry");
+        }
+        // Edit build is warm/incremental (not cold).
+        fs::write(ws.join("crates/big/src/a.rs"), "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 42 }\n").unwrap();
+        let (hits2, misses2) = sandbox.build(&ws, &["build"], &env);
+        assert!(hits2.is_empty(), "{label}: {hits2:?}");
+        assert!(misses2.iter().all(|(_, why)| why == "incremental"), "{label}: {misses2:?}");
+    }
+
+    // 2. Machine-wide external `build.build-dir = "<outside>/{workspace-path-hash}"` in
+    //    `$CARGO_HOME/config.toml` resolves via cargo metadata, treats cold builds as cold,
+    //    stores compiled units across worktrees, and warms the local incremental session.
+    {
+        let sandbox = Sandbox::new("bd-external-hash");
+        let outside = plain_canonical(&sandbox.0);
+        let cargo_home = outside.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        fs::write(
+            cargo_home.join("config.toml"),
+            format!("[build]\nbuild-dir = \"{}/ext-bd/{{workspace-path-hash}}\"\n", outside.display()),
+        )
+        .unwrap();
+        let wt1 = outside.join("wt1");
+        let wt2 = outside.join("wt2");
+        write_multi_mod(&wt1);
+        write_multi_mod(&wt2);
+        let env = [
+            ("CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("FORGE_STORE_INCREMENTAL", "1"),
+        ];
+        let (hits1, misses1) = sandbox.build(&wt1, &["build"], &env);
+        assert!(hits1.is_empty(), "{hits1:?}");
+        for name in ["big", "app"] {
+            assert!(misses1.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses1:?}");
+        }
+        // Second worktree gets full store hits from `v2/units/`.
+        let (hits2, misses2) = sandbox.build(&wt2, &["build"], &env);
+        assert!(hits2.is_superset(&set(&["big", "app"])), "{hits2:?} {misses2:?}");
+        assert!(misses2.is_empty(), "{misses2:?}");
+        // Edit in wt1 stays incremental using the warmed session under ext-bd/<hash>/debug/incremental.
+        fs::write(wt1.join("crates/big/src/a.rs"), "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 77 }\n").unwrap();
+        let (hits3, misses3) = sandbox.build(&wt1, &["build"], &env);
+        assert!(hits3.is_empty(), "{hits3:?}");
+        assert!(misses3.iter().all(|(_, why)| why == "incremental"), "{misses3:?}");
+    }
+
+    // 3. `CARGO_BUILD_BUILD_DIR` env var with `{workspace-root}` resolves cleanly and writes packs.
+    {
+        let sandbox = Sandbox::new("bd-env");
+        let cargo_home = sandbox.0.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        let ws = sandbox.0.join("ws");
+        write_multi_mod(&ws);
+        let env = [
+            ("CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("CARGO_BUILD_BUILD_DIR", "{workspace-root}/env-bd"),
+            ("FORGE_STORE_INCREMENTAL", "1"),
+        ];
+        let (hits, misses) = sandbox.build(&ws, &["build"], &env);
+        assert!(hits.is_empty(), "{hits:?}");
+        for name in ["big", "app"] {
+            assert!(misses.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses:?}");
+        }
+        if expect_packs {
+            assert!(!collect_store_incr_packs(&sandbox.0.join("home/store")).is_empty());
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn target_dir_config_and_env_resolve_for_cold_detection_and_incr_packs() {
+    let default_rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let is_nightly = default_rustc_vv.contains("nightly") || default_rustc_vv.contains("dev");
+    let use_llvm_only = std::env::var_os("FORGE_BACKEND").is_none();
+    let expect_packs = is_nightly || !use_llvm_only;
+
+    // 1. `.cargo/config.toml` `build.target-dir` inside workspace.
+    {
+        let sandbox = Sandbox::new("td-config");
+        let cargo_home = sandbox.0.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        let wt1 = sandbox.0.join("wt1");
+        let wt2 = sandbox.0.join("wt2");
+        write_multi_mod(&wt1);
+        write_multi_mod(&wt2);
+        for wt in [&wt1, &wt2] {
+            fs::create_dir_all(wt.join(".cargo")).unwrap();
+            fs::write(wt.join(".cargo/config.toml"), "[build]\ntarget-dir = \"custom-td\"\n").unwrap();
+        }
+        let env = [
+            ("CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("FORGE_STORE_INCREMENTAL", "1"),
+        ];
+        let (hits1, misses1) = sandbox.build(&wt1, &["build"], &env);
+        assert!(hits1.is_empty(), "{hits1:?}");
+        for name in ["big", "app"] {
+            assert!(misses1.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses1:?}");
+        }
+        if expect_packs {
+            assert!(!collect_store_incr_packs(&sandbox.0.join("home/store")).is_empty());
+            let (hits2, misses2) = sandbox.build(&wt2, &["build"], &env);
+            assert!(hits2.is_superset(&set(&["big", "app"])), "{hits2:?} {misses2:?}");
+            assert!(misses2.is_empty(), "{misses2:?}");
+            assert!(!pending_ptrs_under(&wt2.join("custom-td/debug/incremental")).is_empty());
+        }
+    }
+
+    // 2. `CARGO_TARGET_DIR` inside workspace writes `v2/incr-packs/`, and outside workspace
+    //    stores compiled units and warms the local incremental session.
+    {
+        let sandbox = Sandbox::new("td-env");
+        let outside = plain_canonical(&sandbox.0);
+        let cargo_home = outside.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        let ws_in = outside.join("ws-in");
+        let ws_out = outside.join("ws-out");
+        write_multi_mod(&ws_in);
+        write_multi_mod(&ws_out);
+
+        let inside_td = ws_in.join("env-td");
+        let env_in = [
+            ("CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("CARGO_TARGET_DIR", inside_td.to_str().unwrap()),
+            ("FORGE_STORE_INCREMENTAL", "1"),
+        ];
+        let (hits_in, misses_in) = sandbox.build(&ws_in, &["build"], &env_in);
+        assert!(hits_in.is_empty(), "{hits_in:?}");
+        for name in ["big", "app"] {
+            assert!(misses_in.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses_in:?}");
+        }
+        if expect_packs {
+            assert!(!collect_store_incr_packs(&sandbox.0.join("home/store")).is_empty());
+        }
+
+        let ext_td = outside.join("ext-td");
+        let home_out = outside.join("home-out");
+        let env_out = [
+            ("CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("FORGE_HOME", home_out.to_str().unwrap()),
+            ("CARGO_TARGET_DIR", ext_td.to_str().unwrap()),
+            ("FORGE_STORE_INCREMENTAL", "1"),
+        ];
+        let (hits_out, misses_out) = sandbox.build(&ws_out, &["build"], &env_out);
+        assert!(hits_out.is_empty(), "{hits_out:?}");
+        for name in ["big", "app"] {
+            assert!(misses_out.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses_out:?}");
+        }
+        if expect_packs {
+            assert!(
+                finalized_sessions_under(&ext_td.join("debug/incremental"))
+                    .iter()
+                    .any(|(c, _, _)| c.starts_with("big-")),
+                "expected warmed local incremental session under external CARGO_TARGET_DIR"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn unresolved_build_dir_emits_concise_note_and_respects_quiet() {
+    let sandbox = Sandbox::new("unresolved-bd-note");
+    let cargo_home = sandbox.0.join("cargo-home");
+    fs::create_dir_all(&cargo_home).unwrap();
+    fs::write(cargo_home.join("config.toml"), "[build]\nbuild-dir = \"{unknown-var}/bd\"\n").unwrap();
+    let ws = sandbox.0.join("ws");
+    write_multi_mod(&ws);
+    let env = [("CARGO_HOME", cargo_home.to_str().unwrap())];
+
+    let out = sandbox.forge(&ws, &["build"], &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "expected cargo to reject unknown template var:\n{stderr}");
+    let notes: Vec<_> = stderr.lines().filter(|l| l.starts_with("forge: incremental packs off:")).collect();
+    assert_eq!(notes.len(), 1, "expected exactly one concise note:\n{stderr}");
+    assert!(notes[0].contains("config.toml"), "{notes:?}");
+
+    let quiet = sandbox.forge(&ws, &["build", "-q"], &env);
+    let quiet_err = String::from_utf8_lossy(&quiet.stderr);
+    assert!(!quiet_err.contains("forge: incremental packs off:"), "quiet build should suppress note:\n{quiet_err}");
+}
+
+#[test]
+#[cfg(unix)]
 fn untracked_build_script_still_warms_the_first_edit() {
     let plugin = std::env::var_os("FORGE_BACKEND").is_some();
     if !plugin && !Command::new("rustc").arg("-vV").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nightly")) {

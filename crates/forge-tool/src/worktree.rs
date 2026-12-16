@@ -140,7 +140,7 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
             return Err(format!("{var} is set: builds here do not use the worktree's own target directory"));
         }
     }
-    if front::cargo_config_mentions(&["target-dir", "build-dir"]) {
+    if front::cargo_config_sets_target_or_build_dir(&cwd) {
         return Err("a cargo config sets the target directory: builds here may not use the worktree's own".into());
     }
     let workspace = workspace_root(&cwd, &here);
