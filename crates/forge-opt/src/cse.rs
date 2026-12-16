@@ -3808,9 +3808,12 @@ fn process_block(
 /// is only read back this way is dead.
 fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mut SmallVec<[Inst; 8]>) -> Option<Value> {
     const MAX_PIECES: usize = 3;
-    if !ty.is_int() || ty.bits() > 64 || mem.is_empty() {
+    let is_scalar = |t: Type| (t.is_int() && t.bits() <= 64) || matches!(t, Type::F32 | Type::F64);
+    let int_ty = |t: Type| if t.is_int() { t } else { Type::int(t.bits()).unwrap() };
+    if !is_scalar(ty) || mem.is_empty() {
         return None;
     }
+    let load_ity = int_ty(ty);
     // (value, offset of the first wanted byte in it, position in the load)
     let mut pieces: SmallVec<[(Value, i64, i64); MAX_PIECES]> = SmallVec::new();
     let mut at = 0i64;
@@ -3822,43 +3825,53 @@ fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
         let m = mem.iter().rev().find(|m| {
             m.loc.base == l.base && m.loc.size <= 8 && (pos.wrapping_sub(m.loc.off) as u64) < m.loc.size && {
                 let vt = f.value_type(m.val);
-                vt.is_int() && vt.bytes() as u64 == m.loc.size
+                is_scalar(vt) && vt.bytes() as u64 == m.loc.size
             }
         })?;
         let skip = pos.wrapping_sub(m.loc.off);
         pieces.push((m.val, skip, at));
         at += m.loc.size as i64 - skip;
     }
+    let emit = |f: &mut Function, out: &mut SmallVec<[Inst; 8]>, d: InstData, ty: Type| {
+        let (i, r) = make1(f, d, ty);
+        out.push(i);
+        r
+    };
     let mut acc: Option<Value> = None;
     for (v, skip, at) in pieces {
-        let vt = f.value_type(v);
-        let mut x = v;
-        let emit = |f: &mut Function, out: &mut SmallVec<[Inst; 8]>, d: InstData, ty: Type| {
-            let (i, r) = make1(f, d, ty);
-            out.push(i);
-            r
+        let orig_vt = f.value_type(v);
+        let vt = int_ty(orig_vt);
+        let mut x = if orig_vt.is_int() {
+            v
+        } else {
+            emit(f, out, InstData::Unary { op: UnaryOp::Bitcast, ty: vt, arg: v }, vt)
         };
         if skip > 0 {
             let (ci, c) = make_const(f, vt, skip as u128 * 8)?;
             out.push(ci);
             x = emit(f, out, InstData::Binary { op: BinaryOp::Ushr, args: [x, c] }, vt);
         }
-        if vt.bits() > ty.bits() {
-            x = emit(f, out, InstData::Unary { op: UnaryOp::Trunc, ty, arg: x }, ty);
-        } else if vt.bits() < ty.bits() {
-            x = emit(f, out, InstData::Unary { op: UnaryOp::Uext, ty, arg: x }, ty);
+        if vt.bits() > load_ity.bits() {
+            x = emit(f, out, InstData::Unary { op: UnaryOp::Trunc, ty: load_ity, arg: x }, load_ity);
+        } else if vt.bits() < load_ity.bits() {
+            x = emit(f, out, InstData::Unary { op: UnaryOp::Uext, ty: load_ity, arg: x }, load_ity);
         }
         if at > 0 {
-            let (ci, c) = make_const(f, ty, at as u128 * 8)?;
+            let (ci, c) = make_const(f, load_ity, at as u128 * 8)?;
             out.push(ci);
-            x = emit(f, out, InstData::Binary { op: BinaryOp::Ishl, args: [x, c] }, ty);
+            x = emit(f, out, InstData::Binary { op: BinaryOp::Ishl, args: [x, c] }, load_ity);
         }
         acc = Some(match acc {
             None => x,
-            Some(a) => emit(f, out, InstData::Binary { op: BinaryOp::Bor, args: [a, x] }, ty),
+            Some(a) => emit(f, out, InstData::Binary { op: BinaryOp::Bor, args: [a, x] }, load_ity),
         });
     }
-    acc
+    let res = acc?;
+    Some(if ty.is_int() {
+        res
+    } else {
+        emit(f, out, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: res }, ty)
+    })
 }
 
 /// Loads through a stored vector: a scalar load of one lane of a stored
@@ -6374,5 +6387,54 @@ block4:
             let args = [Val::i64(0x1000), Val::i64(n)];
             check_refines(&run_outcome(&orig_neg, id_neg, &args, 500), &run_outcome(&m_neg, id_neg, &args, 500)).unwrap();
         }
+    }
+
+    #[test]
+    fn forward_pieces_handles_f32_and_f64_loads_and_stores() {
+        // 1. `store.i64 -> load.f32` at +0 and +4 forwards without reloading memory.
+        let i64_to_f32 = r#"
+func @f(i64) -> f32, f32 export {
+  ss0 = slot 8 align 8
+block0(w: i64):
+  p = stack_addr ss0
+  store notrap stack w, p
+  a = load.f32 notrap stack p
+  b = load.f32 notrap stack p+4
+  return a, b
+}
+"#;
+        let orig = forge_ir::parse::parse_module(i64_to_f32).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(cse(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { .. })), "{f:?}");
+        let bits = u64::from((-0.0f32).to_bits()) | (u64::from(0x7fc0_1234u32) << 32);
+        forge_interp::check_refines(&run_outcome(&orig, id, &[Val::i64(bits as i64)], 100), &run_outcome(&m, id, &[Val::i64(bits as i64)], 100)).unwrap();
+
+        // 2. `store.f32 + store.f32 -> load.i64` forwards without reloading memory.
+        let f32_to_i64 = r#"
+func @f(f32, f32) -> i64 export {
+  ss0 = slot 8 align 8
+block0(a: f32, b: f32):
+  p = stack_addr ss0
+  store notrap stack a, p
+  store notrap stack b, p+4
+  w = load.i64 notrap stack p
+  return w
+}
+"#;
+        let orig2 = forge_ir::parse::parse_module(f32_to_i64).unwrap();
+        let mut m2 = orig2.clone();
+        let id2 = m2.decls.func_by_name("f").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(cse(m2.bodies[id2.index()].as_mut().unwrap(), &cx2));
+        forge_ir::verify::verify_module(&m2).unwrap();
+        let f2 = m2.body(id2).unwrap();
+        assert!(!f2.layout_insts().any(|(_, i)| matches!(*f2.inst(i), InstData::Load { .. })), "{f2:?}");
+        let args2 = [Val::f32(-0.0), Val::f32(f32::from_bits(0x7fc0_1234))];
+        forge_interp::check_refines(&run_outcome(&orig2, id2, &args2, 100), &run_outcome(&m2, id2, &args2, 100)).unwrap();
     }
 }
