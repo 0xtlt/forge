@@ -1165,8 +1165,8 @@ caching everywhere; setting `FORGE_STORE_INCREMENTAL=1` (or `true`, `yes`,
 `store.incr_max_size = "0"` or `FORGE_STORE_INCR_MAX_SIZE=0` disables pack
 caching in `v2/incr-packs/` while allowing Forge local warming outside CI. The
 wrapper leaves Cargo's incremental flag alone when `CARGO_INCREMENTAL` is set,
-when the rustflags name an incremental directory, or when a cargo config file
-names the target directory.
+when the rustflags name an incremental directory, or when a custom build or
+target directory layout cannot be resolved.
 
 Eligible workspace crates whose `--out-dir` is workspace-relative are compiled
 with `-Zremap-cwd-prefix=.` and a relative `--out-dir`. Registry dependencies

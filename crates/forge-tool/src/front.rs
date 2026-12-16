@@ -848,11 +848,53 @@ pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
     nearest?.canonicalize().ok()
 }
 
+#[cfg(not(test))]
+fn env_var_os(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+#[cfg(test)]
+fn env_var_os(name: &str) -> Option<OsString> {
+    tests::test_env_var_os(name)
+}
+
+#[cfg(not(test))]
+fn env_forge_home() -> PathBuf {
+    store::forge_home()
+}
+
+#[cfg(test)]
+fn env_forge_home() -> PathBuf {
+    tests::test_env_forge_home()
+}
+
+#[cfg(not(test))]
+fn env_has_profile_dir_name() -> bool {
+    std::env::vars_os().any(|(k, v)| {
+        !v.is_empty()
+            && k.to_str()
+                .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+    })
+}
+
+#[cfg(test)]
+fn env_has_profile_dir_name() -> bool {
+    tests::test_env_has_profile_dir_name()
+}
+
+#[cfg(not(test))]
+fn apply_test_env_to_command(_cmd: &mut Command) {}
+
+#[cfg(test)]
+fn apply_test_env_to_command(cmd: &mut Command) {
+    tests::apply_test_env_to_command(cmd);
+}
+
 /// Where `cwd`'s Cargo target directory is expected to live, for diagnostic
 /// checks (`forge doctor`, `forge store status`). Not called on the build
 /// hot path.
 pub(crate) fn project_target_dir(cwd: &Path) -> PathBuf {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let var = |name: &str| env_var_os(name).filter(|v| !v.is_empty());
     if let Some(dir) = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")) {
         return cwd.join(dir);
     }
@@ -865,9 +907,29 @@ pub(crate) fn project_target_dir(cwd: &Path) -> PathBuf {
 /// crates as cold and restores them from the shared store.
 pub(crate) const SEEDED_MARKER: &str = ".forge-seeded";
 
+/// `None` when the profile directory cannot be determined (unknown targets,
+/// invalid profile name, or unresolved build/target directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildDirUnresolved(String);
+
+impl BuildDirUnresolved {
+    fn new(reason: impl Into<String>) -> Self {
+        Self(reason.into())
+    }
+
+    fn silent() -> Self {
+        Self(String::new())
+    }
+}
+
 /// Profile directories under `target` for the profile directory `name`
 /// (already resolved through `profile_dir_name`) and target `triples`.
+#[cfg(test)]
 fn profile_dirs(target: &Path, name: &str, triples: &[String]) -> Option<Vec<PathBuf>> {
+    profile_dirs_with_host(target, name, triples, None)
+}
+
+fn profile_dirs_with_host(target: &Path, name: &str, triples: &[String], host: Option<&str>) -> Option<Vec<PathBuf>> {
     // Cargo prepares the host's directory too when it builds for a target.
     if triples.is_empty() {
         return Some(vec![target.join(name)]);
@@ -875,8 +937,18 @@ fn profile_dirs(target: &Path, name: &str, triples: &[String]) -> Option<Vec<Pat
     let mut dirs = Vec::with_capacity(triples.len());
     // A target specification's directory is named after the file.
     for t in triples {
-        let stem = Path::new(t).file_stem()?;
-        dirs.push(target.join(if t.ends_with(".json") { stem } else { OsStr::new(t) }).join(name));
+        let triple_dir = if t == "host-tuple" {
+            let host = host?;
+            if host.is_empty() || host.contains(['/', '\\']) || matches!(host, "." | "..") {
+                return None;
+            }
+            OsStr::new(host)
+        } else if t.ends_with(".json") {
+            Path::new(t).file_stem()?
+        } else {
+            OsStr::new(t)
+        };
+        dirs.push(target.join(triple_dir).join(name));
     }
     Some(dirs)
 }
@@ -890,42 +962,76 @@ fn dirs_are_cold(dirs: &[PathBuf]) -> bool {
 /// `CARGO_BUILD_TARGET` and Cargo configuration. `None` when only Cargo can
 /// resolve them (`--config` overrides, `include`s, or configuration that is
 /// unreadable or ambiguous), so callers leave the decision to Cargo.
+#[cfg(test)]
 fn configured_targets(parsed: &CargoArgs) -> Option<Vec<String>> {
+    let cwd = invocation_dir(parsed);
+    configured_targets_in(parsed, &cwd, None)
+}
+
+fn configured_targets_in(parsed: &CargoArgs, cwd: &Path, tc: Option<&Toolchain>) -> Option<Vec<String>> {
     if !parsed.targets.is_empty() {
         return Some(parsed.targets.clone());
     }
+    let place = ConfigPlace::in_dir(cwd, parsed).ok()?;
     if !parsed.config_args.overrides.is_empty() {
-        return None;
+        return tc.and_then(|tc| query_targets(tc, &parsed.config_args, &place).ok());
     }
-    let place = ConfigPlace::of(parsed).ok()?;
-    let env_target = std::env::var_os("CARGO_BUILD_TARGET");
-    read_targets(place.dirs(), env_target.as_deref()).ok().flatten()
+    let env_target = env_var_os("CARGO_BUILD_TARGET");
+    match read_targets(place.dirs(), env_target.as_deref()).ok()? {
+        Some(targets) => Some(targets),
+        None => tc.and_then(|tc| query_targets(tc, &parsed.config_args, &place).ok()),
+    }
 }
 
-/// Profile directories that `parsed` builds into, or `None` when a Cargo
-/// config file selects the target/build directory, or the profile or the
-/// targets cannot be resolved in-process.
+/// Profile directories that `parsed` builds into, or `None` when the
+/// build/target directory, profile, or targets cannot be resolved.
+#[cfg(test)]
 fn target_profile_dirs(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Option<Vec<PathBuf>> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    if var("CARGO_BUILD_BUILD_DIR").is_some()
-        || parsed.config_args.overrides.iter().any(|o| o.contains("-dir") || Path::new(o).is_file())
-        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir"])
-    {
-        return None;
-    }
-    let env = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from);
-    let target = target_dir_arg(&parsed.cargo).or(env).map_or_else(|| root.join("target"), |dir| cwd.join(dir));
-    profile_dirs(&target, profile_dir_name(&parsed.profile)?, &configured_targets(parsed)?)
+    target_profile_dirs_with(parsed, cwd, root, Some(root), None, None, None).ok()
 }
 
-/// Is this the first build of its profile in a target directory cargo has
-/// not used yet (or freshly seeded by `forge worktree seed`)? Not when a
-/// config file names that directory: only cargo knows where it is.
+fn target_profile_dirs_with(
+    parsed: &CargoArgs,
+    cwd: &Path,
+    project_dir: &Path,
+    ws_root_hint: Option<&Path>,
+    tc: Option<&Toolchain>,
+    known_targets: Option<&[String]>,
+    pre_resolved_build_dir: Option<&Result<PathBuf, BuildDirUnresolved>>,
+) -> Result<Vec<PathBuf>, BuildDirUnresolved> {
+    let owned;
+    let build_dir = match pre_resolved_build_dir {
+        Some(Ok(dir)) => dir.as_path(),
+        Some(Err(err)) => return Err(err.clone()),
+        None => {
+            owned = resolve_build_dir_exact(parsed, cwd, project_dir, ws_root_hint, tc)?;
+            owned.as_path()
+        }
+    };
+    let Some(prof) = profile_dir_name(&parsed.profile) else {
+        return Err(BuildDirUnresolved::silent());
+    };
+    let targets = match known_targets {
+        Some(targets) => Cow::Borrowed(targets),
+        None => {
+            let Some(targets) = configured_targets_in(parsed, cwd, tc) else {
+                return Err(BuildDirUnresolved::silent());
+            };
+            Cow::Owned(targets)
+        }
+    };
+    profile_dirs_with_host(build_dir, prof, &targets, tc.map(Toolchain::host)).ok_or_else(BuildDirUnresolved::silent)
+}
+
+/// Is this the first build of its profile in a build/target directory cargo has
+/// not used yet (or freshly seeded by `forge worktree seed`)?
+#[cfg(test)]
 fn cold_target(parsed: &CargoArgs, cwd: &Path, root: &Path) -> bool {
     target_profile_dirs(parsed, cwd, root).is_some_and(|dirs| dirs_are_cold(&dirs))
 }
 
 /// Seeded-profile markers to clear once the first build in a seeded target succeeds.
+#[cfg(test)]
 fn seeded_markers_to_clear(parsed: &CargoArgs, cwd: &Path, root: &Path) -> Vec<PathBuf> {
     target_profile_dirs(parsed, cwd, root)
         .unwrap_or_default()
@@ -991,6 +1097,7 @@ fn all_profile_dirs(target_dir: &Path, prof: &str, targets: &[String], host: &st
 ///
 /// Always fails closed (`false`) if Cargo config, unstable flags, env vars,
 /// or manifest resolution leave any ambiguity about where Cargo puts artifacts.
+#[allow(clippy::too_many_arguments)]
 fn fresh_profile_target(
     parsed: &CargoArgs,
     cwd: &Path,
@@ -999,6 +1106,7 @@ fn fresh_profile_target(
     elsewhere: bool,
     has_temp_target: bool,
     known_targets: Option<&[String]>,
+    pre_resolved_build_dir: Option<&Result<PathBuf, BuildDirUnresolved>>,
 ) -> bool {
     if parsed.no_store {
         return false;
@@ -1006,38 +1114,37 @@ fn fresh_profile_target(
     if elsewhere {
         return has_temp_target;
     }
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    if var("CARGO_BUILD_BUILD_DIR").is_some()
-        || std::env::vars_os().any(|(k, v)| {
-            !v.is_empty()
-                && k.to_str()
-                    .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
-        })
-        || parsed.config_args.overrides.iter().any(|o| {
-            o.contains("-dir")
-                || o.contains("dir-name")
-                || o.contains("profile")
-                || o.contains("target")
-                || Path::new(o).is_file()
-        })
-        || parsed.config_args.unstable.iter().any(|z| {
-            z.contains("build-dir") || z.contains("target-applies-to-host")
-        })
-        || cargo_config_mentions_from(cwd, &["target-dir", "build-dir", "dir-name"])
-        || (project_dir != cwd && cargo_config_mentions_from(project_dir, &["target-dir", "build-dir", "dir-name"]))
+    if env_has_profile_dir_name()
+        || parsed.config_args.unstable.iter().any(|z| z.contains("target-applies-to-host"))
     {
         return false;
     }
-    let env_target_dir = var("CARGO_TARGET_DIR")
-        .or_else(|| var("CARGO_BUILD_TARGET_DIR"))
-        .map(PathBuf::from);
-    let target_dir = match target_dir_arg(&parsed.cargo).or(env_target_dir) {
-        Some(dir) => cwd.join(dir),
+    let overrides = inspect_config_overrides(cwd, &parsed.config_args.overrides);
+    if overrides.sets_dir_name_or_unknown {
+        return false;
+    }
+    let Ok(place) = ConfigPlace::in_dir(cwd, parsed) else {
+        return false;
+    };
+    if config_sets_profile_dir_name(place.dirs()) != Ok(false) {
+        return false;
+    }
+    if project_dir != cwd {
+        let project_dirs = project_dir.ancestors().map(|d| d.join(".cargo"));
+        if config_sets_profile_dir_name(project_dirs) != Ok(false) {
+            return false;
+        }
+    }
+    let owned;
+    let build_dir = match pre_resolved_build_dir {
+        Some(Ok(dir)) => dir.as_path(),
+        Some(Err(_)) => return false,
         None => {
-            let Some(root) = workspace_root(project_dir) else {
+            let Ok(dir) = resolve_build_dir_exact(parsed, cwd, project_dir, None, Some(tc)) else {
                 return false;
             };
-            root.join("target")
+            owned = dir;
+            owned.as_path()
         }
     };
     if workspace_manifest(project_dir, read_manifest(project_dir).as_ref()).is_none() {
@@ -1055,7 +1162,7 @@ fn fresh_profile_target(
             Err(_) => return false,
         },
     };
-    let Some(dirs) = all_profile_dirs(&target_dir, prof, &targets, tc.host()) else {
+    let Some(dirs) = all_profile_dirs(build_dir, prof, &targets, tc.host()) else {
         return false;
     };
     dirs.iter().all(|dir| profile_dir_is_fresh(dir))
@@ -2511,7 +2618,7 @@ impl ConfigPlace {
         if let Some(dir) = &config_args.directory {
             cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+        let cargo_home = env_var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
         Ok(ConfigPlace { start: Some(cwd.clone()), cwd, cargo_home })
     }
 
@@ -2522,6 +2629,19 @@ impl ConfigPlace {
             place.start = args.project.as_ref().map(|p| place.cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?;
         }
         Ok(place)
+    }
+
+    /// Like [`Self::of`], using an already-resolved invocation directory `cwd`
+    /// instead of reading `std::env::current_dir()`.
+    fn in_dir(cwd: &Path, args: &CargoArgs) -> Result<ConfigPlace, String> {
+        let cwd = cwd.to_path_buf();
+        let cargo_home = env_var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+        let start = if args.subcommand.as_deref() == Some("install") {
+            args.project.as_ref().map(|p| cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?
+        } else {
+            Some(cwd.clone())
+        };
+        Ok(ConfigPlace { start, cwd, cargo_home })
     }
 
     /// The directories that can have a configuration file, nearest first.
@@ -2592,7 +2712,7 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
         return query();
     }
 
-    let env_target = std::env::var_os("CARGO_BUILD_TARGET");
+    let env_target = env_var_os("CARGO_BUILD_TARGET");
     match read_targets(place.dirs(), env_target.as_deref())? {
         Some(targets) => Ok(targets),
         None => query(),
@@ -2856,6 +2976,7 @@ fn config_output(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &s
     let ConfigPlace { cwd, cargo_home, start } = place;
     let start = start.as_deref();
     let mut query = Command::new(&tc.cargo);
+    apply_test_env_to_command(&mut query);
     query.current_dir(start.unwrap_or(Path::new("/"))).env("CARGO_HOME", cargo_home);
     if !tc.nightly() || crate::wrapper::rustc_bootstrap_disabled() {
         query.env("RUSTC_BOOTSTRAP", "1");
@@ -4803,12 +4924,207 @@ fn private_session() -> Option<(crate::private_tmp::PrivateDir, PathBuf)> {
     Some((dir, log))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigReadError {
+    Invalid(PathBuf),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BuildDirConfig {
+    build_dir: Option<(String, PathBuf)>,
+    target_dir: Option<(String, PathBuf)>,
+    include_before_build_dir: Option<PathBuf>,
+    include_before_target_dir: Option<PathBuf>,
+}
+
+/// Reads `build.build-dir` and `build.target-dir` from Cargo config files in
+/// `dirs` (nearest first) in a single TOML parse pass, ignoring comments.
+/// A file's own key wins over its `include`s and over farther files.
+fn read_build_dir_config(dirs: impl IntoIterator<Item = PathBuf>) -> Result<BuildDirConfig, ConfigReadError> {
+    let mut out = BuildDirConfig::default();
+    for dir in dirs {
+        let path = config_file(&dir);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(ConfigReadError::Invalid(path)),
+        };
+        let Ok(doc) = toml_edit::Document::parse(text) else {
+            return Err(ConfigReadError::Invalid(path));
+        };
+        let build = doc.get("build");
+        if out.build_dir.is_none() && out.include_before_build_dir.is_none() {
+            if let Some(value) = build.and_then(|b| b.get("build-dir")) {
+                let Some(s) = value.as_str() else {
+                    return Err(ConfigReadError::Invalid(path));
+                };
+                out.build_dir = Some((s.to_owned(), dir.clone()));
+            } else if doc.contains_key("include") {
+                out.include_before_build_dir = Some(path.clone());
+            }
+        }
+        if out.target_dir.is_none() && out.include_before_target_dir.is_none() {
+            if let Some(value) = build.and_then(|b| b.get("target-dir")) {
+                let Some(s) = value.as_str() else {
+                    return Err(ConfigReadError::Invalid(path));
+                };
+                out.target_dir = Some((s.to_owned(), dir));
+            } else if doc.contains_key("include") {
+                out.include_before_target_dir = Some(path);
+            }
+        }
+        if (out.build_dir.is_some() || out.include_before_build_dir.is_some())
+            && (out.target_dir.is_some() || out.include_before_target_dir.is_some())
+        {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Returns `Ok(true)` if any plain Cargo config file in `dirs` sets
+/// `profile.<name>.dir-name`, `Ok(false)` if none do (comments are ignored),
+/// or `Err(())` if an `include` or unreadable/unparseable file leaves it unknown.
+fn config_sets_profile_dir_name(dirs: impl IntoIterator<Item = PathBuf>) -> Result<bool, ()> {
+    for dir in dirs {
+        let path = config_file(&dir);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        let Ok(doc) = toml_edit::Document::parse(text) else {
+            return Err(());
+        };
+        if doc
+            .get("profile")
+            .and_then(|p| p.as_table_like())
+            .is_some_and(|profiles| profiles.iter().any(|(_, v)| v.get("dir-name").is_some()))
+        {
+            return Ok(true);
+        }
+        if doc.contains_key("include") {
+            return Err(());
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `true` if any Cargo config file applying from `cwd` (`.cargo`
+/// ancestors plus `CARGO_HOME`) sets `build.build-dir` or `build.target-dir`,
+/// or cannot be parsed locally (for example due to `include` or invalid TOML).
+/// Comments mentioning `build-dir` or `target-dir` return `false`.
+#[cfg(unix)]
+pub(crate) fn cargo_config_sets_target_or_build_dir(cwd: &Path) -> bool {
+    let cargo_home = env_var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+    let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home));
+    match read_build_dir_config(dirs) {
+        Ok(cfg) => {
+            cfg.build_dir.is_some()
+                || cfg.target_dir.is_some()
+                || cfg.include_before_build_dir.is_some()
+                || cfg.include_before_target_dir.is_some()
+        }
+        Err(_) => true,
+    }
+}
+
+fn config_or_overrides_set_target_or_build_dir(parsed: &CargoArgs, cwd: &Path) -> bool {
+    let overrides = inspect_config_overrides(cwd, &parsed.config_args.overrides);
+    if overrides.needs_cargo_build_dir || overrides.build_dir.is_some() || overrides.target_dir.is_some() {
+        return true;
+    }
+    let Ok(place) = ConfigPlace::in_dir(cwd, parsed) else {
+        return true;
+    };
+    match read_build_dir_config(place.dirs()) {
+        Ok(cfg) => {
+            cfg.build_dir.is_some()
+                || cfg.target_dir.is_some()
+                || cfg.include_before_build_dir.is_some()
+                || cfg.include_before_target_dir.is_some()
+        }
+        Err(_) => true,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ConfigOverrideSummary {
+    /// Last `build.build-dir` set in `--config`, and whether it came from a file.
+    build_dir: Option<(String, bool)>,
+    /// Last `build.target-dir` set in `--config`, and whether it came from a file.
+    target_dir: Option<(String, bool)>,
+    /// True if any `--config` override has `include`, a non-string dir value,
+    /// or could not be read/parsed locally.
+    needs_cargo_build_dir: bool,
+    /// True if any `--config` override sets `profile.*.dir-name`,
+    /// `build.target-applies-to-host`, `include`, or could not be read/parsed.
+    sets_dir_name_or_unknown: bool,
+}
+
+fn inspect_config_overrides(cwd: &Path, overrides: &[String]) -> ConfigOverrideSummary {
+    let mut out = ConfigOverrideSummary::default();
+    for arg in overrides {
+        let candidate = cwd.join(arg);
+        let (doc, from_file) = if candidate.is_file() {
+            let Ok(text) = fs::read_to_string(&candidate) else {
+                out.needs_cargo_build_dir = true;
+                out.sets_dir_name_or_unknown = true;
+                continue;
+            };
+            let Ok(doc) = toml_edit::Document::parse(text) else {
+                out.needs_cargo_build_dir = true;
+                out.sets_dir_name_or_unknown = true;
+                continue;
+            };
+            (doc, true)
+        } else {
+            let Ok(doc) = toml_edit::Document::parse(arg.clone()) else {
+                out.needs_cargo_build_dir = true;
+                out.sets_dir_name_or_unknown = true;
+                continue;
+            };
+            (doc, false)
+        };
+        if doc.contains_key("include") {
+            out.needs_cargo_build_dir = true;
+            out.sets_dir_name_or_unknown = true;
+        }
+        if doc
+            .get("profile")
+            .and_then(|p| p.as_table_like())
+            .is_some_and(|profiles| profiles.iter().any(|(_, v)| v.get("dir-name").is_some()))
+        {
+            out.sets_dir_name_or_unknown = true;
+        }
+        if let Some(build) = doc.get("build") {
+            if build.get("target-applies-to-host").is_some() {
+                out.sets_dir_name_or_unknown = true;
+            }
+            if let Some(val) = build.get("build-dir") {
+                match val.as_str() {
+                    Some(s) => out.build_dir = Some((s.to_owned(), from_file)),
+                    None => out.needs_cargo_build_dir = true,
+                }
+            }
+            if let Some(val) = build.get("target-dir") {
+                match val.as_str() {
+                    Some(s) => out.target_dir = Some((s.to_owned(), from_file)),
+                    None => out.needs_cargo_build_dir = true,
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `build.<key>` (`build-dir`, `target-dir`) as the plain configuration
 /// files in `dirs` (nearest first) set it: the string, and the directory of
 /// the file that sets it. A file's own value wins over the files it
 /// includes and over farther files, as in Cargo. `Err` when only Cargo can
 /// tell: an `include`, a file that cannot be read or parsed, a value that
 /// is not a string.
+#[cfg(test)]
 fn read_config_string(dirs: impl IntoIterator<Item = PathBuf>, key: &str) -> Result<Option<(String, PathBuf)>, ()> {
     for dir in dirs {
         let path = config_file(&dir);
@@ -4828,11 +5144,10 @@ fn read_config_string(dirs: impl IntoIterator<Item = PathBuf>, key: &str) -> Res
     Ok(None)
 }
 
-/// A directory a configuration file in `config_dir` (a `.cargo` directory
-/// or `CARGO_HOME`) names: relative to the directory above, as Cargo reads
-/// it, with `{workspace-root}` expanded. `Err` for the templates only Cargo
-/// expands.
-fn config_relative_dir(value: &str, config_dir: &Path, workspace_root: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, ()> {
+/// Expands a `build.build-dir` value relative to `base`, expanding
+/// `{workspace-root}` in-process. Returns `Err(())` for templates only Cargo
+/// expands (`{workspace-path-hash}`, `{cargo-cache-home}`, or unknown vars).
+fn expand_build_dir_value(value: &str, base: &Path, workspace_root: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, ()> {
     let mut value = Cow::Borrowed(value);
     if value.contains("{workspace-root}") {
         let root = workspace_root().ok_or(())?;
@@ -4841,67 +5156,345 @@ fn config_relative_dir(value: &str, config_dir: &Path, workspace_root: impl FnOn
     if value.contains('{') {
         return Err(());
     }
-    Ok(config_dir.parent().unwrap_or(config_dir).join(value.as_ref()))
+    Ok(base.join(value.as_ref()))
+}
+
+/// A directory a configuration file in `config_dir` (a `.cargo` directory
+/// or `CARGO_HOME`) names: relative to the directory above, as Cargo reads
+/// it, with `{workspace-root}` expanded. `Err` for the templates only Cargo
+/// expands.
+fn config_relative_dir(value: &str, config_dir: &Path, workspace_root: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, ()> {
+    expand_build_dir_value(value, config_dir.parent().unwrap_or(config_dir), workspace_root)
+}
+
+/// Queries Cargo for `(build_directory, target_directory)` via
+/// `cargo metadata --format-version=1 --no-deps --offline`.
+fn query_build_dir_metadata(
+    tc: &Toolchain,
+    parsed: &CargoArgs,
+    place: &ConfigPlace,
+    project_dir: &Path,
+) -> Result<(Option<PathBuf>, PathBuf), String> {
+    let mut query = Command::new(&tc.cargo);
+    apply_test_env_to_command(&mut query);
+    query
+        .current_dir(place.start.as_deref().unwrap_or(&place.cwd))
+        .env("CARGO_HOME", &place.cargo_home)
+        .env("RUSTC", &tc.rustc);
+    if !parsed.config_args.unstable.is_empty() && !tc.nightly() {
+        query.env("RUSTC_BOOTSTRAP", "1");
+    }
+    for flag in &parsed.config_args.unstable {
+        query.arg("-Z").arg(flag);
+    }
+    for value in &parsed.config_args.overrides {
+        query.arg("--config");
+        let path = place.cwd.join(value);
+        if place.start.as_deref() != Some(&place.cwd) && path.is_file() {
+            query.arg(path);
+        } else {
+            query.arg(value);
+        }
+    }
+    query.args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
+    if parsed.project.is_some() {
+        query.arg("--manifest-path").arg(project_dir.join("Cargo.toml"));
+    }
+    let output = crate::child::output(&mut query).map_err(|e| format!("cargo metadata: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("cargo metadata failed").trim();
+        return Err(first.to_owned());
+    }
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata JSON: {e}"))?;
+    let target_dir = metadata["target_directory"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "cargo metadata omitted target_directory".to_string())?;
+    let build_dir = metadata["build_directory"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    Ok((build_dir, target_dir))
+}
+
+struct BuildDirTemplateSource<'a> {
+    kind: &'a str,
+    base_dir: &'a Path,
+    raw_value: &'a str,
+}
+
+fn build_dir_cache_path(
+    cache_dir: &Path,
+    tc: &Toolchain,
+    ws_root: &Path,
+    project_dir: &Path,
+    source: &BuildDirTemplateSource<'_>,
+    place: &ConfigPlace,
+    unstable: &[String],
+) -> PathBuf {
+    let canonical_project = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut h = Hasher::derive_key("forge build-dir metadata v1");
+    h.field(&tc.version);
+    h.field(ws_root.as_os_str().as_encoded_bytes());
+    h.field(canonical_project.as_os_str().as_encoded_bytes());
+    h.field(source.kind);
+    h.field(source.base_dir.as_os_str().as_encoded_bytes());
+    h.field(source.raw_value);
+    h.field(place.cargo_home.as_os_str().as_encoded_bytes());
+    for var in ["CARGO_CACHE_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA"] {
+        match env_var_os(var) {
+            Some(v) => {
+                h.field("1");
+                h.field(v.as_os_str().as_encoded_bytes());
+            }
+            None => h.field("0"),
+        }
+    }
+    h.field(unstable.len().to_string());
+    for z in unstable {
+        h.field(z);
+    }
+    cache_dir.join(format!("build-dir-v1-{}", &h.hex()[..24]))
+}
+
+fn cached_cargo_build_dir(
+    tc: &Toolchain,
+    parsed: &CargoArgs,
+    place: &ConfigPlace,
+    project_dir: &Path,
+    ws_root: Option<&Path>,
+    source: &BuildDirTemplateSource<'_>,
+) -> Result<PathBuf, String> {
+    let cache_dir = env_forge_home().join("cache");
+    cached_cargo_build_dir_in(&cache_dir, tc, parsed, place, project_dir, ws_root, source)
+}
+
+fn cached_cargo_build_dir_in(
+    cache_dir: &Path,
+    tc: &Toolchain,
+    parsed: &CargoArgs,
+    place: &ConfigPlace,
+    project_dir: &Path,
+    ws_root: Option<&Path>,
+    source: &BuildDirTemplateSource<'_>,
+) -> Result<PathBuf, String> {
+    let cache_root = ws_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf()));
+    let cache_path = build_dir_cache_path(
+        cache_dir,
+        tc,
+        &cache_root,
+        project_dir,
+        source,
+        place,
+        &parsed.config_args.unstable,
+    );
+    if let Ok(text) = fs::read_to_string(&cache_path) {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() && !trimmed.contains(['\0', '\n', '\r']) && Path::new(trimmed).is_absolute() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    let (build_dir, _target_dir) = query_build_dir_metadata(tc, parsed, place, project_dir)?;
+    let build_dir = build_dir.ok_or_else(|| "cargo metadata did not report build_directory".to_string())?;
+    if let Some(s) = build_dir.to_str()
+        && !s.is_empty()
+        && !s.contains(['\0', '\n', '\r'])
+        && build_dir.is_absolute()
+    {
+        let _ = write_cache_atomic(&cache_path, s);
+    }
+    Ok(build_dir)
+}
+
+fn resolve_via_cargo_metadata_uncached(
+    parsed: &CargoArgs,
+    cwd: &Path,
+    project_dir: &Path,
+    place: &ConfigPlace,
+    tc: Option<&Toolchain>,
+    context: &str,
+) -> Result<PathBuf, BuildDirUnresolved> {
+    let Some(tc) = tc else {
+        return Err(BuildDirUnresolved::new(format!("{context}: requires Cargo to resolve")));
+    };
+    let (build_dir, target_dir) = query_build_dir_metadata(tc, parsed, place, project_dir)
+        .map_err(|e| BuildDirUnresolved::new(format!("{context}: {e}")))?;
+    if let Some(cli_target) = target_dir_arg(&parsed.cargo) {
+        // `cargo metadata` does not accept `--target-dir`. When `build.build-dir`
+        // is set, Cargo still uses `build_directory`; otherwise `--target-dir` wins.
+        if let Some(bd) = build_dir {
+            if bd != target_dir {
+                return Ok(bd);
+            }
+            match query_config(tc, &parsed.config_args, place, "build.build-dir") {
+                Ok(Some(_)) => return Ok(bd),
+                Ok(None) => return Ok(cwd.join(cli_target)),
+                Err(e) => return Err(BuildDirUnresolved::new(format!("{context}: {e}"))),
+            }
+        }
+        return Ok(cwd.join(cli_target));
+    }
+    Ok(build_dir.unwrap_or(target_dir))
+}
+
+/// Resolves Cargo's build directory (where `deps/`, `incremental/`,
+/// `.fingerprint/`, and `build/<pkg>/<hash>/` live) following Cargo's exact
+/// precedence across `--config`, environment variables, `.cargo/config[.toml]`,
+/// `$CARGO_HOME/config[.toml]`, and `--target-dir`.
+///
+/// Plain values and `{workspace-root}` resolve in-process without spawning
+/// Cargo. Templates only Cargo expands (`{workspace-path-hash}`,
+/// `{cargo-cache-home}`) resolve via `cargo metadata --format-version=1 --no-deps --offline`,
+/// cached under `$FORGE_HOME/cache/`.
+fn resolve_build_dir_exact(
+    parsed: &CargoArgs,
+    cwd: &Path,
+    project_dir: &Path,
+    ws_root_hint: Option<&Path>,
+    tc: Option<&Toolchain>,
+) -> Result<PathBuf, BuildDirUnresolved> {
+    let var = |name: &str| env_var_os(name).filter(|v| !v.is_empty());
+    let place = ConfigPlace::in_dir(cwd, parsed)
+        .map_err(|e| BuildDirUnresolved::new(format!("cannot locate Cargo config: {e}")))?;
+    let mut cached_ws_root: Option<Option<PathBuf>> = ws_root_hint.map(|r| Some(r.to_path_buf()));
+    let mut ws_root = || cached_ws_root.get_or_insert_with(|| workspace_root(project_dir)).clone();
+
+    let overrides = inspect_config_overrides(cwd, &parsed.config_args.overrides);
+    if overrides.needs_cargo_build_dir {
+        return resolve_via_cargo_metadata_uncached(parsed, cwd, project_dir, &place, tc, "cannot resolve --config build/target dir");
+    }
+
+    // 1. `build.build-dir`: `--config` > `CARGO_BUILD_BUILD_DIR` > config files.
+    // When set, Cargo puts intermediate build files (`incremental/`, `deps/`,
+    // `.fingerprint/`, `build/`) here even when `--target-dir` or
+    // `CARGO_TARGET_DIR` is also set.
+    if let Some((val, from_file)) = overrides.build_dir {
+        if val.is_empty() {
+            return Err(BuildDirUnresolved::new("build.build-dir is empty in --config"));
+        }
+        if from_file && !Path::new(&val).is_absolute() && !val.starts_with("{workspace-root}") {
+            return resolve_via_cargo_metadata_uncached(parsed, cwd, project_dir, &place, tc, "cannot resolve build.build-dir from --config file");
+        }
+        if let Ok(dir) = expand_build_dir_value(&val, cwd, &mut ws_root) {
+            return Ok(dir);
+        }
+        if from_file {
+            return resolve_via_cargo_metadata_uncached(parsed, cwd, project_dir, &place, tc, "cannot resolve build.build-dir from --config file");
+        }
+        let Some(tc) = tc else {
+            return Err(BuildDirUnresolved::new("build.build-dir template in --config requires Cargo to resolve"));
+        };
+        let root = ws_root();
+        let source = BuildDirTemplateSource { kind: "cli", base_dir: cwd, raw_value: &val };
+        return cached_cargo_build_dir(tc, parsed, &place, project_dir, root.as_deref(), &source)
+            .map_err(|e| BuildDirUnresolved::new(format!("cannot resolve build.build-dir from --config ({e})")));
+    }
+
+    if let Some(raw) = var("CARGO_BUILD_BUILD_DIR") {
+        if let Some(s) = raw.to_str() {
+            if let Ok(dir) = expand_build_dir_value(s, cwd, &mut ws_root) {
+                return Ok(dir);
+            }
+            let Some(tc) = tc else {
+                return Err(BuildDirUnresolved::new("CARGO_BUILD_BUILD_DIR template requires Cargo to resolve"));
+            };
+            let root = ws_root();
+            let source = BuildDirTemplateSource { kind: "env", base_dir: cwd, raw_value: s };
+            return cached_cargo_build_dir(tc, parsed, &place, project_dir, root.as_deref(), &source)
+                .map_err(|e| BuildDirUnresolved::new(format!("cannot resolve CARGO_BUILD_BUILD_DIR ({e})")));
+        }
+        if raw.as_encoded_bytes().contains(&b'{') {
+            return resolve_via_cargo_metadata_uncached(parsed, cwd, project_dir, &place, tc, "cannot resolve CARGO_BUILD_BUILD_DIR");
+        }
+        return Ok(cwd.join(raw));
+    }
+
+    let cfg = read_build_dir_config(place.dirs()).map_err(|e| match e {
+        ConfigReadError::Invalid(path) => BuildDirUnresolved::new(format!("cannot parse Cargo config {}", path.display())),
+    })?;
+
+    if let Some((val, config_dir)) = cfg.build_dir {
+        let cfg_path = config_file(&config_dir);
+        if val.is_empty() {
+            return Err(BuildDirUnresolved::new(format!("build.build-dir is empty in {}", cfg_path.display())));
+        }
+        if let Ok(dir) = config_relative_dir(&val, &config_dir, &mut ws_root) {
+            return Ok(dir);
+        }
+        let Some(tc) = tc else {
+            return Err(BuildDirUnresolved::new(format!("build.build-dir in {} requires Cargo to resolve", cfg_path.display())));
+        };
+        let root = ws_root();
+        let source = BuildDirTemplateSource { kind: "config", base_dir: &config_dir, raw_value: &val };
+        return cached_cargo_build_dir(tc, parsed, &place, project_dir, root.as_deref(), &source)
+            .map_err(|e| BuildDirUnresolved::new(format!("build.build-dir in {} could not be resolved ({e})", cfg_path.display())));
+    }
+
+    if let Some(inc_path) = cfg.include_before_build_dir {
+        return resolve_via_cargo_metadata_uncached(
+            parsed,
+            cwd,
+            project_dir,
+            &place,
+            tc,
+            &format!("cannot resolve included Cargo config from {}", inc_path.display()),
+        );
+    }
+
+    // 2. `build.build-dir` is not set: target-dir is also the build directory.
+    // Cargo precedence: `--target-dir` > `CARGO_TARGET_DIR` > `--config build.target-dir`
+    // > `CARGO_BUILD_TARGET_DIR` > config `build.target-dir` > `<workspace-root>/target`.
+    if let Some(dir) = target_dir_arg(&parsed.cargo) {
+        return Ok(cwd.join(dir));
+    }
+    if let Some(dir) = var("CARGO_TARGET_DIR") {
+        return Ok(cwd.join(dir));
+    }
+    if let Some((val, from_file)) = overrides.target_dir {
+        if val.is_empty() {
+            return Err(BuildDirUnresolved::new("build.target-dir is empty in --config"));
+        }
+        if from_file && !Path::new(&val).is_absolute() {
+            return resolve_via_cargo_metadata_uncached(parsed, cwd, project_dir, &place, tc, "cannot resolve build.target-dir from --config file");
+        }
+        return Ok(cwd.join(val));
+    }
+    if let Some(dir) = var("CARGO_BUILD_TARGET_DIR") {
+        return Ok(cwd.join(dir));
+    }
+    if let Some((val, config_dir)) = cfg.target_dir {
+        let cfg_path = config_file(&config_dir);
+        if val.is_empty() {
+            return Err(BuildDirUnresolved::new(format!("build.target-dir is empty in {}", cfg_path.display())));
+        }
+        return Ok(config_dir.parent().unwrap_or(&config_dir).join(val));
+    }
+    if let Some(inc_path) = cfg.include_before_target_dir {
+        return resolve_via_cargo_metadata_uncached(
+            parsed,
+            cwd,
+            project_dir,
+            &place,
+            tc,
+            &format!("cannot resolve included Cargo config from {}", inc_path.display()),
+        );
+    }
+    ws_root()
+        .map(|root| root.join("target"))
+        .ok_or_else(BuildDirUnresolved::silent)
 }
 
 /// Resolves Cargo's build directory (where `.fingerprint/` or `build/<pkg>/<hash>/`
-/// lives) for this invocation. Uses fast local checks first: plain
-/// configuration files are read here, and Cargo is only queried for
-/// `--config` overrides, `include`s and values it alone can resolve, when
-/// they mention `build-dir` or
-/// `target-dir`.
+/// lives) for this invocation, falling back to `<workspace-root>/target` if
+/// resolution fails.
 fn resolve_build_dir(parsed: &CargoArgs, cwd: &Path, project_dir: &Path, tc: &Toolchain) -> PathBuf {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let expand_dir = |raw: PathBuf| -> PathBuf {
-        if let Some(s) = raw.to_str()
-            && s.contains("{workspace-root}")
-            && let Some(root) = workspace_root(project_dir)
-        {
-            return PathBuf::from(s.replace("{workspace-root}", &root.to_string_lossy()));
-        }
-        cwd.join(raw)
-    };
-    if let Some(dir) = var("CARGO_BUILD_BUILD_DIR") {
-        return expand_dir(dir);
-    }
-    let config_mentions = |needle: &str| {
-        parsed.config_args.overrides.iter().any(|o| o.contains(needle) || Path::new(o).is_file())
-            || cargo_config_mentions_from(cwd, &[needle])
-    };
-    let query_dir = |key: &str| -> Option<PathBuf> {
-        let place = ConfigPlace::of(parsed).ok()?;
-        // A plain file is read here: `cargo config get` costs a Cargo
-        // start-up (~20 ms) in every build.
-        if parsed.config_args.overrides.is_empty()
-            && let Ok(found) = read_config_string(place.dirs(), key.strip_prefix("build.").unwrap_or(key))
-        {
-            let (value, config_dir) = found.filter(|(value, _)| !value.is_empty())?;
-            if let Ok(dir) = config_relative_dir(&value, &config_dir, || workspace_root(project_dir)) {
-                return Some(dir);
-            }
-        }
-        match query_config(tc, &parsed.config_args, &place, key) {
-            Ok(Some(Json::Str(s))) if !s.is_empty() => Some(expand_dir(PathBuf::from(s))),
-            _ => None,
-        }
-    };
-    if config_mentions("build-dir")
-        && let Some(dir) = query_dir("build.build-dir")
-    {
-        return dir;
-    }
-    if let Some(dir) = target_dir_arg(&parsed.cargo)
-        .or_else(|| var("CARGO_TARGET_DIR"))
-        .or_else(|| var("CARGO_BUILD_TARGET_DIR"))
-    {
-        return cwd.join(dir);
-    }
-    if config_mentions("target-dir")
-        && let Some(dir) = query_dir("build.target-dir")
-    {
-        return dir;
-    }
-    workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf()).join("target")
+    resolve_build_dir_exact(parsed, cwd, project_dir, None, Some(tc))
+        .unwrap_or_else(|_| workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf()).join("target"))
 }
 
 /// The directory Cargo writes `profile` into under a target directory:
@@ -6002,12 +6595,17 @@ fn invalidate_plain_cargo_fingerprints(
     project_dir: &Path,
     tc: &Toolchain,
     targets: &[String],
+    pre_resolved_build_dir: Option<&Result<PathBuf, BuildDirUnresolved>>,
 ) -> Vec<(PathBuf, ScanOutcome)> {
     // Cargo refuses the profile name: it builds nothing to invalidate.
     let Some(prof) = profile_dir_name(&parsed.profile) else {
         return Vec::new();
     };
-    let build_dir = resolve_build_dir(parsed, cwd, project_dir, tc);
+    let build_dir = match pre_resolved_build_dir {
+        Some(Ok(dir)) => dir.clone(),
+        Some(Err(_)) => workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf()).join("target"),
+        None => resolve_build_dir(parsed, cwd, project_dir, tc),
+    };
     let mut refresh = Vec::new();
     let mut run_one = |dir: PathBuf| {
         let outcome = invalidate_plain_cargo_units(&dir);
@@ -6138,7 +6736,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut temp_target: Option<crate::private_tmp::PrivateDir> = None;
     let has_target_dir = || ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"].iter().any(|v| std::env::var_os(v).is_some())
         || parsed.cargo.iter().any(|a| a.starts_with("--target-dir") || a == "--list")
-        || cargo_config_mentions_from(&cwd, &["target-dir", "build-dir"]);
+        || config_or_overrides_set_target_or_build_dir(parsed, &cwd);
     if elsewhere && !has_target_dir() {
         // Private and fresh: another user cannot pre-create it and swap
         // the binaries cargo is about to install.
@@ -6204,6 +6802,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut stable_bootstrap = false;
     let mut refresh_after_build = Vec::new();
     let mut backend_targets = None;
+    let mut cached_ws_root: Option<Option<PathBuf>> = None;
+    let mut cached_build_dir: Option<Result<PathBuf, BuildDirUnresolved>> = None;
     match choose_backend(parsed, kind, &tc) {
         Ok((plugin, targets)) => {
             backend_targets = Some(targets.clone());
@@ -6369,7 +6969,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // needs none of the target code LLVM made, and the next plain
             // `cargo build` would only compile it again.
             if generates_code && (!elsewhere || temp_target.is_none()) {
-                refresh_after_build = invalidate_plain_cargo_fingerprints(parsed, &cwd, &dir, &tc, &targets);
+                let ws_hint = cached_ws_root.get_or_insert_with(|| workspace_root(&project_dir)).clone();
+                let resolved = cached_build_dir.get_or_insert_with(|| {
+                    resolve_build_dir_exact(parsed, &cwd, &project_dir, ws_hint.as_deref(), Some(&tc))
+                });
+                refresh_after_build = invalidate_plain_cargo_fingerprints(parsed, &cwd, &dir, &tc, &targets, Some(resolved));
             }
             if let Some(doc_flags) = doc_flags {
                 // Doc tests another backend compiles link the libraries'
@@ -6451,11 +7055,28 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         .env_remove("__FORGE_FRESH_PROFILE")
         .env_remove("__FORGE_RELOCATE")
         .env_remove("__FORGE_ALLOW_UNSTABLE_REMAP");
-    if cfg!(unix)
-        && crate::store::link_mode() == crate::store::LinkMode::Hardlink
-        && fresh_profile_target(parsed, &cwd, &project_dir, &tc, elsewhere, temp_target.is_some(), backend_targets.as_deref())
-    {
-        cmd.env("__FORGE_FRESH_PROFILE", "1");
+    let mut resolve_ws_root = || cached_ws_root.get_or_insert_with(|| workspace_root(&project_dir)).clone();
+    if cfg!(unix) && crate::store::link_mode() == crate::store::LinkMode::Hardlink {
+        let resolved = if !parsed.no_store && !elsewhere {
+            let ws_hint = resolve_ws_root();
+            Some(&*cached_build_dir.get_or_insert_with(|| {
+                resolve_build_dir_exact(parsed, &cwd, &project_dir, ws_hint.as_deref(), Some(&tc))
+            }))
+        } else {
+            None
+        };
+        if fresh_profile_target(
+            parsed,
+            &cwd,
+            &project_dir,
+            &tc,
+            elsewhere,
+            temp_target.is_some(),
+            backend_targets.as_deref(),
+            resolved,
+        ) {
+            cmd.env("__FORGE_FRESH_PROFILE", "1");
+        }
     }
     let relocate = !elsewhere && std::env::var("FORGE_RELOCATE_WORKSPACE").map_or(true, |v| v != "0");
     if relocate {
@@ -6463,9 +7084,6 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         // changes (see `compilation_config`).
         cmd.env("__FORGE_RELOCATE", "1");
     }
-    let start = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
-    let mut cached_ws_root: Option<Option<PathBuf>> = None;
-    let mut resolve_ws_root = || cached_ws_root.get_or_insert_with(|| workspace_root(&start)).clone();
     let mut seeded_markers = Vec::new();
     if relocate
         && !parsed.no_store
@@ -6473,9 +7091,34 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         let builds = matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t"));
         let chosen = ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"].iter().any(|v| std::env::var_os(v).is_some());
-        if builds && !chosen && cold_target(parsed, &cwd, &root) {
-            cmd.env("__FORGE_COLD_TARGET", "1");
-            seeded_markers = seeded_markers_to_clear(parsed, &cwd, &root);
+        if builds && !chosen {
+            let resolved = cached_build_dir.get_or_insert_with(|| {
+                resolve_build_dir_exact(parsed, &cwd, &project_dir, Some(&root), Some(&tc))
+            });
+            match target_profile_dirs_with(
+                parsed,
+                &cwd,
+                &project_dir,
+                Some(&root),
+                Some(&tc),
+                backend_targets.as_deref(),
+                Some(resolved),
+            ) {
+                Ok(dirs) => {
+                    if dirs_are_cold(&dirs) {
+                        cmd.env("__FORGE_COLD_TARGET", "1");
+                        seeded_markers = dirs
+                            .into_iter()
+                            .map(|dir| dir.join(SEEDED_MARKER))
+                            .filter(|marker| marker.is_file())
+                            .collect();
+                    }
+                }
+                Err(BuildDirUnresolved(why)) if !why.is_empty() => {
+                    note(&format!("incremental packs off: {why}"));
+                }
+                Err(_) => {}
+            }
         }
         if !crate::wrapper::rustc_bootstrap_disabled() {
             cmd.env("__FORGE_ALLOW_UNSTABLE_REMAP", "1");
@@ -11347,5 +11990,371 @@ mod tests {
             plugin_explicit_toolchain_with(true, None, Some("stable"), Some("1.98.1")),
             Some("1.98.1".to_string())
         );
+    }
+
+    #[derive(Clone)]
+    struct TestEnvOverride {
+        cargo_home: PathBuf,
+        forge_home: PathBuf,
+    }
+
+    thread_local! {
+        static TEST_ENV: std::cell::RefCell<Option<TestEnvOverride>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn test_env_var_os(name: &str) -> Option<OsString> {
+        TEST_ENV.with(|cell| {
+            let guard = cell.borrow();
+            let Some(env) = guard.as_ref() else {
+                return std::env::var_os(name);
+            };
+            match name {
+                "CARGO_HOME" => Some(env.cargo_home.as_os_str().to_os_string()),
+                "FORGE_HOME" => Some(env.forge_home.as_os_str().to_os_string()),
+                "CARGO_TARGET_DIR"
+                | "CARGO_BUILD_TARGET_DIR"
+                | "CARGO_BUILD_BUILD_DIR"
+                | "CARGO_BUILD_TARGET" => None,
+                _ => std::env::var_os(name),
+            }
+        })
+    }
+
+    pub(super) fn test_env_forge_home() -> PathBuf {
+        TEST_ENV.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|env| env.forge_home.clone())
+                .unwrap_or_else(store::forge_home)
+        })
+    }
+
+    pub(super) fn test_env_has_profile_dir_name() -> bool {
+        TEST_ENV.with(|cell| {
+            if cell.borrow().is_some() {
+                return false;
+            }
+            std::env::vars_os().any(|(k, v)| {
+                !v.is_empty()
+                    && k.to_str()
+                        .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+            })
+        })
+    }
+
+    pub(super) fn apply_test_env_to_command(cmd: &mut Command) {
+        TEST_ENV.with(|cell| {
+            let Some(env) = cell.borrow().clone() else {
+                return;
+            };
+            for var in [
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_BUILD_BUILD_DIR",
+                "CARGO_BUILD_TARGET",
+            ] {
+                cmd.env_remove(var);
+            }
+            for (k, _) in std::env::vars_os() {
+                if k.to_str()
+                    .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+                {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd.env("CARGO_HOME", &env.cargo_home);
+            cmd.env("FORGE_HOME", &env.forge_home);
+        });
+    }
+
+    /// Thread-local RAII guard isolating build-dir unit tests from host
+    /// `CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`,
+    /// `CARGO_BUILD_BUILD_DIR`, `CARGO_BUILD_TARGET`, `CARGO_PROFILE_*_DIR_NAME`,
+    /// and `FORGE_HOME` without mutating process-wide environment variables.
+    struct TestEnvGuard {
+        prev: Option<TestEnvOverride>,
+    }
+
+    impl TestEnvGuard {
+        fn isolated(cargo_home: PathBuf, forge_home: PathBuf) -> Self {
+            fs::create_dir_all(&cargo_home).unwrap();
+            fs::create_dir_all(&forge_home).unwrap();
+            let prev = TEST_ENV.with(|cell| {
+                cell.borrow_mut().replace(TestEnvOverride { cargo_home, forge_home })
+            });
+            Self { prev }
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            let prev = self.prev.take();
+            TEST_ENV.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+
+    #[test]
+    fn config_comments_do_not_trigger_build_dir_or_disable_cold_and_fresh_profile() {
+        let dir = store::test_dir("config-comments-build-dir");
+        let _env = TestEnvGuard::isolated(dir.join("cargo-home"), dir.join("forge-home"));
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        fs::write(ws.join("src/lib.rs"), "").unwrap();
+
+        // Comments mentioning build-dir, target-dir, and dir-name must be ignored.
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            "[build]\n# note: build-dir is not set on this machine\n# target-dir = \"/unused\"\n# dir-name = \"unused\"\n",
+        )
+        .unwrap();
+        let dirs = [ws.join(".cargo")];
+        assert_eq!(read_build_dir_config(dirs.clone()), Ok(BuildDirConfig::default()));
+        assert_eq!(config_sets_profile_dir_name(dirs.clone()), Ok(false));
+
+        let parsed = parse("build");
+        assert_eq!(target_profile_dirs(&parsed, &ws, &ws), Some(vec![ws.join("target/debug")]));
+        assert!(cold_target(&parsed, &ws, &ws));
+        let tc = Toolchain {
+            cargo: env!("CARGO").into(),
+            rustc: option_env!("RUSTC").unwrap_or("rustc").into(),
+            version: format!("host: {HOST_TARGET}\nrelease: 1.100.1\n"),
+            source: Source::Default,
+            dir: None,
+            direct_rustc: None,
+        };
+        assert!(fresh_profile_target(&parsed, &ws, &ws, &tc, false, false, Some(&[]), None));
+
+        // Real `[profile.dev] dir-name` fails closed for `fresh_profile_target`.
+        fs::write(ws.join(".cargo/config.toml"), "[profile.dev]\ndir-name = \"custom\"\n").unwrap();
+        assert_eq!(config_sets_profile_dir_name(dirs.clone()), Ok(true));
+        assert!(!fresh_profile_target(&parsed, &ws, &ws, &tc, false, false, Some(&[]), None));
+
+        // Malformed TOML fails closed with a diagnostic reason.
+        fs::write(ws.join(".cargo/config.toml"), "[build\n").unwrap();
+        assert!(matches!(read_build_dir_config(dirs), Err(ConfigReadError::Invalid(_))));
+        let err = resolve_build_dir_exact(&parsed, &ws, &ws, Some(&ws), None).unwrap_err();
+        assert!(err.0.contains("cannot parse Cargo config"), "{err:?}");
+        assert!(!fresh_profile_target(&parsed, &ws, &ws, &tc, false, false, Some(&[]), None));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_build_dir_handles_config_precedence_templates_and_metadata_cache() {
+        let dir = store::test_dir("resolve-build-dir-templates");
+        let _env = TestEnvGuard::isolated(dir.join("cargo-home"), dir.join("forge-home"));
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+
+        let tc = Toolchain {
+            cargo: env!("CARGO").into(),
+            rustc: option_env!("RUSTC").unwrap_or("rustc").into(),
+            version: format!("rustc 1.100.1\nhost: {HOST_TARGET}\nrelease: 1.100.1\n"),
+            source: Source::Default,
+            dir: None,
+            direct_rustc: None,
+        };
+        let build_cmd = parse("build");
+
+        // 1. Plain relative `build.build-dir` in `.cargo/config.toml` resolves in-process.
+        fs::write(ws.join(".cargo/config.toml"), "[build]\nbuild-dir = \"custom-bd\"\n").unwrap();
+        assert_eq!(
+            resolve_build_dir_exact(&build_cmd, &ws, &ws, Some(&ws), None),
+            Ok(ws.join("custom-bd"))
+        );
+        assert_eq!(target_profile_dirs(&build_cmd, &ws, &ws), Some(vec![ws.join("custom-bd/debug")]));
+        assert!(cold_target(&build_cmd, &ws, &ws));
+        assert!(fresh_profile_target(&build_cmd, &ws, &ws, &tc, false, false, Some(&[]), None));
+
+        // 2. `build.build-dir` still wins over `--target-dir` for intermediate files.
+        let with_td = parse("build --target-dir cli-td");
+        assert_eq!(
+            resolve_build_dir_exact(&with_td, &ws, &ws, Some(&ws), None),
+            Ok(ws.join("custom-bd"))
+        );
+
+        // 3. Inline `--config build.build-dir=...` overrides config file `build.build-dir`.
+        let cli_bd = parse("build --config build.build-dir=\"cli-bd\"");
+        assert_eq!(
+            resolve_build_dir_exact(&cli_bd, &ws, &ws, Some(&ws), None),
+            Ok(ws.join("cli-bd"))
+        );
+
+        // 4. Unrelated `--config build.jobs=4` keeps cold & fresh-profile detection working.
+        let cli_jobs = parse("build --config build.jobs=4");
+        assert_eq!(
+            target_profile_dirs_with(&cli_jobs, &ws, &ws, Some(&ws), None, Some(&[]), None),
+            Ok(vec![ws.join("custom-bd/debug")])
+        );
+        assert!(fresh_profile_target(&cli_jobs, &ws, &ws, &tc, false, false, Some(&[]), None));
+
+        // 5. `{workspace-root}` expands in-process without spawning Cargo.
+        fs::write(ws.join(".cargo/config.toml"), "[build]\nbuild-dir = \"{workspace-root}/bd-root\"\n").unwrap();
+        assert_eq!(
+            resolve_build_dir_exact(&build_cmd, &ws, &ws, Some(&ws), None),
+            Ok(ws.join("bd-root"))
+        );
+
+        // 6. `build.target-dir` resolves in-process, and `--target-dir` beats it when `build-dir` is unset.
+        fs::write(ws.join(".cargo/config.toml"), "[build]\ntarget-dir = \"custom-td\"\n").unwrap();
+        assert_eq!(
+            resolve_build_dir_exact(&build_cmd, &ws, &ws, Some(&ws), None),
+            Ok(ws.join("custom-td"))
+        );
+        assert_eq!(
+            resolve_build_dir_exact(&with_td, &ws, &ws, Some(&ws), None),
+            Ok(ws.join("cli-td"))
+        );
+
+        // 7. `{workspace-path-hash}` resolves via `cargo metadata` and caches the expanded path.
+        let raw_hash_template = format!("{}/hash-bd/{{workspace-path-hash}}", dir.display());
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            format!("[build]\nbuild-dir = \"{}\"\n", raw_hash_template.replace('\\', "\\\\")),
+        )
+        .unwrap();
+        let cache_dir = dir.join("cache");
+        let place = ConfigPlace {
+            cwd: ws.clone(),
+            cargo_home: dir.join("empty-cargo-home"),
+            start: Some(ws.clone()),
+        };
+        let source = BuildDirTemplateSource {
+            kind: "config",
+            base_dir: &ws.join(".cargo"),
+            raw_value: &raw_hash_template,
+        };
+        let expanded = cached_cargo_build_dir_in(&cache_dir, &tc, &build_cmd, &place, &ws, Some(&ws), &source).unwrap();
+        assert!(expanded.is_absolute(), "{expanded:?}");
+        assert!(!expanded.to_string_lossy().contains('{'), "{expanded:?}");
+        assert!(expanded.starts_with(dir.join("hash-bd")), "{expanded:?}");
+
+        // Second lookup hits the on-disk cache without invoking Cargo (bogus binary path proves zero spawn).
+        let bogus_tc = Toolchain {
+            cargo: dir.join("does-not-exist-cargo"),
+            rustc: tc.rustc.clone(),
+            version: tc.version.clone(),
+            source: tc.source,
+            dir: tc.dir.clone(),
+            direct_rustc: None,
+        };
+        let from_cache = cached_cargo_build_dir_in(&cache_dir, &bogus_tc, &build_cmd, &place, &ws, Some(&ws), &source).unwrap();
+        assert_eq!(from_cache, expanded);
+
+        // 8. Unknown template variable fails closed with a clear reason and does not poison the cache.
+        let bogus_template = "{unknown-var}/bd";
+        fs::write(ws.join(".cargo/config.toml"), format!("[build]\nbuild-dir = \"{bogus_template}\"\n")).unwrap();
+        let bogus_source = BuildDirTemplateSource {
+            kind: "config",
+            base_dir: &ws.join(".cargo"),
+            raw_value: bogus_template,
+        };
+        let bogus_cache = build_dir_cache_path(&cache_dir, &tc, &ws, &ws, &bogus_source, &place, &[]);
+        assert!(cached_cargo_build_dir_in(&cache_dir, &tc, &build_cmd, &place, &ws, Some(&ws), &bogus_source).is_err());
+        assert!(!bogus_cache.exists(), "failed template lookup must not write cache");
+        let err = resolve_build_dir_exact(&build_cmd, &ws, &ws, Some(&ws), Some(&tc)).unwrap_err();
+        assert!(err.0.contains("build.build-dir"), "{err:?}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn build_dir_cache_separates_excluded_subcrate_from_outer_workspace() {
+        let dir = store::test_dir("build-dir-excluded-subcrate");
+        let _env = TestEnvGuard::isolated(dir.join("cargo-home"), dir.join("forge-home"));
+        let ws = dir.join("ws");
+        let member = ws.join("a");
+        let excluded = ws.join("x");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::create_dir_all(excluded.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\nexclude = [\"x\"]\n").unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        fs::write(member.join("src/lib.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+        fs::write(excluded.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        fs::write(excluded.join("src/lib.rs"), "pub fn x() -> u32 { 2 }\n").unwrap();
+
+        let raw_hash_template = format!("{}/hash-bd/{{workspace-path-hash}}", dir.display());
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            format!("[build]\nbuild-dir = \"{}\"\n", raw_hash_template.replace('\\', "\\\\")),
+        )
+        .unwrap();
+
+        // Both `ws` and excluded `ws/x` see the same `workspace_root(&...)` heuristic.
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        assert_eq!(workspace_root(&ws), Some(canonical_ws.clone()));
+        assert_eq!(workspace_root(&excluded), Some(canonical_ws.clone()));
+
+        let tc = Toolchain {
+            cargo: env!("CARGO").into(),
+            rustc: option_env!("RUSTC").unwrap_or("rustc").into(),
+            version: format!("rustc 1.100.1\nhost: {HOST_TARGET}\nrelease: 1.100.1\n"),
+            source: Source::Default,
+            dir: None,
+            direct_rustc: None,
+        };
+        let build_cmd = parse("build");
+        let cache_dir = dir.join("cache");
+        let cargo_home = dir.join("cargo-home");
+        let ws_place = ConfigPlace {
+            cwd: ws.clone(),
+            cargo_home: cargo_home.clone(),
+            start: Some(ws.clone()),
+        };
+        let excluded_place = ConfigPlace {
+            cwd: excluded.clone(),
+            cargo_home,
+            start: Some(excluded.clone()),
+        };
+        let source = BuildDirTemplateSource {
+            kind: "config",
+            base_dir: &ws.join(".cargo"),
+            raw_value: &raw_hash_template,
+        };
+
+        // Cache keys must differ for `ws` vs excluded `ws/x` even with identical `ws_root`.
+        let ws_cache = build_dir_cache_path(&cache_dir, &tc, &canonical_ws, &ws, &source, &ws_place, &[]);
+        let excluded_cache = build_dir_cache_path(&cache_dir, &tc, &canonical_ws, &excluded, &source, &excluded_place, &[]);
+        assert_ne!(ws_cache, excluded_cache);
+
+        // `cargo metadata` resolves distinct `build_directory` paths and both stay cached independently.
+        let ws_bd = cached_cargo_build_dir_in(&cache_dir, &tc, &build_cmd, &ws_place, &ws, Some(&canonical_ws), &source).unwrap();
+        let excluded_bd = cached_cargo_build_dir_in(&cache_dir, &tc, &build_cmd, &excluded_place, &excluded, Some(&canonical_ws), &source).unwrap();
+        assert_ne!(ws_bd, excluded_bd);
+        assert!(ws_bd.starts_with(dir.join("hash-bd")), "{ws_bd:?}");
+        assert!(excluded_bd.starts_with(dir.join("hash-bd")), "{excluded_bd:?}");
+        assert!(!ws_bd.to_string_lossy().contains('{'), "{ws_bd:?}");
+        assert!(!excluded_bd.to_string_lossy().contains('{'), "{excluded_bd:?}");
+
+        let bogus_tc = Toolchain {
+            cargo: dir.join("does-not-exist-cargo"),
+            rustc: tc.rustc.clone(),
+            version: tc.version.clone(),
+            source: tc.source,
+            dir: tc.dir.clone(),
+            direct_rustc: None,
+        };
+        assert_eq!(
+            cached_cargo_build_dir_in(&cache_dir, &bogus_tc, &build_cmd, &ws_place, &ws, Some(&canonical_ws), &source).unwrap(),
+            ws_bd
+        );
+        assert_eq!(
+            cached_cargo_build_dir_in(&cache_dir, &bogus_tc, &build_cmd, &excluded_place, &excluded, Some(&canonical_ws), &source).unwrap(),
+            excluded_bd
+        );
+
+        // End-to-end `resolve_build_dir_exact` also resolves distinct paths under isolated `FORGE_HOME`.
+        assert_eq!(resolve_build_dir_exact(&build_cmd, &ws, &ws, None, Some(&tc)), Ok(ws_bd));
+        assert_eq!(resolve_build_dir_exact(&build_cmd, &excluded, &excluded, None, Some(&tc)), Ok(excluded_bd));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
