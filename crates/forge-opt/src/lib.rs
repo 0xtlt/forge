@@ -14,7 +14,7 @@
 //! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
-//! * `FORGE_VECTORIZE=0`: keep `loop_vectorize`, `slp` and `slp_pairs` out of the pipelines.
+//! * `FORGE_VECTORIZE=0`: keep `loop_vectorize`, `slp`, `slp_pairs` and `carry_lanes` out of the pipelines.
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
 //! * `FORGE_NO_BOOLMASK=1`: keep every mask of a `bool` lane ([`boolmask`]).
@@ -192,6 +192,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "loop_unswitch", run: unswitch::run },
     Pass { name: "slp", run: slp::run },
     Pass { name: "slp_pairs", run: slp::run_pairs },
+    Pass { name: "carry_lanes", run: slp::run_carry_lanes },
     Pass { name: "loop_idiom", run: idiom::run },
     Pass { name: "loop_fill", run: loop_fill::run },
     Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
@@ -226,7 +227,7 @@ thread_local! {
 
 /// Passes that create vector instructions (skipped by the pipelines unless
 /// enabled, see [`Options::vectorize`]).
-const VECTORIZERS: &[&str] = &["loop_vectorize", "slp", "slp_pairs"];
+const VECTORIZERS: &[&str] = &["loop_vectorize", "slp", "slp_pairs", "carry_lanes"];
 
 #[derive(Clone, Copy)]
 enum Requirement {
@@ -369,6 +370,7 @@ impl Requirement {
             "ro_args" => Self::HasRoArgs,
             "chain_resumes" => Self::HasUnwind,
             "slp" => Self::HasSlpSeed,
+            "carry_lanes" => Self::Loop,
             "slp_pairs" => Self::HasFpHeavy,
             "layout" => Self::BlockLayout,
             _ => Self::None,
@@ -572,6 +574,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // register (after the loop passes, which see the loads).
             "carry_store",
             "dce",
+            // Lanes SLP leaves to `dce` no longer count as uses of the
+            // carried parameters.
+            "carry_lanes",
             "jump_thread",
             "branch_dup",
             "rotate",
@@ -651,6 +656,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "heapfwd",
             "slp",
             "dce",
+            "carry_lanes",
             "slp_pairs",
             "jump_thread",
             "branch_dup",
@@ -795,19 +801,19 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "dse" | "fsched" | "reassoc" | "poly_iv"
                         | "layout" | "compact" | "coiv" | "modiv" | "hoist" | "sink"
-                        | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
+                        | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes"
                 ),
                 dirties_thread: !matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "memcpyopt" | "heap2stack" | "heapfwd"
                         | "fsched" | "reassoc" | "layout" | "compact" | "hoist" | "sink"
-                        | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
+                        | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes"
                         | "small_copy" | "slice_cmp"
                 ),
                 dirties_mem: !matches!(
                     name,
                     "ro_args" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
-                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
+                        | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
                         | "field_cursor"
@@ -815,7 +821,7 @@ pub(crate) fn options() -> &'static Options {
                 dirties_heap: !matches!(
                     name,
                     "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
-                        | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
+                        | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
                         | "field_cursor"
@@ -829,14 +835,14 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
                         | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "poly_iv"
-                        | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
+                        | "slp" | "slp_pairs" | "carry_lanes" | "hoist" | "sink" | "tagphi"
                         | "sroa" | "instcombine" | "cse" | "licm"
                 ),
                 cfg_read_first: matches!(
                     name,
                     "cse" | "licm" | "deadloop" | "unroll" | "runroll" | "rotate"
                         | "loop_loads" | "carry_store" | "bump" | "hoist" | "sink" | "heap2stack" | "heapfwd"
-                        | "memcpyopt" | "slp" | "tagsplit" | "peel" | "rewalk" | "layout"
+                        | "memcpyopt" | "slp" | "carry_lanes" | "tagsplit" | "peel" | "rewalk" | "layout"
                 ),
                 compact_preserving: matches!(name, "layout" | "ro_args"),
                 stage_d_kind: match name {
