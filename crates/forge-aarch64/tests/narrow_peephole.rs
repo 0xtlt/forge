@@ -389,27 +389,29 @@ fn zero_stores_do_not_move_before_a_load_of_other_bytes() {
 }
 
 #[test]
-fn zero_stores_do_not_move_past_raw_code() {
-    // `ldrb w0, [x0]` from inline assembly between two zeroed words: the
+fn zero_stores_do_not_move_past_raw_or_asm_code() {
+    // `ldrb w0, [x0]` from a raw/asm instruction between two zeroed words: the
     // first word must be zero when it reads, and the second word not yet
     // stored, so the two stores do not pair across it.
-    let w = compile(
-        "decl @__forge_a64_raw_39400000_Dn(i64) -> i32 import
-func @f(i64, i64) -> i64 export {
+    for prefix in ["raw", "asm"] {
+        let w = compile(&format!(
+            "decl @__forge_a64_{prefix}_39400000_Dn(i64) -> i32 import
+func @f(i64, i64) -> i64 export {{
 block0(v0: i64, v9: i64):
   v1 = iconst.i32 0
   store v1, v0+0
-  v2 = call @__forge_a64_raw_39400000_Dn(v0)
+  v2 = call @__forge_a64_{prefix}_39400000_Dn(v0)
   store v1, v0+4
   v3 = uext.i64 v2
   return v3
-}",
-    );
-    let raw_at = w.iter().position(|&w| w & 0xffc0_0000 == 0x3940_0000).expect("the raw load");
-    let first_store = w.iter().position(|&w| zero_store_bytes(w).is_some()).unwrap();
-    assert!(first_store < raw_at, "{w:08x?}");
-    if let Some((r, buf)) = on_buffer(&w, 0) {
-        assert_eq!((r, buf), (0, zeroed(0..8)));
+}}",
+        ));
+        let raw_at = w.iter().position(|&w| w & 0xffc0_0000 == 0x3940_0000).expect("the raw load");
+        let first_store = w.iter().position(|&w| zero_store_bytes(w).is_some()).unwrap();
+        assert!(first_store < raw_at, "{prefix}: {w:08x?}");
+        if let Some((r, buf)) = on_buffer(&w, 0) {
+            assert_eq!((r, buf), (0, zeroed(0..8)), "{prefix}");
+        }
     }
 }
 

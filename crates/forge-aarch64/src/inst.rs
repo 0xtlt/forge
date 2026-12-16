@@ -599,6 +599,59 @@ impl VecAccOp {
     }
 }
 
+/// NEON dot product (`FEAT_DotProd` / `FEAT_I8MM`) and 8-bit integer matrix
+/// multiply-accumulate (`FEAT_I8MM`) ops ([`MInst::VecDotMmla`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum DotMmlaOp {
+    Sdot2s,
+    Sdot4s,
+    Udot2s,
+    Udot4s,
+    Usdot2s,
+    Usdot4s,
+    Smmla,
+    Ummla,
+    Usmmla,
+}
+
+impl DotMmlaOp {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "sdot_2s" => Self::Sdot2s,
+            "sdot_4s" => Self::Sdot4s,
+            "udot_2s" => Self::Udot2s,
+            "udot_4s" => Self::Udot4s,
+            "usdot_2s" => Self::Usdot2s,
+            "usdot_4s" => Self::Usdot4s,
+            "smmla" => Self::Smmla,
+            "ummla" => Self::Ummla,
+            "usmmla" => Self::Usmmla,
+            _ => return None,
+        })
+    }
+
+    /// True for 64-bit `.2s, .8b, .8b` forms that read only the low 64 bits
+    /// of their vector operands.
+    pub fn is_64bit(self) -> bool {
+        matches!(self, Self::Sdot2s | Self::Udot2s | Self::Usdot2s)
+    }
+
+    /// Base 32-bit AArch64 encoding with Rd, Rn, Rm fields zeroed.
+    pub fn base_encoding(self) -> u32 {
+        match self {
+            Self::Sdot2s => 0x0E80_9400,
+            Self::Sdot4s => 0x4E80_9400,
+            Self::Udot2s => 0x2E80_9400,
+            Self::Udot4s => 0x6E80_9400,
+            Self::Usdot2s => 0x0E80_9C00,
+            Self::Usdot4s => 0x4E80_9C00,
+            Self::Smmla => 0x4E80_A400,
+            Self::Ummla => 0x6E80_A400,
+            Self::Usmmla => 0x4E80_AC00,
+        }
+    }
+}
+
 /// Horizontal ops: the scalar result lands in the low lane of `rd` (upper
 /// bits cleared).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -773,6 +826,11 @@ pub enum MInst {
     /// register, a `mov` first when it shares none, and the sum computed
     /// apart and added when it shares rn's or rm's. `hi`: `umlal2`/`smlal2`.
     VecAccum { op: VecAccOp, size: u8, hi: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// rd = op(acc, rn, rm) for NEON dot product (sdot/udot/usdot) and 8-bit
+    /// matrix multiply-accumulate (smmla/ummla/usmmla). One instruction when
+    /// rd shares acc's register (`INST_REUSE_HINT`), mov+op when rd shares
+    /// none, or x16/x17-assisted save/restore of acc when rd aliases rn or rm.
+    VecDotMmla { op: DotMmlaOp, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// One instruction given by its encoding (register fields zero) with up
     /// to four registers put into fields at `shifts`: `regs[..ndef]` are
     /// written (early defs), `regs[ndef..n]` read. Stands for an instruction
@@ -957,7 +1015,9 @@ impl MInst {
                     }
                 }
             }
-            MInst::VecMla { rd, acc, rn, rm, .. } | MInst::VecAccum { rd, acc, rn, rm, .. } => {
+            MInst::VecMla { rd, acc, rn, rm, .. }
+            | MInst::VecAccum { rd, acc, rn, rm, .. }
+            | MInst::VecDotMmla { rd, acc, rn, rm, .. } => {
                 v(rd, Def);
                 v(acc, Use);
                 v(rn, Use);
@@ -1193,7 +1253,9 @@ impl MInst {
                     }
                 }
             }
-            MInst::VecMla { rd, acc, rn, rm, .. } | MInst::VecAccum { rd, acc, rn, rm, .. } => {
+            MInst::VecMla { rd, acc, rn, rm, .. }
+            | MInst::VecAccum { rd, acc, rn, rm, .. }
+            | MInst::VecDotMmla { rd, acc, rn, rm, .. } => {
                 v(rd, Def);
                 v(acc, Use);
                 v(rn, Use);
@@ -1350,7 +1412,17 @@ impl MInst {
     /// Destructive two-address instruction whose first operand (a def)
     /// should share the register of its second (a use).
     pub fn wants_reuse(&self) -> bool {
-        matches!(self, MInst::BfmInsert { .. } | MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. } | MInst::VecEorMul { .. } | MInst::VecAccum { .. })
+        matches!(
+            self,
+            MInst::BfmInsert { .. }
+                | MInst::VecInsGpr { .. }
+                | MInst::VecInsElem { .. }
+                | MInst::VecBsl { .. }
+                | MInst::VecMla { .. }
+                | MInst::VecEorMul { .. }
+                | MInst::VecAccum { .. }
+                | MInst::VecDotMmla { .. }
+        )
     }
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {

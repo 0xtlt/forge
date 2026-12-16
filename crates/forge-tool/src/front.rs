@@ -3325,12 +3325,16 @@ fn spawn_detached(mut cmd: Command) {
     }
 }
 
-/// With `store.max_size` set, starts `forge store gc --auto` on the store
-/// the build used, and returns without waiting for it. Not while each store
-/// it collects is within [`store::AUTO_GC_INTERVAL`] of its last one:
-/// back-to-back builds start no process.
+/// Runs throttled incremental pack LRU eviction (`v2/incr-packs/` via
+/// `v2/incr.gc`, even when `store.max_size` is unset), and with
+/// `store.max_size` set, starts `forge store gc --auto` on the store the build
+/// used without waiting for it. Back-to-back builds start no background
+/// process while within [`store::AUTO_GC_INTERVAL`].
 fn collect_after_build(store_root: &Path) {
-    let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home()) else { return };
+    let home = store::forge_home();
+    let incr_max = store::resolve_incr_max_size(&home);
+    Store::new(store_root).maybe_gc_incremental(incr_max);
+    let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&home) else { return };
     if cfg.max_size.is_none() || !auto_gc_due(&auto_gc_roots(store_root)) {
         return;
     }
@@ -6304,7 +6308,11 @@ fn store_config_usage(to_stderr: bool) {
         forge store config unset [--project [DIR]]        remove global or per-project store override\n  \
         forge store config set --max-size <N[K|M|G]>      after a build, collect a store above this size\n  \
         \x20                                                 in the background to 90% of it (store.max_size)\n  \
-        forge store config unset --max-size               stop collecting the store after builds";
+        forge store config unset --max-size               stop collecting the store after builds\n  \
+        forge store config set incr-max-size <N[K|M|G]>   set incremental session pack LRU budget\n  \
+        \x20                                                 (store.incr_max_size; default: 384 MiB, 0 disables)\n  \
+        forge store config get incr-max-size              show active incremental session pack LRU budget\n  \
+        forge store config unset incr-max-size            reset incremental pack budget to default (384 MiB)";
     if to_stderr {
         eprintln!("{text}");
     } else {
@@ -6358,6 +6366,47 @@ fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
     0
 }
 
+/// Sets (`Some`) or removes `store.incr_max_size` in `config.toml`.
+fn update_incr_max_size(home: &Path, cfg_file: &Path, incr_max_size: Option<u64>) -> i32 {
+    if !home.is_absolute() {
+        eprintln!("forge: cannot update {}: FORGE_HOME ({}) must be an absolute path", cfg_file.display(), home.display());
+        return 1;
+    }
+    let mut cfg = match store::load_trusted_config_strict(home) {
+        Ok(Some((_, cfg))) => cfg,
+        Ok(None) => store::StoreConfig::default(),
+        Err(why) => {
+            eprintln!("forge: cannot update {}: {why}", cfg_file.display());
+            return 1;
+        }
+    };
+    if incr_max_size.is_none() && cfg.incr_max_size.is_none() {
+        println!("no store incr_max_size configured (default: {})", human(store::DEFAULT_INCR_MAX_BYTES));
+        return 0;
+    }
+    if check_s3_preservable(&cfg, cfg_file).is_err() {
+        return 1;
+    }
+    cfg.incr_max_size = incr_max_size;
+    if let Err(e) = store::save_store_config(home, &cfg) {
+        eprintln!("forge: cannot write {}: {e}", cfg_file.display());
+        return 1;
+    }
+    match incr_max_size {
+        Some(0) => println!("store incr_max_size set to 0 (0 B): incremental pack caching disabled"),
+        Some(bytes) => println!(
+            "store incr_max_size set to {} ({}): incremental packs are LRU-evicted above this budget",
+            store::format_size(bytes),
+            human(bytes)
+        ),
+        None => println!("removed store incr_max_size (default: {})", human(store::DEFAULT_INCR_MAX_BYTES)),
+    }
+    if std::env::var_os("FORGE_STORE_INCR_MAX_SIZE").is_some_and(|v| !v.is_empty()) {
+        eprintln!("forge: note: FORGE_STORE_INCR_MAX_SIZE is set in the environment and overrides {}", cfg_file.display());
+    }
+    0
+}
+
 fn store_config_cmd(args: &[String]) -> i32 {
     let home = store::forge_home();
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -6403,11 +6452,51 @@ fn store_config_cmd(args: &[String]) -> i32 {
             store_config_usage(false);
             0
         }
+        Some("get") => {
+            let rest = &args[1..];
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                store_config_usage(false);
+                return 0;
+            }
+            match rest {
+                [key] if matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size") => {
+                    let (bytes, source) = store::resolve_incr_max_size_with_source(&home);
+                    if bytes == 0 {
+                        println!("0 (0 B; {}, disabled)", source.label());
+                    } else {
+                        println!("{} ({}; {})", store::format_size(bytes), human(bytes), source.label());
+                    }
+                    0
+                }
+                _ => {
+                    store_config_usage(true);
+                    2
+                }
+            }
+        }
         Some("set") => {
             let rest = &args[1..];
             if rest.iter().any(|a| a == "-h" || a == "--help") {
                 store_config_usage(false);
                 return 0;
+            }
+            let incr_max_size = match rest {
+                [key, size] if matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size") => {
+                    Some(size.as_str())
+                }
+                [flag] if flag.starts_with("--incr-max-size=") => Some(&flag["--incr-max-size=".len()..]),
+                [key, ..] if matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size") => {
+                    store_config_usage(true);
+                    return 2;
+                }
+                _ => None,
+            };
+            if let Some(size) = incr_max_size {
+                let Some(bytes) = parse_size(size) else {
+                    eprintln!("forge: invalid size `{size}`: expected N[K|M|G] or 0, such as 384M");
+                    return 2;
+                };
+                return update_incr_max_size(&home, &cfg_file, Some(bytes));
             }
             let max_size = match rest {
                 [flag, size] if flag == "--max-size" => Some(size.as_str()),
@@ -6503,6 +6592,11 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 && flag == "--max-size"
             {
                 return update_max_size(&home, &cfg_file, None);
+            }
+            if let [key] = rest
+                && matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size")
+            {
+                return update_incr_max_size(&home, &cfg_file, None);
             }
             let project_dir = match rest {
                 [] => None,
@@ -6737,7 +6831,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size] | s3 check"
+                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size | set|get|unset incr-max-size [N[K|M|G]]] | s3 check"
             );
             println!("       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)");
             println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
@@ -6808,6 +6902,21 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 );
             } else {
                 println!("files            {} ({})", st.blobs, human(st.blob_bytes));
+            }
+            let incr_budget = store::resolve_incr_max_size(&store::forge_home());
+            if incr_budget == 0 {
+                println!(
+                    "incremental      {} / 0 B ({}, disabled)",
+                    human(st.incr_bytes),
+                    counted(st.incr_sessions, "session", "sessions"),
+                );
+            } else {
+                println!(
+                    "incremental      {} / {} ({})",
+                    human(st.incr_bytes),
+                    human(incr_budget),
+                    counted(st.incr_sessions, "session", "sessions"),
+                );
             }
             if st.quarantine_bytes > 0 {
                 println!("quarantined      {} (failed verification; collected with units as old)", human(st.quarantine_bytes));
@@ -6884,10 +6993,12 @@ pub fn store_cmd(args: &[String]) -> i32 {
         // set (see `collect_after_build`). It waits for nothing: a build
         // storing a unit, or another collection, and it leaves.
         Some("gc") if args[1..] == ["--auto"] => {
-            let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home()) else { return 0 };
+            let home = store::forge_home();
+            let incr_max = store::resolve_incr_max_size(&home);
+            let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&home) else { return 0 };
             let Some(max) = cfg.max_size else { return 0 };
             for root in auto_gc_roots(&root) {
-                if let Err(e) = Store::new(&root).auto_gc(max) {
+                if let Err(e) = Store::new(&root).auto_gc_with_incr(max, Some(incr_max)) {
                     eprintln!("forge: cannot collect the store at {}: {e}", root.display());
                     return 1;
                 }
@@ -6898,16 +7009,18 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 eprintln!("{}", store_usage("gc"));
                 return 2;
             };
+            let home = store::forge_home();
+            let incr_max = store::resolve_incr_max_size(&home);
             // Without `--max-size`, the configured `store.max_size` bounds it.
             if opts.max_bytes.is_none()
-                && let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home())
+                && let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&home)
             {
                 opts.max_bytes = cfg.max_size;
             }
             let Ok(store) = open() else { return 1 };
             let collect = |store: &Store| match lock_timeout {
-                Some(timeout) => store.gc_with_lock_timeout(&opts, timeout),
-                None => store.gc(&opts),
+                Some(timeout) => store.gc_with_lock_timeout_and_incr(&opts, Some(incr_max), timeout),
+                None => store.gc_with_incr_budget(&opts, incr_max),
             };
             let r = match collect(&store) {
                 Ok(r) => r,

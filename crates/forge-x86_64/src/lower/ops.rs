@@ -391,19 +391,57 @@ impl<'a> Lower<'a> {
         matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && matches!(l, Linkage::Export | Linkage::WeakImport))
     }
 
+    /// Whether an imported ELF symbol name belongs to a statically linked Rust
+    /// or runtime-shim function rather than a dynamic shared library.
+    ///
+    /// Calling locally-bound symbols through `call [rip + f@GOTPCREL]` (6
+    /// bytes, `R_X86_64_GOTPCRELX`) forces linkers to relax them to 6-byte
+    /// `addr32 call rel32` (`67 e8`) or `jmp rel32; nop` (`e9 ... 90`),
+    /// inflating `.text` by 1 byte per call site and shifting loop alignment
+    /// with zero runtime benefit. Plain 5-byte `call rel32` (`R_X86_64_PLT32`)
+    /// is sound in every ELF relocation model (static, PIE, and PIC/DSO):
+    /// linkers resolve it directly when non-preemptible and through a PLT stub
+    /// if the symbol happens to be dynamically linked.
+    fn is_rust_local_symbol(name: &str) -> bool {
+        name.starts_with("_R")
+            || name.starts_with("_ZN")
+            || name.starts_with("__rust_")
+            || name.starts_with("__rdl_")
+            || name.starts_with("__rg_")
+            || matches!(
+                name,
+                "rust_eh_personality" | "rust_begin_unwind" | "rust_oom" | "rust_panic" | "_Unwind_Resume"
+            )
+    }
+
     /// Is a direct call of `t` made through its GOT entry (see
-    /// [`CallInfo::got`])? On ELF, for a function the module only declares,
-    /// and for the runtime library's.
+    /// [`CallInfo::got`])? On ELF, only for hot calls to external C/FFI
+    /// imports and libc memory routines that are likely resolved through a
+    /// dynamic shared library.
     fn call_via_got(&self, t: RelocTarget) -> bool {
-        if self.c.win64 || self.darwin {
+        if self.c.win64 || self.darwin || self.c.opt_size {
+            return false;
+        }
+        if self.f.blocks.get(self.cur_block as usize).is_some_and(|b| b.cold) {
+            return false;
+        }
+        if self.decls.func_by_name(&self.f.name).is_some_and(|id| self.decls.func(id).cold) {
             return false;
         }
         match t {
             RelocTarget::Func(id) => {
                 let d = self.decls.func(id);
-                d.linkage == Linkage::Import && !d.name.starts_with(crate::X86_INTRINSIC_PREFIX)
+                d.linkage == Linkage::Import
+                    && !d.cold
+                    && !d.noreturn
+                    && !d.drop_glue
+                    && !d.name.starts_with(crate::X86_INTRINSIC_PREFIX)
+                    && !Self::is_rust_local_symbol(&d.name)
             }
-            RelocTarget::LibCall(_) => true,
+            // Only libc memory routines come from a dynamic shared library;
+            // compiler-builtins (`__udivti3`, etc.) bind locally and
+            // `__stack_chk_fail` is cold/noreturn.
+            RelocTarget::LibCall(lc) => matches!(lc, LibCall::Memcpy | LibCall::Memmove | LibCall::Memset),
             _ => false,
         }
     }
@@ -2821,6 +2859,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PSHUFB && self.try_lower_const_vpshufb_256(args[0], args[1], rd) {
+                    return Ok(true);
+                }
                 let a = self.reg(args[0]);
                 let b = self.reg(args[1]);
                 let (rn, rm) = if swap { (b, a) } else { (a, b) };
@@ -2848,6 +2889,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary immediate intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PALIGNR && self.try_lower_vpalignr_256_edge(args[0], args[1], imm, rd) {
+                    return Ok(true);
+                }
                 // `vpalignr` of a value with itself by whole dwords rotates
                 // the dwords of each 128-bit lane: `vpshufd` does the same
                 // from one input, in 1 cycle where `vpalignr` takes 2 on
@@ -3301,6 +3345,9 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("SSE binary intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if op == sse::PSHUFB && self.try_lower_const_pshufb_128(args[0], args[1], rd) {
+                    return Ok(true);
+                }
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 // Operand order matters for shifts, NaNs and signed zero. Scalar forms
@@ -5756,5 +5803,215 @@ block2:
             "full-domain i8 switch must omit bounds-check ja: {:?}",
             c.insts
         );
+    }
+
+    #[test]
+    fn elf_local_rust_and_cold_calls_use_5byte_rel32() {
+        use forge_codegen::{RelocKind, Triple};
+
+        let compile_elf = |ir: &str| {
+            let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let isa = crate::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+            let mut ctx = forge_codegen::CodegenContext::default();
+            let id = m.decls.func_by_name("caller").unwrap();
+            let body = m.bodies[id.index()].as_ref().unwrap();
+            let cf = isa.compile_function(&m.decls, body, &mut ctx).unwrap();
+            (m.decls, cf)
+        };
+
+        let assert_rel32 = |decls: &forge_ir::ModuleDecls, cf: &forge_codegen::CompiledFunction, label: &str| {
+            assert!(!cf.relocs.is_empty(), "{label}: expected relocations");
+            for r in &cf.relocs {
+                let at = r.offset as usize;
+                assert_eq!(r.kind, RelocKind::X86CallPc32, "{label}: target {:?} ({:?}) should use 5-byte call rel32", r.target, match r.target {
+                    RelocTarget::Func(id) => decls.func(id).name.as_str(),
+                    RelocTarget::LibCall(lc) => lc.symbol_name(),
+                    _ => "",
+                });
+                assert!(matches!(cf.code[at - 1], 0xe8 | 0xe9), "{label}: expected e8/e9 before rel32 at {at}, got {:02x?}", cf.code);
+            }
+        };
+
+        let assert_got = |decls: &forge_ir::ModuleDecls, cf: &forge_codegen::CompiledFunction, label: &str| {
+            assert!(!cf.relocs.is_empty(), "{label}: expected relocations");
+            for r in &cf.relocs {
+                let at = r.offset as usize;
+                assert_eq!(r.kind, RelocKind::X86GotPcRel32, "{label}: target {:?} ({:?}) should use GOT call", r.target, match r.target {
+                    RelocTarget::Func(id) => decls.func(id).name.as_str(),
+                    RelocTarget::LibCall(lc) => lc.symbol_name(),
+                    _ => "",
+                });
+                assert!(matches!(cf.code[at - 2..at], [0xff, 0x15 | 0x25]), "{label}: expected ff 15/25 before rel32 at {at}, got {:02x?}", cf.code);
+            }
+        };
+
+        // 1. Same-module definitions (local, hidden, export, weak), mangled
+        // Rust imports (v0 and legacy), Rust allocator/runtime shims, and
+        // cold/noreturn C imports must all emit 5-byte `call rel32` / `jmp rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @_RNvNtCscore9panicking5panic(i64) -> i64 import
+decl @_ZN4core9panicking5panic17h0123456789abcdefE(i64) -> i64 import
+decl @__rust_alloc(i64) -> i64 import
+decl @__rdl_dealloc(i64) -> i64 import
+decl @__rg_realloc(i64) -> i64 import
+decl @rust_begin_unwind(i64) -> i64 import
+decl @_Unwind_Resume(i64) -> i64 import
+decl @cold_ext(i64) -> i64 import cold
+decl @noreturn_ext(i64) import noreturn
+
+func @local_fn(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+
+func @export_fn(i64) -> i64 export {
+block0(x: i64):
+  return x
+}
+
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  a = call @local_fn(x)
+  b = call @export_fn(a)
+  c = call @_RNvNtCscore9panicking5panic(b)
+  d = call @_ZN4core9panicking5panic17h0123456789abcdefE(c)
+  e = call @__rust_alloc(d)
+  f = call @__rdl_dealloc(e)
+  g = call @__rg_realloc(f)
+  h = call @rust_begin_unwind(g)
+  i = call @_Unwind_Resume(h)
+  j = call @cold_ext(i)
+  z = iconst.i64 0
+  cond = icmp eq j, z
+  brif cond, block1, block2
+block1:
+  call @noreturn_ext(j)
+  trap
+block2:
+  r = call @_RNvNtCscore9panicking5panic(j)
+  return r
+}
+"#,
+        );
+        assert_eq!(cf.relocs.len(), 12);
+        assert_rel32(&decls, &cf, "rust/local/cold/noreturn calls");
+
+        // 2. Hot C import called from a cold block stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @malloc(i64) -> i64 import
+func @caller(i64, i64) -> i64 export {
+block0(flag: i64, n: i64):
+  z = iconst.i64 0
+  c = icmp ne flag, z
+  brif c, block1, block2
+block1: cold
+  p = call @malloc(n)
+  return p
+block2:
+  return n
+}
+"#,
+        );
+        assert_rel32(&decls, &cf, "hot C import in cold block");
+
+        // 3. Hot C import inside a cold function stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @malloc(i64) -> i64 import
+func @caller(i64) -> i64 export cold {
+block0(n: i64):
+  p = call @malloc(n)
+  return p
+}
+"#,
+        );
+        assert_rel32(&decls, &cf, "hot C import in cold function");
+
+        // 4. Hot C import inside an `opt_size` function stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @malloc(i64) -> i64 import
+func @caller(i64) -> i64 export {
+  opt_size s
+block0(n: i64):
+  p = call @malloc(n)
+  return p
+}
+"#,
+        );
+        assert_rel32(&decls, &cf, "hot C import in opt_size function");
+
+        // 5. Compiler-builtins LibCall (`udiv.i128` -> `__udivti3`) stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+func @caller(i128, i128) -> i128 export {
+block0(a: i128, b: i128):
+  q = udiv a, b
+  return q
+}
+"#,
+        );
+        assert!(cf.relocs.iter().any(|r| r.target == RelocTarget::LibCall(LibCall::Udivti3)));
+        assert_rel32(&decls, &cf, "compiler-builtins udivti3");
+
+        // 6. Hot C/FFI imports (`malloc`, `free`) and hot libc memory LibCall
+        // (`memcpy`) continue to use 6-byte GOT calls (`FF 15`/`FF 25`) on ELF.
+        let (decls, cf) = compile_elf(
+            r#"
+decl @malloc(i64) -> i64 import
+decl @free(i64) import
+func @caller(i64, i64, i64) export {
+block0(src: i64, n: i64, _unused: i64):
+  dst = call @malloc(n)
+  memcpy dst, src, n
+  call @free(dst)
+  return
+}
+"#,
+        );
+        assert_eq!(cf.relocs.len(), 3);
+        assert!(cf.relocs.iter().any(|r| r.target == RelocTarget::LibCall(LibCall::Memcpy)));
+        assert_got(&decls, &cf, "hot C imports and libc memcpy");
+
+        // 7. `memcpy` inside a cold block stays 5-byte `call rel32`.
+        let (decls, cf) = compile_elf(
+            r#"
+func @caller(i64, i64, i64, i64) export {
+block0(flag: i64, dst: i64, src: i64, n: i64):
+  z = iconst.i64 0
+  c = icmp ne flag, z
+  brif c, block1, block2
+block1: cold
+  memcpy dst, src, n
+  return
+block2:
+  return
+}
+"#,
+        );
+        assert!(cf.relocs.iter().any(|r| r.target == RelocTarget::LibCall(LibCall::Memcpy)));
+        assert_rel32(&decls, &cf, "cold libc memcpy");
+
+        // 8. `drop_glue` imported function stays 5-byte `call rel32`.
+        let mut m = forge_ir::parse::parse_module(
+            r#"
+decl @custom_drop(i64) import
+func @caller(i64) export {
+block0(p: i64):
+  call @custom_drop(p)
+  return
+}
+"#,
+        )
+        .unwrap();
+        let drop_id = m.decls.func_by_name("custom_drop").unwrap();
+        m.decls.funcs[drop_id.index()].drop_glue = true;
+        let isa = crate::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+        let caller_id = m.decls.func_by_name("caller").unwrap();
+        let cf = isa.compile_function(&m.decls, m.bodies[caller_id.index()].as_ref().unwrap(), &mut Default::default()).unwrap();
+        assert_rel32(&m.decls, &cf, "drop_glue import");
     }
 }

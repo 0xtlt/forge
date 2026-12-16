@@ -354,3 +354,302 @@ fn shrink_wrapped_function_keeps_valid_debug_line_and_identical_code() {
         }
     }
 }
+
+#[test]
+fn debug_variables_emit_across_all_native_targets() {
+    use forge::ir::{DebugTypeKind, DebugVar};
+
+    let src = r#"
+debug "forge" "vars" "/src"
+dfile "vars.rs"
+dfunc @leaf "vars::leaf" 0 1
+dfunc @caller "vars::caller" 0 10
+decl @ext(i64) -> i64 import
+
+func @leaf(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64):
+  loc 0 2 5
+  p0 = stack_addr ss0
+  store v0, p0
+  p1 = stack_addr ss1
+  c = iconst.i64 42
+  store c, p1
+  a = load.i64 p0
+  b = load.i64 p1
+  r = iadd a, b
+  return r
+}
+
+func @caller(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 24 align 8
+block0(v0: i64):
+  loc 0 11 5
+  p0 = stack_addr ss0
+  store v0, p0
+  p1 = stack_addr ss1
+  store v0, p1
+  r0 = call @ext(v0)
+  a = load.i64 p0
+  b = load.i64 p1
+  s = iadd a, b
+  r = iadd s, r0
+  return r
+}
+"#;
+    let mut m = forge::ir::parse::parse_module(src).unwrap();
+    let leaf = m.decls.func_by_name("leaf").unwrap();
+    let caller = m.decls.func_by_name("caller").unwrap();
+    m.decls.debug.as_mut().unwrap().vars = vec![
+        DebugVar {
+            func: leaf, name: "arg_x".into(), type_name: "i64".into(), type_size: 8,
+            type_kind: DebugTypeKind::Signed, file: 0, line: 1, arg: true, slot: Some(0), offset: 0,
+        },
+        DebugVar {
+            func: leaf, name: "local_k".into(), type_name: "i64".into(), type_size: 8,
+            type_kind: DebugTypeKind::Signed, file: 0, line: 2, arg: false, slot: Some(1), offset: 0,
+        },
+        DebugVar {
+            func: caller, name: "arg_y".into(), type_name: "u64".into(), type_size: 8,
+            type_kind: DebugTypeKind::Unsigned, file: 0, line: 10, arg: true, slot: Some(0), offset: 0,
+        },
+        DebugVar {
+            func: caller, name: "pair".into(), type_name: "vars::Pair".into(), type_size: 24,
+            type_kind: DebugTypeKind::Composite, file: 0, line: 11, arg: false, slot: Some(1), offset: 0,
+        },
+    ];
+
+    let has_dwarfdump = std::process::Command::new("dwarfdump").arg("--version").output().is_ok_and(|o| o.status.success());
+    for triple in TRIPLES {
+        let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: forge::OptLevel::O0, verify: true, threads: 1, ..Default::default() };
+        let bytes = forge::compile_module(m.clone(), &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let info = obj
+            .sections()
+            .find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info"))
+            .unwrap()
+            .data()
+            .unwrap();
+        for want in [b"arg_x\0".as_slice(), b"local_k\0", b"arg_y\0", b"pair\0", b"vars::Pair\0"] {
+            assert!(info.windows(want.len()).any(|w| w == want), "{triple}: missing {:?}", String::from_utf8_lossy(want));
+        }
+        if has_dwarfdump {
+            let p = std::env::temp_dir().join(format!("forge_dbg_vars_{triple}_{}.o", std::process::id()));
+            std::fs::write(&p, &bytes).unwrap();
+            let out = std::process::Command::new("dwarfdump").args(["--verify"]).arg(&p).output().unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert!(
+                out.status.success(),
+                "{triple}: dwarfdump --verify failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let parsed = forge::Triple::parse(triple).unwrap();
+        let isa: Box<dyn forge::TargetIsa> = if triple.starts_with("x86_64") {
+            Box::new(forge_x86_64::X64Isa::new(parsed.clone()))
+        } else {
+            Box::new(forge_aarch64::Aarch64Isa::new(parsed.clone()))
+        };
+        let (funcs, _) = forge::compile_functions(&*isa, &m, 1).unwrap();
+        let bytes = forge_object::write_object(&parsed, &m.decls, &funcs, &forge_object::ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let debug_s: Vec<&[u8]> = obj
+            .sections()
+            .filter(|s| s.name() == Ok(".debug$S"))
+            .map(|s| s.data().unwrap())
+            .collect();
+        for want in [b"arg_x\0".as_slice(), b"local_k\0", b"arg_y\0", b"pair\0"] {
+            assert!(
+                debug_s.iter().any(|sec| sec.windows(want.len()).any(|w| w == want)),
+                "{triple}: missing {:?} in .debug$S",
+                String::from_utf8_lossy(want)
+            );
+        }
+        let debug_t = obj.section_by_name(".debug$T").unwrap().data().unwrap();
+        assert!(debug_t.windows(b"vars::Pair\0".len()).any(|w| w == b"vars::Pair\0"), "{triple}: missing LF_STRUCTURE in .debug$T");
+        if let Ok(readobj) = std::env::var("FORGE_LLVM_READOBJ") {
+            let p = std::env::temp_dir().join(format!("forge_dbg_vars_{triple}_{}.obj", std::process::id()));
+            std::fs::write(&p, &bytes).unwrap();
+            let out = std::process::Command::new(readobj).args(["--codeview"]).arg(&p).output().unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert!(
+                out.status.success(),
+                "{triple}: llvm-readobj --codeview failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for needle in ["S_LOCAL", "S_DEFRANGE_REGISTER_REL", "VarName: arg_x", "VarName: local_k", "VarName: arg_y", "VarName: pair", "LF_STRUCTURE", "Name: vars::Pair", "ForwardReference (0x80)"] {
+                assert!(stdout.contains(needle), "{triple}: llvm-readobj missing `{needle}`:\n{stdout}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prologue_end_lands_after_argument_spills() {
+    use forge::ir::{DebugTypeKind, DebugVar};
+
+    // Mirrors rustc_codegen_forge: prelude argument spills into debug stack slots
+    // carry loc == 0, followed by the first body statement with a non-zero loc.
+    let src = r#"
+debug "forge" "entry_bp" "/src"
+dfile "entry.rs"
+dfunc @small_leaf "small_leaf" 0 1
+
+func @small_leaf(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  p0 = stack_addr ss0
+  store v0, p0
+  p1 = stack_addr ss1
+  store v1, p1
+  loc 0 2 5
+  a = load.i64 p0
+  b = load.i64 p1
+  r = iadd a, b
+  return r
+}
+"#;
+    let mut m = forge::ir::parse::parse_module(src).unwrap();
+    let f = m.decls.func_by_name("small_leaf").unwrap();
+    m.decls.debug.as_mut().unwrap().vars = vec![
+        DebugVar {
+            func: f, name: "a".into(), type_name: "i64".into(), type_size: 8,
+            type_kind: DebugTypeKind::Signed, file: 0, line: 1, arg: true, slot: Some(0), offset: 0,
+        },
+        DebugVar {
+            func: f, name: "b".into(), type_name: "i64".into(), type_size: 8,
+            type_kind: DebugTypeKind::Signed, file: 0, line: 1, arg: true, slot: Some(1), offset: 0,
+        },
+    ];
+
+    for triple in TRIPLES {
+        let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: forge::OptLevel::O0, verify: true, threads: 1, ..Default::default() };
+        let bytes = forge::compile_module(m.clone(), &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let line_sec = obj.sections().find(|s| s.name().is_ok_and(|n| n == ".debug_line" || n == "__debug_line")).unwrap();
+        let (_, sequences) = line_program(line_sec.data().unwrap());
+        assert_eq!(sequences.len(), 1, "{triple}");
+        let rows = &sequences[0];
+        assert!(rows.len() >= 3, "{triple}: {rows:#?}");
+        assert_eq!((rows[0].offset, rows[0].line, rows[0].prologue_end), (0, 1, false), "{triple}: {rows:#?}");
+        assert_eq!((rows[1].line, rows[1].prologue_end), (2, true), "{triple}: {rows:#?}");
+        // Prologue (sub sp/rsp: >=4 bytes) + two 64-bit arg stores (>=8 bytes) => offset >= 12.
+        assert!(
+            rows[1].offset >= 12,
+            "{triple}: prologue_end at offset {} is before argument spills finished ({rows:#?})",
+            rows[1].offset
+        );
+    }
+}
+
+#[test]
+fn win64_msvc_cleanup_funclet_clamps_defrange_to_parent_body() {
+    use forge::ir::{DebugTypeKind, DebugVar};
+
+    let src = r#"
+unwind
+debug "forge" "drop_fn" "D:\\src"
+dfile "drop.rs"
+dfunc @with_drop "drop_fn::with_drop" 0 1
+decl @thrower(i64) -> i64 import
+decl @note(i64) import nounwind
+decl @_Unwind_Resume(ptr) import cold
+
+func @with_drop(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  p0 = stack_addr ss0
+  store v0, p0
+  loc 0 2 5
+  v1 = load.i64 p0
+  v2 = call @thrower(v1)
+  invoke block1, unwind block2
+block1:
+  loc 0 3 5
+  v3 = load.i64 p0
+  v4 = iadd v2, v3
+  return v4
+block2: cold
+  loc 0 4 5
+  v5 = landingpad
+  v6 = load.i64 p0
+  call @note(v6)
+  call @_Unwind_Resume(v5)
+  trap 1
+}
+"#;
+    let mut m = forge::ir::parse::parse_module(src).unwrap();
+    let f = m.decls.func_by_name("with_drop").unwrap();
+    m.decls.debug.as_mut().unwrap().vars = vec![DebugVar {
+        func: f,
+        name: "arg".into(),
+        type_name: "i64".into(),
+        type_size: 8,
+        type_kind: DebugTypeKind::Signed,
+        file: 0,
+        line: 1,
+        arg: true,
+        slot: Some(0),
+        offset: 0,
+    }];
+    forge::ir::verify::verify_module(&m).unwrap();
+
+    let triple = forge::Triple::parse("x86_64-pc-windows-msvc").unwrap();
+    let isa = forge_x86_64::X64Isa::new(triple.clone());
+    let (funcs, _) = forge::compile_functions(&isa, &m, 1).unwrap();
+    let (_, cf) = &funcs[0];
+    let forge_codegen::UnwindInfo::WindowsX64 { code_len: parent_len, ref ranges, cxx: Some(_), .. } = cf.unwind else {
+        panic!("expected Win64 C++ EH unwind info with funclets, got {:?}", cf.unwind);
+    };
+    assert!(!ranges.is_empty(), "expected cleanup funclet ranges");
+    assert!(parent_len > 0 && parent_len < cf.code.len() as u32, "parent_len={parent_len}, total={}", cf.code.len());
+
+    let bytes = forge_object::write_object(&triple, &m.decls, &funcs, &forge_object::ObjectOptions::default()).unwrap();
+    let obj = object::File::parse(&*bytes).unwrap();
+    let debug_s: Vec<&[u8]> = obj
+        .sections()
+        .filter(|s| s.name() == Ok(".debug$S"))
+        .map(|s| s.data().unwrap())
+        .collect();
+    // Inspect the function's `.debug$S` (the second `.debug$S` after the module header).
+    let data = debug_s.iter().find(|s| s.windows(b"arg\0".len()).any(|w| w == b"arg\0")).unwrap();
+    let mut off = 4usize; // CV_SIGNATURE_C13
+    let mut found_proc_len = None;
+    let mut found_defrange_len = None;
+    while off + 8 <= data.len() {
+        let kind = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
+        let sub = &data[off + 8..off + 8 + len];
+        if kind == 0xf1 {
+            let mut at = 0usize;
+            while at + 4 <= sub.len() {
+                let rlen = u16::from_le_bytes([sub[at], sub[at + 1]]) as usize;
+                let rkind = u16::from_le_bytes([sub[at + 2], sub[at + 3]]);
+                let rbody = &sub[at + 4..at + 2 + rlen];
+                if rkind == 0x1147 {
+                    found_proc_len = Some(u32::from_le_bytes(rbody[12..16].try_into().unwrap()));
+                } else if rkind == 0x1145 {
+                    found_defrange_len = Some(u16::from_le_bytes(rbody[14..16].try_into().unwrap()) as u32);
+                }
+                at += 2 + rlen;
+            }
+        }
+        off += 8 + len.next_multiple_of(4);
+    }
+    assert_eq!(found_proc_len, Some(cf.code.len() as u32), "S_GPROC32_ID must cover full code");
+    assert_eq!(
+        found_defrange_len,
+        Some(parent_len),
+        "S_DEFRANGE_REGISTER_REL must be clamped to parent body length {parent_len}, not total {}",
+        cf.code.len()
+    );
+}

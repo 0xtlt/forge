@@ -76,7 +76,7 @@ fn cold_callee(fid: FuncId, f: &Function, b: Block, decls: &ModuleDecls, error_f
                 let d = decls.func(callee);
                 if d.name == "_Unwind_Resume"
                     || d.name.starts_with("__forge_cold_")
-                    || d.name.starts_with("forge.cold.return.")
+                    || d.name.starts_with("forge_cold_return_")
                     || crate::util::is_inline_asm_call(decls, callee)
                 {
                     return None;
@@ -461,7 +461,7 @@ pub fn run(m: &mut Module) -> bool {
             let f = m.bodies[s.func.index()].as_ref().unwrap();
             matches!(f.inst(f.terminator(s.block).unwrap()), InstData::Return { .. })
         });
-        let prefix = if has_return { "forge.cold.return." } else { "__forge_cold_" };
+        let prefix = if has_return { "forge_cold_return_" } else { "__forge_cold_" };
         let mut n = m.decls.funcs.len();
         let name = loop {
             let name = format!("{prefix}{n}");
@@ -802,6 +802,12 @@ block2: cold
             let old_size: usize = m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum();
             assert!(run(&mut m));
             forge_ir::verify::verify_module(&m).unwrap();
+            let expected_prefix = if end == "return v10" { "forge_cold_return_" } else { "__forge_cold_" };
+            let helper = m
+                .defined_funcs()
+                .find(|(id, _)| m.decls.func(*id).name.starts_with(expected_prefix))
+                .expect("outlined helper created");
+            assert!(!m.decls.func(helper.0).name.contains(".cold"));
             assert!(m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>() < old_size);
             assert_eq!(run_paths(&m), before);
             assert!(!run(&mut m));

@@ -96,6 +96,7 @@ impl Fixture {
                 || text.contains("RUSTC")
                 || text == "CI"
                 || text == "FORGE_STORE_INCREMENTAL"
+                || text == "FORGE_STORE_INCR_MAX_SIZE"
             {
                 cmd.env_remove(&name);
             }

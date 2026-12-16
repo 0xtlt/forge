@@ -59,7 +59,7 @@ Adding a target means writing a new `forge-<isa>` crate that implements `TargetI
 
 - **The store** (`~/.forge/store`) holds one blob per distinct content and one manifest per unit. Files are cloned in and out with APFS `clonefile` on macOS, `FICLONE` on Linux filesystems with reflinks and block cloning on Windows ReFS (Dev Drive), so a hit costs no disk space. Other filesystems copy.
 - **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's output (see [Security → What the key covers](security.md#what-the-key-covers)).
-- **Workspaces across checkouts.** In keys and debug info, the workspace root is remapped to `/forge-workspace`. A new git worktree therefore takes its unchanged workspace crates from the store. `FORGE_RELOCATE_WORKSPACE=0` turns this off.
+- **Workspaces across checkouts.** In store keys, the workspace root is normalized to `/forge-workspace`; in compiler outputs and debug info, it is remapped to `.` so debuggers resolve sources directly from any checkout without configuration. A new git worktree therefore takes its unchanged workspace crates from the store. `FORGE_RELOCATE_WORKSPACE=0` turns this off.
 - **Native C/C++ cache.** On Unix, the objects that build scripts compile with `cc`, `clang`, `gcc` (and their C++ variants) are cached in `$FORGE_HOME/native-cache`. If `ccache` is on `PATH`, Forge uses it instead.
 
 Full design notes: [Engineering notes → Design](engineering-notes.md#design).
@@ -125,6 +125,7 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple and Linux GNU/musl) |
 | `FORGE_AARCH64_FP16=0` | Promote `f16` arithmetic to `f32` on AArch64 (see [`f16`](f16.md)) |
 | `FORGE_AARCH64_DOTPROD=0` / `1` | AArch64: without / with `udot`/`sdot` whatever the target's baseline (on for Apple Silicon) |
+| `FORGE_NO_FAST_O0=1` | Disable the fast `-O0` backend codegen path (keep full regalloc and AArch64/x86-64 machine passes at `-O0`) |
 | `FORGE_X86_NO_PEEPHOLE=1`, `FORGE_X86_NO_EDGE_HOIST=1`, `FORGE_X86_NO_TAIL_MERGE=1` | Turn off x86-64 emitter optimizations |
 | `FORGE_NO_INT_SCHED=1`, `FORGE_NO_CCMP_GUARD=1`, `FORGE_NO_EDGE_CSEL=1`, `FORGE_NO_EDGE_COPY_HOIST=1`, `FORGE_NO_NARROW_PEEPHOLE=1` | Turn off AArch64 emitter optimizations |
 

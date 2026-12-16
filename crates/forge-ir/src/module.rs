@@ -261,6 +261,11 @@ pub struct FuncDecl {
     /// by the callee is also enabled on the caller.
     #[serde(skip)]
     pub target_features: Option<Box<TargetFeatures>>,
+    /// True when the function has explicit per-function `#[target_feature]`
+    /// attributes (as opposed to session-wide features such as
+    /// `-C target-cpu=x86-64-v3` copied onto every function).
+    #[serde(skip)]
+    pub explicit_target_features: bool,
     /// Explicit minimum function code alignment in bytes (`#[align(N)]`), or
     /// `0` when unspecified (use the backend default).
     #[serde(default)]
@@ -275,14 +280,83 @@ impl FuncDecl {
     }
 
     /// True when every target feature required by `self` (as a callee) is also
-    /// enabled on `caller`, allowing `self` to be inlined into `caller`.
+    /// enabled on `caller` (directly or via target-feature implication),
+    /// allowing `self` to be inlined into `caller`.
     #[inline]
     pub fn target_features_compatible_with(&self, caller: &FuncDecl) -> bool {
+        self.target_features_compatible_with_arch(caller, None)
+    }
+
+    /// Like [`Self::target_features_compatible_with`], taking an optional
+    /// target architecture to resolve shared feature names such as `"aes"`
+    /// (`sse2` on x86-64, `neon` on aarch64) and `"sm4"` (`avx2` on x86-64,
+    /// `neon` on aarch64).
+    #[inline]
+    pub fn target_features_compatible_with_arch(&self, caller: &FuncDecl, arch: Option<TargetArch>) -> bool {
         match (&self.target_features, &caller.target_features) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(callee), Some(caller)) => callee.is_subset_of(caller),
+            (Some(callee), Some(caller)) => callee.is_subset_of_arch(caller, arch),
         }
+    }
+}
+
+/// Target architecture for target-feature implication checks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TargetArch {
+    X86_64,
+    AArch64,
+}
+
+/// Direct target features implied by `feature` on the given architecture.
+/// `arch` is `Some(TargetArch::X86_64)` on x86-64, `Some(TargetArch::AArch64)`
+/// on aarch64, or `None` on wasm32/architecture-agnostic checks (only
+/// unambiguous arch-specific features imply).
+fn direct_implied_target_features(feature: &str, arch: Option<TargetArch>) -> &'static [&'static str] {
+    match feature {
+        // Unambiguous x86-64 feature implications (matching rustc / LLVM X86).
+        "sse2" => &["sse"],
+        "sse3" => &["sse2"],
+        "ssse3" => &["sse3"],
+        "sse4.1" => &["ssse3"],
+        "sse4.2" => &["sse4.1"],
+        "sse4a" => &["sse3"],
+        "pclmulqdq" => &["sse2"],
+        "avx" => &["sse4.2"],
+        "avx2" => &["avx"],
+        "fma" => &["avx"],
+        "f16c" => &["avx"],
+        "vaes" => &["avx2", "aes"],
+        "vpclmulqdq" => &["avx", "pclmulqdq"],
+        "avx512f" => &["avx2", "fma", "f16c"],
+        "avx512bw" | "avx512cd" | "avx512dq" | "avx512vl" | "avx512ifma" | "avx512vnni" | "avx512vpopcntdq" => {
+            &["avx512f"]
+        }
+        "avx512vbmi" | "avx512vbmi2" | "avx512bitalg" | "avx512bf16" | "avx512fp16" => &["avx512bw"],
+
+        // Unambiguous aarch64 feature implications (matching rustc / LLVM AArch64).
+        "sha2" | "dotprod" | "rdm" | "fp16" | "fcma" | "jsconv" => &["neon"],
+        "sha3" => &["sha2"],
+        "fhm" => &["fp16"],
+        "sve" => &["fp16"],
+        "sve2" => &["sve"],
+        "rcpc2" => &["rcpc"],
+
+        // Shared feature names across x86-64 and aarch64:
+        // - "aes": AES-NI -> sse2 on x86-64, AES -> neon on aarch64.
+        // - "sm4": SM4 -> avx2 on x86-64, SM4 -> neon on aarch64.
+        "aes" => match arch {
+            Some(TargetArch::X86_64) => &["sse2"],
+            Some(TargetArch::AArch64) => &["neon"],
+            None => &[],
+        },
+        "sm4" => match arch {
+            Some(TargetArch::X86_64) => &["avx2"],
+            Some(TargetArch::AArch64) => &["neon"],
+            None => &[],
+        },
+
+        _ => &[],
     }
 }
 
@@ -324,20 +398,62 @@ impl TargetFeatures {
         &self.0
     }
 
-    /// True if every feature in `self` is also present in `other`.
-    pub fn is_subset_of(&self, other: &Self) -> bool {
-        if self.0.len() > other.0.len() {
+    #[inline]
+    fn contains_literal(&self, feature: &str) -> bool {
+        self.0.binary_search_by(|f| f.as_str().cmp(feature)).is_ok()
+    }
+
+    /// True if `other` satisfies `req` either literally or through transitive
+    /// feature implications. Negative features (`-foo`) never imply or get
+    /// implied, and if `other` contains any negative feature, implication
+    /// expansion is disabled conservatively.
+    fn satisfied_by(&self, req: &str, arch: Option<TargetArch>, allow_implied: bool) -> bool {
+        if self.contains_literal(req) {
+            return true;
+        }
+        if !allow_implied || req.starts_with('-') {
             return false;
         }
-        let mut j = 0;
-        for f in &self.0 {
-            while j < other.0.len() && other.0[j].as_str() < f.as_str() {
-                j += 1;
+        let mut stack: SmallVec<[&str; 16]> = self
+            .0
+            .iter()
+            .map(String::as_str)
+            .filter(|f| !f.starts_with('-'))
+            .collect();
+        let mut seen: SmallVec<[&str; 16]> = stack.clone();
+        while let Some(feat) = stack.pop() {
+            for &imp in direct_implied_target_features(feat, arch) {
+                if imp == req {
+                    return true;
+                }
+                if !seen.contains(&imp) {
+                    seen.push(imp);
+                    stack.push(imp);
+                }
             }
-            if j == other.0.len() || other.0[j].as_str() != f.as_str() {
+        }
+        false
+    }
+
+    /// True if every feature in `self` is enabled by `other` (directly or via
+    /// unambiguous target-feature implications).
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        self.is_subset_of_arch(other, None)
+    }
+
+    /// Like [`Self::is_subset_of`], using `arch` to disambiguate shared
+    /// feature names (`"aes"`, `"sm4"`).
+    pub fn is_subset_of_arch(&self, other: &Self, arch: Option<TargetArch>) -> bool {
+        let has_negative = other.0.iter().any(|f| f.starts_with('-'));
+        let allow_implied = !has_negative;
+        for f in &self.0 {
+            let req = f.as_str();
+            if has_negative && other.0.iter().any(|o| o.strip_prefix('-') == Some(req)) {
                 return false;
             }
-            j += 1;
+            if !other.satisfied_by(req, arch, allow_implied) {
+                return false;
+            }
         }
         true
     }
@@ -447,7 +563,7 @@ impl DataDecl {
 }
 
 /// Source-level debug information of a module: what the object writer
-/// turns into DWARF line tables.
+/// turns into DWARF line tables, variable DIEs, or CodeView symbols.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct DebugInfo {
     pub producer: String,
@@ -458,6 +574,45 @@ pub struct DebugInfo {
     pub files: Vec<String>,
     /// Sorted by function.
     pub funcs: Vec<DebugFunc>,
+    /// Arguments and local variables, sorted by function.
+    #[serde(default)]
+    pub vars: Vec<DebugVar>,
+}
+
+impl DebugInfo {
+    /// Returns whether `vars` contains any entry for `func`.
+    pub fn has_vars_for(&self, func: FuncId) -> bool {
+        if self.vars.is_empty() {
+            return false;
+        }
+        if self.vars.len() <= 32 {
+            return self.vars.iter().any(|v| v.func == func);
+        }
+        let i = self.vars.partition_point(|v| v.func < func);
+        self.vars.get(i).is_some_and(|v| v.func == func)
+    }
+
+    /// Invokes `f` for every debug variable belonging to `func`.
+    pub fn for_each_var(&self, func: FuncId, mut f: impl FnMut(&DebugVar)) {
+        if self.vars.is_empty() {
+            return;
+        }
+        if self.vars.len() <= 32 {
+            for v in &self.vars {
+                if v.func == func {
+                    f(v);
+                }
+            }
+            return;
+        }
+        let start = self.vars.partition_point(|v| v.func < func);
+        for v in &self.vars[start..] {
+            if v.func != func {
+                break;
+            }
+            f(v);
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -470,6 +625,71 @@ pub struct DebugFunc {
     pub file: u32,
     /// Line of the definition (1-based; 0: unknown).
     pub line: u32,
+}
+
+/// Source-level type category for debug variable emission across DWARF and
+/// CodeView.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DebugTypeKind {
+    /// Signed integer (`i8`..`i128`, `isize`).
+    Signed = 0,
+    /// Unsigned integer (`u8`..`u128`, `usize`).
+    Unsigned = 1,
+    /// IEEE floating-point (`f16`, `f32`, `f64`, `f128`).
+    Float = 2,
+    /// Boolean (`bool`).
+    Bool = 3,
+    /// Unicode scalar value (`char`).
+    Char = 4,
+    /// Thin pointer, reference, or function pointer.
+    Pointer = 5,
+    /// Zero-sized unit or empty type.
+    Unit = 6,
+    /// Composite aggregate (struct, enum, tuple, array, wide pointer).
+    Composite = 7,
+}
+
+impl DebugTypeKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Signed),
+            1 => Some(Self::Unsigned),
+            2 => Some(Self::Float),
+            3 => Some(Self::Bool),
+            4 => Some(Self::Char),
+            5 => Some(Self::Pointer),
+            6 => Some(Self::Unit),
+            7 => Some(Self::Composite),
+            _ => None,
+        }
+    }
+}
+
+/// An argument or local variable of a function: its source name and type,
+/// and the stack slot it lives in (the backend turns the slot into a
+/// frame offset when the object is written).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DebugVar {
+    pub func: FuncId,
+    /// Source-level name.
+    pub name: String,
+    /// Source-level type name.
+    pub type_name: String,
+    /// Size of the type in bytes.
+    pub type_size: u32,
+    /// Source-level type category.
+    pub type_kind: DebugTypeKind,
+    /// Index into [`DebugInfo::files`].
+    pub file: u32,
+    /// Line of the declaration (1-based; 0: unknown).
+    pub line: u32,
+    /// `true` for a function argument.
+    pub arg: bool,
+    /// Index of the stack slot holding the variable (none: no location).
+    pub slot: Option<u32>,
+    /// Byte offset of the variable in that slot.
+    pub offset: i64,
 }
 
 /// A source location in 64 bits: file index (28 bits: a whole program has
@@ -560,6 +780,10 @@ pub struct ModuleDecls {
     /// Enables x86-64-specific cost decisions in the optimizer.
     #[serde(skip)]
     pub x86_64: bool,
+    /// Marks an AArch64 target (used for arch-specific target-feature
+    /// implications such as `aes -> neon` and `sm4 -> neon`).
+    #[serde(skip)]
+    pub aarch64: bool,
     /// Unwinding goes through MSVC C++ EH funclets (`*-windows-msvc`): the
     /// backend runs handler and cleanup code as separate funclets
     /// (`forge_codegen::wineh`), and the optimizer keeps to the shapes they
@@ -581,6 +805,20 @@ impl ModuleDecls {
     #[inline]
     pub fn ptr_ty(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }
+    }
+
+    /// Target architecture for target-feature implication checks.
+    /// Returns `Some(TargetArch::X86_64)` on x86-64, `Some(TargetArch::AArch64)`
+    /// on aarch64, and `None` on wasm32 or unknown targets.
+    #[inline]
+    pub fn target_arch(&self) -> Option<TargetArch> {
+        if self.x86_64 {
+            Some(TargetArch::X86_64)
+        } else if self.aarch64 {
+            Some(TargetArch::AArch64)
+        } else {
+            None
+        }
     }
 
     /// wasm32: the module may use SIMD128 beyond what its source asked for
@@ -634,6 +872,7 @@ impl ModuleDecls {
             nocapture: 0,
             wasm_import: None,
             target_features: None,
+            explicit_target_features: false,
             align: 0,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);
@@ -861,22 +1100,63 @@ fn is_mangled(name: &str) -> bool {
     name.starts_with("_R") || name.starts_with("_ZN")
 }
 
+/// Rewrites live direct `Call`s whose callee's original signature differs from
+/// the merged declaration's signature into `symbol_addr` + `call_indirect`
+/// carrying the original call-site signature, preserving instruction indices
+/// (results, uses, and `invoke` adjacency).
+fn indirect_mismatched_calls(
+    body: &mut Function,
+    mut target_and_sig: impl FnMut(FuncId) -> Option<(FuncId, Signature)>,
+) {
+    let ptr_ty = body.ptr_ty();
+    for bi in 0..body.layout.len() {
+        let b = body.layout[bi];
+        let mut k = 0;
+        while k < body.blocks[b.index()].insts.len() {
+            let inst = body.blocks[b.index()].insts[k];
+            if let crate::InstData::Call { callee, args } = *body.inst(inst)
+                && let Some((target, sig)) = target_and_sig(callee)
+            {
+                let sig_ref = body.import_signature(sig);
+                let addr_inst = body.make_inst(
+                    crate::InstData::SymbolAddr { sym: Symbol::Func(target), offset: 0 },
+                    &[ptr_ty],
+                );
+                body.copy_loc(inst, addr_inst);
+                let addr = body.first_result(addr_inst);
+                *body.inst_mut(inst) = crate::InstData::CallIndirect { sig: sig_ref, callee: addr, args };
+                body.blocks[b.index()].insts.insert(k, addr_inst);
+                k += 2;
+                continue;
+            }
+            k += 1;
+        }
+    }
+}
+
 fn remap_body(
     body: &mut Function,
     target_name: &str,
     fmap: &[FuncId],
     dmap: &[DataId],
     identity_map: bool,
+    mismatched_in: &FxHashMap<FuncId, Signature>,
     placed: &mut BitSet,
 ) {
+    let orig_insts_len = body.insts.len();
+    let live_insts: usize = body.layout.iter().map(|b| body.blocks[b.index()].insts.len()).sum();
+    if !mismatched_in.is_empty() {
+        indirect_mismatched_calls(body, |callee| {
+            mismatched_in.get(&callee).map(|sig| (fmap[callee.index()], sig.clone()))
+        });
+    }
     let map_sym = |s: Symbol| match s {
         Symbol::Func(f) => Symbol::Func(fmap[f.index()]),
         Symbol::Data(d) => Symbol::Data(dmap[d.index()]),
     };
-    let live_insts: usize = body.layout.iter().map(|b| body.blocks[b.index()].insts.len()).sum();
-    if live_insts == body.insts.len() {
+    if live_insts == orig_insts_len {
         if !identity_map {
-            for inst in &mut body.insts {
+            for inst in &mut body.insts[..orig_insts_len] {
                 match inst {
                     crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
                     crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
@@ -888,13 +1168,15 @@ fn remap_body(
     } else {
         // DCE leaves instruction slots behind. Their symbols may already
         // have been removed from the declaration tables.
-        placed.reset(body.insts.len());
+        placed.reset(orig_insts_len);
         for &b in &body.layout {
             for &inst in &body.blocks[b.index()].insts {
-                placed.insert(inst.index());
+                if inst.index() < orig_insts_len {
+                    placed.insert(inst.index());
+                }
             }
         }
-        for (slot, inst) in body.insts.iter_mut().enumerate() {
+        for (slot, inst) in body.insts[..orig_insts_len].iter_mut().enumerate() {
             if !placed.contains(slot) {
                 if matches!(
                     inst,
@@ -983,10 +1265,20 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         let mut fmap = Vec::with_capacity(funcs.len());
         let mut fmap_is_identity = true;
         let mut keep = vec![false; funcs.len()];
+        // Clashing declarations of the same external symbol with different
+        // signatures (e.g. multiple `extern "C"` blocks sharing a `#[link_name]`
+        // across CGUs): keep each call site's original signature via
+        // `symbol_addr` + `call_indirect`.
+        let mut mismatched_in: FxHashMap<FuncId, Signature> = FxHashMap::default();
+        let mut superseded: FxHashMap<FuncId, Signature> = FxHashMap::default();
         for (i, d) in funcs.into_iter().enumerate() {
             let defined = bodies[i].is_some();
             let hash = hash_name(&d.name);
             let existing = out.decls.func_names.get_with_hash(&d.name, hash, |idx| out.decls.funcs[idx].name.as_str()).map(FuncId);
+            let sig_diff = existing.and_then(|e| {
+                let prev = &out.decls.funcs[e.index()].sig;
+                (prev != &d.sig).then(|| (e, prev.clone(), d.sig.clone()))
+            });
             let id = match existing {
                 None => {
                     keep[i] = defined;
@@ -1054,6 +1346,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         if !ed.linkage.is_definition() {
                             if ed.target_features.is_none() {
                                 ed.target_features = d.target_features;
+                                ed.explicit_target_features = d.explicit_target_features;
+                            } else if d.target_features.is_some() {
+                                ed.explicit_target_features |= d.explicit_target_features;
                             }
                             if let Some(import) = d.wasm_import {
                                 if ed.wasm_import.as_ref().is_some_and(|old| *old != import) {
@@ -1119,6 +1414,17 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                     }
                 }
             };
+            if let Some((e, old_sig, in_sig)) = sig_diff
+                && id == e
+            {
+                let final_sig = &out.decls.funcs[e.index()].sig;
+                if *final_sig != old_sig {
+                    superseded.insert(e, old_sig);
+                }
+                if *final_sig != in_sig {
+                    mismatched_in.insert(FuncId::new(i), in_sig);
+                }
+            }
             home.resize(out.decls.funcs.len(), u32::MAX);
             if keep[i] {
                 home[id.index()] = number as u32;
@@ -1227,6 +1533,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         if kept.len() >= 128 && crate::threads::limit() > 1 {
             let funcs = &out.decls.funcs;
             let file_map_ref = &file_map;
+            let mismatched_ref = &mismatched_in;
             let num_chunks = kept.len().div_ceil(32);
             let chunks = Mutex::new(kept.chunks_mut(32));
             crate::threads::run(num_chunks, || {
@@ -1234,7 +1541,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 loop {
                     let Some(chunk) = chunks.lock().unwrap().next() else { break };
                     for (id, body) in chunk {
-                        remap_body(body, &funcs[id.index()].name, &fmap, &dmap, identity_map, &mut local_placed);
+                        remap_body(body, &funcs[id.index()].name, &fmap, &dmap, identity_map, mismatched_ref, &mut local_placed);
                         if remap_debug_locs {
                             for l in body.locs.iter_mut().filter(|l| **l != 0) {
                                 let (file, line, col) = unpack_loc(*l);
@@ -1249,7 +1556,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
             });
         } else {
             for (id, body) in &mut kept {
-                remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, identity_map, &mut placed);
+                remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, identity_map, &mismatched_in, &mut placed);
                 if remap_debug_locs {
                     for l in body.locs.iter_mut().filter(|l| **l != 0) {
                         let (file, line, col) = unpack_loc(*l);
@@ -1261,20 +1568,42 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 }
             }
         }
+        if !superseded.is_empty() {
+            for body in out.bodies.iter_mut().flatten() {
+                indirect_mismatched_calls(body, |callee| {
+                    superseded.get(&callee).map(|sig| (callee, sig.clone()))
+                });
+            }
+        }
         for (id, body) in kept {
             out.bodies[id.index()] = Some(body);
         }
         if let (Some(d), Some(od)) = (debug, out.decls.debug.as_deref_mut()) {
             for df in &d.funcs {
-                if keep[df.func.index()] {
+                let idx = df.func.index();
+                if idx >= keep.len() {
+                    return Err(format!("debug function {} out of range", df.func));
+                }
+                if keep[idx] {
                     let file = merged_file(od, &mut files, &mut file_map, &d, df.file);
-                    od.funcs.push(DebugFunc { func: fmap[df.func.index()], file, ..df.clone() });
+                    od.funcs.push(DebugFunc { func: fmap[idx], file, ..df.clone() });
+                }
+            }
+            for dv in &d.vars {
+                let idx = dv.func.index();
+                if idx >= keep.len() {
+                    return Err(format!("debug variable `{}` references out-of-range function {}", dv.name, dv.func));
+                }
+                if keep[idx] {
+                    let file = merged_file(od, &mut files, &mut file_map, &d, dv.file);
+                    od.vars.push(DebugVar { func: fmap[idx], file, ..dv.clone() });
                 }
             }
         }
     }
     if let Some(od) = out.decls.debug.as_deref_mut() {
         od.funcs.sort_by_key(|f| f.func);
+        od.vars.sort_by_key(|v| v.func);
     }
     let n = out.decls.funcs.len();
     out.bodies.resize_with(n, || None);

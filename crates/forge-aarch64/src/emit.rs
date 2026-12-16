@@ -477,6 +477,7 @@ fn align_up(v: u32, a: u32) -> u32 {
 
 /// Runs register allocation on the lowered function and emits machine code.
 pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, decls: &forge_ir::ModuleDecls) -> R<CompiledFunction> {
+    let fast = lc.fast;
     if dump_enabled() {
         eprintln!("== machine code of {} (before register allocation)", f.name);
         for mb in &lc.mblocks {
@@ -491,29 +492,33 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
         }
     }
-    machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
-    if fold_lsr_pow2_cmp(lc, &mut ec.dce_uses) {
+    if !fast {
         machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
-    }
-    reuse_branch_compare(lc, &mut ec.dce_uses);
-    if sched::enabled() && !lc.loop_of.is_empty() {
-        // Blocks of a loop that are not cold (the lowering's own blocks,
-        // such as edge moves, are left alone).
-        ec.scratch_bool.clear();
-        let mut any_sched = false;
-        for mb in &lc.mblocks {
-            let yes = !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)
-                && lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE);
-            any_sched |= yes;
-            ec.scratch_bool.push(yes);
+        if fold_lsr_pow2_cmp(lc, &mut ec.dce_uses) {
+            machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
         }
-        if any_sched {
-            let locs = if lc.inst_locs.len() == lc.insts.len() { &mut lc.inst_locs[..] } else { &mut [] };
-            sched::schedule(&mut lc.insts, locs, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
+        reuse_branch_compare(lc, &mut ec.dce_uses);
+        if sched::enabled() && !lc.loop_of.is_empty() {
+            // Blocks of a loop that are not cold (the lowering's own blocks,
+            // such as edge moves, are left alone).
+            ec.scratch_bool.clear();
+            let mut any_sched = false;
+            for mb in &lc.mblocks {
+                let yes = !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)
+                    && lc.order.get(mb.id as usize).and_then(|b| lc.loop_of.get(b.index())).is_some_and(|&l| l != NONE);
+                any_sched |= yes;
+                ec.scratch_bool.push(yes);
+            }
+            if any_sched {
+                let locs = if lc.inst_locs.len() == lc.insts.len() { &mut lc.inst_locs[..] } else { &mut [] };
+                sched::schedule(&mut lc.insts, locs, &lc.mblocks, &ec.scratch_bool, &ec.dce_uses, &lc.vreg_class, &mut ec.sched);
+            }
         }
     }
-    build_ra_func(lc, ec)?;
+    build_ra_func(lc, ec, fast)?;
     ec.regalloc.set_callee_pairs(CALLEE_PAIRS, env);
+    ec.regalloc.set_branching_loop_heuristics(true);
+    ec.regalloc.set_fast(fast);
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
     // Rewrite virtual registers.
     {
@@ -531,26 +536,30 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lc.call_infos = infos;
         debug_assert_eq!(k, allocs.len());
     }
-    elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
-    fold_result_copies(lc, &mut ec.ra_out.edits);
+    if !fast {
+        elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
+        fold_result_copies(lc, &mut ec.ra_out.edits);
+    }
     let frame = layout_frame(lc, ec, f, decls)?;
     compute_forwarding(lc, ec);
     // Moves of edge blocks into the branches before them; the blocks no
     // branch goes to any more are then skipped.
     let mut cached_live: Option<Vec<u64>> = None;
-    if edge_hoist::enabled() {
-        let mut dropped = Vec::new();
-        if edge_hoist::hoist_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut cached_live) > 0 {
-            edge_hoist::drop_blocks(&mut ec.forward, &dropped);
-        }
-    }
-    // Moves of edge blocks whose registers are live on the branch's other
-    // side: selects before the branch.
     ec.selects.clear();
-    if edge_csel::enabled() {
-        let mut dropped = Vec::new();
-        if edge_csel::convert_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut ec.selects, cached_live.as_deref()) > 0 {
-            edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+    if !fast {
+        if edge_hoist::enabled() {
+            let mut dropped = Vec::new();
+            if edge_hoist::hoist_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut cached_live) > 0 {
+                edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+            }
+        }
+        // Moves of edge blocks whose registers are live on the branch's other
+        // side: selects before the branch.
+        if edge_csel::enabled() {
+            let mut dropped = Vec::new();
+            if edge_csel::convert_with_live(lc, &ec.forward, &mut ec.ra_out.edits, &ec.remat_def, &ec.arg_only, &ec.slot_off, &mut dropped, &mut ec.selects, cached_live.as_deref()) > 0 {
+                edge_hoist::drop_blocks(&mut ec.forward, &dropped);
+            }
         }
     }
     let fn_cold = decls.func_by_name(&f.name).is_some_and(|id| {
@@ -561,11 +570,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.live_blocks.extend(
         lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || ec.forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id),
     );
-    place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
-    sink_spill_stores_for_pairing(lc, &frame, &mut ec.ra_out.edits);
-    hoist_spill_reloads(lc, &mut ec.ra_out.edits);
-    sink_zero_offset_load_for_writeback(lc, &ec.ra_out.edits);
-    let shrink = shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.selects, &ec.live_blocks);
+    let shrink = if !fast {
+        place_edge_blocks(lc, &ec.forward, &ec.ra_out.edits, &ec.selects, &mut ec.live_blocks, fallthrough_repair());
+        sink_spill_stores_for_pairing(lc, &frame, &mut ec.ra_out.edits);
+        hoist_spill_reloads(lc, &mut ec.ra_out.edits);
+        sink_zero_offset_load_for_writeback(lc, &ec.ra_out.edits);
+        shrink_wrap::plan(lc, &frame, &ec.forward, &ec.ra_out.edits, &ec.remat_def, &ec.selects, &ec.live_blocks)
+    } else {
+        None
+    };
     let total_labels = shrink.as_ref().map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
     if ec.forward.len() < total_labels {
         let from = ec.forward.len() as u32;
@@ -691,21 +704,23 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.slot_off = slot_off;
         let min_off = r?;
         let all_long = long != 0;
-        if !ec.fixups.is_empty() || ec.dead_ends.len() >= 2 {
-            num_insts -= merge_jump_tails(ec, all_long);
+        if !fast {
+            if !ec.fixups.is_empty() || ec.dead_ends.len() >= 2 {
+                num_insts -= merge_jump_tails(ec, all_long);
+            }
+            if !lc.jt_targets.is_empty() {
+                num_insts -= fold_uniform_jump_tables(ec);
+                num_insts -= value_tables::fold(ec, !frame.needs_frame, !no_pool);
+                fold_small_jump_tables(ec, !lc.has_calls, &mut num_insts);
+            }
+            if !all_long && !ec.fixups.is_empty() {
+                num_insts -= remove_fallthrough_jumps(ec);
+            }
+            if !frame.needs_frame && !ec.fixups.is_empty() {
+                num_insts -= fold_leaf_returns(ec);
+            }
         }
-        if !lc.jt_targets.is_empty() {
-            num_insts -= fold_uniform_jump_tables(ec);
-            num_insts -= value_tables::fold(ec, !frame.needs_frame, !no_pool);
-            fold_small_jump_tables(ec, !lc.has_calls, &mut num_insts);
-        }
-        if !all_long && !ec.fixups.is_empty() {
-            num_insts -= remove_fallthrough_jumps(ec);
-        }
-        if !frame.needs_frame && !ec.fixups.is_empty() {
-            num_insts -= fold_leaf_returns(ec);
-        }
-        let loop_align = if !fn_cold {
+        let loop_align = if !fast && !fn_cold {
             let (la, added) = align_loops(lc, ec, min_off);
             num_insts += added;
             la
@@ -864,6 +879,57 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 lines.dedup_by_key(|l| l.0);
                 lines.reverse();
             }
+            let has_debug_vars = decls
+                .debug
+                .as_ref()
+                .zip(decls.func_by_name(&f.name))
+                .is_some_and(|(d, fid)| d.has_vars_for(fid));
+            let (debug_frame_base, debug_slots) = if has_debug_vars {
+                let nir = f.slots.len().min(ec.slot_off.len());
+                if frame.ms {
+                    if !frame.needs_frame || frame.realign > 0 {
+                        let slots = ec.slot_off[..nir]
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &off)| (slot as u32, off as i64))
+                            .collect();
+                        (forge_codegen::DebugFrameBase::StackPointer, slots)
+                    } else {
+                        let fp_above_locals = frame.locals as i64 + frame.cs_size as i64;
+                        let slots = ec.slot_off[..nir]
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &off)| (slot as u32, off as i64 - fp_above_locals))
+                            .collect();
+                        (forge_codegen::DebugFrameBase::FramePointer, slots)
+                    }
+                } else if frame.realign > 0 {
+                    let slots = ec.slot_off[..nir]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &off)| (slot as u32, off as i64))
+                        .collect();
+                    (forge_codegen::DebugFrameBase::StackPointer, slots)
+                } else if frame.needs_frame {
+                    let cfa_above_locals =
+                        frame.locals as i64 + frame.cs_size as i64 + 16 + frame.varargs_home as i64;
+                    let slots = ec.slot_off[..nir]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &off)| (slot as u32, off as i64 - cfa_above_locals))
+                        .collect();
+                    (forge_codegen::DebugFrameBase::Cfa, slots)
+                } else {
+                    let slots = ec.slot_off[..nir]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &off)| (slot as u32, off as i64))
+                        .collect();
+                    (forge_codegen::DebugFrameBase::Cfa, slots)
+                }
+            } else {
+                (forge_codegen::DebugFrameBase::Cfa, Vec::new())
+            };
             return Ok(CompiledFunction {
                 lines,
                 code: std::mem::take(&mut ec.code),
@@ -873,6 +939,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 num_insts,
                 lsda,
                 cold: false,
+                debug_frame_base,
+                debug_slots,
+                jump_tables: Vec::new(),
             });
         }
         if long == 2 {
@@ -2115,6 +2184,188 @@ fn flags_dead_at(code: &[u8], at: u32, ret_leaves: bool, jump: impl Fn(u32) -> O
     dead(code, at, ret_leaves, &jump, &mut 64)
 }
 
+/// If `w` is a pure, non-trapping, flag-preserving integer ALU instruction
+/// that writes a single GPR `rd` (`0..31`, never SP/XZR) without reading or
+/// writing NZCV or memory, returns `Some(rd)`.
+fn pure_flag_preserving_rd(w: u32) -> Option<u8> {
+    let rd = (w & 31) as u8;
+    if rd == 31 {
+        return None;
+    }
+    // Bitfield (`sbfm` / `bfm` / `ubfm`: `uxtb`, `uxth`, `ubfx`, `sxtb`,
+    // `sxth`, `sxtw`, `sbfx`, `lsr #imm`, `lsl #imm`, `asr #imm`).
+    if w & 0x1f80_0000 == 0x1300_0000 && (w >> 29) & 3 != 3 {
+        return Some(rd);
+    }
+    // Logical immediate (`and`, `orr`, `eor`; exclude `ands` = opc 3).
+    if w & 0x1f80_0000 == 0x1200_0000 && (w >> 29) & 3 != 3 {
+        return Some(rd);
+    }
+    // Move wide (`movn`, `movz`, `movk`; exclude unallocated opc 1).
+    if w & 0x1f80_0000 == 0x1280_0000 && (w >> 29) & 3 != 1 {
+        return Some(rd);
+    }
+    // Add / subtract immediate (`add`, `sub`; exclude `adds` / `subs`).
+    if w & 0x3f80_0000 == 0x1100_0000 {
+        return Some(rd);
+    }
+    // Logical shifted register (`and`, `orr`/`mov`, `eor`, `bic`, `orn`, `eon`;
+    // exclude `ands` / `bics` = opc 3).
+    if w & 0x1f00_0000 == 0x0a00_0000 && (w >> 29) & 3 != 3 {
+        return Some(rd);
+    }
+    // Add / subtract shifted register (`add`, `sub`; exclude `adds`/`subs` and
+    // reserved shift 11).
+    if w & 0x3f20_0000 == 0x0b00_0000 && (w >> 22) & 3 != 3 {
+        return Some(rd);
+    }
+    None
+}
+
+/// Conservatively proves that GPR `rd` (`0..31`) is dead at code offset `at`:
+/// every instruction walked along straight-line / unconditional-branch paths
+/// neither reads `rd` before overwriting it nor leaves with `rd` potentially
+/// live. Caller-saved non-argument scratch registers (`x9..=x15`) are dead at
+/// external calls (`bl` with call reloc), tail calls, and returns when
+/// `ret_leaves` is true.
+fn gpr_dead_at(code: &[u8], at: u32, rd: u8, ret_leaves: bool, jump: impl Fn(u32) -> Option<u32>) -> bool {
+    let mut p = at;
+    let is_scratch = (9..=15).contains(&rd);
+    for _ in 0..32 {
+        let Some(w) = word_at(code, p) else { return false };
+        if w & 0xffe0_001f == 0xd420_0000 {
+            // brk
+            return true;
+        }
+        if w & 0xffff_fc1f == 0xd65f_0000 {
+            // ret (also check Rn in case of a non-x30 return register).
+            return ret_leaves && is_scratch && ((w >> 5) & 31) as u8 != rd;
+        }
+        if w & 0xfc00_0000 == 0x9400_0000 {
+            // bl: external call with call relocation.
+            return jump(p) == Some(NONE) && is_scratch;
+        }
+        if w & 0xfc00_0000 == 0x1400_0000 {
+            // b
+            match jump(p) {
+                Some(NONE) => return is_scratch,
+                Some(t) if t != p => {
+                    p = t;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        p += 4;
+        if w == 0xd503_201f {
+            // nop
+            continue;
+        }
+        let d = (w & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        if w & 0x1f00_0000 == 0x1000_0000 {
+            // adr / adrp: writes Rd, reads no GPR.
+            if d == rd {
+                return true;
+            }
+            continue;
+        }
+        if w & 0x1f80_0000 == 0x1280_0000 {
+            // movn / movz / movk.
+            let opc = (w >> 29) & 3;
+            if opc == 1 {
+                return false;
+            }
+            if opc == 3 {
+                // movk reads and writes Rd.
+                if d == rd {
+                    return false;
+                }
+            } else if d == rd {
+                return true;
+            }
+            continue;
+        }
+        if w & 0x1f80_0000 == 0x1100_0000 || w & 0x1f80_0000 == 0x1200_0000 {
+            // add/sub/adds/subs immediate, logical immediate.
+            if rn == rd {
+                return false;
+            }
+            if d == rd {
+                return true;
+            }
+            continue;
+        }
+        if w & 0x1f80_0000 == 0x1300_0000 {
+            // sbfm / bfm / ubfm.
+            let opc = (w >> 29) & 3;
+            if opc == 3 {
+                return false;
+            }
+            if rn == rd {
+                return false;
+            }
+            if opc == 1 {
+                if d == rd {
+                    return false;
+                }
+            } else if d == rd {
+                return true;
+            }
+            continue;
+        }
+        if w & 0x1f00_0000 == 0x0a00_0000 || w & 0x1f00_0000 == 0x0b00_0000 {
+            // logical shifted reg, add/sub shifted or extended reg.
+            let rm = ((w >> 16) & 31) as u8;
+            if rn == rd || rm == rd {
+                return false;
+            }
+            if d == rd {
+                return true;
+            }
+            continue;
+        }
+        if w & 0x3b00_0000 == 0x3900_0000 {
+            // load/store register (unsigned offset), GPR or FP/SIMD.
+            if rn == rd {
+                return false;
+            }
+            if w & 0x0400_0000 == 0 {
+                let opc = (w >> 22) & 3;
+                let size = (w >> 30) & 3;
+                if opc == 0 {
+                    if d == rd {
+                        return false;
+                    }
+                } else if !(opc == 2 && size == 3) && d == rd {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if w & 0x3a00_0000 == 0x2800_0000 {
+            // load/store pair (signed/pre/post/no-allocate), GPR or FP/SIMD.
+            if rn == rd {
+                return false;
+            }
+            if w & 0x0400_0000 == 0 {
+                let rt2 = ((w >> 10) & 31) as u8;
+                let is_load = (w >> 22) & 1 != 0;
+                if !is_load {
+                    if d == rd || rt2 == rd {
+                        return false;
+                    }
+                } else if d == rd || rt2 == rd {
+                    return true;
+                }
+            }
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 /// The "unconditional branch (register)" group: `br`, `blr`, `ret`, their
 /// pointer-authenticated forms (`braa`, `blraaz`, `retab`...), `eret`. Any
 /// of them may enter local code, or set up a `ret` that goes back into it.
@@ -2184,13 +2435,29 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
         if !matches!(j.kind, FixKind::B19 | FixKind::B19At) || j.at < 8 {
             continue;
         }
-        let cat = j.at - 8;
-        let (wc, wj) = (word(&ec.code, cat), word(&ec.code, j.at));
-        let (c1, c2) = (wc & 15, wj & 15);
-        if wc & 0xff00_0010 != 0x5400_0000 || wj & 0xff00_0010 != 0x5400_0000 || c1 >= 14 || c2 >= 14 || is_hop(wc) || is_hop(wj) {
+        let wj = word(&ec.code, j.at);
+        let c2 = wj & 15;
+        if wj & 0xff00_0010 != 0x5400_0000 || c2 >= 14 || is_hop(wj) {
             continue;
         }
-        let Some(cc) = ccmp_of(word(&ec.code, cat + 4)) else { continue };
+        let cmp_at = j.at - 4;
+        let Some(cc) = ccmp_of(word(&ec.code, cmp_at)) else { continue };
+        let is_bcond = |w: u32| w & 0xff00_0010 == 0x5400_0000 && (w & 15) < 14 && !is_hop(w);
+        let (cat, mid_rd) = {
+            let w8 = word(&ec.code, j.at - 8);
+            if is_bcond(w8) {
+                (j.at - 8, None)
+            } else if j.at >= 12
+                && let Some(rd) = pure_flag_preserving_rd(w8)
+                && is_bcond(word(&ec.code, j.at - 12))
+            {
+                (j.at - 12, Some(rd))
+            } else {
+                continue;
+            }
+        };
+        let wc = word(&ec.code, cat);
+        let c1 = wc & 15;
         if !ready {
             // 3: carries a fixup or a relocation, 4: something leads here.
             ready = true;
@@ -2259,15 +2526,20 @@ fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &m
         };
         // When the first condition holds, the code at `tc` is entered with
         // the made-up NZCV: it must set the flags before it reads them.
-        if state[c.at as usize / 4 + 1] != 0 || state[j.at as usize / 4] & 4 != 0 {
+        if state[c.at as usize / 4 + 1] != 0 || state[cmp_at as usize / 4] != 0 || state[j.at as usize / 4] & 4 != 0 {
             continue;
         }
         let leaves = *ret_leaves.get_or_insert_with(|| !calls_local_code(&ec.code, ec.raw_branch_reg, jump));
         if !flags_dead_at(&ec.code, tc, leaves, jump) {
             continue;
         }
+        if let Some(rd) = mid_rd
+            && !gpr_dead_at(&ec.code, tc, rd, leaves, jump)
+        {
+            continue;
+        }
         let new = cc | (c1 ^ 1) << 12 | nzcv;
-        ec.code[c.at as usize + 4..c.at as usize + 8].copy_from_slice(&new.to_le_bytes());
+        ec.code[cmp_at as usize..cmp_at as usize + 4].copy_from_slice(&new.to_le_bytes());
         ec.fixups[ci as usize].kind = FixKind::Gone;
         merges.push((c.at, c.at + 4, c.at, c.at));
     }
@@ -3664,6 +3936,7 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecMla { rd, .. }
         | MInst::VecMull { rd, .. }
         | MInst::VecAccum { rd, .. }
+        | MInst::VecDotMmla { rd, .. }
         | MInst::VecCrypto { rd, .. }
         | MInst::VecEorMul { rd, .. }
         | MInst::VecLoadConst { rd, .. }
@@ -4048,7 +4321,7 @@ fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
     }
 }
 
-fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
+fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, fast: bool) -> R<()> {
     let ra = &mut ec.ra;
     ra.clear();
     ra.vreg_class.extend_from_slice(&lc.vreg_class);
@@ -4059,7 +4332,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     ec.remat_def.resize(nv, NONE);
     ec.arg_only.clear();
     ec.arg_only.resize(nv, false);
-    let ext_remat = forge_codegen::regalloc::ext_remat_enabled();
+    let ext_remat = !fast && forge_codegen::regalloc::ext_remat_enabled();
     for (i, mi) in lc.insts.iter().enumerate() {
         match *mi {
             MInst::LoadConst { rd, .. }
@@ -4069,7 +4342,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
                 if let Some(v) = rd.as_vreg() {
                     ra.remat[v.index()] = true;
                     ec.remat_def[v.index()] = i as u32;
-                    ec.arg_only[v.index()] = matches!(mi, MInst::LoadConst { .. });
+                    ec.arg_only[v.index()] = !fast && matches!(mi, MInst::LoadConst { .. });
                 }
             }
             MInst::AluRRImm12 { op: AluOp::Add | AluOp::Sub, rd, rn, .. } if ext_remat => {
@@ -4194,6 +4467,7 @@ fn elide_dead_remat_defs(lc: &mut LowerCtx, remat_def: &mut [u32], dead: &[(u32,
 const PAIR_REACH: u32 = 512;
 
 fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir::ModuleDecls) -> R<Frame> {
+    let fast = lc.fast;
     let used = ec.ra_out.used;
     let mut pairs = Vec::new();
     for (a, b) in [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)] {
@@ -4241,7 +4515,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let mut store_align = std::mem::take(&mut ec.scratch_u32);
     store_align.clear();
     store_align.resize(f.slots.len(), 1);
-    if crate::narrow_peephole() {
+    if !fast && crate::narrow_peephole() {
         for mi in &lc.insts {
             if let MInst::Store { op: op @ (StoreOp::H16 | StoreOp::W32 | StoreOp::X64), mem: AMode::Slot { slot, off }, .. } = *mi {
                 let size = 1u32 << op.log2();
@@ -4258,7 +4532,16 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     let canary = lc.canary_slot.map(|c| c as usize);
     let slot_size: Vec<u32> = f.slots.iter().map(|s| s.size).collect();
     let slot_align: Vec<u32> = (0..f.slots.len()).map(align_of).collect();
-    let coloring = forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &slot_size, &slot_align);
+    // Skip CFG stack-slot lifetime coloring at -O0 when all local slots fit
+    // comfortably in 4 KiB; keep coloring for larger frames to avoid blowing
+    // stack limits on functions with big temporary arrays/structs.
+    const FAST_SLOT_COLOR_BYTES: u64 = 4096;
+    let total_slot_bytes: u64 = if fast { slot_size.iter().map(|&s| u64::from(s)).sum() } else { u64::MAX };
+    let coloring = if fast && total_slot_bytes <= FAST_SLOT_COLOR_BYTES {
+        forge_codegen::stack_slots::SlotColoring::identity(&slot_size, &slot_align)
+    } else {
+        forge_codegen::stack_slots::color_stack_slots(f, decls, lc.canary_slot, &slot_size, &slot_align)
+    };
     let ng = coloring.groups.len();
     let canary_group = canary.map(|c| coloring.group_of[c] as usize);
     let mut group_off = vec![0u64; ng];
@@ -4290,7 +4573,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function, decls: &forge_ir:
     if !fits(off) && !(off > PAIR_REACH as u64 && ng > 1) {
         return too_big();
     }
-    if off > PAIR_REACH as u64 && ng > 1 {
+    if (!fast || !fits(off)) && off > PAIR_REACH as u64 && ng > 1 {
         // `ldp`/`stp` reach 504 bytes above sp (a pair further away is two
         // accesses): the slot groups with most pair accesses per byte go lowest.
         let weight = &mut ec.scratch_u32;
@@ -5465,12 +5748,17 @@ fn emit_body(
         // prologue keeps the function's line.)
         if dbg || !lc.block_locs.is_empty() {
             em.cur_row = 0;
-            let loc = match lc.block_locs.get(mb.id as usize) {
-                Some(&loc) if loc != 0 => loc,
-                _ => inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
-            };
-            if !em.code.is_empty() {
-                em.row(loc);
+            // The entry block starts with `lower_params` and debug-variable prelude
+            // stores at loc == 0; keep them on the function's own line so
+            // `prologue_end` lands on the first body statement after argument spills.
+            if mb.id != entry_id || !dbg {
+                let loc = match lc.block_locs.get(mb.id as usize) {
+                    Some(&loc) if loc != 0 => loc,
+                    _ => inst_locs.get(mb.start as usize..mb.end as usize).and_then(|l| l.iter().copied().find(|&l| l != 0)).unwrap_or(0),
+                };
+                if !em.code.is_empty() {
+                    em.row(loc);
+                }
             }
         }
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
@@ -8230,6 +8518,24 @@ impl Emitter<'_> {
                     });
                 }
             }
+            MInst::VecDotMmla { op, rd, acc, rn, rm } => {
+                let (d, a, n, m) = (h(rd), h(acc), h(rn), h(rm));
+                if d == a {
+                    self.put(enc_vec_dot_mmla(op, d, n, m));
+                } else if d != n && d != m {
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_vec_dot_mmla(op, d, n, m));
+                } else {
+                    // rd aliases rn or rm while rd != acc: save acc in scratch
+                    // GPRs x16/x17, accumulate in acc, copy to rd, restore acc.
+                    self.put(enc_umov(3, 16, a, 0));
+                    self.put(enc_umov(3, 17, a, 1));
+                    self.put(enc_vec_dot_mmla(op, a, n, m));
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_ins_gpr(3, a, 16, 0));
+                    self.put(enc_ins_gpr(3, a, 17, 1));
+                }
+            }
             MInst::VecLdSt { word, rn, first } => self.put(word | (h(rn) << 5) | u32::from(first)),
             MInst::Raw { enc, regs, shifts, n, tied, .. } => {
                 if tied != 0 {
@@ -10899,5 +11205,243 @@ mod peephole_pairing_tests {
         // Overlapping preceding store to same base blocks ldr+ldr -> ldp (STLF guard).
         let out_stlf = run(&[str_x(5, 0, 0), ldr_x(1, 0, 0), ldr_x(2, 0, 8)], false);
         assert_eq!(out_stlf.len(), 3);
+    }
+
+    #[test]
+    fn pure_flag_preserving_rd_and_gpr_dead_at_soundness() {
+        // uxtb w12, w12 / lsr x10, x10, #8 / and w11, w11, #0xff / add w9, w9, #1 / movz w13, #2
+        assert_eq!(pure_flag_preserving_rd(enc_bfm(false, Size::W, 12, 12, 0, 7)), Some(12));
+        assert_eq!(pure_flag_preserving_rd(enc_bfm(false, Size::X, 10, 10, 8, 63)), Some(10));
+        let imm_ff = logical_imm(0xff, 32).unwrap();
+        assert_eq!(pure_flag_preserving_rd(enc_logic_imm(AluOp::And, Size::W, 11, 11, imm_ff)), Some(11));
+        assert_eq!(pure_flag_preserving_rd(enc_alu_imm12(AluOp::Add, Size::W, 9, 9, 1, false)), Some(9));
+        assert_eq!(pure_flag_preserving_rd(enc_movwide(2, Size::W, 13, 2, 0)), Some(13));
+        // Reject flag-setting, SP/XZR destination, loads, and branches.
+        assert_eq!(pure_flag_preserving_rd(enc_alu_imm12(AluOp::Subs, Size::W, 9, 9, 1, false)), None);
+        assert_eq!(pure_flag_preserving_rd(enc_logic_imm(AluOp::Ands, Size::W, 11, 11, imm_ff)), None);
+        assert_eq!(pure_flag_preserving_rd(enc_alu_imm12(AluOp::Add, Size::X, 31, 31, 16, false)), None);
+        assert_eq!(pure_flag_preserving_rd(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 9, 0, 0)), None);
+        assert_eq!(pure_flag_preserving_rd(enc_b(0)), None);
+
+        // gpr_dead_at: overwrite proves dead; read before overwrite rejects;
+        // ret proves scratch x9..=x15 dead (and rejects x0 and x19).
+        let to_bytes = |ws: &[u32]| -> Vec<u8> { ws.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let ret_only = to_bytes(&[RET]);
+        assert!(gpr_dead_at(&ret_only, 0, 12, true, |_| None));
+        assert!(!gpr_dead_at(&ret_only, 0, 12, false, |_| None));
+        assert!(!gpr_dead_at(&ret_only, 0, 0, true, |_| None));
+        assert!(!gpr_dead_at(&ret_only, 0, 19, true, |_| None));
+
+        // Overwriting x0 before ret makes even x0 dead at entry.
+        let clobber_x0 = to_bytes(&[enc_movwide(2, Size::X, 0, 7, 0), RET]);
+        assert!(gpr_dead_at(&clobber_x0, 0, 0, true, |_| None));
+
+        // Reading x12 before overwriting rejects.
+        let read_x12 = to_bytes(&[enc_alu_imm12(AluOp::Add, Size::X, 0, 12, 1, false), RET]);
+        assert!(!gpr_dead_at(&read_x12, 0, 12, true, |_| None));
+
+        // movk reads its destination register, so it must reject.
+        let movk_x12 = to_bytes(&[enc_movwide(3, Size::X, 12, 1, 1), RET]);
+        assert!(!gpr_dead_at(&movk_x12, 0, 12, true, |_| None));
+
+        // bfm reads its destination register, so it must reject.
+        let bfm_x12 = to_bytes(&[0x3300_1d4c, RET]);
+        assert!(!gpr_dead_at(&bfm_x12, 0, 12, true, |_| None));
+
+        // External call (bl with call reloc) proves scratch x9..=x15 dead,
+        // rejects x0/x19, and rejects local bl without call reloc.
+        let bl_only = to_bytes(&[0x9400_0000]);
+        assert!(gpr_dead_at(&bl_only, 0, 12, true, |p| (p == 0).then_some(NONE)));
+        assert!(!gpr_dead_at(&bl_only, 0, 0, true, |p| (p == 0).then_some(NONE)));
+        assert!(!gpr_dead_at(&bl_only, 0, 19, true, |p| (p == 0).then_some(NONE)));
+        assert!(!gpr_dead_at(&bl_only, 0, 12, true, |_| None));
+
+        // Store reading x12 rejects; load overwriting x12 (with different base) proves dead;
+        // PRFM (size=3, opc=2) does not write Rt so must not prove x12 dead.
+        let str_x12 = to_bytes(&[enc_ldst_uimm(ldst_base_store(StoreOp::X64), 12, 0, 0), RET]);
+        assert!(!gpr_dead_at(&str_x12, 0, 12, true, |_| None));
+        let ldr_x12 = to_bytes(&[enc_ldst_uimm(ldst_base_load(LoadOp::X64), 12, 0, 0), RET]);
+        assert!(gpr_dead_at(&ldr_x12, 0, 12, true, |_| None));
+        let ldr_base_x12 = to_bytes(&[enc_ldst_uimm(ldst_base_load(LoadOp::X64), 12, 12, 0), RET]);
+        assert!(!gpr_dead_at(&ldr_base_x12, 0, 12, true, |_| None));
+        // prfm #12, [x0] -> size=11, 111, V=0, 01, opc=10, imm12=0, Rn=0, Rt=12 -> 0xf980_000c
+        let prfm_x12 = to_bytes(&[0xf980_000c, enc_alu_imm12(AluOp::Add, Size::X, 0, 12, 1, false), RET]);
+        assert!(!gpr_dead_at(&prfm_x12, 0, 12, true, |_| None));
+
+        // ldp overwriting x12 proves dead; stp reading x12 rejects.
+        // ldp x11, x12, [x0] -> 0xa940_300b; stp x11, x12, [x0] -> 0xa900_300b
+        let ldp_x12 = to_bytes(&[0xa940_300b, RET]);
+        assert!(gpr_dead_at(&ldp_x12, 0, 12, true, |_| None));
+        let stp_x12 = to_bytes(&[0xa900_300b, RET]);
+        assert!(!gpr_dead_at(&stp_x12, 0, 12, true, |_| None));
+    }
+
+    #[test]
+    fn fuse_ccmp_across_uxtb_fuses_dead_reg_and_guards_live_reg() {
+        let run_pair = |err_tail: &[u32], rd: u32| -> Vec<u32> {
+            let mut ec = EmitCtx::default();
+            // 0: cmp w9, #2
+            // 4: b.ne err
+            // 8: uxtb w{rd}, w10
+            // 12: cmp w{rd}, #2
+            // 16: b.ne err
+            // 20: mov w0, #1
+            // 24: ret
+            // 28: err_tail...
+            let words = [
+                enc_alu_imm12(AluOp::Subs, Size::W, 31, 9, 2, false),
+                enc_bcond(Cond::Ne, 0),
+                enc_bfm(false, Size::W, rd, 10, 0, 7),
+                enc_alu_imm12(AluOp::Subs, Size::W, 31, rd, 2, false),
+                enc_bcond(Cond::Ne, 0),
+                enc_movwide(2, Size::W, 0, 1, 0),
+                RET,
+            ];
+            for &w in &words {
+                ec.code.extend_from_slice(&w.to_le_bytes());
+            }
+            let err_off = ec.code.len() as u32;
+            for &w in err_tail {
+                ec.code.extend_from_slice(&w.to_le_bytes());
+            }
+            ec.fixups.push(Fixup { at: 4, label: err_off, kind: FixKind::B19At, src: 0, src_block: NONE });
+            ec.fixups.push(Fixup { at: 16, label: err_off, kind: FixKind::B19At, src: 0, src_block: NONE });
+            let mut merges = Vec::new();
+            let mut state = Vec::new();
+            fuse_ccmp(&mut ec, &mut merges, &mut state, true);
+            ec.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+        };
+
+        // Scratch w12 is dead at `err` (which sets w0 = 0 and returns): must fuse!
+        let err_dead = [enc_movwide(2, Size::W, 0, 0, 0), RET];
+        let fused = run_pair(&err_dead, 12);
+        assert_eq!(fused.len(), 8, "first b.ne should be removed, leaving 8 words");
+        // Word 2 (after cmp and uxtb) must be ccmp w12, #2, #0, eq.
+        assert_eq!(fused[2], enc_ccmp_imm(Size::W, 12, 2, 0, Cond::Eq));
+
+        // If `err` reads w12 (`add w0, w12, #0; ret`), fusion must NOT run.
+        let err_live = [enc_alu_imm12(AluOp::Add, Size::W, 0, 12, 0, false), RET];
+        let unfused = run_pair(&err_live, 12);
+        assert_eq!(unfused.len(), 9, "must not fuse when intervening uxtb clobbers a register live at target");
+    }
+
+    #[test]
+    fn switch_jump_table_falls_through_guard_and_narrow_tst_folds_shift() {
+        use forge_codegen::{CodegenContext, TargetIsa, Triple};
+        // Non-exhaustive 6-arm switch inside a loop where arm 0 passes an updated
+        // block arg back to the loop header (creating an aux edge trampoline).
+        let ir = r#"
+func @vm_loop(i64, i64) -> i64 export {
+block0(code: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(ip: i64, acc: i64):
+  done = icmp uge ip, n
+  brif done, block8, block2
+block2:
+  p = iadd code, ip
+  op = load.i8 p
+  one = iconst.i64 1
+  ip1 = iadd ip, one
+  switch op, block8 [0: block1(ip1, acc), 1: block3, 2: block4, 3: block5, 4: block6, 5: block7]
+block3:
+  a1 = iadd acc, one
+  jump block1(ip1, a1)
+block4:
+  k2 = iconst.i64 2
+  a2 = iadd acc, k2
+  jump block1(ip1, a2)
+block5:
+  k3 = iconst.i64 3
+  a3 = iadd acc, k3
+  jump block1(ip1, a3)
+block6:
+  k4 = iconst.i64 4
+  a4 = iadd acc, k4
+  jump block1(ip1, a4)
+block7:
+  k5 = iconst.i64 5
+  a5 = iadd acc, k5
+  jump block1(ip1, a5)
+block8:
+  return acc
+}
+"#;
+        let isa = crate::Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let mut ctx = CodegenContext::new();
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let out = isa.compile_function(&m.decls, m.bodies[0].as_ref().unwrap(), &mut ctx).unwrap();
+        let words: Vec<u32> = out.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        // Find the jump-table `br x16` (0xd61f_0200): 3 words earlier is `adr x16, #16`,
+        // and the instruction immediately before `adr x16, #16` must be `b.hi` (not an
+        // unconditional `b` jumping over arm 0's edge block).
+        let br_idx = words.iter().position(|&w| w == 0xd61f_0200).expect("expected jump-table br x16");
+        let adr_idx = br_idx - 3;
+        assert_eq!(words[adr_idx], 0x1000_0090, "expected adr x16, #16");
+        let before_adr = words[adr_idx - 1];
+        assert_ne!(before_adr & 0xfc00_0000, 0x1400_0000, "guard must fall straight through into jump table without unconditional b");
+        assert_eq!(before_adr & 0xff00_001f, 0x5400_0008, "expected b.hi guard directly before adr x16, #16");
+
+        // Narrow `trunc.i8(ushr.i64(x, 8)) == 0` should fold into a single `tst x0, #0xff00`
+        // without emitting a separate `lsr` or `uxtb`.
+        let ir_tst = r#"
+func @byte1_zero(i64) -> i64 export {
+block0(x: i64):
+  k8 = iconst.i64 8
+  s = ushr x, k8
+  b = trunc.i8 s
+  z = iconst.i8 0
+  c = icmp eq b, z
+  brif c, block1, block2
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r0 = iconst.i64 0
+  return r0
+}
+"#;
+        let m2 = forge_ir::parse::parse_module(ir_tst).unwrap();
+        let out2 = isa.compile_function(&m2.decls, m2.bodies[0].as_ref().unwrap(), &mut ctx).unwrap();
+        let words2: Vec<u32> = out2.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        let tst_ff00 = enc_logic_imm(AluOp::Ands, Size::X, 31, 0, logical_imm(0xff00, 64).unwrap());
+        assert!(words2.contains(&tst_ff00), "expected fused tst x0, #0xff00 in {words2:#x?}");
+        // Must not contain ubfm/lsr on x0.
+        assert!(
+            !words2.iter().any(|&w| w & 0x7f80_0000 == 0x5300_0000),
+            "unexpected ubfm/lsr/uxtb alongside fused tst x0, #0xff00: {words2:#x?}"
+        );
+
+        // Same fold for i16: `trunc.i16(ushr.i64(x, 16)) != 0` -> `tst x0, #0xffff0000`.
+        let ir_tst16 = r#"
+func @half1_nonzero(i64) -> i64 export {
+block0(x: i64):
+  k16 = iconst.i64 16
+  s = ushr x, k16
+  h = trunc.i16 s
+  z = iconst.i16 0
+  c = icmp ne h, z
+  brif c, block1, block2
+block1:
+  r1 = iconst.i64 1
+  return r1
+block2:
+  r0 = iconst.i64 0
+  return r0
+}
+"#;
+        let m3 = forge_ir::parse::parse_module(ir_tst16).unwrap();
+        let out3 = isa.compile_function(&m3.decls, m3.bodies[0].as_ref().unwrap(), &mut ctx).unwrap();
+        let words3: Vec<u32> = out3.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        let tst_ffff0000 = enc_logic_imm(AluOp::Ands, Size::X, 31, 0, logical_imm(0xffff_0000, 64).unwrap());
+        assert!(words3.contains(&tst_ffff0000), "expected fused tst x0, #0xffff0000 in {words3:#x?}");
+
+        // Fast (-O0) mode must also compile both functions cleanly.
+        let mut fast_ctx = CodegenContext::new();
+        fast_ctx.fast = true;
+        let out_fast = isa.compile_function(&m.decls, m.bodies[0].as_ref().unwrap(), &mut fast_ctx).unwrap();
+        assert!(!out_fast.code.is_empty());
+        let out2_fast = isa.compile_function(&m2.decls, m2.bodies[0].as_ref().unwrap(), &mut fast_ctx).unwrap();
+        assert!(!out2_fast.code.is_empty());
     }
 }

@@ -92,6 +92,23 @@ fn lsda_align(table: &[u8]) -> u64 {
     if table.starts_with(&[0xff, 0xff, 0x01]) { 1 } else { 4 }
 }
 
+/// Pads an x86-64 executable section to `align` bytes with `int3` (`0xCC`) so
+/// gaps between functions in a shared `.text` section never decode as
+/// zero-byte `add [rax], al`.
+pub(crate) fn pad_x86_text(obj: &mut object::write::Object<'_>, sec: object::write::SectionId, align: u64) {
+    const INT3: [u8; 64] = [0xCC; 64];
+    let align = align.max(1) as usize;
+    let rem = obj.section_mut(sec).data().len() % align;
+    if rem != 0 {
+        let mut pad = align - rem;
+        while pad > 0 {
+            let chunk = pad.min(INT3.len());
+            obj.append_section_data(sec, &INT3[..chunk], 1);
+            pad -= chunk;
+        }
+    }
+}
+
 /// Writes an object file for `triple` containing the compiled `funcs` and
 /// every data object defined in `decls`. Function declarations absent from
 /// `funcs` become undefined (imported) symbols only when referenced;
@@ -109,7 +126,7 @@ pub fn write_object(
         return Err(ObjectError(format!("weak imports require ELF or Wasm (target format {:?})", triple.format)));
     }
     if triple.format != BinaryFormat::Wasm {
-        check_bounds(decls, funcs)?;
+        check_bounds(triple, decls, funcs)?;
     }
     match triple.format {
         BinaryFormat::MachO => macho::write(triple, decls, funcs, opts),
@@ -132,7 +149,7 @@ pub fn write_object(
 /// or emit an object whose relocations patch bytes outside their section:
 /// function and data ids must name declarations, and every relocated field
 /// must lie inside its function's code or its data object's bytes.
-fn check_bounds(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Result<(), ObjectError> {
+fn check_bounds(triple: &Triple, decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Result<(), ObjectError> {
     let func_ok = |f: FuncId| f.index() < decls.funcs.len();
     let data_ok = |d: forge_ir::DataId| d.index() < decls.datas.len();
     let inside = |offset: u32, width: u64, len: usize| u64::from(offset) + width <= len as u64;
@@ -141,6 +158,14 @@ fn check_bounds(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)]) -> Re
             return Err(ObjectError(format!("compiled function {} is not declared", id.index())));
         }
         let name = &decls.func(*id).name;
+        for table in &cf.jump_tables {
+            if triple.format != BinaryFormat::Elf || triple.arch != forge_codegen::Arch::X86_64 {
+                return Err(ObjectError(format!("{name}: out-of-line jump tables require x86-64 ELF")));
+            }
+            if !inside(table.lea, 4, cf.code.len()) || table.targets.iter().any(|&t| !inside(t, 1, cf.code.len())) {
+                return Err(ObjectError(format!("{name}: jump table reference outside the function")));
+            }
+        }
         for r in &cf.relocs {
             let width = if r.kind == RelocKind::Abs64 { 8 } else { 4 };
             if !inside(r.offset, width, cf.code.len()) {

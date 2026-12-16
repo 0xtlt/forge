@@ -346,10 +346,16 @@ fn multi_worktree_hardlink_dedup_freshness_and_store_integrity() {
         assert_eq!(md.permissions().mode() & 0o777, 0o444, "wt1 {} should be 0444", rel.display());
         wt1_rlib_info.insert(rel.clone(), (md.dev(), md.ino(), md.modified().unwrap()));
     }
-    // `.rmeta` and final binary must never be hardlinked.
+    // `.rmeta` and final binary must never be hardlinked into the store.
+    // (With incremental warming active, rustc itself may hardlink `.rmeta` into
+    // `target/<profile>/incremental/`, giving `nlink == 2` within the checkout.)
     for (rel, path) in collect_ext_files(&wt1_profile, "rmeta") {
         let md = fs::symlink_metadata(&path).unwrap();
-        assert_eq!(md.nlink(), 1, "wt1 {} must not be hardlinked", rel.display());
+        assert!(
+            !store_inodes.contains_key(&(md.dev(), md.ino())),
+            "wt1 {} must not share a store blob inode",
+            rel.display()
+        );
         assert_eq!(md.permissions().mode() & 0o777, 0o644, "wt1 {} must be 0644", rel.display());
     }
     let wt1_bin = wt1_profile.join("app");

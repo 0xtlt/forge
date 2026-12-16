@@ -71,6 +71,10 @@
 
             cargoLock.lockFile = ./Cargo.lock;
 
+            # Nixpkgs' Cargo setup hook selects system libraries for aws-lc-sys and zstd-sys.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.aws-lc pkgs.zstd ];
+
             # The backend links against the unwrapped toolchain sysroot.
             auditable = false;
             doCheck = false;

@@ -52,7 +52,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use forge_ir::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::{OptLevel, PassCtx, run_passes};
@@ -969,7 +969,7 @@ fn body_has_feature_blocked_calls(
         {
             let gd = decls.func(callee);
             inline_body_eligible(gd, &cd.body)
-                && (!target_features_compatible(fid_decl, body, gd, &cd.body)
+                && (!target_features_compatible(fid_decl, body, gd, &cd.body, decls)
                     || cd.has_feature_blocked_calls)
         } else {
             false
@@ -1330,6 +1330,7 @@ fn break_cycles(
     succ: Vec<Vec<FuncId>>,
     sizes: &[usize],
     single: &[bool],
+    always: &[bool],
 ) -> (Vec<u32>, BitSet, Vec<Vec<FuncId>>) {
     let mut head = BitSet::new(nf);
     let mut cur = succ;
@@ -1347,7 +1348,12 @@ fn break_cycles(
         for &c in &scc {
             count[c as usize] += 1;
         }
-        let big: Vec<bool> = (0..nf).map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL && !(single[f] && sizes[f] <= SINGLE)).collect();
+        // Never cut an `#[inline(always)]` member: its callers still need
+        // its body. Cutting another member of its cycle keeps the remaining
+        // graph acyclic without blocking the requested inlining.
+        let big: Vec<bool> = (0..nf)
+            .map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL && !(single[f] && sizes[f] <= SINGLE) && !always[f])
+            .collect();
         for (f, &is_big) in big.iter().enumerate() {
             if is_big {
                 head.insert(f);
@@ -1372,7 +1378,14 @@ fn break_cycles(
             if count[c] < 2 {
                 continue;
             }
-            if pick[c].is_none_or(|g| sizes[f] > sizes[g] || (sizes[f] == sizes[g] && f < g)) {
+            // When a small cycle still needs a cut, prefer a member without
+            // the always-inline hint so an always member can stay ordered.
+            let better = match pick[c] {
+                None => true,
+                Some(g) if always[g] != always[f] => !always[f],
+                Some(g) => sizes[f] > sizes[g] || (sizes[f] == sizes[g] && f < g),
+            };
+            if better {
                 pick[c] = Some(f);
             }
         }
@@ -1771,7 +1784,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         propagate_wrappers(&mut loop_called);
     }
-    let (scc, head, mut succ) = break_cycles(nf, succ, &sizes, &single);
+    let always: Vec<bool> = (0..nf).map(|i| decls.funcs[i].inline == InlineHint::Always).collect();
+    let (scc, head, mut succ) = break_cycles(nf, succ, &sizes, &single, &always);
     // AttrView hides all address-taken functions. Callees can also check
     // the caller's exact dependencies, so it can still inline a known
     // direct call to a function whose address is taken elsewhere.
@@ -1956,7 +1970,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                         {
                             let gd = decls.func(callee);
                             if inline_body_eligible(gd, &cd.body)
-                                && (!target_features_compatible(fid_decl, &body, gd, &cd.body)
+                                && (!target_features_compatible(fid_decl, &body, gd, &cd.body, decls)
                                     || cd.has_feature_blocked_calls)
                             {
                                 has_feature_blocked_calls = true;
@@ -2547,7 +2561,7 @@ fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Optio
             && tiny
                 .get(g.index())
                 .and_then(|t| t.as_ref())
-                .is_some_and(|(b, is_simd)| *is_simd && target_features_compatible(caller_decl, f, decls.func(g), b))
+                .is_some_and(|(b, is_simd)| *is_simd && target_features_compatible(caller_decl, f, decls.func(g), b, decls))
     });
     let changed = inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| {
         if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
@@ -2684,7 +2698,7 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
                     && bodies.get(&g).is_some_and(|lb| {
                         let scope = if lv == OptLevel::O1 { lb.o1 } else { lb.o2 };
                         scope != LateScope::Never
-                            && target_features_compatible(caller_decl, f, decls.func(g), &lb.body)
+                            && target_features_compatible(caller_decl, f, decls.func(g), &lb.body, decls)
                     })
             });
             any.then_some((fid, gs, f))
@@ -2735,6 +2749,183 @@ fn catches_in_pad(f: &Function, b: Block, body: &Function, decls: &ModuleDecls) 
     decls.msvc_eh && forge_ir::unwind::catches(body) && forge_ir::unwind::cleanup_blocks(f).get(b.index()).copied().unwrap_or(false)
 }
 
+/// Does code read the exception that the landing pad `pad` produces (as
+/// `catch_unwind` does), directly or through the block parameters it is
+/// passed to? An unknown pad (one without a `landingpad`) is treated as
+/// reading it.
+fn reads_exception(f: &Function, pad: Block) -> bool {
+    let Some(e) = f.block_insts(pad).iter().find(|&&i| matches!(*f.inst(i), InstData::LandingPad)).map(|&i| f.first_result(i)) else {
+        return true;
+    };
+    // Every use of `e` (or a block parameter it flows into) is dominated by its
+    // definition, so it must be reachable from `pad`.
+    let mut reach = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![pad];
+    while let Some(b) = stack.pop() {
+        if seen.insert(b) {
+            reach.push(b);
+            stack.extend(f.successors(b));
+        }
+    }
+    let mut held = vec![e];
+    let mut k = 0;
+    while k < held.len() {
+        let v = held[k];
+        k += 1;
+        for &b in &reach {
+            for &i in f.block_insts(b) {
+                let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                f.for_each_arg(i, |a| args.push(f.resolve(a)));
+                f.for_each_dest(i, |d| {
+                    for (&p, &a) in f.block_params(d.block).iter().zip(f.list(d.args)) {
+                        let a = f.resolve(a);
+                        if let Some(j) = args.iter().position(|&x| x == a) {
+                            args.swap_remove(j);
+                        }
+                        if a == v && !held.contains(&p) {
+                            held.push(p);
+                        }
+                    }
+                });
+                if args.contains(&v) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_resume(f: &Function, decls: &ModuleDecls, inst: Inst) -> bool {
+    matches!(*f.inst(inst), InstData::Call { callee, .. } if decls.func(callee).name == "_Unwind_Resume")
+}
+
+fn normal_successors(f: &Function, b: Block) -> SmallVec<[Block; 2]> {
+    match f.terminator(b).map(|t| *f.inst(t)) {
+        Some(InstData::Invoke { normal, .. }) => smallvec::smallvec![normal.block],
+        _ => f.successors(b),
+    }
+}
+
+/// If the handler of catch pad `pad` cannot continue (it neither returns,
+/// resumes, nor joins non-dead-end code reached from outside the handler),
+/// returns the blocks normally reachable from `pad`. Mirrors
+/// `forge_codegen::wineh::handler_continues` after `split_unwind_edges`:
+/// sibling unwind edges into `pad` become joins into `pad` (minus its
+/// `landingpad`) unless every block reachable from `pad` is a dead end.
+fn handler_region_if_not_continuing(f: &Function, decls: &ModuleDecls, pad: Block) -> Option<FxHashSet<Block>> {
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![pad];
+    while let Some(b) = stack.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        // Every block reachable from `pad` must be a dead end (no return,
+        // invoke, resume, or nested landingpad, and must have a terminator):
+        // once `split_unwind_edges` splits `pad`, sibling unwind edges jump to
+        // `pad` minus its `landingpad`, which `wineh::handler_continues` counts
+        // as a join unless `pad` itself is a dead end (and dead ends are closed
+        // under successors).
+        if f.terminator(b).is_none()
+            || f.block_insts(b).iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Return { .. } | InstData::Invoke { .. })
+                    || (b != pad && matches!(*f.inst(i), InstData::LandingPad))
+                    || is_resume(f, decls, i)
+            })
+        {
+            return None;
+        }
+        stack.extend(f.successors(b));
+    }
+    Some(seen)
+}
+
+/// Per-function cache for MSVC terminate-pad checks during inlining.
+#[derive(Default)]
+struct TerminatePadCache {
+    pads: FxHashMap<Block, Option<Vec<Block>>>,
+    /// Blocks in the normal-reachable region of any cached terminate pad;
+    /// inlining into one of them invalidates the cache.
+    watched: FxHashSet<Block>,
+    /// Handler region blocks of any terminate pad already committed to keep an
+    /// inlined cleanup unpromoted; inlining into these cold blocks is refused
+    /// for the rest of the function so a later inline cannot retroactively
+    /// break the committed IR.
+    committed: FxHashSet<Block>,
+}
+
+impl TerminatePadCache {
+    /// Seeds `committed` with the handler region of any terminate pad already
+    /// targeted by a non-resume catching invoke in cleanup code (e.g. left by
+    /// an earlier inlining pass before `inline_tiny`).
+    fn for_function(f: &Function, decls: &ModuleDecls) -> Self {
+        let mut cache = Self::default();
+        if !decls.msvc_eh || !f.has_invoke() {
+            return cache;
+        }
+        let mut cleanup = FxHashSet::default();
+        let mut stack: Vec<Block> = f
+            .layout
+            .iter()
+            .filter_map(|&b| match f.terminator(b).map(|t| *f.inst(t)) {
+                Some(InstData::Invoke { unwind, catch: false, .. }) => Some(unwind.block),
+                _ => None,
+            })
+            .collect();
+        while let Some(b) = stack.pop() {
+            if cleanup.insert(b) {
+                stack.extend(normal_successors(f, b));
+            }
+        }
+        for &b in &cleanup {
+            let Some(t) = f.terminator(b) else { continue };
+            let InstData::Invoke { unwind, catch: true, .. } = *f.inst(t) else { continue };
+            if f.invoking_call(b).is_some_and(|c| is_resume(f, decls, c)) {
+                continue;
+            }
+            if let Some(region) = handler_region_if_not_continuing(f, decls, unwind.block) {
+                cache.committed.extend(region);
+            }
+        }
+        cache
+    }
+
+    fn is_committed(&self, b: Block) -> bool {
+        self.committed.contains(&b)
+    }
+
+    fn on_inline(&mut self, b: Block) {
+        if !self.watched.is_empty() && self.watched.contains(&b) {
+            self.pads.clear();
+            self.watched.clear();
+        }
+    }
+
+    /// With MSVC C++ EH, is `pad` a terminate pad (`catch (...)` that neither
+    /// reads the exception nor can continue)? Matches `forge_codegen::wineh`.
+    fn is_terminate_pad(&mut self, f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
+        if let Some(entry) = self.pads.get(&pad) {
+            return entry.is_some();
+        }
+        let region = handler_region_if_not_continuing(f, decls, pad)
+            .filter(|_| !reads_exception(f, pad))
+            .map(|seen| {
+                self.watched.extend(seen.iter().copied());
+                seen.into_iter().collect::<Vec<_>>()
+            });
+        let res = region.is_some();
+        self.pads.insert(pad, region);
+        res
+    }
+
+    fn commit(&mut self, pad: Block) {
+        if let Some(Some(region)) = self.pads.get(&pad) {
+            self.committed.extend(region.iter().copied());
+        }
+    }
+}
+
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
@@ -2751,7 +2942,7 @@ fn inline_calls_of<'a>(
 ) -> bool {
     let caller_decl = decls.func(fid);
     if !direct_callees(f).any(|g| {
-        body_of(g, loops).is_some_and(|body| target_features_compatible(caller_decl, f, decls.func(g), body))
+        body_of(g, loops).is_some_and(|body| target_features_compatible(caller_decl, f, decls.func(g), body, decls))
     }) {
         return false;
     }
@@ -2764,11 +2955,15 @@ fn inline_calls_of<'a>(
         Vec::new()
     };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
+    let mut terminate_pads = TerminatePadCache::for_function(f, decls);
     let mut work: Vec<(Block, u8)> = f.layout.iter().rev().map(|&b| (b, 0)).collect();
     let mut count = 0usize;
     while let Some((b, depth)) = work.pop() {
         if max_caller_size.is_some_and(|limit| caller_size >= limit) {
             break;
+        }
+        if terminate_pads.is_committed(b) {
+            continue;
         }
         if skip_cold
             && (is_cold_block(f, b, decls)
@@ -2787,7 +2982,7 @@ fn inline_calls_of<'a>(
             InstData::Call { callee, args } => {
                 body_of(callee, looped)
                     .filter(|body| {
-                        target_features_compatible(caller_decl, f, decls.func(callee), body)
+                        target_features_compatible(caller_decl, f, decls.func(callee), body, decls)
                             && call_matches_signature(f, i, args, &body.sig)
                             && !catches_in_pad(f, b, body, decls)
                     })
@@ -2797,7 +2992,7 @@ fn inline_calls_of<'a>(
         });
         let Some((pos, call, body)) = pick else { continue };
         let body_cost = if max_caller_size.is_some() { inline_cost(body) } else { 0 };
-        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls));
+        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls), Some(&mut terminate_pads));
         if max_caller_size.is_some() {
             caller_size = caller_size.saturating_add(body_cost);
         }
@@ -2914,6 +3109,14 @@ pub fn inline_always(m: &mut Module) -> bool {
             // Unoptimized code keeps every variable in a place of its own,
             // as without inlining (rustc gives `-O0` no lifetime markers).
             crate::util::drop_lifetimes_where(&mut f, |_| true);
+            // With MSVC C++ EH, inlining a cleanup under a non-terminate catch
+            // pad promotes the cleanup to a catch handler whose `_Unwind_Resume`
+            // targets the outer pad; `wineh` rejects a catch handler that
+            // resumes, so chain those resumes into jumps even at O0.
+            if m.decls.msvc_eh && m.decls.unwind {
+                let cx = PassCtx { decls: &m.decls, level: OptLevel::O0, attrs: None };
+                crate::cfg_simplify::chain_resumes(&mut f, &cx);
+            }
             inlined = true;
         }
         m.bodies[i] = Some(f);
@@ -3041,8 +3244,14 @@ const O1_THRESHOLD: usize = 16;
 /// At O1, unhinted acyclic zero-slot leaf helpers (comparators, small slice
 /// steps) inline up to this budget without causing transitive inlining.
 const O1_LEAF_THRESHOLD: usize = 28;
-/// At O1, `#[inline]` callees with loops or several non-cold calls stay capped.
+/// At O1, `#[inline]` callees with loops or several non-cold calls stay capped
+/// outside loops and when their stack frame exceeds `O1_HINT_LEAF_MAX_SLOTS`.
 const O1_HINT_THRESHOLD: usize = 55;
+/// At O1, `#[inline]` callees with small stack frames (`<= O1_HINT_LEAF_MAX_SLOTS`)
+/// called inside a loop use the same base budget as hinted leaves (receiving the
+/// standard O1 +25% loop bonus on top) so hot loops stop paying a call per
+/// element without bloating non-loop callers or caller stack frames.
+const O1_HINT_LOOP_THRESHOLD: usize = 95;
 /// At O1, acyclic `#[inline]` leaf and single-call helpers (e.g. `core`/`alloc`
 /// iterator steps, UTF-8 encoders/decoders, `String::push`, `Vec::push`,
 /// `char::is_whitespace`, `precondition_check`) inline up to this hot-cost
@@ -3050,7 +3259,7 @@ const O1_HINT_THRESHOLD: usize = 55;
 /// eliminates abstraction overhead even with debug assertions enabled.
 const O1_HINT_LEAF_THRESHOLD: usize = 95;
 const O1_HINT_LEAF_MAX_TOTAL: usize = 160;
-/// Maximum stack slot bytes for an O1 `#[inline]` leaf/single-call helper.
+/// Maximum stack slot bytes for an O1 `#[inline]` leaf/single-call or loop helper.
 const O1_HINT_LEAF_MAX_SLOTS: u32 = 64;
 /// Caller growth cap at O1 (for non-`Always` inlines) to bound compile time.
 const O1_MAX_CALLER_SIZE: usize = 8_000;
@@ -3480,8 +3689,9 @@ fn target_features_compatible(
     caller_body: &Function,
     callee_decl: &FuncDecl,
     callee_body: &Function,
+    decls: &ModuleDecls,
 ) -> bool {
-    if !callee_decl.target_features_compatible_with(caller_decl) {
+    if !callee_decl.target_features_compatible_with_arch(caller_decl, decls.target_arch()) {
         return false;
     }
     if callee_body.aarch64_fp16 == Some(true) && caller_body.aarch64_fp16 == Some(false) {
@@ -3519,6 +3729,7 @@ fn inline_candidate<'a>(
     caller_body: &Function,
     callee: FuncId,
     d: &FuncDecl,
+    decls: &ModuleDecls,
     callees: &Callees<'a>,
     loop_depth: u32,
 ) -> Option<&'a Done> {
@@ -3529,7 +3740,7 @@ fn inline_candidate<'a>(
         return None;
     }
     let cd = callees.get(callee)?;
-    (inline_body_eligible(d, &cd.body) && target_features_compatible(caller_decl, caller_body, d, &cd.body))
+    (inline_body_eligible(d, &cd.body) && target_features_compatible(caller_decl, caller_body, d, &cd.body, decls))
         .then_some(cd)
 }
 
@@ -3581,6 +3792,11 @@ fn should_inline(
         && !cd.has_indirect_call
         && cd.non_cold_calls <= 1
         && cd.slot_bytes <= O1_HINT_LEAF_MAX_SLOTS;
+    let o1_hint_loop = level == OptLevel::O1
+        && d.inline == InlineHint::Hint
+        && !o1_hint_leaf
+        && loop_depth > 0
+        && cd.slot_bytes <= O1_HINT_LEAF_MAX_SLOTS;
     let eff_sites = info.effective_sites(callee, d);
     let base = match level {
         OptLevel::O0 => return None,
@@ -3614,6 +3830,8 @@ fn should_inline(
         if level == OptLevel::O1 {
             threshold = if o1_hint_leaf {
                 O1_HINT_LEAF_THRESHOLD
+            } else if o1_hint_loop {
+                O1_HINT_LOOP_THRESHOLD
             } else {
                 O1_HINT_THRESHOLD
             };
@@ -3782,6 +4000,15 @@ const MAX_CALLER_SIZE: usize = 60_000;
 /// optimizing compiler built this way is the same size (88.61 MB of code
 /// against 88.63 MB) and runs the same number of instructions.
 const MOVED_BODY_ROOM: usize = 1500;
+
+/// Extra IR budget an explicit `#[target_feature]` caller may spend past
+/// `max_size` on small zero-slot acyclic leaf helpers (e.g. slice/iterator
+/// helpers that would otherwise pay `vzeroupper` and YMM spills across an
+/// out-of-line call).
+const FEATURE_CALLER_LEAF_ROOM: usize = 1500;
+/// Maximum copies of any single small zero-slot leaf helper admitted past
+/// `max_size` via the explicit `#[target_feature]` caller exemption.
+const FEATURE_CALLER_LEAF_MAX_COPIES: u32 = 8;
 
 /// The O3 threshold for a callee with more than `O3_FEW_SITES` call sites.
 const O3_THRESHOLD: usize = 110;
@@ -4343,9 +4570,12 @@ fn drop_info(f: &Function, decls: &ModuleDecls) -> DropInfo {
     for i in insts() {
         if f.inst(i).is_terminator() {
             f.for_each_dest(i, |bc| {
-                for (k, &a) in f.list(bc.args).iter().enumerate() {
+                // A block outside the layout can be dead code that still
+                // passes arguments to a block whose parameters a pass
+                // removed: those arguments flow nowhere.
+                for (&a, &p) in f.list(bc.args).iter().zip(f.block_params(bc.block)) {
                     let a = f.resolve(a);
-                    let e = srcs.entry(f.block_params(bc.block)[k]).or_default();
+                    let e = srcs.entry(p).or_default();
                     if !e.contains(&a) {
                         e.push(a);
                     }
@@ -4559,6 +4789,7 @@ fn inline_into(
     };
     let mut in_pad: Vec<bool> = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
+    let mut terminate_pads = TerminatePadCache::for_function(f, decls);
     // Visit hotter blocks before rare/conditional switch arms so caller growth
     // and `REPEAT_MAX` budgets go to hot sites first. Within each tier, keep
     // layout order.
@@ -4704,6 +4935,10 @@ fn inline_into(
     let mut copies = 0usize;
     // What the footprint budget has been charged (see `FOOTPRINT_MIN`).
     let mut footprint_copies = 0usize;
+    // Extra cost and per-callee copy counts spent past `max_size` for small
+    // acyclic leaves in explicit `#[target_feature]` callers.
+    let mut feature_caller_leaf_cost = 0usize;
+    let mut feature_caller_leaf_copies: FxHashMap<FuncId, u32> = FxHashMap::default();
     let cold_wasm_o3 = decls.ptr_32 && level >= OptLevel::O3;
     let is_cold_callee = |g: FuncId| {
         let gd = decls.func(g);
@@ -4740,7 +4975,7 @@ fn inline_into(
             work.extend(all.into_iter().rev());
             continue;
         };
-        if !live[b.index()] {
+        if !live[b.index()] || terminate_pads.is_committed(b) {
             continue;
         }
         let pgo_site = classify_pgo_site(f, b, info);
@@ -4753,6 +4988,7 @@ fn inline_into(
         let mut pick = None;
         let mut shared_copy = false;
         let mut footprint_charge = 0usize;
+        let mut picked_feature_caller_leaf = false;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
                 if judged(callee) && !pgo_hot && !block_freopen {
@@ -4761,7 +4997,7 @@ fn inline_into(
                 let reopen = block_ponly && reopened.iter().any(|&(g, n)| g == callee && n > 0);
                 let lvl_depth = if reopen { real_depth.get(&b).copied() } else { None }.unwrap_or_else(|| depth.get(b.index()).copied().unwrap_or(0));
                 let d = decls.func(callee);
-                let Some(dn) = inline_candidate(decls.func(fid), f, callee, d, callees, lvl_depth) else { continue };
+                let Some(dn) = inline_candidate(decls.func(fid), f, callee, d, decls, callees, lvl_depth) else { continue };
                 if !call_matches_signature(f, i, args, &dn.body.sig) {
                     continue;
                 }
@@ -5045,6 +5281,27 @@ fn inline_into(
                         } else {
                             xlimit
                         };
+                        let xlimit = if xoverride.is_none()
+                            && caller_size == 0
+                            && level >= OptLevel::O2
+                            && !decls.ptr_32
+                            && pgo_site != PgoSite::Cold
+                            && !cold
+                            && !pad
+                            && decls.func(fid).explicit_target_features
+                            && dn.is_leaf()
+                            && !dn.has_loop
+                            && dn.slot_bytes == 0
+                        {
+                            let leaf_limit = if lvl_depth > 0 || info.loop_called.contains(fid.index()) {
+                                REPEAT_COST
+                            } else {
+                                REPEAT_NOLOOP_COST
+                            };
+                            if dn.cost <= leaf_limit { xlimit.max(leaf_limit) } else { xlimit }
+                        } else {
+                            xlimit
+                        };
                         let xfast = if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && pgo_site != PgoSite::Cold && !cold && !pad && !is_rare && !dn.has_loop {
                             xlimit.max(16)
                         } else {
@@ -5240,7 +5497,7 @@ fn inline_into(
                             || (dn.non_cold_calls >= 2 && (cost > O3_THRESHOLD || dn.slot_bytes >= 64))
                     };
                     let unlocks_features = dn.has_feature_blocked_calls
-                        && !target_features_compatible(d, &dn.body, decls.func(fid), f);
+                        && !target_features_compatible(d, &dn.body, decls.func(fid), f, decls);
                     if !single
                         && d.inline != InlineHint::Always
                         && !unlocks_features
@@ -5370,11 +5627,47 @@ fn inline_into(
                     let always = decls.func(callee).inline == InlineHint::Always;
                     let d = decls.func(callee);
                     let moved = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
-                    if size + cost <= max_size
+                    // Inside an explicit `#[target_feature]` function (e.g.
+                    // `vectorize_avx2` after adopting a large `#[inline(always)]`
+                    // body and SIMD feature leaves), leaving tiny register-only
+                    // acyclic leaf helpers such as stdlib slice/iterator methods
+                    // (`as_chunks_mut`, `chunks_exact_mut`, `ChunksMut::next`,
+                    // `as_chunks`) out of line costs a `call`, `vzeroupper`,
+                    // vector-register spills, and `sret` stack traffic.
+                    // Require `dn.slot_bytes == 0` so stack-slot-bearing callees
+                    // cannot introduce stack traffic or split wide vector stores
+                    // in large SIMD callers (e.g. ChaCha20 `impl_avx2`), and
+                    // bound this exemption to `MAX_CALLER_SIZE`, a fixed extra
+                    // IR budget (`FEATURE_CALLER_LEAF_ROOM`), and a per-callee
+                    // copy cap (`FEATURE_CALLER_LEAF_MAX_COPIES`).
+                    let fits_normal = size + cost <= max_size
                         || ((always || feature_leaf) && size + cost <= 200_000)
                         || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD)
-                        || (moved && size + cost <= (max_size + MOVED_BODY_ROOM).min(MAX_CALLER_SIZE))
-                    {
+                        || (moved && size + cost <= (max_size + MOVED_BODY_ROOM).min(MAX_CALLER_SIZE));
+                    let leaf_limit = if lvl_depth > 0 || info.loop_called.contains(fid.index()) {
+                        REPEAT_COST
+                    } else {
+                        REPEAT_NOLOOP_COST
+                    };
+                    let by_feature_caller_leaf = !fits_normal
+                        && caller_size == 0
+                        && level >= OptLevel::O2
+                        && !decls.ptr_32
+                        && pgo_site != PgoSite::Cold
+                        && !cold
+                        && !pad
+                        && !partial
+                        && decls.func(fid).explicit_target_features
+                        && dn.is_leaf()
+                        && !dn.has_loop
+                        && dn.slot_bytes == 0
+                        && dn.cost <= leaf_limit
+                        && size + cost <= MAX_CALLER_SIZE
+                        && feature_caller_leaf_cost + cost <= FEATURE_CALLER_LEAF_ROOM
+                        && feature_caller_leaf_copies.get(&callee).copied().unwrap_or(0)
+                            < FEATURE_CALLER_LEAF_MAX_COPIES;
+                    if fits_normal || by_feature_caller_leaf {
+                        picked_feature_caller_leaf = by_feature_caller_leaf;
                         let admitted_partial = partial;
                         // A very widely shared looping helper that would
                         // otherwise be fully inlined here keeps only the fast
@@ -5418,6 +5711,10 @@ fn inline_into(
             }
         }
         let Some((pos, call, callee, dn, cost, admitted_partial, dropped, had_consts, plan, site_depth)) = pick else { continue };
+        if picked_feature_caller_leaf {
+            feature_caller_leaf_cost += cost;
+            *feature_caller_leaf_copies.entry(callee).or_insert(0) += 1;
+        }
         if block_ponly && let Some(r) = reopened.iter_mut().find(|r| r.0 == callee && r.1 > 0) {
             r.1 -= 1;
         }
@@ -5441,7 +5738,7 @@ fn inline_into(
                 run_copies.push(run);
             }
         }
-        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
+        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls), Some(&mut terminate_pads));
         // What follows the call runs when the call returns.
         runs.insert(cont, run_of(&runs, b));
         // The calls of the body that are waiting for `inline_late_calls`
@@ -5512,7 +5809,7 @@ fn inline_into(
         let reopen_features = !only
             && level >= OptLevel::O1
             && dn.has_feature_blocked_calls
-            && !target_features_compatible(decls.func(callee), body, decls.func(fid), f);
+            && !target_features_compatible(decls.func(callee), body, decls.func(fid), f, decls);
         if reopen_features {
             if !actual_partial && crate::util::may_have_loops(body) {
                 let li = crate::util::analyses_loops(body);
@@ -5620,7 +5917,7 @@ fn inline_into(
 /// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
 /// cloned blocks (in callee layout order) and the continuation block.
 pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &Function) -> (SmallVec<[Block; 4]>, Block) {
-    inline_call_ex(f, b, pos, call, callee, None, None)
+    inline_call_ex(f, b, pos, call, callee, None, None, None)
 }
 
 #[derive(Default)]
@@ -5642,6 +5939,7 @@ thread_local! {
     };
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_call_ex(
     f: &mut Function,
     b: Block,
@@ -5650,7 +5948,11 @@ fn inline_call_ex(
     callee: &Function,
     partial: Option<(&Partial, FuncId)>,
     decls: Option<&ModuleDecls>,
+    mut terminate_pads: Option<&mut TerminatePadCache>,
 ) -> (SmallVec<[Block; 4]>, Block) {
+    if let Some(cache) = terminate_pads.as_mut() {
+        cache.on_inline(b);
+    }
     let InstData::Call { args, .. } = *f.inst(call) else { unreachable!() };
     let skip = |cb: Block| partial.is_some_and(|(p, _)| p.region[cb.index()]);
     let args: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
@@ -5982,6 +6284,24 @@ fn inline_call_ex(
         && f.invoking_call(cont).is_none()
     {
         f.insts[t.index()] = InstData::Jump { dest: normal };
+        // With MSVC C++ EH a pad that neither reads the exception nor can
+        // continue is `catch (...)` alone: a terminate pad (a function that
+        // cannot unwind). Its try block covers the states of the body's
+        // cleanups, so the CRT finds it without them catching, and a catch
+        // handler that resumes is not something `forge_codegen::wineh` can
+        // build. A catch-all pad that continues (swallows the exception) is
+        // not a terminate pad, so cleanups inlined under it must still be
+        // promoted.
+        let is_term = catch
+            && decls.is_some_and(|d| {
+                d.msvc_eh
+                    && match terminate_pads.as_mut() {
+                        Some(cache) => cache.is_terminate_pad(f, d, unwind.block),
+                        None => TerminatePadCache::default().is_terminate_pad(f, d, unwind.block),
+                    }
+            });
+        let promote = catch && !is_term;
+        let mut kept_cleanup = false;
         let mut k = 0;
         while k < blocks.len() {
             let nb = blocks[k];
@@ -5990,11 +6310,14 @@ fn inline_call_ex(
             // under a catching call, the body's own cleanups (which end by
             // resuming, to that pad) must stop the search themselves, or it
             // walks past the frame that catches.
-            if catch
-                && let Some(&last) = f.blocks[nb.index()].insts.last()
+            if let Some(&last) = f.blocks[nb.index()].insts.last()
                 && let InstData::Invoke { catch: inner, .. } = &mut f.insts[last.index()]
             {
-                *inner = true;
+                if promote {
+                    *inner = true;
+                } else if is_term && !*inner {
+                    kept_cleanup = true;
+                }
             }
             let own = f.invoking_call(nb);
             let insts = &f.blocks[nb.index()].insts;
@@ -6023,6 +6346,11 @@ fn inline_call_ex(
             );
             f.append_inst(nb, inv);
             blocks.insert(k, rest);
+        }
+        if kept_cleanup
+            && let Some(cache) = terminate_pads.as_mut()
+        {
+            cache.commit(unwind.block);
         }
     }
     if [bmap.capacity(), vmap.capacity(), smap.capacity(), sigmap.capacity()].into_iter().all(|cap| cap <= 1 << 16) {
@@ -9126,6 +9454,166 @@ block0(x: i64, y: i64):
             assert!(calls(&opt, "caller", kept), "expected @{kept} kept out of line at O1:\n{opt}");
         }
         check_run(&orig, &opt, "caller", &[11, 3]);
+    }
+
+    #[test]
+    fn o1_inlines_small_stack_hint_helper_only_inside_loops() {
+        // Cost ~80: above O1_HINT_THRESHOLD (55) and its loop bonus (68),
+        // within O1_HINT_LOOP_THRESHOLD (95), with a live 64-byte stack slot.
+        let loop_body = chain("q", "acc", "i", 32);
+        let src = format!(
+            r#"func @hint_loop_helper(i64, i64) -> i64 local inlinehint {{
+  ss0 = slot 64 align 8
+block0(x: i64, n: i64):
+  p0 = stack_addr ss0
+  k56 = iconst.i64 56
+  one = iconst.i64 1
+  off0 = band x, k56
+  ptr0 = iadd p0, off0
+  store notrap x, ptr0
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+{loop_body}  off = band i, k56
+  qp = iadd p0, off
+  store notrap q32, qp
+  ld = load.i64 notrap qp
+  a2 = iadd acc, ld
+  i2 = isub i, one
+  brif i2, block1(a2, i2), block2
+block2:
+  return a2
+}}
+func @loop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r = call @hint_loop_helper(acc, i)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block2
+block2:
+  return r
+}}
+func @nonloop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  r = call @hint_loop_helper(x, n)
+  return r
+}}
+func @nonloop_other(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  r = call @hint_loop_helper(x, n)
+  return r
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O1);
+        verify_module(&opt).unwrap();
+        let helper_id = opt.decls.func_by_name("hint_loop_helper").unwrap();
+        let helper_body = opt.body(helper_id).unwrap();
+        let helper_cost = callee_cost(helper_body, &opt.decls, 0, &[]);
+        assert!(
+            helper_cost > O1_HINT_THRESHOLD + O1_HINT_THRESHOLD / 4 && helper_cost <= O1_HINT_LOOP_THRESHOLD,
+            "expected helper cost in (68, 95], got {helper_cost}"
+        );
+        assert!(
+            !calls(&opt, "loop_caller", "hint_loop_helper"),
+            "expected small-stack #[inline] helper inlined inside loop at O1:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "nonloop_caller", "hint_loop_helper"),
+            "expected same #[inline] helper kept out of line outside loops at O1:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "nonloop_other", "hint_loop_helper"),
+            "expected same #[inline] helper kept out of line outside loops at O1:\n{opt}"
+        );
+        check_run(&orig, &opt, "loop_caller", &[11, 3]);
+        check_run(&orig, &opt, "nonloop_caller", &[11, 3]);
+    }
+
+    #[test]
+    fn o1_keeps_large_stack_hint_helper_out_of_line_in_loops() {
+        // Same ~80-op hinted loop helper, but with a live 64 KiB stack slot
+        // (> O1_HINT_LEAF_MAX_SLOTS): must not get the raised loop budget.
+        let loop_body = chain("q", "acc", "i", 32);
+        let src = format!(
+            r#"func @big_stack_hint(i64, i64) -> i64 local inlinehint {{
+  ss0 = slot 65536 align 16
+block0(x: i64, n: i64):
+  p0 = stack_addr ss0
+  mask = iconst.i64 65528
+  one = iconst.i64 1
+  off0 = band x, mask
+  ptr0 = iadd p0, off0
+  store notrap x, ptr0
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+{loop_body}  off = band i, mask
+  qp = iadd p0, off
+  store notrap q32, qp
+  ld = load.i64 notrap qp
+  a2 = iadd acc, ld
+  i2 = isub i, one
+  brif i2, block1(a2, i2), block2
+block2:
+  return a2
+}}
+func @loop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r = call @big_stack_hint(acc, i)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block2
+block2:
+  return r
+}}
+func @other_loop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r = call @big_stack_hint(acc, i)
+  i2 = isub i, one
+  brif i2, block1(r, i2), block2
+block2:
+  return r
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O1);
+        verify_module(&opt).unwrap();
+        let helper_id = opt.decls.func_by_name("big_stack_hint").unwrap();
+        let helper_body = opt.body(helper_id).unwrap();
+        assert!(
+            helper_body.slots.iter().any(|s| s.size == 65536)
+                && helper_body.layout_insts().any(|(_, i)| matches!(helper_body.inst(i), InstData::StackAddr { .. })),
+            "big_stack_hint must retain its 64 KiB stack slot so slot_bytes > O1_HINT_LEAF_MAX_SLOTS is exercised"
+        );
+        let helper_cost = callee_cost(helper_body, &opt.decls, 0, &[]);
+        assert!(
+            helper_cost > O1_HINT_THRESHOLD + O1_HINT_THRESHOLD / 4 && helper_cost <= O1_HINT_LOOP_THRESHOLD,
+            "expected big_stack_hint cost in (68, 95], got {helper_cost}"
+        );
+        assert!(
+            calls(&opt, "loop_caller", "big_stack_hint"),
+            "expected large-stack #[inline] helper kept out of line in loop at O1:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "other_loop_caller", "big_stack_hint"),
+            "expected large-stack #[inline] helper kept out of line in loop at O1:\n{opt}"
+        );
+        let caller_body = opt.body(opt.decls.func_by_name("loop_caller").unwrap()).unwrap();
+        let caller_slot_bytes: u32 = caller_body.slots.iter().fold(0u32, |acc, s| acc.saturating_add(s.size));
+        assert_eq!(caller_slot_bytes, 0, "loop_caller stack frame must not inherit 64 KiB slot");
+        check_run(&orig, &opt, "loop_caller", &[11, 3]);
     }
 
     #[test]
@@ -12888,5 +13376,986 @@ block0(x: i64, y: i64):
 {m}");
         assert!(!calls(&m, "caller_a", "tiny_loop"), "small xcrate leaf loop should inline inside loop:
 {m}");
+    }
+
+    #[test]
+    fn drop_info_ignores_arguments_to_a_block_that_lost_its_parameters() {
+        // Dead code outside the layout can still jump with an argument to a
+        // block whose parameter a pass removed.
+        let src = "decl @__rust_dealloc(i64, i64, i64) import
+func @f(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  call @__rust_dealloc(v0, v1, v1)
+  jump block1
+block1:
+  return
+}
+";
+        let mut m = parse_module(src).unwrap();
+        let id = m.bodies.iter().position(Option::is_some).unwrap();
+        let f = m.bodies[id].as_mut().unwrap();
+        let target = f.layout[1];
+        let v0 = f.block_params(f.layout[0])[0];
+        let dead = f.create_block();
+        let dest = f.block_call(target, &[v0]);
+        let jump = f.make_inst(InstData::Jump { dest }, &[]);
+        f.append_inst(dead, jump);
+        let info = drop_info(f, &m.decls);
+        assert!(info.flows.is_empty());
+    }
+
+    #[test]
+    fn target_feature_subset_implications_inline_and_soundness() {
+        // Verify x86-64 transitive target-feature subset inlining and soundness:
+        // - baseline, sse4.1, and avx callees inline into an avx2 caller
+        // - avx callee inlines into an fma caller
+        // - sse2 callee inlines into an aes caller on x86-64
+        // - avx2 callee inlines into an sm4 caller on x86-64
+        // - avx2 callee MUST NOT inline into baseline or avx-only callers
+        // - fma callee MUST NOT inline into avx2-without-fma or sm4-only callers
+        // - avx512f callee MUST NOT inline into avx2 caller
+        // - unknown-feature callee MUST NOT inline into avx2 caller
+        let src = r#"
+func @base_fn(i64) -> i64 local alwaysinline {
+block0(x: i64):
+  k = iconst.i64 1
+  r = iadd x, k
+  return r
+}
+func @sse2_fn(i64) -> i64 local alwaysinline target_features "sse2" {
+block0(x: i64):
+  k = iconst.i64 8
+  r = iadd x, k
+  return r
+}
+func @sse41_fn(i64) -> i64 local alwaysinline target_features "sse4.1" {
+block0(x: i64):
+  k = iconst.i64 2
+  r = iadd x, k
+  return r
+}
+func @avx_fn(i64) -> i64 local alwaysinline target_features "avx" {
+block0(x: i64):
+  k = iconst.i64 3
+  r = iadd x, k
+  return r
+}
+func @avx2_fn(i64) -> i64 local alwaysinline target_features "avx2" {
+block0(x: i64):
+  k = iconst.i64 4
+  r = iadd x, k
+  return r
+}
+func @fma_fn(i64) -> i64 local alwaysinline target_features "fma" {
+block0(x: i64):
+  k = iconst.i64 5
+  r = iadd x, k
+  return r
+}
+func @avx512f_fn(i64) -> i64 local alwaysinline target_features "avx512f" {
+block0(x: i64):
+  k = iconst.i64 6
+  r = iadd x, k
+  return r
+}
+func @unknown_fn(i64) -> i64 local alwaysinline target_features "custom_isa_v9" {
+block0(x: i64):
+  k = iconst.i64 7
+  r = iadd x, k
+  return r
+}
+func @caller_baseline(i64) -> i64 export {
+block0(x: i64):
+  a = call @base_fn(x)
+  b = call @avx2_fn(a)
+  return b
+}
+func @caller_avx(i64) -> i64 export target_features "avx" {
+block0(x: i64):
+  a = call @sse41_fn(x)
+  b = call @avx2_fn(a)
+  return b
+}
+func @caller_avx2(i64) -> i64 export target_features "avx2" {
+block0(x: i64):
+  a = call @base_fn(x)
+  b = call @sse41_fn(a)
+  c = call @avx_fn(b)
+  d = call @avx2_fn(c)
+  e = call @fma_fn(d)
+  f = call @avx512f_fn(e)
+  g = call @unknown_fn(f)
+  return g
+}
+func @caller_fma(i64) -> i64 export target_features "fma" {
+block0(x: i64):
+  a = call @avx_fn(x)
+  b = call @avx2_fn(a)
+  return b
+}
+func @caller_aes(i64) -> i64 export target_features "aes" {
+block0(x: i64):
+  a = call @sse2_fn(x)
+  b = call @avx_fn(a)
+  return b
+}
+func @caller_sm4(i64) -> i64 export target_features "sm4" {
+block0(x: i64):
+  a = call @avx2_fn(x)
+  b = call @fma_fn(a)
+  return b
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let arg = [forge_interp::Val::new(Type::I64, 10)];
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut opt,
+                level,
+                None,
+                "x86_64-unknown-linux-gnu",
+                InlinePolicy::Default,
+            );
+            verify_module(&opt).unwrap();
+
+            assert!(!calls(&opt, "caller_baseline", "base_fn"));
+            assert!(calls(&opt, "caller_baseline", "avx2_fn"), "avx2 must NOT inline into baseline at {level:?}");
+
+            assert!(!calls(&opt, "caller_avx", "sse41_fn"), "sse4.1 must inline into avx at {level:?}");
+            assert!(calls(&opt, "caller_avx", "avx2_fn"), "avx2 must NOT inline into avx-only at {level:?}");
+
+            assert!(!calls(&opt, "caller_avx2", "base_fn"), "baseline must inline into avx2 at {level:?}");
+            assert!(!calls(&opt, "caller_avx2", "sse41_fn"), "sse4.1 must inline into avx2 at {level:?}");
+            assert!(!calls(&opt, "caller_avx2", "avx_fn"), "avx must inline into avx2 at {level:?}");
+            assert!(!calls(&opt, "caller_avx2", "avx2_fn"), "avx2 must inline into avx2 at {level:?}");
+            assert!(calls(&opt, "caller_avx2", "fma_fn"), "fma must NOT inline into avx2-without-fma at {level:?}");
+            assert!(calls(&opt, "caller_avx2", "avx512f_fn"), "avx512f must NOT inline into avx2 at {level:?}");
+            assert!(calls(&opt, "caller_avx2", "unknown_fn"), "unknown feature must NOT inline into avx2 at {level:?}");
+
+            assert!(!calls(&opt, "caller_fma", "avx_fn"), "avx must inline into fma at {level:?}");
+            assert!(calls(&opt, "caller_fma", "avx2_fn"), "avx2 must NOT inline into fma-only at {level:?}");
+
+            assert!(!calls(&opt, "caller_aes", "sse2_fn"), "sse2 must inline into aes on x86-64 at {level:?}");
+            assert!(calls(&opt, "caller_aes", "avx_fn"), "avx must NOT inline into aes at {level:?}");
+
+            assert!(!calls(&opt, "caller_sm4", "avx2_fn"), "avx2 must inline into sm4 on x86-64 at {level:?}");
+            assert!(calls(&opt, "caller_sm4", "fma_fn"), "fma must NOT inline into sm4 at {level:?}");
+
+            for name in ["caller_baseline", "caller_avx", "caller_avx2", "caller_fma", "caller_aes", "caller_sm4"] {
+                let want = forge_interp::run_outcome(&orig, orig.decls.func_by_name(name).unwrap(), &arg, 10_000);
+                let got = forge_interp::run_outcome(&opt, opt.decls.func_by_name(name).unwrap(), &arg, 10_000);
+                forge_interp::check_refines(&want, &got).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_target_feature_subset_inlining_and_soundness() {
+        // Positive on aarch64: baseline callee inlines into aes/sm4/dotprod/sha2/sha3 callers;
+        // neon inlines into aes/sm4/dotprod/sha2/sha3; sha2 inlines into sha3.
+        // Negative (SOUNDNESS): aes/dotprod/sha2/sha3 MUST NOT inline into
+        // baseline or neon-only callers; sha3 MUST NOT inline into sha2-only;
+        // neon MUST NOT inline into bf16-only or i8mm-only callers; on wasm32
+        // (unknown target_arch) aes/sm4 MUST NOT imply neon.
+        let src = r#"
+func @base_fn(i64) -> i64 local alwaysinline {
+block0(x: i64):
+  k = iconst.i64 1
+  r = iadd x, k
+  return r
+}
+func @neon_fn(i64) -> i64 local alwaysinline target_features "neon" {
+block0(x: i64):
+  k = iconst.i64 2
+  r = iadd x, k
+  return r
+}
+func @aes_fn(i64) -> i64 local alwaysinline target_features "aes" {
+block0(x: i64):
+  k = iconst.i64 3
+  r = iadd x, k
+  return r
+}
+func @dotprod_fn(i64) -> i64 local alwaysinline target_features "dotprod" {
+block0(x: i64):
+  k = iconst.i64 4
+  r = iadd x, k
+  return r
+}
+func @sha2_fn(i64) -> i64 local alwaysinline target_features "sha2" {
+block0(x: i64):
+  k = iconst.i64 5
+  r = iadd x, k
+  return r
+}
+func @sha3_fn(i64) -> i64 local alwaysinline target_features "sha3" {
+block0(x: i64):
+  k = iconst.i64 6
+  r = iadd x, k
+  return r
+}
+func @caller_base(i64) -> i64 export {
+block0(x: i64):
+  a = call @aes_fn(x)
+  b = call @dotprod_fn(a)
+  c = call @sha2_fn(b)
+  return c
+}
+func @caller_neon(i64) -> i64 export target_features "neon" {
+block0(x: i64):
+  a = call @base_fn(x)
+  b = call @dotprod_fn(a)
+  c = call @sha2_fn(b)
+  return c
+}
+func @caller_aes(i64) -> i64 export target_features "aes" {
+block0(x: i64):
+  a = call @base_fn(x)
+  b = call @neon_fn(a)
+  c = call @dotprod_fn(b)
+  return c
+}
+func @caller_sm4(i64) -> i64 export target_features "sm4" {
+block0(x: i64):
+  a = call @base_fn(x)
+  b = call @neon_fn(a)
+  c = call @dotprod_fn(b)
+  return c
+}
+func @caller_bf16(i64) -> i64 export target_features "bf16" {
+block0(x: i64):
+  a = call @neon_fn(x)
+  return a
+}
+func @caller_i8mm(i64) -> i64 export target_features "i8mm" {
+block0(x: i64):
+  a = call @neon_fn(x)
+  return a
+}
+func @caller_dotprod(i64) -> i64 export target_features "dotprod" {
+block0(x: i64):
+  a = call @base_fn(x)
+  b = call @neon_fn(a)
+  c = call @sha2_fn(b)
+  return c
+}
+func @caller_sha2(i64) -> i64 export target_features "sha2" {
+block0(x: i64):
+  a = call @base_fn(x)
+  b = call @neon_fn(a)
+  c = call @sha3_fn(b)
+  return c
+}
+func @caller_sha3(i64) -> i64 export target_features "sha3" {
+block0(x: i64):
+  a = call @base_fn(x)
+  b = call @neon_fn(a)
+  c = call @sha2_fn(b)
+  return c
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut opt,
+                level,
+                None,
+                "aarch64-unknown-linux-gnu",
+                InlinePolicy::Default,
+            );
+            verify_module(&opt).unwrap();
+
+            assert!(calls(&opt, "caller_base", "aes_fn"));
+            assert!(calls(&opt, "caller_base", "dotprod_fn"));
+            assert!(calls(&opt, "caller_base", "sha2_fn"));
+
+            assert!(!calls(&opt, "caller_neon", "base_fn"));
+            assert!(calls(&opt, "caller_neon", "dotprod_fn"));
+            assert!(calls(&opt, "caller_neon", "sha2_fn"));
+
+            assert!(!calls(&opt, "caller_aes", "base_fn"));
+            assert!(!calls(&opt, "caller_aes", "neon_fn"), "neon must inline into aes on aarch64 at {level:?}");
+            assert!(calls(&opt, "caller_aes", "dotprod_fn"));
+
+            assert!(!calls(&opt, "caller_sm4", "base_fn"));
+            assert!(!calls(&opt, "caller_sm4", "neon_fn"), "neon must inline into sm4 on aarch64 at {level:?}");
+            assert!(calls(&opt, "caller_sm4", "dotprod_fn"));
+
+            assert!(calls(&opt, "caller_bf16", "neon_fn"), "bf16 must NOT imply neon at {level:?}");
+            assert!(calls(&opt, "caller_i8mm", "neon_fn"), "i8mm must NOT imply neon at {level:?}");
+
+            assert!(!calls(&opt, "caller_dotprod", "base_fn"));
+            assert!(!calls(&opt, "caller_dotprod", "neon_fn"));
+            assert!(calls(&opt, "caller_dotprod", "sha2_fn"));
+
+            assert!(!calls(&opt, "caller_sha2", "base_fn"));
+            assert!(!calls(&opt, "caller_sha2", "neon_fn"));
+            assert!(calls(&opt, "caller_sha2", "sha3_fn"));
+
+            assert!(!calls(&opt, "caller_sha3", "base_fn"));
+            assert!(!calls(&opt, "caller_sha3", "neon_fn"));
+            assert!(!calls(&opt, "caller_sha3", "sha2_fn"));
+        }
+
+        // On wasm32 (target_arch == None), shared names `aes`/`sm4` do not imply `neon`.
+        let mut wasm = orig.clone();
+        crate::optimize_module_hooked_for_target(
+            &mut wasm,
+            OptLevel::O2,
+            None,
+            "wasm32-unknown-unknown",
+            InlinePolicy::Default,
+        );
+        verify_module(&wasm).unwrap();
+        assert!(calls(&wasm, "caller_aes", "neon_fn"), "aes must NOT imply neon on wasm32");
+        assert!(calls(&wasm, "caller_sm4", "neon_fn"), "sm4 must NOT imply neon on wasm32");
+    }
+
+    #[test]
+    fn vectorize_avx2_inlines_small_baseline_slice_helpers_past_max_size() {
+        // Regression test for #1336: an explicit `#[target_feature(enable = "avx2")]`
+        // caller (`vectorize_avx2`, small `orig_size`, `max_size ~ 3020`) first
+        // adopts a large `#[inline(always)]` body (`big_alwaysinline`, pushing
+        // `size > max_size`) and then directly calls small baseline acyclic leaf
+        // slice helpers (`as_chunks_mut_2`, `chunks_exact_mut`, `chunks_mut_next`,
+        // `as_chunks_4`). Because `vectorize_avx2` has `explicit_target_features`,
+        // those helpers must still inline past `max_size`, while `noinline_leaf`
+        // stays out of line.
+        let mut src = String::from(
+            r#"
+decl @panic_cold() import cold noreturn
+; Keep these helpers out of `tiny_callees` (`vanishes = false`, modeling multi-caller
+; stdlib slice helpers in a real crate) so only `inline_into` judges them past `max_size`.
+data @keep_helpers export rodata align 8 zero 24 reloc 0 @as_chunks_mut_2 reloc 8 @chunks_exact_mut reloc 16 @as_chunks_4
+
+func @avx2_step(v256, v256) -> v256 local inlinehint target_features "avx2" {
+block0(a: v256, b: v256):
+  c = viadd.i32x8 a, b
+  return c
+}
+
+; ~10-inst baseline leaf modeled on `<[u32]>::as_chunks_mut::<2>` (exported so `tiny_callees` cannot mask a miss).
+func @as_chunks_mut_2(i64, i64) -> i64, i64 export inlinehint {
+block0(ptr: i64, len: i64):
+  k1 = iconst.i64 1
+  k3 = iconst.i64 3
+  n = ushr len, k1
+  used = ishl n, k1
+  off = ishl n, k3
+  rem_ptr = iadd ptr, off
+  rem_len = isub len, used
+  x = iadd rem_ptr, rem_len
+  y = iadd x, n
+  z = iadd y, used
+  return z, n
+}
+
+; ~15-inst baseline leaf with cold panic modeled on `<[u16]>::chunks_exact_mut`.
+func @chunks_exact_mut(i64, i64, i64) -> i64, i64 export inlinehint {
+block0(ptr: i64, len: i64, chunk: i64):
+  brif chunk, block2, block1
+block1: cold
+  call @panic_cold()
+  trap 1
+block2:
+  rem = urem len, chunk
+  exact = isub len, rem
+  k1 = iconst.i64 1
+  bytes = ishl exact, k1
+  end = iadd ptr, bytes
+  a = iadd end, rem
+  b = iadd a, exact
+  return b, exact
+}
+
+; ~20-inst 5-block baseline leaf modeled on `<ChunksMut<f32> as Iterator>::next`
+; (5 blocks > 4, so `tiny_callees` never handles it).
+func @chunks_mut_next(i64, i64, i64) -> i64, i64 export inlinehint {
+block0(ptr: i64, len: i64, chunk: i64):
+  z = iconst.i64 0
+  brif len, block2, block1
+block1:
+  return z, z
+block2:
+  take = umin len, chunk
+  ok = icmp uge len, take
+  brif ok, block3, block4
+block3:
+  k2 = iconst.i64 2
+  bytes = ishl take, k2
+  next_ptr = iadd ptr, bytes
+  next_len = isub len, take
+  out = iadd next_ptr, next_len
+  return out, take
+block4: cold
+  call @panic_cold()
+  trap 1
+}
+
+; ~10-inst baseline leaf modeled on `<[u16]>::as_chunks::<4>`.
+func @as_chunks_4(i64, i64) -> i64, i64 export inlinehint {
+block0(ptr: i64, len: i64):
+  k2 = iconst.i64 2
+  k3 = iconst.i64 3
+  n = ushr len, k2
+  used = ishl n, k2
+  off = ishl n, k3
+  rem_ptr = iadd ptr, off
+  rem_len = isub len, used
+  x = iadd rem_ptr, rem_len
+  y = iadd x, n
+  z = iadd y, used
+  return z, n
+}
+
+func @noinline_leaf(i64) -> i64 export noinline {
+block0(x: i64):
+  k1 = iconst.i64 1
+  r = iadd x, k1
+  return r
+}
+
+func @big_alwaysinline(i64, i64) -> i64 local alwaysinline {
+block0(len: i64, chunk: i64):
+"#,
+        );
+        // Push `vectorize_avx2` past `max_size` (~3020) when it inlines `big_alwaysinline`.
+        let mut pad = String::from("len");
+        for k in 0..3400 {
+            let next = format!("pad{k}");
+            writeln!(src, "  {next} = iadd {pad}, chunk").unwrap();
+            pad = next;
+        }
+        writeln!(
+            src,
+            r#"  return {pad}
+}}
+
+func @vectorize_avx2(i64, i64, i64, v256, v256) -> i64 export target_features "{AVX2_FEATURES}" explicit_target_features {{
+block0(ptr: i64, len: i64, chunk: i64, a: v256, b: v256):
+  pad = call @big_alwaysinline(len, chunk)
+  v = call @avx2_step(a, b)
+  p0, n0 = call @as_chunks_mut_2(ptr, len)
+  p1, n1 = call @chunks_exact_mut(p0, len, chunk)
+  k0 = iconst.i64 0
+  jump block1(p1, n0, k0)
+block1(acc: i64, i: i64, y: i64):
+  done = icmp eq i, k0
+  brif done, block5, block2
+block2:
+  np, take = call @chunks_mut_next(acc, len, chunk)
+  is_first = icmp eq y, k0
+  brif is_first, block3, block4
+block3:
+  s0 = iadd np, take
+  jump block4b(s0)
+block4:
+  ap, an = call @as_chunks_4(np, take)
+  s1 = iadd ap, an
+  jump block4b(s1)
+block4b(row_acc: i64):
+  k1 = iconst.i64 1
+  ni = isub i, k1
+  ny = iadd y, k1
+  nacc = iadd row_acc, pad
+  jump block1(nacc, ni, ny)
+block5:
+  w = call @avx2_step(v, b)
+  lane = extractlane.i64x4 w, 0
+  r0 = iadd acc, lane
+  r1 = iadd r0, n1
+  r2 = call @noinline_leaf(r1)
+  return r2
+}}
+"#
+        )
+        .unwrap();
+
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let a = forge_interp::Val::v256(1, 2);
+        let b = forge_interp::Val::v256(3, 4);
+        let args = [
+            forge_interp::Val::new(Type::I64, 64),
+            forge_interp::Val::new(Type::I64, 8),
+            forge_interp::Val::new(Type::I64, 4),
+            a,
+            b,
+        ];
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut opt,
+                level,
+                None,
+                "x86_64-unknown-linux-gnu",
+                InlinePolicy::Default,
+            );
+            verify_module(&opt).unwrap();
+            for helper in ["as_chunks_mut_2", "chunks_exact_mut", "chunks_mut_next", "as_chunks_4", "avx2_step"] {
+                assert!(
+                    !calls(&opt, "vectorize_avx2", helper),
+                    "vectorize_avx2 must inline {helper} past max_size at {level:?}"
+                );
+            }
+            assert!(
+                calls(&opt, "vectorize_avx2", "noinline_leaf"),
+                "noinline_leaf must stay out of line at {level:?}"
+            );
+            let want = forge_interp::run_outcome(&orig, orig.decls.func_by_name("vectorize_avx2").unwrap(), &args, 100_000);
+            let got = forge_interp::run_outcome(&opt, opt.decls.func_by_name("vectorize_avx2").unwrap(), &args, 100_000);
+            forge_interp::check_refines(&want, &got).unwrap();
+        }
+    }
+
+    #[test]
+    fn session_target_features_do_not_bypass_max_size_and_explicit_copy_cap() {
+        // 1) Guard against `-C target-cpu=x86-64-v3` / `native` blast radius:
+        //    an ordinary caller carrying session-level `target_features` (without
+        //    `explicit_target_features`) past `max_size` MUST NOT trigger the
+        //    `feature_caller_leaf` exemption.
+        // 2) Even inside an explicit `#[target_feature]` caller past `max_size`,
+        //    repeated calls to the same small leaf are bounded by
+        //    `FEATURE_CALLER_LEAF_MAX_COPIES` so inlining cannot run away.
+        let mut src = String::from(
+            r#"
+data @keep_leaf export rodata align 8 zero 8 reloc 0 @small_leaf
+
+func @small_leaf(i64, i64) -> i64 export inlinehint {
+block0(ptr: i64, len: i64):
+  k1 = iconst.i64 1
+  k3 = iconst.i64 3
+  n = ushr len, k1
+  used = ishl n, k1
+  off = ishl n, k3
+  rem_ptr = iadd ptr, off
+  rem_len = isub len, used
+  x = iadd rem_ptr, rem_len
+  y = iadd x, n
+  z = iadd y, used
+  return z
+}
+
+func @big_alwaysinline(i64, i64) -> i64 local alwaysinline {
+block0(a: i64, b: i64):
+"#,
+        );
+        let mut pad = String::from("a");
+        for k in 0..3400 {
+            let next = format!("pad{k}");
+            writeln!(src, "  {next} = iadd {pad}, b").unwrap();
+            pad = next;
+        }
+        writeln!(
+            src,
+            r#"  return {pad}
+}}
+
+func @session_v3_caller(i64, i64) -> i64 export target_features "{AVX2_FEATURES}" {{
+block0(a: i64, b: i64):
+  p = call @big_alwaysinline(a, b)
+  r = call @small_leaf(p, b)
+  return r
+}}
+
+func @explicit_many_calls(i64, i64) -> i64 export target_features "{AVX2_FEATURES}" explicit_target_features {{
+block0(a: i64, b: i64):
+  v0 = call @big_alwaysinline(a, b)
+"#
+        )
+        .unwrap();
+        // Concrete literal count (> 8) so mutating `FEATURE_CALLER_LEAF_MAX_COPIES`
+        // (currently 8) turns this test red.
+        let total_calls = 12usize;
+        for k in 0..total_calls {
+            writeln!(src, "  v{} = call @small_leaf(v{k}, b)", k + 1).unwrap();
+        }
+        writeln!(src, "  return v{total_calls}\n}}").unwrap();
+
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut opt,
+                level,
+                None,
+                "x86_64-unknown-linux-gnu",
+                InlinePolicy::Default,
+            );
+            verify_module(&opt).unwrap();
+            assert!(
+                calls(&opt, "session_v3_caller", "small_leaf"),
+                "session-only target_features caller must NOT bypass max_size at {level:?}"
+            );
+            let many_id = opt.decls.func_by_name("explicit_many_calls").unwrap();
+            let leaf_id = opt.decls.func_by_name("small_leaf").unwrap();
+            let remaining = opt
+                .body(many_id)
+                .unwrap()
+                .layout_insts()
+                .filter(|&(_, i)| matches!(opt.body(many_id).unwrap().inst(i), InstData::Call { callee, .. } if *callee == leaf_id))
+                .count();
+            assert_eq!(
+                remaining, 4,
+                "explicit_many_calls must inline exactly 8 of 12 copies past max_size at {level:?}: {remaining} left"
+            );
+        }
+    }
+
+    #[test]
+    fn feature_caller_leaf_rejects_stack_slot_callees_past_max_size() {
+        // Past `max_size` in an explicit `#[target_feature]` caller,
+        // `by_feature_caller_leaf` must admit zero-slot leaf helpers while
+        // rejecting callees that retain a live stack slot (`dn.slot_bytes > 0`,
+        // such as a 16-byte buffer), preventing stack traffic and 16-byte store
+        // splitting inside large SIMD kernels.
+        let mut src = String::from(
+            r#"
+data @keep_leaves export rodata align 8 zero 16 reloc 0 @zero_slot_leaf reloc 8 @slot16_leaf
+
+func @zero_slot_leaf(i64, i64) -> i64 export inlinehint {
+block0(ptr: i64, len: i64):
+  k1 = iconst.i64 1
+  k3 = iconst.i64 3
+  n = ushr len, k1
+  used = ishl n, k1
+  off = ishl n, k3
+  rem_ptr = iadd ptr, off
+  rem_len = isub len, used
+  x = iadd rem_ptr, rem_len
+  y = iadd x, n
+  z = iadd y, used
+  return z
+}
+
+; Small acyclic leaf retaining a live 16-byte stack slot (dynamic offset keeps
+; SROA from scalarizing `ss0`, so `dn.slot_bytes == 16` while `dn.cost <= 24`).
+func @slot16_leaf(i64, i64, i64) -> i64 export inlinehint {
+  ss0 = slot 16 align 16
+block0(a: i64, b: i64, idx: i64):
+  p0 = stack_addr ss0
+  p8 = stack_addr ss0+8
+  store notrap a, p0
+  store notrap b, p8
+  k8 = iconst.i64 8
+  off = band idx, k8
+  q = iadd p0, off
+  v = load.i64 notrap q
+  w = bxor v, a
+  r = iadd w, b
+  return r
+}
+
+func @big_alwaysinline(i64, i64) -> i64 local alwaysinline {
+block0(a: i64, b: i64):
+"#,
+        );
+        let mut pad = String::from("a");
+        for k in 0..3400 {
+            let next = format!("pad{k}");
+            writeln!(src, "  {next} = iadd {pad}, b").unwrap();
+            pad = next;
+        }
+        writeln!(
+            src,
+            r#"  return {pad}
+}}
+
+func @explicit_past_max_size(i64, i64, i64) -> i64 export target_features "{AVX2_FEATURES}" explicit_target_features {{
+block0(a: i64, b: i64, idx: i64):
+  p = call @big_alwaysinline(a, b)
+  r0 = call @zero_slot_leaf(p, b)
+  r1 = call @slot16_leaf(r0, b, idx)
+  return r1
+}}
+"#
+        )
+        .unwrap();
+
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let args = [
+            forge_interp::Val::new(Type::I64, 17),
+            forge_interp::Val::new(Type::I64, 5),
+            forge_interp::Val::new(Type::I64, 8),
+        ];
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut opt,
+                level,
+                None,
+                "x86_64-unknown-linux-gnu",
+                InlinePolicy::Default,
+            );
+            verify_module(&opt).unwrap();
+            let slot16_id = opt.decls.func_by_name("slot16_leaf").unwrap();
+            let slot16_body = opt.body(slot16_id).unwrap();
+            assert!(
+                slot16_body.slots.iter().any(|s| s.size == 16)
+                    && slot16_body.layout_insts().any(|(_, i)| matches!(slot16_body.inst(i), InstData::StackAddr { .. })),
+                "slot16_leaf must retain its 16-byte stack slot so dn.slot_bytes > 0 is exercised at {level:?}"
+            );
+            assert!(
+                callee_cost(slot16_body, &opt.decls, 0, &[]) <= REPEAT_NOLOOP_COST,
+                "slot16_leaf must stay within REPEAT_NOLOOP_COST so only dn.slot_bytes == 0 rejects it"
+            );
+            assert!(
+                !calls(&opt, "explicit_past_max_size", "zero_slot_leaf"),
+                "zero-slot leaf helper must inline past max_size into explicit target_feature caller at {level:?}"
+            );
+            assert!(
+                calls(&opt, "explicit_past_max_size", "slot16_leaf"),
+                "16-byte stack-slot leaf must NOT inline past max_size into explicit target_feature caller at {level:?}"
+            );
+            let want = forge_interp::run_outcome(&orig, orig.decls.func_by_name("explicit_past_max_size").unwrap(), &args, 100_000);
+            let got = forge_interp::run_outcome(&opt, opt.decls.func_by_name("explicit_past_max_size").unwrap(), &args, 100_000);
+            forge_interp::check_refines(&want, &got).unwrap();
+        }
+    }
+
+    #[test]
+    fn feature_caller_leaf_enforces_room_budget_and_max_caller_size() {
+        // Exercise both remaining bounds on `by_feature_caller_leaf` with
+        // concrete literals so mutating `FEATURE_CALLER_LEAF_ROOM` (1500) or
+        // `MAX_CALLER_SIZE` (60_000) turns the test red:
+        // 1) `room_budget_caller` sits past `max_size` (~3400 insts, well below
+        //    60_000) and calls 12 distinct zero-slot leaves 8 times each (96
+        //    calls total, each callee within the 8-copy cap). Each leaf costs
+        //    20 (`<= REPEAT_NOLOOP_COST`), so 96 * 20 = 1920 > 1500: only
+        //    floor(1500 / 20) = 75 calls may inline, leaving 21 out of line.
+        // 2) `huge_caller` adopts 4 copies of a 15_100-inst `alwaysinline`
+        //    chunk (> 60_000 insts), so even a single call to `@leaf_0` (zero
+        //    prior leaf budget used) must stay out of line.
+        const NUM_LEAVES: usize = 12;
+        const CALLS_PER_LEAF: usize = 8;
+        let mut src = String::new();
+        write!(
+            src,
+            "data @keep_leaves export rodata align 8 zero {}",
+            NUM_LEAVES * 8
+        )
+        .unwrap();
+        for i in 0..NUM_LEAVES {
+            write!(src, " reloc {} @leaf_{i}", i * 8).unwrap();
+        }
+        src.push('\n');
+        for i in 0..NUM_LEAVES {
+            let body = chain("v", "x0", "y", 9);
+            write!(
+                src,
+                "func @leaf_{i}(i64, i64) -> i64 export inlinehint {{\nblock0(x: i64, y: i64):\n  c = iconst.i64 {}\n  x0 = bxor x, c\n{body}  return v9\n}}\n",
+                i + 1
+            )
+            .unwrap();
+        }
+        src.push_str("func @big_alwaysinline(i64, i64) -> i64 local alwaysinline {\nblock0(a: i64, b: i64):\n");
+        let mut pad = String::from("a");
+        for k in 0..3400 {
+            let next = format!("pad{k}");
+            writeln!(src, "  {next} = iadd {pad}, b").unwrap();
+            pad = next;
+        }
+        writeln!(src, "  return {pad}\n}}").unwrap();
+
+        src.push_str("func @chunk_alwaysinline(i64, i64) -> i64 local alwaysinline {\nblock0(a: i64, b: i64):\n");
+        let mut cpad = String::from("a");
+        for k in 0..15_100 {
+            let next = format!("cpad{k}");
+            writeln!(src, "  {next} = iadd {cpad}, b").unwrap();
+            cpad = next;
+        }
+        writeln!(src, "  return {cpad}\n}}").unwrap();
+
+        writeln!(
+            src,
+            "func @room_budget_caller(i64, i64) -> i64 export target_features \"{AVX2_FEATURES}\" explicit_target_features {{\nblock0(a: i64, b: i64):\n  v0 = call @big_alwaysinline(a, b)"
+        )
+        .unwrap();
+        let mut step = 0usize;
+        for i in 0..NUM_LEAVES {
+            for _ in 0..CALLS_PER_LEAF {
+                writeln!(src, "  v{} = call @leaf_{i}(v{step}, b)", step + 1).unwrap();
+                step += 1;
+            }
+        }
+        writeln!(src, "  return v{step}\n}}").unwrap();
+
+        writeln!(
+            src,
+            "func @huge_caller(i64, i64) -> i64 export target_features \"{AVX2_FEATURES}\" explicit_target_features {{\nblock0(a: i64, b: i64):\n  h0 = call @chunk_alwaysinline(a, b)\n  h1 = call @chunk_alwaysinline(h0, b)\n  h2 = call @chunk_alwaysinline(h1, b)\n  h3 = call @chunk_alwaysinline(h2, b)\n  r = call @leaf_0(h3, b)\n  return r\n}}"
+        )
+        .unwrap();
+
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module_hooked_for_target(
+            &mut opt,
+            OptLevel::O2,
+            None,
+            "x86_64-unknown-linux-gnu",
+            InlinePolicy::Default,
+        );
+        verify_module(&opt).unwrap();
+
+        let leaf_ids: Vec<_> = (0..NUM_LEAVES)
+            .map(|i| opt.decls.func_by_name(&format!("leaf_{i}")).unwrap())
+            .collect();
+        let room_id = opt.decls.func_by_name("room_budget_caller").unwrap();
+        let room_body = opt.body(room_id).unwrap();
+        let remaining = room_body
+            .layout_insts()
+            .filter(|&(_, i)| matches!(room_body.inst(i), InstData::Call { callee, .. } if leaf_ids.contains(callee)))
+            .count();
+        let total_calls = NUM_LEAVES * CALLS_PER_LEAF;
+        let inlined = total_calls - remaining;
+        assert!(
+            inlined > 0 && remaining > 0,
+            "room_budget_caller must inline some leaves and stop at FEATURE_CALLER_LEAF_ROOM: {inlined} inlined, {remaining} left"
+        );
+        // Each leaf has cost 20 (`c = iconst` + `x0 = bxor` + 9*2 `chain` = 20):
+        // floor(1500 / 20) = 75 inlined, 21 left.
+        assert_eq!(
+            inlined, 75,
+            "room_budget_caller must stop at FEATURE_CALLER_LEAF_ROOM (1500): {inlined} inlined, {remaining} left"
+        );
+        let huge_id = opt.decls.func_by_name("huge_caller").unwrap();
+        let huge_size = inline_cost(opt.body(huge_id).unwrap());
+        assert!(
+            huge_size > 60_000,
+            "huge_caller must exceed MAX_CALLER_SIZE (60_000), got {huge_size}"
+        );
+        assert!(
+            calls(&opt, "huge_caller", "leaf_0"),
+            "huge_caller (> 60_000 insts) must respect MAX_CALLER_SIZE and keep leaf_0 out of line"
+        );
+    }
+
+    #[test]
+    fn xcrate_small_leaf_inlines_into_target_feature_caller() {
+        // Under whole-program (`pre_opt = true`), a cross-module small acyclic
+        // leaf (cost ~17, above `XCRATE_THRESHOLD = 8`, `<= REPEAT_NOLOOP_COST = 24`)
+        // called directly from an explicit `#[target_feature]` function (at O2 or
+        // in a rare switch arm at O3) must still inline to avoid `vzeroupper` /
+        // spill calls, whereas an identical caller with only session-level
+        // `target_features` (no `explicit_target_features`) must keep it out of line.
+        let body17 = chain("v", "x", "y", 8);
+        let src = format!(
+            r#"
+data @keep_slice export rodata align 8 zero 16 reloc 0 @slice_helper reloc 8 @slot16_helper
+func @slice_helper(i64, i64) -> i64 export inlinehint {{
+block0(x: i64, y: i64):
+{body17}  return v8
+}}
+func @slot16_helper(i64, i64, i64) -> i64 export inlinehint {{
+  ss0 = slot 16 align 16
+block0(a: i64, b: i64, idx: i64):
+  p0 = stack_addr ss0
+  p8 = stack_addr ss0+8
+  store notrap a, p0
+  store notrap b, p8
+  k8 = iconst.i64 8
+  off = band idx, k8
+  q = iadd p0, off
+  v = load.i64 notrap q
+  w = bxor v, a
+  r = iadd w, b
+  return r
+}}
+func @avx2_caller(i64, i64, i64) -> i64 export target_features "{AVX2_FEATURES}" explicit_target_features {{
+block0(tag: i64, x: i64, y: i64):
+  switch tag, block8 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7]
+block1:
+  r1 = call @slice_helper(x, y)
+  r2 = call @slot16_helper(r1, y, tag)
+  return r2
+block2:
+  return x
+block3:
+  return y
+block4:
+  a4 = iadd x, y
+  return a4
+block5:
+  a5 = isub x, y
+  return a5
+block6:
+  a6 = bxor x, y
+  return a6
+block7:
+  a7 = bor x, y
+  return a7
+block8:
+  a8 = band x, y
+  return a8
+}}
+func @session_v3_caller(i64, i64, i64) -> i64 export target_features "{AVX2_FEATURES}" {{
+block0(tag: i64, x: i64, y: i64):
+  switch tag, block8 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7]
+block1:
+  r1 = call @slice_helper(x, y)
+  return r1
+block2:
+  return x
+block3:
+  return y
+block4:
+  a4 = iadd x, y
+  return a4
+block5:
+  a5 = isub x, y
+  return a5
+block6:
+  a6 = bxor x, y
+  return a6
+block7:
+  a7 = bor x, y
+  return a7
+block8:
+  a8 = band x, y
+  return a8
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut m = orig.clone();
+            m.decls.x86_64 = true;
+            let sh = m.decls.func_by_name("slice_helper").unwrap();
+            let s16 = m.decls.func_by_name("slot16_helper").unwrap();
+            let ac = m.decls.func_by_name("avx2_caller").unwrap();
+            let sv = m.decls.func_by_name("session_v3_caller").unwrap();
+            m.decls.home = vec![0; m.decls.funcs.len()];
+            m.decls.home[sh.index()] = 1;
+            m.decls.home[s16.index()] = 1;
+            m.decls.home[ac.index()] = 2;
+            m.decls.home[sv.index()] = 2;
+            m.bodies[sh.index()].as_mut().unwrap().pre_opt = true;
+            m.bodies[s16.index()].as_mut().unwrap().pre_opt = true;
+            m.bodies[ac.index()].as_mut().unwrap().pre_opt = true;
+            m.bodies[sv.index()].as_mut().unwrap().pre_opt = true;
+            optimize_module_with_inlining(&mut m, level);
+            verify_module(&m).unwrap();
+            assert!(
+                !calls(&m, "avx2_caller", "slice_helper"),
+                "xcrate small zero-slot leaf must inline into explicit target_feature caller at {level:?}:\n{m}"
+            );
+            assert!(
+                calls(&m, "avx2_caller", "slot16_helper"),
+                "xcrate 16-byte stack-slot leaf must NOT trigger xlimit floor in explicit target_feature caller at {level:?}:\n{m}"
+            );
+            assert!(
+                calls(&m, "session_v3_caller", "slice_helper"),
+                "xcrate small leaf must NOT trigger xlimit floor in session-only target_features caller at {level:?}:\n{m}"
+            );
+        }
     }
 }

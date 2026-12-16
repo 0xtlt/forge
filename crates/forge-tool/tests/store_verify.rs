@@ -215,3 +215,51 @@ fn cli_gc_status_and_verify_handle_compressed_cold_blobs() {
 
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn verify_corrupt_incremental_pack_quarantines_only_incr_pack_and_record() {
+    let home = fixture_named("corrupt-incr-pack");
+    let k1 = "a".repeat(64);
+    let k2 = "b".repeat(64);
+    let pack_sha = "7".repeat(64);
+    let pack_path = home.join("store/v2/incr-packs/77").join(format!("{pack_sha}.zst"));
+    fs::create_dir_all(pack_path.parent().unwrap()).unwrap();
+    let corrupt_bytes = b"corrupted-zstd-incremental-pack-payload";
+    fs::write(&pack_path, corrupt_bytes).unwrap();
+
+    let incr_record = home.join("store/v2/incr/aa").join(&k1).join(&k2);
+    fs::create_dir_all(incr_record.parent().unwrap()).unwrap();
+    fs::write(
+        &incr_record,
+        format!(
+            "forge-incr\t2\ncrate-dir\tx-1abc\nsession-dir\ts-1000-2000-abcdef\npack\t{pack_sha}\t{}\t128\t2\nend\n",
+            corrupt_bytes.len()
+        ),
+    )
+    .unwrap();
+    let unit_manifest = home.join("store/v2/units/aa").join(&k1).join(&k2);
+    assert!(unit_manifest.is_file());
+
+    // Dry-run flags both corrupt pack and referencing record without modifying anything.
+    let dry = forge(&home, &["verify", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(1), "{}", text(&dry));
+    assert!(text(&dry).contains("incremental pack is corrupt"), "{}", text(&dry));
+    assert!(text(&dry).contains("1 units verified, 0 damaged"), "{}", text(&dry));
+    assert!(pack_path.is_file() && incr_record.is_file() && unit_manifest.is_file());
+
+    // Live verify quarantines BOTH the corrupt `.zst` pack and `v2/incr/` record,
+    // leaving the compiled unit in `v2/units/` and its blob in `v2/blobs/` intact.
+    let fix = forge(&home, &["verify"]);
+    assert_eq!(fix.status.code(), Some(1), "{}", text(&fix));
+    assert!(text(&fix).contains("1 units verified, 0 damaged"), "{}", text(&fix));
+    assert!(text(&fix).contains("2 quarantined"), "{}", text(&fix));
+    assert!(!pack_path.exists(), "corrupt v2/incr-packs pack must be quarantined");
+    assert!(!incr_record.exists(), "referencing v2/incr record must be quarantined");
+    assert!(unit_manifest.is_file(), "parent compiled unit must remain intact");
+
+    // Re-verifying is now clean.
+    let clean = forge(&home, &["verify"]);
+    assert!(clean.status.success(), "{}", text(&clean));
+    assert!(text(&clean).contains("1 files verified, 0 damaged; 1 units verified, 0 damaged"), "{}", text(&clean));
+    fs::remove_dir_all(home).unwrap();
+}

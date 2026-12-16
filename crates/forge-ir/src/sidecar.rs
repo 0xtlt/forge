@@ -241,7 +241,7 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.decls.datas.iter().any(|d| d.section.is_some()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support link_section"));
     }
-    if module.decls.funcs.iter().any(|f| f.target_features.is_some()) {
+    if module.decls.funcs.iter().any(|f| f.target_features.is_some() || f.explicit_target_features) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support target_features"));
     }
     if module.decls.commute_float_nans {
@@ -1090,6 +1090,7 @@ block0:
             nocapture: 0,
             wasm_import: None,
             target_features: None,
+            explicit_target_features: false,
             align: 0,
         };
         let mut index = BinIndex { decls: ModuleDecls::default(), funcs: Vec::new() };

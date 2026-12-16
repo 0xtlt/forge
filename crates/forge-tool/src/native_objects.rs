@@ -17,6 +17,7 @@
 //! that turns out to contain one of them is kept under a second key, which
 //! has the paths as they are.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -284,8 +285,14 @@ fn prefixes(cwd: &Path, debug: bool, remaps: &[String]) -> Vec<(String, &'static
     found
 }
 
-fn shared(text: &str, prefixes: &[(String, &'static str)]) -> String {
-    prefixes.iter().fold(text.to_string(), |text, (path, name)| text.replace(path.as_str(), name))
+fn shared<'a>(text: &'a str, prefixes: &[(String, &'static str)]) -> Cow<'a, str> {
+    let mut out = Cow::Borrowed(text);
+    for (path, name) in prefixes {
+        if out.contains(path.as_str()) {
+            out = Cow::Owned(out.replace(path.as_str(), name));
+        }
+    }
+    out
 }
 
 /// The file a line of preprocessor output names: `# 12 "path" 1 3`.
@@ -354,6 +361,15 @@ struct Key {
     moved: BTreeSet<OsString>,
 }
 
+struct KeyEnv<'a> {
+    identity: &'a str,
+    driver: &'a str,
+    prefixes: &'a [(String, &'static str)],
+    remaps: &'a [String],
+    cwd: &'a Path,
+}
+
+#[cfg(test)]
 fn key(
     c: &Compile,
     identity: &str,
@@ -363,6 +379,11 @@ fn key(
     remaps: &[String],
     cwd: &Path,
 ) -> Option<Key> {
+    key_inner(c, text, &KeyEnv { identity, driver, prefixes, remaps, cwd }, false)
+}
+
+fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> Option<Key> {
+    let KeyEnv { identity, driver, prefixes, remaps, cwd } = *env;
     if opaque_source(text) {
         return None;
     }
@@ -411,40 +432,69 @@ fn key(
     // Diagnostics can name the working directory where no argument does.
     h_exact.field(cwd.as_os_str().as_encoded_bytes());
     for arg in std::iter::once(&c.source).chain(&c.options) {
-        h_shared.field(shared(arg, prefixes));
+        h_shared.field(shared(arg, prefixes).as_bytes());
         h_exact.field(arg);
     }
-    let mut body: [Vec<u8>; 2] = [Vec::with_capacity(text.len()), Vec::with_capacity(text.len())];
+    let mut body_shared: Option<Vec<u8>> = None;
+    let mut pos = 0usize;
     for line in text.split_inclusive(|&b| b == b'\n') {
-        body[1].extend_from_slice(line);
         match (!c.plain_asm).then(|| line_marker(line)).flatten() {
-            Some((before, path, after)) => {
-                let path = unescape(path)?;
-                body[0].extend_from_slice(before);
+            Some((before, raw_path, after)) => {
+                let path = unescape(raw_path)?;
                 let portable = shared(&path, prefixes);
-                body[0].extend_from_slice(portable.as_bytes());
-                if c.debug && portable != path && !is_remapped(&path, remaps) {
+                if portable.as_bytes() != raw_path {
+                    let buf = body_shared.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(text.len());
+                        v.extend_from_slice(&text[..pos]);
+                        v
+                    });
+                    buf.extend_from_slice(before);
+                    buf.extend_from_slice(portable.as_bytes());
+                    buf.extend_from_slice(after);
+                } else if let Some(buf) = body_shared.as_mut() {
+                    buf.extend_from_slice(line);
+                }
+                if c.debug && portable.as_ref() != path.as_str() && !is_remapped(&path, remaps) {
                     moved.extend(Path::new(&path).file_name().map(OsStr::to_owned));
                 }
-                body[0].extend_from_slice(after);
                 if !path.starts_with('<') && !path.is_empty() && !path.ends_with('/') {
                     files.insert(cwd.join(path));
                 }
             }
-            None => body[0].extend_from_slice(line),
+            None => {
+                if let Some(buf) = body_shared.as_mut() {
+                    buf.extend_from_slice(line);
+                }
+            }
         }
+        pos += line.len();
     }
-    h_shared.field(&body[0]);
-    h_exact.field(&body[1]);
+    h_shared.field(body_shared.as_deref().unwrap_or(text));
+    h_exact.field(text);
     if c.debug {
         // Debug information holds columns and checksums that a comment
         // changes without changing the preprocessed text.
         // The order of the paths depends on the worktree, that of the
-        // contents does not.
-        let mut contents = files.iter().map(|f| fs::read(f).ok().map(|data| hash::hex_of(&data))).collect::<Option<Vec<_>>>()?;
+        // contents does not. Also check for `__DATE__`/`__TIME__` in the same
+        // pass so each included header is only read once.
+        let mut contents = Vec::with_capacity(files.len());
+        for f in &files {
+            let data = fs::read(f).ok()?;
+            if check_clock && names_the_clock(&data) {
+                return None;
+            }
+            contents.push(hash::hex_of(&data));
+        }
         contents.sort_unstable();
         for sha in contents {
             keys.iter_mut().for_each(|h| h.field(&sha));
+        }
+    } else if check_clock {
+        for f in &files {
+            let data = fs::read(f).ok()?;
+            if names_the_clock(&data) {
+                return None;
+            }
         }
     }
     let [h_shared, h_exact] = keys;
@@ -490,6 +540,9 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     if !output.parent()?.is_dir() || fs::symlink_metadata(&output).is_ok_and(|md| !md.is_file()) {
         return None;
     }
+    if !c.plain_asm && c.options.iter().any(|o| names_the_clock(o.as_bytes())) {
+        return None;
+    }
     let info = compiler_info(compiler)?;
     let remaps = if info.file_prefix_map && !has_prefix_map_arg(args) && !has_coverage_or_profile_arg(args) {
         current_target_prefix_maps()
@@ -504,15 +557,9 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         out.status.success().then_some(out.stdout)?
     };
     let prefixes = prefixes(&cwd, c.debug, &remaps);
-    let key = key(&c, &info.identity, driver.to_str()?, &text, &prefixes, &remaps, &cwd)?;
+    let env = KeyEnv { identity: &info.identity, driver: driver.to_str()?, prefixes: &prefixes, remaps: &remaps, cwd: &cwd };
+    let key = key_inner(&c, &text, &env, !c.plain_asm)?;
     drop(text);
-    // The text has the macros' values: their names are in the sources.
-    if !c.plain_asm
-        && (c.options.iter().any(|o| names_the_clock(o.as_bytes()))
-            || !key.files.iter().all(|f| fs::read(f).is_ok_and(|data| !names_the_clock(&data))))
-    {
-        return None;
-    }
     let store = Store::new(&root).without_exdev_note();
     for key in [&key.shared, &key.exact] {
         if let Some(stderr) = restore(&store, key, &output) {
@@ -802,6 +849,42 @@ mod tests {
         assert!(has_coverage_or_profile_arg(&[OsString::from("--coverage")]));
         assert!(has_coverage_or_profile_arg(&[OsString::from("-ftest-coverage")]));
         assert!(!has_coverage_or_profile_arg(&[OsString::from("-O2"), OsString::from("-g")]));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn single_pass_debug_and_clock_key_handling() {
+        let dir = crate::store::test_dir("native-single-pass-clock");
+        let clean_c = dir.join("clean.c");
+        let hdr_h = dir.join("hdr.h");
+        let clock_h = dir.join("clock.h");
+        fs::write(&clean_c, "int f(void) { return 1; }\n").unwrap();
+        fs::write(&hdr_h, "#define X 42\n").unwrap();
+        fs::write(&clock_h, "const char *t = __TIME__;\n").unwrap();
+
+        let make = |flags: &str, hdr: &Path| {
+            let c = parsed(&format!("{flags} -c -o out.o clean.c")).unwrap();
+            let text = format!("# 1 \"{}\"\nint f(void) {{ return 1; }}\n", hdr.display());
+            (c, text)
+        };
+
+        let env = KeyEnv { identity: "clang", driver: "cc", prefixes: &[], remaps: &[], cwd: &dir };
+
+        // Debug key with real files matches between check_clock=false and check_clock=true
+        // when no header references __DATE__/__TIME__.
+        let (c_dbg, text_ok) = make("-g -O0", &hdr_h);
+        let k_plain = key_inner(&c_dbg, text_ok.as_bytes(), &env, false).unwrap();
+        let k_checked = key_inner(&c_dbg, text_ok.as_bytes(), &env, true).unwrap();
+        assert_eq!(k_plain.shared, k_checked.shared);
+        assert_eq!(k_plain.exact, k_checked.exact);
+
+        // A header naming __TIME__ is rejected in both debug and non-debug modes
+        // when check_clock is enabled.
+        let (c_dbg_clk, text_clk) = make("-g -O0", &clock_h);
+        assert!(key_inner(&c_dbg_clk, text_clk.as_bytes(), &env, true).is_none());
+        let (c_rel_clk, text_clk2) = make("-O2", &clock_h);
+        assert!(key_inner(&c_rel_clk, text_clk2.as_bytes(), &env, true).is_none());
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -857,3 +857,126 @@ block2: cold
         "overlapping parent/catch slots must not share memory (expected >= 8192 B, got {alloc} B)"
     );
 }
+
+#[test]
+fn msvc_funclets_fast_o0_preserves_slot_coloring_and_eh_tables() {
+    let compile_fast = |m: &Module, name: &str| {
+        let (_, f) = m.defined_funcs().find(|(_, f)| f.name == name).unwrap();
+        let isa = forge_x86_64::isa(Triple::parse("x86_64-pc-windows-msvc").unwrap());
+        let mut ctx = CodegenContext::default();
+        ctx.fast = true;
+        isa.compile_function(&m.decls, f, &mut ctx).unwrap()
+    };
+
+    // 1. Cleanup and catch funclets still produce valid C++ EH tables under fast -O0.
+    let m_clean = module(CLEANUP);
+    let cf_clean = compile_fast(&m_clean, "cleanup");
+    let (_, ranges_clean, cxx_clean) = parts(&cf_clean);
+    assert_eq!(ranges_clean.len(), 2);
+    assert_eq!(cxx_clean.unwind_map.len(), 1);
+
+    let m_catch = module(CATCHER);
+    let cf_catch = compile_fast(&m_catch, "catcher");
+    let (_, ranges_catch, cxx_catch) = parts(&cf_catch);
+    assert_eq!(ranges_catch.len(), 1);
+    assert_eq!(cxx_catch.try_blocks.len(), 1);
+
+    // 2. 48-arm match with cleanup funclets (#1362): fast -O0 MUST still run
+    // pre-outlining stack-slot coloring so the parent frame stays compact.
+    let arms = 48usize;
+    let mut body = String::from(
+        "decl @make_pair(ptr sret, i64) import\n\
+         decl @mutate(ptr, i64) import\n\
+         decl @drop_state(ptr) import\n\
+         func @dispatch_48(i64) -> i64 export {\n",
+    );
+    for k in 0..arms {
+        body += &format!("  ss{} = slot 65536 align 8\n", k * 3);
+        body += &format!("  ss{} = slot 32768 align 8\n", k * 3 + 1);
+        body += &format!("  ss{} = slot 32768 align 8\n", k * 3 + 2);
+    }
+    let exit_blk = arms * 3 + 1;
+    let cases: Vec<String> = (0..arms).map(|k| format!("{k}: block{}", k * 3 + 1)).collect();
+    body += &format!(
+        "block0(v0: i64):\n  z = iconst.i64 0\n  switch v0, block{exit_blk}(z) [{}]\n",
+        cases.join(", ")
+    );
+    for k in 0..arms {
+        let (st, sa, sb) = (k * 3, k * 3 + 1, k * 3 + 2);
+        let (b_arm, b_cont, b_clean) = (k * 3 + 1, k * 3 + 2, k * 3 + 3);
+        body += &format!(
+            "block{b_arm}:\n\
+              lifetime_start ss{st}\n\
+              k{k} = iconst.i64 {k}\n\
+              pt{k} = stack_addr ss{st}\n\
+              call @make_pair(pt{k}, k{k})\n\
+              lifetime_start ss{sa}\n\
+              pa{k} = stack_addr ss{sa}\n\
+              sz{k} = iconst.i64 32768\n\
+              memcpy pa{k}, pt{k}, sz{k}\n\
+              lifetime_start ss{sb}\n\
+              pb{k} = stack_addr ss{sb}\n\
+              ptb{k} = stack_addr ss{st}+32768\n\
+              memcpy pb{k}, ptb{k}, sz{k}\n\
+              lifetime_end ss{st}\n\
+              call @mutate(pa{k}, k{k})\n\
+              invoke block{b_cont}, unwind block{b_clean}\n\
+            block{b_cont}:\n\
+              la{k} = load.i64 pa{k}\n\
+              lb{k} = load.i64 pb{k}\n\
+              r{k} = iadd la{k}, lb{k}\n\
+              call @drop_state(pb{k})\n\
+              call @drop_state(pa{k})\n\
+              lifetime_end ss{sb}\n\
+              lifetime_end ss{sa}\n\
+              jump block{exit_blk}(r{k})\n\
+            block{b_clean}: cold\n\
+              lp{k} = landingpad\n\
+              call @drop_state(pb{k})\n\
+              call @drop_state(pa{k})\n\
+              call @_Unwind_Resume(lp{k})\n\
+              trap 1\n"
+        );
+    }
+    body += &format!("block{exit_blk}(res: i64):\n  return res\n}}\n");
+
+    let m_48 = module(&body);
+    let cf_48 = compile_fast(&m_48, "dispatch_48");
+    let UnwindInfo::WindowsX64 { record, ranges, cxx: Some(_), .. } = &cf_48.unwind else {
+        panic!("expected MSVC C++ EH funclets under fast -O0: {:?}", cf_48.unwind);
+    };
+    assert!(!ranges.is_empty());
+    let (_, alloc, _) = decode_win64_unwind(record);
+    assert!(
+        (131_072..262_144).contains(&alloc),
+        "fast -O0 must preserve MSVC funclet slot coloring in [128 KiB, 256 KiB), got {alloc} bytes"
+    );
+
+    // 3. Overlapping parent/catch slots stay disjoint under fast -O0 too.
+    let m_keep = module(
+        "decl @fill(ptr, i64) import\n\
+         func @keep_both(i64) -> i64 export {\n\
+           ss0 = slot 4096 align 8\n\
+           ss1 = slot 4096 align 8\n\
+         block0(v0: i64):\n\
+           p0 = stack_addr ss0\n\
+           store v0, p0\n\
+           p1 = stack_addr ss1\n\
+           call @fill(p1, v0)\n\
+           invoke block1, catch block2\n\
+         block1:\n\
+           v1 = load.i64 p1\n\
+           return v1\n\
+         block2: cold\n\
+           lp = landingpad\n\
+           v2 = load.i64 p0\n\
+           return v2\n\
+         }\n",
+    );
+    let cf_keep = compile_fast(&m_keep, "keep_both");
+    let UnwindInfo::WindowsX64 { record, cxx: Some(_), .. } = &cf_keep.unwind else {
+        panic!("expected MSVC C++ EH funclets: {:?}", cf_keep.unwind);
+    };
+    let (_, alloc_keep, _) = decode_win64_unwind(record);
+    assert!(alloc_keep >= 8192, "overlapping parent/catch slots merged under fast -O0: {alloc_keep}");
+}

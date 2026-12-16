@@ -226,14 +226,16 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
                     let r = f.first_result(i);
                     let (dx, dy) = (a.derived_of::<RESOLVED>(f, x), a.derived_of::<RESOLVED>(f, y));
+                    let norm = |off: i64| if f.ptr_32 { i64::from(off as i32) } else { off };
                     match (dx, dy) {
                         (None, None) => {}
                         (Some((s, o)), None) if let Some((_, k)) = iconst_of(f, y) => {
                             let k = k as u64 as i64;
-                            a.derived[r.index()] = (s, if op == BinaryOp::Iadd { o.wrapping_add(k) } else { o.wrapping_sub(k) });
+                            let off = if op == BinaryOp::Iadd { o.wrapping_add(k) } else { o.wrapping_sub(k) };
+                            a.derived[r.index()] = (s, norm(off));
                         }
                         (None, Some((s, o))) if op == BinaryOp::Iadd && let Some((_, k)) = iconst_of(f, x) => {
-                            a.derived[r.index()] = (s, o.wrapping_add(k as u64 as i64));
+                            a.derived[r.index()] = (s, norm(o.wrapping_add(k as u64 as i64)));
                         }
                         _ => {
                             for (s, _) in [dx, dy].into_iter().flatten() {
@@ -1031,6 +1033,15 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                         out.push(vi);
                                         vv
                                     }
+                                    (Type::V512, Some(k)) => {
+                                        let (ci, cv) = make_vconst(f, splat(16) * k as u128);
+                                        out.push(ci);
+                                        let (hi, hv) = make1(f, InstData::VConcat { args: [cv, cv] }, Type::V256);
+                                        out.push(hi);
+                                        let (vi, vv) = make1(f, InstData::VConcat { args: [hv, hv] }, Type::V512);
+                                        out.push(vi);
+                                        vv
+                                    }
                                     (_, Some(k)) => {
                                         let (ci, cv) = make_const(f, ty, splat(ty.bytes()) * k as u128).unwrap();
                                         out.push(ci);
@@ -1125,9 +1136,11 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
         Val(Value),
     }
 
+    let ptr_32 = f.ptr_32;
+    let norm_off = |off: i64| if ptr_32 { i64::from(off as i32) } else { off };
     let norm_addr = |f: &Function, addr: Value, offset: i32| -> (AddrBase, i64) {
         if let Some((slot, off)) = an.derived(f, addr) {
-            return (AddrBase::Slot(slot), off.wrapping_add(i64::from(offset)));
+            return (AddrBase::Slot(slot), norm_off(off.wrapping_add(i64::from(offset))));
         }
         let mut cur = f.resolve(addr);
         let mut off = i64::from(offset);
@@ -1156,31 +1169,26 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 _ => break,
             }
         }
-        (AddrBase::Val(cur), off)
+        (AddrBase::Val(cur), norm_off(off))
     };
 
+    let ranges_disjoint = |a_off: i64, a_len: i64, b_off: i64, b_len: i64| -> bool {
+        if a_len <= 0 || b_len <= 0 {
+            return true;
+        }
+        let distance = |from: i64, to: i64| {
+            let d = to.wrapping_sub(from);
+            if ptr_32 { u64::from(d as u32) } else { d as u64 }
+        };
+        distance(a_off, b_off) >= a_len as u64 && distance(b_off, a_off) >= b_len as u64
+    };
     let disjoint_ranges = |a_base: AddrBase, a_off: i64, a_len: i64, b_base: AddrBase, b_off: i64, b_len: i64| -> bool {
         match (a_base, b_base) {
-            (AddrBase::Slot(s1), AddrBase::Slot(s2)) => {
-                if s1 != s2 {
-                    true
-                } else {
-                    match (a_off.checked_add(a_len), b_off.checked_add(b_len)) {
-                        (Some(a_end), Some(b_end)) => a_end <= b_off || b_end <= a_off,
-                        _ => false,
-                    }
-                }
-            }
+            (AddrBase::Slot(s1), AddrBase::Slot(s2)) => s1 != s2 || ranges_disjoint(a_off, a_len, b_off, b_len),
             (AddrBase::Slot(s), AddrBase::Val(_)) | (AddrBase::Val(_), AddrBase::Slot(s)) => {
                 an.slots[s.index()].escapes.is_empty()
             }
-            (AddrBase::Val(v1), AddrBase::Val(v2)) => {
-                v1 == v2
-                    && match (a_off.checked_add(a_len), b_off.checked_add(b_len)) {
-                        (Some(a_end), Some(b_end)) => a_end <= b_off || b_end <= a_off,
-                        _ => false,
-                    }
-            }
+            (AddrBase::Val(v1), AddrBase::Val(v2)) => v1 == v2 && ranges_disjoint(a_off, a_len, b_off, b_len),
         }
     };
 
@@ -1623,18 +1631,24 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 continue;
             }
             // 2. Verify nothing between `min_load` and `store_last` writes to
-            // `src` so loading `src` at `store_last` reads the exact same bytes.
+            // `src` (or synchronizes with another thread when `src` is not a
+            // private stack slot) so loading `src` at `store_last` reads the
+            // exact same bytes.
             if any_same_block_load {
                 let src_private = matches!(c0.src_base, AddrBase::Slot(s) if an.slots[s.index()].escapes.is_empty());
-                let src_immutable_in_b = load_flags.contains(MemFlags::READONLY)
-                    || matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
-                if !src_immutable_in_b {
+                let src_entry_const = matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
+                let src_readonly = load_flags.contains(MemFlags::READONLY);
+                if !src_entry_const {
                     for (pos, &inst) in insts.iter().enumerate().take(store_last + 1).skip(min_load + 1) {
                         if store_positions.contains(&pos) {
                             continue;
                         }
                         let d = f.inst(inst);
-                        if !d.writes_memory() {
+                        if !src_private && d.is_sync_barrier() {
+                            safe = false;
+                            break;
+                        }
+                        if src_readonly || !d.writes_memory() {
                             continue;
                         }
                         match *d {
@@ -4220,6 +4234,48 @@ block1:
     }
 
     #[test]
+    fn wide_copy_coalesce_does_not_sink_loads_across_sync_barrier() {
+        for flag in ["notrap", "notrap readonly"] {
+            let src = format!(
+                r#"
+func @f(i64, i64) -> v256, i32 export {{
+  ss0 = slot 32 align 32
+block0(src: i64, lock: i64):
+  w0 = load.i64 {flag} src
+  w1 = load.i64 {flag} src+8
+  w2 = load.i64 {flag} src+16
+  w3 = load.i64 {flag} src+24
+  tok = atomic_load.i32 acquire lock
+  p = stack_addr ss0
+  store notrap stack w0, p
+  store notrap stack w1, p+8
+  store notrap stack w2, p+16
+  store notrap stack w3, p+24
+  v = load.v256 notrap stack p
+  return v, tok
+}}
+"#
+            );
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            assert!(!sroa(m.bodies[id.index()].as_mut().unwrap()), "must not coalesce across sync barrier ({flag})");
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            let src_val = f.blocks[f.layout[0].index()].params[0];
+            let insts = f.block_insts(f.layout[0]);
+            let acq_pos = insts
+                .iter()
+                .position(|&i| matches!(*f.inst(i), InstData::AtomicLoad { .. }))
+                .expect("acquire load kept");
+            assert!(
+                !insts[acq_pos + 1..].iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if f.resolve(addr) == src_val)),
+                "source load sunk past acquire barrier ({flag}):\n{f}"
+            );
+        }
+    }
+
+    #[test]
     fn v256_coalesce_after_entry_shrink_does_not_panic() {
         // When `entry` shrinks after an earlier coalesced copy and entry loads
         // sit right before the terminator, checking immutability must not index
@@ -4471,6 +4527,39 @@ block0(v: v256, x: i64):
     /// `f(a, b)`: fields of `widths` bytes (`i64`/`i32`) of `ss0` set from
     /// `a`, the whole slot copied (`op` of `len` bytes) to `ss1` (twice, in
     /// a loop, with `in_loop`), then folded in order with `b`.
+    #[test]
+    fn wide_copy_coalesce_respects_ptr32_wrapping_overwrite() {
+        let src = r#"
+ptr32
+func @f(i32) -> v256 export {
+  ss0 = slot 32 align 32
+block0(p: i32):
+  w0 = load.i64 notrap p
+  w1 = load.i64 notrap p+8
+  w2 = load.i64 notrap p+16
+  w3 = load.i64 notrap p+24
+  c_neg8 = iconst.i32 0xfffffff8
+  c_8 = iconst.i32 8
+  q = iadd p, c_neg8
+  r = iadd q, c_8
+  poison = iconst.i64 0xdeadbeefcafebabe
+  store notrap poison, r
+  dst = stack_addr ss0
+  store notrap stack w0, dst
+  store notrap stack w1, dst+8
+  store notrap stack w2, dst+16
+  store notrap stack w3, dst+24
+  v = load.v256 notrap stack dst
+  return v
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(!sroa(m.bodies[id.index()].as_mut().unwrap()), "wrapped ptr32 store aliases p; must not coalesce");
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
     fn wide_copy(widths: &[u32], op: &str, len: u32, in_loop: bool) -> String {
         let size: u32 = widths.iter().sum();
         let mut s = format!(
@@ -5026,5 +5115,165 @@ block3:
         let f = after.body(id).unwrap();
         assert!(has_memop(f), "expected 80-byte external loop memcpy to remain unexpanded:\n{f}");
         assert!(f.block_params(f.layout[1]).len() <= 2, "expected loop header not to gain 10 scalar params:\n{f}");
+    }
+
+    #[test]
+    fn expands_const_memset_on_v512_slot() {
+        for byte in [0u8, 0x5a, 0xff] {
+            let src = format!(
+                r#"
+func @f(v512, i8) -> v512 export {{
+  ss0 = slot 64 align 64
+block0(x: v512, cond: i8):
+  p = stack_addr ss0
+  n = iconst.i64 64
+  b = iconst.i8 {byte}
+  memset p, b, n
+  brif cond, block1, block2
+block1:
+  store notrap x, p
+  jump block2
+block2:
+  r = load.v512 notrap p
+  return r
+}}
+"#
+            );
+            let (before, after, id) = scalarize(&src);
+            let f = after.body(id).unwrap();
+            assert!(!has_memop(f), "expected v512 memset to be expanded:\n{f}");
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+            let x = Val::v512([
+                0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+                0x1111_2222_3333_4444_5555_6666_7777_8888,
+                0xdead_beef_cafe_f00d_0bad_f00d_feed_face,
+                0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
+            ]);
+            let expected_fill = {
+                let q = u128::from_le_bytes([byte; 16]);
+                Val::v512([q, q, q, q])
+            };
+            for cond in [0i8, 1] {
+                let args = [x, Val::i8(cond)];
+                let b_out = run_outcome(&before, id, &args, 100);
+                let a_out = run_outcome(&after, id, &args, 100);
+                assert_eq!(b_out, a_out);
+                let want = if cond == 0 { expected_fill } else { x };
+                assert_eq!(a_out.result, Ok(vec![want]));
+            }
+        }
+    }
+
+    #[test]
+    fn expands_dynamic_memset_on_v512_slot() {
+        let src = r#"
+func @f(i8) -> v512 export {
+  ss0 = slot 64 align 64
+block0(b: i8):
+  p = stack_addr ss0
+  n = iconst.i64 64
+  memset p, b, n
+  r = load.v512 notrap p
+  return r
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        assert!(!has_memop(f), "expected dynamic memset on v512 slot to be expanded:\n{f}");
+        for byte in [0u8, 0x42, 0xff] {
+            let args = [Val::i8(byte as i8)];
+            let b_out = run_outcome(&before, id, &args, 100);
+            let a_out = run_outcome(&after, id, &args, 100);
+            assert_eq!(b_out, a_out);
+            let q = u128::from_le_bytes([byte; 16]);
+            assert_eq!(a_out.result, Ok(vec![Val::v512([q, q, q, q])]));
+        }
+    }
+
+    #[test]
+    fn expands_multi_v512_const_memset_and_preserves_alignment() {
+        let src = r#"
+func @f(i64) -> v512, v512 export {
+  ss0 = slot 128 align 64
+  ss1 = slot 128 align 16
+block0(flag: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  n = iconst.i64 128
+  b = iconst.i8 42
+  memset p0, b, n
+  memset p1, b, n
+  a0 = load.v512 notrap p0
+  a1 = load.v512 notrap p0+64
+  b0 = load.v512 notrap p1
+  b1 = load.v512 notrap p1+64
+  c = icmp eq flag, flag
+  brif c, block1, block2
+block1:
+  return a0, b1
+block2:
+  return a1, b0
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        assert!(!has_memop(f), "expected 128-byte v512 memsets to be expanded:\n{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        let args = [Val::i64(1)];
+        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+    }
+
+    #[test]
+    fn expands_const_memset_on_escaped_v512_slot_with_alignment_flags() {
+        let src = r#"
+decl @sink(i64) import
+func @f(i8) -> v512 export {
+  ss0 = slot 64 align 64
+  ss1 = slot 64 align 16
+block0(cond: i8):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  n = iconst.i64 64
+  b = iconst.i8 171
+  memset p0, b, n
+  memset p1, b, n
+  v0 = load.v512 notrap p0
+  v1 = load.v512 notrap p1
+  brif cond, block1, block2
+block1:
+  call @sink(p0)
+  call @sink(p1)
+  return v0
+block2:
+  return v1
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        assert!(!has_memop(f), "expected v512 memsets before escape to be expanded:\n{f}");
+        let mut saw_ss0 = false;
+        let mut saw_ss1 = false;
+        for (_, i) in f.layout_insts() {
+            if let InstData::Store { flags, value, addr, offset } = *f.inst(i)
+                && f.value_type(value) == Type::V512
+                && offset == 0
+                && let Some(&InstData::StackAddr { slot, offset: 0 }) = f.value_inst_data(f.resolve(addr))
+            {
+                if slot.index() == 0 {
+                    assert!(flags.contains(MemFlags::ALIGNED), "expected aligned v512 store to 64-byte aligned slot:\n{f}");
+                    saw_ss0 = true;
+                } else if slot.index() == 1 {
+                    assert!(!flags.contains(MemFlags::ALIGNED), "expected unaligned v512 store to 16-byte aligned slot:\n{f}");
+                    saw_ss1 = true;
+                }
+            }
+        }
+        assert!(saw_ss0 && saw_ss1, "expected v512 store-backs to both escaped slots:\n{f}");
+        let args = [Val::i8(0)];
+        let b_out = run_outcome(&before, id, &args, 100);
+        let a_out = run_outcome(&after, id, &args, 100);
+        assert_eq!(b_out, a_out);
+        let q = u128::from_le_bytes([171u8; 16]);
+        assert_eq!(a_out.result, Ok(vec![Val::v512([q, q, q, q])]));
     }
 }

@@ -125,8 +125,8 @@ pub const WASM_INTRINSICS: &[WasmIntrinsic] = &[
     // Throws again what it does not catch.
     spec("catch", WasmIntrinsicKind::Catch, false),
     // Baseline SIMD128, in opcode order: the instructions of
-    // `core::arch::wasm32` (LLVM's `llvm.wasm.*`) that have no
-    // target-independent IR op, with the operand order of both.
+    // `core::arch::wasm32` without a target-independent IR op,
+    // in the operand order of the LLVM intrinsic.
     simd128("v128_any_true", 0x53, 1, true),
     simd128("i8x16_all_true", 0x63, 1, true),
     simd128("i8x16_avgr_u", 0x7B, 2, false),
@@ -139,6 +139,10 @@ pub const WASM_INTRINSICS: &[WasmIntrinsic] = &[
     simd128("i32x4_all_true", 0xA3, 1, true),
     simd128("i32x4_dot_i16x8_s", 0xBA, 2, false),
     simd128("i64x2_all_true", 0xC3, 1, true),
+    simd128("f32x4_min", 0xE8, 2, false),
+    simd128("f32x4_max", 0xE9, 2, false),
+    simd128("f64x2_min", 0xF4, 2, false),
+    simd128("f64x2_max", 0xF5, 2, false),
     // Relaxed SIMD, in opcode order: the instructions of
     // `core::arch::wasm32`'s `*_relaxed_*` functions (LLVM's
     // `llvm.wasm.relaxed.*`), with the operand order of both.
@@ -283,6 +287,10 @@ mod tests {
                 ("i32x4_all_true", 0xA3, 1, true),
                 ("i32x4_dot_i16x8_s", 0xBA, 2, false),
                 ("i64x2_all_true", 0xC3, 1, true),
+                ("f32x4_min", 0xE8, 2, false),
+                ("f32x4_max", 0xE9, 2, false),
+                ("f64x2_min", 0xF4, 2, false),
+                ("f64x2_max", 0xF5, 2, false),
             ]
         );
     }

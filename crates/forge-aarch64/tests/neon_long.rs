@@ -277,3 +277,44 @@ fn accumulating_ops_keep_their_operands_when_registers_are_shared() {
         [enc_vec_rr(VecOp2::Uaddlp, 0, 3, 2), enc_vec_rr(VecOp2::Uaddlp, 1, 3, 3), enc_vec_rrr(VecOp3::Add, 2, 3, 3, 1)]
     );
 }
+
+#[test]
+fn dot_mmla_ops_preserve_operands_when_registers_are_shared() {
+    let words = |i: MInst| {
+        let code = emit(&[&[i, RET]]);
+        code[..code.len() - 1].to_vec()
+    };
+    let dm = |op, rd: u8, acc: u8, rn: u8, rm: u8| MInst::VecDotMmla { op, rd: vr(rd), acc: vr(acc), rn: vr(rn), rm: vr(rm) };
+    // rd == acc: single instruction, no mov.
+    assert_eq!(words(dm(DotMmlaOp::Smmla, 1, 1, 2, 3)), [enc_vec_dot_mmla(DotMmlaOp::Smmla, 1, 2, 3)]);
+    assert_eq!(words(dm(DotMmlaOp::Sdot4s, 1, 1, 1, 2)), [enc_vec_dot_mmla(DotMmlaOp::Sdot4s, 1, 1, 2)]);
+    // rd distinct from acc, rn, rm: copy acc into rd then op.
+    assert_eq!(
+        words(dm(DotMmlaOp::Ummla, 4, 1, 2, 3)),
+        [enc_vmov16b(4, 1), enc_vec_dot_mmla(DotMmlaOp::Ummla, 4, 2, 3)]
+    );
+    // rd aliases rn while rd != acc: save acc in x16/x17, op into acc, copy to rd, restore acc.
+    assert_eq!(
+        words(dm(DotMmlaOp::Smmla, 2, 1, 2, 3)),
+        [
+            enc_umov(3, 16, 1, 0),
+            enc_umov(3, 17, 1, 1),
+            enc_vec_dot_mmla(DotMmlaOp::Smmla, 1, 2, 3),
+            enc_vmov16b(2, 1),
+            enc_ins_gpr(3, 1, 16, 0),
+            enc_ins_gpr(3, 1, 17, 1),
+        ]
+    );
+    // rd aliases rm while acc aliases rn.
+    assert_eq!(
+        words(dm(DotMmlaOp::Usmmla, 3, 1, 1, 3)),
+        [
+            enc_umov(3, 16, 1, 0),
+            enc_umov(3, 17, 1, 1),
+            enc_vec_dot_mmla(DotMmlaOp::Usmmla, 1, 1, 3),
+            enc_vmov16b(3, 1),
+            enc_ins_gpr(3, 1, 16, 0),
+            enc_ins_gpr(3, 1, 17, 1),
+        ]
+    );
+}

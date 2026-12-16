@@ -411,9 +411,38 @@ fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> 
     false
 }
 
-/// `store lane0(v), p; store lane1(v), p+8` (64-bit lanes) is `store v, p`:
-/// a 16-byte copy out of a vector's stack slot, once its loads were
-/// forwarded. Nothing between the two stores may touch memory.
+/// True when `vec` is `target` or is built from `target` by a short chain of
+/// `InsertLane` instructions whose written bytes never overlap the 64-bit half
+/// `unchanged_half` (`0` = bytes `[0, 8)`, `1` = bytes `[8, 16)`).
+fn insert_chain_preserves_half(f: &Function, mut vec: Value, target: Value, unchanged_half: u8) -> bool {
+    let (h0, h1) = if unchanged_half == 0 { (0u32, 8u32) } else { (8u32, 16u32) };
+    for _ in 0..16 {
+        if vec == target {
+            return true;
+        }
+        let Some(&InstData::InsertLane { shape, lane, args: [base, _] }) = f.value_inst_data(vec) else {
+            return false;
+        };
+        if shape.bits() != 128 {
+            return false;
+        }
+        let w = shape.lane_bits() / 8;
+        let b0 = u32::from(lane) * w;
+        let b1 = b0 + w;
+        if b0 < h1 && h0 < b1 {
+            return false;
+        }
+        vec = f.resolve(base);
+    }
+    vec == target
+}
+
+/// `store lane0(v0), p; store lane1(v1), p+8` (64-bit lanes) is `store v, p`
+/// when `v0 == v1`, or when one of `v0` / `v1` is built from the other by
+/// `InsertLane` instructions that leave the other 64-bit half unchanged (for
+/// example after `instcombine` rewrites `extractlane.i64x2(insertlane.i32x4(base, x, 0), 1)`
+/// to `extractlane.i64x2(base, 1)`). Nothing between the two stores may touch
+/// memory.
 fn merge_half_stores(f: &mut Function) -> bool {
     if !f.insts.iter().any(|i| matches!(i, InstData::ExtractLane { lane: 0, shape, .. } if shape.bits() == 128 && shape.lane_bits() == 64)) {
         return false;
@@ -438,12 +467,18 @@ fn merge_half_stores(f: &mut Function) -> bool {
                 let addr = f.resolve(addr);
                 if lane == 1
                     && let Some((k0, v0, a0, o0, fl0)) = first
-                    && v0 == v
                     && a0 == addr
                     && o0.checked_add(8) == Some(offset)
+                    && let Some(merged) = if insert_chain_preserves_half(f, v0, v, 1) {
+                        Some(v0)
+                    } else if insert_chain_preserves_half(f, v, v0, 0) {
+                        Some(v)
+                    } else {
+                        None
+                    }
                 {
                     let flags = MemFlags(flags.0 & fl0.0).without(MemFlags::ALIGNED);
-                    f.insts[i.index()] = InstData::Store { flags, value: v, addr, offset: o0 };
+                    f.insts[i.index()] = InstData::Store { flags, value: merged, addr, offset: o0 };
                     dead.push(k0);
                     first = None;
                     continue;
@@ -1128,5 +1163,188 @@ block2:
         let copies_dead = f_dead.layout_insts().filter(|&(_, i)| matches!(f_dead.inst(i), InstData::MemOp { .. })).count();
         assert_eq!(copies_dead, 1, "first memcpy overwritten in block1 and dead in block2 must be removed:
 {f_dead}");
+    }
+
+    #[test]
+    fn merge_half_stores_through_disjoint_insertlane_chain() {
+        // Case 1 (ChaCha20 impl_avx2 counter writeback): lane 0 is extracted
+        // from a vector updated in i32 lanes 0 and 1, while instcombine
+        // simplified lane 1's extract back to the base vector. Both stores
+        // still write the exact 16 bytes of the updated vector and must merge
+        // into a single 16-byte vector store.
+        let src_lo = r#"
+func @merge_lo(i64, i32, i32) export {
+block0(p: i64, lo: i32, hi: i32):
+  base = load.v128 notrap p+32
+  u1 = insertlane.i32x4 base, hi, 1
+  u2 = insertlane.i32x4 u1, lo, 0
+  h0 = extractlane.i64x2 u2, 0
+  store notrap aligned h0, p+32
+  h1 = extractlane.i64x2 base, 1
+  store notrap aligned h1, p+40
+  return
+}
+"#;
+        let mut m_lo = forge_ir::parse::parse_module(src_lo).unwrap();
+        let f_lo = m_lo.bodies.iter_mut().flatten().next().unwrap();
+        let cx_lo = PassCtx { decls: &m_lo.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(f_lo, &cx_lo));
+        forge_ir::verify::verify_function(f_lo, Some(&m_lo.decls)).unwrap();
+        let stores_lo: Vec<_> = f_lo
+            .layout_insts()
+            .filter_map(|(_, i)| match *f_lo.inst(i) {
+                InstData::Store { value, offset, .. } => Some((f_lo.value_type(value), offset)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores_lo, vec![(Type::V128, 32)], "low-half insert chain must merge into one v128 store:\n{f_lo}");
+
+        // Case 2 (symmetric): lane 1 is extracted from a vector updated only in
+        // i32 lanes 2 and 3, while lane 0 is extracted from the base vector.
+        let src_hi = r#"
+func @merge_hi(i64, i32, i32) export {
+block0(p: i64, a: i32, b: i32):
+  base = load.v128 notrap p+32
+  u1 = insertlane.i32x4 base, a, 2
+  u2 = insertlane.i32x4 u1, b, 3
+  h0 = extractlane.i64x2 base, 0
+  store notrap aligned h0, p+32
+  h1 = extractlane.i64x2 u2, 1
+  store notrap aligned h1, p+40
+  return
+}
+"#;
+        let mut m_hi = forge_ir::parse::parse_module(src_hi).unwrap();
+        let f_hi = m_hi.bodies.iter_mut().flatten().next().unwrap();
+        let cx_hi = PassCtx { decls: &m_hi.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(f_hi, &cx_hi));
+        forge_ir::verify::verify_function(f_hi, Some(&m_hi.decls)).unwrap();
+        let stores_hi: Vec<_> = f_hi
+            .layout_insts()
+            .filter_map(|(_, i)| match *f_hi.inst(i) {
+                InstData::Store { value, offset, .. } => Some((f_hi.value_type(value), offset)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores_hi, vec![(Type::V128, 32)], "high-half insert chain must merge into one v128 store:\n{f_hi}");
+
+        // Negative case: v0 modifies a lane in the high half (lane 2) so
+        // extractlane(v0, 1) != extractlane(base, 1). Must NOT merge.
+        let src_overlap = r#"
+func @no_merge_overlap(i64, i32, i32) export {
+block0(p: i64, a: i32, b: i32):
+  base = load.v128 notrap p+32
+  u1 = insertlane.i32x4 base, a, 2
+  u2 = insertlane.i32x4 u1, b, 0
+  h0 = extractlane.i64x2 u2, 0
+  store notrap aligned h0, p+32
+  h1 = extractlane.i64x2 base, 1
+  store notrap aligned h1, p+40
+  return
+}
+"#;
+        let mut m_ov = forge_ir::parse::parse_module(src_overlap).unwrap();
+        let f_ov = m_ov.bodies.iter_mut().flatten().next().unwrap();
+        let cx_ov = PassCtx { decls: &m_ov.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(!run(f_ov, &cx_ov));
+        forge_ir::verify::verify_function(f_ov, Some(&m_ov.decls)).unwrap();
+        let stores_ov: Vec<_> = f_ov
+            .layout_insts()
+            .filter_map(|(_, i)| match *f_ov.inst(i) {
+                InstData::Store { value, offset, .. } => Some((f_ov.value_type(value), offset)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stores_ov,
+            vec![(Type::I64, 32), (Type::I64, 40)],
+            "overlapping insertlane in untouched half must prevent half-store merge:\n{f_ov}"
+        );
+
+        // Negative case 2: v0 and v1 diverge from a shared base (different
+        // branches modifying different halves); neither vector holds both halves.
+        let src_diverge = r#"
+func @no_merge_diverge(i64, i32, i32) export {
+block0(p: i64, a: i32, b: i32):
+  base = load.v128 notrap p+32
+  u0 = insertlane.i32x4 base, a, 0
+  u1 = insertlane.i32x4 base, b, 2
+  h0 = extractlane.i64x2 u0, 0
+  store notrap aligned h0, p+32
+  h1 = extractlane.i64x2 u1, 1
+  store notrap aligned h1, p+40
+  return
+}
+"#;
+        let mut m_div = forge_ir::parse::parse_module(src_diverge).unwrap();
+        let f_div = m_div.bodies.iter_mut().flatten().next().unwrap();
+        let cx_div = PassCtx { decls: &m_div.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(!run(f_div, &cx_div));
+        forge_ir::verify::verify_function(f_div, Some(&m_div.decls)).unwrap();
+        let stores_div: Vec<_> = f_div
+            .layout_insts()
+            .filter_map(|(_, i)| match *f_div.inst(i) {
+                InstData::Store { value, offset, .. } => Some((f_div.value_type(value), offset)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stores_div,
+            vec![(Type::I64, 32), (Type::I64, 40)],
+            "divergent insertlane chains must not merge:\n{f_div}"
+        );
+
+        // End-to-end pipeline case: `instcombine` rewrites
+        // `extractlane.i64x2(u2, 1)` back to `extractlane.i64x2(base, 1)`
+        // before `dse::merge_half_stores` runs; full O3 must still emit a
+        // single 16-byte `v128` store and preserve exact semantics.
+        let src_e2e = r#"
+func @writeback(i64, i32, i32) export {
+block0(p: i64, lo: i32, hi: i32):
+  base = load.v128 notrap p+32
+  u1 = insertlane.i32x4 base, hi, 1
+  u2 = insertlane.i32x4 u1, lo, 0
+  h0 = extractlane.i64x2 u2, 0
+  store notrap aligned h0, p+32
+  h1 = extractlane.i64x2 u2, 1
+  store notrap aligned h1, p+40
+  return
+}
+func @harness(i32, i32) -> i64 export {
+  ss0 = slot 48 align 16
+block0(lo: i32, hi: i32):
+  p = stack_addr ss0
+  init = vconst 0x1122334455667788, 0x99aabbccddeeff01
+  store notrap init, p+32
+  call @writeback(p, lo, hi)
+  a = load.i64 notrap p+32
+  b = load.i64 notrap p+40
+  r = bxor a, b
+  return r
+}
+"#;
+        let orig_e2e = forge_ir::parse::parse_module(src_e2e).unwrap();
+        forge_ir::verify::verify_module(&orig_e2e).unwrap();
+        let mut opt_e2e = orig_e2e.clone();
+        crate::inline::optimize_module_with_inlining(&mut opt_e2e, crate::OptLevel::O3);
+        forge_ir::verify::verify_module(&opt_e2e).unwrap();
+        let wb_id = opt_e2e.decls.func_by_name("writeback").unwrap();
+        let wb = opt_e2e.body(wb_id).unwrap();
+        let wb_stores: Vec<_> = wb
+            .layout_insts()
+            .filter_map(|(_, i)| match *wb.inst(i) {
+                InstData::Store { value, offset, .. } => Some((wb.value_type(value), offset)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            wb_stores,
+            vec![(Type::V128, 32)],
+            "full O3 pipeline must keep a single v128 store after instcombine simplifies extractlane:\n{wb}"
+        );
+        let args = [forge_interp::Val::i32(0x1234_5678), forge_interp::Val::i32(0x9abc_def0u32 as i32)];
+        let want = forge_interp::run_outcome(&orig_e2e, orig_e2e.decls.func_by_name("harness").unwrap(), &args, 10_000);
+        let got = forge_interp::run_outcome(&opt_e2e, opt_e2e.decls.func_by_name("harness").unwrap(), &args, 10_000);
+        forge_interp::check_refines(&want, &got).unwrap();
     }
 }

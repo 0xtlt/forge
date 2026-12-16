@@ -221,11 +221,20 @@ fn wasm_memory_index<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>
 }
 
 /// The `__forge_wasm_*` import (`forge_ir::wasm_intrinsic`) of a baseline
-/// WebAssembly SIMD128 LLVM intrinsic (`llvm.wasm.*`, the `link_name`s of
+/// WebAssembly SIMD128 LLVM intrinsic (the `link_name`s of
 /// `core::arch::wasm32` functions without a target-independent IR op): the
 /// wasm backend emits the instruction in place of calls to it, with the
 /// operands in the order of the LLVM intrinsic's.
 pub(crate) fn wasm_simd128_import(llvm_name: &str) -> Option<&'static str> {
+    // LLVM's minimum/maximum propagate a lone NaN, as wasm min/max do.
+    // Forge IR's vfmin/vfmax would select the numeric lane instead.
+    match llvm_name {
+        "llvm.minimum.v4f32" => return Some("__forge_wasm_f32x4_min"),
+        "llvm.maximum.v4f32" => return Some("__forge_wasm_f32x4_max"),
+        "llvm.minimum.v2f64" => return Some("__forge_wasm_f64x2_min"),
+        "llvm.maximum.v2f64" => return Some("__forge_wasm_f64x2_max"),
+        _ => {}
+    }
     Some(match llvm_name.strip_prefix("llvm.wasm.")? {
         "anytrue.v16i8" => "__forge_wasm_v128_any_true",
         "alltrue.v16i8" => "__forge_wasm_i8x16_all_true",
@@ -261,6 +270,10 @@ fn wasm_simd128_imports_are_the_registered_instructions() {
         ("llvm.wasm.alltrue.v4i32", 0xA3, 1, true),
         ("llvm.wasm.dot", 0xBA, 2, false),
         ("llvm.wasm.alltrue.v2i64", 0xC3, 1, true),
+        ("llvm.minimum.v4f32", 0xE8, 2, false),
+        ("llvm.maximum.v4f32", 0xE9, 2, false),
+        ("llvm.minimum.v2f64", 0xF4, 2, false),
+        ("llvm.maximum.v2f64", 0xF5, 2, false),
     ];
     for (llvm, opcode, arity, ret_i32) in table {
         let import = wasm_simd128_import(llvm).unwrap_or_else(|| panic!("`{llvm}` has no import"));
@@ -275,6 +288,8 @@ fn wasm_simd128_imports_are_the_registered_instructions() {
     assert_eq!(registered, table.len());
     for other in [
         "llvm.wasm.bitmask.v16i8",
+        "llvm.minnum.v4f32",
+        "llvm.maxnum.v2f64",
         "llvm.wasm.bitselect.v16i8",
         "llvm.wasm.swizzle",
         "llvm.wasm.q15mulr.sat.signed",
@@ -5180,13 +5195,16 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     }
 }
 
-/// CRC32 and crypto extension intrinsics (`__crc32d`, `vsha256hq_u32`,
+/// AArch64 extension intrinsics (`__jcvt`, `__crc32d`, `vsha256hq_u32`,
 /// `vaeseq_u8`, `vmull_p64`, ...): single instructions without an IR
 /// operation. Each becomes a call to `__forge_a64_<mnemonic>`, which the
 /// aarch64 backend replaces by the instruction; the optimizer sees an
 /// opaque external call. Returns false (having emitted nothing) for other
 /// intrinsics or unexpected operand types.
 fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    if try_native_dot_mmla(fx, base, args, ret) {
+        return true;
+    }
     const V: Type = Type::V128;
     // `eor3s.v16i8` / `eor3u.v2i64`, `bcaxs` / `bcaxu`: one instruction each.
     let base = match base {
@@ -5222,6 +5240,7 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         return true;
     }
     let (params, result): (&[Type], Type) = match base {
+        "fjcvtzs" if has_a64_feature(fx, "jsconv") => (&[Type::F64], Type::I32),
         "crc32b" | "crc32h" | "crc32w" | "crc32cb" | "crc32ch" | "crc32cw" => (&[Type::I32, Type::I32], Type::I32),
         "crc32x" | "crc32cx" => (&[Type::I32, Type::I64], Type::I32),
         "sha256h" | "sha256h2" | "sha256su1" | "sha1su0" | "sha512h" | "sha512h2" | "sha512su1" | "eor3" | "bcax" => (&[V, V, V], V),
@@ -5242,6 +5261,61 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
     let name = format!("__forge_a64_{base}");
     let r = fx.lib_call(&name, params, &[result], &vals)[0];
     ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+    true
+}
+
+/// NEON dot product (`llvm.aarch64.neon.{sdot,udot,usdot}.{v2i32.v8i8,v4i32.v16i8}`)
+/// and 8-bit integer matrix multiply-accumulate (`llvm.aarch64.neon.{smmla,ummla,usmmla}.v4i32.v16i8`).
+/// Lowered to pure `__forge_a64_*` intrinsics emitted as `MInst::VecDotMmla`.
+fn try_native_dot_mmla<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    base: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    if !matches!(base, "sdot" | "udot" | "usdot" | "smmla" | "ummla" | "usmmla") || args.len() != 3 {
+        return false;
+    }
+    let arg_ty = |i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let (Some(rt), Some(t0), Some(t1), Some(t2)) = (
+        vec_ty(fx, ret.layout().ty),
+        vec_ty(fx, arg_ty(0)),
+        vec_ty(fx, arg_ty(1)),
+        vec_ty(fx, arg_ty(2)),
+    ) else {
+        return false;
+    };
+    let is_mmla = matches!(base, "smmla" | "ummla" | "usmmla");
+    let valid_bytes = if is_mmla { rt.bytes == 16 } else { rt.bytes == 8 || rt.bytes == 16 };
+    if !valid_bytes
+        || t0.bytes != rt.bytes
+        || t1.bytes != rt.bytes
+        || t2.bytes != rt.bytes
+        || rt.shape != VecShape::I32x4
+        || t0.shape != VecShape::I32x4
+        || t1.shape != VecShape::I8x16
+        || t2.shape != VecShape::I8x16
+    {
+        return false;
+    }
+    let sym = match (base, rt.bytes) {
+        ("sdot", 8) => "__forge_a64_sdot_2s",
+        ("sdot", 16) => "__forge_a64_sdot_4s",
+        ("udot", 8) => "__forge_a64_udot_2s",
+        ("udot", 16) => "__forge_a64_udot_4s",
+        ("usdot", 8) => "__forge_a64_usdot_2s",
+        ("usdot", 16) => "__forge_a64_usdot_4s",
+        ("smmla", 16) => "__forge_a64_smmla",
+        ("ummla", 16) => "__forge_a64_ummla",
+        ("usmmla", 16) => "__forge_a64_usmmla",
+        _ => return false,
+    };
+    let acc = codegen_operand(fx, &args[0].node);
+    let a = codegen_operand(fx, &args[1].node);
+    let b = codegen_operand(fx, &args[2].node);
+    let vals = [load_v(fx, acc, t0), load_v(fx, a, t1), load_v(fx, b, t2)];
+    let r = fx.lib_call(sym, &[Type::V128; 3], &[Type::V128], &vals)[0];
+    store_v(fx, ret, r, rt);
     true
 }
 

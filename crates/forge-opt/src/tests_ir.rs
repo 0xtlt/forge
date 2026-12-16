@@ -16265,17 +16265,22 @@ block8: cold
     assert_eq!(count(&t, "call @panic_bounds"), 2, "{t}");
     assert_eq!(count(&t, "load.i64"), 4, "{t}");
     let entry = &t[..t.find("\nblock1(").unwrap()];
-    assert_eq!(count(entry, "icmp ule"), 4, "the guard: {t}");
+    // `b[i]` starts at 0 so its guard is a single `n <= blen`; `a[i + 1]` needs `1 <= alen && n <= alen - 1`.
+    assert_eq!(count(entry, "icmp ule"), 3, "the guard: {t}");
     for level in [OptLevel::O2, OptLevel::O3] {
         opt(&src, level, &runs);
     }
+    let stride2 = src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iadd v9, v9\n  v10 = icmp ult v30, v1\n");
+    let m2 = passes_at(&stride2, &["range_version"], OptLevel::O3);
+    assert_ne!(text(&m2, "mix"), text(&parse(&stride2), "mix"), "stride 2 should version");
+    check_runs(&stride2, &m2, &runs);
     let unchanged = |s: &str, what: &str| {
         let before = text(&parse(s), "mix");
         let m = passes_at(s, &["range_version"], OptLevel::O3);
         assert_eq!(text(&m, "mix"), before, "{what}");
         check_runs(s, &m, &runs);
     };
-    unchanged(&src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iadd v9, v9\n  v10 = icmp ult v30, v1\n"), "stride 2");
+    unchanged(&src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iconst.i64 3\n  v31 = imul v9, v30\n  v10 = icmp ult v31, v1\n"), "stride 3");
     unchanged(&src.replace("block6:\n  return v4\n", "block6:\n  return v6\n"), "loop value after it");
     // `i32` indexes: `x = i + (k << 32)` is `i + k`, not `i`.
     let narrow = r#"
@@ -16643,4 +16648,80 @@ block0(v0: i32):
     let mut runs = widen_runs;
     runs.extend(same_runs);
     check_runs(src, &m, &runs);
+}
+
+/// Thread-local address lookups are pure, so a repeated lookup in one block
+/// reuses the first one.
+#[test]
+fn cse_deduplicates_tls_addr() {
+    let src = r#"
+data @ERRNO local tls align 4 zero 4
+func @f() -> i32 export {
+block0:
+  p0 = tls_addr @ERRNO
+  v0 = load.i32 p0
+  p1 = tls_addr @ERRNO
+  v1 = load.i32 p1
+  r = iadd v0, v1
+  return r
+}
+"#;
+    let m = passes(src, &["cse", "dce"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "tls_addr"), 1, "{t}");
+    check_runs(src, &m, &[("f", vec![])]);
+}
+
+/// A thread-local lookup may lower to a runtime call, so LICM leaves it on
+/// the path that uses it rather than speculating it to the loop preheader.
+#[test]
+fn licm_does_not_hoist_tls_addr() {
+    let src = r#"
+data @ERRNO local tls align 4 zero 4
+func @f(i64) -> i32 export {
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  p = tls_addr @ERRNO
+  v = load.i32 p
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  r = iconst.i32 0
+  return r
+}
+"#;
+    let m = passes(src, &["licm"]);
+    let t = text(&m, "f");
+    let header = t.find("block1(").unwrap();
+    let tls = t.find("tls_addr").unwrap();
+    assert!(tls > header, "tls_addr was hoisted before the loop header:\n{t}");
+}
+
+/// An `alwaysinline` member of a recursive call cycle is not cut as a cycle
+/// head; it can still be inlined into the other members while the non-always
+/// member keeps the recursion.
+#[test]
+fn alwaysinline_member_of_cycle_still_inlines() {
+    use std::fmt::Write as _;
+    let mut src = String::new();
+    for (name, callee, hint) in [("a", "b", " alwaysinline"), ("b", "a", "")] {
+        writeln!(src, "func @{name}(i64) -> i64 local{hint} {{\nblock0(x: i64):\n  v0 = iadd x, x").unwrap();
+        for k in 1..50 {
+            writeln!(src, "  v{k} = imul v{}, x", k - 1).unwrap();
+        }
+        writeln!(src, "  r1 = call @{callee}(v49)\n  r2 = call @{callee}(v49)\n  r = iadd r1, r2\n  return r\n}}").unwrap();
+    }
+    src += "func @main(i64) -> i64 export {\nblock0(x: i64):\n  r = call @b(x)\n  return r\n}\n";
+    let mut m = parse(&src);
+    optimize_module_early(&mut m, OptLevel::O3, &mut |_| {});
+    verify_module(&m).unwrap();
+    let b = text(&m, "b");
+    assert_not(&b, "call @a");
+    assert_has(&b, "imul");
 }

@@ -7,11 +7,13 @@
 //! ([`lower`]) -> register allocation (`forge_codegen::regalloc`) -> frame
 //! layout and encoding ([`emit`]). See `README.md` for the invariants.
 
-/// Name prefix of the imported functions that stand for single aarch64
-/// instructions without an IR operation (CRC32 and crypto extensions):
-/// `__forge_a64_crc32x(i32, i64) -> i32`, `__forge_a64_sha256h(v128, v128,
-/// v128) -> v128`, ... The backend emits the instruction in place of a call.
-pub const A64_INTRINSIC_PREFIX: &str = "__forge_a64_";
+/// Shared registry of `__forge_a64_*` backend pseudo-op intrinsics and the
+/// `__forge_a64_asm_` inline-assembly prefix.
+///
+/// Calls to imported functions with this prefix are single aarch64
+/// instructions the backend emits in place of the call: CRC32 and crypto
+/// extensions, raw encodings, vector load/stores, and inline assembly.
+pub use forge_ir::a64_intrinsic::{A64_ASM_PREFIX, A64_INTRINSIC_PREFIX};
 
 /// `FORGE_NO_NARROW_PEEPHOLE=1` turns off the narrow-operation cleanups:
 /// the bit-width tracking that drops redundant `uxtb` / `uxth`
@@ -140,6 +142,7 @@ impl TargetIsa for Aarch64Isa {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             s.lower.darwin = self.apple_silicon;
             s.lower.canary_slot = canary_slot;
+            s.lower.fast = ctx.fast;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, dotprod: self.dotprod, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)

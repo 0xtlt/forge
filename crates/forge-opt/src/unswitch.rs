@@ -15,22 +15,27 @@
 //! chain from the header to the latch ([`crate::vectorize`]), and
 //! if-conversion only flattens small pure diamonds, so the loop stays scalar.
 //!
-//! This pass unswitches one such branch per loop: with one entry edge and at
-//! most [`MAX_BODY`] instructions in the loop, the loop is cloned and each
-//! copy keeps one destination of the branch (it becomes a `jump`), with a
-//! new preheader branching on the same value to pick the copy. A `brif`
+//! This pass unswitches one such branch per innermost loop: with one entry
+//! edge and at most [`MAX_BODY`] instructions in the loop, the loop is cloned
+//! and each copy keeps one destination of the branch (it becomes a `jump`),
+//! with a new preheader branching on the same value to pick the copy. A `brif`
 //! has two destinations; a `switch` is unswitched when its edges reach
 //! exactly two distinct destinations (same block and arguments). Each copy
 //! is then a plain chain for the passes that follow. Everything the loop
 //! executes, including its exits, side effects and possible panics, still
 //! happens once per iteration in exactly one copy, so the order of side
-//! effects is unchanged.
+//! effects is unchanged. Outer loops that contain an inner loop are skipped:
+//! unswitching them on an invariant guard such as an inner loop's zero-trip
+//! check does not simplify or vectorize the inner loop, while cloning the nest
+//! inflates code size and register pressure around the inner loop.
 //!
 //! At most [`MAX_UNSWITCHES`] distinct invariant conditions per function are
-//! unswitched. Each condition is unswitched in every loop family that still
+//! unswitched, creating at most [`MAX_CLONES`] clones in total (the third
+//! condition applies only to loops of at most [`MAX_THIRD_BODY`]
+//! instructions). Each condition is unswitched in every loop family that still
 //! tests it, so independent selectors do not leave the original family scalar
 //! after a clone was specialized. A family is cloned at most once per
-//! condition: two selectors therefore make at most four families per loop.
+//! condition.
 
 use forge_ir::*;
 use forge_ir::analysis::{Cfg, DomTree};
@@ -41,9 +46,13 @@ use crate::PassCtx;
 use crate::util::*;
 
 /// Largest loop (all instructions of its blocks) that is unswitched.
-const MAX_BODY: usize = 64;
+const MAX_BODY: usize = 96;
+/// Largest loop allowed for a third invariant condition (keeps 8-way copies small).
+const MAX_THIRD_BODY: usize = 48;
 /// Most distinct invariant conditions unswitched per function.
-const MAX_UNSWITCHES: usize = 2;
+const MAX_UNSWITCHES: usize = 3;
+/// Most loop clones created in one function.
+const MAX_CLONES: usize = 7;
 /// Most block parameters added to carry loop values past the loop's exits.
 const MAX_EXPORTED_PARAMS: usize = 32;
 /// Most parameters a block can have: they are indexed by `u16`.
@@ -55,8 +64,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut changed = false;
     let mut tried: Vec<Value> = Vec::new();
-    for _ in 0..MAX_UNSWITCHES {
-        let Some(first) = pick(f, None, &tried, &[]) else { break };
+    let mut clones = 0usize;
+    for round in 0..MAX_UNSWITCHES {
+        if clones >= MAX_CLONES {
+            break;
+        }
+        let max_body = if round < 2 { MAX_BODY } else { MAX_THIRD_BODY };
+        let Some(first) = pick(f, None, &tried, &[], max_body) else { break };
         let arg = first.arg;
         tried.push(arg);
         // Cover every existing family testing this condition, including the
@@ -65,8 +79,12 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let mut done: Vec<Block> = Vec::new();
         let mut next = Some(first);
         while let Some(cand) = next {
+            if clones >= MAX_CLONES {
+                break;
+            }
             own_switch_tables(f);
             let Some(clone) = unswitch(f, &cand) else { break };
+            clones += 1;
             changed = true;
             done.push(cand.header);
             done.push(clone);
@@ -80,7 +98,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     break;
                 }
             }
-            next = pick(f, Some(arg), &[], &done);
+            next = pick(f, Some(arg), &[], &done, max_body);
         }
     }
     changed
@@ -132,17 +150,24 @@ fn same_dest(f: &Function, a: BlockCall, b: BlockCall) -> bool {
     }
 }
 
-fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block]) -> Option<Candidate> {
+fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], max_body: usize) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let blocks_of = inst_blocks(f);
-    'loops: for l in li.loops.iter().rev() {
+    'loops: for (idx, l) in li.loops.iter().enumerate().rev() {
         let h = l.header;
         if done.contains(&h) || f.blocks[h.index()].cold {
             continue;
         }
+        // Only unswitch innermost loops: outer loops containing an inner loop
+        // cannot vectorize as a single chain, and cloning them on an invariant
+        // guard (such as an inner loop's zero-trip check) leaves the inner loop
+        // unchanged while bloating code and increasing register pressure.
+        if li.loops.iter().any(|other| other.parent == Some(idx as u32)) {
+            continue;
+        }
         let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
-        if size > MAX_BODY {
+        if size > max_body {
             continue;
         }
         let mut in_loop = BitSet::new(f.blocks.len());
@@ -1146,5 +1171,423 @@ block11:
         let source = early_and_late_switches("  s = uext.i64 sel", "0: block7, 300: block8");
         let (original, optimized) = unswitch_with_shared_table(&source);
         check_kernel_over_grid(&original, &optimized);
+    }
+
+    /// Issue #191 `LerpSampler::sample_lerp` (`f32` `iter_mut().enumerate()`,
+    /// two `Values::{Constant,Buffer}::get` selectors, bounds checks, and the
+    /// 3-way `interpolate(a, x, y)` float diamond): all 4 families vectorize
+    /// under O2 and O3, and MedicV2's `catch_unwind` partial-write case
+    /// (`buffer=[0.0, 0.5, 1.0]`, `first=[2.0, 2.0, 2.0]`, `second=[4.0, 4.0]`)
+    /// preserves the exact writes before panicking at index 2.
+    #[test]
+    fn sample_lerp_f32_vectorizes_all_four_families_and_preserves_partial_writes() {
+        let mut bytes = Vec::new();
+        for j in 0..96 {
+            let x: f32 = match j / 32 {
+                0 => match j % 4 {
+                    0 => 0.0,
+                    1 => 0.5,
+                    2 => 1.0,
+                    _ => 0.25,
+                },
+                1 => 2.0,
+                _ => 4.0,
+            };
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        let src = format!(
+            r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i64, i64, i8, i8) local {{
+block0(buf: i64, n: i64, a: i64, na: i64, b: i64, nb: i64, sel_first: i8, sel_second: i8):
+  sh = iconst.i64 2
+  bytes = ishl n, sh
+  end = iadd buf, bytes
+  zero = iconst.i64 0
+  jump block1(buf, zero)
+block1(p: i64, i: i64):
+  pnn = nonnull.i64 p
+  done = icmp eq end, pnn
+  brif done, block20, block2
+block2:
+  four = iconst.i64 4
+  pnext = iadd pnn, four
+  one = iconst.i64 1
+  inext = iadd i, one
+  al = load.f32 notrap p
+  off = ishl i, sh
+  brif sel_first, block3, block4
+block3:
+  oka = icmp ult i, na
+  brif oka, block5, block6
+block5:
+  pa = iadd a, off
+  xa = load.f32 notrap pa
+  jump block7(xa)
+block4:
+  ka = fconst.f32 0x40000000
+  jump block7(ka)
+block6: cold
+  call @panic_bounds(i, na)
+  trap 1
+block7(x: f32):
+  brif sel_second, block8, block9
+block8:
+  okb = icmp ult i, nb
+  brif okb, block10, block11
+block10:
+  pb = iadd b, off
+  yb = load.f32 notrap pb
+  jump block12(yb)
+block9:
+  kb = fconst.f32 0x40800000
+  jump block12(kb)
+block11: cold
+  call @panic_bounds(i, nb)
+  trap 1
+block12(y: f32):
+  z = fconst.f32 0x0
+  a0 = fcmp eq al, z
+  brif a0, block17(x), block14
+block14:
+  f1 = fconst.f32 0x3f800000
+  a1 = fcmp eq al, f1
+  brif a1, block17(y), block16
+block16:
+  diff = fsub y, x
+  m = fmul al, diff
+  r = fadd x, m
+  jump block17(r)
+block17(v: f32):
+  store notrap v, p
+  jump block1(pnext, inext)
+block20:
+  return
+}}
+func @drive(i64, i64, i64, i8, i8) export {{
+block0(n: i64, na: i64, nb: i64, sel_first: i8, sel_second: i8):
+  buf = symbol_addr @mem
+  c128 = iconst.i64 128
+  a = iadd buf, c128
+  c256 = iconst.i64 256
+  b = iadd buf, c256
+  call @kernel(buf, n, a, na, b, nb, sel_first, sel_second)
+  return
+}}
+"#
+        );
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let original = parse_module(&src).unwrap();
+            verify_module(&original).unwrap();
+            let mut optimized = original.clone();
+            let cx = PassCtx { decls: &optimized.decls, level, attrs: None };
+            let kid = optimized.decls.func_by_name("kernel").unwrap();
+            run_passes(crate::pipeline_late(level), optimized.bodies[kid.index()].as_mut().unwrap(), &cx);
+            verify_module(&optimized).unwrap();
+            let f = kernel(&optimized);
+            let vec_loops = f
+                .layout
+                .iter()
+                .filter(|&&b| {
+                    f.successors(b).contains(&b)
+                        && f.block_insts(b).iter().any(|&i| {
+                            matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128)
+                        })
+                })
+                .count();
+            assert_eq!(vec_loops, 4, "{level:?}: all 4 selector families must vectorize:\n{f}");
+
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for sel_first in [0i8, 1] {
+                for sel_second in [0i8, 1] {
+                    // Includes MedicV2's exact case: (n=3, na=3, nb=2) and larger panic boundaries.
+                    for (n, na, nb) in [(0, 0, 0), (3, 3, 2), (3, 2, 3), (8, 8, 8), (11, 11, 9), (16, 16, 16)] {
+                        let args = [Val::i64(n), Val::i64(na), Val::i64(nb), Val::i8(sel_first), Val::i8(sel_second)];
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        let after = run_outcome(&optimized, driver, &args, 100_000);
+                        check_refines(&before, &after)
+                            .unwrap_or_else(|e| panic!("{level:?} n={n} na={na} nb={nb} sf={sel_first} ss={sel_second}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Three independent invariant selectors in a small loop unswitch into 8
+    /// clean loop families and vectorize.
+    #[test]
+    fn three_independent_selectors_unswitch_and_vectorize() {
+        let mut bytes = Vec::new();
+        for j in 0..128 {
+            let x: f32 = (j % 11) as f32 * 0.25 - 1.0;
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        let src = format!(
+            r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i64, i8, i8, i8) local {{
+block0(buf: i64, n: i64, a: i64, b: i64, c: i64, s1: i8, s2: i8, s3: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block12
+block2:
+  sh = iconst.i64 2
+  off = ishl i, sh
+  brif s1, block3, block4
+block3:
+  pa = iadd a, off
+  va = load.f32 notrap pa
+  jump block5(va)
+block4:
+  ka = fconst.f32 0x3f800000
+  jump block5(ka)
+block5(x: f32):
+  brif s2, block6, block7
+block6:
+  pb = iadd b, off
+  vb = load.f32 notrap pb
+  jump block8(vb)
+block7:
+  kb = fconst.f32 0x40000000
+  jump block8(kb)
+block8(y: f32):
+  brif s3, block9, block10
+block9:
+  pc = iadd c, off
+  vc = load.f32 notrap pc
+  jump block11(vc)
+block10:
+  kc = fconst.f32 0x40400000
+  jump block11(kc)
+block11(z: f32):
+  m = fmul x, y
+  r = fadd m, z
+  pd = iadd buf, off
+  store notrap r, pd
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block12:
+  return
+}}
+func @drive(i64, i8, i8, i8) export {{
+block0(n: i64, s1: i8, s2: i8, s3: i8):
+  buf = symbol_addr @mem
+  c128 = iconst.i64 128
+  a = iadd buf, c128
+  c256 = iconst.i64 256
+  b = iadd buf, c256
+  c384 = iconst.i64 384
+  c = iadd buf, c384
+  call @kernel(buf, n, a, b, c, s1, s2, s3)
+  return
+}}
+"#
+        );
+        let (original, optimized) = optimize(&src, crate::pipeline_late(OptLevel::O2));
+        let f = kernel(&optimized);
+        let vec_loops = f
+            .layout
+            .iter()
+            .filter(|&&b| {
+                f.successors(b).contains(&b)
+                    && f.block_insts(b).iter().any(|&i| {
+                        matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128)
+                    })
+            })
+            .count();
+        assert_eq!(vec_loops, 8, "all 8 unswitched selector families must vectorize, got {vec_loops}:\n{f}");
+
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for s1 in [0i8, 1] {
+            for s2 in [0i8, 1] {
+                for s3 in [0i8, 1] {
+                    for n in [0i64, 1, 4, 7, 16] {
+                        let args = [Val::i64(n), Val::i8(s1), Val::i8(s2), Val::i8(s3)];
+                        check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000))
+                            .unwrap_or_else(|e| panic!("n={n} s=({s1},{s2},{s3}): {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// An outer loop whose only invariant branch guards an inner loop (such as
+    /// a nested slice iterator checking `v.is_empty()`, as in `spectral_norm`)
+    /// must not be unswitched: cloning the outer loop leaves the inner loop
+    /// unchanged while adding a dead outer copy and inflating register pressure.
+    #[test]
+    fn outer_loop_guarding_inner_loop_is_not_unswitched() {
+        let mut bytes = Vec::new();
+        for j in 0..64 {
+            let x: f64 = (j + 1) as f64 * 0.25;
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        let src = format!(
+            r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64) -> i64 local {{
+block0(out: i64, n: i64, v: i64, m: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  sh = iconst.i64 3
+  empty = icmp eq m, zero
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block6
+block2:
+  z = fconst.f64 0x0000000000000000
+  brif empty, block5(z), block3
+block3:
+  jump block4(zero, z)
+block4(j: i64, acc: f64):
+  off = ishl j, sh
+  pv = iadd v, off
+  x = load.f64 notrap pv
+  s = fadd acc, x
+  nj = iadd j, one
+  done = icmp eq nj, m
+  brif done, block5(s), block4(nj, s)
+block5(sum: f64):
+  ooff = ishl i, sh
+  po = iadd out, ooff
+  store notrap sum, po
+  ni = iadd i, one
+  jump block1(ni)
+block6:
+  return i
+}}
+func @drive(i64, i64) -> i64 export {{
+block0(n: i64, m: i64):
+  out = symbol_addr @mem
+  c256 = iconst.i64 256
+  v = iadd out, c256
+  r = call @kernel(out, n, v, m)
+  return r
+}}
+"#
+        );
+        let original = parse_module(&src).unwrap();
+        let mut optimized = original.clone();
+        let cx = PassCtx { decls: &optimized.decls, level: OptLevel::O3, attrs: None };
+        let kid = optimized.decls.func_by_name("kernel").unwrap();
+        let changed = run_pass("loop_unswitch", optimized.bodies[kid.index()].as_mut().unwrap(), &cx);
+        assert!(!changed, "outer loop containing an inner loop must not be unswitched:\n{}", kernel(&optimized));
+        verify_module(&optimized).unwrap();
+        let f = kernel(&optimized);
+        let ana = analyses_loops(f);
+        assert_eq!(ana.li().loops.len(), 2, "expected 1 outer and 1 inner loop:\n{f}");
+
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 4] {
+            for m in [0i64, 1, 4] {
+                let args = [Val::i64(n), Val::i64(m)];
+                check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000))
+                    .unwrap_or_else(|e| panic!("n={n} m={m}: {e}"));
+            }
+        }
+    }
+
+    /// An innermost loop nested inside an outer loop still unswitches on an
+    /// invariant selector and vectorizes without cloning the outer loop.
+    #[test]
+    fn inner_loop_inside_outer_loop_still_unswitches_and_vectorizes() {
+        let mut bytes = Vec::new();
+        for j in 0..128 {
+            let x: f32 = (j % 7) as f32 * 0.5 + 0.25;
+            bytes.extend(x.to_le_bytes());
+        }
+        let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        let src = format!(
+            r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i64, i8) local {{
+block0(buf: i64, rows: i64, cols: i64, a: i64, sel: i8):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  sh = iconst.i64 2
+  jump block1(zero)
+block1(r: i64):
+  rgo = icmp ult r, rows
+  brif rgo, block2, block8
+block2:
+  row_elems = imul r, cols
+  row_bytes = ishl row_elems, sh
+  row_ptr = iadd buf, row_bytes
+  jump block3(zero)
+block3(c: i64):
+  cgo = icmp ult c, cols
+  brif cgo, block4, block7
+block4:
+  off = ishl c, sh
+  brif sel, block5, block6
+block5:
+  pa = iadd a, off
+  va = load.f32 notrap pa
+  jump block9(va)
+block6:
+  ka = fconst.f32 0x3f800000
+  jump block9(ka)
+block9(x: f32):
+  pd = iadd row_ptr, off
+  prev = load.f32 notrap pd
+  sum = fadd prev, x
+  store notrap sum, pd
+  nc = iadd c, one
+  jump block3(nc)
+block7:
+  nr = iadd r, one
+  jump block1(nr)
+block8:
+  return
+}}
+func @drive(i64, i64, i8) export {{
+block0(rows: i64, cols: i64, sel: i8):
+  buf = symbol_addr @mem
+  c256 = iconst.i64 256
+  a = iadd buf, c256
+  call @kernel(buf, rows, cols, a, sel)
+  return
+}}
+"#
+        );
+        // After loop_unswitch alone: 1 outer loop + 2 unswitched inner copies.
+        let (_, unswitched) = optimize(&src, &["loop_unswitch"]);
+        let uf = kernel(&unswitched);
+        let ana = analyses_loops(uf);
+        assert_eq!(ana.li().loops.len(), 3, "expected 1 outer and 2 inner loops:\n{uf}");
+
+        // Full O2 late pipeline vectorizes both inner families.
+        let (original, optimized) = optimize(&src, crate::pipeline_late(OptLevel::O2));
+        let f = kernel(&optimized);
+        let vec_loops = f
+            .layout
+            .iter()
+            .filter(|&&b| {
+                f.successors(b).contains(&b)
+                    && f.block_insts(b).iter().any(|&i| {
+                        matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128)
+                    })
+            })
+            .count();
+        assert_eq!(vec_loops, 2, "both inner selector families must vectorize, got {vec_loops}:\n{f}");
+
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for sel in [0i8, 1] {
+            for rows in [0i64, 1, 3] {
+                for cols in [0i64, 1, 4, 8] {
+                    let args = [Val::i64(rows), Val::i64(cols), Val::i8(sel)];
+                    check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000))
+                        .unwrap_or_else(|e| panic!("rows={rows} cols={cols} sel={sel}: {e}"));
+                }
+            }
+        }
     }
 }
