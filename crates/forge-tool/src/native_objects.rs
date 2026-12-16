@@ -24,7 +24,7 @@
 //! entry. Anything direct mode cannot prove sound falls back to `-E`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, IsTerminal, Read, Write};
@@ -675,16 +675,31 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
             file_records.push(rec);
         }
     } else if c.plain_asm {
-        // Plain assembly: record the single source file identity + hash so
-        // `inputs_unchanged` can verify freshly written assembly sources too.
+        // Plain assembly: record the single source file identity + hash and
+        // require it to match the already-read `text` bytes so a concurrent
+        // replacement between the read and identity capture cannot poison the
+        // cache key.
         for f in &files {
-            if let Some((rec, _)) = read_file_record(f, false) {
-                file_records.push(rec);
+            let (rec, _) = read_file_record(f, false)?;
+            if rec.sha != preprocess_sha {
+                return None;
             }
+            file_records.push(rec);
         }
     }
     let [h_shared, h_exact] = keys;
     Some(Key { shared: h_shared.hex(), exact: h_exact.hex(), files, file_records, preprocess_sha, moved })
+}
+
+/// Preprocessing arguments without `-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP` so
+/// verification-only `-E` checks never rewrite dep-files or touch `OUT_DIR`.
+fn verify_preprocess_args(c: &Compile) -> Vec<&str> {
+    let mut args = Vec::with_capacity(c.options.len() + 3);
+    args.push("-E");
+    args.push("-fpch-preprocess");
+    args.extend(c.options.iter().map(String::as_str));
+    args.push(&c.source);
+    args
 }
 
 /// Verifies that no input file changed between preprocessing and compilation.
@@ -701,6 +716,9 @@ fn inputs_unchanged(
     key: &Key,
     started: SystemTime,
 ) -> bool {
+    if c.plain_asm && (key.file_records.len() != 1 || key.file_records[0].sha != key.preprocess_sha) {
+        return false;
+    }
     if key.file_records.is_empty() {
         return key.files.iter().all(|f| fs::metadata(f).is_ok_and(|md| store::settled(&md, started)));
     }
@@ -722,7 +740,7 @@ fn inputs_unchanged(
     if any_unsettled && !c.plain_asm {
         let Ok(out) = Command::new(compiler)
             .args(remap_flags)
-            .args(&c.preprocess)
+            .args(verify_preprocess_args(c))
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -814,11 +832,27 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let key = key_inner(&c, &text, &env, !c.plain_asm)?;
     drop(text);
     for (k, is_shared) in [(&key.shared, true), (&key.exact, false)] {
-        if let Some(stderr) = restore(&store, k, &output, target_dir.as_deref()) {
+        if let Some(stderr) = restore(&store, k, is_shared, &output, target_dir.as_deref()) {
             if let Some(dk) = &direct_keys
                 && inputs_unchanged(compiler, &remap_flags, &c, &key, started)
             {
-                let _ = save_direct(&store, compiler, &info, &c, &key, dk, k, is_shared, &prefixes, &remaps, &cwd, started);
+                let _ = save_direct(
+                    &store,
+                    compiler,
+                    &info,
+                    driver_str,
+                    &remap_flags,
+                    &c,
+                    &output,
+                    &key,
+                    dk,
+                    k,
+                    is_shared,
+                    &prefixes,
+                    &remaps,
+                    &cwd,
+                    started,
+                );
             }
             log("cc-hit", &c.source, started);
             let _ = std::io::stderr().write_all(&stderr);
@@ -844,16 +878,36 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         && let Some((stored_key, is_shared)) = save(&store, &key, &prefixes, &output, &out.stderr, clock.elapsed().as_millis() as u64)
         && let Some(dk) = &direct_keys
     {
-        let _ = save_direct(&store, compiler, &info, &c, &key, dk, stored_key, is_shared, &prefixes, &remaps, &cwd, started);
+        let _ = save_direct(
+            &store,
+            compiler,
+            &info,
+            driver_str,
+            &remap_flags,
+            &c,
+            &output,
+            &key,
+            dk,
+            stored_key,
+            is_shared,
+            &prefixes,
+            &remaps,
+            &cwd,
+            started,
+        );
     }
     Some(0)
 }
 
-fn restore(store: &Store, key: &str, output: &Path, target_dir: Option<&str>) -> Option<Vec<u8>> {
+fn restore(store: &Store, key: &str, expand_target: bool, output: &Path, target_dir: Option<&str>) -> Option<Vec<u8>> {
     store.manifests(key).find_map(|(path, m)| {
         let [object] = m.outputs.as_slice() else { return None };
         let raw_stderr = store.read_replay(&m.stderr).ok()?;
-        let stderr = expand_target_bytes(&raw_stderr, target_dir)?.into_owned();
+        let stderr = if expand_target {
+            expand_target_bytes(&raw_stderr, target_dir)?.into_owned()
+        } else {
+            raw_stderr
+        };
         let (_, method) = store
             .stage_output_with_policy(object, output.to_owned(), &mut Vec::new(), store::RestorePolicy::NoHardlink, None)
             .ok()?
@@ -951,23 +1005,62 @@ fn parse_file_id(s: &str) -> Option<store::FileIdentity> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectEntry {
     object_key: String,
+    /// Whether `object_key` is a shared manifest whose stored stderr has
+    /// `$FORGE{TARGET}` placeholders to expand on restore.
+    object_shared: bool,
     dep_content: Option<Vec<u8>>,
     included: Vec<DirectIncluded>,
     absent: Vec<String>,
     present: Vec<String>,
 }
 
+fn has_opaque_direct_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    memchr::memmem::find(bytes, b"__TIMESTAMP__").is_some()
+        || memchr::memmem::find(bytes, b"__has_include").is_some()
+        || memchr::memmem::find(bytes, b"__has_embed").is_some()
+}
+
+fn is_sysroot_dir_arg(dir: &str) -> bool {
+    dir.starts_with('=') || dir.starts_with("$SYSROOT")
+}
+
 fn direct_options_eligible(c: &Compile) -> bool {
-    for opt in &c.options {
+    let mut it = c.options.iter();
+    while let Some(opt) = it.next() {
         if opt == "-I-"
-            || opt.starts_with("-I=")
-            || opt.starts_with("-isystem=")
-            || opt.starts_with("-iquote=")
-            || opt.starts_with("-idirafter=")
-            || memchr::memmem::find(opt.as_bytes(), b"__TIMESTAMP__").is_some()
-            || memchr::memmem::find(opt.as_bytes(), b"__has_include").is_some()
+            || opt == "-F"
+            || opt.starts_with("-F")
+            || opt == "-iframework"
+            || opt.starts_with("-iframework")
+            || opt.starts_with("-fms-")
+            || has_opaque_direct_token(opt)
         {
             return false;
+        }
+        match opt.as_str() {
+            "-I" | "-isystem" | "-iquote" | "-idirafter" => {
+                let Some(val) = it.next() else { return false };
+                if val == "-" || is_sysroot_dir_arg(val) {
+                    return false;
+                }
+            }
+            "-D" | "-U" | "-include" | "-isysroot" | "--sysroot" | "-target" | "-arch" | "-x" => {
+                let Some(val) = it.next() else { return false };
+                if has_opaque_direct_token(val) {
+                    return false;
+                }
+            }
+            a if a
+                .strip_prefix("-I")
+                .or_else(|| a.strip_prefix("-isystem"))
+                .or_else(|| a.strip_prefix("-iquote"))
+                .or_else(|| a.strip_prefix("-idirafter"))
+                .is_some_and(is_sysroot_dir_arg) =>
+            {
+                return false;
+            }
+            _ => {}
         }
     }
     for env_name in ["OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"] {
@@ -1094,7 +1187,7 @@ fn expand_direct_path(raw: &str, target_dir: Option<&str>, cwd: &Path, debug: bo
 
 fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
     let mut lines = text.lines();
-    if lines.next()? != "forge-direct\t1" {
+    if lines.next()? != "forge-direct\t2" {
         return None;
     }
     let mut entries = Vec::new();
@@ -1106,6 +1199,7 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
             return None;
         }
         let mut object_key: Option<String> = None;
+        let mut object_shared: Option<bool> = None;
         let mut dep_content: Option<Vec<u8>> = None;
         let mut included = Vec::new();
         let mut absent = Vec::new();
@@ -1123,6 +1217,13 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
                         return None;
                     }
                     object_key = Some(rest.to_string());
+                }
+                "obj_shared" => {
+                    object_shared = match rest {
+                        "1" => Some(true),
+                        "0" => Some(false),
+                        _ => return None,
+                    };
                 }
                 "dep" => {
                     let bytes = BASE64.decode(rest).ok()?;
@@ -1166,6 +1267,7 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
         }
         entries.push(DirectEntry {
             object_key: object_key?,
+            object_shared: object_shared?,
             dep_content,
             included,
             absent,
@@ -1179,11 +1281,14 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
 }
 
 fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
-    let mut out = String::from("forge-direct\t1\n");
+    let mut out = String::from("forge-direct\t2\n");
     for entry in entries.iter().take(MAX_DIRECT_ENTRIES) {
         out.push_str("entry\n");
         out.push_str("obj\t");
         out.push_str(&entry.object_key);
+        out.push('\n');
+        out.push_str("obj_shared\t");
+        out.push(if entry.object_shared { '1' } else { '0' });
         out.push('\n');
         if let Some(dep) = &entry.dep_content {
             out.push_str("dep\t");
@@ -1258,8 +1363,10 @@ fn write_dep_file(dest: &Path, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_direct_entry(
     entry: &DirectEntry,
+    entry_is_shared: bool,
     c: &Compile,
     target_dir: Option<&str>,
     cwd: &Path,
@@ -1267,31 +1374,39 @@ fn verify_direct_entry(
     source_sha: &str,
     started: SystemTime,
 ) -> Option<Option<Vec<u8>>> {
+    let resolve_path = |raw: &str| -> Option<PathBuf> {
+        if entry_is_shared {
+            expand_direct_path(raw, target_dir, cwd, c.debug)
+        } else {
+            Some(PathBuf::from(raw))
+        }
+    };
     let dep_bytes = match (&c.dep, &entry.dep_content) {
-        (Some(_), Some(raw)) => Some(expand_target_bytes(raw, target_dir)?.into_owned()),
+        (Some(_), Some(raw)) if entry_is_shared => Some(expand_target_bytes(raw, target_dir)?.into_owned()),
+        (Some(_), Some(raw)) => Some(raw.clone()),
         (None, None) => None,
         _ => return None,
     };
     for p in &entry.absent {
-        let resolved = expand_direct_path(p, target_dir, cwd, c.debug)?;
-        if !path_is_absent(&resolved) {
+        let resolved = resolve_path(p)?;
+        if !path_is_absent(&resolved) || has_precompiled_sibling(&resolved) {
             return None;
         }
     }
     for p in &entry.present {
-        let resolved = expand_direct_path(p, target_dir, cwd, c.debug)?;
-        if !fs::metadata(&resolved).is_ok_and(|md| md.is_file()) {
+        let resolved = resolve_path(p)?;
+        if !fs::metadata(&resolved).is_ok_and(|md| md.is_file()) || has_precompiled_sibling(&resolved) {
             return None;
         }
     }
     for inc in &entry.included {
-        let resolved = expand_direct_path(&inc.path, target_dir, cwd, c.debug)?;
+        let resolved = resolve_path(&inc.path)?;
         let lmd = fs::symlink_metadata(&resolved).ok()?;
         if lmd.file_type().is_symlink() != inc.is_symlink {
             return None;
         }
         if inc.is_symlink {
-            let expected = expand_direct_path(inc.link_target.as_deref()?, target_dir, cwd, c.debug)?;
+            let expected = resolve_path(inc.link_target.as_deref()?)?;
             let actual = fs::read_link(&resolved).ok()?;
             if actual != expected {
                 return None;
@@ -1340,12 +1455,12 @@ fn try_direct_hit(
         return None;
     }
     let source_path = cwd.join(&c.source);
-    let mut keys: Vec<&str> = Vec::with_capacity(2);
-    keys.push(&dk.shared);
+    let mut keys: Vec<(&str, bool)> = Vec::with_capacity(2);
+    keys.push((&dk.shared, true));
     if dk.exact != dk.shared {
-        keys.push(&dk.exact);
+        keys.push((&dk.exact, false));
     }
-    for direct_key in keys {
+    for (direct_key, entry_is_shared) in keys {
         let Some(text) = store.read_direct(direct_key, MAX_DIRECT_MANIFEST_BYTES) else {
             continue;
         };
@@ -1353,10 +1468,12 @@ fn try_direct_hit(
             continue;
         };
         for entry in &entries {
-            let Some(dep_bytes) = verify_direct_entry(entry, c, target_dir, cwd, &source_path, &dk.source_sha, started) else {
+            let Some(dep_bytes) =
+                verify_direct_entry(entry, entry_is_shared, c, target_dir, cwd, &source_path, &dk.source_sha, started)
+            else {
                 continue;
             };
-            if let Some(stderr) = restore(store, &entry.object_key, output, target_dir) {
+            if let Some(stderr) = restore(store, &entry.object_key, entry.object_shared, output, target_dir) {
                 if let (Some(dest), Some(bytes)) = (&dep_dest, &dep_bytes)
                     && write_dep_file(dest, bytes).is_none()
                 {
@@ -1485,12 +1602,22 @@ fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) {
     *i += 1;
     while *i < s.len() {
         let b = s[*i];
+        if b == b'\n' {
+            // An unescaped newline ends the quote/apostrophe scan without
+            // consuming `\n`, so `at_line_start` resets cleanly on the next
+            // line (e.g. `#warning don't edit` followed by `#embed`/`#include`).
+            break;
+        }
         if b == b'\\' {
-            *i = (*i + 2).min(s.len());
+            if *i + 1 < s.len() && s[*i + 1] != b'\n' {
+                *i += 2;
+            } else {
+                *i += 1;
+            }
             continue;
         }
         *i += 1;
-        if b == quote || b == b'\n' {
+        if b == quote {
             break;
         }
     }
@@ -1626,7 +1753,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         return None;
                     }
                     if let Some(name) = read_ident(s, &mut i)
-                        && matches!(name, b"__has_include" | b"__has_include_next")
+                        && matches!(name, b"__has_include" | b"__has_include_next" | b"__has_embed")
                     {
                         return None;
                     }
@@ -1635,45 +1762,48 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     if !skip_horiz_and_comments(s, &mut i) {
                         return None;
                     }
-                    if let Some(name) = read_ident(s, &mut i)
-                        && matches!(name, b"__has_include" | b"__has_include_next")
-                    {
-                        // Allow the standard fallback `#define __has_include(x) 0` (or `(0)`).
-                        if s.get(i) != Some(&b'(') {
+                    if let Some(name) = read_ident(s, &mut i) {
+                        if name == b"__has_embed" {
                             return None;
                         }
-                        i += 1;
-                        if !skip_horiz_and_comments(s, &mut i) {
-                            return None;
-                        }
-                        let _ = read_ident(s, &mut i)?;
-                        if !skip_horiz_and_comments(s, &mut i) || s.get(i) != Some(&b')') {
-                            return None;
-                        }
-                        i += 1;
-                        if !skip_horiz_and_comments(s, &mut i) {
-                            return None;
-                        }
-                        let mut rest = Vec::new();
-                        while i < s.len() && s[i] != b'\n' {
-                            if s.get(i..i + 2) == Some(b"//") {
-                                while i < s.len() && s[i] != b'\n' {
+                        if matches!(name, b"__has_include" | b"__has_include_next") {
+                            // Allow the standard fallback `#define __has_include(x) 0` (or `(0)`).
+                            if s.get(i) != Some(&b'(') {
+                                return None;
+                            }
+                            i += 1;
+                            if !skip_horiz_and_comments(s, &mut i) {
+                                return None;
+                            }
+                            let _ = read_ident(s, &mut i)?;
+                            if !skip_horiz_and_comments(s, &mut i) || s.get(i) != Some(&b')') {
+                                return None;
+                            }
+                            i += 1;
+                            if !skip_horiz_and_comments(s, &mut i) {
+                                return None;
+                            }
+                            let mut rest = Vec::new();
+                            while i < s.len() && s[i] != b'\n' {
+                                if s.get(i..i + 2) == Some(b"//") {
+                                    while i < s.len() && s[i] != b'\n' {
+                                        i += 1;
+                                    }
+                                    break;
+                                } else if s.get(i..i + 2) == Some(b"/*") {
+                                    i += 2;
+                                    let end = memchr::memmem::find(&s[i..], b"*/")?;
+                                    i += end + 2;
+                                } else {
+                                    if !is_horiz_space(s[i]) {
+                                        rest.push(s[i]);
+                                    }
                                     i += 1;
                                 }
-                                break;
-                            } else if s.get(i..i + 2) == Some(b"/*") {
-                                i += 2;
-                                let end = memchr::memmem::find(&s[i..], b"*/")?;
-                                i += end + 2;
-                            } else {
-                                if !is_horiz_space(s[i]) {
-                                    rest.push(s[i]);
-                                }
-                                i += 1;
                             }
-                        }
-                        if rest != b"0" && rest != b"(0)" {
-                            return None;
+                            if rest != b"0" && rest != b"(0)" {
+                                return None;
+                            }
                         }
                     }
                 }
@@ -1705,7 +1835,13 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                 continue;
             }
             match ident {
-                b"__DATE__" | b"__TIME__" | b"__TIMESTAMP__" | b"__builtin_FILE" | b"__builtin_source_location" | b"pch_preprocess" => {
+                b"__DATE__"
+                | b"__TIME__"
+                | b"__TIMESTAMP__"
+                | b"__builtin_FILE"
+                | b"__builtin_source_location"
+                | b"pch_preprocess"
+                | b"__has_embed" => {
                     return None;
                 }
                 b"__FILE__" | b"__BASE_FILE__" => {
@@ -1769,12 +1905,21 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
 // Compiler default search dirs + candidate resolution
 // ---------------------------------------------------------------------------
 
-struct SystemSearchDirs {
-    dirs: Vec<PathBuf>,
-    frameworks: Vec<PathBuf>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SearchEntry {
+    Dir(PathBuf),
+    Framework(PathBuf),
 }
 
-fn infer_language(c: &Compile) -> Option<&'static str> {
+struct SystemSearchDirs {
+    entries: Vec<SearchEntry>,
+}
+
+fn is_cxx_driver(driver: &str) -> bool {
+    driver.contains("++")
+}
+
+fn infer_language(c: &Compile, driver: &str) -> Option<&'static str> {
     let mut it = c.options.iter();
     while let Some(arg) = it.next() {
         if arg == "-x" {
@@ -1787,20 +1932,20 @@ fn infer_language(c: &Compile) -> Option<&'static str> {
         }
     }
     match Path::new(&c.source).extension()?.to_str()? {
-        "c" => Some("c"),
+        "c" => Some(if is_cxx_driver(driver) { "c++" } else { "c" }),
         "cc" | "cpp" | "cxx" | "C" => Some("c++"),
         "S" => Some("assembler-with-cpp"),
         _ => None,
     }
 }
 
-fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile) -> Option<SystemSearchDirs> {
-    let lang = infer_language(c)?;
+fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver: &str) -> Option<SystemSearchDirs> {
+    let lang = infer_language(c, driver)?;
     let mut query_flags: Vec<String> = vec!["-x".into(), lang.into()];
     let mut it = c.options.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-nostdinc" | "-nostdinc++" | "-nobuiltininc" | "-m32" | "-m64" => {
+            "-nostdinc" | "-nostdinc++" | "-nobuiltininc" => {
                 query_flags.push(arg.clone());
             }
             "-isysroot" | "--sysroot" | "-target" | "-arch" => {
@@ -1812,7 +1957,8 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile) -> Opt
                 || a.starts_with("--target=")
                 || a.starts_with("-stdlib=")
                 || a.starts_with("-std=")
-                || a.starts_with("--std=") =>
+                || a.starts_with("--std=")
+                || a.starts_with("-m") =>
             {
                 query_flags.push(arg.clone());
             }
@@ -1823,12 +1969,12 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile) -> Opt
         }
     }
     let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).map(|session| {
-        let mut h = Hasher::derive_key("forge store v2 native incdirs memo");
+        let mut h = Hasher::derive_key("forge store v2 native incdirs memo v2");
         h.field(info.identity.as_bytes());
         for f in &query_flags {
             h.field(f.as_bytes());
         }
-        crate::wrapper::memo_dir(&session).join(format!("ccinc-{}", h.hex()))
+        crate::wrapper::memo_dir(&session).join(format!("ccinc2-{}", h.hex()))
     });
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
         && let Some(parsed) = parse_system_dirs_memo(&text)
@@ -1851,8 +1997,7 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile) -> Opt
     let stderr = String::from_utf8_lossy(&out.stderr);
     let mut in_list = false;
     let mut found_end = false;
-    let mut dirs = Vec::new();
-    let mut frameworks = Vec::new();
+    let mut entries = Vec::new();
     for line in stderr.lines() {
         if line.contains("#include <...> search starts here:") {
             in_list = true;
@@ -1870,119 +2015,253 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile) -> Opt
             continue;
         }
         if let Some(fw) = trimmed.strip_suffix(" (framework directory)") {
-            frameworks.push(PathBuf::from(fw));
+            entries.push(SearchEntry::Framework(PathBuf::from(fw)));
         } else {
-            dirs.push(PathBuf::from(trimmed));
+            entries.push(SearchEntry::Dir(PathBuf::from(trimmed)));
         }
     }
     if !found_end {
         return None;
     }
     if let Some(file) = memo {
-        let mut body = String::from("v1\n");
-        for d in &dirs {
-            if let Some(s) = d.to_str() {
-                body.push_str("d\t");
-                body.push_str(&store::esc(s));
-                body.push('\n');
-            }
-        }
-        for f in &frameworks {
-            if let Some(s) = f.to_str() {
-                body.push_str("f\t");
+        let mut body = String::from("v2\n");
+        for entry in &entries {
+            let (tag, path) = match entry {
+                SearchEntry::Dir(d) => ("d\t", d),
+                SearchEntry::Framework(f) => ("f\t", f),
+            };
+            if let Some(s) = path.to_str() {
+                body.push_str(tag);
                 body.push_str(&store::esc(s));
                 body.push('\n');
             }
         }
         let _ = crate::wrapper::write_artifact_record(&file, &body);
     }
-    Some(SystemSearchDirs { dirs, frameworks })
+    Some(SystemSearchDirs { entries })
 }
 
 fn parse_system_dirs_memo(text: &str) -> Option<SystemSearchDirs> {
     let mut lines = text.lines();
-    if lines.next()? != "v1" {
+    if lines.next()? != "v2" {
         return None;
     }
-    let mut dirs = Vec::new();
-    let mut frameworks = Vec::new();
+    let mut entries = Vec::new();
     for line in lines {
         let (tag, rest) = line.split_once('\t')?;
         match tag {
-            "d" => dirs.push(PathBuf::from(store::unesc(rest))),
-            "f" => frameworks.push(PathBuf::from(store::unesc(rest))),
+            "d" => entries.push(SearchEntry::Dir(PathBuf::from(store::unesc(rest)))),
+            "f" => entries.push(SearchEntry::Framework(PathBuf::from(store::unesc(rest)))),
             _ => return None,
         }
     }
-    Some(SystemSearchDirs { dirs, frameworks })
+    Some(SystemSearchDirs { entries })
 }
 
 struct SearchDirs {
     iquote: Vec<PathBuf>,
-    angle: Vec<PathBuf>,
-    frameworks: Vec<PathBuf>,
+    angle: Vec<SearchEntry>,
     forced_includes: Vec<String>,
 }
 
-fn env_include_dirs(name: &str, cwd: &Path) -> Vec<PathBuf> {
+fn env_include_dirs(name: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
     let Some(val) = std::env::var_os(name) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if val.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let Some(text) = val.to_str() else {
-        return Vec::new();
-    };
-    text.split(':')
-        .map(|entry| if entry.is_empty() { cwd.to_path_buf() } else { cwd.join(entry) })
-        .collect()
+    let text = val.to_str()?;
+    Some(
+        text.split(':')
+            .map(|entry| if entry.is_empty() { cwd.to_path_buf() } else { cwd.join(entry) })
+            .collect(),
+    )
 }
 
-fn collect_search_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, cwd: &Path) -> Option<SearchDirs> {
-    let lang = infer_language(c)?;
-    let sys = system_include_dirs(compiler, info, c)?;
+/// Validates a search directory path and returns its `(dev, ino)` if it
+/// currently exists as a directory. Rejects header maps (`.hmap`), non-directory
+/// files, and unexpected stat errors.
+fn validate_search_dir(dir: &Path) -> Option<Option<(u64, u64)>> {
+    if dir.extension() == Some(OsStr::new("hmap")) {
+        return None;
+    }
+    match fs::metadata(dir) {
+        Ok(md) => {
+            if !md.is_dir() {
+                return None;
+            }
+            Some(Some((md.dev(), md.ino())))
+        }
+        Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => Some(None),
+        Err(_) => None,
+    }
+}
+
+fn collect_search_dirs(
+    compiler: &Path,
+    info: &CompilerInfo,
+    c: &Compile,
+    driver: &str,
+    cwd: &Path,
+) -> Option<SearchDirs> {
+    let lang = infer_language(c, driver)?;
+    let sys = system_include_dirs(compiler, info, c, driver)?;
     let (mut iquote, mut user_i, mut isystem, mut idirafter) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut user_fw, mut sys_fw) = (Vec::new(), Vec::new());
     let mut forced_includes = Vec::new();
     let mut it = c.options.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-iquote" => iquote.push(cwd.join(it.next()?)),
-            "-I" => user_i.push(cwd.join(it.next()?)),
-            "-isystem" => isystem.push(cwd.join(it.next()?)),
-            "-idirafter" => idirafter.push(cwd.join(it.next()?)),
-            "-F" => user_fw.push(cwd.join(it.next()?)),
-            "-iframework" => sys_fw.push(cwd.join(it.next()?)),
+            "-iquote" => {
+                let val = it.next()?;
+                if is_sysroot_dir_arg(val) {
+                    return None;
+                }
+                iquote.push(cwd.join(val));
+            }
+            "-I" => {
+                let val = it.next()?;
+                if is_sysroot_dir_arg(val) {
+                    return None;
+                }
+                user_i.push(cwd.join(val));
+            }
+            "-isystem" => {
+                let val = it.next()?;
+                if is_sysroot_dir_arg(val) {
+                    return None;
+                }
+                isystem.push(cwd.join(val));
+            }
+            "-idirafter" => {
+                let val = it.next()?;
+                if is_sysroot_dir_arg(val) {
+                    return None;
+                }
+                idirafter.push(cwd.join(val));
+            }
+            "-F" | "-iframework" => return None,
             "-include" => forced_includes.push(it.next()?.clone()),
             "-D" | "-U" | "-isysroot" | "--sysroot" | "-target" | "-arch" | "-x" => {
                 let _ = it.next()?;
             }
-            a if a.len() > 2 && a.starts_with("-I") => user_i.push(cwd.join(&a[2..])),
-            a if a.len() > 7 && a.starts_with("-iquote") => iquote.push(cwd.join(&a[7..])),
-            a if a.len() > 8 && a.starts_with("-isystem") => isystem.push(cwd.join(&a[8..])),
-            a if a.len() > 10 && a.starts_with("-idirafter") => idirafter.push(cwd.join(&a[10..])),
-            a if a.len() > 2 && a.starts_with("-F") => user_fw.push(cwd.join(&a[2..])),
+            a if a.len() > 2 && a.starts_with("-I") => {
+                let val = &a[2..];
+                if is_sysroot_dir_arg(val) {
+                    return None;
+                }
+                user_i.push(cwd.join(val));
+            }
+            a if a.len() > 7 && a.starts_with("-iquote") => {
+                let val = &a[7..];
+                if is_sysroot_dir_arg(val) {
+                    return None;
+                }
+                iquote.push(cwd.join(val));
+            }
+            a if a.len() > 8 && a.starts_with("-isystem") => {
+                let val = &a[8..];
+                if is_sysroot_dir_arg(val) {
+                    return None;
+                }
+                isystem.push(cwd.join(val));
+            }
+            a if a.len() > 10 && a.starts_with("-idirafter") => {
+                let val = &a[10..];
+                if is_sysroot_dir_arg(val) {
+                    return None;
+                }
+                idirafter.push(cwd.join(val));
+            }
+            a if a.starts_with("-F") || a.starts_with("-iframework") => return None,
             _ => {}
         }
     }
-    let cpath = env_include_dirs("CPATH", cwd);
+    let cpath = env_include_dirs("CPATH", cwd)?;
     let lang_env = match lang {
-        "c++" => env_include_dirs("CPLUS_INCLUDE_PATH", cwd),
-        _ => env_include_dirs("C_INCLUDE_PATH", cwd),
+        "c++" => env_include_dirs("CPLUS_INCLUDE_PATH", cwd)?,
+        _ => env_include_dirs("C_INCLUDE_PATH", cwd)?,
     };
+
+    // Collect `(dev, ino)` of every system-priority directory (`-isystem`,
+    // language include env, compiler default system dirs, `-idirafter`).
+    // Both Clang and GCC drop a user `-I` / `CPATH` entry that aliases a
+    // system directory and search it only at system priority; bail out of
+    // direct mode whenever such aliasing occurs.
+    let mut system_inodes: HashSet<(u64, u64)> = HashSet::new();
+    for entry in &sys.entries {
+        if let SearchEntry::Dir(dir) = entry
+            && let Ok(md) = fs::metadata(dir)
+            && md.is_dir()
+        {
+            system_inodes.insert((md.dev(), md.ino()));
+        }
+    }
+    for dir in isystem.iter().chain(&lang_env).chain(&idirafter) {
+        if let Some(ino) = validate_search_dir(dir)? {
+            system_inodes.insert(ino);
+        }
+    }
+    for dir in user_i.iter().chain(&cpath).chain(&iquote) {
+        if let Some(ino) = validate_search_dir(dir)?
+            && system_inodes.contains(&ino)
+        {
+            return None;
+        }
+    }
+
     let mut angle = Vec::new();
-    angle.extend(user_i);
-    angle.extend(cpath);
-    angle.extend(isystem);
-    angle.extend(lang_env);
-    angle.extend(sys.dirs);
-    angle.extend(idirafter);
-    let mut frameworks = Vec::new();
-    frameworks.extend(user_fw);
-    frameworks.extend(sys_fw);
-    frameworks.extend(sys.frameworks);
-    Some(SearchDirs { iquote, angle, frameworks, forced_includes })
+    angle.extend(user_i.into_iter().map(SearchEntry::Dir));
+    angle.extend(cpath.into_iter().map(SearchEntry::Dir));
+    angle.extend(isystem.into_iter().map(SearchEntry::Dir));
+    angle.extend(lang_env.into_iter().map(SearchEntry::Dir));
+    angle.extend(sys.entries);
+    angle.extend(idirafter.into_iter().map(SearchEntry::Dir));
+    Some(SearchDirs { iquote, angle, forced_includes })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettledState {
+    Settled,
+    MarginBeforeStart,
+    AfterStart,
+}
+
+fn metadata_settled_state(md: &fs::Metadata, started: SystemTime) -> SettledState {
+    if store::settled(md, started) {
+        return SettledState::Settled;
+    }
+    let Ok(secs) = u64::try_from(md.ctime()) else {
+        return SettledState::AfterStart;
+    };
+    let Ok(nsec) = u32::try_from(md.ctime_nsec()) else {
+        return SettledState::AfterStart;
+    };
+    let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsec);
+    if ctime < started {
+        SettledState::MarginBeforeStart
+    } else {
+        SettledState::AfterStart
+    }
+}
+
+/// Returns the nearest existing ancestor of `path` along with its followed
+/// metadata and symlink metadata.
+fn nearest_existing_parent(path: &Path) -> Option<(PathBuf, fs::Metadata, fs::Metadata)> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        match fs::metadata(dir) {
+            Ok(md) => {
+                let lmd = fs::symlink_metadata(dir).ok()?;
+                return Some((dir.to_path_buf(), md, lmd));
+            }
+            Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
+                cur = dir.parent();
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1990,11 +2269,14 @@ fn save_direct(
     store: &Store,
     compiler: &Path,
     info: &CompilerInfo,
+    driver: &str,
+    remap_flags: &[String],
     c: &Compile,
+    output: &Path,
     key: &Key,
     dk: &DirectKeys,
     object_key: &str,
-    mut use_shared: bool,
+    object_shared: bool,
     prefixes: &[(String, &'static str)],
     remaps: &[String],
     cwd: &Path,
@@ -2008,11 +2290,17 @@ fn save_direct(
     if source_rec.sha != dk.source_sha {
         return None;
     }
-    let mut included_inodes: HashSet<(u64, u64)> = HashSet::with_capacity(key.file_records.len());
+    let mut use_shared = object_shared;
+    let mut included_inodes: HashMap<(u64, u64), store::FileIdentity> = HashMap::with_capacity(key.file_records.len());
+    let mut included_paths: HashSet<PathBuf> = HashSet::with_capacity(key.file_records.len());
     for rec in &key.file_records {
         let scan = rec.scan.as_ref()?;
         let id = rec.id?;
-        included_inodes.insert((id.dev, id.ino as u64));
+        if rec.path != source_path && has_precompiled_sibling(&rec.path) {
+            return None;
+        }
+        included_inodes.insert((id.dev, id.ino as u64), id);
+        included_paths.insert(rec.path.clone());
         if scan.uses_file_macro && use_shared {
             let path_str = rec.path.to_str()?;
             if shared(path_str, prefixes).as_ref() != path_str && !is_remapped(path_str, remaps) {
@@ -2021,32 +2309,99 @@ fn save_direct(
         }
     }
 
-    let search = collect_search_dirs(compiler, info, c, cwd)?;
+    // Directories that this compilation itself wrote to (`-o` / `-MF`) have
+    // their ctime updated after `started`; when an absent/present candidate
+    // shares one of those directories, we require a post-walk `-E` + identity
+    // re-check instead of rejecting outright.
+    let mut output_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
+    if let Some(dir) = output.parent()
+        && let Ok(md) = fs::metadata(dir)
+    {
+        output_dir_inodes.insert((md.dev(), md.ino()));
+    }
+    if let Some(dep) = &c.dep
+        && let Some(dir) = cwd.join(&dep.file).parent()
+        && let Ok(md) = fs::metadata(dir)
+    {
+        output_dir_inodes.insert((md.dev(), md.ino()));
+    }
+
+    let search = collect_search_dirs(compiler, info, c, driver, cwd)?;
     let mut accounted: HashSet<(u64, u64)> = HashSet::with_capacity(included_inodes.len());
     let src_id = source_rec.id?;
     accounted.insert((src_id.dev, src_id.ino as u64));
 
     let mut absent_raw: BTreeSet<PathBuf> = BTreeSet::new();
     let mut present_raw: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unsettled_absent: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unsettled_present: HashMap<PathBuf, store::FileIdentity> = HashMap::new();
+    let mut unsettled_parents: HashMap<PathBuf, store::FileIdentity> = HashMap::new();
     let mut seen_angle: HashSet<(bool, String)> = HashSet::new();
     let mut seen_quote: HashSet<(PathBuf, bool, String)> = HashSet::new();
+
+    let parent_needs_recheck = |parent_md: &fs::Metadata, parent_lmd: &fs::Metadata| -> Option<bool> {
+        let st_md = metadata_settled_state(parent_md, started);
+        let st_lmd = metadata_settled_state(parent_lmd, started);
+        if st_md == SettledState::Settled && st_lmd == SettledState::Settled {
+            return Some(false);
+        }
+        if st_lmd == SettledState::AfterStart && parent_lmd.file_type().is_symlink() {
+            return None;
+        }
+        if st_md == SettledState::AfterStart && !output_dir_inodes.contains(&(parent_md.dev(), parent_md.ino())) {
+            return None;
+        }
+        Some(true)
+    };
 
     let mut walk_candidates = |candidates: &[PathBuf], scan_all: bool| -> Option<()> {
         for cand in candidates {
             match fs::symlink_metadata(cand) {
                 Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
+                    if has_precompiled_sibling(cand) {
+                        return None;
+                    }
+                    let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
+                    if parent_needs_recheck(&parent_md, &parent_lmd)? {
+                        unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
+                        unsettled_absent.insert(cand.clone());
+                    }
                     absent_raw.insert(cand.clone());
                 }
                 Err(_) => return None,
-                Ok(_) => {
+                Ok(lmd) => {
                     let md = fs::metadata(cand).ok()?;
-                    if !md.is_file() {
+                    if !md.is_file() || has_precompiled_sibling(cand) {
                         return None;
                     }
                     let inode = (md.dev(), md.ino());
-                    if included_inodes.contains(&inode) {
+                    if let Some(&expected_id) = included_inodes.get(&inode) {
+                        if store::FileIdentity::from_metadata(&md) != Some(expected_id) {
+                            return None;
+                        }
+                        if lmd.file_type().is_symlink() && !included_paths.contains(cand) {
+                            let st_lmd = metadata_settled_state(&lmd, started);
+                            if st_lmd == SettledState::AfterStart {
+                                return None;
+                            }
+                            let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
+                            if st_lmd == SettledState::MarginBeforeStart || parent_needs_recheck(&parent_md, &parent_lmd)? {
+                                unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
+                            }
+                        }
                         accounted.insert(inode);
                     } else {
+                        let st_md = metadata_settled_state(&md, started);
+                        let st_lmd = metadata_settled_state(&lmd, started);
+                        if st_md == SettledState::AfterStart || st_lmd == SettledState::AfterStart {
+                            return None;
+                        }
+                        let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
+                        let parent_unsettled = parent_needs_recheck(&parent_md, &parent_lmd)?;
+                        if st_md == SettledState::MarginBeforeStart || st_lmd == SettledState::MarginBeforeStart || parent_unsettled {
+                            unsettled_present.insert(cand.clone(), store::FileIdentity::from_metadata(&md)?);
+                            unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
+                        }
                         present_raw.insert(cand.clone());
                     }
                     if !scan_all {
@@ -2056,6 +2411,23 @@ fn save_direct(
             }
         }
         Some(())
+    };
+
+    let push_angle_candidates = |cands: &mut Vec<PathBuf>, name: &str| {
+        for entry in &search.angle {
+            match entry {
+                SearchEntry::Dir(dir) => cands.push(dir.join(name)),
+                SearchEntry::Framework(dir) => {
+                    if let Some((fw, rest)) = name.split_once('/')
+                        && !fw.is_empty()
+                        && !rest.is_empty()
+                    {
+                        cands.push(dir.join(format!("{fw}.framework/Headers")).join(rest));
+                        cands.push(dir.join(format!("{fw}.framework/PrivateHeaders")).join(rest));
+                    }
+                }
+            }
+        }
     };
 
     let build_candidates = |base_dir: Option<&Path>, kind: &IncludeKind, name: &str| -> Vec<PathBuf> {
@@ -2071,18 +2443,7 @@ fn save_direct(
                 cands.push(dir.join(name));
             }
         }
-        for dir in &search.angle {
-            cands.push(dir.join(name));
-        }
-        if let Some((fw, rest)) = name.split_once('/')
-            && !fw.is_empty()
-            && !rest.is_empty()
-        {
-            for dir in &search.frameworks {
-                cands.push(dir.join(format!("{fw}.framework/Headers")).join(rest));
-                cands.push(dir.join(format!("{fw}.framework/PrivateHeaders")).join(rest));
-            }
-        }
+        push_angle_candidates(&mut cands, name);
         cands
     };
 
@@ -2096,9 +2457,7 @@ fn save_direct(
             for dir in &search.iquote {
                 cands.push(dir.join(inc));
             }
-            for dir in &search.angle {
-                cands.push(dir.join(inc));
-            }
+            push_angle_candidates(&mut cands, inc);
         }
         walk_candidates(&cands, false)?;
     }
@@ -2136,11 +2495,43 @@ fn save_direct(
 
     // Self-checking soundness proof: every file the compiler actually read
     // must be accounted for by our include walk.
-    if !included_inodes.iter().all(|ino| accounted.contains(ino)) {
+    if !included_inodes.keys().all(|ino| accounted.contains(ino)) {
         return None;
     }
     if absent_raw.len() > MAX_DIRECT_ABSENT || present_raw.len() > MAX_DIRECT_PRESENT {
         return None;
+    }
+
+    // If any walked candidate or its nearest existing parent fell inside the
+    // coarse-clock margin before `started` (e.g. a freshly created `OUT_DIR`
+    // on Linux), re-verify preprocessing against `key.preprocess_sha` and
+    // confirm every unsettled path/parent stayed unchanged.
+    if !unsettled_parents.is_empty() || !unsettled_present.is_empty() {
+        let out = Command::new(compiler)
+            .args(remap_flags)
+            .args(verify_preprocess_args(c))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() || hash::hex_of(&out.stdout) != key.preprocess_sha {
+            return None;
+        }
+        for cand in &unsettled_absent {
+            if !path_is_absent(cand) || has_precompiled_sibling(cand) {
+                return None;
+            }
+        }
+        for (parent, expected_id) in &unsettled_parents {
+            if store::FileIdentity::from_path(parent) != Some(*expected_id) {
+                return None;
+            }
+        }
+        for (cand, expected_id) in &unsettled_present {
+            if store::FileIdentity::from_path(cand) != Some(*expected_id) {
+                return None;
+            }
+        }
     }
 
     let dep_raw = if let Some(dep) = &c.dep {
@@ -2187,6 +2578,7 @@ fn save_direct(
         present.dedup();
         Some(DirectEntry {
             object_key: object_key.to_string(),
+            object_shared,
             dep_content,
             included,
             absent,
@@ -2535,21 +2927,108 @@ const char *f = __FILE__;
             "#include_next COMPUTED_NEXT\n",
             "#if __has_include(COMPUTED)\n#endif\n",
             "#define MY_HAS_INCLUDE __has_include\n",
+            "#if __has_embed(\"opt.bin\")\n#endif\n",
+            "#define MY_HAS_EMBED __has_embed\n",
+            "#undef __has_embed\n",
+            "#define __has_embed(x) 0\n",
             "const char *t = __TIMESTAMP__;\n",
             "const char *d = __DATE__;\n",
             "const char *f = __builtin_FILE();\n",
             "#embed \"data.bin\"\n",
+            "#warning don't edit\n#embed \"data.bin\"\n",
             "??=include \"trigraph.h\"\n",
             "%:include \"digraph.h\"\n",
         ] {
             assert!(scan_source_for_direct(opaque.as_bytes()).is_none(), "must reject opaque: {opaque}");
         }
+
+        // Unterminated quotes/apostrophes in diagnostics must end at `\n` so
+        // directives on the following line are still scanned.
+        let after_diag = scan_source_for_direct(
+            b"#warning don't edit\n#include \"after_warn.h\"\n#error it's bad\n#include <after_err.h>\n",
+        )
+        .expect("directives after apostrophe in warning/error must scan");
+        assert_eq!(
+            after_diag.directives,
+            vec![
+                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "after_warn.h".into() },
+                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "after_err.h".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_options_eligibility_and_driver_language_inference() {
+        for ineligible in [
+            "-F /fw -c -o a.o a.c",
+            "-F/fw -c -o a.o a.c",
+            "-iframework /fw -c -o a.o a.c",
+            "-fms-compatibility -c -o a.o a.c",
+            "-fms-extensions -c -o a.o a.c",
+            "-I =usr/include -c -o a.o a.c",
+            "-I=usr/include -c -o a.o a.c",
+            "-isystem =usr/include -c -o a.o a.c",
+            "-isystem=usr/include -c -o a.o a.c",
+            "-iquote =inc -c -o a.o a.c",
+            "-idirafter =inc -c -o a.o a.c",
+            "-I $SYSROOT/usr/include -c -o a.o a.c",
+            "-D FOO=__has_embed(\"x.bin\") -c -o a.o a.c",
+            "-DFOO=__has_embed(\"x.bin\") -c -o a.o a.c",
+        ] {
+            let c = parsed(ineligible).unwrap_or_else(|| panic!("should parse: {ineligible}"));
+            assert!(!direct_options_eligible(&c), "must bail out of direct mode: {ineligible}");
+        }
+        let ok = parsed("-O2 -m64 -I /inc -DFOO=bar -c -o a.o a.c").unwrap();
+        assert!(direct_options_eligible(&ok));
+
+        // C++ drivers compile `.c` files as C++ unless `-x c` is given explicitly.
+        assert_eq!(infer_language(&ok, "cc"), Some("c"));
+        assert_eq!(infer_language(&ok, "gcc"), Some("c"));
+        assert_eq!(infer_language(&ok, "c++"), Some("c++"));
+        assert_eq!(infer_language(&ok, "g++"), Some("c++"));
+        assert_eq!(infer_language(&ok, "clang++"), Some("c++"));
+        assert_eq!(infer_language(&ok, "aarch64-linux-gnu-g++"), Some("c++"));
+        let explicit_c = parsed("-x c -c -o a.o a.c").unwrap();
+        assert_eq!(infer_language(&explicit_c, "c++"), Some("c"));
+
+        // Non-directories and `.hmap` header maps must be rejected by search-dir validation.
+        let dir = crate::store::test_dir("native-validate-dir");
+        let reg = dir.join("not_a_dir");
+        fs::write(&reg, "data").unwrap();
+        assert!(validate_search_dir(&reg).is_none());
+        assert!(validate_search_dir(&dir.join("missing.hmap")).is_none());
+        assert!(validate_search_dir(&dir).unwrap().is_some());
+        assert!(validate_search_dir(&dir.join("missing_dir")).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn plain_asm_verifies_record_sha_matches_key_text() {
+        let dir = crate::store::test_dir("native-plain-asm-sha");
+        let asm = dir.join("a.s");
+        fs::write(&asm, ".data\n.byte 1\n").unwrap();
+        let c = parsed("-c -o a.o a.s").unwrap();
+        let env = KeyEnv { identity: "clang", driver: "cc", prefixes: &[], remaps: &[], cwd: &dir };
+
+        // If the on-disk file changed between reading `text` and `key_inner`,
+        // `key_inner` must reject it rather than recording a mismatched FileRecord.
+        assert!(key_inner(&c, b".data\n.byte 2\n", &env, false).is_none());
+
+        // Defense-in-depth: `inputs_unchanged` also rejects a mismatched `rec.sha`.
+        let mut k = key_inner(&c, b".data\n.byte 1\n", &env, false).unwrap();
+        assert_eq!(k.file_records.len(), 1);
+        assert_eq!(k.file_records[0].sha, k.preprocess_sha);
+        k.file_records[0].sha = "0".repeat(64);
+        assert!(!inputs_unchanged(Path::new("/usr/bin/cc"), &[], &c, &k, SystemTime::now()));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn direct_manifest_round_trip_and_malformed_rejection() {
         let entries = vec![DirectEntry {
             object_key: "a".repeat(64),
+            object_shared: true,
             dep_content: Some(b"a.o: $FORGE{TARGET}/out/a.c \\\n  h.h\n".to_vec()),
             included: vec![
                 DirectIncluded {
@@ -2581,7 +3060,14 @@ const char *f = __FILE__;
         let text = serialize_direct_manifest(&entries);
         assert_eq!(parse_direct_manifest(&text), Some(entries));
 
-        for bad in ["", "forge-direct\t2\n", "forge-direct\t1\nentry\nobj\tbad\nend\n", "forge-direct\t1\nentry\n"] {
+        for bad in [
+            "",
+            "forge-direct\t1\n",
+            "forge-direct\t3\n",
+            "forge-direct\t2\nentry\nobj\tbad\nobj_shared\t1\nend\n",
+            "forge-direct\t2\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
+            "forge-direct\t2\nentry\n",
+        ] {
             assert!(parse_direct_manifest(bad).is_none(), "must reject malformed: {bad:?}");
         }
     }

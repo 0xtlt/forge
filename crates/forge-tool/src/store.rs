@@ -5660,6 +5660,7 @@ impl Store {
         self.write_file(&self.unit_dir(k1).join(k2), m.to_text().as_bytes())
     }
 
+    #[cfg(unix)]
     fn direct_path(&self, key: &str) -> PathBuf {
         let shard = key.get(..2).filter(|_| valid_blob_id(key)).unwrap_or("invalid");
         self.root.join("direct").join(shard).join(key)
@@ -5667,6 +5668,7 @@ impl Store {
 
     /// Reads a direct-mode manifest if it is a regular file within the store
     /// and does not exceed `max_bytes`.
+    #[cfg(unix)]
     pub(crate) fn read_direct(&self, key: &str, max_bytes: usize) -> Option<String> {
         if !valid_blob_id(key) {
             return None;
@@ -5689,6 +5691,7 @@ impl Store {
     }
 
     /// Atomically writes a direct-mode manifest under `v2/direct/<ab>/<key>`.
+    #[cfg(unix)]
     pub(crate) fn write_direct(&self, key: &str, text: &str) -> io::Result<()> {
         if !valid_blob_id(key) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));

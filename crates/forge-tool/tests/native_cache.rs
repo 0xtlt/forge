@@ -38,6 +38,9 @@ impl Fixture {
         }
         let dir = dir.canonicalize().unwrap();
         symlink(env!("CARGO_BIN_EXE_forge"), wrappers.join("cc")).unwrap();
+        if Path::new("/usr/bin/c++").exists() {
+            symlink(env!("CARGO_BIN_EXE_forge"), wrappers.join("c++")).unwrap();
+        }
         let counter = dir.join("counter.c");
         let reject = if reject_prefix_map {
             "for (int i = 1; i < argc; i++) { if (!strncmp(argv[i], \"-ffile-prefix-map=\", 18)) return 1; }\n"
@@ -47,28 +50,46 @@ impl Fixture {
         fs::write(
             &counter,
             format!(
-                "#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n\
+                "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\
                  int main(int argc, char **argv) {{\n\
                  {reject}\
+                 const char *base = strrchr(argv[0], '/'); base = base ? base + 1 : argv[0];\n\
+                 const char *real = !strcmp(base, \"c++\") ? \"/usr/bin/c++\" : \"/usr/bin/cc\";\n\
                  const char *kind = \"other\";\n\
                  for (int i = 1; i < argc; i++) {{ if (!strcmp(argv[i], \"-E\")) kind = \"preprocess\"; if (!strcmp(argv[i], \"-c\")) kind = \"compile\"; }}\n\
                  FILE *f = fopen(\"{}\", \"a\"); fprintf(f, \"%s\\n\", kind); fclose(f);\n\
                  FILE *a = fopen(\"{}\", \"a\");\n\
                  for (int i = 1; i < argc; i++) {{ fprintf(a, \"%s%s\", i > 1 ? \" \" : \"\", argv[i]); }}\n\
                  fprintf(a, \"\\n\"); fclose(a);\n\
-                 argv[0] = \"/usr/bin/cc\"; execv(argv[0], argv); return 127; }}\n",
+                 const char *hook = getenv(\"FORGE_TEST_AFTER_COMPILE\");\n\
+                 if (hook && !strcmp(kind, \"compile\")) {{\n\
+                   pid_t p = fork();\n\
+                   if (p == 0) {{ argv[0] = (char *)real; execv(argv[0], argv); _exit(127); }}\n\
+                   int st = 0; waitpid(p, &st, 0);\n\
+                   int rc = system(hook); (void)rc;\n\
+                   return WIFEXITED(st) ? WEXITSTATUS(st) : 1;\n\
+                 }}\n\
+                 argv[0] = (char *)real; execv(argv[0], argv); return 127; }}\n",
                 dir.join("runs").display(),
                 dir.join("argvs").display(),
             ),
         )
         .unwrap();
         assert!(Command::new("/usr/bin/cc").arg(&counter).arg("-o").arg(dir.join("tools/cc")).status().unwrap().success());
+        if Path::new("/usr/bin/c++").exists() {
+            symlink(dir.join("tools/cc"), dir.join("tools/c++")).unwrap();
+        }
         let path = std::env::join_paths([dir.join("cache/native-wrappers/x"), dir.join("tools"), "/usr/bin".into(), "/bin".into()]).unwrap();
         Fixture { path: path.into_string().unwrap(), dir }
     }
 
     fn cc(&self, args: &[&str], envs: &[(&str, &Path)]) -> Output {
         self.cc_in(&self.dir.join("src"), args, envs)
+    }
+
+    fn cxx(&self, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+        std::thread::sleep(Duration::from_millis(60));
+        self.driver_in_immediate("c++", &self.dir.join("src"), args, envs)
     }
 
     fn cc_in(&self, cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
@@ -78,7 +99,11 @@ impl Fixture {
     }
 
     fn cc_in_immediate(&self, cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
-        Command::new(self.dir.join("cache/native-wrappers/x/cc"))
+        self.driver_in_immediate("cc", cwd, args, envs)
+    }
+
+    fn driver_in_immediate(&self, driver: &str, cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+        Command::new(self.dir.join("cache/native-wrappers/x").join(driver))
             .args(args)
             .current_dir(cwd)
             .env("PATH", &self.path)
@@ -87,6 +112,10 @@ impl Fixture {
             .env("__FORGE_SESSION", self.dir.join("session"))
             .env_remove("OUT_DIR")
             .env_remove("__FORGE_WORKSPACE_ROOT")
+            .env_remove("CPATH")
+            .env_remove("C_INCLUDE_PATH")
+            .env_remove("CPLUS_INCLUDE_PATH")
+            .env_remove("FORGE_TEST_AFTER_COMPILE")
             .envs(envs.iter().copied())
             .output()
             .unwrap()
@@ -693,4 +722,354 @@ fn direct_mode_concurrent_reads_and_writes_stay_consistent() {
     assert!(wave2.iter().all(|b| b == &wave1[0]));
     assert_eq!(f.compilations(), comp_after_wave1);
     assert_eq!(f.preprocesses(), pre_after_wave1, "concurrent warm wave must hit direct mode");
+}
+
+#[test]
+fn direct_mode_soundness_include_search_order_mismatches() {
+    // Blocker 1: `-F` framework search dirs interleave with `-I` and precede
+    // system dirs on Clang/macOS; direct mode must not serve stale objects when
+    // a shadowing framework header appears.
+    if cfg!(target_os = "macos") {
+        let f = Fixture::new("soundness-framework");
+        let fw = f.dir.join("fw");
+        let inc = f.dir.join("inc/Fw");
+        fs::create_dir_all(&fw).unwrap();
+        fs::create_dir_all(&inc).unwrap();
+        fs::write(inc.join("H.h"), "#define V 1\n").unwrap();
+        f.write("a.c", "#include <Fw/H.h>\nint v = V;\n");
+        let fw_str = fw.to_str().unwrap();
+        let inc_root = f.dir.join("inc");
+        let inc_str = inc_root.to_str().unwrap();
+        let args = ["-F", fw_str, "-I", inc_str, "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        let shadow_dir = fw.join("Fw.framework/Headers");
+        fs::create_dir_all(&shadow_dir).unwrap();
+        fs::write(shadow_dir.join("H.h"), "#define V 2\n").unwrap();
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        let ref_out = Command::new("/usr/bin/cc")
+            .args(["-F", fw_str, "-I", inc_str, "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap();
+        assert!(ref_out.success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "framework shadow must not produce false hit");
+        assert_ne!(after, first);
+    }
+
+    // Blocker 2: C++ driver (`c++`) compiling a `.c` file uses C++ include dirs
+    // and `CPLUS_INCLUDE_PATH`.
+    if Path::new("/usr/bin/c++").exists() {
+        let f = Fixture::new("soundness-cxx-driver");
+        let late = f.dir.join("late");
+        let cp = f.dir.join("cp");
+        fs::create_dir_all(&late).unwrap();
+        fs::create_dir_all(&cp).unwrap();
+        fs::write(late.join("x.h"), "#define V 1\n").unwrap();
+        f.write("a.c", "#include <x.h>\nint v = V;\n");
+        let late_str = late.to_str().unwrap();
+        let args = ["-idirafter", late_str, "-c", "a.c", "-o", "a.o"];
+        let env = [("CPLUS_INCLUDE_PATH", cp.as_path())];
+        assert!(f.cxx(&args, &env).status.success());
+        let pre_after_first = f.preprocesses();
+        assert!(f.cxx(&args, &env).status.success());
+        assert_eq!(f.preprocesses(), pre_after_first, "c++ driver on .c should still hit direct mode");
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        fs::write(cp.join("x.h"), "#define V 2\n").unwrap();
+        assert!(f.cxx(&args, &env).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        let ref_out = Command::new("/usr/bin/c++")
+            .args(["-idirafter", late_str, "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .env("CPLUS_INCLUDE_PATH", &cp)
+            .status()
+            .unwrap();
+        assert!(ref_out.success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "CPLUS_INCLUDE_PATH shadow on c++ .c must invalidate");
+        assert_ne!(after, first);
+    }
+
+    // Blocker 3: `-I <system_dir> -isystem <d>` drops `-I <system_dir>` from
+    // user priority so `<d>` takes precedence over `<system_dir>`.
+    {
+        let probe = Command::new("/usr/bin/cc")
+            .args(["-x", "c", "-E", "-v", "/dev/null", "-o", "/dev/null"])
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        let sys_dir = stderr
+            .lines()
+            .skip_while(|l| !l.contains("#include <...> search starts here:"))
+            .skip(1)
+            .take_while(|l| !l.contains("End of search list."))
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.ends_with("(framework directory)") && Path::new(l).join("errno.h").is_file());
+        if let Some(sys_dir) = sys_dir {
+            let f = Fixture::new("soundness-sysdir-dup");
+            let d = f.dir.join("d");
+            fs::create_dir_all(&d).unwrap();
+            f.write("a.c", "#include <errno.h>\n#ifdef SHADOWED_ERRNO\nint v = 2;\n#else\nint v = 1;\n#endif\n");
+            let d_str = d.to_str().unwrap();
+            let args = ["-I", sys_dir, "-isystem", d_str, "-c", "a.c", "-o", "a.o"];
+            assert!(f.cc(&args, &[]).status.success());
+            assert!(f.cc(&args, &[]).status.success());
+            let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+            fs::write(d.join("errno.h"), "#define SHADOWED_ERRNO 1\n").unwrap();
+            assert!(f.cc(&args, &[]).status.success());
+            let after = fs::read(f.dir.join("src/a.o")).unwrap();
+            let ref_out = Command::new("/usr/bin/cc")
+                .args(["-I", sys_dir, "-isystem", d_str, "-c", "a.c", "-o", "ref.o"])
+                .current_dir(f.dir.join("src"))
+                .status()
+                .unwrap();
+            assert!(ref_out.success());
+            assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "-I <sys_dir> aliasing must not produce false hit");
+            assert_ne!(after, first);
+        }
+    }
+
+    // Blocker 4: `-fms-compatibility` walks the entire includer stack.
+    if Command::new("/usr/bin/cc")
+        .args(["-fms-compatibility", "-x", "c", "-E", "/dev/null", "-o", "/dev/null"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let f = Fixture::new("soundness-ms-compat");
+        let inc = f.dir.join("inc");
+        let sub = f.dir.join("src/sub");
+        fs::create_dir_all(&inc).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(inc.join("x.h"), "#define V 1\n").unwrap();
+        fs::write(sub.join("inner.h"), "#include \"x.h\"\n").unwrap();
+        f.write("a.c", "#include \"sub/inner.h\"\nint v = V;\n");
+        let inc_str = inc.to_str().unwrap();
+        let args = ["-fms-compatibility", "-I", inc_str, "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        f.write("x.h", "#define V 2\n");
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        let ref_out = Command::new("/usr/bin/cc")
+            .args(["-fms-compatibility", "-I", inc_str, "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap();
+        assert!(ref_out.success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "-fms-compatibility shadow must not produce false hit");
+        assert_ne!(after, first);
+    }
+}
+
+#[test]
+fn direct_mode_soundness_scanner_and_gch_siblings() {
+    // Blocker 5: `__has_embed` probes files outside `#include` and must bail out
+    // of direct mode.
+    let probe_dir = std::env::temp_dir().join(format!("forge-c23-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&probe_dir);
+    fs::create_dir_all(&probe_dir).unwrap();
+    let probe_c = probe_dir.join("probe.c");
+    fs::write(&probe_c, "#if __has_embed(\"missing.bin\")\nint v = 2;\n#else\nint v = 1;\n#endif\n").unwrap();
+    let supports_has_embed = Command::new("/usr/bin/cc")
+        .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = fs::remove_dir_all(&probe_dir);
+
+    if supports_has_embed {
+        let f = Fixture::new("soundness-has-embed");
+        f.write("a.c", "#if __has_embed(\"opt.bin\")\nint v = 2;\n#else\nint v = 1;\n#endif\n");
+        let args = ["-std=c23", "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        f.write("opt.bin", "hi\n");
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "__has_embed target creation must invalidate");
+        assert_ne!(after, first);
+
+        // Blocker 6 with `#embed`: apostrophe in `#warning` must not hide `#embed` on the next line.
+        let f2 = Fixture::new("soundness-warn-embed");
+        f2.write("data.bin", "AAAA");
+        f2.write(
+            "a.c",
+            "const unsigned char d[] = {\n#warning don't edit\n#embed \"data.bin\"\n};\nint v(void) { return d[0]; }\n",
+        );
+        let args = ["-std=c23", "-c", "a.c", "-o", "a.o"];
+        assert!(f2.cc(&args, &[]).status.success());
+        assert!(f2.cc(&args, &[]).status.success());
+        let first = fs::read(f2.dir.join("src/a.o")).unwrap();
+
+        f2.write("data.bin", "BBBB");
+        assert!(f2.cc(&args, &[]).status.success());
+        let after = fs::read(f2.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f2.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f2.dir.join("src/ref.o")).unwrap(), "#embed after apostrophe in #warning must not false-hit");
+        assert_ne!(after, first);
+    }
+
+    // Blocker 6 (portable across GCC and Clang): apostrophe in `#warning` must
+    // not hide `#include` on the next line from the direct-mode scanner.
+    {
+        let f = Fixture::new("soundness-warn-include");
+        let early = f.dir.join("early");
+        let late = f.dir.join("late");
+        fs::create_dir_all(&early).unwrap();
+        fs::create_dir_all(&late).unwrap();
+        fs::write(late.join("h.h"), "#define V 1\n").unwrap();
+        f.write("a.c", "#warning don't edit\n#include \"h.h\"\nint v(void) { return V; }\n");
+        let inc_e = format!("-I{}", early.display());
+        let inc_l = format!("-I{}", late.display());
+        let args = [inc_e.as_str(), inc_l.as_str(), "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        let pre1 = f.preprocesses();
+        assert!(f.cc(&args, &[]).status.success());
+        assert_eq!(f.preprocesses(), pre1);
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        fs::write(early.join("h.h"), "#define V 2\n").unwrap();
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert_ne!(after, first, "shadow header after #warning apostrophe must invalidate");
+    }
+
+    // Nit: `.gch`/`.pch` sibling appearing next to an absent candidate must
+    // invalidate direct mode.
+    {
+        let f = Fixture::new("soundness-absent-gch");
+        let early = f.dir.join("early");
+        let late = f.dir.join("late");
+        fs::create_dir_all(&early).unwrap();
+        fs::create_dir_all(&late).unwrap();
+        fs::write(late.join("opt.h"), "#define V 1\n").unwrap();
+        f.write("a.c", "#include <opt.h>\nint v(void) { return V; }\n");
+        let inc_e = format!("-I{}", early.display());
+        let inc_l = format!("-I{}", late.display());
+        let args = [inc_e.as_str(), inc_l.as_str(), "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        let pre1 = f.preprocesses();
+        assert!(f.cc(&args, &[]).status.success());
+        assert_eq!(f.preprocesses(), pre1);
+
+        fs::write(early.join("opt.h.gch"), "fake-gch").unwrap();
+        let pre_before = f.preprocesses();
+        let _ = f.cc(&args, &[]);
+        assert!(f.preprocesses() > pre_before, ".gch next to absent candidate must bypass direct mode");
+    }
+}
+
+#[test]
+fn direct_mode_soundness_save_walk_toctou_and_literal_stderr() {
+    // Blocker 8: deleting `opt.h` right after `cc -c` exits (before `save_direct`
+    // walks the filesystem) must not write a poisoned direct manifest claiming
+    // `opt.h` is absent for an object compiled with `opt.h` present.
+    {
+        let f = Fixture::new("soundness-save-toctou-delete");
+        f.write("a.c", "#if __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n");
+        f.write("opt.h", "/* opt */\n");
+        let hook = format!("rm -f {}", f.dir.join("src/opt.h").display());
+        let args = ["-c", "a.c", "-o", "a.o"];
+        let res1 = f.cc(&args, &[("FORGE_TEST_AFTER_COMPILE", Path::new(&hook))]);
+        assert!(res1.status.success(), "{}", String::from_utf8_lossy(&res1.stderr));
+        assert!(!f.dir.join("src/opt.h").exists());
+        let obj1 = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        let res2 = f.cc(&args, &[]);
+        assert!(res2.status.success(), "{}", String::from_utf8_lossy(&res2.stderr));
+        let obj2 = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(obj2, fs::read(f.dir.join("src/ref.o")).unwrap(), "post-compile delete race must not poison direct cache");
+        assert_ne!(obj2, obj1);
+    }
+
+    // Blocker 8 (reverse): creating `opt.h` right after `cc -c` exits must not
+    // record `opt.h` as present for an object compiled with `opt.h` absent.
+    {
+        let f = Fixture::new("soundness-save-toctou-create");
+        f.write("a.c", "#if __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n");
+        let hook = format!("echo '/* opt */' > {}", f.dir.join("src/opt.h").display());
+        let args = ["-c", "a.c", "-o", "a.o"];
+        let res1 = f.cc(&args, &[("FORGE_TEST_AFTER_COMPILE", Path::new(&hook))]);
+        assert!(res1.status.success(), "{}", String::from_utf8_lossy(&res1.stderr));
+        assert!(f.dir.join("src/opt.h").exists());
+        let obj1 = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        let res2 = f.cc(&args, &[]);
+        assert!(res2.status.success(), "{}", String::from_utf8_lossy(&res2.stderr));
+        let obj2 = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(obj2, fs::read(f.dir.join("src/ref.o")).unwrap(), "post-compile create race must not poison direct cache");
+        assert_ne!(obj2, obj1);
+    }
+
+    // Nit: literal `$FORGE{TARGET}` in compiler stderr must replay verbatim
+    // rather than being expanded to the current target directory path.
+    {
+        let f = Fixture::new("soundness-literal-stderr");
+        let out = f.out("wt1");
+        f.write("a.c", "#warning literal $FORGE{TARGET} text\nint v;\n");
+        let args = ["-c", "a.c", "-o", "a.o"];
+        let r1 = f.cc(&args, &[("OUT_DIR", &out)]);
+        assert!(r1.status.success());
+        let r2 = f.cc(&args, &[("OUT_DIR", &out)]);
+        assert!(r2.status.success());
+        let e1 = String::from_utf8_lossy(&r1.stderr);
+        let e2 = String::from_utf8_lossy(&r2.stderr);
+        assert!(e1.contains("literal $FORGE{TARGET} text"), "{e1}");
+        assert!(e2.contains("literal $FORGE{TARGET} text"), "stderr replay corrupted literal placeholder: {e2}");
+        assert_eq!(f.compilations(), 1);
+    }
+}
+
+#[test]
+fn plain_asm_caching_and_swap_safety() {
+    let f = Fixture::new("soundness-plain-asm");
+    let sym = if cfg!(target_os = "macos") { "_v" } else { "v" };
+    let v1 = format!(".data\n.globl {sym}\n{sym}: .byte 1\n");
+    let v2 = format!(".data\n.globl {sym}\n{sym}: .byte 2\n");
+    f.write("a.s", &v1);
+    let args = ["-c", "a.s", "-o", "a.o"];
+    assert!(f.cc(&args, &[]).status.success());
+    let obj1 = fs::read(f.dir.join("src/a.o")).unwrap();
+    assert!(f.cc(&args, &[]).status.success());
+    assert_eq!(fs::read(f.dir.join("src/a.o")).unwrap(), obj1);
+    assert_eq!(f.compilations(), 1);
+
+    // Modifying the plain `.s` file invalidates and produces a different object.
+    f.write("a.s", &v2);
+    assert!(f.cc(&args, &[]).status.success());
+    let obj2 = fs::read(f.dir.join("src/a.o")).unwrap();
+    assert_ne!(obj2, obj1);
+    assert_eq!(f.compilations(), 2);
 }
