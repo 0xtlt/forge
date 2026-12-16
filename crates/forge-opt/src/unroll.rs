@@ -94,10 +94,15 @@ fn knobs() -> &'static Knobs {
 }
 
 /// The limits at `level`.
+///
+/// The O3 budget is 600 instructions of copies: a 4-trip loop with a
+/// ~100-instruction body (`(4+1)*108 = 540`, e.g. the oversampled FIR peak
+/// loop of obs-audio-controls) is worth copying, while larger bodies stay
+/// rolled to bound code growth. `FORGE_UNROLL=budget=N` overrides it.
 pub fn limits(level: OptLevel) -> Limits {
     let k = knobs();
     let (max_trips, budget) = match level {
-        OptLevel::O3 => (16, k.budget.unwrap_or(400)),
+        OptLevel::O3 => (16, k.budget.unwrap_or(600)),
         _ => (8, 48),
     };
     if k.legacy {
@@ -2177,6 +2182,44 @@ block3:
         assert!(!ir.contains("ushr"), "expected halving loop to fully unroll and fold:\n{ir}");
         for target in [0u64, 1, 7, 12, 24, 25, 100] {
             let args = [Val::u64(target)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    /// The O3 budget (600) copies a four-trip loop with a ~110-instruction
+    /// body, like the four-sample oversampled FIR peak loop of
+    /// obs-audio-controls; the old 400 budget turned it down.
+    #[test]
+    fn o3_default_budget_copies_medium_four_trip_loop() {
+        if std::env::var_os("FORGE_UNROLL").is_some() {
+            return;
+        }
+        let mut src = String::from(
+            "func @f(i64) -> i64 export {\nblock0(x: i64):\n  z = iconst.i64 0\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = iconst.i64 4\n  more = icmp ult i, c\n  brif more, block2, block3\nblock2:\n",
+        );
+        let mut prev = String::from("acc");
+        for k in 0..104 {
+            let n = format!("a{k}");
+            src.push_str(&format!("  {n} = iadd {prev}, i\n"));
+            prev = n;
+        }
+        src.push_str(&format!(
+            "  one = iconst.i64 1\n  ni = iadd i, one\n  jump block1(ni, {prev})\nblock3:\n  return acc\n}}\n"
+        ));
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        // Header 3 + body 107 = 110 instructions; (4 + 1) * 110 = 550.
+        let legacy = Limits { max_trips: 16, budget: 400, call_budget: usize::MAX, nest: false, cold: false };
+        let mut refused = orig.clone();
+        assert!(!unroll(refused.bodies[id.index()].as_mut().unwrap(), &refused.decls, &legacy));
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        assert!(!may_have_loops(m.body(id).unwrap()));
+        for x in [0u64, 1, 5, 100] {
+            let args = [Val::u64(x)];
             check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
         }
     }
