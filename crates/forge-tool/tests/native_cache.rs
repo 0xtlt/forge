@@ -1073,3 +1073,291 @@ fn plain_asm_caching_and_swap_safety() {
     assert_ne!(obj2, obj1);
     assert_eq!(f.compilations(), 2);
 }
+
+/// Builds a minimal Clang binary header map (`.hmap` magic `0x686D6170`) mapping
+/// `key` to `target` (which must contain `/`).
+fn write_clang_hmap(out: &Path, key: &str, target: &Path) {
+    let target_str = target.to_str().unwrap();
+    let (prefix_raw, suffix) = target_str.rsplit_once('/').unwrap();
+    let prefix = format!("{prefix_raw}/");
+    let mut strings = Vec::new();
+    strings.push(0u8);
+    let k_off = strings.len() as u32;
+    strings.extend_from_slice(key.as_bytes());
+    strings.push(0);
+    let p_off = strings.len() as u32;
+    strings.extend_from_slice(prefix.as_bytes());
+    strings.push(0);
+    let s_off = strings.len() as u32;
+    strings.extend_from_slice(suffix.as_bytes());
+    strings.push(0);
+
+    let nb: u32 = 8;
+    let hash: u32 = key.bytes().map(|b| u32::from(b.to_ascii_lowercase()) * 13).sum();
+    let slot = (hash & (nb - 1)) as usize;
+    let mut buckets = vec![(0u32, 0u32, 0u32); nb as usize];
+    buckets[slot] = (k_off, p_off, s_off);
+
+    let strings_off: u32 = 24 + 12 * nb;
+    let mut data = Vec::with_capacity(strings_off as usize + strings.len());
+    data.extend_from_slice(&0x686D_6170u32.to_le_bytes());
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&strings_off.to_le_bytes());
+    data.extend_from_slice(&1u32.to_le_bytes());
+    data.extend_from_slice(&nb.to_le_bytes());
+    data.extend_from_slice(&(target_str.len() as u32).to_le_bytes());
+    for (k, p, s) in buckets {
+        data.extend_from_slice(&k.to_le_bytes());
+        data.extend_from_slice(&p.to_le_bytes());
+        data.extend_from_slice(&s.to_le_bytes());
+    }
+    data.extend_from_slice(&strings);
+    fs::write(out, data).unwrap();
+}
+
+#[test]
+fn direct_mode_soundness_digit_sep_raw_string_and_lone_cr() {
+    // R2 Blocker 1: digit-separator mismatch (`1'a'` in C17 vs C23/C++14).
+    {
+        let f = Fixture::new("soundness-r2-digitsep");
+        f.write(
+            "a.c",
+            "#define Z(x) 0\n#if Z(1'a') || __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n",
+        );
+        let args = ["-std=gnu17", "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        f.write("opt.h", "\n");
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-std=gnu17", "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "digit-sep C17 must not false-hit");
+        assert_ne!(after, first);
+    }
+
+    // R2 Blocker 2: ISO C `-std=c11` has no raw strings, so `#define R` + `R"(";`
+    // must not hide `#if __has_include(...)` from the scanner.
+    {
+        let f = Fixture::new("soundness-r2-rawc");
+        f.write(
+            "a.c",
+            "#define R\nconst char *s = R\"(\";\n#if __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\nconst char *t = \")\";\n",
+        );
+        let args = ["-std=c11", "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        f.write("opt.h", "\n");
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-std=c11", "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "ISO C R\"( must not false-hit");
+        assert_ne!(after, first);
+    }
+
+    // R2 Blocker 3 (portable): lone `\r` before `#include` must act as a line
+    // break so shadowing headers are tracked.
+    {
+        let f = Fixture::new("soundness-r2-cr-include");
+        let early = f.dir.join("early");
+        let late = f.dir.join("late");
+        fs::create_dir_all(&early).unwrap();
+        fs::create_dir_all(&late).unwrap();
+        fs::write(late.join("h.h"), "#define V 1\n").unwrap();
+        f.write("a.c", "int x;\r#include \"h.h\"\nint v(void) { return V; }\n");
+        let inc_e = format!("-I{}", early.display());
+        let inc_l = format!("-I{}", late.display());
+        let args = [inc_e.as_str(), inc_l.as_str(), "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        let pre1 = f.preprocesses();
+        assert!(f.cc(&args, &[]).status.success());
+        assert_eq!(f.preprocesses(), pre1, "lone CR with clean #include should still hit direct mode");
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        fs::write(early.join("h.h"), "#define V 2\n").unwrap();
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert_ne!(after, first, "shadow header after lone CR #include must invalidate");
+    }
+
+    // R2 Blocker 3 (C23 `#embed`): lone `\r` before `#embed` must bail out of
+    // direct mode so changes to the embedded binary file are never missed.
+    let probe_dir = std::env::temp_dir().join(format!("forge-r2-cr-embed-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&probe_dir);
+    fs::create_dir_all(&probe_dir).unwrap();
+    fs::write(probe_dir.join("data.bin"), "AAAA").unwrap();
+    let probe_c = probe_dir.join("probe.c");
+    fs::write(&probe_c, "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\n").unwrap();
+    let supports_cr_embed = Command::new("/usr/bin/cc")
+        .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
+        .current_dir(&probe_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = fs::remove_dir_all(&probe_dir);
+
+    if supports_cr_embed {
+        let f = Fixture::new("soundness-r2-cr-embed");
+        f.write("data.bin", "AAAA");
+        f.write("a.c", "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\nint v(void) { return d[1]; }\n");
+        let args = ["-std=c23", "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        f.write("data.bin", "BBBB");
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "lone CR before #embed must not false-hit");
+        assert_ne!(after, first);
+    }
+}
+
+#[test]
+fn direct_mode_soundness_search_dir_state_hmap_and_alias() {
+    // R2 Blocker 4 (n5): missing `-I` path later becomes a regular file (Clang
+    // header map). Direct mode must re-check search-dir state and invalidate.
+    {
+        let f = Fixture::new("soundness-r2-hmap");
+        let root = f.dir.join("dirs");
+        let hm = root.join("hm");
+        let inc = root.join("inc");
+        let evil = root.join("evil");
+        fs::create_dir_all(&inc).unwrap();
+        fs::create_dir_all(&evil).unwrap();
+        fs::write(inc.join("foo.h"), "#define V 1\n").unwrap();
+        fs::write(evil.join("foo.h"), "#define V 2\n").unwrap();
+        f.write("a.c", "#include <foo.h>\nint v = V;\n");
+
+        let hm_str = hm.to_str().unwrap();
+        let inc_str = inc.to_str().unwrap();
+        let args = ["-I", hm_str, "-I", inc_str, "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        let pre1 = f.preprocesses();
+        assert!(f.cc(&args, &[]).status.success());
+        assert_eq!(f.preprocesses(), pre1, "missing -I dir should hit direct mode while unchanged");
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        write_clang_hmap(&hm, "foo.h", &evil.join("foo.h"));
+        let pre_before = f.preprocesses();
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.preprocesses() > pre_before, "missing -I becoming file/hmap must bypass direct mode");
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-I", hm_str, "-I", inc_str, "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        let ref_bytes = fs::read(f.dir.join("src/ref.o")).unwrap();
+        assert_eq!(after, ref_bytes, "header map replacement must match compiler output");
+        if cfg!(target_os = "macos") {
+            assert_ne!(after, first, "Apple Clang must pick up header map override");
+        }
+    }
+
+    // R2 Blocker 4 (n6): missing `-isystem` path later becomes a symlink
+    // aliasing a `-I` directory, causing the compiler to demote `-I`.
+    {
+        let f = Fixture::new("soundness-r2-alias");
+        let root = f.dir.join("dirs");
+        let inc = root.join("inc");
+        let s1 = root.join("s1");
+        let s2 = root.join("s2");
+        fs::create_dir_all(&inc).unwrap();
+        fs::create_dir_all(&s1).unwrap();
+        fs::write(inc.join("foo.h"), "#define V 1\n").unwrap();
+        f.write("a.c", "#include <foo.h>\nint v = V;\n");
+
+        let inc_str = inc.to_str().unwrap();
+        let s1_str = s1.to_str().unwrap();
+        let s2_str = s2.to_str().unwrap();
+        let args = ["-I", inc_str, "-isystem", s1_str, "-isystem", s2_str, "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        let pre1 = f.preprocesses();
+        assert!(f.cc(&args, &[]).status.success());
+        assert_eq!(f.preprocesses(), pre1);
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        fs::write(s1.join("foo.h"), "#define V 2\n").unwrap();
+        symlink(&inc, &s2).unwrap();
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-I", inc_str, "-isystem", s1_str, "-isystem", s2_str, "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "-isystem symlink alias must not false-hit");
+        assert_ne!(after, first);
+    }
+
+    // R2 Blocker 4 (relocated target-dir variant): fresh CARGO_TARGET_DIR with
+    // distinct search dirs still gets a direct-mode hit, while a fresh
+    // CARGO_TARGET_DIR where `-isystem` aliases `-I` is caught and recompiled!
+    {
+        let f = Fixture::new("soundness-r2-reloc-alias");
+        f.write("a.c", "#include <foo.h>\nint v = V;\n");
+
+        let run_wt = |wt: &str, alias_s2_to_inc: bool| -> Vec<u8> {
+            let out = f.out(wt);
+            let inc = out.join("inc");
+            let s1 = out.join("s1");
+            let s2 = out.join("s2");
+            fs::create_dir_all(&inc).unwrap();
+            fs::create_dir_all(&s1).unwrap();
+            fs::write(inc.join("foo.h"), "#define V 1\n").unwrap();
+            if alias_s2_to_inc {
+                fs::write(s1.join("foo.h"), "#define V 2\n").unwrap();
+                symlink(&inc, &s2).unwrap();
+            } else {
+                fs::create_dir_all(&s2).unwrap();
+            }
+            let obj = out.join("a.o");
+            let inc_str = inc.to_str().unwrap();
+            let s1_str = s1.to_str().unwrap();
+            let s2_str = s2.to_str().unwrap();
+            let res = f.cc(
+                &["-O1", "-I", inc_str, "-isystem", s1_str, "-isystem", s2_str, "-c", "a.c", "-o", obj.to_str().unwrap()],
+                &[("OUT_DIR", &out)],
+            );
+            assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+            fs::read(&obj).unwrap()
+        };
+
+        let wt1 = run_wt("wt1", false);
+        assert_eq!(f.compilations(), 1);
+        let pre_after_wt1 = f.preprocesses();
+
+        // Fresh CARGO_TARGET_DIR with distinct dirs: MUST hit direct mode!
+        let wt2 = run_wt("wt2", false);
+        assert_eq!(wt2, wt1);
+        assert_eq!(f.compilations(), 1);
+        assert_eq!(f.preprocesses(), pre_after_wt1, "fresh CARGO_TARGET_DIR must still hit direct mode");
+
+        // Fresh CARGO_TARGET_DIR where `-isystem s2` symlinks to `-I inc`: MUST NOT false-hit!
+        let wt3 = run_wt("wt3", true);
+        assert_ne!(wt3, wt1, "relocated target-dir symlink alias must invalidate direct mode");
+        assert_eq!(f.compilations(), 2);
+    }
+}

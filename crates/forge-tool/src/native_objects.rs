@@ -51,6 +51,7 @@ const MAX_DIRECT_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_DIRECT_INCLUDED: usize = 2048;
 const MAX_DIRECT_ABSENT: usize = 4096;
 const MAX_DIRECT_PRESENT: usize = 1024;
+const MAX_DIRECT_SEARCH_DIRS: usize = 512;
 
 pub fn default_root() -> PathBuf {
     store::forge_home().join("native-cache")
@@ -1002,6 +1003,26 @@ fn parse_file_id(s: &str) -> Option<store::FileIdentity> {
     parts.next().is_none().then_some(id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DirectSearchKind {
+    User,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectSearchState {
+    Missing,
+    Dir { dev: u64, ino: u64 },
+    RelocatedDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectSearchDir {
+    kind: DirectSearchKind,
+    path: String,
+    state: DirectSearchState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectEntry {
     object_key: String,
@@ -1009,6 +1030,7 @@ struct DirectEntry {
     /// `$FORGE{TARGET}` placeholders to expand on restore.
     object_shared: bool,
     dep_content: Option<Vec<u8>>,
+    search_dirs: Vec<DirectSearchDir>,
     included: Vec<DirectIncluded>,
     absent: Vec<String>,
     present: Vec<String>,
@@ -1187,7 +1209,7 @@ fn expand_direct_path(raw: &str, target_dir: Option<&str>, cwd: &Path, debug: bo
 
 fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
     let mut lines = text.lines();
-    if lines.next()? != "forge-direct\t2" {
+    if lines.next()? != "forge-direct\t3" {
         return None;
     }
     let mut entries = Vec::new();
@@ -1201,6 +1223,7 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
         let mut object_key: Option<String> = None;
         let mut object_shared: Option<bool> = None;
         let mut dep_content: Option<Vec<u8>> = None;
+        let mut search_dirs = Vec::new();
         let mut included = Vec::new();
         let mut absent = Vec::new();
         let mut present = Vec::new();
@@ -1228,6 +1251,35 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
                 "dep" => {
                     let bytes = BASE64.decode(rest).ok()?;
                     dep_content = Some(bytes);
+                }
+                "sdir" => {
+                    let mut parts = rest.split('\t');
+                    let kind = match parts.next()? {
+                        "u" => DirectSearchKind::User,
+                        "s" => DirectSearchKind::System,
+                        _ => return None,
+                    };
+                    let state_raw = parts.next()?;
+                    let path = store::unesc(parts.next()?);
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    let state = if state_raw == "m" {
+                        DirectSearchState::Missing
+                    } else if state_raw == "r" {
+                        if !path.contains("$FORGE{") {
+                            return None;
+                        }
+                        DirectSearchState::RelocatedDir
+                    } else {
+                        let pair = state_raw.strip_prefix("d:")?;
+                        let (dev_s, ino_s) = pair.split_once(':')?;
+                        DirectSearchState::Dir { dev: dev_s.parse().ok()?, ino: ino_s.parse().ok()? }
+                    };
+                    search_dirs.push(DirectSearchDir { kind, path, state });
+                    if search_dirs.len() > MAX_DIRECT_SEARCH_DIRS {
+                        return None;
+                    }
                 }
                 "inc" => {
                     let mut parts = rest.split('\t');
@@ -1269,6 +1321,7 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
             object_key: object_key?,
             object_shared: object_shared?,
             dep_content,
+            search_dirs,
             included,
             absent,
             present,
@@ -1281,7 +1334,9 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
 }
 
 fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
-    let mut out = String::from("forge-direct\t2\n");
+    use std::fmt::Write as _;
+
+    let mut out = String::from("forge-direct\t3\n");
     for entry in entries.iter().take(MAX_DIRECT_ENTRIES) {
         out.push_str("entry\n");
         out.push_str("obj\t");
@@ -1293,6 +1348,24 @@ fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
         if let Some(dep) = &entry.dep_content {
             out.push_str("dep\t");
             out.push_str(&BASE64.encode(dep));
+            out.push('\n');
+        }
+        for sdir in &entry.search_dirs {
+            out.push_str("sdir\t");
+            out.push(match sdir.kind {
+                DirectSearchKind::User => 'u',
+                DirectSearchKind::System => 's',
+            });
+            out.push('\t');
+            match sdir.state {
+                DirectSearchState::Missing => out.push('m'),
+                DirectSearchState::RelocatedDir => out.push('r'),
+                DirectSearchState::Dir { dev, ino } => {
+                    let _ = write!(out, "d:{dev}:{ino}");
+                }
+            }
+            out.push('\t');
+            out.push_str(&store::esc(&sdir.path));
             out.push('\n');
         }
         for inc in &entry.included {
@@ -1340,7 +1413,16 @@ fn path_is_absent(path: &Path) -> bool {
 
 fn has_precompiled_sibling(path: &Path) -> bool {
     let Some(s) = path.to_str() else { return true };
-    [".gch", ".pch"].iter().any(|ext| !path_is_absent(Path::new(&format!("{s}{ext}"))))
+    let mut buf = String::with_capacity(s.len() + 4);
+    buf.push_str(s);
+    for ext in [".gch", ".pch"] {
+        buf.truncate(s.len());
+        buf.push_str(ext);
+        if !path_is_absent(Path::new(&buf)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn write_dep_file(dest: &Path, bytes: &[u8]) -> Option<()> {
@@ -1387,6 +1469,33 @@ fn verify_direct_entry(
         (None, None) => None,
         _ => return None,
     };
+    let mut system_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut user_inodes: Vec<(u64, u64)> = Vec::new();
+    for sdir in &entry.search_dirs {
+        let resolved = resolve_path(&sdir.path)?;
+        let actual = validate_search_dir(&resolved)?;
+        match (sdir.state, actual) {
+            (DirectSearchState::Missing, None) => {}
+            (DirectSearchState::Dir { dev, ino }, Some((a_dev, a_ino))) if a_dev == dev && a_ino == ino => {
+                match sdir.kind {
+                    DirectSearchKind::System => {
+                        system_inodes.insert((a_dev, a_ino));
+                    }
+                    DirectSearchKind::User => user_inodes.push((a_dev, a_ino)),
+                }
+            }
+            (DirectSearchState::RelocatedDir, Some((a_dev, a_ino))) if entry_is_shared => match sdir.kind {
+                DirectSearchKind::System => {
+                    system_inodes.insert((a_dev, a_ino));
+                }
+                DirectSearchKind::User => user_inodes.push((a_dev, a_ino)),
+            },
+            _ => return None,
+        }
+    }
+    if user_inodes.iter().any(|ino| system_inodes.contains(ino)) {
+        return None;
+    }
     for p in &entry.absent {
         let resolved = resolve_path(p)?;
         if !path_is_absent(&resolved) || has_precompiled_sibling(&resolved) {
@@ -1490,20 +1599,47 @@ fn try_direct_hit(
 // C/C++ preprocessor directive scanner (single-pass, comment & string aware)
 // ---------------------------------------------------------------------------
 
+fn is_line_break(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r')
+}
+
+fn is_horiz_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | 0x0b | 0x0c)
+}
+
+fn has_line_continuation(bytes: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some(off) = memchr::memchr(b'\\', &bytes[pos..]) {
+        let mut j = pos + off + 1;
+        while j < bytes.len() && is_horiz_space(bytes[j]) {
+            j += 1;
+        }
+        if j < bytes.len() && is_line_break(bytes[j]) {
+            return true;
+        }
+        pos += off + 1;
+    }
+    false
+}
+
 fn splice_continuations(bytes: &[u8]) -> Cow<'_, [u8]> {
-    if memchr::memmem::find(bytes, b"\\\n").is_none() && memchr::memmem::find(bytes, b"\\\r\n").is_none() {
+    if !has_line_continuation(bytes) {
         return Cow::Borrowed(bytes);
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            if bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
+            let mut j = i + 1;
+            while j < bytes.len() && is_horiz_space(bytes[j]) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'\n') {
+                i = j + 1;
                 continue;
             }
-            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
-                i += 3;
+            if bytes.get(j) == Some(&b'\r') {
+                i = if bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + 1 };
                 continue;
             }
         }
@@ -1519,10 +1655,6 @@ fn is_ident_start(b: u8) -> bool {
 
 fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn is_horiz_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
 }
 
 /// Skips horizontal whitespace and `/* ... */` comments on the same logical line.
@@ -1544,10 +1676,10 @@ fn skip_horiz_and_comments(s: &[u8], i: &mut usize) -> bool {
     }
 }
 
-/// Skips any whitespace and comments (`/* ... */` and `// ... \n`).
+/// Skips any whitespace and comments (`/* ... */` and `// ...`).
 fn skip_ws_and_comments(s: &[u8], i: &mut usize) -> bool {
     loop {
-        while *i < s.len() && (is_horiz_space(s[*i]) || s[*i] == b'\n') {
+        while *i < s.len() && (is_horiz_space(s[*i]) || is_line_break(s[*i])) {
             *i += 1;
         }
         if s.get(*i..*i + 2) == Some(b"/*") {
@@ -1558,7 +1690,7 @@ fn skip_ws_and_comments(s: &[u8], i: &mut usize) -> bool {
             *i += end + 2;
         } else if s.get(*i..*i + 2) == Some(b"//") {
             *i += 2;
-            while *i < s.len() && s[*i] != b'\n' {
+            while *i < s.len() && !is_line_break(s[*i]) {
                 *i += 1;
             }
         } else {
@@ -1587,7 +1719,7 @@ fn parse_header_name(s: &[u8], i: &mut usize) -> Option<(IncludeKind, String)> {
     };
     *i += 1;
     let start = *i;
-    while *i < s.len() && s[*i] != close && s[*i] != b'\n' {
+    while *i < s.len() && s[*i] != close && !is_line_break(s[*i]) {
         *i += 1;
     }
     if *i == start || s.get(*i) != Some(&close) {
@@ -1602,14 +1734,14 @@ fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) {
     *i += 1;
     while *i < s.len() {
         let b = s[*i];
-        if b == b'\n' {
-            // An unescaped newline ends the quote/apostrophe scan without
-            // consuming `\n`, so `at_line_start` resets cleanly on the next
-            // line (e.g. `#warning don't edit` followed by `#embed`/`#include`).
+        if is_line_break(b) {
+            // An unescaped line break ends the quote/apostrophe scan without
+            // consuming it, so `at_line_start` resets cleanly on the next line
+            // (e.g. `#warning don't edit` followed by `#embed`/`#include`).
             break;
         }
         if b == b'\\' {
-            if *i + 1 < s.len() && s[*i + 1] != b'\n' {
+            if *i + 1 < s.len() && !is_line_break(s[*i + 1]) {
                 *i += 2;
             } else {
                 *i += 1;
@@ -1621,36 +1753,6 @@ fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) {
             break;
         }
     }
-}
-
-/// Skips a C++11 raw string literal starting at `"` (the `R` prefix was already
-/// matched). Returns `false` if malformed/unclosed.
-fn skip_raw_string(s: &[u8], i: &mut usize) -> bool {
-    if s.get(*i) != Some(&b'"') {
-        return false;
-    }
-    *i += 1;
-    let delim_start = *i;
-    while *i < s.len() && s[*i] != b'(' {
-        if matches!(s[*i], b' ' | b'\t' | b'\r' | b'\n' | b'\\' | b')') || *i - delim_start > 16 {
-            return false;
-        }
-        *i += 1;
-    }
-    if s.get(*i) != Some(&b'(') {
-        return false;
-    }
-    let delim = &s[delim_start..*i];
-    *i += 1;
-    let mut closing = Vec::with_capacity(delim.len() + 2);
-    closing.push(b')');
-    closing.extend_from_slice(delim);
-    closing.push(b'"');
-    let Some(pos) = memchr::memmem::find(&s[*i..], &closing) else {
-        return false;
-    };
-    *i += pos + closing.len();
-    true
 }
 
 /// Scans a C/C++ source or header file for `#include`, `#include_next`,
@@ -1666,8 +1768,8 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
 
     while i < s.len() {
         let b = s[i];
-        if b == b'\n' {
-            i += 1;
+        if is_line_break(b) {
+            i += if b == b'\r' && s.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
             at_line_start = true;
             continue;
         }
@@ -1678,7 +1780,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         // Comments.
         if s.get(i..i + 2) == Some(b"//") {
             i += 2;
-            while i < s.len() && s[i] != b'\n' {
+            while i < s.len() && !is_line_break(s[i]) {
                 i += 1;
             }
             continue;
@@ -1699,14 +1801,18 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             skip_quoted(s, &mut i, b);
             continue;
         }
-        // Preprocessing numbers (consume C++14 digit separators like `1'000`).
+        // Preprocessing numbers: bail out on `'` because digit-separator
+        // tokenization differs between C17 (`1` + `'a'`) and C++14/C23 (`1'a`).
         if b.is_ascii_digit() {
             at_line_start = false;
             i += 1;
             while i < s.len() {
-                if s[i] == b'\'' && i + 1 < s.len() && is_ident_cont(s[i + 1]) {
+                if s[i] == b'\'' {
+                    return None;
+                }
+                if matches!(s[i], b'e' | b'E' | b'p' | b'P') && matches!(s.get(i + 1), Some(b'+' | b'-')) {
                     i += 2;
-                } else if is_ident_cont(s[i]) || s[i] == b'.' {
+                } else if is_ident_cont(s[i]) || s[i] == b'.' || s[i] >= 0x80 {
                     i += 1;
                 } else {
                     break;
@@ -1731,7 +1837,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     }
                     let (kind, name) = parse_header_name(s, &mut i)?;
                     directives.push(IncludeDirective { kind, next: kw == b"include_next", name });
-                    while i < s.len() && s[i] != b'\n' {
+                    while i < s.len() && !is_line_break(s[i]) {
                         if s.get(i..i + 2) == Some(b"/*") {
                             i += 2;
                             let end = memchr::memmem::find(&s[i..], b"*/")?;
@@ -1784,9 +1890,9 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                                 return None;
                             }
                             let mut rest = Vec::new();
-                            while i < s.len() && s[i] != b'\n' {
+                            while i < s.len() && !is_line_break(s[i]) {
                                 if s.get(i..i + 2) == Some(b"//") {
-                                    while i < s.len() && s[i] != b'\n' {
+                                    while i < s.len() && !is_line_break(s[i]) {
                                         i += 1;
                                     }
                                     break;
@@ -1809,7 +1915,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                 }
                 b"pragma" => {
                     let line_start = i;
-                    while i < s.len() && s[i] != b'\n' {
+                    while i < s.len() && !is_line_break(s[i]) {
                         i += 1;
                     }
                     let line = &s[line_start..i];
@@ -1824,15 +1930,14 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             }
             continue;
         }
-        // Identifiers and C++ raw string prefixes (`R"..."`, `u8R"..."`, `uR"..."`, `UR"..."`, `LR"..."`).
+        // Identifiers; bail out on raw string prefixes (`R"`, `u8R"`, `uR"`,
+        // `UR"`, `LR"`) because ISO C does not recognize raw strings while C++
+        // does, so `#define R` + `R"(";` tokenizes differently by language.
         if is_ident_start(b) {
             at_line_start = false;
             let ident = read_ident(s, &mut i)?;
             if matches!(ident, b"R" | b"u8R" | b"uR" | b"UR" | b"LR") && s.get(i) == Some(&b'"') {
-                if !skip_raw_string(s, &mut i) {
-                    return None;
-                }
-                continue;
+                return None;
             }
             match ident {
                 b"__DATE__"
@@ -1913,6 +2018,7 @@ enum SearchEntry {
 
 struct SystemSearchDirs {
     entries: Vec<SearchEntry>,
+    missing: Vec<PathBuf>,
 }
 
 fn is_cxx_driver(driver: &str) -> bool {
@@ -1969,12 +2075,12 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
         }
     }
     let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).map(|session| {
-        let mut h = Hasher::derive_key("forge store v2 native incdirs memo v2");
+        let mut h = Hasher::derive_key("forge store v2 native incdirs memo v3");
         h.field(info.identity.as_bytes());
         for f in &query_flags {
             h.field(f.as_bytes());
         }
-        crate::wrapper::memo_dir(&session).join(format!("ccinc2-{}", h.hex()))
+        crate::wrapper::memo_dir(&session).join(format!("ccinc3-{}", h.hex()))
     });
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
         && let Some(parsed) = parse_system_dirs_memo(&text)
@@ -1998,6 +2104,7 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
     let mut in_list = false;
     let mut found_end = false;
     let mut entries = Vec::new();
+    let mut missing = Vec::new();
     for line in stderr.lines() {
         if line.contains("#include <...> search starts here:") {
             in_list = true;
@@ -2008,6 +2115,12 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
             break;
         }
         if !in_list {
+            if let Some(rest) = line.trim().strip_prefix("ignoring nonexistent directory \"")
+                && let Some(path) = rest.strip_suffix('"')
+                && !path.is_empty()
+            {
+                missing.push(PathBuf::from(path));
+            }
             continue;
         }
         let trimmed = line.trim();
@@ -2024,7 +2137,7 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
         return None;
     }
     if let Some(file) = memo {
-        let mut body = String::from("v2\n");
+        let mut body = String::from("v3\n");
         for entry in &entries {
             let (tag, path) = match entry {
                 SearchEntry::Dir(d) => ("d\t", d),
@@ -2036,32 +2149,48 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
                 body.push('\n');
             }
         }
+        for path in &missing {
+            if let Some(s) = path.to_str() {
+                body.push_str("m\t");
+                body.push_str(&store::esc(s));
+                body.push('\n');
+            }
+        }
         let _ = crate::wrapper::write_artifact_record(&file, &body);
     }
-    Some(SystemSearchDirs { entries })
+    Some(SystemSearchDirs { entries, missing })
 }
 
 fn parse_system_dirs_memo(text: &str) -> Option<SystemSearchDirs> {
     let mut lines = text.lines();
-    if lines.next()? != "v2" {
+    if lines.next()? != "v3" {
         return None;
     }
     let mut entries = Vec::new();
+    let mut missing = Vec::new();
     for line in lines {
         let (tag, rest) = line.split_once('\t')?;
         match tag {
             "d" => entries.push(SearchEntry::Dir(PathBuf::from(store::unesc(rest)))),
             "f" => entries.push(SearchEntry::Framework(PathBuf::from(store::unesc(rest)))),
+            "m" => missing.push(PathBuf::from(store::unesc(rest))),
             _ => return None,
         }
     }
-    Some(SystemSearchDirs { entries })
+    Some(SystemSearchDirs { entries, missing })
+}
+
+struct RecordedSearchDir {
+    kind: DirectSearchKind,
+    path: PathBuf,
+    inode: Option<(u64, u64)>,
 }
 
 struct SearchDirs {
     iquote: Vec<PathBuf>,
     angle: Vec<SearchEntry>,
     forced_includes: Vec<String>,
+    recorded_dirs: Vec<RecordedSearchDir>,
 }
 
 fn env_include_dirs(name: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
@@ -2184,30 +2313,44 @@ fn collect_search_dirs(
     };
 
     // Collect `(dev, ino)` of every system-priority directory (`-isystem`,
-    // language include env, compiler default system dirs, `-idirafter`).
-    // Both Clang and GCC drop a user `-I` / `CPATH` entry that aliases a
-    // system directory and search it only at system priority; bail out of
-    // direct mode whenever such aliasing occurs.
+    // language include env, compiler default system dirs, `-idirafter`) and
+    // record every search directory's state so direct hits can re-verify that
+    // absent paths did not become header maps or symlinks aliasing system dirs.
     let mut system_inodes: HashSet<(u64, u64)> = HashSet::new();
-    for entry in &sys.entries {
-        if let SearchEntry::Dir(dir) = entry
-            && let Ok(md) = fs::metadata(dir)
-            && md.is_dir()
-        {
-            system_inodes.insert((md.dev(), md.ino()));
+    let mut recorded_dirs: Vec<RecordedSearchDir> = Vec::new();
+    for dir in &sys.missing {
+        if validate_search_dir(dir)?.is_some() {
+            return None;
         }
+        recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::System, path: dir.clone(), inode: None });
     }
-    for dir in isystem.iter().chain(&lang_env).chain(&idirafter) {
-        if let Some(ino) = validate_search_dir(dir)? {
+    for entry in &sys.entries {
+        let dir = match entry {
+            SearchEntry::Dir(d) | SearchEntry::Framework(d) => d,
+        };
+        let state = validate_search_dir(dir)?;
+        if let SearchEntry::Dir(_) = entry
+            && let Some(ino) = state
+        {
             system_inodes.insert(ino);
         }
+        recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::System, path: dir.clone(), inode: state });
+    }
+    for dir in isystem.iter().chain(&lang_env).chain(&idirafter) {
+        let state = validate_search_dir(dir)?;
+        if let Some(ino) = state {
+            system_inodes.insert(ino);
+        }
+        recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::System, path: dir.clone(), inode: state });
     }
     for dir in user_i.iter().chain(&cpath).chain(&iquote) {
-        if let Some(ino) = validate_search_dir(dir)?
+        let state = validate_search_dir(dir)?;
+        if let Some(ino) = state
             && system_inodes.contains(&ino)
         {
             return None;
         }
+        recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::User, path: dir.clone(), inode: state });
     }
 
     let mut angle = Vec::new();
@@ -2217,7 +2360,7 @@ fn collect_search_dirs(
     angle.extend(lang_env.into_iter().map(SearchEntry::Dir));
     angle.extend(sys.entries);
     angle.extend(idirafter.into_iter().map(SearchEntry::Dir));
-    Some(SearchDirs { iquote, angle, forced_includes })
+    Some(SearchDirs { iquote, angle, forced_includes, recorded_dirs })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2498,7 +2641,10 @@ fn save_direct(
     if !included_inodes.keys().all(|ino| accounted.contains(ino)) {
         return None;
     }
-    if absent_raw.len() > MAX_DIRECT_ABSENT || present_raw.len() > MAX_DIRECT_PRESENT {
+    if absent_raw.len() > MAX_DIRECT_ABSENT
+        || present_raw.len() > MAX_DIRECT_PRESENT
+        || search.recorded_dirs.len() > MAX_DIRECT_SEARCH_DIRS
+    {
         return None;
     }
 
@@ -2548,6 +2694,25 @@ fn save_direct(
             Some(bytes) => Some(bytes.clone()),
             None => None,
         };
+        let mut search_dirs = Vec::with_capacity(search.recorded_dirs.len());
+        let mut seen_sdirs: HashSet<(DirectSearchKind, String)> = HashSet::with_capacity(search.recorded_dirs.len());
+        for sdir in &search.recorded_dirs {
+            let norm = normalize_direct_path(&sdir.path, prefixes, shared_mode)?;
+            if !seen_sdirs.insert((sdir.kind, norm.clone())) {
+                continue;
+            }
+            let dir_state = match sdir.inode {
+                None => DirectSearchState::Missing,
+                Some((dev, ino)) => {
+                    if shared_mode && norm.contains("$FORGE{") {
+                        DirectSearchState::RelocatedDir
+                    } else {
+                        DirectSearchState::Dir { dev, ino }
+                    }
+                }
+            };
+            search_dirs.push(DirectSearchDir { kind: sdir.kind, path: norm, state: dir_state });
+        }
         let mut included = Vec::with_capacity(key.file_records.len());
         for rec in &key.file_records {
             let path = normalize_direct_path(&rec.path, prefixes, shared_mode)?;
@@ -2580,6 +2745,7 @@ fn save_direct(
             object_key: object_key.to_string(),
             object_shared,
             dep_content,
+            search_dirs,
             included,
             absent,
             present,
@@ -2905,8 +3071,6 @@ mod tests {
 lude "spliced.h"
 #include_next <limits.h>
 const char *s = "__TIMESTAMP__ #include BAD";
-const char *r = R"delim(raw __TIMESTAMP__ string)delim";
-int n = 1'000'000;
 const char *f = __FILE__;
 "#;
         let scan = scan_source_for_direct(src).expect("valid C/C++ should scan cleanly");
@@ -2936,23 +3100,35 @@ const char *f = __FILE__;
             "const char *f = __builtin_FILE();\n",
             "#embed \"data.bin\"\n",
             "#warning don't edit\n#embed \"data.bin\"\n",
+            "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\n",
+            "int n = 1'000'000;\n",
+            "#if Z(1'a') || __has_include(\"opt.h\")\n#endif\n",
+            "double x = 1e+'a';\n",
+            "const char *r = R\"delim(raw string)delim\";\n",
+            "#define R\nconst char *s = R\"(\";\n#if __has_include(\"opt.h\")\n#endif\n",
+            "const char *u8r = u8R\"(x)\";\n",
+            "const char *ur = uR\"(x)\";\n",
+            "const char *Ur = UR\"(x)\";\n",
+            "const char *lr = LR\"(x)\";\n",
             "??=include \"trigraph.h\"\n",
             "%:include \"digraph.h\"\n",
         ] {
             assert!(scan_source_for_direct(opaque.as_bytes()).is_none(), "must reject opaque: {opaque}");
         }
 
-        // Unterminated quotes/apostrophes in diagnostics must end at `\n` so
-        // directives on the following line are still scanned.
+        // Unterminated quotes/apostrophes in diagnostics must end at `\n` or `\r`
+        // so directives on the following line are still scanned, and lone `\r`
+        // line endings and `\\\r` continuations work like LF.
         let after_diag = scan_source_for_direct(
-            b"#warning don't edit\n#include \"after_warn.h\"\n#error it's bad\n#include <after_err.h>\n",
+            b"#warning don't edit\n#include \"after_warn.h\"\n#error it's bad\r#include <after_err.h>\r// comment\r#inc\\\rlude \"cr_spliced.h\"\r",
         )
-        .expect("directives after apostrophe in warning/error must scan");
+        .expect("directives after apostrophe and lone CR must scan");
         assert_eq!(
             after_diag.directives,
             vec![
                 IncludeDirective { kind: IncludeKind::Quote, next: false, name: "after_warn.h".into() },
                 IncludeDirective { kind: IncludeKind::Angle, next: false, name: "after_err.h".into() },
+                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "cr_spliced.h".into() },
             ]
         );
     }
@@ -3030,6 +3206,23 @@ const char *f = __FILE__;
             object_key: "a".repeat(64),
             object_shared: true,
             dep_content: Some(b"a.o: $FORGE{TARGET}/out/a.c \\\n  h.h\n".to_vec()),
+            search_dirs: vec![
+                DirectSearchDir {
+                    kind: DirectSearchKind::User,
+                    path: "$FORGE{TARGET}/out".into(),
+                    state: DirectSearchState::RelocatedDir,
+                },
+                DirectSearchDir {
+                    kind: DirectSearchKind::User,
+                    path: "/tmp/missing inc".into(),
+                    state: DirectSearchState::Missing,
+                },
+                DirectSearchDir {
+                    kind: DirectSearchKind::System,
+                    path: "/usr/include".into(),
+                    state: DirectSearchState::Dir { dev: 10, ino: 20 },
+                },
+            ],
             included: vec![
                 DirectIncluded {
                     sha: "b".repeat(64),
@@ -3058,15 +3251,21 @@ const char *f = __FILE__;
             present: vec!["/usr/include/opt.h".into()],
         }];
         let text = serialize_direct_manifest(&entries);
+        assert!(text.starts_with("forge-direct\t3\n"));
+        assert!(text.contains(&format!("obj\t{}\n", "a".repeat(64))));
         assert_eq!(parse_direct_manifest(&text), Some(entries));
 
         for bad in [
             "",
             "forge-direct\t1\n",
-            "forge-direct\t3\n",
-            "forge-direct\t2\nentry\nobj\tbad\nobj_shared\t1\nend\n",
-            "forge-direct\t2\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
-            "forge-direct\t2\nentry\n",
+            "forge-direct\t2\n",
+            "forge-direct\t4\n",
+            "forge-direct\t3\nentry\nobj\tbad\nobj_shared\t1\nend\n",
+            "forge-direct\t3\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
+            "forge-direct\t3\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tr\t/not/relocated\nend\n",
+            "forge-direct\t3\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tx\tm\t/bad/kind\nend\n",
+            "forge-direct\t3\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\td:bad\t/bad/dev\nend\n",
+            "forge-direct\t3\nentry\n",
         ] {
             assert!(parse_direct_manifest(bad).is_none(), "must reject malformed: {bad:?}");
         }
