@@ -2694,8 +2694,203 @@ fn slp_loops(f: &mut Function) -> bool {
         if f.block_params(h).len() >= 2 && slp_loop(f, h, b) {
             changed = true;
         }
+        changed |= carry_lanes(f, h, b);
     }
     changed
+}
+
+/// Splats of lanes the loop carries as scalars become vector parameters.
+///
+/// ```text
+///   x1 = extractlane v, 1                  x1' = shuffle v, v, [1, 1, 1, 1]
+///   jump h(.., x1, v)               =>     jump h(.., x1', v)
+/// h(.., x1: f32, v: v128):                h(.., x1: v128, v: v128):
+///   a = splat.f32x4 x1                       a = x1
+/// ```
+///
+/// A sliding window (taps `x[n-1]`, `x[n-2]`, ...: lanes of the previous
+/// trip's packed input) extracts each lane to a general register, carries it
+/// as a scalar and broadcasts it again: a move between the register files
+/// each way, every trip. The broadcast is carried instead. A trip usually
+/// broadcasts the same lane of the current input for its own tap: that value
+/// is the next trip's parameter. Without one, the vector is carried and each
+/// lane is broadcast from it.
+fn carry_lanes(f: &mut Function, h: Block, b: Block) -> bool {
+    if f.block_params(h).len() < 2 || f.entry_block() == Some(h) {
+        return false;
+    }
+    let Some(latch) = f.terminator(b) else { return false };
+    if !matches!(f.inst(latch), InstData::Jump { dest } if dest.block == h) {
+        return false;
+    }
+    let back: Vec<Value> = f.list(edge(f, latch, 0).args).to_vec();
+    // The integer bits of a float (`bitcast`), or `v` itself.
+    let bits = |f: &Function, v: Value| match f.value_inst_data(v) {
+        Some(&InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) => f.resolve(arg),
+        _ => v,
+    };
+    let in_loop = |f: &Function, v: Value| {
+        matches!(f.value_inst(v), Some(i) if [h, b].iter().any(|&x| f.block_insts(x).contains(&i)))
+    };
+    // A splat in `b` of header parameter `k`, which the back edge feeds with
+    // lane `lane` of `src`: (splat, parameter, k, src, lane, shape). Cheap
+    // structural filter before counting uses over the whole function.
+    let mut raw: Vec<(Inst, Value, usize, Value, u8, VecShape)> = Vec::new();
+    for &i in f.block_insts(b) {
+        let InstData::Splat { shape, arg } = *f.inst(i) else { continue };
+        let v = f.resolve(arg);
+        // A bitcast shares the parameter's bits; it may also have other uses.
+        let p = match f.value_inst_data(v) {
+            Some(&InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) => f.resolve(arg),
+            _ => v,
+        };
+        let ValueDef::Param(block, k) = f.value_def(p) else { continue };
+        if block != h || k as usize >= back.len() {
+            continue;
+        }
+        let Some(&InstData::ExtractLane { shape: es, lane, arg: src }) = f.value_inst_data(bits(f, f.resolve(back[k as usize])))
+        else {
+            continue;
+        };
+        let src = f.resolve(src);
+        if es == shape && shape.bits() == 128 && in_loop(f, src) {
+            raw.push((i, p, k as usize, src, lane, shape));
+        }
+    }
+    if raw.len() < 2 {
+        return false;
+    }
+    // The parameter feeds this splat and nothing else.
+    let uses = use_counts(f);
+    let mut cands: Vec<(Inst, usize, Value, u8, VecShape)> = Vec::new();
+    for (i, p, k, src, lane, shape) in raw {
+        if uses[p.index()] == 1 {
+            cands.push((i, k, src, lane, shape));
+        }
+    }
+    if cands.len() < 2 {
+        return false;
+    }
+    // Each candidate adds a vector parameter; a loop with many carried
+    // scalars should not spill them all into vector registers.
+    const MAX_CARRIED_LANES: usize = 8;
+    cands.truncate(MAX_CARRIED_LANES);
+    let preds: Vec<Block> = analyses(f).cfg.preds(h).to_vec();
+    let mut entry: SmallVec<[(Block, Inst, usize); 2]> = SmallVec::new();
+    for p in preds {
+        if p == b {
+            continue;
+        }
+        let Some(t) = f.terminator(p) else { return false };
+        for e in 0..num_edges(f, t) {
+            if edge(f, t, e).block == h {
+                if !matches!(f.inst(t), InstData::Jump { .. }) || f.invoking_call(p).is_some() {
+                    return false;
+                }
+                entry.push((p, t, e));
+            }
+        }
+    }
+    if entry.is_empty() {
+        return false;
+    }
+    // Byte indices of a broadcast of `lane`.
+    let broadcast = |lane: u8, shape: VecShape| -> [u8; 16] {
+        let n = (shape.lane_bits() / 8) as u8;
+        std::array::from_fn(|j| lane * n + (j as u8 % n))
+    };
+    /// A new vector parameter.
+    struct Feed {
+        /// What the back edge feeds it: a broadcast the trip computes, or
+        /// the vector whose lanes are broadcast from the parameter.
+        back: Value,
+        /// The shape its entry value is packed with, and the (lane,
+        /// parameter) of each entry value it packs.
+        shape: VecShape,
+        parts: Vec<(u8, usize)>,
+        /// Whether a carried lane of `back` may join this parameter. A
+        /// parameter that replaces a splat with an existing broadcast is the
+        /// broadcast itself, so it cannot carry another lane.
+        joinable: bool,
+    }
+    let mut feeds: Vec<Feed> = Vec::new();
+    // (splat, parameter, `None` for the parameter itself or the indices of
+    // its broadcast of the lane).
+    let mut puts: Vec<(Inst, usize, Option<[u8; 16]>)> = Vec::new();
+    for &(i, k, src, lane, shape) in &cands {
+        let idx = broadcast(lane, shape);
+        let existing = [h, b].iter().flat_map(|&x| f.block_insts(x)).find_map(|&s| match *f.inst(s) {
+            InstData::Shuffle { args: [x, _], idx: m } if m == idx && f.resolve(x) == src => Some(f.first_result(s)),
+            _ => None,
+        });
+        let (g, bc) = match existing {
+            Some(v) => {
+                feeds.push(Feed { back: v, shape, parts: vec![(lane, k)], joinable: false });
+                (feeds.len() - 1, None)
+            }
+            None => {
+                // Lanes of one width pack side by side, be they float or
+                // integer; each lane at most once.
+                let g = match feeds.iter().position(|e| {
+                    e.joinable
+                        && e.back == src
+                        && e.shape.lane_bits() == shape.lane_bits()
+                        && !e.parts.iter().any(|&(l, _)| l == lane)
+                }) {
+                    Some(g) => {
+                        feeds[g].parts.push((lane, k));
+                        g
+                    }
+                    None => {
+                        feeds.push(Feed { back: src, shape, parts: vec![(lane, k)], joinable: true });
+                        feeds.len() - 1
+                    }
+                };
+                (g, Some(idx))
+            }
+        };
+        puts.push((i, g, bc));
+    }
+    let qs: Vec<Value> = feeds.iter().map(|_| f.append_block_param(h, Type::V128)).collect();
+    for (p, t, e) in entry {
+        let init: Vec<Value> = f.list(edge(f, t, e).args).to_vec();
+        let mut ins: Vec<Inst> = Vec::new();
+        let vals: Vec<Value> = feeds
+            .iter()
+            .map(|e| {
+                let (shape, parts) = (e.shape, &e.parts);
+                let ty = shape.lane_ty();
+                let x = as_type(f, &mut ins, f.resolve(init[parts[0].1]), ty);
+                let (i0, mut v) = make1(f, InstData::Splat { shape, arg: x }, Type::V128);
+                ins.push(i0);
+                for &(lane, k) in &parts[1..] {
+                    let x = as_type(f, &mut ins, f.resolve(init[k]), ty);
+                    let (i1, v1) = make1(f, InstData::InsertLane { shape, lane, args: [v, x] }, Type::V128);
+                    ins.push(i1);
+                    v = v1;
+                }
+                v
+            })
+            .collect();
+        let at = f.end_insert_pos(p);
+        f.blocks[p.index()].insts.splice(at..at, ins);
+        append_edge_args(f, t, e, &vals);
+    }
+    let backs: Vec<Value> = feeds.iter().map(|e| e.back).collect();
+    append_edge_args(f, latch, 0, &backs);
+    let mut removed: Vec<Inst> = Vec::new();
+    for (i, g, bc) in puts {
+        match bc {
+            None => {
+                f.replace_uses(f.first_result(i), qs[g]);
+                removed.push(i);
+            }
+            Some(idx) => *f.inst_mut(i) = InstData::Shuffle { args: [qs[g], qs[g]], idx },
+        }
+    }
+    f.blocks[b.index()].insts.retain(|i| !removed.contains(i));
+    resolve_aliases(f);
+    true
 }
 
 /// Loop-carried values kept as integer bits but only used as floats (SROA
@@ -3243,7 +3438,7 @@ fn as_type(f: &mut Function, out: &mut Vec<Inst>, v: Value, ty: Type) -> Value {
 #[cfg(test)]
 mod tests {
     use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::{InstData, Type, parse::parse_module, verify::verify_module};
+    use forge_ir::{Block, Function, InstData, Type, parse::parse_module, verify::verify_module};
 
     /// `dst[0..32] = key ^ src[0..32]` with the 256-bit key xored in two
     /// halves (a cipher's keystream): with AVX2 on x86-64, one 32-byte load,
@@ -3539,6 +3734,278 @@ block3:
                 check_refines(&before, &after).unwrap_or_else(|e| panic!("{int} n={n}: {e}\n{m}"));
             }
         }
+    }
+
+    fn window(defs: &str, taps: [&str; 2], exit: &str) -> String {
+        format!(
+            r#"
+func @f(i64) -> i32 export {{
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a = iconst.i32 0x80000000
+  b = iconst.i32 0x7fc01234
+  k = vconst 0x1122334455667788, 0x99aabbccddeeff00
+  init = vconst 0, 0
+  jump block1(zero, a, b, init)
+block1(i: i64, x: i32, y: i32, acc: v128):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  v = vbxor.i32x4 acc, k
+{defs}
+  xf = bitcast.f32 x
+  sx = splat.f32x4 xf
+  sy = splat.i32x4 y
+  u = vbxor.i32x4 acc, sx
+  w = viadd.i32x4 u, sy
+  t = vbxor.i32x4 w, {}
+  s = viadd.i32x4 t, {}
+  v2 = extractlane.f32x4 v, 2
+  x2 = bitcast.i32 v2
+  y2 = extractlane.i32x4 v, 1
+  next = iadd i, one
+  jump block1(next, x2, y2, s)
+block3:
+{exit}
+}}
+"#,
+            taps[0], taps[1]
+        )
+    }
+
+    const BROADCASTS: &str = "  c1 = shuffle v, v, [4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7]\n  c2 = shuffle v, v, [8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11]";
+    const EXIT: &str = "  r = extractlane.i32x4 acc, 0\n  return r";
+
+    /// Runs `passes` on `@f`, checking the result against the original for
+    /// every number of `trips`.
+    fn carried(src: &str, passes: &[&str], trips: &[i64]) -> Function {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        let mut m = orig.clone();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        for pass in passes {
+            crate::run_pass(pass, m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        }
+        for &n in trips {
+            let args = [Val::i64(n)];
+            let (before, after) = (run_outcome(&orig, id, &args, 1000), run_outcome(&m, id, &args, 1000));
+            check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}\n{m}"));
+        }
+        m.bodies[id.index()].take().unwrap()
+    }
+
+    /// (splats, lane extracts, shuffles) of block `b`.
+    fn kinds(f: &Function, b: Block) -> (usize, usize, usize) {
+        let mut n = (0, 0, 0);
+        for &i in f.block_insts(b) {
+            match f.inst(i) {
+                InstData::Splat { .. } => n.0 += 1,
+                InstData::ExtractLane { .. } => n.1 += 1,
+                InstData::Shuffle { .. } => n.2 += 1,
+                _ => {}
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn sliding_window_splats_become_the_trips_broadcasts() {
+        let f = carried(&window(BROADCASTS, ["c1", "c2"], EXIT), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let (h, b) = (f.layout[1], f.layout[2]);
+        assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
+        let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
+        assert_eq!(tys, [Type::I64, Type::V128, Type::V128, Type::V128], "{f}");
+    }
+
+    #[test]
+    fn sliding_window_splats_broadcast_from_a_carried_vector() {
+        let f = carried(&window("", ["v", "v"], EXIT), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let (h, b) = (f.layout[1], f.layout[2]);
+        assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
+        let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
+        assert_eq!(tys, [Type::I64, Type::V128, Type::V128], "{f}");
+    }
+
+    #[test]
+    fn sliding_window_splats_of_64_bit_lanes_are_carried() {
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a = iconst.i64 0x3ff0000000000000
+  b = iconst.i64 0x8000000000000000
+  k = vconst 0x3ff8000000000000, 0xbff8000000000000
+  init = vconst 0, 0
+  jump block1(zero, a, b, init)
+block1(i: i64, x: i64, y: i64, acc: v128):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  v = vbxor.i64x2 acc, k
+  xf = bitcast.f64 x
+  sx = splat.f64x2 xf
+  yf = bitcast.f64 y
+  sy = splat.f64x2 yf
+  u = vbxor.i64x2 acc, sx
+  w = viadd.i64x2 u, sy
+  s = vfadd.f64x2 w, v
+  v2 = extractlane.f64x2 s, 1
+  x2 = bitcast.i64 v2
+  v3 = extractlane.f64x2 s, 0
+  y2 = bitcast.i64 v3
+  next = iadd i, one
+  jump block1(next, x2, y2, s)
+block3:
+  r = extractlane.i64x2 acc, 1
+  return r
+}
+"#;
+        let f = carried(src, &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let (h, b) = (f.layout[1], f.layout[2]);
+        assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
+        let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
+        assert_eq!(tys, [Type::I64, Type::V128, Type::V128], "{f}");
+    }
+
+    #[test]
+    fn lane_parameters_read_elsewhere_stay_scalars() {
+        let exit = "  r = extractlane.i32x4 acc, 0\n  r2 = iadd r, x\n  r3 = iadd r2, y\n  return r3";
+        let f = carried(&window(BROADCASTS, ["c1", "c2"], exit), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        assert_eq!(kinds(&f, f.layout[2]).0, 2, "{f}");
+    }
+
+    /// Two parameters fed by the same lane of one vector keep their own
+    /// start values: packing both into one vector lane would overwrite the
+    /// first start with the second.
+    #[test]
+    fn duplicate_extracted_lanes_keep_distinct_start_values() {
+        let src = r#"
+func @f(i64) -> i32 export {
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a = iconst.i32 5
+  b = iconst.i32 1000
+  k = vconst 0x1122334455667788, 0x99aabbccddeeff00
+  init = vconst 0, 0
+  jump block1(zero, a, b, init)
+block1(i: i64, x: i32, y: i32, acc: v128):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  v = vbxor.i32x4 acc, k
+  sx = splat.i32x4 x
+  sy = splat.i32x4 y
+  u = viadd.i32x4 sx, sy
+  s = vbxor.i32x4 v, u
+  x2 = extractlane.i32x4 v, 1
+  y2 = extractlane.i32x4 v, 1
+  next = iadd i, one
+  jump block1(next, x2, y2, s)
+block3:
+  r = extractlane.i32x4 acc, 0
+  return r
+}
+"#;
+        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let h = f.layout[1];
+        let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
+        assert_eq!(tys, [Type::I64, Type::V128, Type::V128, Type::V128], "{f}");
+    }
+
+    /// A carried lane whose source is a broadcast the loop already computes
+    /// must not be packed into that broadcast's parameter: the reuse
+    /// parameter replaces the splat with the whole uniform vector.
+    #[test]
+    fn carried_lane_is_not_packed_into_a_reused_broadcast() {
+        let src = r#"
+func @f(i64) -> i32 export {
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a = iconst.i32 0x11223344
+  b = iconst.i32 0x55667788
+  k = vconst 0x1122334455667788, 0x99aabbccddeeff00
+  init = vconst 0, 0
+  jump block1(zero, a, b, init)
+block1(i: i64, x: i32, y: i32, acc: v128):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  v = vbxor.i32x4 acc, k
+  c1 = shuffle v, v, [4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7]
+  sx = splat.i32x4 x
+  sy = splat.i32x4 y
+  u = vbxor.i32x4 acc, c1
+  w = viadd.i32x4 u, sx
+  s = viadd.i32x4 w, sy
+  x2 = extractlane.i32x4 v, 1
+  y2 = extractlane.i32x4 c1, 2
+  next = iadd i, one
+  jump block1(next, x2, y2, s)
+block3:
+  r = extractlane.i32x4 acc, 2
+  return r
+}
+"#;
+        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let (h, b) = (f.layout[1], f.layout[2]);
+        assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
+        let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
+        assert_eq!(tys, [Type::I64, Type::V128, Type::V128, Type::V128], "{f}");
+    }
+
+    /// A bitcast result may also feed scalar operations (some go dead only
+    /// after DCE); only the splat is rewritten, so it stays carried.
+    #[test]
+    fn carried_lane_keeps_other_uses_of_its_bitcast() {
+        let src = r#"
+func @f(i64) -> i32 export {
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a = fconst.f32 0x40a00000
+  b = fconst.f32 0x447a0000
+  k = vconst 0x1122334455667788, 0x99aabbccddeeff00
+  init = vconst 0, 0
+  jump block1(zero, a, b, init)
+block1(i: i64, x: f32, y: f32, acc: v128):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  v = vbxor.i32x4 acc, k
+  xi = bitcast.i32 x
+  yi = bitcast.i32 y
+  sx = splat.i32x4 xi
+  sy = splat.i32x4 yi
+  isum = iadd xi, yi
+  sumf = bitcast.f32 isum
+  fv = splat.f32x4 sumf
+  u = vbxor.i32x4 acc, sx
+  w = viadd.i32x4 u, sy
+  t = viadd.i32x4 w, fv
+  s = viadd.i32x4 v, t
+  v2 = extractlane.i32x4 v, 2
+  x2 = bitcast.f32 v2
+  v3 = extractlane.i32x4 v, 1
+  y2 = bitcast.f32 v3
+  next = iadd i, one
+  jump block1(next, x2, y2, s)
+block3:
+  r = extractlane.i32x4 acc, 0
+  return r
+}
+"#;
+        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let b = f.layout[2];
+        // The shared-bitcast scalar splat stays; the two lane splats become
+        // broadcasts of carried parameters. Their scalar uses keep the old
+        // scalar parameters and lane extracts alive.
+        assert_eq!(kinds(&f, b), (1, 2, 2), "{f}");
     }
 
     #[test]
