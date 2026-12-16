@@ -360,11 +360,13 @@ pub(super) fn convert_with_live(
         let cond = if side { c } else { c.invert() };
         let Some(sels) = selects_of(lc, remat_def, m, last, cond, free) else { continue };
         // The selects run on the other side too: not on a hot path for a
-        // cold edge, nor on a loop's back edge for its exit; unless one
+        // cold edge, nor across a loop boundary (neither a loop exit's move
+        // onto the back edge, nor a back edge's move onto a loop exit, which
+        // serializes the exit's live register on the loop compare); unless one
         // select takes the place of the branch.
         let l = loop_of(p);
         let swap = join && sels.len() == 1 && !matches!(sels[0].src, SelSrc::Temp(..));
-        if !swap && ((cold(e) && !cold(p)) || (l != NONE && inside(si, l) && !inside(ji, l))) {
+        if !swap && ((cold(e) && !cold(p)) || (l != NONE && inside(si, l) != inside(ji, l))) {
             continue;
         }
         sites.push((e, p, side, sels, join));
@@ -699,5 +701,39 @@ mod tests {
         let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[add(0, 0, 2), RET], &[mov(2, 3), jump(1)], &[add(5, 5, 5), jump(0)]]);
         lc.emit_seq = vec![3, 0, 1, 2];
         assert_eq!(run(&mut lc).n, 0);
+    }
+
+    #[test]
+    fn loop_boundary_edges_keep_their_edge_blocks() {
+        use forge_ir::Block;
+        let with_loop = |blocks: &[&[MInst]], loop_of: &[u32]| {
+            let mut lc = build(blocks);
+            lc.order = (0..blocks.len()).map(Block::new).collect();
+            lc.loop_of = loop_of.to_vec();
+            lc.loop_parent = vec![NONE];
+            lc
+        };
+        // 0: loop header/branch (in loop 0, extra inst so copyable_test doesn't mask it):
+        //    b.eq 2 (back-edge), 1 (exit reading x2); 2: back-edge E: x2 = x3; b 0
+        let hdr: &[MInst] = &[add(5, 5, 1), add(6, 6, 1), cmp(0, 1), br(2, 1)];
+        let mut lc = with_loop(
+            &[hdr, &[add(0, 0, 2), RET], &[mov(2, 3), jump(0)]],
+            &[0, NONE, 0],
+        );
+        assert_eq!(run(&mut lc).n, 0);
+
+        // Symmetric: 0 branches to exit edge 2 (x2 = x3; b 3) vs in-loop block 1 (reads x2, b 0).
+        let mut lc = with_loop(
+            &[hdr, &[add(0, 0, 2), jump(0)], &[mov(2, 3), jump(3)], &[add(0, 2, 2), RET]],
+            &[0, 0, 0, NONE],
+        );
+        assert_eq!(run(&mut lc).n, 0);
+
+        // Intra-loop branch (both sides stay in loop 0) still converts.
+        let mut lc = with_loop(
+            &[hdr, &[add(0, 0, 2), jump(0)], &[mov(2, 3), jump(3)], &[add(0, 2, 2), jump(0)]],
+            &[0, 0, 0, 0],
+        );
+        assert_eq!(run(&mut lc).n, 1);
     }
 }
