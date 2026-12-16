@@ -22,6 +22,13 @@
 //! shape, plus every higher-priority candidate path that must stay absent so a
 //! newly created shadowing header or `__has_include` target invalidates the
 //! entry. Anything direct mode cannot prove sound falls back to `-E`.
+//!
+//! During the cache-miss `-E` pass, `-Wdate-time` (with `-Wno-error=date-time`
+//! so `-Werror` never breaks user builds) detects macro-expanded `__DATE__`,
+//! `__TIME__`, and `__TIMESTAMP__` (including `##`-pasted forms) and bypasses
+//! caching. As in ccache's direct mode, macro token-pasting (`##`) that
+//! dynamically constructs `__has_include` or `__has_embed` names is outside
+//! direct mode's static-scan guarantee.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -692,6 +699,34 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
     Some(Key { shared: h_shared.hex(), exact: h_exact.hex(), files, file_records, preprocess_sha, moved })
 }
 
+/// Builds the `-E` argument list, appending `-Wdate-time` with
+/// `-Wno-error=date-time` and `-fdiagnostics-show-option` when supported so
+/// macro-pasted `__TIME__`, `__DATE__`, and `__TIMESTAMP__` are detected on
+/// stderr without turning `-Werror` into a hard error or leaking warnings to
+/// the user.
+fn preprocess_command_args(c: &Compile, probe_date_time: bool) -> Vec<&str> {
+    if !probe_date_time {
+        return c.preprocess.iter().map(String::as_str).collect();
+    }
+    let has_w = c.options.iter().any(|o| o == "-w");
+    let mut args = Vec::with_capacity(c.preprocess.len() + 3);
+    for a in &c.preprocess {
+        if has_w && (a == "-w" || a == "-Werror" || a.starts_with("-Werror=")) {
+            continue;
+        }
+        args.push(a.as_str());
+    }
+    args.push("-Wdate-time");
+    args.push("-Wno-error=date-time");
+    args.push("-fdiagnostics-show-option");
+    args
+}
+
+fn stderr_has_date_time_warning(stderr: &[u8]) -> bool {
+    memchr::memmem::find(stderr, b"-Wdate-time]").is_some()
+        || memchr::memmem::find(stderr, b"[-Werror=date-time]").is_some()
+}
+
 /// Preprocessing arguments without `-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP` so
 /// verification-only `-E` checks never rewrite dep-files or touch `OUT_DIR`.
 fn verify_preprocess_args(c: &Compile) -> Vec<&str> {
@@ -739,13 +774,12 @@ fn inputs_unchanged(
         }
     }
     if any_unsettled && !c.plain_asm {
-        let Ok(out) = Command::new(compiler)
-            .args(remap_flags)
+        let mut cmd = Command::new(compiler);
+        cmd.args(remap_flags)
             .args(verify_preprocess_args(c))
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
+            .stderr(Stdio::null());
+        let Ok(out) = crate::child::output(&mut cmd) else {
             return false;
         };
         if !out.status.success() || hash::hex_of(&out.stdout) != key.preprocess_sha {
@@ -826,8 +860,21 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let text = if c.plain_asm {
         fs::read(cwd.join(&c.source)).ok()?
     } else {
-        let out = Command::new(compiler).args(&remap_flags).args(&c.preprocess).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-        out.status.success().then_some(out.stdout)?
+        let mut cmd = Command::new(compiler);
+        cmd.args(&remap_flags)
+            .args(preprocess_command_args(&c, info.date_time_warning))
+            .stdin(Stdio::null());
+        if !info.date_time_warning {
+            cmd.stderr(Stdio::null());
+        }
+        let out = crate::child::output(&mut cmd).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        if info.date_time_warning && stderr_has_date_time_warning(&out.stderr) {
+            return None;
+        }
+        out.stdout
     };
     let env = KeyEnv { identity: &info.identity, driver: driver_str, prefixes: &prefixes, remaps: &remaps, cwd: &cwd };
     let key = key_inner(&c, &text, &env, !c.plain_asm)?;
@@ -863,7 +910,9 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
 
     let before = written(&output);
     let clock = Instant::now();
-    let out = Command::new(compiler).args(&remap_flags).args(args).stdin(Stdio::inherit()).output().ok()?;
+    let mut cmd = Command::new(compiler);
+    cmd.args(&remap_flags).args(args).stdin(Stdio::inherit());
+    let out = crate::child::output(&mut cmd).ok()?;
     let _ = std::io::stdout().write_all(&out.stdout);
     let _ = std::io::stderr().write_all(&out.stderr);
     log("cc-miss", &c.source, started);
@@ -1670,17 +1719,25 @@ fn is_ident_cont(b: u8) -> bool {
 
 /// Skips horizontal whitespace and `/* ... */` comments on the same logical line.
 /// Returns `false` on an unclosed block comment.
-fn skip_horiz_and_comments(s: &[u8], i: &mut usize) -> bool {
+fn skip_horiz_and_comments(
+    s: &[u8],
+    i: &mut usize,
+    mut non_code: Option<&mut Vec<(usize, usize)>>,
+) -> bool {
     loop {
         while *i < s.len() && is_horiz_space(s[*i]) {
             *i += 1;
         }
         if s.get(*i..*i + 2) == Some(b"/*") {
+            let start = *i;
             *i += 2;
             let Some(end) = memchr::memmem::find(&s[*i..], b"*/") else {
                 return false;
             };
             *i += end + 2;
+            if let Some(ranges) = non_code.as_deref_mut() {
+                ranges.push((start, *i));
+            }
         } else {
             return true;
         }
@@ -1688,24 +1745,36 @@ fn skip_horiz_and_comments(s: &[u8], i: &mut usize) -> bool {
 }
 
 /// Skips any whitespace and comments (`/* ... */` and `// ...`).
-fn skip_ws_and_comments(s: &[u8], i: &mut usize) -> bool {
+fn skip_ws_and_comments(
+    s: &[u8],
+    i: &mut usize,
+    mut non_code: Option<&mut Vec<(usize, usize)>>,
+) -> bool {
     loop {
         while *i < s.len() && (is_horiz_space(s[*i]) || is_line_break(s[*i])) {
             *i += 1;
         }
         if s.get(*i..*i + 2) == Some(b"/*") {
+            let start = *i;
             *i += 2;
             let Some(end) = memchr::memmem::find(&s[*i..], b"*/") else {
                 return false;
             };
             *i += end + 2;
+            if let Some(ranges) = non_code.as_deref_mut() {
+                ranges.push((start, *i));
+            }
         } else if s.get(*i..*i + 2) == Some(b"//") {
             if s.get(*i + 2) == Some(&b'*') {
                 return false;
             }
+            let start = *i;
             *i += 2;
             while *i < s.len() && !is_line_break(s[*i]) {
                 *i += 1;
+            }
+            if let Some(ranges) = non_code.as_deref_mut() {
+                ranges.push((start, *i));
             }
         } else {
             return true;
@@ -1756,10 +1825,11 @@ fn parse_header_name(s: &[u8], i: &mut usize) -> Option<(IncludeKind, String)> {
 }
 
 /// Skips a `"..."` or `'...'` literal on a single logical line.
-/// Returns `false` if the quote is unterminated before line break/EOF and
-/// skipped over `/*` or `//*`, where compilers can disagree on comment state
-/// (for instance inside an inactive `#if 0` block).
-fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) -> bool {
+/// Returns `Some(true)` if closed by a matching quote, `Some(false)` if
+/// unterminated without skipping `/*` or `//*`, and `None` if unterminated
+/// after skipping `/*` or `//*` (where compilers can disagree on comment state,
+/// for instance inside an inactive `#if 0` block).
+fn skip_quoted_status(s: &[u8], i: &mut usize, quote: u8) -> Option<bool> {
     *i += 1;
     let content_start = *i;
     while *i < s.len() {
@@ -1768,8 +1838,9 @@ fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) -> bool {
             // An unescaped line break ends the quote/apostrophe scan without
             // consuming it, so `at_line_start` resets cleanly on the next line.
             let skipped = &s[content_start..*i];
-            return memchr::memmem::find(skipped, b"/*").is_none()
-                && memchr::memmem::find(skipped, b"//*").is_none();
+            return (memchr::memmem::find(skipped, b"/*").is_none()
+                && memchr::memmem::find(skipped, b"//*").is_none())
+            .then_some(false);
         }
         if b == b'\\' {
             if *i + 1 < s.len() && !is_line_break(s[*i + 1]) {
@@ -1781,20 +1852,28 @@ fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) -> bool {
         }
         *i += 1;
         if b == quote {
-            return true;
+            return Some(true);
         }
     }
     let skipped = &s[content_start..*i];
-    memchr::memmem::find(skipped, b"/*").is_none()
-        && memchr::memmem::find(skipped, b"//*").is_none()
+    (memchr::memmem::find(skipped, b"/*").is_none()
+        && memchr::memmem::find(skipped, b"//*").is_none())
+    .then_some(false)
 }
 
-/// Returns `true` if a `#pragma` line invokes a file-reading or PCH/module
-/// pragma (e.g. `#pragma GCC dependency`, `#pragma clang module`, `#pragma GCC pch`,
-/// `#pragma GCC pch_preprocess`, `#pragma include_alias`).
-fn pragma_line_is_opaque(line: &[u8]) -> bool {
+/// Returns `true` if a `#pragma` line invokes a file-reading, PCH/module, or
+/// `-Wdate-time` diagnostic-suppression pragma (e.g. `#pragma GCC dependency`,
+/// `#pragma clang module`, `#pragma GCC pch`, `#pragma GCC pch_preprocess`,
+/// `#pragma include_alias`, `#pragma clang diagnostic ignored "-Wdate-time"`).
+/// Records closed quoted strings and `//` comments on the line into `non_code`.
+fn pragma_line_is_opaque(
+    line: &[u8],
+    base_offset: usize,
+    non_code: &mut Vec<(usize, usize)>,
+) -> bool {
     if memchr::memmem::find(line, b"pch_preprocess").is_some()
         || memchr::memmem::find(line, b"include_alias").is_some()
+        || memchr::memmem::find(line, b"date-time").is_some()
     {
         return true;
     }
@@ -1807,12 +1886,17 @@ fn pragma_line_is_opaque(line: &[u8]) -> bool {
             continue;
         }
         if line.get(i..i + 2) == Some(b"//") {
+            non_code.push((base_offset + i, base_offset + line.len()));
             break;
         }
         if line[i] == b'"' || line[i] == b'\'' {
+            let start = i;
             let quote = line[i];
-            if !skip_quoted(line, &mut i, quote) {
+            let Some(closed) = skip_quoted_status(line, &mut i, quote) else {
                 return true;
+            };
+            if closed {
+                non_code.push((base_offset + start, base_offset + i));
             }
             continue;
         }
@@ -1843,7 +1927,7 @@ fn has_raw_embed_directive(s: &[u8]) -> bool {
     let mut pos = 0;
     while let Some(off) = memchr::memchr(b'#', &s[pos..]) {
         let mut j = pos + off + 1;
-        if !skip_horiz_and_comments(s, &mut j) {
+        if !skip_horiz_and_comments(s, &mut j, None) {
             return true;
         }
         if s[j..].starts_with(b"embed") && !s.get(j + 5).is_some_and(|&b| is_ident_cont(b)) {
@@ -1872,6 +1956,10 @@ fn has_raw_opaque_token(s: &[u8]) -> bool {
     .iter()
     .any(|needle| memchr::memmem::find(s, needle).is_some())
         || has_raw_embed_directive(s)
+        || (memchr::memmem::find(s, b"include_alias").is_some()
+            && (memchr::memmem::find(s, b"_Pragma").is_some()
+                || memchr::memmem::find(s, b"__pragma").is_some()
+                || memchr::memmem::find(s, b"pragma").is_some()))
 }
 
 /// Returns `true` if `bytes` contains any of the 9 ISO C trigraph sequences
@@ -1919,6 +2007,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
     let mut at_line_start = true;
     let mut directives = Vec::new();
     let mut accounted_has_include: HashSet<usize> = HashSet::new();
+    let mut non_code_ranges: Vec<(usize, usize)> = Vec::new();
     let mut uses_file_macro = false;
 
     while i < s.len() {
@@ -1941,16 +2030,20 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             if s.get(i + 2) == Some(&b'*') {
                 return None;
             }
+            let start = i;
             i += 2;
             while i < s.len() && !is_line_break(s[i]) {
                 i += 1;
             }
+            non_code_ranges.push((start, i));
             continue;
         }
         if s.get(i..i + 2) == Some(b"/*") {
+            let start = i;
             i += 2;
             let end = memchr::memmem::find(&s[i..], b"*/")?;
             i += end + 2;
+            non_code_ranges.push((start, i));
             continue;
         }
         // Digraphs that can form `#`.
@@ -1960,8 +2053,10 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         // String and character literals.
         if b == b'"' || b == b'\'' {
             at_line_start = false;
-            if !skip_quoted(s, &mut i, b) {
-                return None;
+            let start = i;
+            let closed = skip_quoted_status(s, &mut i, b)?;
+            if closed {
+                non_code_ranges.push((start, i));
             }
             continue;
         }
@@ -1988,7 +2083,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         if b == b'#' && at_line_start {
             at_line_start = false;
             i += 1;
-            if !skip_horiz_and_comments(s, &mut i) {
+            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                 return None;
             }
             if s.get(i).is_some_and(|&c| c >= 0x80 || c == b'\\') {
@@ -1999,7 +2094,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             };
             match kw {
                 b"include" | b"include_next" | b"import" => {
-                    if !skip_horiz_and_comments(s, &mut i) {
+                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
                     let (kind, name) = parse_header_name(s, &mut i)?;
@@ -2014,15 +2109,19 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                             if s.get(i + 2) == Some(&b'*') {
                                 return None;
                             }
+                            let start = i;
                             i += 2;
                             while i < s.len() && !is_line_break(s[i]) {
                                 i += 1;
                             }
+                            non_code_ranges.push((start, i));
                             break;
                         } else if s.get(i..i + 2) == Some(b"/*") {
+                            let start = i;
                             i += 2;
                             let end = memchr::memmem::find(&s[i..], b"*/")?;
                             i += end + 2;
+                            non_code_ranges.push((start, i));
                         } else {
                             return None;
                         }
@@ -2044,9 +2143,10 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     {
                         return None;
                     }
+                    non_code_ranges.push((line_start, i));
                 }
                 b"ifdef" | b"ifndef" | b"elifdef" | b"elifndef" => {
-                    if !skip_horiz_and_comments(s, &mut i) {
+                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
                     let ident_start = i;
@@ -2059,7 +2159,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     }
                 }
                 b"undef" => {
-                    if !skip_horiz_and_comments(s, &mut i) {
+                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
                     if let Some(name) = read_ident(s, &mut i)
@@ -2076,7 +2176,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     }
                 }
                 b"define" => {
-                    if !skip_horiz_and_comments(s, &mut i) {
+                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
                     let ident_start = i;
@@ -2090,15 +2190,15 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                                 return None;
                             }
                             i += 1;
-                            if !skip_horiz_and_comments(s, &mut i) {
+                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                                 return None;
                             }
                             let _ = read_ident(s, &mut i)?;
-                            if !skip_horiz_and_comments(s, &mut i) || s.get(i) != Some(&b')') {
+                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b')') {
                                 return None;
                             }
                             i += 1;
-                            if !skip_horiz_and_comments(s, &mut i) {
+                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                                 return None;
                             }
                             let mut rest = Vec::new();
@@ -2109,15 +2209,19 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                                     if s.get(i + 2) == Some(&b'*') {
                                         return None;
                                     }
+                                    let start = i;
                                     i += 2;
                                     while i < s.len() && !is_line_break(s[i]) {
                                         i += 1;
                                     }
+                                    non_code_ranges.push((start, i));
                                     break;
                                 } else if s.get(i..i + 2) == Some(b"/*") {
+                                    let start = i;
                                     i += 2;
                                     let end = memchr::memmem::find(&s[i..], b"*/")?;
                                     i += end + 2;
+                                    non_code_ranges.push((start, i));
                                 } else if matches!(s[i], b'0' | b'(' | b')') {
                                     rest.push(s[i]);
                                     i += 1;
@@ -2140,7 +2244,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     let line = &s[line_start..i];
                     if memchr::memmem::find(line, b"/*").is_some()
                         || memchr::memmem::find(line, b"//*").is_some()
-                        || pragma_line_is_opaque(line)
+                        || pragma_line_is_opaque(line, line_start, &mut non_code_ranges)
                     {
                         return None;
                     }
@@ -2188,15 +2292,34 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                 b"__FILE__" | b"__BASE_FILE__" => {
                     uses_file_macro = true;
                 }
+                b"_Pragma" | b"__pragma" => {
+                    let mut end = i;
+                    while end < s.len() && !is_line_break(s[end]) {
+                        end += 1;
+                    }
+                    let tail = &s[i..end];
+                    if memchr::memmem::find(tail, b"include_alias").is_some()
+                        || memchr::memmem::find(tail, b"dependency").is_some()
+                        || memchr::memmem::find(tail, b"pch_preprocess").is_some()
+                        || memchr::memmem::find(tail, b"date-time").is_some()
+                        || (memchr::memmem::find(tail, b"clang").is_some()
+                            && memchr::memmem::find(tail, b"module").is_some())
+                        || (memchr::memmem::find(tail, b"GCC").is_some()
+                            && memchr::memmem::find(tail, b"pch").is_some())
+                    {
+                        return None;
+                    }
+                }
                 b"defined" => {
                     let save = i;
-                    if !skip_horiz_and_comments(s, &mut i) {
+                    let saved_ranges = non_code_ranges.len();
+                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
                     let paren = s.get(i) == Some(&b'(');
                     if paren {
                         i += 1;
-                        if !skip_horiz_and_comments(s, &mut i) {
+                        if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                             return None;
                         }
                     }
@@ -2204,7 +2327,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     if let Some(name) = read_ident(s, &mut i) {
                         let mut closed_ok = true;
                         if paren {
-                            if !skip_horiz_and_comments(s, &mut i) {
+                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                                 return None;
                             }
                             if s.get(i) == Some(&b')') {
@@ -2215,7 +2338,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         }
                         if closed_ok && matches!(name, b"__has_include" | b"__has_include_next") {
                             let mut peek = i;
-                            if skip_horiz_and_comments(s, &mut peek) && s.get(peek) != Some(&b'(') {
+                            if skip_horiz_and_comments(s, &mut peek, None) && s.get(peek) != Some(&b'(') {
                                 accounted_has_include.insert(name_start);
                             }
                         } else if matches!(name, b"__has_include__" | b"__has_include_next__") {
@@ -2223,18 +2346,19 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         }
                     } else {
                         i = save;
+                        non_code_ranges.truncate(saved_ranges);
                     }
                 }
                 b"__has_include" | b"__has_include_next" => {
-                    if !skip_ws_and_comments(s, &mut i) || s.get(i) != Some(&b'(') {
+                    if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b'(') {
                         return None;
                     }
                     i += 1;
-                    if !skip_ws_and_comments(s, &mut i) {
+                    if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
                     let (kind, name) = parse_header_name(s, &mut i)?;
-                    if !skip_ws_and_comments(s, &mut i) || s.get(i) != Some(&b')') {
+                    if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b')') {
                         return None;
                     }
                     i += 1;
@@ -2255,8 +2379,19 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
 
     // Defense-in-depth safety net: verify every raw `__has_include` /
     // `__has_include_next` occurrence in the spliced buffer was either parsed
-    // by the main scanner or matches an already-tracked literal directive
-    // (such as macOS SDK `#endif /* !__has_include(<ptrcheck.h>) */`).
+    // by the main scanner, is a bare mention (no `(`) inside a recorded
+    // comment/string/diagnostic range (such as macOS SDK `#endif /* __has_include_next */`
+    // or libc++ `#error "... the __has_include check ..."`), or matches an
+    // already-tracked literal directive (such as `#endif /* !__has_include(<ptrcheck.h>) */`).
+    let mut range_idx = 0usize;
+    let mut in_non_code = |pos: usize| -> bool {
+        while range_idx < non_code_ranges.len() && non_code_ranges[range_idx].1 <= pos {
+            range_idx += 1;
+        }
+        non_code_ranges
+            .get(range_idx)
+            .is_some_and(|&(start, end)| pos >= start && pos < end)
+    };
     for pos in memchr::memmem::find_iter(s, b"__has_include") {
         if accounted_has_include.contains(&pos) {
             continue;
@@ -2273,15 +2408,19 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             continue;
         }
         let mut j = after;
-        if !skip_ws_and_comments(s, &mut j) || s.get(j) != Some(&b'(') {
+        let has_paren = skip_ws_and_comments(s, &mut j, None) && s.get(j) == Some(&b'(');
+        if !has_paren {
+            if in_non_code(pos) {
+                continue;
+            }
             return None;
         }
         j += 1;
-        if !skip_ws_and_comments(s, &mut j) {
+        if !skip_ws_and_comments(s, &mut j, None) {
             return None;
         }
         let (kind, name) = parse_header_name(s, &mut j)?;
-        if !skip_ws_and_comments(s, &mut j) || s.get(j) != Some(&b')') {
+        if !skip_ws_and_comments(s, &mut j, None) || s.get(j) != Some(&b')') {
             return None;
         }
         let dir = IncludeDirective { kind, next, name };
@@ -2390,7 +2529,7 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
     for var in DIRECT_INCLUDE_ENV {
         cmd.env_remove(var);
     }
-    let out = cmd.output().ok()?;
+    let out = crate::child::output(&mut cmd).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2945,13 +3084,12 @@ fn save_direct(
     // on Linux), re-verify preprocessing against `key.preprocess_sha` and
     // confirm every unsettled path/parent stayed unchanged.
     if !unsettled_parents.is_empty() || !unsettled_present.is_empty() {
-        let out = Command::new(compiler)
-            .args(remap_flags)
+        let mut cmd = Command::new(compiler);
+        cmd.args(remap_flags)
             .args(verify_preprocess_args(c))
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+            .stderr(Stdio::null());
+        let out = crate::child::output(&mut cmd).ok()?;
         if !out.status.success() || hash::hex_of(&out.stdout) != key.preprocess_sha {
             return None;
         }
@@ -3093,16 +3231,32 @@ fn log(kind: &str, source: &str, started: SystemTime) {
 struct CompilerInfo {
     identity: String,
     file_prefix_map: bool,
+    date_time_warning: bool,
 }
 
 fn supports_file_prefix_map(compiler: &Path) -> bool {
-    Command::new(compiler)
-        .args(["-ffile-prefix-map=/a/=/b/", "-E", "-x", "c", "/dev/null"])
+    let mut cmd = Command::new(compiler);
+    cmd.args(["-ffile-prefix-map=/a/=/b/", "-E", "-x", "c", "/dev/null"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stderr(Stdio::null());
+    crate::child::status(&mut cmd).is_ok_and(|s| s.success())
+}
+
+fn supports_date_time_warning(compiler: &Path) -> bool {
+    let mut cmd = Command::new(compiler);
+    cmd.args([
+        "-Wdate-time",
+        "-Wno-error=date-time",
+        "-fdiagnostics-show-option",
+        "-E",
+        "-x",
+        "c",
+        "/dev/null",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null());
+    crate::child::output(&mut cmd).is_ok_and(|o| o.status.success() && o.stderr.is_empty())
 }
 
 /// What the compiler is, asked once per build: the answer takes several
@@ -3123,20 +3277,30 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
         h.field(std::env::var_os("HOME").unwrap_or_default().as_encoded_bytes());
         // `xcode-select --switch`
         h.field(fs::read_link("/var/db/xcode_select_link").unwrap_or_default().as_os_str().as_encoded_bytes());
-        Some(crate::wrapper::memo_dir(&session).join(format!("cc2-{}", h.hex())))
+        Some(crate::wrapper::memo_dir(&session).join(format!("cc3-{}", h.hex())))
     });
-    if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
-        && let Some((identity, flag)) = text.trim_end().split_once('\n')
-        && identity.len() == 64
-        && matches!(flag, "0" | "1")
-    {
-        return Some(CompilerInfo { identity: identity.to_string(), file_prefix_map: flag == "1" });
+    if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok()) {
+        let mut lines = text.lines();
+        if let (Some(identity), Some(fpm), Some(dtw), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+            && identity.len() == 64
+            && matches!(fpm, "0" | "1")
+            && matches!(dtw, "0" | "1")
+        {
+            return Some(CompilerInfo {
+                identity: identity.to_string(),
+                file_prefix_map: fpm == "1",
+                date_time_warning: dtw == "1",
+            });
+        }
     }
     let mut h = Hasher::derive_key("forge store v2 native compiler info");
     h.field(crate::native_cache::compiler_identity(compiler)?);
     // The version, the default target, the helper programs' directory and
     // the configuration files the driver reads by itself.
-    let out = Command::new(compiler).arg("-v").env("LC_ALL", "C").stdin(Stdio::null()).output().ok()?;
+    let mut v_cmd = Command::new(compiler);
+    v_cmd.arg("-v").env("LC_ALL", "C").stdin(Stdio::null());
+    let out = crate::child::output(&mut v_cmd).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -3149,7 +3313,9 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     if cfg!(not(target_os = "macos")) {
         // gcc's compilers and assembler are separate programs.
         for program in ["cc1", "cc1plus", "as"] {
-            let out = Command::new(compiler).arg(format!("-print-prog-name={program}")).stdin(Stdio::null()).output().ok()?;
+            let mut p_cmd = Command::new(compiler);
+            p_cmd.arg(format!("-print-prog-name={program}")).stdin(Stdio::null());
+            let out = crate::child::output(&mut p_cmd).ok()?;
             let name = String::from_utf8(out.stdout).ok()?;
             let path: Vec<_> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
             let found = crate::native_cache::find(&path, OsStr::new(name.trim()));
@@ -3163,10 +3329,14 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     }
     let identity = h.hex();
     let file_prefix_map = supports_file_prefix_map(compiler);
+    let date_time_warning = supports_date_time_warning(compiler);
     if let Some(file) = memo {
-        let _ = crate::wrapper::write_artifact_record(&file, &format!("{identity}\n{}\n", u8::from(file_prefix_map)));
+        let _ = crate::wrapper::write_artifact_record(
+            &file,
+            &format!("{identity}\n{}\n{}\n", u8::from(file_prefix_map), u8::from(date_time_warning)),
+        );
     }
-    Some(CompilerInfo { identity, file_prefix_map })
+    Some(CompilerInfo { identity, file_prefix_map, date_time_warning })
 }
 
 #[cfg(test)]
@@ -3455,6 +3625,12 @@ const char *f = __FILE__;
             "#ifdef __has_include__\n#endif\n",
             "#undef __has_include__\n",
             "#define __has_include__(x) 0\n",
+            // R5 Nits: `_Pragma`/`__pragma` with `include_alias` and `-Wdate-time` suppression pragmas.
+            "_Pragma(\"include_alias(\\\"a.h\\\", \\\"b.h\\\")\")\n",
+            "__pragma(include_alias(\"a.h\", \"b.h\"))\n",
+            "#define DO_P(x) _Pragma(#x)\nDO_P(include_alias(\"a.h\", \"b.h\"))\n",
+            "#pragma clang diagnostic ignored \"-Wdate-time\"\n",
+            "_Pragma(\"GCC diagnostic ignored \\\"-Wdate-time\\\"\")\n",
             // Directive & unterminated-quote audit cases.
             "#if 0\ndon't /*\n*/*\n#endif\n",
             "#foo /*\n*/*\n",
@@ -3465,10 +3641,47 @@ const char *f = __FILE__;
             "/* #embed \"x.bin\" */\n",
             "// comment with __has_include(MACRO)\n",
             "/* comment with __has_include(\"untracked.h\") */\n",
-            "/* comment with bare __has_include */\n",
+            "const char *s = \"__has_include(\\\"untracked.h\\\")\";\n",
+            "int x = __has_include;\n",
+            "#if 0\ndon't __has_include\n#endif\n",
         ] {
             assert!(scan_source_for_direct(opaque.as_bytes()).is_none(), "must reject opaque: {opaque}");
         }
+
+        // R5 B1: real SDK comments and `#error` strings mentioning bare
+        // `__has_include` / `__has_include_next` without `(` must scan cleanly
+        // so `<limits.h>` and libc++ headers (`<vector>`, `<ctime>`, `<cstdarg>`)
+        // remain eligible for direct-mode hits.
+        let sdk_b1 = br##"
+#if !__has_include_next(<limits.h>)
+#  define FALLBACK 1
+#endif /* __has_include_next */
+#if __has_include(<time.h>)
+#  include <time.h>
+#else
+#      error "If libc++ starts defining <time.h>, the __has_include check should move to libc++'s <time.h>"
+#endif
+#if __has_include(<stdarg.h>)
+#  include <stdarg.h>
+#else
+#      error "If libc++ starts defining <stdarg.h>, the __has_include check should move to libc++'s <stdarg.h>"
+#endif
+/* bare __has_include in block comment */
+// bare __has_include in line comment
+const char *doc = "the __has_include check";
+"##;
+        let b1_scan = scan_source_for_direct(sdk_b1)
+            .expect("SDK bare __has_include mentions inside comments/strings/#error must scan cleanly");
+        assert_eq!(
+            b1_scan.directives,
+            vec![
+                IncludeDirective { kind: IncludeKind::Angle, next: true, name: "limits.h".into() },
+                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "time.h".into() },
+                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "time.h".into() },
+                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "stdarg.h".into() },
+                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "stdarg.h".into() },
+            ]
+        );
 
         // UTF-16 BOMs and raw NUL bytes must bail out; a leading UTF-8 BOM before
         // ordinary directives is stripped cleanly so directives remain visible.
@@ -3664,5 +3877,50 @@ const char *f = __FILE__;
         // Already containing placeholder or containing cwd must refuse normalization.
         assert!(normalize_target_bytes(b"literal $FORGE{TARGET} text", &prefixes).is_none());
         assert!(normalize_target_bytes(b"/work/ws/src/a.c:1: warning\n", &prefixes).is_none());
+    }
+
+    #[test]
+    fn date_time_probe_args_and_stderr_detection() {
+        let c = parsed("-Werror -Wno-date-time -c -o a.o a.c").unwrap();
+        let args = preprocess_command_args(&c, true);
+        assert_eq!(
+            args,
+            vec![
+                "-E",
+                "-fpch-preprocess",
+                "-Werror",
+                "-Wno-date-time",
+                "a.c",
+                "-Wdate-time",
+                "-Wno-error=date-time",
+                "-fdiagnostics-show-option",
+            ]
+        );
+        let c_w = parsed("-w -Werror -Werror=undef -c -o a.o a.c").unwrap();
+        let args_w = preprocess_command_args(&c_w, true);
+        assert_eq!(
+            args_w,
+            vec![
+                "-E",
+                "-fpch-preprocess",
+                "a.c",
+                "-Wdate-time",
+                "-Wno-error=date-time",
+                "-fdiagnostics-show-option",
+            ]
+        );
+        let args_off = preprocess_command_args(&c, false);
+        assert_eq!(args_off, vec!["-E", "-fpch-preprocess", "-Werror", "-Wno-date-time", "a.c"]);
+
+        assert!(stderr_has_date_time_warning(
+            b"a.c:2:17: warning: expansion of date or time macro is not reproducible [-Wdate-time]\n"
+        ));
+        assert!(stderr_has_date_time_warning(
+            b"a.c:2:17: error: macro \"__TIME__\" might prevent reproducible builds [-Werror=date-time]\n"
+        ));
+        assert!(stderr_has_date_time_warning(
+            b"a.c:2:17: error: expansion of date or time macro is not reproducible [-Werror,-Wdate-time]\n"
+        ));
+        assert!(!stderr_has_date_time_warning(b"a.c:1:1: warning: unused variable [-Wunused-variable]\n"));
     }
 }

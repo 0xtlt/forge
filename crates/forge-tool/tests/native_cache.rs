@@ -1617,6 +1617,15 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
         );
         f.write("a.c", &src);
         let inc_flag = format!("-I{}", inc.display());
+        let probe = Command::new("/usr/bin/cc")
+            .args([inc_flag.as_str(), "-c", "a.c", "-o", "probe.o"])
+            .current_dir(f.dir.join("src"))
+            .output()
+            .unwrap();
+        if !probe.status.success() {
+            continue;
+        }
+        let _ = fs::remove_file(f.dir.join("src/probe.o"));
         let args = [inc_flag.as_str(), "-c", "a.c", "-o", "a.o"];
         assert!(f.cc(&args, &[]).status.success());
         assert!(f.cc(&args, &[]).status.success());
@@ -1666,6 +1675,15 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
             );
             f.write("a.c", &src);
             let inc_flag = format!("-I{}", inc.display());
+            let probe = Command::new("/usr/bin/cc")
+                .args(["-std=c23", inc_flag.as_str(), "-c", "a.c", "-o", "probe.o"])
+                .current_dir(f.dir.join("src"))
+                .output()
+                .unwrap();
+            if !probe.status.success() {
+                continue;
+            }
+            let _ = fs::remove_file(f.dir.join("src/probe.o"));
             let args = ["-std=c23", inc_flag.as_str(), "-c", "a.c", "-o", "a.o"];
             assert!(f.cc(&args, &[]).status.success());
             assert!(f.cc(&args, &[]).status.success());
@@ -1685,17 +1703,103 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
         }
     }
 
-    // Standard C library headers (`<stdio.h>`) must still get direct-mode hits
-    // despite SDK comments such as `#endif /* !__has_include(<ptrcheck.h>) */`.
-    {
-        let f = Fixture::new("soundness-r4-stdio-direct");
-        f.write("a.c", "#include <stdio.h>\nint v(void) { return EOF; }\n");
+    // Standard C library headers (`<stdio.h>`, `<limits.h>`) and C++ standard
+    // library headers (`<vector>`, `<ctime>`, `<cstdarg>`) must get direct-mode
+    // hits despite SDK comments and `#error` strings mentioning bare
+    // `__has_include` / `__has_include_next`.
+    for (name, src) in [
+        ("stdio", "#include <stdio.h>\nint v(void) { return EOF; }\n"),
+        ("limits", "#include <limits.h>\nint v(void) { return INT_MAX; }\n"),
+    ] {
+        let f = Fixture::new(&format!("soundness-r5-{name}-direct"));
+        f.write("a.c", src);
         let args = ["-c", "a.c", "-o", "a.o"];
         assert!(f.cc(&args, &[]).status.success());
         assert_eq!(f.compilations(), 1);
         let pre_after_first = f.preprocesses();
-        assert!(f.cc(&args, &[]).status.success());
+        for build in 2..=3 {
+            assert!(f.cc(&args, &[]).status.success());
+            assert_eq!(f.compilations(), 1, "<{name}.h> build {build} should hit cache");
+            assert_eq!(
+                f.preprocesses(),
+                pre_after_first,
+                "<{name}.h> build {build} must hit direct mode without cc -E"
+            );
+        }
+    }
+
+    if Path::new("/usr/bin/c++").exists() {
+        for (name, src) in [
+            ("vector", "#include <vector>\nint v() { std::vector<int> xs{1}; return (int)xs.size(); }\n"),
+            ("ctime-cstdarg", "#include <ctime>\n#include <cstdarg>\nint v(std::time_t t) { return (int)t; }\n"),
+        ] {
+            let f = Fixture::new(&format!("soundness-r5-cxx-{name}-direct"));
+            f.write("a.cpp", src);
+            let args = ["-c", "a.cpp", "-o", "a.o"];
+            let out1 = f.cxx(&args, &[]);
+            assert!(out1.status.success(), "{name}: {}", String::from_utf8_lossy(&out1.stderr));
+            assert_eq!(f.compilations(), 1);
+            let pre_after_first = f.preprocesses();
+            for build in 2..=3 {
+                let out = f.cxx(&args, &[]);
+                assert!(out.status.success(), "{name} build {build}: {}", String::from_utf8_lossy(&out.stderr));
+                assert_eq!(f.compilations(), 1, "C++ {name} build {build} should hit cache");
+                assert_eq!(
+                    f.preprocesses(),
+                    pre_after_first,
+                    "C++ {name} build {build} must hit direct mode without c++ -E"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_mode_catches_macro_pasted_clock_without_breaking_werror() {
+    // R5 B2: token-pasted `__TIME__` / `__DATE__` / `__TIMESTAMP__` must be
+    // caught via `-Wdate-time` on `-E` so it never serves a stale direct hit,
+    // without breaking `-Werror` builds or leaking `-Wdate-time` warnings to
+    // user stderr.
+    let src = "#define CAT(a,b) a##b\nconst char *t = CAT(__TI,ME__);\n";
+
+    // Plain flags, `-Werror`, and `-w` must all succeed with zero leaked
+    // `-Wdate-time` warning and never hit direct mode or reuse stale objects.
+    for (name, extra) in [("plain", None), ("werror", Some("-Werror")), ("inhibit-w", Some("-w"))] {
+        let f = Fixture::new(&format!("soundness-r5-pasted-time-{name}"));
+        f.write("a.c", src);
+        let mut args: Vec<&str> = Vec::new();
+        if let Some(flag) = extra {
+            args.push(flag);
+        }
+        args.extend(["-c", "a.c", "-o", "a.o"]);
+
+        let out1 = f.cc(&args, &[]);
+        assert!(out1.status.success(), "{name}: {}", String::from_utf8_lossy(&out1.stderr));
+        let err1 = String::from_utf8_lossy(&out1.stderr);
+        assert!(!err1.contains("-Wdate-time"), "{name} leaked -Wdate-time to stderr: {err1}");
+        let pre1 = f.preprocesses();
+        let comp1 = f.compilations();
+
+        let out2 = f.cc(&args, &[]);
+        assert!(out2.status.success(), "{name} build 2: {}", String::from_utf8_lossy(&out2.stderr));
+        let err2 = String::from_utf8_lossy(&out2.stderr);
+        assert!(!err2.contains("-Wdate-time"), "{name} build 2 leaked -Wdate-time to stderr: {err2}");
+        assert!(f.preprocesses() > pre1, "{name}: pasted __TIME__ must not hit direct mode");
+        assert!(f.compilations() > comp1, "{name}: pasted __TIME__ must not reuse cached object");
+    }
+
+    // Verify clean `-Werror` files still hit direct mode cleanly.
+    {
+        let f = Fixture::new("soundness-r5-werror-clean");
+        f.write("a.c", "int v(void) { return 42; }\n");
+        let args = ["-Werror", "-c", "a.c", "-o", "a.o"];
+        let out1 = f.cc(&args, &[]);
+        assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+        assert!(out1.stderr.is_empty(), "{}", String::from_utf8_lossy(&out1.stderr));
+        let pre1 = f.preprocesses();
+        let out2 = f.cc(&args, &[]);
+        assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
         assert_eq!(f.compilations(), 1);
-        assert_eq!(f.preprocesses(), pre_after_first, "<stdio.h> build must still hit direct mode");
+        assert_eq!(f.preprocesses(), pre1, "clean -Werror build must still hit direct mode");
     }
 }
