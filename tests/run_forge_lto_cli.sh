@@ -9,9 +9,11 @@
 #   rustc does not link under `-C lto`) stays opaque and is relinked from its
 #   rlib while the remaining Forge dependencies still merge in whole-program LTO;
 # * a dependency's `#[no_mangle]` function no Rust code calls stays exported;
-# * a staticlib, a native cdylib and a dylib are refused with a clear
-#   error (rustc links no upstream Rust object under `-C lto`, and Forge
-#   cannot put them back there soundly).
+# * a staticlib and a native cdylib are accepted under `-C lto`: the
+#   staticlib archive takes the upstream objects as modules of its own, and
+#   the cdylib keeps its export contract;
+# * a dylib is refused with a clear error (rustc links no upstream Rust
+#   object under `-C lto`, and Forge cannot put them back there soundly).
 #
 #   tests/run_forge_lto_cli.sh [path/to/librustc_codegen_forge.{dylib,so}]
 set -eu
@@ -178,16 +180,22 @@ else
     fail "dependency's #[no_mangle] function"
 fi
 
-# Refused crate types.
+# Accepted crate types: a staticlib archive and a native cdylib.
 echo 'pub extern "C" fn f() -> u64 { plain::mix(1, 2) }' > lib.rs
-for ty in staticlib cdylib dylib; do
+for ty in staticlib cdylib; do
     if rustc -Clto --crate-type $ty lib.rs --extern plain=libplain.rlib -o "out-$ty" 2> "$ty.log"; then
-        fail "-Clto $ty: accepted"
-    elif grep -q "\`-C lto\` is supported for executables" "$ty.log"; then
-        ok "-Clto $ty: refused"
+        if [ -s "out-$ty" ]; then ok "-Clto $ty: accepted"; else fail "-Clto $ty: empty output"; fi
     else
-        cat "$ty.log"; fail "-Clto $ty: other error"
+        cat "$ty.log"; fail "-Clto $ty: build"
     fi
 done
+# A dylib stays refused.
+if rustc -Clto --crate-type dylib lib.rs --extern plain=libplain.rlib -o out-dylib 2> dylib.log; then
+    fail "-Clto dylib: accepted"
+elif grep -q "\`-C lto\` is supported for executables" dylib.log; then
+    ok "-Clto dylib: refused"
+else
+    cat dylib.log; fail "-Clto dylib: other error"
+fi
 [ "$fails" = 0 ] || { echo "$fails failures"; exit 1; }
 echo "-C lto: all checks pass"
