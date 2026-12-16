@@ -3,11 +3,11 @@
 //!
 //! Inspects dynamic/undefined symbol imports (which remain present even when
 //! local symbols are stripped with `-C strip=symbols`) and, when a symbol table
-//! is present, Rust `std::fs` file-writing symbols to detect proc-macros that
-//! perform external network/socket I/O, spawn subprocesses, or mutate the
+//! is present, Rust `std::fs` file-writing/mutating symbols to detect
+//! proc-macros that perform external network/socket I/O or mutate the
 //! filesystem. Pure proc-macros (including those that only read local files
-//! via `std::fs::read` or inspect `CARGO_MANIFEST_DIR`) do not import any of
-//! these capabilities.
+//! via `std::fs::read`, inspect `CARGO_MANIFEST_DIR`, or invoke read-only
+//! helper commands via `std::process::Command`) do not trigger impure status.
 
 /// Marker exported by every Rust `proc-macro` dylib across macOS, Linux, and
 /// Windows, even when local symbols are stripped.
@@ -19,9 +19,9 @@ pub(crate) fn is_proc_macro_dylib_bytes(data: &[u8]) -> bool {
 }
 
 /// Returns `true` if `data` is a compiled Rust proc-macro dylib that exhibits
-/// impure capabilities (network/socket I/O, subprocess execution, or
-/// filesystem mutation). Non-proc-macro shared libraries (e.g. regular runtime
-/// `dylib` crates) always return `false`.
+/// impure capabilities (network/socket I/O or filesystem mutation).
+/// Non-proc-macro shared libraries (e.g. regular runtime `dylib` crates) always
+/// return `false`.
 pub(crate) fn dylib_is_impure(data: &[u8]) -> bool {
     if !is_proc_macro_dylib_bytes(data) {
         return false;
@@ -53,8 +53,8 @@ fn normalize_posix_symbol(raw: &str) -> &str {
     s.split_once('$').map_or(s, |(base, _)| base)
 }
 
-/// Returns `true` if an undefined/imported POSIX symbol indicates network I/O,
-/// subprocess execution, or filesystem mutation.
+/// Returns `true` if an undefined/imported POSIX symbol indicates network I/O
+/// or filesystem mutation.
 fn is_impure_posix_import(raw: &str) -> bool {
     let sym = normalize_posix_symbol(raw);
     matches!(
@@ -76,20 +76,6 @@ fn is_impure_posix_import(raw: &str) -> bool {
             | "gethostbyname2"
             | "gethostbyname_r"
             | "gethostbyaddr"
-            // Subprocess execution
-            | "fork"
-            | "vfork"
-            | "execve"
-            | "execvp"
-            | "execvpe"
-            | "execv"
-            | "execl"
-            | "execlp"
-            | "execle"
-            | "posix_spawn"
-            | "posix_spawnp"
-            | "popen"
-            | "system"
             // Filesystem mutation
             | "mkdir"
             | "mkdirat"
@@ -123,8 +109,8 @@ fn is_impure_windows_dll(dll: &str) -> bool {
         || lower.eq_ignore_ascii_case("mswsock.dll")
 }
 
-/// Returns `true` if a Windows PE imported symbol indicates network I/O,
-/// subprocess execution, or filesystem mutation.
+/// Returns `true` if a Windows PE imported symbol indicates network I/O or
+/// filesystem mutation.
 fn is_impure_windows_import(raw: &str) -> bool {
     let sym = raw.strip_prefix('_').unwrap_or(raw);
     matches!(
@@ -147,18 +133,6 @@ fn is_impure_windows_import(raw: &str) -> bool {
             | "sendto"
             | "recvfrom"
             | "getaddrinfo"
-            // Subprocess execution
-            | "CreateProcessW"
-            | "CreateProcessA"
-            | "CreateProcessAsUserW"
-            | "CreateProcessWithLogonW"
-            | "ShellExecuteW"
-            | "ShellExecuteA"
-            | "ShellExecuteExW"
-            | "popen"
-            | "wpopen"
-            | "system"
-            | "wsystem"
             // Filesystem mutation
             | "CreateDirectoryW"
             | "CreateDirectoryA"
@@ -178,13 +152,21 @@ fn is_impure_windows_import(raw: &str) -> bool {
 }
 
 /// Returns `true` if a defined Rust symbol in a proc-macro dylib indicates
-/// file-writing through `std::fs` (which on Unix shares libc `open`/`write`
-/// with `libstd` backtrace/stdio and therefore has no distinct undefined libc
-/// import on its own).
+/// file writing/creation/renaming/removal through `std::fs` (which on Unix
+/// shares libc `open`/`write` with `libstd` backtrace/stdio and therefore has
+/// no distinct undefined libc import on its own).
 fn is_impure_rust_defined_symbol(sym: &str) -> bool {
     // Both v0 (`__RNvNvNtCs..._3std2fs5write5inner`, `__RINvNtCs..._3std2fs5write...`)
-    // and legacy (`_ZN3std2fs5write...`) mangling include `3std2fs5write` / `3std2fs4copy`.
-    if sym.contains("3std2fs5write") || sym.contains("3std2fs4copy") {
+    // and legacy (`_ZN3std2fs5write...`) mangling include these `std::fs` tokens.
+    if sym.contains("3std2fs5write")
+        || sym.contains("3std2fs4copy")
+        || sym.contains("3std2fs10create_dir")
+        || sym.contains("3std2fs14create_dir_all")
+        || sym.contains("3std2fs6rename")
+        || sym.contains("3std2fs11remove_file")
+        || sym.contains("3std2fs10remove_dir")
+        || sym.contains("3std2fs14remove_dir_all")
+    {
         return true;
     }
     // `<std::fs::File as std::io::Write>::write*` (covers `File::create`,
@@ -276,7 +258,7 @@ fn scan_macho(data: &[u8]) -> bool {
 
     let mut pos = header_size;
     for _ in 0..ncmds {
-        if pos + 8 > cmds_end {
+        if pos.checked_add(8).is_none_or(|e| e > cmds_end) {
             break;
         }
         let Some(cmd) = read_u32(data, pos, false) else { break };
@@ -358,9 +340,15 @@ fn scan_elf(data: &[u8]) -> bool {
     let shnum = if shnum == 0 {
         // Extended section count lives in section 0's sh_size.
         let s0_size = if is64 {
-            read_u64(data, shoff + 0x20, be).and_then(|v| usize::try_from(v).ok())
+            shoff
+                .checked_add(0x20)
+                .and_then(|off| read_u64(data, off, be))
+                .and_then(|v| usize::try_from(v).ok())
         } else {
-            read_u32(data, shoff + 0x14, be).map(|v| v as usize)
+            shoff
+                .checked_add(0x14)
+                .and_then(|off| read_u32(data, off, be))
+                .map(|v| v as usize)
         };
         s0_size.unwrap_or(0)
     } else {
@@ -440,22 +428,25 @@ fn scan_elf(data: &[u8]) -> bool {
 // ------------------------------------------------------------------- PE
 
 fn scan_pe(data: &[u8]) -> bool {
+    const MAX_PE_IMPORT_DESCRIPTORS: usize = 512;
+    const MAX_PE_IMPORT_THUNKS: usize = 65_536;
+
     let Some(pe_off) = read_u32(data, 0x3c, false).map(|v| v as usize) else { return false };
-    if data.get(pe_off..pe_off.checked_add(4).unwrap_or(0)) != Some(b"PE\0\0") {
+    let Some(coff_off) = pe_off.checked_add(4) else { return false };
+    if data.get(pe_off..coff_off) != Some(b"PE\0\0") {
         return false;
     }
-    let coff_off = pe_off + 4;
-    let Some(num_sections) = read_u16(data, coff_off + 2, false).map(|v| v as usize) else { return false };
-    let Some(symtab_off) = read_u32(data, coff_off + 8, false).map(|v| v as usize) else { return false };
-    let Some(num_syms) = read_u32(data, coff_off + 12, false).map(|v| v as usize) else { return false };
-    let Some(opt_size) = read_u16(data, coff_off + 16, false).map(|v| v as usize) else { return false };
-    let opt_off = coff_off + 20;
+    let Some(num_sections) = coff_off.checked_add(2).and_then(|o| read_u16(data, o, false)).map(|v| v as usize) else { return false };
+    let Some(symtab_off) = coff_off.checked_add(8).and_then(|o| read_u32(data, o, false)).map(|v| v as usize) else { return false };
+    let Some(num_syms) = coff_off.checked_add(12).and_then(|o| read_u32(data, o, false)).map(|v| v as usize) else { return false };
+    let Some(opt_size) = coff_off.checked_add(16).and_then(|o| read_u16(data, o, false)).map(|v| v as usize) else { return false };
+    let Some(opt_off) = coff_off.checked_add(20) else { return false };
     let Some(sec_off) = opt_off.checked_add(opt_size) else { return false };
 
     let mut sections: Vec<(u32, u32, u32)> = Vec::with_capacity(num_sections.min(128));
     for i in 0..num_sections {
-        let Some(base) = sec_off.checked_add(i * 40) else { break };
-        if base + 40 > data.len() {
+        let Some(base) = i.checked_mul(40).and_then(|n| sec_off.checked_add(n)) else { break };
+        if base.checked_add(40).is_none_or(|e| e > data.len()) {
             break;
         }
         let Some(vsize) = read_u32(data, base + 8, false) else { break };
@@ -480,6 +471,9 @@ fn scan_pe(data: &[u8]) -> bool {
     };
 
     // Inspect Import Table (Data Directory #1) and Delay-Load Import Table (#13).
+    // Bound both descriptor count and total thunk entries to prevent quadratic
+    // walks on crafted PE files where multiple descriptors alias one thunk table.
+    let mut remaining_thunks = MAX_PE_IMPORT_THUNKS;
     if opt_size >= 2 {
         let Some(opt_magic) = read_u16(data, opt_off, false) else { return false };
         let (is64, dd_rel) = match opt_magic {
@@ -488,12 +482,21 @@ fn scan_pe(data: &[u8]) -> bool {
             _ => (false, 0usize),
         };
         if dd_rel > 0 && opt_size >= dd_rel + 16 {
-            let num_rvas = read_u32(data, opt_off + dd_rel - 4, false).unwrap_or(0) as usize;
+            let num_rvas = opt_off
+                .checked_add(dd_rel - 4)
+                .and_then(|off| read_u32(data, off, false))
+                .unwrap_or(0) as usize;
             // Directory #1: Import Directory
             if num_rvas > 1 {
-                let imp_rva = read_u32(data, opt_off + dd_rel + 8, false).unwrap_or(0);
+                let imp_rva = opt_off
+                    .checked_add(dd_rel + 8)
+                    .and_then(|off| read_u32(data, off, false))
+                    .unwrap_or(0);
                 if let Some(mut desc_off) = rva_to_off(imp_rva) {
-                    while desc_off + 20 <= data.len() {
+                    for _ in 0..MAX_PE_IMPORT_DESCRIPTORS {
+                        if desc_off.checked_add(20).is_none_or(|e| e > data.len()) {
+                            break;
+                        }
                         let orig_first = read_u32(data, desc_off, false).unwrap_or(0);
                         let name_rva = read_u32(data, desc_off + 12, false).unwrap_or(0);
                         let first_thunk = read_u32(data, desc_off + 16, false).unwrap_or(0);
@@ -509,7 +512,10 @@ fn scan_pe(data: &[u8]) -> bool {
                         let thunk_rva = if orig_first != 0 { orig_first } else { first_thunk };
                         if let Some(mut thunk_off) = rva_to_off(thunk_rva) {
                             let step = if is64 { 8usize } else { 4usize };
-                            while thunk_off + step <= data.len() {
+                            while remaining_thunks > 0
+                                && thunk_off.checked_add(step).is_some_and(|e| e <= data.len())
+                            {
+                                remaining_thunks -= 1;
                                 let (entry, is_ordinal) = if is64 {
                                     let v = read_u64(data, thunk_off, false).unwrap_or(0);
                                     (v, (v & (1u64 << 63)) != 0)
@@ -523,7 +529,8 @@ fn scan_pe(data: &[u8]) -> bool {
                                 if !is_ordinal {
                                     let hint_name_rva = (entry & 0x7fff_ffff) as u32;
                                     if let Some(hn_off) = rva_to_off(hint_name_rva)
-                                        && let Some(sym) = cstr_at(data, hn_off + 2)
+                                        && let Some(sym_off) = hn_off.checked_add(2)
+                                        && let Some(sym) = cstr_at(data, sym_off)
                                         && is_impure_windows_import(sym)
                                     {
                                         return true;
@@ -538,9 +545,15 @@ fn scan_pe(data: &[u8]) -> bool {
             }
             // Directory #13: Delay-Load Import Directory
             if num_rvas > 13 && opt_size >= dd_rel + 14 * 8 {
-                let delay_rva = read_u32(data, opt_off + dd_rel + 13 * 8, false).unwrap_or(0);
+                let delay_rva = opt_off
+                    .checked_add(dd_rel + 13 * 8)
+                    .and_then(|off| read_u32(data, off, false))
+                    .unwrap_or(0);
                 if let Some(mut desc_off) = rva_to_off(delay_rva) {
-                    while desc_off + 32 <= data.len() {
+                    for _ in 0..MAX_PE_IMPORT_DESCRIPTORS {
+                        if desc_off.checked_add(32).is_none_or(|e| e > data.len()) {
+                            break;
+                        }
                         let gr_attrs = read_u32(data, desc_off, false).unwrap_or(0);
                         let dll_rva = read_u32(data, desc_off + 4, false).unwrap_or(0);
                         let int_rva = read_u32(data, desc_off + 16, false).unwrap_or(0);
@@ -559,7 +572,10 @@ fn scan_pe(data: &[u8]) -> bool {
                         }
                         if let Some(mut thunk_off) = rva_to_off(int_rva) {
                             let step = if is64 { 8usize } else { 4usize };
-                            while thunk_off + step <= data.len() {
+                            while remaining_thunks > 0
+                                && thunk_off.checked_add(step).is_some_and(|e| e <= data.len())
+                            {
+                                remaining_thunks -= 1;
                                 let (entry, is_ordinal) = if is64 {
                                     let v = read_u64(data, thunk_off, false).unwrap_or(0);
                                     (v, (v & (1u64 << 63)) != 0)
@@ -573,7 +589,8 @@ fn scan_pe(data: &[u8]) -> bool {
                                 if !is_ordinal {
                                     let hint_name_rva = (entry & 0x7fff_ffff) as u32;
                                     if let Some(hn_off) = rva_to_off(hint_name_rva)
-                                        && let Some(sym) = cstr_at(data, hn_off + 2)
+                                        && let Some(sym_off) = hn_off.checked_add(2)
+                                        && let Some(sym) = cstr_at(data, sym_off)
                                         && is_impure_windows_import(sym)
                                     {
                                         return true;
@@ -593,7 +610,7 @@ fn scan_pe(data: &[u8]) -> bool {
     // defined Rust `std::fs` write symbols.
     if symtab_off > 0 && num_syms > 0 {
         let Some(strtab_off) = num_syms.checked_mul(18).and_then(|n| symtab_off.checked_add(n)) else { return false };
-        if strtab_off + 4 <= data.len() {
+        if strtab_off.checked_add(4).is_some_and(|e| e <= data.len()) {
             let strtab_size = read_u32(data, strtab_off, false).unwrap_or(0) as usize;
             let strtab = strtab_off.checked_add(strtab_size).and_then(|e| data.get(strtab_off..e)).unwrap_or(&[]);
             let mut i = 0;
@@ -609,7 +626,7 @@ fn scan_pe(data: &[u8]) -> bool {
                         return true;
                     }
                 }
-                i += 1 + aux;
+                i = i.saturating_add(1 + aux);
             }
         }
     }
@@ -792,11 +809,12 @@ mod tests {
         let pure = synthetic_macho(&[("_open", true), ("_read", true), ("_write", true), ("_getenv", true), ("_stat", true)], true);
         assert!(!dylib_is_impure(&pure));
 
+        // Subprocess spawn imports (e.g. `Command::new(...)`) must stay Clean.
+        let spawn = synthetic_macho(&[("_posix_spawnp", true), ("_posix_spawn", true), ("_fork", true), ("_execve", true)], true);
+        assert!(!dylib_is_impure(&spawn));
+
         let net = synthetic_macho(&[("_open", true), ("_socket", true), ("_connect", true)], true);
         assert!(dylib_is_impure(&net));
-
-        let spawn = synthetic_macho(&[("_posix_spawnp", true)], true);
-        assert!(dylib_is_impure(&spawn));
 
         let mkdir = synthetic_macho(&[("_mkdir", true)], true);
         assert!(dylib_is_impure(&mkdir));
@@ -820,6 +838,9 @@ mod tests {
         let pure = synthetic_elf(&["open@GLIBC_2.2.5", "read@GLIBC_2.2.5", "write@GLIBC_2.2.5", "getenv@GLIBC_2.2.5"], &[], true);
         assert!(!dylib_is_impure(&pure));
 
+        let spawn = synthetic_elf(&["posix_spawn@GLIBC_2.2.5", "fork@GLIBC_2.2.5", "execvp@GLIBC_2.2.5"], &[], true);
+        assert!(!dylib_is_impure(&spawn));
+
         let net = synthetic_elf(&["socket@GLIBC_2.2.5", "getaddrinfo@GLIBC_2.2.5"], &[], true);
         assert!(dylib_is_impure(&net));
 
@@ -838,16 +859,87 @@ mod tests {
         let pure = synthetic_pe("KERNEL32.dll", &["CreateFileW", "ReadFile", "WriteFile", "GetEnvironmentVariableW"], true);
         assert!(!dylib_is_impure(&pure));
 
+        // Subprocess spawn imports (e.g. `Command::new(...)`) must stay Clean.
+        let proc_exec = synthetic_pe("KERNEL32.dll", &["CreateProcessW", "CreateProcessA"], true);
+        assert!(!dylib_is_impure(&proc_exec));
+
         let winsock = synthetic_pe("WS2_32.dll", &["WSAStartup"], true);
         assert!(dylib_is_impure(&winsock));
-
-        let proc_exec = synthetic_pe("KERNEL32.dll", &["CreateProcessW"], true);
-        assert!(dylib_is_impure(&proc_exec));
 
         let fs_mut = synthetic_pe("KERNEL32.dll", &["CreateDirectoryW"], true);
         assert!(dylib_is_impure(&fs_mut));
 
         let non_pm = synthetic_pe("WS2_32.dll", &["connect"], false);
         assert!(!dylib_is_impure(&non_pm));
+    }
+
+    #[test]
+    fn crafted_elf_and_pe_headers_do_not_overflow_or_walk_quadratically() {
+        // ELF64 with shnum == 0 and shoff == u64::MAX - 8 (would panic without checked_add).
+        let mut crafted_elf64 = vec![0u8; 128];
+        crafted_elf64[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+        crafted_elf64[0x28..0x30].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        crafted_elf64[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        crafted_elf64[0x3c..0x3e].copy_from_slice(&0u16.to_le_bytes());
+        crafted_elf64.extend_from_slice(PROC_MACRO_DECLS_MARKER);
+        assert!(!dylib_is_impure(&crafted_elf64));
+
+        // ELF32 with shnum == 0 and shoff == u32::MAX - 4.
+        let mut crafted_elf32 = vec![0u8; 128];
+        crafted_elf32[0..6].copy_from_slice(b"\x7fELF\x01\x01");
+        crafted_elf32[0x20..0x24].copy_from_slice(&(u32::MAX - 4).to_le_bytes());
+        crafted_elf32[0x2e..0x30].copy_from_slice(&40u16.to_le_bytes());
+        crafted_elf32[0x30..0x32].copy_from_slice(&0u16.to_le_bytes());
+        crafted_elf32.extend_from_slice(PROC_MACRO_DECLS_MARKER);
+        assert!(!dylib_is_impure(&crafted_elf32));
+
+        // Crafted PE where 1000 import descriptors all alias a large shared thunk table.
+        let pe_off = 0x40usize;
+        let opt_size = 240usize;
+        let sec_off = pe_off + 4 + 20 + opt_size;
+        let rdata_raw = 0x200usize;
+        let rdata_rva = 0x1000u32;
+        let num_descs = 1000usize;
+        let num_thunks = 1000usize;
+        let thunk_off = num_descs * 20;
+        let str_off = thunk_off + num_thunks * 8;
+        let mut rdata = vec![0u8; str_off];
+        let dll_rva = rdata_rva + rdata.len() as u32;
+        rdata.extend_from_slice(b"KERNEL32.dll\0");
+        let hn_rva = rdata_rva + rdata.len() as u32;
+        rdata.extend_from_slice(&0u16.to_le_bytes());
+        rdata.extend_from_slice(b"ReadFile\0");
+        rdata.extend_from_slice(PROC_MACRO_DECLS_MARKER);
+        rdata.push(0);
+        let thunk_rva = rdata_rva + thunk_off as u32;
+        for d in 0..num_descs {
+            let base = d * 20;
+            rdata[base..base + 4].copy_from_slice(&thunk_rva.to_le_bytes());
+            rdata[base + 12..base + 16].copy_from_slice(&dll_rva.to_le_bytes());
+            rdata[base + 16..base + 20].copy_from_slice(&thunk_rva.to_le_bytes());
+        }
+        for t in 0..num_thunks {
+            let slot = thunk_off + t * 8;
+            rdata[slot..slot + 8].copy_from_slice(&(hn_rva as u64).to_le_bytes());
+        }
+        let mut pe = vec![0u8; rdata_raw];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe_off + 4;
+        pe[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        pe[coff + 16..coff + 18].copy_from_slice(&(opt_size as u16).to_le_bytes());
+        let opt = coff + 20;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        pe[opt + 120..opt + 124].copy_from_slice(&rdata_rva.to_le_bytes());
+        pe[opt + 124..opt + 128].copy_from_slice(&((num_descs * 20) as u32).to_le_bytes());
+        pe[sec_off..sec_off + 6].copy_from_slice(b".rdata");
+        pe[sec_off + 8..sec_off + 12].copy_from_slice(&(rdata.len() as u32).to_le_bytes());
+        pe[sec_off + 12..sec_off + 16].copy_from_slice(&rdata_rva.to_le_bytes());
+        pe[sec_off + 16..sec_off + 20].copy_from_slice(&(rdata.len() as u32).to_le_bytes());
+        pe[sec_off + 20..sec_off + 24].copy_from_slice(&(rdata_raw as u32).to_le_bytes());
+        pe.extend_from_slice(&rdata);
+        assert!(!dylib_is_impure(&pe));
     }
 }
