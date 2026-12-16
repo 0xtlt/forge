@@ -75,8 +75,8 @@ another path) is conditional:
 - Registry and git dependencies hit from any checkout that uses the same
   store. `FORGE_STORE` and per-project `[store.projects]` overrides can give
   checkouts different stores.
-- Workspace crates are shared only on Unix, where the workspace root is
-  remapped to `/forge-workspace` in their keys (`FORGE_RELOCATE_WORKSPACE=0`
+- Workspace crates are shared by remapping the workspace root to
+  `/forge-workspace` in their keys (`FORGE_RELOCATE_WORKSPACE=0`
   turns this off). A unit whose output still embeds the checkout's path, that
   reads `env!("CARGO_MANIFEST_DIR")` (or can load a proc-macro that does), that
   clippy compiles, or that is built with your own `--remap-path-prefix` or with

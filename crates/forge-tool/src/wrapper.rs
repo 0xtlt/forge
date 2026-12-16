@@ -1266,6 +1266,75 @@ enum WorkspaceLeak {
     Checkout,
 }
 
+/// Strips the Windows extended-length verbatim prefix (`\\?\C:\...`) when the
+/// stripped path resolves back to the same canonical target. Keeps `\\?\UNC\`
+/// and long paths that require the verbatim prefix untouched.
+fn strip_verbatim(path: &Path) -> &Path {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with(r"UNC\")
+    {
+        let stripped = Path::new(rest);
+        if stripped.canonicalize().is_ok_and(|c| c == path) {
+            return stripped;
+        }
+    }
+    path
+}
+
+#[cfg(windows)]
+fn win_utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Every byte encoding of a workspace root that leak scanning checks.
+/// Shared by `Workspace::contains_root` and precomputed per-compilation leak
+/// scanners so overlap lengths and leak checks cannot diverge.
+fn root_leak_needles(root: &str) -> Vec<Vec<u8>> {
+    #[cfg(not(windows))]
+    {
+        vec![root.as_bytes().to_vec()]
+    }
+    #[cfg(windows)]
+    {
+        let mut needles = vec![root.as_bytes().to_vec()];
+        if root.contains('\\') {
+            let slash = root.replace('\\', "/");
+            needles.push(root.replace('\\', r"\\").into_bytes());
+            needles.push(win_utf16le(root));
+            needles.push(win_utf16le(&slash));
+            needles.push(slash.into_bytes());
+        }
+        needles
+    }
+}
+
+struct WorkspaceLeakScanner {
+    hard: Vec<Vec<u8>>,
+    checkout: Vec<Vec<u8>>,
+}
+
+impl WorkspaceLeakScanner {
+    fn classify(&self, data: &[u8]) -> Option<WorkspaceLeak> {
+        if self.hard.iter().any(|n| contains(data, n)) {
+            Some(WorkspaceLeak::Hard)
+        } else if self.checkout.iter().any(|n| contains(data, n)) {
+            Some(WorkspaceLeak::Checkout)
+        } else {
+            None
+        }
+    }
+
+    fn max_len(&self) -> usize {
+        self.hard.iter().chain(self.checkout.iter()).map(Vec::len).max().unwrap_or(0)
+    }
+}
+
+const WORKSPACE_MARKERS: [&str; 3] = ["$FORGE{WORKSPACE}", "$FORGE{WORKSPACE_JSON}", "$FORGE{WORKSPACE_SLASH}"];
+const WORKSPACE_REAL_MARKERS: [&str; 3] =
+    ["$FORGE{WORKSPACE_REAL}", "$FORGE{WORKSPACE_REAL_JSON}", "$FORGE{WORKSPACE_REAL_SLASH}"];
+
 impl Workspace {
     /// The workspace of the unit, if it can be shared between checkouts:
     /// the package and the working directory are below the root, and
@@ -1294,15 +1363,23 @@ impl Workspace {
         if !manifest.is_absolute() || !manifest.canonicalize().ok()?.starts_with(root) || !cwd.canonicalize().ok()?.starts_with(root) {
             return None;
         }
-        let spelled = if manifest.starts_with(root) { root } else { manifest.ancestors().find(|a| a.canonicalize().is_ok_and(|c| c == root))? };
-        let workspace = Workspace { real: root.to_str()?.to_owned(), spelled: spelled.to_str()?.to_owned(), manifest_dir: manifest_dir?.to_owned() };
+        let real_path = strip_verbatim(root);
+        let spelled = manifest
+            .ancestors()
+            .find(|a| *a == real_path || *a == root)
+            .or_else(|| manifest.ancestors().find(|a| a.canonicalize().is_ok_and(|c| c == root)))?;
+        let workspace = Workspace {
+            real: real_path.to_str()?.to_owned(),
+            spelled: spelled.to_str()?.to_owned(),
+            manifest_dir: manifest_dir?.to_owned(),
+        };
         (template_safe_path(&workspace.real) && template_safe_path(&workspace.spelled)).then_some(workspace)
     }
 
     /// The spellings of the root, the ones that can hold another first.
-    fn spellings(&self) -> impl Iterator<Item = (&str, &'static str)> {
-        let spelled = (self.spelled != self.real).then_some((self.spelled.as_str(), "$FORGE{WORKSPACE}"));
-        let real = (self.real.as_str(), if spelled.is_some() { "$FORGE{WORKSPACE_REAL}" } else { "$FORGE{WORKSPACE}" });
+    fn spellings(&self) -> impl Iterator<Item = (&str, [&'static str; 3])> {
+        let spelled = (self.spelled != self.real).then_some((self.spelled.as_str(), WORKSPACE_MARKERS));
+        let real = (self.real.as_str(), if spelled.is_some() { WORKSPACE_REAL_MARKERS } else { WORKSPACE_MARKERS });
         let (first, second) = match spelled {
             Some(s) if s.0.len() > real.0.len() => (s, Some(real)),
             _ => (real, spelled),
@@ -1311,14 +1388,26 @@ impl Workspace {
     }
 
     /// `path` below the root, relative to it (empty, or with its leading
-    /// separator).
+    /// separator). Matches only the exact root spellings covered by
+    /// [`root_leak_needles`] and [`Paths::template_paths`].
     fn relative<'a>(&self, path: &'a str) -> Option<&'a str> {
-        self.spellings().find_map(|(root, _)| path.strip_prefix(root).filter(|rest| rest.is_empty() || rest.starts_with(std::path::is_separator)))
+        self.spellings().find_map(|(root, _)| {
+            #[cfg(not(windows))]
+            let rest = path.strip_prefix(root)?;
+            #[cfg(windows)]
+            let rest = path.strip_prefix(root).or_else(|| {
+                if root.contains('\\') && path.len() >= root.len() {
+                    let slash = root.replace('\\', "/");
+                    return path.strip_prefix(&slash);
+                }
+                None
+            })?;
+            (rest.is_empty() || rest.starts_with(std::path::is_separator)).then_some(rest)
+        })
     }
 
     fn contains_root(data: &[u8], root: &str) -> bool {
-        contains(data, root.as_bytes())
-            || (cfg!(windows) && root.contains('\\') && contains(data, root.replace('\\', r"\\").as_bytes()))
+        root_leak_needles(root).iter().any(|n| contains(data, n))
     }
 
     /// Does this output or text still hold the path of the checkout?
@@ -1326,35 +1415,20 @@ impl Workspace {
         self.spellings().any(|(root, _)| Self::contains_root(data, root))
     }
 
-    /// Maximum byte length of any workspace path spelling checked by [`Self::leaks_into`].
-    fn max_leak_needle_len(&self) -> usize {
-        self.spellings()
-            .map(|(root, _)| {
-                if cfg!(windows) && root.contains('\\') {
-                    root.len() + root.bytes().filter(|&b| b == b'\\').count()
-                } else {
-                    root.len()
-                }
-            })
-            .max()
-            .unwrap_or(0)
+    /// Precomputes leak needles once per compilation so streaming leak checks
+    /// never reallocate UTF-16LE buffers per chunk.
+    fn leak_scanner(&self) -> WorkspaceLeakScanner {
+        if self.spelled != self.real {
+            WorkspaceLeakScanner { hard: root_leak_needles(&self.real), checkout: root_leak_needles(&self.spelled) }
+        } else {
+            WorkspaceLeakScanner { hard: Vec::new(), checkout: root_leak_needles(&self.real) }
+        }
     }
 
     /// Classifies a workspace path leak into an output, if any.
-    ///
-    /// When the canonical path (`real`) differs from the spelled path
-    /// (`spelled`, e.g. through a symlink) and `real` leaked directly, pinning
-    /// `CARGO_MANIFEST_DIR` (the spelled path) would not detect a retargeted
-    /// symlink, so the leak remains hard (uncacheable).
+    #[cfg(test)]
     fn classify_leak(&self, data: &[u8]) -> Option<WorkspaceLeak> {
-        if !self.leaks_into(data) {
-            return None;
-        }
-        if self.spelled != self.real && Self::contains_root(data, &self.real) {
-            Some(WorkspaceLeak::Hard)
-        } else {
-            Some(WorkspaceLeak::Checkout)
-        }
+        self.leak_scanner().classify(data)
     }
 
     /// True when `cwd` canonicalizes to the workspace root (all Cargo builds).
@@ -1362,7 +1436,7 @@ impl Workspace {
     /// the root to `.` would resolve relative paths against the wrong `cwd`,
     /// so callers fall back to [`WORKSPACE_KEY`].
     fn cwd_is_root(&self, cwd: &Path) -> bool {
-        cwd.canonicalize().ok().is_some_and(|c| c == Path::new(&self.real))
+        cwd.canonicalize().ok().is_some_and(|c| strip_verbatim(&c) == Path::new(&self.real))
     }
 
     fn remap_target(&self, cwd: &Path) -> &'static str {
@@ -1385,11 +1459,13 @@ impl Workspace {
     /// remapped to `.` (so `/forge-workspace` unmapping is not needed).
     fn remap_cwd_arg(&self, cwd: &Path) -> Option<(String, bool)> {
         let cwd_canon = cwd.canonicalize().ok()?;
-        let rel = cwd_canon.strip_prefix(&self.real).ok()?;
+        let rel = strip_verbatim(&cwd_canon).strip_prefix(&self.real).ok()?;
         if rel.as_os_str().is_empty() {
             Some((format!("-Zremap-cwd-prefix={WORKSPACE_REMAP_REL}"), true))
         } else {
             let rel_str = rel.to_str()?;
+            #[cfg(windows)]
+            let rel_str = rel_str.replace('\\', "/");
             Some((format!("-Zremap-cwd-prefix={WORKSPACE_KEY}/{rel_str}"), false))
         }
     }
@@ -1537,49 +1613,44 @@ impl Paths {
         let mut result = Cow::Borrowed(text);
         // Replace narrower directories before the target root. Windows paths
         // appear literally in dep-info and escaped in rustc's JSON messages.
-        let mut path = |real: &str, [raw, json, slash]: [&str; 3]| {
+        let mut apply = |real: &str, [raw, json, slash]: [&str; 3], bounded: bool| {
             let mut replace = |spelling: &str, marker: &str| {
                 let spelling = if make_input { replace_if_present(spelling, " ", r"\ ") } else { Cow::Borrowed(spelling) };
-                let (from, to) = if expand { (marker, spelling.as_ref()) } else { (spelling.as_ref(), marker) };
-                if let Cow::Owned(replaced) = replace_if_present(&result, from, to) {
+                let replaced = if bounded && !expand {
+                    replace_path(&result, spelling.as_ref(), marker, kind)
+                } else if expand {
+                    replace_if_present(&result, marker, spelling.as_ref())
+                } else {
+                    replace_if_present(&result, spelling.as_ref(), marker)
+                };
+                if let Cow::Owned(replaced) = replaced {
                     result = Cow::Owned(replaced);
                 }
             };
             if cfg!(windows) && real.contains('\\') {
-                replace(&real.replace('\\', r"\\"), json);
+                if !bounded || expand || kind == Text::Message {
+                    replace(&real.replace('\\', r"\\"), json);
+                }
                 replace(&real.replace('\\', "/"), slash);
             }
             replace(real, raw);
         };
-        path(&self.out_dir, ["$FORGE{OUT}", "$FORGE{OUT_JSON}", "$FORGE{OUT_SLASH}"]);
+        apply(&self.out_dir, ["$FORGE{OUT}", "$FORGE{OUT_JSON}", "$FORGE{OUT_SLASH}"], false);
         if let Some((real, _)) = &self.build_out {
-            path(real, ["$FORGE{BUILD_OUT}", "$FORGE{BUILD_OUT_JSON}", "$FORGE{BUILD_OUT_SLASH}"]);
+            apply(real, ["$FORGE{BUILD_OUT}", "$FORGE{BUILD_OUT_JSON}", "$FORGE{BUILD_OUT_SLASH}"], false);
         }
-        path(&self.target_dir, ["$FORGE{TARGET}", "$FORGE{TARGET_JSON}", "$FORGE{TARGET_SLASH}"]);
+        apply(&self.target_dir, ["$FORGE{TARGET}", "$FORGE{TARGET_JSON}", "$FORGE{TARGET_SLASH}"], false);
         // Last: the target directory is usually below the workspace.
         if let Some(ws) = &self.workspace {
-            let escape = |root| if make_input { replace_if_present(root, " ", r"\ ") } else { Cow::Borrowed(root) };
-            let json_marker = |marker| if marker == "$FORGE{WORKSPACE}" { "$FORGE{WORKSPACE_JSON}" } else { "$FORGE{WORKSPACE_REAL_JSON}" };
             if expand {
                 // The checkout that stored the text may have had two
                 // spellings of the root where this one has one.
-                for (root, marker) in [(&ws.spelled, "$FORGE{WORKSPACE}"), (&ws.real, "$FORGE{WORKSPACE_REAL}")] {
-                    if cfg!(windows)
-                        && root.contains('\\')
-                        && let Cow::Owned(replaced) = replace_if_present(&result, json_marker(marker), &root.replace('\\', r"\\"))
-                    {
-                        result = Cow::Owned(replaced);
-                    }
-                    if let Cow::Owned(replaced) = replace_if_present(&result, marker, &escape(root)) {
-                        result = Cow::Owned(replaced);
-                    }
+                for (root, markers) in [(&ws.spelled, WORKSPACE_MARKERS), (&ws.real, WORKSPACE_REAL_MARKERS)] {
+                    apply(root, markers, true);
                 }
             } else {
-                for (root, marker) in ws.spellings() {
-                    if cfg!(windows) && kind == Text::Message && root.contains('\\') {
-                        result = replace_path_in(result, &root.replace('\\', r"\\"), json_marker(marker), kind);
-                    }
-                    result = replace_path_in(result, &escape(root), marker, kind);
+                for (root, markers) in ws.spellings() {
+                    apply(root, markers, true);
                 }
             }
         }
@@ -3741,7 +3812,7 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
 /// targets MSVC and whose paths are remapped at all (`remap`).
 fn msvc_object_dir_remap(inv: &Invocation, remap: bool) -> Option<String> {
     let out_dir = inv.out_dir.to_str()?;
-    (remap && inv.effective_target().ends_with("-windows-msvc") && template_safe_path(out_dir) && !out_dir.contains(' '))
+    (remap && inv.effective_target().ends_with("-windows-msvc") && template_safe_path(out_dir))
         .then(|| format!("--remap-path-prefix={out_dir}=/forge-objects"))
 }
 
@@ -3755,7 +3826,7 @@ fn checkout_remaps(
     primary: bool,
 ) -> [Option<String>; 2] {
     let remap = workspace || !primary;
-    let generated = build_out.filter(|(real, _)| remap && template_safe_path(real) && (workspace || !real.contains(' ')));
+    let generated = build_out.filter(|(real, _)| remap && template_safe_path(real));
     [
         msvc_object_dir_remap(inv, remap),
         generated.map(|(real, mapped)| format!("--remap-path-prefix={real}={mapped}")),
@@ -6093,9 +6164,9 @@ impl Unit<'_> {
         #[cfg(windows)]
         let other_spellings = {
             let slash = self.paths.target_dir.replace('\\', "/");
-            let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-            [wide(&self.paths.target_dir), wide(&slash), slash.into_bytes()]
+            [win_utf16le(&self.paths.target_dir), win_utf16le(&slash), slash.into_bytes()]
         };
+        let ws_scanner = self.paths.workspace.as_ref().map(Workspace::leak_scanner);
         #[derive(Clone, Copy)]
         enum Leak {
             Target,
@@ -6109,8 +6180,8 @@ impl Unit<'_> {
                 max_leak_needle_len = max_leak_needle_len.max(n.len());
             }
         }
-        if let Some(ws) = self.paths.workspace.as_ref() {
-            max_leak_needle_len = max_leak_needle_len.max(ws.max_leak_needle_len());
+        if let Some(scanner) = &ws_scanner {
+            max_leak_needle_len = max_leak_needle_len.max(scanner.max_len());
         }
         let check_leaks = |data: &[u8]| -> Option<Leak> {
             let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
@@ -6118,7 +6189,7 @@ impl Unit<'_> {
             let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(data, n));
             if embeds_target {
                 Some(Leak::Target)
-            } else if let Some(leak) = self.paths.workspace.as_ref().and_then(|ws| ws.classify_leak(data)) {
+            } else if let Some(leak) = ws_scanner.as_ref().and_then(|s| s.classify(data)) {
                 match leak {
                     WorkspaceLeak::Hard => Some(Leak::WorkspaceHard),
                     WorkspaceLeak::Checkout => Some(Leak::WorkspaceCheckout),
@@ -7913,7 +7984,8 @@ fn run_unit(
         let mappings = checkout_remaps(inv, build_out.as_ref(), workspace.is_some() || warm_session, env.contains_key("CARGO_PRIMARY_PACKAGE"));
         extra.extend(mappings.into_iter().flatten());
     }
-    let candidate_cwd_remap = if !portable || extra.len() != before_remaps {
+    // Portable `v2/incr-packs/` stay Unix-only until Windows GNU is covered by CI.
+    let candidate_cwd_remap = if !cfg!(unix) || !portable || extra.len() != before_remaps {
         None
     } else if cold_session {
         workspace.as_ref().and_then(|ws| ws.remap_cwd_arg(&cwd_path))
@@ -12750,6 +12822,111 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn windows_workspace_verbatim_slashes_and_wide_leaks() {
+        let f = Fixture::new("win-ws-relocate");
+        let root = f.dir.join("repo");
+        let pkg = root.join("crates").join("app");
+        fs::create_dir_all(&pkg).unwrap();
+        let canon = root.canonicalize().unwrap();
+        assert!(canon.to_str().unwrap().starts_with(r"\\?\"));
+        let stripped = strip_verbatim(&canon);
+        assert!(!stripped.to_str().unwrap().starts_with(r"\\?\"));
+        assert_eq!(stripped.canonicalize().unwrap(), canon);
+        // UNC verbatim paths stay untouched.
+        let unc = Path::new(r"\\?\UNC\server\share\repo");
+        assert_eq!(strip_verbatim(unc), unc);
+
+        // `Workspace::of_relocatable` strips `\\?\` for `real` and preserves `manifest`'s spelling
+        // (including 8.3 short `%TEMP%` names such as `RUNNER~1` and lowercase drive letters).
+        let mut ctx = f.ctx.clone();
+        ctx.workspace_root = Some(canon.clone());
+        let cmdline = f.cmdline();
+        let inv = parse_invocation(&cmdline).unwrap();
+        let ws = Workspace::of_relocatable(&ctx, &inv, &pkg, Some(pkg.to_str().unwrap())).unwrap();
+        assert_eq!(ws.real, stripped.to_str().unwrap());
+        assert_eq!(ws.spelled, root.to_str().unwrap());
+        let plain_pkg = stripped.join("crates").join("app");
+        let ws_plain = Workspace::of_relocatable(&ctx, &inv, &plain_pkg, Some(plain_pkg.to_str().unwrap())).unwrap();
+        assert_eq!(ws_plain.real, stripped.to_str().unwrap());
+        assert_eq!(ws_plain.spelled, ws_plain.real);
+        // Lowercase drive letter (`c:\...`, e.g. VS Code / rust-analyzer) stays distinct from
+        // canonical `C:\...` so byte-based `relative()` and leak scanning cover both spellings.
+        let stripped_str = stripped.to_str().unwrap();
+        let mut chars = stripped_str.chars();
+        let drive = chars.next().unwrap();
+        assert!(drive.is_ascii_alphabetic());
+        let lower_root = format!("{}{}", drive.to_ascii_lowercase(), chars.as_str());
+        let lower_pkg = format!(r"{lower_root}\crates\app");
+        let ws_lower = Workspace::of_relocatable(&ctx, &inv, &plain_pkg, Some(&lower_pkg)).unwrap();
+        assert_eq!(ws_lower.real, stripped_str);
+        assert_eq!(ws_lower.spelled, lower_root);
+        assert_ne!(ws_lower.spelled, ws_lower.real);
+        assert_eq!(ws_lower.relative(&format!(r"{lower_root}\crates\app\src\lib.rs")), Some(r"\crates\app\src\lib.rs"));
+        assert_eq!(ws_lower.relative(&format!(r"{stripped_str}\crates\app\src\lib.rs")), Some(r"\crates\app\src\lib.rs"));
+        assert!(ws_lower.leaks_into(lower_root.as_bytes()));
+        assert!(ws_lower.leaks_into(&win_utf16le(&lower_root)));
+        assert!(ws_lower.leaks_into(stripped_str.as_bytes()));
+        assert_eq!(ws_lower.classify_leak(lower_root.as_bytes()), Some(WorkspaceLeak::Checkout));
+        assert_eq!(ws_lower.classify_leak(stripped_str.as_bytes()), Some(WorkspaceLeak::Hard));
+
+        assert!(ws.cwd_is_root(&root));
+        assert!(!ws.cwd_is_root(&pkg));
+        assert_eq!(ws.remap_cwd_arg(&root), Some(("-Zremap-cwd-prefix=.".into(), true)));
+        assert_eq!(
+            ws.remap_cwd_arg(&pkg),
+            Some(("-Zremap-cwd-prefix=/forge-workspace/crates/app".into(), false))
+        );
+
+        // `Workspace::relative` accepts exact `\` and `/` root spellings, and rejects mixed roots.
+        let win_ws = Workspace {
+            real: r"C:\work\with space".into(),
+            spelled: r"C:\work\with space".into(),
+            manifest_dir: r"C:\work\with space\crates\a".into(),
+        };
+        assert_eq!(win_ws.relative(r"C:\work\with space\crates\a\src\lib.rs"), Some(r"\crates\a\src\lib.rs"));
+        assert_eq!(win_ws.relative(r"C:\work\with space/crates/a/src/lib.rs"), Some("/crates/a/src/lib.rs"));
+        assert_eq!(win_ws.relative("C:/work/with space/crates/a/src/lib.rs"), Some("/crates/a/src/lib.rs"));
+        assert_eq!(win_ws.relative(r"C:/work\with space\crates\a\src\lib.rs"), None);
+        assert_eq!(win_ws.relative(r"C:\work\with space-other\src\lib.rs"), None);
+
+        // `contains_root` / `leaks_into` catches raw, JSON, forward-slash, and UTF-16LE spellings.
+        assert!(win_ws.leak_scanner().max_len() >= win_utf16le(&win_ws.real).len());
+        assert!(win_ws.leaks_into(br"C:\work\with space\src\lib.rs"));
+        assert!(win_ws.leaks_into(br"C:\\work\\with space\\src\\lib.rs"));
+        assert!(win_ws.leaks_into(b"C:/work/with space/src/lib.rs"));
+        assert!(win_ws.leaks_into(&win_utf16le(r"C:\work\with space\src\lib.rs")));
+        assert!(win_ws.leaks_into(&win_utf16le("C:/work/with space/src/lib.rs")));
+        assert!(!win_ws.leaks_into(b"/forge-workspace/src/lib.rs"));
+
+        // Forward-slash workspace paths round-trip through templates and dep-info across checkouts.
+        let paths_a = Paths {
+            target_dir: r"C:\work\with space\target".into(),
+            out_dir: r"C:\work\with space\target\debug\deps".into(),
+            build_out: None,
+            workspace: Some(win_ws),
+            unmap_workspace: None,
+        };
+        let paths_b = Paths {
+            target_dir: r"D:\other repo\target".into(),
+            out_dir: r"D:\other repo\target\debug\deps".into(),
+            build_out: None,
+            workspace: Some(Workspace {
+                real: r"D:\other repo".into(),
+                spelled: r"D:\other repo".into(),
+                manifest_dir: r"D:\other repo\crates\a".into(),
+            }),
+            unmap_workspace: None,
+        };
+        let dep_a = "C:\\work\\with space\\target\\debug\\deps\\a.d: C:/work/with\\ space/src/lib.rs\n\nC:/work/with\\ space/src/lib.rs:\n";
+        let templated = paths_a.depinfo_paths(dep_a, false).unwrap();
+        assert!(templated.contains("$FORGE{WORKSPACE_SLASH}"), "{templated}");
+        assert!(!templated.contains("with space") && !templated.contains(r"with\ space"), "{templated}");
+        let expanded = paths_b.depinfo_paths(&templated, true).unwrap();
+        assert_eq!(expanded, "D:\\other repo\\target\\debug\\deps\\a.d: D:/other\\ repo/src/lib.rs\n\nD:/other\\ repo/src/lib.rs:\n");
+    }
+
+    #[test]
     fn only_whole_paths_are_replaced() {
         let inputs = |text: &str| replace_path(text, "/tmp/proj", "X", Text::Inputs).into_owned();
         assert_eq!(inputs("/tmp/proj/a.rs /tmp/proj\n/tmp/proj/b.rs:\n/tmp/proj:\n"), "X/a.rs X\nX/b.rs:\nX:\n");
@@ -13501,6 +13678,17 @@ mod tests {
         let msvc = f.cmdline() + " --target x86_64-pc-windows-msvc";
         let out_dir = format!("{}/release/deps", f.paths.target_dir);
         assert_eq!(remap(&msvc, true), Some(format!("--remap-path-prefix={out_dir}=/forge-objects")));
+        // Output directories with spaces still remap CodeView S_OBJNAME.
+        let spaced = f.dir.join("with space").join("release").join("deps");
+        let spaced_str = spaced.to_str().unwrap();
+        let spaced_inv = Invocation::parse([
+            "--crate-name", "foo", "src/lib.rs", "--crate-type", "lib", "--emit=dep-info,link",
+            "--out-dir", spaced_str, "--target", "x86_64-pc-windows-msvc",
+        ]).unwrap();
+        assert_eq!(
+            msvc_object_dir_remap(&spaced_inv, true),
+            Some(format!("--remap-path-prefix={spaced_str}=/forge-objects"))
+        );
         // Real paths asked for, or another target.
         assert_eq!(remap(&msvc, false), None);
         assert_eq!(remap(&(f.cmdline() + " --target x86_64-unknown-linux-gnu"), true), None);
@@ -14660,6 +14848,12 @@ mod tests {
 
         // Warm primary package with template-safe `OUT_DIR` (`build.rs`) is gated off just like cold.
         assert!(checkout_remaps(&unix_inv, Some(&safe_out), true, true)[1].is_some());
+        // Non-workspace dependency with spaces in `OUT_DIR` still remaps `OUT_DIR`.
+        let spaced_out = (format!("{out_dir} with space"), "/forge-out-dir/foo".to_string());
+        assert_eq!(
+            checkout_remaps(&unix_inv, Some(&spaced_out), false, false)[1].as_deref(),
+            Some(format!("--remap-path-prefix={out_dir} with space=/forge-out-dir/foo").as_str())
+        );
         // Template-unsafe `OUT_DIR` is not remapped on cold builds, so it does not gate warm either.
         for bad in ["$bad", "#bad", "\"bad", ": bad"] {
             let unsafe_out = (format!("{out_dir}{bad}"), "/forge-out-dir/foo".to_string());

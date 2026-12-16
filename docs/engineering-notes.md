@@ -1221,8 +1221,8 @@ is active (default for local Forge dev builds outside CI, or with
 `FORGE_STORE_INCREMENTAL=1`), warm edits retain the cold session's `.` path
 mapping across warm edits (set `FORGE_STORE_INCREMENTAL=0` to revert warm
 edits to unmapped local paths). Checkout-specific mappings such as `build.rs`
-`OUT_DIR` or MSVC `/forge-objects` allow local reuse only. Not on Windows
-hosts.
+`OUT_DIR` or MSVC `/forge-objects` allow local reuse only; portable
+`v2/incr-packs/` stay Unix-only.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the
@@ -2500,8 +2500,8 @@ $env:FORGE_BACKEND = (Resolve-Path target/debug/rustc_codegen_forge.dll).Path
 ```
 
 For release builds, package the GNU driver and backend with detached debug
-symbols. Forge fingerprints the entire backend DLL on each Cargo invocation.
-Keeping DWARF beside the DLL reduces that read. The package includes both
+symbols. Forge hashes the backend DLL on first use and when its file identity
+changes, is unavailable, or is not yet settled. Keeping DWARF beside the DLL reduces that read. The package includes both
 debug files and their GNU debug links for GDB. Choose a fresh output directory.
 Running `forge setup` from the package also installs both debug files.
 An MSVC build (`x86_64-pc-windows-msvc` host) needs no `objcopy`: its linker

@@ -328,6 +328,22 @@ fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Opens `path` (file or directory, following symlinks) for metadata queries
+/// only (`FILE_READ_ATTRIBUTES`), sharing full access with concurrent readers
+/// and writers.
+#[cfg(windows)]
+fn open_attributes(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
 #[cfg(windows)]
 mod block_clone {
     use std::ffi::c_void;
@@ -354,8 +370,6 @@ mod block_clone {
     const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
     const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
     /// A volume's serial number and whether it shares blocks between
     /// files, if it could be asked.
@@ -423,9 +437,7 @@ mod block_clone {
     /// [`volume`] for the nearest existing ancestor of `path` (links followed).
     pub(super) fn path_volume(path: &Path) -> Option<(u32, bool)> {
         let abs = std::path::absolute(path).ok()?;
-        let dir = abs.ancestors().find_map(|p| {
-            fs::File::options().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).ok()
-        })?;
+        let dir = abs.ancestors().find_map(|p| super::open_attributes(p).ok())?;
         volume(&dir).ok()
     }
 
@@ -703,6 +715,10 @@ pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
     };
     #[cfg(not(unix))]
     let Ok(changed) = md.modified() else { return false };
+    settled_time(changed, at)
+}
+
+fn settled_time(changed: SystemTime, at: SystemTime) -> bool {
     let nanos = changed.duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let margin = match nanos {
         0 => Duration::from_secs(2),
@@ -710,6 +726,206 @@ pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
         _ => Duration::from_millis(20),
     };
     changed + margin < at
+}
+
+/// Stable per-file identity (device/volume, 128-bit file id / inode, size, mtime, ctime).
+///
+/// On Unix, reads `(st_dev, st_ino, st_size, mtime, ctime)` from `fs::Metadata`.
+/// On Windows, queries `GetFileInformationByHandleEx` for `FileIdInfo` (128-bit
+/// file ID, required for uniqueness on ReFS Dev Drives) and `FileBasicInfo`
+/// (`ChangeTime` is the NTFS/ReFS kernel-maintained equivalent of POSIX `ctime`)
+/// using a metadata-only handle (`FILE_READ_ATTRIBUTES`), returning `None` on
+/// filesystems without stable file IDs or `ChangeTime`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FileIdentity {
+    pub dev: u64,
+    pub ino: u128,
+    pub len: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(md: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            dev: md.dev(),
+            ino: md.ino() as u128,
+            len: md.len(),
+            mtime: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            ctime: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+        })
+    }
+
+    pub(crate) fn from_file(file: &fs::File) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            Self::from_metadata(&file.metadata().ok()?)
+        }
+        #[cfg(windows)]
+        {
+            win_file_id::from_file(file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            None
+        }
+    }
+
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            Self::from_metadata(&fs::metadata(path).ok()?)
+        }
+        #[cfg(windows)]
+        {
+            win_file_id::from_path(path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    /// Reuses an existing `fs::Metadata` on Unix (zero extra `stat` syscalls)
+    /// and queries by path on non-Unix platforms.
+    pub(crate) fn from_path_with_metadata(path: &Path, md: &fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let _ = path;
+            Self::from_metadata(md)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = md;
+            Self::from_path(path)
+        }
+    }
+
+    pub(crate) fn same_file(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+
+    pub(crate) fn settled(&self, at: SystemTime) -> bool {
+        let to_time = |secs: i64, nsec: i64| -> Option<SystemTime> {
+            let secs = u64::try_from(secs).ok()?;
+            let nsec = u32::try_from(nsec).ok()?;
+            Some(UNIX_EPOCH + Duration::new(secs, nsec))
+        };
+        let Some(ctime) = to_time(self.ctime, self.ctime_nsec) else { return false };
+        #[cfg(windows)]
+        let changed = match to_time(self.mtime, self.mtime_nsec) {
+            Some(mtime) => ctime.max(mtime),
+            None => return false,
+        };
+        #[cfg(not(windows))]
+        let changed = ctime;
+        settled_time(changed, at)
+    }
+}
+
+#[cfg(windows)]
+mod win_file_id {
+    use std::ffi::c_void;
+    use std::fs;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use super::FileIdentity;
+
+    const FILE_BASIC_INFO_CLASS: u32 = 0;
+    const FILE_ID_INFO_CLASS: u32 = 18;
+    /// 100-nanosecond ticks between 1601-01-01 and 1970-01-01.
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileBasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            info_class: u32,
+            info: *mut c_void,
+            buffer_size: u32,
+        ) -> i32;
+    }
+
+    /// # Safety
+    ///
+    /// `T` must match the exact Win32 structure layout expected by `info_class`.
+    unsafe fn query<T: Default>(file: &fs::File, info_class: u32) -> Option<T> {
+        let mut out = T::default();
+        // SAFETY: `file` is a valid open handle, the caller guarantees `T`
+        // matches `info_class`, and `out` lives for the synchronous Win32 call.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                info_class,
+                (&mut out as *mut T).cast::<c_void>(),
+                size_of::<T>() as u32,
+            )
+        };
+        (ok != 0).then_some(out)
+    }
+
+    fn filetime_to_unix(ticks: i64) -> Option<(i64, i64)> {
+        if ticks <= 0 {
+            return None;
+        }
+        let unix_ticks = ticks.checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)?;
+        let secs = unix_ticks.div_euclid(10_000_000);
+        let nsec = unix_ticks.rem_euclid(10_000_000) * 100;
+        Some((secs, nsec))
+    }
+
+    pub(super) fn from_file(file: &fs::File) -> Option<FileIdentity> {
+        // SAFETY: `FILE_ID_INFO_CLASS` (18) fills `FILE_ID_INFO`, matching `FileIdInfo`.
+        let id_info: FileIdInfo = unsafe { query(file, FILE_ID_INFO_CLASS)? };
+        let ino = u128::from_le_bytes(id_info.file_id);
+        if id_info.volume_serial_number == 0 || ino == 0 {
+            return None;
+        }
+        // SAFETY: `FILE_BASIC_INFO_CLASS` (0) fills `FILE_BASIC_INFO`, matching `FileBasicInfo`.
+        let basic: FileBasicInfo = unsafe { query(file, FILE_BASIC_INFO_CLASS)? };
+        let (mtime, mtime_nsec) = filetime_to_unix(basic.last_write_time)?;
+        let (ctime, ctime_nsec) = filetime_to_unix(basic.change_time)?;
+        let len = file.metadata().ok()?.len();
+        Some(FileIdentity {
+            dev: id_info.volume_serial_number,
+            ino,
+            len,
+            mtime,
+            mtime_nsec,
+            ctime,
+            ctime_nsec,
+        })
+    }
+
+    pub(super) fn from_path(path: &Path) -> Option<FileIdentity> {
+        let file = super::open_attributes(path).ok()?;
+        from_file(&file)
+    }
 }
 
 /// Bytes of `path` that no clone shares: 0 for a file whose blocks are all
@@ -13557,6 +13773,42 @@ mod tests {
         assert_eq!(max_incremental_pack_bytes(1_000_000), 16 << 20);
         assert_eq!(max_incremental_pack_bytes(DEFAULT_INCR_MAX_BYTES), 96 << 20);
         assert_eq!(max_incremental_pack_bytes(4 << 30), 128 << 20);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_identity_tracks_hardlinks_and_mtime_preserving_rewrites() {
+        let dir = test_dir("file-identity");
+        let a = dir.join("a.bin");
+        let copy = dir.join("copy.bin");
+        let link = dir.join("link.bin");
+        fs::write(&a, b"first-content").unwrap();
+        fs::write(&copy, b"first-content").unwrap();
+        fs::hard_link(&a, &link).unwrap();
+
+        let id_a = FileIdentity::from_path(&a).unwrap();
+        let id_file = FileIdentity::from_file(&fs::File::open(&a).unwrap()).unwrap();
+        let id_copy = FileIdentity::from_path(&copy).unwrap();
+        let id_link = FileIdentity::from_path(&link).unwrap();
+        assert_eq!(id_a, id_file);
+        assert!(id_a.same_file(&id_link));
+        assert!(!id_a.same_file(&id_copy));
+        assert!(id_a.settled(SystemTime::now() + Duration::from_secs(3)));
+
+        // Rewriting with the same length while restoring the original mtime
+        // must still change the identity (Unix st_ctime / Windows ChangeTime).
+        let old_mtime = fs::metadata(&a).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        let mut f = fs::File::options().write(true).truncate(true).open(&a).unwrap();
+        f.write_all(b"other-content").unwrap();
+        f.set_modified(old_mtime).unwrap();
+        drop(f);
+
+        let id_after = FileIdentity::from_path(&a).unwrap();
+        assert!(id_a.same_file(&id_after));
+        assert_eq!(id_a.len, id_after.len);
+        assert_ne!(id_a, id_after, "mtime-preserving rewrite must change file identity");
 
         let _ = fs::remove_dir_all(&dir);
     }
