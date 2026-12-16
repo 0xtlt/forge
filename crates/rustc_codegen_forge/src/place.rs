@@ -671,7 +671,7 @@ fn allow_simd_vector_copy(
     }
 }
 
-fn simd_vector_copy_ok(fx: &FunctionCx<'_, '_, '_>, size_bytes: u64) -> bool {
+pub(crate) fn simd_vector_copy_ok(fx: &FunctionCx<'_, '_, '_>, size_bytes: u64) -> bool {
     allow_simd_vector_copy(
         fx.tcx.sess.target.arch == Arch::Wasm32,
         fx.mcx.module.decls.wasm_simd(),

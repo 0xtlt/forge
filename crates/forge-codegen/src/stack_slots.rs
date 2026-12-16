@@ -18,8 +18,9 @@
 //!   covering all bytes before any read or invoking call).
 //! * Two slots accessed by the same instruction (e.g. `memcpy(dst, src)` or
 //!   `call(sret, byref)`) always interfere.
-//! * The stack-protector canary slot, zero-sized slots, and slots unreferenced
-//!   in the IR layout are never merged with any other slot.
+//! * The stack-protector canary slot, zero-sized slots, small volatile-accessed
+//!   slots (`size <= 64`), and slots unreferenced in the IR layout are never
+//!   merged with any other slot.
 //! * An escaped slot with [`InstData::Lifetime`] markers (a *scoped* slot,
 //!   from MIR `StorageLive`/`StorageDead`) is live from its
 //!   `lifetime_start`, or any use of it, up to its `lifetime_end`, instead
@@ -348,12 +349,36 @@ pub fn color_stack_slots(
             }
         });
     }
+    // Small volatile-accessed slots (such as `black_box` barriers) keep their
+    // own frame space so independent volatile store/reload pairs do not share
+    // one stack address and trigger store-queue / mixed-width STLF stalls.
+    let mut volatile_pinned = Vec::new();
+    for &b in order {
+        for &inst in f.block_insts(b) {
+            let addr = match *f.inst(inst) {
+                InstData::Load { addr, flags, .. } | InstData::Store { addr, flags, .. }
+                    if flags.contains(MemFlags::VOLATILE) =>
+                {
+                    addr
+                }
+                _ => continue,
+            };
+            let o = origin[f.resolve(addr).index()];
+            if (o as usize) < nslots && slot_size[o as usize] <= 64 {
+                if volatile_pinned.is_empty() {
+                    volatile_pinned.resize(nslots, false);
+                }
+                volatile_pinned[o as usize] = true;
+            }
+        }
+    }
     let mut active_slots: Vec<usize> = (0..nslots)
         .filter(|&s| {
             referenced[s]
                 && slot_size[s] > 0
                 && canary != Some(s as u32)
                 && !debug_pinned.get(s).copied().unwrap_or(false)
+                && !volatile_pinned.get(s).copied().unwrap_or(false)
         })
         .collect();
     if active_slots.len() > slot_cap {
@@ -2178,5 +2203,52 @@ mod tests {
         assert_ne!(c_mixed.group_of[8], c_mixed.group_of[9], "debug slots must stay distinct");
         let total_mixed: u32 = c_mixed.groups.iter().map(|g| g.0).sum();
         assert_eq!(total_mixed, 1024 + 8 + 8, "non-debug 1 KiB slots must still share");
+    }
+
+    #[test]
+    fn small_volatile_slots_do_not_share_frame_space() {
+        let mut f = Function::new("volatile_barriers", Signature::new(&[Type::V128, Type::I64], &[Type::V128]));
+        let s_in = f.create_stack_slot(16, 16);
+        let s_ptr = f.create_stack_slot(8, 8);
+        let s_out = f.create_stack_slot(16, 16);
+        let s_norm_a = f.create_stack_slot(16, 16);
+        let s_norm_b = f.create_stack_slot(16, 16);
+        let mut ssa = SsaState::default();
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        let v_in = b.append_block_param(entry, Type::V128);
+        let ptr_in = b.append_block_param(entry, Type::I64);
+        b.switch_to_block(entry);
+
+        // Sequential non-overlapping volatile barriers of mixed sizes (16B, 8B, 16B).
+        let p_in = b.stack_addr(s_in, 0);
+        b.store(MemFlags::trusted(), v_in, p_in, 0);
+        let v1 = b.load(Type::V128, MemFlags::VOLATILE, p_in, 0);
+
+        let p_ptr = b.stack_addr(s_ptr, 0);
+        b.store(MemFlags::trusted(), ptr_in, p_ptr, 0);
+        let _p1 = b.load(Type::I64, MemFlags::VOLATILE, p_ptr, 0);
+
+        let p_out = b.stack_addr(s_out, 0);
+        b.store(MemFlags::trusted(), v1, p_out, 0);
+        let v2 = b.load(Type::V128, MemFlags::VOLATILE, p_out, 0);
+
+        // Sequential non-overlapping non-volatile slots still share one frame slot.
+        let p_na = b.stack_addr(s_norm_a, 0);
+        b.store(MemFlags::trusted(), v2, p_na, 0);
+        let v3 = b.load(Type::V128, MemFlags::trusted(), p_na, 0);
+
+        let p_nb = b.stack_addr(s_norm_b, 0);
+        b.store(MemFlags::trusted(), v3, p_nb, 0);
+        let v4 = b.load(Type::V128, MemFlags::trusted(), p_nb, 0);
+
+        b.ret(&[v4]);
+
+        let c = color_stack_slots(&f, &make_decls(), None, &[16, 8, 16, 16, 16], &[16, 8, 16, 16, 16]);
+        assert_ne!(c.group_of[0], c.group_of[1], "16B and 8B volatile slots must not share");
+        assert_ne!(c.group_of[0], c.group_of[2], "independent 16B volatile slots must not share");
+        assert_ne!(c.group_of[1], c.group_of[2], "8B and 16B volatile slots must not share");
+        assert_ne!(c.group_of[0], c.group_of[3], "volatile slot must not share with non-volatile slot");
+        assert_eq!(c.group_of[3], c.group_of[4], "non-overlapping non-volatile slots must still share");
     }
 }

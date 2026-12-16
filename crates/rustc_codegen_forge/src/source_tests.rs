@@ -213,6 +213,537 @@ pub fn unused(x: u8) {
     }
 }
 
+fn target_has_std(target: &str) -> bool {
+    rustc()
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libstd-")))
+}
+
+fn find_llvm_objdump() -> Option<PathBuf> {
+    let sysroot = rustc().args(["--print", "sysroot"]).output().ok().filter(|o| o.status.success())?;
+    let host = rustc().arg("-vV").output().ok().filter(|o| o.status.success())?;
+    let host = String::from_utf8_lossy(&host.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned))?;
+    let exe = format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX);
+    let bundled = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim()).join("lib/rustlib").join(host).join("bin").join(&exe);
+    if bundled.is_file() {
+        return Some(bundled);
+    }
+    for name in ["llvm-objdump", "objdump"] {
+        if Command::new(name).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return Some(PathBuf::from(name));
+        }
+    }
+    None
+}
+
+#[test]
+fn black_box_float_aggregates_use_v128_on_x86_64_sse2() {
+    use forge_ir::{InstData, MemFlags, Type};
+
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !target_has_std(target) {
+        eprintln!("skipped: {target} sysroot not installed");
+        return;
+    }
+    let dir = scratch("black-box-x86-sse2");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vec4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Matrix4 {
+    pub x: Vec4,
+    pub y: Vec4,
+    pub z: Vec4,
+    pub t: Vec4,
+}
+
+#[inline]
+fn vec4_transform(v: &Vec4, m: &Matrix4) -> Vec4 {
+    Vec4 {
+        x: m.x.x * v.x + m.y.x * v.y + m.z.x * v.z + m.t.x * v.w,
+        y: m.x.y * v.x + m.y.y * v.y + m.z.y * v.z + m.t.y * v.w,
+        z: m.x.z * v.x + m.y.z * v.y + m.z.z * v.z + m.t.z * v.w,
+        w: m.x.w * v.x + m.y.w * v.y + m.z.w * v.z + m.t.w * v.w,
+    }
+}
+
+#[inline]
+fn vec4_from_vec3(v: &Vec3) -> Vec4 {
+    Vec4 { x: v.x, y: v.y, z: v.z, w: 1.0 }
+}
+
+#[unsafe(no_mangle)]
+pub fn transform_single(v: &Vec4, m: &Matrix4) -> f32 {
+    let mut acc = 0.0f32;
+    for _ in 0..1000 {
+        acc += black_box(vec4_transform(black_box(v), black_box(m))).x;
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+pub fn transform_nested(v: &Vec4, m: &Matrix4) -> f32 {
+    let mut acc = 0.0f32;
+    for _ in 0..1000 {
+        acc += black_box(black_box(vec4_transform(black_box(v), black_box(m)))).x;
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+pub fn transform_array_single(v: &[f32; 4], m: &[[f32; 4]; 4]) -> f32 {
+    let mut acc = 0.0f32;
+    for _ in 0..1001 {
+        let v = black_box(v);
+        let m = black_box(m);
+        let out = black_box([
+            m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2] + m[3][0] * v[3],
+            m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2] + m[3][1] * v[3],
+            m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2] + m[3][2] * v[3],
+            m[0][3] * v[0] + m[1][3] * v[1] + m[2][3] * v[2] + m[3][3] * v[3],
+        ]);
+        acc += out[0];
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+pub fn from_vec3_nested(v: &Vec3) -> f32 {
+    let mut acc = 0.0f32;
+    for _ in 0..1000 {
+        acc += black_box(black_box(vec4_from_vec3(black_box(v)))).x;
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+pub fn const_vec4() -> f32 {
+    let a = black_box([1.0f32, 2.0, 3.0, 4.0]);
+    a[0] + a[3]
+}
+
+#[unsafe(no_mangle)]
+pub fn unused_vec4(x: f32) {
+    black_box([x; 4]);
+}
+
+#[unsafe(no_mangle)]
+pub fn black_box_vec3(v: [f32; 3]) -> f32 {
+    let a = black_box(v);
+    a[0] + a[1] + a[2]
+}
+"#,
+    )
+    .unwrap();
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-Copt-level=3",
+            "-Cpanic=abort",
+            "--target",
+            target,
+            "--emit=llvm-ir,obj",
+        ])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(dir.join("probe.ll")).unwrap();
+    let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+    forge::optimize_module(&mut m, forge::OptLevel::O3);
+
+    // 16-byte float aggregates reload via volatile v128 loads.
+    for (name, min_v128_loads) in [
+        ("transform_single", 1),
+        ("transform_nested", 2),
+        ("transform_array_single", 1),
+        ("from_vec3_nested", 2),
+        ("const_vec4", 1),
+        ("unused_vec4", 1),
+    ] {
+        let id = m.decls.func_by_name(name).unwrap();
+        let f = m.bodies[id.index()].as_ref().unwrap();
+        let mut v128_loads = 0;
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Load { ty: Type::V128, flags, .. } if flags.contains(MemFlags::VOLATILE) => {
+                        v128_loads += 1;
+                    }
+                    InstData::Store { flags, .. } => assert!(!flags.contains(MemFlags::VOLATILE), "{name}"),
+                    InstData::Return { args } if name == "const_vec4" => {
+                        assert!(
+                            !matches!(f.value_inst_data(f.list(args)[0]), Some(InstData::Fconst { .. })),
+                            "const_vec4 folded through black_box:\n{f}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(v128_loads >= min_v128_loads, "{name}: expected >= {min_v128_loads} volatile v128 loads:\n{f}");
+    }
+
+    // 12-byte `[f32; 3]` still reloads cleanly via exact 12 bytes of volatile integer loads (no v128 over-read).
+    {
+        let id = m.decls.func_by_name("black_box_vec3").unwrap();
+        let f = m.bodies[id.index()].as_ref().unwrap();
+        let mut bytes = 0;
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                if let InstData::Load { ty, flags, .. } = *f.inst(i)
+                    && flags.contains(MemFlags::VOLATILE)
+                {
+                    assert!(ty.is_int() && ty.bits() <= 64, "black_box_vec3: unexpected volatile load {ty}:\n{f}");
+                    bytes += ty.bits() / 8;
+                }
+            }
+        }
+        assert_eq!(bytes, 12, "black_box_vec3:\n{f}");
+    }
+
+    // Verify default x86-64 SSE2 object uses direct XMM loads and has zero GPR-to-XMM round-trips.
+    if let Some(objdump) = find_llvm_objdump() {
+        let obj = dir.join("probe.o");
+        let args: &[&str] = if objdump.file_name().is_some_and(|n| n.to_string_lossy().contains("llvm-objdump")) {
+            &["-d", "--x86-asm-syntax=intel"]
+        } else {
+            &["-d", "-M", "intel"]
+        };
+        let out = Command::new(&objdump).args(args).arg(&obj).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let asm = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        let mut funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut cur: Option<String> = None;
+        for line in asm.lines() {
+            if let Some(name) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')).map(|(_, n)| n) {
+                cur = Some(name.trim_start_matches('_').to_owned());
+            } else if let Some(ref name) = cur {
+                let entry = funcs.entry(name.clone()).or_default();
+                entry.push_str(line);
+                entry.push('\n');
+            }
+        }
+        for name in ["transform_single", "transform_nested", "transform_array_single", "from_vec3_nested"] {
+            let body = funcs.get(name).unwrap_or_else(|| panic!("missing {name} in:\n{asm}"));
+            assert!(
+                body.contains("movups") || body.contains("movaps"),
+                "{name}: expected direct XMM movups/movaps load:\n{body}"
+            );
+            for bad in ["\tmovd\t", "\tmovq\t", "\tpinsrq\t", "\tpunpcklqdq\t"] {
+                assert!(!body.contains(bad), "{name}: unexpected GPR-to-XMM instruction `{bad}`:\n{body}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn black_box_by_value_aggregates_keep_distinct_slots_and_xmm_on_x86_64() {
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !target_has_std(target) {
+        eprintln!("skipped: {target} sysroot not installed");
+        return;
+    }
+    let Some(objdump) = find_llvm_objdump() else {
+        eprintln!("skipped: llvm-objdump/objdump not found");
+        return;
+    };
+    let dir = scratch("black-box-x86-byval");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+#[derive(Clone, Copy)]
+pub struct Mat4 {
+    x: [f32; 4],
+    y: [f32; 4],
+    z: [f32; 4],
+    t: [f32; 4],
+}
+
+#[inline(always)]
+fn transform(v: [f32; 4], m: &Mat4) -> [f32; 4] {
+    let mut o = [0.0f32; 4];
+    for i in 0..4 {
+        o[i] = v[0] * m.x[i] + v[1] * m.y[i] + v[2] * m.z[i] + v[3] * m.t[i];
+    }
+    o
+}
+
+#[inline(always)]
+fn from_vec3(v: [f32; 3]) -> [f32; 4] {
+    [v[0], v[1], v[2], 1.0]
+}
+
+#[inline(always)]
+fn cmul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn sb_transform_single(v: [f32; 4], m: &Mat4, n: u64) -> f32 {
+    let mut acc = 0.0f32;
+    for _ in 0..n {
+        acc += black_box(transform(black_box(v), black_box(m)))[0];
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn sb_from_vec3_single(v: [f32; 3], n: u64) -> f32 {
+    let mut acc = 0.0f32;
+    for _ in 0..n {
+        acc += black_box(from_vec3(black_box(v)))[0];
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn sb_f64x2_single(a: [f64; 2], b: [f64; 2], n: u64) -> f64 {
+    let mut acc = 0.0f64;
+    for _ in 0..n {
+        acc += black_box(cmul(black_box(a), black_box(b)))[0];
+    }
+    acc
+}
+"#,
+    )
+    .unwrap();
+
+    for (tag, extra) in [("base", None), ("znver4", Some("-Ctarget-cpu=znver4"))] {
+        let obj = dir.join(format!("probe-{tag}.o"));
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display())).args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-Copt-level=3",
+            "-Cpanic=abort",
+            "--target",
+            target,
+            "--emit=obj",
+        ]);
+        if let Some(flag) = extra {
+            cmd.arg(flag);
+        }
+        let out = cmd.arg("-o").arg(&obj).arg(&src).output().unwrap();
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+
+        let dargs: &[&str] = if objdump.file_name().is_some_and(|n| n.to_string_lossy().contains("llvm-objdump")) {
+            &["-d", "--x86-asm-syntax=intel"]
+        } else {
+            &["-d", "-M", "intel"]
+        };
+        let out = Command::new(&objdump).args(dargs).arg(&obj).output().unwrap();
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        let asm = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        let mut funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut cur: Option<String> = None;
+        for line in asm.lines() {
+            if let Some(name) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')).map(|(_, n)| n) {
+                cur = Some(name.trim_start_matches('_').to_owned());
+            } else if let Some(ref name) = cur {
+                let entry = funcs.entry(name.clone()).or_default();
+                entry.push_str(line);
+                entry.push('\n');
+            }
+        }
+
+        // Collect distinct `[rbp - 0x...]` stack slots touched in each function.
+        let rbp_slots = |body: &str| -> std::collections::BTreeSet<String> {
+            let mut set = std::collections::BTreeSet::new();
+            for line in body.lines() {
+                if let Some(idx) = line.find("[rbp - ")
+                    && let Some(end) = line[idx..].find(']')
+                {
+                    set.insert(line[idx..=idx + end].to_owned());
+                }
+            }
+            set
+        };
+
+        // By-value `[f32; 4]` transform and `[f64; 2]` cmul keep loop-invariant
+        // inputs in XMM with zero GPR<->XMM rebuilds, and separate all three
+        // volatile barrier slots (`>= 3` distinct rbp offsets).
+        for name in ["sb_transform_single", "sb_f64x2_single"] {
+            let body = funcs.get(name).unwrap_or_else(|| panic!("{tag}: missing {name} in:\n{asm}"));
+            for bad in ["\tmovq\t", "\tvmovq\t", "\tpinsrq\t", "\tvpinsrq\t", "\tmovd\t", "\tvmovd\t"] {
+                assert!(!body.contains(bad), "{tag} {name}: unexpected GPR<->XMM transfer `{bad}`:\n{body}");
+            }
+            let slots = rbp_slots(body);
+            assert!(
+                slots.len() >= 3,
+                "{tag} {name}: expected >= 3 distinct volatile stack slots, got {slots:?}:\n{body}"
+            );
+        }
+
+        // `from_vec3_single` mixes a 12-byte (8B+4B) input barrier with a
+        // 16-byte v128 output barrier: the 16-byte v128 slot must not share the
+        // same stack address as the 8B+4B input slot.
+        {
+            let body = funcs.get("sb_from_vec3_single").unwrap_or_else(|| panic!("{tag}: missing sb_from_vec3_single"));
+            let mut vec_slots = std::collections::BTreeSet::new();
+            let mut int_slots = std::collections::BTreeSet::new();
+            for line in body.lines() {
+                let Some(idx) = line.find("[rbp - ") else { continue };
+                let Some(end) = line[idx..].find(']') else { continue };
+                let slot = line[idx..=idx + end].to_owned();
+                if line.contains("movups") || line.contains("movaps") {
+                    vec_slots.insert(slot);
+                } else if line.contains("\tmov\t") {
+                    int_slots.insert(slot);
+                }
+            }
+            assert!(!vec_slots.is_empty(), "{tag} sb_from_vec3_single: expected v128 barrier slot:\n{body}");
+            assert!(!int_slots.is_empty(), "{tag} sb_from_vec3_single: expected int barrier slot:\n{body}");
+            assert!(
+                vec_slots.is_disjoint(&int_slots),
+                "{tag} sb_from_vec3_single: 16B v128 slot {vec_slots:?} overlaps int slot {int_slots:?}:\n{body}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn black_box_wasm32_default_emits_no_v128() {
+    use forge_ir::{InstData, MemFlags, Type};
+
+    let Some(plugin) = plugin() else { return };
+    let target = "wasm32-unknown-unknown";
+    if !target_has_std(target) {
+        eprintln!("skipped: {target} sysroot not installed");
+        return;
+    }
+    let dir = scratch("black-box-wasm32");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vec4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+#[unsafe(no_mangle)]
+pub fn vec4_struct(x: f32) -> f32 {
+    let v = black_box(Vec4 { x, y: 2.0, z: 3.0, w: 4.0 });
+    v.x + v.w
+}
+
+#[unsafe(no_mangle)]
+pub fn vec4_array(a: [f32; 4]) -> f32 {
+    let v = black_box(a);
+    v[0] + v[3]
+}
+
+#[unsafe(no_mangle)]
+pub fn f64_pair(a: [f64; 2]) -> f64 {
+    let v = black_box(a);
+    v[0] + v[1]
+}
+
+#[unsafe(no_mangle)]
+pub fn vec3_array(a: [f32; 3]) -> f32 {
+    let v = black_box(a);
+    v[0] + v[1] + v[2]
+}
+"#,
+    )
+    .unwrap();
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-Copt-level=3",
+            "-Cpanic=abort",
+            "--target",
+            target,
+            "--emit=llvm-ir,obj",
+        ])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(dir.join("probe.ll")).unwrap();
+    assert!(!ir.contains("v128"), "default wasm32 IR must not contain v128:\n{ir}");
+    let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+    forge::optimize_module(&mut m, forge::OptLevel::O3);
+    for (name, size) in [("vec4_struct", 16), ("vec4_array", 16), ("f64_pair", 16), ("vec3_array", 12)] {
+        let id = m.decls.func_by_name(name).unwrap();
+        let f = m.bodies[id.index()].as_ref().unwrap();
+        let mut bytes = 0;
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                for r in f.inst_results(i) {
+                    assert_ne!(f.value_type(r), Type::V128, "{name}: unexpected v128 in optimized wasm32 IR:\n{f}");
+                }
+                if let InstData::Load { ty, flags, .. } = *f.inst(i)
+                    && flags.contains(MemFlags::VOLATILE)
+                {
+                    assert!(ty.is_int() && ty.bits() <= 64, "{name}: unexpected volatile load {ty}:\n{f}");
+                    bytes += ty.bits() / 8;
+                }
+            }
+        }
+        assert_eq!(bytes, size, "{name}:\n{f}");
+    }
+    if let Some(objdump) = find_llvm_objdump()
+        && objdump.file_name().is_some_and(|n| n.to_string_lossy().contains("llvm-objdump"))
+    {
+        let out = Command::new(&objdump).arg("-d").arg(dir.join("probe.o")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let asm = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        assert!(!asm.contains("v128"), "default wasm32 object must not contain v128:\n{asm}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Each CGU owns both its local entry point and the data that points to
 /// it, including when Forge links the Rust IR into one module (#1316).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

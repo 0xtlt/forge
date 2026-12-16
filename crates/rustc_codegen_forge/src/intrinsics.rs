@@ -4,7 +4,7 @@
 use forge_ir::{
     AtomicOrdering, AtomicRmwOp, BinaryOp, Block, IntCC, MemFlags, MemOpKind, Type, UnaryOp, Value, VecShape,
 };
-use rustc_abi::{BackendRepr, Size};
+use rustc_abi::{BackendRepr, FieldsShape, Float, Primitive, Size, Variants};
 use rustc_middle::mir::{self, BinOp, Operand};
 use rustc_middle::ty::layout::ValidityRequirement;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
@@ -740,9 +740,52 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 fx.bcx.store(MemFlags::VOLATILE, zero, slot, 0);
                 ret.write_cvalue(fx, a);
             } else {
-                let tmp = CPlace::new_stack_slot(fx, layout);
-                tmp.write_cvalue(fx, a);
-                if matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                let use_v128 = matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                    && layout.size.bytes() > 0
+                    && layout.size.bytes() <= volatile::INLINE_BYTES
+                    && layout.size.bytes().is_multiple_of(16)
+                    && ret.try_to_ptr().is_some()
+                    && crate::place::simd_vector_copy_ok(fx, 16)
+                    && is_float_or_v128_aggregate(fx, layout);
+                let tmp = if use_v128 {
+                    let align = (layout.align.bytes() as u32).max(16);
+                    CPlace::for_ptr(fx.create_stack_slot(layout.size.bytes() as u32, align), layout)
+                } else {
+                    CPlace::new_stack_slot(fx, layout)
+                };
+                if use_v128
+                    && let Some((from_ptr, None)) = a.try_to_ptr()
+                    && matches!(from_ptr.base, crate::place::PointerBase::Addr(_))
+                {
+                    // Copy external by-ref float/SIMD aggregates straight into
+                    // the volatile barrier slot via v128 so LICM keeps
+                    // loop-invariant inputs in vector registers instead of
+                    // hoisting i64 GPR loads and repacking each iteration.
+                    let src = from_ptr.get_addr(fx);
+                    let dst = tmp.to_ptr().get_addr(fx);
+                    volatile::inline_copy_v128(
+                        &mut fx.bcx,
+                        dst,
+                        src,
+                        layout.size.bytes(),
+                        MemFlags::NOTRAP,
+                        MemFlags::NOTRAP.with(MemFlags::STACK),
+                    );
+                } else {
+                    tmp.write_cvalue(fx, a);
+                }
+                if use_v128 && let Some(dst) = ret.try_to_ptr() {
+                    let src = tmp.to_ptr().get_addr(fx);
+                    let dst = dst.get_addr(fx);
+                    volatile::inline_copy_v128(
+                        &mut fx.bcx,
+                        dst,
+                        src,
+                        layout.size.bytes(),
+                        MemFlags::VOLATILE,
+                        MemFlags::default(),
+                    );
+                } else if matches!(layout.backend_repr, BackendRepr::Memory { .. })
                     && layout.size.bytes() <= volatile::INLINE_BYTES
                     && let Some(dst) = ret.try_to_ptr()
                 {
@@ -903,6 +946,79 @@ fn vector_eq(bcx: &mut forge_ir::builder::FunctionBuilder<'_>, neon: bool, l: Va
     bcx.icmp_imm(IntCC::Eq, all, ones)
 }
 
+/// Whether a layout consists solely of naturally aligned `f32`/`f64` scalars
+/// and/or 16-byte SIMD vectors (no integer/pointer fields or enum tag), so
+/// reloading it in `v128` chunks keeps float/SIMD values in vector registers
+/// without GPR round-trips.
+fn is_float_or_v128_aggregate<'tcx>(
+    fx: &FunctionCx<'_, '_, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> bool {
+    is_float_or_v128_at(fx, layout, 0)
+}
+
+fn is_float_or_v128_at<'tcx>(
+    fx: &FunctionCx<'_, '_, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    base_off: u64,
+) -> bool {
+    match layout.backend_repr {
+        BackendRepr::Scalar(s) => {
+            matches!(s.primitive(), Primitive::Float(Float::F32 | Float::F64))
+                && base_off.is_multiple_of(layout.size.bytes())
+        }
+        BackendRepr::SimdVector { .. } => layout.size.bytes() == 16 && base_off.is_multiple_of(16),
+        BackendRepr::ScalarPair { .. } | BackendRepr::Memory { sized: true } => {
+            if !matches!(layout.variants, Variants::Single { .. }) {
+                return false;
+            }
+            match layout.fields {
+                FieldsShape::Primitive => false,
+                FieldsShape::Array { stride, count } => {
+                    if count == 0 {
+                        return false;
+                    }
+                    let elem = layout.field(fx, 0);
+                    let stride_b = stride.bytes();
+                    stride_b == elem.size.bytes()
+                        && stride_b.checked_mul(count) == Some(layout.size.bytes())
+                        && (0..count.min(4)).all(|k| is_float_or_v128_at(fx, elem, base_off + k * stride_b))
+                }
+                FieldsShape::Union(_) => {
+                    let mut saw_data = false;
+                    for i in 0..layout.fields.count() {
+                        let field = layout.field(fx, i);
+                        if field.is_1zst() {
+                            continue;
+                        }
+                        if !is_float_or_v128_at(fx, field, base_off) {
+                            return false;
+                        }
+                        saw_data = true;
+                    }
+                    saw_data
+                }
+                FieldsShape::Arbitrary { .. } => {
+                    let mut saw_data = false;
+                    for i in layout.fields.index_by_increasing_offset() {
+                        let field = layout.field(fx, i);
+                        if field.is_1zst() {
+                            continue;
+                        }
+                        let off = base_off + layout.fields.offset(i).bytes();
+                        if !is_float_or_v128_at(fx, field, off) {
+                            return false;
+                        }
+                        saw_data = true;
+                    }
+                    saw_data
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Reads `tmp` back through a volatile load so its contents are opaque.
 fn escape_and_reload<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
@@ -923,6 +1039,12 @@ fn escape_and_reload<'tcx>(
             let va = fx.bcx.load(ta, MemFlags::VOLATILE, p, 0);
             let vb = fx.bcx.load(tb, MemFlags::VOLATILE, p, b_offset.bytes() as i32);
             CValue::by_val_pair(va, vb, layout)
+        }
+        BackendRepr::SimdVector { .. } if crate::place::simd_vector_copy_ok(fx, layout.size.bytes()) => {
+            let ty = crate::simd::simd_copy_type(fx.tcx, layout);
+            let a = ptr.get_addr(fx);
+            let v = fx.bcx.load(ty, MemFlags::VOLATILE, a, 0);
+            CValue::by_val(v, layout)
         }
         _ => {
             // Through a pointer that is itself opaque: it may name `tmp` or
@@ -1513,6 +1635,22 @@ mod volatile {
     ) {
         debug_assert!(n <= INLINE_BYTES);
         let vals: Vec<_> = pieces(n).map(|(off, ty)| (off, bcx.load(ty, load_flags, src, off))).collect();
+        for (off, v) in vals {
+            bcx.store(store_flags, v, dst, off);
+        }
+    }
+
+    /// Read all 16-byte `v128` chunks before writing any of them.
+    pub(super) fn inline_copy_v128(
+        bcx: &mut FunctionBuilder<'_>,
+        dst: Value,
+        src: Value,
+        n: u64,
+        load_flags: MemFlags,
+        store_flags: MemFlags,
+    ) {
+        debug_assert!(n <= INLINE_BYTES && n.is_multiple_of(16));
+        let vals: Vec<_> = (0..n).step_by(16).map(|off| (off as i32, bcx.load(Type::V128, load_flags, src, off as i32))).collect();
         for (off, v) in vals {
             bcx.store(store_flags, v, dst, off);
         }
