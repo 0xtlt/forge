@@ -1144,6 +1144,39 @@ fn multiplies_by_a_successor_are_one_madd() {
 }
 
 #[test]
+fn accumulate_multiply_and_shift_is_madd_plus_shifted_add() {
+    use forge_aarch64::abi::Platform;
+    use forge_aarch64::lower::{Lower, LowerCtx};
+    use forge_ir::parse::parse_module;
+
+    let lower = |ty: &str, body: &str| -> Vec<MInst> {
+        let src = format!("func @f({ty}, {ty}, {ty}, {ty}) -> {ty} export {{\nblock0(acc: {ty}, a: {ty}, b: {ty}, x: {ty}):\n{body}}}\n");
+        let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let mut c = LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        std::mem::take(&mut c.insts)
+    };
+    for (ty, sz) in [("i64", Size::X), ("i32", Size::W)] {
+        for (op, shift) in [("ushr", ShiftOp::Lsr), ("sshr", ShiftOp::Asr), ("ishl", ShiftOp::Lsl)] {
+            let body = format!("  p = imul a, b\n  k = iconst.{ty} 11\n  s = {op} x, k\n  t = iadd p, s\n  r = iadd acc, t\n  return r\n");
+            let v = lower(ty, &body);
+            let madd = v.iter().find(|i| matches!(i, MInst::AluRRRR { op: Alu3Op::Madd, sz: s, .. } if *s == sz)).copied().unwrap_or_else(|| panic!("{ty} {op}: no madd: {v:?}"));
+            let MInst::AluRRRR { rd, .. } = madd else { unreachable!() };
+            assert!(v.iter().any(|i| matches!(*i, MInst::AluRRRShift { op: AluOp::Add, sz: s, rn, shift: sh, amt: 11, .. } if s == sz && rn == rd && sh == shift)), "{ty} {op}: {v:?}");
+            assert!(!v.iter().any(|i| matches!(*i, MInst::Bfm { rn, immr: 11, .. } if rn == rd)), "{ty} {op}: standalone shift left in: {v:?}");
+        }
+    }
+    // Shared inner addition and shared shift keep the generic lowering.
+    let shared = lower("i64", "  p = imul a, b\n  k = iconst.i64 11\n  s = ushr x, k\n  t = iadd p, s\n  r = iadd acc, t\n  y = bxor t, s\n  return y\n");
+    assert!(!shared.iter().any(|i| matches!(i, MInst::AluRRRShift { op: AluOp::Add, .. })), "{shared:?}");
+    // A single-use non-hoisted constant factor must keep the generic
+    // strength-reduced shifted adds, not become a materialized `madd`.
+    let constant = lower("i64", "  c = iconst.i64 24\n  p = imul a, c\n  k = iconst.i64 11\n  s = ushr x, k\n  t = iadd p, s\n  r = iadd acc, t\n  return r\n");
+    assert!(!constant.iter().any(|i| matches!(i, MInst::AluRRRR { op: Alu3Op::Madd | Alu3Op::Msub, .. })), "{constant:?}");
+}
+
+#[test]
 fn flags_feed_selects_and_increments_without_a_cset() {
     use forge_aarch64::abi::Platform;
     use forge_aarch64::lower::{Lower, LowerCtx};

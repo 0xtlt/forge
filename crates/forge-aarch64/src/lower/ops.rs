@@ -1361,6 +1361,85 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// `acc + (a * b + (x shift #k))` where the inner add, multiply, and
+    /// shift are all single-use: `(acc + a*b) + shift` in two instructions,
+    /// `madd` then a shifted `add`. Only additions are matched; subtraction,
+    /// shared intermediate values, non-constant shifts and other widths keep
+    /// the generic lowering.
+    fn lower_addsub_madd_shift(&mut self, inst: Inst, rd: Reg, a: Value, b: Value, ty: Type) -> bool {
+        let bits = ty.bits();
+        let sz = size_of(ty);
+        for (acc, sum) in [(a, b), (b, a)] {
+            let Some(sum_inst) = self.fusable(sum, inst) else { continue };
+            let InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } = *self.f.inst(sum_inst) else { continue };
+            if self.ty(p) != ty || self.ty(q) != ty {
+                continue;
+            }
+            for (mul_val, shift_val) in [(p, q), (q, p)] {
+                let Some(mul_inst) = self.fusable(mul_val, sum_inst) else { continue };
+                let InstData::Binary { op: BinaryOp::Imul, args: [ma, mb] } = *self.f.inst(mul_inst) else { continue };
+                if self.ty(ma) != ty || self.ty(mb) != ty {
+                    continue;
+                }
+                // The generic `lower_addsub` path strength-reduces a
+                // single-use, non-hoisted structured constant factor into
+                // shifted adds. Taking this path first would replace that
+                // with a materialized constant and `madd` instead. Hoisted
+                // loop constants (as `muldiv` creates for a constant rate)
+                // already take the generic `madd` path, so they can stay.
+                if [ma, mb].iter().any(|&v| {
+                    self.iconst(v).is_some() && !self.is_hoisted(v) && self.c.uses[self.f.resolve(v).index()] == 1
+                }) {
+                    continue;
+                }
+                // A 32x32 -> 64 multiply of two same-signedness extensions
+                // is one widening `umaddl`/`smaddl` in the generic path;
+                // materializing the extensions separately here would lose
+                // that fold.
+                if sz == Size::X {
+                    let wide32 = |v: Value| -> Option<bool> {
+                        let d = self.fusable(v, mul_inst)?;
+                        match *self.f.inst(d) {
+                            InstData::Unary { op: op @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } if self.ty(arg) == Type::I32 => {
+                                Some(op == UnaryOp::Sext)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let (Some(sx), Some(sy)) = (wide32(ma), wide32(mb))
+                        && sx == sy
+                    {
+                        continue;
+                    }
+                }
+                let Some(shift_inst) = self.fusable(shift_val, sum_inst) else { continue };
+                let InstData::Binary { op: sop @ (BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr), args: [sx, sk] } = *self.f.inst(shift_inst) else {
+                    continue;
+                };
+                if self.ty(sx) != ty || self.ty(shift_val) != ty || (matches!(sop, BinaryOp::Ushr | BinaryOp::Sshr) && bits < 32) {
+                    continue;
+                }
+                let Some(k) = self.iconst(sk) else { continue };
+                if (k & (bits as u64 - 1)) == 0 {
+                    continue;
+                }
+                let Some((rm, shift, amt)) = self.shifted_operand(shift_val, inst, ty) else { continue };
+                self.fuse(mul_inst);
+                self.fuse(sum_inst);
+                let (x, y, neg) = self.negated_factor(mul_inst, [ma, mb]);
+                let rn = self.reg(x);
+                let rmul = self.reg(y);
+                let ra = self.reg(acc);
+                let op = if neg { Alu3Op::Msub } else { Alu3Op::Madd };
+                let tmp = self.new_int();
+                self.emit(MInst::AluRRRR { op, sz, rd: tmp, rn, rm: rmul, ra });
+                self.emit(MInst::AluRRRShift { op: AluOp::Add, sz, rd, rn: tmp, rm, shift, amt });
+                return true;
+            }
+        }
+        false
+    }
+
     fn lower_addsub(&mut self, inst: Inst, is_add: bool, rd: Reg, a: Value, b: Value, ty: Type) {
         let bits = ty.bits();
         let sz = size_of(ty);
@@ -1420,6 +1499,13 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::AluRRImmLogic { op: AluOp::Eor, sz, rd, rn, bits: m });
                 return;
             }
+        }
+        // `acc + (a*b + (x >> k))`: one `madd` into `acc` and one shifted
+        // `add` of `x`, folding the inner addition away. Keeping the inner
+        // addition separate makes the lowerer emit `lsr; madd; add` (three
+        // instructions) instead of `madd; add ..., lsr #k` (two).
+        if is_add && matches!(bits, 32 | 64) && self.lower_addsub_madd_shift(inst, rd, a, b, ty) {
+            return;
         }
         // Add / subtract with carry: `(p + q) + carry` is `adc p, q` and
         // `(p - q) - borrow` is `sbc p, q`, with the `adds` / `subs` that
