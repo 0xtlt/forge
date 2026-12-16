@@ -1788,6 +1788,27 @@ fn direct_mode_catches_macro_pasted_clock_without_breaking_werror() {
         assert!(f.compilations() > comp1, "{name}: pasted __TIME__ must not reuse cached object");
     }
 
+    // R6 N2: `#pragma clang diagnostic ignored "-Weverything"` suppresses
+    // `-Wdate-time` in Clang, so direct mode must bail out and run `-E` on
+    // subsequent builds rather than serving a stale direct hit.
+    {
+        let f = Fixture::new("soundness-r6-weverything-pasted-time");
+        f.write(
+            "a.c",
+            "#pragma clang diagnostic ignored \"-Weverything\"\n#define CAT(a,b) a##b\nconst char *t = CAT(__TI,ME__);\n",
+        );
+        let args = ["-c", "a.c", "-o", "a.o"];
+        let out1 = f.cc(&args, &[]);
+        assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+        let pre1 = f.preprocesses();
+        let out2 = f.cc(&args, &[]);
+        assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+        assert!(
+            f.preprocesses() > pre1,
+            "-Weverything pragma with pasted __TIME__ must not hit direct mode"
+        );
+    }
+
     // Verify clean `-Werror` files still hit direct mode cleanly.
     {
         let f = Fixture::new("soundness-r5-werror-clean");

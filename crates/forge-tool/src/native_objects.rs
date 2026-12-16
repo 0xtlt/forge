@@ -26,9 +26,10 @@
 //! During the cache-miss `-E` pass, `-Wdate-time` (with `-Wno-error=date-time`
 //! so `-Werror` never breaks user builds) detects macro-expanded `__DATE__`,
 //! `__TIME__`, and `__TIMESTAMP__` (including `##`-pasted forms) and bypasses
-//! caching. As in ccache's direct mode, macro token-pasting (`##`) that
-//! dynamically constructs `__has_include` or `__has_embed` names is outside
-//! direct mode's static-scan guarantee.
+//! caching on a best-effort basis (GCC does not emit `-Wdate-time` warnings
+//! inside system headers). As in ccache's direct mode, macro token-pasting
+//! (`##`) that dynamically constructs `__has_include` or `__has_embed` names
+//! is outside direct mode's static-scan guarantee.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -723,8 +724,8 @@ fn preprocess_command_args(c: &Compile, probe_date_time: bool) -> Vec<&str> {
 }
 
 fn stderr_has_date_time_warning(stderr: &[u8]) -> bool {
-    memchr::memmem::find(stderr, b"-Wdate-time]").is_some()
-        || memchr::memmem::find(stderr, b"[-Werror=date-time]").is_some()
+    memchr::memmem::find(stderr, b"-Wdate-time").is_some()
+        || memchr::memmem::find(stderr, b"=date-time").is_some()
 }
 
 /// Preprocessing arguments without `-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP` so
@@ -1862,9 +1863,11 @@ fn skip_quoted_status(s: &[u8], i: &mut usize, quote: u8) -> Option<bool> {
 }
 
 /// Returns `true` if a `#pragma` line invokes a file-reading, PCH/module, or
-/// `-Wdate-time` diagnostic-suppression pragma (e.g. `#pragma GCC dependency`,
-/// `#pragma clang module`, `#pragma GCC pch`, `#pragma GCC pch_preprocess`,
-/// `#pragma include_alias`, `#pragma clang diagnostic ignored "-Wdate-time"`).
+/// `-Wdate-time`/`-Weverything` diagnostic-suppression pragma (e.g.
+/// `#pragma GCC dependency`, `#pragma clang module`, `#pragma GCC pch`,
+/// `#pragma GCC pch_preprocess`, `#pragma include_alias`,
+/// `#pragma clang diagnostic ignored "-Wdate-time"`,
+/// `#pragma clang diagnostic ignored "-Weverything"`).
 /// Records closed quoted strings and `//` comments on the line into `non_code`.
 fn pragma_line_is_opaque(
     line: &[u8],
@@ -1874,6 +1877,7 @@ fn pragma_line_is_opaque(
     if memchr::memmem::find(line, b"pch_preprocess").is_some()
         || memchr::memmem::find(line, b"include_alias").is_some()
         || memchr::memmem::find(line, b"date-time").is_some()
+        || memchr::memmem::find(line, b"everything").is_some()
     {
         return true;
     }
@@ -1939,8 +1943,12 @@ fn has_raw_embed_directive(s: &[u8]) -> bool {
 }
 
 /// Defense-in-depth raw-byte safety net on the spliced source buffer: bails out
-/// unconditionally if any time/embed/builtin-path/legacy-`__has_include__` token
-/// appears anywhere in raw bytes so comment/string desyncs can never hide them.
+/// unconditionally if any time/embed/legacy-`__has_include__` token appears
+/// anywhere in raw bytes so comment/string desyncs can never hide them.
+/// (`__builtin_FILE` and `__builtin_source_location` are verified in the
+/// post-scan raw-byte loop so `__has_builtin(__builtin_source_location)` in
+/// libstdc++ `<bits/version.h>` stays eligible while all other occurrences bail
+/// out.)
 fn has_raw_opaque_token(s: &[u8]) -> bool {
     [
         &b"__TIME__"[..],
@@ -1949,8 +1957,6 @@ fn has_raw_opaque_token(s: &[u8]) -> bool {
         b"__has_embed",
         b"__has_include__",
         b"__has_include_next__",
-        b"__builtin_FILE",
-        b"__builtin_source_location",
         b"pch_preprocess",
     ]
     .iter()
@@ -2007,6 +2013,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
     let mut at_line_start = true;
     let mut directives = Vec::new();
     let mut accounted_has_include: HashSet<usize> = HashSet::new();
+    let mut accounted_builtin_path: HashSet<usize> = HashSet::new();
     let mut non_code_ranges: Vec<(usize, usize)> = Vec::new();
     let mut uses_file_macro = false;
 
@@ -2302,12 +2309,44 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         || memchr::memmem::find(tail, b"dependency").is_some()
                         || memchr::memmem::find(tail, b"pch_preprocess").is_some()
                         || memchr::memmem::find(tail, b"date-time").is_some()
+                        || memchr::memmem::find(tail, b"everything").is_some()
                         || (memchr::memmem::find(tail, b"clang").is_some()
                             && memchr::memmem::find(tail, b"module").is_some())
                         || (memchr::memmem::find(tail, b"GCC").is_some()
                             && memchr::memmem::find(tail, b"pch").is_some())
                     {
                         return None;
+                    }
+                }
+                b"__has_builtin" => {
+                    let save = i;
+                    let saved_ranges = non_code_ranges.len();
+                    if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
+                        return None;
+                    }
+                    if s.get(i) == Some(&b'(') {
+                        i += 1;
+                        if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
+                            return None;
+                        }
+                        let name_start = i;
+                        if let Some(name) = read_ident(s, &mut i)
+                            && matches!(name, b"__builtin_FILE" | b"__builtin_source_location")
+                        {
+                            if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges))
+                                || s.get(i) != Some(&b')')
+                            {
+                                return None;
+                            }
+                            i += 1;
+                            accounted_builtin_path.insert(name_start);
+                        } else {
+                            i = save;
+                            non_code_ranges.truncate(saved_ranges);
+                        }
+                    } else {
+                        i = save;
+                        non_code_ranges.truncate(saved_ranges);
                     }
                 }
                 b"defined" => {
@@ -2426,6 +2465,18 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         let dir = IncludeDirective { kind, next, name };
         if !directives.contains(&dir) {
             return None;
+        }
+    }
+
+    // Defense-in-depth safety net: every raw `__builtin_FILE` /
+    // `__builtin_source_location` occurrence in the spliced buffer must be
+    // accounted for as a feature test inside `__has_builtin(...)` (as in
+    // libstdc++ `<bits/version.h>`), or bail out.
+    for needle in [&b"__builtin_FILE"[..], &b"__builtin_source_location"[..]] {
+        for pos in memchr::memmem::find_iter(s, needle) {
+            if !accounted_builtin_path.contains(&pos) {
+                return None;
+            }
         }
     }
 
@@ -3570,6 +3621,9 @@ const char *f = __FILE__;
             "const char *t = __TIMESTAMP__;\n",
             "const char *d = __DATE__;\n",
             "const char *f = __builtin_FILE();\n",
+            "const void *loc = __builtin_source_location();\n",
+            "/* __builtin_source_location */\n",
+            "#if __has_builtin(__builtin_FILE + 1)\n#endif\n",
             "#embed \"data.bin\"\n",
             "#warning don't edit\n#embed \"data.bin\"\n",
             "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\n",
@@ -3631,6 +3685,10 @@ const char *f = __FILE__;
             "#define DO_P(x) _Pragma(#x)\nDO_P(include_alias(\"a.h\", \"b.h\"))\n",
             "#pragma clang diagnostic ignored \"-Wdate-time\"\n",
             "_Pragma(\"GCC diagnostic ignored \\\"-Wdate-time\\\"\")\n",
+            "#pragma clang diagnostic ignored \"-Weverything\"\n",
+            "#pragma GCC diagnostic ignored \"-Weverything\"\n",
+            "_Pragma(\"clang diagnostic ignored \\\"-Weverything\\\"\")\n",
+            "__pragma(clang diagnostic ignored \"-Weverything\")\n",
             // Directive & unterminated-quote audit cases.
             "#if 0\ndon't /*\n*/*\n#endif\n",
             "#foo /*\n*/*\n",
@@ -3682,6 +3740,25 @@ const char *doc = "the __has_include check";
                 IncludeDirective { kind: IncludeKind::Angle, next: false, name: "stdarg.h".into() },
             ]
         );
+
+        // libstdc++ `<bits/version.h>` (GCC 14+) checks
+        // `__has_builtin(__builtin_source_location)` in a feature-test `#if`
+        // included by `<vector>` and other STL headers; this must scan cleanly
+        // without relaxing rejection of real `__builtin_FILE()` /
+        // `__builtin_source_location()` uses.
+        let libstdcxx_version_h = br##"
+#if !defined(__cpp_lib_source_location)
+# if (__cplusplus >= 202002L) && (__has_builtin(__builtin_source_location))
+#  define __glibcxx_source_location 201907L
+# endif
+#endif
+#if __has_builtin(__builtin_FILE)
+# define HAS_BUILTIN_FILE 1
+#endif
+"##;
+        let ver_scan = scan_source_for_direct(libstdcxx_version_h)
+            .expect("libstdc++ __has_builtin(__builtin_source_location) must scan cleanly");
+        assert!(ver_scan.directives.is_empty());
 
         // UTF-16 BOMs and raw NUL bytes must bail out; a leading UTF-8 BOM before
         // ordinary directives is stripped cleanly so directives remain visible.
@@ -3921,6 +3998,18 @@ const char *doc = "the __has_include check";
         assert!(stderr_has_date_time_warning(
             b"a.c:2:17: error: expansion of date or time macro is not reproducible [-Werror,-Wdate-time]\n"
         ));
+        assert!(stderr_has_date_time_warning(
+            b"a.c:2:17: warning: macro \"__TIME__\" might prevent reproducible builds [\x1b[01;35m\x1b[K-Wdate-time\x1b[m\x1b[K]\n"
+        ));
+        assert!(stderr_has_date_time_warning(
+            b"a.c:2:17: error: macro \"__TIME__\" might prevent reproducible builds [\x1b[01;31m\x1b[K-Werror=date-time\x1b[m\x1b[K]\n"
+        ));
+        assert!(stderr_has_date_time_warning(
+            b"a.c:2:17: warning: macro \"__TIME__\" might prevent reproducible builds [\x1b]8;;https://gcc.gnu.org/onlinedocs/gcc/Warning-Options.html#index-Wdate-time\x07-Wdate-time\x1b]8;;\x07]\n"
+        ));
         assert!(!stderr_has_date_time_warning(b"a.c:1:1: warning: unused variable [-Wunused-variable]\n"));
+        assert!(!stderr_has_date_time_warning(
+            b"a.c:1:1: warning: unused variable [\x1b[01;35m\x1b[K-Wunused-variable\x1b[m\x1b[K]\n"
+        ));
     }
 }
