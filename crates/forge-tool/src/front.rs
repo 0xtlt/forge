@@ -706,11 +706,53 @@ pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
     nearest?.canonicalize().ok()
 }
 
+#[cfg(not(test))]
+fn env_var_os(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+#[cfg(test)]
+fn env_var_os(name: &str) -> Option<OsString> {
+    tests::test_env_var_os(name)
+}
+
+#[cfg(not(test))]
+fn env_forge_home() -> PathBuf {
+    store::forge_home()
+}
+
+#[cfg(test)]
+fn env_forge_home() -> PathBuf {
+    tests::test_env_forge_home()
+}
+
+#[cfg(not(test))]
+fn env_has_profile_dir_name() -> bool {
+    std::env::vars_os().any(|(k, v)| {
+        !v.is_empty()
+            && k.to_str()
+                .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+    })
+}
+
+#[cfg(test)]
+fn env_has_profile_dir_name() -> bool {
+    tests::test_env_has_profile_dir_name()
+}
+
+#[cfg(not(test))]
+fn apply_test_env_to_command(_cmd: &mut Command) {}
+
+#[cfg(test)]
+fn apply_test_env_to_command(cmd: &mut Command) {
+    tests::apply_test_env_to_command(cmd);
+}
+
 /// Where `cwd`'s Cargo target directory is expected to live, for diagnostic
 /// checks (`forge doctor`, `forge store status`). Not called on the build
 /// hot path.
 pub(crate) fn project_target_dir(cwd: &Path) -> PathBuf {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let var = |name: &str| env_var_os(name).filter(|v| !v.is_empty());
     if let Some(dir) = var("CARGO_TARGET_DIR").or_else(|| var("CARGO_BUILD_TARGET_DIR")) {
         return cwd.join(dir);
     }
@@ -792,7 +834,7 @@ fn configured_targets_in(parsed: &CargoArgs, cwd: &Path, tc: Option<&Toolchain>)
     if !parsed.config_args.overrides.is_empty() {
         return tc.and_then(|tc| query_targets(tc, &parsed.config_args, &place).ok());
     }
-    let env_target = std::env::var_os("CARGO_BUILD_TARGET");
+    let env_target = env_var_os("CARGO_BUILD_TARGET");
     match read_targets(place.dirs(), env_target.as_deref()).ok()? {
         Some(targets) => Some(targets),
         None => tc.and_then(|tc| query_targets(tc, &parsed.config_args, &place).ok()),
@@ -930,11 +972,8 @@ fn fresh_profile_target(
     if elsewhere {
         return has_temp_target;
     }
-    if std::env::vars_os().any(|(k, v)| {
-        !v.is_empty()
-            && k.to_str()
-                .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
-    }) || parsed.config_args.unstable.iter().any(|z| z.contains("target-applies-to-host"))
+    if env_has_profile_dir_name()
+        || parsed.config_args.unstable.iter().any(|z| z.contains("target-applies-to-host"))
     {
         return false;
     }
@@ -2437,7 +2476,7 @@ impl ConfigPlace {
         if let Some(dir) = &config_args.directory {
             cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+        let cargo_home = env_var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
         Ok(ConfigPlace { start: Some(cwd.clone()), cwd, cargo_home })
     }
 
@@ -2454,7 +2493,7 @@ impl ConfigPlace {
     /// instead of reading `std::env::current_dir()`.
     fn in_dir(cwd: &Path, args: &CargoArgs) -> Result<ConfigPlace, String> {
         let cwd = cwd.to_path_buf();
-        let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+        let cargo_home = env_var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
         let start = if args.subcommand.as_deref() == Some("install") {
             args.project.as_ref().map(|p| cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?
         } else {
@@ -2531,7 +2570,7 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
         return query();
     }
 
-    let env_target = std::env::var_os("CARGO_BUILD_TARGET");
+    let env_target = env_var_os("CARGO_BUILD_TARGET");
     match read_targets(place.dirs(), env_target.as_deref())? {
         Some(targets) => Ok(targets),
         None => query(),
@@ -2795,6 +2834,7 @@ fn config_output(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &s
     let ConfigPlace { cwd, cargo_home, start } = place;
     let start = start.as_deref();
     let mut query = Command::new(&tc.cargo);
+    apply_test_env_to_command(&mut query);
     query.current_dir(start.unwrap_or(Path::new("/"))).env("CARGO_HOME", cargo_home);
     if !tc.nightly() || crate::wrapper::rustc_bootstrap_disabled() {
         query.env("RUSTC_BOOTSTRAP", "1");
@@ -4833,7 +4873,7 @@ fn config_sets_profile_dir_name(dirs: impl IntoIterator<Item = PathBuf>) -> Resu
 /// or cannot be parsed locally (for example due to `include` or invalid TOML).
 /// Comments mentioning `build-dir` or `target-dir` return `false`.
 pub(crate) fn cargo_config_sets_target_or_build_dir(cwd: &Path) -> bool {
-    let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+    let cargo_home = env_var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
     let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home));
     match read_build_dir_config(dirs) {
         Ok(cfg) => {
@@ -4993,6 +5033,7 @@ fn query_build_dir_metadata(
     project_dir: &Path,
 ) -> Result<(Option<PathBuf>, PathBuf), String> {
     let mut query = Command::new(&tc.cargo);
+    apply_test_env_to_command(&mut query);
     query
         .current_dir(place.start.as_deref().unwrap_or(&place.cwd))
         .env("CARGO_HOME", &place.cargo_home)
@@ -5046,19 +5087,22 @@ fn build_dir_cache_path(
     cache_dir: &Path,
     tc: &Toolchain,
     ws_root: &Path,
+    project_dir: &Path,
     source: &BuildDirTemplateSource<'_>,
     place: &ConfigPlace,
     unstable: &[String],
 ) -> PathBuf {
+    let canonical_project = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
     let mut h = Hasher::derive_key("forge build-dir metadata v1");
     h.field(&tc.version);
     h.field(ws_root.as_os_str().as_encoded_bytes());
+    h.field(canonical_project.as_os_str().as_encoded_bytes());
     h.field(source.kind);
     h.field(source.base_dir.as_os_str().as_encoded_bytes());
     h.field(source.raw_value);
     h.field(place.cargo_home.as_os_str().as_encoded_bytes());
     for var in ["CARGO_CACHE_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA"] {
-        match std::env::var_os(var) {
+        match env_var_os(var) {
             Some(v) => {
                 h.field("1");
                 h.field(v.as_os_str().as_encoded_bytes());
@@ -5081,7 +5125,7 @@ fn cached_cargo_build_dir(
     ws_root: Option<&Path>,
     source: &BuildDirTemplateSource<'_>,
 ) -> Result<PathBuf, String> {
-    let cache_dir = store::forge_home().join("cache");
+    let cache_dir = env_forge_home().join("cache");
     cached_cargo_build_dir_in(&cache_dir, tc, parsed, place, project_dir, ws_root, source)
 }
 
@@ -5101,6 +5145,7 @@ fn cached_cargo_build_dir_in(
         cache_dir,
         tc,
         &cache_root,
+        project_dir,
         source,
         place,
         &parsed.config_args.unstable,
@@ -5170,7 +5215,7 @@ fn resolve_build_dir_exact(
     ws_root_hint: Option<&Path>,
     tc: Option<&Toolchain>,
 ) -> Result<PathBuf, BuildDirUnresolved> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let var = |name: &str| env_var_os(name).filter(|v| !v.is_empty());
     let place = ConfigPlace::in_dir(cwd, parsed)
         .map_err(|e| BuildDirUnresolved::new(format!("cannot locate Cargo config: {e}")))?;
     let mut cached_ws_root: Option<Option<PathBuf>> = ws_root_hint.map(|r| Some(r.to_path_buf()));
@@ -11720,9 +11765,113 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
+    struct TestEnvOverride {
+        cargo_home: PathBuf,
+        forge_home: PathBuf,
+    }
+
+    thread_local! {
+        static TEST_ENV: std::cell::RefCell<Option<TestEnvOverride>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn test_env_var_os(name: &str) -> Option<OsString> {
+        TEST_ENV.with(|cell| {
+            let guard = cell.borrow();
+            let Some(env) = guard.as_ref() else {
+                return std::env::var_os(name);
+            };
+            match name {
+                "CARGO_HOME" => Some(env.cargo_home.as_os_str().to_os_string()),
+                "FORGE_HOME" => Some(env.forge_home.as_os_str().to_os_string()),
+                "CARGO_TARGET_DIR"
+                | "CARGO_BUILD_TARGET_DIR"
+                | "CARGO_BUILD_BUILD_DIR"
+                | "CARGO_BUILD_TARGET" => None,
+                _ => std::env::var_os(name),
+            }
+        })
+    }
+
+    pub(super) fn test_env_forge_home() -> PathBuf {
+        TEST_ENV.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|env| env.forge_home.clone())
+                .unwrap_or_else(store::forge_home)
+        })
+    }
+
+    pub(super) fn test_env_has_profile_dir_name() -> bool {
+        TEST_ENV.with(|cell| {
+            if cell.borrow().is_some() {
+                return false;
+            }
+            std::env::vars_os().any(|(k, v)| {
+                !v.is_empty()
+                    && k.to_str()
+                        .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+            })
+        })
+    }
+
+    pub(super) fn apply_test_env_to_command(cmd: &mut Command) {
+        TEST_ENV.with(|cell| {
+            let Some(env) = cell.borrow().clone() else {
+                return;
+            };
+            for var in [
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_BUILD_BUILD_DIR",
+                "CARGO_BUILD_TARGET",
+            ] {
+                cmd.env_remove(var);
+            }
+            for (k, _) in std::env::vars_os() {
+                if k.to_str()
+                    .is_some_and(|s| s.starts_with("CARGO_PROFILE_") && s.ends_with("_DIR_NAME"))
+                {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd.env("CARGO_HOME", &env.cargo_home);
+            cmd.env("FORGE_HOME", &env.forge_home);
+        });
+    }
+
+    /// Thread-local RAII guard isolating build-dir unit tests from host
+    /// `CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`,
+    /// `CARGO_BUILD_BUILD_DIR`, `CARGO_BUILD_TARGET`, `CARGO_PROFILE_*_DIR_NAME`,
+    /// and `FORGE_HOME` without mutating process-wide environment variables.
+    struct TestEnvGuard {
+        prev: Option<TestEnvOverride>,
+    }
+
+    impl TestEnvGuard {
+        fn isolated(cargo_home: PathBuf, forge_home: PathBuf) -> Self {
+            fs::create_dir_all(&cargo_home).unwrap();
+            fs::create_dir_all(&forge_home).unwrap();
+            let prev = TEST_ENV.with(|cell| {
+                cell.borrow_mut().replace(TestEnvOverride { cargo_home, forge_home })
+            });
+            Self { prev }
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            let prev = self.prev.take();
+            TEST_ENV.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+
     #[test]
     fn config_comments_do_not_trigger_build_dir_or_disable_cold_and_fresh_profile() {
         let dir = store::test_dir("config-comments-build-dir");
+        let _env = TestEnvGuard::isolated(dir.join("cargo-home"), dir.join("forge-home"));
         let ws = dir.join("ws");
         fs::create_dir_all(ws.join(".cargo")).unwrap();
         fs::create_dir_all(ws.join("src")).unwrap();
@@ -11770,6 +11919,7 @@ mod tests {
     #[test]
     fn resolve_build_dir_handles_config_precedence_templates_and_metadata_cache() {
         let dir = store::test_dir("resolve-build-dir-templates");
+        let _env = TestEnvGuard::isolated(dir.join("cargo-home"), dir.join("forge-home"));
         let ws = dir.join("ws");
         fs::create_dir_all(ws.join(".cargo")).unwrap();
         fs::create_dir_all(ws.join("src")).unwrap();
@@ -11879,11 +12029,104 @@ mod tests {
             base_dir: &ws.join(".cargo"),
             raw_value: bogus_template,
         };
-        let bogus_cache = build_dir_cache_path(&cache_dir, &tc, &ws, &bogus_source, &place, &[]);
+        let bogus_cache = build_dir_cache_path(&cache_dir, &tc, &ws, &ws, &bogus_source, &place, &[]);
         assert!(cached_cargo_build_dir_in(&cache_dir, &tc, &build_cmd, &place, &ws, Some(&ws), &bogus_source).is_err());
         assert!(!bogus_cache.exists(), "failed template lookup must not write cache");
         let err = resolve_build_dir_exact(&build_cmd, &ws, &ws, Some(&ws), Some(&tc)).unwrap_err();
         assert!(err.0.contains("build.build-dir"), "{err:?}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn build_dir_cache_separates_excluded_subcrate_from_outer_workspace() {
+        let dir = store::test_dir("build-dir-excluded-subcrate");
+        let _env = TestEnvGuard::isolated(dir.join("cargo-home"), dir.join("forge-home"));
+        let ws = dir.join("ws");
+        let member = ws.join("a");
+        let excluded = ws.join("x");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::create_dir_all(excluded.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\nexclude = [\"x\"]\n").unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        fs::write(member.join("src/lib.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+        fs::write(excluded.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        fs::write(excluded.join("src/lib.rs"), "pub fn x() -> u32 { 2 }\n").unwrap();
+
+        let raw_hash_template = format!("{}/hash-bd/{{workspace-path-hash}}", dir.display());
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            format!("[build]\nbuild-dir = \"{}\"\n", raw_hash_template.replace('\\', "\\\\")),
+        )
+        .unwrap();
+
+        // Both `ws` and excluded `ws/x` see the same `workspace_root(&...)` heuristic.
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        assert_eq!(workspace_root(&ws), Some(canonical_ws.clone()));
+        assert_eq!(workspace_root(&excluded), Some(canonical_ws.clone()));
+
+        let tc = Toolchain {
+            cargo: env!("CARGO").into(),
+            rustc: option_env!("RUSTC").unwrap_or("rustc").into(),
+            version: format!("rustc 1.100.1\nhost: {HOST_TARGET}\nrelease: 1.100.1\n"),
+            source: Source::Default,
+            dir: None,
+            direct_rustc: None,
+        };
+        let build_cmd = parse("build");
+        let cache_dir = dir.join("cache");
+        let cargo_home = dir.join("cargo-home");
+        let ws_place = ConfigPlace {
+            cwd: ws.clone(),
+            cargo_home: cargo_home.clone(),
+            start: Some(ws.clone()),
+        };
+        let excluded_place = ConfigPlace {
+            cwd: excluded.clone(),
+            cargo_home,
+            start: Some(excluded.clone()),
+        };
+        let source = BuildDirTemplateSource {
+            kind: "config",
+            base_dir: &ws.join(".cargo"),
+            raw_value: &raw_hash_template,
+        };
+
+        // Cache keys must differ for `ws` vs excluded `ws/x` even with identical `ws_root`.
+        let ws_cache = build_dir_cache_path(&cache_dir, &tc, &canonical_ws, &ws, &source, &ws_place, &[]);
+        let excluded_cache = build_dir_cache_path(&cache_dir, &tc, &canonical_ws, &excluded, &source, &excluded_place, &[]);
+        assert_ne!(ws_cache, excluded_cache);
+
+        // `cargo metadata` resolves distinct `build_directory` paths and both stay cached independently.
+        let ws_bd = cached_cargo_build_dir_in(&cache_dir, &tc, &build_cmd, &ws_place, &ws, Some(&canonical_ws), &source).unwrap();
+        let excluded_bd = cached_cargo_build_dir_in(&cache_dir, &tc, &build_cmd, &excluded_place, &excluded, Some(&canonical_ws), &source).unwrap();
+        assert_ne!(ws_bd, excluded_bd);
+        assert!(ws_bd.starts_with(dir.join("hash-bd")), "{ws_bd:?}");
+        assert!(excluded_bd.starts_with(dir.join("hash-bd")), "{excluded_bd:?}");
+        assert!(!ws_bd.to_string_lossy().contains('{'), "{ws_bd:?}");
+        assert!(!excluded_bd.to_string_lossy().contains('{'), "{excluded_bd:?}");
+
+        let bogus_tc = Toolchain {
+            cargo: dir.join("does-not-exist-cargo"),
+            rustc: tc.rustc.clone(),
+            version: tc.version.clone(),
+            source: tc.source,
+            dir: tc.dir.clone(),
+            direct_rustc: None,
+        };
+        assert_eq!(
+            cached_cargo_build_dir_in(&cache_dir, &bogus_tc, &build_cmd, &ws_place, &ws, Some(&canonical_ws), &source).unwrap(),
+            ws_bd
+        );
+        assert_eq!(
+            cached_cargo_build_dir_in(&cache_dir, &bogus_tc, &build_cmd, &excluded_place, &excluded, Some(&canonical_ws), &source).unwrap(),
+            excluded_bd
+        );
+
+        // End-to-end `resolve_build_dir_exact` also resolves distinct paths under isolated `FORGE_HOME`.
+        assert_eq!(resolve_build_dir_exact(&build_cmd, &ws, &ws, None, Some(&tc)), Ok(ws_bd));
+        assert_eq!(resolve_build_dir_exact(&build_cmd, &excluded, &excluded, None, Some(&tc)), Ok(excluded_bd));
 
         fs::remove_dir_all(dir).unwrap();
     }
