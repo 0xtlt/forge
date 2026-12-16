@@ -268,3 +268,129 @@ fn store_explain_escapes_control_characters_from_records() {
     assert!(report.contains("the newest differs in cfg: added x\\u{1b}]8;;https://evil.example\\u{7}click\\u{1b}]8;;\\u{7}\n"), "{report}");
     assert_eq!(report.lines().count(), 3, "{report}");
 }
+
+/// Build-script compiler feature probes compiled into `OUT_DIR` (or a
+/// subdirectory of `OUT_DIR`, like `proc-macro2`, `anyhow`, and `thiserror`)
+/// run before Cargo writes the build script's finished transcript. They must
+/// still be stored and reused across fresh target directories without
+/// weakening watched-directory tracking for the package's own crate.
+#[test]
+fn build_script_probes_in_out_dir_are_stored_and_reused() {
+    let s = Sandbox::new("build-script-probe");
+    let root = s.0.join("probe-crate");
+    fs::create_dir_all(root.join("src/probe")).unwrap();
+    fs::create_dir_all(root.join("watched")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"probe-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n").unwrap();
+    fs::write(root.join("src/probe/sub.rs"), "pub fn probe_sub() -> u32 { 1 }\n").unwrap();
+    fs::write(root.join("src/probe/root.rs"), "pub fn probe_root() -> u32 { 2 }\n").unwrap();
+    fs::write(root.join("watched/item.txt"), "v1\n").unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"use std::env;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn run_probe(source: &str, out_dir: &Path, cfg: &str) {
+    let rustc = env::var_os("RUSTC").unwrap();
+    let wrapper = env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty());
+    let mut cmd = match wrapper {
+        Some(w) => {
+            let mut c = Command::new(w);
+            c.arg(rustc);
+            c
+        }
+        None => Command::new(rustc),
+    };
+    let status = cmd
+        .arg(format!("--cfg={cfg}"))
+        .arg("--edition=2021")
+        .arg("--crate-name=probe_pkg")
+        .arg("--crate-type=lib")
+        .arg("--cap-lints=allow")
+        .arg("--emit=dep-info,metadata")
+        .arg("--out-dir")
+        .arg(out_dir)
+        .arg(source)
+        .status()
+        .unwrap();
+    assert!(status.success(), "probe {source} failed");
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=src/probe/sub.rs");
+    println!("cargo:rerun-if-changed=src/probe/root.rs");
+    println!("cargo:rerun-if-changed=watched");
+    println!("cargo:rerun-if-env-changed=PROBE_ROOT");
+    let out = env::var_os("OUT_DIR").unwrap();
+    let out_path = Path::new(&out);
+    let sub = out_path.join("probe");
+    fs::create_dir_all(&sub).unwrap();
+    run_probe("src/probe/sub.rs", &sub, "probe_sub");
+    fs::remove_dir_all(&sub).unwrap();
+    if env::var_os("PROBE_ROOT").is_some() {
+        run_probe("src/probe/root.rs", out_path, "probe_root");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let t1 = s.0.join("t1");
+    let t2 = s.0.join("t2");
+    let t3 = s.0.join("t3");
+    let t4 = s.0.join("t4");
+    let t5 = s.0.join("t5");
+
+    // 1. Cold build: build script + 2 probes + lib = 4 units, all stored.
+    let stderr1 = s.forge(
+        &root,
+        &["build", "--explain-misses"],
+        &[("CARGO_TARGET_DIR", t1.to_str().unwrap()), ("PROBE_ROOT", "1")],
+    );
+    assert!(stderr1.contains("0 units from the store, 4 compiled (4 added to the store)"), "{stderr1}");
+    assert!(!stderr1.contains("untracked build input"), "{stderr1}");
+
+    // 2. Fresh target dir: every unit (including both probes) hits the store.
+    let stderr2 = s.forge(
+        &root,
+        &["build", "--explain-misses"],
+        &[("CARGO_TARGET_DIR", t2.to_str().unwrap()), ("PROBE_ROOT", "1")],
+    );
+    assert!(stderr2.contains("4 units from the store") && stderr2.contains(" 0 compiled"), "{stderr2}");
+    assert!(!stderr2.contains("--explain-misses"), "{stderr2}");
+
+    // 3. Editing a probe source invalidates that probe cleanly (no stale hit).
+    fs::write(root.join("src/probe/sub.rs"), "pub fn probe_sub() -> u32 { 99 }\n").unwrap();
+    let stderr3 = s.forge(
+        &root,
+        &["build", "--explain-misses"],
+        &[("CARGO_TARGET_DIR", t3.to_str().unwrap()), ("PROBE_ROOT", "1")],
+    );
+    assert!(stderr3.contains("3 units from the store") && stderr3.contains(" 1 compiled (1 added to the store)"), "{stderr3}");
+    assert!(stderr3.contains("probe/sub.rs changed"), "{stderr3}");
+
+    // 4. Editing a watched directory still invalidates the main library crate.
+    fs::write(root.join("watched/item.txt"), "v2\n").unwrap();
+    let stderr4 = s.forge(
+        &root,
+        &["build", "--explain-misses"],
+        &[("CARGO_TARGET_DIR", t4.to_str().unwrap()), ("PROBE_ROOT", "1")],
+    );
+    assert!(stderr4.contains("3 units from the store") && stderr4.contains(" 1 compiled (1 added to the store)"), "{stderr4}");
+    assert!(stderr4.contains("OUT_DIR changed"), "{stderr4}");
+
+    // 5. Rerunning build.rs in the same target dir (while the previous run's
+    // transcript still exists on disk) still hits the store for the probe.
+    let stderr5_init = s.forge(&root, &["build", "--explain-misses"], &[("CARGO_TARGET_DIR", t5.to_str().unwrap())]);
+    assert!(stderr5_init.contains("2 units from the store") && stderr5_init.contains(" 1 compiled"), "{stderr5_init}");
+    fs::write(root.join("watched/item.txt"), "v3\n").unwrap();
+    let stderr5 = s.forge(&root, &["build", "--explain-misses"], &[("CARGO_TARGET_DIR", t5.to_str().unwrap())]);
+    assert!(stderr5.contains("1 unit from the store") && stderr5.contains(" 1 compiled"), "{stderr5}");
+    assert!(!stderr5.contains("untracked build input"), "{stderr5}");
+}
