@@ -1075,6 +1075,19 @@ impl<'a> Invocation<'a> {
         self.target.is_none() && !self.is_test && (proc_macro || (library && host_side))
     }
 
+    /// Any unit whose linked artifact a host proc-macro can load or link: a
+    /// proc-macro itself, or a native unwinding library (including libraries
+    /// shared with the target side of a native unwinding build, where
+    /// [`Invocation::host_code`] is false).
+    fn host_recordable(&self) -> bool {
+        let proc_macro = self.crate_types.contains(&"proc-macro");
+        let library = !self.crate_types.is_empty() && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"));
+        self.target.is_none()
+            && !self.is_test
+            && self.emit.contains(&"link")
+            && (proc_macro || (library && !self.panic_abort && !self.abort_overridden))
+    }
+
     /// Can this unit load a proc-macro that looks for the package's
     /// directory when it runs (`std::env::var("CARGO_MANIFEST_DIR")`: the
     /// name is in its dylib)? It can then read files rustc knows nothing
@@ -5338,7 +5351,7 @@ fn host_unit_done(ctx: &Ctx, inv: &Invocation, forge_marker: Option<&Path>) {
     if !ctx.host_macros {
         return;
     }
-    if inv.host_code(ctx) {
+    if inv.host_recordable() {
         match forge_marker {
             Some(marker) => HostRecord::of(inv, marker).write(),
             None => drop(fs::remove_file(HostRecord::file(inv.out_dir, &format!("lib{}", inv.output_stem())))),
@@ -8103,7 +8116,9 @@ fn run_invocation(
     }
     let code = run_unit(&ctx, &inv, compiler, rargs, expanded, marker.as_deref(), is_response_file, cargo_incr_dir, warm_cargo_incr);
     if code == 0 {
-        host_unit_done(&ctx, &inv, marker.as_deref());
+        // An inline LLVM retry writes `marker` before compiling with LLVM, so
+        // only record Forge as the producer when `marker` still does not exist.
+        host_unit_done(&ctx, &inv, marker.as_deref().filter(|m| !m.exists()));
     }
     code
 }
@@ -11345,6 +11360,77 @@ mod tests {
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
+    }
+
+    #[test]
+    fn unwinding_native_build_records_and_demotes_shared_host_libraries() {
+        let mut f = Fixture::new("host-fallback-unwind");
+        f.ctx.host_macros = true;
+        f.ctx.unwind = true;
+        let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
+        f.ctx.session = Some(session.clone());
+        let t = f.paths.target_dir.clone();
+
+        // Native unwinding build (`dev` profile): libraries are shared with
+        // the target side (`host_code` is false, `target_code` is true), and
+        // Cargo pipelining passes `.rmeta` externs between library crates.
+        let base_cmd = host_cmdline(&f, "base", "lib", &[]);
+        let shared_cmd = host_cmdline(&f, "shared", "lib", &["base"]).replace("libbase-1.rlib", "libbase-1.rmeta");
+        let mac_cmd = host_cmdline(&f, "mac", "proc-macro", &["shared"]);
+        let [base, shared, mac] = [&base_cmd, &shared_cmd, &mac_cmd].map(|cmd| parse_invocation(cmd).unwrap());
+        assert!(!base.host_code(&f.ctx) && base.target_code(&f.ctx) && base.host_recordable());
+        assert!(!shared.host_code(&f.ctx) && shared.target_code(&f.ctx) && shared.host_recordable());
+        assert!(mac.host_code(&f.ctx) && mac.host_recordable());
+
+        // Check-only (metadata without link) and panic=abort target libraries
+        // are not recorded as host-linkable artifacts.
+        let check_cmd = base_cmd.replace("--emit=dep-info,metadata,link", "--emit=dep-info,metadata");
+        assert!(!parse_invocation(&check_cmd).unwrap().host_recordable());
+        let abort_cmd = format!("{base_cmd} -C panic=abort");
+        assert!(!parse_invocation(&abort_cmd).unwrap().host_recordable());
+
+        for inv in [&base, &shared, &mac] {
+            host_unit(&f, inv);
+        }
+        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).is_some());
+        assert!(HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).is_some());
+        assert!(HostRecord::of_artifact(&mac.out_dir.join(format!("libmac-1.{}", std::env::consts::DLL_EXTENSION))).is_some());
+
+        // Metadata-only check must not erase an existing library host record.
+        host_unit_done(&f.ctx, &parse_invocation(&check_cmd).unwrap(), None);
+        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).is_some());
+
+        // A crash during macro expansion must demote the proc-macro AND all
+        // transitive shared native libraries (including across `.rmeta` edges).
+        let user_cmd = format!(
+            "{} --extern mac={t}/release/build/mac/out/libmac-1.{}",
+            f.cmdline().replace("-C panic=abort ", "").replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
+        );
+        let user = parse_invocation(&user_cmd).unwrap();
+        fs::create_dir_all(user.out_dir).unwrap();
+        let before = SystemTime::now();
+        let marked = |inv: &Invocation| llvm_only_marker(&f.ctx, inv).exists();
+
+        assert!(note_host_failure(&f.ctx, &user, None, Exit { code: None, signal: Some(11) }, b"", before));
+        assert!(marked(&mac) && marked(&shared) && marked(&base), "proc-macro and transitive shared libs must all be demoted");
+        assert_eq!(marker_reason(&llvm_only_marker(&f.ctx, &shared)), format!("{HOST_LIB_REASON}`mac`"));
+        assert_eq!(marker_reason(&llvm_only_marker(&f.ctx, &base)), format!("{HOST_LIB_REASON}`mac`"));
+
+        // Recompiling all three with LLVM removes their host records.
+        for inv in [&base, &shared, &mac] {
+            host_unit(&f, inv);
+        }
+        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).is_none());
+        assert!(HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).is_none());
+        assert!(host_macros_in_reach(&user).is_empty());
+
+        // If the crate still crashes identically with all host libraries on
+        // LLVM, every pending marker (proc-macro and shared libs) is cleared.
+        assert!(!note_host_failure(&f.ctx, &user, None, Exit { code: None, signal: Some(11) }, b"", before));
+        assert!(!marked(&mac) && !marked(&shared) && !marked(&base));
+        assert!(fs::read_to_string(&session).unwrap().ends_with("hostclear\tuser\t0\t0\t\n"));
     }
 
     /// The crash signals are this host's: SIGBUS and SIGSYS are not the
