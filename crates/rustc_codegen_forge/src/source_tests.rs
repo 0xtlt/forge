@@ -1889,3 +1889,111 @@ pub mod m2 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 3- and 4-chunk wide `simd_shuffle` (including the 64-byte -> 16-byte
+/// `vld4q_u8` deinterleave pattern) lowers via vector shuffles and matches the
+/// expected lanes at `-O0` and `-O2`.
+#[test]
+fn wide_simd_shuffle_three_and_four_chunks_run_correctly() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wide-simd-shuffle");
+    let src = dir.join("wide_shuffle.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![allow(internal_features)]
+#![feature(core_intrinsics, repr_simd)]
+
+use core::intrinsics::simd::simd_shuffle;
+use std::hint::black_box;
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U8x64([u8; 64]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U8x16([u8; 16]);
+
+#[repr(simd)]
+struct U32x16([u32; 16]);
+
+#[inline(never)]
+fn deinterleave4(a: U8x64, b: U8x64) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
+    unsafe {
+        const I0: U32x16 = U32x16([0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60]);
+        const I1: U32x16 = U32x16([1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61]);
+        const I2: U32x16 = U32x16([2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62]);
+        const I3: U32x16 = U32x16([3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63]);
+        let r0: U8x16 = simd_shuffle(a, b, I0);
+        let r1: U8x16 = simd_shuffle(a, b, I1);
+        let r2: U8x16 = simd_shuffle(a, b, I2);
+        let r3: U8x16 = simd_shuffle(a, b, I3);
+        (
+            core::mem::transmute(r0),
+            core::mem::transmute(r1),
+            core::mem::transmute(r2),
+            core::mem::transmute(r3),
+        )
+    }
+}
+
+#[inline(never)]
+fn shuffle3(a: U8x64, b: U8x64) -> [u8; 16] {
+    unsafe {
+        // Pulls from chunks 0 (0..15), 2 (32..47), and 5 (80..95).
+        const IDX: U32x16 = U32x16([0, 33, 82, 3, 36, 85, 6, 39, 88, 9, 42, 91, 12, 45, 94, 15]);
+        let r: U8x16 = simd_shuffle(a, b, IDX);
+        core::mem::transmute(r)
+    }
+}
+
+fn main() {
+    let a = black_box(U8x64(core::array::from_fn(|i| (i as u8).wrapping_mul(3).wrapping_add(1))));
+    let b = black_box(U8x64(core::array::from_fn(|i| ((i + 64) as u8).wrapping_mul(3).wrapping_add(1))));
+    let (r0, r1, r2, r3) = deinterleave4(a, b);
+    let av: [u8; 64] = unsafe { core::mem::transmute(a) };
+    let bv: [u8; 64] = unsafe { core::mem::transmute(b) };
+    for i in 0..16 {
+        assert_eq!(r0[i], av[i * 4]);
+        assert_eq!(r1[i], av[i * 4 + 1]);
+        assert_eq!(r2[i], av[i * 4 + 2]);
+        assert_eq!(r3[i], av[i * 4 + 3]);
+    }
+    let idx = [0usize, 33, 82, 3, 36, 85, 6, 39, 88, 9, 42, 91, 12, 45, 94, 15];
+    let got3 = shuffle3(a, b);
+    for (k, &src) in idx.iter().enumerate() {
+        let want = if src < 64 { av[src] } else { bv[src - 64] };
+        assert_eq!(got3[k], want, "lane {k}");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    for opt in ["0", "2"] {
+        let bin = dir.join(format!("wide_shuffle_O{opt}"));
+        let ir = dir.join(format!("wide_shuffle_O{opt}.ll"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", &format!("-Copt-level={opt}"), "--emit=link,llvm-ir", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "-O{opt} build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        if opt == "0" {
+            let ir_text = std::fs::read_to_string(&ir).unwrap();
+            assert!(ir_text.contains("shuffle"), "expected vector shuffle in IR:\n{ir_text}");
+        }
+        let run = Command::new(&bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "-O{opt} run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

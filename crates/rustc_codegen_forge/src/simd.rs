@@ -2869,72 +2869,17 @@ fn try_wide_vector_intrinsic<'tcx>(
                 if try_avx_float_shuffle_256(fx, x, y, &indices, ret) {
                     return true;
                 }
-                // Re-use `x`, `y` below for the 128-bit chunk fallback.
-                let lb = (vt.shape.lane_bits() / 8) as u64;
-                let mut plan: Vec<([usize; 2], [u8; 16])> = Vec::with_capacity(rk as usize);
-                for h in 0..rk {
-                    let mut srcs: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
-                    let mut idx = [0u8; 16];
-                    for i in 0..rt.count {
-                        let lane = (h * rt.count + i) as usize;
-                        let kk = u64::from(indices[lane]);
-                        if kk >= 2 * vt.count * k {
-                            return false;
-                        }
-                        let (c, o) = ((kk * lb / 16) as usize, kk * lb % 16);
-                        let sidx = match srcs.iter().position(|&x| x == c) {
-                            Some(p) => p,
-                            None if srcs.len() < 2 => {
-                                srcs.push(c);
-                                srcs.len() - 1
-                            }
-                            None => return false,
-                        };
-                        for b in 0..lb {
-                            idx[(i * lb + b) as usize] = (sidx as u64 * 16 + o + b) as u8;
-                        }
-                    }
-                    let first = srcs[0];
-                    plan.push(([first, srcs.get(1).copied().unwrap_or(first)], idx));
-                }
-                let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
-                let all: Vec<Value> = a.into_iter().chain(b).collect();
-                let v: Vec<Value> = plan.iter().map(|&([p, q], idx)| fx.bcx.shuffle(all[p], all[q], idx)).collect();
-                store_chunks(fx, ret, &v);
+                let Some(plan) = plan_wide_shuffle_chunks(vt.count, k, rt.count, rk, (vt.shape.lane_bits() / 8) as u64, &indices) else {
+                    return false;
+                };
+                emit_wide_shuffle_chunks(fx, x, y, k, &plan, ret);
                 return true;
             }
-            let lb = (vt.shape.lane_bits() / 8) as u64;
-            let mut plan: Vec<([usize; 2], [u8; 16])> = Vec::with_capacity(rk as usize);
-            for h in 0..rk {
-                let mut srcs: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
-                let mut idx = [0u8; 16];
-                for i in 0..rt.count {
-                    let lane = (h * rt.count + i) as usize;
-                    let kk = u64::from(indices[lane]);
-                    if kk >= 2 * vt.count * k {
-                        return false;
-                    }
-                    let (c, o) = ((kk * lb / 16) as usize, kk * lb % 16);
-                    let sidx = match srcs.iter().position(|&x| x == c) {
-                        Some(p) => p,
-                        None if srcs.len() < 2 => {
-                            srcs.push(c);
-                            srcs.len() - 1
-                        }
-                        None => return false,
-                    };
-                    for b in 0..lb {
-                        idx[(i * lb + b) as usize] = (sidx as u64 * 16 + o + b) as u8;
-                    }
-                }
-                let first = srcs[0];
-                plan.push(([first, srcs.get(1).copied().unwrap_or(first)], idx));
-            }
+            let Some(plan) = plan_wide_shuffle_chunks(vt.count, k, rt.count, rk, (vt.shape.lane_bits() / 8) as u64, &indices) else {
+                return false;
+            };
             let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
-            let all: Vec<Value> = a.into_iter().chain(b).collect();
-            let v: Vec<Value> = plan.iter().map(|&([p, q], idx)| fx.bcx.shuffle(all[p], all[q], idx)).collect();
-            store_chunks(fx, ret, &v);
+            emit_wide_shuffle_chunks(fx, x, y, k, &plan, ret);
         }
         "simd_splat" => {
             let Some((rt, k)) = wide_ty(fx, ret_ty) else { return false };
@@ -11250,4 +11195,153 @@ mod x86_cpuid_gate_tests {
         assert_eq!((l7_0[0], l7_1[0]), (1, 1 << 4));
         assert_eq!(l7_0[1] & AVX512F, 0);
     }
+}
+
+#[cfg(test)]
+mod wide_shuffle_tests {
+    use super::{WideChunkPlan, plan_wide_shuffle_chunks};
+
+    #[test]
+    fn wide_shuffle_plans_up_to_four_source_chunks() {
+        let eval_plan = |plan: &WideChunkPlan, chunks: &[[u8; 16]]| -> [u8; 16] {
+            let shuf = |a: [u8; 16], b: [u8; 16], idx: [u8; 16]| -> [u8; 16] {
+                let mut out = [0u8; 16];
+                for (d, &i) in out.iter_mut().zip(&idx) {
+                    *d = if i < 16 { a[i as usize] } else { b[(i - 16) as usize] };
+                }
+                out
+            };
+            match *plan {
+                WideChunkPlan::Two([p, q], idx) => shuf(chunks[p], chunks[q], idx),
+                WideChunkPlan::Four { lo: ([p0, q0], i0), hi: ([p1, q1], i1), merge } => {
+                    let t0 = shuf(chunks[p0], chunks[q0], i0);
+                    let t1 = shuf(chunks[p1], chunks[q1], i1);
+                    shuf(t0, t1, merge)
+                }
+            }
+        };
+
+        // 4-chunk deinterleave (`vld4q_u8` on a 64-byte vector -> 16-byte result).
+        let chunks: Vec<[u8; 16]> = (0..8).map(|c| core::array::from_fn(|i| (c * 16 + i) as u8)).collect();
+        for lane_off in 0..4u32 {
+            let indices: Vec<u32> = (0..16u32).map(|i| i * 4 + lane_off).collect();
+            let plan = plan_wide_shuffle_chunks(16, 4, 16, 1, 1, &indices).expect("4-chunk deinterleave");
+            assert_eq!(plan.len(), 1);
+            assert!(matches!(plan[0], WideChunkPlan::Four { .. }));
+            let got = eval_plan(&plan[0], &chunks);
+            let want: [u8; 16] = core::array::from_fn(|i| (i as u32 * 4 + lane_off) as u8);
+            assert_eq!(got, want, "lane_off={lane_off}");
+        }
+
+        // 3-chunk cross-operand shuffle (chunks 0, 2, 5).
+        let indices3: Vec<u32> = (0..16u32)
+            .map(|i| match i % 3 {
+                0 => i,
+                1 => 32 + i,
+                _ => 80 + i,
+            })
+            .collect();
+        let plan3 = plan_wide_shuffle_chunks(16, 4, 16, 1, 1, &indices3).expect("3-chunk shuffle");
+        let got3 = eval_plan(&plan3[0], &chunks);
+        let want3: [u8; 16] = core::array::from_fn(|i| indices3[i] as u8);
+        assert_eq!(got3, want3);
+
+        // 5 distinct source chunks still fall back cleanly.
+        let indices5: Vec<u32> = [0, 16, 32, 48, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].to_vec();
+        assert!(plan_wide_shuffle_chunks(16, 4, 16, 1, 1, &indices5).is_none());
+
+        // Out-of-range lane index falls back cleanly.
+        let bad = vec![128u32; 16];
+        assert!(plan_wide_shuffle_chunks(16, 4, 16, 1, 1, &bad).is_none());
+    }
+}
+
+enum WideChunkPlan {
+    Two([usize; 2], [u8; 16]),
+    Four { lo: ([usize; 2], [u8; 16]), hi: ([usize; 2], [u8; 16]), merge: [u8; 16] },
+}
+
+fn plan_wide_shuffle_chunks(
+    in_count: u64,
+    in_chunks: u64,
+    out_count: u64,
+    out_chunks: u64,
+    lane_bytes: u64,
+    indices: &[u32],
+) -> Option<Vec<WideChunkPlan>> {
+    let mut plan = Vec::with_capacity(out_chunks as usize);
+    for h in 0..out_chunks {
+        let mut srcs: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+        let mut entries = [(0usize, 0u8); 16];
+        for i in 0..out_count {
+            let lane = (h * out_count + i) as usize;
+            let kk = u64::from(indices[lane]);
+            if kk >= 2 * in_count * in_chunks {
+                return None;
+            }
+            let (c, o) = ((kk * lane_bytes / 16) as usize, kk * lane_bytes % 16);
+            let sidx = match srcs.iter().position(|&x| x == c) {
+                Some(p) => p,
+                None if srcs.len() < 4 => {
+                    srcs.push(c);
+                    srcs.len() - 1
+                }
+                None => return None,
+            };
+            for b in 0..lane_bytes {
+                entries[(i * lane_bytes + b) as usize] = (sidx, (o + b) as u8);
+            }
+        }
+        if srcs.len() <= 2 {
+            let mut idx = [0u8; 16];
+            for (b, &(sidx, off)) in entries.iter().enumerate() {
+                idx[b] = (sidx * 16) as u8 + off;
+            }
+            let first = srcs[0];
+            plan.push(WideChunkPlan::Two([first, srcs.get(1).copied().unwrap_or(first)], idx));
+        } else {
+            let mut lo_idx = [0u8; 16];
+            let mut hi_idx = [0u8; 16];
+            let mut merge = [0u8; 16];
+            for (b, &(sidx, off)) in entries.iter().enumerate() {
+                if sidx < 2 {
+                    lo_idx[b] = (sidx * 16) as u8 + off;
+                    merge[b] = b as u8;
+                } else {
+                    hi_idx[b] = ((sidx - 2) * 16) as u8 + off;
+                    merge[b] = 16 + b as u8;
+                }
+            }
+            plan.push(WideChunkPlan::Four {
+                lo: ([srcs[0], srcs[1]], lo_idx),
+                hi: ([srcs[2], srcs.get(3).copied().unwrap_or(srcs[2])], hi_idx),
+                merge,
+            });
+        }
+    }
+    Some(plan)
+}
+
+fn emit_wide_shuffle_chunks<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    x: CValue<'tcx>,
+    y: CValue<'tcx>,
+    in_chunks: u64,
+    plan: &[WideChunkPlan],
+    ret: CPlace<'tcx>,
+) {
+    let (a, b) = (load_chunks(fx, x, in_chunks), load_chunks(fx, y, in_chunks));
+    let all: Vec<Value> = a.into_iter().chain(b).collect();
+    let v: Vec<Value> = plan
+        .iter()
+        .map(|chunk| match *chunk {
+            WideChunkPlan::Two([p, q], idx) => fx.bcx.shuffle(all[p], all[q], idx),
+            WideChunkPlan::Four { lo: ([p0, q0], i0), hi: ([p1, q1], i1), merge } => {
+                let t0 = fx.bcx.shuffle(all[p0], all[q0], i0);
+                let t1 = fx.bcx.shuffle(all[p1], all[q1], i1);
+                fx.bcx.shuffle(t0, t1, merge)
+            }
+        })
+        .collect();
+    store_chunks(fx, ret, &v);
 }
