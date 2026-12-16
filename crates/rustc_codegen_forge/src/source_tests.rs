@@ -388,8 +388,8 @@ pub unsafe fn sha512_round(ef: uint64x2_t, gh: uint64x2_t, kw: uint64x2_t) -> ui
 }
 
 /// `cfg(target_feature)` for the x86-64 levels, with and without
-/// `-Ctarget-feature`, is LLVM's, but for the AVX-512 features of
-/// `x86-64-v4` that Forge does not report.
+/// `-Ctarget-feature`, is LLVM's for every feature Forge reports: the
+/// AVX-512 features Forge keeps out of `cfg` are dropped from LLVM's list.
 #[test]
 fn x86_64_level_target_features_match_llvm() {
     let Some(plugin) = plugin() else { return };
@@ -421,7 +421,7 @@ fn x86_64_level_target_features_match_llvm() {
         ("x86-64-v3", "-avx"),
     ] {
         let mut llvm = features(None, cpu, flags);
-        llvm.retain(|f| !f.starts_with("avx512"));
+        llvm.retain(|f| !f.starts_with("avx512") || crate::X86_CFG_FEATURES.contains(&f.as_str()));
         assert_eq!(features(Some(&plugin), cpu, flags), llvm, "-Ctarget-cpu={cpu} -Ctarget-feature={flags}");
     }
 }
@@ -2046,6 +2046,327 @@ pub fn div(a: u32, b: u32) -> u32 {
     assert!(ir.contains("trap"), "expected trap in immediate-abort IR:\n{ir}");
     assert!(!ir.contains("panicking"), "unexpected panicking call in immediate-abort IR:\n{ir}");
     assert!(obj_path.is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn has_target_core(target: &str) -> bool {
+    rustc()
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libcore-")))
+}
+
+/// Compile-time `cfg(target_feature = "avx512f")` dispatch and the newly
+/// lowered exact AVX-512 intrinsics (compress-store, expand-load, masked
+/// narrowing memory stores, fpclass, scalar compare/comi, scalar float/int
+/// conversions, scalar min/max, and dbpsadbw) compile cleanly to x86-64
+/// object code under `-Ctarget-cpu=x86-64-v4` / `znver4` and evaluate to
+/// exact results in `forge-interp`.
+#[test]
+fn x86_64_avx512_exact_intrinsics_compile_and_evaluate() {
+    let Some(plugin) = plugin() else { return };
+    if !has_target_core("x86_64-unknown-linux-gnu") {
+        eprintln!("skipped: x86_64-unknown-linux-gnu libcore unavailable");
+        return;
+    }
+    let dir = scratch("x86-avx512-exact");
+    let src = dir.join("avx512_exact.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![no_std]
+#![crate_type = "lib"]
+
+#[cfg(not(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512dq",
+    target_feature = "avx512vl",
+)))]
+compile_error!("expected x86-64-v4 AVX-512 cfg features to be enabled");
+
+use core::arch::x86_64::*;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn test_compress_store(dst: *mut i32, k: u16) {
+    let v = _mm512_setr_epi32(10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160);
+    _mm512_mask_compressstoreu_epi32(dst, k, v);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn test_expand_load(src: *const i32, k: u8, out: *mut i32) {
+    let base = _mm_setr_epi32(-1, -2, -3, -4);
+    let r = _mm_mask_expandloadu_epi32(base, k, src);
+    _mm_storeu_si128(out as *mut __m128i, r);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn test_pmov_mem(dst_s: *mut i8, dst_us: *mut u8, k: u8) {
+    let v = _mm_setr_epi32(-200, 12, 300, -5);
+    _mm_mask_cvtsepi32_storeu_epi8(dst_s, k, v);
+    _mm_mask_cvtusepi32_storeu_epi8(dst_us as *mut i8, k, v);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn test_fpclass_ps(a0: f32, a1: f32, a2: f32, a3: f32) -> u32 {
+    let v = _mm_setr_ps(a0, a1, a2, a3);
+    let qnan = _mm_fpclass_ps_mask::<0x01>(v) as u32;
+    let pzero = _mm_fpclass_ps_mask::<0x02>(v) as u32;
+    let nzero = _mm_fpclass_ps_mask::<0x04>(v) as u32;
+    let inf = _mm_fpclass_ps_mask::<0x18>(v) as u32;
+    let neg_fin = _mm_fpclass_ps_mask::<0x40>(v) as u32;
+    let denorm = _mm_fpclass_ps_mask::<0x20>(v) as u32;
+    qnan | (pzero << 4) | (nzero << 8) | (inf << 12) | (neg_fin << 16) | (denorm << 20)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn test_fpclass_sd_scalar(x: f64, k: u8) -> u32 {
+    let v = _mm_set_sd(x);
+    _mm_mask_fpclass_sd_mask::<0x44>(k, v) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn test_scalar_cmp_and_minmax(a: f32, b: f32, k: u8) -> u32 {
+    let va = _mm_set_ss(a);
+    let vb = _mm_set_ss(b);
+    let src = _mm_set_ss(99.0);
+    let lt_mask = _mm_mask_cmp_ss_mask::<_CMP_LT_OQ>(k, va, vb) as u32;
+    let comi = _mm_comi_round_ss::<_CMP_GT_OQ, _MM_FROUND_CUR_DIRECTION>(va, vb) as u32;
+    let mx = _mm_cvtss_f32(_mm_mask_max_ss(src, k, va, vb));
+    let mn = _mm_cvtss_f32(_mm_mask_min_ss(src, k, va, vb));
+    lt_mask | (comi << 8) | (if mx == 99.0 { 1 << 16 } else { 0 }) | (if mn == a { 1 << 17 } else { 0 })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn test_scalar_cvt(x: f64, n: i64) -> i64 {
+    let vd = _mm_set_sd(x);
+    let vf = _mm_set_ss(x as f32);
+    let i_down = _mm_cvt_roundsd_i64::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(vd);
+    let i_trunc = _mm_cvtt_roundss_i32::<_MM_FROUND_NO_EXC>(vf) as i64;
+    let back = _mm_cvtsd_f64(_mm_cvti64_sd(_mm_setzero_pd(), n));
+    let promo = _mm_cvtsd_f64(_mm_mask_cvtss_sd(_mm_set_sd(0.0), 1, _mm_set_sd(0.0), vf));
+    let demo = _mm_cvtss_f32(_mm_mask_cvtsd_ss(_mm_set_ss(0.0), 1, _mm_set_ss(0.0), vd));
+    i_down + i_trunc + (back as i64) + (promo as i64) + (demo as i64)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn test_dbpsadbw(out: *mut u16) {
+    let a = _mm_setr_epi8(1, 2, 3, 4, 10, 20, 30, 40, 5, 6, 7, 8, 9, 10, 11, 12);
+    let b = _mm_setr_epi8(1, 3, 5, 7, 2, 4, 6, 8, 10, 10, 10, 10, 0, 0, 0, 0);
+    // imm8 = 0b11_10_01_00 = 0xE4: identity dword order in tmp1.
+    let r = _mm_dbsad_epu8::<0xE4>(a, b);
+    _mm_storeu_si128(out as *mut __m128i, r);
+}
+"#,
+    )
+    .unwrap();
+
+    for (cpu, opt) in [("x86-64-v4", "0"), ("x86-64-v4", "2"), ("znver4", "2")] {
+        let obj = dir.join(format!("avx512_exact_{cpu}_O{opt}.o"));
+        let ir = dir.join(format!("avx512_exact_{cpu}_O{opt}.ll"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args([
+                "--edition=2024",
+                "--target=x86_64-unknown-linux-gnu",
+                &format!("-Ctarget-cpu={cpu}"),
+                &format!("-Copt-level={opt}"),
+                "--emit=obj,llvm-ir",
+                "-o",
+            ])
+            .arg(&obj)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{cpu} -O{opt} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if cpu == "x86-64-v4" && opt == "0" {
+            let ir_text = std::fs::read_to_string(&ir).unwrap();
+            let module = forge_ir::parse::parse_module(&ir_text).unwrap_or_else(|e| panic!("IR parse failed: {e}"));
+            forge_ir::verify::verify_module(&module).unwrap();
+            let mut interp = forge_interp::Interpreter::new(&module);
+
+            // 1. compress.store: mask 0b10110 (lanes 1, 2, 4 -> 20, 30, 50); mask 0 with null ptr must not fault.
+            interp.call("test_compress_store", &[forge_interp::Val::i64(0), forge_interp::Val::i16(0)]).unwrap();
+            let dst = interp.mem.malloc(64).unwrap();
+            interp.call("test_compress_store", &[forge_interp::Val::i64(dst as i64), forge_interp::Val::i16(0b10110)]).unwrap();
+            let got = [0u64, 4, 8].map(|o| i32::from_le_bytes(interp.mem.slice(dst + o, 4).unwrap().try_into().unwrap()));
+            assert_eq!(got, [20, 30, 50]);
+
+            // 2. expand.load: mask 0b1010 -> lanes [src0=-1, mem[0]=100, src2=-3, mem[1]=200]; mask 0 with null ptr must not fault.
+            let exp_in = interp.mem.malloc(8).unwrap();
+            interp.mem.slice_mut(exp_in, 4).unwrap().copy_from_slice(&100i32.to_le_bytes());
+            interp.mem.slice_mut(exp_in + 4, 4).unwrap().copy_from_slice(&200i32.to_le_bytes());
+            let exp_out = interp.mem.malloc(16).unwrap();
+            interp
+                .call(
+                    "test_expand_load",
+                    &[forge_interp::Val::i64(exp_in as i64), forge_interp::Val::i8(0b1010), forge_interp::Val::i64(exp_out as i64)],
+                )
+                .unwrap();
+            let got = [0u64, 4, 8, 12].map(|o| i32::from_le_bytes(interp.mem.slice(exp_out + o, 4).unwrap().try_into().unwrap()));
+            assert_eq!(got, [-1, 100, -3, 200]);
+            interp
+                .call(
+                    "test_expand_load",
+                    &[forge_interp::Val::i64(0), forge_interp::Val::i8(0), forge_interp::Val::i64(exp_out as i64)],
+                )
+                .unwrap();
+            let got0 = [0u64, 4, 8, 12].map(|o| i32::from_le_bytes(interp.mem.slice(exp_out + o, 4).unwrap().try_into().unwrap()));
+            assert_eq!(got0, [-1, -2, -3, -4]);
+
+            // 3. pmovs/pmovus mem store: input [-200, 12, 300, -5], mask 0b1101 (lanes 0, 2, 3 written; lane 1 untouched).
+            let dst_s = interp.mem.malloc(4).unwrap();
+            let dst_us = interp.mem.malloc(4).unwrap();
+            interp.mem.slice_mut(dst_s, 4).unwrap().copy_from_slice(&[77, 77, 77, 77]);
+            interp.mem.slice_mut(dst_us, 4).unwrap().copy_from_slice(&[88, 88, 88, 88]);
+            interp
+                .call(
+                    "test_pmov_mem",
+                    &[forge_interp::Val::i64(dst_s as i64), forge_interp::Val::i64(dst_us as i64), forge_interp::Val::i8(0b1101)],
+                )
+                .unwrap();
+            let s_bytes: Vec<i8> = interp.mem.slice(dst_s, 4).unwrap().iter().map(|&b| b as i8).collect();
+            let us_bytes = interp.mem.slice(dst_us, 4).unwrap().to_vec();
+            assert_eq!(s_bytes, [-128, 77, 127, -5]);
+            assert_eq!(us_bytes, [255, 88, 255, 255]);
+
+            // 4. fpclass packed & scalar: (+0.0, -0.0, -subnormal, +inf)
+            let neg_denorm = f32::from_bits(0x8000_0001);
+            let fp_res = interp
+                .call(
+                    "test_fpclass_ps",
+                    &[
+                        forge_interp::Val::f32(0.0),
+                        forge_interp::Val::f32(-0.0),
+                        forge_interp::Val::f32(neg_denorm),
+                        forge_interp::Val::f32(f32::INFINITY),
+                    ],
+                )
+                .unwrap()[0]
+                .as_u64() as u32;
+            assert_eq!(fp_res & 0xF, 0, "qnan");
+            assert_eq!((fp_res >> 4) & 0xF, 0b0001, "+0.0");
+            assert_eq!((fp_res >> 8) & 0xF, 0b0010, "-0.0");
+            assert_eq!((fp_res >> 12) & 0xF, 0b1000, "+/-inf");
+            assert_eq!((fp_res >> 16) & 0xF, 0b0100, "finite negative includes negative denormal");
+            assert_eq!((fp_res >> 20) & 0xF, 0b0100, "denormal");
+            let sd_hit = interp.call("test_fpclass_sd_scalar", &[forge_interp::Val::f64(-0.0), forge_interp::Val::i8(1)]).unwrap()[0].as_u64();
+            let sd_masked = interp.call("test_fpclass_sd_scalar", &[forge_interp::Val::f64(-0.0), forge_interp::Val::i8(0)]).unwrap()[0].as_u64();
+            assert_eq!((sd_hit, sd_masked), (1, 0));
+
+            // 5. scalar cmp, comi, min/max
+            let cmp_res = interp
+                .call("test_scalar_cmp_and_minmax", &[forge_interp::Val::f32(1.5), forge_interp::Val::f32(3.5), forge_interp::Val::i8(1)])
+                .unwrap()[0]
+                .as_u64() as u32;
+            assert_eq!(cmp_res & 0xFF, 1, "1.5 < 3.5");
+            assert_eq!((cmp_res >> 8) & 0xFF, 0, "!(1.5 > 3.5)");
+            assert_eq!((cmp_res >> 16) & 1, 0, "max(1.5, 3.5) != 99.0");
+            assert_eq!((cmp_res >> 17) & 1, 1, "min(1.5, 3.5) == 1.5");
+
+            // 6. scalar float<->int and f32<->f64 conversions
+            // x = -2.25: floor=-3, trunc=-2, n=7 -> 7, promo=-2, demo=-2 -> sum = -2
+            let cvt_res = interp
+                .call("test_scalar_cvt", &[forge_interp::Val::f64(-2.25), forge_interp::Val::i64(7)])
+                .unwrap()[0]
+                .as_u64() as i64;
+            assert_eq!(cvt_res, -2);
+
+            // 7. dbpsadbw
+            let sad_out = interp.mem.malloc(16).unwrap();
+            interp.call("test_dbpsadbw", &[forge_interp::Val::i64(sad_out as i64)]).unwrap();
+            let sad: [u16; 8] = core::array::from_fn(|i| u16::from_le_bytes(interp.mem.slice(sad_out + (i as u64) * 2, 2).unwrap().try_into().unwrap()));
+            // j=0: |1-1|+|2-3|+|3-5|+|4-7| = 0+1+2+3 = 6
+            // j=1: |1-3|+|2-5|+|3-7|+|4-2| = 2+3+4+2 = 11
+            // j=2: |10-5|+|20-7|+|30-2|+|40-4| = 5+13+28+36 = 82
+            // j=3: |10-7|+|20-2|+|30-4|+|40-6| = 3+18+26+34 = 81
+            // j=4: |5-10|+|6-10|+|7-10|+|8-10| = 5+4+3+2 = 14
+            // j=5: |5-10|+|6-10|+|7-10|+|8-0| = 5+4+3+8 = 20
+            // j=6: |9-10|+|10-10|+|11-0|+|12-0| = 1+0+11+12 = 24
+            // j=7: |9-10|+|10-0|+|11-0|+|12-0| = 1+10+11+12 = 34
+            assert_eq!(sad, [6, 11, 82, 81, 14, 20, 24, 34]);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Remaining unimplemented AVX-512 intrinsics (such as `getexp`) fail
+/// compilation with a `rustc_codegen_forge` error when `avx512f` is enabled
+/// via `-Ctarget-cpu=x86-64-v4`, even if `FORGE_X86_EXPOSE` masks runtime
+/// detection (never silently lowering to `abort()`). That error is the
+/// contract `forge` uses to retry the crate inline with LLVM
+/// (`__FORGE_LLVM_CODEGEN=1`) unless `--no-llvm-fallback` is set.
+#[test]
+fn x86_64_unimplemented_avx512_intrinsic_triggers_clean_llvm_fallback() {
+    let Some(plugin) = plugin() else { return };
+    if !has_target_core("x86_64-unknown-linux-gnu") {
+        eprintln!("skipped: x86_64-unknown-linux-gnu libcore unavailable");
+        return;
+    }
+    let dir = scratch("x86-avx512-fallback");
+    let src = dir.join("unimpl_avx512.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![no_std]
+#![crate_type = "lib"]
+
+use core::arch::x86_64::*;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn use_getexp(v: __m512) -> __m512 {
+    _mm512_getexp_ps(v)
+}
+"#,
+    )
+    .unwrap();
+
+    let run = |extra_env: &[(&str, &str)]| {
+        let obj = dir.join("out.o");
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--target=x86_64-unknown-linux-gnu", "-Ctarget-cpu=x86-64-v4", "--emit=obj", "-o"])
+            .arg(&obj)
+            .arg(&src)
+            .env_remove("FORGE_X86_EXPOSE")
+            .env_remove("__FORGE_LLVM_CODEGEN");
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // Default Forge attempt: fails naming `rustc_codegen_forge` so `forge-tool`
+    // triggers LLVM fallback when allowed and refuses it under `--no-llvm-fallback`.
+    let out = run(&[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "expected unsupported-intrinsic error:\n{err}");
+    assert!(err.contains("rustc_codegen_forge"), "error must name rustc_codegen_forge for fallback detection:\n{err}");
+    assert!(err.contains("avx512.mask.getexp.ps.512"), "error should name the intrinsic:\n{err}");
+
+    // Even with runtime AVX-512 masked, `-Ctarget-cpu=x86-64-v4` makes AVX-512
+    // compile-time reachable, so Forge must still report an error rather than `abort()`.
+    let masked = run(&[("FORGE_X86_EXPOSE", "avx,avx2,fma,ext")]);
+    let masked_err = String::from_utf8_lossy(&masked.stderr);
+    assert!(!masked.status.success(), "must not silently lower reachable AVX-512 intrinsic to abort():\n{masked_err}");
+    assert!(masked_err.contains("rustc_codegen_forge"), "{masked_err}");
+
+    // Inline LLVM retry (`__FORGE_LLVM_CODEGEN=1`) compiles the exact same command cleanly.
+    let retry = run(&[("__FORGE_LLVM_CODEGEN", "1")]);
+    assert!(
+        retry.status.success(),
+        "inline LLVM fallback failed:\n{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

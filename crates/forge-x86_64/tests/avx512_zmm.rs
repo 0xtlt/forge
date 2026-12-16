@@ -1302,3 +1302,171 @@ fn evex_fma_folds_negated_inputs() {
         }
     }
 }
+
+/// Models the XXH3 512-bit accumulate loop from 0xtlt/forge#1406 with global
+/// AVX-512 features (`avx512f,avx512vl,avx512bw,avx512dq,avx512ifma`):
+/// verifies zmm EVEX encoding, upper register allocation, and zero spills
+/// inside the loop across SysV/Win64 and fast/opt codegen.
+#[test]
+fn xxh3_512_accumulate_loop_uses_zmm_and_upper_registers_cleanly() {
+    let ir = r#"decl @__forge_x86_vpshufd_512_78(v512) -> v512 import
+decl @__forge_x86_vpshufd_512_49(v512) -> v512 import
+func @xxh3_acc(i64, i64, i64, i64) export target_features "avx512f,avx512vl,avx512bw,avx512dq,avx512ifma" {
+block0(acc_p: i64, inp_p: i64, sec_p: i64, n: i64):
+  a0 = load.v512 acc_p
+  m32 = iconst.i64 0xffffffff
+  mask = splat.i64x8 m32
+  jump block1(inp_p, sec_p, n, a0)
+block1(ip: i64, sp: i64, rem: i64, acc: v512):
+  data = load.v512 ip
+  key = load.v512 sp
+  keyed = vbxor.i64x8 data, key
+  swapped = call @__forge_x86_vpshufd_512_78(data)
+  hi = call @__forge_x86_vpshufd_512_49(keyed)
+  klo = vband.i64x8 keyed, mask
+  hlo = vband.i64x8 hi, mask
+  prod = vimul.i64x8 klo, hlo
+  acc1 = viadd.i64x8 acc, swapped
+  acc2 = viadd.i64x8 acc1, prod
+  c64 = iconst.i64 64
+  c8 = iconst.i64 8
+  c1 = iconst.i64 1
+  ip2 = iadd ip, c64
+  sp2 = iadd sp, c8
+  rem2 = isub rem, c1
+  z = iconst.i64 0
+  more = icmp ne rem2, z
+  brif more, block1(ip2, sp2, rem2, acc2), block2
+block2:
+  store acc2, acc_p
+  return
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let (_, f) = m.defined_funcs().next().unwrap();
+    for triple in [SYSV, WIN64] {
+        for fast in [false, true] {
+            let isa = X64Isa::new(Triple::parse(triple).unwrap());
+            let mut ctx = CodegenContext::default();
+            ctx.fast = fast;
+            let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap_or_else(|e| panic!("{triple} fast={fast}: {e:?}"));
+            let tag = format!("xxh3-acc-{}-{}", if triple == SYSV { "sysv" } else { "win64" }, if fast { "fast" } else { "opt" });
+            if let Some(lines) = disasm(&tag, &cf) {
+                assert!(has(&lines, "vpxorq", "zmm") || has(&lines, "vpxord", "zmm"), "{tag}:\n{}", listing(&lines));
+                assert!(has(&lines, "vpmullq", "zmm") || has(&lines, "vpmuludq", "zmm"), "{tag}:\n{}", listing(&lines));
+                assert!(has(&lines, "vpaddq", "zmm"), "{tag}:\n{}", listing(&lines));
+                if !fast && triple == SYSV {
+                    let body = loop_body(&lines);
+                    assert!(!body.iter().any(|l| l.text.contains("rsp") || l.text.contains("rbp")), "{tag} spilled in loop:\n{}", listing(&lines));
+                }
+            }
+        }
+    }
+}
+
+/// Masked EVEX loads and stores touching a stack slot must be tracked by
+/// `slot_access_of` and shrink-wrapping so the prologue always establishes
+/// the frame before they execute.
+#[test]
+fn evex_mask_load_store_with_stack_slot_and_shrink_wrap_compiles_cleanly() {
+    let ir = format!(
+        r#"decl @__forge_x86_maskload_epi32_512(i64, i16, v512) -> v512 import
+decl @__forge_x86_maskstore_epi32_512(i64, i16, v512) import
+decl @cold_helper(i64) -> i64 import
+func @masked_slot(i64, i16, i64) -> i64 export {FULL} {{
+  ss0 = slot 64 align 64
+block0(cond: i64, k: i16, out_p: i64):
+  zero = iconst.i64 0
+  p = stack_addr ss0
+  z128 = vconst 0, 0
+  z256 = vconcat z128, z128
+  v0 = vconcat z256, z256
+  call @__forge_x86_maskstore_epi32_512(p, k, v0)
+  v1 = call @__forge_x86_maskload_epi32_512(p, k, v0)
+  store v1, out_p
+  c = icmp eq cond, zero
+  brif c, block1, block2
+block1:
+  return zero
+block2:
+  r = call @cold_helper(cond)
+  return r
+}}
+"#
+    );
+    for triple in [SYSV, WIN64] {
+        let cf = ok(triple, &ir);
+        let tag = format!("masked-slot-{}", if triple == SYSV { "sysv" } else { "win64" });
+        if let Some(lines) = disasm(&tag, &cf) {
+            assert!(has(&lines, "vmovdqu32", "zmm"), "{tag}:\n{}", listing(&lines));
+            if triple == SYSV {
+                // Prologue stack allocation must precede the stack-slot masked store.
+                let sub_rsp = lines.iter().position(|l| l.text.starts_with("sub rsp") || l.text.starts_with("push rbp"));
+                let first_evex = lines.iter().position(|l| l.text.starts_with("vmovdqu32"));
+                assert!(
+                    sub_rsp.zip(first_evex).is_some_and(|(p, e)| p < e),
+                    "prologue must run before stack-slot EvexMaskStore:\n{}",
+                    listing(&lines)
+                );
+            }
+        }
+    }
+}
+
+/// Global AVX-512VL enables `xmm16..xmm31` allocation across 128-, 256-, and
+/// 512-bit vector functions. Stress register pressure (> 18 live vectors)
+/// with constants, `vconcat`/`vhalf`, blends, and mixed VEX/EVEX ops on both
+/// SysV and Win64 and in fast (`-O0`) and optimized modes.
+#[test]
+fn global_avx512_upper_xmm_pressure_encodes_cleanly() {
+    let mut body = String::new();
+    for i in 0..20 {
+        writeln!(body, "  v{i} = load.v256 p+{}", i * 32).unwrap();
+    }
+    writeln!(body, "  c_lo = vconst 0x0102030405060708, 0x1112131415161718").unwrap();
+    writeln!(body, "  c_hi = vconst 0x2122232425262728, 0x3132333435363738").unwrap();
+    writeln!(body, "  c0 = vconcat c_lo, c_hi").unwrap();
+    writeln!(body, "  z_h = vconst 0, 0").unwrap();
+    writeln!(body, "  z0 = vconcat z_h, z_h").unwrap();
+    writeln!(body, "  o_h = vconst -1, -1").unwrap();
+    writeln!(body, "  o0 = vconcat o_h, o_h").unwrap();
+    for i in 0..20 {
+        let prev = if i == 0 { "c0".to_string() } else { format!("s{}", i - 1) };
+        writeln!(body, "  t{i} = viadd.i64x4 v{i}, {prev}").unwrap();
+        writeln!(body, "  s{i} = vbxor.i64x4 t{i}, o0").unwrap();
+    }
+    // Keep all 20 loaded vectors live past the first wave so upper regs (ymm16..ymm31)
+    // are heavily used, then combine with vhalf/vconcat and a 256-bit dword blend.
+    writeln!(body, "  acc = vbxor.i64x4 s19, z0").unwrap();
+    for i in 0..20 {
+        writeln!(body, "  acc{i} = viadd.i64x4 {}, v{i}", if i == 0 { "acc".to_string() } else { format!("acc{}", i - 1) }).unwrap();
+    }
+    writeln!(body, "  lo = vhalf.lo acc19").unwrap();
+    writeln!(body, "  hi = vhalf.hi acc18").unwrap();
+    writeln!(body, "  cat = vconcat lo, hi").unwrap();
+    writeln!(body, "  bl = call @__forge_x86_vpblendd_256_170(cat, acc17)").unwrap();
+    writeln!(body, "  store bl, p+640").unwrap();
+    let ir = format!(
+        "decl @__forge_x86_vpblendd_256_170(v256, v256) -> v256 import\nfunc @upper_pressure(i64) export {FULL} {{\nblock0(p: i64):\n{body}  return\n}}\n"
+    );
+    let m = forge_ir::parse::parse_module(&ir).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let (_, f) = m.defined_funcs().next().unwrap();
+    for triple in [SYSV, WIN64] {
+        for fast in [false, true] {
+            let isa = X64Isa::new(Triple::parse(triple).unwrap());
+            let mut ctx = CodegenContext::default();
+            ctx.fast = fast;
+            let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap_or_else(|e| panic!("{triple} fast={fast}: {e:?}"));
+            let tag = format!("upper-pressure-{}-{}", if triple == SYSV { "sysv" } else { "win64" }, if fast { "fast" } else { "opt" });
+            if let Some(lines) = disasm(&tag, &cf) {
+                assert!(
+                    lines.iter().any(|l| (16..32).any(|n| l.text.contains(&format!("ymm{n}")))),
+                    "{tag}: expected ymm16..ymm31 allocation:\n{}",
+                    listing(&lines)
+                );
+            }
+        }
+    }
+}

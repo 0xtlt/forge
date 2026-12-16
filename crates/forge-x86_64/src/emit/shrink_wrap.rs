@@ -165,6 +165,8 @@ fn rewrite_pre_inst(
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
         | MInst::EvexTernMem { mem, .. }
+        | MInst::EvexMaskLoad { mem, .. }
+        | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::LockXadd { mem, .. }
         | MInst::Xchg { mem, .. }
@@ -605,6 +607,8 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::VexMaskLoad { mem, .. }
             | MInst::VexMaskStore { mem, .. }
             | MInst::EvexTernMem { mem, .. }
+            | MInst::EvexMaskLoad { mem, .. }
+            | MInst::EvexMaskStore { mem, .. }
             | MInst::LockCmpxchg { mem, .. }
             | MInst::LockXadd { mem, .. }
             | MInst::Xchg { mem, .. }
@@ -713,6 +717,8 @@ pub(super) fn plan(
                 | MInst::VexMaskLoad { mem, .. }
                 | MInst::VexMaskStore { mem, .. }
                 | MInst::EvexTernMem { mem, .. }
+                | MInst::EvexMaskLoad { mem, .. }
+                | MInst::EvexMaskStore { mem, .. }
                 | MInst::LockCmpxchg { mem, .. }
                 | MInst::LockXadd { mem, .. }
                 | MInst::Xchg { mem, .. }

@@ -2701,6 +2701,8 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
         | MInst::EvexTernMem { mem, .. }
+        | MInst::EvexMaskLoad { mem, .. }
+        | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::AluMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }
@@ -5998,14 +6000,16 @@ impl Emitter<'_> {
         let h5 = |r: Reg| hw5(r.to_preg());
         let up = |r: Reg| is_upper(r.to_preg());
         // A `VEX` instruction the allocator gave an upper register: its
-        // `EVEX` twin (see `crate::upper`).
+        // `EVEX` twin (see `crate::upper`). Check the original instruction's
+        // registers, not only the twin's, so a twin that drops an unread
+        // operand never falls back to VEX on an upper register.
         let twin;
-        let mi = match crate::upper::as_evex(mi) {
-            Some(e @ MInst::Evex { rd, rn, rm, .. }) if up(rd) || up(rn) || up(rm) => {
+        let mi = match crate::upper::as_evex_for_upper(mi) {
+            Some(e) => {
                 twin = e;
                 &twin
             }
-            _ => mi,
+            None => mi,
         };
         match *mi {
             MInst::Mov { rd, rm } => {
@@ -8146,6 +8150,204 @@ mod tests {
         let mut copied = evex_bytes(&evex::VMOVDQA64, VecLen::L512, 3, 1, 1, 0);
         copied.extend(bytes(3, 2, 0xe8));
         assert_eq!(enc(3, 1, 2), copied);
+    }
+
+    /// Encodes an EVEX register instruction of any `Dst` layout for byte comparison.
+    fn evex_rr_bytes(op: &EvexOp, ll: VecLen, rd: u8, rn: u8, rm: u8, imm: u8) -> Vec<u8> {
+        let (reg, vvvv, src) = match op.form.dst {
+            evex::Dst::Reg => (rd, if op.form.vvvv.is_some() { rn } else { 0 }, rm),
+            evex::Dst::Rm => (rm, 0, rd),
+            evex::Dst::Vvvv => (0, rd, rm),
+        };
+        let mut code = Vec::new();
+        op.encode(&mut code, evex::EvexArgs { ll, reg, vvvv, rm: RegMem::Reg(src), mask: Mask::NONE, bcst: false, imm });
+        code
+    }
+
+    /// `vperm2i128` must emit its EVEX `vshufi64x2` twin whenever any operand
+    /// of the original instruction is in `xmm16..xmm31`, including immediates
+    /// like `1` (drops `rm`) or `0x22` (drops `rn`) where the dropped operand
+    /// is the only upper register.
+    #[test]
+    fn vperm2i128_emits_evex_twin_when_any_original_operand_is_upper() {
+        let s = |n: u8| Reg::preg(crate::regs::simd(n));
+        let features = crate::X86Features { avx: true, avx2: true, avx512f: true, avx512vl: true, ..Default::default() };
+        let enc = |mi: &MInst| encode_inst_with(mi, false, features, true).unwrap();
+
+        // Exact aho-corasick FatAVX2 reproducer: rd=ymm8, rn=ymm0, rm=ymm18, imm=1.
+        let diag = MInst::VexAluImm256 { op: sse::VPERM2I128, rd: s(8), rn: s(0), rm: s(18), imm: 1 };
+        assert_eq!(enc(&diag), evex_rr_bytes(&evex::VSHUFI64X2, VecLen::L256, 8, 0, 0, 1));
+
+        // Sweep every non-zeroing immediate across all 8 low/upper operand combinations.
+        for imm in 0..=255u8 {
+            if imm & 0x88 != 0 {
+                continue;
+            }
+            for mask in 0..8u8 {
+                let rd = if mask & 1 != 0 { 16 } else { 1 };
+                let rn = if mask & 2 != 0 { 18 } else { 2 };
+                let rm = if mask & 4 != 0 { 31 } else { 3 };
+                let mi = MInst::VexAluImm256 { op: sse::VPERM2I128, rd: s(rd), rn: s(rn), rm: s(rm), imm };
+                let got = enc(&mi);
+                if mask == 0 {
+                    // All operands below ymm16 keep the shorter VEX encoding.
+                    assert_eq!(got[0], 0xC4, "all-low imm={imm:#x} expected VEX");
+                    assert_eq!(*got.last().unwrap(), imm);
+                } else {
+                    let from = |bit: u8| if imm & bit != 0 { rm } else { rn };
+                    let want_imm = (imm & 1) | ((imm >> 4 & 1) << 1);
+                    let want = evex_rr_bytes(&evex::VSHUFI64X2, VecLen::L256, rd, from(0x02), from(0x20), want_imm);
+                    assert_eq!(got, want, "upper vperm2i128 mask={mask:#b} imm={imm:#x}");
+                }
+            }
+        }
+    }
+
+    /// Every `upper::as_evex` twin and `vpblendd` upper lowering encodes
+    /// without panicking across all low/upper operand slot combinations and
+    /// emits exact EVEX bytes whenever an operand is in `xmm16..xmm31`.
+    #[test]
+    fn all_upper_twins_encode_cleanly_across_operand_slots() {
+        let s = |n: u8| Reg::preg(crate::regs::simd(n));
+        let features = crate::X86Features { avx: true, avx2: true, avx512f: true, avx512vl: true, avx512bw: true, ..Default::default() };
+        let enc = |mi: &MInst| encode_inst_with(mi, false, features, true).unwrap();
+        let ll = VecLen::L256;
+
+        // VConcat -> vinserti32x4
+        for mask in 0..8u8 {
+            let rd = if mask & 1 != 0 { 16 } else { 1 };
+            let lo = if mask & 2 != 0 { 20 } else { 2 };
+            let hi = if mask & 4 != 0 { 31 } else { 3 };
+            let got = enc(&MInst::VConcat { rd: s(rd), lo: s(lo), hi: s(hi) });
+            if mask == 0 {
+                assert_eq!(got[0], 0xC4);
+            } else {
+                assert_eq!(got, evex_rr_bytes(&evex::VINSERTI32X4, ll, rd, lo, hi, 1), "VConcat mask={mask:#b}");
+            }
+        }
+
+        // VHalfHi -> vextracti32x4 (Dst::Rm)
+        for mask in 0..4u8 {
+            let rd = if mask & 1 != 0 { 17 } else { 1 };
+            let rn = if mask & 2 != 0 { 29 } else { 2 };
+            let got = enc(&MInst::VHalfHi { rd: s(rd), rn: s(rn) });
+            if mask == 0 {
+                assert_eq!(got[0], 0xC4);
+            } else {
+                assert_eq!(got, evex_rr_bytes(&evex::VEXTRACTI32X4, ll, rd, rn, rn, 1), "VHalfHi mask={mask:#b}");
+            }
+        }
+
+        // VexAlu256 twins
+        for (op, ev) in [
+            (sse::PADDD, &evex::VPADDD),
+            (sse::PADDQ, &evex::VPADDQ),
+            (sse::PSUBD, &evex::VPSUBD),
+            (sse::PSUBQ, &evex::VPSUBQ),
+            (sse::PMULLD, &evex::VPMULLD),
+            (sse::PMULUDQ, &evex::VPMULUDQ),
+            (sse::PMULDQ, &evex::VPMULDQ),
+            (sse::PAND, &evex::VPANDQ),
+            (sse::PANDN, &evex::VPANDNQ),
+            (sse::POR, &evex::VPORQ),
+            (sse::PXOR, &evex::VPXORQ),
+            (sse::PUNPCKLDQ, &evex::VPUNPCKLDQ),
+            (sse::PUNPCKHDQ, &evex::VPUNPCKHDQ),
+            (sse::PUNPCKLQDQ, &evex::VPUNPCKLQDQ),
+            (sse::PUNPCKHQDQ, &evex::VPUNPCKHQDQ),
+        ] {
+            for mask in 0..8u8 {
+                let rd = if mask & 1 != 0 { 16 } else { 1 };
+                let rn = if mask & 2 != 0 { 22 } else { 2 };
+                let rm = if mask & 4 != 0 { 30 } else { 3 };
+                let got = enc(&MInst::VexAlu256 { op, rd: s(rd), rn: s(rn), rm: s(rm) });
+                if mask == 0 {
+                    assert!(matches!(got[0], 0xC4 | 0xC5), "{} low expected VEX", ev.name);
+                } else {
+                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rm, 0), "{} mask={mask:#b}", ev.name);
+                }
+            }
+        }
+
+        // PALIGNR -> vpalignr
+        for mask in 0..8u8 {
+            let rd = if mask & 1 != 0 { 16 } else { 1 };
+            let rn = if mask & 2 != 0 { 19 } else { 2 };
+            let rm = if mask & 4 != 0 { 28 } else { 3 };
+            let got = enc(&MInst::VexAluImm256 { op: sse::PALIGNR, rd: s(rd), rn: s(rn), rm: s(rm), imm: 8 });
+            if mask == 0 {
+                assert_eq!(got[0], 0xC4);
+            } else {
+                assert_eq!(got, evex_rr_bytes(&evex::VPALIGNR, ll, rd, rn, rm, 8), "PALIGNR mask={mask:#b}");
+            }
+        }
+
+        // VexUn256 (vpbroadcastd, vpbroadcastq)
+        for (op, ev) in [(sse::VPBROADCASTD, &evex::VPBROADCASTD), (sse::VPBROADCASTQ, &evex::VPBROADCASTQ)] {
+            for mask in 0..4u8 {
+                let rd = if mask & 1 != 0 { 18 } else { 1 };
+                let rn = if mask & 2 != 0 { 25 } else { 2 };
+                let got = enc(&MInst::VexUn256 { op, rd: s(rd), rn: s(rn) });
+                if mask == 0 {
+                    assert_eq!(got[0], 0xC4);
+                } else {
+                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rn, 0), "{} mask={mask:#b}", ev.name);
+                }
+            }
+        }
+
+        // VexUnImm256 (vpermq, vpshufd)
+        for (op, ev) in [(sse::VPERMQ, &evex::VPERMQ_I), (sse::PSHUFD, &evex::VPSHUFD)] {
+            for mask in 0..4u8 {
+                let rd = if mask & 1 != 0 { 19 } else { 1 };
+                let rn = if mask & 2 != 0 { 26 } else { 2 };
+                let got = enc(&MInst::VexUnImm256 { op, rd: s(rd), rn: s(rn), imm: 0x4E });
+                if mask == 0 {
+                    assert!(matches!(got[0], 0xC4 | 0xC5));
+                } else {
+                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rn, 0x4E), "{} mask={mask:#b}", ev.name);
+                }
+            }
+        }
+
+        // VexShiftImm256 (Dst::Vvvv)
+        for (op, ext, ev) in [
+            (sse::PSHIFTD, 2, &evex::VPSRLD_I),
+            (sse::PSHIFTD, 4, &evex::VPSRAD_I),
+            (sse::PSHIFTD, 6, &evex::VPSLLD_I),
+            (sse::PSHIFTQ, 2, &evex::VPSRLQ_I),
+            (sse::PSHIFTQ, 6, &evex::VPSLLQ_I),
+        ] {
+            for mask in 0..4u8 {
+                let rd = if mask & 1 != 0 { 21 } else { 1 };
+                let rn = if mask & 2 != 0 { 27 } else { 2 };
+                let got = enc(&MInst::VexShiftImm256 { op, ext, rd: s(rd), rn: s(rn), amt: 7 });
+                if mask == 0 {
+                    assert!(matches!(got[0], 0xC4 | 0xC5));
+                } else {
+                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rn, 7), "{} mask={mask:#b}", ev.name);
+                }
+            }
+        }
+
+        // VPBLENDD upper lowering (blend_upper via vpternlogq or vmovdqa64)
+        for (rd, rn, rm) in [
+            (16, 1, 2),
+            (1, 18, 2),
+            (1, 2, 31),
+            (16, 16, 2),
+            (18, 1, 18),
+            (20, 21, 21),
+            (20, 20, 20),
+            (16, 18, 31),
+        ] {
+            let got = enc(&MInst::VexAluImm256 { op: sse::VPBLENDD, rd: s(rd), rn: s(rn), rm: s(rm), imm: 0xAA });
+            if rn == rm && rd == rn {
+                assert!(got.is_empty());
+            } else {
+                assert!(got.contains(&0x62), "VPBLENDD ({rd},{rn},{rm}) should emit EVEX");
+            }
+        }
     }
 
     fn optimize(insts: &[MInst], edge_uses: &[VReg]) -> Vec<MInst> {
