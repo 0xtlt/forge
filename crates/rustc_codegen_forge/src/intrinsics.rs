@@ -742,8 +742,20 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             } else {
                 let tmp = CPlace::new_stack_slot(fx, layout);
                 tmp.write_cvalue(fx, a);
-                let v = escape_and_reload(fx, tmp, layout);
-                ret.write_cvalue(fx, v);
+                if matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                    && layout.size.bytes() <= volatile::INLINE_BYTES
+                    && let Some(dst) = ret.try_to_ptr()
+                {
+                    // As for scalar pairs, make the value itself opaque, not
+                    // the address. Read every piece from the private copy even
+                    // if the result is unused. Avoid a loop for large values.
+                    let src = tmp.to_ptr().get_addr(fx);
+                    let dst = dst.get_addr(fx);
+                    volatile::inline_copy(&mut fx.bcx, dst, src, layout.size.bytes(), MemFlags::VOLATILE, MemFlags::default());
+                } else {
+                    let v = escape_and_reload(fx, tmp, layout);
+                    ret.write_cvalue(fx, v);
+                }
             }
         }
         sym::catch_unwind => {
@@ -1397,7 +1409,7 @@ mod volatile {
 
     const WORD: u64 = 8;
     /// The largest constant extent accessed without a loop.
-    const INLINE_BYTES: u64 = 64;
+    pub(super) const INLINE_BYTES: u64 = 64;
 
     fn int_of(bytes: u64) -> Type {
         Type::int(bytes as u32 * 8).unwrap()
@@ -1490,6 +1502,22 @@ mod volatile {
         left
     }
 
+    /// Read everything before writing anything, including for overlapping copies.
+    pub(super) fn inline_copy(
+        bcx: &mut FunctionBuilder<'_>,
+        dst: Value,
+        src: Value,
+        n: u64,
+        load_flags: MemFlags,
+        store_flags: MemFlags,
+    ) {
+        debug_assert!(n <= INLINE_BYTES);
+        let vals: Vec<_> = pieces(n).map(|(off, ty)| (off, bcx.load(ty, load_flags, src, off))).collect();
+        for (off, v) in vals {
+            bcx.store(store_flags, v, dst, off);
+        }
+    }
+
     /// Copies `count` elements of `elem` bytes; with `overlap`, like `memmove`.
     pub(super) fn copy(bcx: &mut FunctionBuilder<'_>, overlap: bool, dst: Value, src: Value, count: Value, elem: u64, align: u64) {
         copy_with(bcx, overlap, dst, src, count, elem, align, MemFlags::VOLATILE, MemFlags::VOLATILE);
@@ -1507,12 +1535,7 @@ mod volatile {
         store_flags: MemFlags,
     ) {
         if let Some(n) = const_extent(bcx, count, elem) {
-            // Everything is read before anything is written.
-            let vals: Vec<_> = pieces(n).map(|(off, ty)| (off, bcx.load(ty, load_flags, src, off))).collect();
-            for (off, v) in vals {
-                bcx.store(store_flags, v, dst, off);
-            }
-            return;
+            return inline_copy(bcx, dst, src, n, load_flags, store_flags);
         }
         let bytes = bcx.imul_imm(count, elem as i64);
         let known = bcx.func.iconst_value(count);
