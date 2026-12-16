@@ -19,7 +19,8 @@
 //!   ([`Function::deref_args`] or [`Function::ro_args`]: `self.table`'s pointer
 //!   in a loop over `&mut self` that only writes the table's elements);
 //! * one in-bounds scalar load from a private stack slot in the header of
-//!   a call-free loop, when the loop cannot write its bytes.
+//!   a loop whose calls cannot write its bytes (the slot never escapes, so
+//!   a call cannot reach it).
 
 use forge_ir::analysis::{Cfg, LoopInfo};
 use forge_ir::*;
@@ -425,7 +426,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     let need_stack_proof = if in_arg || in_slot_notrap || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
                         false
                     } else {
-                        if b != h || has_call || stack_hoisted {
+                        if b != h || stack_hoisted || !calls.is_empty() {
                             continue;
                         }
                         let crate::alias::Base::Slot(s) = l.base else { continue };
@@ -744,6 +745,62 @@ block3:
             })
             .collect();
         assert_eq!(entry_offsets, vec![152, 160], "{}", forge_ir::print::function_to_string(f, None));
+    }
+
+    /// A call that cannot write memory does not stop a private stack slot's
+    /// invariant load from hoisting: the slot's address never escapes, so
+    /// the call cannot reach it.
+    #[test]
+    fn private_stack_load_hoists_across_a_read_only_call() {
+        let src = r#"
+data @g local data align 8 zero 8
+func @reader(i64) -> i64 local {
+block0(v0: i64):
+  p = symbol_addr @g
+  x = load.i64 p
+  return x
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  sa = stack_addr ss0
+  v = iconst.i64 7
+  store v, sa
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  w = load.i64 sa
+  c = icmp ult i, v0
+  brif c, block2, block3
+block2:
+  r = call @reader(v0)
+  s = iadd w, r
+  acc2 = iadd acc, s
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni, acc2)
+block3:
+  return acc
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let table = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx {
+            decls: &m.decls,
+            level: crate::OptLevel::O3,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+        assert!(licm(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+        let entry_loads = f
+            .block_insts(f.entry_block().unwrap())
+            .iter()
+            .filter(|&&i| matches!(f.inst(i), InstData::Load { .. }))
+            .count();
+        assert_eq!(entry_loads, 1, "{}", forge_ir::print::function_to_string(f, None));
     }
 
     /// A `readonly notrap` load inside an infinite loop (no normal exiting
