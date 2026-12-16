@@ -1033,11 +1033,12 @@ impl<'a> Invocation<'a> {
             // `--experimental-pic`) takes position-independent objects,
             // and Forge's are for a static link: such a unit is LLVM's.
             && self.wasm_pic_link_arg().is_none()
-            // `proc_macro`, which `-Zbuild-std=std` always builds for the
-            // target too: `Literal::f16_suffixed` takes an `f16`, which
-            // Forge only has on AArch64. Nothing links it into the
-            // program (proc-macros load the host's), so LLVM's is as good.
-            && !(self.crate_name == "proc_macro" && self.target.is_some_and(|t| !t.starts_with("aarch64") && !t.starts_with("arm64")))
+            // The target `proc_macro` built by `-Zbuild-std=std` needs
+            // scalar f16 for `Literal::f16_suffixed`.
+            && !(self.crate_name == "proc_macro" && self.target.is_some_and(|t| {
+                !t.starts_with("aarch64") && !t.starts_with("arm64")
+                    && !matches!(t, "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl")
+            }))
             && self.target.is_none_or(supported_target)
             && self.emit.contains(&"link")
     }
@@ -11535,6 +11536,15 @@ mod tests {
         let builtins = format!("{abort} --target=wasm32-wasip1").replace("--crate-name foo", "--crate-name compiler_builtins");
         assert!(!parse_invocation(&builtins).unwrap().uses_forge(&strict));
         assert_eq!(refused(&strict, &builtins), None);
+        let proc_macro = abort.replace("--crate-name foo", "--crate-name proc_macro");
+        for target in ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu"] {
+            let cmd = format!("{proc_macro} --target={target}");
+            assert!(parse_invocation(&cmd).unwrap().uses_forge(&strict), "{target}");
+        }
+        for target in ["wasm32-wasip1", "x86_64-apple-darwin"] {
+            let cmd = format!("{proc_macro} --target={target}");
+            assert!(!parse_invocation(&cmd).unwrap().uses_forge(&strict), "{target}");
+        }
     }
 
     /// `wasm32-wasip2` is position-independent by default (its target's
