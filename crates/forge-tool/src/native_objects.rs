@@ -1047,6 +1047,16 @@ fn is_sysroot_dir_arg(dir: &str) -> bool {
     dir.starts_with('=') || dir.starts_with("$SYSROOT")
 }
 
+fn is_c89_std_flag(opt: &str) -> bool {
+    if opt == "-ansi" {
+        return true;
+    }
+    let Some(std) = opt.strip_prefix("-std=").or_else(|| opt.strip_prefix("--std=")) else {
+        return false;
+    };
+    matches!(std, "c89" | "c90" | "iso9899:1990" | "iso9899:199409")
+}
+
 fn direct_options_eligible(c: &Compile) -> bool {
     let mut it = c.options.iter();
     while let Some(opt) = it.next() {
@@ -1056,6 +1066,7 @@ fn direct_options_eligible(c: &Compile) -> bool {
             || opt == "-iframework"
             || opt.starts_with("-iframework")
             || opt.starts_with("-fms-")
+            || is_c89_std_flag(opt)
             || has_opaque_direct_token(opt)
         {
             return false;
@@ -1689,6 +1700,9 @@ fn skip_ws_and_comments(s: &[u8], i: &mut usize) -> bool {
             };
             *i += end + 2;
         } else if s.get(*i..*i + 2) == Some(b"//") {
+            if s.get(*i + 2) == Some(&b'*') {
+                return false;
+            }
             *i += 2;
             while *i < s.len() && !is_line_break(s[*i]) {
                 *i += 1;
@@ -1755,11 +1769,43 @@ fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) {
     }
 }
 
+/// Returns `true` if `bytes` contains any of the 9 ISO C trigraph sequences
+/// (`??=`, `??/`, `??'`, `??(`, `??)`, `??!`, `??<`, `??>`, `??-`).
+fn has_trigraph(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        let Some(off) = memchr::memchr(b'?', &bytes[i..bytes.len() - 2]) else {
+            break;
+        };
+        let p = i + off;
+        if bytes[p + 1] == b'?' {
+            if matches!(bytes[p + 2], b'=' | b'/' | b'\'' | b'(' | b')' | b'!' | b'<' | b'>' | b'-') {
+                return true;
+            }
+            i = p + 1;
+        } else {
+            i = p + 2;
+        }
+    }
+    false
+}
+
 /// Scans a C/C++ source or header file for `#include`, `#include_next`,
 /// `#import`, `__has_include`, `__has_include_next`, and path/time-sensitive
 /// macros. Returns `None` if anything opaque is encountered.
 fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
+    if memchr::memchr(0, bytes).is_some()
+        || bytes.starts_with(&[0xFE, 0xFF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || has_trigraph(bytes)
+    {
+        return None;
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let spliced = splice_continuations(bytes);
+    if matches!(spliced, Cow::Owned(_)) && has_trigraph(&spliced) {
+        return None;
+    }
     let s = spliced.as_ref();
     let mut i = 0usize;
     let mut at_line_start = true;
@@ -1777,8 +1823,15 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             i += 1;
             continue;
         }
-        // Comments.
+        if at_line_start && b >= 0x80 {
+            return None;
+        }
+        // Comments. Bail out on `//*` defensively in case a C89/C90 mode
+        // treats `/` + `/*` rather than a `//` line comment.
         if s.get(i..i + 2) == Some(b"//") {
+            if s.get(i + 2) == Some(&b'*') {
+                return None;
+            }
             i += 2;
             while i < s.len() && !is_line_break(s[i]) {
                 i += 1;
@@ -1791,8 +1844,8 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             i += end + 2;
             continue;
         }
-        // Trigraphs and digraphs that can form `#` or `\`.
-        if s.get(i..i + 3) == Some(b"??=") || s.get(i..i + 3) == Some(b"??/") || s.get(i..i + 2) == Some(b"%:") {
+        // Digraphs that can form `#`.
+        if s.get(i..i + 2) == Some(b"%:") {
             return None;
         }
         // String and character literals.
@@ -1801,13 +1854,13 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             skip_quoted(s, &mut i, b);
             continue;
         }
-        // Preprocessing numbers: bail out on `'` because digit-separator
-        // tokenization differs between C17 (`1` + `'a'`) and C++14/C23 (`1'a`).
+        // Preprocessing numbers: bail out on `'` (C17 vs C++14/C23 digit
+        // separators), `\` (UCNs such as `1\u00e9'a`), and `$` (GNU extension).
         if b.is_ascii_digit() {
             at_line_start = false;
             i += 1;
             while i < s.len() {
-                if s[i] == b'\'' {
+                if matches!(s[i], b'\'' | b'\\' | b'$') {
                     return None;
                 }
                 if matches!(s[i], b'e' | b'E' | b'p' | b'P') && matches!(s.get(i + 1), Some(b'+' | b'-')) {
@@ -1827,6 +1880,9 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             if !skip_horiz_and_comments(s, &mut i) {
                 return None;
             }
+            if s.get(i).is_some_and(|&c| c >= 0x80) {
+                return None;
+            }
             let Some(kw) = read_ident(s, &mut i) else {
                 continue;
             };
@@ -1838,7 +1894,15 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     let (kind, name) = parse_header_name(s, &mut i)?;
                     directives.push(IncludeDirective { kind, next: kw == b"include_next", name });
                     while i < s.len() && !is_line_break(s[i]) {
-                        if s.get(i..i + 2) == Some(b"/*") {
+                        if s.get(i..i + 2) == Some(b"//") {
+                            if s.get(i + 2) == Some(&b'*') {
+                                return None;
+                            }
+                            while i < s.len() && !is_line_break(s[i]) {
+                                i += 1;
+                            }
+                            break;
+                        } else if s.get(i..i + 2) == Some(b"/*") {
                             i += 2;
                             let end = memchr::memmem::find(&s[i..], b"*/")?;
                             i += end + 2;
@@ -1892,6 +1956,9 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                             let mut rest = Vec::new();
                             while i < s.len() && !is_line_break(s[i]) {
                                 if s.get(i..i + 2) == Some(b"//") {
+                                    if s.get(i + 2) == Some(&b'*') {
+                                        return None;
+                                    }
                                     while i < s.len() && !is_line_break(s[i]) {
                                         i += 1;
                                     }
@@ -2329,9 +2396,7 @@ fn collect_search_dirs(
             SearchEntry::Dir(d) | SearchEntry::Framework(d) => d,
         };
         let state = validate_search_dir(dir)?;
-        if let SearchEntry::Dir(_) = entry
-            && let Some(ino) = state
-        {
+        if let Some(ino) = state {
             system_inodes.insert(ino);
         }
         recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::System, path: dir.clone(), inode: state });
@@ -3111,10 +3176,37 @@ const char *f = __FILE__;
             "const char *Ur = UR\"(x)\";\n",
             "const char *lr = LR\"(x)\";\n",
             "??=include \"trigraph.h\"\n",
+            "int x = Z(??');\n",
+            "int c = '??/'';\n",
+            "const char *t1 = \"??(\";\n",
+            "const char *t2 = \"??)\";\n",
+            "const char *t3 = \"??!\";\n",
+            "const char *t4 = \"??<\";\n",
+            "const char *t5 = \"??>\";\n",
+            "const char *t6 = \"??-\";\n",
+            "const char *t7 = \"???=\";\n",
             "%:include \"digraph.h\"\n",
+            "#if Z(1\\u00e9'a) || __has_include(\"opt.h\")\n#endif\n",
+            "int g = 1$a;\n",
+            "#if 1 //**/ (1 + __has_include(\"opt.h\"))\n#endif\n",
+            "int x;\n\0#embed \"data.bin\"\n",
+            "\u{feff}#embed \"data.bin\"\n",
+            "int x;\n\u{00a0}#embed \"data.bin\"\n",
         ] {
             assert!(scan_source_for_direct(opaque.as_bytes()).is_none(), "must reject opaque: {opaque}");
         }
+
+        // UTF-16 BOMs and raw NUL bytes must bail out; a leading UTF-8 BOM before
+        // ordinary directives is stripped cleanly so directives remain visible.
+        assert!(scan_source_for_direct(b"\xFE\xFF#include \"a.h\"\n").is_none());
+        assert!(scan_source_for_direct(b"\xFF\xFE#include \"a.h\"\n").is_none());
+        assert!(scan_source_for_direct(b"\xEF\xBB\xBF#embed \"data.bin\"\n").is_none());
+        let bom_inc = scan_source_for_direct(b"\xEF\xBB\xBF#include \"bom.h\"\n")
+            .expect("leading UTF-8 BOM before #include should scan cleanly");
+        assert_eq!(
+            bom_inc.directives,
+            vec![IncludeDirective { kind: IncludeKind::Quote, next: false, name: "bom.h".into() }]
+        );
 
         // Unterminated quotes/apostrophes in diagnostics must end at `\n` or `\r`
         // so directives on the following line are still scanned, and lone `\r`
@@ -3150,12 +3242,23 @@ const char *f = __FILE__;
             "-I $SYSROOT/usr/include -c -o a.o a.c",
             "-D FOO=__has_embed(\"x.bin\") -c -o a.o a.c",
             "-DFOO=__has_embed(\"x.bin\") -c -o a.o a.c",
+            "-ansi -c -o a.o a.c",
+            "-std=c89 -c -o a.o a.c",
+            "-std=c90 -c -o a.o a.c",
+            "-std=iso9899:1990 -c -o a.o a.c",
+            "-std=iso9899:199409 -c -o a.o a.c",
+            "--std=c89 -c -o a.o a.c",
+            "--std=c90 -c -o a.o a.c",
+            "--std=iso9899:1990 -c -o a.o a.c",
+            "--std=iso9899:199409 -c -o a.o a.c",
         ] {
             let c = parsed(ineligible).unwrap_or_else(|| panic!("should parse: {ineligible}"));
             assert!(!direct_options_eligible(&c), "must bail out of direct mode: {ineligible}");
         }
-        let ok = parsed("-O2 -m64 -I /inc -DFOO=bar -c -o a.o a.c").unwrap();
+        let ok = parsed("-O2 -m64 -I /inc -DFOO=bar -std=c11 -c -o a.o a.c").unwrap();
         assert!(direct_options_eligible(&ok));
+        let ok_gnu89 = parsed("-O2 -std=gnu89 -c -o a.o a.c").unwrap();
+        assert!(direct_options_eligible(&ok_gnu89));
 
         // C++ drivers compile `.c` files as C++ unless `-x c` is given explicitly.
         assert_eq!(infer_language(&ok, "cc"), Some("c"));

@@ -137,6 +137,10 @@ impl Fixture {
         fs::write(self.dir.join("src").join(name), text).unwrap();
     }
 
+    fn write_bytes(&self, name: &str, bytes: &[u8]) {
+        fs::write(self.dir.join("src").join(name), bytes).unwrap();
+    }
+
     /// A target directory, and the `OUT_DIR` of a build script in it.
     fn out(&self, worktree: &str) -> PathBuf {
         let target = self.dir.join(worktree).join("target");
@@ -1359,5 +1363,236 @@ fn direct_mode_soundness_search_dir_state_hmap_and_alias() {
         let wt3 = run_wt("wt3", true);
         assert_ne!(wt3, wt1, "relocated target-dir symlink alias must invalidate direct mode");
         assert_eq!(f.compilations(), 2);
+    }
+}
+
+#[test]
+fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
+    // R3 Blocker 3 (n7): UCN (`\u00e9`) and `$` inside pp-numbers must bail out
+    // of direct mode so a trailing `'` is never misread as opening a char literal.
+    {
+        let probe_dir = std::env::temp_dir().join(format!("forge-r3-c23-ucn-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&probe_dir);
+        fs::create_dir_all(&probe_dir).unwrap();
+        let probe_c = probe_dir.join("probe.c");
+        fs::write(&probe_c, "#define Z(x) 0\n#if Z(1\\u00e9'a)\nint v = 2;\n#else\nint v = 1;\n#endif\n").unwrap();
+        let supports_c23_ucn = Command::new("/usr/bin/cc")
+            .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let _ = fs::remove_dir_all(&probe_dir);
+
+        if supports_c23_ucn {
+            let f = Fixture::new("soundness-r3-ucn-c23");
+            f.write(
+                "a.c",
+                "#define Z(x) 0\n#if Z(1\\u00e9'a) || __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n",
+            );
+            let args = ["-std=c23", "-c", "a.c", "-o", "a.o"];
+            assert!(f.cc(&args, &[]).status.success());
+            assert!(f.cc(&args, &[]).status.success());
+            let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+            f.write("opt.h", "\n");
+            assert!(f.cc(&args, &[]).status.success());
+            let after = fs::read(f.dir.join("src/a.o")).unwrap();
+            assert!(Command::new("/usr/bin/cc")
+                .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
+                .current_dir(f.dir.join("src"))
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "C23 UCN in pp-number must not false-hit");
+            assert_ne!(after, first);
+        }
+
+        if Path::new("/usr/bin/c++").exists() {
+            let f = Fixture::new("soundness-r3-ucn-cxx");
+            f.write(
+                "a.cpp",
+                "#define Z(x) 0\n#if Z(1\\u00e9'a) || __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n",
+            );
+            let args = ["-std=c++17", "-c", "a.cpp", "-o", "a.o"];
+            assert!(f.cxx(&args, &[]).status.success());
+            assert!(f.cxx(&args, &[]).status.success());
+            let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+            f.write("opt.h", "\n");
+            assert!(f.cxx(&args, &[]).status.success());
+            let after = fs::read(f.dir.join("src/a.o")).unwrap();
+            assert!(Command::new("/usr/bin/c++")
+                .args(["-std=c++17", "-c", "a.cpp", "-o", "ref.o"])
+                .current_dir(f.dir.join("src"))
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "C++17 UCN in pp-number must not false-hit");
+            assert_ne!(after, first);
+
+            // GCC also accepts `$` inside pp-numbers under `-std=gnu++17`.
+            let f_dollar = Fixture::new("soundness-r3-dollar-cxx");
+            f_dollar.write(
+                "a.cpp",
+                "#define Z(x) 0\n#if Z(1$a'b) || __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n",
+            );
+            let dargs = ["-std=gnu++17", "-c", "a.cpp", "-o", "a.o"];
+            if f_dollar.cxx(&dargs, &[]).status.success() {
+                assert!(f_dollar.cxx(&dargs, &[]).status.success());
+                let first = fs::read(f_dollar.dir.join("src/a.o")).unwrap();
+
+                f_dollar.write("opt.h", "\n");
+                assert!(f_dollar.cxx(&dargs, &[]).status.success());
+                let after = fs::read(f_dollar.dir.join("src/a.o")).unwrap();
+                assert!(Command::new("/usr/bin/c++")
+                    .args(["-std=gnu++17", "-c", "a.cpp", "-o", "ref.o"])
+                    .current_dir(f_dollar.dir.join("src"))
+                    .status()
+                    .unwrap()
+                    .success());
+                assert_eq!(after, fs::read(f_dollar.dir.join("src/ref.o")).unwrap(), "C++17 $ in pp-number must not false-hit");
+                assert_ne!(after, first);
+            }
+        }
+    }
+
+    // R3 Blocker 1 (n8): UTF-8 BOM and NUL bytes before directives must never
+    // clear `at_line_start` and hide `#embed` or `#include`.
+    {
+        // Portable check: UTF-8 BOM before `#include` still tracks shadowing.
+        let f = Fixture::new("soundness-r3-bom-include");
+        let early = f.dir.join("early");
+        let late = f.dir.join("late");
+        fs::create_dir_all(&early).unwrap();
+        fs::create_dir_all(&late).unwrap();
+        fs::write(late.join("h.h"), "#define V 1\n").unwrap();
+        f.write_bytes("a.c", b"\xEF\xBB\xBF#include \"h.h\"\nint v(void) { return V; }\n");
+        let inc_e = format!("-I{}", early.display());
+        let inc_l = format!("-I{}", late.display());
+        let args = [inc_e.as_str(), inc_l.as_str(), "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        let pre1 = f.preprocesses();
+        assert!(f.cc(&args, &[]).status.success());
+        assert_eq!(f.preprocesses(), pre1, "UTF-8 BOM before #include should hit direct mode");
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        fs::write(early.join("h.h"), "#define V 2\n").unwrap();
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert_ne!(after, first, "shadow header after UTF-8 BOM #include must invalidate");
+
+        // C23 `#embed` preceded by UTF-8 BOM or NUL byte.
+        let probe_dir = std::env::temp_dir().join(format!("forge-r3-embed-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&probe_dir);
+        fs::create_dir_all(&probe_dir).unwrap();
+        fs::write(probe_dir.join("data.bin"), "AAAA").unwrap();
+        let probe_c = probe_dir.join("probe.c");
+        fs::write(&probe_c, "const unsigned char d[] = {0,\n#embed \"data.bin\"\n};\n").unwrap();
+        let supports_embed = Command::new("/usr/bin/cc")
+            .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
+            .current_dir(&probe_dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let _ = fs::remove_dir_all(&probe_dir);
+
+        if supports_embed {
+            // n8_bom: UTF-8 BOM before `#embed` in an included file.
+            let f_bom = Fixture::new("soundness-r3-bom-embed");
+            f_bom.write("data.bin", "AAAA");
+            f_bom.write_bytes("d.inc", b"\xEF\xBB\xBF#embed \"data.bin\"\n");
+            f_bom.write("a.c", "const unsigned char d[] = {0,\n#include \"d.inc\"\n};\nint v(void) { return d[1]; }\n");
+            let args = ["-std=c23", "-c", "a.c", "-o", "a.o"];
+            assert!(f_bom.cc(&args, &[]).status.success());
+            assert!(f_bom.cc(&args, &[]).status.success());
+            let first = fs::read(f_bom.dir.join("src/a.o")).unwrap();
+
+            f_bom.write("data.bin", "BBBB");
+            assert!(f_bom.cc(&args, &[]).status.success());
+            let after = fs::read(f_bom.dir.join("src/a.o")).unwrap();
+            assert!(Command::new("/usr/bin/cc")
+                .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
+                .current_dir(f_bom.dir.join("src"))
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(after, fs::read(f_bom.dir.join("src/ref.o")).unwrap(), "BOM before #embed must not false-hit");
+            assert_ne!(after, first);
+
+            // n8_nul: NUL byte before `#embed`.
+            let f_nul = Fixture::new("soundness-r3-nul-embed");
+            f_nul.write("data.bin", "AAAA");
+            f_nul.write_bytes("a.c", b"const unsigned char d[] = {0,\n\0#embed \"data.bin\"\n};\nint v(void) { return d[1]; }\n");
+            let res1 = f_nul.cc(&args, &[]);
+            if res1.status.success() {
+                assert!(f_nul.cc(&args, &[]).status.success());
+                let first = fs::read(f_nul.dir.join("src/a.o")).unwrap();
+
+                f_nul.write("data.bin", "BBBB");
+                assert!(f_nul.cc(&args, &[]).status.success());
+                let after = fs::read(f_nul.dir.join("src/a.o")).unwrap();
+                assert!(Command::new("/usr/bin/cc")
+                    .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
+                    .current_dir(f_nul.dir.join("src"))
+                    .status()
+                    .unwrap()
+                    .success());
+                assert_eq!(after, fs::read(f_nul.dir.join("src/ref.o")).unwrap(), "NUL before #embed must not false-hit");
+                assert_ne!(after, first);
+            }
+        }
+    }
+
+    // R3 Blocker 2 (n9 & n9b): C trigraphs outside and inside character/string
+    // literals must bail out of direct mode.
+    for (name, src) in [
+        (
+            "trigraph",
+            "#define Z(x) 0\n#if Z(??') || __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n",
+        ),
+        (
+            "trigraph-quote",
+            "#define Z(x) 0\n#if Z('??/'') || __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n",
+        ),
+    ] {
+        let f = Fixture::new(&format!("soundness-r3-{name}"));
+        f.write("a.c", src);
+        let args = ["-std=c11", "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        f.write("opt.h", "\n");
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args(["-std=c11", "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "{name} must not false-hit");
+        assert_ne!(after, first);
+    }
+
+    // R3 Blocker 4 (n10): C89 (`-std=c89` / `-ansi`) has no `//` comments, so
+    // `//**/` is `/` + block comment and must not hide `__has_include`.
+    for flag in ["-std=c89", "-ansi"] {
+        let f = Fixture::new(&format!("soundness-r3-c89-{}", flag.trim_start_matches('-').replace('=', "_")));
+        f.write("a.c", "#if 1 //**/ (1 + __has_include(\"opt.h\"))\nint v = 1;\n#else\nint v = 2;\n#endif\n");
+        let args = [flag, "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        f.write("opt.h", "\n");
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args([flag, "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "{flag} //**/ must not false-hit");
+        assert_ne!(after, first);
     }
 }
