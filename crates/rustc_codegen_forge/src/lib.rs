@@ -945,7 +945,8 @@ fn host_x86_native_features() -> Vec<&'static str> {
     }
     detect!(
         "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1", "bmi2", "lzcnt", "avx", "avx2",
-        "fma", "f16c", "cmpxchg16b", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves"
+        "avx512f", "avx512bw", "avx512dq", "avx512vl", "avx512ifma", "fma", "f16c", "cmpxchg16b", "movbe", "xsave",
+        "xsaveopt", "xsavec", "xsaves"
     );
     // `std_detect` has no `lahfsahf`: LAHF/SAHF in 64-bit mode is CPUID
     // 0x8000_0001 ECX bit 0.
@@ -969,13 +970,22 @@ fn host_x86_native_features() -> Vec<&'static str> {
 /// the order it lists them: the baseline, then the extensions whose
 /// intrinsics Forge lowers natively (`codegen_x86_intrinsic_call`) or that
 /// have none to lower (`cmpxchg16b`'s is a 128-bit atomic; `lahfsahf` and
-/// `movbe` only gate instructions in inline assembly). VAES, VPCLMULQDQ,
-/// AVX-512 and the rest stay out, though enabling one of them still enables
+/// `movbe` only gate instructions in inline assembly).
+///
+/// The five advertised AVX-512 features (`avx512f`, `avx512bw`, `avx512dq`,
+/// `avx512vl`, `avx512ifma`) match the runtime-exposed AVX-512 group: their
+/// common intrinsics are lowered natively or via exact models, and any
+/// remaining unimplemented intrinsic in those families fails compilation
+/// with a `rustc_codegen_forge` diagnostic so `forge` falls back to LLVM
+/// when permitted (and errors cleanly under `--no-llvm-fallback` /
+/// `FORGE_NO_LLVM_FALLBACK=1`). Other AVX-512 sub-features (CD, VBMI,
+/// VBMI2, BITALG, FP16, VP2INTERSECT) as well as VAES, VPCLMULQDQ, GFNI and
+/// the rest stay out of `cfg`, though enabling one of them still enables
 /// the features it implies (`avx512f` implies `avx2`, `fma` and `f16c`).
-const X86_CFG_FEATURES: [&str; 26] = [
+const X86_CFG_FEATURES: [&str; 31] = [
     "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1",
-    "bmi2", "lzcnt", "avx", "avx2", "fma", "f16c", "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec",
-    "xsaves",
+    "bmi2", "lzcnt", "avx", "avx2", "avx512bw", "avx512dq", "avx512f", "avx512ifma", "avx512vl", "fma", "f16c",
+    "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves",
 ];
 
 /// The features of `-Ctarget-cpu=<cpu>` as LLVM defines the CPU, limited to
@@ -999,18 +1009,31 @@ fn x86_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
         "bdver2" => [V2, &["aes", "bmi1", "f16c", "fma", "lzcnt", "pclmulqdq", "xsave"]],
         "bdver3" => [V2, &["aes", "bmi1", "f16c", "fma", "lzcnt", "pclmulqdq", "xsave", "xsaveopt"]],
         "btver2" => [V2, &["aes", "avx", "bmi1", "f16c", "lzcnt", "movbe", "pclmulqdq", "xsave", "xsaveopt"]],
-        "x86-64-v3" | "x86-64-v4" => [V3, &[]],
+        "x86-64-v3" => [V3, &[]],
+        "x86-64-v4" => [V3, &["avx512bw", "avx512dq", "avx512f", "avx512vl"]],
         "haswell" | "core-avx2" | "broadwell" => [V3, &["pclmulqdq", "xsaveopt"]],
         "bdver4" => [V3, &["aes", "pclmulqdq", "xsaveopt"]],
-        "skylake" | "skylake-avx512" | "skx" | "cascadelake" | "cooperlake" => {
-            [V3, &["aes", "pclmulqdq", "xsavec", "xsaveopt", "xsaves"]]
+        "skylake" => [V3, &["aes", "pclmulqdq", "xsavec", "xsaveopt", "xsaves"]],
+        "skylake-avx512" | "skx" | "cascadelake" | "cooperlake" => {
+            [V3, &["aes", "pclmulqdq", "xsavec", "xsaveopt", "xsaves", "avx512f", "avx512bw", "avx512dq", "avx512vl"]]
         }
         "cannonlake"
         | "icelake-client"
         | "icelake-server"
         | "tigerlake"
         | "rocketlake"
-        | "alderlake"
+        | "sapphirerapids"
+        | "emeraldrapids"
+        | "graniterapids"
+        | "graniterapids-d"
+        | "znver4"
+        | "znver5" => {
+            [V3, &[
+                "aes", "pclmulqdq", "sha", "xsavec", "xsaveopt", "xsaves", "avx512f", "avx512bw", "avx512dq",
+                "avx512vl", "avx512ifma",
+            ]]
+        }
+        "alderlake"
         | "raptorlake"
         | "meteorlake"
         | "arrowlake"
@@ -1018,18 +1041,12 @@ fn x86_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
         | "lunarlake"
         | "pantherlake"
         | "gracemont"
-        | "sapphirerapids"
-        | "emeraldrapids"
-        | "graniterapids"
-        | "graniterapids-d"
         | "sierraforest"
         | "grandridge"
         | "clearwaterforest"
         | "znver1"
         | "znver2"
-        | "znver3"
-        | "znver4"
-        | "znver5" => [V3, &["aes", "pclmulqdq", "sha", "xsavec", "xsaveopt", "xsaves"]],
+        | "znver3" => [V3, &["aes", "pclmulqdq", "sha", "xsavec", "xsaveopt", "xsaves"]],
         _ => [&[], &[]],
     }
 }
@@ -3860,7 +3877,7 @@ fn main() {
             ("x86-64", "", "x87 fxsr sse sse2"),
             ("x86-64-v2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt cmpxchg16b lahfsahf"),
             ("x86-64-v3", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave"),
-            ("x86-64-v4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 avx512bw avx512dq avx512f avx512vl fma f16c cmpxchg16b lahfsahf movbe xsave"),
             ("x86-64", "+cmpxchg16b,+movbe,+f16c,+xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx f16c cmpxchg16b movbe xsave"),
             ("x86-64-v3", "-f16c,-movbe,-cmpxchg16b,-xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma lahfsahf"),
             ("x86-64-v3", "-avx", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt cmpxchg16b lahfsahf movbe xsave"),
@@ -3870,8 +3887,8 @@ fn main() {
             ("x86-64-v2", "+avx2", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt avx avx2 cmpxchg16b lahfsahf"),
             ("x86-64", "+f16c", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx f16c"),
             ("x86-64", "+fma", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx fma"),
-            ("x86-64", "+avx512f", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 fma f16c"),
-            ("x86-64", "+avx512bw", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 fma f16c"),
+            ("x86-64", "+avx512f", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512f fma f16c"),
+            ("x86-64", "+avx512bw", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512bw avx512f fma f16c"),
             ("x86-64", "+vaes", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 aes avx avx2"),
             ("x86-64", "+vpclmulqdq", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 pclmulqdq avx"),
             ("x86-64", "+xsavec", "x87 fxsr sse sse2 xsave xsavec"),
@@ -3883,8 +3900,8 @@ fn main() {
             ("skylake", "-xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe"),
             ("haswell", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
             ("skylake", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
-            ("skylake-avx512", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
-            ("znver4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("skylake-avx512", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 avx512bw avx512dq avx512f avx512vl fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("znver4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 avx512bw avx512dq avx512f avx512ifma avx512vl fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
             ("gracemont", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
             ("bdver2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx fma f16c cmpxchg16b lahfsahf xsave"),
             ("bdver3", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx fma f16c cmpxchg16b lahfsahf xsave xsaveopt"),
@@ -3906,7 +3923,10 @@ fn main() {
 
     #[test]
     fn x86_target_config_keeps_what_forge_does_not_lower_out_of_cfg() {
-        let unlowered = ["avx512f", "avx512cd", "avx512bw", "avx512dq", "avx512vl", "vaes", "vpclmulqdq", "gfni", "rdrand", "adx"];
+        let unlowered = [
+            "avx512cd", "avx512vbmi", "avx512vbmi2", "avx512bitalg", "avx512bf16", "avx512vnni", "avx512vpopcntdq",
+            "avx512vp2intersect", "avx512fp16", "vaes", "vpclmulqdq", "gfni", "rdrand", "adx",
+        ];
         for (cpu, target_feature) in [
             ("x86-64-v4", ""),
             ("skylake-avx512", ""),
@@ -3934,14 +3954,46 @@ fn main() {
         assert_eq!(
             x86_cfg("native", "", &host),
             [
-                "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "aes", "bmi2", "avx", "avx2", "fma", "f16c",
-                "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsavec"
+                "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "aes", "bmi2", "avx", "avx2", "avx512bw",
+                "avx512f", "fma", "f16c", "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsavec"
             ]
         );
         assert_eq!(x86_cfg("native", "-avx,-xsave", &host), [
             "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "aes", "bmi2", "cmpxchg16b", "lahfsahf", "movbe"
         ]);
         assert_eq!(x86_cfg("native", "", &[]), ["x87", "fxsr", "sse", "sse2"]);
+    }
+
+    /// The five advertised AVX-512 features (`avx512f`, `avx512bw`,
+    /// `avx512dq`, `avx512vl`, `avx512ifma`) are reported in
+    /// `cfg(target_feature)` as LLVM reports them, so code that dispatches
+    /// on them at compile time (such as xxhash's
+    /// `#[cfg(target_feature = "avx512f")]`) compiles its 512-bit path
+    /// (0xtlt/forge#1406). Remaining unimplemented intrinsics in those
+    /// families emit a `rustc_codegen_forge` error for clean LLVM fallback
+    /// (or hard failure under `--no-llvm-fallback`). CD, VBMI, VBMI2,
+    /// BITALG, FP16 and VP2INTERSECT stay out of `cfg`.
+    #[test]
+    fn x86_target_config_reports_the_avx512_features_forge_lowers() {
+        for (cpu, target_feature, want) in [
+            ("x86-64-v4", "", "avx512bw avx512dq avx512f avx512vl"),
+            ("skylake-avx512", "", "avx512bw avx512dq avx512f avx512vl"),
+            ("znver4", "", "avx512bw avx512dq avx512f avx512ifma avx512vl"),
+            ("x86-64", "+avx512f", "avx512f"),
+            ("x86-64", "+avx512bw", "avx512bw avx512f"),
+            ("x86-64", "+avx512dq", "avx512dq avx512f"),
+            ("x86-64", "+avx512vl", "avx512f avx512vl"),
+            ("x86-64", "+avx512ifma", "avx512f avx512ifma"),
+            // `-avx512f` turns off what implies it, and `-avx` everything
+            // that needs AVX.
+            ("x86-64", "+avx512bw,-avx512f", ""),
+            ("x86-64", "+avx512f,-avx", ""),
+        ] {
+            let cfg = x86_cfg(cpu, target_feature, &[]);
+            let got: Vec<&str> = cfg.iter().copied().filter(|f| f.starts_with("avx512")).collect();
+            let want: Vec<&str> = want.split_whitespace().collect();
+            assert_eq!(got, want, "-Ctarget-cpu={cpu} -Ctarget-feature={target_feature}");
+        }
     }
 
     /// `aarch64_target_config_features` with rustc's AArch64 feature implications

@@ -2699,6 +2699,8 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
         | MInst::EvexTernMem { mem, .. }
+        | MInst::EvexMaskLoad { mem, .. }
+        | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::AluMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }

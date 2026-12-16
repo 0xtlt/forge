@@ -8112,11 +8112,11 @@ fn low_bits(fx: &mut FunctionCx<'_, '_, '_>, v: Value, n: Value) -> Value {
     fx.bcx.select(all, v, low)
 }
 
-/// VCMPPS/PD/SS/SD with an AVX predicate (0..32): all-ones lanes where the
-/// predicate holds. Predicates 16..32 repeat 0..16 and only differ in which
-/// NaNs signal, which Forge does not model. The scalar forms compare lane 0
-/// and copy the other lanes of the first operand.
-fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CValue<'tcx>, predicate: u8, scalar: bool, ret: CPlace<'tcx>) {
+/// Evaluates one AVX 5-bit floating-point comparison predicate (`0..32`) on
+/// scalar lanes `a` and `b`, returning a `Type::I8` boolean (`0` or `1`).
+/// Predicates 16..32 repeat 0..16 and only differ in which NaNs signal, which
+/// Forge does not model.
+fn avx_compare_predicate(fx: &mut FunctionCx<'_, '_, '_>, a: Value, b: Value, predicate: u8) -> Value {
     let p = predicate & 15;
     // Ordered compare (false on NaN), optionally negated; `None` = false.
     // 8 (EQ_UQ) and 12 (NEQ_OQ) are "unordered or equal" and its negation.
@@ -8131,6 +8131,27 @@ fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CVal
         _ => None,
     };
     let negate = matches!(p, 4 | 5 | 6 | 9 | 10 | 12 | 15);
+    let hit = match (p, cc) {
+        (8 | 12, _) => {
+            let uno = fx.bcx.fcmp(FloatCC::Uno, a, b);
+            let eq = fx.bcx.fcmp(FloatCC::Eq, a, b);
+            fx.bcx.bor(uno, eq)
+        }
+        (_, Some(cc)) => fx.bcx.fcmp(cc, a, b),
+        (_, None) => fx.bcx.iconst(Type::I8, 0),
+    };
+    if negate {
+        let one = fx.bcx.iconst(Type::I8, 1);
+        fx.bcx.bxor(hit, one)
+    } else {
+        hit
+    }
+}
+
+/// VCMPPS/PD/SS/SD with an AVX predicate (0..32): all-ones lanes where the
+/// predicate holds. The scalar forms compare lane 0 and copy the other lanes
+/// of the first operand.
+fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CValue<'tcx>, predicate: u8, scalar: bool, ret: CPlace<'tcx>) {
     let l = lanes(fx, x.layout().ty);
     let (px, py) = (mem(fx, x), mem(fx, y));
     let d = dest(fx, ret);
@@ -8141,21 +8162,7 @@ fn avx_compare<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, x: CValue<'tcx>, y: CVal
             continue;
         }
         let (a, b) = (read_lane(fx, px, &l, i), read_lane(fx, py, &l, i));
-        let hit = match (p, cc) {
-            (8 | 12, _) => {
-                let uno = fx.bcx.fcmp(FloatCC::Uno, a, b);
-                let eq = fx.bcx.fcmp(FloatCC::Eq, a, b);
-                fx.bcx.bor(uno, eq)
-            }
-            (_, Some(cc)) => fx.bcx.fcmp(cc, a, b),
-            (_, None) => fx.bcx.iconst(Type::I8, 0),
-        };
-        let hit = if negate {
-            let one = fx.bcx.iconst(Type::I8, 1);
-            fx.bcx.bxor(hit, one)
-        } else {
-            hit
-        };
+        let hit = avx_compare_predicate(fx, a, b, predicate);
         let mask = bool_to_mask(fx, hit, l.ty);
         write_lane(fx, d.ptr, &l, i, mask);
     }
@@ -9904,9 +9911,18 @@ fn codegen_x86_intrinsic_call<'tcx>(
                 ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
             }
         }
-        _ if x86_family_exposed(rest) => {
+        _ if x86_family_exposed(rest)
+            || (x86_avx512_family(rest)
+                && x86_avx512_masked_feature(rest).is_none()
+                && fx.tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("avx512f"))) =>
+        {
+            let global_avx512 = x86_avx512_family(rest)
+                && x86_avx512_masked_feature(rest).is_none()
+                && fx.tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("avx512f"));
             let hint = if x86_ext_feature(rest).is_some() {
                 " (to build anyway, set FORGE_X86_EXPOSE=avx,avx2,fma,avx512: GFNI, VAES and AVX-VNNI are then masked at run time and this call is an unreachable abort())"
+            } else if global_avx512 {
+                " (without --no-llvm-fallback, forge compiles this crate with LLVM; or disable AVX-512 with -Ctarget-feature=-avx512f)"
             } else if x86_avx512_family(rest) {
                 " (to build anyway, set FORGE_X86_EXPOSE=avx,avx2,fma,ext: AVX-512 is then masked at run time and this call is an unreachable abort())"
             } else {
@@ -10916,13 +10932,28 @@ mod x86_avx512_tier_tests {
             ("avx512.mask.vcvtps2ph.256", X86Tier::Exact),
             ("avx512.mask.rndscale.ss", X86Tier::Exact),
             ("avx512.mask.rndscale.sd", X86Tier::Exact),
+            ("avx512.mask.compress.store.d.512", X86Tier::Exact),
+            ("avx512.mask.expand.load.ps.256", X86Tier::Exact),
+            ("avx512.mask.pmovs.db.mem.512", X86Tier::Exact),
+            ("avx512.fpclass.ps.512", X86Tier::Exact),
+            ("avx512.mask.fpclass.sd", X86Tier::Exact),
+            ("avx512.mask.cmp.ss", X86Tier::Exact),
+            ("avx512.vcomi.sd", X86Tier::Exact),
+            ("avx512.mask.cvtss2sd.round", X86Tier::Exact),
+            ("avx512.mask.cvtsd2ss.round", X86Tier::Exact),
+            ("avx512.vcvtss2si32", X86Tier::Exact),
+            ("avx512.cvttsd2usi64", X86Tier::Exact),
+            ("avx512.cvtsi2sd64", X86Tier::Exact),
+            ("avx512.mask.max.ss.round", X86Tier::Exact),
+            ("avx512.dbpsadbw.512", X86Tier::Exact),
             ("avx512.vpdpbusd.512", X86Tier::Exact),
             ("avx2.vpdpbusd.256", X86Tier::Exact),
             ("vgf2p8affineqb.512", X86Tier::Exact),
             ("aesni.aesenc.512", X86Tier::Exact),
             ("avx512.conflict.d.512", X86Tier::Fatal),
             ("avx512.sitofp.round.v8f16.v8i64", X86Tier::Fatal),
-            ("avx512.mask.cvtss2sd.round", X86Tier::Fatal),
+            ("avx512.add.ps.512", X86Tier::Fatal),
+            ("avx512.mask.getexp.ps.512", X86Tier::Fatal),
             ("avx512.rcp14.ss", X86Tier::Fatal),
             ("avx512fp16.mask.rndscale.ph.512", X86Tier::Fatal),
         ] {
@@ -10934,14 +10965,14 @@ mod x86_avx512_tier_tests {
     }
 
     const TIER1: usize = 183;
-    const TIER2: usize = 175;
-    const TIER3: usize = 403;
+    const TIER2: usize = 289;
+    const TIER3: usize = 289;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.
     const MASKED: usize = 257;
     /// Names exposed with the extensions: GFNI (9), VAES (8) and AVX-VNNI (8).
     const EXT: usize = 25;
-    const FATAL: usize = 200;
+    const FATAL: usize = 86;
 
     /// The fixture matches the `core::arch` sources of the toolchain it
     /// names. Skipped when that toolchain or its `rust-src` is absent.
