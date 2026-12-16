@@ -2250,23 +2250,16 @@ fn split_wide_const_stores(f: &mut Function, an: &Analysis, regions: &[Option<Bi
             }
             let Some(bits) = const_bits_of(f, value, a.ty) else { continue };
             let mut cuts: SmallVec<[i64; 16]> = SmallVec::from_slice(&[0, len]);
-            let mut has_narrower = false;
             for b in &su.accesses {
                 let b_len = i64::from(b.ty.bytes());
                 if b.off + b_len <= a.off || b.off >= a.off + len {
                     continue;
-                }
-                if b_len < len {
-                    has_narrower = true;
                 }
                 for p in [b.off - a.off, b.off + b_len - a.off] {
                     if p > 0 && p < len {
                         cuts.push(p);
                     }
                 }
-            }
-            if !has_narrower {
-                continue;
             }
             cuts.sort_unstable();
             cuts.dedup();
@@ -2601,12 +2594,55 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
 fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
     let mut todo = BitSet::new(f.insts.len());
     for (si, su) in an.slots.iter().enumerate() {
-        if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128
-            || su.accesses.iter().any(|a| a.off % 4 != 0 || !matches!(a.ty, Type::I32 | Type::I64))
-            || su.accesses.iter().any(|a| matches!(*f.inst(a.inst), InstData::Load { offset, .. } | InstData::Store { offset, .. } if offset.checked_add(4).is_none()))
-            || partition(&su.accesses, false).1.len() == su.accesses.len() { continue; }
-        for a in &su.accesses {
-            if a.ty == Type::I64 && a.off % 8 != 0 { todo.insert(a.inst.index()); }
+        if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128 {
+            continue;
+        }
+        let (_, map) = partition(&su.accesses, false);
+        if map.len() == su.accesses.len() {
+            continue;
+        }
+        let mut promoted = vec![false; su.accesses.len()];
+        for &(ai, _, _) in &map {
+            promoted[ai] = true;
+        }
+        // Only split unaligned `i64` accesses inside an unpromoted overlap
+        // group when every other access in that group stays within a single
+        // 8-byte chunk — otherwise splitting cannot break the group into
+        // promotable <=8-byte fields (e.g., an `i128` or `v128` still spans
+        // across the boundary).
+        let accs = &su.accesses;
+        let mut idx: Vec<usize> = (0..accs.len()).collect();
+        idx.sort_by_key(|&i| (accs[i].off, accs[i].ty.bytes()));
+        let mut i = 0;
+        while i < idx.len() {
+            let mut end = accs[idx[i]].off + i64::from(accs[idx[i]].ty.bytes());
+            let mut j = i + 1;
+            while j < idx.len() && accs[idx[j]].off < end {
+                end = end.max(accs[idx[j]].off + i64::from(accs[idx[j]].ty.bytes()));
+                j += 1;
+            }
+            let group = &idx[i..j];
+            i = j;
+            if group.iter().all(|&ai| promoted[ai]) {
+                continue;
+            }
+            let is_split = |a: &Access| {
+                a.ty == Type::I64
+                    && a.off.rem_euclid(8) == 4
+                    && matches!(*f.inst(a.inst), InstData::Load { offset, .. } | InstData::Store { offset, .. } if offset.checked_add(4).is_some())
+            };
+            let breakable = group.iter().all(|&ai| {
+                let a = &accs[ai];
+                is_split(a)
+                    || a.off.div_euclid(8) == (a.off + i64::from(a.ty.bytes()) - 1).div_euclid(8)
+            });
+            if breakable {
+                for &ai in group {
+                    if is_split(&accs[ai]) {
+                        todo.insert(accs[ai].inst.index());
+                    }
+                }
+            }
         }
     }
     if todo.is_empty() { return false; }
@@ -3847,6 +3883,52 @@ block2:
             let args = [Val::i128(-123456789012345678901), Val::i64(0x123456789abcdef0), Val::i8(which)];
             assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
         }
+    }
+
+    #[test]
+    fn splits_equal_width_overlapping_const_stores_and_mixed_type_unaligned_i64() {
+        // 1. Equal-width overlapping const store (`store.i64 0 @ +4` overlapping `load.i64 @ +8`)
+        //    splits at the interior cut so the whole slot promotes.
+        let const_src = r#"
+func @f(i32, i32) -> i64 export {
+  ss0 = slot 16 align 8
+block0(a: i32, b: i32):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  store notrap stack a, p
+  store notrap stack z, p+4
+  store notrap stack b, p+12
+  r = load.i64 notrap stack p+8
+  return r
+}
+"#;
+        let (before, after, id) = scalarize(const_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        let args = [Val::i32(0x1111_2222), Val::i32(0x3333_4444)];
+        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+
+        // 2. Unaligned `i64` store (`+4`) alongside an `i16` store (`+0`) and `i64` load (`+0`)
+        //    splits into two `i32`s despite the `i16` access in the same slot.
+        let overlap_src = r#"
+func @f(i16, i64) -> i64, i32 export {
+  ss0 = slot 16 align 8
+block0(tag: i16, payload: i64):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  store notrap stack z, p
+  store notrap stack tag, p
+  store notrap stack payload, p+4
+  lo = load.i64 notrap stack p
+  hi = load.i32 notrap stack p+8
+  return lo, hi
+}
+"#;
+        let (before, after, id) = scalarize(overlap_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
+        let args = [Val::i16(0x1234), Val::i64(0x1122_3344_5566_7788)];
+        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
     }
 
     #[test]
