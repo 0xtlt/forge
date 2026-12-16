@@ -5660,6 +5660,45 @@ impl Store {
         self.write_file(&self.unit_dir(k1).join(k2), m.to_text().as_bytes())
     }
 
+    #[cfg(unix)]
+    fn direct_path(&self, key: &str) -> PathBuf {
+        let shard = key.get(..2).filter(|_| valid_blob_id(key)).unwrap_or("invalid");
+        self.root.join("direct").join(shard).join(key)
+    }
+
+    /// Reads a direct-mode manifest if it is a regular file within the store
+    /// and does not exceed `max_bytes`.
+    #[cfg(unix)]
+    pub(crate) fn read_direct(&self, key: &str, max_bytes: usize) -> Option<String> {
+        if !valid_blob_id(key) {
+            return None;
+        }
+        let path = self.direct_path(key);
+        let dir = path.parent()?;
+        self.check_dirs(dir).ok()?;
+        let md = fs::symlink_metadata(&path).ok()?;
+        if !md.is_file() || md.len() > max_bytes as u64 {
+            return None;
+        }
+        let mut file = open_regular(&path).ok()?;
+        let mut buf = Vec::with_capacity(md.len().min(max_bytes as u64) as usize);
+        let mut limited = (&mut file).take((max_bytes as u64).saturating_add(1));
+        limited.read_to_end(&mut buf).ok()?;
+        if buf.len() > max_bytes {
+            return None;
+        }
+        String::from_utf8(buf).ok()
+    }
+
+    /// Atomically writes a direct-mode manifest under `v2/direct/<ab>/<key>`.
+    #[cfg(unix)]
+    pub(crate) fn write_direct(&self, key: &str, text: &str) -> io::Result<()> {
+        if !valid_blob_id(key) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
+        }
+        self.write_file(&self.direct_path(key), text.as_bytes())
+    }
+
     fn incr_dir(&self, k1: &str) -> PathBuf {
         let shard = k1.get(..2).filter(|_| valid_blob_id(k1)).unwrap_or("invalid");
         self.root.join("incr").join(shard).join(k1)
@@ -6333,6 +6372,9 @@ impl Store {
             st.manifest_bytes += len;
         }
         for len in self.key_entries().filter_map(|e| record_size(&e)) {
+            st.manifest_bytes += len;
+        }
+        for len in shard_entries(&self.root.join("direct")).filter_map(|e| record_size(&e)) {
             st.manifest_bytes += len;
         }
         for len in self.incr_entries().filter_map(|e| entry_size(&e)) {
@@ -7593,6 +7635,26 @@ impl Store {
             }
             let _ = fs::remove_dir(package.path());
         }
+        // Native direct-mode manifests live as long as at least one referenced unit key exists.
+        for shard in root_entries(&self.root.join("direct")).into_iter().filter(is_directory) {
+            for record in read_dir_entries(&shard.path()) {
+                let path = record.path();
+                let len = record_size(&record).unwrap_or(0);
+                let keep = !opts.all
+                    && record.file_type().is_ok_and(|t| t.is_file())
+                    && read_manifest_text(&path).ok().is_some_and(|text| {
+                        text.lines().any(|line| line.strip_prefix("obj\t").is_some_and(|k| live_keys.contains(k)))
+                    });
+                if keep {
+                    report.bytes_left += len;
+                } else if fs::remove_file(&path).is_ok() {
+                    report.bytes_freed += len;
+                } else {
+                    report.bytes_left += len;
+                }
+            }
+            let _ = fs::remove_dir(shard.path());
+        }
         for entry in root_entries(&self.root.join("tmp")) {
             let _ = fs::remove_file(entry.path());
         }
@@ -7617,6 +7679,7 @@ impl Store {
         self.sweep_inflight();
         if opts.all {
             let _ = fs::remove_dir(self.quarantine_dir());
+            let _ = fs::remove_dir(self.root.join("direct"));
             let _ = fs::remove_dir(self.root.join("incr"));
             let _ = fs::remove_dir(self.root.join("incr-packs"));
             let _ = fs::remove_file(self.root.join("incr.gc"));
