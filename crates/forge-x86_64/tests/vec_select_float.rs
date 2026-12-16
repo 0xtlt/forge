@@ -188,10 +188,12 @@ fn clamp_ir(shape: &str, feat: &str) -> String {
     )
 }
 
+type SplatTest = (CompiledFunction, &'static str, Vec<(u64, u64, u64)>);
+
 /// Runs test functions `(x_bits, y_bits, out_ptr)` under the host's x86-64
 /// execution (native Linux x86-64, or Rosetta via `cc -arch x86_64` on macOS)
 /// and checks every output word against the splatted expected scalar.
-fn run_splat(name: &str, funcs: &[(CompiledFunction, &str, Vec<(u64, u64, u64)>)]) {
+fn run_splat(name: &str, funcs: &[SplatTest]) {
     let mut asm = String::from(".text\n");
     let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n");
     let mut main = String::from("int main(void) {\n int bad = 0;\n");
@@ -240,7 +242,7 @@ fn run_splat(name: &str, funcs: &[(CompiledFunction, &str, Vec<(u64, u64, u64)>)
 
 #[test]
 fn vector_strict_min_max_selects_fuse() {
-    let mut funcs: Vec<(CompiledFunction, &str, Vec<(u64, u64, u64)>)> = Vec::new();
+    let mut funcs = Vec::new();
     for (shape, feat) in [
         ("f32x4", ""),
         ("f32x4", " target_features \"avx\""),
@@ -291,7 +293,7 @@ fn vector_strict_min_max_selects_fuse() {
 
 #[test]
 fn vector_zero_arm_selects_use_cmp_mask_and_and() {
-    let mut funcs: Vec<(CompiledFunction, &str, Vec<(u64, u64, u64)>)> = Vec::new();
+    let mut funcs = Vec::new();
     for (shape, feat) in [
         ("f32x4", ""),
         ("f32x4", " target_features \"avx\""),
@@ -344,7 +346,7 @@ fn vector_zero_arm_selects_use_cmp_mask_and_and() {
 
 #[test]
 fn vector_clamp_lowers_to_llvm_sequence_and_matches_scalar() {
-    let mut funcs: Vec<(CompiledFunction, &str, Vec<(u64, u64, u64)>)> = Vec::new();
+    let mut funcs = Vec::new();
     for (shape, feat) in [("f32x4", ""), ("f32x8", " target_features \"avx2\"")] {
         let grid = float_grid(false);
         let f = compile(&clamp_ir(shape, feat));
