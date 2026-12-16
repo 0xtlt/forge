@@ -72,8 +72,8 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
         }
         let InstData::InsertLane { shape, .. } = *f.inst(i) else { continue };
         let count = match shape {
-            VecShape::I32x4 => 4,
-            VecShape::I64x2 => 2,
+            VecShape::I32x4 | VecShape::F32x4 => 4,
+            VecShape::I64x2 | VecShape::F64x2 => 2,
             _ => continue,
         };
         if let Some((lanes, bases)) = inserted_lanes(f, i, shape, count)
@@ -216,8 +216,8 @@ fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize
     let InstData::Store { value, .. } = *f.inst(insts[k - 1]) else { return None };
     let ty = f.value_type(value);
     let count = match ty {
-        Type::I32 => 4,
-        Type::I64 => 2,
+        Type::I32 | Type::F32 => 4,
+        Type::I64 | Type::F64 => 2,
         _ => return None,
     };
     let at = k.checked_sub(count)?;
@@ -472,5 +472,69 @@ block0(p: i64):
         }
         check(&READ.replace("ASSEMBLE", &THROUGH_LANES.replace("c, 2", "c, 3")), false);
         check(&READ.replace("ASSEMBLE", &THROUGH_LANES.replace("  result =", "  store first, p\n  result =")), false);
+    }
+
+    #[test]
+    fn contiguous_float_lane_assemblies_become_v128_loads() {
+        let f32_lanes = r#"
+func @f(i64) -> v128 export {
+block0(p: i64):
+  a = load.f32 notrap p+4
+  b = load.f32 notrap p+8
+  c = load.f32 notrap p+12
+  d = load.f32 notrap p+16
+  v0 = splat.f32x4 a
+  v1 = insertlane.f32x4 v0, b, 1
+  v2 = insertlane.f32x4 v1, c, 2
+  r = insertlane.f32x4 v2, d, 3
+  return r
+}
+"#;
+        let f32_slot = r#"
+func @f(i64) -> v128 export {
+  ss0 = slot 16 align 16
+block0(p: i64):
+  a = load.f32 notrap p+4
+  b = load.f32 notrap p+8
+  c = load.f32 notrap p+12
+  d = load.f32 notrap p+16
+  q = stack_addr ss0
+  store notrap stack a, q
+  store notrap stack b, q+4
+  store notrap stack c, q+8
+  store notrap stack d, q+12
+  r = load.v128 notrap stack q
+  return r
+}
+"#;
+        let f64_lanes = r#"
+func @f(i64) -> v128 export {
+block0(p: i64):
+  a = load.f64 notrap p+8
+  b = load.f64 notrap p+16
+  v0 = splat.f64x2 a
+  r = insertlane.f64x2 v0, b, 1
+  return r
+}
+"#;
+        for src in [f32_lanes, f32_slot, f64_lanes] {
+            let mut m = parse_module(src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            assert!(
+                f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })),
+                "expected v128 load:\n{}",
+                forge_ir::print::function_to_string(f, None)
+            );
+            assert!(
+                !f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::InsertLane { .. })),
+                "expected lane inserts gone:\n{}",
+                forge_ir::print::function_to_string(f, None)
+            );
+        }
     }
 }
