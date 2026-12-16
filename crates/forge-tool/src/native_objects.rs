@@ -2105,6 +2105,54 @@ fn has_trigraph(bytes: &[u8]) -> bool {
     false
 }
 
+/// Returns `true` if `s[i..]` begins a function-like macro zero fallback of the
+/// form `(x) 0`, `(x) (0)`, `(...) 0`, or `(...) (0)` (with optional horizontal
+/// whitespace and well-formed comments up to the end of the logical line).
+fn is_zero_fallback_macro_def(s: &[u8], i: usize) -> bool {
+    let mut j = i;
+    if s.get(j) != Some(&b'(') {
+        return false;
+    }
+    j += 1;
+    if !skip_horiz_and_comments(s, &mut j, None) {
+        return false;
+    }
+    if s.get(j..j + 3) == Some(b"...") {
+        j += 3;
+    } else if read_ident(s, &mut j).is_none() {
+        return false;
+    }
+    if !skip_horiz_and_comments(s, &mut j, None) || s.get(j) != Some(&b')') {
+        return false;
+    }
+    j += 1;
+    if !skip_horiz_and_comments(s, &mut j, None) {
+        return false;
+    }
+    let mut rest = Vec::new();
+    while j < s.len() && !is_line_break(s[j]) {
+        if is_horiz_space(s[j]) {
+            j += 1;
+        } else if s.get(j..j + 2) == Some(b"//") {
+            if s.get(j + 2) == Some(&b'*') {
+                return false;
+            }
+            break;
+        } else if s.get(j..j + 2) == Some(b"/*") {
+            let Some(end) = memchr::memmem::find(&s[j + 2..], b"*/") else {
+                return false;
+            };
+            j += 2 + end + 2;
+        } else if matches!(s[j], b'0' | b'(' | b')') {
+            rest.push(s[j]);
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    rest == b"0" || rest == b"(0)"
+}
+
 /// Scans a C/C++ source or header file for `#include`, `#include_next`,
 /// `#import`, `__has_include`, `__has_include_next`, and path/time-sensitive
 /// macros. Returns `None` if anything opaque is encountered.
@@ -2319,94 +2367,16 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                             // never mention `__builtin_FILE` / `__builtin_source_location`.
                             // Leave `i` right after `__has_builtin` so the main loop
                             // still scans the macro body for opaque tokens.
-                            let mut j = i;
-                            let is_zero_fallback = s.get(j) == Some(&b'(') && {
-                                j += 1;
-                                skip_horiz_and_comments(s, &mut j, None)
-                                    && read_ident(s, &mut j).is_some()
-                                    && skip_horiz_and_comments(s, &mut j, None)
-                                    && s.get(j) == Some(&b')')
-                                    && {
-                                        j += 1;
-                                        skip_horiz_and_comments(s, &mut j, None)
-                                    }
-                                    && {
-                                        let mut rest = Vec::new();
-                                        let mut ok = true;
-                                        while j < s.len() && !is_line_break(s[j]) {
-                                            if is_horiz_space(s[j]) {
-                                                j += 1;
-                                            } else if s.get(j..j + 2) == Some(b"//") {
-                                                if s.get(j + 2) == Some(&b'*') {
-                                                    ok = false;
-                                                }
-                                                break;
-                                            } else if s.get(j..j + 2) == Some(b"/*") {
-                                                let Some(end) = memchr::memmem::find(&s[j + 2..], b"*/") else {
-                                                    ok = false;
-                                                    break;
-                                                };
-                                                j += 2 + end + 2;
-                                            } else if matches!(s[j], b'0' | b'(' | b')') {
-                                                rest.push(s[j]);
-                                                j += 1;
-                                            } else {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                        ok && (rest == b"0" || rest == b"(0)")
-                                    }
-                            };
-                            if !is_zero_fallback {
+                            if !is_zero_fallback_macro_def(s, i) {
                                 redefines_has_builtin = true;
                             }
                         } else if matches!(name, b"__has_include" | b"__has_include_next") {
-                            // Allow the standard fallback `#define __has_include(x) 0` (or `(0)`).
-                            if s.get(i) != Some(&b'(') {
-                                return None;
-                            }
-                            i += 1;
-                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                                return None;
-                            }
-                            let _ = read_ident(s, &mut i)?;
-                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b')') {
-                                return None;
-                            }
-                            i += 1;
-                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                                return None;
-                            }
-                            let mut rest = Vec::new();
-                            while i < s.len() && !is_line_break(s[i]) {
-                                if is_horiz_space(s[i]) {
-                                    i += 1;
-                                } else if s.get(i..i + 2) == Some(b"//") {
-                                    if s.get(i + 2) == Some(&b'*') {
-                                        return None;
-                                    }
-                                    let start = i;
-                                    i += 2;
-                                    while i < s.len() && !is_line_break(s[i]) {
-                                        i += 1;
-                                    }
-                                    non_code_ranges.push((start, i));
-                                    break;
-                                } else if s.get(i..i + 2) == Some(b"/*") {
-                                    let start = i;
-                                    i += 2;
-                                    let end = memchr::memmem::find(&s[i..], b"*/")?;
-                                    i += end + 2;
-                                    non_code_ranges.push((start, i));
-                                } else if matches!(s[i], b'0' | b'(' | b')') {
-                                    rest.push(s[i]);
-                                    i += 1;
-                                } else {
-                                    return None;
-                                }
-                            }
-                            if rest != b"0" && rest != b"(0)" {
+                            // Allow standard fallbacks `#define __has_include(x) 0`,
+                            // `#define __has_include(...) 0`, and parenthesized `(0)`.
+                            // Leave `i` right after the macro name so the main loop
+                            // still scans parameter tokens and trailing comments into
+                            // `non_code_ranges`.
+                            if !is_zero_fallback_macro_def(s, i) {
                                 return None;
                             }
                             accounted_has_include.insert(ident_start);
@@ -3813,6 +3783,11 @@ const char *f = __FILE__;
             "#undef __has_builtin\n#if __has_builtin(__builtin_FILE)\n#endif\n",
             "#define __has_builtin 1\n#if __has_builtin(__builtin_FILE)\n#endif\n",
             "#define __has_builtin(x) x()\n#if __has_builtin(__builtin_FILE)\n#endif\n",
+            "#define __has_include(...) 1\n",
+            "#define __has_include(a, ...) 0\n",
+            "#define __has_include(...) 0 //*\n",
+            "#define __has_builtin(...) __builtin_FILE()\n",
+            "#define __has_builtin(...) 1\n#if __has_builtin(__builtin_FILE)\n#endif\n",
             "#embed \"data.bin\"\n",
             "#warning don't edit\n#embed \"data.bin\"\n",
             "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\n",
@@ -3980,6 +3955,36 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
         assert!(
             scan_source_for_direct(macos_secure_stdio).is_some(),
             "macOS <secure/_stdio.h> __has_builtin fallback must scan cleanly"
+        );
+
+        // LLVM 18 libc++ `<__config>` (Xcode 16 / macos-15) defines variadic
+        // zero fallbacks (`#define __has_include(...) 0`); accept variadic zero
+        // fallbacks for `__has_include`, `__has_include_next`, and `__has_builtin`.
+        let libcxx_variadic_fallbacks = br##"
+#ifndef __has_include
+#  define __has_include(...) 0 // trailing comment with __has_include
+#endif
+#ifndef __has_include_next
+#  define __has_include_next(...) (0) /* trailing comment with __has_include_next */
+#endif
+#ifndef __has_builtin
+#  define __has_builtin(...) 0
+#endif
+#if __has_include(<features.h>)
+#  include <features.h>
+#endif
+#if __has_builtin(__builtin_source_location)
+#  define HAS_SLOC 1
+#endif
+"##;
+        let libcxx_scan = scan_source_for_direct(libcxx_variadic_fallbacks)
+            .expect("variadic zero fallbacks for __has_include/__has_include_next/__has_builtin must scan cleanly");
+        assert_eq!(
+            libcxx_scan.directives,
+            vec![
+                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "features.h".into() },
+                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "features.h".into() },
+            ]
         );
 
         // UTF-16 BOMs and raw NUL bytes must bail out; a leading UTF-8 BOM before
