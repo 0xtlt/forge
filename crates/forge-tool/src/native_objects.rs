@@ -26,10 +26,10 @@
 //! During the cache-miss `-E` pass, `-Wdate-time` (with `-Wno-error=date-time`
 //! so `-Werror` never breaks user builds) detects macro-expanded `__DATE__`,
 //! `__TIME__`, and `__TIMESTAMP__` (including `##`-pasted forms) and bypasses
-//! caching on a best-effort basis (GCC does not emit `-Wdate-time` warnings
-//! inside system headers). As in ccache's direct mode, macro token-pasting
-//! (`##`) that dynamically constructs `__has_include` or `__has_embed` names
-//! is outside direct mode's static-scan guarantee.
+//! caching on a best-effort basis (compilers may suppress `-Wdate-time`
+//! warnings inside system headers). As in ccache's direct mode, macro
+//! token-pasting (`##`) that dynamically constructs `__has_include` or
+//! `__has_embed` names is outside direct mode's static-scan guarantee.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1862,6 +1862,110 @@ fn skip_quoted_status(s: &[u8], i: &mut usize, quote: u8) -> Option<bool> {
     .then_some(false)
 }
 
+/// Returns `true` if `bytes` contains two adjacent `"..."` string literals
+/// (separated only by horizontal whitespace or block comments) or an
+/// unterminated quote/comment that could desync lexing.
+fn has_adjacent_string_literals(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let mut prev_was_string = false;
+    while i < bytes.len() {
+        if is_horiz_space(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"//") {
+            return bytes.get(i + 2) == Some(&b'*');
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            let Some(end) = memchr::memmem::find(&bytes[i + 2..], b"*/") else {
+                return true;
+            };
+            i += 2 + end + 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            if prev_was_string {
+                return true;
+            }
+            let Some(_) = skip_quoted_status(bytes, &mut i, b'"') else {
+                return true;
+            };
+            prev_was_string = true;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            prev_was_string = false;
+            let Some(_) = skip_quoted_status(bytes, &mut i, b'\'') else {
+                return true;
+            };
+            continue;
+        }
+        prev_was_string = false;
+        if is_ident_start(bytes[i]) {
+            let _ = read_ident(bytes, &mut i);
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Returns `true` if a `_Pragma(...)` / `__pragma(...)` tail contains adjacent
+/// string literals either directly (e.g. `__pragma(clang diagnostic ignored "-Wdate-" "time")`)
+/// or after ISO C 6.10.9p1 destringization of a `"..."` literal (e.g.
+/// `_Pragma("clang diagnostic ignored \"-Wdate-\" \"time\"")`).
+fn pragma_op_tail_has_adjacent_strings(tail: &[u8]) -> bool {
+    if has_adjacent_string_literals(tail) {
+        return true;
+    }
+    let mut i = 0;
+    while i < tail.len() {
+        if tail.get(i..i + 2) == Some(b"//") {
+            return tail.get(i + 2) == Some(&b'*');
+        }
+        if tail.get(i..i + 2) == Some(b"/*") {
+            let Some(end) = memchr::memmem::find(&tail[i + 2..], b"*/") else {
+                return true;
+            };
+            i += 2 + end + 2;
+            continue;
+        }
+        if tail[i] == b'"' {
+            let content_start = i + 1;
+            let Some(closed) = skip_quoted_status(tail, &mut i, b'"') else {
+                return true;
+            };
+            let content_end = if closed { i - 1 } else { i };
+            let raw = &tail[content_start..content_end];
+            if memchr::memmem::find(raw, b"\\\"").is_some() {
+                let mut destringized = Vec::with_capacity(raw.len());
+                let mut j = 0;
+                while j < raw.len() {
+                    if raw[j] == b'\\' && matches!(raw.get(j + 1), Some(b'"' | b'\\')) {
+                        destringized.push(raw[j + 1]);
+                        j += 2;
+                    } else {
+                        destringized.push(raw[j]);
+                        j += 1;
+                    }
+                }
+                if has_adjacent_string_literals(&destringized) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if tail[i] == b'\'' {
+            let Some(_) = skip_quoted_status(tail, &mut i, b'\'') else {
+                return true;
+            };
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Returns `true` if a `#pragma` line invokes a file-reading, PCH/module, or
 /// `-Wdate-time`/`-Weverything` diagnostic-suppression pragma (e.g.
 /// `#pragma GCC dependency`, `#pragma clang module`, `#pragma GCC pch`,
@@ -1884,6 +1988,9 @@ fn pragma_line_is_opaque(
     let mut i = 0;
     let mut first: Option<&[u8]> = None;
     let mut second: Option<&[u8]> = None;
+    let mut saw_diagnostic = false;
+    let mut prev_was_string = false;
+    let mut has_adjacent_strings = false;
     while i < line.len() {
         if is_horiz_space(line[i]) {
             i += 1;
@@ -1896,20 +2003,28 @@ fn pragma_line_is_opaque(
         if line[i] == b'"' || line[i] == b'\'' {
             let start = i;
             let quote = line[i];
+            if quote == b'"' && prev_was_string {
+                has_adjacent_strings = true;
+            }
             let Some(closed) = skip_quoted_status(line, &mut i, quote) else {
                 return true;
             };
             if closed {
                 non_code.push((base_offset + start, base_offset + i));
             }
+            prev_was_string = quote == b'"';
             continue;
         }
+        prev_was_string = false;
         if is_ident_start(line[i]) {
             let ident = read_ident(line, &mut i).unwrap_or_default();
             if first.is_none() {
                 first = Some(ident);
             } else if second.is_none() {
                 second = Some(ident);
+            }
+            if ident == b"diagnostic" {
+                saw_diagnostic = true;
             }
             if matches!(ident, b"dependency" | b"pch_preprocess" | b"include_alias") {
                 return true;
@@ -1918,11 +2033,12 @@ fn pragma_line_is_opaque(
         }
         i += 1;
     }
-    matches!(
-        (first, second),
-        (Some(b"clang"), Some(b"module"))
-            | (Some(b"GCC"), Some(b"pch" | b"pch_preprocess" | b"dependency"))
-    )
+    (saw_diagnostic && has_adjacent_strings)
+        || matches!(
+            (first, second),
+            (Some(b"clang"), Some(b"module"))
+                | (Some(b"GCC"), Some(b"pch" | b"pch_preprocess" | b"dependency"))
+        )
 }
 
 /// Defense-in-depth raw scan for `#` followed by optional horizontal whitespace
@@ -2011,6 +2127,8 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
     }
     let mut i = 0usize;
     let mut at_line_start = true;
+    let mut in_if_directive = false;
+    let mut redefines_has_builtin = false;
     let mut directives = Vec::new();
     let mut accounted_has_include: HashSet<usize> = HashSet::new();
     let mut accounted_builtin_path: HashSet<usize> = HashSet::new();
@@ -2022,6 +2140,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         if is_line_break(b) {
             i += if b == b'\r' && s.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
             at_line_start = true;
+            in_if_directive = false;
             continue;
         }
         if is_horiz_space(b) {
@@ -2169,17 +2288,20 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
-                    if let Some(name) = read_ident(s, &mut i)
-                        && matches!(
+                    if let Some(name) = read_ident(s, &mut i) {
+                        if matches!(
                             name,
                             b"__has_include"
                                 | b"__has_include_next"
                                 | b"__has_include__"
                                 | b"__has_include_next__"
                                 | b"__has_embed"
-                        )
-                    {
-                        return None;
+                        ) {
+                            return None;
+                        }
+                        if name == b"__has_builtin" {
+                            redefines_has_builtin = true;
+                        }
                     }
                 }
                 b"define" => {
@@ -2191,7 +2313,55 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         if matches!(name, b"__has_embed" | b"__has_include__" | b"__has_include_next__") {
                             return None;
                         }
-                        if matches!(name, b"__has_include" | b"__has_include_next") {
+                        if name == b"__has_builtin" {
+                            // Record non-fallback `#define __has_builtin` without
+                            // rejecting headers like macOS `<secure/_stdio.h>` that
+                            // never mention `__builtin_FILE` / `__builtin_source_location`.
+                            // Leave `i` right after `__has_builtin` so the main loop
+                            // still scans the macro body for opaque tokens.
+                            let mut j = i;
+                            let is_zero_fallback = s.get(j) == Some(&b'(') && {
+                                j += 1;
+                                skip_horiz_and_comments(s, &mut j, None)
+                                    && read_ident(s, &mut j).is_some()
+                                    && skip_horiz_and_comments(s, &mut j, None)
+                                    && s.get(j) == Some(&b')')
+                                    && {
+                                        j += 1;
+                                        skip_horiz_and_comments(s, &mut j, None)
+                                    }
+                                    && {
+                                        let mut rest = Vec::new();
+                                        let mut ok = true;
+                                        while j < s.len() && !is_line_break(s[j]) {
+                                            if is_horiz_space(s[j]) {
+                                                j += 1;
+                                            } else if s.get(j..j + 2) == Some(b"//") {
+                                                if s.get(j + 2) == Some(&b'*') {
+                                                    ok = false;
+                                                }
+                                                break;
+                                            } else if s.get(j..j + 2) == Some(b"/*") {
+                                                let Some(end) = memchr::memmem::find(&s[j + 2..], b"*/") else {
+                                                    ok = false;
+                                                    break;
+                                                };
+                                                j += 2 + end + 2;
+                                            } else if matches!(s[j], b'0' | b'(' | b')') {
+                                                rest.push(s[j]);
+                                                j += 1;
+                                            } else {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        ok && (rest == b"0" || rest == b"(0)")
+                                    }
+                            };
+                            if !is_zero_fallback {
+                                redefines_has_builtin = true;
+                            }
+                        } else if matches!(name, b"__has_include" | b"__has_include_next") {
                             // Allow the standard fallback `#define __has_include(x) 0` (or `(0)`).
                             if s.get(i) != Some(&b'(') {
                                 return None;
@@ -2256,7 +2426,10 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         return None;
                     }
                 }
-                b"if" | b"elif" | b"else" | b"endif" | b"line" | b"ident" | b"sccs" => {}
+                b"if" | b"elif" => {
+                    in_if_directive = true;
+                }
+                b"else" | b"endif" | b"line" | b"ident" | b"sccs" => {}
                 _ => {
                     // Unknown/non-standard directive: bail out if `/*` or `//*` appears
                     // on the line in case a compiler treats the directive body raw.
@@ -2314,26 +2487,27 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                             && memchr::memmem::find(tail, b"module").is_some())
                         || (memchr::memmem::find(tail, b"GCC").is_some()
                             && memchr::memmem::find(tail, b"pch").is_some())
+                        || pragma_op_tail_has_adjacent_strings(tail)
                     {
                         return None;
                     }
                 }
-                b"__has_builtin" => {
+                b"__has_builtin" if in_if_directive => {
                     let save = i;
                     let saved_ranges = non_code_ranges.len();
-                    if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
+                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
                     if s.get(i) == Some(&b'(') {
                         i += 1;
-                        if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
+                        if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
                             return None;
                         }
                         let name_start = i;
                         if let Some(name) = read_ident(s, &mut i)
                             && matches!(name, b"__builtin_FILE" | b"__builtin_source_location")
                         {
-                            if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges))
+                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges))
                                 || s.get(i) != Some(&b')')
                             {
                                 return None;
@@ -2389,15 +2563,16 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     }
                 }
                 b"__has_include" | b"__has_include_next" => {
-                    if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b'(') {
+                    let skip = if in_if_directive { skip_horiz_and_comments } else { skip_ws_and_comments };
+                    if !skip(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b'(') {
                         return None;
                     }
                     i += 1;
-                    if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
+                    if !skip(s, &mut i, Some(&mut non_code_ranges)) {
                         return None;
                     }
                     let (kind, name) = parse_header_name(s, &mut i)?;
-                    if !skip_ws_and_comments(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b')') {
+                    if !skip(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b')') {
                         return None;
                     }
                     i += 1;
@@ -2478,6 +2653,9 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                 return None;
             }
         }
+    }
+    if redefines_has_builtin && !accounted_builtin_path.is_empty() {
+        return None;
     }
 
     if !uses_file_macro
@@ -3624,6 +3802,17 @@ const char *f = __FILE__;
             "const void *loc = __builtin_source_location();\n",
             "/* __builtin_source_location */\n",
             "#if __has_builtin(__builtin_FILE + 1)\n#endif\n",
+            "#if __has_builtin(\n__builtin_FILE)\n#endif\n",
+            "#if __has_builtin(__builtin_FILE\n)\n#endif\n",
+            "#define __has_builtin(x) x()\nconst char *f(void) { return __has_builtin(__builtin_FILE); }\n",
+            "#undef __has_builtin\n#define __has_builtin(x) x()\nconst char *f(void) { return __has_builtin(__builtin_FILE); }\n",
+            "const char *f(void) { return __has_builtin(__builtin_FILE); }\n",
+            "const void *g(void) { return __has_builtin(__builtin_source_location); }\n",
+            "#define M(__has_builtin) __has_builtin(__builtin_FILE)\nM(CALL)\n",
+            "#define M(__has_builtin) __has_builtin(__builtin_source_location)\nM(CALL)\n",
+            "#undef __has_builtin\n#if __has_builtin(__builtin_FILE)\n#endif\n",
+            "#define __has_builtin 1\n#if __has_builtin(__builtin_FILE)\n#endif\n",
+            "#define __has_builtin(x) x()\n#if __has_builtin(__builtin_FILE)\n#endif\n",
             "#embed \"data.bin\"\n",
             "#warning don't edit\n#embed \"data.bin\"\n",
             "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\n",
@@ -3689,6 +3878,12 @@ const char *f = __FILE__;
             "#pragma GCC diagnostic ignored \"-Weverything\"\n",
             "_Pragma(\"clang diagnostic ignored \\\"-Weverything\\\"\")\n",
             "__pragma(clang diagnostic ignored \"-Weverything\")\n",
+            // Adjacent string literals in diagnostic pragmas (`"-Wdate-" "time"`, `"-Weveryth" "ing"`).
+            "#pragma clang diagnostic ignored \"-Wdate-\" \"time\"\n",
+            "#pragma GCC diagnostic ignored \"-Weveryth\" \"ing\"\n",
+            "_Pragma(\"clang diagnostic ignored \\\"-Wdate-\\\" \\\"time\\\"\")\n",
+            "_Pragma(\"GCC diagnostic ignored \\\"-Weveryth\\\"\\\"ing\\\"\")\n",
+            "__pragma(clang diagnostic ignored \"-Wdate-\" \"time\")\n",
             // Directive & unterminated-quote audit cases.
             "#if 0\ndon't /*\n*/*\n#endif\n",
             "#foo /*\n*/*\n",
@@ -3747,18 +3942,45 @@ const char *doc = "the __has_include check";
         // without relaxing rejection of real `__builtin_FILE()` /
         // `__builtin_source_location()` uses.
         let libstdcxx_version_h = br##"
+#ifndef __has_builtin
+# define __has_builtin(x) 0
+#endif
 #if !defined(__cpp_lib_source_location)
 # if (__cplusplus >= 202002L) && (__has_builtin(__builtin_source_location))
 #  define __glibcxx_source_location 201907L
+# elif __has_builtin(__builtin_source_location)
+#  define __glibcxx_source_location 0
 # endif
 #endif
 #if __has_builtin(__builtin_FILE)
 # define HAS_BUILTIN_FILE 1
 #endif
+_Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\"")
 "##;
         let ver_scan = scan_source_for_direct(libstdcxx_version_h)
             .expect("libstdc++ __has_builtin(__builtin_source_location) must scan cleanly");
         assert!(ver_scan.directives.is_empty());
+
+        // macOS SDK `<secure/_stdio.h>` temporarily defines and undefines
+        // `__has_builtin` for older compilers without touching `__builtin_FILE`
+        // or `__builtin_source_location`; `<stdio.h>` must stay direct-eligible.
+        let macos_secure_stdio = br##"
+#ifndef __has_builtin
+#define __undef__has_builtin
+#define __has_builtin(x) defined(__GNUC__)
+#endif
+#if __has_builtin(__builtin___snprintf_chk)
+#define HAS_SNPRINTF_CHK 1
+#endif
+#ifdef __undef__has_builtin
+#undef __undef__has_builtin
+#undef __has_builtin
+#endif
+"##;
+        assert!(
+            scan_source_for_direct(macos_secure_stdio).is_some(),
+            "macOS <secure/_stdio.h> __has_builtin fallback must scan cleanly"
+        );
 
         // UTF-16 BOMs and raw NUL bytes must bail out; a leading UTF-8 BOM before
         // ordinary directives is stripped cleanly so directives remain visible.
