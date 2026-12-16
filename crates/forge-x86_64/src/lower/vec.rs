@@ -520,13 +520,15 @@ impl<'a> Lower<'a> {
                 self.vfcmp128(cc, shape, rd, ra, rb);
             }
             InstData::VSelect { args } => {
-                if self.ty(args[0]) == Type::V256 {
-                    self.lower_vselect256(inst, args, rd);
-                } else {
-                    let m = self.reg(args[0]);
-                    let a = self.reg(args[1]);
-                    let b = self.reg(args[2]);
-                    self.vselect(rd, m, a, b);
+                if !self.try_lower_vselect_float(inst, args, rd) {
+                    if self.ty(args[0]) == Type::V256 {
+                        self.lower_vselect256(inst, args, rd);
+                    } else {
+                        let m = self.reg(args[0]);
+                        let a = self.reg(args[1]);
+                        let b = self.reg(args[2]);
+                        self.vselect(rd, m, a, b);
+                    }
                 }
             }
             InstData::Shuffle { args, idx } => {
@@ -1572,6 +1574,104 @@ impl<'a> Lower<'a> {
         } else {
             self.emit(MInst::VexAlu256 { op, rd, rn: x, rm: y });
         }
+    }
+
+    /// Lowers a `VSelect` whose mask is a single-use float comparison: the
+    /// vector form of the scalar `select_min_max` and `select_fcmp_zero`
+    /// peepholes in `lower.rs`. Returns whether it emitted the select.
+    ///
+    /// A strict `lt`/`gt` comparison of its own two arms (in either order) is
+    /// one `vminps`/`vmaxps` (`vminpd`/`vmaxpd`): x86 returns its second source
+    /// for a NaN on either side and for two zeros, which is the select's
+    /// second arm when the ordered comparison is false, so NaN payloads and
+    /// zero signs are kept bit for bit. A select against a zero vector
+    /// (`x != x ? 0 : x`, `ord x, x ? x : 0`, ...) becomes a `vcmpps`/`vcmppd`
+    /// mask followed by `vandps`, the mask selecting the non-zero arm.
+    fn try_lower_vselect_float(&mut self, inst: Inst, args: [Value; 3], rd: Reg) -> bool {
+        let [m_val, a_val, b_val] = args;
+        let Some(cmp_i) = self.fusable(m_val, inst) else { return false };
+        let InstData::VFcmp { cc, shape, args: [x, y] } = *self.f.inst(cmp_i) else { return false };
+        if !shape.is_float() || !matches!(shape.bits(), 128 | 256) {
+            return false;
+        }
+        let vty = shape.vec_type();
+        if self.ty(a_val) != vty || self.ty(b_val) != vty || self.ty(x) != vty || self.ty(y) != vty {
+            return false;
+        }
+        let (ar, br, xr, yr) = (self.f.resolve(a_val), self.f.resolve(b_val), self.f.resolve(x), self.f.resolve(y));
+        let (min_op, max_op, cmp_op) = if shape.lane_ty() == Type::F32 {
+            (sse::MINPS, sse::MAXPS, sse::CMPPS)
+        } else {
+            (sse::MINPD, sse::MAXPD, sse::CMPPD)
+        };
+        let wide = shape.bits() == 256;
+
+        // Strict comparison of its own two arms: exactly min/max, bit for bit.
+        if matches!(cc, FloatCC::Lt | FloatCC::Gt) && xr != yr {
+            let pair = if (ar, br) == (xr, yr) {
+                Some((cc == FloatCC::Gt, xr, yr))
+            } else if (ar, br) == (yr, xr) {
+                Some((cc == FloatCC::Lt, yr, xr))
+            } else {
+                None
+            };
+            if let Some((max, rn, rm)) = pair {
+                self.fuse(cmp_i);
+                // The select's arms alone now read the two operands.
+                self.consume(x);
+                self.consume(y);
+                let rn = self.reg(rn);
+                let rm = self.reg(rm);
+                let op = if max { max_op } else { min_op };
+                if wide {
+                    self.emit(MInst::VexAlu256 { op, rd, rn, rm });
+                } else {
+                    // `comm: false`: the source order decides which operand a
+                    // NaN or a zero pair returns.
+                    self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+                }
+                return true;
+            }
+        }
+
+        // A zero arm: the comparison mask selects the non-zero arm.
+        let a_zero = self.zero_vector(a_val) == Some(vty);
+        let b_zero = self.zero_vector(b_val) == Some(vty);
+        if (a_zero || b_zero) && ar != br {
+            let (val, zero_arm, inv) = if b_zero { (a_val, b_val, false) } else { (b_val, a_val, true) };
+            let (lhs, rhs, imm) = match (cc, inv) {
+                (FloatCC::Eq, false) | (FloatCC::Ne, true) => (x, y, 0),
+                (FloatCC::Lt, false) => (x, y, 1),
+                (FloatCC::Le, false) => (x, y, 2),
+                (FloatCC::Uno, false) | (FloatCC::Ord, true) => (x, y, 3),
+                (FloatCC::Ne, false) | (FloatCC::Eq, true) => (x, y, 4),
+                (FloatCC::Lt, true) => (x, y, 5),
+                (FloatCC::Le, true) => (x, y, 6),
+                (FloatCC::Ord, false) | (FloatCC::Uno, true) => (x, y, 7),
+                (FloatCC::Gt, false) => (y, x, 1),
+                (FloatCC::Ge, false) => (y, x, 2),
+                (FloatCC::Gt, true) => (y, x, 5),
+                (FloatCC::Ge, true) => (y, x, 6),
+            };
+            self.fuse(cmp_i);
+            // The zero arm is not read; the comparison's operands stay live
+            // for the CMP below, and `val` is read by the AND.
+            self.consume(zero_arm);
+            let rl = self.reg(lhs);
+            let rr = self.reg(rhs);
+            let rv = self.reg(val);
+            let mask = self.new_vec();
+            if wide {
+                self.emit(MInst::VexAluImm256 { op: cmp_op, rd: mask, rn: rl, rm: rr, imm });
+                self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd, rn: mask, rm: rv });
+            } else {
+                self.emit(MInst::VAluImm { op: cmp_op, rd: mask, rn: rl, rm: rr, imm });
+                self.emit(MInst::VAlu { op: sse::ANDPS, comm: true, rd, rn: mask, rm: rv });
+            }
+            return true;
+        }
+
+        false
     }
 
     fn lower_vselect256(&mut self, inst: Inst, args: [Value; 3], rd: Reg) {
