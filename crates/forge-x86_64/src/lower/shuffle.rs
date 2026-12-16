@@ -909,6 +909,25 @@ impl<'a> Lower<'a> {
         let plan = plan_in_lane(&[lane], self.c.avx, self.c.avx2, true, true, true)
             .expect("128-bit shuffle always has a valid plan");
         let (reads_a, reads_b) = plan.reads();
+        if let InLanePlan::Pmovzx { src, op } = plan
+            && let Some(read_bytes) = Self::pmovzx_read_bytes_128(op)
+        {
+            let src_arg = match src {
+                LaneSrc::A => 0,
+                LaneSrc::B => 1,
+            };
+            if let Some(mem) = self.pmovzx_mem_operand(args[src_arg], inst, read_bytes) {
+                if !reads_a {
+                    self.consume(args[0]);
+                }
+                if !reads_b {
+                    self.consume(args[1]);
+                }
+                self.consume(args[src_arg]);
+                self.emit(MInst::VUnMem { op, rd, mem });
+                return;
+            }
+        }
         if !reads_a {
             self.consume(args[0]);
         }

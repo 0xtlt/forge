@@ -2695,6 +2695,8 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::VConcatMem { mem, .. }
         | MInst::VHalfHiStore { mem, .. }
         | MInst::VexAluMem256 { mem, .. }
+        | MInst::VexUnMem256 { mem, .. }
+        | MInst::VUnMem { mem, .. }
         | MInst::VexBroadcastMem { mem, .. }
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
@@ -4005,6 +4007,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VexAluMem256 { .. }
         | MInst::VexAluImm256 { .. }
         | MInst::VexUn256 { .. }
+        | MInst::VexUnMem256 { .. }
         | MInst::VexUnImm256 { .. }
         | MInst::VexShiftImm256 { .. }
         | MInst::VexBlendv256 { .. }
@@ -6577,6 +6580,11 @@ impl Emitter<'_> {
                 let (map, pp, w, opc) = op.to_vex().expect("VexAluMem256 op has VEX map");
                 enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), h(rn), m);
             }
+            MInst::VexUnMem256 { op, rd, mem } => {
+                let m = self.amode(mem);
+                let (map, pp, w, opc) = op.to_vex().expect("VexUnMem256 op has VEX map");
+                enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), 0, m);
+            }
             MInst::VexAluImm256 { op: sse::VPBLENDD, rd, rn, rm, imm } if up(rd) || up(rn) || up(rm) => {
                 self.blend_upper(rd.to_preg(), rn.to_preg(), rm.to_preg(), imm);
             }
@@ -6773,6 +6781,10 @@ impl Emitter<'_> {
                 } else {
                     self.sse(op, h(rd), h(rn));
                 }
+            }
+            MInst::VUnMem { op, rd, mem } => {
+                let m = self.amode(mem);
+                self.sse_m(op, h(rd), m);
             }
             MInst::VUnImm { op, rd, rn, imm } => {
                 if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
