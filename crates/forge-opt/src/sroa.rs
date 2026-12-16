@@ -2963,16 +2963,19 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
         slot_vars[si] = (base, fields.len() as u32);
         written.resize(var_ty.len(), 0);
-        let lts: &[(Inst, Block, u32)] = if regions[si].is_some() { &su.lifetimes } else { &[] };
+        let partial_slot = regions[si].is_some();
+        let lts: &[(Inst, Block, u32)] = &su.lifetimes;
         let mut li = 0usize;
         for (index, fi, shift) in map {
             let a = &su.accesses[index];
             while li < lts.len() && lts[li].2 < a.order {
                 let (linst, lb, _) = lts[li];
-                let tag = LIFE_TAG | si as u32;
-                acc_of[linst.index()] = tag;
-                acc_blocks.insert(lb.index());
-                acc_list.push((lb, tag));
+                if partial_slot || matches!(*f.inst(linst), InstData::Lifetime { kind: LifetimeKind::Start, .. }) {
+                    let tag = LIFE_TAG | si as u32;
+                    acc_of[linst.index()] = tag;
+                    acc_blocks.insert(lb.index());
+                    acc_list.push((lb, tag));
+                }
                 li += 1;
             }
             let ai = accs.len() as u32;
@@ -2990,10 +2993,12 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
         while li < lts.len() {
             let (linst, lb, _) = lts[li];
-            let tag = LIFE_TAG | si as u32;
-            acc_of[linst.index()] = tag;
-            acc_blocks.insert(lb.index());
-            acc_list.push((lb, tag));
+            if partial_slot || matches!(*f.inst(linst), InstData::Lifetime { kind: LifetimeKind::Start, .. }) {
+                let tag = LIFE_TAG | si as u32;
+                acc_of[linst.index()] = tag;
+                acc_blocks.insert(lb.index());
+                acc_list.push((lb, tag));
+            }
             li += 1;
         }
     }
@@ -3011,12 +3016,46 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let def_blocks = reset(def_blocks, nvars, SmallVec::new());
     let ue_blocks = reset(ue_blocks, nvars, SmallVec::new());
     let def_stamp = reset(def_stamp, nvars, u32::MAX);
+    // Reused as the active block id for per-(block, var) kill tracking.
     let use_stamp = reset(use_stamp, nvars, u32::MAX);
+    let mut kill_mask = vec![0u128; nvars];
+    let mut read_before_kill = vec![false; nvars];
+    let mut first_store_in_blk = vec![u32::MAX; nvars];
+    let mut fresh_store = vec![false; accs.len()];
+    let flush_var = |v: usize,
+                     use_stamp: &mut [u32],
+                     kill_mask: &mut [u128],
+                     read_before_kill: &mut [bool],
+                     first_store_in_blk: &mut [u32],
+                     ue_blocks: &mut [SmallVec<[Block; 4]>],
+                     fresh_store: &mut [bool]| {
+        let bs = use_stamp[v];
+        if bs == u32::MAX {
+            return;
+        }
+        let full_kill = !read_before_kill[v] && (kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0));
+        if full_kill {
+            if first_store_in_blk[v] != u32::MAX {
+                fresh_store[first_store_in_blk[v] as usize] = true;
+            }
+        } else {
+            ue_blocks[v].push(Block(bs));
+        }
+        use_stamp[v] = u32::MAX;
+        kill_mask[v] = 0;
+        read_before_kill[v] = false;
+        first_store_in_blk[v] = u32::MAX;
+    };
     for &(b, ai) in &acc_list {
         let bs = b.0;
         if ai & LIFE_TAG != 0 {
             let (base, cnt) = slot_vars[(ai & !LIFE_TAG) as usize];
             for v in base as usize..(base + cnt) as usize {
+                if use_stamp[v] != bs {
+                    flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
+                    use_stamp[v] = bs;
+                }
+                kill_mask[v] = u128::MAX;
                 if def_stamp[v] != bs {
                     def_stamp[v] = bs;
                     def_blocks[v].push(b);
@@ -3026,20 +3065,29 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
         let a = accs[ai as usize];
         let v = a.var as usize;
-        let full = a.store
-            && if var_ty[v] == Type::V256 {
-                written[v] & !v256_half_mask(a.ty, a.shift) == 0
-            } else {
-                written[v] & !(bits_mask(a.ty) << a.shift) == 0
-            };
-        if !full && def_stamp[v] != bs && use_stamp[v] != bs {
+        if use_stamp[v] != bs {
+            flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
             use_stamp[v] = bs;
-            ue_blocks[v].push(b);
         }
-        if a.store && def_stamp[v] != bs {
-            def_stamp[v] = bs;
-            def_blocks[v].push(b);
+        if a.store {
+            if first_store_in_blk[v] == u32::MAX && kill_mask[v] == 0 {
+                first_store_in_blk[v] = ai;
+            }
+            let smask = if var_ty[v] == Type::V256 { v256_half_mask(a.ty, a.shift) } else { bits_mask(a.ty) << a.shift };
+            kill_mask[v] |= smask;
+            if def_stamp[v] != bs {
+                def_stamp[v] = bs;
+                def_blocks[v].push(b);
+            }
+        } else {
+            let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
+            if !killed {
+                read_before_kill[v] = true;
+            }
         }
+    }
+    for v in 0..nvars {
+        flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
     }
 
     // Store-backs on edges entering a slot's escaped region read the fields:
@@ -3403,16 +3451,17 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 if a.store {
                     let InstData::Store { value, .. } = *f.inst(i) else { unreachable!() };
                     let value = f.resolve(value);
+                    let prev = if fresh_store[ai as usize] { zero_of[fty as usize].unwrap() } else { cur[v] };
                     let nv = if a.shift == 0 && a.ty.bytes() == fty.bytes() {
                         convert(f, out, value, fty)
                     } else if fty == Type::V256 {
                         debug_assert_eq!(a.ty, Type::V128);
                         if a.shift == 0 {
-                            let hi = push1(f, out, InstData::VHalf { hi: true, arg: cur[v] }, Type::V128);
+                            let hi = push1(f, out, InstData::VHalf { hi: true, arg: prev }, Type::V128);
                             push1(f, out, InstData::VConcat { args: [value, hi] }, Type::V256)
                         } else {
                             debug_assert_eq!(a.shift, 128);
-                            let lo = push1(f, out, InstData::VHalf { hi: false, arg: cur[v] }, Type::V128);
+                            let lo = push1(f, out, InstData::VHalf { hi: false, arg: prev }, Type::V128);
                             push1(f, out, InstData::VConcat { args: [lo, value] }, Type::V256)
                         }
                     } else if fty == Type::V128 {
@@ -3421,11 +3470,11 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                         // written, the previous contents are not read (the
                         // variable need not be live here).
                         let rest = written[v] & !(bits_mask(a.ty) << a.shift);
-                        let old = if rest == 0 { zero_of[Type::V128 as usize].unwrap() } else { cur[v] };
+                        let old = if rest == 0 { zero_of[Type::V128 as usize].unwrap() } else { prev };
                         let lane = (a.shift / a.ty.bits()) as u8;
                         push1(f, out, InstData::InsertLane { shape, lane, args: [old, value] }, Type::V128)
                     } else {
-                        insert_bits(f, out, cur[v], value, a.shift, written[v])
+                        insert_bits(f, out, prev, value, a.shift, written[v])
                     };
                     log.push((a.var, cur[v]));
                     cur[v] = nv;
@@ -4044,6 +4093,106 @@ block2:
         assert!(!f.layout.contains(&dead));
         forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
         assert!(!sroa(f));
+    }
+
+    #[test]
+    fn loop_piecewise_full_overwrite_and_lifetime_start_drop_spurious_phis() {
+        // 1. All 8 bytes of an i64 slot written inside the loop before the load
+        //    (no lifetime marker): must not create a loop-carried PHI.
+        let full_src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(n, z)
+block1(i: i64, acc: i64):
+  p = stack_addr ss0
+  b0 = trunc.i8 i
+  c1 = iconst.i8 1
+  b1 = iadd b0, c1
+  store notrap stack b0, p
+  store notrap stack b1, p+1
+  store notrap stack b0, p+2
+  store notrap stack b1, p+3
+  store notrap stack b0, p+4
+  store notrap stack b1, p+5
+  store notrap stack b0, p+6
+  store notrap stack b1, p+7
+  w = load.i64 notrap stack p
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  i2 = isub i, one
+  zero = iconst.i64 0
+  more = icmp ne i2, zero
+  brif more, block1(i2, acc2), block2(acc2)
+block2(res: i64):
+  return res
+}
+"#;
+        let (before, after, id) = scalarize(full_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(f.blocks[f.layout[1].index()].params.len(), 2, "no spurious loop PHI:\n{f}");
+        assert_eq!(run_outcome(&before, id, &[Val::i64(4)], 500), run_outcome(&after, id, &[Val::i64(4)], 500));
+
+        // 2. Partial overwrite inside the loop WITH `lifetime.start` also drops the PHI.
+        let life_src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(n, z)
+block1(i: i64, acc: i64):
+  lifetime_start ss0
+  p = stack_addr ss0
+  lo = trunc.i32 i
+  store notrap stack lo, p
+  w = load.i64 notrap stack p
+  lo2 = trunc.i32 w
+  w64 = uext.i64 lo2
+  acc2 = iadd acc, w64
+  one = iconst.i64 1
+  i2 = isub i, one
+  zero = iconst.i64 0
+  more = icmp ne i2, zero
+  brif more, block1(i2, acc2), block2(acc2)
+block2(res: i64):
+  return res
+}
+"#;
+        let (before, after, id) = scalarize(life_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(f.blocks[f.layout[1].index()].params.len(), 2, "lifetime.start should kill loop PHI:\n{f}");
+        assert_eq!(run_outcome(&before, id, &[Val::i64(4)], 500), run_outcome(&after, id, &[Val::i64(4)], 500));
+
+        // 3. Negative: partial overwrite in loop WITHOUT lifetime marker must preserve prior high bytes.
+        let partial_src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p0 = stack_addr ss0
+  init = iconst.i64 0x1122334400000000
+  store notrap stack init, p0
+  z = iconst.i64 0
+  jump block1(n, z)
+block1(i: i64, acc: i64):
+  p = stack_addr ss0
+  lo = trunc.i32 i
+  store notrap stack lo, p
+  w = load.i64 notrap stack p
+  acc2 = iadd acc, w
+  one = iconst.i64 1
+  i2 = isub i, one
+  zero = iconst.i64 0
+  more = icmp ne i2, zero
+  brif more, block1(i2, acc2), block2(acc2)
+block2(res: i64):
+  return res
+}
+"#;
+        let (before, after, id) = scalarize(partial_src);
+        let f = after.body(id).unwrap();
+        assert_eq!(f.blocks[f.layout[1].index()].params.len(), 3, "partial overwrite must keep loop PHI:\n{f}");
+        assert_eq!(run_outcome(&before, id, &[Val::i64(4)], 500), run_outcome(&after, id, &[Val::i64(4)], 500));
     }
 
     #[test]
