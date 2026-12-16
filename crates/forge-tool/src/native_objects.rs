@@ -16,16 +16,25 @@
 //! directory, the working directory) are replaced in the key. An object
 //! that turns out to contain one of them is kept under a second key, which
 //! has the paths as they are.
+//!
+//! A sound direct mode avoids running `<compiler> -E` on repeated cache hits:
+//! a direct manifest records every included file's BLAKE3 digest and symlink
+//! shape, plus every higher-priority candidate path that must stay absent so a
+//! newly created shadowing header or `__has_include` target invalidates the
+//! entry. Anything direct mode cannot prove sound falls back to `-E`.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
+
+use base64::Engine as _;
 
 use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Output, Store};
@@ -33,6 +42,15 @@ use crate::store::{self, Manifest, Output, Store};
 /// Set by the front-end: where the objects are.
 pub(super) const STORE: &str = "__FORGE_NATIVE_STORE";
 const TARGET_VIRTUAL: &str = "/forge-target";
+const TARGET_PLACEHOLDER: &str = "$FORGE{TARGET}";
+const CWD_PLACEHOLDER: &str = "$FORGE{CWD}";
+const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+const MAX_DIRECT_ENTRIES: usize = 8;
+const MAX_DIRECT_MANIFEST_BYTES: usize = 512 * 1024;
+const MAX_DIRECT_INCLUDED: usize = 2048;
+const MAX_DIRECT_ABSENT: usize = 4096;
+const MAX_DIRECT_PRESENT: usize = 1024;
 
 pub fn default_root() -> PathBuf {
     store::forge_home().join("native-cache")
@@ -44,6 +62,23 @@ const OPAQUE_ENV: &[&str] = &[
     "GCC_COMPARE_DEBUG", "GCC_EXEC_PREFIX", "COMPILER_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES",
 ];
 const KEY_ENV: &[&str] = &["LANG", "LC_ALL", "LC_MESSAGES", "LC_CTYPE", "SOURCE_DATE_EPOCH"];
+/// Variables that change preprocessor header search paths (must be part of
+/// direct-mode keys and search walks).
+const DIRECT_INCLUDE_ENV: &[&str] = &[
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct DepSpec {
+    /// `-MMD` (`true`) vs `-MD` (`false`).
+    user_only: bool,
+    /// `-MP` phony targets.
+    phony: bool,
+    /// `-MF <file>` output path.
+    file: PathBuf,
+    /// Ordered `("-MT" | "-MQ", target)` arguments.
+    targets: Vec<(String, String)>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Compile {
@@ -57,13 +92,17 @@ struct Compile {
     options: Vec<String>,
     /// The whole command with `-E` in the place of `-c -o object`.
     preprocess: Vec<String>,
+    /// Optional `-MD`/`-MMD` dependency file specification.
+    dep: Option<DepSpec>,
 }
 
 /// `None` for every command the cache leaves alone.
 fn parse(args: &[OsString]) -> Option<Compile> {
     let args = args.iter().map(|a| a.to_str()).collect::<Option<Vec<_>>>()?;
     let (mut source, mut output, mut compile, mut debug, mut language) = (None, None, false, false, None);
-    let (mut deps, mut dep_file, mut dep_target, mut arch) = (false, false, false, false);
+    let (mut deps, mut dep_user_only, mut dep_phony, mut arch) = (false, false, false, false);
+    let mut dep_file: Option<PathBuf> = None;
+    let mut dep_targets: Vec<(String, String)> = Vec::new();
     let mut options: Vec<String> = Vec::new();
     // gcc then says which precompiled header it took in the place of an
     // include, instead of leaving its text out. Clang ignores the option.
@@ -85,14 +124,23 @@ fn parse(args: &[OsString]) -> Option<Compile> {
                 continue;
             }
             "-MD" | "-MMD" | "-MP" => {
-                deps |= a != "-MP";
+                if a != "-MP" {
+                    deps = true;
+                    dep_user_only = a == "-MMD";
+                } else {
+                    dep_phony = true;
+                }
                 in_key = false;
             }
             "-MF" | "-MT" | "-MQ" => {
-                dep_file |= a == "-MF";
-                dep_target |= a != "-MF";
+                let v = it.next()?;
+                if a == "-MF" {
+                    dep_file = Some(PathBuf::from(v));
+                } else {
+                    dep_targets.push((a.to_string(), v.to_string()));
+                }
                 in_key = false;
-                value = Some(it.next()?);
+                value = Some(v);
             }
             "-I" | "-D" | "-U" | "-F" | "-isystem" | "-iquote" | "-idirafter" | "-iframework" | "-isysroot" | "--sysroot" | "-target" => {
                 value = Some(it.next()?);
@@ -144,11 +192,19 @@ fn parse(args: &[OsString]) -> Option<Compile> {
     }
     let (source, output) = (source?, output?);
     let plain_asm = language.is_none() && source.ends_with(".s");
+    let has_dep_file = dep_file.is_some();
+    let has_dep_target = !dep_targets.is_empty();
     // Without an explicit name, `-E -MD` and `-c -MD` write different files.
-    if !compile || (deps && !(dep_file && dep_target)) || (!deps && (dep_file || dep_target)) || (deps && plain_asm) {
+    if !compile || (deps && !(has_dep_file && has_dep_target)) || (!deps && (has_dep_file || has_dep_target)) || (deps && plain_asm) {
         return None;
     }
-    Some(Compile { source: source.to_string(), output, debug, plain_asm, options, preprocess })
+    let dep = deps.then(|| DepSpec {
+        user_only: dep_user_only,
+        phony: dep_phony,
+        file: dep_file.expect("checked above"),
+        targets: dep_targets,
+    });
+    Some(Compile { source: source.to_string(), output, debug, plain_asm, options, preprocess, dep })
 }
 
 /// An option in one argument, with no input but itself and the files that
@@ -156,7 +212,8 @@ fn parse(args: &[OsString]) -> Option<Compile> {
 fn known_option(a: &str) -> bool {
     const EXACT: &[&str] = &[
         "-w", "-ansi", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nobuiltininc", "-Qunused-arguments",
-        "-Wa,--noexecstack", "-g", "-O", "-Os", "-Oz", "-Og", "-Ofast", "-undef",
+        "-Wa,--noexecstack", "-g", "-ggdb", "-gdwarf", "-gstrict-dwarf", "-gcolumn-info", "-pedantic",
+        "-O", "-Os", "-Oz", "-Og", "-Ofast", "-undef",
     ];
     const PREFIX: &[&str] = &[
         "-D", "-U", "-I", "-F", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=", "--std=", "--sysroot=",
@@ -237,6 +294,23 @@ fn current_target_prefix_maps() -> Vec<String> {
     target_prefix_maps_from(out_dir.as_deref())
 }
 
+fn current_target_dir_from(out_dir: Option<&Path>) -> Option<String> {
+    let target = out_dir
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| crate::wrapper::find_target_dir(dir).unwrap_or_else(|| dir.to_owned()))?;
+    let deep = target.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2;
+    if !deep {
+        return None;
+    }
+    let text = target.to_str()?.trim_end_matches('/');
+    (!text.is_empty() && !text.contains(['"', '\\', '='])).then(|| text.to_string())
+}
+
+fn current_target_dir() -> Option<String> {
+    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
+    current_target_dir_from(out_dir.as_deref())
+}
+
 fn prefix_map_flags(remaps: &[String]) -> Vec<String> {
     remaps.iter().map(|from| format!("-ffile-prefix-map={from}/={TARGET_VIRTUAL}/")).collect()
 }
@@ -249,6 +323,48 @@ fn is_remapped(path: &str, remaps: &[String]) -> bool {
     })
 }
 
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut last = 0;
+    for pos in memchr::memmem::find_iter(haystack, needle) {
+        out.extend_from_slice(&haystack[last..pos]);
+        out.extend_from_slice(replacement);
+        last = pos + needle.len();
+    }
+    out.extend_from_slice(&haystack[last..]);
+    out
+}
+
+/// Replaces target-dir prefixes in `bytes` with `$FORGE{TARGET}` so diagnostics
+/// and dep-files naming files under `OUT_DIR` remain relocatable across fresh
+/// `CARGO_TARGET_DIR`s. Returns `None` if `bytes` already contains the
+/// placeholder or still contains a non-target local prefix (such as `cwd`).
+fn normalize_target_bytes<'a>(bytes: &'a [u8], prefixes: &[(String, &str)]) -> Option<Cow<'a, [u8]>> {
+    if memchr::memmem::find(bytes, TARGET_PLACEHOLDER.as_bytes()).is_some() {
+        return None;
+    }
+    let mut out = Cow::Borrowed(bytes);
+    for (path, name) in prefixes {
+        if *name == TARGET_PLACEHOLDER && memchr::memmem::find(&out, path.as_bytes()).is_some() {
+            out = Cow::Owned(replace_bytes(&out, path.as_bytes(), TARGET_PLACEHOLDER.as_bytes()));
+        }
+    }
+    for (path, name) in prefixes {
+        if *name != TARGET_PLACEHOLDER && memchr::memmem::find(&out, path.as_bytes()).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn expand_target_bytes<'a>(bytes: &'a [u8], target_dir: Option<&str>) -> Option<Cow<'a, [u8]>> {
+    if memchr::memmem::find(bytes, TARGET_PLACEHOLDER.as_bytes()).is_none() {
+        return Some(Cow::Borrowed(bytes));
+    }
+    let target = target_dir?;
+    Some(Cow::Owned(replace_bytes(bytes, TARGET_PLACEHOLDER.as_bytes(), target.as_bytes())))
+}
+
 /// The absolute paths of this worktree, longest first, and what stands for
 /// them in a shared key.
 fn prefixes(cwd: &Path, debug: bool, remaps: &[String]) -> Vec<(String, &'static str)> {
@@ -258,7 +374,7 @@ fn prefixes(cwd: &Path, debug: bool, remaps: &[String]) -> Vec<(String, &'static
         .map(|dir| crate::wrapper::find_target_dir(&dir).unwrap_or(dir));
     let mut found = Vec::new();
     for from in remaps {
-        found.push((from.clone(), "$FORGE{TARGET}"));
+        found.push((from.clone(), TARGET_PLACEHOLDER));
     }
     let mut add = |path: &Path, name| {
         let deep = path.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2;
@@ -275,10 +391,10 @@ fn prefixes(cwd: &Path, debug: bool, remaps: &[String]) -> Vec<(String, &'static
     if let Some(target) = &target
         && !(debug && target.starts_with(cwd))
     {
-        add(target, "$FORGE{TARGET}");
+        add(target, TARGET_PLACEHOLDER);
     }
     if !debug {
-        add(cwd, "$FORGE{CWD}");
+        add(cwd, CWD_PLACEHOLDER);
     }
     found.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
     found.dedup_by(|a, b| a.0 == b.0);
@@ -349,13 +465,50 @@ fn written(file: &Path) -> Option<(u64, u64, i64, i64)> {
     Some((md.dev(), md.ino(), md.mtime(), md.mtime_nsec()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IncludeKind {
+    Quote,
+    Angle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncludeDirective {
+    kind: IncludeKind,
+    next: bool,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
+struct FileScan {
+    directives: Vec<IncludeDirective>,
+    uses_file_macro: bool,
+}
+
+struct FileRecord {
+    path: PathBuf,
+    id: Option<store::FileIdentity>,
+    sha: String,
+    is_symlink: bool,
+    link_target: Option<String>,
+    /// `None` if the file contains an opaque construct (computed include,
+    /// `__TIMESTAMP__`, aliased `__has_include`, trigraphs, etc.) that prevents
+    /// direct-mode caching.
+    scan: Option<FileScan>,
+}
+
 struct Key {
     /// The same in every worktree.
     shared: String,
     /// With the paths as they are.
     exact: String,
     /// Every file the compiler reads.
+    #[cfg_attr(not(test), allow(dead_code))]
     files: BTreeSet<PathBuf>,
+    /// File identities, content hashes, symlink info, and direct-mode scans.
+    file_records: Vec<FileRecord>,
+    /// BLAKE3 hex digest of the preprocessed source (used to re-verify freshly
+    /// written inputs when `store::settled` does not yet hold at `started`).
+    preprocess_sha: String,
     /// The names of those that debug information can hold, and whose paths
     /// the shared key replaces.
     moved: BTreeSet<OsString>,
@@ -367,6 +520,24 @@ struct KeyEnv<'a> {
     prefixes: &'a [(String, &'static str)],
     remaps: &'a [String],
     cwd: &'a Path,
+}
+
+fn read_file_record(path: &Path, scan_direct: bool) -> Option<(FileRecord, Vec<u8>)> {
+    let lmd = fs::symlink_metadata(path).ok()?;
+    let is_symlink = lmd.file_type().is_symlink();
+    let link_target = if is_symlink {
+        let target = fs::read_link(path).ok()?;
+        Some(target.to_str()?.to_string())
+    } else {
+        None
+    };
+    let mut file = fs::File::open(path).ok()?;
+    let id = store::FileIdentity::from_file(&file);
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    let sha = hash::hex_of(&data);
+    let scan = if scan_direct { scan_source_for_direct(&data) } else { None };
+    Some((FileRecord { path: path.to_path_buf(), id, sha, is_symlink, link_target, scan }, data))
 }
 
 #[cfg(test)]
@@ -471,34 +642,98 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
     }
     h_shared.field(body_shared.as_deref().unwrap_or(text));
     h_exact.field(text);
+    let preprocess_sha = hash::hex_of(text);
+    let mut file_records = Vec::new();
+    let scan_direct = check_clock && !c.plain_asm;
     if c.debug {
         // Debug information holds columns and checksums that a comment
         // changes without changing the preprocessed text.
         // The order of the paths depends on the worktree, that of the
-        // contents does not. Also check for `__DATE__`/`__TIME__` in the same
-        // pass so each included header is only read once.
+        // contents does not. Also check for `__DATE__`/`__TIME__` and scan
+        // direct-mode directives in the same pass so each header is read once.
         let mut contents = Vec::with_capacity(files.len());
+        file_records.reserve(files.len());
         for f in &files {
-            let data = fs::read(f).ok()?;
+            let (rec, data) = read_file_record(f, scan_direct)?;
             if check_clock && names_the_clock(&data) {
                 return None;
             }
-            contents.push(hash::hex_of(&data));
+            contents.push(rec.sha.clone());
+            file_records.push(rec);
         }
         contents.sort_unstable();
         for sha in contents {
             keys.iter_mut().for_each(|h| h.field(&sha));
         }
     } else if check_clock {
+        file_records.reserve(files.len());
         for f in &files {
-            let data = fs::read(f).ok()?;
+            let (rec, data) = read_file_record(f, scan_direct)?;
             if names_the_clock(&data) {
                 return None;
+            }
+            file_records.push(rec);
+        }
+    } else if c.plain_asm {
+        // Plain assembly: record the single source file identity + hash so
+        // `inputs_unchanged` can verify freshly written assembly sources too.
+        for f in &files {
+            if let Some((rec, _)) = read_file_record(f, false) {
+                file_records.push(rec);
             }
         }
     }
     let [h_shared, h_exact] = keys;
-    Some(Key { shared: h_shared.hex(), exact: h_exact.hex(), files, moved })
+    Some(Key { shared: h_shared.hex(), exact: h_exact.hex(), files, file_records, preprocess_sha, moved })
+}
+
+/// Verifies that no input file changed between preprocessing and compilation.
+///
+/// For files already settled before `started`, matching `FileIdentity` proves
+/// no modification occurred without extra reads. For freshly created or copied
+/// inputs (such as files copied into `OUT_DIR` by a build script moments before
+/// compiling), verifies identical `FileIdentity` and content hash plus a single
+/// `-E` re-check against `key.preprocess_sha`.
+fn inputs_unchanged(
+    compiler: &Path,
+    remap_flags: &[String],
+    c: &Compile,
+    key: &Key,
+    started: SystemTime,
+) -> bool {
+    if key.file_records.is_empty() {
+        return key.files.iter().all(|f| fs::metadata(f).is_ok_and(|md| store::settled(&md, started)));
+    }
+    let mut any_unsettled = false;
+    for rec in &key.file_records {
+        let Some(before_id) = rec.id else { return false };
+        let Some(after_id) = store::FileIdentity::from_path(&rec.path) else { return false };
+        if after_id != before_id {
+            return false;
+        }
+        if !before_id.settled(started) {
+            any_unsettled = true;
+            let Ok(after_bytes) = fs::read(&rec.path) else { return false };
+            if hash::hex_of(&after_bytes) != rec.sha {
+                return false;
+            }
+        }
+    }
+    if any_unsettled && !c.plain_asm {
+        let Ok(out) = Command::new(compiler)
+            .args(remap_flags)
+            .args(&c.preprocess)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() || hash::hex_of(&out.stdout) != key.preprocess_sha {
+            return false;
+        }
+    }
+    true
 }
 
 /// Where the compiler behind a name would have been found without the
@@ -549,6 +784,25 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     } else {
         Vec::new()
     };
+    let target_dir = current_target_dir();
+    let prefixes = prefixes(&cwd, c.debug, &remaps);
+    let driver_str = driver.to_str()?;
+    let store = Store::new(&root).without_exdev_note();
+
+    // Direct mode: avoid spawning `<compiler> -E` on repeated cache hits.
+    let direct_keys = if !c.plain_asm {
+        compute_direct_keys(&c, &info.identity, driver_str, &prefixes, &remaps, &cwd)
+    } else {
+        None
+    };
+    if let Some(dk) = &direct_keys
+        && let Some(stderr) = try_direct_hit(&store, dk, &c, &output, target_dir.as_deref(), &cwd, started)
+    {
+        log("cc-hit", &c.source, started);
+        let _ = std::io::stderr().write_all(&stderr);
+        return Some(0);
+    }
+
     let remap_flags = prefix_map_flags(&remaps);
     let text = if c.plain_asm {
         fs::read(cwd.join(&c.source)).ok()?
@@ -556,13 +810,16 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         let out = Command::new(compiler).args(&remap_flags).args(&c.preprocess).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         out.status.success().then_some(out.stdout)?
     };
-    let prefixes = prefixes(&cwd, c.debug, &remaps);
-    let env = KeyEnv { identity: &info.identity, driver: driver.to_str()?, prefixes: &prefixes, remaps: &remaps, cwd: &cwd };
+    let env = KeyEnv { identity: &info.identity, driver: driver_str, prefixes: &prefixes, remaps: &remaps, cwd: &cwd };
     let key = key_inner(&c, &text, &env, !c.plain_asm)?;
     drop(text);
-    let store = Store::new(&root).without_exdev_note();
-    for key in [&key.shared, &key.exact] {
-        if let Some(stderr) = restore(&store, key, &output) {
+    for (k, is_shared) in [(&key.shared, true), (&key.exact, false)] {
+        if let Some(stderr) = restore(&store, k, &output, target_dir.as_deref()) {
+            if let Some(dk) = &direct_keys
+                && inputs_unchanged(compiler, &remap_flags, &c, &key, started)
+            {
+                let _ = save_direct(&store, compiler, &info, &c, &key, dk, k, is_shared, &prefixes, &remaps, &cwd, started);
+            }
             log("cc-hit", &c.source, started);
             let _ = std::io::stderr().write_all(&stderr);
             return Some(0);
@@ -580,19 +837,23 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         return Some(out.status.code().unwrap_or_else(|| 128 + out.status.signal().unwrap_or(1)) as u8);
     }
     // The compiler read the files again after they were preprocessed.
-    let unchanged = key.files.iter().all(|f| fs::metadata(f).is_ok_and(|md| store::settled(&md, started)));
+    let unchanged = inputs_unchanged(compiler, &remap_flags, &c, &key, started);
     // An object that was there already is not this compilation's.
     let new = written(&output).is_some_and(|now| Some(now) != before);
-    if out.stdout.is_empty() && unchanged && new {
-        let _ = save(&store, &key, &prefixes, &output, &out.stderr, clock.elapsed().as_millis() as u64);
+    if out.stdout.is_empty() && unchanged && new
+        && let Some((stored_key, is_shared)) = save(&store, &key, &prefixes, &output, &out.stderr, clock.elapsed().as_millis() as u64)
+        && let Some(dk) = &direct_keys
+    {
+        let _ = save_direct(&store, compiler, &info, &c, &key, dk, stored_key, is_shared, &prefixes, &remaps, &cwd, started);
     }
     Some(0)
 }
 
-fn restore(store: &Store, key: &str, output: &Path) -> Option<Vec<u8>> {
+fn restore(store: &Store, key: &str, output: &Path, target_dir: Option<&str>) -> Option<Vec<u8>> {
     store.manifests(key).find_map(|(path, m)| {
         let [object] = m.outputs.as_slice() else { return None };
-        let stderr = store.read_replay(&m.stderr).ok()?;
+        let raw_stderr = store.read_replay(&m.stderr).ok()?;
+        let stderr = expand_target_bytes(&raw_stderr, target_dir)?.into_owned();
         let (_, method) = store
             .stage_output_with_policy(object, output.to_owned(), &mut Vec::new(), store::RestorePolicy::NoHardlink, None)
             .ok()?
@@ -604,16 +865,28 @@ fn restore(store: &Store, key: &str, output: &Path) -> Option<Vec<u8>> {
     })
 }
 
-fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, stderr: &[u8], ms: u64) -> Option<()> {
+fn save<'a>(
+    store: &Store,
+    key: &'a Key,
+    prefixes: &[(String, &str)],
+    output: &Path,
+    stderr: &[u8],
+    ms: u64,
+) -> Option<(&'a str, bool)> {
     fs::symlink_metadata(output).ok().filter(|md| md.is_file())?;
     let object = fs::read(output).ok()?;
     // Debug information can hold a path in two parts, cut anywhere.
     let described = key.moved.iter().any(|name| memchr::memmem::find(&object, name.as_encoded_bytes()).is_some());
-    let local = described || prefixes.iter().any(|(path, _)| {
-        let find = |bytes: &[u8]| memchr::memmem::find(bytes, path.as_bytes()).is_some();
-        find(&object) || find(stderr)
+    let object_local = described || prefixes.iter().any(|(path, _)| {
+        memchr::memmem::find(&object, path.as_bytes()).is_some()
     });
-    let key = if local { &key.exact } else { &key.shared };
+    let (stored_key, stored_stderr, is_shared) = if object_local {
+        (key.exact.as_str(), Cow::Borrowed(stderr), false)
+    } else if let Some(norm_stderr) = normalize_target_bytes(stderr, prefixes) {
+        (key.shared.as_str(), norm_stderr, true)
+    } else {
+        (key.exact.as_str(), Cow::Borrowed(stderr), false)
+    };
     let hashed = store::HashedBytes::new(object);
     // Until the manifest names it, `gc` must not take the object. While a
     // `gc` runs, the object is not stored rather than waited for.
@@ -626,11 +899,1332 @@ fn save(store: &Store, key: &Key, prefixes: &[(String, &str)], output: &Path, st
         created: store::now_secs(),
         compile_ms: ms,
         outputs: vec![Output { rel: "object".into(), sha: sha.clone(), size, exec: false }],
-        stderr: store.ingest_replay(stderr).ok()?,
+        stderr: store.ingest_replay(&stored_stderr).ok()?,
         ..Manifest::default()
     };
-    store.write_manifest(key, &sha, &manifest).ok()?;
+    store.write_manifest(stored_key, &sha, &manifest).ok()?;
     store.log_stat("put", size, ms, method);
+    Some((stored_key, is_shared))
+}
+
+// ---------------------------------------------------------------------------
+// Direct mode (manifest lookup, C/C++ include scanner, shadowing protection)
+// ---------------------------------------------------------------------------
+
+struct DirectKeys {
+    shared: String,
+    exact: String,
+    source_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectIncluded {
+    sha: String,
+    is_symlink: bool,
+    path: String,
+    link_target: Option<String>,
+    /// Settled `FileIdentity` recorded at save time for regular files. When
+    /// `symlink_metadata` matches this exact identity and is settled at lookup
+    /// time, re-reading and re-hashing unchanged headers (such as system and
+    /// registry headers) is skipped soundly.
+    settled_id: Option<store::FileIdentity>,
+}
+
+fn format_file_id(id: &store::FileIdentity) -> String {
+    format!("{}:{}:{}:{}:{}:{}:{}", id.dev, id.ino, id.len, id.mtime, id.mtime_nsec, id.ctime, id.ctime_nsec)
+}
+
+fn parse_file_id(s: &str) -> Option<store::FileIdentity> {
+    let mut parts = s.split(':');
+    let id = store::FileIdentity {
+        dev: parts.next()?.parse().ok()?,
+        ino: parts.next()?.parse().ok()?,
+        len: parts.next()?.parse().ok()?,
+        mtime: parts.next()?.parse().ok()?,
+        mtime_nsec: parts.next()?.parse().ok()?,
+        ctime: parts.next()?.parse().ok()?,
+        ctime_nsec: parts.next()?.parse().ok()?,
+    };
+    parts.next().is_none().then_some(id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectEntry {
+    object_key: String,
+    dep_content: Option<Vec<u8>>,
+    included: Vec<DirectIncluded>,
+    absent: Vec<String>,
+    present: Vec<String>,
+}
+
+fn direct_options_eligible(c: &Compile) -> bool {
+    for opt in &c.options {
+        if opt == "-I-"
+            || opt.starts_with("-I=")
+            || opt.starts_with("-isystem=")
+            || opt.starts_with("-iquote=")
+            || opt.starts_with("-idirafter=")
+            || memchr::memmem::find(opt.as_bytes(), b"__TIMESTAMP__").is_some()
+            || memchr::memmem::find(opt.as_bytes(), b"__has_include").is_some()
+        {
+            return false;
+        }
+    }
+    for env_name in ["OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"] {
+        if std::env::var_os(env_name).is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_direct_keys(
+    c: &Compile,
+    identity: &str,
+    driver: &str,
+    prefixes: &[(String, &'static str)],
+    remaps: &[String],
+    cwd: &Path,
+) -> Option<DirectKeys> {
+    if !direct_options_eligible(c) {
+        return None;
+    }
+    let source_bytes = fs::read(cwd.join(&c.source)).ok()?;
+    if names_the_clock(&source_bytes) {
+        return None;
+    }
+    let source_sha = hash::hex_of(&source_bytes);
+    let mut keys = [
+        Hasher::derive_key("forge store v2 native direct v1"),
+        Hasher::derive_key("forge store v2 native direct v1"),
+    ];
+    let mut both = |bytes: &[u8]| keys.iter_mut().for_each(|h| h.field(bytes));
+    both(identity.as_bytes());
+    both(driver.as_bytes());
+    both(&[c.debug as u8, c.plain_asm as u8]);
+    if !remaps.is_empty() {
+        both(b"forge-target-prefix-map-v1");
+        both(TARGET_VIRTUAL.as_bytes());
+    }
+    for name in KEY_ENV {
+        both(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
+    }
+    let [h_shared, h_exact] = &mut keys;
+    for name in DIRECT_INCLUDE_ENV {
+        let val = std::env::var_os(name).unwrap_or_default();
+        if let Some(text) = val.to_str() {
+            h_shared.field(shared(text, prefixes).as_bytes());
+        } else {
+            h_shared.field(val.as_encoded_bytes());
+        }
+        h_exact.field(val.as_encoded_bytes());
+    }
+    if c.debug {
+        let cwd_text = cwd.to_string_lossy();
+        if is_remapped(&cwd_text, remaps) {
+            h_shared.field(shared(&cwd_text, prefixes).as_bytes());
+        } else {
+            h_shared.field(cwd.as_os_str().as_encoded_bytes());
+        }
+        h_exact.field(cwd.as_os_str().as_encoded_bytes());
+        let pwd = std::env::var_os("PWD").filter(|pwd| Path::new(pwd).canonicalize().ok() == cwd.canonicalize().ok());
+        if let Some(pwd) = &pwd {
+            let pwd_text = pwd.to_string_lossy();
+            if is_remapped(&pwd_text, remaps) {
+                h_shared.field(shared(&pwd_text, prefixes).as_bytes());
+            } else {
+                h_shared.field(pwd.as_encoded_bytes());
+            }
+            h_exact.field(pwd.as_encoded_bytes());
+        } else {
+            h_shared.field([]);
+            h_exact.field([]);
+        }
+    }
+    h_exact.field(cwd.as_os_str().as_encoded_bytes());
+    for arg in std::iter::once(&c.source).chain(&c.options) {
+        h_shared.field(shared(arg, prefixes).as_bytes());
+        h_exact.field(arg);
+    }
+    if let Some(dep) = &c.dep {
+        h_shared.field([1u8, dep.user_only as u8, dep.phony as u8]);
+        h_exact.field([1u8, dep.user_only as u8, dep.phony as u8]);
+        for (flag, target) in &dep.targets {
+            h_shared.field(flag.as_bytes());
+            h_shared.field(shared(target, prefixes).as_bytes());
+            h_exact.field(flag.as_bytes());
+            h_exact.field(target.as_bytes());
+        }
+    } else {
+        h_shared.field([0u8]);
+        h_exact.field([0u8]);
+    }
+    h_shared.field(source_sha.as_bytes());
+    h_exact.field(source_sha.as_bytes());
+    let [h_shared, h_exact] = keys;
+    Some(DirectKeys { shared: h_shared.hex(), exact: h_exact.hex(), source_sha })
+}
+
+fn normalize_direct_path(path: &Path, prefixes: &[(String, &'static str)], shared_mode: bool) -> Option<String> {
+    let text = path.to_str()?;
+    if !shared_mode {
+        return Some(text.to_string());
+    }
+    if text.contains("$FORGE{") {
+        return None;
+    }
+    Some(shared(text, prefixes).into_owned())
+}
+
+fn expand_direct_path(raw: &str, target_dir: Option<&str>, cwd: &Path, debug: bool) -> Option<PathBuf> {
+    let mut out = Cow::Borrowed(raw);
+    if out.contains(TARGET_PLACEHOLDER) {
+        let target = target_dir?;
+        out = Cow::Owned(out.replace(TARGET_PLACEHOLDER, target));
+    }
+    if out.contains(CWD_PLACEHOLDER) {
+        if debug {
+            return None;
+        }
+        let cwd_str = cwd.to_str()?;
+        out = Cow::Owned(out.replace(CWD_PLACEHOLDER, cwd_str));
+    }
+    Some(PathBuf::from(out.as_ref()))
+}
+
+fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
+    let mut lines = text.lines();
+    if lines.next()? != "forge-direct\t1" {
+        return None;
+    }
+    let mut entries = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            continue;
+        }
+        if line != "entry" {
+            return None;
+        }
+        let mut object_key: Option<String> = None;
+        let mut dep_content: Option<Vec<u8>> = None;
+        let mut included = Vec::new();
+        let mut absent = Vec::new();
+        let mut present = Vec::new();
+        let mut closed = false;
+        for line in lines.by_ref() {
+            if line == "end" {
+                closed = true;
+                break;
+            }
+            let (tag, rest) = line.split_once('\t')?;
+            match tag {
+                "obj" => {
+                    if !store::valid_blob_id(rest) {
+                        return None;
+                    }
+                    object_key = Some(rest.to_string());
+                }
+                "dep" => {
+                    let bytes = BASE64.decode(rest).ok()?;
+                    dep_content = Some(bytes);
+                }
+                "inc" => {
+                    let mut parts = rest.split('\t');
+                    let sha = parts.next()?;
+                    let kind = parts.next()?;
+                    let path = parts.next()?;
+                    let extra = parts.next();
+                    if parts.next().is_some() || !store::valid_blob_id(sha) {
+                        return None;
+                    }
+                    let (is_symlink, link_target, settled_id) = match kind {
+                        "f" => {
+                            let id = match extra {
+                                Some(raw) => Some(parse_file_id(raw)?),
+                                None => None,
+                            };
+                            (false, None, id)
+                        }
+                        "l" => (true, Some(store::unesc(extra?)), None),
+                        _ => return None,
+                    };
+                    included.push(DirectIncluded {
+                        sha: sha.to_string(),
+                        is_symlink,
+                        path: store::unesc(path),
+                        link_target,
+                        settled_id,
+                    });
+                }
+                "abs" => absent.push(store::unesc(rest)),
+                "pre" => present.push(store::unesc(rest)),
+                _ => return None,
+            }
+        }
+        if !closed {
+            return None;
+        }
+        entries.push(DirectEntry {
+            object_key: object_key?,
+            dep_content,
+            included,
+            absent,
+            present,
+        });
+        if entries.len() > MAX_DIRECT_ENTRIES {
+            return None;
+        }
+    }
+    Some(entries)
+}
+
+fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
+    let mut out = String::from("forge-direct\t1\n");
+    for entry in entries.iter().take(MAX_DIRECT_ENTRIES) {
+        out.push_str("entry\n");
+        out.push_str("obj\t");
+        out.push_str(&entry.object_key);
+        out.push('\n');
+        if let Some(dep) = &entry.dep_content {
+            out.push_str("dep\t");
+            out.push_str(&BASE64.encode(dep));
+            out.push('\n');
+        }
+        for inc in &entry.included {
+            out.push_str("inc\t");
+            out.push_str(&inc.sha);
+            out.push('\t');
+            if inc.is_symlink {
+                out.push_str("l\t");
+                out.push_str(&store::esc(&inc.path));
+                out.push('\t');
+                if let Some(target) = &inc.link_target {
+                    out.push_str(&store::esc(target));
+                }
+            } else {
+                out.push_str("f\t");
+                out.push_str(&store::esc(&inc.path));
+                if let Some(id) = &inc.settled_id {
+                    out.push('\t');
+                    out.push_str(&format_file_id(id));
+                }
+            }
+            out.push('\n');
+        }
+        for p in &entry.absent {
+            out.push_str("abs\t");
+            out.push_str(&store::esc(p));
+            out.push('\n');
+        }
+        for p in &entry.present {
+            out.push_str("pre\t");
+            out.push_str(&store::esc(p));
+            out.push('\n');
+        }
+        out.push_str("end\n");
+    }
+    out
+}
+
+fn path_is_absent(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path),
+        Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory
+    )
+}
+
+fn has_precompiled_sibling(path: &Path) -> bool {
+    let Some(s) = path.to_str() else { return true };
+    [".gch", ".pch"].iter().any(|ext| !path_is_absent(Path::new(&format!("{s}{ext}"))))
+}
+
+fn write_dep_file(dest: &Path, bytes: &[u8]) -> Option<()> {
+    let parent = dest.parent()?;
+    if !parent.is_dir() || fs::symlink_metadata(dest).is_ok_and(|md| !md.is_file()) {
+        return None;
+    }
+    let name = dest.file_name()?.to_str()?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let tmp = parent.join(format!(".{name}.forge-dep.{pid}.{nanos}.tmp"));
+    if fs::write(&tmp, bytes).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    if fs::rename(&tmp, dest).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    Some(())
+}
+
+fn verify_direct_entry(
+    entry: &DirectEntry,
+    c: &Compile,
+    target_dir: Option<&str>,
+    cwd: &Path,
+    source_path: &Path,
+    source_sha: &str,
+    started: SystemTime,
+) -> Option<Option<Vec<u8>>> {
+    let dep_bytes = match (&c.dep, &entry.dep_content) {
+        (Some(_), Some(raw)) => Some(expand_target_bytes(raw, target_dir)?.into_owned()),
+        (None, None) => None,
+        _ => return None,
+    };
+    for p in &entry.absent {
+        let resolved = expand_direct_path(p, target_dir, cwd, c.debug)?;
+        if !path_is_absent(&resolved) {
+            return None;
+        }
+    }
+    for p in &entry.present {
+        let resolved = expand_direct_path(p, target_dir, cwd, c.debug)?;
+        if !fs::metadata(&resolved).is_ok_and(|md| md.is_file()) {
+            return None;
+        }
+    }
+    for inc in &entry.included {
+        let resolved = expand_direct_path(&inc.path, target_dir, cwd, c.debug)?;
+        let lmd = fs::symlink_metadata(&resolved).ok()?;
+        if lmd.file_type().is_symlink() != inc.is_symlink {
+            return None;
+        }
+        if inc.is_symlink {
+            let expected = expand_direct_path(inc.link_target.as_deref()?, target_dir, cwd, c.debug)?;
+            let actual = fs::read_link(&resolved).ok()?;
+            if actual != expected {
+                return None;
+            }
+        } else if !lmd.is_file() {
+            return None;
+        }
+        if resolved == source_path {
+            if source_sha != inc.sha {
+                return None;
+            }
+            continue;
+        }
+        if has_precompiled_sibling(&resolved) {
+            return None;
+        }
+        if !inc.is_symlink
+            && let Some(expected_id) = inc.settled_id
+            && let Some(actual_id) = store::FileIdentity::from_metadata(&lmd)
+            && actual_id == expected_id
+            && actual_id.settled(started)
+        {
+            continue;
+        }
+        let data = fs::read(&resolved).ok()?;
+        if hash::hex_of(&data) != inc.sha {
+            return None;
+        }
+    }
+    Some(dep_bytes)
+}
+
+fn try_direct_hit(
+    store: &Store,
+    dk: &DirectKeys,
+    c: &Compile,
+    output: &Path,
+    target_dir: Option<&str>,
+    cwd: &Path,
+    started: SystemTime,
+) -> Option<Vec<u8>> {
+    let dep_dest = c.dep.as_ref().map(|d| cwd.join(&d.file));
+    if let Some(dest) = &dep_dest
+        && (!dest.parent()?.is_dir() || fs::symlink_metadata(dest).is_ok_and(|md| !md.is_file()))
+    {
+        return None;
+    }
+    let source_path = cwd.join(&c.source);
+    let mut keys: Vec<&str> = Vec::with_capacity(2);
+    keys.push(&dk.shared);
+    if dk.exact != dk.shared {
+        keys.push(&dk.exact);
+    }
+    for direct_key in keys {
+        let Some(text) = store.read_direct(direct_key, MAX_DIRECT_MANIFEST_BYTES) else {
+            continue;
+        };
+        let Some(entries) = parse_direct_manifest(&text) else {
+            continue;
+        };
+        for entry in &entries {
+            let Some(dep_bytes) = verify_direct_entry(entry, c, target_dir, cwd, &source_path, &dk.source_sha, started) else {
+                continue;
+            };
+            if let Some(stderr) = restore(store, &entry.object_key, output, target_dir) {
+                if let (Some(dest), Some(bytes)) = (&dep_dest, &dep_bytes)
+                    && write_dep_file(dest, bytes).is_none()
+                {
+                    return None;
+                }
+                return Some(stderr);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// C/C++ preprocessor directive scanner (single-pass, comment & string aware)
+// ---------------------------------------------------------------------------
+
+fn splice_continuations(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if memchr::memmem::find(bytes, b"\\\n").is_none() && memchr::memmem::find(bytes, b"\\\r\n").is_none() {
+        return Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Cow::Owned(out)
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_horiz_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
+}
+
+/// Skips horizontal whitespace and `/* ... */` comments on the same logical line.
+/// Returns `false` on an unclosed block comment.
+fn skip_horiz_and_comments(s: &[u8], i: &mut usize) -> bool {
+    loop {
+        while *i < s.len() && is_horiz_space(s[*i]) {
+            *i += 1;
+        }
+        if s.get(*i..*i + 2) == Some(b"/*") {
+            *i += 2;
+            let Some(end) = memchr::memmem::find(&s[*i..], b"*/") else {
+                return false;
+            };
+            *i += end + 2;
+        } else {
+            return true;
+        }
+    }
+}
+
+/// Skips any whitespace and comments (`/* ... */` and `// ... \n`).
+fn skip_ws_and_comments(s: &[u8], i: &mut usize) -> bool {
+    loop {
+        while *i < s.len() && (is_horiz_space(s[*i]) || s[*i] == b'\n') {
+            *i += 1;
+        }
+        if s.get(*i..*i + 2) == Some(b"/*") {
+            *i += 2;
+            let Some(end) = memchr::memmem::find(&s[*i..], b"*/") else {
+                return false;
+            };
+            *i += end + 2;
+        } else if s.get(*i..*i + 2) == Some(b"//") {
+            *i += 2;
+            while *i < s.len() && s[*i] != b'\n' {
+                *i += 1;
+            }
+        } else {
+            return true;
+        }
+    }
+}
+
+fn read_ident<'a>(s: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+    if *i >= s.len() || !is_ident_start(s[*i]) {
+        return None;
+    }
+    let start = *i;
+    *i += 1;
+    while *i < s.len() && is_ident_cont(s[*i]) {
+        *i += 1;
+    }
+    Some(&s[start..*i])
+}
+
+fn parse_header_name(s: &[u8], i: &mut usize) -> Option<(IncludeKind, String)> {
+    let (kind, close) = match *s.get(*i)? {
+        b'"' => (IncludeKind::Quote, b'"'),
+        b'<' => (IncludeKind::Angle, b'>'),
+        _ => return None,
+    };
+    *i += 1;
+    let start = *i;
+    while *i < s.len() && s[*i] != close && s[*i] != b'\n' {
+        *i += 1;
+    }
+    if *i == start || s.get(*i) != Some(&close) {
+        return None;
+    }
+    let name = std::str::from_utf8(&s[start..*i]).ok()?.to_string();
+    *i += 1;
+    Some((kind, name))
+}
+
+fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) {
+    *i += 1;
+    while *i < s.len() {
+        let b = s[*i];
+        if b == b'\\' {
+            *i = (*i + 2).min(s.len());
+            continue;
+        }
+        *i += 1;
+        if b == quote || b == b'\n' {
+            break;
+        }
+    }
+}
+
+/// Skips a C++11 raw string literal starting at `"` (the `R` prefix was already
+/// matched). Returns `false` if malformed/unclosed.
+fn skip_raw_string(s: &[u8], i: &mut usize) -> bool {
+    if s.get(*i) != Some(&b'"') {
+        return false;
+    }
+    *i += 1;
+    let delim_start = *i;
+    while *i < s.len() && s[*i] != b'(' {
+        if matches!(s[*i], b' ' | b'\t' | b'\r' | b'\n' | b'\\' | b')') || *i - delim_start > 16 {
+            return false;
+        }
+        *i += 1;
+    }
+    if s.get(*i) != Some(&b'(') {
+        return false;
+    }
+    let delim = &s[delim_start..*i];
+    *i += 1;
+    let mut closing = Vec::with_capacity(delim.len() + 2);
+    closing.push(b')');
+    closing.extend_from_slice(delim);
+    closing.push(b'"');
+    let Some(pos) = memchr::memmem::find(&s[*i..], &closing) else {
+        return false;
+    };
+    *i += pos + closing.len();
+    true
+}
+
+/// Scans a C/C++ source or header file for `#include`, `#include_next`,
+/// `#import`, `__has_include`, `__has_include_next`, and path/time-sensitive
+/// macros. Returns `None` if anything opaque is encountered.
+fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
+    let spliced = splice_continuations(bytes);
+    let s = spliced.as_ref();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut directives = Vec::new();
+    let mut uses_file_macro = false;
+
+    while i < s.len() {
+        let b = s[i];
+        if b == b'\n' {
+            i += 1;
+            at_line_start = true;
+            continue;
+        }
+        if is_horiz_space(b) {
+            i += 1;
+            continue;
+        }
+        // Comments.
+        if s.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < s.len() && s[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if s.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            let end = memchr::memmem::find(&s[i..], b"*/")?;
+            i += end + 2;
+            continue;
+        }
+        // Trigraphs and digraphs that can form `#` or `\`.
+        if s.get(i..i + 3) == Some(b"??=") || s.get(i..i + 3) == Some(b"??/") || s.get(i..i + 2) == Some(b"%:") {
+            return None;
+        }
+        // String and character literals.
+        if b == b'"' || b == b'\'' {
+            at_line_start = false;
+            skip_quoted(s, &mut i, b);
+            continue;
+        }
+        // Preprocessing numbers (consume C++14 digit separators like `1'000`).
+        if b.is_ascii_digit() {
+            at_line_start = false;
+            i += 1;
+            while i < s.len() {
+                if s[i] == b'\'' && i + 1 < s.len() && is_ident_cont(s[i + 1]) {
+                    i += 2;
+                } else if is_ident_cont(s[i]) || s[i] == b'.' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Preprocessor directives at logical line start.
+        if b == b'#' && at_line_start {
+            at_line_start = false;
+            i += 1;
+            if !skip_horiz_and_comments(s, &mut i) {
+                return None;
+            }
+            let Some(kw) = read_ident(s, &mut i) else {
+                continue;
+            };
+            match kw {
+                b"include" | b"include_next" | b"import" => {
+                    if !skip_horiz_and_comments(s, &mut i) {
+                        return None;
+                    }
+                    let (kind, name) = parse_header_name(s, &mut i)?;
+                    directives.push(IncludeDirective { kind, next: kw == b"include_next", name });
+                    while i < s.len() && s[i] != b'\n' {
+                        if s.get(i..i + 2) == Some(b"/*") {
+                            i += 2;
+                            let end = memchr::memmem::find(&s[i..], b"*/")?;
+                            i += end + 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b"embed" => return None,
+                b"ifdef" | b"ifndef" => {
+                    if !skip_horiz_and_comments(s, &mut i) {
+                        return None;
+                    }
+                    let _ = read_ident(s, &mut i);
+                }
+                b"undef" => {
+                    if !skip_horiz_and_comments(s, &mut i) {
+                        return None;
+                    }
+                    if let Some(name) = read_ident(s, &mut i)
+                        && matches!(name, b"__has_include" | b"__has_include_next")
+                    {
+                        return None;
+                    }
+                }
+                b"define" => {
+                    if !skip_horiz_and_comments(s, &mut i) {
+                        return None;
+                    }
+                    if let Some(name) = read_ident(s, &mut i)
+                        && matches!(name, b"__has_include" | b"__has_include_next")
+                    {
+                        // Allow the standard fallback `#define __has_include(x) 0` (or `(0)`).
+                        if s.get(i) != Some(&b'(') {
+                            return None;
+                        }
+                        i += 1;
+                        if !skip_horiz_and_comments(s, &mut i) {
+                            return None;
+                        }
+                        let _ = read_ident(s, &mut i)?;
+                        if !skip_horiz_and_comments(s, &mut i) || s.get(i) != Some(&b')') {
+                            return None;
+                        }
+                        i += 1;
+                        if !skip_horiz_and_comments(s, &mut i) {
+                            return None;
+                        }
+                        let mut rest = Vec::new();
+                        while i < s.len() && s[i] != b'\n' {
+                            if s.get(i..i + 2) == Some(b"//") {
+                                while i < s.len() && s[i] != b'\n' {
+                                    i += 1;
+                                }
+                                break;
+                            } else if s.get(i..i + 2) == Some(b"/*") {
+                                i += 2;
+                                let end = memchr::memmem::find(&s[i..], b"*/")?;
+                                i += end + 2;
+                            } else {
+                                if !is_horiz_space(s[i]) {
+                                    rest.push(s[i]);
+                                }
+                                i += 1;
+                            }
+                        }
+                        if rest != b"0" && rest != b"(0)" {
+                            return None;
+                        }
+                    }
+                }
+                b"pragma" => {
+                    let line_start = i;
+                    while i < s.len() && s[i] != b'\n' {
+                        i += 1;
+                    }
+                    let line = &s[line_start..i];
+                    if memchr::memmem::find(line, b"pch_preprocess").is_some()
+                        || memchr::memmem::find(line, b"clang module").is_some()
+                        || memchr::memmem::find(line, b"GCC pch").is_some()
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // Identifiers and C++ raw string prefixes (`R"..."`, `u8R"..."`, `uR"..."`, `UR"..."`, `LR"..."`).
+        if is_ident_start(b) {
+            at_line_start = false;
+            let ident = read_ident(s, &mut i)?;
+            if matches!(ident, b"R" | b"u8R" | b"uR" | b"UR" | b"LR") && s.get(i) == Some(&b'"') {
+                if !skip_raw_string(s, &mut i) {
+                    return None;
+                }
+                continue;
+            }
+            match ident {
+                b"__DATE__" | b"__TIME__" | b"__TIMESTAMP__" | b"__builtin_FILE" | b"__builtin_source_location" | b"pch_preprocess" => {
+                    return None;
+                }
+                b"__FILE__" | b"__BASE_FILE__" => {
+                    uses_file_macro = true;
+                }
+                b"defined" => {
+                    let save = i;
+                    if !skip_horiz_and_comments(s, &mut i) {
+                        return None;
+                    }
+                    let paren = s.get(i) == Some(&b'(');
+                    if paren {
+                        i += 1;
+                        if !skip_horiz_and_comments(s, &mut i) {
+                            return None;
+                        }
+                    }
+                    if read_ident(s, &mut i).is_some() {
+                        if paren {
+                            if !skip_horiz_and_comments(s, &mut i) {
+                                return None;
+                            }
+                            if s.get(i) == Some(&b')') {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        i = save;
+                    }
+                }
+                b"__has_include" | b"__has_include_next" => {
+                    if !skip_ws_and_comments(s, &mut i) || s.get(i) != Some(&b'(') {
+                        return None;
+                    }
+                    i += 1;
+                    if !skip_ws_and_comments(s, &mut i) {
+                        return None;
+                    }
+                    let (kind, name) = parse_header_name(s, &mut i)?;
+                    if !skip_ws_and_comments(s, &mut i) || s.get(i) != Some(&b')') {
+                        return None;
+                    }
+                    i += 1;
+                    directives.push(IncludeDirective {
+                        kind,
+                        next: ident == b"__has_include_next",
+                        name,
+                    });
+                }
+                _ => {}
+            }
+            continue;
+        }
+        at_line_start = false;
+        i += 1;
+    }
+    Some(FileScan { directives, uses_file_macro })
+}
+
+// ---------------------------------------------------------------------------
+// Compiler default search dirs + candidate resolution
+// ---------------------------------------------------------------------------
+
+struct SystemSearchDirs {
+    dirs: Vec<PathBuf>,
+    frameworks: Vec<PathBuf>,
+}
+
+fn infer_language(c: &Compile) -> Option<&'static str> {
+    let mut it = c.options.iter();
+    while let Some(arg) = it.next() {
+        if arg == "-x" {
+            return match it.next()?.as_str() {
+                "c" => Some("c"),
+                "c++" => Some("c++"),
+                "assembler-with-cpp" => Some("assembler-with-cpp"),
+                _ => None,
+            };
+        }
+    }
+    match Path::new(&c.source).extension()?.to_str()? {
+        "c" => Some("c"),
+        "cc" | "cpp" | "cxx" | "C" => Some("c++"),
+        "S" => Some("assembler-with-cpp"),
+        _ => None,
+    }
+}
+
+fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile) -> Option<SystemSearchDirs> {
+    let lang = infer_language(c)?;
+    let mut query_flags: Vec<String> = vec!["-x".into(), lang.into()];
+    let mut it = c.options.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-nostdinc" | "-nostdinc++" | "-nobuiltininc" | "-m32" | "-m64" => {
+                query_flags.push(arg.clone());
+            }
+            "-isysroot" | "--sysroot" | "-target" | "-arch" => {
+                let val = it.next()?;
+                query_flags.push(arg.clone());
+                query_flags.push(val.clone());
+            }
+            a if a.starts_with("--sysroot=")
+                || a.starts_with("--target=")
+                || a.starts_with("-stdlib=")
+                || a.starts_with("-std=")
+                || a.starts_with("--std=") =>
+            {
+                query_flags.push(arg.clone());
+            }
+            "-I" | "-D" | "-U" | "-F" | "-isystem" | "-iquote" | "-idirafter" | "-iframework" | "-include" | "-x" => {
+                let _ = it.next()?;
+            }
+            _ => {}
+        }
+    }
+    let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).map(|session| {
+        let mut h = Hasher::derive_key("forge store v2 native incdirs memo");
+        h.field(info.identity.as_bytes());
+        for f in &query_flags {
+            h.field(f.as_bytes());
+        }
+        crate::wrapper::memo_dir(&session).join(format!("ccinc-{}", h.hex()))
+    });
+    if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
+        && let Some(parsed) = parse_system_dirs_memo(&text)
+    {
+        return Some(parsed);
+    }
+    let mut cmd = Command::new(compiler);
+    cmd.args(&query_flags)
+        .args(["-E", "-v", "/dev/null", "-o", "/dev/null"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    for var in DIRECT_INCLUDE_ENV {
+        cmd.env_remove(var);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut in_list = false;
+    let mut found_end = false;
+    let mut dirs = Vec::new();
+    let mut frameworks = Vec::new();
+    for line in stderr.lines() {
+        if line.contains("#include <...> search starts here:") {
+            in_list = true;
+            continue;
+        }
+        if line.contains("End of search list.") {
+            found_end = true;
+            break;
+        }
+        if !in_list {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(fw) = trimmed.strip_suffix(" (framework directory)") {
+            frameworks.push(PathBuf::from(fw));
+        } else {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    if !found_end {
+        return None;
+    }
+    if let Some(file) = memo {
+        let mut body = String::from("v1\n");
+        for d in &dirs {
+            if let Some(s) = d.to_str() {
+                body.push_str("d\t");
+                body.push_str(&store::esc(s));
+                body.push('\n');
+            }
+        }
+        for f in &frameworks {
+            if let Some(s) = f.to_str() {
+                body.push_str("f\t");
+                body.push_str(&store::esc(s));
+                body.push('\n');
+            }
+        }
+        let _ = crate::wrapper::write_artifact_record(&file, &body);
+    }
+    Some(SystemSearchDirs { dirs, frameworks })
+}
+
+fn parse_system_dirs_memo(text: &str) -> Option<SystemSearchDirs> {
+    let mut lines = text.lines();
+    if lines.next()? != "v1" {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    let mut frameworks = Vec::new();
+    for line in lines {
+        let (tag, rest) = line.split_once('\t')?;
+        match tag {
+            "d" => dirs.push(PathBuf::from(store::unesc(rest))),
+            "f" => frameworks.push(PathBuf::from(store::unesc(rest))),
+            _ => return None,
+        }
+    }
+    Some(SystemSearchDirs { dirs, frameworks })
+}
+
+struct SearchDirs {
+    iquote: Vec<PathBuf>,
+    angle: Vec<PathBuf>,
+    frameworks: Vec<PathBuf>,
+    forced_includes: Vec<String>,
+}
+
+fn env_include_dirs(name: &str, cwd: &Path) -> Vec<PathBuf> {
+    let Some(val) = std::env::var_os(name) else {
+        return Vec::new();
+    };
+    if val.is_empty() {
+        return Vec::new();
+    }
+    let Some(text) = val.to_str() else {
+        return Vec::new();
+    };
+    text.split(':')
+        .map(|entry| if entry.is_empty() { cwd.to_path_buf() } else { cwd.join(entry) })
+        .collect()
+}
+
+fn collect_search_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, cwd: &Path) -> Option<SearchDirs> {
+    let lang = infer_language(c)?;
+    let sys = system_include_dirs(compiler, info, c)?;
+    let (mut iquote, mut user_i, mut isystem, mut idirafter) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut user_fw, mut sys_fw) = (Vec::new(), Vec::new());
+    let mut forced_includes = Vec::new();
+    let mut it = c.options.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-iquote" => iquote.push(cwd.join(it.next()?)),
+            "-I" => user_i.push(cwd.join(it.next()?)),
+            "-isystem" => isystem.push(cwd.join(it.next()?)),
+            "-idirafter" => idirafter.push(cwd.join(it.next()?)),
+            "-F" => user_fw.push(cwd.join(it.next()?)),
+            "-iframework" => sys_fw.push(cwd.join(it.next()?)),
+            "-include" => forced_includes.push(it.next()?.clone()),
+            "-D" | "-U" | "-isysroot" | "--sysroot" | "-target" | "-arch" | "-x" => {
+                let _ = it.next()?;
+            }
+            a if a.len() > 2 && a.starts_with("-I") => user_i.push(cwd.join(&a[2..])),
+            a if a.len() > 7 && a.starts_with("-iquote") => iquote.push(cwd.join(&a[7..])),
+            a if a.len() > 8 && a.starts_with("-isystem") => isystem.push(cwd.join(&a[8..])),
+            a if a.len() > 10 && a.starts_with("-idirafter") => idirafter.push(cwd.join(&a[10..])),
+            a if a.len() > 2 && a.starts_with("-F") => user_fw.push(cwd.join(&a[2..])),
+            _ => {}
+        }
+    }
+    let cpath = env_include_dirs("CPATH", cwd);
+    let lang_env = match lang {
+        "c++" => env_include_dirs("CPLUS_INCLUDE_PATH", cwd),
+        _ => env_include_dirs("C_INCLUDE_PATH", cwd),
+    };
+    let mut angle = Vec::new();
+    angle.extend(user_i);
+    angle.extend(cpath);
+    angle.extend(isystem);
+    angle.extend(lang_env);
+    angle.extend(sys.dirs);
+    angle.extend(idirafter);
+    let mut frameworks = Vec::new();
+    frameworks.extend(user_fw);
+    frameworks.extend(sys_fw);
+    frameworks.extend(sys.frameworks);
+    Some(SearchDirs { iquote, angle, frameworks, forced_includes })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_direct(
+    store: &Store,
+    compiler: &Path,
+    info: &CompilerInfo,
+    c: &Compile,
+    key: &Key,
+    dk: &DirectKeys,
+    object_key: &str,
+    mut use_shared: bool,
+    prefixes: &[(String, &'static str)],
+    remaps: &[String],
+    cwd: &Path,
+    started: SystemTime,
+) -> Option<()> {
+    if key.file_records.is_empty() || key.file_records.len() > MAX_DIRECT_INCLUDED {
+        return None;
+    }
+    let source_path = cwd.join(&c.source);
+    let source_rec = key.file_records.iter().find(|r| r.path == source_path)?;
+    if source_rec.sha != dk.source_sha {
+        return None;
+    }
+    let mut included_inodes: HashSet<(u64, u64)> = HashSet::with_capacity(key.file_records.len());
+    for rec in &key.file_records {
+        let scan = rec.scan.as_ref()?;
+        let id = rec.id?;
+        included_inodes.insert((id.dev, id.ino as u64));
+        if scan.uses_file_macro && use_shared {
+            let path_str = rec.path.to_str()?;
+            if shared(path_str, prefixes).as_ref() != path_str && !is_remapped(path_str, remaps) {
+                use_shared = false;
+            }
+        }
+    }
+
+    let search = collect_search_dirs(compiler, info, c, cwd)?;
+    let mut accounted: HashSet<(u64, u64)> = HashSet::with_capacity(included_inodes.len());
+    let src_id = source_rec.id?;
+    accounted.insert((src_id.dev, src_id.ino as u64));
+
+    let mut absent_raw: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut present_raw: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_angle: HashSet<(bool, String)> = HashSet::new();
+    let mut seen_quote: HashSet<(PathBuf, bool, String)> = HashSet::new();
+
+    let mut walk_candidates = |candidates: &[PathBuf], scan_all: bool| -> Option<()> {
+        for cand in candidates {
+            match fs::symlink_metadata(cand) {
+                Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
+                    absent_raw.insert(cand.clone());
+                }
+                Err(_) => return None,
+                Ok(_) => {
+                    let md = fs::metadata(cand).ok()?;
+                    if !md.is_file() {
+                        return None;
+                    }
+                    let inode = (md.dev(), md.ino());
+                    if included_inodes.contains(&inode) {
+                        accounted.insert(inode);
+                    } else {
+                        present_raw.insert(cand.clone());
+                    }
+                    if !scan_all {
+                        break;
+                    }
+                }
+            }
+        }
+        Some(())
+    };
+
+    let build_candidates = |base_dir: Option<&Path>, kind: &IncludeKind, name: &str| -> Vec<PathBuf> {
+        if Path::new(name).is_absolute() {
+            return vec![PathBuf::from(name)];
+        }
+        let mut cands = Vec::new();
+        if *kind == IncludeKind::Quote {
+            if let Some(dir) = base_dir {
+                cands.push(dir.join(name));
+            }
+            for dir in &search.iquote {
+                cands.push(dir.join(name));
+            }
+        }
+        for dir in &search.angle {
+            cands.push(dir.join(name));
+        }
+        if let Some((fw, rest)) = name.split_once('/')
+            && !fw.is_empty()
+            && !rest.is_empty()
+        {
+            for dir in &search.frameworks {
+                cands.push(dir.join(format!("{fw}.framework/Headers")).join(rest));
+                cands.push(dir.join(format!("{fw}.framework/PrivateHeaders")).join(rest));
+            }
+        }
+        cands
+    };
+
+    // Account for `-include <file>` options.
+    for inc in &search.forced_includes {
+        let mut cands = Vec::new();
+        if Path::new(inc).is_absolute() {
+            cands.push(PathBuf::from(inc));
+        } else {
+            cands.push(cwd.join(inc));
+            for dir in &search.iquote {
+                cands.push(dir.join(inc));
+            }
+            for dir in &search.angle {
+                cands.push(dir.join(inc));
+            }
+        }
+        walk_candidates(&cands, false)?;
+    }
+
+    // GCC implicitly pre-includes `stdc-predef.h` on Linux.
+    if key.file_records.iter().any(|r| r.path.file_name() == Some(OsStr::new("stdc-predef.h"))) {
+        let cands = build_candidates(None, &IncludeKind::Angle, "stdc-predef.h");
+        walk_candidates(&cands, false)?;
+    }
+
+    // Walk every directive in every included file.
+    for rec in &key.file_records {
+        let scan = rec.scan.as_ref()?;
+        let parent = rec.path.parent();
+        for dir in &scan.directives {
+            match dir.kind {
+                IncludeKind::Angle => {
+                    if !seen_angle.insert((dir.next, dir.name.clone())) {
+                        continue;
+                    }
+                    let cands = build_candidates(None, &IncludeKind::Angle, &dir.name);
+                    walk_candidates(&cands, dir.next)?;
+                }
+                IncludeKind::Quote => {
+                    let parent_buf = parent.map(Path::to_path_buf).unwrap_or_default();
+                    if !seen_quote.insert((parent_buf, dir.next, dir.name.clone())) {
+                        continue;
+                    }
+                    let cands = build_candidates(parent, &IncludeKind::Quote, &dir.name);
+                    walk_candidates(&cands, dir.next)?;
+                }
+            }
+        }
+    }
+
+    // Self-checking soundness proof: every file the compiler actually read
+    // must be accounted for by our include walk.
+    if !included_inodes.iter().all(|ino| accounted.contains(ino)) {
+        return None;
+    }
+    if absent_raw.len() > MAX_DIRECT_ABSENT || present_raw.len() > MAX_DIRECT_PRESENT {
+        return None;
+    }
+
+    let dep_raw = if let Some(dep) = &c.dep {
+        Some(fs::read(cwd.join(&dep.file)).ok()?)
+    } else {
+        None
+    };
+
+    // Determine if the entire entry can be normalized for `dk.shared`; if not,
+    // fall back cleanly to `dk.exact`.
+    let build_entry = |shared_mode: bool| -> Option<DirectEntry> {
+        let dep_content = match &dep_raw {
+            Some(bytes) if shared_mode => Some(normalize_target_bytes(bytes, prefixes)?.into_owned()),
+            Some(bytes) => Some(bytes.clone()),
+            None => None,
+        };
+        let mut included = Vec::with_capacity(key.file_records.len());
+        for rec in &key.file_records {
+            let path = normalize_direct_path(&rec.path, prefixes, shared_mode)?;
+            let link_target = match &rec.link_target {
+                Some(t) => Some(normalize_direct_path(Path::new(t), prefixes, shared_mode)?),
+                None => None,
+            };
+            let settled_id = (!rec.is_symlink).then_some(rec.id).flatten().filter(|id| id.settled(started));
+            included.push(DirectIncluded {
+                sha: rec.sha.clone(),
+                is_symlink: rec.is_symlink,
+                path,
+                link_target,
+                settled_id,
+            });
+        }
+        let mut absent = Vec::with_capacity(absent_raw.len());
+        for p in &absent_raw {
+            absent.push(normalize_direct_path(p, prefixes, shared_mode)?);
+        }
+        absent.sort();
+        absent.dedup();
+        let mut present = Vec::with_capacity(present_raw.len());
+        for p in &present_raw {
+            present.push(normalize_direct_path(p, prefixes, shared_mode)?);
+        }
+        present.sort();
+        present.dedup();
+        Some(DirectEntry {
+            object_key: object_key.to_string(),
+            dep_content,
+            included,
+            absent,
+            present,
+        })
+    };
+
+    let (direct_key, new_entry) = if use_shared {
+        if let Some(entry) = build_entry(true) {
+            (dk.shared.as_str(), entry)
+        } else {
+            (dk.exact.as_str(), build_entry(false)?)
+        }
+    } else {
+        (dk.exact.as_str(), build_entry(false)?)
+    };
+
+    let _lock = store.write_lock().ok()??;
+    let mut entries = store
+        .read_direct(direct_key, MAX_DIRECT_MANIFEST_BYTES)
+        .and_then(|text| parse_direct_manifest(&text))
+        .unwrap_or_default();
+    entries.retain(|e| !(e.object_key == new_entry.object_key && e.dep_content == new_entry.dep_content));
+    entries.insert(0, new_entry);
+    entries.truncate(MAX_DIRECT_ENTRIES);
+
+    // Shrink if needed so the manifest always stays within the byte bound.
+    let text = loop {
+        let candidate = serialize_direct_manifest(&entries);
+        if candidate.len() <= MAX_DIRECT_MANIFEST_BYTES {
+            break candidate;
+        }
+        if entries.len() <= 1 {
+            return None;
+        }
+        entries.pop();
+    };
+    store.write_direct(direct_key, &text).ok()?;
     Some(())
 }
 
@@ -887,5 +2481,126 @@ mod tests {
         assert!(key_inner(&c_rel_clk, text_clk2.as_bytes(), &env, true).is_none());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_pedantic_and_debug_flags_are_accepted() {
+        for line in [
+            "-pedantic -c -o a.o a.c",
+            "-ggdb -c -o a.o a.c",
+            "-gdwarf -c -o a.o a.c",
+            "-gstrict-dwarf -c -o a.o a.c",
+            "-gcolumn-info -c -o a.o a.c",
+        ] {
+            assert!(parsed(line).is_some(), "expected accepted: {line}");
+        }
+    }
+
+    #[test]
+    fn direct_scanner_extracts_includes_and_rejects_opaque_constructs() {
+        let src = br#"
+/* comment with __TIMESTAMP__ and #include MACRO */
+// line comment with __has_include(MACRO)
+#if !defined(__has_include)
+#  define __has_include(x) 0
+#endif
+#ifdef __has_include
+#  if __has_include("opt.h") && __has_include(<sys/foo.h>)
+#    include "opt.h"
+#  endif
+#endif
+#inc\
+lude "spliced.h"
+#include_next <limits.h>
+const char *s = "__TIMESTAMP__ #include BAD";
+const char *r = R"delim(raw __TIMESTAMP__ string)delim";
+int n = 1'000'000;
+const char *f = __FILE__;
+"#;
+        let scan = scan_source_for_direct(src).expect("valid C/C++ should scan cleanly");
+        assert!(scan.uses_file_macro);
+        assert_eq!(
+            scan.directives,
+            vec![
+                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "opt.h".into() },
+                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "sys/foo.h".into() },
+                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "opt.h".into() },
+                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "spliced.h".into() },
+                IncludeDirective { kind: IncludeKind::Angle, next: true, name: "limits.h".into() },
+            ]
+        );
+
+        for opaque in [
+            "#include COMPUTED_HEADER\n",
+            "#include_next COMPUTED_NEXT\n",
+            "#if __has_include(COMPUTED)\n#endif\n",
+            "#define MY_HAS_INCLUDE __has_include\n",
+            "const char *t = __TIMESTAMP__;\n",
+            "const char *d = __DATE__;\n",
+            "const char *f = __builtin_FILE();\n",
+            "#embed \"data.bin\"\n",
+            "??=include \"trigraph.h\"\n",
+            "%:include \"digraph.h\"\n",
+        ] {
+            assert!(scan_source_for_direct(opaque.as_bytes()).is_none(), "must reject opaque: {opaque}");
+        }
+    }
+
+    #[test]
+    fn direct_manifest_round_trip_and_malformed_rejection() {
+        let entries = vec![DirectEntry {
+            object_key: "a".repeat(64),
+            dep_content: Some(b"a.o: $FORGE{TARGET}/out/a.c \\\n  h.h\n".to_vec()),
+            included: vec![
+                DirectIncluded {
+                    sha: "b".repeat(64),
+                    is_symlink: false,
+                    path: "$FORGE{TARGET}/out/a.c".into(),
+                    link_target: None,
+                    settled_id: Some(store::FileIdentity {
+                        dev: 1,
+                        ino: 2,
+                        len: 3,
+                        mtime: 4,
+                        mtime_nsec: 5,
+                        ctime: 6,
+                        ctime_nsec: 7,
+                    }),
+                },
+                DirectIncluded {
+                    sha: "c".repeat(64),
+                    is_symlink: true,
+                    path: "/tmp/link h.h".into(),
+                    link_target: Some("/tmp/real\th.h".into()),
+                    settled_id: None,
+                },
+            ],
+            absent: vec!["$FORGE{TARGET}/early/h.h".into()],
+            present: vec!["/usr/include/opt.h".into()],
+        }];
+        let text = serialize_direct_manifest(&entries);
+        assert_eq!(parse_direct_manifest(&text), Some(entries));
+
+        for bad in ["", "forge-direct\t2\n", "forge-direct\t1\nentry\nobj\tbad\nend\n", "forge-direct\t1\nentry\n"] {
+            assert!(parse_direct_manifest(bad).is_none(), "must reject malformed: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn target_stderr_normalization_and_expansion() {
+        let prefixes = vec![
+            ("/tmp/t1".to_string(), TARGET_PLACEHOLDER),
+            ("/work/ws".to_string(), CWD_PLACEHOLDER),
+        ];
+        let warn = b"/tmp/t1/debug/build/sys/out/quickjs.c:42:5: warning: unused\n";
+        let norm = normalize_target_bytes(warn, &prefixes).unwrap();
+        assert_eq!(norm.as_ref(), b"$FORGE{TARGET}/debug/build/sys/out/quickjs.c:42:5: warning: unused\n");
+        let expanded = expand_target_bytes(&norm, Some("/tmp/t2")).unwrap();
+        assert_eq!(expanded.as_ref(), b"/tmp/t2/debug/build/sys/out/quickjs.c:42:5: warning: unused\n");
+        // Missing target dir when placeholder is present must fail safely rather than leak placeholder.
+        assert!(expand_target_bytes(&norm, None).is_none());
+        // Already containing placeholder or containing cwd must refuse normalization.
+        assert!(normalize_target_bytes(b"literal $FORGE{TARGET} text", &prefixes).is_none());
+        assert!(normalize_target_bytes(b"/work/ws/src/a.c:1: warning\n", &prefixes).is_none());
     }
 }

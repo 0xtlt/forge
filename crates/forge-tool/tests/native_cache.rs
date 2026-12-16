@@ -74,6 +74,10 @@ impl Fixture {
     fn cc_in(&self, cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
         // Sources written just now are not stored where times are coarse.
         std::thread::sleep(Duration::from_millis(60));
+        self.cc_in_immediate(cwd, args, envs)
+    }
+
+    fn cc_in_immediate(&self, cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
         Command::new(self.dir.join("cache/native-wrappers/x/cc"))
             .args(args)
             .current_dir(cwd)
@@ -94,6 +98,10 @@ impl Fixture {
 
     fn compilations(&self) -> usize {
         fs::read_to_string(self.dir.join("runs")).unwrap_or_default().lines().filter(|l| *l == "compile").count()
+    }
+
+    fn preprocesses(&self) -> usize {
+        fs::read_to_string(self.dir.join("runs")).unwrap_or_default().lines().filter(|l| *l == "preprocess").count()
     }
 
     fn write(&self, name: &str, text: &str) {
@@ -425,6 +433,264 @@ fn store_commands_include_the_objects() {
     let gc = store(&["gc", "--all"]);
     assert!(gc.starts_with("removed 1 C/C++ objects") && gc.contains("; 0 left"), "{gc}");
     assert!(store(&["status"]).starts_with("C/C++ objects    0 ("));
+    assert!(!f.dir.join("native-cache/v2/direct").exists(), "gc --all must clean up v2/direct");
     assert!(f.cc(&["-c", "a.c", "-o", "a.o"], &[]).status.success());
     assert_eq!(f.compilations(), 2);
+}
+
+#[test]
+fn direct_mode_skips_preprocess_and_invalidates_on_source_headers_and_shadowing() {
+    let f = Fixture::new("direct-invalidation");
+    let early = f.dir.join("inc_early");
+    let late = f.dir.join("inc_late");
+    fs::create_dir_all(early.join("sub")).unwrap();
+    fs::create_dir_all(late.join("sub")).unwrap();
+    fs::write(late.join("mid.h"), "#include <sub/leaf.h>\n#define MID 10\n").unwrap();
+    fs::write(late.join("sub/leaf.h"), "#define LEAF 1\n").unwrap();
+    f.write("a.c", "#include \"mid.h\"\nint val(void) { return MID + LEAF; }\n");
+
+    let inc_early = format!("-I{}", early.display());
+    let inc_late = format!("-I{}", late.display());
+    let run = |extra: &[&str], env: &[(&str, &Path)]| {
+        let mut args = vec![inc_early.as_str(), inc_late.as_str()];
+        args.extend_from_slice(extra);
+        args.extend(["-c", "a.c", "-o", "a.o"]);
+        let out = f.cc(&args, env);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        fs::read(f.dir.join("src/a.o")).unwrap()
+    };
+
+    // 1. Cold build: compiles once and populates direct manifest.
+    let first = run(&[], &[]);
+    assert_eq!(f.compilations(), 1);
+    let pre_after_cold = f.preprocesses();
+
+    // 2. Direct hit: ZERO new preprocesses AND ZERO new compilations.
+    let second = run(&[], &[]);
+    assert_eq!(second, first);
+    assert_eq!(f.compilations(), 1);
+    assert_eq!(f.preprocesses(), pre_after_cold, "direct-mode hit must skip cc -E");
+
+    // 3. Transitive header modification invalidates direct mode.
+    fs::write(late.join("sub/leaf.h"), "#define LEAF 2\n").unwrap();
+    let leaf_changed = run(&[], &[]);
+    assert_ne!(leaf_changed, first);
+    assert_eq!(f.compilations(), 2);
+    let pre_after_leaf = f.preprocesses();
+    assert_eq!(run(&[], &[]), leaf_changed);
+    assert_eq!(f.preprocesses(), pre_after_leaf, "second build after edit should hit direct mode");
+
+    // 4. Direct header modification invalidates direct mode.
+    fs::write(late.join("mid.h"), "#include <sub/leaf.h>\n#define MID 20\n").unwrap();
+    let mid_changed = run(&[], &[]);
+    assert_ne!(mid_changed, leaf_changed);
+    assert_eq!(f.compilations(), 3);
+
+    // 5. Shadowing: a NEW header appears in an earlier `-I` directory (inside an
+    //    already-existing subdirectory `early/sub/`), shadowing `late/sub/leaf.h`!
+    fs::write(early.join("sub/leaf.h"), "#define LEAF 99\n").unwrap();
+    let shadowed_sub = run(&[], &[]);
+    assert_ne!(shadowed_sub, mid_changed);
+    assert_eq!(f.compilations(), 4);
+
+    // 6. Shadowing: a NEW top-level header appears in `early/mid.h`, shadowing `late/mid.h`.
+    fs::write(early.join("mid.h"), "#define MID 100\n#define LEAF 7\n").unwrap();
+    let shadowed_top = run(&[], &[]);
+    assert_ne!(shadowed_top, shadowed_sub);
+    assert_eq!(f.compilations(), 5);
+    let pre_after_shadow = f.preprocesses();
+    assert_eq!(run(&[], &[]), shadowed_top);
+    assert_eq!(f.preprocesses(), pre_after_shadow);
+
+    // 7. Deleting the shadowing header reverts cleanly without false hit.
+    fs::remove_file(early.join("mid.h")).unwrap();
+    let reverted = run(&[], &[]);
+    assert_eq!(reverted, shadowed_sub);
+    assert_eq!(f.compilations(), 5, "reverted header hits existing preprocessed object");
+
+    // 8. Replacing a header with a symlink invalidates direct mode.
+    let alt = f.dir.join("alt_leaf.h");
+    fs::write(&alt, "#define LEAF 99\n").unwrap();
+    fs::remove_file(early.join("sub/leaf.h")).unwrap();
+    symlink(&alt, early.join("sub/leaf.h")).unwrap();
+    let pre_before_sym = f.preprocesses();
+    let _ = run(&[], &[]);
+    assert!(f.preprocesses() > pre_before_sym, "regular->symlink replacement must invalidate direct mode");
+
+    // 9. Changing `-D`, flags, or `KEY_ENV` invalidates direct mode.
+    let pre_before_define = f.preprocesses();
+    let _ = run(&["-DEXTRA=1"], &[]);
+    assert!(f.preprocesses() > pre_before_define);
+    assert_eq!(f.compilations(), 6);
+
+    let pre_before_env = f.preprocesses();
+    let _ = run(&[], &[("SOURCE_DATE_EPOCH", Path::new("1700000000"))]);
+    assert!(f.preprocesses() > pre_before_env);
+
+    // 10. Source file change invalidates direct mode.
+    f.write("a.c", "#include \"mid.h\"\nint val(void) { return MID + LEAF + 1; }\n");
+    let src_changed = run(&[], &[]);
+    assert_ne!(src_changed, shadowed_sub);
+    assert_eq!(f.compilations(), 8);
+}
+
+#[test]
+fn direct_mode_depfiles_and_fresh_target_dir_relocation() {
+    let f = Fixture::new("direct-dep-reloc");
+    f.write("local.h", "#define LOCAL 3\n");
+    let build = |worktree: &str| {
+        let out = f.out(worktree);
+        // Copy source and header into OUT_DIR immediately before compiling,
+        // matching build scripts like rquickjs-sys, and emit a warning naming OUT_DIR.
+        fs::write(out.join("gen.h"), "#define GEN 4\n").unwrap();
+        fs::write(
+            out.join("copied.c"),
+            "#include \"gen.h\"\n#include \"local.h\"\n#warning out-dir warning\n\
+             const char *where(void) { return __FILE__; }\nint calc(void) { return GEN + LOCAL; }\n",
+        )
+        .unwrap();
+        let src = out.join("copied.c");
+        let obj = out.join("copied.o");
+        let dep = out.join("copied.d");
+        let inc_src = format!("-I{}", f.dir.join("src").display());
+        let res = f.cc_in_immediate(
+            &f.dir.join("src"),
+            &[
+                "-g",
+                "-O1",
+                &inc_src,
+                "-MD",
+                "-MT",
+                obj.to_str().unwrap(),
+                "-MF",
+                dep.to_str().unwrap(),
+                "-c",
+                src.to_str().unwrap(),
+                "-o",
+                obj.to_str().unwrap(),
+            ],
+            &[("OUT_DIR", &out)],
+        );
+        assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+        (
+            fs::read(&obj).unwrap(),
+            String::from_utf8_lossy(&res.stderr).into_owned(),
+            fs::read_to_string(&dep).unwrap(),
+        )
+    };
+
+    let (obj1, err1, dep1) = build("wt1");
+    assert_eq!(f.compilations(), 1);
+    assert!(err1.contains("out-dir warning"), "{err1}");
+    assert!(err1.contains("wt1/target"), "{err1}");
+    assert!(dep1.contains("wt1/target"), "{dep1}");
+    let pre_after_wt1 = f.preprocesses();
+
+    // Fresh CARGO_TARGET_DIR (`wt2`): MUST hit in direct mode (0 compiles, 0 preprocesses),
+    // produce identical object bytes, rewrite warning paths to `wt2/target`, and write
+    // the expected `.d` file referencing `wt2/target`!
+    let (obj2, err2, dep2) = build("wt2");
+    assert_eq!(obj2, obj1);
+    assert_eq!(f.compilations(), 1, "fresh OUT_DIR with warning must hit shared cache");
+    assert_eq!(f.preprocesses(), pre_after_wt1, "fresh OUT_DIR must hit direct mode without cc -E");
+    assert!(err2.contains("out-dir warning"), "{err2}");
+    assert!(err2.contains("wt2/target") && !err2.contains("wt1/target"), "stderr must remap to wt2: {err2}");
+    assert!(dep2.contains("wt2/target") && !dep2.contains("wt1/target"), "depfile must remap to wt2: {dep2}");
+    assert!(dep2.contains("local.h") && dep2.contains("gen.h"), "{dep2}");
+}
+
+#[test]
+fn direct_mode_respects_timestamp_and_unremapped_file_macro() {
+    // `__TIMESTAMP__` must never hit direct mode (always falls back to `-E`).
+    let f = Fixture::new("direct-timestamp");
+    f.write("ts.c", "const char *ts(void) { return __TIMESTAMP__; }\n");
+    assert!(f.cc(&["-c", "ts.c", "-o", "ts.o"], &[]).status.success());
+    let pre1 = f.preprocesses();
+    assert!(f.cc(&["-c", "ts.c", "-o", "ts.o"], &[]).status.success());
+    assert!(f.preprocesses() > pre1, "__TIMESTAMP__ must not serve a direct-mode hit");
+
+    // Unremapped `__FILE__` (compiler without `-ffile-prefix-map`) must not hit
+    // across fresh target directories even for `sizeof(__FILE__)`.
+    let f2 = Fixture::new_without_prefix_map("direct-unremapped-file");
+    let build = |wt: &str| {
+        let out = f2.out(wt);
+        let src = out.join("f.c");
+        let obj = out.join("f.o");
+        fs::write(&src, "unsigned long n(void) { return sizeof(__FILE__); }\n").unwrap();
+        let res = f2.cc(&["-O1", "-c", src.to_str().unwrap(), "-o", obj.to_str().unwrap()], &[("OUT_DIR", &out)]);
+        assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+        fs::read(&obj).unwrap()
+    };
+    let one = build("short");
+    let two = build("much_longer_worktree_name");
+    assert_eq!(f2.compilations(), 2, "unremapped sizeof(__FILE__) must not share across different target path lengths");
+    assert_ne!(one, two);
+}
+
+#[test]
+fn direct_mode_corrupt_manifest_falls_back_and_repairs() {
+    let f = Fixture::new("direct-corrupt");
+    f.write("a.c", "int x(void) { return 42; }\n");
+    assert!(f.cc(&["-c", "a.c", "-o", "a.o"], &[]).status.success());
+    assert_eq!(f.compilations(), 1);
+    let direct_root = f.dir.join("native-cache/v2/direct");
+    let mut corrupted = 0;
+    for shard in fs::read_dir(&direct_root).unwrap() {
+        for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
+            fs::write(entry.unwrap().path(), "corrupt-manifest-garbage\n").unwrap();
+            corrupted += 1;
+        }
+    }
+    assert!(corrupted >= 1);
+
+    // Next build must fall back to `-E`, hit preprocessed cache (0 compiles),
+    // and repair the direct manifest.
+    let pre_before = f.preprocesses();
+    assert!(f.cc(&["-c", "a.c", "-o", "a.o"], &[]).status.success());
+    assert_eq!(f.compilations(), 1);
+    assert!(f.preprocesses() > pre_before);
+
+    // Subsequent build hits the repaired direct manifest with 0 preprocesses.
+    let pre_repaired = f.preprocesses();
+    assert!(f.cc(&["-c", "a.c", "-o", "a.o"], &[]).status.success());
+    assert_eq!(f.compilations(), 1);
+    assert_eq!(f.preprocesses(), pre_repaired);
+}
+
+#[test]
+fn direct_mode_concurrent_reads_and_writes_stay_consistent() {
+    use std::sync::Arc;
+    let f = Arc::new(Fixture::new("direct-concurrent"));
+    f.write("h.h", "#define VAL 77\n");
+    f.write("c.c", "#include \"h.h\"\nint v(void) { return VAL; }\n");
+
+    let run_wave = |wave: usize| -> Vec<Vec<u8>> {
+        let mut handles = Vec::new();
+        for tid in 0..8 {
+            let f = Arc::clone(&f);
+            handles.push(std::thread::spawn(move || {
+                let obj = f.dir.join("src").join(format!("c_{wave}_{tid}.o"));
+                let res = f.cc_in_immediate(
+                    &f.dir.join("src"),
+                    &["-O1", "-c", "c.c", "-o", obj.to_str().unwrap()],
+                    &[],
+                );
+                assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+                fs::read(&obj).unwrap()
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    };
+
+    let wave1 = run_wave(1);
+    assert!(wave1.iter().all(|b| b == &wave1[0]));
+    let pre_after_wave1 = f.preprocesses();
+    let comp_after_wave1 = f.compilations();
+
+    // Second wave of 8 concurrent builds must all hit direct mode with 0 new
+    // preprocesses and 0 new compilations!
+    let wave2 = run_wave(2);
+    assert!(wave2.iter().all(|b| b == &wave1[0]));
+    assert_eq!(f.compilations(), comp_after_wave1);
+    assert_eq!(f.preprocesses(), pre_after_wave1, "concurrent warm wave must hit direct mode");
 }
