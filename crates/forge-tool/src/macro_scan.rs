@@ -9,9 +9,15 @@
 //! via `std::fs::read`, inspect `CARGO_MANIFEST_DIR`, or invoke read-only
 //! helper commands via `std::process::Command`) do not trigger impure status.
 
+use std::collections::HashSet;
+
 /// Marker exported by every Rust `proc-macro` dylib across macOS, Linux, and
 /// Windows, even when local symbols are stripped.
 const PROC_MACRO_DECLS_MARKER: &[u8] = b"__rustc_proc_macro_decls_";
+
+/// Upper bound on total symbol-table entries inspected across a single binary
+/// to prevent quadratic walks on crafted binaries with aliased/overlapping tables.
+const MAX_SCANNED_SYMBOLS: usize = 524_288;
 
 /// Returns `true` if `data` contains the exported proc-macro declarations marker.
 pub(crate) fn is_proc_macro_dylib_bytes(data: &[u8]) -> bool {
@@ -59,9 +65,12 @@ fn is_impure_posix_import(raw: &str) -> bool {
     let sym = normalize_posix_symbol(raw);
     matches!(
         sym,
-        // Network / Unix sockets and DNS resolution
+        // Network / Unix sockets and DNS resolution.
+        // Intentionally excludes `socketpair`, `sendmsg`, and `recvmsg`:
+        // Linux `std::sys::process::unix` uses them for child-process spawn
+        // channels, whereas real network sockets still import `socket`,
+        // `connect`, or `getaddrinfo`.
         "socket"
-            | "socketpair"
             | "connect"
             | "bind"
             | "listen"
@@ -69,8 +78,6 @@ fn is_impure_posix_import(raw: &str) -> bool {
             | "accept4"
             | "sendto"
             | "recvfrom"
-            | "sendmsg"
-            | "recvmsg"
             | "getaddrinfo"
             | "gethostbyname"
             | "gethostbyname2"
@@ -213,6 +220,7 @@ fn scan_fat_macho(data: &[u8]) -> bool {
     let Some(nfat) = read_u32(data, 4, true) else { return false };
     let nfat = (nfat as usize).min(64);
     let stride = if is_fat64 { 32 } else { 20 };
+    let mut visited = HashSet::new();
     for i in 0..nfat {
         let entry = 8 + i * stride;
         let (off, size) = if is_fat64 {
@@ -224,6 +232,9 @@ fn scan_fat_macho(data: &[u8]) -> bool {
             let Some(s) = read_u32(data, entry + 12, true).map(|v| v as usize) else { continue };
             (o, s)
         };
+        if !visited.insert((off, size)) {
+            continue;
+        }
         if let Some(end) = off.checked_add(size)
             && let Some(slice) = data.get(off..end)
             && scan_macho(slice)
@@ -241,6 +252,7 @@ fn scan_macho(data: &[u8]) -> bool {
     const N_UNDF: u8 = 0x00;
     const N_SECT: u8 = 0x0e;
     const N_EXT: u8 = 0x01;
+    const MAX_MACHO_LOAD_COMMANDS: usize = 4_096;
 
     let Some(magic) = read_u32(data, 0, false) else { return false };
     let is64 = match magic {
@@ -257,7 +269,9 @@ fn scan_macho(data: &[u8]) -> bool {
     }
 
     let mut pos = header_size;
-    for _ in 0..ncmds {
+    let mut visited_symtabs = HashSet::new();
+    let mut remaining_syms = MAX_SCANNED_SYMBOLS;
+    for _ in 0..(ncmds as usize).min(MAX_MACHO_LOAD_COMMANDS) {
         if pos.checked_add(8).is_none_or(|e| e > cmds_end) {
             break;
         }
@@ -272,31 +286,37 @@ fn scan_macho(data: &[u8]) -> bool {
             let Some(nsyms) = read_u32(data, pos + 12, false).map(|v| v as usize) else { break };
             let Some(stroff) = read_u32(data, pos + 16, false).map(|v| v as usize) else { break };
             let Some(strsize) = read_u32(data, pos + 20, false).map(|v| v as usize) else { break };
-            let Some(str_end) = stroff.checked_add(strsize) else { break };
-            let Some(strtab) = data.get(stroff..str_end) else { break };
-            let entry_size = if is64 { 16usize } else { 12usize };
-            let Some(sym_end) = nsyms.checked_mul(entry_size).and_then(|n| symoff.checked_add(n)) else { break };
-            if sym_end > data.len() {
-                break;
-            }
-            for i in 0..nsyms {
-                let off = symoff + i * entry_size;
-                let Some(n_strx) = read_u32(data, off, false).map(|v| v as usize) else { continue };
-                if n_strx == 0 {
-                    continue;
+            if visited_symtabs.insert((symoff, nsyms, stroff, strsize)) {
+                let Some(str_end) = stroff.checked_add(strsize) else { break };
+                let Some(strtab) = data.get(stroff..str_end) else { break };
+                let entry_size = if is64 { 16usize } else { 12usize };
+                let Some(sym_end) = nsyms.checked_mul(entry_size).and_then(|n| symoff.checked_add(n)) else { break };
+                if sym_end > data.len() {
+                    break;
                 }
-                let n_type = data[off + 4];
-                if (n_type & N_STAB) != 0 {
-                    continue;
-                }
-                let Some(name) = cstr_at(strtab, n_strx) else { continue };
-                let kind = n_type & N_TYPE;
-                if kind == N_UNDF && (n_type & N_EXT) != 0 {
-                    if is_impure_posix_import(name) {
+                for i in 0..nsyms {
+                    if remaining_syms == 0 {
+                        return false;
+                    }
+                    remaining_syms -= 1;
+                    let off = symoff + i * entry_size;
+                    let Some(n_strx) = read_u32(data, off, false).map(|v| v as usize) else { continue };
+                    if n_strx == 0 {
+                        continue;
+                    }
+                    let n_type = data[off + 4];
+                    if (n_type & N_STAB) != 0 {
+                        continue;
+                    }
+                    let Some(name) = cstr_at(strtab, n_strx) else { continue };
+                    let kind = n_type & N_TYPE;
+                    if kind == N_UNDF && (n_type & N_EXT) != 0 {
+                        if is_impure_posix_import(name) {
+                            return true;
+                        }
+                    } else if kind == N_SECT && is_impure_rust_defined_symbol(name) {
                         return true;
                     }
-                } else if kind == N_SECT && is_impure_rust_defined_symbol(name) {
-                    return true;
                 }
             }
         }
@@ -375,50 +395,66 @@ fn scan_elf(data: &[u8]) -> bool {
         data.get(offset..offset.checked_add(size)?)
     };
 
-    for idx in 0..shnum {
-        let base = shoff + idx * shentsize;
-        let Some(sh_type) = read_u32(data, base + 4, be) else { continue };
-        if sh_type != SHT_DYNSYM && sh_type != SHT_SYMTAB {
-            continue;
-        }
-        let (sh_offset, sh_size, sh_link, sh_entsize) = if is64 {
-            let Some(off) = read_u64(data, base + 0x18, be).and_then(|v| usize::try_from(v).ok()) else { continue };
-            let Some(sz) = read_u64(data, base + 0x20, be).and_then(|v| usize::try_from(v).ok()) else { continue };
-            let Some(link) = read_u32(data, base + 0x28, be).map(|v| v as usize) else { continue };
-            let Some(ent) = read_u64(data, base + 0x38, be).and_then(|v| usize::try_from(v).ok()) else { continue };
-            (off, sz, link, ent)
-        } else {
-            let Some(off) = read_u32(data, base + 0x10, be).map(|v| v as usize) else { continue };
-            let Some(sz) = read_u32(data, base + 0x14, be).map(|v| v as usize) else { continue };
-            let Some(link) = read_u32(data, base + 0x18, be).map(|v| v as usize) else { continue };
-            let Some(ent) = read_u32(data, base + 0x24, be).map(|v| v as usize) else { continue };
-            (off, sz, link, ent)
-        };
-        let min_sym = if is64 { 24 } else { 16 };
-        if sh_entsize < min_sym {
-            continue;
-        }
-        let Some(symtab) = sh_offset.checked_add(sh_size).and_then(|e| data.get(sh_offset..e)) else { continue };
-        let Some(strtab) = sh_slice(sh_link) else { continue };
-        let count = symtab.len() / sh_entsize;
-        for i in 0..count {
-            let off = i * sh_entsize;
-            let Some(st_name) = read_u32(symtab, off, be).map(|v| v as usize) else { continue };
-            if st_name == 0 {
+    const MAX_ELF_SECTIONS: usize = 16_384;
+    let scan_shnum = shnum.min(MAX_ELF_SECTIONS);
+    let mut visited_tables = HashSet::new();
+    let mut remaining_syms = MAX_SCANNED_SYMBOLS;
+
+    // Scan SHT_DYNSYM before SHT_SYMTAB so undefined dynamic imports are always
+    // checked first even if a binary carries an unusually large static symtab.
+    for target_type in [SHT_DYNSYM, SHT_SYMTAB] {
+        for idx in 0..scan_shnum {
+            let base = shoff + idx * shentsize;
+            let Some(sh_type) = read_u32(data, base + 4, be) else { continue };
+            if sh_type != target_type {
                 continue;
             }
-            let st_shndx = if is64 {
-                read_u16(symtab, off + 6, be).unwrap_or(0)
+            let (sh_offset, sh_size, sh_link, sh_entsize) = if is64 {
+                let Some(off) = read_u64(data, base + 0x18, be).and_then(|v| usize::try_from(v).ok()) else { continue };
+                let Some(sz) = read_u64(data, base + 0x20, be).and_then(|v| usize::try_from(v).ok()) else { continue };
+                let Some(link) = read_u32(data, base + 0x28, be).map(|v| v as usize) else { continue };
+                let Some(ent) = read_u64(data, base + 0x38, be).and_then(|v| usize::try_from(v).ok()) else { continue };
+                (off, sz, link, ent)
             } else {
-                read_u16(symtab, off + 14, be).unwrap_or(0)
+                let Some(off) = read_u32(data, base + 0x10, be).map(|v| v as usize) else { continue };
+                let Some(sz) = read_u32(data, base + 0x14, be).map(|v| v as usize) else { continue };
+                let Some(link) = read_u32(data, base + 0x18, be).map(|v| v as usize) else { continue };
+                let Some(ent) = read_u32(data, base + 0x24, be).map(|v| v as usize) else { continue };
+                (off, sz, link, ent)
             };
-            let Some(name) = cstr_at(strtab, st_name) else { continue };
-            if st_shndx == 0 {
-                if is_impure_posix_import(name) {
+            let min_sym = if is64 { 24 } else { 16 };
+            if sh_entsize < min_sym {
+                continue;
+            }
+            if !visited_tables.insert((sh_type, sh_offset, sh_size, sh_link)) {
+                continue;
+            }
+            let Some(symtab) = sh_offset.checked_add(sh_size).and_then(|e| data.get(sh_offset..e)) else { continue };
+            let Some(strtab) = sh_slice(sh_link) else { continue };
+            let count = symtab.len() / sh_entsize;
+            for i in 0..count {
+                if remaining_syms == 0 {
+                    return false;
+                }
+                remaining_syms -= 1;
+                let off = i * sh_entsize;
+                let Some(st_name) = read_u32(symtab, off, be).map(|v| v as usize) else { continue };
+                if st_name == 0 {
+                    continue;
+                }
+                let st_shndx = if is64 {
+                    read_u16(symtab, off + 6, be).unwrap_or(0)
+                } else {
+                    read_u16(symtab, off + 14, be).unwrap_or(0)
+                };
+                let Some(name) = cstr_at(strtab, st_name) else { continue };
+                if st_shndx == 0 {
+                    if is_impure_posix_import(name) {
+                        return true;
+                    }
+                } else if sh_type == SHT_SYMTAB && is_impure_rust_defined_symbol(name) {
                     return true;
                 }
-            } else if sh_type == SHT_SYMTAB && is_impure_rust_defined_symbol(name) {
-                return true;
             }
         }
     }
@@ -443,6 +479,7 @@ fn scan_pe(data: &[u8]) -> bool {
     let Some(opt_off) = coff_off.checked_add(20) else { return false };
     let Some(sec_off) = opt_off.checked_add(opt_size) else { return false };
 
+    let num_sections = num_sections.min(4_096);
     let mut sections: Vec<(u32, u32, u32)> = Vec::with_capacity(num_sections.min(128));
     for i in 0..num_sections {
         let Some(base) = i.checked_mul(40).and_then(|n| sec_off.checked_add(n)) else { break };
@@ -614,7 +651,9 @@ fn scan_pe(data: &[u8]) -> bool {
             let strtab_size = read_u32(data, strtab_off, false).unwrap_or(0) as usize;
             let strtab = strtab_off.checked_add(strtab_size).and_then(|e| data.get(strtab_off..e)).unwrap_or(&[]);
             let mut i = 0;
-            while i < num_syms {
+            let mut remaining = MAX_SCANNED_SYMBOLS;
+            while i < num_syms && remaining > 0 {
+                remaining -= 1;
                 let off = symtab_off + i * 18;
                 let aux = data[off + 17] as usize;
                 let zeroes = read_u32(data, off, false).unwrap_or(0);
@@ -810,7 +849,18 @@ mod tests {
         assert!(!dylib_is_impure(&pure));
 
         // Subprocess spawn imports (e.g. `Command::new(...)`) must stay Clean.
-        let spawn = synthetic_macho(&[("_posix_spawnp", true), ("_posix_spawn", true), ("_fork", true), ("_execve", true)], true);
+        let spawn = synthetic_macho(
+            &[
+                ("_posix_spawnp", true),
+                ("_posix_spawn", true),
+                ("_fork", true),
+                ("_execve", true),
+                ("_socketpair", true),
+                ("_sendmsg", true),
+                ("_recvmsg", true),
+            ],
+            true,
+        );
         assert!(!dylib_is_impure(&spawn));
 
         let net = synthetic_macho(&[("_open", true), ("_socket", true), ("_connect", true)], true);
@@ -838,7 +888,18 @@ mod tests {
         let pure = synthetic_elf(&["open@GLIBC_2.2.5", "read@GLIBC_2.2.5", "write@GLIBC_2.2.5", "getenv@GLIBC_2.2.5"], &[], true);
         assert!(!dylib_is_impure(&pure));
 
-        let spawn = synthetic_elf(&["posix_spawn@GLIBC_2.2.5", "fork@GLIBC_2.2.5", "execvp@GLIBC_2.2.5"], &[], true);
+        let spawn = synthetic_elf(
+            &[
+                "posix_spawn@GLIBC_2.2.5",
+                "fork@GLIBC_2.2.5",
+                "execvp@GLIBC_2.2.5",
+                "socketpair@GLIBC_2.2.5",
+                "sendmsg@GLIBC_2.2.5",
+                "recvmsg@GLIBC_2.2.5",
+            ],
+            &[],
+            true,
+        );
         assert!(!dylib_is_impure(&spawn));
 
         let net = synthetic_elf(&["socket@GLIBC_2.2.5", "getaddrinfo@GLIBC_2.2.5"], &[], true);
@@ -941,5 +1002,90 @@ mod tests {
         pe[sec_off + 20..sec_off + 24].copy_from_slice(&(rdata_raw as u32).to_le_bytes());
         pe.extend_from_slice(&rdata);
         assert!(!dylib_is_impure(&pe));
+
+        // Crafted ELF64 with 8,000 aliased SHT_DYNSYM section headers pointing
+        // to the same symbol table stays O(N) instead of quadratic.
+        let mut aliased_strtab = vec![0u8];
+        let name_off = aliased_strtab.len() as u32;
+        aliased_strtab.extend_from_slice(b"read@GLIBC_2.2.5\0");
+        aliased_strtab.extend_from_slice(PROC_MACRO_DECLS_MARKER);
+        aliased_strtab.push(0);
+        let mut aliased_syms = vec![0u8; 24];
+        for _ in 0..256 {
+            aliased_syms.extend_from_slice(&name_off.to_le_bytes());
+            aliased_syms.push(0x12);
+            aliased_syms.push(0);
+            aliased_syms.extend_from_slice(&0u16.to_le_bytes());
+            aliased_syms.extend_from_slice(&0u64.to_le_bytes());
+            aliased_syms.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let str_off = 64usize;
+        let sym_off = str_off + aliased_strtab.len();
+        let sh_off = sym_off + aliased_syms.len();
+        let aliased_shnum = 8_002usize;
+        let mut aliased_elf = vec![0u8; 64];
+        aliased_elf[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+        aliased_elf[6] = 1;
+        aliased_elf[0x28..0x30].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        aliased_elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        aliased_elf[0x3c..0x3e].copy_from_slice(&(aliased_shnum as u16).to_le_bytes());
+        aliased_elf.extend_from_slice(&aliased_strtab);
+        aliased_elf.extend_from_slice(&aliased_syms);
+        let push_sh = |buf: &mut Vec<u8>, sh_type: u32, off: usize, size: usize, link: u32, entsize: u64| {
+            let mut sh = [0u8; 64];
+            sh[4..8].copy_from_slice(&sh_type.to_le_bytes());
+            sh[0x18..0x20].copy_from_slice(&(off as u64).to_le_bytes());
+            sh[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
+            sh[0x28..0x2c].copy_from_slice(&link.to_le_bytes());
+            sh[0x38..0x40].copy_from_slice(&entsize.to_le_bytes());
+            buf.extend_from_slice(&sh);
+        };
+        push_sh(&mut aliased_elf, 0, 0, 0, 0, 0);
+        push_sh(&mut aliased_elf, 3, str_off, aliased_strtab.len(), 0, 0);
+        for _ in 0..8_000 {
+            push_sh(&mut aliased_elf, 11, sym_off, aliased_syms.len(), 1, 24);
+        }
+        assert!(!dylib_is_impure(&aliased_elf));
+
+        // Crafted Mach-O with 4,000 aliased LC_SYMTAB load commands stays O(N).
+        let mut m_strtab = vec![0u8];
+        let m_strx = m_strtab.len() as u32;
+        m_strtab.extend_from_slice(b"_read\0");
+        m_strtab.extend_from_slice(PROC_MACRO_DECLS_MARKER);
+        m_strtab.push(0);
+        let m_nsyms = 256u32;
+        let mut m_nlists = Vec::with_capacity(m_nsyms as usize * 16);
+        for _ in 0..m_nsyms {
+            m_nlists.extend_from_slice(&m_strx.to_le_bytes());
+            m_nlists.push(0x01);
+            m_nlists.push(0);
+            m_nlists.extend_from_slice(&0u16.to_le_bytes());
+            m_nlists.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let m_ncmds = 4_000u32;
+        let cmd_size = 24u32;
+        let sizeofcmds = m_ncmds * cmd_size;
+        let m_symoff = 32 + sizeofcmds;
+        let m_stroff = m_symoff + m_nlists.len() as u32;
+        let mut aliased_macho = Vec::new();
+        aliased_macho.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        aliased_macho.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        aliased_macho.extend_from_slice(&0u32.to_le_bytes());
+        aliased_macho.extend_from_slice(&6u32.to_le_bytes());
+        aliased_macho.extend_from_slice(&m_ncmds.to_le_bytes());
+        aliased_macho.extend_from_slice(&sizeofcmds.to_le_bytes());
+        aliased_macho.extend_from_slice(&0u32.to_le_bytes());
+        aliased_macho.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..m_ncmds {
+            aliased_macho.extend_from_slice(&2u32.to_le_bytes());
+            aliased_macho.extend_from_slice(&cmd_size.to_le_bytes());
+            aliased_macho.extend_from_slice(&m_symoff.to_le_bytes());
+            aliased_macho.extend_from_slice(&m_nsyms.to_le_bytes());
+            aliased_macho.extend_from_slice(&m_stroff.to_le_bytes());
+            aliased_macho.extend_from_slice(&(m_strtab.len() as u32).to_le_bytes());
+        }
+        aliased_macho.extend_from_slice(&m_nlists);
+        aliased_macho.extend_from_slice(&m_strtab);
+        assert!(!dylib_is_impure(&aliased_macho));
     }
 }

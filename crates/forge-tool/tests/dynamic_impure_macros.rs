@@ -85,11 +85,30 @@ fn parse_store_hits(stderr: &str) -> u64 {
     0
 }
 
-/// On Windows MSVC CI (`LIB` env var set), Forge intentionally skips storing
-/// linked artifacts (including proc-macro DLLs) because `LIB` search paths are
-/// not tracked. Non-link units (`rlib`, `check` metadata) still hit the store.
+/// On Windows MSVC, linked proc-macro DLLs can embed target/PDB paths or rely
+/// on untracked MSVC linker search paths and may not be stored, while non-link
+/// units (`rlib`, `check` metadata) still hit the store.
 fn proc_macro_links_cached() -> bool {
-    !(cfg!(windows) && std::env::var_os("LIB").is_some())
+    !cfg!(all(windows, target_env = "msvc"))
+}
+
+fn find_impure_sidecar(dir: &Path, needle: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.contains(needle)
+                && name.ends_with(".impure-macro")
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn write_pure_workspace(root: &Path) {
@@ -275,24 +294,6 @@ pub fn cargo_ok(_input: TokenStream) -> TokenStream {
     assert!(out1.status.success(), "spawn build 1 failed: {stderr1}");
 
     // Verify the compiled proc-macro sidecar was explicitly recorded as clean (`2\t0\t`).
-    fn find_impure_sidecar(dir: &Path, needle: &str) -> Option<PathBuf> {
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&cur) else { continue };
-            for entry in rd.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && name.contains(needle)
-                    && name.ends_with(".impure-macro")
-                {
-                    return Some(path);
-                }
-            }
-        }
-        None
-    }
     let sidecar = find_impure_sidecar(&target1, "spawn_mac")
         .expect("spawn_mac .impure-macro sidecar must exist");
     let sidecar_text = fs::read_to_string(&sidecar).unwrap();
@@ -577,6 +578,7 @@ fn generic_third_party_cargo_subcommand_forwarding_works_with_impure_macros() {
     let store = tmp.path().join("store");
     let ws = tmp.path().join("ws");
     let target = ws.join("target");
+    let prep_out = target.join("customprep");
     let bin_dir = tmp.path().join("mock-bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -590,7 +592,11 @@ use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    assert_eq!(args, vec!["customprep", "--mode", "fresh"], "unexpected plugin args: {args:?}");
+    let pkg = match args.as_slice() {
+        [a, b, c] if a == "customprep" && b == "--mode" && c == "fresh" => "app",
+        [a, b, c] if a == "customprep" && b == "--mode" && c == "reader" => "reader_app",
+        _ => panic!("unexpected plugin args: {args:?}"),
+    };
 
     let cargo = env::var("CARGO").expect("CARGO must be set by forge");
     let ver = Command::new(&cargo).arg("--version").output().expect("cargo --version");
@@ -606,7 +612,7 @@ fn main() -> ExitCode {
     }
 
     let status = Command::new(&cargo)
-        .args(["check", "--llvm", "-p", "app"])
+        .args(["check", "--llvm", "-p", pkg])
         .status()
         .expect("nested $CARGO check");
     ExitCode::from(status.code().unwrap_or(1) as u8)
@@ -630,16 +636,20 @@ fn main() -> ExitCode {
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    // Workspace with a stripped manifest-reading file-writing proc-macro + unrelated library + app.
-    // Even when symbols are stripped (and on Windows MSVC where `std::fs::write` shares imports with
-    // `libstd`), forwarding under `__FORGE_FROM_PLUGIN=1` bypasses the shared store for units loading
-    // a manifest-reading proc-macro while unrelated crates continue hitting the store.
+    // Workspace with:
+    // - `prep_mac`: stripped proc-macro writing side-effect output into `target/customprep/`
+    //   (caught cross-platform including Windows MSVC by `SideEffectSnapshot`).
+    // - `reader_mac`: read-only manifest-reading proc-macro (must keep hitting the store even
+    //   under a forwarded plugin, and verifies `__FORGE_FROM_PLUGIN` does not leak into cargo).
+    // - `unrelated`, `app` (uses `prep_mac`), and `reader_app` (uses `reader_mac`).
     fs::create_dir_all(ws.join("prep_mac/src")).unwrap();
+    fs::create_dir_all(ws.join("reader_mac/src")).unwrap();
     fs::create_dir_all(ws.join("unrelated/src")).unwrap();
     fs::create_dir_all(ws.join("app/src")).unwrap();
+    fs::create_dir_all(ws.join("reader_app/src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"prep_mac\", \"unrelated\", \"app\"]\nresolver = \"2\"\n\n[profile.dev.package.prep_mac]\nstrip = \"symbols\"\n",
+        "[workspace]\nmembers = [\"prep_mac\", \"reader_mac\", \"unrelated\", \"app\", \"reader_app\"]\nresolver = \"2\"\n\n[profile.dev.package.prep_mac]\nstrip = \"symbols\"\n",
     )
     .unwrap();
     fs::write(
@@ -655,15 +665,41 @@ use std::path::PathBuf;
 
 #[proc_macro]
 pub fn record_prep(_input: TokenStream) -> TokenStream {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
-    assert!(!manifest_dir.is_empty());
+    let out_dir = PathBuf::from(std::env::var("TEST_PREP_OUT_DIR").expect("TEST_PREP_OUT_DIR"));
     let counter_file = PathBuf::from(std::env::var("TEST_PREP_COUNTER").expect("TEST_PREP_COUNTER"));
     let prev: u64 = std::fs::read_to_string(&counter_file)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
-    std::fs::write(&counter_file, (prev + 1).to_string()).expect("write counter");
+    let next = prev + 1;
+    std::fs::write(&counter_file, next.to_string()).expect("write counter");
+    std::fs::write(out_dir.join("prep.txt"), next.to_string()).expect("write prep output");
     "pub const READY: bool = true;".parse().unwrap()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("reader_mac/Cargo.toml"),
+        "[package]\nname = \"reader_mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("reader_mac/src/lib.rs"),
+        r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn manifest_len(_input: TokenStream) -> TokenStream {
+    assert!(
+        std::env::var_os("__FORGE_FROM_PLUGIN").is_none(),
+        "__FORGE_FROM_PLUGIN must not leak into cargo/rustc"
+    );
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let len = std::fs::read_to_string(format!("{dir}/Cargo.toml"))
+        .map(|s| s.len())
+        .unwrap_or(0);
+    format!("pub const MANIFEST_LEN: usize = {len};").parse().unwrap()
 }
 "#,
     )
@@ -684,6 +720,16 @@ pub fn record_prep(_input: TokenStream) -> TokenStream {
         "prep_mac::record_prep!();\npub fn f() -> u32 { if READY { unrelated::val() } else { 0 } }\n",
     )
     .unwrap();
+    fs::write(
+        ws.join("reader_app/Cargo.toml"),
+        "[package]\nname = \"reader_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nreader_mac = { path = \"../reader_mac\" }\nunrelated = { path = \"../unrelated\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("reader_app/src/lib.rs"),
+        "reader_mac::manifest_len!();\npub fn g() -> usize { MANIFEST_LEN + unrelated::val() as usize }\n",
+    )
+    .unwrap();
 
     let counter_file = tmp.path().join("prep-counter.txt");
     let plugin_log = tmp.path().join("plugin.log");
@@ -693,9 +739,11 @@ pub fn record_prep(_input: TokenStream) -> TokenStream {
     let merged_path = std::env::join_paths(path_entries).unwrap();
     let merged_path_str = merged_path.to_string_lossy().into_owned();
     let cf_str = counter_file.to_string_lossy().into_owned();
+    let prep_out_str = prep_out.to_string_lossy().into_owned();
     let log_str = plugin_log.to_string_lossy().into_owned();
 
     // Run 1 via `forge customprep --mode fresh`.
+    fs::create_dir_all(&prep_out).unwrap();
     let out1 = run_forge(
         &ws,
         &home,
@@ -704,6 +752,7 @@ pub fn record_prep(_input: TokenStream) -> TokenStream {
         &["customprep", "--mode", "fresh"],
         &[
             ("PATH", &merged_path_str),
+            ("TEST_PREP_OUT_DIR", &prep_out_str),
             ("TEST_PREP_COUNTER", &cf_str),
             ("TEST_PLUGIN_LOG", &log_str),
         ],
@@ -711,17 +760,24 @@ pub fn record_prep(_input: TokenStream) -> TokenStream {
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
     assert!(out1.status.success(), "customprep 1 failed: {stderr1}");
     assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(prep_out.join("prep.txt")).unwrap().trim(), "1");
     assert!(plugin_log.is_file(), "mock plugin did not write log");
 
-    // Clean target and run 2: unrelated + prep_mac hit the store, app re-runs prep_mac (counter == 2).
+    // Clean target and run 2: unrelated (+ prep_mac when cached) hit the store,
+    // while app was not stored and re-runs prep_mac fresh (counter == 2).
     fs::remove_dir_all(&target).unwrap();
+    fs::create_dir_all(&prep_out).unwrap();
     let out2 = run_forge(
         &ws,
         &home,
         &store,
         &target,
         &["customprep", "--mode", "fresh"],
-        &[("PATH", &merged_path_str), ("TEST_PREP_COUNTER", &cf_str)],
+        &[
+            ("PATH", &merged_path_str),
+            ("TEST_PREP_OUT_DIR", &prep_out_str),
+            ("TEST_PREP_COUNTER", &cf_str),
+        ],
     );
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(out2.status.success(), "customprep 2 failed: {stderr2}");
@@ -730,10 +786,42 @@ pub fn record_prep(_input: TokenStream) -> TokenStream {
         "2",
         "impure macro did not execute fresh during second forwarded subcommand: {stderr2}"
     );
+    assert_eq!(fs::read_to_string(prep_out.join("prep.txt")).unwrap().trim(), "2");
     let expected_hits = if proc_macro_links_cached() { 2 } else { 1 };
     assert!(
         parse_store_hits(&stderr2) >= expected_hits,
         "expected >= {expected_hits} Forge wrapper store hit(s) inside forwarded subcommand: {stderr2}"
+    );
+
+    // A read-only manifest-reading proc-macro under a forwarded plugin MUST
+    // still hit the store (e.g. `forge nextest` with `proc-macro-crate`), and
+    // `__FORGE_FROM_PLUGIN` must not leak into cargo/rustc.
+    let out3 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target,
+        &["customprep", "--mode", "reader"],
+        &[("PATH", &merged_path_str)],
+    );
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(out3.status.success(), "customprep reader 1 failed: {stderr3}");
+
+    fs::remove_dir_all(&target).unwrap();
+    let out4 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target,
+        &["customprep", "--mode", "reader"],
+        &[("PATH", &merged_path_str)],
+    );
+    let stderr4 = String::from_utf8_lossy(&out4.stderr);
+    assert!(out4.status.success(), "customprep reader 2 failed: {stderr4}");
+    let expected_reader_hits = if proc_macro_links_cached() { 3 } else { 2 };
+    assert!(
+        parse_store_hits(&stderr4) >= expected_reader_hits,
+        "expected >= {expected_reader_hits} store hit(s) for read-only manifest reader under forwarded plugin: {stderr4}"
     );
 
     // Nonexistent subcommand falls through cleanly to cargo's standard error.
@@ -754,21 +842,25 @@ pub fn record_prep(_input: TokenStream) -> TokenStream {
 }
 
 #[test]
-fn runtime_side_effect_detection_persists_target_locally_without_global_store_poisoning() {
+fn runtime_side_effect_detection_skips_storing_without_poisoning_siblings() {
     let tmp = TempDir::new("runtime-side-effect");
     let home = tmp.path().join("home");
     let store = tmp.path().join("store");
     let ws = tmp.path().join("ws");
     let target = ws.join("target");
     let gen_out = target.join("gen-out");
+    let site_out = target.join("site");
     let counter_file = tmp.path().join("counter.txt");
 
     fs::create_dir_all(ws.join("stripped_mac/src")).unwrap();
+    fs::create_dir_all(ws.join("pure_mac/src")).unwrap();
     fs::create_dir_all(ws.join("unrelated/src")).unwrap();
-    fs::create_dir_all(ws.join("app/src")).unwrap();
+    fs::create_dir_all(ws.join("app_gen/src")).unwrap();
+    fs::create_dir_all(ws.join("app_pure/src")).unwrap();
+    fs::create_dir_all(ws.join("app_pure2/src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"stripped_mac\", \"unrelated\", \"app\"]\nresolver = \"2\"\n\n[profile.dev.package.stripped_mac]\nstrip = \"symbols\"\n",
+        "[workspace]\nmembers = [\"stripped_mac\", \"pure_mac\", \"unrelated\", \"app_gen\", \"app_pure\", \"app_pure2\"]\nresolver = \"2\"\n\n[profile.dev.package.stripped_mac]\nstrip = \"symbols\"\n",
     )
     .unwrap();
     fs::write(
@@ -778,7 +870,7 @@ fn runtime_side_effect_detection_persists_target_locally_without_global_store_po
     .unwrap();
     // Only calls `std::fs::write` into an already-existing non-Cargo `target/gen-out`
     // directory (no `mkdir`, `rename`, `unlink`, or socket imports) while local symbols
-    // are stripped, exercising runtime side-effect detection and target-local persistence.
+    // are stripped, exercising per-unit runtime side-effect detection.
     fs::write(
         ws.join("stripped_mac/src/lib.rs"),
         r#"extern crate proc_macro;
@@ -802,19 +894,59 @@ pub fn emit_gen(_input: TokenStream) -> TokenStream {
     )
     .unwrap();
     fs::write(
+        ws.join("pure_mac/Cargo.toml"),
+        "[package]\nname = \"pure_mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    // Brief sleep ensures the concurrent writer touches `target/site/` while
+    // `pure_mac` is actively expanding during `app_pure`.
+    fs::write(
+        ws.join("pure_mac/src/lib.rs"),
+        r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn pure_val(_input: TokenStream) -> TokenStream {
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    "pub const PURE_VAL: u32 = 42;".parse().unwrap()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
         ws.join("unrelated/Cargo.toml"),
         "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
     fs::write(ws.join("unrelated/src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
     fs::write(
-        ws.join("app/Cargo.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nstripped_mac = { path = \"../stripped_mac\" }\nunrelated = { path = \"../unrelated\" }\n",
+        ws.join("app_gen/Cargo.toml"),
+        "[package]\nname = \"app_gen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nstripped_mac = { path = \"../stripped_mac\" }\nunrelated = { path = \"../unrelated\" }\n",
     )
     .unwrap();
     fs::write(
-        ws.join("app/src/lib.rs"),
+        ws.join("app_gen/src/lib.rs"),
         "stripped_mac::emit_gen!();\npub fn ok() -> bool { GENERATED && unrelated::ok() }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_pure/Cargo.toml"),
+        "[package]\nname = \"app_pure\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npure_mac = { path = \"../pure_mac\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_pure/src/lib.rs"),
+        "pure_mac::pure_val!();\npub fn val() -> u32 { PURE_VAL }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_pure2/Cargo.toml"),
+        "[package]\nname = \"app_pure2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\npure_mac = { path = \"../pure_mac\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_pure2/src/lib.rs"),
+        "pure_mac::pure_val!();\npub fn val2() -> u32 { PURE_VAL + 1 }\n",
     )
     .unwrap();
 
@@ -823,60 +955,105 @@ pub fn emit_gen(_input: TokenStream) -> TokenStream {
     let cf_str = counter_file.to_string_lossy().into_owned();
     let env = [("TEST_GEN_OUT_DIR", gen_str.as_str()), ("TEST_GEN_COUNTER", cf_str.as_str())];
 
-    // Build 1: runtime snapshot detects the untracked file written in `target/gen-out/`,
-    // refuses to store `app`, and records `stripped_mac`'s digest target-locally under
-    // `<target>/.forge-ids/impure-macros/` (NEVER globally in `<store>/v2/impure-macros/`).
-    let out1 = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app"], &env);
+    // Part (a): `app_gen` mutates `target/gen-out/` during compilation, so Forge
+    // skips storing `app_gen` without persisting any marker to `<target>/.forge-ids/impure-macros/`
+    // or `<store>/v2/impure-macros/`.
+    let out1 = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app_gen"], &env);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
     assert!(out1.status.success(), "build 1 failed: {stderr1}");
     assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "1");
     assert_eq!(fs::read_to_string(gen_out.join("out.txt")).unwrap().trim(), "1");
     assert!(
-        target.join(".forge-ids/impure-macros").is_dir(),
-        "expected target-local impure macro marker dir: {stderr1}"
+        !target.join(".forge-ids/impure-macros").exists(),
+        "must not persist target-local impure-macros markers: {stderr1}"
     );
     assert!(
         !store.join("v2/impure-macros").exists(),
-        "global store must never be poisoned with v2/impure-macros: {stderr1}"
+        "global store must never contain v2/impure-macros: {stderr1}"
     );
 
-    // Build 2 (in-place clean of `app` only, preserving `<target>/.forge-ids/impure-macros/`):
-    // `stripped_mac`'s digest is recognized target-locally and `app` bypasses the store.
-    let clean_app = run_forge(&ws, &home, &store, &target, &["clean", "-p", "app"], &[]);
-    assert!(
-        clean_app.status.success(),
-        "clean -p app failed: {}",
-        String::from_utf8_lossy(&clean_app.stderr)
-    );
-    let out2 = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app"], &env);
+    // Removing `target/debug` and rebuilding `app_gen` re-runs `stripped_mac` fresh
+    // because `app_gen` was never stored, while `unrelated` (+ `stripped_mac` when
+    // proc-macro links are cached) hits the store.
+    fs::remove_dir_all(target.join("debug")).unwrap();
+    let out2 = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app_gen"], &env);
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(out2.status.success(), "build 2 failed: {stderr2}");
     assert_eq!(
         fs::read_to_string(&counter_file).unwrap().trim(),
         "2",
-        "target-local impure macro marker did not force fresh run on rebuild: {stderr2}"
-    );
-    assert!(!store.join("v2/impure-macros").exists());
-
-    // Build 3 (full target clean): `unrelated` (+ `stripped_mac` when cached) hits the store,
-    // while `app` was never stored and runs fresh again without global store poisoning.
-    fs::remove_dir_all(&target).unwrap();
-    fs::create_dir_all(&gen_out).unwrap();
-    let out3 = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app"], &env);
-    let stderr3 = String::from_utf8_lossy(&out3.stderr);
-    assert!(out3.status.success(), "build 3 failed: {stderr3}");
-    assert_eq!(
-        fs::read_to_string(&counter_file).unwrap().trim(),
-        "3",
-        "stripped runtime-detected impure macro did not re-execute on clean rebuild: {stderr3}"
+        "mutating unit was unexpectedly served from store after removing target/debug: {stderr2}"
     );
     let expected_hits = if proc_macro_links_cached() { 2 } else { 1 };
     assert!(
-        parse_store_hits(&stderr3) >= expected_hits,
-        "expected >= {expected_hits} store hit(s) for unrelated (+ stripped_mac when cached): {stderr3}"
+        parse_store_hits(&stderr2) >= expected_hits,
+        "expected >= {expected_hits} store hit(s) for unrelated (+ stripped_mac when cached): {stderr2}"
     );
-    assert!(target.join(".forge-ids/impure-macros").is_dir());
+    assert!(!target.join(".forge-ids/impure-macros").exists());
     assert!(!store.join("v2/impure-macros").exists());
+
+    // Part (b): a sibling pure proc-macro (`pure_mac`) compiling concurrently with
+    // a background writer to `target/site/` is NEVER poisoned and keeps hitting the store.
+    fs::create_dir_all(&site_out).unwrap();
+    let site_file = site_out.join("bundle.js");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let site_bg = site_file.clone();
+    let writer = thread::spawn(move || {
+        let mut seq: u64 = 0;
+        while !stop_bg.load(Ordering::Relaxed) {
+            seq += 1;
+            let _ = fs::write(&site_bg, format!("// chunk {seq}\n"));
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+    let out_pure = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app_pure"], &[]);
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    let stderr_pure = String::from_utf8_lossy(&out_pure.stderr);
+    assert!(out_pure.status.success(), "concurrent app_pure build failed: {stderr_pure}");
+    assert!(site_file.is_file(), "concurrent writer should have written target/site/bundle.js");
+    assert!(!target.join(".forge-ids/impure-macros").exists());
+    assert!(!store.join("v2/impure-macros").exists());
+
+    // `pure_mac`'s sidecar in `target` must still be clean (`2\t0\t`), never poisoned.
+    let pure_sidecar = find_impure_sidecar(&target, "pure_mac")
+        .expect("pure_mac .impure-macro sidecar must exist");
+    let pure_sidecar_text = fs::read_to_string(&pure_sidecar).unwrap();
+    assert!(
+        pure_sidecar_text.starts_with("2\t0\t"),
+        "concurrent target/site/ writer must not poison pure_mac sidecar, got: {pure_sidecar_text:?}"
+    );
+
+    // Building another crate (`app_pure2`) against the exact same `pure_mac` dylib
+    // in the same `target` directory stores cleanly and hits the store on rebuilds!
+    let out_p2_1 = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app_pure2"], &[]);
+    let stderr_p2_1 = String::from_utf8_lossy(&out_p2_1.stderr);
+    assert!(out_p2_1.status.success(), "app_pure2 build 1 failed: {stderr_p2_1}");
+
+    let clean_p2 = run_forge(&ws, &home, &store, &target, &["clean", "-p", "app_pure2"], &[]);
+    assert!(
+        clean_p2.status.success(),
+        "clean -p app_pure2 failed: {}",
+        String::from_utf8_lossy(&clean_p2.stderr)
+    );
+    let out_p2_2 = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app_pure2"], &[]);
+    let stderr_p2_2 = String::from_utf8_lossy(&out_p2_2.stderr);
+    assert!(out_p2_2.status.success(), "app_pure2 in-place rebuild failed: {stderr_p2_2}");
+    assert!(
+        parse_store_hits(&stderr_p2_2) >= 1,
+        "expected app_pure2 to hit store after in-place clean (pure_mac not poisoned): {stderr_p2_2}"
+    );
+
+    fs::remove_dir_all(&target).unwrap();
+    let out_p2_3 = run_forge(&ws, &home, &store, &target, &["check", "--llvm", "-p", "app_pure2"], &[]);
+    let stderr_p2_3 = String::from_utf8_lossy(&out_p2_3.stderr);
+    assert!(out_p2_3.status.success(), "app_pure2 clean rebuild failed: {stderr_p2_3}");
+    assert!(
+        parse_store_hits(&stderr_p2_3) >= expected_hits,
+        "expected >= {expected_hits} store hit(s) for app_pure2 (+ pure_mac when cached) after full clean: {stderr_p2_3}"
+    );
 }
 
 #[test]

@@ -1518,21 +1518,19 @@ missing; `gc`.
   results or skipping side effects for impure proc-macros, Forge dynamically
   inspects compiled proc-macro dylibs (Mach-O, ELF, and PE) for external
   network/socket imports, OS filesystem-mutation imports, and defined Rust
-  `std::fs` write/create/rename/remove symbols, monitors untracked runtime file
-  writes into non-Cargo `target/` subdirectories for units that directly load a
-  proc-macro (persisting observed dylib digests strictly target-locally under
-  `<target>/.forge-ids/impure-macros/` so `cargo clean` clears them and the
-  shared store is never poisoned globally), and bypasses the shared store for
-  units loading a manifest-reading proc-macro when invoked under a forwarded
-  third-party `cargo-*` plugin (`__FORGE_FROM_PLUGIN=1`). Verified
-  `.impure-macro` sidecars propagate transitively through re-exporting
-  libraries so units that load an impure proc-macro directly or transitively
-  bypass shared-store reads and writes while pure proc-macros (including
-  read-only manifest readers and macros that spawn read-only subprocesses) and
-  unrelated crates continue hitting the store. Note that stripped Windows MSVC
-  proc-macros that write files solely outside `target/` via `std::fs::write`
-  without network imports or a forwarded plugin context are not statically
-  distinguishable from `libstd` imports.
+  `std::fs` write/create/rename/remove symbols, and watches non-Cargo `target/`
+  subdirectories during compilation misses for units that directly load a
+  proc-macro, skipping storing that single unit when untracked writes occur
+  (without persisting blame onto any proc-macro dylib so parallel builds can
+  never poison pure proc-macros). Verified `.impure-macro` sidecars propagate
+  transitively through re-exporting libraries so units that load an impure
+  proc-macro directly or transitively bypass shared-store reads and writes
+  while pure proc-macros (including read-only manifest readers and macros that
+  spawn read-only subprocesses, even under forwarded third-party `cargo-*`
+  plugins) and unrelated crates continue hitting the store. Note that stripped
+  Windows MSVC proc-macros that write files solely outside `target/` via
+  `std::fs::write` without network or directory-mutation imports are not
+  statically distinguishable from `libstd` imports.
 * The system linker, the SDK and system libraries are identified by path
   and by the SDK variables, not by content.
 * Build scripts are compiled once and shared, but run again in each

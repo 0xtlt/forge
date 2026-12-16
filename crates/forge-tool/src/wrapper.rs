@@ -325,9 +325,6 @@ pub struct Ctx {
     /// `--explain-misses`: record what went into each unit's key, and say
     /// why each unit was compiled (see `explain.rs`).
     pub explain: bool,
-    /// Running inside a forwarded third-party `cargo-<subcmd>` plugin
-    /// (`__FORGE_FROM_PLUGIN=1`).
-    pub from_plugin: bool,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -454,7 +451,6 @@ impl Ctx {
                 None => NoLld::Off,
             },
             no_llvm_fallback: var("__FORGE_NO_LLVM_FALLBACK").is_some(),
-            from_plugin: var(crate::front::ENV_FROM_PLUGIN).is_some(),
         })
     }
 }
@@ -1188,19 +1184,18 @@ impl<'a> Invocation<'a> {
         files.iter().any(|p| dylib_reads_manifest(p))
     }
 
-    /// Can this unit load an impure proc-macro (one that uses network/sockets,
-    /// filesystem mutations, or was dynamically observed writing untracked
-    /// side-effect files into non-Cargo `target/` subdirectories), either
-    /// directly or transitively through a re-exporting library?
+    /// Can this unit load an impure proc-macro (one that uses network/sockets
+    /// or filesystem mutations), either directly or transitively through a
+    /// re-exporting library?
     ///
     /// Uses the same verified sidecar propagation graph as
     /// [`Invocation::loads_manifest_reader`] so unrelated crates sharing a
     /// `deps/` directory keep hitting the shared store normally.
-    fn loads_impure_macro(&self, target_dir: Option<&Path>) -> ImpureDep {
-        *self.loads_impure_macro.get_or_init(|| self.compute_loads_impure_macro(target_dir))
+    fn loads_impure_macro(&self) -> ImpureDep {
+        *self.loads_impure_macro.get_or_init(|| self.compute_loads_impure_macro())
     }
 
-    fn compute_loads_impure_macro(&self, target_dir: Option<&Path>) -> ImpureDep {
+    fn compute_loads_impure_macro(&self) -> ImpureDep {
         let mut need_dep_dir_scan = false;
         for e in &self.externs {
             let Some(path) = e.path.map(Path::new) else {
@@ -1215,10 +1210,10 @@ impl<'a> Invocation<'a> {
                             let p = entry.path();
                             if is_dylib_path(&p) && dylib_matches_crate(&p, &crate_name) {
                                 matched_dylib = true;
-                                match cached_impure_macro(&p, target_dir) {
+                                match cached_impure_macro(&p) {
                                     Some(true) => return ImpureDep::VerifiedImpure,
                                     Some(false) => {}
-                                    None => match scan_dylib_cached(&p, target_dir) {
+                                    None => match scan_dylib_cached(&p) {
                                         DylibScan::Impure => return ImpureDep::VerifiedImpure,
                                         DylibScan::Pure => {}
                                         DylibScan::Other => need_dep_dir_scan = true,
@@ -1234,10 +1229,10 @@ impl<'a> Invocation<'a> {
                 continue;
             };
             if is_dylib_path(path) {
-                match cached_impure_macro(path, target_dir) {
+                match cached_impure_macro(path) {
                     Some(true) => return ImpureDep::VerifiedImpure,
                     Some(false) => {}
-                    None => match scan_dylib_cached(path, target_dir) {
+                    None => match scan_dylib_cached(path) {
                         DylibScan::Impure => return ImpureDep::VerifiedImpure,
                         // A `proc-macro` crate cannot re-export another proc-macro,
                         // so a verified pure proc-macro dylib needs no dep-dir scan.
@@ -1249,7 +1244,7 @@ impl<'a> Invocation<'a> {
                     },
                 }
             } else {
-                match cached_impure_macro(path, target_dir) {
+                match cached_impure_macro(path) {
                     Some(true) => return ImpureDep::VerifiedImpure,
                     Some(false) => {}
                     None => need_dep_dir_scan = true,
@@ -1281,7 +1276,7 @@ impl<'a> Invocation<'a> {
         }
         files.sort_unstable();
         files.dedup();
-        if files.iter().any(|p| dylib_is_impure_cached(p, target_dir)) {
+        if files.iter().any(|p| dylib_is_impure_cached(p)) {
             ImpureDep::FallbackImpure
         } else {
             ImpureDep::Clean
@@ -2614,31 +2609,6 @@ fn proc_macro_marker_file(artifact: &Path) -> PathBuf {
     artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
 }
 
-fn impure_macro_target_marker(target_dir: &Path, sha: &str) -> Option<PathBuf> {
-    if sha.len() < 4 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(
-        target_dir
-            .join(".forge-ids")
-            .join("impure-macros")
-            .join(&sha[..2])
-            .join(sha),
-    )
-}
-
-fn target_has_impure_macro(target_dir: Option<&Path>, sha: &str) -> bool {
-    target_dir
-        .and_then(|root| impure_macro_target_marker(root, sha))
-        .is_some_and(|p| p.is_file())
-}
-
-fn record_target_impure_macro(target_dir: &Path, sha: &str) {
-    if let Some(marker) = impure_macro_target_marker(target_dir, sha) {
-        let _ = write_artifact_record(&marker, "1\n");
-    }
-}
-
 fn is_rlib_or_rmeta(path: &Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())
@@ -2770,7 +2740,6 @@ fn write_impure_macro_with_stamp(
     sha: &str,
     stamp: Option<&str>,
     data: Option<&[u8]>,
-    target_dir: Option<&Path>,
 ) {
     let dylib = is_dylib_path(artifact);
     if !is_rlib_or_rmeta(artifact) && !dylib {
@@ -2781,11 +2750,6 @@ fn write_impure_macro_with_stamp(
     }
     let own_impure = if !dylib {
         false
-    } else if target_has_impure_macro(target_dir, sha) {
-        if let Some(bytes) = data {
-            write_proc_macro_marker(artifact, crate::macro_scan::is_proc_macro_dylib_bytes(bytes), stamp);
-        }
-        true
     } else if let Some(bytes) = data {
         let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(bytes);
         write_proc_macro_marker(artifact, is_pm, stamp);
@@ -2811,11 +2775,9 @@ fn write_impure_macro_with_stamp(
 }
 
 /// Reads the verified impure-macro bit recorded by Forge for an extern-able
-/// artifact. For dylibs marked `0`, also consults the target-local dynamic
-/// bypass list (`<target>/.forge-ids/impure-macros/`) so runtime-detected
-/// impure macros propagate within the workspace target directory immediately
-/// without ever touching the shared store.
-fn cached_impure_macro(artifact: &Path, target_dir: Option<&Path>) -> Option<bool> {
+/// artifact. Returns `None` when absent or stale so callers fall back
+/// conservatively.
+fn cached_impure_macro(artifact: &Path) -> Option<bool> {
     let started = SystemTime::now();
     let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
     let rest = text.trim_end().strip_prefix("2\t")?;
@@ -2842,17 +2804,14 @@ fn cached_impure_macro(artifact: &Path, target_dir: Option<&Path>) -> Option<boo
     if !verified {
         return None;
     }
-    if !flag && is_dylib_path(artifact) && target_has_impure_macro(target_dir, recorded_sha) {
-        return Some(true);
-    }
     Some(flag)
 }
 
-/// Classifies a dylib via static binary inspection and the target-local
-/// dynamic bypass list, caching the result alongside `.forge-ids`.
-/// Returns `DylibScan::Other` (uncached) on transient read errors such
-/// as `ENOENT` so missing files never falsely flag a unit as impure.
-fn scan_dylib_cached(path: &Path, target_dir: Option<&Path>) -> DylibScan {
+/// Classifies a dylib via static binary inspection, caching the result
+/// alongside `.forge-ids`. Returns `DylibScan::Other` (uncached) on transient
+/// read errors such as `ENOENT` so missing files never falsely flag a unit as
+/// impure.
+fn scan_dylib_cached(path: &Path) -> DylibScan {
     let started = SystemTime::now();
     let cache = impure_macro_file(path);
     if let Ok(text) = fs::read_to_string(&cache) {
@@ -2863,25 +2822,19 @@ fn scan_dylib_cached(path: &Path, target_dir: Option<&Path>) -> DylibScan {
             && let Some(cur_stamp) = extern_stamp(&md)
         {
             let mut parts = rest.split('\t');
-            if let (Some(code), Some(recorded_sha), Some(recorded_stamp), None) =
+            if let (Some(code), Some(_recorded_sha), Some(recorded_stamp), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
                 && recorded_stamp == cur_stamp
             {
                 match code {
                     "0" => return DylibScan::Other,
                     "1" => return DylibScan::Impure,
-                    "2" => {
-                        return if target_has_impure_macro(target_dir, recorded_sha) {
-                            DylibScan::Impure
-                        } else {
-                            DylibScan::Pure
-                        };
-                    }
+                    "2" => return DylibScan::Pure,
                     _ => {}
                 }
             }
         } else if trimmed.starts_with("2\t")
-            && let Some(flag) = cached_impure_macro(path, target_dir)
+            && let Some(flag) = cached_impure_macro(path)
         {
             if flag {
                 return DylibScan::Impure;
@@ -2900,7 +2853,7 @@ fn scan_dylib_cached(path: &Path, target_dir: Option<&Path>) -> DylibScan {
     let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&data);
     let (scan, code) = if !is_pm {
         (DylibScan::Other, "0")
-    } else if target_has_impure_macro(target_dir, &sha) || crate::macro_scan::dylib_is_impure(&data) {
+    } else if crate::macro_scan::dylib_is_impure(&data) {
         (DylibScan::Impure, "1")
     } else {
         (DylibScan::Pure, "2")
@@ -2911,10 +2864,10 @@ fn scan_dylib_cached(path: &Path, target_dir: Option<&Path>) -> DylibScan {
     scan
 }
 
-/// Checks whether a proc-macro dylib has impure capabilities (via static
-/// binary inspection or the target-local dynamic bypass list).
-fn dylib_is_impure_cached(path: &Path, target_dir: Option<&Path>) -> bool {
-    scan_dylib_cached(path, target_dir) == DylibScan::Impure
+/// Checks whether a proc-macro dylib has impure capabilities via static binary
+/// inspection.
+fn dylib_is_impure_cached(path: &Path) -> bool {
+    scan_dylib_cached(path) == DylibScan::Impure
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2961,13 +2914,15 @@ struct TargetFileScan {
 /// (for example, stripped or Windows MSVC proc-macros that only call
 /// `std::fs::write` without distinct OS imports).
 ///
-/// Never walks `CARGO_MANIFEST_DIR` so background editors, IDE indices, or
-/// WAL files in the checkout can never cause false positives.
+/// Only skips storing the current unit when mutations are observed, without
+/// persisting blame onto any proc-macro dylib, so parallel builds or sibling
+/// tools writing into `target/` can never poison pure proc-macros. Never walks
+/// `CARGO_MANIFEST_DIR` so background editors, IDE indices, or WAL files in
+/// the checkout can never cause false positives.
 struct SideEffectSnapshot {
     target_dir: PathBuf,
     out_dir: PathBuf,
     target_files: HashMap<PathBuf, SideEffectStamp>,
-    direct_proc_macros: Vec<PathBuf>,
 }
 
 fn is_standard_cargo_target_entry(name: &OsStr, path: &Path, out_dir: &Path) -> bool {
@@ -3127,20 +3082,12 @@ fn is_proc_macro_dylib_fast(path: &Path) -> bool {
 
 impl SideEffectSnapshot {
     fn capture(inv: &Invocation, target_dir: &Path) -> Option<Self> {
-        let mut direct_proc_macros = Vec::new();
-        let mut seen = HashSet::new();
-        for e in &inv.externs {
-            if let Some(raw) = e.path {
-                let p = Path::new(raw);
-                if is_dylib_path(p) && is_proc_macro_dylib_fast(p) {
-                    let owned = p.to_path_buf();
-                    if seen.insert(owned.clone()) {
-                        direct_proc_macros.push(owned);
-                    }
-                }
-            }
-        }
-        if direct_proc_macros.is_empty() {
+        let has_direct_pm = inv.externs.iter().any(|e| {
+            e.path
+                .map(Path::new)
+                .is_some_and(|p| is_dylib_path(p) && is_proc_macro_dylib_fast(p))
+        });
+        if !has_direct_pm {
             return None;
         }
         let before = scan_non_cargo_target_files(target_dir, inv.out_dir, MAX_TARGET_SIDE_EFFECT_ENTRIES);
@@ -3153,7 +3100,6 @@ impl SideEffectSnapshot {
             target_dir: target_dir.to_path_buf(),
             out_dir: inv.out_dir.to_path_buf(),
             target_files: before.files,
-            direct_proc_macros,
         })
     }
 
@@ -3168,12 +3114,6 @@ impl SideEffectSnapshot {
             .files
             .into_iter()
             .any(|(path, stamp)| self.target_files.get(&path) != Some(&stamp))
-    }
-
-    /// Returns the proc-macro dylib unambiguously responsible for mutations,
-    /// if the unit directly loads exactly one proc-macro dylib.
-    fn attributable_proc_macro(&self) -> Option<&Path> {
-        (self.direct_proc_macros.len() == 1).then(|| self.direct_proc_macros[0].as_path())
     }
 }
 
@@ -6610,8 +6550,7 @@ impl Unit<'_> {
             }
         }
         let loads_mr = self.inv.loads_manifest_reader();
-        let target_dir = Path::new(&self.paths.target_dir);
-        let loads_impure = self.inv.loads_impure_macro(Some(target_dir));
+        let loads_impure = self.inv.loads_impure_macro();
         // All hit paths converge here, including single-flight retries and
         // remote hits. Drop the entire staged set before the first rename.
         if self.revalidate_watches(None).is_err() {
@@ -6630,7 +6569,7 @@ impl Unit<'_> {
             let stamp = md.as_ref().and_then(extern_stamp);
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
-            write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None, Some(target_dir));
+            write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None);
         }
         let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
             Method::Hardlink
@@ -6687,7 +6626,7 @@ impl Unit<'_> {
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let target_dir = Path::new(&self.paths.target_dir);
         let loads_mr = if skip_outputs { false } else { self.inv.loads_manifest_reader() };
-        let mut loads_impure = if skip_outputs { ImpureDep::Clean } else { self.inv.loads_impure_macro(Some(target_dir)) };
+        let loads_impure = if skip_outputs { ImpureDep::Clean } else { self.inv.loads_impure_macro() };
         let side_effect_snapshot = if why_not.is_none() {
             SideEffectSnapshot::capture(self.inv, target_dir)
         } else {
@@ -6769,7 +6708,7 @@ impl Unit<'_> {
                 let hashed = store::HashedBytes::new(data);
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
                 write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
-                write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()), Some(target_dir));
+                write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
                 return stamp.map(|stamp| (path, hashed, stamp, read_started));
             }
             None
@@ -6915,31 +6854,6 @@ impl Unit<'_> {
             && snap.detect_mutations()
         {
             why_not = Some("proc-macro wrote untracked side-effect files");
-            if let Some(pm_path) = snap.attributable_proc_macro()
-                && let Ok((data, pm_stamp)) = read_with_stamp(pm_path)
-            {
-                let pm_sha = hash::hex_of(&data);
-                record_target_impure_macro(target_dir, &pm_sha);
-                write_impure_macro_with_stamp(
-                    pm_path,
-                    ImpureDep::VerifiedImpure,
-                    &pm_sha,
-                    pm_stamp.as_deref(),
-                    Some(&data),
-                    Some(target_dir),
-                );
-                loads_impure = ImpureDep::VerifiedImpure;
-                for (p, meta) in pipelined.borrow().iter() {
-                    write_impure_macro_with_stamp(
-                        p,
-                        loads_impure,
-                        &meta.sha,
-                        Some(&meta.stamp),
-                        None,
-                        Some(target_dir),
-                    );
-                }
-            }
         }
         let located_session = fresh_incr.as_ref().and_then(|fresh| locate_finalized_session(&fresh.tmp));
         if let Some(reason) = why_not && skip_outputs {
@@ -7007,7 +6921,7 @@ impl Unit<'_> {
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
-            write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()), Some(target_dir));
+            write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
             let (leak, kept) = if need_leak_check {
@@ -7226,8 +7140,7 @@ impl Unit<'_> {
         #[cfg(not(unix))]
         let exec_min_mtime = started;
         let loads_mr = self.inv.loads_manifest_reader();
-        let target_dir = Path::new(&self.paths.target_dir);
-        let loads_impure = self.inv.loads_impure_macro(Some(target_dir));
+        let loads_impure = self.inv.loads_impure_macro();
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (path, o, data, expected_md) in &mut outputs {
             let ingest_policy = if o.exec {
@@ -7273,7 +7186,7 @@ impl Unit<'_> {
                     {
                         write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
                         write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
-                        write_impure_macro_with_stamp(path, loads_impure, &o.sha, Some(&stamp), None, Some(target_dir));
+                        write_impure_macro_with_stamp(path, loads_impure, &o.sha, Some(&stamp), None);
                     }
                 }
                 Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
@@ -7881,7 +7794,7 @@ pub fn run(args: &[String]) -> i32 {
     let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
         && !user_asks_incremental
         && inv.strip_cold_incremental(lib_env.as_deref())
-        && !inv.loads_impure_macro(find_target_dir(inv.out_dir).as_deref()).is_impure()
+        && !inv.loads_impure_macro().is_impure()
         && let Some((args, incr_dir)) = take_cargo_incremental(rargs, inv.out_dir)
     {
         inv.uncacheable = None;
@@ -7892,7 +7805,7 @@ pub fn run(args: &[String]) -> i32 {
         if !ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
             && !user_asks_incremental
             && inv.strip_cold_incremental(lib_env.as_deref())
-            && !inv.loads_impure_macro(find_target_dir(inv.out_dir).as_deref()).is_impure()
+            && !inv.loads_impure_macro().is_impure()
             && let Some(incr_dir) = cargo_incremental_dir(rargs, inv.out_dir)
         {
             cargo_incr_dir = Some(incr_dir);
@@ -8741,10 +8654,8 @@ fn run_unit(
     }
 
     let mut why_not = inv.uncacheable.or_else(|| inv.link_cache_blocker(std::env::var_os("LIB").as_deref()));
-    if inv.loads_impure_macro(target_dir.as_deref().map(Path::new)).is_impure() {
+    if inv.loads_impure_macro().is_impure() {
         why_not = why_not.or(Some("loads impure proc-macro"));
-    } else if ctx.from_plugin && inv.loads_manifest_reader() {
-        why_not = why_not.or(Some("loads manifest-reading proc-macro under plugin"));
     }
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
@@ -9322,7 +9233,6 @@ mod tests {
                     no_lld: NoLld::Off,
                     no_llvm_fallback: false,
                     explain: false,
-                    from_plugin: false,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -15647,30 +15557,67 @@ mod tests {
         let unknown_lib = deps.join("libunknown_lib.rlib");
         let unsidecared_pure_mac = deps.join(format!("libunsidecared_pure.{dylib_ext}"));
 
+        // Minimal ELF64 proc-macro dylib importing `socket@GLIBC_2.2.5` so
+        // `macro_scan::dylib_is_impure` detects it identically on every OS.
+        let impure_elf_bytes = {
+            let mut strtab = vec![0u8];
+            let sym_name = strtab.len() as u32;
+            strtab.extend_from_slice(b"socket@GLIBC_2.2.5\0");
+            strtab.extend_from_slice(b"__rustc_proc_macro_decls_2222__\0");
+            let mut dynsym = vec![0u8; 24];
+            dynsym.extend_from_slice(&sym_name.to_le_bytes());
+            dynsym.push(0x12);
+            dynsym.push(0);
+            dynsym.extend_from_slice(&0u16.to_le_bytes());
+            dynsym.extend_from_slice(&0u64.to_le_bytes());
+            dynsym.extend_from_slice(&0u64.to_le_bytes());
+            let str_off = 64usize;
+            let dyn_off = str_off + strtab.len();
+            let sh_off = dyn_off + dynsym.len();
+            let mut buf = vec![0u8; 64];
+            buf[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+            buf[6] = 1;
+            buf[0x28..0x30].copy_from_slice(&(sh_off as u64).to_le_bytes());
+            buf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+            buf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+            buf.extend_from_slice(&strtab);
+            buf.extend_from_slice(&dynsym);
+            let push_sh = |out: &mut Vec<u8>, sh_type: u32, off: usize, size: usize, link: u32, entsize: u64| {
+                let mut sh = [0u8; 64];
+                sh[4..8].copy_from_slice(&sh_type.to_le_bytes());
+                sh[0x18..0x20].copy_from_slice(&(off as u64).to_le_bytes());
+                sh[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
+                sh[0x28..0x2c].copy_from_slice(&link.to_le_bytes());
+                sh[0x38..0x40].copy_from_slice(&entsize.to_le_bytes());
+                out.extend_from_slice(&sh);
+            };
+            push_sh(&mut buf, 0, 0, 0, 0, 0);
+            push_sh(&mut buf, 3, str_off, strtab.len(), 0, 0);
+            push_sh(&mut buf, 11, dyn_off, dynsym.len(), 1, 24);
+            buf
+        };
+
         fs::write(&pure_mac, b"pure __rustc_proc_macro_decls_1111__ placeholder").unwrap();
-        fs::write(&impure_mac, b"impure __rustc_proc_macro_decls_2222__ placeholder").unwrap();
+        fs::write(&impure_mac, &impure_elf_bytes).unwrap();
         fs::write(&unsidecared_pure_mac, b"pure __rustc_proc_macro_decls_3333__ no sidecar").unwrap();
         fs::write(&clean_lib, b"clean lib bytes").unwrap();
         fs::write(&reexport_lib, b"reexport lib bytes").unwrap();
         fs::write(&unknown_lib, b"unknown lib bytes").unwrap();
 
         let pure_sha = hash::hex_of(b"pure __rustc_proc_macro_decls_1111__ placeholder");
-        let impure_sha = hash::hex_of(b"impure __rustc_proc_macro_decls_2222__ placeholder");
-        write_impure_macro_with_stamp(&pure_mac, ImpureDep::Clean, &pure_sha, None, None, Some(&target_dir));
-        // Simulate an impure proc-macro recorded in the target-local dynamic bypass list.
-        record_target_impure_macro(&target_dir, &impure_sha);
-        write_impure_macro_with_stamp(&impure_mac, ImpureDep::Clean, &impure_sha, None, None, Some(&target_dir));
-        assert_eq!(cached_impure_macro(&pure_mac, Some(&target_dir)), Some(false));
-        assert_eq!(cached_impure_macro(&impure_mac, Some(&target_dir)), Some(true));
+        let impure_sha = hash::hex_of(&impure_elf_bytes);
+        write_impure_macro_with_stamp(&pure_mac, ImpureDep::Clean, &pure_sha, None, None);
+        write_impure_macro_with_stamp(&impure_mac, ImpureDep::Clean, &impure_sha, None, None);
+        assert_eq!(cached_impure_macro(&pure_mac), Some(false));
+        assert_eq!(cached_impure_macro(&impure_mac), Some(true));
 
-        write_impure_macro_with_stamp(&clean_lib, ImpureDep::Clean, &hash::hex_of(b"clean lib bytes"), None, None, Some(&target_dir));
+        write_impure_macro_with_stamp(&clean_lib, ImpureDep::Clean, &hash::hex_of(b"clean lib bytes"), None, None);
         write_impure_macro_with_stamp(
             &reexport_lib,
             ImpureDep::VerifiedImpure,
             &hash::hex_of(b"reexport lib bytes"),
             None,
             None,
-            Some(&target_dir),
         );
         // FallbackImpure must not persist a `1` sidecar onto a non-dylib rlib.
         let unrelated_lib = deps.join("libunrelated.rlib");
@@ -15681,13 +15628,12 @@ mod tests {
             &hash::hex_of(b"unrelated"),
             None,
             None,
-            Some(&target_dir),
         );
-        assert_eq!(cached_impure_macro(&unrelated_lib, Some(&target_dir)), None);
+        assert_eq!(cached_impure_macro(&unrelated_lib), None);
 
         // Missing file (ENOENT) must not be falsely flagged as impure.
         let missing_mac = deps.join(format!("libmissing.{dylib_ext}"));
-        assert!(!dylib_is_impure_cached(&missing_mac, Some(&target_dir)));
+        assert!(!dylib_is_impure_cached(&missing_mac));
 
         let dep_flag = format!("dependency={}", deps.display());
         let out_dir = deps.to_string_lossy().into_owned();
@@ -15706,7 +15652,7 @@ mod tests {
                 cmd.push(e.clone());
             }
             cmd.push("src/lib.rs".to_string());
-            Invocation::parse(cmd.iter().map(String::as_str)).unwrap().loads_impure_macro(Some(&target_dir))
+            Invocation::parse(cmd.iter().map(String::as_str)).unwrap().loads_impure_macro()
         };
 
         // Unrelated clean crate with pure macro + clean rlib in shared deps/ stays Clean.
@@ -15728,14 +15674,6 @@ mod tests {
         assert_eq!(eval(&[format!("reexport_lib={}", reexport_lib.display())]), ImpureDep::VerifiedImpure);
         // Unknown rlib without Forge sidecar falls back conservatively to FallbackImpure.
         assert_eq!(eval(&[format!("unknown_lib={}", unknown_lib.display())]), ImpureDep::FallbackImpure);
-
-        // Recording pure_mac in the target-local dynamic bypass list flips even an existing `0` sidecar to true.
-        record_target_impure_macro(&target_dir, &pure_sha);
-        assert_eq!(cached_impure_macro(&pure_mac, Some(&target_dir)), Some(true));
-        assert_eq!(eval(&[format!("pure_mac={}", pure_mac.display())]), ImpureDep::VerifiedImpure);
-        // A different target directory is completely unaffected (no global poisoning).
-        let other_target = dir.join("other-target");
-        assert_eq!(cached_impure_macro(&pure_mac, Some(&other_target)), Some(false));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -15792,8 +15730,8 @@ mod tests {
         // Writing inside Cargo's own `target/debug/deps`, `target/.forge-ids/`,
         // or `CARGO_MANIFEST_DIR` (e.g. editor swap / WAL file) is ignored.
         fs::write(out_dir.join("libapp.rlib"), b"ok").unwrap();
-        fs::create_dir_all(target.join(".forge-ids/impure-macros/ab")).unwrap();
-        fs::write(target.join(".forge-ids/impure-macros/ab/abcd"), b"1\n").unwrap();
+        fs::create_dir_all(target.join(".forge-ids")).unwrap();
+        fs::write(target.join(".forge-ids/demo"), b"1\n").unwrap();
         fs::write(manifest.join("dev.db-wal"), b"wal-bytes").unwrap();
         assert!(!snap.detect_mutations());
         assert_eq!(inv.output_stem(), "app");
@@ -15803,7 +15741,6 @@ mod tests {
         fs::create_dir_all(&gen_dir).unwrap();
         fs::write(gen_dir.join("query.json"), b"{}").unwrap();
         assert!(snap.detect_mutations());
-        assert_eq!(snap.attributable_proc_macro(), Some(pm.as_path()));
 
         // Overflow cap test: exceeding max_entries sets `truncated` without cap-shift bugs.
         for i in 0..5 {

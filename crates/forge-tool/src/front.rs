@@ -3352,7 +3352,7 @@ pub fn cargo(args: &[String]) -> i32 {
     cargo_with(args, None)
 }
 
-pub(crate) const ENV_FROM_PLUGIN: &str = "__FORGE_FROM_PLUGIN";
+const ENV_FROM_PLUGIN: &str = "__FORGE_FROM_PLUGIN";
 const ENV_PLUGIN_TOOLCHAIN: &str = "__FORGE_PLUGIN_TOOLCHAIN";
 const ENV_INHERITED_RUSTC: &str = "__FORGE_INHERITED_RUSTC";
 const ENV_INHERITED_CARGO_BUILD_RUSTC: &str = "__FORGE_INHERITED_CARGO_BUILD_RUSTC";
@@ -5914,12 +5914,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     #[cfg(not(windows))]
     let session = session_path.as_deref();
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
-    let invoked_from_plugin = from_plugin();
     let mut cmd = Command::new(&tc.cargo);
     clear_plugin_env(&mut cmd);
-    if invoked_from_plugin {
-        cmd.env(ENV_FROM_PLUGIN, "1");
-    }
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
