@@ -1882,6 +1882,9 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_vbinary256(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2], rd: Reg) -> R<()> {
+        if self.try_lower_duplicated_u16_shift_256(inst, op, shape, args, rd) {
+            return Ok(());
+        }
         // vpandn / vandnps: (~a) & b or a & (~b).
         if op == BinaryOp::Band {
             if let Some(a) = self.fuse_bnot_256(args[0], shape, inst) {
@@ -2465,6 +2468,21 @@ block2:
             sink_vector_updates(&mut insts, &mut []);
             assert!(matches!(insts[0], MInst::AluImm { .. }));
         }
+
+        // A pool shuffle (vpshufb with a rip-relative mask) and an independent
+        // store before the final vector read do not block the update.
+        let other = Reg::vreg(VReg(3));
+        let pool = MInst::VexAluPool256 { op: sse::PSHUFB, rd: d, rn: d, idx: 0 };
+        let ind_store = MInst::Store { op: StoreOp::V256, rs: other, mem: AMode::Base { base: other, disp: 0 } };
+        let mut insts = [add, pool, ind_store, read(p), jump];
+        sink_vector_updates(&mut insts, &mut []);
+        assert!(matches!(insts[3], MInst::AluImm { .. }), "{insts:#?}");
+
+        // A store that reads the add's result still blocks crossing it.
+        let dep_store = MInst::Store { op: StoreOp::V256, rs: q, mem: AMode::Base { base: other, disp: 0 } };
+        let mut insts = [add, dep_store, read(p), jump];
+        sink_vector_updates(&mut insts, &mut []);
+        assert!(matches!(insts[0], MInst::AluImm { .. }), "{insts:#?}");
     }
 
     fn count(insts: &[MInst], op: SseOp) -> usize {
@@ -3059,24 +3077,21 @@ block3:
 "#;
 
     #[test]
-    fn nv12_row_folds_loads_and_skips_concat() {
+    fn nv12_row_lowers_duplicated_words_to_byte_shuffle() {
         let insts = lower(NV12_ROW);
         let n = |pred: &dyn Fn(&MInst) -> bool| insts.iter().filter(|i| pred(i)).count();
-        assert_eq!(n(&|i| matches!(i, MInst::VexUnMem256 { op: sse::PMOVZXBD, .. })), 1, "{insts:#?}");
-        assert_eq!(n(&|i| matches!(i, MInst::VUnMem { op: sse::PMOVZXWD, .. })), 1, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexUnMem256 { op: sse::PMOVZXBD, .. })), 2, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexAluPool256 { op: sse::PSHUFB, .. })), 1, "{insts:#?}");
         // The loads were folded into the widening instructions, so no separate
-        // load, splat duplicate, or register-source widening remains.
+        // load, splat duplicate, register-source widening, permute or shift remains.
         assert_eq!(n(&|i| matches!(i, MInst::Load { .. })), 0, "{insts:#?}");
-        assert_eq!(n(&|i| matches!(i, MInst::VexUn256 { .. })), 0, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexUn256 { .. } | MInst::VUnMem { .. })), 0, "{insts:#?}");
         assert_eq!(n(&|i| matches!(i, MInst::VexAluImm256 { op: sse::VINSERTI128, .. })), 0, "{insts:#?}");
-        assert_eq!(n(&|i| matches!(i, MInst::VexAlu256 { op: sse::VPERMD, .. })), 1, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexAlu256 { op: sse::VPERMD, .. })), 0, "{insts:#?}");
         // Both widening memory operands are pointer-based, not stack slots.
         for m in insts.iter() {
-            match m {
-                MInst::VexUnMem256 { mem, .. } | MInst::VUnMem { mem, .. } => {
-                    assert!(matches!(mem, AMode::Index { .. } | AMode::Base { .. }), "{mem:?}");
-                }
-                _ => {}
+            if let MInst::VexUnMem256 { mem, .. } = m {
+                assert!(matches!(mem, AMode::Index { .. } | AMode::Base { .. }), "{mem:?}");
             }
         }
     }

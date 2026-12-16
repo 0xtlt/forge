@@ -1,7 +1,7 @@
-//! Assembly checks for the NV12 -> UYVX AVX2 row kernel shape from issue
-//! #1438: loads fold into `vpmovzxbd`/`vpmovzxwd` memory operands, the
-//! redundant `vmovddup` of a load+splat disappears, and
-//! `vpermd(vconcat(x, x), low-half indices)` skips the `vinserti128`.
+//! Assembly and execution checks for the NV12 -> UYVX AVX2 row kernel shape
+//! from issue #1438: loads fold into `vpmovzxbd` memory operands, the
+//! duplicated u16 widen+permute+shift chain becomes one `vpmovzxbd` plus
+//! `vpshufb`, and the resulting row matches the scalar formula bit for bit.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -134,27 +134,94 @@ fn inst_lines(dis: &str) -> Vec<&str> {
 }
 
 #[test]
-fn nv12_row_folds_loads_and_skips_vinserti128() {
+fn nv12_row_folds_loads_and_duplicated_words_into_byte_shuffle() {
     let cf = compile(ROW_KERNEL);
     assert!(!cf.code.is_empty());
     let Some(dis) = disasm("row", &cf.code) else { return };
     let lines = inst_lines(&dis);
     let has = |needle: &str| lines.iter().any(|l| l.contains(needle));
-    assert!(has("vpmovzxbd"), "missing vpmovzxbd:\n{dis}");
-    assert!(has("vpmovzxwd"), "missing vpmovzxwd:\n{dis}");
-    // Both widenings read a runtime pointer, not a stack slot or literal.
-    for op in ["vpmovzxbd", "vpmovzxwd"] {
-        let line = lines.iter().find(|l| l.contains(op)).unwrap();
-        assert!(line.contains("qword ptr [r") && !line.contains("rsp"), "{op} source: {line}");
-        assert!(line.contains("ymm") || line.contains("xmm"), "{op}: {line}");
+    let widen: Vec<_> = lines.iter().filter(|l| l.contains("vpmovzxbd")).collect();
+    assert_eq!(widen.len(), 2, "luma and UV both widen from bytes:\n{dis}");
+    for line in &widen {
+        assert!(line.contains("qword ptr [r") && !line.contains("rsp"), "folded widen source: {line}");
+        assert!(line.contains("ymm"), "row widening must be 256-bit: {line}");
     }
+    assert!(has("vpshufb"), "byte shuffle missing:\n{dis}");
+    assert!(!has("vpmovzxwd"), "u16 widen chain should be replaced:\n{dis}");
+    assert!(!has("vpermd") && !has("vpslld"), "permute/shift chain should be replaced:\n{dis}");
     assert!(!has("vmovddup"), "redundant splat duplicate:\n{dis}");
     assert!(!has("vmovsd"), "separate 8-byte load was not folded:\n{dis}");
     assert!(!has("vinserti128"), "vconcat was not eliminated:\n{dis}");
-    assert!(has("vpermd"), "vpermd missing:\n{dis}");
-    // The hot loop stays compact: the old 17-instruction body is now ~11.
     let insns = lines.iter().filter(|l| !l.contains("nop") && !l.contains("int3")).count();
-    assert!(insns <= 22, "row kernel is {insns} instructions:\n{dis}");
+    assert!(insns <= 20, "row kernel is {insns} instructions:\n{dis}");
+}
+
+#[test]
+fn nv12_row_byte_shuffle_matches_scalar_output() {
+    // Run only where an x86-64 host (native or Rosetta) can execute the code.
+    let exec_arch: &[&str] = if cfg!(all(target_os = "macos", not(target_arch = "x86_64"))) {
+        &["-arch", "x86_64"]
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) || cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        &[]
+    } else {
+        return;
+    };
+    let cf = compile(ROW_KERNEL);
+    assert!(!cf.code.is_empty());
+    let mut asm = String::from(".text\n");
+    let sym = if cfg!(target_os = "macos") { "_row" } else { "row" };
+    let bytes: Vec<_> = cf.code.iter().map(|b| b.to_string()).collect();
+    write!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}\n", bytes.join(",")).unwrap();
+    let c = String::from(r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+extern void row(const uint8_t*, const uint8_t*, uint8_t*, uint64_t);
+static int check(uint64_t width) {
+  uint8_t *y = malloc(width * 2 + 1), *uv = malloc(width * 2 + 1), *out = malloc(width * 8 + 1);
+  for (uint64_t i = 0; i < width * 2; i++) { y[i] = (uint8_t)(i * 37 + 11); uv[i] = (uint8_t)(i * 53 + 7); }
+  memset(out, 0, width * 8);
+  row(y, uv, out, width);
+  for (uint64_t x = 0; x < width; x++) {
+    uint32_t u = ((uint32_t)(uv[2 * x] | ((uint32_t)uv[2 * x + 1] << 8))) << 8;
+    uint32_t a = (uint32_t)y[2 * x] | u;
+    uint32_t b = (uint32_t)y[2 * x + 1] | u;
+    for (int k = 0; k < 4; k++) {
+      if (out[8 * x + k] != ((uint8_t*)&a)[k] || out[8 * x + 4 + k] != ((uint8_t*)&b)[k]) {
+        printf("width %llu x %llu mismatch\n", (unsigned long long)width, (unsigned long long)x);
+        free(y); free(uv); free(out); return 1;
+      }
+    }
+  }
+  free(y); free(uv); free(out); return 0;
+}
+int main(void) {
+  uint64_t widths[] = {0, 4, 8, 12, 16, 20, 28, 32, 64, 256};
+  for (int i = 0; i < 10; i++) if (check(widths[i])) return 1;
+  puts("ok"); return 0;
+}
+"#);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let [s, src, exe] = ["s", "c", "exe"].map(|e| dir.join(format!("x64-nv12-run.{e}")));
+    std::fs::write(&s, asm).unwrap();
+    std::fs::write(&src, &c).unwrap();
+    let built = Command::new("cc").args(exec_arch).arg("-w").arg(&s).arg(&src).arg("-o").arg(&exe).output();
+    let built = built.unwrap_or_else(|e| panic!("failed to invoke cc for x86-64 nv12 test: {e}"));
+    assert!(built.status.success(), "x86-64 nv12 test failed to compile:\n{}", String::from_utf8_lossy(&built.stderr));
+    match Command::new(&exe).output() {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text == "ok\n", "{}\n{text}", out.status);
+        }
+        Err(e) if cfg!(target_os = "macos") || cfg!(not(target_arch = "x86_64")) => {
+            // macOS arm64 without Rosetta cannot execute the x86-64 binary.
+            eprintln!("x86-64 nv12 program could not execute here: {e}");
+        }
+        Err(e) => panic!("failed to run x86-64 nv12 test: {e}"),
+    }
+    for f in [s, src, exe] {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 #[test]
@@ -168,4 +235,25 @@ fn nv12_multi_use_load_is_not_folded() {
         assert!(!line.contains("qword ptr ["), "multi-use load folded: {line}");
     }
     assert!(lines.iter().any(|l| l.contains("vmovddup")), "splat stays:\n{dis}");
+}
+
+#[test]
+fn nv12_byte_shuffle_requires_duplicate_indices_and_shift_eight() {
+    // Wrong permute indices (not the [0,0,1,1,2,2,3,3] duplicate) keep the
+    // generic vpermd/vpmovzxwd sequence.
+    let wrong_idx = ROW_KERNEL
+        .replace("idx0 = vconst 0x0, 0x100000001", "idx0 = vconst 0x400000004, 0x500000005")
+        .replace("idx1 = vconst 0x200000002, 0x300000003", "idx1 = vconst 0x600000006, 0x700000007");
+    let cf = compile(&wrong_idx);
+    if let Some(dis) = disasm("wrong-idx", &cf.code) {
+        assert!(dis.contains("vpermd"), "generic vpermd should stay:\n{dis}");
+        assert!(!dis.contains("vpshufb"), "near-miss vpermd triple must not byte-shuffle:\n{dis}");
+    }
+    // A shift other than 8 keeps the permute+shift sequence.
+    let wrong_shift = ROW_KERNEL.replace("sh0 = vconst 0x800000008, 0x800000008", "sh0 = vconst 0x400000004, 0x400000004");
+    let cf = compile(&wrong_shift);
+    if let Some(dis) = disasm("wrong-shift", &cf.code) {
+        assert!(dis.contains("vpermd") && dis.contains("vpslld"), "wrong shift must not byte-shuffle:\n{dis}");
+        assert!(!dis.contains("vpshufb"), "wrong shift must not byte-shuffle:\n{dis}");
+    }
 }

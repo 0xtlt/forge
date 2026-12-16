@@ -3343,8 +3343,10 @@ impl<'a> Lower<'a> {
 ///
 /// Work backwards through straight-line vector code and flag-dead adds.
 /// Only the final load's base and index are candidates, and only one
-/// dependency check scans the suffix. Never move a flag producer across
-/// its consumer or change the order of memory accesses.
+/// dependency check scans the suffix. The listed vector ALU ops, pool
+/// shuffles and stores between the add and the final load do not block sinking
+/// the add; flag producers are never moved across their consumers, and the
+/// relative order of memory accesses is unchanged.
 fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
     let end = match insts {
         [body @ .., MInst::Jump { .. }] => body.len(),
@@ -3363,7 +3365,8 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
                 last.get_or_insert((i, mem));
             }
             MInst::VAlu { .. } | MInst::VUnImm { .. } | MInst::VAluImm { .. }
-            | MInst::VexAlu256 { .. } | MInst::Evex { .. } | MInst::EvexTern { .. } => {}
+            | MInst::VexAlu256 { .. } | MInst::VexAluPool256 { .. } | MInst::Evex { .. } | MInst::EvexTern { .. }
+            | MInst::Store { .. } | MInst::StoreImm { .. } => {}
             MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd, rn, .. }
                 if rd.is_virtual() && rn.is_virtual() => {
                 let Some((j, mem)) = last else { continue };
