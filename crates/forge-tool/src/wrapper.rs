@@ -4780,7 +4780,7 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
         cmd.env("RUSTC_BOOTSTRAP", "1");
     }
     crate::s3::strip_child_env(&mut cmd);
-    match cmd.status() {
+    match crate::child::status(&mut cmd) {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {}: {e}", Path::new(rustdoc).display());
@@ -7809,7 +7809,7 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
     let mut probe_cmd = Command::new(rustc);
     probe_cmd.args(args).stdin(Stdio::null());
     crate::s3::strip_child_env(&mut probe_cmd);
-    let out = probe_cmd.output().ok()?;
+    let out = crate::child::output(&mut probe_cmd).ok()?;
     if out.status.success() {
         let mut data = format!("{}\n", out.stdout.len()).into_bytes();
         data.extend_from_slice(&out.stdout);
@@ -7845,7 +7845,7 @@ fn undirect_rustc_mismatched(rustc: &str) -> bool {
     let mut cmd = Command::new(rustc);
     cmd.arg("-vV").stdin(Stdio::null());
     crate::s3::strip_child_env(&mut cmd);
-    let Ok(out) = cmd.output() else {
+    let Ok(out) = crate::child::output(&mut cmd) else {
         return true;
     };
     if !out.status.success() {

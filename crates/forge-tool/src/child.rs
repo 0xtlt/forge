@@ -8,11 +8,51 @@
 //! lets the caller stop them itself.
 
 use std::io;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
+
+/// Maximum attempts for spawning a process when Linux returns transient
+/// `ETXTBSY` (`ErrorKind::ExecutableFileBusy`). With 1, 2, 4, 5... ms sleeps,
+/// 10 attempts sleep at most 37 ms in total and add zero overhead on success.
+const ETXTBSY_MAX_ATTEMPTS: usize = 10;
+
+/// Retries `op` on transient `ETXTBSY` (`io::ErrorKind::ExecutableFileBusy`).
+///
+/// On Linux, if another thread forks a child while a newly written script or
+/// shim is briefly open for writing, the child inherits that writable fd until
+/// `execve` closes `O_CLOEXEC` descriptors, causing a concurrent `execve` of
+/// the script to fail with `ETXTBSY`.
+fn retry_busy<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut delay = Duration::from_millis(1);
+    for _ in 1..ETXTBSY_MAX_ATTEMPTS {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+    op()
+}
+
+/// Spawns `cmd`, retrying transient `ETXTBSY` (`ExecutableFileBusy`) errors.
+pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    retry_busy(|| cmd.spawn())
+}
+
+/// Runs `cmd` and collects its output, retrying transient `ETXTBSY` errors.
+pub(crate) fn output(cmd: &mut Command) -> io::Result<Output> {
+    retry_busy(|| cmd.output())
+}
+
+/// Runs `cmd` and returns its exit status, retrying transient `ETXTBSY` errors.
+pub(crate) fn status(cmd: &mut Command) -> io::Result<ExitStatus> {
+    retry_busy(|| cmd.status())
+}
 
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -187,7 +227,7 @@ impl Group {
     /// Starts `cmd` as the leader of a new process group.
     pub fn spawn(cmd: &mut Command) -> io::Result<Group> {
         own_group(cmd);
-        let child = cmd.spawn()?;
+        let child = spawn(cmd)?;
         #[cfg(unix)]
         if let Ok(pid) = i32::try_from(child.id()) {
             keep_group(pid);
@@ -509,5 +549,54 @@ mod tests {
         let grandchild = pid_in(&pid_file);
         drop(group);
         assert!(goes_away(grandchild));
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn retry_busy_retries_executable_file_busy_until_success() {
+        let mut attempts = 0usize;
+        let result = retry_busy(|| {
+            attempts += 1;
+            if attempts < 4 {
+                Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn retry_busy_gives_up_after_bounded_attempts() {
+        let mut attempts = 0usize;
+        let err = retry_busy::<()>(|| {
+            attempts += 1;
+            Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(attempts, ETXTBSY_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn retry_busy_does_not_retry_other_errors() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            let mut attempts = 0usize;
+            let start = Instant::now();
+            let err = retry_busy::<()>(|| {
+                attempts += 1;
+                Err(io::Error::from(kind))
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert_eq!(attempts, 1);
+            assert!(start.elapsed() < Duration::from_millis(50), "non-ETXTBSY error slept: {:?}", start.elapsed());
+        }
     }
 }

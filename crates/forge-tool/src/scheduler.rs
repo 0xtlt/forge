@@ -562,7 +562,7 @@ impl Lease {
     /// Starts the rustc, which holds what this lease does for as long as it
     /// runs.
     pub fn spawn(&mut self, cmd: &mut Command) -> io::Result<Child> {
-        let Some(permit) = &self.permit else { return cmd.spawn() };
+        let Some(permit) = &self.permit else { return crate::child::spawn(cmd) };
         cmd.env(HELD, "1");
         for slot in [Some(&permit.machine), permit.build.as_ref(), self.alive.as_ref()].into_iter().flatten() {
             share_with_children(&slot.0.file);
@@ -588,7 +588,7 @@ impl Lease {
             }
         };
         #[cfg(not(windows))]
-        let child = cmd.spawn()?;
+        let child = crate::child::spawn(cmd)?;
         permit.machine.note(child.id());
         Ok(child)
     }
@@ -2270,7 +2270,7 @@ impl Build {
         }
         let _ = build;
         Ok(Cargo {
-            child: cmd.spawn()?,
+            child: crate::child::spawn(cmd)?,
             #[cfg(windows)]
             _job: None,
         })

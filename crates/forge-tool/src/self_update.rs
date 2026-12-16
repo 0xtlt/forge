@@ -264,10 +264,9 @@ const CURL_RETRIES: u32 = 3;
 fn curl_with(bin: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut last_err = String::new();
     for attempt in 0..=CURL_RETRIES {
-        let out = Command::new(bin)
-            .args(CURL_ARGS)
-            .args(args)
-            .output()
+        let mut cmd = Command::new(bin);
+        cmd.args(CURL_ARGS).args(args);
+        let out = crate::child::output(&mut cmd)
             .map_err(|e| format!("curl: {e} (self-update needs curl on PATH)"))?;
         if out.status.success() {
             return Ok(out.stdout);
@@ -421,7 +420,9 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     let plugins = bundled_plugins(&unpacked)?;
     let new_bin = regular_file(&unpacked.join(forge_bin()))?;
     // The new binary must at least start on this machine.
-    let ok = Command::new(&new_bin).arg("--forge-version").output().is_ok_and(|o| o.status.success());
+    let mut probe = Command::new(&new_bin);
+    probe.arg("--forge-version");
+    let ok = crate::child::output(&mut probe).is_ok_and(|o| o.status.success());
     if !ok {
         return Err(format!("the forge binary in {asset} does not run on this machine"));
     }
@@ -463,14 +464,15 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
         fs::rename(unpacked.join(file), &staged).map_err(|e| io(&staged, e))?;
     }
-    let setup = Command::new(prepared.join(forge_bin()))
+    let mut setup_cmd = Command::new(prepared.join(forge_bin()));
+    setup_cmd
         .env("FORGE_HOME", &prepared)
         .env_remove("FORGE_BACKEND")
         // The plugins are all there: nothing to download.
         .env("FORGE_OFFLINE", "1")
         .arg("setup")
-        .stderr(std::process::Stdio::inherit())
-        .output()
+        .stderr(std::process::Stdio::inherit());
+    let setup = crate::child::output(&mut setup_cmd)
         .map_err(|e| format!("could not run the new forge setup: {e}"))?;
     if !setup.status.success() {
         eprint!("{}", String::from_utf8_lossy(&setup.stdout));
