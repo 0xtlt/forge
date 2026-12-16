@@ -849,6 +849,10 @@ impl<'a> Lower<'a> {
         {
             let arg = self.f.resolve(arg);
             let d_load = self.fusable(arg, d_splat)?;
+            // The folded load executes at the widening, not at the pure splat.
+            if self.c.inst_color[d_load.index()] != self.c.inst_color[user.index()] {
+                return None;
+            }
             let InstData::Load { ty, flags, addr, offset } = *self.f.inst(d_load) else { return None };
             if !matches!(ty, Type::I64 | Type::F64) || flags.contains(MemFlags::VOLATILE) {
                 return None;
@@ -2392,6 +2396,29 @@ mod tests {
             "decl @__forge_x86_vpmovsxdq_256(v128) -> v256 import\ndecl @__forge_x86_vpmovzxdq_256(v128) -> v256 import\n\
              func @f(v256, v256) -> v256 export target_features \"avx2\" {{\nblock0(a: v256, b: v256):\n{body}\n  return r\n}}\n"
         ))
+    }
+
+    #[test]
+    fn pmovzx_preserves_splat_load_before_aliasing_store() {
+        for (ty, widen) in [
+            ("v256", "call @__forge_x86_vpmovzxbd_256(ys)"),
+            ("v128", "shuffle ys, z, [0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23]"),
+        ] {
+            let insts = lower(&format!(r#"
+decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import
+func @f(i64, i64) -> {ty} export target_features "avx2" {{
+block0(p: i64, v: i64):
+  z = vconst 0, 0
+  yl = load.f64 p
+  ys = splat.f64x2 yl
+  store v, p
+  r = {widen}
+  return r
+}}
+"#));
+            let store = insts.iter().position(|mi| matches!(mi, MInst::Store { .. })).unwrap();
+            assert!(insts[..store].iter().any(|mi| matches!(mi, MInst::Load { .. })), "{insts:#?}");
+        }
     }
 
     #[test]
