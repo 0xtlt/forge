@@ -3613,6 +3613,10 @@ impl<'a> Lower<'a> {
             }
         }
         let rb = self.reg(b);
+        if !signed && self.known_zext32(b) {
+            self.emit(MInst::AluRRR { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: ra, rm: rb });
+            return int_cond(cc);
+        }
         let ext = match (bits, signed) {
             (8, false) => ExtOp::Uxtb,
             (8, true) => ExtOp::Sxtb,
