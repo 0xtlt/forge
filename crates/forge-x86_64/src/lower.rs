@@ -3045,6 +3045,8 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
             MInst::Load { op: LoadOp::V128 | LoadOp::V256 | LoadOp::V512, mem, .. }
             | MInst::VAluMem { mem, .. }
             | MInst::VexAluMem256 { mem, .. }
+            | MInst::VexUnMem256 { mem, .. }
+            | MInst::VUnMem { mem, .. }
             | MInst::EvexTernMem { mem, .. } => {
                 last.get_or_insert((i, mem));
             }

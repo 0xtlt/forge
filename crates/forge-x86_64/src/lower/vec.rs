@@ -813,6 +813,92 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Bytes a 256-bit `vpmovzx* ymm, xmm/m*` reads from its 128-bit source:
+    /// the memory operand must cover exactly those bytes so a folded load
+    /// neither faults past the source nor misses bytes the instruction reads.
+    pub(super) fn pmovzx_read_bytes_256(op: SseOp) -> Option<usize> {
+        match op {
+            sse::PMOVZXBW | sse::PMOVZXWD | sse::PMOVZXDQ => Some(16),
+            sse::PMOVZXBD | sse::PMOVZXWQ => Some(8),
+            sse::PMOVZXBQ => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Bytes a 128-bit `vpmovzx* xmm, xmm/m*` reads from its source.
+    pub(super) fn pmovzx_read_bytes_128(op: SseOp) -> Option<usize> {
+        match op {
+            sse::PMOVZXBW | sse::PMOVZXWD | sse::PMOVZXDQ => Some(8),
+            sse::PMOVZXBD | sse::PMOVZXWQ => Some(4),
+            sse::PMOVZXBQ => Some(2),
+            _ => None,
+        }
+    }
+
+    /// A memory operand for a widening `pmovzx` that reads `read_bytes` from
+    /// `src`. Folds a single-use 64-bit load under a single-use `splat.f64x2`
+    /// (the widening only reads the low bytes of the splat, which are the
+    /// scalar's), removing the `vmovddup` of the splat and the separate load;
+    /// or a single-use `load.v128` when all 16 bytes are read.
+    pub(super) fn pmovzx_mem_operand(&mut self, src: Value, user: Inst, read_bytes: usize) -> Option<AMode> {
+        let src = self.f.resolve(src);
+        if read_bytes <= 8
+            && let Some(d_splat) = self.fusable(src, user)
+            && let InstData::Splat { shape, arg } = *self.f.inst(d_splat)
+            && matches!(shape, VecShape::I64x2 | VecShape::F64x2)
+        {
+            let arg = self.f.resolve(arg);
+            let d_load = self.fusable(arg, d_splat)?;
+            let InstData::Load { ty, flags, addr, offset } = *self.f.inst(d_load) else { return None };
+            if !matches!(ty, Type::I64 | Type::F64) || flags.contains(MemFlags::VOLATILE) {
+                return None;
+            }
+            self.fuse(d_splat);
+            self.fuse(d_load);
+            return Some(self.amode(addr, i64::from(offset), d_load));
+        }
+        if read_bytes == 16
+            && let Some(d_load) = self.fusable(src, user)
+            && let InstData::Load { ty, flags, addr, offset } = *self.f.inst(d_load)
+            && ty == Type::V128
+            && !flags.contains(MemFlags::VOLATILE)
+        {
+            self.fuse(d_load);
+            return Some(self.amode(addr, i64::from(offset), d_load));
+        }
+        None
+    }
+
+    /// The 128-bit source of `vpermd(vconcat(x, x), idx)` when every index is
+    /// in the low half (`< 4`): `vpermd` then reads only `x`'s register, so
+    /// the `vinserti128` concatenating the two identical halves is not needed.
+    pub(super) fn vpermd_low_half_source(&mut self, src: Value, idx: Value, user: Inst) -> Option<Reg> {
+        let q = self.const_qwords(idx)?;
+        if q.len() != 4 {
+            return None;
+        }
+        let lanes = [
+            q[0] as u32,
+            (q[0] >> 32) as u32,
+            q[1] as u32,
+            (q[1] >> 32) as u32,
+            q[2] as u32,
+            (q[2] >> 32) as u32,
+            q[3] as u32,
+            (q[3] >> 32) as u32,
+        ];
+        if lanes.iter().any(|&k| k >= 4) {
+            return None;
+        }
+        let d = self.fusable(src, user)?;
+        let InstData::VConcat { args: [lo, hi] } = *self.f.inst(d) else { return None };
+        if self.f.resolve(lo) != self.f.resolve(hi) {
+            return None;
+        }
+        self.fuse(d);
+        Some(self.reg(lo))
+    }
+
     /// Matches `VConcat(Shuffle([src, 0], lo), Shuffle([src, 0], hi))` into one AVX2 `vpmovzx* ymm, xmm`.
     #[allow(clippy::type_complexity)]
     fn vconcat_pmovzx(&self, lo: Value, hi: Value, inst: Inst) -> Option<(SseOp, Value, Inst, Inst, Value, Value, Value)> {
@@ -2899,4 +2985,127 @@ block0(src_u8: i64, shifts: i64, dst_f32: i64):
             }
         }
     }
+
+    const NV12_ROW: &str = r#"
+decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import
+decl @__forge_x86_vpermd_256(v256, v256) -> v256 import
+func @row(i64, i64, i64, i64) export target_features "avx2" {
+block0(y: i64, uv: i64, out: i64, width_d2: i64):
+  two = iconst.i64 2
+  blocks = ushr width_d2, two
+  zero = iconst.i64 0
+  idx0 = vconst 0x0, 0x100000001
+  idx1 = vconst 0x200000002, 0x300000003
+  dup = vconcat idx0, idx1
+  sh0 = vconst 0x800000008, 0x800000008
+  sh8 = vconcat sh0, sh0
+  jump block1(zero)
+block1(i: i64):
+  c = icmp ugt blocks, i
+  brif c, block2, block3
+block2:
+  one = iconst.i64 1
+  i1 = iadd i, one
+  three = iconst.i64 3
+  off = ishl i, three
+  yp = iadd y, off
+  yl = load.f64 notrap yp
+  ys = splat.f64x2 yl
+  l = call @__forge_x86_vpmovzxbd_256(ys)
+  uvp = iadd uv, off
+  uvl = load.f64 notrap uvp
+  uvs = splat.f64x2 uvl
+  z = vconst 0, 0
+  w = shuffle uvs, z, [0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23]
+  wc = vconcat w, w
+  p = call @__forge_x86_vpermd_256(wc, dup)
+  sh = vishl.i32x8 p, sh8
+  r = vbor.i32x8 l, sh
+  five = iconst.i64 5
+  o32 = ishl i, five
+  op = iadd out, o32
+  store r, op
+  jump block1(i1)
+block3:
+  return
+}
+"#;
+
+    #[test]
+    fn nv12_row_folds_loads_and_skips_concat() {
+        let insts = lower(NV12_ROW);
+        let n = |pred: &dyn Fn(&MInst) -> bool| insts.iter().filter(|i| pred(i)).count();
+        assert_eq!(n(&|i| matches!(i, MInst::VexUnMem256 { op: sse::PMOVZXBD, .. })), 1, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VUnMem { op: sse::PMOVZXWD, .. })), 1, "{insts:#?}");
+        // The loads were folded into the widening instructions, so no separate
+        // load, splat duplicate, or register-source widening remains.
+        assert_eq!(n(&|i| matches!(i, MInst::Load { .. })), 0, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexUn256 { .. })), 0, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexAluImm256 { op: sse::VINSERTI128, .. })), 0, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexAlu256 { op: sse::VPERMD, .. })), 1, "{insts:#?}");
+        // Both widening memory operands are pointer-based, not stack slots.
+        for m in insts.iter() {
+            match m {
+                MInst::VexUnMem256 { mem, .. } | MInst::VUnMem { mem, .. } => {
+                    assert!(matches!(mem, AMode::Index { .. } | AMode::Base { .. }), "{mem:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_row_fold_requires_single_use_splat_and_load() {
+        // The same load feeding two splats (or one splat used twice) cannot
+        // fold: the memory read stays a separate load and each widening uses
+        // a register source.
+        let ir = r#"
+decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import
+func @row(i64) -> v256 export target_features "avx2" {
+block0(p: i64):
+  yl = load.f64 notrap p
+  ys = splat.f64x2 yl
+  a = call @__forge_x86_vpmovzxbd_256(ys)
+  b = call @__forge_x86_vpmovzxbd_256(ys)
+  r = vbor.i32x8 a, b
+  return r
+}
+"#;
+        let insts = lower(ir);
+        let n = |pred: &dyn Fn(&MInst) -> bool| insts.iter().filter(|i| pred(i)).count();
+        assert_eq!(n(&|i| matches!(i, MInst::VexUnMem256 { .. })), 0, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexUn256 { op: sse::PMOVZXBD, .. })), 2, "{insts:#?}");
+    }
+
+    #[test]
+    fn vpermd_skips_concat_only_when_indices_stay_in_low_half() {
+        let make = |idx: &str| {
+            format!(
+                r#"decl @__forge_x86_vpermd_256(v256, v256) -> v256 import
+func @f(v256, v256) -> v256 export target_features "avx2" {{
+block0(a: v256, b: v256):
+  lo = vhalf.lo a
+  w = vconcat lo, lo
+  {idx}
+  r = call @__forge_x86_vpermd_256(w, idx)
+  return r
+}}
+"#
+            )
+        };
+        let low = lower(&make("a0 = vconst 0x0, 0x100000001
+  a1 = vconst 0x200000002, 0x300000003
+  idx = vconcat a0, a1"));
+        let n = |insts: &[MInst], pred: &dyn Fn(&MInst) -> bool| insts.iter().filter(|i| pred(i)).count();
+        assert_eq!(n(&low, &|i| matches!(i, MInst::VexAlu256 { op: sse::VPERMD, .. })), 1, "{low:#?}");
+        assert_eq!(n(&low, &|i| matches!(i, MInst::VConcat { .. })), 0, "{low:#?}");
+        // Indices >= 4 read the concat's high half, which the bare 128-bit
+        // value does not provide: keep the vinserti128.
+        let high = lower(&make("h0 = vconst 0x400000004, 0x500000005
+  h1 = vconst 0x600000006, 0x700000007
+  idx = vconcat h0, h1"));
+        assert_eq!(n(&high, &|i| matches!(i, MInst::VexAlu256 { op: sse::VPERMD, .. })), 1, "{high:#?}");
+        assert!(n(&high, &|i| matches!(i, MInst::VConcat { .. })) >= 1, "{high:#?}");
+    }
+
 }
