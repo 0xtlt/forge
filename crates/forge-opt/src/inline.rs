@@ -2339,6 +2339,14 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         crate::argfacts::run(m);
         crate::ARGFACTS_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+    // Calls of functions that only return do nothing, even when they are
+    // `noinline`: drop them as LLVM does once function attributes are known.
+    // Not at O0, which keeps every call it did not have to inline.
+    if level >= OptLevel::O1 {
+        for i in elide_empty_calls(m).iter() {
+            early_clean[i] = 0;
+        }
+    }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.
@@ -6661,6 +6669,60 @@ pub fn remove_dead_functions(m: &mut Module) {
     let (dead_f, dead_d) = unreached(m);
     free_later((0..m.bodies.len()).filter(|&i| dead_f.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
     forge_ir::remove_datas(m, &dead_d);
+}
+
+/// A function whose entry block is a single `return` of nothing: a call of
+/// it does nothing, cannot trap, and cannot unwind. LLVM's inferred function
+/// attributes make such a call trivially dead; do the same here so the
+/// allocator shim marker and its peers go even when they are `noinline`.
+fn returns_immediately(b: &Function) -> bool {
+    let Some(entry) = b.entry_block() else { return false };
+    matches!(b.block_insts(entry), [t] if matches!(b.inst(*t), InstData::Return { args } if b.list(*args).is_empty()))
+}
+
+/// Drops calls of [`returns_immediately`] functions that produce no result.
+/// The arguments stay (they may have effects of their own); the passes after
+/// this one remove the pure ones. Returns the functions it changed.
+fn elide_empty_calls(m: &mut Module) -> BitSet {
+    let empty: Vec<bool> = (0..m.bodies.len())
+        .map(|i| {
+            m.bodies[i].as_ref().is_some_and(returns_immediately)
+                // A weak definition can be replaced at link time.
+                && m.decls.funcs.get(i).is_none_or(|d| d.linkage != Linkage::Weak)
+        })
+        .collect();
+    let mut changed = BitSet::new(empty.len());
+    if !empty.contains(&true) {
+        return changed;
+    }
+    let mut doomed: SmallVec<[Inst; 4]> = SmallVec::new();
+    for (i, b) in m.bodies.iter_mut().enumerate() {
+        let Some(f) = b else { continue };
+        for bi in 0..f.layout.len() {
+            let block = f.layout[bi];
+            doomed.clear();
+            {
+                let insts = f.block_insts(block);
+                for (k, &inst) in insts.iter().enumerate() {
+                    let InstData::Call { callee, .. } = f.inst(inst) else { continue };
+                    if !empty[callee.index()] || f.num_results(inst) != 0 {
+                        continue;
+                    }
+                    // The call an `invoke` terminator belongs to must stay:
+                    // it is what unwinds.
+                    if insts.get(k + 1).is_some_and(|&next| matches!(f.inst(next), InstData::Invoke { .. })) {
+                        continue;
+                    }
+                    doomed.push(inst);
+                }
+            }
+            if !doomed.is_empty() {
+                f.blocks[block.index()].insts.retain(|i| !doomed.contains(i));
+                changed.insert(i);
+            }
+        }
+    }
+    changed
 }
 
 /// Drops `bodies`; many of them on another thread (freeing the thousands
@@ -14357,5 +14419,33 @@ block8:
                 "xcrate small leaf must NOT trigger xlimit floor in session-only target_features caller at {level:?}:\n{m}"
             );
         }
+    }
+
+    /// A call of a function whose body only returns does nothing, even
+    /// when the function is `noinline`: LLVM marks such a call trivially
+    /// dead once function attributes are inferred, and Forge should too.
+    #[test]
+    fn calls_to_empty_functions_are_removed() {
+        let mut m = parse_module(r#"
+func @marker() local noinline {
+block0:
+  return
+}
+func @work(i64) -> i64 local noinline {
+block0(v0: i64):
+  return v0
+}
+func @caller(i64) -> i64 export {
+block0(v0: i64):
+  call @marker()
+  r = call @work(v0)
+  return r
+}
+"#).unwrap();
+        optimize_module_with_inlining(&mut m, OptLevel::O2);
+        let caller = m.decls.func_by_name("caller").unwrap();
+        let text = forge_ir::print::function_to_string(m.body(caller).unwrap(), Some(&m.decls));
+        assert!(!text.contains("call @marker"), "{text}");
+        assert!(text.contains("call @work"), "{text}");
     }
 }
