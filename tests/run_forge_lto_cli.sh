@@ -9,9 +9,11 @@
 #   rustc does not link under `-C lto`) stays opaque and is relinked from its
 #   rlib while the remaining Forge dependencies still merge in whole-program LTO;
 # * a dependency's `#[no_mangle]` function no Rust code calls stays exported;
-# * a staticlib, a native cdylib and a dylib are refused with a clear
-#   error (rustc links no upstream Rust object under `-C lto`, and Forge
-#   cannot put them back there soundly).
+# * a single-type staticlib and a single-type native cdylib (when every
+#   non-sysroot static dependency merges) are accepted under `-C lto`;
+# * multi-type lists combining staticlib or cdylib with other crate types,
+#   a native cdylib with an unmerged non-sysroot dependency, and a dylib are
+#   refused with a clear error.
 #
 #   tests/run_forge_lto_cli.sh [path/to/librustc_codegen_forge.{dylib,so}]
 set -eu
@@ -178,16 +180,71 @@ else
     fail "dependency's #[no_mangle] function"
 fi
 
-# Refused crate types.
+# Accepted crate types: a single-type staticlib archive and a single-type native cdylib.
 echo 'pub extern "C" fn f() -> u64 { plain::mix(1, 2) }' > lib.rs
-for ty in staticlib cdylib dylib; do
+for ty in staticlib cdylib; do
     if rustc -Clto --crate-type $ty lib.rs --extern plain=libplain.rlib -o "out-$ty" 2> "$ty.log"; then
-        fail "-Clto $ty: accepted"
-    elif grep -q "\`-C lto\` is supported for executables" "$ty.log"; then
-        ok "-Clto $ty: refused"
+        if [ -s "out-$ty" ]; then ok "-Clto $ty: accepted"; else fail "-Clto $ty: empty output"; fi
     else
-        cat "$ty.log"; fail "-Clto $ty: other error"
+        cat "$ty.log"; fail "-Clto $ty: build"
     fi
 done
+# A single-type staticlib with a `global_asm!` dependency must preserve the
+# upstream `*.rcgu.asm.o` object listed in `lib.rmeta-link` under both
+# `-Clto=fat` and `-Clto=thin`.
+cat > sl_asm.rs <<'RS'
+#[no_mangle]
+pub extern "C" fn forge_sl_asm_run() -> u64 {
+    let mut x = 1u64;
+    for i in 0..1000 { x = asm::add(plain::mix(x, i), i); }
+    x
+}
+RS
+cat > sl_asm_main.c <<'C'
+#include <inttypes.h>
+#include <stdio.h>
+extern uint64_t forge_sl_asm_run(void);
+int main(void) {
+    printf("%" PRIu64 "\n", forge_sl_asm_run());
+    return 0;
+}
+C
+case "$(uname -s)" in Darwin) SL_LIBS="" ;; *) SL_LIBS="-lpthread -ldl -lm" ;; esac
+for lto in fat thin; do
+    if rustc -Clto=$lto --crate-type staticlib sl_asm.rs -L . --extern plain=libplain.rlib --extern asm=libasm.rlib -o "libsl_asm_$lto.a" 2> "sl_asm_$lto.log"; then
+        if "${CC:-cc}" sl_asm_main.c "libsl_asm_$lto.a" $SL_LIBS -o "sl_asm_$lto" 2> "sl_asm_cc_$lto.log" && [ "$(./"sl_asm_$lto")" = "$want" ]; then
+            ok "-Clto=$lto staticlib with global_asm! dep: links and runs"
+        else
+            cat "sl_asm_cc_$lto.log"
+            fail "-Clto=$lto staticlib with global_asm! dep: link or output"
+        fi
+    else
+        cat "sl_asm_$lto.log"
+        fail "-Clto=$lto staticlib with global_asm! dep: build"
+    fi
+done
+# Multi-crate-type combinations and dylib stay refused.
+if rustc -Clto --crate-type staticlib --crate-type cdylib lib.rs --extern plain=libplain.rlib --out-dir . 2> multi.log; then
+    fail "-Clto staticlib+cdylib: accepted"
+elif grep -q "\`-C lto\` is supported for executables" multi.log; then
+    ok "-Clto staticlib+cdylib: refused"
+else
+    cat multi.log; fail "-Clto staticlib+cdylib: other error"
+fi
+if rustc -Clto --crate-type dylib lib.rs --extern plain=libplain.rlib -o out-dylib 2> dylib.log; then
+    fail "-Clto dylib: accepted"
+elif grep -q "\`-C lto\` is supported for executables" dylib.log; then
+    ok "-Clto dylib: refused"
+else
+    cat dylib.log; fail "-Clto dylib: other error"
+fi
+# A native cdylib with an unmerged (opaque) non-sysroot dependency is refused.
+if rustc -Clto --crate-type cdylib lib.rs --extern plain=llvm/libplain.rlib -o out-cdylib-opaque 2> cdylib-opaque.log; then
+    fail "-Clto cdylib with opaque dep: accepted"
+elif grep -q "requires every non-sysroot static dependency to merge into LTO" cdylib-opaque.log; then
+    ok "-Clto cdylib with opaque dep: refused"
+else
+    cat cdylib-opaque.log; fail "-Clto cdylib with opaque dep: other error"
+fi
 [ "$fails" = 0 ] || { echo "$fails failures"; exit 1; }
 echo "-C lto: all checks pass"

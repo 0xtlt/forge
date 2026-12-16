@@ -41,6 +41,8 @@ extern crate rustc_index;
 extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
+#[cfg(test)]
+extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 #[cfg(forge_rustc_1_100)]
@@ -431,7 +433,7 @@ impl CodegenBackend for ForgeCodegenBackend {
     fn link(
         &self,
         sess: &Session,
-        compiled_modules: CompiledModules,
+        mut compiled_modules: CompiledModules,
         mut crate_info: CrateInfo,
         metadata: rustc_metadata::EncodedMetadata,
         outputs: &OutputFilenames,
@@ -442,7 +444,13 @@ impl CodegenBackend for ForgeCodegenBackend {
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
         hide_rust_symbols_of_executable(sess, &mut crate_info);
         let linked_drop_sidecars = lto::filter_dylib_link_exports(sess, &mut crate_info, &compiled_modules);
-        lto::relink_upstream_objects(sess, &mut crate_info);
+        if let Err(e) = lto::relink_upstream_objects(sess, &mut crate_info) {
+            sess.dcx().fatal(e);
+        }
+        match lto::upstream_archive_objects(sess, outputs, &crate_info) {
+            Ok(more) => compiled_modules.modules.extend(more),
+            Err(e) => sess.dcx().fatal(e),
+        }
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
         #[cfg(forge_sectioned_std)]
         let _sectioned = windows_std_archive(sess, &mut crate_info);
