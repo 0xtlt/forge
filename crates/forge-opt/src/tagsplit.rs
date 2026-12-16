@@ -387,6 +387,14 @@ fn clone_region(f: &mut Function, r: &[Block]) -> Block {
 /// Clones `r` (edges between its blocks go to the copies, other edges keep
 /// their targets); returns the block map.
 pub(crate) fn clone_blocks(f: &mut Function, r: &[Block]) -> FxHashMap<Block, Block> {
+    clone_blocks_mapped(f, r).0
+}
+
+/// Like [`clone_blocks`], also returning the original-to-copy value map.
+pub(crate) fn clone_blocks_mapped(
+    f: &mut Function,
+    r: &[Block],
+) -> (FxHashMap<Block, Block>, FxHashMap<Value, Value>) {
     let mut bmap: FxHashMap<Block, Block> = FxHashMap::default();
     let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
     bmap.reserve(r.len());
@@ -439,7 +447,7 @@ pub(crate) fn clone_blocks(f: &mut Function, r: &[Block]) -> FxHashMap<Block, Bl
         }
     }
     f.layout.extend(r.iter().map(|b| bmap[b]));
-    bmap
+    (bmap, vmap)
 }
 
 #[cfg(test)]
