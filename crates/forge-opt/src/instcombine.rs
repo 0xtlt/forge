@@ -47,6 +47,23 @@ impl Cx<'_> {
         self.out.push(i);
         Some(v)
     }
+    /// [`Self::konst`] for a 128-bit value the IR cannot hold in one `iconst`
+    /// (`Iconst` stores a sign-extended `i64`): build it from two halves.
+    fn wide_const(&mut self, ty: Type, bits: u128) -> Option<Value> {
+        if let Some(v) = self.konst(ty, bits) {
+            return Some(v);
+        }
+        if ty != Type::I128 {
+            return None;
+        }
+        let lo = self.konst(Type::I64, bits as u64 as u128)?;
+        let hi = self.konst(Type::I64, (bits >> 64) as u64 as u128)?;
+        let lo = self.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: lo }, ty);
+        let hi = self.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: hi }, ty);
+        let s = self.konst(ty, 64)?;
+        let hi = self.bin(BinaryOp::Ishl, hi, s);
+        Some(self.bin(BinaryOp::Bor, lo, hi))
+    }
     fn vkonst(&mut self, bits: u128) -> Value {
         let (i, v) = make_vconst(self.f, bits);
         self.out.push(i);
@@ -3392,9 +3409,6 @@ fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstDa
 fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
     let ty = c.ty(a);
     let w = ty.bits();
-    if w == 128 {
-        return None;
-    }
     if k > (1u128 << (w - 1)) {
         // Quotient is 0 or 1.
         let kv = c.konst(ty, k)?;
@@ -3404,28 +3418,32 @@ fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
     if w < 32 {
         // Widen to i32 and use the i32 sequence with a narrow input range.
         let x = c.ins(InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: a }, Type::I32);
-        let q = udiv_magic(c, x, k as u64, 32, w)?;
+        let q = udiv_magic(c, x, k, 32, w)?;
         return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
     let max = umax_of(c.f, a, 0);
-    if let Some((m, shift)) = magic::low_product(k, w, max) {
+    if w <= 64
+        && let Some((m, shift)) = magic::low_product(k, w, max)
+    {
         let product = c.bin_imm(BinaryOp::Imul, a, m)?;
         return c.bin_imm(BinaryOp::Ushr, product, shift as u128);
     }
-    udiv_magic(c, a, k as u64, w, w.min(128 - max.leading_zeros()))
+    udiv_magic(c, a, k, w, w.min(128 - max.leading_zeros()))
 }
 
-fn udiv_magic(c: &mut Cx, x: Value, k: u64, n: u32, input_bits: u32) -> Option<Value> {
+fn udiv_magic(c: &mut Cx, x: Value, k: u128, n: u32, input_bits: u32) -> Option<Value> {
     use BinaryOp::*;
     match magic::unsigned(k, n, input_bits.max(1)) {
         UMagic::Simple { pre, m, post } => {
             let x1 = if pre > 0 { c.bin_imm(Ushr, x, pre as u128)? } else { x };
-            let mv = c.konst(c.ty(x), m)?;
+            let ty = c.ty(x);
+            let mv = c.wide_const(ty, m)?;
             let h = c.bin(Umulhi, x1, mv);
             if post > 0 { c.bin_imm(Ushr, h, post as u128) } else { Some(h) }
         }
         UMagic::Add { m, post } => {
-            let mv = c.konst(c.ty(x), m)?;
+            let ty = c.ty(x);
+            let mv = c.wide_const(ty, m)?;
             let t = c.bin(Umulhi, x, mv);
             let d = c.bin(Isub, x, t);
             let d1 = c.bin_imm(Ushr, d, 1)?;

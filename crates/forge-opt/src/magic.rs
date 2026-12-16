@@ -64,9 +64,41 @@ fn find_simple(d: u128, n: u32, input_bits: u32) -> Option<(u128, u32)> {
     None
 }
 
-pub fn unsigned(d: u64, n: u32, input_bits: u32) -> UMagic {
-    let d = d as u128;
-    debug_assert!(d > 1 && !d.is_power_of_two() && n <= 64 && d < (1u128 << n) && input_bits <= n);
+/// `floor(2^exp / d)` for `d > 1`: the low 128 bits of the quotient and
+/// whether it has bit 128 set (the quotient is below `2^129`).
+fn pow2_div(exp: u32, d: u128) -> (u128, bool) {
+    let mut q = 0u128;
+    let mut hi = false;
+    let mut r = 0u128;
+    for i in (0..=exp).rev() {
+        let carry = r >> 127 != 0;
+        r = (r << 1) | (i == exp) as u128;
+        if carry || r >= d {
+            r = r.wrapping_sub(d);
+            if i >= 128 {
+                debug_assert!(i == 128, "quotient does not fit 129 bits");
+                hi = true;
+            } else {
+                q |= 1u128 << i;
+            }
+        }
+    }
+    (q, hi)
+}
+
+pub fn unsigned(d: u128, n: u32, input_bits: u32) -> UMagic {
+    debug_assert!(d > 1 && !d.is_power_of_two() && n <= 128 && input_bits <= n);
+    debug_assert!(n == 128 || d < (1u128 << n));
+    if n > 64 {
+        // No low multiply fits 128 bits: the add form always applies.
+        let l = ceil_log2(d);
+        let (q, hi) = pow2_div(n + l, d);
+        let m = q.wrapping_add(1);
+        if !hi && m != 0 {
+            return UMagic::Simple { pre: 0, m, post: l };
+        }
+        return UMagic::Add { m, post: l - 1 };
+    }
     if let Some((m, s)) = find_simple(d, n, input_bits) {
         return UMagic::Simple { pre: 0, m, post: s };
     }
@@ -128,8 +160,18 @@ mod tests {
     use super::*;
 
     fn eval_u(mg: UMagic, x: u128, n: u32) -> u128 {
-        let mask = (1u128 << n) - 1;
-        let mulhi = |a: u128, b: u128| (a * b) >> n;
+        let mask = if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
+        let mulhi = |a: u128, b: u128| -> u128 {
+            if n < 128 {
+                return (a * b) >> n;
+            }
+            let m = u128::from(u64::MAX);
+            let (a0, a1) = (a & m, a >> 64);
+            let (b0, b1) = (b & m, b >> 64);
+            let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+            let mid = (p00 >> 64) + (p01 & m) + (p10 & m);
+            p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64)
+        };
         match mg {
             UMagic::Simple { pre, m, post } => mulhi(x >> pre, m) >> post,
             UMagic::Add { m, post } => {
@@ -180,15 +222,15 @@ mod tests {
     #[test]
     fn unsigned_exhaustive_8_and_16() {
         for n in [8u32, 16] {
-            let lim = 1u64 << n;
+            let lim = 1u128 << n;
             let step = if n == 8 { 1 } else { 97 };
-            let mut d = 3u64;
+            let mut d = 3u128;
             while d < lim {
                 if !d.is_power_of_two() {
                     let mg = unsigned(d, n, n);
-                    let xs: Vec<u128> = if n == 8 { (0..256).collect() } else { (0..lim as u128).step_by(13).chain([lim as u128 - 1]).collect() };
+                    let xs: Vec<u128> = if n == 8 { (0..256).collect() } else { (0..lim).step_by(13).chain([lim - 1]).collect() };
                     for x in xs {
-                        assert_eq!(eval_u(mg, x, n), x / d as u128, "n={n} d={d} x={x} {mg:?}");
+                        assert_eq!(eval_u(mg, x, n), x / d, "n={n} d={d} x={x} {mg:?}");
                     }
                 }
                 d += step;
@@ -199,10 +241,10 @@ mod tests {
     #[test]
     fn unsigned_32_samples() {
         let n = 32;
-        for d in [3u64, 5, 6, 7, 10, 12, 25, 100, 641, 1000, 7919, 0x7fff_ffff, 0x8000_0001, 0xffff_fffe, 0xffff_fffd] {
+        for d in [3u128, 5, 6, 7, 10, 12, 25, 100, 641, 1000, 7919, 0x7fff_ffff, 0x8000_0001, 0xffff_fffe, 0xffff_fffd] {
             let mg = unsigned(d, n, n);
             for x in [0u128, 1, 2, 3, 99, 1000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0xffff_fffe, 123456789, 0xdead_beef] {
-                assert_eq!(eval_u(mg, x, n), x / d as u128, "d={d} x={x} {mg:?}");
+                assert_eq!(eval_u(mg, x, n), x / d, "d={d} x={x} {mg:?}");
             }
         }
         // 7 needs the add form for full 32-bit inputs, but not for 8-bit inputs.
@@ -264,10 +306,10 @@ block0(byte: i8):
         // Both the simple multiplier at shift 63 and the add form at
         // ceil(log2(d)) == 64 are needed for full-width divisors.
         let add = 0xc000_0000_0000_0003;
-        assert!(matches!(unsigned(add, 64, 64), UMagic::Add { .. }));
+        assert!(matches!(unsigned(add as u128, 64, 64), UMagic::Add { .. }));
         for d in [3, 7, 10, 25, 100, 1000, i64::MAX as u64, (1 << 63) + 1, add, u64::MAX - 1, u64::MAX] {
             for bits in [1, 8, 16, 32, 48, 63, 64] {
-                let magic = unsigned(d, 64, bits);
+                let magic = unsigned(d as u128, 64, bits);
                 let max = (1u128 << bits) - 1;
                 let d = u128::from(d);
                 for x in [0, d, (max / 2 / d) * d, (max / d) * d, max] {
@@ -275,6 +317,32 @@ block0(byte: i8):
                         assert_eq!(eval_u(magic, x, 64), x / d, "bits={bits} x={x} d={d} {magic:?}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_128_samples() {
+        for d in [
+            3u128, 5, 6, 7, 10, 12, 25, 100, 641, 1000, 7919,
+            u64::MAX as u128, (1u128 << 64) + 1, (1u128 << 127) - 1,
+            (1u128 << 127) + 1, u128::MAX - 1, u128::MAX,
+        ] {
+            if d < 3 || d.is_power_of_two() {
+                continue;
+            }
+            let mg = unsigned(d, 128, 128);
+            let mut xs = vec![
+                0u128, 1, d - 1, d, d.wrapping_add(1), u128::MAX, u128::MAX - 1,
+                1u128 << 127, (1u128 << 127) + 1, 0x0123_4567_89ab_cdef_0fed_cba9_8765_4321,
+            ];
+            let mut x = 1u128;
+            for _ in 0..64 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                xs.push(x);
+            }
+            for x in xs {
+                assert_eq!(eval_u(mg, x, 128), x / d, "d={d} x={x} {mg:?}");
             }
         }
     }
