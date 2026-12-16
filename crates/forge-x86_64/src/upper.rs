@@ -15,13 +15,13 @@
 //! reaches a `VEX` or legacy encoder with one fails to compile instead of
 //! naming `xmm0..xmm15` in its place.
 
-use forge_codegen::PRegSet;
+use forge_codegen::{PRegSet, Reg};
 
 use crate::X86Features;
 use crate::encode::VecLen;
 use crate::evex::{self, EvexOp};
 use crate::inst::{LoadOp, MInst, SseOp, StoreOp, sse};
-use crate::regs::simd;
+use crate::regs::{is_upper, simd};
 
 /// `FORGE_X86_NO_UPPER_XMM=1`: the allocator keeps to `xmm0..xmm14`.
 fn disabled() -> bool {
@@ -71,29 +71,68 @@ pub(crate) fn dearer_upper(mi: &MInst) -> bool {
     matches!(mi, MInst::VexAluImm256 { op: sse::VPBLENDD, .. })
 }
 
-/// The `EVEX` instruction that computes what the 256-bit `VEX` instruction
-/// `mi` computes, on the same registers.
-pub(crate) fn as_evex(mi: &MInst) -> Option<MInst> {
+/// The `EVEX` twin of `mi` together with whether any register operand of
+/// the original instruction is in `xmm16..xmm31`.
+fn as_evex_inner(mi: &MInst) -> Option<(MInst, bool)> {
     let ll = VecLen::L256;
+    let up = |r: Reg| r.as_preg().is_some_and(is_upper);
     Some(match *mi {
-        MInst::VexAlu256 { op, rd, rn, rm } => MInst::Evex { op: alu(op)?, ll, rd, rn, rm, imm: 0 },
-        MInst::VexAluImm256 { op: sse::PALIGNR, rd, rn, rm, imm } => MInst::Evex { op: &evex::VPALIGNR, ll, rd, rn, rm, imm },
+        MInst::VexAlu256 { op, rd, rn, rm } => {
+            (MInst::Evex { op: alu(op)?, ll, rd, rn, rm, imm: 0 }, up(rd) || up(rn) || up(rm))
+        }
+        MInst::VexAluImm256 { op: sse::PALIGNR, rd, rn, rm, imm } => {
+            (MInst::Evex { op: &evex::VPALIGNR, ll, rd, rn, rm, imm }, up(rd) || up(rn) || up(rm))
+        }
         // Each 128-bit half of `vperm2i128` is either half of either
         // input; `vshufi64x2` takes its low half from its first input and
         // its high half from its second: pass the inputs the halves come
         // from. No twin when a half is zeroed instead.
         MInst::VexAluImm256 { op: sse::VPERM2I128, rd, rn, rm, imm } if imm & 0x88 == 0 => {
             let from = |bit: u8| if imm & bit != 0 { rm } else { rn };
-            MInst::Evex { op: &evex::VSHUFI64X2, ll, rd, rn: from(0x02), rm: from(0x20), imm: (imm & 1) | (imm >> 4 & 1) << 1 }
+            (
+                MInst::Evex { op: &evex::VSHUFI64X2, ll, rd, rn: from(0x02), rm: from(0x20), imm: (imm & 1) | (imm >> 4 & 1) << 1 },
+                up(rd) || up(rn) || up(rm),
+            )
         }
-        MInst::VConcat { rd, lo, hi } => MInst::Evex { op: &evex::VINSERTI32X4, ll, rd, rn: lo, rm: hi, imm: 1 },
-        MInst::VHalfHi { rd, rn } => MInst::Evex { op: &evex::VEXTRACTI32X4, ll, rd, rn, rm: rn, imm: 1 },
-        MInst::VexUn256 { op: sse::VPBROADCASTD, rd, rn } => MInst::Evex { op: &evex::VPBROADCASTD, ll, rd, rn, rm: rn, imm: 0 },
-        MInst::VexUn256 { op: sse::VPBROADCASTQ, rd, rn } => MInst::Evex { op: &evex::VPBROADCASTQ, ll, rd, rn, rm: rn, imm: 0 },
-        MInst::VexUnImm256 { op, rd, rn, imm } => MInst::Evex { op: un_imm(op)?, ll, rd, rn, rm: rn, imm },
-        MInst::VexShiftImm256 { op, ext, rd, rn, amt } => MInst::Evex { op: shift_imm(op, ext)?, ll, rd, rn, rm: rn, imm: amt },
+        MInst::VConcat { rd, lo, hi } => {
+            (MInst::Evex { op: &evex::VINSERTI32X4, ll, rd, rn: lo, rm: hi, imm: 1 }, up(rd) || up(lo) || up(hi))
+        }
+        MInst::VHalfHi { rd, rn } => {
+            (MInst::Evex { op: &evex::VEXTRACTI32X4, ll, rd, rn, rm: rn, imm: 1 }, up(rd) || up(rn))
+        }
+        MInst::VexUn256 { op: sse::VPBROADCASTD, rd, rn } => {
+            (MInst::Evex { op: &evex::VPBROADCASTD, ll, rd, rn, rm: rn, imm: 0 }, up(rd) || up(rn))
+        }
+        MInst::VexUn256 { op: sse::VPBROADCASTQ, rd, rn } => {
+            (MInst::Evex { op: &evex::VPBROADCASTQ, ll, rd, rn, rm: rn, imm: 0 }, up(rd) || up(rn))
+        }
+        MInst::VexUnImm256 { op, rd, rn, imm } => {
+            (MInst::Evex { op: un_imm(op)?, ll, rd, rn, rm: rn, imm }, up(rd) || up(rn))
+        }
+        MInst::VexShiftImm256 { op, ext, rd, rn, amt } => {
+            (MInst::Evex { op: shift_imm(op, ext)?, ll, rd, rn, rm: rn, imm: amt }, up(rd) || up(rn))
+        }
         _ => return None,
     })
+}
+
+/// The `EVEX` instruction that computes what the 256-bit `VEX` instruction
+/// `mi` computes, on the same registers.
+pub(crate) fn as_evex(mi: &MInst) -> Option<MInst> {
+    as_evex_inner(mi).map(|(twin, _)| twin)
+}
+
+/// The `EVEX` twin of `mi` when any register operand of the original
+/// instruction is in `xmm16..xmm31`.
+///
+/// Checked on the original instruction rather than the twin: a twin may
+/// drop an unread input register (such as `vperm2i128` -> `vshufi64x2` when
+/// both halves come from one input), and falling back to `VEX` on the
+/// original instruction would still attempt to encode that dropped upper
+/// register.
+pub(crate) fn as_evex_for_upper(mi: &MInst) -> Option<MInst> {
+    let (twin, has_upper) = as_evex_inner(mi)?;
+    has_upper.then_some(twin)
 }
 
 /// `rd = op(rn, rm)`: the `EVEX` row with the same opcode and lanes.
@@ -248,6 +287,30 @@ mod tests {
             let want = [imm & 3, imm >> 4 & 3];
             let got = [half(rn, i & 1), half(rm, i >> 1 & 1)];
             assert_eq!(got, want, "{imm:#x}");
+        }
+    }
+
+    /// Any upper register in the original `vperm2i128` selects its EVEX twin,
+    /// even when the twin drops that unread input (`imm & 0x22 == 0` drops
+    /// `rm`, `imm & 0x22 == 0x22` drops `rn`).
+    #[test]
+    fn vperm2i128_upper_operand_always_selects_evex_twin() {
+        for imm in 0..=255u8 {
+            if imm & 0x88 != 0 {
+                continue;
+            }
+            for mask in 0..8u8 {
+                let rd = if mask & 1 != 0 { 16 } else { 1 };
+                let rn = if mask & 2 != 0 { 18 } else { 2 };
+                let rm = if mask & 4 != 0 { 31 } else { 3 };
+                let mi = MInst::VexAluImm256 { op: sse::VPERM2I128, rd: r(rd), rn: r(rn), rm: r(rm), imm };
+                let twin = as_evex_for_upper(&mi);
+                if mask == 0 {
+                    assert!(twin.is_none(), "all-low vperm2i128 imm={imm:#x} should stay VEX");
+                } else {
+                    assert_eq!(twin, as_evex(&mi), "upper vperm2i128 mask={mask:#b} imm={imm:#x} must take EVEX twin");
+                }
+            }
         }
     }
 
