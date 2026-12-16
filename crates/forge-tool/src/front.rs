@@ -4872,6 +4872,7 @@ fn config_sets_profile_dir_name(dirs: impl IntoIterator<Item = PathBuf>) -> Resu
 /// ancestors plus `CARGO_HOME`) sets `build.build-dir` or `build.target-dir`,
 /// or cannot be parsed locally (for example due to `include` or invalid TOML).
 /// Comments mentioning `build-dir` or `target-dir` return `false`.
+#[cfg(unix)]
 pub(crate) fn cargo_config_sets_target_or_build_dir(cwd: &Path) -> bool {
     let cargo_home = env_var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
     let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home));
