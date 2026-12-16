@@ -528,7 +528,9 @@ const RARE_SHARED_THRESHOLD: usize = 20;
 /// copies make the common path call-free, each further one adds as much code
 /// for a path that is no more likely than the others. Smaller callees cost
 /// about what their call does and are always taken; `Always` callees and
-/// dropped results are not counted.
+/// dropped results are not counted, and at O3 a `Hint` callee gets
+/// `REPEAT_MAX + 2` (the budget of a very hot PGO site): `#[inline]` is its
+/// author saying the call is worth removing.
 ///
 /// The sites of one block are not alternatives: they all run when the block
 /// does. In a loop (or in a function called from one) a copy taken there
@@ -5610,7 +5612,9 @@ fn inline_into(
                         REPEAT_COST
                     };
                     let counted = cost > rep_cost && !dropped && !feature_leaf && decls.func(callee).inline != InlineHint::Always;
-                    let rep_limit = if pgo_site == PgoSite::VeryHot { REPEAT_MAX + 2 } else { REPEAT_MAX };
+                    // At O3, a hinted callee gets a very hot site's budget: its author said the call is worth removing. O1 and O2 keep the tighter cap.
+                    let hinted_o3 = level == OptLevel::O3 && decls.func(callee).inline == InlineHint::Hint;
+                    let rep_limit = if pgo_site == PgoSite::VeryHot || hinted_o3 { REPEAT_MAX + 2 } else { REPEAT_MAX };
                     // (See `REPEAT_MAX` for the sites that run with a copy already taken.)
                     let same_run = rep_cost == REPEAT_COST && run_copies.contains(&(callee, run_of(&runs, b)));
                     if counted && !same_run && repeats.get(&callee).copied().unwrap_or(0) >= rep_limit {
@@ -9807,7 +9811,7 @@ block0(x: i64, y: i64):
         let mut arms = String::new();
         for k in 0..8 {
             cases.push(format!("{k}: block{}", k + 2));
-            if k < 3 {
+            if k < 6 {
                 writeln!(arms, "block{}:\n  r{k} = call @push_item(acc, i)\n  jump block11(r{k})", k + 2).unwrap();
             } else {
                 writeln!(arms, "block{}:\n  c{k} = iconst.i64 {k}\n  r{k} = iadd acc, c{k}\n  jump block11(r{k})", k + 2).unwrap();
@@ -9846,10 +9850,10 @@ block0(x: i64, y: i64):
         let (orig, opt) = optimize_early(&src);
         let f = opt.body(opt.decls.func_by_name("scan").unwrap()).unwrap();
         let push_id = opt.decls.func_by_name("push_item").unwrap();
-        // `REPEAT_MAX = 2` caps total copies out of 4 sites -> 2 calls remain,
+        // At O3 a hinted callee gets `REPEAT_MAX + 2 = 4` copies of 7 sites -> 3 calls remain,
         // and the switch's default target must NOT be one of the remaining calls.
         let remaining = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == push_id)).count();
-        assert_eq!(remaining, 2, "{opt}");
+        assert_eq!(remaining, 3, "{opt}");
         let sw_def = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
             InstData::Switch { table, .. } => Some(f.switches[table.index()].default.block),
             _ => None,
@@ -12214,7 +12218,7 @@ block0(sret: i64, f0: f32, f1: f32, f2: f32, f3: f32, f4: f32, f5: f32, f6: f32,
         );
         src.push_str(
             r#"
-func @scalar_leaf(i64, i64) -> i64 local inlinehint target_features "avx" {
+func @scalar_leaf(i64, i64) -> i64 local target_features "avx" {
 block0(a: i64, b: i64):
 "#,
         );
@@ -12387,7 +12391,7 @@ block0(out: i64, v: v256, k: i64):
         // inline via `tiny_callees`'s `feature_leaf` path.
         let mut src = String::from(
             r#"
-func @v128_scalar_leaf(i64, i64, i64) -> i64 local inlinehint target_features "avx2,fma" {
+func @v128_scalar_leaf(i64, i64, i64) -> i64 local target_features "avx2,fma" {
 block0(dst: i64, src: i64, a: i64):
   tmp = load.v128 notrap src
   store notrap tmp, dst
@@ -12403,7 +12407,7 @@ block0(dst: i64, src: i64, a: i64):
 
         src.push_str(
             r#"
-func @looping_v256_leaf(v256, v256, i64) -> v256 local inlinehint target_features "avx2,fma" {
+func @looping_v256_leaf(v256, v256, i64) -> v256 local target_features "avx2,fma" {
 block0(v: v256, w: v256, n: i64):
   jump block1(v, n)
 block1(acc: v256, i: i64):
@@ -14357,5 +14361,48 @@ block8:
                 "xcrate small leaf must NOT trigger xlimit floor in session-only target_features caller at {level:?}:\n{m}"
             );
         }
+    }
+    /// `#[inline]` is the author's word that a call is worth removing: a
+    /// hinted callee is copied past `REPEAT_MAX` sites of one caller, as a
+    /// very hot PGO site is (`REPEAT_MAX + 2`). `core::slice::memchr::memchr`
+    /// (#1408) is `#[inline]` and called several times in one std function,
+    /// and each call the cap leaves behind is a call on a hot path.
+    #[test]
+    fn hinted_callee_takes_copies_past_repeat_max() {
+        let callee = chain("v", "x", "y", 20); // cost 41: above REPEAT_NOLOOP_COST
+        // Live code, so the caller is large enough that `max_size` is not
+        // what stops the copies.
+        let prelude = chain("q", "x", "y", 200);
+        let mut sites = String::new();
+        let mut last = String::from("q200");
+        for k in 0..4 {
+            sites += &format!("  s{k} = call @hint_fn({last}, y)\n");
+            last = format!("s{k}");
+        }
+        let src = format!(
+            "func @hint_fn(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{callee}  return v20
+}}
+func @caller(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{prelude}{sites}  return {last}
+}}
+"
+        );
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        let h = m.decls.func_by_name("hint_fn").unwrap();
+        m.decls.funcs[h.index()].inline = InlineHint::Hint;
+        let c = m.decls.func_by_name("caller").unwrap();
+        m.decls.home = vec![0; m.decls.funcs.len()];
+        m.decls.home[h.index()] = 1;
+        m.decls.home[c.index()] = 2;
+        for id in [h, c] {
+            m.bodies[id.index()].as_mut().unwrap().pre_opt = true;
+        }
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+        assert!(!calls(&m, "caller", "hint_fn"), "every site of a hinted callee inlines:\n{m}");
     }
 }
