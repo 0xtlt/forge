@@ -177,11 +177,9 @@ fn respects_path_in(cache: &Path, path: &OsStr, cache_dir: &Path) -> bool {
     }
     // These settings override standard ccache compiler lookup. Keep explicit
     // ccache configurations in charge instead of installing aliases.
-    let Ok(out) = Command::new(cache)
-        .env("PATH", path)
-        .args(["--get-config=compiler", "--get-config=path"])
-        .output()
-    else {
+    let mut cmd = Command::new(cache);
+    cmd.env("PATH", path).args(["--get-config=compiler", "--get-config=path"]);
+    let Ok(out) = crate::child::output(&mut cmd) else {
         return false;
     };
     let ok = out.status.success() && out.stdout == b"\n\n";

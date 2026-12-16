@@ -1093,7 +1093,7 @@ impl Toolchain {
         if let Some(dir) = self.dir.as_deref().filter(|d| d.is_dir()) {
             cmd.current_dir(dir);
         }
-        let out = cmd.output().ok().filter(|o| o.status.success());
+        let out = crate::child::output(&mut cmd).ok().filter(|o| o.status.success());
         out.and_then(|o| String::from_utf8(o.stdout).ok()).is_some_and(|s| has_driver(Path::new(s.trim_end()), driver))
     }
 
@@ -1130,7 +1130,9 @@ fn pass_through_cargo() -> PathBuf {
 /// (`--version`, `+nightly -vV`...), without the last newline. None when that
 /// cargo is missing or fails; its errors go to our stderr.
 pub(crate) fn cargo_version(args: &[String]) -> Option<String> {
-    let out = Command::new(pass_through_cargo()).args(args).stdin(Stdio::null()).stderr(Stdio::inherit()).output().ok()?;
+    let mut cmd = Command::new(pass_through_cargo());
+    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::inherit());
+    let out = crate::child::output(&mut cmd).ok()?;
     let text = String::from_utf8(out.stdout).ok().filter(|text| out.status.success() && !text.trim().is_empty())?;
     Some(text.trim_end().to_string())
 }
@@ -1367,7 +1369,7 @@ fn unwrap_rustup_proxy(tool: PathBuf, kind: &str, dir: Option<&Path>) -> PathBuf
     if let Some(dir) = dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    let Some(out) = cmd.output().ok().filter(|o| o.status.success()) else {
+    let Some(out) = crate::child::output(&mut cmd).ok().filter(|o| o.status.success()) else {
         return tool;
     };
     let resolved = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
@@ -1381,7 +1383,7 @@ fn rustc_sysroot_in(rustc: &Path, dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    let out = crate::child::output(&mut cmd).ok().filter(|o| o.status.success())?;
     let text = String::from_utf8(out.stdout).ok()?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
@@ -1534,7 +1536,7 @@ fn tool_version_with_direct(
     if let Some(dir) = dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    let out = cmd.output().ok()?;
+    let out = crate::child::output(&mut cmd).ok()?;
     let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && valid(v))?;
     if let Some(cache) = &cache {
         let _ = write_cache_atomic(cache, &v);
@@ -1793,7 +1795,7 @@ fn find_rustup_toolchain(rustup_home: &Path, selected: Option<(&str, Source)>, p
             if let Some(d) = dir.filter(|d| d.is_dir()) {
                 c.current_dir(d);
             }
-            let out = c.output().ok().filter(|o| o.status.success())?;
+            let out = crate::child::output(&mut c).ok().filter(|o| o.status.success())?;
             Some(PathBuf::from(String::from_utf8(out.stdout).ok()?.trim()))
         };
         Toolchain::new_in(which("cargo")?, which("rustc")?, source, dir)
@@ -2582,7 +2584,7 @@ pub(crate) fn target_runner(args: &CargoArgs, tc: Option<&Toolchain>, triple: &s
         if place.cwd.is_dir() {
             cmd.current_dir(&place.cwd);
         }
-        let out = cmd.output().ok().filter(|o| o.status.success());
+        let out = crate::child::output(&mut cmd).ok().filter(|o| o.status.success());
         out.map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect()).unwrap_or_default()
     }))
 }
@@ -2602,7 +2604,7 @@ pub(crate) fn package_env(args: &CargoArgs, tc: &Toolchain, manifest: &Path) -> 
     for value in &args.config_args.overrides {
         query.arg("--config").arg(value);
     }
-    let Some(metadata) = query.output().ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()) else {
+    let Some(metadata) = crate::child::output(&mut query).ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()) else {
         return HashMap::new();
     };
     package_env_of(&metadata)
@@ -2730,8 +2732,8 @@ fn config_output(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &s
             query.arg(value);
         }
     }
-    let output = query.args(["-Zunstable-options", "config", "get", key, format, "--color=never"])
-        .output().map_err(|e| format!("querying Cargo {key}: {e}"))?;
+    query.args(["-Zunstable-options", "config", "get", key, format, "--color=never"]);
+    let output = crate::child::output(&mut query).map_err(|e| format!("querying Cargo {key}: {e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         if err.lines().any(|l| l == format!("error: config value `{key}` is not set")) {
@@ -3033,7 +3035,7 @@ fn probe_parallel_frontend_in(rustc: &Path, dir: Option<&Path>, timeout: Duratio
     if let Some(dir) = dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    let child = cmd.spawn();
+    let child = crate::child::spawn(&mut cmd);
     let mut child = child.ok()?;
     let stderr = child.stderr.take();
     let said = std::thread::spawn(move || {
@@ -3392,7 +3394,7 @@ fn collect_after_build(store_root: &Path) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
-    if let Ok(mut child) = cmd.spawn() {
+    if let Ok(mut child) = crate::child::spawn(&mut cmd) {
         // Reaped here when this process outlives it; adopted by init otherwise.
         std::thread::spawn(move || child.wait());
     }
@@ -3586,7 +3588,7 @@ fn exec_pass_through_cargo(
     if let Some(log) = timings_log {
         cmd.env(crate::timings::ENV, log);
     }
-    finish(cmd.status())
+    finish(crate::child::status(&mut cmd))
 }
 
 /// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
@@ -3658,7 +3660,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
                 if let Some(log) = timings_log {
                     cmd.env(crate::timings::ENV, log);
                 }
-                return finish(cmd.status());
+                return finish(crate::child::status(&mut cmd));
             }
         }
         let args = if builtin { without_forge_flags(args) } else { args.to_vec() };
@@ -4341,9 +4343,11 @@ pub(crate) fn workspace_metadata(tc: &Toolchain, manifest: &Path, overrides: &[S
     for value in overrides {
         query.arg("--config").arg(value);
     }
-    let output = query.env("RUSTC", &tc.rustc)
+    query
+        .env("RUSTC", &tc.rustc)
         .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"])
-        .arg(manifest).output().map_err(|e| format!("cargo metadata: {e}"))?;
+        .arg(manifest);
+    let output = crate::child::output(&mut query).map_err(|e| format!("cargo metadata: {e}"))?;
     if !output.status.success() {
         return Err(format!("cargo metadata: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
@@ -4502,7 +4506,8 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifes
     if !toolchain.nightly() {
         query.env("RUSTC_BOOTSTRAP", "1");
     }
-    let graph = query.env("RUSTC", &toolchain.rustc).args(args).args(["-Zunstable-options", "--unit-graph"]).output();
+    query.env("RUSTC", &toolchain.rustc).args(args).args(["-Zunstable-options", "--unit-graph"]);
+    let graph = crate::child::output(&mut query);
     let roots_publish = || -> Option<bool> {
         let output = graph.ok()?;
         if !output.status.success() {
@@ -7763,12 +7768,11 @@ fn install_release_toolchain(tc: &str) {
         return;
     };
     eprintln!("forge: installing the {tc} toolchain the backend needs (rustup)");
-    let ok = Command::new(rustup)
-        .args(crate::self_update::rustup_install_args(tc))
+    let mut cmd = Command::new(rustup);
+    cmd.args(crate::self_update::rustup_install_args(tc))
         // Setup's report is on stdout.
-        .stdout(std::process::Stdio::from(std::io::stderr()))
-        .status()
-        .is_ok_and(|s| s.success());
+        .stdout(std::process::Stdio::from(std::io::stderr()));
+    let ok = crate::child::status(&mut cmd).is_ok_and(|s| s.success());
     if !ok {
         eprintln!("forge: warning: rustup could not install the {tc} toolchain");
     }
