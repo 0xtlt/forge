@@ -6,7 +6,7 @@
 //!   duplication and no dispatch variable), or
 //! - A sound loop-switch state-machine dispatcher for irreducible CFGs.
 
-use forge_ir::analysis::{Cfg, DomTree};
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::{Block, Function};
 use smallvec::SmallVec;
 
@@ -43,8 +43,16 @@ pub struct ReducibleInfo {
     /// `else` edge, the other one leaving the loop. See
     /// `LowerCx::rotation`.
     pub loop_side: Vec<Option<bool>>,
+    /// Loop nesting depth of each block (empty when the function has no loops).
+    pub loop_depth: Vec<u32>,
     /// The dominator tree of the function.
     pub dom: Box<DomTree>,
+}
+
+impl ReducibleInfo {
+    pub fn loop_depth(&self, b: Block) -> u32 {
+        self.loop_depth.get(b.index()).copied().unwrap_or(0)
+    }
 }
 
 /// Analyze `func`'s CFG and produce a sound [`CfgPlan`].
@@ -129,6 +137,13 @@ pub fn analyze_cfg(func: &Function) -> CfgPlan {
         }
     }
 
+    let loop_depth = if is_loop_header.iter().any(|&h| h) {
+        let li = LoopInfo::compute(func, &cfg, &dom);
+        (0..nb).map(|i| li.loop_depth(Block(i as u32))).collect()
+    } else {
+        Vec::new()
+    };
+
     CfgPlan::Reducible(ReducibleInfo {
         entry,
         is_loop_header,
@@ -136,6 +151,7 @@ pub fn analyze_cfg(func: &Function) -> CfgPlan {
         merge_children,
         rpo_pos,
         loop_side,
+        loop_depth,
         dom: Box::new(dom),
     })
 }

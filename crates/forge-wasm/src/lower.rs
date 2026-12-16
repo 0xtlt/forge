@@ -1194,6 +1194,8 @@ impl<'a> LowerCx<'a> {
         // many of its users there are not terminators.
         let mut first_user = vec![u32::MAX; f.values.len()];
         let mut block_users = vec![0u32; f.values.len()];
+        let has_loops = reducible.is_some_and(|info| !info.loop_depth.is_empty());
+        let mut max_user_depth = if has_loops { vec![0u32; f.values.len()] } else { Vec::new() };
         // Instruction -> (index of its block in the layout, index in the block).
         let mut pos = vec![(u32::MAX, 0u32); f.insts.len()];
         for (bi, &b) in f.layout.iter().enumerate() {
@@ -1202,6 +1204,7 @@ impl<'a> LowerCx<'a> {
             }
         }
         for &b in &f.layout {
+            let bd = if has_loops { reducible.unwrap().loop_depth(b) } else { 0 };
             for &i in f.block_insts(b) {
                 let mut folded_once = match self.folded_addr(i) {
                     Some((a, hidden_base)) => {
@@ -1230,6 +1233,9 @@ impl<'a> LowerCx<'a> {
                         return;
                     }
                     user[v.index()] = i.index() as u32;
+                    if bd > 0 {
+                        max_user_depth[v.index()] = max_user_depth[v.index()].max(bd);
+                    }
                     if let Some(d) = f.value_inst(v)
                         && pos[d.index()].0 == pos[i.index()].0
                     {
@@ -1301,23 +1307,42 @@ impl<'a> LowerCx<'a> {
         // A value that does not depend on where it is computed is written
         // again at each use when that takes no more bytes than a local
         // (`local.set` once, `local.get` per use).
-        for (_, i) in f.layout_insts() {
+        let entry_immutable = f.entry_block().is_some_and(|eb| {
+            let mut has_pred = false;
+            for &b in &f.layout {
+                if let Some(term) = f.terminator(b) {
+                    f.for_each_dest(term, |bc| {
+                        if bc.block == eb {
+                            has_pred = true;
+                        }
+                    });
+                }
+            }
+            !has_pred
+        });
+        for (b, i) in f.layout_insts() {
             if self.skip[i.index()] {
                 continue;
             }
-            let Some(cost) = self.remat_cost(i) else { continue };
+            let Some(cost) = self.remat_cost(i, entry_immutable) else { continue };
             let v = f.first_result(i);
             if f.resolve(v) != v {
                 continue;
             }
             let n = uses[v.index()] - folded[v.index()];
-            let is_nonzero_stack_addr = matches!(
+            let is_nonzero_param_add = self.remat_param_add(i).is_some_and(|(_, off)| off != 0);
+            let is_nonzero_addr = matches!(
                 *f.inst(i),
                 InstData::StackAddr { slot, offset } if (self.slot_offsets[slot.index()] as i32).wrapping_add(offset) != 0
-            );
-            let remat = if is_nonzero_stack_addr && n == 2 && block_users[v.index()] >= 2 {
-                // Two uses in the same block: `local.tee` at first use + `local.get`
-                // saves 1 instruction, 1-2 bytes, and 1 executed instruction vs remat.
+            ) || is_nonzero_param_add;
+            let sinks_into_loop = is_nonzero_param_add
+                && match reducible {
+                    Some(info) => has_loops && max_user_depth[v.index()] > info.loop_depth(b),
+                    None => block_users[v.index()] < n,
+                };
+            let remat = if sinks_into_loop || (is_nonzero_addr && n == 2 && block_users[v.index()] >= 2) {
+                // Keep hoisted `entry_param + off` out of deeper loops, and for
+                // two uses in the same block `local.tee` + `local.get` beats remat.
                 false
             } else {
                 n * cost <= cost + 2 + 2 * n
@@ -1789,13 +1814,46 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// Matches `i32` `iadd(entry_param, iconst)` (in either operand order) where
+    /// `entry_param` is a single-local entry block parameter.
+    fn remat_param_add(&self, inst: Inst) -> Option<(u32, i32)> {
+        let f = self.func;
+        let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.inst(inst) else {
+            return None;
+        };
+        if f.value_type(f.first_result(inst)) != Type::I32 {
+            return None;
+        }
+        let entry = f.entry_block()?;
+        let as_param_const = |p: Value, c: Value| -> Option<(u32, i32)> {
+            let p = f.resolve(p);
+            let c = f.resolve(c);
+            let forge_ir::ValueDef::Param(pb, _) = f.value_def(p) else { return None };
+            if pb != entry || f.value_type(p) != Type::I32 {
+                return None;
+            }
+            let slot = self.value_locals[p.index()];
+            if slot.hi != u32::MAX {
+                return None;
+            }
+            let InstData::Iconst { imm, .. } = *f.value_inst_data(c)? else { return None };
+            Some((slot.lo, imm as i32))
+        };
+        as_param_const(a, b).or_else(|| as_param_const(b, a))
+    }
+
     /// Bytes it takes to write the result of `inst` at a use, for the
-    /// values that can be: constants and addresses of the frame or of a
-    /// symbol, the same wherever they are computed.
-    fn remat_cost(&self, inst: Inst) -> Option<u32> {
+    /// values that can be: constants, addresses of the frame or of a symbol,
+    /// and constant offsets from an immutable entry parameter.
+    fn remat_cost(&self, inst: Inst, entry_immutable: bool) -> Option<u32> {
         let sleb_len = |v: i64| {
             let mut buf = Vec::with_capacity(10);
             sleb64(&mut buf, v);
+            buf.len() as u32
+        };
+        let uleb_len = |v: u32| {
+            let mut buf = Vec::with_capacity(5);
+            uleb32(&mut buf, v);
             buf.len() as u32
         };
         Some(match *self.func.inst(inst) {
@@ -1817,6 +1875,11 @@ impl<'a> LowerCx<'a> {
             InstData::SymbolAddr { sym: Symbol::Data(_), .. } | InstData::TlsAddr { .. } => 6,
             InstData::SymbolAddr { sym: Symbol::Func(_), offset } => {
                 if offset == 0 { 6 } else { 8 + sleb_len(i64::from(offset)) }
+            }
+            InstData::Binary { op: BinaryOp::Iadd, .. } if entry_immutable => {
+                let (loc, off) = self.remat_param_add(inst)?;
+                let get = 1 + uleb_len(loc);
+                if off == 0 { get } else { get + 2 + sleb_len(i64::from(off)) }
             }
             _ => return None,
         })
@@ -2362,6 +2425,14 @@ impl<'a> LowerCx<'a> {
             }
             InstData::SymbolAddr { sym, offset } => self.emit_symbol_addr(sym, offset),
             InstData::TlsAddr { data } => self.emit_tls_addr(data, 0),
+            InstData::Binary { op: BinaryOp::Iadd, .. } => {
+                let (loc, off) = self.remat_param_add(inst).expect("remat param iadd");
+                self.emit_local_get(loc);
+                if off != 0 {
+                    self.emit_i32_const(off);
+                    self.emit_op(op::I32_ADD);
+                }
+            }
             ref other => unreachable!("not rematerializable: {other:?}"),
         }
     }
