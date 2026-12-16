@@ -555,27 +555,24 @@ pub(crate) fn cli_requested(sess: &rustc_session::Session) -> bool {
     matches!(sess.opts.cg.lto, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin)
 }
 
-/// The crate types `-C lto` is supported for: an executable, and a
-/// WebAssembly `cdylib`. Under `-C lto` rustc links no Rust object of an
-/// rlib, and the objects Forge links again ([`relink_upstream_objects`])
-/// are archives the linker takes members from only for undefined symbols.
-/// An executable needs nothing else; a wasm32 `cdylib`'s exports are
-/// `--export` arguments, which make the linker take those members. A
-/// native `cdylib` or `dylib` would lose the `#[no_mangle]` and `#[used]`
-/// items of dependencies nothing references (rustc's `symbols.o`, which
-/// holds them, is not made under LTO), and a `staticlib` is an archive,
-/// which no linker argument reaches.
+/// The crate types `-C lto` is supported for: an executable, a `cdylib` and
+/// a `staticlib`. Under `-C lto` rustc links no Rust object of an rlib, and
+/// the objects Forge links again ([`relink_upstream_objects`]) are archives
+/// the linker takes members from only for undefined symbols. An executable
+/// needs nothing else; a `cdylib`'s export contract ([`Exports`]) makes the
+/// linker take the members its `#[no_mangle]` and `#[used]` items are in
+/// (rustc's `symbols.o` is not made under LTO); a `staticlib` is an archive
+/// with no linker, so its upstream objects are added as modules of its own
+/// ([`upstream_archive_objects`]).
 pub(crate) fn check_cli_crate_types(sess: &rustc_session::Session, types: &[CrateType]) -> Result<(), String> {
     if !cli_requested(sess) {
         return Ok(());
     }
-    let wasm = sess.target.arch == rustc_target::spec::Arch::Wasm32;
-    match types.iter().find(|&&t| !(t == CrateType::Executable || t == CrateType::Rlib || (t == CrateType::Cdylib && wasm))) {
+    match types.iter().find(|&&t| !(t == CrateType::Executable || t == CrateType::Rlib || t == CrateType::Cdylib || t == CrateType::StaticLib)) {
         None => Ok(()),
         Some(t) => Err(format!(
-            "rustc_codegen_forge: `-C lto` is supported for executables{} only, not for a `{t}`; \
+            "rustc_codegen_forge: `-C lto` is supported for executables, cdylibs and staticlibs only, not for a `{t}`; \
              build without it (cargo: `lto = false`) or with `FORGE_LTO=1`",
-            if wasm { " and cdylibs" } else { " (and wasm32 cdylibs)" },
         )),
     }
 }
@@ -1087,11 +1084,15 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     let dylib = types == [CrateType::Dylib] && dylib_enabled();
     // A WebAssembly `cdylib` (a module whose exports JavaScript or a host
     // calls) is a whole program under the contract of its exports.
-    let cdylib = types == [CrateType::Cdylib] && tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
-    if !dylib && !cdylib && (types != [CrateType::Executable] || (auto() && tcx.sess.opts.test)) {
+    let cdylib = types == [CrateType::Cdylib];
+    // A `staticlib` under `-C lto`: rustc bundles no Rust object of an rlib
+    // into the archive, so the whole-program step is what puts the
+    // dependencies' code in the crate's own object.
+    let staticlib = types == [CrateType::StaticLib] && cli_requested(tcx.sess);
+    if !dylib && !cdylib && !staticlib && (types != [CrateType::Executable] || (auto() && tcx.sess.opts.test)) {
         return Role::None;
     }
-    let crate_type = if dylib { CrateType::Dylib } else if cdylib { CrateType::Cdylib } else { CrateType::Executable };
+    let crate_type = if dylib { CrateType::Dylib } else if cdylib { CrateType::Cdylib } else if staticlib { CrateType::StaticLib } else { CrateType::Executable };
     use rustc_middle::middle::dependency_format::Linkage;
     let formats = tcx.dependency_formats(());
     let Some(list) = formats.get(&crate_type) else { return Role::None };
@@ -6289,4 +6290,356 @@ pub(crate) fn relink_upstream_objects(sess: &rustc_session::Session, info: &mut 
     if group {
         info.used_libraries.push(arg("--end-group"));
     }
+}
+
+/// Whether an archive member is a native object file (ELF, Mach-O or COFF),
+/// as opposed to LLVM bitcode (`BC\xc0\xde`, or the wrapper), metadata or a
+/// linker script.
+fn is_native_object(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        || bytes.starts_with(&[0x64, 0x86])
+        || bytes.starts_with(&[0x64, 0xaa])
+        || bytes.starts_with(&[0x4c, 0x01])
+        || bytes.starts_with(&[0x01, 0x4c])
+}
+
+/// Under `-C lto` rustc archives no Rust object of the upstream rlibs: the
+/// ones the whole-program step did not merge are handed to the linker from
+/// their rlibs ([`relink_upstream_objects`]). A `staticlib` has no linker
+/// invocation, so its archive takes those objects as modules of its own.
+///
+/// Only the plain `staticlib` output (a conventional `crate-type =
+/// ["staticlib"]`): a compilation that also makes an rlib shares these
+/// modules with it, where duplicate objects would outlive the archive.
+pub(crate) fn upstream_archive_objects(
+    sess: &rustc_session::Session,
+    outputs: &rustc_session::config::OutputFilenames,
+    info: &rustc_codegen_ssa::CrateInfo,
+) -> Result<Vec<rustc_codegen_ssa::CompiledModule>, String> {
+    use rustc_codegen_ssa::{CompiledModule, ModuleKind};
+    use rustc_middle::middle::dependency_format::Linkage;
+    use rustc_session::config::OutputType;
+    if !drops_upstream_objects(sess) || info.crate_types != [CrateType::StaticLib] {
+        return Ok(Vec::new());
+    }
+    let Some(list) = info.dependency_formats.get(&CrateType::StaticLib) else {
+        return Ok(Vec::new());
+    };
+    let merged = crate::driver::merged();
+    let mut rlibs: Vec<PathBuf> = Vec::new();
+    for &cnum in &info.used_crates {
+        if list.get(cnum) != Some(&Linkage::Static)
+            || info.compiler_builtins == Some(cnum)
+            || info.is_no_builtins.contains(&cnum)
+        {
+            continue;
+        }
+        let Some(rlib) = info.used_crate_source.get(&cnum).and_then(|s| s.rlib.clone()) else {
+            continue;
+        };
+        if merged.contains(&sidecar(&rlib)) || rlibs.contains(&rlib) {
+            continue;
+        }
+        rlibs.push(rlib);
+    }
+    let mut modules = Vec::new();
+    for rlib in &rlibs {
+        let data = std::fs::read(rlib).map_err(|e| format!("rustc_codegen_forge: reading {}: {e}", rlib.display()))?;
+        let archive = object::read::archive::ArchiveFile::parse(&*data)
+            .map_err(|e| format!("rustc_codegen_forge: {} is not an archive: {e}", rlib.display()))?;
+        for member in archive.members() {
+            let member = member.map_err(|e| format!("rustc_codegen_forge: reading {}: {e}", rlib.display()))?;
+            if matches!(member.name(), b"lib.rmeta" | b"lib.rmeta-link" | b"rust.metadata.bin" | b"/" | b"//") {
+                continue;
+            }
+            let Ok(bytes) = member.data(&*data) else { continue };
+            // Bitcode and other non-object members are the linker plugin's, not
+            // a native archive's.
+            if !is_native_object(bytes) {
+                continue;
+            }
+            let i = modules.len();
+            let path = outputs.temp_path_for_cgu(OutputType::Object, &format!("forge-upstream.{i}"));
+            std::fs::write(&path, bytes).map_err(|e| format!("rustc_codegen_forge: writing {}: {e}", path.display()))?;
+            modules.push(CompiledModule {
+                name: format!("forge-upstream.{i}"),
+                kind: ModuleKind::Regular,
+                object: Some(path),
+                global_asm_object: None,
+                dwarf_object: None,
+                bytecode: None,
+                assembly: None,
+                llvm_ir: None,
+                #[cfg(not(forge_rustc_1_100))]
+                links_from_incr_cache: Vec::new(),
+            });
+        }
+    }
+    Ok(modules)
+}
+
+
+/// `-C lto` on a `staticlib`: rustc archives no Rust object of an rlib, so
+/// the whole-program step merges the Forge dependencies into the crate's own
+/// object, and the archive gets the upstream objects it would have taken from
+/// their rlibs (std's) as modules of its own. A C program links and runs it.
+#[cfg(unix)]
+#[test]
+fn cli_lto_staticlib_archive_is_complete_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-cli-lto-staticlib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dep_rs = dir.join("forge_dep.rs");
+    let sl_rs = dir.join("forge_sl.rs");
+    let main_c = dir.join("main.c");
+    std::fs::write(
+        &dep_rs,
+        r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_dep_export() -> u32 { 41 }
+
+pub fn forge_dep_value() -> u32 { 41 }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &sl_rs,
+        r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_sl_entry() -> u32 { dep::forge_dep_value() + 1 }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &main_c,
+        r#"
+#include <stdio.h>
+extern unsigned forge_sl_entry(void);
+extern unsigned forge_dep_export(void);
+int main(void) {
+    unsigned a = forge_sl_entry();
+    unsigned b = forge_dep_export();
+    printf("%u %u\n", a, b);
+    return a == 42 && b == 41 ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let dep_rlib = dir.join("libforge_dep.rlib");
+    let dep_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=2", "--crate-type=rlib", "--crate-name=forge_dep"])
+        .arg(&dep_rs)
+        .arg("-o")
+        .arg(&dep_rlib)
+        .output()
+        .unwrap();
+    assert!(dep_out.status.success(), "forge_dep failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+
+    let archive = dir.join("libforge_sl.a");
+    let sl_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=2", "--crate-type=staticlib", "--crate-name=forge_sl"])
+        .arg("--extern")
+        .arg(format!("dep={}", dep_rlib.display()))
+        .arg(&sl_rs)
+        .arg("-o")
+        .arg(&archive)
+        .arg("-Clto=thin")
+        .output()
+        .unwrap();
+    assert!(
+        sl_out.status.success(),
+        "a staticlib under `-C lto` must build:\n{}",
+        String::from_utf8_lossy(&sl_out.stderr)
+    );
+
+    // The merged dependency ABI is defined, and std's objects are in the
+    // archive (without them nothing defines the allocator shims).
+    let nm = Command::new("nm").arg(&archive).output().unwrap();
+    assert!(nm.status.success(), "nm failed");
+    let syms = String::from_utf8_lossy(&nm.stdout);
+    for sym in ["forge_sl_entry", "forge_dep_export"] {
+        assert!(
+            syms.lines().any(|l| l.contains(sym) && l.contains(" T ")),
+            "{sym} is not defined in the archive:\n{syms}"
+        );
+    }
+
+    // A C program links the archive and runs: the archive is complete.
+    let exe = dir.join("forge_sl_prog");
+    let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let mut cc_cmd = Command::new(&cc);
+    cc_cmd.arg(&main_c).arg(&archive).arg("-o").arg(&exe);
+    if !cfg!(target_os = "macos") {
+        cc_cmd.args(["-lpthread", "-ldl", "-lm"]);
+    }
+    let cc_out = cc_cmd.output().unwrap();
+    assert!(
+        cc_out.status.success(),
+        "linking the staticlib from C failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let run = Command::new(&exe).output().unwrap();
+    assert!(run.status.success(), "the C program failed");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42 41");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+/// `-C lto` on a native `cdylib`: the export contract keeps the C ABI of the
+/// crate and of its dependencies (`#[no_mangle]`), and std comes from its
+/// rlibs as for an executable. A C program links and runs it.
+#[cfg(unix)]
+#[test]
+fn cli_lto_cdylib_keeps_dependency_exports_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-cli-lto-cdylib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dep_rs = dir.join("forge_dep.rs");
+    let cd_rs = dir.join("forge_cd.rs");
+    let main_c = dir.join("main.c");
+    std::fs::write(
+        &dep_rs,
+        r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_dep_export() -> u32 { 41 }
+
+pub fn forge_dep_value() -> u32 { 41 }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cd_rs,
+        r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_cd_entry() -> u32 { dep::forge_dep_value() + 1 }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &main_c,
+        r#"
+#include <stdio.h>
+extern unsigned forge_cd_entry(void);
+extern unsigned forge_dep_export(void);
+int main(void) {
+    unsigned a = forge_cd_entry();
+    unsigned b = forge_dep_export();
+    printf("%u %u\n", a, b);
+    return a == 42 && b == 41 ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    let dep_rlib = dir.join("libforge_dep.rlib");
+    let dep_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=2", "--crate-type=rlib", "--crate-name=forge_dep"])
+        .arg(&dep_rs)
+        .arg("-o")
+        .arg(&dep_rlib)
+        .output()
+        .unwrap();
+    assert!(dep_out.status.success(), "forge_dep failed:\n{}", String::from_utf8_lossy(&dep_out.stderr));
+
+    let cdylib = dir.join(format!("libforge_cd.{ext}"));
+    let cd_out = clean_cmd()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=2", "--crate-type=cdylib", "--crate-name=forge_cd"])
+        .arg("--extern")
+        .arg(format!("dep={}", dep_rlib.display()))
+        .arg(&cd_rs)
+        .arg("-o")
+        .arg(&cdylib)
+        .arg("-Clto=thin")
+        .output()
+        .unwrap();
+    assert!(
+        cd_out.status.success(),
+        "a cdylib under `-C lto` must build:\n{}",
+        String::from_utf8_lossy(&cd_out.stderr)
+    );
+
+    // The C program resolves both the crate's and the dependency's exports.
+    let exe = dir.join("forge_cd_prog");
+    let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let mut cc_cmd = Command::new(&cc);
+    cc_cmd
+        .arg(&main_c)
+        .arg(format!("-L{}", dir.display()))
+        .arg("-lforge_cd")
+        .arg(format!("-Wl,-rpath,{}", dir.display()))
+        .arg("-o")
+        .arg(&exe);
+    if !cfg!(target_os = "macos") {
+        cc_cmd.args(["-lpthread", "-ldl", "-lm"]);
+    }
+    let cc_out = cc_cmd.output().unwrap();
+    assert!(
+        cc_out.status.success(),
+        "linking the cdylib from C failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let run = Command::new(&exe).output().unwrap();
+    assert!(run.status.success(), "the C program failed");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42 41");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

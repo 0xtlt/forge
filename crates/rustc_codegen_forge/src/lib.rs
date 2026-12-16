@@ -443,6 +443,11 @@ impl CodegenBackend for ForgeCodegenBackend {
         hide_rust_symbols_of_executable(sess, &mut crate_info);
         let linked_drop_sidecars = lto::filter_dylib_link_exports(sess, &mut crate_info, &compiled_modules);
         lto::relink_upstream_objects(sess, &mut crate_info);
+        let mut compiled_modules = compiled_modules;
+        match lto::upstream_archive_objects(sess, outputs, &crate_info) {
+            Ok(more) => compiled_modules.modules.extend(more),
+            Err(e) => sess.dcx().fatal(e),
+        }
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
         #[cfg(forge_sectioned_std)]
         let _sectioned = windows_std_archive(sess, &mut crate_info);
