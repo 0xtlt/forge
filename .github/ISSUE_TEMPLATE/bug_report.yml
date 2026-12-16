@@ -9,6 +9,7 @@ body:
     attributes:
       value: |
         Use this form for broken behavior, miscompilations, regressions, crashes, or reliability problems.
+        If a Forge-built binary runs slower than LLVM, use **Runtime performance slower than LLVM**. For slow builds or cache misses, use **Compile time or cache slower than Cargo/LLVM**.
         For security vulnerabilities, follow [SECURITY.md](https://github.com/0xtlt/forge/blob/main/SECURITY.md).
         Search existing issues first and keep the report focused on one problem.
 
