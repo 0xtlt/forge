@@ -1739,20 +1739,37 @@ fn parse_header_name(s: &[u8], i: &mut usize) -> Option<(IncludeKind, String)> {
     if *i == start || s.get(*i) != Some(&close) {
         return None;
     }
-    let name = std::str::from_utf8(&s[start..*i]).ok()?.to_string();
+    let raw = &s[start..*i];
+    // ISO C 6.4.7p3: `'`, `\`, `/*`, `//` (and `"` inside `<...>`) in a header
+    // name are undefined behavior where compilers may disagree on tokenization.
+    if memchr::memchr(b'\\', raw).is_some()
+        || memchr::memchr(b'\'', raw).is_some()
+        || (kind == IncludeKind::Angle && memchr::memchr(b'"', raw).is_some())
+        || memchr::memmem::find(raw, b"/*").is_some()
+        || memchr::memmem::find(raw, b"//").is_some()
+    {
+        return None;
+    }
+    let name = std::str::from_utf8(raw).ok()?.to_string();
     *i += 1;
     Some((kind, name))
 }
 
-fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) {
+/// Skips a `"..."` or `'...'` literal on a single logical line.
+/// Returns `false` if the quote is unterminated before line break/EOF and
+/// skipped over `/*` or `//*`, where compilers can disagree on comment state
+/// (for instance inside an inactive `#if 0` block).
+fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) -> bool {
     *i += 1;
+    let content_start = *i;
     while *i < s.len() {
         let b = s[*i];
         if is_line_break(b) {
             // An unescaped line break ends the quote/apostrophe scan without
-            // consuming it, so `at_line_start` resets cleanly on the next line
-            // (e.g. `#warning don't edit` followed by `#embed`/`#include`).
-            break;
+            // consuming it, so `at_line_start` resets cleanly on the next line.
+            let skipped = &s[content_start..*i];
+            return memchr::memmem::find(skipped, b"/*").is_none()
+                && memchr::memmem::find(skipped, b"//*").is_none();
         }
         if b == b'\\' {
             if *i + 1 < s.len() && !is_line_break(s[*i + 1]) {
@@ -1764,9 +1781,97 @@ fn skip_quoted(s: &[u8], i: &mut usize, quote: u8) {
         }
         *i += 1;
         if b == quote {
-            break;
+            return true;
         }
     }
+    let skipped = &s[content_start..*i];
+    memchr::memmem::find(skipped, b"/*").is_none()
+        && memchr::memmem::find(skipped, b"//*").is_none()
+}
+
+/// Returns `true` if a `#pragma` line invokes a file-reading or PCH/module
+/// pragma (e.g. `#pragma GCC dependency`, `#pragma clang module`, `#pragma GCC pch`,
+/// `#pragma GCC pch_preprocess`, `#pragma include_alias`).
+fn pragma_line_is_opaque(line: &[u8]) -> bool {
+    if memchr::memmem::find(line, b"pch_preprocess").is_some()
+        || memchr::memmem::find(line, b"include_alias").is_some()
+    {
+        return true;
+    }
+    let mut i = 0;
+    let mut first: Option<&[u8]> = None;
+    let mut second: Option<&[u8]> = None;
+    while i < line.len() {
+        if is_horiz_space(line[i]) {
+            i += 1;
+            continue;
+        }
+        if line.get(i..i + 2) == Some(b"//") {
+            break;
+        }
+        if line[i] == b'"' || line[i] == b'\'' {
+            let quote = line[i];
+            if !skip_quoted(line, &mut i, quote) {
+                return true;
+            }
+            continue;
+        }
+        if is_ident_start(line[i]) {
+            let ident = read_ident(line, &mut i).unwrap_or_default();
+            if first.is_none() {
+                first = Some(ident);
+            } else if second.is_none() {
+                second = Some(ident);
+            }
+            if matches!(ident, b"dependency" | b"pch_preprocess" | b"include_alias") {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    matches!(
+        (first, second),
+        (Some(b"clang"), Some(b"module"))
+            | (Some(b"GCC"), Some(b"pch" | b"pch_preprocess" | b"dependency"))
+    )
+}
+
+/// Defense-in-depth raw scan for `#` followed by optional horizontal whitespace
+/// or comments and the `embed` directive keyword.
+fn has_raw_embed_directive(s: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some(off) = memchr::memchr(b'#', &s[pos..]) {
+        let mut j = pos + off + 1;
+        if !skip_horiz_and_comments(s, &mut j) {
+            return true;
+        }
+        if s[j..].starts_with(b"embed") && !s.get(j + 5).is_some_and(|&b| is_ident_cont(b)) {
+            return true;
+        }
+        pos = pos + off + 1;
+    }
+    false
+}
+
+/// Defense-in-depth raw-byte safety net on the spliced source buffer: bails out
+/// unconditionally if any time/embed/builtin-path/legacy-`__has_include__` token
+/// appears anywhere in raw bytes so comment/string desyncs can never hide them.
+fn has_raw_opaque_token(s: &[u8]) -> bool {
+    [
+        &b"__TIME__"[..],
+        b"__DATE__",
+        b"__TIMESTAMP__",
+        b"__has_embed",
+        b"__has_include__",
+        b"__has_include_next__",
+        b"__builtin_FILE",
+        b"__builtin_source_location",
+        b"pch_preprocess",
+    ]
+    .iter()
+    .any(|needle| memchr::memmem::find(s, needle).is_some())
+        || has_raw_embed_directive(s)
 }
 
 /// Returns `true` if `bytes` contains any of the 9 ISO C trigraph sequences
@@ -1807,9 +1912,13 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         return None;
     }
     let s = spliced.as_ref();
+    if has_raw_opaque_token(s) {
+        return None;
+    }
     let mut i = 0usize;
     let mut at_line_start = true;
     let mut directives = Vec::new();
+    let mut accounted_has_include: HashSet<usize> = HashSet::new();
     let mut uses_file_macro = false;
 
     while i < s.len() {
@@ -1851,7 +1960,9 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         // String and character literals.
         if b == b'"' || b == b'\'' {
             at_line_start = false;
-            skip_quoted(s, &mut i, b);
+            if !skip_quoted(s, &mut i, b) {
+                return None;
+            }
             continue;
         }
         // Preprocessing numbers: bail out on `'` (C17 vs C++14/C23 digit
@@ -1880,7 +1991,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             if !skip_horiz_and_comments(s, &mut i) {
                 return None;
             }
-            if s.get(i).is_some_and(|&c| c >= 0x80) {
+            if s.get(i).is_some_and(|&c| c >= 0x80 || c == b'\\') {
                 return None;
             }
             let Some(kw) = read_ident(s, &mut i) else {
@@ -1893,11 +2004,17 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     }
                     let (kind, name) = parse_header_name(s, &mut i)?;
                     directives.push(IncludeDirective { kind, next: kw == b"include_next", name });
+                    // Allow ONLY horizontal whitespace and well-formed comments up to
+                    // line break; bail out on any other trailing token (`"`, `'`, etc.)
+                    // so `#include "a.h" "/*"` can never open a bogus block comment.
                     while i < s.len() && !is_line_break(s[i]) {
-                        if s.get(i..i + 2) == Some(b"//") {
+                        if is_horiz_space(s[i]) {
+                            i += 1;
+                        } else if s.get(i..i + 2) == Some(b"//") {
                             if s.get(i + 2) == Some(&b'*') {
                                 return None;
                             }
+                            i += 2;
                             while i < s.len() && !is_line_break(s[i]) {
                                 i += 1;
                             }
@@ -1907,23 +2024,53 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                             let end = memchr::memmem::find(&s[i..], b"*/")?;
                             i += end + 2;
                         } else {
-                            i += 1;
+                            return None;
                         }
                     }
                 }
                 b"embed" => return None,
-                b"ifdef" | b"ifndef" => {
+                b"warning" | b"error" => {
+                    // Clang treats `#warning` / `#error` text raw (without opening `/*`
+                    // comments) whereas GCC lexes comments there. Read to EOL so lone
+                    // apostrophes like `#warning don't` stay clean, and bail out on `/*`
+                    // or `//*`.
+                    let line_start = i;
+                    while i < s.len() && !is_line_break(s[i]) {
+                        i += 1;
+                    }
+                    let line = &s[line_start..i];
+                    if memchr::memmem::find(line, b"/*").is_some()
+                        || memchr::memmem::find(line, b"//*").is_some()
+                    {
+                        return None;
+                    }
+                }
+                b"ifdef" | b"ifndef" | b"elifdef" | b"elifndef" => {
                     if !skip_horiz_and_comments(s, &mut i) {
                         return None;
                     }
-                    let _ = read_ident(s, &mut i);
+                    let ident_start = i;
+                    if let Some(name) = read_ident(s, &mut i) {
+                        if matches!(name, b"__has_include" | b"__has_include_next") {
+                            accounted_has_include.insert(ident_start);
+                        } else if matches!(name, b"__has_include__" | b"__has_include_next__") {
+                            return None;
+                        }
+                    }
                 }
                 b"undef" => {
                     if !skip_horiz_and_comments(s, &mut i) {
                         return None;
                     }
                     if let Some(name) = read_ident(s, &mut i)
-                        && matches!(name, b"__has_include" | b"__has_include_next" | b"__has_embed")
+                        && matches!(
+                            name,
+                            b"__has_include"
+                                | b"__has_include_next"
+                                | b"__has_include__"
+                                | b"__has_include_next__"
+                                | b"__has_embed"
+                        )
                     {
                         return None;
                     }
@@ -1932,8 +2079,9 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     if !skip_horiz_and_comments(s, &mut i) {
                         return None;
                     }
+                    let ident_start = i;
                     if let Some(name) = read_ident(s, &mut i) {
-                        if name == b"__has_embed" {
+                        if matches!(name, b"__has_embed" | b"__has_include__" | b"__has_include_next__") {
                             return None;
                         }
                         if matches!(name, b"__has_include" | b"__has_include_next") {
@@ -1955,10 +2103,13 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                             }
                             let mut rest = Vec::new();
                             while i < s.len() && !is_line_break(s[i]) {
-                                if s.get(i..i + 2) == Some(b"//") {
+                                if is_horiz_space(s[i]) {
+                                    i += 1;
+                                } else if s.get(i..i + 2) == Some(b"//") {
                                     if s.get(i + 2) == Some(&b'*') {
                                         return None;
                                     }
+                                    i += 2;
                                     while i < s.len() && !is_line_break(s[i]) {
                                         i += 1;
                                     }
@@ -1967,16 +2118,17 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                                     i += 2;
                                     let end = memchr::memmem::find(&s[i..], b"*/")?;
                                     i += end + 2;
-                                } else {
-                                    if !is_horiz_space(s[i]) {
-                                        rest.push(s[i]);
-                                    }
+                                } else if matches!(s[i], b'0' | b'(' | b')') {
+                                    rest.push(s[i]);
                                     i += 1;
+                                } else {
+                                    return None;
                                 }
                             }
                             if rest != b"0" && rest != b"(0)" {
                                 return None;
                             }
+                            accounted_has_include.insert(ident_start);
                         }
                     }
                 }
@@ -1986,14 +2138,28 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         i += 1;
                     }
                     let line = &s[line_start..i];
-                    if memchr::memmem::find(line, b"pch_preprocess").is_some()
-                        || memchr::memmem::find(line, b"clang module").is_some()
-                        || memchr::memmem::find(line, b"GCC pch").is_some()
+                    if memchr::memmem::find(line, b"/*").is_some()
+                        || memchr::memmem::find(line, b"//*").is_some()
+                        || pragma_line_is_opaque(line)
                     {
                         return None;
                     }
                 }
-                _ => {}
+                b"if" | b"elif" | b"else" | b"endif" | b"line" | b"ident" | b"sccs" => {}
+                _ => {
+                    // Unknown/non-standard directive: bail out if `/*` or `//*` appears
+                    // on the line in case a compiler treats the directive body raw.
+                    let mut j = i;
+                    while j < s.len() && !is_line_break(s[j]) {
+                        j += 1;
+                    }
+                    let line = &s[i..j];
+                    if memchr::memmem::find(line, b"/*").is_some()
+                        || memchr::memmem::find(line, b"//*").is_some()
+                    {
+                        return None;
+                    }
+                }
             }
             continue;
         }
@@ -2002,6 +2168,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         // does, so `#define R` + `R"(";` tokenizes differently by language.
         if is_ident_start(b) {
             at_line_start = false;
+            let ident_start = i;
             let ident = read_ident(s, &mut i)?;
             if matches!(ident, b"R" | b"u8R" | b"uR" | b"UR" | b"LR") && s.get(i) == Some(&b'"') {
                 return None;
@@ -2013,7 +2180,9 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                 | b"__builtin_FILE"
                 | b"__builtin_source_location"
                 | b"pch_preprocess"
-                | b"__has_embed" => {
+                | b"__has_embed"
+                | b"__has_include__"
+                | b"__has_include_next__" => {
                     return None;
                 }
                 b"__FILE__" | b"__BASE_FILE__" => {
@@ -2031,14 +2200,26 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                             return None;
                         }
                     }
-                    if read_ident(s, &mut i).is_some() {
+                    let name_start = i;
+                    if let Some(name) = read_ident(s, &mut i) {
+                        let mut closed_ok = true;
                         if paren {
                             if !skip_horiz_and_comments(s, &mut i) {
                                 return None;
                             }
                             if s.get(i) == Some(&b')') {
                                 i += 1;
+                            } else {
+                                closed_ok = false;
                             }
+                        }
+                        if closed_ok && matches!(name, b"__has_include" | b"__has_include_next") {
+                            let mut peek = i;
+                            if skip_horiz_and_comments(s, &mut peek) && s.get(peek) != Some(&b'(') {
+                                accounted_has_include.insert(name_start);
+                            }
+                        } else if matches!(name, b"__has_include__" | b"__has_include_next__") {
+                            return None;
                         }
                     } else {
                         i = save;
@@ -2057,6 +2238,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         return None;
                     }
                     i += 1;
+                    accounted_has_include.insert(ident_start);
                     directives.push(IncludeDirective {
                         kind,
                         next: ident == b"__has_include_next",
@@ -2070,6 +2252,51 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         at_line_start = false;
         i += 1;
     }
+
+    // Defense-in-depth safety net: verify every raw `__has_include` /
+    // `__has_include_next` occurrence in the spliced buffer was either parsed
+    // by the main scanner or matches an already-tracked literal directive
+    // (such as macOS SDK `#endif /* !__has_include(<ptrcheck.h>) */`).
+    for pos in memchr::memmem::find_iter(s, b"__has_include") {
+        if accounted_has_include.contains(&pos) {
+            continue;
+        }
+        if pos > 0 && is_ident_cont(s[pos - 1]) {
+            continue;
+        }
+        let (next, after) = if s[pos..].starts_with(b"__has_include_next") {
+            (true, pos + b"__has_include_next".len())
+        } else {
+            (false, pos + b"__has_include".len())
+        };
+        if s.get(after).is_some_and(|&b| is_ident_cont(b)) {
+            continue;
+        }
+        let mut j = after;
+        if !skip_ws_and_comments(s, &mut j) || s.get(j) != Some(&b'(') {
+            return None;
+        }
+        j += 1;
+        if !skip_ws_and_comments(s, &mut j) {
+            return None;
+        }
+        let (kind, name) = parse_header_name(s, &mut j)?;
+        if !skip_ws_and_comments(s, &mut j) || s.get(j) != Some(&b')') {
+            return None;
+        }
+        let dir = IncludeDirective { kind, next, name };
+        if !directives.contains(&dir) {
+            return None;
+        }
+    }
+
+    if !uses_file_macro
+        && (memchr::memmem::find(s, b"__FILE__").is_some()
+            || memchr::memmem::find(s, b"__BASE_FILE__").is_some())
+    {
+        uses_file_macro = true;
+    }
+
     Some(FileScan { directives, uses_file_macro })
 }
 
@@ -3121,23 +3348,33 @@ mod tests {
 
     #[test]
     fn direct_scanner_extracts_includes_and_rejects_opaque_constructs() {
-        let src = br#"
-/* comment with __TIMESTAMP__ and #include MACRO */
-// line comment with __has_include(MACRO)
+        let src = br##"
+/* comment with #include MACRO */
 #if !defined(__has_include)
 #  define __has_include(x) 0
 #endif
 #ifdef __has_include
 #  if __has_include("opt.h") && __has_include(<sys/foo.h>)
-#    include "opt.h"
-#  endif
+#    include "opt.h" /* trailing comment */ // trailing line comment
+#  endif /* !__has_include(<sys/foo.h>) */
+#endif
+#pragma once
+#pragma GCC diagnostic ignored "-Wunused"
+#pragma message("don't warn")
+#ident "/*"
+#line 1 "/*"
+#sccs "/*"
+#define X /*
+*/ 1
+#if 0
+don't edit
 #endif
 #inc\
 lude "spliced.h"
 #include_next <limits.h>
-const char *s = "__TIMESTAMP__ #include BAD";
+const char *s = "#include BAD /*";
 const char *f = __FILE__;
-"#;
+"##;
         let scan = scan_source_for_direct(src).expect("valid C/C++ should scan cleanly");
         assert!(scan.uses_file_macro);
         assert_eq!(
@@ -3192,6 +3429,43 @@ const char *f = __FILE__;
             "int x;\n\0#embed \"data.bin\"\n",
             "\u{feff}#embed \"data.bin\"\n",
             "int x;\n\u{00a0}#embed \"data.bin\"\n",
+            // R4 P1 & P1b: trailing tokens on #include / #include_next / #import.
+            "#include \"a.h\" \"/*\"\n#if __has_include(\"opt.h\")\n#endif\n/* */\n",
+            "#include \"a.h\" '/*'\n#if __has_include(\"opt.h\")\n#endif\n/* */\n",
+            "#include_next <a.h> \"/*\"\n",
+            "#import \"a.h\" trailing\n",
+            "#include \"a\\\"/*\"\n",
+            "#include <a/*b.h>\n",
+            // R4 P2 & Nit 2: #pragma comment desync and #pragma GCC dependency / multi-space variants.
+            "#pragma forge_x /*\n*/* hidden\n#if __has_include(\"opt.h\")\n#endif\n/* */\n",
+            "#pragma forge_x //*\n",
+            "#pragma GCC dependency \"other.h\"\n",
+            "#pragma   GCC\tdependency \"other.h\"\n",
+            "#pragma clang   module import Foo\n",
+            "#pragma GCC   pch \"foo.gch\"\n",
+            "#pragma include_alias(\"a.h\", \"b.h\")\n",
+            // R4 P3: #warning / #error containing /* or //*.
+            "#warning x /*\n#if __has_include(\"opt.h\")\n#endif\n/* */\n",
+            "#error x /*\n",
+            "#warning x //*\n",
+            "#error x //*\n",
+            // R4 Nit 1: legacy GCC __has_include__ / __has_include_next__.
+            "#if __has_include__(\"opt.h\")\n#endif\n",
+            "#if __has_include_next__(<foo.h>)\n#endif\n",
+            "#ifdef __has_include__\n#endif\n",
+            "#undef __has_include__\n",
+            "#define __has_include__(x) 0\n",
+            // Directive & unterminated-quote audit cases.
+            "#if 0\ndon't /*\n*/*\n#endif\n",
+            "#foo /*\n*/*\n",
+            // Defense-in-depth raw-byte safety net.
+            "/* __TIMESTAMP__ */\n",
+            "const char *s = \"__TIMESTAMP__\";\n",
+            "/* __has_embed(\"x.bin\") */\n",
+            "/* #embed \"x.bin\" */\n",
+            "// comment with __has_include(MACRO)\n",
+            "/* comment with __has_include(\"untracked.h\") */\n",
+            "/* comment with bare __has_include */\n",
         ] {
             assert!(scan_source_for_direct(opaque.as_bytes()).is_none(), "must reject opaque: {opaque}");
         }

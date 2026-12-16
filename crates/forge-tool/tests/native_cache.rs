@@ -1596,3 +1596,106 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
         assert_ne!(after, first);
     }
 }
+
+#[test]
+fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
+    // R4 P1, P1b, P2, P3: trailing `"/*"` / `'/*'` on `#include`, `/*` on `#pragma`
+    // followed by `*/*`, and `/*` on `#warning` must never desync block-comment
+    // state and hide `__has_include` (or `#embed`) from direct mode.
+    for (name, prefix, suffix) in [
+        ("p1-include-dquote", "#include \"a.h\" \"/*\"\n", "/* */\n"),
+        ("p1b-include-squote", "#include \"a.h\" '/*'\n", "/* */\n"),
+        ("p2-pragma-comment", "#include \"a.h\"\n#pragma forge_x /*\n*/* hidden\n", "/* */\n"),
+        ("p3-warning-comment", "#include \"a.h\"\n#warning x /*\n", "/* */\n"),
+    ] {
+        let f = Fixture::new(&format!("soundness-r4-{name}"));
+        let inc = f.dir.join("inc");
+        fs::create_dir_all(&inc).unwrap();
+        fs::write(inc.join("a.h"), "#define A 1\n").unwrap();
+        let src = format!(
+            "{prefix}#if __has_include(\"opt.h\")\nint h = 2;\n#else\nint h = 1;\n#endif\n{suffix}int v(void) {{ return h + A; }}\n"
+        );
+        f.write("a.c", &src);
+        let inc_flag = format!("-I{}", inc.display());
+        let args = [inc_flag.as_str(), "-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert!(f.cc(&args, &[]).status.success());
+        let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+        f.write("opt.h", "\n");
+        assert!(f.cc(&args, &[]).status.success());
+        let after = fs::read(f.dir.join("src/a.o")).unwrap();
+        assert!(Command::new("/usr/bin/cc")
+            .args([inc_flag.as_str(), "-c", "a.c", "-o", "ref.o"])
+            .current_dir(f.dir.join("src"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "{name} must not false-hit");
+        assert_ne!(after, first);
+    }
+
+    // C23 `#embed` payload variant of P1, P1b, P2, P3 when supported by `/usr/bin/cc`.
+    let probe_dir = std::env::temp_dir().join(format!("forge-r4-embed-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&probe_dir);
+    fs::create_dir_all(&probe_dir).unwrap();
+    fs::write(probe_dir.join("data.bin"), "AAAA").unwrap();
+    let probe_c = probe_dir.join("probe.c");
+    fs::write(&probe_c, "const unsigned char d[] = {\n#embed \"data.bin\"\n};\n").unwrap();
+    let supports_embed = Command::new("/usr/bin/cc")
+        .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
+        .current_dir(&probe_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = fs::remove_dir_all(&probe_dir);
+
+    if supports_embed {
+        for (name, prefix, suffix) in [
+            ("p1-embed", "#include \"a.h\" \"/*\"\n", "/* */\n"),
+            ("p1b-embed", "#include \"a.h\" '/*'\n", "/* */\n"),
+            ("p2-embed", "#include \"a.h\"\n#pragma forge_x /*\n*/* hidden\n", "/* */\n"),
+            ("p3-embed", "#include \"a.h\"\n#warning x /*\n", "/* */\n"),
+        ] {
+            let f = Fixture::new(&format!("soundness-r4-{name}"));
+            let inc = f.dir.join("inc");
+            fs::create_dir_all(&inc).unwrap();
+            fs::write(inc.join("a.h"), "#define A 1\n").unwrap();
+            f.write("data.bin", "AAAA");
+            let src = format!(
+                "{prefix}const unsigned char d[] = {{\n#embed \"data.bin\"\n}};\n{suffix}int v(void) {{ return d[1] + A; }}\n"
+            );
+            f.write("a.c", &src);
+            let inc_flag = format!("-I{}", inc.display());
+            let args = ["-std=c23", inc_flag.as_str(), "-c", "a.c", "-o", "a.o"];
+            assert!(f.cc(&args, &[]).status.success());
+            assert!(f.cc(&args, &[]).status.success());
+            let first = fs::read(f.dir.join("src/a.o")).unwrap();
+
+            f.write("data.bin", "BBBB");
+            assert!(f.cc(&args, &[]).status.success());
+            let after = fs::read(f.dir.join("src/a.o")).unwrap();
+            assert!(Command::new("/usr/bin/cc")
+                .args(["-std=c23", inc_flag.as_str(), "-c", "a.c", "-o", "ref.o"])
+                .current_dir(f.dir.join("src"))
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "{name} must not false-hit");
+            assert_ne!(after, first);
+        }
+    }
+
+    // Standard C library headers (`<stdio.h>`) must still get direct-mode hits
+    // despite SDK comments such as `#endif /* !__has_include(<ptrcheck.h>) */`.
+    {
+        let f = Fixture::new("soundness-r4-stdio-direct");
+        f.write("a.c", "#include <stdio.h>\nint v(void) { return EOF; }\n");
+        let args = ["-c", "a.c", "-o", "a.o"];
+        assert!(f.cc(&args, &[]).status.success());
+        assert_eq!(f.compilations(), 1);
+        let pre_after_first = f.preprocesses();
+        assert!(f.cc(&args, &[]).status.success());
+        assert_eq!(f.compilations(), 1);
+        assert_eq!(f.preprocesses(), pre_after_first, "<stdio.h> build must still hit direct mode");
+    }
+}
