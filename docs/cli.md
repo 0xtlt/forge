@@ -16,7 +16,8 @@
 | `test`, `bench` | Forge backend (`panic=unwind`, so harnesses catch panics), store, parallel frontend |
 | `check`, `clippy` | Store and parallel frontend (no machine code is generated) |
 | `doc`, `rustdoc`, `fix`, `package`, `publish` | Store and parallel frontend (rustdoc's own work is not cached) |
-| everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, aliases, `cargo-*` plugins | Passed to `cargo` unchanged |
+| third-party `cargo-*` subcommands (e.g. `forge nextest`, `forge expand`, `forge sqlx prepare`) | Launched directly with `CARGO` pointed at `forge` so nested Cargo builds use Forge (Cargo built-ins and `[alias]` entries take precedence, and plugins that override `RUSTC` / `RUSTC_WRAPPER` / `RUSTDOC` pass through to plain `cargo`) |
+| everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, plain aliases | Passed to `cargo` unchanged |
 
 Every flag goes to Cargo as given. `forge +toolchain build` works the same way as Cargo's `+toolchain`.
 
@@ -400,6 +401,8 @@ forge: hint: key records are kept only for the units a build with --explain-miss
 ```
 
 A unit counts under every dimension it differs in, except the ones that follow from other units: `only dependencies differ` means a crate below it was compiled differently, and `metadata` (Cargo's hash, `OUT_DIR`'s path) is never counted on its own. `nothing stored to compare with` means no unit of that package version and target is stored with a record: the units were stored by builds without `--explain-misses`. Build once with the option in the checkout that stored them (it records the units it reuses), and later misses are explained. `sources or env!() values` means the same key with other sources; `not stored` gives the reason a unit could not be stored. With `FORGE_VERBOSE=1`, each unit's explanation is printed as well. `forge store explain` says the same when a package has no record. A store can be shared with other users, so the explanation and `forge store explain` print control characters, Unicode direction overrides and line separators from records escaped (`\u{1b}`), never as terminal escape sequences or reordered text.
+
+For impure proc-macros (macros that perform network/socket I/O, spawn subprocesses, or write untracked side-effect files), Forge detects impure capabilities dynamically without hardcoded crate lists or environment variables: compiled proc-macro dylibs (Mach-O, ELF, and PE) are scanned for external network/socket, subprocess, and filesystem-mutation imports/symbols, and runtime side-effect writes into `CARGO_MANIFEST_DIR` or non-Cargo subdirectories of `target/` are also recorded by dylib digest in the store (`v2/impure-macros/`). Impure status propagates transitively through re-exporting library sidecars (`.forge-ids/<artifact>.impure-macro`). Compilation units that load an impure proc-macro directly or transitively bypass both shared-store reads and writes so `rustc` always re-runs cleanly, while pure proc-macros (including read-only manifest readers), the impure proc-macro crate itself, and all unrelated dependencies continue hitting the shared store normally.
 
 On Unix, when a reflink clone fails with `EXDEV` because the store and `target/` are on different filesystems, Forge falls back to copying and emits a once-per-build note pointing to `forge store config set --project <path>`. `forge doctor` and `forge store status` also check for a cross-filesystem mismatch.
 

@@ -1675,6 +1675,19 @@ fn resolve_rustup(rustup_home: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Resolves `CARGO` from the environment, ignoring a value that points back at
+/// `forge` itself (for example, inside a third-party Cargo subcommand launched
+/// by `forge <subcmd>`).
+fn cargo_from_env() -> Option<PathBuf> {
+    let path = std::env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| resolve_tool(&v))?;
+    if std::env::current_exe().ok().is_some_and(|exe| same_program(&path, &exe)) {
+        return None;
+    }
+    Some(path)
+}
+
 /// Resolve a pre-installed `rustc` + `cargo` from `RUSTC` / `CARGO` / `PATH`
 /// without invoking `rustup`.
 fn find_path_toolchain(source: Source, dir: Option<&Path>) -> Option<Toolchain> {
@@ -1684,9 +1697,7 @@ fn find_path_toolchain(source: Source, dir: Option<&Path>) -> Option<Toolchain> 
         .or_else(|| resolve_tool(OsStr::new("rustc")))?;
     let rustc = unwrap_rustup_proxy(rustc, "rustc", dir);
     let rustc = unwrap_shim_rustc(rustc, dir);
-    let cargo = std::env::var_os("CARGO")
-        .filter(|v| !v.is_empty())
-        .and_then(|v| resolve_tool(&v))
+    let cargo = cargo_from_env()
         .or_else(|| {
             let sibling = rustc.with_file_name(format!("cargo{}", std::env::consts::EXE_SUFFIX));
             sibling.is_file().then_some(sibling)
@@ -1729,7 +1740,7 @@ fn find_toolchain_for(explicit: Option<&str>, plugins: &[PathBuf], project_chann
             sibling
                 .is_file()
                 .then_some(sibling)
-                .or_else(|| std::env::var_os("CARGO").filter(|v| !v.is_empty()).and_then(|v| resolve_tool(&v)))
+                .or_else(cargo_from_env)
                 .or_else(|| resolve_tool(OsStr::new("cargo")))
         }
         .map(|cargo| {
@@ -3341,21 +3352,266 @@ pub fn cargo(args: &[String]) -> i32 {
     cargo_with(args, None)
 }
 
+const ENV_FROM_PLUGIN: &str = "__FORGE_FROM_PLUGIN";
+const ENV_PLUGIN_TOOLCHAIN: &str = "__FORGE_PLUGIN_TOOLCHAIN";
+const ENV_INHERITED_RUSTC: &str = "__FORGE_INHERITED_RUSTC";
+const ENV_INHERITED_CARGO_BUILD_RUSTC: &str = "__FORGE_INHERITED_CARGO_BUILD_RUSTC";
+const ENV_INHERITED_RUSTC_WRAPPER: &str = "__FORGE_INHERITED_RUSTC_WRAPPER";
+const ENV_INHERITED_RUSTC_WORKSPACE_WRAPPER: &str = "__FORGE_INHERITED_RUSTC_WORKSPACE_WRAPPER";
+const ENV_INHERITED_CARGO_BUILD_RUSTC_WRAPPER: &str = "__FORGE_INHERITED_CARGO_BUILD_RUSTC_WRAPPER";
+const ENV_INHERITED_CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER: &str = "__FORGE_INHERITED_CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER";
+const ENV_INHERITED_RUSTDOC: &str = "__FORGE_INHERITED_RUSTDOC";
+const ENV_INHERITED_CARGO_BUILD_RUSTDOC: &str = "__FORGE_INHERITED_CARGO_BUILD_RUSTDOC";
+const ENV_INHERITED_RUSTUP_TOOLCHAIN: &str = "__FORGE_INHERITED_RUSTUP_TOOLCHAIN";
+
+/// Tool variables snapshotted across third-party Cargo plugins.
+/// `(env_var, snapshot_var, treat_empty_as_override)` where wrapper variables
+/// treat an explicit change to `""` (clearing a wrapper) as a plugin override.
+const PLUGIN_TOOL_VARS: &[(&str, &str, bool)] = &[
+    ("RUSTC", ENV_INHERITED_RUSTC, false),
+    ("CARGO_BUILD_RUSTC", ENV_INHERITED_CARGO_BUILD_RUSTC, false),
+    ("RUSTC_WRAPPER", ENV_INHERITED_RUSTC_WRAPPER, true),
+    ("RUSTC_WORKSPACE_WRAPPER", ENV_INHERITED_RUSTC_WORKSPACE_WRAPPER, true),
+    ("CARGO_BUILD_RUSTC_WRAPPER", ENV_INHERITED_CARGO_BUILD_RUSTC_WRAPPER, true),
+    ("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", ENV_INHERITED_CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER, true),
+    ("RUSTDOC", ENV_INHERITED_RUSTDOC, false),
+    ("CARGO_BUILD_RUSTDOC", ENV_INHERITED_CARGO_BUILD_RUSTDOC, false),
+];
+
+/// Whether this `forge` process was invoked nested via `CARGO=<forge>` from a
+/// third-party `cargo-*` subcommand launched by `forge <subcmd>`.
+pub(crate) fn from_plugin() -> bool {
+    std::env::var_os(ENV_FROM_PLUGIN).is_some_and(|v| !v.is_empty())
+}
+
+fn clear_plugin_env(cmd: &mut Command) {
+    cmd.env_remove(ENV_FROM_PLUGIN);
+    cmd.env_remove(ENV_PLUGIN_TOOLCHAIN);
+    cmd.env_remove(ENV_INHERITED_RUSTUP_TOOLCHAIN);
+    for &(_, snapshot, _) in PLUGIN_TOOL_VARS {
+        cmd.env_remove(snapshot);
+    }
+    if let Some(cargo) = std::env::var_os("CARGO").filter(|v| !v.is_empty())
+        && let Ok(exe) = std::env::current_exe()
+        && resolve_tool(&cargo).is_some_and(|p| same_program(&p, &exe))
+    {
+        cmd.env_remove("CARGO");
+    }
+}
+
+/// Encodes an inherited env var value with a leading `=` so an explicitly set
+/// empty string `""` (`"="`) remains distinguishable from unset (`None`) across
+/// platforms.
+fn encode_inherited_var(val: &OsStr) -> OsString {
+    let mut out = OsString::with_capacity(val.len() + 1);
+    out.push("=");
+    out.push(val);
+    out
+}
+
+fn var_changed_by_plugin_with(
+    var_val: Option<&OsStr>,
+    inherited_encoded: Option<&OsStr>,
+    self_exe: Option<&Path>,
+    treat_empty_as_override: bool,
+) -> bool {
+    let Some(val) = var_val else {
+        // A plugin unsetting a previously inherited non-empty tool/wrapper var
+        // (e.g. `env_remove("RUSTC_WRAPPER")`) is also a plugin override.
+        return inherited_encoded.is_some_and(|inh| !inh.is_empty() && inh != OsStr::new("="));
+    };
+    if val.is_empty() && !treat_empty_as_override {
+        return false;
+    }
+    if inherited_encoded.is_some_and(|inh| inh == encode_inherited_var(val)) {
+        return false;
+    }
+    if !val.is_empty()
+        && let Some(exe) = self_exe
+        && resolve_tool(val).is_some_and(|p| same_program(&p, exe))
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether a third-party Cargo plugin (e.g. `cargo-miri`) installed its own
+/// `RUSTC`, `CARGO_BUILD_RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
+/// `CARGO_BUILD_RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`,
+/// `RUSTDOC`, or `CARGO_BUILD_RUSTDOC` (or explicitly cleared a wrapper var to
+/// `""`, or unset a previously inherited non-empty tool/wrapper var) before
+/// invoking nested `$CARGO`. When true, Forge passes through directly to plain
+/// `cargo` without overwriting those variables.
+fn plugin_custom_tool_override() -> bool {
+    if !from_plugin() {
+        return false;
+    }
+    let self_exe = std::env::current_exe().ok();
+    PLUGIN_TOOL_VARS.iter().any(|&(var, inherited, treat_empty)| {
+        let cur = std::env::var_os(var);
+        let inh = std::env::var_os(inherited);
+        var_changed_by_plugin_with(cur.as_deref(), inh.as_deref(), self_exe.as_deref(), treat_empty)
+    })
+}
+
+fn plugin_explicit_toolchain_with(
+    is_from_plugin: bool,
+    plugin_tc: Option<&str>,
+    inherited_rustup_tc: Option<&str>,
+    current_rustup_tc: Option<&str>,
+) -> Option<String> {
+    if !is_from_plugin {
+        return None;
+    }
+    let current = current_rustup_tc.map(str::trim).filter(|s| !s.is_empty());
+    let plugin = plugin_tc.map(str::trim).filter(|s| !s.is_empty());
+    let inherited = inherited_rustup_tc.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tc) = plugin {
+        if let Some(cur) = current
+            && cur != tc
+        {
+            return Some(cur.to_string());
+        }
+        return Some(tc.to_string());
+    }
+    if let Some(cur) = current
+        && Some(cur) != inherited
+    {
+        return Some(cur.to_string());
+    }
+    None
+}
+
+fn plugin_explicit_toolchain() -> Option<String> {
+    let plugin_tc = std::env::var(ENV_PLUGIN_TOOLCHAIN).ok();
+    let inherited_tc = std::env::var(ENV_INHERITED_RUSTUP_TOOLCHAIN).ok();
+    let current_tc = std::env::var("RUSTUP_TOOLCHAIN").ok();
+    plugin_explicit_toolchain_with(
+        from_plugin(),
+        plugin_tc.as_deref(),
+        inherited_tc.as_deref(),
+        current_tc.as_deref(),
+    )
+}
+
+fn exec_pass_through_cargo(
+    args: &[String],
+    parsed: &CargoArgs,
+    cargo_bin: &Path,
+    timings_log: Option<&Path>,
+    prefer_resolved_toolchain: bool,
+) -> i32 {
+    let resolved_tc = if prefer_resolved_toolchain
+        && let Some(tc_name) = parsed.toolchain.as_deref()
+    {
+        let dir = invocation_dir(parsed);
+        find_toolchain_in(Some(tc_name), &dir).ok()
+    } else {
+        None
+    };
+    let mut cmd = if let Some(tc) = &resolved_tc {
+        let mut c = Command::new(tc.cargo());
+        if tc.name().is_some()
+            && let Some(name) = tc.rustc.parent().and_then(Path::parent).and_then(Path::file_name)
+        {
+            c.env("RUSTUP_TOOLCHAIN", name);
+        }
+        let pass_args = if args.first().is_some_and(|a| a.starts_with('+')) {
+            &args[1..]
+        } else {
+            args
+        };
+        c.args(pass_args);
+        c
+    } else {
+        let mut c = Command::new(cargo_bin);
+        c.args(args);
+        c
+    };
+    clear_plugin_env(&mut cmd);
+    if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
+        cmd.env("CARGO_NET_OFFLINE", "true");
+    }
+    if let Some(log) = timings_log {
+        cmd.env(crate::timings::ENV, log);
+    }
+    finish(cmd.status())
+}
+
 /// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
 /// environment of cargo (and so of every process it starts).
 pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
-    let mut parsed = expand_alias(args).unwrap_or_else(|| parse_cargo_args(args));
+    let (mut parsed, is_alias) = match expand_alias_outcome(args) {
+        AliasExpansion::Build(p) => (*p, true),
+        AliasExpansion::Plain => (parse_cargo_args(args), true),
+        AliasExpansion::None => (parse_cargo_args(args), false),
+    };
+    if parsed.toolchain.is_none() {
+        parsed.toolchain = plugin_explicit_toolchain();
+    }
     parsed.timings_log = timings_log.map(Path::to_path_buf);
+    if plugin_custom_tool_override() {
+        let cargo_bin = pass_through_cargo();
+        return exec_pass_through_cargo(args, &parsed, &cargo_bin, timings_log, true);
+    }
     let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
     if kind == Kind::Plain {
-        // Nothing to accelerate: this is exactly `cargo <args>`.
-        // (With every argument as given: `--llvm` may mean something to a
-        // third-party subcommand. Cargo's own commands reject the flags
-        // `forge` reads, and they compile nothing.)
+        // Cargo's own non-compiling commands reject Forge's flags; third-party
+        // `cargo-<subcmd>` plugins get their own arguments unchanged, with
+        // `CARGO` pointed at `forge` so nested `$CARGO check|build|test` calls
+        // route through Forge automatically. Cargo `[alias]` entries shadow
+        // external plugins, matching Cargo's own precedence.
         let builtin = parsed.subcommand.as_deref().is_some_and(|sub| PLAIN_BUILTINS.contains(&sub));
-        let args = if builtin { without_forge_flags(args) } else { args.to_vec() };
         let cargo_bin = pass_through_cargo();
-        if !parsed.quiet && non_proxy_cargo(&cargo_bin) {
+        if !builtin
+            && !is_alias
+            && let Some((sub, toolchain, sub_args)) = direct_external_subcommand(args)
+            && let Ok(forge_exe) = std::env::current_exe()
+        {
+            let effective_tc = toolchain.or(parsed.toolchain.as_deref());
+            let tc_bin = effective_tc.and_then(|tc| {
+                let dir = invocation_dir(&parsed);
+                find_toolchain_in(Some(tc), &dir)
+                    .ok()
+                    .and_then(|t| t.cargo().parent().map(Path::to_path_buf))
+            });
+            if let Some(plugin) = find_external_subcommand(sub, &cargo_bin, tc_bin.as_deref()) {
+                let mut cmd = Command::new(plugin);
+                cmd.args(sub_args).env("CARGO", forge_exe).env(ENV_FROM_PLUGIN, "1");
+                if !from_plugin() {
+                    for &(var, snapshot, _) in PLUGIN_TOOL_VARS {
+                        match std::env::var_os(var) {
+                            Some(v) => {
+                                cmd.env(snapshot, encode_inherited_var(&v));
+                            }
+                            None => {
+                                cmd.env_remove(snapshot);
+                            }
+                        }
+                    }
+                    match std::env::var_os("RUSTUP_TOOLCHAIN") {
+                        Some(v) => {
+                            cmd.env(ENV_INHERITED_RUSTUP_TOOLCHAIN, v);
+                        }
+                        None => {
+                            cmd.env_remove(ENV_INHERITED_RUSTUP_TOOLCHAIN);
+                        }
+                    }
+                }
+                if let Some(tc) = toolchain {
+                    cmd.env("RUSTUP_TOOLCHAIN", tc).env(ENV_PLUGIN_TOOLCHAIN, tc);
+                }
+                if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
+                    cmd.env("CARGO_NET_OFFLINE", "true");
+                }
+                if let Some(log) = timings_log {
+                    cmd.env(crate::timings::ENV, log);
+                }
+                return finish(cmd.status());
+            }
+        }
+        let args = if builtin { without_forge_flags(args) } else { args.to_vec() };
+        if !from_plugin() && !parsed.quiet && non_proxy_cargo(&cargo_bin) {
             let dir = invocation_dir(&parsed);
             if let Ok(tc) = find_toolchain_in(parsed.toolchain.as_deref(), &dir)
                 && let Some(notice) = cargo_notice(tc.cargo(), &cargo_bin)
@@ -3363,14 +3619,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
                 eprintln!("forge: {notice}");
             }
         }
-        let mut cmd = Command::new(cargo_bin);
-        if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
-            cmd.env("CARGO_NET_OFFLINE", "true");
-        }
-        if let Some(log) = timings_log {
-            cmd.env(crate::timings::ENV, log);
-        }
-        return finish(cmd.args(&args).status());
+        return exec_pass_through_cargo(&args, &parsed, &cargo_bin, timings_log, from_plugin());
     }
     if parsed.subcommand.as_deref() == Some("install") {
         // `install --path`: the project's release build, and a copy.
@@ -3385,9 +3634,95 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
 /// name is ignored.
 const PLAIN_BUILTINS: &[&str] = &[
     "add", "clean", "config", "fetch", "generate-lockfile", "git-checkout", "help", "info", "init", "locate-project",
-    "login", "logout", "metadata", "new", "owner", "pkgid", "read-manifest", "remove", "report", "search", "tree",
+    "login", "logout", "metadata", "new", "owner", "pkgid", "read-manifest", "remove", "report", "rm", "search", "tree",
     "uninstall", "update", "vendor", "verify-project", "version", "yank",
 ];
+
+/// Parses `[+toolchain] [-q|--quiet]... <subcmd> [args...]` when `<subcmd>` is
+/// a candidate third-party Cargo subcommand that can be launched directly with
+/// `CARGO=<forge>` without altering any argument after `<subcmd>`.
+///
+/// Returns `None` when global Cargo options such as `-C`, `--config`, or `-Z`
+/// precede `<subcmd>`, so those continue through `cargo`.
+fn direct_external_subcommand(args: &[String]) -> Option<(&str, Option<&str>, &[String])> {
+    let mut i = 0;
+    let toolchain = if let Some(tc) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
+        i = 1;
+        Some(tc)
+    } else {
+        None
+    };
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-q" | "--quiet" => i += 1,
+            a if a.starts_with('-') || a.starts_with('+') => return None,
+            sub => {
+                if kind_of(sub) != Kind::Plain || PLAIN_BUILTINS.contains(&sub) {
+                    return None;
+                }
+                return Some((sub, toolchain, &args[i..]));
+            }
+        }
+    }
+    None
+}
+
+/// Locates `cargo-<subcommand>` using Cargo's external subcommand search order:
+/// an explicit `+toolchain` bin directory (matching rustup prepending it to
+/// `$PATH`), `$PATH` (with `$CARGO_HOME/bin` prepended only when it is not
+/// already on `$PATH`), and the `cargo` binary's directory as a fallback.
+fn find_external_subcommand(subcommand: &str, cargo_bin: &Path, toolchain_bin: Option<&Path>) -> Option<PathBuf> {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".cargo"));
+    let path_var = std::env::var_os("PATH");
+    find_external_subcommand_in(subcommand, &cargo_home.join("bin"), cargo_bin, toolchain_bin, path_var.as_deref())
+}
+
+fn same_dir_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
+}
+
+fn find_external_subcommand_in(
+    subcommand: &str,
+    cargo_home_bin: &Path,
+    cargo_bin: &Path,
+    toolchain_bin: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if subcommand.is_empty() || subcommand == "." || subcommand == ".." || subcommand.contains(['/', '\\']) {
+        return None;
+    }
+    let path_dirs: Vec<PathBuf> = path_var.map(std::env::split_paths).into_iter().flatten().collect();
+    let mut dirs = Vec::new();
+    if let Some(dir) = toolchain_bin.filter(|d| !d.as_os_str().is_empty()) {
+        dirs.push(dir.to_path_buf());
+    }
+    if !cargo_home_bin.as_os_str().is_empty()
+        && !path_dirs.iter().any(|d| same_dir_entry(d, cargo_home_bin))
+    {
+        dirs.push(cargo_home_bin.to_path_buf());
+    }
+    dirs.extend(path_dirs);
+    if let Some(dir) = cargo_bin.parent().filter(|d| !d.as_os_str().is_empty())
+        && !dirs.iter().any(|d| same_dir_entry(d, dir))
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    let bin_name = format!("cargo-{subcommand}{}", std::env::consts::EXE_SUFFIX);
+    #[cfg(unix)]
+    {
+        crate::native_cache::find(&dirs, OsStr::new(&bin_name))
+    }
+    #[cfg(not(unix))]
+    {
+        dirs.iter().map(|d| d.join(&bin_name)).find(|c| c.is_file())
+    }
+}
 
 /// `args` without the flags `parse_cargo_args` takes for `forge` (`--llvm`,
 /// `--power eco`, ...), up to a `--`.
@@ -3455,56 +3790,95 @@ fn scan_raw_head(args: &[String]) -> Option<RawHead> {
     None
 }
 
-fn expand_alias_with(args: &[String], mut lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>) -> Option<CargoArgs> {
-    let mut head = scan_raw_head(args)?;
+#[derive(Debug)]
+enum AliasExpansion {
+    /// The subcommand is not a Cargo alias (or is a built-in command).
+    None,
+    /// The subcommand is a Cargo alias expanding to a compiling command Forge handles.
+    Build(Box<CargoArgs>),
+    /// The subcommand is a Cargo alias that stays on plain Cargo (plain built-in,
+    /// external subcommand, cycle, or empty). External plugin dispatch must not
+    /// shadow it.
+    Plain,
+}
+
+fn expand_alias_outcome_with(
+    args: &[String],
+    mut lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>,
+) -> AliasExpansion {
+    let Some(mut head) = scan_raw_head(args) else {
+        return AliasExpansion::None;
+    };
     let first = args[head.subcommand_at].as_str();
     if kind_of(first) != Kind::Plain || PLAIN_BUILTINS.contains(&first) {
-        return None;
+        return AliasExpansion::None;
     }
     let mut expanded = args.to_vec();
     let mut seen = HashSet::new();
+    let mut matched_any = false;
     // Aliases may name aliases; stop immediately on cycles and cap depth defensively.
     for _ in 0..16 {
         let name = expanded[head.subcommand_at].clone();
         if !seen.insert(name.clone()) {
-            return None;
+            return if matched_any { AliasExpansion::Plain } else { AliasExpansion::None };
         }
-        let words = lookup(&head, &name)?;
+        let Some(words) = lookup(&head, &name) else {
+            return if matched_any { AliasExpansion::Plain } else { AliasExpansion::None };
+        };
+        matched_any = true;
         if words.is_empty() {
-            return None;
+            return AliasExpansion::Plain;
         }
         expanded.splice(head.subcommand_at..=head.subcommand_at, words);
-        head = scan_raw_head(&expanded)?;
+        let Some(next_head) = scan_raw_head(&expanded) else {
+            return AliasExpansion::Plain;
+        };
+        head = next_head;
         let sub = expanded[head.subcommand_at].as_str();
         if kind_of(sub) != Kind::Plain {
-            return Some(parse_cargo_args(&expanded));
+            return AliasExpansion::Build(Box::new(parse_cargo_args(&expanded)));
         }
         if PLAIN_BUILTINS.contains(&sub) {
-            return None;
+            return AliasExpansion::Plain;
         }
     }
-    None
+    if matched_any { AliasExpansion::Plain } else { AliasExpansion::None }
+}
+
+#[cfg(test)]
+fn expand_alias_with(args: &[String], lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>) -> Option<CargoArgs> {
+    match expand_alias_outcome_with(args, lookup) {
+        AliasExpansion::Build(parsed) => Some(*parsed),
+        AliasExpansion::None | AliasExpansion::Plain => None,
+    }
 }
 
 /// `args` parsed with a cargo alias (`rr = "run --release"`) replaced at its
-/// raw command position before Forge flags are interpreted. `None` when the
-/// subcommand is not an alias of a command Forge builds.
-fn expand_alias(args: &[String]) -> Option<CargoArgs> {
-    let initial = scan_raw_head(args)?;
+/// raw command position before Forge flags are interpreted. Distinguishes
+/// non-aliases from aliases that stay on plain Cargo so external plugin
+/// dispatch never shadows a Cargo `[alias]`.
+fn expand_alias_outcome(args: &[String]) -> AliasExpansion {
+    let Some(initial) = scan_raw_head(args) else {
+        return AliasExpansion::None;
+    };
     let first = args[initial.subcommand_at].as_str();
     if kind_of(first) != Kind::Plain || PLAIN_BUILTINS.contains(&first) {
-        return None;
+        return AliasExpansion::None;
     }
     // Most projects have no alias: cargo is only asked when one may be set.
     let dir = invocation_dir_from(initial.config_args.directory.as_deref());
     let in_env = std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("CARGO_ALIAS_")));
     if initial.config_args.overrides.is_empty() && !in_env && !cargo_config_mentions_from(&dir, &["alias", "include"]) {
-        return None;
+        return AliasExpansion::None;
     }
     let mut cached_dir = initial.config_args.directory.clone();
-    let mut tc = find_toolchain_in(initial.toolchain.as_deref(), &dir).ok()?;
-    let mut place = ConfigPlace::from_config(&initial.config_args).ok()?;
-    expand_alias_with(args, |head, name| {
+    let Ok(mut tc) = find_toolchain_in(initial.toolchain.as_deref(), &dir) else {
+        return AliasExpansion::None;
+    };
+    let Ok(mut place) = ConfigPlace::from_config(&initial.config_args) else {
+        return AliasExpansion::None;
+    };
+    expand_alias_outcome_with(args, |head, name| {
         if head.config_args.directory != cached_dir {
             cached_dir = head.config_args.directory.clone();
             let dir = invocation_dir_from(cached_dir.as_deref());
@@ -5541,6 +5915,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let session = session_path.as_deref();
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
+    clear_plugin_env(&mut cmd);
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
@@ -10455,5 +10830,154 @@ mod tests {
             assert!(out.is_none(), "empty {next}");
             assert_eq!(calls, 1, "empty {next}");
         }
+    }
+
+    #[test]
+    fn direct_external_subcommand_parses_third_party_invocations() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let a = argv(&["customprep", "run", "--check", "--llvm", "--", "--all-targets"]);
+        assert_eq!(direct_external_subcommand(&a), Some(("customprep", None, &a[0..])));
+
+        let b = argv(&["+nightly-2026-11-13", "nextest", "run", "--no-capture"]);
+        assert_eq!(direct_external_subcommand(&b), Some(("nextest", Some("nightly-2026-11-13"), &b[1..])));
+
+        let c = argv(&["-q", "expand", "--lib"]);
+        assert_eq!(direct_external_subcommand(&c), Some(("expand", None, &c[1..])));
+
+        // Cargo built-ins (both compiling and plain) are never treated as third-party subcommands.
+        for builtin in ["build", "check", "test", "clippy", "clean", "metadata", "tree", "add", "rm", "remove", "help"] {
+            assert_eq!(direct_external_subcommand(&argv(&[builtin])), None, "{builtin}");
+        }
+        // Global Cargo flags before the subcommand stay on Cargo's own parser.
+        for prefixed in [
+            &["--config", "foo=bar", "nextest", "run"][..],
+            &["-C", "sub", "nextest", "run"],
+            &["--offline", "nextest", "run"],
+            &["--llvm", "nextest", "run"],
+            &["+", "nextest"],
+        ] {
+            assert_eq!(direct_external_subcommand(&argv(prefixed)), None, "{prefixed:?}");
+        }
+    }
+
+    #[test]
+    fn find_external_subcommand_respects_cargo_search_order_and_rejects_paths() {
+        let root = crate::store::test_dir("find-external-subcmd");
+        let cargo_home_bin = root.join("cargo-home/bin");
+        let tc_bin = root.join("tc/bin");
+        let first_path_bin = root.join("first-path/bin");
+        let last_path_bin = root.join("last-path/bin");
+        for d in [&cargo_home_bin, &tc_bin, &first_path_bin, &last_path_bin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let make_exec = |dir: &Path, name: &str| {
+            let p = dir.join(format!("cargo-{name}{}", std::env::consts::EXE_SUFFIX));
+            fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        let in_last_path = make_exec(&last_path_bin, "demo");
+        let path_without_home = std::env::join_paths([&last_path_bin]).unwrap();
+        let fake_cargo = tc_bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+
+        // Found on PATH when absent from CARGO_HOME/bin and toolchain bin.
+        let found = find_external_subcommand_in("demo", &cargo_home_bin, &fake_cargo, None, Some(&path_without_home)).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), in_last_path.canonicalize().unwrap());
+
+        // When CARGO_HOME/bin is NOT on PATH, Cargo prepends CARGO_HOME/bin ahead of PATH.
+        let in_home = make_exec(&cargo_home_bin, "demo");
+        let found = find_external_subcommand_in("demo", &cargo_home_bin, &fake_cargo, None, Some(&path_without_home)).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), in_home.canonicalize().unwrap());
+
+        // When CARGO_HOME/bin IS already on PATH, Cargo respects PATH order verbatim
+        // (an earlier PATH entry beats CARGO_HOME/bin).
+        let in_first_path = make_exec(&first_path_bin, "demo");
+        let path_with_home_later = std::env::join_paths([&first_path_bin, &cargo_home_bin, &last_path_bin]).unwrap();
+        let found = find_external_subcommand_in("demo", &cargo_home_bin, &fake_cargo, None, Some(&path_with_home_later)).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), in_first_path.canonicalize().unwrap());
+
+        // Explicit +toolchain bin takes precedence (matching rustup prepending it to PATH).
+        let in_tc = make_exec(&tc_bin, "demo");
+        let found = find_external_subcommand_in("demo", &cargo_home_bin, &fake_cargo, Some(&tc_bin), Some(&path_with_home_later)).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), in_tc.canonicalize().unwrap());
+
+        // Path-like or invalid subcommand names are rejected.
+        for bad in ["", ".", "..", "a/b", r"a\b"] {
+            assert_eq!(find_external_subcommand_in(bad, &cargo_home_bin, &fake_cargo, None, Some(&path_without_home)), None);
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn expand_alias_outcome_distinguishes_plain_aliases_from_non_aliases() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let aliases: HashMap<&str, Vec<&str>> = HashMap::from([
+            ("meta", vec!["metadata", "--format-version=1"]),
+            ("br", vec!["build", "--release"]),
+        ]);
+        let eval = |items: &[&str]| {
+            expand_alias_outcome_with(&argv(items), |_, name| {
+                aliases.get(name).map(|words| argv(words))
+            })
+        };
+
+        assert!(matches!(eval(&["meta"]), AliasExpansion::Plain));
+        assert!(matches!(eval(&["br"]), AliasExpansion::Build(_)));
+        assert!(matches!(eval(&["customprep", "run"]), AliasExpansion::None));
+    }
+
+    #[test]
+    fn plugin_tool_override_and_explicit_toolchain_rules() {
+        let self_exe = std::env::current_exe().ok();
+        let self_os = self_exe.as_ref().map(|p| p.as_os_str());
+        let mock = OsStr::new("/usr/local/bin/cargo-miri");
+        let sccache = OsStr::new("/usr/local/bin/sccache");
+        let inh_sccache = encode_inherited_var(sccache);
+        let inh_empty = encode_inherited_var(OsStr::new(""));
+
+        // Compiler/doc vars (`treat_empty_as_override = false`):
+        assert!(!var_changed_by_plugin_with(None, None, self_exe.as_deref(), false));
+        assert!(!var_changed_by_plugin_with(Some(OsStr::new("")), None, self_exe.as_deref(), false));
+        assert!(!var_changed_by_plugin_with(self_os, None, self_exe.as_deref(), false));
+        assert!(!var_changed_by_plugin_with(Some(sccache), Some(&inh_sccache), self_exe.as_deref(), false));
+        assert!(var_changed_by_plugin_with(Some(mock), None, self_exe.as_deref(), false));
+        assert!(var_changed_by_plugin_with(Some(mock), Some(&inh_sccache), self_exe.as_deref(), false));
+        assert!(var_changed_by_plugin_with(None, Some(&inh_sccache), self_exe.as_deref(), false));
+        assert!(!var_changed_by_plugin_with(None, Some(&inh_empty), self_exe.as_deref(), false));
+
+        // Wrapper vars (`treat_empty_as_override = true`):
+        assert!(!var_changed_by_plugin_with(None, None, self_exe.as_deref(), true));
+        assert!(!var_changed_by_plugin_with(Some(OsStr::new("")), Some(&inh_empty), self_exe.as_deref(), true));
+        assert!(!var_changed_by_plugin_with(Some(sccache), Some(&inh_sccache), self_exe.as_deref(), true));
+        assert!(var_changed_by_plugin_with(Some(OsStr::new("")), None, self_exe.as_deref(), true));
+        assert!(var_changed_by_plugin_with(Some(OsStr::new("")), Some(&inh_sccache), self_exe.as_deref(), true));
+        assert!(var_changed_by_plugin_with(None, Some(&inh_sccache), self_exe.as_deref(), true));
+        assert!(!var_changed_by_plugin_with(None, Some(&inh_empty), self_exe.as_deref(), true));
+        assert!(var_changed_by_plugin_with(Some(mock), None, self_exe.as_deref(), true));
+        assert!(var_changed_by_plugin_with(Some(mock), Some(&inh_empty), self_exe.as_deref(), true));
+        assert!(!var_changed_by_plugin_with(self_os, None, self_exe.as_deref(), true));
+
+        // Explicit +toolchain propagation from `forge +<tc> <plugin>`.
+        assert_eq!(plugin_explicit_toolchain_with(false, Some("1.98.1"), None, Some("1.98.1")), None);
+        assert_eq!(
+            plugin_explicit_toolchain_with(true, Some("1.98.1"), None, Some("1.98.1")),
+            Some("1.98.1".to_string())
+        );
+        assert_eq!(
+            plugin_explicit_toolchain_with(true, Some("1.98.1"), None, Some("nightly")),
+            Some("nightly".to_string())
+        );
+        assert_eq!(plugin_explicit_toolchain_with(true, None, Some("stable"), Some("stable")), None);
+        assert_eq!(
+            plugin_explicit_toolchain_with(true, None, Some("stable"), Some("1.98.1")),
+            Some("1.98.1".to_string())
+        );
     }
 }

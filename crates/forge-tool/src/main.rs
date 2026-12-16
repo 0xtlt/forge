@@ -55,6 +55,7 @@ mod front;
 mod fuzz;
 mod hash;
 mod install;
+mod macro_scan;
 #[cfg(unix)]
 mod native_cache;
 #[cfg(unix)]
@@ -1047,7 +1048,9 @@ fn main() -> ExitCode {
             _ => unreachable!(),
         });
     }
-    if let Some(verbose) = version_request(&argv) {
+    if !front::from_plugin()
+        && let Some(verbose) = version_request(&argv)
+    {
         return version(&argv, verbose);
     }
     if argv.is_empty() {

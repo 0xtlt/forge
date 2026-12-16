@@ -530,6 +530,32 @@ pub struct Invocation<'a> {
     pub uncacheable: Option<&'static str>,
     /// Memoized result of [`Invocation::loads_manifest_reader`].
     loads_manifest_reader: OnceLock<bool>,
+    /// Memoized result of [`Invocation::loads_impure_macro`].
+    loads_impure_macro: OnceLock<ImpureDep>,
+}
+
+/// Whether a compilation unit can load an impure proc-macro (directly or
+/// transitively through a re-exporting library).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImpureDep {
+    Clean,
+    /// Detected via a verified `--extern` sidecar or direct dylib inspection;
+    /// propagates a `1` sidecar onto this unit's extern-able outputs.
+    VerifiedImpure,
+    /// Detected conservatively via `-L` fallback because an `--extern` lacked
+    /// a Forge sidecar; bypasses the shared store for this unit without
+    /// persisting a `1` sidecar onto unrelated non-dylib artifacts.
+    FallbackImpure,
+}
+
+impl ImpureDep {
+    fn is_impure(self) -> bool {
+        self != ImpureDep::Clean
+    }
+
+    fn is_verified_impure(self) -> bool {
+        self == ImpureDep::VerifiedImpure
+    }
 }
 
 /// Matches a `-C` / `-Z` option name against a hyphenated canonical name,
@@ -577,6 +603,7 @@ impl<'a> Invocation<'a> {
             rendering: Vec::new(),
             uncacheable: None,
             loads_manifest_reader: OnceLock::new(),
+            loads_impure_macro: OnceLock::new(),
         };
         let mut input = None;
         let mut incremental = false;
@@ -1155,6 +1182,106 @@ impl<'a> Invocation<'a> {
         files.sort_unstable();
         files.dedup();
         files.iter().any(|p| dylib_reads_manifest(p))
+    }
+
+    /// Can this unit load an impure proc-macro (one that uses network/sockets,
+    /// subprocesses, filesystem mutations, or was dynamically observed writing
+    /// untracked side-effect files), either directly or transitively through a
+    /// re-exporting library?
+    ///
+    /// Uses the same verified sidecar propagation graph as
+    /// [`Invocation::loads_manifest_reader`] so unrelated crates sharing a
+    /// `deps/` directory keep hitting the shared store normally.
+    fn loads_impure_macro(&self, store_root: &Path) -> ImpureDep {
+        *self.loads_impure_macro.get_or_init(|| self.compute_loads_impure_macro(store_root))
+    }
+
+    fn compute_loads_impure_macro(&self, store_root: &Path) -> ImpureDep {
+        let mut need_dep_dir_scan = false;
+        for e in &self.externs {
+            let Some(path) = e.path.map(Path::new) else {
+                let crate_name = e.spec.rsplit(':').next().unwrap_or(e.spec).replace('-', "_");
+                if matches!(crate_name.as_str(), "proc_macro" | "std" | "core" | "alloc" | "test") {
+                    continue;
+                }
+                let mut matched_dylib = false;
+                for dir in &self.dep_dirs {
+                    if let Ok(rd) = fs::read_dir(dir) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if is_dylib_path(&p) && dylib_matches_crate(&p, &crate_name) {
+                                matched_dylib = true;
+                                match cached_impure_macro(&p, store_root) {
+                                    Some(true) => return ImpureDep::VerifiedImpure,
+                                    Some(false) => {}
+                                    None => {
+                                        if dylib_is_impure_cached(&p, store_root) {
+                                            return ImpureDep::VerifiedImpure;
+                                        }
+                                        need_dep_dir_scan = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !matched_dylib {
+                    need_dep_dir_scan = true;
+                }
+                continue;
+            };
+            if is_dylib_path(path) {
+                match cached_impure_macro(path, store_root) {
+                    Some(true) => return ImpureDep::VerifiedImpure,
+                    Some(false) => {}
+                    None => {
+                        if dylib_is_impure_cached(path, store_root) {
+                            return ImpureDep::VerifiedImpure;
+                        }
+                        // Without a verified Forge sidecar, this could be a Rust
+                        // `crate-type = ["dylib"]` crate re-exporting an impure
+                        // proc-macro from `-L dependency=`.
+                        need_dep_dir_scan = true;
+                    }
+                }
+            } else {
+                match cached_impure_macro(path, store_root) {
+                    Some(true) => return ImpureDep::VerifiedImpure,
+                    Some(false) => {}
+                    None => need_dep_dir_scan = true,
+                }
+            }
+        }
+        let mut fallback_dirs: Vec<&str> = self
+            .search_dirs
+            .iter()
+            .filter(|(kind, _)| matches!(*kind, "all" | "crate"))
+            .map(|(_, dir)| *dir)
+            .collect();
+        if need_dep_dir_scan {
+            fallback_dirs.extend(self.dep_dirs.iter().copied());
+        }
+        if fallback_dirs.is_empty() {
+            return ImpureDep::Clean;
+        }
+        let own_stem = self.output_stem();
+        let mut files = Vec::new();
+        for dir in fallback_dirs {
+            if let Ok(rd) = fs::read_dir(dir) {
+                files.extend(
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| is_dylib_path(p) && !is_own_output_dylib(p, &own_stem)),
+                );
+            }
+        }
+        files.sort_unstable();
+        files.dedup();
+        if files.iter().any(|p| dylib_is_impure_cached(p, store_root)) {
+            ImpureDep::FallbackImpure
+        } else {
+            ImpureDep::Clean
+        }
     }
 
     /// Can a downstream crate pass this unit's outputs via `--extern`?
@@ -2471,6 +2598,35 @@ fn manifest_reader_file(artifact: &Path) -> PathBuf {
     artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
 }
 
+fn impure_macro_file(artifact: &Path) -> PathBuf {
+    let mut name = artifact.file_name().unwrap_or_default().to_os_string();
+    name.push(".impure-macro");
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
+fn impure_macro_store_marker(store_root: &Path, sha: &str) -> Option<PathBuf> {
+    if sha.len() < 4 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(
+        store_root
+            .join(store::STORE_VERSION)
+            .join("impure-macros")
+            .join(&sha[..2])
+            .join(sha),
+    )
+}
+
+fn store_has_impure_macro(store_root: &Path, sha: &str) -> bool {
+    impure_macro_store_marker(store_root, sha).is_some_and(|p| p.is_file())
+}
+
+fn record_store_impure_macro(store_root: &Path, sha: &str) {
+    if let Some(marker) = impure_macro_store_marker(store_root, sha) {
+        let _ = write_artifact_record(&marker, "1\n");
+    }
+}
+
 fn is_rlib_or_rmeta(path: &Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())
@@ -2562,6 +2718,395 @@ fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
         return Some(flag);
     }
     None
+}
+
+/// Records whether a compiled or restored extern-able artifact (`.rlib`,
+/// `.rmeta`, or `.so`/`.dylib`/`.dll`) is an impure proc-macro dylib or
+/// transitively depends on one.
+fn write_impure_macro_with_stamp(
+    artifact: &Path,
+    dep: ImpureDep,
+    sha: &str,
+    stamp: Option<&str>,
+    data: Option<&[u8]>,
+    store_root: &Path,
+) {
+    let dylib = is_dylib_path(artifact);
+    if !is_rlib_or_rmeta(artifact) && !dylib {
+        return;
+    }
+    if dep == ImpureDep::FallbackImpure && !dylib {
+        return;
+    }
+    let own_impure = dylib
+        && (store_has_impure_macro(store_root, sha)
+            || match data {
+                Some(bytes) => crate::macro_scan::dylib_is_impure(bytes),
+                None => fs::read(artifact).ok().is_some_and(|bytes| crate::macro_scan::dylib_is_impure(&bytes)),
+            });
+    if dep == ImpureDep::FallbackImpure && !own_impure {
+        return;
+    }
+    let combined = dep.is_verified_impure() || own_impure;
+    let record = match stamp {
+        Some(st) => format!("2\t{}\t{sha}\t{st}\n", combined as u8),
+        None => format!("2\t{}\t{sha}\n", combined as u8),
+    };
+    let _ = write_artifact_record(&impure_macro_file(artifact), &record);
+}
+
+/// Reads the verified impure-macro bit recorded by Forge for an extern-able
+/// artifact. For dylibs marked `0`, also consults the store's persistent
+/// dynamic bypass list so runtime-detected impure macros propagate across
+/// checkouts immediately.
+fn cached_impure_macro(artifact: &Path, store_root: &Path) -> Option<bool> {
+    let started = SystemTime::now();
+    let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
+    let rest = text.trim_end().strip_prefix("2\t")?;
+    let mut parts = rest.split('\t');
+    let flag = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let recorded_sha = parts.next()?;
+    let recorded_stamp = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let verified = if let Some(recorded_stamp) = recorded_stamp
+        && let Ok(md) = fs::metadata(artifact)
+        && store::settled(&md, started)
+        && extern_stamp(&md).as_deref() == Some(recorded_stamp)
+    {
+        true
+    } else {
+        file_sha(artifact).as_deref() == Some(recorded_sha)
+    };
+    if !verified {
+        return None;
+    }
+    if !flag && is_dylib_path(artifact) && store_has_impure_macro(store_root, recorded_sha) {
+        return Some(true);
+    }
+    Some(flag)
+}
+
+/// Checks whether a proc-macro dylib has impure capabilities (via static
+/// binary inspection or the store's dynamic bypass list), caching the result
+/// alongside `.forge-ids`.
+fn dylib_is_impure_cached(path: &Path, store_root: &Path) -> bool {
+    let started = SystemTime::now();
+    let cache = impure_macro_file(path);
+    if let Ok(text) = fs::read_to_string(&cache) {
+        let trimmed = text.trim_end();
+        if let Some(rest) = trimmed.strip_prefix("1\t")
+            && let Ok(md) = fs::metadata(path)
+            && store::settled(&md, started)
+            && let Some(cur_stamp) = extern_stamp(&md)
+        {
+            let mut parts = rest.split('\t');
+            if let (Some(flag), Some(recorded_sha), Some(recorded_stamp), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && recorded_stamp == cur_stamp
+            {
+                match flag {
+                    "0" => return store_has_impure_macro(store_root, recorded_sha),
+                    "1" => return true,
+                    _ => {}
+                }
+            }
+        } else if trimmed.starts_with("2\t")
+            && let Some(flag) = cached_impure_macro(path, store_root)
+        {
+            return flag;
+        }
+    }
+    let Ok((data, stamp)) = read_with_stamp(path) else {
+        return true;
+    };
+    let sha = hash::hex_of(&data);
+    let impure = store_has_impure_macro(store_root, &sha) || crate::macro_scan::dylib_is_impure(&data);
+    if let Some(st) = stamp {
+        let _ = write_artifact_record(&cache, &format!("1\t{}\t{sha}\t{st}\n", impure as u8));
+    }
+    impure
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SideEffectStamp {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    ctime_nanos: i128,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl SideEffectStamp {
+    fn from_metadata(md: &fs::Metadata) -> Self {
+        let mtime_nanos = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ctime_nanos = (md.ctime() as i128) * 1_000_000_000 + (md.ctime_nsec() as i128);
+            Self { len: md.len(), mtime_nanos, ctime_nanos, ino: md.ino() }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { len: md.len(), mtime_nanos }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SideEffectMutations {
+    manifest: bool,
+    target: bool,
+}
+
+impl SideEffectMutations {
+    fn any(self) -> bool {
+        self.manifest || self.target
+    }
+}
+
+/// Lightweight before/after snapshot used on compilation misses for crates
+/// that have proc-macro dylibs available, detecting untracked side-effect
+/// writes into `CARGO_MANIFEST_DIR` or non-Cargo subdirectories of `target/`
+/// (for example, stripped or Windows MSVC proc-macros that only call
+/// `std::fs::write` without distinct OS imports).
+struct SideEffectSnapshot {
+    manifest_dir: Option<PathBuf>,
+    target_dir: PathBuf,
+    out_dir: PathBuf,
+    manifest_files: HashMap<PathBuf, SideEffectStamp>,
+    target_files: HashMap<PathBuf, SideEffectStamp>,
+    direct_proc_macros: Vec<PathBuf>,
+    all_proc_macros: Vec<PathBuf>,
+}
+
+fn is_standard_cargo_target_entry(name: &OsStr, path: &Path, out_dir: &Path) -> bool {
+    if out_dir.starts_with(path) {
+        return true;
+    }
+    if let Some(s) = name.to_str()
+        && (matches!(
+            s,
+            "debug" | "release" | "doc" | "package" | "tmp" | "CACHEDIR.TAG" | ".rustc_info.json" | ".cargo-lock" | "cargo-timings" | "rls"
+        ) || s.starts_with("flycheck"))
+    {
+        return true;
+    }
+    if path.is_dir() {
+        if path.join(".fingerprint").is_dir() || path.join("deps").is_dir() || path.join(".cargo-lock").is_file() {
+            return true;
+        }
+        // Cross-target directories (e.g. `target/wasm32-unknown-unknown/debug/.fingerprint`).
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten().take(16) {
+                let child = entry.path();
+                if child.is_dir() && (child.join(".fingerprint").is_dir() || child.join("deps").is_dir()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn walk_side_effect_dir(
+    root: &Path,
+    skip_dir: Option<&Path>,
+    skip_nested_packages: bool,
+    max_depth: usize,
+    max_entries: usize,
+    out: &mut HashMap<PathBuf, SideEffectStamp>,
+) {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= max_entries || depth > max_depth {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            if out.len() >= max_entries {
+                break;
+            }
+            let path = entry.path();
+            if skip_dir.is_some_and(|s| path == s) {
+                continue;
+            }
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && matches!(s, ".git" | "target" | "node_modules" | "vendor" | ".forge-ids")
+            {
+                continue;
+            }
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if md.is_dir() {
+                if skip_nested_packages && path != root && path.join("Cargo.toml").is_file() {
+                    continue;
+                }
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+            } else if md.is_file() {
+                out.insert(path, SideEffectStamp::from_metadata(&md));
+            }
+        }
+    }
+}
+
+fn scan_non_cargo_target_files(target_dir: &Path, out_dir: &Path) -> HashMap<PathBuf, SideEffectStamp> {
+    let mut files = HashMap::new();
+    let Ok(rd) = fs::read_dir(target_dir) else { return files };
+    for entry in rd.flatten() {
+        if files.len() >= 1024 {
+            break;
+        }
+        let path = entry.path();
+        if is_standard_cargo_target_entry(&entry.file_name(), &path, out_dir) {
+            continue;
+        }
+        let Ok(md) = fs::symlink_metadata(&path) else { continue };
+        if md.is_dir() {
+            walk_side_effect_dir(&path, None, false, 4, 1024, &mut files);
+        } else if md.is_file() {
+            files.insert(path, SideEffectStamp::from_metadata(&md));
+        }
+    }
+    files
+}
+
+fn is_proc_macro_dylib_fast(path: &Path) -> bool {
+    let started = SystemTime::now();
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".proc-macro");
+    let cache = path.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name);
+    if let Ok(md) = fs::metadata(path)
+        && store::settled(&md, started)
+        && let Some(cur_stamp) = extern_stamp(&md)
+        && let Ok(text) = fs::read_to_string(&cache)
+        && let Some(rest) = text.trim_end().strip_prefix("1\t")
+        && let Some((flag, recorded_stamp)) = rest.split_once('\t')
+        && recorded_stamp == cur_stamp
+    {
+        match flag {
+            "0" => return false,
+            "1" => return true,
+            _ => {}
+        }
+    }
+    let Ok((data, stamp)) = read_with_stamp(path) else { return false };
+    let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&data);
+    if let Some(st) = stamp {
+        let _ = write_artifact_record(&cache, &format!("1\t{}\t{st}\n", is_pm as u8));
+    }
+    is_pm
+}
+
+impl SideEffectSnapshot {
+    fn capture(inv: &Invocation, target_dir: &Path) -> Option<Self> {
+        let own_stem = inv.output_stem();
+        let mut direct_proc_macros = Vec::new();
+        let mut all_proc_macros = Vec::new();
+        let mut seen = HashSet::new();
+        for e in &inv.externs {
+            if let Some(raw) = e.path {
+                let p = Path::new(raw);
+                if is_dylib_path(p) && is_proc_macro_dylib_fast(p) {
+                    let owned = p.to_path_buf();
+                    if seen.insert(owned.clone()) {
+                        direct_proc_macros.push(owned.clone());
+                        all_proc_macros.push(owned);
+                    }
+                }
+            }
+        }
+        for dir in &inv.dep_dirs {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if is_dylib_path(&p)
+                        && !is_own_output_dylib(&p, &own_stem)
+                        && !seen.contains(&p)
+                        && is_proc_macro_dylib_fast(&p)
+                    {
+                        seen.insert(p.clone());
+                        all_proc_macros.push(p);
+                    }
+                }
+            }
+        }
+        if all_proc_macros.is_empty() {
+            return None;
+        }
+        let target_canon = target_dir.canonicalize().unwrap_or_else(|_| target_dir.to_path_buf());
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|m| m.is_dir() && !m.canonicalize().unwrap_or_else(|_| m.clone()).starts_with(&target_canon));
+        let mut manifest_files = HashMap::new();
+        if let Some(ref mdir) = manifest_dir {
+            walk_side_effect_dir(mdir, Some(target_dir), true, 6, 2048, &mut manifest_files);
+        }
+        let target_files = scan_non_cargo_target_files(target_dir, inv.out_dir);
+        Some(Self {
+            manifest_dir,
+            target_dir: target_dir.to_path_buf(),
+            out_dir: inv.out_dir.to_path_buf(),
+            manifest_files,
+            target_files,
+            direct_proc_macros,
+            all_proc_macros,
+        })
+    }
+
+    fn detect_mutations(&self) -> SideEffectMutations {
+        let mut mutated_manifest = false;
+        if let Some(ref mdir) = self.manifest_dir {
+            let mut after = HashMap::new();
+            walk_side_effect_dir(mdir, Some(&self.target_dir), true, 6, 2048, &mut after);
+            for (path, stamp) in after {
+                if self.manifest_files.get(&path) != Some(&stamp) {
+                    mutated_manifest = true;
+                    break;
+                }
+            }
+        }
+        let mut mutated_target = false;
+        let after_target = scan_non_cargo_target_files(&self.target_dir, &self.out_dir);
+        for (path, stamp) in after_target {
+            if self.target_files.get(&path) != Some(&stamp) {
+                mutated_target = true;
+                break;
+            }
+        }
+        SideEffectMutations {
+            manifest: mutated_manifest,
+            target: mutated_target,
+        }
+    }
+
+    /// Returns the proc-macro dylib unambiguously responsible for `mutations`,
+    /// if any, without risking false attribution during parallel builds.
+    fn attributable_proc_macro(&self, mutations: SideEffectMutations) -> Option<&Path> {
+        if !mutations.any() {
+            return None;
+        }
+        if self.all_proc_macros.len() == 1 {
+            return Some(self.all_proc_macros[0].as_path());
+        }
+        if mutations.manifest && self.direct_proc_macros.len() == 1 {
+            return Some(self.direct_proc_macros[0].as_path());
+        }
+        None
+    }
 }
 
 /// Proactively unlinks any existing output file in `out_dir` matching `stem`
@@ -5997,6 +6542,7 @@ impl Unit<'_> {
             }
         }
         let loads_mr = self.inv.loads_manifest_reader();
+        let loads_impure = self.inv.loads_impure_macro(&self.ctx.store_root);
         // All hit paths converge here, including single-flight retries and
         // remote hits. Drop the entire staged set before the first rename.
         if self.revalidate_watches(None).is_err() {
@@ -6015,6 +6561,7 @@ impl Unit<'_> {
             let stamp = md.as_ref().and_then(extern_stamp);
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
+            write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None, &self.ctx.store_root);
         }
         let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
             Method::Hardlink
@@ -6070,6 +6617,12 @@ impl Unit<'_> {
     ) -> (i32, store::InflightOutcome) {
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let loads_mr = if skip_outputs { false } else { self.inv.loads_manifest_reader() };
+        let mut loads_impure = if skip_outputs { ImpureDep::Clean } else { self.inv.loads_impure_macro(&self.ctx.store_root) };
+        let side_effect_snapshot = if why_not.is_none() {
+            SideEffectSnapshot::capture(self.inv, Path::new(&self.paths.target_dir))
+        } else {
+            None
+        };
         unlink_readonly_or_shared_outputs(self.inv.out_dir, &self.inv.output_stem());
         let started = SystemTime::now();
         // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
@@ -6146,6 +6699,7 @@ impl Unit<'_> {
                 let hashed = store::HashedBytes::new(data);
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
                 write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+                write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()), &self.ctx.store_root);
                 return stamp.map(|stamp| (path, hashed, stamp, read_started));
             }
             None
@@ -6286,6 +6840,39 @@ impl Unit<'_> {
             session_log(self.ctx, "miss", self.inv, 0, ms, "compiled with LLVM: the Forge backend failed");
             return (0, store::InflightOutcome::Unshareable);
         }
+        if why_not.is_none()
+            && let Some(snap) = &side_effect_snapshot
+        {
+            let mutations = snap.detect_mutations();
+            if mutations.any() {
+                why_not = Some("proc-macro wrote untracked side-effect files");
+                if let Some(pm_path) = snap.attributable_proc_macro(mutations)
+                    && let Ok((data, pm_stamp)) = read_with_stamp(pm_path)
+                {
+                    let pm_sha = hash::hex_of(&data);
+                    record_store_impure_macro(&self.ctx.store_root, &pm_sha);
+                    write_impure_macro_with_stamp(
+                        pm_path,
+                        ImpureDep::VerifiedImpure,
+                        &pm_sha,
+                        pm_stamp.as_deref(),
+                        Some(&data),
+                        &self.ctx.store_root,
+                    );
+                    loads_impure = ImpureDep::VerifiedImpure;
+                    for (p, meta) in pipelined.borrow().iter() {
+                        write_impure_macro_with_stamp(
+                            p,
+                            loads_impure,
+                            &meta.sha,
+                            Some(&meta.stamp),
+                            None,
+                            &self.ctx.store_root,
+                        );
+                    }
+                }
+            }
+        }
         let located_session = fresh_incr.as_ref().and_then(|fresh| locate_finalized_session(&fresh.tmp));
         if let Some(reason) = why_not && skip_outputs {
             if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
@@ -6352,6 +6939,7 @@ impl Unit<'_> {
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+            write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()), &self.ctx.store_root);
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
             let (leak, kept) = if need_leak_check {
@@ -6570,6 +7158,7 @@ impl Unit<'_> {
         #[cfg(not(unix))]
         let exec_min_mtime = started;
         let loads_mr = self.inv.loads_manifest_reader();
+        let loads_impure = self.inv.loads_impure_macro(&self.ctx.store_root);
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (path, o, data, expected_md) in &mut outputs {
             let ingest_policy = if o.exec {
@@ -6615,6 +7204,7 @@ impl Unit<'_> {
                     {
                         write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
                         write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
+                        write_impure_macro_with_stamp(path, loads_impure, &o.sha, Some(&stamp), None, &self.ctx.store_root);
                     }
                 }
                 Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
@@ -7222,6 +7812,7 @@ pub fn run(args: &[String]) -> i32 {
     let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
         && !user_asks_incremental
         && inv.strip_cold_incremental(lib_env.as_deref())
+        && !inv.loads_impure_macro(&ctx.store_root).is_impure()
         && let Some((args, incr_dir)) = take_cargo_incremental(rargs, inv.out_dir)
     {
         inv.uncacheable = None;
@@ -7232,6 +7823,7 @@ pub fn run(args: &[String]) -> i32 {
         if !ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
             && !user_asks_incremental
             && inv.strip_cold_incremental(lib_env.as_deref())
+            && !inv.loads_impure_macro(&ctx.store_root).is_impure()
             && let Some(incr_dir) = cargo_incremental_dir(rargs, inv.out_dir)
         {
             cargo_incr_dir = Some(incr_dir);
@@ -8080,6 +8672,9 @@ fn run_unit(
     }
 
     let mut why_not = inv.uncacheable.or_else(|| inv.link_cache_blocker(std::env::var_os("LIB").as_deref()));
+    if inv.loads_impure_macro(&ctx.store_root).is_impure() {
+        why_not = why_not.or(Some("loads impure proc-macro"));
+    }
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
     }
@@ -14958,5 +15553,175 @@ mod tests {
         assert!(is_link(&["--crate-type", "dylib", "--emit=dep-info,link"]));
         assert!(is_link(&["--crate-type", "proc-macro", "--emit=dep-info,link"]));
         assert!(is_link(&["--test", "--emit=dep-info,link"]));
+    }
+
+    #[test]
+    fn loads_impure_macro_scopes_and_propagates_transitively() {
+        let dir = store::test_dir("impure-macro-graph");
+        let store_root = dir.join("store");
+        let deps = dir.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let dylib_ext = if cfg!(windows) {
+            "dll"
+        } else if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let pure_mac = deps.join(format!("libpure_mac.{dylib_ext}"));
+        let impure_mac = deps.join(format!("libimpure_mac.{dylib_ext}"));
+        let clean_lib = deps.join("libclean_lib.rlib");
+        let reexport_lib = deps.join("libreexport_lib.rlib");
+        let unknown_lib = deps.join("libunknown_lib.rlib");
+
+        fs::write(&pure_mac, b"pure proc macro placeholder").unwrap();
+        fs::write(&impure_mac, b"impure proc macro placeholder").unwrap();
+        fs::write(&clean_lib, b"clean lib bytes").unwrap();
+        fs::write(&reexport_lib, b"reexport lib bytes").unwrap();
+        fs::write(&unknown_lib, b"unknown lib bytes").unwrap();
+
+        let pure_sha = hash::hex_of(b"pure proc macro placeholder");
+        let impure_sha = hash::hex_of(b"impure proc macro placeholder");
+        write_impure_macro_with_stamp(&pure_mac, ImpureDep::Clean, &pure_sha, None, None, &store_root);
+        // Simulate an impure proc-macro recorded in the store's dynamic bypass list.
+        record_store_impure_macro(&store_root, &impure_sha);
+        write_impure_macro_with_stamp(&impure_mac, ImpureDep::Clean, &impure_sha, None, None, &store_root);
+        assert_eq!(cached_impure_macro(&pure_mac, &store_root), Some(false));
+        assert_eq!(cached_impure_macro(&impure_mac, &store_root), Some(true));
+
+        write_impure_macro_with_stamp(&clean_lib, ImpureDep::Clean, &hash::hex_of(b"clean lib bytes"), None, None, &store_root);
+        write_impure_macro_with_stamp(
+            &reexport_lib,
+            ImpureDep::VerifiedImpure,
+            &hash::hex_of(b"reexport lib bytes"),
+            None,
+            None,
+            &store_root,
+        );
+        // FallbackImpure must not persist a `1` sidecar onto a non-dylib rlib.
+        let unrelated_lib = deps.join("libunrelated.rlib");
+        fs::write(&unrelated_lib, b"unrelated").unwrap();
+        write_impure_macro_with_stamp(
+            &unrelated_lib,
+            ImpureDep::FallbackImpure,
+            &hash::hex_of(b"unrelated"),
+            None,
+            None,
+            &store_root,
+        );
+        assert_eq!(cached_impure_macro(&unrelated_lib, &store_root), None);
+
+        let dep_flag = format!("dependency={}", deps.display());
+        let out_dir = deps.to_string_lossy().into_owned();
+        let eval = |externs: &[String]| {
+            let mut cmd = vec![
+                "--crate-name".to_string(),
+                "app".to_string(),
+                "--emit=dep-info,link".to_string(),
+                "--out-dir".to_string(),
+                out_dir.clone(),
+                "-L".to_string(),
+                dep_flag.clone(),
+            ];
+            for e in externs {
+                cmd.push("--extern".to_string());
+                cmd.push(e.clone());
+            }
+            cmd.push("src/lib.rs".to_string());
+            Invocation::parse(cmd.iter().map(String::as_str)).unwrap().loads_impure_macro(&store_root)
+        };
+
+        // Unrelated clean crate with pure macro + clean rlib in shared deps/ stays Clean.
+        assert_eq!(
+            eval(&[
+                format!("pure_mac={}", pure_mac.display()),
+                format!("clean_lib={}", clean_lib.display()),
+            ]),
+            ImpureDep::Clean
+        );
+        // Direct impure proc-macro is VerifiedImpure.
+        assert_eq!(eval(&[format!("impure_mac={}", impure_mac.display())]), ImpureDep::VerifiedImpure);
+        // Transitive re-export via rlib (without naming impure_mac) is VerifiedImpure.
+        assert_eq!(eval(&[format!("reexport_lib={}", reexport_lib.display())]), ImpureDep::VerifiedImpure);
+        // Unknown rlib without Forge sidecar falls back conservatively to FallbackImpure.
+        assert_eq!(eval(&[format!("unknown_lib={}", unknown_lib.display())]), ImpureDep::FallbackImpure);
+
+        // Recording pure_mac in the store's dynamic bypass list flips even an existing `0` sidecar to true.
+        record_store_impure_macro(&store_root, &pure_sha);
+        assert_eq!(cached_impure_macro(&pure_mac, &store_root), Some(true));
+        assert_eq!(eval(&[format!("pure_mac={}", pure_mac.display())]), ImpureDep::VerifiedImpure);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn side_effect_snapshot_ignores_cargo_dirs_and_detects_mutations() {
+        let dir = store::test_dir("side-effect-snapshot");
+        let manifest = dir.join("pkg");
+        let target = dir.join("target");
+        let out_dir = target.join("debug/deps");
+        let nested_pkg = manifest.join("nested");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&nested_pkg).unwrap();
+        fs::write(manifest.join("Cargo.toml"), "[package]\nname=\"pkg\"\n").unwrap();
+        fs::write(nested_pkg.join("Cargo.toml"), "[package]\nname=\"nested\"\n").unwrap();
+
+        let dylib_ext = if cfg!(windows) {
+            "dll"
+        } else if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let pm = out_dir.join(format!("libdemo_mac.{dylib_ext}"));
+        fs::write(&pm, b"header __rustc_proc_macro_decls_deadbeef__ tail").unwrap();
+
+        let inv_args = [
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+            "--extern".to_string(),
+            format!("demo_mac={}", pm.display()),
+            "src/lib.rs".to_string(),
+        ];
+        let inv = Invocation::parse(inv_args.iter().map(String::as_str)).unwrap();
+
+        let mut before_manifest = HashMap::new();
+        walk_side_effect_dir(&manifest, Some(&target), true, 6, 2048, &mut before_manifest);
+        let before_target = scan_non_cargo_target_files(&target, &out_dir);
+        let snap = SideEffectSnapshot {
+            manifest_dir: Some(manifest.clone()),
+            target_dir: target.clone(),
+            out_dir: out_dir.clone(),
+            manifest_files: before_manifest,
+            target_files: before_target,
+            direct_proc_macros: vec![pm.clone()],
+            all_proc_macros: vec![pm.clone()],
+        };
+
+        // Writing inside Cargo's own `target/debug/deps` or a nested member package is ignored.
+        fs::write(out_dir.join("libapp.rlib"), b"ok").unwrap();
+        fs::write(nested_pkg.join("other.txt"), b"ok").unwrap();
+        assert!(!snap.detect_mutations().any());
+        assert_eq!(inv.output_stem(), "app");
+
+        // Writing a side-effect file into a non-Cargo directory under `target/` is detected.
+        let gen_dir = target.join("custom_prep");
+        fs::create_dir_all(&gen_dir).unwrap();
+        fs::write(gen_dir.join("query.json"), b"{}").unwrap();
+        let m = snap.detect_mutations();
+        assert!(m.target);
+        assert!(!m.manifest);
+        assert_eq!(snap.attributable_proc_macro(m), Some(pm.as_path()));
+
+        // Writing a side-effect file into `CARGO_MANIFEST_DIR` is detected too.
+        fs::write(manifest.join("generated.txt"), b"x").unwrap();
+        let m2 = snap.detect_mutations();
+        assert!(m2.manifest);
+        assert_eq!(snap.attributable_proc_macro(m2), Some(pm.as_path()));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
