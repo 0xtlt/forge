@@ -264,12 +264,21 @@ fn missing_plugin_found(forge_home_set: bool) -> &'static str {
     }
 }
 
+fn missing_backend_check(path: &Path) -> Check {
+    let fix = if path.is_dir() {
+        format!("set FORGE_BACKEND to a {} file or backend directory, or unset it", front::PLUGIN)
+    } else {
+        BUILD_PLUGIN.to_string()
+    };
+    Check::new(Level::Fail, "plugin", front::forge_backend_error(path)).fix(fix)
+}
+
 fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<&Marker>, others: &[PathBuf]) -> Check {
     const WHAT: &str = "plugin";
     let build = BUILD_PLUGIN;
     let Some(plugin) = plugin else {
         return match std::env::var_os("FORGE_BACKEND") {
-            Some(p) => Check::new(Level::Fail, WHAT, format!("FORGE_BACKEND: {} is not a file", Path::new(&p).display())).fix(build),
+            Some(p) => missing_backend_check(Path::new(&p)),
             None => Check::new(Level::Fail, WHAT, missing_plugin_found(std::env::var_os("FORGE_HOME").is_some_and(|v| !v.is_empty())))
                 .fix(missing_plugin_fix(&crate::self_update::BuildInfo::current().channel)),
         };
@@ -749,6 +758,27 @@ mod tests {
         let sibling_marker = front::version_marker(&sibling_plugin);
         fs::write(&sibling_marker, "").unwrap();
         assert_eq!(foreign_remove_cmd(&sibling_plugin), format!("rm {} {}", sibling_plugin.display(), sibling_marker.display()));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_backend_check_explains_directory_and_missing_paths() {
+        let dir = store::test_dir("doctor-backend-dir");
+        let empty = dir.join("empty-backend");
+        fs::create_dir_all(&empty).unwrap();
+
+        let dir_check = missing_backend_check(&empty);
+        assert_eq!(dir_check.level, Level::Fail);
+        let dir_text = dir_check.to_string();
+        assert!(dir_text.contains(front::PLUGIN) && dir_text.contains(&format!("<toolchain>/{}", front::PLUGIN)), "{dir_text}");
+        assert!(dir_text.contains(&empty.display().to_string()) && dir_text.contains("unset it"), "{dir_text}");
+
+        let missing = dir.join("no-such-backend");
+        let missing_check = missing_backend_check(&missing);
+        assert_eq!(missing_check.level, Level::Fail);
+        let missing_text = missing_check.to_string();
+        assert!(missing_text.contains("is not a file or backend directory"), "{missing_text}");
 
         fs::remove_dir_all(dir).unwrap();
     }
