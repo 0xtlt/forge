@@ -63,6 +63,16 @@ pub struct AsmBlob {
     pub xmm15_out: Option<(u32, Type)>,
 }
 
+/// Whether a function compiled without a caller-provided placement may skip
+/// optional fetch padding: an explicit `cold` declaration (the object writer
+/// routes it to a cold section) that a measured hot PGO entry count
+/// overrides. `noreturn` alone never skips: diverging (`-> !`) functions
+/// commonly host hot worker/event loops.
+pub(crate) fn inferred_padding_cold(decls: &ModuleDecls, func: &Function) -> bool {
+    decls.func_by_name(&func.name).is_some_and(|id| decls.func(id).cold)
+        && func.pgo_entry_count.is_none_or(|count| count == 0)
+}
+
 impl LowerCtx {
     /// Records the target features of the function about to be lowered.
     /// `ymm` is whether it holds 256-bit values in `ymm` registers, `zmm`
@@ -175,6 +185,14 @@ pub struct LowerCtx {
     pub(crate) pgo_entry_count: Option<u64>,
     /// Optimize code size (`-C opt-level=s` / `z`).
     pub(crate) opt_size: bool,
+    /// Skip optional function and loop fetch padding: size-optimized, or a
+    /// cold function whose cold text is link-isolated from hot text.
+    pub(crate) skip_fetch_padding: bool,
+    /// Cold for optional fetch padding, decided and format-gated by
+    /// `X64Isa::compile_function` (Mach-O/COFF cold sections are isolated
+    /// from hot text, while ELF linkers interleave `.text.unlikely.*` with
+    /// hot `.text`). `None` (only standalone `LowerCtx` uses) keeps padding.
+    pub(crate) cold_padding: Option<bool>,
     /// Per-IR-block PGO execution counts (`empty` without PGO).
     pub(crate) pgo_block_counts: Vec<u64>,
     /// Whether the function supplied a preferred emission order (`emit_order`).
@@ -663,6 +681,7 @@ impl<'a> Lower<'a> {
         c.loop_pgo.clear();
         c.pgo_entry_count = f.pgo_entry_count;
         c.opt_size = f.opt_size != forge_ir::OptSize::None;
+        c.skip_fetch_padding = c.opt_size || c.cold_padding.unwrap_or(false);
         c.pgo_block_counts.clear();
         if !f.pgo_block_counts.is_empty() {
             c.pgo_block_counts.extend_from_slice(&f.pgo_block_counts);

@@ -629,9 +629,11 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         compact_unwind(&frame, prologue_off)
     };
     // Also at least the alignment of every `asm!` block (`place_aligned_asm`).
-    // Size builds need only the alignment of the data and inline assembly
-    // in the function. The object writer also honors explicit function alignment.
-    let mut align = loop_align.max(if lc.opt_size { 4 } else { 16 });
+    // `skip_fetch_padding` (-Os/-Oz, or cold functions whose cold text is
+    // link-isolated) keeps only the alignment required by data, inline
+    // assembly and explicit function alignment. The object writer also honors
+    // explicit function alignment.
+    let mut align = loop_align.max(if lc.skip_fetch_padding { 4 } else { 16 });
     if !ec.pool.is_empty() {
         align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0xCC));
         for &(at, idx) in ec.pool_fix.iter() {
@@ -639,7 +641,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
-    } else if !lc.opt_size && ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
+    } else if !lc.skip_fetch_padding && ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
         // Align small functions to the next power of two of their size (4
         // to 64 bytes) so they never straddle a 16B/32B fetch block or a
         // 64B cache and op-cache line: a hot small function (a recursive
@@ -1527,9 +1529,11 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
 /// (<= 32B) without calls to 32 bytes so the entire loop fits in a single
 /// fetch/op-cache window, and other loops to 16 bytes. Returns the largest
 /// alignment actually applied (0, 16, or 32) so the function alignment
-/// preserves those offsets at runtime.
+/// preserves those offsets at runtime. Skipped for `skip_fetch_padding`
+/// builds (size-optimized or link-isolated cold) and PGO-unexecuted
+/// functions.
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)], min_off: u32) -> u32 {
-    if lc.opt_size || lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
+    if lc.skip_fetch_padding || lc.loop_parent.is_empty() || lc.pgo_entry_count == Some(0) {
         return 0;
     }
     let pgo_hot_loop = |loop_id: u32| -> bool {
@@ -8866,11 +8870,12 @@ mod tests {
 
     #[test]
     fn align_loops_pgo_gates_cold_loops_and_aligns_hot_loops() {
-        let run = |entry_cnt: Option<u64>, loop_cnt: u64| -> u32 {
+        let run = |entry_cnt: Option<u64>, loop_cnt: u64, skip: bool| -> u32 {
             let mut lc = LowerCtx::default();
             lc.loop_parent = vec![NONE];
             lc.loop_of = vec![0];
             lc.pgo_entry_count = entry_cnt;
+            lc.skip_fetch_padding = skip;
             if entry_cnt.is_some() {
                 lc.loop_pgo = vec![loop_cnt];
             }
@@ -8893,10 +8898,12 @@ mod tests {
             };
             align_loops(&lc, &mut ec, &mut [], 0)
         };
-        assert_eq!(run(Some(0), 0), 0);
-        assert_eq!(run(Some(100), 0), 0);
-        assert_eq!(run(Some(100), 1), 0);
-        assert!(run(Some(100), 1000) >= 16);
+        assert_eq!(run(Some(0), 0, false), 0);
+        assert_eq!(run(Some(100), 0, false), 0);
+        assert_eq!(run(Some(100), 1, false), 0);
+        assert!(run(Some(100), 1000, false) >= 16);
+        assert_eq!(run(None, 0, true), 0);
+        assert_eq!(run(Some(100), 1000, true), 0);
     }
 
     #[test]
