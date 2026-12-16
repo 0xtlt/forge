@@ -379,6 +379,10 @@ enum SideGuard {
     Cases { v: Value, cases: SmallVec<[u64; 4]>, default: bool },
     /// `x cc l` (`l` loop invariant, or 0 when `None`), with `x` growing by `stride` (a power of two) per iteration.
     Range { x: Value, stride: i64, l: Option<Value>, cc: IntCC },
+    /// `lo <=u hi` checked only at re-entry guard blocks (`entered_twice`, e.g.
+    /// the tail vector loop after a `WIDE_UF` loop) to preserve dominance of a
+    /// pruned [`SideGuard::Range`] across wrapping steps.
+    TailUle { lo: Value, hi: Value },
 }
 
 /// `v` is computed only by pure instructions of `cond` (the loop blocks after the header), so the guard may compute it early.
@@ -595,6 +599,22 @@ struct Stride2Pair {
     flags: MemFlags,
 }
 
+/// A paired adjacent stride-2 store group (`base[2 * i]` and `base[2 * i + 1]`).
+/// Both elements are written in every scalar iteration, so interleaving the
+/// even and odd lane vectors into contiguous `2 * VF` stores writes the exact
+/// same bytes with zero out-of-bounds writes.
+#[derive(Clone, Debug)]
+struct Stride2StorePair {
+    /// Even-element store (`base[2 * i]`).
+    even: Inst,
+    /// Odd-element store (`base[2 * i + 1]`).
+    odd: Inst,
+    /// Later of `even` and `odd` in `body`, where the interleaved store emits.
+    emit_at: Inst,
+    /// Intersected `MemFlags` across both stores in the pair.
+    flags: MemFlags,
+}
+
 struct Plan {
     h: Block,
     /// Outside edges entering the header.
@@ -626,6 +646,10 @@ struct Plan {
     stride2_pairs: Vec<Stride2Pair>,
     /// Maps each stride-2 load instruction to `(pair_idx, is_odd)`.
     stride2_map: FxHashMap<Inst, (usize, bool)>,
+    /// Paired adjacent stride-2 stores (`2 * i` and `2 * i + 1`).
+    stride2_store_pairs: Vec<Stride2StorePair>,
+    /// Maps each stride-2 store instruction to `(pair_idx, is_odd)`.
+    stride2_store_map: FxHashMap<Inst, (usize, bool)>,
     /// Side exits the vector iterations must not take.
     guards: Vec<SideGuard>,
     /// Present iff `group > 1`.
@@ -752,7 +776,7 @@ impl Plan {
             InstData::Store { value, .. } => f.value_type(value),
             _ => unreachable!(),
         };
-        if self.stride2_map.contains_key(&i) {
+        if self.stride2_map.contains_key(&i) || self.stride2_store_map.contains_key(&i) {
             ty.bytes() * 2
         } else {
             ty.bytes() * self.group
@@ -1488,6 +1512,106 @@ pub(crate) fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
     None
 }
 
+/// Evaluates `v` at loop entry if it reduces to a compile-time integer constant
+/// when header parameters are substituted with `entry_args`.
+fn const_at_entry(f: &Function, v: Value, h: Block, entry_args: &[Value], depth: u32) -> Option<u128> {
+    if depth > 16 {
+        return None;
+    }
+    let v = f.resolve(v);
+    let ty = f.value_type(v);
+    if !ty.is_int() || ty.bits() > 64 {
+        return None;
+    }
+    if let Some((_, k)) = iconst_of(f, v) {
+        return Some(mask(ty, k));
+    }
+    match f.value_def(v) {
+        ValueDef::Param(b, k) if b == h => const_at_entry(f, *entry_args.get(k as usize)?, h, entry_args, depth + 1),
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } => {
+                let a = const_at_entry(f, a, h, entry_args, depth + 1)?;
+                let b = const_at_entry(f, b, h, entry_args, depth + 1)?;
+                Some(mask(ty, a.wrapping_add(b)))
+            }
+            InstData::Binary { op: BinaryOp::Isub, args: [a, b] } => {
+                let a = const_at_entry(f, a, h, entry_args, depth + 1)?;
+                let b = const_at_entry(f, b, h, entry_args, depth + 1)?;
+                Some(mask(ty, a.wrapping_sub(b)))
+            }
+            InstData::Binary { op: BinaryOp::Imul, args: [a, b] } => {
+                let a = const_at_entry(f, a, h, entry_args, depth + 1)?;
+                let b = const_at_entry(f, b, h, entry_args, depth + 1)?;
+                Some(mask(ty, a.wrapping_mul(b)))
+            }
+            InstData::Binary { op: BinaryOp::Ishl, args: [a, b] } => {
+                let a = const_at_entry(f, a, h, entry_args, depth + 1)?;
+                let b = const_at_entry(f, b, h, entry_args, depth + 1)?;
+                Some(mask(ty, a.wrapping_shl((b as u32) & (ty.bits() - 1))))
+            }
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => const_at_entry(f, arg, h, entry_args, depth + 1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Drops redundant `SideGuard::Range` entries that are strictly implied by
+/// another guard in `guards` (e.g. `2*i < len` when `2*i + 1 < len` is already
+/// checked against the same bound and stride with constant entry values `0 <= 1`).
+fn prune_dominated_guards(f: &Function, guards: &mut Vec<SideGuard>, h: Block, entry_args: Option<&[Value]>) {
+    let mut keep = vec![true; guards.len()];
+    let mut tail_checks: SmallVec<[(Value, Value); 4]> = SmallVec::new();
+    for i in 0..guards.len() {
+        let SideGuard::Range { x: xi, stride: si, l: li, cc: cci } = guards[i] else {
+            continue;
+        };
+        let ti = f.value_type(xi);
+        let lg = si.trailing_zeros();
+        for j in 0..guards.len() {
+            if i == j || !keep[j] {
+                continue;
+            }
+            let SideGuard::Range { x: xj, stride: sj, l: lj, cc: ccj } = guards[j] else {
+                continue;
+            };
+            if si != sj || li != lj || cci != ccj || f.value_type(xj) != ti {
+                continue;
+            }
+            if xi == xj {
+                keep[i] = false;
+                break;
+            }
+            if matches!(cci, IntCC::Ult | IntCC::Ule)
+                && let Some(eargs) = entry_args
+                && let (Some(ci), Some(cj)) = (const_at_entry(f, xi, h, eargs, 0), const_at_entry(f, xj, h, eargs, 0))
+                && ci <= cj
+            {
+                // Both `xi` and `xj` advance by the same power-of-two stride
+                // dividing `2^W`. If `ci` and `cj` share the same stride bucket
+                // (`ci >> lg == cj >> lg`), then `xi(k) <=u xj(k)` holds at
+                // every iteration `k` even after modular wrap. Otherwise, a
+                // wide vector loop can wrap `xj` past 0 while `xi` is near max,
+                // so require `xi0 <=u xj0` at any re-entry (tail) guard site.
+                if (ci >> lg) != (cj >> lg) {
+                    tail_checks.push((xi, xj));
+                }
+                keep[i] = false;
+                break;
+            }
+        }
+    }
+    let mut idx = 0;
+    guards.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+    for (lo, hi) in tail_checks {
+        guards.push(SideGuard::TailUle { lo, hi });
+    }
+}
+
 /// A [`SideGuard::Range`] if the guard can bound `x` over the vector iterations.
 fn range(f: &Function, x: Value, stride: i64, l: Option<Value>, cc: IntCC) -> Option<SideGuard> {
     let bits = f.value_type(x).bits();
@@ -2005,10 +2129,15 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     }
     // Roots: stores, then reductions. If stores advance by a contiguous
     // power-of-two multiple `G * B` of the element size (e.g. `[f32; 2]` stereo
-    // or `[f32; 4]` SIMD-struct loops), fall back to grouped vectorization.
+    // or `[f32; 4]` SIMD-struct loops), try grouped vectorization first (zero
+    // shuffles for isomorphic lane trees); if that declines and every non-unit
+    // store has stride `2 * B`, continue on the general path with paired
+    // stride-2 interleaved stores.
     let mut accesses: Vec<(Inst, bool)> = Vec::new();
+    let mut stride2_stores: Vec<Inst> = Vec::new();
     let mut nstores = 0;
     let mut non_unit_store = false;
+    let mut grouped_only_store = false;
     let max_group_bits = if avx2 { 256 } else { 128 };
     for &i in &body {
         match *f.inst(i) {
@@ -2018,21 +2147,23 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 }
                 let ty = f.value_type(value);
                 Analyzer::shape(ty)?;
+                let b = ty.bytes() as i64;
                 match an.cls(addr, 0)? {
-                    Kind::Uni { stride, .. } if stride == ty.bytes() as i64 => {}
+                    Kind::Uni { stride, .. } if stride == b => {}
+                    Kind::Uni { stride, .. } if stride == 2 * b => {
+                        non_unit_store = true;
+                        stride2_stores.push(i);
+                    }
                     Kind::Uni { stride, .. }
-                        if stride > ty.bytes() as i64
-                            && stride % (ty.bytes() as i64) == 0
-                            && ((stride / ty.bytes() as i64) as u64).is_power_of_two()
-                            && (stride / ty.bytes() as i64) <= (max_group_bits / ty.bits()) as i64 =>
+                        if stride > 2 * b
+                            && stride % b == 0
+                            && ((stride / b) as u64).is_power_of_two()
+                            && (stride / b) <= (max_group_bits / ty.bits()) as i64 =>
                     {
                         non_unit_store = true;
+                        grouped_only_store = true;
                     }
                     _ => return None,
-                }
-                if !non_unit_store {
-                    an.record_width(ty)?;
-                    an.vec_operand(value, 0)?;
                 }
                 accesses.push((i, true));
                 nstores += 1;
@@ -2048,11 +2179,34 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         }
     }
     if non_unit_store {
-        if bottom {
+        if !bottom
+            && let Some(plan) = analyze_grouped(
+                f,
+                cfg,
+                h,
+                entries.clone(),
+                params.clone(),
+                iv,
+                bound,
+                cc,
+                body.clone(),
+                an.in_loop.clone(),
+                after_h.clone(),
+                sides.clone(),
+                target,
+            )
+        {
+            return Some(plan);
+        }
+        if grouped_only_store {
             return None;
         }
-        let in_loop = an.in_loop;
-        return analyze_grouped(f, cfg, h, entries, params, iv, bound, cc, body, in_loop, after_h, sides, target);
+    }
+    for &i in &body {
+        if let InstData::Store { value, .. } = *f.inst(i) {
+            an.record_width(f.value_type(value))?;
+            an.vec_operand(value, 0)?;
+        }
     }
     let mut nred = 0;
     let mut widen: Vec<Option<Widen>> = vec![None; params.len()];
@@ -2073,6 +2227,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         && matches!(sum, Type::I16 | Type::I32 | Type::I64)
                         && an.max_w.is_none_or(|w| w == mw)
                         && an.stride2_loads.is_empty()
+                        && stride2_stores.is_empty()
                     {
                         widen[k] = Some(Widen::ExtendMask { mask: cand, mask_w: mw, invert });
                         handled = true;
@@ -2086,6 +2241,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
                     && !f.ptr_32
                     && an.stride2_loads.is_empty()
+                    && stride2_stores.is_empty()
                     && let Some((cond, src, signed, invert)) = widening_masked_src(f, x, sum)
                     && let Some(Kind::Mask(mw)) = an.cls(cond, 0)
                     && mw == f.value_type(src).bits()
@@ -2104,6 +2260,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                             && !matches!(an.kinds.get(&v), Some(Kind::Mask(_)))
                             && an.max_w.is_none_or(|mw| mw == f.value_type(v).bits())
                             && an.stride2_loads.is_empty()
+                            && stride2_stores.is_empty()
                     }) {
                         an.record_width(f.value_type(src))?;
                         an.vec_operand(src, 0)?;
@@ -2149,10 +2306,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         for (k, pk) in params.iter().enumerate() {
             let mismatch = match widen[k] {
                 Some(Widen::Extend { src, .. } | Widen::ExtendMasked { src, .. }) => {
-                    f.value_type(src).bits() != cur_max_w || !an.stride2_loads.is_empty()
+                    f.value_type(src).bits() != cur_max_w || !an.stride2_loads.is_empty() || !stride2_stores.is_empty()
                 }
-                Some(Widen::ExtendMask { mask_w, .. }) => mask_w != cur_max_w || !an.stride2_loads.is_empty(),
-                Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.stride2_loads.is_empty(),
+                Some(Widen::ExtendMask { mask_w, .. }) => {
+                    mask_w != cur_max_w || !an.stride2_loads.is_empty() || !stride2_stores.is_empty()
+                }
+                Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.stride2_loads.is_empty() || !stride2_stores.is_empty(),
                 None => false,
             };
             if mismatch {
@@ -2207,6 +2366,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     let guard_values = guards.iter().flat_map(|g| match *g {
         SideGuard::Truth { v, .. } | SideGuard::Cases { v, .. } => [v, v],
         SideGuard::Range { x, l, .. } => [x, l.unwrap_or(x)],
+        SideGuard::TailUle { lo, hi } => [lo, hi],
     });
     if !guard_values.into_iter().all(|v| speculatable(f, &after_h, v, &mut seen)) {
         return None;
@@ -2215,6 +2375,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
         _ => None,
     };
+    prune_dominated_guards(f, &mut guards, h, entry_args.as_deref());
     // Pair up adjacent stride-2 loads (`2*i` and `2*i + 1`). Every classified
     // stride-2 load MUST have an adjacent partner so a contiguous `2 * VF` load
     // never reads past the last element accessed by the scalar loop.
@@ -2275,6 +2436,68 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             stride2_pairs.push(Stride2Pair { even: even_inst?, flags: common_flags });
         }
     }
+    // Pair up adjacent stride-2 stores (`2*i` and `2*i + 1`). Every stride-2
+    // store MUST have a unique adjacent partner of the same type so a
+    // contiguous `2 * VF` interleaved store writes the exact same elements as
+    // the scalar loop without overwriting gaps or reordering duplicate writes.
+    let mut pos_of: FxHashMap<Inst, usize> = FxHashMap::default();
+    if !stride2_stores.is_empty() {
+        for (pos, &i) in body.iter().enumerate() {
+            pos_of.insert(i, pos);
+        }
+    }
+    let mut stride2_store_pairs: Vec<Stride2StorePair> = Vec::new();
+    let mut stride2_store_map: FxHashMap<Inst, (usize, bool)> = FxHashMap::default();
+    if !stride2_stores.is_empty() {
+        let mut s2s_used = vec![false; stride2_stores.len()];
+        for idx0 in 0..stride2_stores.len() {
+            if s2s_used[idx0] {
+                continue;
+            }
+            let i0 = stride2_stores[idx0];
+            let InstData::Store { value: v0, addr: a0, offset: o0, .. } = *f.inst(i0) else { unreachable!() };
+            let st0 = f.value_type(v0);
+            let a0 = f.resolve(a0);
+            let b = st0.bytes() as i64;
+            let mut group: SmallVec<[(i64, usize); 4]> = SmallVec::new();
+            group.push((0, idx0));
+            for idx1 in idx0 + 1..stride2_stores.len() {
+                if s2s_used[idx1] {
+                    continue;
+                }
+                let i1 = stride2_stores[idx1];
+                let InstData::Store { value: v1, addr: a1, offset: o1, .. } = *f.inst(i1) else { unreachable!() };
+                if f.value_type(v1) != st0 {
+                    continue;
+                }
+                if let Some(d) = const_addr_diff(f, a0, o0, f.resolve(a1), o1, entry_args.as_deref().map(|e| (h, e)))
+                    && (d == 0 || d == b || d == -b)
+                {
+                    group.push((d, idx1));
+                }
+            }
+            if group.len() != 2 {
+                return None;
+            }
+            let min_d = group[0].0.min(group[1].0);
+            let max_d = group[0].0.max(group[1].0);
+            if max_d - min_d != b {
+                return None;
+            }
+            let (even_idx, odd_idx) = if group[0].0 == min_d { (group[0].1, group[1].1) } else { (group[1].1, group[0].1) };
+            s2s_used[even_idx] = true;
+            s2s_used[odd_idx] = true;
+            let even = stride2_stores[even_idx];
+            let odd = stride2_stores[odd_idx];
+            let InstData::Store { flags: fe, .. } = *f.inst(even) else { unreachable!() };
+            let InstData::Store { flags: fo, .. } = *f.inst(odd) else { unreachable!() };
+            let emit_at = if pos_of[&even] > pos_of[&odd] { even } else { odd };
+            let pair_idx = stride2_store_pairs.len();
+            stride2_store_map.insert(even, (pair_idx, false));
+            stride2_store_map.insert(odd, (pair_idx, true));
+            stride2_store_pairs.push(Stride2StorePair { even, odd, emit_at, flags: fe.common(fo) });
+        }
+    }
     // Loads that are not part of the vector computation still execute in
     // the scalar loop only; they need no check but must not be dropped:
     // they are removable, so ignoring them is fine. Keep only classified
@@ -2284,7 +2507,11 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     let rev = an.rev;
     accesses.retain(|&(i, st)| {
         if st {
-            true
+            if let Some(&(pidx, _)) = stride2_store_map.get(&i) {
+                stride2_store_pairs[pidx].even == i
+            } else {
+                true
+            }
         } else if let Some(&(pidx, _)) = stride2_map.get(&i) {
             stride2_pairs[pidx].even == i
         } else {
@@ -2328,7 +2555,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             let InstData::Load { ty, .. } = *f.inst(i) else { unreachable!() };
             ty
         };
-        ty.bits() == w && !stride2_map.contains_key(&i)
+        ty.bits() == w && !stride2_map.contains_key(&i) && !stride2_store_map.contains_key(&i)
     });
     // For a small two-input transform, group the two loads with their
     // arithmetic and store. This spaces out loads and stores on Zen 4 and
@@ -2339,6 +2566,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         && nred == 0
         && rev.is_empty()
         && stride2_pairs.is_empty()
+        && stride2_store_pairs.is_empty()
         && uniform_access_width
         && matches!(accesses.as_slice(), [(_, false), (_, false), (_, true)])
         && an.nvec <= 4
@@ -2367,7 +2595,11 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     } else if vec_bits == 256 {
         // Keep YMM register pressure below 16 registers and avoid skipping
         // short/medium loops when a single 256-bit vector already carries >= 16 lanes.
-        if vf <= 8 && an.nvec <= 12 && live(2) <= 14 && stride2_pairs.is_empty() { 2 } else { 1 }
+        if vf <= 8 && an.nvec <= 12 && live(2) <= 14 && stride2_pairs.is_empty() && stride2_store_pairs.is_empty() {
+            2
+        } else {
+            1
+        }
     } else if an.nvec <= MAX_VEC_FOR_UF2 && !many_wasm_accumulators {
         2
     } else {
@@ -2388,13 +2620,14 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             _ => unreachable!(),
         };
         let b = ty.bytes();
-        let (signed_stride, bpi) = if !st && stride2_map.contains_key(&i) {
-            (2 * b as i64, 2 * b)
-        } else if !st && rev.contains(&i) {
-            (-(b as i64), b)
-        } else {
-            (b as i64, b)
-        };
+        let (signed_stride, bpi) =
+            if (!st && stride2_map.contains_key(&i)) || (st && stride2_store_map.contains_key(&i)) {
+                (2 * b as i64, 2 * b)
+            } else if !st && rev.contains(&i) {
+                (-(b as i64), b)
+            } else {
+                (b as i64, b)
+            };
         (ty, addr, offset, signed_stride, bpi)
     };
     for &(i, st) in &accesses {
@@ -2403,8 +2636,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         let last = step_bytes.checked_mul(uf as i32 - 1)?;
         let fits = if !st && rev.contains(&i) {
             offset.checked_sub(last.checked_add(step_bytes - ty.bytes() as i32)?)
-        } else if !st && stride2_map.contains_key(&i) {
-            // Pair loads span up to `step_bytes` bytes (sub-loads at +16 or +32 inside each part).
+        } else if (!st && stride2_map.contains_key(&i)) || (st && stride2_store_map.contains_key(&i)) {
+            // Pair accesses span up to `step_bytes` bytes (sub-ops at +16 or +32 inside each part).
             offset.checked_add(last.checked_add(step_bytes)?)
         } else {
             offset.checked_add(last)
@@ -2420,6 +2653,31 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             (i, store, ty.bytes(), signed_stride, bpi, (addr, offset), loc(f, addr, offset as i64, u64::MAX))
         })
         .collect();
+    // For a stride-2 store pair and another access at the exact same base
+    // address (`diff == 0`), verify that no lane is read after its store (since
+    // paired loads emit at their earliest load and paired stores at their latest
+    // store) and no two store pairs write the same base address.
+    let same_addr_ok = |s: Inst, a: Inst, ast: bool| -> bool {
+        let Some(&(spidx, _)) = stride2_store_map.get(&s) else {
+            return true;
+        };
+        if ast {
+            return false;
+        }
+        let sp = &stride2_store_pairs[spidx];
+        let Some(&(apidx, _)) = stride2_map.get(&a) else {
+            return false;
+        };
+        for (&li, &(lpidx, l_is_odd)) in &stride2_map {
+            if lpidx == apidx {
+                let s_lane = if l_is_odd { sp.odd } else { sp.even };
+                if pos_of[&li] >= pos_of[&s_lane] {
+                    return false;
+                }
+            }
+        }
+        true
+    };
     let mut alias: Option<(AliasInfo, Option<Vec<Root>>)> = None;
     for (si, &(s, st, sb, s_stride, s_bpi, sa, sl)) in accesses.iter().enumerate() {
         if !st {
@@ -2430,6 +2688,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 continue;
             }
             if sa == aa && s_stride == a_stride && sb == ab {
+                if !same_addr_ok(s, a, ast) {
+                    return None;
+                }
                 continue;
             }
             let distinct = match (sl.base, al.base) {
@@ -2457,6 +2718,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     // `diff` stays constant across every iteration.
                     if diff == 0 {
                         // Same address in every iteration: no cross-lane overlap.
+                        if !same_addr_ok(s, a, ast) {
+                            return None;
+                        }
                         continue;
                     }
                     let min_step = (vf as u64) * (s_bpi as u64);
@@ -2526,6 +2790,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         rev,
         stride2_pairs,
         stride2_map,
+        stride2_store_pairs,
+        stride2_store_map,
         guards,
         grouped: None,
         exit,
@@ -2924,6 +3190,7 @@ fn analyze_grouped(
     let guard_values = guards.iter().flat_map(|g| match *g {
         SideGuard::Truth { v, .. } | SideGuard::Cases { v, .. } => [v, v],
         SideGuard::Range { x, l, .. } => [x, l.unwrap_or(x)],
+        SideGuard::TailUle { lo, hi } => [lo, hi],
     });
     if !guard_values.into_iter().all(|v| speculatable(f, &after_h, v, &mut seen)) {
         return None;
@@ -2986,6 +3253,7 @@ fn analyze_grouped(
         [(t, e)] => Some(f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect()),
         _ => None,
     };
+    prune_dominated_guards(f, &mut guards, h, entry_args.as_deref());
 
     // Runtime & static overlap checks across grouped accesses.
     type GroupAccess = (Inst, bool, SmallVec<[Inst; 4]>, (Value, i32), crate::alias::Loc);
@@ -3082,6 +3350,8 @@ fn analyze_grouped(
         rev: Vec::new(),
         stride2_pairs: Vec::new(),
         stride2_map: FxHashMap::default(),
+        stride2_store_pairs: Vec::new(),
+        stride2_store_map: FxHashMap::default(),
         guards,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
         exit: None,
@@ -3566,6 +3836,85 @@ impl Emitter<'_> {
         (evens, odds)
     }
 
+    /// Interleaves the even and odd lane vectors of `Stride2StorePair` `pair_idx`
+    /// and emits contiguous `2 * VF`-element stores for each part in `range`.
+    fn emit_stride2_store_pair(&mut self, f: &mut Function, pair_idx: usize, range: std::ops::Range<u32>) {
+        let pair = &self.plan.stride2_store_pairs[pair_idx];
+        let InstData::Store { value: val_e, addr, offset, .. } = *f.inst(pair.even) else { unreachable!() };
+        let InstData::Store { value: val_o, .. } = *f.inst(pair.odd) else { unreachable!() };
+        let ty = f.value_type(val_e);
+        let flags = pair.flags.widened();
+        let a = self.uni(f, addr, Ctx::Body);
+        let vf = self.plan.vf();
+        let lb = ty.bytes();
+        let store_bits = 2 * vf * ty.bits();
+        let store_bytes = (store_bits / 8) as i32;
+        for u in range {
+            let base_off = offset + store_bytes * u as i32;
+            let ve = self.vec(f, val_e, u);
+            let vo = self.vec(f, val_o, u);
+            if store_bits <= 128 {
+                // Fill the full 16-byte zip1 pattern so backends lower to a single
+                // zip1/punpckl* even when `emit_store_lanes` writes only 32 or 64 bits.
+                let pairs = 8 / lb;
+                let mut idx = [0u8; 16];
+                for k in 0..pairs {
+                    for b in 0..lb {
+                        idx[(2 * k * lb + b) as usize] = (k * lb + b) as u8;
+                        idx[((2 * k + 1) * lb + b) as usize] = (16 + k * lb + b) as u8;
+                    }
+                }
+                let interleaved = push(f, &mut self.vb_insts, InstData::Shuffle { args: [ve, vo], idx }, Type::V128);
+                self.emit_store_lanes(f, flags, interleaved, a, base_off, store_bits);
+            } else if store_bits == 256 {
+                let half = vf / 2;
+                let mut idx_lo = [0u8; 16];
+                let mut idx_hi = [0u8; 16];
+                for k in 0..half {
+                    for b in 0..lb {
+                        idx_lo[(2 * k * lb + b) as usize] = (k * lb + b) as u8;
+                        idx_lo[((2 * k + 1) * lb + b) as usize] = (16 + k * lb + b) as u8;
+                        idx_hi[(2 * k * lb + b) as usize] = ((half + k) * lb + b) as u8;
+                        idx_hi[((2 * k + 1) * lb + b) as usize] = (16 + (half + k) * lb + b) as u8;
+                    }
+                }
+                let lo = push(f, &mut self.vb_insts, InstData::Shuffle { args: [ve, vo], idx: idx_lo }, Type::V128);
+                let hi = push(f, &mut self.vb_insts, InstData::Shuffle { args: [ve, vo], idx: idx_hi }, Type::V128);
+                let s0 = f.make_inst(InstData::Store { flags, value: lo, addr: a, offset: base_off }, &[]);
+                let s1 = f.make_inst(InstData::Store { flags, value: hi, addr: a, offset: base_off + 16 }, &[]);
+                self.vb_insts.push(s0);
+                self.vb_insts.push(s1);
+            } else {
+                // 512 bits stored as two v256 stores (two v256 inputs -> 4 x 128-bit zip halves).
+                let ev_lo = push(f, &mut self.vb_insts, InstData::VHalf { hi: false, arg: ve }, Type::V128);
+                let ev_hi = push(f, &mut self.vb_insts, InstData::VHalf { hi: true, arg: ve }, Type::V128);
+                let od_lo = push(f, &mut self.vb_insts, InstData::VHalf { hi: false, arg: vo }, Type::V128);
+                let od_hi = push(f, &mut self.vb_insts, InstData::VHalf { hi: true, arg: vo }, Type::V128);
+                let quarter = vf / 4;
+                let mut idx_lo = [0u8; 16];
+                let mut idx_hi = [0u8; 16];
+                for k in 0..quarter {
+                    for b in 0..lb {
+                        idx_lo[(2 * k * lb + b) as usize] = (k * lb + b) as u8;
+                        idx_lo[((2 * k + 1) * lb + b) as usize] = (16 + k * lb + b) as u8;
+                        idx_hi[(2 * k * lb + b) as usize] = ((quarter + k) * lb + b) as u8;
+                        idx_hi[((2 * k + 1) * lb + b) as usize] = (16 + (quarter + k) * lb + b) as u8;
+                    }
+                }
+                let q0 = push(f, &mut self.vb_insts, InstData::Shuffle { args: [ev_lo, od_lo], idx: idx_lo }, Type::V128);
+                let q1 = push(f, &mut self.vb_insts, InstData::Shuffle { args: [ev_lo, od_lo], idx: idx_hi }, Type::V128);
+                let q2 = push(f, &mut self.vb_insts, InstData::Shuffle { args: [ev_hi, od_hi], idx: idx_lo }, Type::V128);
+                let q3 = push(f, &mut self.vb_insts, InstData::Shuffle { args: [ev_hi, od_hi], idx: idx_hi }, Type::V128);
+                let w0 = push(f, &mut self.vb_insts, InstData::VConcat { args: [q0, q1] }, Type::V256);
+                let w1 = push(f, &mut self.vb_insts, InstData::VConcat { args: [q2, q3] }, Type::V256);
+                let s0 = f.make_inst(InstData::Store { flags, value: w0, addr: a, offset: base_off }, &[]);
+                let s1 = f.make_inst(InstData::Store { flags, value: w1, addr: a, offset: base_off + 32 }, &[]);
+                self.vb_insts.push(s0);
+                self.vb_insts.push(s1);
+            }
+        }
+    }
+
     /// The lanes of `v` (of type `from`) added in pairs, lanes `2k` and
     /// `2k + 1` extended to one lane of twice the width, until the lanes
     /// are `to`'s. No sum wraps: two `w`-bit values fit `2w` bits.
@@ -3645,14 +3994,20 @@ impl Emitter<'_> {
         for &i in &self.plan.body {
             match *f.inst(i) {
                 InstData::Store { flags, value, addr, offset } => {
-                    let a = self.uni(f, addr, Ctx::Body);
-                    let flags = flags.widened();
-                    let ty = f.value_type(value);
-                    let vf = self.plan.vf();
-                    let step_bytes = (vf * ty.bytes()) as i32;
-                    for u in range.clone() {
-                        let v = self.vec(f, value, u);
-                        self.emit_store_lanes(f, flags, v, a, offset + step_bytes * u as i32, vf * ty.bits());
+                    if let Some(&(pair_idx, _)) = self.plan.stride2_store_map.get(&i) {
+                        if self.plan.stride2_store_pairs[pair_idx].emit_at == i {
+                            self.emit_stride2_store_pair(f, pair_idx, range.clone());
+                        }
+                    } else {
+                        let a = self.uni(f, addr, Ctx::Body);
+                        let flags = flags.widened();
+                        let ty = f.value_type(value);
+                        let vf = self.plan.vf();
+                        let step_bytes = (vf * ty.bytes()) as i32;
+                        for u in range.clone() {
+                            let v = self.vec(f, value, u);
+                            self.emit_store_lanes(f, flags, v, a, offset + step_bytes * u as i32, vf * ty.bits());
+                        }
                     }
                 }
                 _ => {
@@ -3896,7 +4251,8 @@ impl Emitter<'_> {
 }
 
 /// An `i8` that is nonzero only if the side guard `g` holds for the `kv` (> 0) vector iterations; garbage when `kv == 0`.
-fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value, ivt: Type) -> Value {
+/// Returns `None` when `g` is statically known to hold at this guard site.
+fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value, ivt: Type, entered_twice: bool) -> Option<Value> {
     let icmp = |f: &mut Function, em: &mut Emitter, cc: IntCC, a: Value, b: Value| {
         push(f, &mut em.g_insts, InstData::Icmp { cc, args: [a, b] }, Type::I8)
     };
@@ -3908,7 +4264,7 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
             let c = em.uni(f, v, Ctx::Guard);
             let t = f.value_type(c);
             let z = konst(f, &mut em.g_insts, t, 0);
-            icmp(f, em, if want { IntCC::Ne } else { IntCC::Eq }, c, z)
+            Some(icmp(f, em, if want { IntCC::Ne } else { IntCC::Eq }, c, z))
         }
         SideGuard::Cases { v, ref cases, default } => {
             let c = em.uni(f, v, Ctx::Guard);
@@ -3927,7 +4283,15 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
                     Some(a) => push(f, &mut em.g_insts, InstData::Binary { op, args: [a, e] }, Type::I8),
                 });
             }
-            acc.unwrap_or_else(|| konst(f, &mut em.g_insts, Type::I8, default as u128))
+            Some(acc.unwrap_or_else(|| konst(f, &mut em.g_insts, Type::I8, default as u128)))
+        }
+        SideGuard::TailUle { lo, hi } => {
+            if !entered_twice {
+                return None;
+            }
+            let a = em.uni(f, lo, Ctx::Guard);
+            let b = em.uni(f, hi, Ctx::Guard);
+            Some(icmp(f, em, IntCC::Ule, a, b))
         }
         SideGuard::Range { x, stride, l, cc } => {
             // x takes x0 + k * stride for k < K: x0 must pass, and (K - 1) * stride must fit in the room x0 has.
@@ -3983,10 +4347,10 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
             } else {
                 part(f, em, cc)
             };
-            match fits {
+            Some(match fits {
                 Some(fits) => band(f, em, ok, fits),
                 None => ok,
-            }
+            })
         }
     }
 }
@@ -4154,8 +4518,9 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
         }
     }
     for g in &plan.guards {
-        let ok = side_guard_value(f, &mut em, g, kv, ivt);
-        guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
+        if let Some(ok) = side_guard_value(f, &mut em, g, kv, ivt, entered_twice) {
+            guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
+        }
     }
     if !plan.checks.is_empty() {
         // Byte length of each accessed range: K * access_bytes_per_iter (as a
@@ -6393,7 +6758,52 @@ block6:
             let after = run_outcome(&opt, driver, &args, 100_000);
             check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}\n{f}"));
         }
-        assert!(!changed, "compare used as both select mask and stored i8 value must not reuse mask:\n{f}");
+        assert!(changed, "stride-2 store path should vectorize with explicit 0/1 mask normalization:\n{f}");
+        let has_mask_norm = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VBinary { op: BinaryOp::Band, .. }));
+        assert!(has_mask_norm, "compare stored as i8 must normalize 0xFF lane mask via vband:\n{f}");
+        // For G=4 (grouped-only), `analyze_grouped` must still reject reusing a select mask as stored i8.
+        let g4 = r#"
+func @kernel(i64, i64, i64, i64, i8) local {
+block0(dst: i64, cmp_out: i64, src: i64, n: i64, k: i8):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  pa = iadd src, off
+  pd = iadd dst, off
+  pc = iadd cmp_out, off
+  a0 = load.i8 pa
+  c0 = icmp ult a0, k
+  r0 = select c0, a0, k
+  store r0, pd
+  store c0, pc
+  a1 = load.i8 pa+1
+  c1 = icmp ult a1, k
+  r1 = select c1, a1, k
+  store r1, pd+1
+  store c1, pc+1
+  a2 = load.i8 pa+2
+  c2 = icmp ult a2, k
+  r2 = select c2, a2, k
+  store r2, pd+2
+  store c2, pc+2
+  a3 = load.i8 pa+3
+  c3 = icmp ult a3, k
+  r3 = select c3, a3, k
+  store r3, pd+3
+  store c3, pc+3
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        assert!(!vectorize_kernel(g4).2, "grouped G=4 compare used as both select mask and stored i8 must stay scalar");
     }
 
     /// Regression test for B1(b): a loaded `0x01`/`0x00` byte tuple cached in
@@ -6490,7 +6900,9 @@ block6:
             let after = run_outcome(&opt, driver, &args, 100_000);
             check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}\n{f}"));
         }
-        assert!(!changed, "loaded i8 bool must not be reused as VSelect mask:\n{f}");
+        assert!(changed, "stride-2 store path should vectorize with explicit bool-to-mask compare:\n{f}");
+        let has_mask_cmp = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VIcmp { cc: IntCC::Ne, .. }));
+        assert!(has_mask_cmp, "loaded i8 bool used by vselect must compare != 0:\n{f}");
     }
 
     /// Regression test for B2: a grouped stride-`G*B` loop that also carries a
@@ -6570,7 +6982,7 @@ block6:
 "#;
         let (orig, opt, changed) = vectorize_kernel(src);
         let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
-        assert!(!changed, "grouped loop with ZeroRed header param must stay scalar:\n{f}");
+        assert!(changed, "stride-2 store path should vectorize with ZeroRed without panicking:\n{f}");
         let driver = orig.decls.func_by_name("drive").unwrap();
         for &n in &[0i64, 1, 4, 8, 9, 16] {
             for &fill in &[0i32, 5] {
@@ -6581,6 +6993,44 @@ block6:
                 check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n} fill={fill}: {e}\n{f}"));
             }
         }
+        // For G=4 (grouped-only), `analyze_grouped` must still reject ZeroRed cleanly without panicking.
+        let g4 = r#"
+func @kernel(i64, i64, i64, i32) -> i8 local {
+block0(dst: i64, src: i64, n: i64, k: i32):
+  zero = iconst.i64 0
+  z8 = iconst.i8 0
+  jump block1(zero, z8)
+block1(i: i64, any: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  four = iconst.i64 4
+  off = ishl i, four
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i32 ps
+  s1 = load.i32 ps+4
+  s2 = load.i32 ps+8
+  s3 = load.i32 ps+12
+  r0 = iadd s0, k
+  r1 = iadd s1, k
+  r2 = iadd s2, k
+  r3 = iadd s3, k
+  store r0, pd
+  store r1, pd+4
+  store r2, pd+8
+  store r3, pd+12
+  z32 = iconst.i32 0
+  nz = icmp ne s0, z32
+  any1 = bor any, nz
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, any1)
+block3:
+  return any
+}
+"#;
+        assert!(!vectorize_kernel(g4).2, "grouped G=4 loop with ZeroRed header param must stay scalar");
     }
 
     /// Differential coverage of grouped vectorization across multiple element

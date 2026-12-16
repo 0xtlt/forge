@@ -42,3 +42,56 @@ fn halves_of_wide_values_concatenate_with_one_lane_permute() {
         }
     }
 }
+
+#[test]
+fn stride2_interleaved_f32_shuffles_lower_cleanly_on_sse2_and_avx2() {
+    let sse2 = r#"
+func @f(i64, i64) export {
+block0(src: i64, dst: i64):
+  raw0 = load.v128 src
+  raw1 = load.v128 src+16
+  ev = shuffle raw0, raw1, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+  od = shuffle raw0, raw1, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]
+  lo = shuffle ev, od, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23]
+  hi = shuffle ev, od, [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31]
+  store lo, dst
+  store hi, dst+16
+  return
+}
+"#;
+    let code_sse2 = compile(sse2);
+    assert!(!code_sse2.is_empty());
+
+    let avx2 = r#"
+func @f(i64, i64) export target_features "avx2" {
+block0(src: i64, dst: i64):
+  v0 = load.v256 src
+  v1 = load.v256 src+32
+  q0 = vhalf.lo v0
+  q1 = vhalf.hi v0
+  q2 = vhalf.lo v1
+  q3 = vhalf.hi v1
+  ev_lo = shuffle q0, q1, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+  ev_hi = shuffle q2, q3, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+  ev = vconcat ev_lo, ev_hi
+  od_lo = shuffle q0, q1, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]
+  od_hi = shuffle q2, q3, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]
+  od = vconcat od_lo, od_hi
+  el = vhalf.lo ev
+  eh = vhalf.hi ev
+  ol = vhalf.lo od
+  oh = vhalf.hi od
+  o0 = shuffle el, ol, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23]
+  o1 = shuffle el, ol, [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31]
+  o2 = shuffle eh, oh, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23]
+  o3 = shuffle eh, oh, [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31]
+  w0 = vconcat o0, o1
+  w1 = vconcat o2, o3
+  store w0, dst
+  store w1, dst+32
+  return
+}
+"#;
+    let code_avx2 = compile(avx2);
+    assert!(!code_avx2.is_empty());
+}
