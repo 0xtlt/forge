@@ -151,8 +151,8 @@ fn a_backend_flag_forge_drops_from_an_argfile_goes_with_a_file_of_its_own() {
     for (options, env, bootstrap) in [
         // `RUSTC_BOOTSTRAP=-1`: rustdoc refuses `-Z` flags.
         (MSVC_DOCTEST.to_vec(), vec![("RUSTC_BOOTSTRAP", "-1")], "-1"),
-        // Doc tests for wasm32 that unwind are LLVM's.
-        (vec!["--test", "src/lib.rs", "--target=wasm32-unknown-unknown"], vec![("__FORGE_RUSTC_BOOTSTRAP", "1")], "unset"),
+        // Doc tests for wasm32 that explicitly unwind without exception handling are LLVM's.
+        (vec!["--test", "src/lib.rs", "--target=wasm32-unknown-unknown", "-Cpanic=unwind"], vec![("__FORGE_RUSTC_BOOTSTRAP", "1")], "unset"),
     ] {
         let (argfile, args) = dir.cargo_argfile(&[&options[..], &[BACKEND]].concat());
         let env = [&[("__FORGE_RUSTDOC_BACKEND_FLAG", BACKEND)][..], &env[..]].concat();

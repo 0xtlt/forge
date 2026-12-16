@@ -417,6 +417,148 @@ fn cargo_config_mentions_from(cwd: &Path, needles: &[&str]) -> bool {
     false
 }
 
+/// Does a sequence of rustc flag tokens end with an explicit `-C panic=unwind`
+/// (and not a later `-C panic=abort` or `-C panic=immediate-abort`)?
+fn flags_select_panic_unwind<'a>(tokens: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut explicit_panic = None;
+    let mut iter = tokens.into_iter();
+    while let Some(arg) = iter.next() {
+        let codegen = match arg {
+            "-C" | "--codegen" => iter.next(),
+            _ => arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")),
+        };
+        if let Some(option) = codegen
+            && let Some(value) = option.strip_prefix("panic=")
+        {
+            explicit_panic = Some(value);
+        }
+    }
+    explicit_panic.is_some_and(|v| !crate::wrapper::is_panic_abort(v))
+}
+
+/// Extract rustflags tokens from a Cargo config value (string or string array).
+fn toml_rustflags(item: &toml_edit::Item) -> Option<Vec<String>> {
+    if let Some(s) = item.as_str() {
+        return Some(s.split_whitespace().map(str::to_owned).collect());
+    }
+    if let Some(arr) = item.as_array() {
+        let mut out = Vec::new();
+        for elem in arr.iter() {
+            if let Some(s) = elem.as_str() {
+                out.push(s.to_owned());
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// Read Cargo config documents that apply to `cwd` and `--config` overrides,
+/// ordered from lowest to highest precedence (CARGO_HOME, ancestors, cwd, `--config`).
+fn cargo_config_docs(cwd: &Path, overrides: &[String], cargo_home: &Path) -> Vec<toml_edit::Document<String>> {
+    let mut dirs: Vec<PathBuf> = cwd.ancestors().map(|d| d.join(".cargo")).collect();
+    dirs.push(cargo_home.to_path_buf());
+    dirs.reverse();
+    let mut docs = Vec::new();
+    for dir in dirs {
+        for name in ["config.toml", "config"] {
+            if let Ok(text) = fs::read_to_string(dir.join(name))
+                && let Ok(doc) = toml_edit::Document::parse(text)
+            {
+                docs.push(doc);
+                break;
+            }
+        }
+    }
+    for spec in overrides {
+        let path = cwd.join(spec);
+        let text = if !spec.contains('=') && path.is_file() {
+            fs::read_to_string(path).ok()
+        } else {
+            Some(spec.clone())
+        };
+        if let Some(text) = text
+            && let Ok(doc) = toml_edit::Document::parse(text)
+        {
+            docs.push(doc);
+        }
+    }
+    docs
+}
+
+/// Does a build for `targets` explicitly pass `-C panic=unwind` to `rustc` on
+/// any `wasm32-*` target? All four supported `wasm32-*` targets default to
+/// `panic = "abort"` in `rustc`, and Cargo omits `-C panic=unwind` even when
+/// the profile sets `panic = "unwind"` or runs tests, so wasm32 only unwinds
+/// when rustflags explicitly request `-C panic=unwind`.
+fn wasm_panic_unwind_with(
+    cwd: &Path,
+    overrides: &[String],
+    targets: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let wasm_targets: Vec<&str> = targets.iter().map(String::as_str).filter(|t| crate::wrapper::is_wasm32(t)).collect();
+    if wasm_targets.is_empty() {
+        return false;
+    }
+    if let Some(val) = env("CARGO_ENCODED_RUSTFLAGS") {
+        return flags_select_panic_unwind(val.split('\x1f'));
+    }
+    if let Some(val) = env("RUSTFLAGS") {
+        return flags_select_panic_unwind(val.split_whitespace());
+    }
+    let cargo_home = env("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+    let docs = cargo_config_docs(cwd, overrides, &cargo_home);
+    let build_env = env("CARGO_BUILD_RUSTFLAGS");
+    let build_config = docs.iter().rev().find_map(|doc| {
+        doc.get("build").and_then(|b| b.get("rustflags")).and_then(toml_rustflags)
+    });
+    for target in wasm_targets {
+        let target_var = format!("CARGO_TARGET_{}_RUSTFLAGS", target.to_uppercase().replace(['-', '.'], "_"));
+        if let Some(val) = env(&target_var) {
+            if flags_select_panic_unwind(val.split_whitespace()) {
+                return true;
+            }
+            continue;
+        }
+        let mut target_flags = Vec::new();
+        for doc in &docs {
+            let Some(table) = doc.get("target").and_then(|t| t.as_table_like()) else { continue };
+            for (key, item) in table.iter() {
+                let matches = key == target
+                    || (key.starts_with("cfg(") && (key.contains("wasm") || key == "cfg(all())"));
+                if matches
+                    && let Some(flags) = item.get("rustflags").and_then(toml_rustflags)
+                {
+                    target_flags.extend(flags);
+                }
+            }
+        }
+        if !target_flags.is_empty() {
+            if flags_select_panic_unwind(target_flags.iter().map(String::as_str)) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(val) = &build_env {
+            if flags_select_panic_unwind(val.split_whitespace()) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(flags) = &build_config
+            && flags_select_panic_unwind(flags.iter().map(String::as_str))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn wasm_panic_unwind(cwd: &Path, overrides: &[String], targets: &[String]) -> bool {
+    wasm_panic_unwind_with(cwd, overrides, targets, |name| std::env::var(name).ok())
+}
+
 /// Does `flags` (rust flags, or a cargo configuration) name what turns
 /// WebAssembly exception handling on: `+exception-handling`, or the
 /// `bleeding-edge` CPU, which has it?
@@ -632,7 +774,7 @@ fn doctest_backend_flag(flag: &str) -> Option<&str> {
 /// flags apply to every selected target.
 pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsStr, host: &str) {
     let mut target = host;
-    let mut panic_abort = false;
+    let mut explicit_panic = None;
     let mut codegen_options = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -652,14 +794,14 @@ pub(super) fn gate_doctest_backend(args: &mut Vec<OsString>, backend_flag: &OsSt
         if let Some(option) = codegen {
             codegen_options.push(("-C", option));
             if let Some(value) = option.strip_prefix("panic=") {
-                panic_abort = crate::wrapper::is_panic_abort(value);
+                explicit_panic = Some(value);
             }
         }
     }
     let wasm = crate::wrapper::is_wasm32(target);
     let wasm_eh = wasm && crate::wrapper::wasm_exception_handling(codegen_options.iter().copied());
     let wasm1 = wasm && crate::wrapper::wasm1_feature(codegen_options.into_iter()).is_some();
-    if (wasm1 || !crate::wrapper::allows_forge_unwind(target, panic_abort, wasm_eh))
+    if (wasm1 || !crate::wrapper::allows_forge_unwind(target, explicit_panic, wasm_eh))
         && let Some(index) = args.iter().rposition(|arg| arg == backend_flag)
     {
         args.remove(index);
@@ -6101,12 +6243,14 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // anything is changed: `--no-llvm-fallback` stops here.
             // (A check has no target code to give.)
             let mut llvm_units: Vec<&str> = Vec::new();
-            // wasm32 code that unwinds is Forge's with exception handling:
-            // the wrapper decides for each unit when the flags may enable it.
-            let wasm_unwind = wasm_target && (!panic_abort || kind == Kind::Tests);
+            // All supported wasm32 targets default to panic = "abort" in rustc,
+            // and Cargo omits -C panic=unwind even for tests or panic = "unwind"
+            // profiles. wasm32 only unwinds when rustflags pass -C panic=unwind,
+            // and Forge compiles that with exception handling.
+            let wasm_unwind = wasm_target && wasm_panic_unwind(&cwd, &parsed.config_args.overrides, &targets);
             let wasm_eh = wasm_unwind && wasm_exception_handling_possible(&cwd, &parsed.cargo);
             if generates_code && wasm_unwind && !wasm_eh {
-                llvm_units.push("wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
+                llvm_units.push("wasm32 units with -Cpanic=unwind without -Ctarget-feature=+exception-handling use LLVM");
             }
             if runs_doctests(parsed) {
                 let forge_plugin = plugin.to_string_lossy();
@@ -6270,7 +6414,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 }
             }
             if generates_code && !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
-                match build_std_args(parsed, &tc, &targets, wasm_eh && !panic_abort) {
+                match build_std_args(parsed, &tc, &targets, wasm_eh) {
                     Ok(args) => cargo_args = args,
                     Err(why) => note(&format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
                 }
@@ -9197,12 +9341,19 @@ mod tests {
         assert!(keeps_backend(gnu, &["--target=x86_64-pc-windows-msvc", "-Cpanic=abort"]));
         assert!(keeps_backend(msvc, &["-C", "panic=abort"]));
         assert!(keeps_backend(msvc, &["-Cpanic=abort", "--codegen=panic=unwind"]));
-        // wasm32 doc tests that unwind are LLVM's, unless they do with
-        // exception handling.
-        assert!(!keeps_backend(gnu, &["--target=wasm32-unknown-unknown"]));
-        assert!(keeps_backend(gnu, &["--target=wasm32-unknown-unknown", "-Ctarget-feature=+exception-handling"]));
-        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-C", "target-cpu=bleeding-edge"]));
-        assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Ctarget-feature=+exception-handling", "-Ctarget-feature=-exception-handling"]));
+        // wasm32 defaults to panic = "abort" in rustc, so doc tests stay on
+        // Forge unless `-C panic=unwind` is passed without exception handling.
+        assert!(keeps_backend(gnu, &["--target=wasm32-unknown-unknown"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1-threads"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip2"]));
+        assert!(!keeps_backend(gnu, &["--target=wasm32-unknown-unknown", "-Cpanic=unwind"]));
+        assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-C", "panic=unwind"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-unknown-unknown", "-Cpanic=unwind", "-Ctarget-feature=+exception-handling"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=unwind", "-C", "target-cpu=bleeding-edge"]));
+        assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=unwind", "-Ctarget-feature=+exception-handling", "-Ctarget-feature=-exception-handling"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=unwind", "-Cpanic=abort"]));
+        assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=unwind", "-Cpanic=immediate-abort"]));
         assert!(mentions_wasm_exception_handling("-Cpanic=unwind -Ctarget-feature=+simd128,+exception-handling"));
         assert!(mentions_wasm_exception_handling("rustflags = [\"-Ctarget-cpu=bleeding-edge\"]"));
         assert!(!mentions_wasm_exception_handling("-Cpanic=unwind -Ctarget-feature=-exception-handling"));
@@ -9211,8 +9362,8 @@ mod tests {
         assert!(keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "-Cpanic=immediate-abort"]));
         assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=immediate-abort", "--codegen=panic=unwind"]));
         assert!(!keeps_backend(gnu, &["--target=wasm32-wasip1", "-Cpanic=abort", "--codegen=panic=unwind"]));
-        // So are the ones that ask for WebAssembly 1.0 (MVP) code.
-        let wasm = |flags: &[&str]| keeps_backend(gnu, &[&["--target=wasm32-wasip1", "-Cpanic=abort"], flags].concat());
+        // WebAssembly 1.0 (MVP) code goes to LLVM even with default panic = "abort".
+        let wasm = |flags: &[&str]| keeps_backend(gnu, &[&["--target=wasm32-wasip1"], flags].concat());
         assert!(wasm(&["-Ctarget-cpu=generic", "-Ctarget-feature=+simd128"]));
         assert!(wasm(&["-C", "target-feature=-simd128"]));
         assert!(!wasm(&["-Ctarget-cpu=mvp"]));
@@ -9231,6 +9382,81 @@ mod tests {
         assert!(!wasm(&["-Ctarget-feature=+bulk-memory,-bulk-memory"]));
         // Another target's flags are not read as WebAssembly's.
         assert!(keeps_backend(msvc, &["-Ctarget-cpu=mvp", "-Ctarget-feature=-sign-ext"]));
+    }
+
+    #[test]
+    fn wasm_panic_unwind_detection_matches_cargo_rustflags_precedence() {
+        assert!(!flags_select_panic_unwind([""]));
+        assert!(!flags_select_panic_unwind(["-C", "panic=abort"]));
+        assert!(!flags_select_panic_unwind(["-Cpanic=immediate-abort"]));
+        assert!(flags_select_panic_unwind(["-C", "panic=unwind"]));
+        assert!(flags_select_panic_unwind(["-Cpanic=unwind"]));
+        assert!(flags_select_panic_unwind(["--codegen", "panic=unwind"]));
+        assert!(flags_select_panic_unwind(["--codegen=panic=unwind"]));
+        assert!(!flags_select_panic_unwind(["-Cpanic=unwind", "-Cpanic=abort"]));
+        assert!(!flags_select_panic_unwind(["-Cpanic=unwind", "-Cpanic=immediate-abort"]));
+        assert!(flags_select_panic_unwind(["-Cpanic=abort", "-Cpanic=unwind"]));
+
+        let dir = store::test_dir("wasm-panic-unwind");
+        let cargo_home = dir.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        let proj = dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let wasm = vec!["wasm32-unknown-unknown".to_string()];
+        let native = vec!["aarch64-apple-darwin".to_string()];
+        let check = |cwd: &Path, overrides: &[String], targets: &[String], vars: &[(&str, &str)]| {
+            let home_str = cargo_home.to_string_lossy().into_owned();
+            wasm_panic_unwind_with(cwd, overrides, targets, |name| {
+                if name == "CARGO_HOME" {
+                    return Some(home_str.clone());
+                }
+                vars.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_string())
+            })
+        };
+
+        // Default builds (no rustflags) do not unwind on wasm32.
+        assert!(!check(&proj, &[], &wasm, &[]));
+        assert!(!check(&proj, &[], &native, &[("RUSTFLAGS", "-Cpanic=unwind")]));
+        // Direct RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS / CARGO_BUILD_RUSTFLAGS.
+        assert!(check(&proj, &[], &wasm, &[("RUSTFLAGS", "-C panic=unwind")]));
+        assert!(!check(&proj, &[], &wasm, &[("RUSTFLAGS", "-C panic=unwind -C panic=abort")]));
+        assert!(check(&proj, &[], &wasm, &[("CARGO_ENCODED_RUSTFLAGS", "-C\x1fpanic=unwind")]));
+        assert!(!check(&proj, &[], &wasm, &[("CARGO_ENCODED_RUSTFLAGS", ""), ("RUSTFLAGS", "-Cpanic=unwind")]));
+        assert!(check(&proj, &[], &wasm, &[("CARGO_BUILD_RUSTFLAGS", "-Cpanic=unwind")]));
+        // Target-specific env var applies only to its target.
+        assert!(check(&proj, &[], &wasm, &[("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", "-Cpanic=unwind")]));
+        assert!(!check(&proj, &[], &wasm, &[("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "-Cpanic=unwind")]));
+        assert!(!check(&proj, &[], &wasm, &[
+            ("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", "-Ctarget-feature=+simd128"),
+            ("CARGO_BUILD_RUSTFLAGS", "-Cpanic=unwind"),
+        ]));
+        // `--config` overrides.
+        assert!(check(&proj, &["build.rustflags=[\"-C\", \"panic=unwind\"]".into()], &wasm, &[]));
+        assert!(check(&proj, &["target.wasm32-unknown-unknown.rustflags=\"-C panic=unwind\"".into()], &wasm, &[]));
+        assert!(!check(&proj, &["target.aarch64-apple-darwin.rustflags=[\"-Cpanic=unwind\"]".into()], &wasm, &[]));
+        // `.cargo/config.toml` handling and precedence.
+        fs::create_dir_all(proj.join(".cargo")).unwrap();
+        fs::write(
+            proj.join(".cargo/config.toml"),
+            "[target.aarch64-apple-darwin]\nrustflags = [\"-Cpanic=unwind\"]\n",
+        ).unwrap();
+        assert!(!check(&proj, &[], &wasm, &[]));
+        fs::write(
+            proj.join(".cargo/config.toml"),
+            "[target.wasm32-unknown-unknown]\nrustflags = [\"-C\", \"panic=unwind\"]\n",
+        ).unwrap();
+        assert!(check(&proj, &[], &wasm, &[]));
+        // RUSTFLAGS overrides config.toml.
+        assert!(!check(&proj, &[], &wasm, &[("RUSTFLAGS", "")]));
+        // A later --config abort overrides config.toml unwind.
+        assert!(!check(&proj, &["target.wasm32-unknown-unknown.rustflags=[\"-Cpanic=abort\"]".into()], &wasm, &[]));
+        // Target cfg table matching wasm.
+        fs::write(
+            proj.join(".cargo/config.toml"),
+            "[target.'cfg(target_arch = \"wasm32\")']\nrustflags = [\"-Cpanic=unwind\"]\n",
+        ).unwrap();
+        assert!(check(&proj, &[], &wasm, &[]));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1930,13 +1930,23 @@ fn no_llvm_fallback_refuses_units_llvm_would_compile() {
     };
     let built = |out: &Out| assert!(out.code == 0 && out.stdout.contains("cargo=") && !out.stderr.contains("error"), "{}{}", out.stdout, out.stderr);
 
-    // wasm32 unwinds by default; with panic = "abort" its units are Forge's.
+    // wasm32 defaults to panic = "abort" in rustc; only an explicit
+    // `-C panic=unwind` without exception handling falls back to LLVM.
     let wasm = ["build", "--target", "wasm32-unknown-unknown"];
-    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
+    built(&run(&wasm, &[]));
+    built(&run(&["test", "--no-run", "--target", "wasm32-unknown-unknown"], &[]));
+    built(&run(&wasm, &[("CARGO_PROFILE_DEV_PANIC", "unwind")]));
     built(&run(&wasm, &[("CARGO_PROFILE_DEV_PANIC", "abort")]));
+    built(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=-exception-handling")]));
+    built(&run(&wasm, &[("RUSTFLAGS", "-Cpanic=unwind -Cpanic=abort")]));
+    refused(&run(&wasm, &[("RUSTFLAGS", "-Cpanic=unwind")]), "wasm32 units with -Cpanic=unwind without -Ctarget-feature=+exception-handling use LLVM");
+    refused(
+        &run(&wasm, &[("RUSTFLAGS", "-Cpanic=unwind -Ctarget-feature=-exception-handling")]),
+        "wasm32 units with -Cpanic=unwind without -Ctarget-feature=+exception-handling use LLVM",
+    );
     // With exception handling they are Forge's when they unwind too.
-    built(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=+exception-handling")]));
-    refused(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=-exception-handling")]), "wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
+    built(&run(&wasm, &[("RUSTFLAGS", "-Cpanic=unwind -Ctarget-feature=+exception-handling")]));
+    built(&run(&wasm, &[("RUSTFLAGS", "-Cpanic=unwind -Ctarget-cpu=bleeding-edge")]));
 
     // Doc tests whose rustdocflags select another backend; Forge's own is Forge.
     let cranelift = ("RUSTDOCFLAGS", "-Zcodegen-backend=cranelift");
@@ -2042,14 +2052,17 @@ fn no_llvm_fallback_refuses_before_the_target_directory_changes() {
     let target = f.0.join("project/target");
     let before = tree(&target);
     let wasm_build = ["build", "--target", "wasm32-unknown-unknown", "--no-llvm-fallback"];
-    // The whole build (a plugin for another rustc), and wasm32 units that unwind.
-    for (args, env) in [(&["build", "--no-llvm-fallback"][..], &[("RUSTUP_TOOLCHAIN", "nightly")][..]), (&wasm_build[..], &[][..])] {
+    // The whole build (a plugin for another rustc), and wasm32 units that explicitly unwind.
+    for (args, env) in [
+        (&["build", "--no-llvm-fallback"][..], &[("RUSTUP_TOOLCHAIN", "nightly")][..]),
+        (&wasm_build[..], &[("RUSTFLAGS", "-Cpanic=unwind")][..]),
+    ] {
         let out = f.forge(args, env);
         assert!(out.code == 101 && !out.stdout.contains("cargo=") && out.stderr.starts_with("forge: error: "), "{}{}", out.stdout, out.stderr);
         assert_eq!(tree(&target), before);
     }
-    // Allowed, the same build runs and clears its marker.
-    let out = f.forge(&wasm_build, &[("CARGO_PROFILE_DEV_PANIC", "abort")]);
+    // Allowed by default (wasm32 defaults to panic = "abort"), the same build runs and clears its marker.
+    let out = f.forge(&wasm_build, &[]);
     assert!(out.code == 0 && out.stdout.contains("cargo="), "{}{}", out.stdout, out.stderr);
     assert!(!wasm.exists() && host.exists());
 }

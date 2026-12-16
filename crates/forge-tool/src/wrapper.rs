@@ -180,10 +180,24 @@ pub(super) fn is_panic_abort(value: &str) -> bool {
     matches!(value, "abort" | "immediate-abort")
 }
 
-/// May Forge compile a unit for `target` that panics this way? wasm32 code
-/// only unwinds with WebAssembly exception handling (`wasm_eh`,
-/// [`wasm_exception_handling`]): without the feature it is LLVM's.
-pub(super) fn allows_forge_unwind(target: &str, panic_abort: bool, wasm_eh: bool) -> bool {
+/// Does `target` default to `panic-strategy = "abort"` in `rustc`?
+/// All four supported `wasm32-*` targets do, so Cargo omits `-C panic=abort`
+/// on default builds and `rustc` only unwinds when `-C panic=unwind` is
+/// passed explicitly.
+pub(super) fn default_panic_abort(target: &str) -> bool {
+    is_wasm32(target)
+}
+
+/// May Forge compile a unit for `target` that panics this way? wasm32
+/// targets default to `panic = "abort"` in `rustc` and only unwind when
+/// `-C panic=unwind` is passed explicitly; unwinding on wasm32 requires
+/// WebAssembly exception handling (`wasm_eh`,
+/// [`wasm_exception_handling`]), otherwise the unit goes to LLVM.
+pub(super) fn allows_forge_unwind(target: &str, explicit_panic: Option<&str>, wasm_eh: bool) -> bool {
+    let panic_abort = match explicit_panic {
+        Some(value) => is_panic_abort(value),
+        None => default_panic_abort(target),
+    };
     panic_abort || !is_wasm32(target) || wasm_eh
 }
 
@@ -522,6 +536,8 @@ pub struct Invocation<'a> {
     pub dep_dirs: Vec<&'a str>,
     pub target: Option<&'a str>,
     pub panic_abort: bool,
+    /// The last explicit `-C panic=<value>` flag passed to `rustc`, if any.
+    pub explicit_panic: Option<&'a str>,
     /// A `-C panic=abort` (cargo's, from the profile) came before the
     /// final `-C panic=unwind` (RUSTFLAGS come after cargo's flags): the
     /// unit is target code, even without `--target`.
@@ -602,6 +618,7 @@ impl<'a> Invocation<'a> {
             dep_dirs: Vec::new(),
             target: None,
             panic_abort: false,
+            explicit_panic: None,
             abort_overridden: false,
             is_test: false,
             hashed: Vec::with_capacity(args.size_hint().0),
@@ -694,6 +711,7 @@ impl<'a> Invocation<'a> {
                         _ if same_flag_name(k, "extra-filename") => inv.extra_filename = v,
                         "panic" => {
                             let abort_before = inv.panic_abort || inv.abort_overridden;
+                            inv.explicit_panic = Some(v);
                             inv.panic_abort = is_panic_abort(v);
                             inv.abort_overridden = abort_before && !inv.panic_abort;
                         }
@@ -744,7 +762,7 @@ impl<'a> Invocation<'a> {
     fn panic_allows_forge(&self) -> bool {
         let target = self.effective_target();
         let wasm_eh = is_wasm32(target) && wasm_exception_handling(self.hashed.iter().copied());
-        allows_forge_unwind(target, self.panic_abort, wasm_eh)
+        allows_forge_unwind(target, self.explicit_panic, wasm_eh)
     }
 
     /// The feature that makes this wasm32 unit WebAssembly 1.0 (MVP) code,
@@ -796,10 +814,10 @@ impl<'a> Invocation<'a> {
     /// `--no-llvm-fallback`: why this unit of target code, which Forge would
     /// compile but for how it panics, the WebAssembly features it turns off
     /// or the backend its flags select, goes to another backend (completes
-    /// "`crate` ..."). The front-end refuses a build whose profile unwinds
-    /// on wasm32 before cargo runs, unless its flags may turn
-    /// `exception-handling` on; RUSTFLAGS (`-C panic=unwind`,
-    /// `-C target-cpu=mvp`, `-Zcodegen-backend`) only show here.
+    /// "`crate` ..."). The front-end refuses a wasm32 build whose rustflags
+    /// pass `-C panic=unwind` before cargo runs, unless its flags may turn
+    /// `exception-handling` on; any remaining per-unit flags (`-C panic=unwind`,
+    /// `-C target-cpu=mvp`, `-Zcodegen-backend`) are caught here.
     /// The standard library's crates that [`Invocation::uses_forge`] leaves
     /// to LLVM under `-Zbuild-std` are not refused: the prebuilt standard
     /// library a build without it links is LLVM's too.
@@ -11113,17 +11131,36 @@ mod tests {
     }
 
     #[test]
-    fn wasm_unwind_gate_requires_explicit_panic_abort() {
+    fn wasm_default_panic_abort_uses_forge_and_explicit_unwind_gates() {
         let f = Fixture::new("wasm-unwind");
         let ctx = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
+        let strict = Ctx { no_llvm_fallback: true, ..ctx.clone() };
         for target in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-unknown-unknown"] {
             let abort = format!("{} --target {target}", f.cmdline());
             let default = abort.replace("-C panic=abort", "");
+            // All four wasm32 targets default to panic = "abort" in rustc.
+            let default_inv = parse_invocation(&default).unwrap();
+            assert_eq!(default_inv.explicit_panic, None);
+            assert!(default_inv.uses_forge(&ctx), "{default}");
+            assert_eq!(default_inv.refused(&strict), None, "{default}");
+            // Explicit abort / immediate-abort stays on Forge.
             assert!(parse_invocation(&abort).unwrap().uses_forge(&ctx));
             assert!(parse_invocation(&format!("{abort} -Cpanic=immediate-abort")).unwrap().uses_forge(&ctx));
             assert!(parse_invocation(&format!("{default} -Cpanic=immediate-abort")).unwrap().uses_forge(&ctx));
-            assert!(!parse_invocation(&default).unwrap().uses_forge(&ctx));
-            assert!(!parse_invocation(&format!("{abort} -Cpanic=unwind")).unwrap().uses_forge(&ctx));
+            // Explicit -C panic=unwind overridden back to abort stays on Forge.
+            for back in ["-Cpanic=abort", "-Cpanic=immediate-abort"] {
+                let cmd = format!("{default} -Cpanic=unwind {back}");
+                let inv = parse_invocation(&cmd).unwrap();
+                assert!(inv.uses_forge(&ctx), "{cmd}");
+                assert_eq!(inv.refused(&strict), None, "{cmd}");
+            }
+            // Explicit -C panic=unwind without exception handling falls back to LLVM.
+            for unwind_cmd in [format!("{default} -Cpanic=unwind"), format!("{abort} -Cpanic=unwind")] {
+                let inv = parse_invocation(&unwind_cmd).unwrap();
+                assert_eq!(inv.explicit_panic, Some("unwind"));
+                assert!(!inv.uses_forge(&ctx), "{unwind_cmd}");
+                assert!(inv.refused(&strict).is_some_and(|why| why.starts_with("would be compiled with LLVM, as it unwinds")), "{unwind_cmd}");
+            }
         }
     }
 
@@ -11148,20 +11185,27 @@ mod tests {
         assert!(!eh("target-feature=+exception-handling-x,+tail-call"));
         for target in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-unknown-unknown"] {
             let abort = format!("{} --target {target}", f.cmdline());
-            let unwind = abort.replace("-C panic=abort", "");
+            let default = abort.replace("-C panic=abort", "");
+            let unwind = format!("{default} -Cpanic=unwind");
             for on in ["-Ctarget-feature=+exception-handling", "-C target-cpu=bleeding-edge", "-Ctarget-feature=-exception-handling,+exception-handling"] {
-                for cmd in [format!("{unwind} {on}"), format!("{abort} -Cpanic=unwind {on}"), format!("{abort} {on}")] {
+                for cmd in [format!("{default} {on}"), format!("{unwind} {on}"), format!("{abort} -Cpanic=unwind {on}"), format!("{abort} {on}")] {
                     let inv = parse_invocation(&cmd).unwrap();
                     assert!(inv.uses_forge(&ctx), "{cmd}");
                     assert_eq!(inv.refused(&strict), None, "{cmd}");
                 }
             }
             for off in ["", "-Ctarget-feature=+exception-handling,-exception-handling", "-Ctarget-cpu=bleeding-edge -Ctarget-feature=-exception-handling"] {
-                let cmd = format!("{abort} -Cpanic=unwind {off}");
-                let inv = parse_invocation(&cmd).unwrap();
-                assert!(!inv.uses_forge(&ctx), "{cmd}");
-                let why = inv.refused(&strict).unwrap();
-                assert!(why.ends_with("only with -Ctarget-feature=+exception-handling"), "{why}");
+                // Default wasm32 (no -C panic=unwind) aborts, so it stays on Forge even with -exception-handling.
+                let default_cmd = format!("{default} {off}");
+                let default_inv = parse_invocation(&default_cmd).unwrap();
+                assert!(default_inv.uses_forge(&ctx), "{default_cmd}");
+                assert_eq!(default_inv.refused(&strict), None, "{default_cmd}");
+                for cmd in [format!("{unwind} {off}"), format!("{abort} -Cpanic=unwind {off}")] {
+                    let inv = parse_invocation(&cmd).unwrap();
+                    assert!(!inv.uses_forge(&ctx), "{cmd}");
+                    let why = inv.refused(&strict).unwrap();
+                    assert!(why.ends_with("only with -Ctarget-feature=+exception-handling"), "{why}");
+                }
             }
         }
         // A native target unwinds whatever the feature flags say.
@@ -11309,10 +11353,11 @@ mod tests {
         assert!(allowed(&unwind, WINDOWS_GNU));
         assert!(allowed(&unwind, WINDOWS_MSVC));
         assert!(allowed(&abort, WINDOWS_MSVC));
-        // wasm32 is the one target that needs an explicit abort (or
-        // exception handling) for Forge to compile it.
-        assert!(!allowed(&unwind, "wasm32-wasip1"));
+        // wasm32 defaults to panic = "abort" in rustc; only an explicit
+        // `-C panic=unwind` without exception handling leaves Forge.
+        assert!(allowed(&unwind, "wasm32-wasip1"));
         assert!(allowed(&abort, "wasm32-wasip1"));
+        assert!(!allowed(&format!("{unwind} -Cpanic=unwind"), "wasm32-wasip1"));
         assert!(parse_invocation(&unwind).unwrap().panic_allows_forge());
     }
 
