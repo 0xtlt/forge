@@ -800,7 +800,8 @@ code references becomes local. A dylib re-exporting `forge-opt` and
 | `test`, `bench` | Forge backend (test harnesses catch panics: `panic=unwind`) + store + parallel frontend |
 | `check`, `clippy` | store + parallel frontend (no target code is generated; see "`check` and `clippy`" below) |
 | `doc`, `rustdoc`, `fix`, `package`, `publish` | store + parallel frontend (what rustdoc does itself is not cached) |
-| everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, aliases, third-party `cargo-*` ... | `cargo <args>`, unchanged |
+| third-party `cargo-*` subcommands | launched directly with `CARGO=<forge>` (after Cargo built-ins and `[alias]` precedence; plugins that install their own `RUSTC`/`RUSTC_WRAPPER`/`RUSTDOC` pass through to plain `cargo`) |
+| everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, plain aliases ... | `cargo <args>`, unchanged |
 
 Every flag goes to cargo as given; `forge +toolchain ...` works like cargo's.
 The commands that compile use the toolchain the plugin was built for unless
@@ -1513,7 +1514,23 @@ missing; `gc`.
 
 * Like cargo's own fingerprints, the key cannot see what a proc-macro or a
   build script reads without declaring it (files, the network, the clock).
-  Unlike cargo, the store outlives `cargo clean`.
+  Unlike cargo, the store outlives `cargo clean`. To avoid serving stale cached
+  results or skipping side effects for impure proc-macros, Forge dynamically
+  inspects compiled proc-macro dylibs (Mach-O, ELF, and PE) for external
+  network/socket imports, OS filesystem-mutation imports, and defined Rust
+  `std::fs` write/create/rename/remove symbols, and watches non-Cargo `target/`
+  subdirectories during compilation misses for units that directly load a
+  proc-macro, skipping storing that single unit when untracked writes occur
+  (without persisting blame onto any proc-macro dylib so parallel builds can
+  never poison pure proc-macros). Verified `.impure-macro` sidecars propagate
+  transitively through re-exporting libraries so units that load an impure
+  proc-macro directly or transitively bypass shared-store reads and writes
+  while pure proc-macros (including read-only manifest readers and macros that
+  spawn read-only subprocesses, even under forwarded third-party `cargo-*`
+  plugins) and unrelated crates continue hitting the store. Note that stripped
+  Windows MSVC proc-macros that write files solely outside `target/` via
+  `std::fs::write` without network or directory-mutation imports are not
+  statically distinguishable from `libstd` imports.
 * The system linker, the SDK and system libraries are identified by path
   and by the SDK variables, not by content.
 * Build scripts are compiled once and shared, but run again in each
