@@ -388,8 +388,8 @@ pub unsafe fn sha512_round(ef: uint64x2_t, gh: uint64x2_t, kw: uint64x2_t) -> ui
 }
 
 /// `cfg(target_feature)` for the x86-64 levels, with and without
-/// `-Ctarget-feature`, is LLVM's, but for the AVX-512 features of
-/// `x86-64-v4` that Forge does not report.
+/// `-Ctarget-feature`, is LLVM's for every feature Forge reports: the
+/// AVX-512 features Forge keeps out of `cfg` are dropped from LLVM's list.
 #[test]
 fn x86_64_level_target_features_match_llvm() {
     let Some(plugin) = plugin() else { return };
@@ -421,7 +421,7 @@ fn x86_64_level_target_features_match_llvm() {
         ("x86-64-v3", "-avx"),
     ] {
         let mut llvm = features(None, cpu, flags);
-        llvm.retain(|f| !f.starts_with("avx512"));
+        llvm.retain(|f| !f.starts_with("avx512") || crate::X86_CFG_FEATURES.contains(&f.as_str()));
         assert_eq!(features(Some(&plugin), cpu, flags), llvm, "-Ctarget-cpu={cpu} -Ctarget-feature={flags}");
     }
 }
