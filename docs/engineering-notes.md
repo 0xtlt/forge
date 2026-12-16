@@ -734,8 +734,8 @@ The sysroot crates are compiled at -O2: Forge's -O3 made them larger still
 (binaries +5-6%) and no faster.
 On `wasm32-*` the crates are `std,panic_abort` (WebAssembly only aborts).
 The target's `proc_macro`, which cargo builds with std, stays on LLVM there
-(its `Literal::f16_suffixed` takes an `f16`, which Forge only has on
-AArch64; nothing links it into the program). The sources are remapped to
+(its `Literal::f16_suffixed` takes an `f16`, which the Wasm backend
+does not support). The sources are remapped to
 `/rustc/<commit>`, as in the prebuilt std: no home directory in panic
 locations, and the store shares the crates between users. On the Shopify
 Function benchmark (`benchmarks/shopify-function`), `Oz` with the
