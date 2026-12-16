@@ -540,6 +540,14 @@ const RARE_SHARED_THRESHOLD: usize = 20;
 /// them 1.1x). Such sites still answer to the caller's size limits, and to
 /// this one outside loops, where the calls of a run are paid once.
 const REPEAT_MAX: u32 = 2;
+/// At O3 on native targets, compact small-stack `#[inline]` helpers called in
+/// non-rare loop blocks (`lvl_depth > 0 && lrtier == 0`) get the `VeryHot`
+/// repeat-copy budget (`REPEAT_MAX + 2`), keeping hot multi-call search and
+/// iterator loops (`str::find(char)`, `SplitInternal::next`, `CharIndices::next`)
+/// free of out-of-line calls without bloating non-loop callers or rare switch arms.
+const REPEAT_HINT_LOOP_COST: usize = O3_THRESHOLD;
+const REPEAT_HINT_LOOP_MAX_SLOTS: u32 = 64;
+const REPEAT_HINT_LOOP_MAX_CALLS: u8 = 2;
 /// A callee up to this many times the threshold is walked for what its
 /// constant arguments leave of it (see [`pruned_cost`]).
 const PRUNED_MAX: usize = 4;
@@ -5618,7 +5626,18 @@ fn inline_into(
                         REPEAT_COST
                     };
                     let counted = cost > rep_cost && !dropped && !feature_leaf && decls.func(callee).inline != InlineHint::Always;
-                    let rep_limit = if pgo_site == PgoSite::VeryHot { REPEAT_MAX + 2 } else { REPEAT_MAX };
+                    let hinted_o3_loop = level == OptLevel::O3
+                        && caller_size == 0
+                        && !decls.ptr_32
+                        && lvl_depth > 0
+                        && lrtier == 0
+                        && !cold
+                        && !pad
+                        && decls.func(callee).inline == InlineHint::Hint
+                        && cost <= REPEAT_HINT_LOOP_COST
+                        && dn.slot_bytes <= REPEAT_HINT_LOOP_MAX_SLOTS
+                        && dn.non_cold_calls <= REPEAT_HINT_LOOP_MAX_CALLS;
+                    let rep_limit = if pgo_site == PgoSite::VeryHot || hinted_o3_loop { REPEAT_MAX + 2 } else { REPEAT_MAX };
                     // (See `REPEAT_MAX` for the sites that run with a copy already taken.)
                     let same_run = rep_cost == REPEAT_COST && run_copies.contains(&(callee, run_of(&runs, b)));
                     if counted && !same_run && repeats.get(&callee).copied().unwrap_or(0) >= rep_limit {
@@ -14447,5 +14466,272 @@ block0(v0: i64):
         let text = forge_ir::print::function_to_string(m.body(caller).unwrap(), Some(&m.decls));
         assert!(!text.contains("call @marker"), "{text}");
         assert!(text.contains("call @work"), "{text}");
+    }
+
+    /// At O3 on native targets, a compact small-stack `#[inline]` helper
+    /// called in separate non-rare blocks of a loop gets `REPEAT_MAX + 2`
+    /// copies (covering repeated `str::find(char)` / `SplitInternal::next`
+    /// loops in #1408), while non-loop callers, O2, and wasm32 keep
+    /// `REPEAT_MAX`.
+    #[test]
+    fn o3_hinted_loop_helper_gets_extra_repeat_budget_only_in_hot_loops() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let body = chain("v", "x", "y", 28); // cost ~57: in (REPEAT_COST, REPEAT_HINT_LOOP_COST]
+        let src = format!(
+            r#"decl @sink(i64) import nounwind
+func @hint_helper(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{body}  return v28
+}}
+func @loop_caller(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r0 = call @hint_helper(acc, i)
+  c0 = icmp ne r0, z
+  brif c0, block2(r0), block3(acc)
+block2(a1: i64):
+  call @sink(a1)
+  a1b = iadd a1, one
+  jump block3(a1b)
+block3(a2: i64):
+  r1 = call @hint_helper(a2, i)
+  c1 = icmp ne r1, z
+  brif c1, block4(r1), block5(a2)
+block4(a3: i64):
+  call @sink(a3)
+  a3b = iadd a3, one
+  jump block5(a3b)
+block5(a4: i64):
+  r2 = call @hint_helper(a4, i)
+  c2 = icmp ne r2, z
+  brif c2, block6(r2), block7(a4)
+block6(a5: i64):
+  call @sink(a5)
+  a5b = iadd a5, one
+  jump block7(a5b)
+block7(a6: i64):
+  r3 = call @hint_helper(a6, i)
+  c3 = icmp ne r3, z
+  brif c3, block8(r3), block9(a6)
+block8(a7: i64):
+  call @sink(a7)
+  a7b = iadd a7, one
+  jump block9(a7b)
+block9(a8: i64):
+  r4 = call @hint_helper(a8, i)
+  i2 = isub i, one
+  brif i2, block1(r4, i2), block10(r4)
+block10(out: i64):
+  return out
+}}
+func @nonloop_caller(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  r0 = call @hint_helper(x, y)
+  c0 = icmp ne r0, z
+  brif c0, block1(r0), block2(x)
+block1(a1: i64):
+  call @sink(a1)
+  a1b = iadd a1, one
+  jump block2(a1b)
+block2(a2: i64):
+  r1 = call @hint_helper(a2, y)
+  c1 = icmp ne r1, z
+  brif c1, block3(r1), block4(a2)
+block3(a3: i64):
+  call @sink(a3)
+  a3b = iadd a3, one
+  jump block4(a3b)
+block4(a4: i64):
+  r2 = call @hint_helper(a4, y)
+  c2 = icmp ne r2, z
+  brif c2, block5(r2), block6(a4)
+block5(a5: i64):
+  call @sink(a5)
+  a5b = iadd a5, one
+  jump block6(a5b)
+block6(a6: i64):
+  r3 = call @hint_helper(a6, y)
+  call @sink(r3)
+  out = iadd r3, a6
+  return out
+}}
+"#
+        );
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let count_calls = |m: &Module, caller: &str, callee: &str| {
+            let f = m.body(m.decls.func_by_name(caller).unwrap()).unwrap();
+            let cid = m.decls.func_by_name(callee).unwrap();
+            f.layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == cid))
+                .count()
+        };
+
+        // Native O3: loop caller takes REPEAT_MAX + 2 = 4 of 5 sites (1 left);
+        // non-loop caller stays capped at REPEAT_MAX = 2 of 4 sites (2 left).
+        let mut o3 = orig.clone();
+        optimize_module_with_inlining(&mut o3, OptLevel::O3);
+        verify_module(&o3).unwrap();
+        assert_eq!(
+            count_calls(&o3, "loop_caller", "hint_helper"),
+            5 - (REPEAT_MAX + 2) as usize,
+            "loop caller must take REPEAT_MAX + 2 copies at O3:\n{o3}"
+        );
+        assert_eq!(
+            count_calls(&o3, "nonloop_caller", "hint_helper"),
+            4 - REPEAT_MAX as usize,
+            "non-loop caller must keep REPEAT_MAX at O3:\n{o3}"
+        );
+
+        // Native O2: loop caller stays capped at REPEAT_MAX = 2 of 5 sites (3 left).
+        let mut o2 = orig.clone();
+        optimize_module_with_inlining(&mut o2, OptLevel::O2);
+        verify_module(&o2).unwrap();
+        assert_eq!(
+            count_calls(&o2, "loop_caller", "hint_helper"),
+            5 - REPEAT_MAX as usize,
+            "loop caller must keep REPEAT_MAX at O2:\n{o2}"
+        );
+
+        // wasm32 O3: loop caller stays capped at REPEAT_MAX = 2 of 5 sites (3 left).
+        let mut wasm = orig.clone();
+        wasm.decls.ptr_32 = true;
+        for f in wasm.bodies.iter_mut().flatten() {
+            f.ptr_32 = true;
+        }
+        optimize_module_with_inlining(&mut wasm, OptLevel::O3);
+        verify_module(&wasm).unwrap();
+        assert_eq!(
+            count_calls(&wasm, "loop_caller", "hint_helper"),
+            5 - REPEAT_MAX as usize,
+            "wasm32 loop caller must keep REPEAT_MAX at O3:\n{wasm}"
+        );
+    }
+
+    /// The O3 hinted loop repeat budget (`REPEAT_MAX + 2`) must not admit
+    /// helpers that exceed `REPEAT_HINT_LOOP_COST`, `REPEAT_HINT_LOOP_MAX_SLOTS`,
+    /// or `REPEAT_HINT_LOOP_MAX_CALLS`.
+    #[test]
+    fn o3_hinted_loop_repeat_budget_respects_cost_slot_and_call_guards() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let big_body = chain("v", "x", "y", 62); // cost ~127 > REPEAT_HINT_LOOP_COST (110)
+        let med_body = chain("v", "x", "y", 28); // cost ~60 <= REPEAT_HINT_LOOP_COST (110)
+        let loop_caller = |name: &str, callee: &str| {
+            format!(
+                r#"func @{name}(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(x, n)
+block1(acc: i64, i: i64):
+  r0 = call @{callee}(acc, i)
+  c0 = icmp ne r0, z
+  brif c0, block2(r0), block3(acc)
+block2(a1: i64):
+  call @sink(a1)
+  a1b = iadd a1, one
+  jump block3(a1b)
+block3(a2: i64):
+  r1 = call @{callee}(a2, i)
+  c1 = icmp ne r1, z
+  brif c1, block4(r1), block5(a2)
+block4(a3: i64):
+  call @sink(a3)
+  a3b = iadd a3, one
+  jump block5(a3b)
+block5(a4: i64):
+  r2 = call @{callee}(a4, i)
+  c2 = icmp ne r2, z
+  brif c2, block6(r2), block7(a4)
+block6(a5: i64):
+  call @sink(a5)
+  a5b = iadd a5, one
+  jump block7(a5b)
+block7(a6: i64):
+  r3 = call @{callee}(a6, i)
+  i2 = isub i, one
+  brif i2, block1(r3, i2), block8(r3)
+block8(out: i64):
+  return out
+}}
+"#
+            )
+        };
+        let src = format!(
+            r#"decl @sink(i64) import nounwind
+func @big_cost_hint(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{big_body}  call @sink(v62)
+  return v62
+}}
+func @big_slot_hint(i64, i64) -> i64 local inlinehint {{
+  ss0 = slot 128 align 8
+block0(x: i64, y: i64):
+  p0 = stack_addr ss0
+  mask = iconst.i64 120
+  off = band x, mask
+  ptr = iadd p0, off
+  store notrap x, ptr
+{med_body}  ld = load.i64 notrap ptr
+  out = iadd v28, ld
+  return out
+}}
+func @multi_call_hint(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{med_body}  call @sink(v28)
+  call @sink(x)
+  call @sink(y)
+  return v28
+}}
+{}{}{}"#,
+            loop_caller("caller_big_cost", "big_cost_hint"),
+            loop_caller("caller_big_slot", "big_slot_hint"),
+            loop_caller("caller_multi_call", "multi_call_hint"),
+        );
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+
+        let big_cost_body = m.body(m.decls.func_by_name("big_cost_hint").unwrap()).unwrap();
+        let big_cost = callee_cost(big_cost_body, &m.decls, 0, &[]);
+        assert!(big_cost > REPEAT_HINT_LOOP_COST, "big_cost_hint cost must exceed REPEAT_HINT_LOOP_COST, got {big_cost}");
+
+        let big_slot_body = m.body(m.decls.func_by_name("big_slot_hint").unwrap()).unwrap();
+        let big_slot_cost = callee_cost(big_slot_body, &m.decls, 0, &[]);
+        let big_slot_bytes: u32 = big_slot_body.slots.iter().fold(0u32, |acc, s| acc.saturating_add(s.size));
+        assert!(big_slot_cost > REPEAT_COST && big_slot_cost <= REPEAT_HINT_LOOP_COST, "got {big_slot_cost}");
+        assert!(big_slot_bytes > REPEAT_HINT_LOOP_MAX_SLOTS, "big_slot_hint must keep its 128-byte slot");
+
+        let multi_call_body = m.body(m.decls.func_by_name("multi_call_hint").unwrap()).unwrap();
+        let multi_call_cost = callee_cost(multi_call_body, &m.decls, 0, &[]);
+        assert!(multi_call_cost > REPEAT_COST && multi_call_cost <= REPEAT_HINT_LOOP_COST, "got {multi_call_cost}");
+
+        for (caller, callee) in [
+            ("caller_big_cost", "big_cost_hint"),
+            ("caller_big_slot", "big_slot_hint"),
+            ("caller_multi_call", "multi_call_hint"),
+        ] {
+            let f = m.body(m.decls.func_by_name(caller).unwrap()).unwrap();
+            let cid = m.decls.func_by_name(callee).unwrap();
+            let remaining = f
+                .layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == cid))
+                .count();
+            assert_eq!(
+                remaining,
+                4 - REPEAT_MAX as usize,
+                "{caller} must stay capped at REPEAT_MAX for {callee}:\n{m}"
+            );
+        }
     }
 }
