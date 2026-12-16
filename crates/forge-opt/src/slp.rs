@@ -55,8 +55,138 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
-    let packed = slp(f);
-    packed | (avx2(cx, f) && wide_pairs(f))
+    let mut touched = SmallVec::<[Block; 4]>::new();
+    let packed = slp_inner(f, Some(&mut touched));
+    let mut changed = packed;
+    if packed {
+        changed |= crate::vecload::run(f);
+        if !touched.is_empty() {
+            changed |= hoist_invariant_vec_builds(f, &touched);
+        }
+    }
+    changed |= avx2(cx, f) && wide_pairs(f);
+    changed
+}
+
+/// Hoists loop-invariant pure vector-construction instructions (`vconst`,
+/// `splat`, `insertlane`, `bitcast.v128`) out of natural loops into their
+/// preheader for blocks recently rewritten by `slp_stores`, so packed
+/// loop-invariant vectors stay in vector registers across iterations instead
+/// of being rebuilt every trip.
+fn hoist_invariant_vec_builds(f: &mut Function, touched: &[Block]) -> bool {
+    if f.layout.len() < 2 || !may_have_loops(f) {
+        return false;
+    }
+    let is_vec_build = |d: &InstData| {
+        matches!(
+            *d,
+            InstData::Vconst { .. }
+                | InstData::Splat { .. }
+                | InstData::InsertLane { .. }
+                | InstData::Unary { op: UnaryOp::Bitcast, ty: Type::V128, .. }
+        )
+    };
+    let mut active = BitSet::new(f.blocks.len());
+    let mut any_cand = false;
+    for &b in touched {
+        if b.index() < f.blocks.len() && !f.blocks[b.index()].cold {
+            active.insert(b.index());
+            any_cand |= f.block_insts(b).iter().any(|&i| is_vec_build(f.inst(i)));
+        }
+    }
+    if !any_cand {
+        return false;
+    }
+    let ana = crate::util::analyses_loops(f);
+    let li = ana.li();
+    if li.loops.is_empty() {
+        return false;
+    }
+    let uses = use_counts(f);
+    let mut iblock = inst_blocks(f);
+    let mut changed = false;
+    // Process innermost loops first so chains invariant across nested loops can
+    // climb outward to the outermost invariant preheader.
+    for lp in li.loops.iter().rev() {
+        if !lp.blocks.iter().any(|b| active.contains(b.index())) {
+            continue;
+        }
+        let mut in_lp = BitSet::new(f.blocks.len());
+        for &b in &lp.blocks {
+            in_lp.insert(b.index());
+        }
+        let mut preheader = None;
+        let mut outside_count = 0usize;
+        for &p in ana.cfg.preds(lp.header) {
+            if !in_lp.contains(p.index()) {
+                outside_count += 1;
+                preheader = Some(p);
+            }
+        }
+        let Some(ph) = preheader.filter(|&p| outside_count == 1 && ana.dt().is_reachable(p)) else {
+            continue;
+        };
+        if !f.terminator(ph).is_some_and(|t| matches!(f.inst(t), InstData::Jump { .. }))
+            || f.invoking_call(ph).is_some()
+        {
+            continue;
+        }
+        let mut blocks = lp.blocks.clone();
+        blocks.sort_unstable_by_key(|&b| ana.dt().rpo_index[b.index()]);
+        let mut hoisted: Vec<Inst> = Vec::new();
+        for b in blocks {
+            if !active.contains(b.index()) {
+                continue;
+            }
+            let mut moved_any = false;
+            let mut keep = Vec::new();
+            for (idx, &i) in f.block_insts(b).iter().enumerate() {
+                if is_vec_build(f.inst(i)) && uses[f.first_result(i).index()] > 0 {
+                    let mut inv = true;
+                    f.for_each_arg(i, |v| {
+                        let v = f.resolve(v);
+                        let def_blk = match f.value_def(v) {
+                            ValueDef::Param(pb, _) => pb,
+                            ValueDef::Result(di, _) => iblock[di.index()],
+                            ValueDef::Alias(_) => unreachable!(),
+                        };
+                        if !def_blk.is_valid()
+                            || !ana.dt().is_reachable(def_blk)
+                            || in_lp.contains(def_blk.index())
+                        {
+                            inv = false;
+                        }
+                    });
+                    if inv {
+                        if !moved_any {
+                            keep.extend_from_slice(&f.block_insts(b)[..idx]);
+                            moved_any = true;
+                        }
+                        hoisted.push(i);
+                        iblock[i.index()] = ph;
+                        continue;
+                    }
+                }
+                if moved_any {
+                    keep.push(i);
+                }
+            }
+            if moved_any {
+                f.blocks[b.index()].insts = keep;
+            }
+        }
+        if !hoisted.is_empty() {
+            let ph_insts = &mut f.blocks[ph.index()].insts;
+            let term = ph_insts.pop().unwrap();
+            ph_insts.extend(hoisted);
+            ph_insts.push(term);
+            if !f.blocks[ph.index()].cold {
+                active.insert(ph.index());
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Whether `f` may use 256-bit integer operations: an x86-64 function
@@ -317,6 +447,10 @@ pub fn run_pairs(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 pub fn slp(f: &mut Function) -> bool {
+    slp_inner(f, None)
+}
+
+fn slp_inner(f: &mut Function, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     if f.layout.is_empty() {
         return false;
     }
@@ -324,7 +458,7 @@ pub fn slp(f: &mut Function) -> bool {
     if may_have_loops(f) {
         changed |= slp_loops(f);
     }
-    changed |= slp_stores(f);
+    changed |= slp_stores(f, touched);
     changed
 }
 
@@ -339,6 +473,8 @@ enum NK {
     Load { flags: MemFlags, addr: Value, offset: i32, loads: SmallVec<[Inst; 4]> },
     /// Reinterpret a scalar `i128` as a `v128` (little-endian).
     BitcastI128(Value),
+    /// An existing `v128` value whose lanes were extracted in order `0..L`.
+    Existing(Value),
     /// A vector loop param (bundle index).
     Param(usize),
     Splat(Value),
@@ -624,6 +760,23 @@ impl<'a> Graph<'a> {
         if lanes.iter().all(|&v| const_of(f, v).is_some()) {
             let bits = lanes.iter().enumerate().fold(0u128, |acc, (k, &v)| crate::fold::set_lane(shape, acc, k as u32, const_of(f, v).unwrap().1));
             return Some(self.leaf(lanes, NK::Const(bits), ty));
+        }
+        // Identity lane extraction `[extractlane v, 0, ..., extractlane v, L-1]` is `v` itself.
+        if !lanes.iter().any(|v| self.lane_of.contains_key(v))
+            && let Some(&InstData::ExtractLane { shape: es, lane: 0, arg }) = f.value_inst_data(lanes[0])
+            && es.lane_bits() == ty.bits()
+            && es.lanes() as usize == lanes.len()
+        {
+            let vec = f.resolve(arg);
+            if lanes.iter().enumerate().skip(1).all(|(k, &v)| {
+                matches!(
+                    f.value_inst_data(v),
+                    Some(&InstData::ExtractLane { shape: s, lane, arg: a })
+                        if s.lane_bits() == ty.bits() && lane == k as u8 && f.resolve(a) == vec
+                )
+            }) {
+                return Some(self.leaf(lanes, NK::Existing(vec), ty));
+            }
         }
         if let Some(id) = self.build_op(&lanes, ty, shape, depth) {
             return Some(id);
@@ -1124,7 +1277,7 @@ impl<'a> Graph<'a> {
     /// 4x32-bit lanes).
     fn is_packed_root(&self, id: u32, seed_len: usize) -> bool {
         match self.nodes[id as usize].nk {
-            NK::Op(_) | NK::Load { .. } | NK::Param(_) | NK::BitcastI128(_) => true,
+            NK::Op(_) | NK::Load { .. } | NK::Param(_) | NK::BitcastI128(_) | NK::Existing(_) => true,
             NK::Gather | NK::Splat(_) | NK::Const(_) => self.nodes[id as usize].lanes.len() < seed_len,
             _ => false,
         }
@@ -1255,6 +1408,7 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
                 let hoist = g.outside_loop(*v) && lp.is_some_and(|l| l.preheader.is_some());
                 (if hoist { 0 } else { at }, hoist)
             }
+            NK::Existing(v) => (g.local(*v).map(|i| g.pos[&i] + 1).unwrap_or(0), false),
             NK::PairAdd(a, b) => {
                 let at = [*a, *b].iter().filter_map(|&v| g.local(v)).map(|i| g.pos[&i] + 1).max().unwrap_or(0);
                 (at, false)
@@ -1547,7 +1701,7 @@ fn plan_extracts(g: &Graph, extracts: Ext, aux_dead: usize) -> Option<Plan> {
         added += match n.nk {
             NK::Op(_) | NK::Load { .. } | NK::Splat(_) | NK::PairAdd(..) | NK::BitcastI128(_) => 1,
             NK::SplatMask(_) => 3,
-            NK::Param(_) => 0,
+            NK::Param(_) | NK::Existing(_) => 0,
             NK::Const(_) => usize::from(g.lp.is_some()),
             NK::Gather => n.lanes.len(),
         };
@@ -1614,7 +1768,7 @@ fn rough_profit(g: &Graph) -> bool {
             NK::Splat(_) | NK::BitcastI128(_) => 1,
             NK::SplatMask(_) => 3,
             NK::Gather => n.lanes.len(),
-            NK::Param(_) | NK::Const(_) => 0,
+            NK::Param(_) | NK::Const(_) | NK::Existing(_) => 0,
         };
     }
     saved > added
@@ -1686,6 +1840,7 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
                 put(&mut ins, &mut hoisted, n.at, n.hoist, i);
                 v
             }
+            NK::Existing(v) => *v,
             NK::PairAdd(a, b) => {
                 // zip1 = [a0, b0], zip2 = [a1, b1]; the backends fold the
                 // three into one pairwise add where they have one.
@@ -2160,7 +2315,7 @@ fn match_hreduce(
     }
 }
 
-fn slp_stores(f: &mut Function) -> bool {
+fn slp_stores(f: &mut Function, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     let is_pack_bin = |v: Value| {
         let v = f.resolve(v);
         let v = match f.value_inst_data(v) {
@@ -2367,7 +2522,8 @@ fn slp_stores(f: &mut Function) -> bool {
                         }
                         // Two consecutive 64-bit stores packing 32-bit pairs
                         // (e.g. SROA'd 4-field f32/i32 structs) become a 4-lane
-                        // 32-bit seed when all four unpacked lanes share an op.
+                        // 32-bit seed when all four unpacked lanes share an op,
+                        // or on the isolated STLF pass when feeding a load.v128.
                         if l == 2
                             && let Some(([l0, l1], a0)) = unpack_i64_pair(fr, &g.pos, raw[0])
                             && let Some(([l2, l3], a1)) = unpack_i64_pair(fr, &g.pos, raw[1])
@@ -2377,22 +2533,45 @@ fn slp_stores(f: &mut Function) -> bool {
                             aux.extend(a0);
                             aux.extend(a1);
                             unwrap_bitcast_float_lanes(fr, &g.pos, &mut lanes, &mut aux);
-                            if lanes_same_slp_op(fr, &lanes) || stlf_match {
-                                seeds.push(StoreSeed { stores: st, lanes, aux, stlf_match });
+                            if lanes_same_slp_op(fr, &lanes) {
+                                if !run_stlf_only && stlf_match {
+                                    deferred_stlf = true;
+                                }
+                                seeds.push(StoreSeed { stores: st, lanes, aux, stlf_match: run_stlf_only });
                                 k += l;
                                 continue;
                             }
+                            if stlf_match {
+                                if run_stlf_only {
+                                    seeds.push(StoreSeed { stores: st, lanes, aux, stlf_match: true });
+                                    k += l;
+                                    continue;
+                                }
+                                deferred_stlf = true;
+                            }
                         }
-                        // Standard 4x32-bit or 2x64-bit computed-value store seed,
-                        // or a 16-byte group feeding a later `load.v128`.
+                        // Standard 4x32-bit or 2x64-bit computed-value store seed
+                        // (without STLF bonus on pass 1 so normal vertical store
+                        // trees still beat horizontal reductions and never receive
+                        // cross-subsidy), or a 16-byte group feeding a `load.v128`
+                        // on the isolated STLF pass.
                         let mut lanes = raw;
                         let mut aux: SmallVec<[Inst; 16]> = SmallVec::new();
                         unwrap_bitcast_float_lanes(fr, &g.pos, &mut lanes, &mut aux);
-                        if lanes_same_slp_op(fr, &lanes)
-                            || (stlf_match && lanes.iter().all(|&x| fr.value_type(x) == fr.value_type(lanes[0])))
-                        {
-                            seeds.push(StoreSeed { stores: st, lanes, aux, stlf_match });
+                        if lanes_same_slp_op(fr, &lanes) {
+                            if !run_stlf_only && stlf_match {
+                                deferred_stlf = true;
+                            }
+                            seeds.push(StoreSeed { stores: st, lanes, aux, stlf_match: run_stlf_only });
                             k += l;
+                        } else if stlf_match && lanes.iter().all(|&x| fr.value_type(x) == fr.value_type(lanes[0])) {
+                            if run_stlf_only {
+                                seeds.push(StoreSeed { stores: st, lanes, aux, stlf_match: true });
+                                k += l;
+                            } else {
+                                deferred_stlf = true;
+                                k += 1;
+                            }
                         } else {
                             k += 1;
                         }
@@ -2412,16 +2591,6 @@ fn slp_stores(f: &mut Function) -> bool {
                         let pos: FxHashMap<Inst, usize> = fr.block_insts(b).iter().enumerate().map(|(k, &i)| (i, k)).collect();
                         seeds.retain(|s| !passed_to_call(fr, &handed, &pos, &s.stores));
                     }
-                }
-                // Keep STLF-bonus store seeds out of a graph that also holds
-                // non-STLF roots so the `+4` STLF bonus can never cross-subsidize
-                // unrelated roots in the same block.
-                if !run_stlf_only
-                    && seeds.iter().any(|s| s.stlf_match)
-                    && (has_h || has_ret || seeds.iter().any(|s| !s.stlf_match))
-                {
-                    seeds.retain(|s| !s.stlf_match);
-                    deferred_stlf = true;
                 }
             }
             let try_h = has_h && !run_stlf_only;
@@ -2551,6 +2720,11 @@ fn slp_stores(f: &mut Function) -> bool {
                             ucounts = None;
                             iblocks = None;
                             alias = None;
+                        }
+                        if let Some(t) = touched.as_deref_mut()
+                            && !t.contains(&b)
+                        {
+                            t.push(b);
                         }
                         changed = true;
                     }
@@ -6021,5 +6195,263 @@ block0(a0: f64, a1: f64, b0: f64, b1: f64):
         assert_eq!(bitcasts, 0, "expected bitcast.i64(f64) round-trip to be unwrapped:\n{f}");
         let args = [Val::f64(1.5), Val::f64(-2.25), Val::f64(0.75), Val::f64(4.0)];
         check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+    }
+
+    #[test]
+    fn vertical_store_tree_feeding_v128_load_beats_horizontal_reduction() {
+        // Row-broadcast 2x4 matmul slice whose 4 output lanes per row are
+        // 4-way left-linear fadd sums of extractlanes feeding volatile v128
+        // loads (the `mat4_single` shape). Normal store seeds must run before
+        // horizontal reductions and reuse the existing RHS vectors without
+        // lane gathers.
+        let src = r#"
+func @f(v128, v128, v128, v128, v128, v128) -> f32 export {
+  ss0 = slot 32 align 16
+block0(a0: v128, a1: v128, b0: v128, b1: v128, b2: v128, b3: v128):
+  p = stack_addr ss0
+  a00 = extractlane.f32x4 a0, 0
+  a01 = extractlane.f32x4 a0, 1
+  a02 = extractlane.f32x4 a0, 2
+  a03 = extractlane.f32x4 a0, 3
+  a10 = extractlane.f32x4 a1, 0
+  a11 = extractlane.f32x4 a1, 1
+  a12 = extractlane.f32x4 a1, 2
+  a13 = extractlane.f32x4 a1, 3
+  b00 = extractlane.f32x4 b0, 0
+  b01 = extractlane.f32x4 b0, 1
+  b02 = extractlane.f32x4 b0, 2
+  b03 = extractlane.f32x4 b0, 3
+  b10 = extractlane.f32x4 b1, 0
+  b11 = extractlane.f32x4 b1, 1
+  b12 = extractlane.f32x4 b1, 2
+  b13 = extractlane.f32x4 b1, 3
+  b20 = extractlane.f32x4 b2, 0
+  b21 = extractlane.f32x4 b2, 1
+  b22 = extractlane.f32x4 b2, 2
+  b23 = extractlane.f32x4 b2, 3
+  b30 = extractlane.f32x4 b3, 0
+  b31 = extractlane.f32x4 b3, 1
+  b32 = extractlane.f32x4 b3, 2
+  b33 = extractlane.f32x4 b3, 3
+
+  m000 = fmul a00, b00
+  m001 = fmul a01, b10
+  s001 = fadd m000, m001
+  m002 = fmul a02, b20
+  s002 = fadd s001, m002
+  m003 = fmul a03, b30
+  o00 = fadd s002, m003
+
+  m010 = fmul a00, b01
+  m011 = fmul a01, b11
+  s011 = fadd m010, m011
+  m012 = fmul a02, b21
+  s012 = fadd s011, m012
+  m013 = fmul a03, b31
+  o01 = fadd s012, m013
+
+  m020 = fmul a00, b02
+  m021 = fmul a01, b12
+  s021 = fadd m020, m021
+  m022 = fmul a02, b22
+  s022 = fadd s021, m022
+  m023 = fmul a03, b32
+  o02 = fadd s022, m023
+
+  m030 = fmul a00, b03
+  m031 = fmul a01, b13
+  s031 = fadd m030, m031
+  m032 = fmul a02, b23
+  s032 = fadd s031, m032
+  m033 = fmul a03, b33
+  o03 = fadd s032, m033
+
+  m100 = fmul a10, b00
+  m101 = fmul a11, b10
+  s101 = fadd m100, m101
+  m102 = fmul a12, b20
+  s102 = fadd s101, m102
+  m103 = fmul a13, b30
+  o10 = fadd s102, m103
+
+  m110 = fmul a10, b01
+  m111 = fmul a11, b11
+  s111 = fadd m110, m111
+  m112 = fmul a12, b21
+  s112 = fadd s111, m112
+  m113 = fmul a13, b31
+  o11 = fadd s112, m113
+
+  m120 = fmul a10, b02
+  m121 = fmul a11, b12
+  s121 = fadd m120, m121
+  m122 = fmul a12, b22
+  s122 = fadd s121, m122
+  m123 = fmul a13, b32
+  o12 = fadd s122, m123
+
+  m130 = fmul a10, b03
+  m131 = fmul a11, b13
+  s131 = fadd m130, m131
+  m132 = fmul a12, b23
+  s132 = fadd s131, m132
+  m133 = fmul a13, b33
+  o13 = fadd s132, m133
+
+  store notrap stack o00, p
+  store notrap stack o01, p+4
+  store notrap stack o02, p+8
+  store notrap stack o03, p+12
+  store notrap stack o10, p+16
+  store notrap stack o11, p+20
+  store notrap stack o12, p+24
+  store notrap stack o13, p+28
+  v0 = load.v128 volatile p
+  v1 = load.v128 volatile p+16
+  r0 = extractlane.f32x4 v0, 0
+  r1 = extractlane.f32x4 v1, 3
+  r = fadd r0, r1
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let id = m.decls.func_by_name("f").unwrap();
+        let changed = crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        crate::run_pass("dce", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let f = m.body(id).unwrap();
+        assert!(changed, "expected slp to vectorize rows vertically:\n{f}");
+        let vfadds = f
+            .layout_insts()
+            .filter(|&(_, i)| {
+                matches!(*f.inst(i), InstData::VBinary { op: forge_ir::BinaryOp::Fadd, shape: forge_ir::VecShape::F32x4, .. })
+            })
+            .count();
+        let vreduces = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::VReduce { .. })).count();
+        let inserts = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::InsertLane { .. })).count();
+        assert_eq!(vfadds, 6, "expected 6 vertical vfadd.f32x4 ops:\n{f}");
+        assert_eq!(vreduces, 0, "must not fall back to horizontal vreduce:\n{f}");
+        assert_eq!(inserts, 0, "existing RHS vectors must not be re-gathered via insertlane:\n{f}");
+        let mk_v4 = |vals: [f32; 4]| {
+            let bits = vals.iter().enumerate().fold(0u128, |acc, (k, &x)| acc | ((x.to_bits() as u128) << (32 * k)));
+            Val::new(Type::V128, bits)
+        };
+        let args = [
+            mk_v4([1.0, 2.0, -0.5, 0.25]),
+            mk_v4([-1.5, 0.5, 3.0, -2.0]),
+            mk_v4([0.5, -1.0, 2.0, 0.25]),
+            mk_v4([1.25, 0.75, -0.5, 2.0]),
+            mk_v4([-2.0, 1.5, 0.5, -1.25]),
+            mk_v4([0.25, -0.75, 1.0, 3.0]),
+        ];
+        check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+    }
+
+    #[test]
+    fn slp_folds_preheader_i64_loads_into_v128_and_hoists_invariant_gather() {
+        let src = r#"
+func @byref_loop(i64, i64) -> f32 export {
+  ss0 = slot 16 align 16
+block0(p: i64, n: i64):
+  zero = fconst.f32 0x0
+  i0 = iconst.i64 0
+  w0 = load.i64 notrap readonly p
+  w1 = load.i64 notrap readonly p+8
+  s = stack_addr ss0
+  jump block1(i0, zero)
+block1(i: i64, acc: f32):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  store notrap stack w0, s
+  store notrap stack w1, s+8
+  v = load.v128 volatile s
+  e0 = extractlane.f32x4 v, 0
+  e1 = extractlane.f32x4 v, 1
+  e2 = extractlane.f32x4 v, 2
+  e3 = extractlane.f32x4 v, 3
+  s01 = fadd e0, e1
+  s23 = fadd e2, e3
+  sum = fadd s01, s23
+  acc2 = fadd acc, sum
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+
+func @scalar_args_loop(f32, f32, f32, f32, i64) -> f32 export {
+  ss0 = slot 16 align 16
+block0(x: f32, y: f32, z: f32, w: f32, n: i64):
+  zero = fconst.f32 0x0
+  i0 = iconst.i64 0
+  s = stack_addr ss0
+  jump block1(i0, zero)
+block1(i: i64, acc: f32):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  k1 = iconst.i64 1
+  i2 = iadd i, k1
+  store notrap stack x, s
+  store notrap stack y, s+4
+  store notrap stack z, s+8
+  store notrap stack w, s+12
+  v = load.v128 volatile s
+  e0 = extractlane.f32x4 v, 0
+  acc2 = fadd acc, e0
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+
+        // 1. Preheader i64 loads fold into a single preheader load.v128 with zero in-loop rebuilds.
+        let id1 = m.decls.func_by_name("byref_loop").unwrap();
+        assert!(crate::run_pass("slp", m.bodies[id1.index()].as_mut().unwrap(), &cx));
+        crate::run_pass("dce", m.bodies[id1.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let f1 = m.body(id1).unwrap();
+        let entry1 = f1.entry_block().unwrap();
+        let body1 = Block::new(2);
+        assert!(
+            f1.block_insts(entry1).iter().any(|&i| matches!(*f1.inst(i), InstData::Load { ty: Type::V128, .. })),
+            "expected load.v128 in preheader:\n{f1}"
+        );
+        assert!(
+            !f1.block_insts(body1)
+                .iter()
+                .any(|&i| matches!(*f1.inst(i), InstData::Splat { .. } | InstData::InsertLane { .. })),
+            "expected zero splat/insertlane inside byref_loop body:\n{f1}"
+        );
+
+        // 2. Loop-invariant scalar gather is hoisted into the preheader.
+        let id2 = m.decls.func_by_name("scalar_args_loop").unwrap();
+        assert!(crate::run_pass("slp", m.bodies[id2.index()].as_mut().unwrap(), &cx));
+        crate::run_pass("dce", m.bodies[id2.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let f2 = m.body(id2).unwrap();
+        let entry2 = f2.entry_block().unwrap();
+        let body2 = Block::new(2);
+        assert!(
+            f2.block_insts(entry2).iter().any(|&i| matches!(*f2.inst(i), InstData::InsertLane { .. })),
+            "expected hoisted insertlane in preheader:\n{f2}"
+        );
+        assert!(
+            !f2.block_insts(body2)
+                .iter()
+                .any(|&i| matches!(*f2.inst(i), InstData::Splat { .. } | InstData::InsertLane { .. })),
+            "expected zero splat/insertlane inside scalar_args_loop body:\n{f2}"
+        );
+        let args = [Val::f32(1.25), Val::f32(-0.5), Val::f32(2.0), Val::f32(1.0), Val::i64(5)];
+        check_refines(&run_outcome(&orig, id2, &args, 500), &run_outcome(&m, id2, &args, 500)).unwrap();
     }
 }

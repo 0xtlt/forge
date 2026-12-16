@@ -642,6 +642,161 @@ pub fn sb_f64x2_single(a: [f64; 2], b: [f64; 2], n: u64) -> f64 {
 }
 
 #[test]
+fn black_box_mat4_and_byref_deref_keep_vaddps_and_avoid_gpr_rebuilds() {
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !target_has_std(target) {
+        eprintln!("skipped: {target} sysroot not installed");
+        return;
+    }
+    let Some(objdump) = find_llvm_objdump() else {
+        eprintln!("skipped: llvm-objdump/objdump not found");
+        return;
+    };
+    let dir = scratch("black-box-x86-mat4-byref");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+#[inline(always)]
+fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut o = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            o[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+        }
+    }
+    o
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn sb_mat4_single(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4], n: u64) -> f32 {
+    let mut acc = 0.0f32;
+    for _ in 0..n {
+        acc += black_box(mat_mul(&black_box(*a), &black_box(*b)))[0][0];
+    }
+    acc
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dr_sum4(r: &[f32; 4], n: u64) -> f32 {
+    let mut s = 0.0f32;
+    for _ in 0..n {
+        let v = black_box(*r);
+        s += (v[0] + v[1]) + (v[2] + v[3]);
+    }
+    s
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dr_mat4(r: &[[f32; 4]; 4], n: u64) -> f32 {
+    let mut s = 0.0f32;
+    for _ in 0..n {
+        s += black_box(*r)[1][2];
+    }
+    s
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn tp_xyzw(x: f32, y: f32, z: f32, w: f32, n: u64) -> f32 {
+    let v = [x, y, z, w];
+    let mut acc = 0.0f32;
+    for _ in 0..n {
+        acc += black_box(v)[0];
+    }
+    acc
+}
+"#,
+    )
+    .unwrap();
+
+    for (tag, extra) in [("base", None), ("znver4", Some("-Ctarget-cpu=znver4"))] {
+        let obj = dir.join(format!("probe-{tag}.o"));
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display())).args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-Copt-level=3",
+            "-Cpanic=abort",
+            "--target",
+            target,
+            "--emit=obj",
+        ]);
+        if let Some(flag) = extra {
+            cmd.arg(flag);
+        }
+        let out = cmd.arg("-o").arg(&obj).arg(&src).output().unwrap();
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+
+        let dargs: &[&str] = if objdump.file_name().is_some_and(|n| n.to_string_lossy().contains("llvm-objdump")) {
+            &["-d", "--x86-asm-syntax=intel"]
+        } else {
+            &["-d", "-M", "intel"]
+        };
+        let out = Command::new(&objdump).args(dargs).arg(&obj).output().unwrap();
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        let asm = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        let mut funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut cur: Option<String> = None;
+        for line in asm.lines() {
+            if let Some(name) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')).map(|(_, n)| n) {
+                cur = Some(name.trim_start_matches('_').to_owned());
+            } else if let Some(ref name) = cur {
+                let entry = funcs.entry(name.clone()).or_default();
+                entry.push_str(line);
+                entry.push('\n');
+            }
+        }
+
+        // `sb_mat4_single` must vectorize vertically (12 addps/vaddps, <= 1
+        // scalar addss/vaddss, zero insertps gathers, zero GPR-to-XMM rebuilds).
+        {
+            let body = funcs.get("sb_mat4_single").unwrap_or_else(|| panic!("{tag}: missing sb_mat4_single"));
+            let vaddps = body.lines().filter(|l| l.contains("\taddps\t") || l.contains("\tvaddps\t")).count();
+            let vaddss = body.lines().filter(|l| l.contains("\taddss\t") || l.contains("\tvaddss\t")).count();
+            let insertps = body.lines().filter(|l| l.contains("\tinsertps\t") || l.contains("\tvinsertps\t")).count();
+            assert_eq!(vaddps, 12, "{tag} sb_mat4_single: expected 12 vector addps:\n{body}");
+            assert!(vaddss <= 1, "{tag} sb_mat4_single: expected at most 1 scalar addss, got {vaddss}:\n{body}");
+            assert_eq!(insertps, 0, "{tag} sb_mat4_single: expected 0 insertps gathers:\n{body}");
+            for bad in ["\tmovq\t", "\tvmovq\t", "\tpinsrq\t", "\tvpinsrq\t"] {
+                assert!(!body.contains(bad), "{tag} sb_mat4_single: unexpected GPR->XMM `{bad}`:\n{body}");
+            }
+        }
+
+        // By-ref deref probes must load into XMM once before the loop with zero
+        // GPR-to-XMM rebuilds.
+        for name in ["dr_sum4", "dr_mat4"] {
+            let body = funcs.get(name).unwrap_or_else(|| panic!("{tag}: missing {name}"));
+            assert!(
+                body.contains("movups") || body.contains("movaps"),
+                "{tag} {name}: expected direct XMM load/store:\n{body}"
+            );
+            for bad in ["\tmovq\t", "\tvmovq\t", "\tpinsrq\t", "\tvpinsrq\t"] {
+                assert!(!body.contains(bad), "{tag} {name}: unexpected GPR->XMM `{bad}`:\n{body}");
+            }
+        }
+
+        // `tp_xyzw` must hoist the 4-lane scalar gather before the loop branch
+        // so zero `insertps` instructions appear after the loop guard `jbe`.
+        {
+            let body = funcs.get("tp_xyzw").unwrap_or_else(|| panic!("{tag}: missing tp_xyzw"));
+            let after_guard = body.split("\tjbe\t").nth(1).unwrap_or_else(|| panic!("{tag} tp_xyzw: missing loop guard:\n{body}"));
+            assert!(
+                !after_guard.contains("insertps"),
+                "{tag} tp_xyzw: expected zero insertps inside loop body:\n{body}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn black_box_wasm32_default_emits_no_v128() {
     use forge_ir::{InstData, MemFlags, Type};
 
