@@ -5229,12 +5229,14 @@ pub const HOST_REASON: &str = "as a proc-macro compiled by Forge, it ";
 /// ... and for a host library that goes back to LLVM with it.
 pub const HOST_LIB_REASON: &str = "a host library of the proc-macro ";
 
-/// What the wrapper notes next to the artifacts of a unit of host code
-/// that Forge compiled (`<out-dir>/.forge-host/lib<name><extra-filename>`):
-/// enough to give the unit, and the host libraries below it, back to LLVM
-/// from the rustc invocation of another crate. Only written and read with
-/// the option on; a record whose artifact was written again since (by a
-/// build without the option) is no record.
+/// What the wrapper notes next to the artifacts of a host-recordable unit
+/// (`<out-dir>/.forge-host/lib<name><extra-filename>`): enough to give the
+/// unit, and the host libraries below it, back to LLVM from the rustc
+/// invocation of another crate. Forge-compiled units store their LLVM-only
+/// marker name (`Some`); LLVM-compiled units store `None` so dependency walks
+/// still pass through them to reach Forge-compiled libraries underneath. Only
+/// written and read with the option on; a record whose artifact was written
+/// again since (by a build without the option) is no record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HostRecord {
     dir: PathBuf,
@@ -5242,8 +5244,10 @@ struct HostRecord {
     lib: String,
     proc_macro: bool,
     crate_name: String,
-    /// The name of the unit's LLVM-only marker (see [`llvm_only_marker`]).
-    marker: String,
+    /// The name of the unit's LLVM-only marker (see [`llvm_only_marker`]) when
+    /// Forge produced the artifact, or `None` for an LLVM-compiled
+    /// pass-through dependency node.
+    marker: Option<String>,
     externs: Vec<PathBuf>,
 }
 
@@ -5264,13 +5268,13 @@ fn portable_artifact_stamp(md: &fs::Metadata) -> String {
 }
 
 impl HostRecord {
-    fn of(inv: &Invocation, marker: &Path) -> HostRecord {
+    fn of(inv: &Invocation, marker: Option<&Path>) -> HostRecord {
         HostRecord {
             dir: inv.out_dir.to_owned(),
             lib: format!("lib{}", inv.output_stem()),
             proc_macro: inv.crate_types.contains(&"proc-macro"),
             crate_name: inv.crate_name.to_owned(),
-            marker: marker.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            marker: marker.map(|m| m.file_name().unwrap_or_default().to_string_lossy().into_owned()),
             externs: inv.externs.iter().filter_map(|e| e.path.map(PathBuf::from)).collect(),
         }
     }
@@ -5279,7 +5283,7 @@ impl HostRecord {
         dir.join(".forge-host").join(lib)
     }
 
-    /// What Forge wrote: the shared library rustc loads (`.dylib` on
+    /// What the unit wrote: the shared library rustc loads (`.dylib` on
     /// macOS, `.so` on Linux), or the library the proc-macro links. Host
     /// code is compiled for this machine.
     fn artifact(&self) -> PathBuf {
@@ -5287,13 +5291,14 @@ impl HostRecord {
     }
 
     /// The record's text: a head of tab-separated fields (the format's
-    /// version, the kind of unit, the crate's name, the marker, and
-    /// `stamp`, the artifact's [`artifact_stamp`]), then the externs, one a
-    /// line.
+    /// version, the kind of unit, the crate's name, the marker or `-` for an
+    /// LLVM-compiled pass-through node, and `stamp`, the artifact's
+    /// [`artifact_stamp`]), then the externs, one a line.
     fn text(&self, stamp: &str) -> String {
         debug_assert!(!stamp.contains(['\t', '\n']), "{stamp:?} would split the record's head");
         let kind = if self.proc_macro { "proc-macro" } else { "lib" };
-        let mut text = format!("2\t{kind}\t{}\t{}\t{stamp}\n", self.crate_name, self.marker);
+        let marker = self.marker.as_deref().unwrap_or("-");
+        let mut text = format!("2\t{kind}\t{}\t{marker}\t{stamp}\n", self.crate_name);
         for e in &self.externs {
             text += &format!("{}\n", e.display());
         }
@@ -5308,16 +5313,24 @@ impl HostRecord {
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next()?.split('\t').collect();
         let [version, kind, crate_name, marker, stamp] = head[..] else { return None };
-        // The marker is a file of this store, whatever the record says.
-        if version != "2" || marker.len() != 64 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if version != "2" {
             return None;
         }
+        // The marker is a file of this store, whatever the record says; `-`
+        // denotes an LLVM-compiled pass-through dependency node.
+        let marker = if marker == "-" {
+            None
+        } else if marker.len() == 64 && marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(marker.to_string())
+        } else {
+            return None;
+        };
         let record = HostRecord {
             dir: dir.to_path_buf(),
             lib: lib.to_string(),
             proc_macro: kind == "proc-macro",
             crate_name: crate_name.to_string(),
-            marker: marker.to_string(),
+            marker,
             externs: lines.map(PathBuf::from).collect(),
         };
         Some((record, stamp))
@@ -5331,10 +5344,31 @@ impl HostRecord {
     }
 
     /// The record of the unit that made `artifact` (an `.rlib`, an
-    /// `.rmeta`, a proc-macro's `.dylib`), if Forge compiled it as host
-    /// code.
+    /// `.rmeta`, a proc-macro's `.dylib`), if it was recorded as a host
+    /// artifact or pass-through dependency node.
     fn of_artifact(artifact: &Path) -> Option<HostRecord> {
         Self::read(artifact.parent()?, artifact.file_stem()?.to_str()?)
+    }
+
+    /// Whether Forge produced this unit or any host-recordable library it
+    /// transitively links.
+    fn has_forge_code(&self) -> bool {
+        if self.marker.is_some() {
+            return true;
+        }
+        let mut seen = HashSet::new();
+        let mut queue = self.externs.clone();
+        while let Some(artifact) = queue.pop() {
+            if !seen.insert(artifact.clone()) {
+                continue;
+            }
+            let Some(lib) = Self::of_artifact(&artifact) else { continue };
+            if lib.marker.is_some() {
+                return true;
+            }
+            queue.extend(lib.externs);
+        }
+        false
     }
 
     fn write(&self) {
@@ -5343,28 +5377,27 @@ impl HostRecord {
     }
 }
 
-/// With the option on, after a unit was compiled or restored. Host code:
-/// the record says Forge made the artifacts that are there now, or there
-/// is none. Any unit: it compiled, so what its last failure left to
-/// decide is decided (see [`note_host_failure`]).
+/// With the option on, after a unit was compiled or restored. Host-recordable
+/// units always write a record: `Some(marker)` when Forge produced the
+/// artifact, or `None` for an LLVM-compiled pass-through dependency node. Any
+/// unit: it compiled, so what its last failure left to decide is decided (see
+/// [`note_host_failure`]).
 fn host_unit_done(ctx: &Ctx, inv: &Invocation, forge_marker: Option<&Path>) {
     if !ctx.host_macros {
         return;
     }
     if inv.host_recordable() {
-        match forge_marker {
-            Some(marker) => HostRecord::of(inv, marker).write(),
-            None => drop(fs::remove_file(HostRecord::file(inv.out_dir, &format!("lib{}", inv.output_stem())))),
-        }
+        HostRecord::of(inv, forge_marker).write();
     }
     let _ = fs::remove_file(host_state(ctx, inv, "pending"));
     let _ = fs::remove_file(host_state(ctx, inv, "cleared"));
 }
 
-/// The proc-macros compiled by Forge that the rustc of `inv` can load: the
-/// ones `--extern` names, and the ones in the `-L dependency=` directories
-/// (a crate can use a proc-macro that one of its dependencies re-exports:
-/// `serde`'s derives are `serde_derive`'s).
+/// The proc-macros with Forge-compiled code (either the proc-macro itself or a
+/// library it transitively links) that the rustc of `inv` can load: the ones
+/// `--extern` names, and the ones in the `-L dependency=` directories (a crate
+/// can use a proc-macro that one of its dependencies re-exports: `serde`'s
+/// derives are `serde_derive`'s).
 fn host_macros_in_reach(inv: &Invocation) -> Vec<HostRecord> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let externs = inv.externs.iter().filter_map(|e| Path::new(e.path?).parent());
@@ -5378,7 +5411,7 @@ fn host_macros_in_reach(inv: &Invocation) -> Vec<HostRecord> {
         let Ok(rd) = fs::read_dir(dir.join(".forge-host")) else { continue };
         let mut names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
         names.sort();
-        found.extend(names.iter().filter_map(|lib| HostRecord::read(&dir, lib)).filter(|r| r.proc_macro));
+        found.extend(names.iter().filter_map(|lib| HostRecord::read(&dir, lib)).filter(|r| r.proc_macro && r.has_forge_code()));
     }
     found
 }
@@ -5435,29 +5468,36 @@ fn demote_host_macros(ctx: &Ctx, macros: &[HostRecord], reason: &str) -> Demotio
     let markers = marker_store(ctx);
     let dir = ctx.store_root.join(store::STORE_VERSION).join("llvm-only");
     let mut done = Demotion::default();
-    let mut mark = |r: &HostRecord, reason: &str| {
-        let marker = dir.join(&r.marker);
+    let mut mark = |r: &HostRecord, reason: &str| -> (bool, bool) {
+        let Some(name) = r.marker.as_deref() else {
+            return (false, false);
+        };
+        let marker = dir.join(name);
         // A marker is a regular file: whatever else is there is replaced.
-        let new = !fs::symlink_metadata(&marker).is_ok_and(|md| md.is_file())
-            && markers.write_file(&marker, format!("{}: {reason}\n", r.crate_name).as_bytes()).is_ok();
-        if new {
-            done.markers.push(r.marker.clone());
+        if fs::symlink_metadata(&marker).is_ok_and(|md| md.is_file()) {
+            return (false, true);
         }
-        new
+        let new = markers.write_file(&marker, format!("{}: {reason}\n", r.crate_name).as_bytes()).is_ok();
+        if new {
+            done.markers.push(name.to_string());
+        }
+        (new, false)
     };
     let mut log = String::new();
     let mut names = Vec::new();
     let mut already = false;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for m in macros {
-        if !mark(m, reason) {
-            already |= dir.join(&m.marker).exists();
-            continue;
+        let (marked_macro, macro_already) = mark(m, reason);
+        already |= macro_already;
+        if marked_macro {
+            log += &format!("{}\t{reason}\n", m.crate_name);
         }
-        log += &format!("{}\t{reason}\n", m.crate_name);
-        names.push(m.crate_name.clone());
         // The libraries it links, and theirs: a record names the direct
-        // ones.
+        // ones. Walk through LLVM-compiled pass-through records (`marker: None`)
+        // too so Forge-compiled transitive libraries underneath them are still
+        // discovered and demoted.
+        let mut marked_any_lib = false;
         let mut queue = m.externs.clone();
         while let Some(artifact) = queue.pop() {
             if !seen.insert(artifact.clone()) {
@@ -5465,10 +5505,16 @@ fn demote_host_macros(ctx: &Ctx, macros: &[HostRecord], reason: &str) -> Demotio
             }
             let Some(lib) = HostRecord::of_artifact(&artifact) else { continue };
             let why = format!("{HOST_LIB_REASON}`{}`", m.crate_name);
-            if mark(&lib, &why) {
+            let (marked_lib, lib_already) = mark(&lib, &why);
+            already |= lib_already;
+            if marked_lib {
                 log += &format!("{}\t{why}\n", lib.crate_name);
+                marked_any_lib = true;
             }
             queue.extend(lib.externs);
+        }
+        if marked_macro || marked_any_lib {
+            names.push(m.crate_name.clone());
         }
     }
     if !log.is_empty() {
@@ -5574,7 +5620,8 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
     // crate rustc cannot load, of one of the same crates).
     let (kind, suspects, why): (String, Vec<HostRecord>, String) = if let Some(line) = link_error.filter(|_| proc_macro && inv.host_code(ctx)) {
         let said = json_string_field(line, "message").unwrap_or_else(|| line.trim().to_string());
-        ("link".into(), own_marker.map(|m| HostRecord::of(inv, m)).into_iter().collect(), format!("did not link ({said})"))
+        let record = HostRecord::of(inv, own_marker);
+        ("link".into(), record.has_forge_code().then_some(record).into_iter().collect(), format!("did not link ({said})"))
     } else if !unloadable.is_empty() {
         // rustc names the crate it cannot load: by the name this crate
         // gives it (`--extern`), or by its own (a re-exported proc-macro).
@@ -6361,6 +6408,22 @@ struct KeyParts<'a> {
     key_known: AtomicBool,
 }
 
+/// Which backend produced a unit's artifacts when compilation or restore
+/// succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitBackend {
+    Forge,
+    Llvm,
+}
+
+/// The exit code of [`run_unit`] and which backend produced the outputs on
+/// success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnitResult {
+    code: i32,
+    backend: UnitBackend,
+}
+
 impl Unit<'_> {
     /// The package of this unit, as its key records are filed.
     fn package<'s>(&'s self, parts: &'s KeyParts<'_>) -> &'s str {
@@ -6699,11 +6762,12 @@ impl Unit<'_> {
         why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
     ) -> i32 {
-        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes).0
+        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes).0.code
     }
 
-    /// Runs rustc, stores outputs when shareable, and reports both exit status
-    /// and single-flight outcome (`Shared`, `Unshareable`, or `Failed`).
+    /// Runs rustc, stores outputs when shareable, and reports exit status,
+    /// producing backend, and single-flight outcome (`Shared`, `Unshareable`,
+    /// or `Failed`).
     fn compile_with_outcome(
         &self,
         compiler: &[String],
@@ -6711,7 +6775,8 @@ impl Unit<'_> {
         extra: &[String],
         mut why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
-    ) -> (i32, store::InflightOutcome) {
+    ) -> (UnitResult, store::InflightOutcome) {
+        let initial_backend = if self.uses_forge { UnitBackend::Forge } else { UnitBackend::Llvm };
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let target_dir = Path::new(&self.paths.target_dir);
         let loads_mr = if skip_outputs { false } else { self.inv.loads_manifest_reader() };
@@ -6888,7 +6953,7 @@ impl Unit<'_> {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("forge: cannot run {}: {e}", compiler[0]);
-                return (1, store::InflightOutcome::Failed);
+                return (UnitResult { code: 1, backend: initial_backend }, store::InflightOutcome::Failed);
             }
         };
         // The backend failed on the unit, and LLVM compiled it: nothing of
@@ -6907,12 +6972,13 @@ impl Unit<'_> {
             };
             let retry = self.inline_retry.then_some(&rerun);
             if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry) {
-                return (exit.code.unwrap_or(1), store::InflightOutcome::Failed);
+                return (UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }, store::InflightOutcome::Failed);
             }
             retried = true;
         } else {
             release_held(&stderr_all, forward.held.as_ref());
         }
+        let backend = if retried { UnitBackend::Llvm } else { initial_backend };
         let ms = clock.elapsed().as_millis() as u64;
         if self.paths.remapped().next().is_some() || self.incr.rel_out_dir.is_some() {
             let path = self.inv.out_dir.join(format!("{}.d", self.inv.output_stem()));
@@ -6930,13 +6996,13 @@ impl Unit<'_> {
                     && let Err(e) = fs::write(&path, updated.as_bytes())
                 {
                     eprintln!("forge: cannot write {}: {e}", path.display());
-                    return (1, store::InflightOutcome::Failed);
+                    return (UnitResult { code: 1, backend }, store::InflightOutcome::Failed);
                 }
             }
         }
         if retried {
             session_log(self.ctx, "miss", self.inv, 0, ms, "compiled with LLVM: the Forge backend failed");
-            return (0, store::InflightOutcome::Unshareable);
+            return (UnitResult { code: 0, backend: UnitBackend::Llvm }, store::InflightOutcome::Unshareable);
         }
         if why_not.is_none()
             && let Some(snap) = &side_effect_snapshot
@@ -6950,7 +7016,7 @@ impl Unit<'_> {
                 install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
             }
             session_log(self.ctx, "miss", self.inv, 0, ms, reason);
-            return (0, store::InflightOutcome::Unshareable);
+            return (UnitResult { code: 0, backend }, store::InflightOutcome::Unshareable);
         }
         let reported = reported_outputs(self.inv, &String::from_utf8_lossy(&stderr_all));
         if reported.is_none() {
@@ -6961,7 +7027,7 @@ impl Unit<'_> {
             Ok(o) => o,
             Err(_) => {
                 session_log(self.ctx, "miss", self.inv, 0, ms, "unreadable outputs");
-                return (0, store::InflightOutcome::Unshareable);
+                return (UnitResult { code: 0, backend }, store::InflightOutcome::Unshareable);
             }
         };
         // Hash the outputs: for their ids, and for the store.
@@ -7093,7 +7159,7 @@ impl Unit<'_> {
                 store::InflightOutcome::Unshareable
             }
         };
-        (0, outcome)
+        (UnitResult { code: 0, backend }, outcome)
     }
 
     /// How the unit was stored, and whether other checkouts of the workspace
@@ -8114,13 +8180,15 @@ fn run_invocation(
             return 1;
         }
     }
-    let code = run_unit(&ctx, &inv, compiler, rargs, expanded, marker.as_deref(), is_response_file, cargo_incr_dir, warm_cargo_incr);
-    if code == 0 {
-        // An inline LLVM retry writes `marker` before compiling with LLVM, so
-        // only record Forge as the producer when `marker` still does not exist.
-        host_unit_done(&ctx, &inv, marker.as_deref().filter(|m| !m.exists()));
+    let res = run_unit(&ctx, &inv, compiler, rargs, expanded, marker.as_deref(), is_response_file, cargo_incr_dir, warm_cargo_incr);
+    if res.code == 0 {
+        let forge_marker = match res.backend {
+            UnitBackend::Forge => marker.as_deref(),
+            UnitBackend::Llvm => None,
+        };
+        host_unit_done(&ctx, &inv, forge_marker);
     }
-    code
+    res.code
 }
 
 /// Does one of the unit's arguments name rustc's `-Zthreads`, as
@@ -8486,8 +8554,9 @@ fn run_unit(
     is_response_file: bool,
     cargo_incr_dir: Option<&Path>,
     warm_cargo_incr: bool,
-) -> i32 {
+) -> UnitResult {
     let uses_forge = marker.is_some();
+    let initial_backend = if uses_forge { UnitBackend::Forge } else { UnitBackend::Llvm };
     let inline_retry = retries_inline(ctx, inv, uses_forge);
     let env = if ctx.no_store { BTreeMap::new() } else { key_env(std::env::vars_os()) };
     let mut extra = Vec::new();
@@ -8717,7 +8786,7 @@ fn run_unit(
         let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
         if marker.is_none() && !ctx.host_macros {
-            return exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
+            return UnitResult { code: exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)), backend: initial_backend };
         }
         let started = SystemTime::now();
         let mut forward = Forward { hold_failure: inline_retry, ..Forward::default() };
@@ -8734,14 +8803,18 @@ fn run_unit(
         return match run {
             Ok((Exit { code: Some(0), .. }, stderr, _)) => {
                 release_held(&stderr, forward.held.as_ref());
-                0
+                UnitResult { code: 0, backend: initial_backend }
             }
             Ok((exit, stderr, _)) => {
                 let rerun = Rerun { compiler, args: rargs, extra: &extra, sdkroot, bootstrap, paths: None, job: Some(job), rel_out_dir: None };
                 let retry = inline_retry.then_some(&rerun);
-                if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry) { 0 } else { exit.code.unwrap_or(1) }
+                if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry) {
+                    UnitResult { code: 0, backend: UnitBackend::Llvm }
+                } else {
+                    UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }
+                }
             }
-            Err(_) => exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)),
+            Err(_) => UnitResult { code: exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)), backend: initial_backend },
         };
     }
 
@@ -8859,7 +8932,7 @@ fn run_unit(
         };
         // Fast path: check local L1 store first with zero lock or network overhead.
         if try_restore(&mut hashes) {
-            return 0;
+            return UnitResult { code: 0, backend: initial_backend };
         }
         // Cross-worktree single-flight deduplication: acquired BEFORE any
         // scheduler slot so waiting worktrees never hold CPU or memory slots.
@@ -8872,16 +8945,16 @@ fn run_unit(
                         // case a previous leader finished right before us.
                         if try_restore(&mut hashes) {
                             guard.finish(store::InflightOutcome::Shared);
-                            return 0;
+                            return UnitResult { code: 0, backend: initial_backend };
                         }
                         // Query L2 S3 remote cache (populates L1 atomically on hit).
                         if unit.try_fetch_s3(&mut hashes, check_static_link) {
                             guard.finish(store::InflightOutcome::Shared);
-                            return 0;
+                            return UnitResult { code: 0, backend: initial_backend };
                         }
-                        let (code, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes);
+                        let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes);
                         guard.finish(outcome);
-                        return code;
+                        return res;
                     }
                     Ok(store::InflightLock::Waiter(waiter)) => {
                         let wait_res = match waiter.wait() {
@@ -8893,7 +8966,7 @@ fn run_unit(
                                 if outcome != store::InflightOutcome::Failed {
                                     hashes.clear();
                                     if try_restore(&mut hashes) {
-                                        return 0;
+                                        return UnitResult { code: 0, backend: initial_backend };
                                     }
                                 }
                                 // Leader finished normally (`shared`, `unshareable`,
@@ -8910,7 +8983,7 @@ fn run_unit(
                             store::WaitResult::LeaderCrashed => {
                                 hashes.clear();
                                 if try_restore(&mut hashes) {
-                                    return 0;
+                                    return UnitResult { code: 0, backend: initial_backend };
                                 }
                                 // Leader exited without recording a terminal outcome
                                 // (crashed/SIGKILLed). Re-elect a leader at most once.
@@ -8924,14 +8997,14 @@ fn run_unit(
                     // degrade gracefully without single-flight.
                     Err(_) => {
                         if unit.try_fetch_s3(&mut hashes, check_static_link) {
-                            return 0;
+                            return UnitResult { code: 0, backend: initial_backend };
                         }
                         break;
                     }
                 }
             }
         } else if unit.try_fetch_s3(&mut hashes, check_static_link) {
-            return 0;
+            return UnitResult { code: 0, backend: initial_backend };
         }
     }
     unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes).0
@@ -9934,7 +10007,7 @@ mod tests {
         // The same for the markers of proc-macros given back to LLVM...
         fs::remove_file(&marker).unwrap();
         symlink(&missing, &marker).unwrap();
-        let done = demote_host_macros(&f.ctx, &[HostRecord::of(&inv, &marker)], "why");
+        let done = demote_host_macros(&f.ctx, &[HostRecord::of(&inv, Some(&marker))], "why");
         assert_eq!(done.markers, [marker.file_name().unwrap().to_string_lossy()]);
         assert!(fs::symlink_metadata(&marker).unwrap().is_file());
         assert_eq!(mode(&marker), 0o600);
@@ -11156,7 +11229,7 @@ mod tests {
         fs::create_dir_all(inv.out_dir).unwrap();
         let ext = if inv.crate_types.contains(&"proc-macro") { std::env::consts::DLL_EXTENSION } else { "rlib" };
         fs::write(inv.out_dir.join(format!("lib{}.{ext}", inv.output_stem())), inv.crate_name).unwrap();
-        let marker = inv.uses_forge(&f.ctx).then(|| llvm_only_marker(&f.ctx, inv)).filter(|m| !m.exists());
+        let marker = inv.uses_forge(&f.ctx).then(|| llvm_only_marker(&f.ctx, inv)).filter(|m| refuses_llvm(&f.ctx, inv) || !m.exists());
         host_unit_done(&f.ctx, inv, marker.as_deref());
     }
 
@@ -11393,13 +11466,13 @@ mod tests {
         for inv in [&base, &shared, &mac] {
             host_unit(&f, inv);
         }
-        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).is_some());
-        assert!(HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).is_some());
-        assert!(HostRecord::of_artifact(&mac.out_dir.join(format!("libmac-1.{}", std::env::consts::DLL_EXTENSION))).is_some());
+        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).and_then(|r| r.marker).is_some());
+        assert!(HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).and_then(|r| r.marker).is_some());
+        assert!(HostRecord::of_artifact(&mac.out_dir.join(format!("libmac-1.{}", std::env::consts::DLL_EXTENSION))).and_then(|r| r.marker).is_some());
 
-        // Metadata-only check must not erase an existing library host record.
+        // Metadata-only check must not erase or downgrade an existing library host record.
         host_unit_done(&f.ctx, &parse_invocation(&check_cmd).unwrap(), None);
-        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).is_some());
+        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).and_then(|r| r.marker).is_some());
 
         // A crash during macro expansion must demote the proc-macro AND all
         // transitive shared native libraries (including across `.rmeta` edges).
@@ -11418,12 +11491,14 @@ mod tests {
         assert_eq!(marker_reason(&llvm_only_marker(&f.ctx, &shared)), format!("{HOST_LIB_REASON}`mac`"));
         assert_eq!(marker_reason(&llvm_only_marker(&f.ctx, &base)), format!("{HOST_LIB_REASON}`mac`"));
 
-        // Recompiling all three with LLVM removes their host records.
+        // Recompiling all three with LLVM keeps pass-through dependency records
+        // (`marker: None`) while removing Forge-compiled reachability.
         for inv in [&base, &shared, &mac] {
             host_unit(&f, inv);
         }
-        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).is_none());
-        assert!(HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).is_none());
+        assert_eq!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).unwrap().marker, None);
+        assert_eq!(HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).unwrap().marker, None);
+        assert_eq!(HostRecord::of_artifact(&mac.out_dir.join(format!("libmac-1.{}", std::env::consts::DLL_EXTENSION))).unwrap().marker, None);
         assert!(host_macros_in_reach(&user).is_empty());
 
         // If the crate still crashes identically with all host libraries on
@@ -11431,6 +11506,183 @@ mod tests {
         assert!(!note_host_failure(&f.ctx, &user, None, Exit { code: None, signal: Some(11) }, b"", before));
         assert!(!marked(&mac) && !marked(&shared) && !marked(&base));
         assert!(fs::read_to_string(&session).unwrap().ends_with("hostclear\tuser\t0\t0\t\n"));
+    }
+
+    #[test]
+    fn host_fallback_traverses_llvm_middle_library() {
+        let mut f = Fixture::new("host-fallback-llvm-mid");
+        f.ctx.host_macros = true;
+        f.ctx.unwind = true;
+        let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
+        f.ctx.session = Some(session.clone());
+        let t = f.paths.target_dir.clone();
+
+        // mac (Forge) -> shared (LLVM via pre-existing marker) -> base (Forge),
+        // with pipelined `.rmeta` edge from `shared` to `base`.
+        let base_cmd = host_cmdline(&f, "base", "lib", &[]);
+        let shared_cmd = host_cmdline(&f, "shared", "lib", &["base"]).replace("libbase-1.rlib", "libbase-1.rmeta");
+        let mac_cmd = host_cmdline(&f, "mac", "proc-macro", &["shared"]);
+        let [base, shared, mac] = [&base_cmd, &shared_cmd, &mac_cmd].map(|cmd| parse_invocation(cmd).unwrap());
+
+        let shared_marker = llvm_only_marker(&f.ctx, &shared);
+        marker_store(&f.ctx).write_file(&shared_marker, b"shared: pre-existing llvm reason\n").unwrap();
+
+        for inv in [&base, &shared, &mac] {
+            host_unit(&f, inv);
+        }
+        let shared_rec = HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).expect("LLVM middle library keeps pass-through record");
+        assert_eq!(shared_rec.marker, None);
+        assert_eq!(shared_rec.externs, [base.out_dir.join("libbase-1.rmeta")]);
+        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).unwrap().marker.is_some());
+        assert!(HostRecord::of_artifact(&mac.out_dir.join(format!("libmac-1.{}", std::env::consts::DLL_EXTENSION))).unwrap().marker.is_some());
+
+        let user_cmd = format!(
+            "{} --extern mac={t}/release/build/mac/out/libmac-1.{}",
+            f.cmdline().replace("-C panic=abort ", "").replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
+        );
+        let user = parse_invocation(&user_cmd).unwrap();
+        fs::create_dir_all(user.out_dir).unwrap();
+        let before = SystemTime::now();
+        let marked = |inv: &Invocation| llvm_only_marker(&f.ctx, inv).exists();
+
+        assert!(note_host_failure(&f.ctx, &user, None, Exit { code: None, signal: Some(11) }, b"", before));
+        assert!(marked(&mac), "proc-macro must be demoted");
+        assert!(marked(&base), "Forge base library underneath LLVM middle library must be demoted");
+        assert_eq!(marker_reason(&llvm_only_marker(&f.ctx, &base)), format!("{HOST_LIB_REASON}`mac`"));
+        assert_eq!(marker_reason(&shared_marker), "pre-existing llvm reason", "already-LLVM middle library must not be rewritten");
+        let pending = fs::read_to_string(host_state(&f.ctx, &user, "pending")).unwrap();
+        let shared_name = shared_marker.file_name().unwrap().to_string_lossy();
+        let base_name = llvm_only_marker(&f.ctx, &base).file_name().unwrap().to_string_lossy().into_owned();
+        let mac_name = llvm_only_marker(&f.ctx, &mac).file_name().unwrap().to_string_lossy().into_owned();
+        assert!(pending.contains(&mac_name) && pending.contains(&base_name), "pending={pending}");
+        assert!(!pending.contains(shared_name.as_ref()), "already-LLVM shared lib must not enter pending: {pending}");
+
+        // Recompile base and mac with LLVM; an identical crash clears only mac
+        // and base while preserving shared's pre-existing marker.
+        for inv in [&base, &mac] {
+            host_unit(&f, inv);
+        }
+        assert!(host_macros_in_reach(&user).is_empty());
+        assert!(!note_host_failure(&f.ctx, &user, None, Exit { code: None, signal: Some(11) }, b"", before));
+        assert!(!marked(&mac) && !marked(&base));
+        assert!(shared_marker.exists() && marker_reason(&shared_marker) == "pre-existing llvm reason");
+
+        // Even when the proc-macro itself is already LLVM (`mac (LLVM) -> shared (LLVM) -> base (Forge)`),
+        // reachability and demotion still find and demote `base` without touching `mac`'s marker.
+        host_unit_done(&f.ctx, &user, None);
+        let mac_marker = llvm_only_marker(&f.ctx, &mac);
+        marker_store(&f.ctx).write_file(&mac_marker, b"mac: pre-existing macro llvm reason\n").unwrap();
+        for inv in [&base, &shared, &mac] {
+            host_unit(&f, inv);
+        }
+        assert_eq!(host_macros_in_reach(&user).iter().map(|r| r.crate_name.as_str()).collect::<Vec<_>>(), ["mac"]);
+        assert!(note_host_failure(&f.ctx, &user, None, Exit { code: None, signal: Some(11) }, b"", before));
+        assert!(marked(&base), "Forge base library underneath LLVM proc-macro must be demoted");
+        assert_eq!(marker_reason(&mac_marker), "pre-existing macro llvm reason");
+        assert_eq!(marker_reason(&shared_marker), "pre-existing llvm reason");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_invocation_records_explicit_backend_for_inline_retry_and_no_llvm_fallback() {
+        let mut f = Fixture::new("host-explicit-backend");
+        f.ctx.host_macros = true;
+        f.ctx.unwind = true;
+        f.ctx.no_store = true;
+        let t = f.paths.target_dir.clone();
+
+        let base_cmd = host_cmdline(&f, "base", "lib", &[]);
+        let shared_cmd = host_cmdline(&f, "shared", "lib", &["base"]);
+        let mac_cmd = host_cmdline(&f, "mac", "proc-macro", &["shared"]);
+        let [base, shared, mac] = [&base_cmd, &shared_cmd, &mac_cmd].map(|cmd| parse_invocation(cmd).unwrap());
+        for inv in [&base, &shared, &mac] {
+            fs::create_dir_all(inv.out_dir).unwrap();
+        }
+
+        // Fake rustc: fails `shared` on Forge so `run_unit` triggers an inline
+        // LLVM retry (`__FORGE_LLVM_CODEGEN=1`), writes the expected artifact
+        // on success, and records which backend ran when `--no-llvm-fallback`
+        // is verified below.
+        let compiler = vec!["/bin/sh".to_string()];
+        let backend_log = f.dir.join("backend.log");
+        let script = format!(
+            "crate=''; out=''; stem=''; ext='rlib'; has_backend=0; prev=''; \
+             for a in \"$@\"; do \
+                 case \"$prev\" in \
+                     --crate-name) crate=\"$a\" ;; \
+                     --out-dir) out=\"$a\" ;; \
+                     --crate-type) [ \"$a\" = proc-macro ] && ext='{dll}' ;; \
+                     -C) case \"$a\" in extra-filename=*) stem=\"$a\" ;; esac ;; \
+                 esac; \
+                 case \"$a\" in \
+                     -Zcodegen-backend=*) has_backend=1 ;; \
+                 esac; \
+                 prev=\"$a\"; \
+             done; \
+             if [ \"$crate\" = shared ] && [ \"$has_backend\" = 1 ] && [ \"${{__FORGE_LLVM_CODEGEN:-0}}\" != 1 ] && [ \"${{TEST_FORCE_FORGE_OK:-0}}\" != 1 ]; then \
+                 echo '{{\"$message_type\":\"diagnostic\",\"message\":\"forge failed to compile shared.cgu.0: unsupported\"}}' >&2; \
+                 exit 101; \
+             fi; \
+             printf '%s %s %s\\n' \"$crate\" \"$has_backend\" \"${{__FORGE_LLVM_CODEGEN:-0}}\" >> '{}'; \
+             printf '%s' \"$crate\" > \"$out/lib${{crate}}-1.$ext\"",
+            backend_log.display(),
+            dll = std::env::consts::DLL_EXTENSION,
+        );
+        let run = |ctx: &Ctx, cmd: &str| {
+            let expanded = args(cmd);
+            let rargs: Vec<String> = ["-c".into(), script.clone(), "sh".into()].into_iter().chain(expanded.iter().cloned()).collect();
+            let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
+            run_invocation(ctx.clone(), inv, &compiler, &rargs, &expanded, false, None, false)
+        };
+
+        assert_eq!(run(&f.ctx, &base_cmd), 0);
+        assert_eq!(run(&f.ctx, &shared_cmd), 0);
+        assert_eq!(run(&f.ctx, &mac_cmd), 0);
+
+        let shared_marker = llvm_only_marker(&f.ctx, &shared);
+        assert!(shared_marker.exists(), "inline LLVM retry must write shared's marker");
+        let shared_rec = HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).expect("inline-retried library keeps pass-through record");
+        assert_eq!(shared_rec.marker, None, "inline LLVM retry must record shared as LLVM, not Forge");
+        assert_eq!(shared_rec.externs, [base.out_dir.join("libbase-1.rlib")]);
+        assert!(HostRecord::of_artifact(&base.out_dir.join("libbase-1.rlib")).unwrap().marker.is_some());
+        assert!(HostRecord::of_artifact(&mac.out_dir.join(format!("libmac-1.{}", std::env::consts::DLL_EXTENSION))).unwrap().marker.is_some());
+
+        let user_cmd = format!(
+            "{} --extern mac={t}/release/build/mac/out/libmac-1.{}",
+            f.cmdline().replace("-C panic=abort ", "").replace("--crate-name foo", "--crate-name user"),
+            std::env::consts::DLL_EXTENSION
+        );
+        let user = parse_invocation(&user_cmd).unwrap();
+        fs::create_dir_all(user.out_dir).unwrap();
+        assert!(note_host_failure(&f.ctx, &user, None, Exit { code: None, signal: Some(11) }, b"", SystemTime::now()));
+        assert!(llvm_only_marker(&f.ctx, &mac).exists());
+        assert!(llvm_only_marker(&f.ctx, &base).exists(), "base underneath inline-retried shared library must be demoted");
+        assert_eq!(
+            marker_reason(&shared_marker),
+            "forge failed to compile shared.cgu.0: unsupported",
+            "inline-retried shared marker must stay intact"
+        );
+
+        // Under `--no-llvm-fallback`, a stale marker on disk does NOT stop
+        // Forge from compiling a shared unwinding library (`refuses_llvm` is
+        // true). The explicit backend result from `run_unit` must still record
+        // Forge as the producer rather than misclassifying it via `marker.exists()`.
+        let strict_ctx = Ctx { no_llvm_fallback: true, ..f.ctx.clone() };
+        assert!(refuses_llvm(&strict_ctx, &shared));
+        assert!(shared_marker.exists(), "stale marker is present on disk");
+        let _ = fs::remove_file(&backend_log);
+        let strict_script = format!("TEST_FORCE_FORGE_OK=1; {script}");
+        let expanded = args(&shared_cmd);
+        let rargs: Vec<String> = ["-c".into(), strict_script, "sh".into()].into_iter().chain(expanded.iter().cloned()).collect();
+        let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
+        assert_eq!(run_invocation(strict_ctx.clone(), inv, &compiler, &rargs, &expanded, false, None, false), 0);
+        let logged = fs::read_to_string(&backend_log).unwrap();
+        assert_eq!(logged.trim(), "shared 1 0", "Forge must have compiled shared under --no-llvm-fallback");
+        let expected_name = shared_marker.file_name().unwrap().to_string_lossy().into_owned();
+        let strict_rec = HostRecord::of_artifact(&shared.out_dir.join("libshared-1.rlib")).expect("strict Forge build writes host record");
+        assert_eq!(strict_rec.marker, Some(expected_name), "stale marker must not hide that Forge compiled shared");
     }
 
     /// The crash signals are this host's: SIGBUS and SIGSYS are not the
@@ -11457,7 +11709,8 @@ mod tests {
         let cmdline = host_cmdline(&f, "six", "proc-macro", &["seven"]);
         let inv = parse_invocation(&cmdline).unwrap();
         let marker = "0123456789abcdef".repeat(4);
-        let record = HostRecord::of(&inv, Path::new(&marker));
+        let record = HostRecord::of(&inv, Some(Path::new(&marker)));
+        let llvm_record = HostRecord::of(&inv, None);
         fs::create_dir_all(&record.dir).unwrap();
         fs::write(record.artifact(), "six").unwrap();
         let md = fs::metadata(record.artifact()).unwrap();
@@ -11467,13 +11720,23 @@ mod tests {
             assert!(!stamp.contains(['\t', '\n']), "{stamp:?}");
             let text = record.text(stamp);
             assert_eq!(HostRecord::parse(&record.dir, &record.lib, &text), Some((record.clone(), stamp.as_str())), "{text:?}");
+            let llvm_text = llvm_record.text(stamp);
+            assert_eq!(HostRecord::parse(&llvm_record.dir, &llvm_record.lib, &llvm_text), Some((llvm_record.clone(), stamp.as_str())), "{llvm_text:?}");
         }
         // Written and read back by this platform.
         record.write();
         assert_eq!(HostRecord::of_artifact(&record.artifact()), Some(record.clone()));
-        // The stamp with a tab, and records version 1 wrote, are none.
-        let head = |version: &str, identity: &str| format!("{version}\tproc-macro\tsix\t{marker}\t{identity}\n");
-        for text in [head("2", &stamp(&md)), head("1", &stamp(&md)), head("1", &stamps[0])] {
+        llvm_record.write();
+        assert_eq!(HostRecord::of_artifact(&llvm_record.artifact()), Some(llvm_record.clone()));
+        // The stamp with a tab, records version 1 wrote, and malformed markers are none.
+        let head = |version: &str, m: &str, identity: &str| format!("{version}\tproc-macro\tsix\t{m}\t{identity}\n");
+        for text in [
+            head("2", &marker, &stamp(&md)),
+            head("1", &marker, &stamp(&md)),
+            head("1", &marker, &stamps[0]),
+            head("2", "", &stamps[0]),
+            head("2", "not-a-marker", &stamps[0]),
+        ] {
             assert_eq!(HostRecord::parse(&record.dir, &record.lib, &text), None, "{text:?}");
         }
     }
@@ -13270,7 +13533,7 @@ mod tests {
         };
         let started = std::time::Instant::now();
         std::thread::scope(|s| {
-            let run = || run_unit(&f.ctx, &inv, &compiler, &rargs, &expanded, None, false, None, false);
+            let run = || run_unit(&f.ctx, &inv, &compiler, &rargs, &expanded, None, false, None, false).code;
             let leader = s.spawn(run);
             wait_for("the leader to compile", &|| calls_made() == 1);
             let locks: Vec<PathBuf> = fs::read_dir(f.ctx.store_root.join("v2/inflight"))
@@ -14903,7 +15166,7 @@ mod tests {
             let expanded = args(cmd);
             rargs.extend(expanded.iter().cloned());
             let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
-            let code = run_unit(&f.ctx, &inv, &compiler, &rargs, &expanded, Some(&marker), false, None, false);
+            let code = run_unit(&f.ctx, &inv, &compiler, &rargs, &expanded, Some(&marker), false, None, false).code;
             assert_eq!(code, 0, "cmd={cmd}");
             fs::read_to_string(&seen).unwrap()
         };
@@ -15239,7 +15502,7 @@ mod tests {
             let expanded = args(cmd);
             let rargs: Vec<String> = ["-c".into(), script.clone(), "sh".into()].into_iter().chain(expanded.iter().cloned()).collect();
             let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
-            let code = run_unit(ctx, &inv, &compiler, &rargs, &expanded, forge.then_some(marker.as_path()), false, None, false);
+            let code = run_unit(ctx, &inv, &compiler, &rargs, &expanded, forge.then_some(marker.as_path()), false, None, false).code;
             assert_eq!(code, 0, "{cmd}");
             let text = fs::read_to_string(&seen).unwrap();
             let mut lines = text.lines().map(str::to_owned);
