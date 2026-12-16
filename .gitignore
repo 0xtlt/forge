@@ -1,0 +1,15 @@
+/target
+/target-*
+*.o
+/bench/out
+bench/*/Cargo.lock
+!bench/kernels/Cargo.lock
+bench/*/*/Cargo.lock
+bench/**/rust-toolchain.toml
+
+/benchmarks/shopify-function/target
+/benchmarks/shopify-function/Cargo.lock
+
+# Nix
+/result
+/result-*

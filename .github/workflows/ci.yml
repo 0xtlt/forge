@@ -1,0 +1,861 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # The Forge release the Unix jobs build with (scripts/ci/forge.sh): the
+  # build store it fills is saved from main and restored in every run, so a
+  # run compiles what changed and takes the rest from the store. `--llvm`
+  # there: the release adds the store, rustc still generates the code.
+  # Pinned, and never the checkout's own forge: a broken store in a pull
+  # request must not hide behind its own cache hits.
+  #
+  # v0.2.0 brings zstd compression of the store (more units in the same cache
+  # size) and scoped configuration ids. The SHA-256 of each archive is in
+  # .github/actions/setup-ci-forge: a new version here needs its hashes there.
+  #
+  # CI_FORGE_*, never FORGE_*: a FORGE_ variable Forge does not know goes
+  # into its store keys, and turns the backend's whole-program cache off
+  # (cache_root in lto.rs), which fails the cache check of
+  # tests/run_forge_lto_cli.sh.
+  CI_FORGE_VERSION: v0.2.0
+  # What each job's store is trimmed to before it is saved, least recently
+  # used units first. In v0.2.0 gc only compresses blobs older than 24 hours,
+  # so active job units stay raw on disk; 1G preserves each split job's warm
+  # working set while actions/cache compresses the uploaded archive well under
+  # the 10 GB repository cache budget.
+  CI_FORGE_STORE_SIZE: 1G
+
+jobs:
+  # Fast docs-only detector for pull requests. Never skips on push to main or
+  # any non-PR event, and defaults to docs_only=false on any error or when any
+  # non-documentation file is touched.
+  changes:
+    name: detect changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+    steps:
+      - name: Classify changed files
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] || [ -z "${PR_NUMBER}" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event (${GITHUB_EVENT_NAME}): running full CI."
+            exit 0
+          fi
+
+          case "${CHANGED_FILES}" in
+            ''|*[!0-9]*|0)
+              echo "docs_only=false" >> "$GITHUB_OUTPUT"
+              echo "Changed file count unavailable or zero (${CHANGED_FILES}): running full CI."
+              exit 0
+              ;;
+          esac
+          if [ "${CHANGED_FILES}" -gt 300 ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "Large PR (${CHANGED_FILES} files): running full CI."
+            exit 0
+          fi
+
+          if ! files=$(gh api --paginate "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)'); then
+            echo "::warning::Failed to query PR files; defaulting to full CI."
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          count=0
+          docs_only=true
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            count=$((count + 1))
+            case "$f" in
+              .github/workflows/*|.github/actions/*|crates/*|tests/*|scripts/*|bench/*|*.toml|*.rs|*.sh|*.py|*.yml|*.yaml)
+                docs_only=false
+                break
+                ;;
+              *.md|docs/*|LICENSE|LICENSE-*|NOTICE|NOTICE-*)
+                ;;
+              *)
+                docs_only=false
+                break
+                ;;
+            esac
+          done <<< "$files"
+
+          if [ "$count" -eq 0 ]; then
+            docs_only=false
+          fi
+          echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
+          echo "Classified ${count} changed file(s): docs_only=${docs_only}"
+
+  # Workspace crate unit, integration, and doc tests (everything except forge-tool)
+  # plus clippy for the same crate set. Runs in parallel with test-tool and test-e2e.
+  test-crates:
+    name: test-crates (${{ matrix.target }})
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ matrix.target }}-
+      - uses: ./.github/actions/setup-ci-forge
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-crates
+
+      - name: cargo test (workspace crates)
+        run: scripts/ci/forge.sh test --workspace --exclude forge-tool --locked
+
+      - name: cargo clippy (workspace crates)
+        run: scripts/ci/forge.sh clippy --workspace --exclude forge-tool --all-targets --locked -- -D warnings
+
+      - uses: ./.github/actions/save-ci-forge-store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-crates
+          max-size: ${{ env.CI_FORGE_STORE_SIZE }}
+
+  # forge-tool unit, integration, and clippy checks in their own job.
+  # Saves the cargo registry cache since forge-tool pulls the superset of
+  # external workspace dependencies.
+  test-tool:
+    name: test-tool (${{ matrix.target }})
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ matrix.target }}-
+      - uses: ./.github/actions/setup-ci-forge
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-tool
+
+      - name: cargo test (forge-tool)
+        run: scripts/ci/forge.sh test --locked -p forge-tool
+
+      - name: cargo clippy (forge-tool)
+        run: scripts/ci/forge.sh clippy --locked -p forge-tool --all-targets -- -D warnings
+
+      - uses: ./.github/actions/save-ci-forge-store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-tool
+          max-size: ${{ env.CI_FORGE_STORE_SIZE }}
+
+  # Release backend end-to-end tests (ISA/SIMD, NEON, Wasm, LTO, edit-loop,
+  # deferred rlib stubs) running in parallel from minute 0.
+  test-e2e:
+    name: test-e2e (${{ matrix.target }})
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            plugin: librustc_codegen_forge.dylib
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ matrix.target }}-
+      - uses: ./.github/actions/setup-ci-forge
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-e2e
+
+      - name: Build the release backend for the end-to-end tests
+        run: scripts/ci/forge.sh build --release --locked -p rustc_codegen_forge --target-dir target-plugin
+
+      - name: Test x86-64 ISA, SIMD, and CodeView suites on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup target add --toolchain "$FORGE_TOOLCHAIN" x86_64-pc-windows-msvc
+
+          jobs=$(nproc 2>/dev/null || echo 4)
+          log_dir=$(mktemp -d)
+          trap 'rm -rf "$log_dir"' EXIT
+
+          # Longest scripts first so short scripts backfill remaining cores.
+          scripts=(
+            tests/run_x86_avx512_rndscale.sh
+            tests/run_x86_avx512_p3.sh
+            tests/run_x86_pternlog.sh
+            tests/run_x86_avx512_common.sh
+            tests/run_x86_vpclmulqdq.sh
+            tests/run_codeview_names.sh
+            tests/run_x86_avx512_vbmi.sh
+            tests/run_x86_cpu_extensions.sh
+            tests/run_x86_avx512_tier2.sh
+            tests/run_sse_convert.sh
+            tests/run_x86_sha512.sh
+            tests/run_x86_sm3_sm4.sh
+            tests/run_x86_sse4a.sh
+            tests/run_x86_ifma.sh
+            tests/run_x86_cpuid_crypto.sh
+            tests/run_x86_simd_phase1a.sh
+            tests/run_x86_simd_p1.sh
+            tests/run_x86_gfni.sh
+            tests/run_x86_vnni.sh
+            tests/run_x86_avx_ne_convert.sh
+            tests/run_x86_avx512_bf16.sh
+            tests/run_x86_sse2_packed.sh
+            tests/run_x86_avx512_fma.sh
+            tests/run_x86_mulhi_avg.sh
+            tests/run_inline_asm.sh
+          )
+
+          printf '%s\n' "${scripts[@]}" | LOG_DIR="$log_dir" xargs -n 1 -P "$jobs" sh -c '
+            script=$1
+            base=$(basename "$script" .sh)
+            if "$script" > "$LOG_DIR/$base.log" 2>&1; then
+              echo 0 > "$LOG_DIR/$base.rc"
+            else
+              echo $? > "$LOG_DIR/$base.rc"
+            fi
+          ' _
+
+          failed=0
+          for script in "${scripts[@]}"; do
+            base=$(basename "$script" .sh)
+            rc=$(cat "$log_dir/$base.rc" 2>/dev/null || echo 1)
+            echo "=== $script (exit $rc) ==="
+            cat "$log_dir/$base.log" 2>/dev/null || true
+            if [ "$rc" != 0 ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Test AArch64 NEON pairwise and absolute differences
+        if: startsWith(matrix.target, 'aarch64')
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_neon_pairwise_abd.sh
+
+      - name: Test AArch64 NEON structured loads and stores
+        if: startsWith(matrix.target, 'aarch64')
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_neon_structured.sh
+
+      - name: Test C-variadic definitions and calls against C
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_c_variadic.sh
+
+      - name: Test portable SIMD suites
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: |
+          set -euo pipefail
+          jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 3)
+          log_dir=$(mktemp -d)
+          trap 'rm -rf "$log_dir"' EXIT
+
+          scripts=(
+            tests/run_simd_select_mul_test.sh
+            tests/run_simd_gather_scatter.sh
+            tests/run_simd_transcendental.sh
+          )
+
+          printf '%s\n' "${scripts[@]}" | LOG_DIR="$log_dir" xargs -n 1 -P "$jobs" sh -c '
+            script=$1
+            base=$(basename "$script" .sh)
+            if "$script" > "$LOG_DIR/$base.log" 2>&1; then
+              echo 0 > "$LOG_DIR/$base.rc"
+            else
+              echo $? > "$LOG_DIR/$base.rc"
+            fi
+          ' _
+
+          failed=0
+          for script in "${scripts[@]}"; do
+            base=$(basename "$script" .sh)
+            rc=$(cat "$log_dir/$base.rc" 2>/dev/null || echo 1)
+            echo "=== $script (exit $rc) ==="
+            cat "$log_dir/$base.log" 2>/dev/null || true
+            if [ "$rc" != 0 ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Test WebAssembly end-to-end suites in parallel
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: |
+          set -euo pipefail
+          jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 3)
+          log_dir=$(mktemp -d)
+          trap 'rm -rf "$log_dir"' EXIT
+
+          scripts=(
+            tests/run_wasm_eh.sh
+            tests/run_wasm.sh
+            tests/run_wasm_tail.sh
+            tests/run_wasm_threads.sh
+            tests/run_wasm_relaxed_simd.sh
+          )
+
+          printf '%s\n' "${scripts[@]}" | LOG_DIR="$log_dir" xargs -n 1 -P "$jobs" sh -c '
+            script=$1
+            base=$(basename "$script" .sh)
+            if "$script" > "$LOG_DIR/$base.log" 2>&1; then
+              echo 0 > "$LOG_DIR/$base.rc"
+            else
+              echo $? > "$LOG_DIR/$base.rc"
+            fi
+          ' _
+
+          failed=0
+          for script in "${scripts[@]}"; do
+            base=$(basename "$script" .sh)
+            rc=$(cat "$log_dir/$base.rc" 2>/dev/null || echo 1)
+            echo "=== $script (exit $rc) ==="
+            cat "$log_dir/$base.log" 2>/dev/null || true
+            if [ "$rc" != 0 ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Cache Binaryen 129 wasm-opt
+        id: cache-binaryen
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/binaryen-version_129
+          key: binaryen-version_129-x86_64-linux-50b9fa62b9ab
+
+      - name: Install Binaryen 129 wasm-opt
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && steps.cache-binaryen.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/WebAssembly/binaryen/releases/download/version_129/binaryen-version_129-x86_64-linux.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$url" -o "$tmp/binaryen.tar.gz"
+          echo "50b9fa62b9abea752da92ec57e0c555fee578760cd237c40107957715d2976ba  $tmp/binaryen.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.cache/binaryen-version_129"
+          tar -xzf "$tmp/binaryen.tar.gz" -C "$HOME/.cache/binaryen-version_129" --strip-components=2 binaryen-version_129/bin/wasm-opt
+          chmod +x "$HOME/.cache/binaryen-version_129/wasm-opt"
+
+      - name: Test wasm32 wasm-opt --debuginfo smoke (Binaryen 129)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: |
+          set -eu
+          echo "3836c83e2b8999d48013334f7e97bf5078f3fa81c9beb9df5cdcef8df8202fdf  $HOME/.cache/binaryen-version_129/wasm-opt" | sha256sum -c -
+          WASM_OPT="$HOME/.cache/binaryen-version_129/wasm-opt" tests/run_wasm_opt_debuginfo.sh
+
+      # Reuse target-plugin's release dependencies built above instead of
+      # recompiling the dependency graph again in the dev profile.
+      - name: Run LTO end-to-end tests with the release backend
+        env:
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: |
+          set -eu
+          scripts/ci/forge.sh test --release --locked -p rustc_codegen_forge --lib --target-dir target-plugin -- lto::
+          sh tests/run_forge_lto_cli.sh "${FORGE_BACKEND}"
+
+      - name: Run the edit loop fingerprint, inline LLVM fallback and FORGE_TIME tests with the release backend
+        env:
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: scripts/ci/forge.sh test --release --locked -p forge-tool --test edit_loop_fingerprint --test inline_llvm_fallback --test forge_time --target-dir target-plugin
+
+      - name: Run deferred rlib stub end-to-end tests on Linux
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          set -eu
+          scripts/ci/forge.sh build --release --locked -p forge-tool --target-dir target-plugin
+          sh tests/run_forge_lazy_libs.sh \
+            "${{ github.workspace }}/target-plugin/release/forge" \
+            "${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}"
+
+      - uses: ./.github/actions/save-ci-forge-store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-e2e
+          max-size: ${{ env.CI_FORGE_STORE_SIZE }}
+
+  # Required status check gate preserving the exact branch-protection context
+  # names: test (aarch64-apple-darwin), test (x86_64-unknown-linux-gnu), and
+  # test (aarch64-unknown-linux-gnu).
+  test:
+    name: test (${{ matrix.target }})
+    if: ${{ always() }}
+    needs: [changes, test-crates, test-tool, test-e2e]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+    steps:
+      - name: Verify test results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          CRATES_RESULT: ${{ needs.test-crates.result }}
+          TOOL_RESULT: ${{ needs.test-tool.result }}
+          E2E_RESULT: ${{ needs.test-e2e.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Upstream job 'changes' did not succeed (result: $CHANGES_RESULT)." >&2
+            exit 1
+          fi
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Docs-only pull request: heavy test jobs skipped."
+            exit 0
+          fi
+          if [ "$CRATES_RESULT" != "success" ] || [ "$TOOL_RESULT" != "success" ] || [ "$E2E_RESULT" != "success" ]; then
+            echo "Upstream test jobs failed: test-crates=$CRATES_RESULT test-tool=$TOOL_RESULT test-e2e=$E2E_RESULT" >&2
+            exit 1
+          fi
+          echo "All split test jobs succeeded."
+
+  # The backends for the stable toolchains, parallelized by stable version and
+  # target: they share nothing with the nightly build but the sources.
+  test-stable:
+    name: test-stable (${{ matrix.stable_version }}, ${{ matrix.target }})
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stable_version: "1.100.1"
+            os: macos-15
+            target: aarch64-apple-darwin
+            plugin: librustc_codegen_forge.dylib
+          - stable_version: "1.99.1"
+            os: macos-15
+            target: aarch64-apple-darwin
+            plugin: librustc_codegen_forge.dylib
+          - stable_version: "1.100.1"
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+          - stable_version: "1.99.1"
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+          - stable_version: "1.100.1"
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+          - stable_version: "1.99.1"
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      # `test-tool` saves this cache: the same Cargo.lock, the same crates.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ matrix.target }}-
+      - uses: ./.github/actions/setup-ci-forge
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-stable-${{ matrix.stable_version }}
+
+      - name: Install stable toolchain (${{ matrix.stable_version }})
+        run: rustup toolchain install "${{ matrix.stable_version }}" --profile minimal --component rustc-dev,llvm-tools,rust-src
+
+      - name: Build the stable (${{ matrix.stable_version }}) backend
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: scripts/ci/forge.sh "+${{ matrix.stable_version }}" build --release --locked -p rustc_codegen_forge --target-dir target-plugin-stable
+
+      - name: Unit-test the stable (1.99.1) backend
+        if: matrix.stable_version == '1.99.1'
+        env:
+          RUSTC_BOOTSTRAP: "1"
+          FORGE_TOOLCHAIN: "1.99.1"
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin-stable/release/${{ matrix.plugin }}
+        run: scripts/ci/forge.sh +1.99.1 test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-stable
+
+      - name: Smoke test forge build --release on stable ${{ matrix.stable_version }}
+        run: |
+          set -eu
+          scripts/ci/forge.sh build --release --locked -p forge-tool --target-dir target-plugin
+          FORGE_HOME=$(mktemp -d)
+          export FORGE_HOME
+          export FORGE_STORE="$FORGE_HOME/store"
+          trap 'rm -rf "$FORGE_HOME"' EXIT
+          target-plugin/release/forge setup \
+            --backend "target-plugin-stable/release/${{ matrix.plugin }}"
+          (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
+          (cd bench/realworld && "$FORGE_HOME/bin/forge" "+${{ matrix.stable_version }}" build --release --no-store)
+          bench/realworld/target/release/realworld >/dev/null
+
+      # `-Zthreads` on stable: only the units Forge compiles (they have
+      # RUSTC_BOOTSTRAP=1 for the backend already), never `--llvm`'s.
+      - name: Stable frontend threads (1.100.1)
+        if: matrix.stable_version == '1.100.1'
+        env:
+          FORGE_STABLE_TOOLCHAIN: "1.100.1"
+          FORGE_STABLE_BACKEND: ${{ github.workspace }}/target-plugin-stable/release/${{ matrix.plugin }}
+        run: scripts/ci/forge.sh test --release --locked -p forge-tool --test stable_frontend_threads --target-dir target-plugin
+
+      # The `core::arch` of rustc 1.99 and 1.100 builds `_mm*_mulhi_ep*16`
+      # and `_mm*_avg_ep*` from generic SIMD operations on lanes twice as
+      # wide, where the nightly's calls LLVM intrinsics (#1249).
+      - name: Test x86-64 high multiplies and unsigned averages on stable ${{ matrix.stable_version }}
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          set -eu
+          FORGE_TOOLCHAIN="${{ matrix.stable_version }}" PLUGIN="$PWD/target-plugin-stable/release/${{ matrix.plugin }}" tests/run_x86_mulhi_avg.sh
+
+      # `#[no_mangle]` and other attributes reach the backend differently in
+      # rustc 1.100, so the whole-program step needs its own stable run.
+      - name: Whole-program checks on stable 1.100.1
+        if: matrix.stable_version == '1.100.1'
+        env:
+          RUSTC_BOOTSTRAP: "1"
+          FORGE_TOOLCHAIN: "1.100.1"
+        run: tests/run_forge_lto_cli.sh "$PWD/target-plugin-stable/release/${{ matrix.plugin }}"
+
+      - uses: ./.github/actions/save-ci-forge-store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-stable-${{ matrix.stable_version }}
+          max-size: ${{ env.CI_FORGE_STORE_SIZE }}
+
+  # Each push to main saves one store per split job and target under new keys
+  # (a cache is never written twice). Only the newest of each is ever restored:
+  # older entries and caches from previous CI_FORGE_VERSION tags are pruned so
+  # total usage stays well under the repository cache quota.
+  store-caches:
+    name: prune build store caches
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [test-crates, test-tool, test-e2e, test-stable]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete all but the newest cache of each store
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          seen=" "
+          gh cache list --key forge-store- --ref refs/heads/main --limit 1000 \
+            --sort created_at --order desc --json id,key --jq '.[] | "\(.id) \(.key)"' |
+          while read -r id key; do
+            case "$key" in
+              forge-store-"$CI_FORGE_VERSION"-*) ;;
+              *)
+                gh cache delete "$id"
+                continue
+                ;;
+            esac
+            # forge-store-<version>-<store>-<target>-<commit>
+            store=${key%-*}
+            case "$seen" in
+              *" $store "*) gh cache delete "$id" ;;
+              *) seen="$seen$store " ;;
+            esac
+          done
+
+  # Windows tests split into three parallel jobs (crates, forge e2e + PowerShell
+  # comparison suites, and forge-tool) to run well within the 20-job public
+  # runner pool while cutting wall-clock time ~3x.
+  windows-crates:
+    name: test-crates (x86_64-pc-windows-msvc)
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      # Windows targets are experimental and need opting in.
+      FORGE_EXPERIMENTAL_WINDOWS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-x86_64-pc-windows-msvc-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-x86_64-pc-windows-msvc-
+
+      - name: cargo test (workspace crates)
+        shell: bash
+        env:
+          FORGE_TEST_TRIPLE: x86_64-pc-windows-gnu
+          FORGE_TEST_CC: gcc
+          FORGE_TEST_CXX: g++
+        run: |
+          gcc --version | head -1
+          cargo test --workspace --exclude forge --exclude forge-tool --locked
+
+      - name: cargo clippy (workspace crates)
+        shell: bash
+        run: cargo clippy --workspace --exclude forge --exclude forge-tool --all-targets --locked -- -D warnings
+
+  windows-e2e:
+    name: test-e2e (x86_64-pc-windows-msvc)
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      FORGE_EXPERIMENTAL_WINDOWS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-x86_64-pc-windows-msvc-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-x86_64-pc-windows-msvc-
+
+      - name: cargo test (forge MinGW e2e)
+        shell: bash
+        # The end-to-end tests link Forge's code with C and C++ drivers
+        # written for MinGW (POSIX headers, the GNU builtins, MinGW's
+        # struct returns), so they target x86_64-pc-windows-gnu with the
+        # runner's MinGW gcc (docs/engineering-notes.md, "Windows").
+        # The MSVC target is covered by the unit tests and the next steps.
+        env:
+          FORGE_TEST_TRIPLE: x86_64-pc-windows-gnu
+          FORGE_TEST_CC: gcc
+          FORGE_TEST_CXX: g++
+        run: |
+          gcc --version | head -1
+          cargo test --locked -p forge
+
+      - name: cargo test (MSVC e2e unwind)
+        shell: bash
+        # Reuses the exact `-p forge` build above without recompiling dependencies.
+        env:
+          FORGE_TEST_TRIPLE: x86_64-pc-windows-msvc
+          FORGE_TEST_CC: clang --target=x86_64-pc-windows-msvc
+          FORGE_TEST_CXX: clang++ --target=x86_64-pc-windows-msvc -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+        run: |
+          clang++ --target=x86_64-pc-windows-msvc --version | head -1
+          cargo test --locked -p forge --test e2e_unwind
+
+      - name: cargo clippy (forge)
+        shell: bash
+        run: cargo clippy --locked -p forge --all-targets -- -D warnings
+
+      - name: Compare Forge with LLVM (scripts/windows/test-x64.ps1)
+        shell: pwsh
+        run: |
+          cargo build --locked -p rustc_codegen_forge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/windows/test-x64.ps1 -Suite Smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compare Forge with LLVM unwind suite (scripts/windows/test-x64.ps1 -Suite Unwind)
+        shell: pwsh
+        run: |
+          ./scripts/windows/test-x64.ps1 -Suite Unwind
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  windows-tool:
+    name: test-tool (x86_64-pc-windows-msvc)
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      FORGE_EXPERIMENTAL_WINDOWS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-x86_64-pc-windows-msvc-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-x86_64-pc-windows-msvc-
+
+      - name: cargo test (forge-tool)
+        shell: bash
+        env:
+          FORGE_TEST_TRIPLE: x86_64-pc-windows-gnu
+          FORGE_TEST_CC: gcc
+          FORGE_TEST_CXX: g++
+        run: |
+          gcc --version | head -1
+          cargo test --locked -p forge-tool
+
+      - name: cargo clippy (forge-tool)
+        shell: bash
+        run: cargo clippy --locked -p forge-tool --all-targets -- -D warnings
+
+  windows:
+    name: test (x86_64-pc-windows-msvc)
+    if: ${{ always() }}
+    needs: [changes, windows-crates, windows-e2e, windows-tool]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Windows test results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          CRATES_RESULT: ${{ needs.windows-crates.result }}
+          E2E_RESULT: ${{ needs.windows-e2e.result }}
+          TOOL_RESULT: ${{ needs.windows-tool.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Upstream job 'changes' did not succeed (result: $CHANGES_RESULT)." >&2
+            exit 1
+          fi
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Docs-only pull request: Windows test jobs skipped."
+            exit 0
+          fi
+          if [ "$CRATES_RESULT" != "success" ] || [ "$E2E_RESULT" != "success" ] || [ "$TOOL_RESULT" != "success" ]; then
+            echo "Upstream Windows test jobs failed: windows-crates=$CRATES_RESULT windows-e2e=$E2E_RESULT windows-tool=$TOOL_RESULT" >&2
+            exit 1
+          fi
+          echo "All split Windows test jobs succeeded."
+
+  scripts:
+    name: install.sh and workflow syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: sh -n install.sh
+        run: sh -n install.sh && sh -n scripts/release/package.sh && sh -n scripts/release/build-stage2-pgo.sh && sh -n scripts/ci/forge.sh && sh -n tests/run_neon_structured.sh
+      - name: shellcheck
+        run: shellcheck -s sh install.sh scripts/release/package.sh scripts/release/build-stage2-pgo.sh scripts/ci/forge.sh tests/run_neon_structured.sh
+      - name: install.ps1 parses
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { Write-Error "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+      - name: YAML parses
+        run: python3 -c 'import sys, yaml; [yaml.safe_load(open(p)) for p in sys.argv[1:]]' .github/workflows/*.yml .github/actions/*/action.yml
+      - name: bench.py and release script unit tests
+        run: python3 -m unittest -v bench/test_bench.py scripts/release/test_merge_fprof.py

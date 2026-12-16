@@ -1,0 +1,69 @@
+name: Feature request
+description: Suggest an improvement, optimization, or new capability.
+title: "[Feature]: "
+labels:
+  - enhancement
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to suggest an improvement, optimization, or new capability.
+        Search existing issues first and keep the request focused on one proposal.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the project does this affect?
+      options:
+        - rustc_codegen_forge
+        - forge-ir / forge-opt
+        - forge-x86_64
+        - forge-aarch64
+        - forge-wasm
+        - forge CLI / cache
+        - Windows / MSVC
+        - Build, CI, or release tooling
+        - Docs
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem are you trying to solve, or what limitation are you hitting?
+      placeholder: Explain the workload, target, or workflow that is currently slow, missing, or awkward.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the improvement, optimization, or capability you would like to see.
+      placeholder: Describe the expected CLI interface, codegen behavior, or optimization pass.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Have you considered other approaches or workarounds?
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context or benchmarks
+      description: Add any other context, IR snippets, target details, or benchmark numbers.

@@ -1,0 +1,115 @@
+name: Bug report
+description: Report broken behavior, miscompilations, regressions, crashes, or reliability issues.
+title: "[Bug]: "
+labels:
+  - bug
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for broken behavior, miscompilations, regressions, crashes, or reliability problems.
+        If a Forge-built binary runs slower than LLVM, use **Runtime performance slower than LLVM**. For slow builds or cache misses, use **Compile time or cache slower than Cargo/LLVM**.
+        For security vulnerabilities, follow [SECURITY.md](https://github.com/0xtlt/forge/blob/main/SECURITY.md).
+        Search existing issues first and keep the report focused on one problem.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: I included a minimal repro or enough detail to investigate the problem.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the project is affected?
+      options:
+        - rustc_codegen_forge
+        - forge-ir / forge-opt
+        - forge-x86_64
+        - forge-aarch64
+        - forge-wasm
+        - forge CLI / cache
+        - Windows / MSVC
+        - Build, CI, or release tooling
+        - Docs
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Provide a minimal, deterministic repro, including source snippet, commands, and compiler flags.
+      placeholder: |
+        1. Create a minimal crate or single-file repro:
+           ```rust
+           pub fn repro(x: u64) -> u64 { ... }
+           ```
+        2. Run `forge build --release` (or `cargo +nightly ...` with exact flags)
+        3. Run the resulting binary
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      placeholder: Compilation succeeds and the binary prints the same output as LLVM.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      placeholder: Compilation panics during register allocation (or binary returns the wrong value).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Impact
+      description: How bad is this in practice?
+      options:
+        - Blocks work completely
+        - Major degradation or frequent failure
+        - Minor bug or occasional failure
+        - Cosmetic issue
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Output of `forge --version`, release tag, or commit SHA if known.
+      placeholder: forge 0.1.0 (main @ abc1234)
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, CPU architecture, target triple, `rustc -V`, and optimization level.
+      placeholder: macOS 15.3 (arm64), aarch64-apple-darwin, rustc 1.90.0-nightly, opt-level=2
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or stack traces
+      description: Paste the most relevant compiler diagnostics, backtrace, or IR output only. Redact secrets.
+      render: shell
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Workaround
+      description: If you found a temporary workaround, include it.
+      placeholder: Compiling with -C opt-level=0 avoids the miscompilation.

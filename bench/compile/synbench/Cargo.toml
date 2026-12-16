@@ -1,0 +1,17 @@
+[package]
+name = "synbench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit", "extra-traits", "parsing", "printing"] }
+quote = "1"
+proc-macro2 = "1"
+
+[profile.release]
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

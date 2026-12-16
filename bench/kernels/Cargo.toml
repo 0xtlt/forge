@@ -1,0 +1,23 @@
+[package]
+name = "kernels"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+sha2 = "0.10"
+sha1 = "0.10"
+blake3 = { version = "1", features = ["pure"] }
+memchr = "2"
+rand_chacha = "0.3"
+chacha20 = "0.9"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+ahash = { version = "0.8", default-features = false, features = ["std"] }
+crc32fast = "1"
+curve25519-dalek = "4"
+miniz_oxide = "0.8"
+
+[profile.release]
+opt-level = 3
+debug = false
+
+[workspace]

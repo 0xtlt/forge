@@ -1,0 +1,94 @@
+name: Runtime performance slower than LLVM
+description: Report a binary or hot function built with Forge that runs slower than LLVM.
+title: "[Perf]: "
+labels:
+  - perf
+  - bug
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We treat binaries that run slower with Forge than with LLVM as bugs.
+        Search existing issues first and keep the report focused on one workload or hot function.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: I measured the same workload with both Forge and LLVM (`forge build --release` vs `forge build --release --llvm` or `cargo build --release`).
+          required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Forge vs LLVM measurements
+      description: Share timing or throughput numbers for both builds (median/min across a few runs, ops/sec, or wall/CPU time) and verify both produce the same output.
+      placeholder: |
+        - Forge (`forge build --release`): 25.0 ms
+        - LLVM (`forge build --release --llvm`): 10.0 ms
+        - Ratio: Forge is 2.5x slower (identical output)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproducer or workload
+      description: Minimal Rust snippet, benchmark command, or public repo + commit SHA with exact build and run commands.
+      placeholder: |
+        1. Crate or minimal snippet:
+           ```rust
+           pub fn hot_loop(a: &[f32], b: &[f32]) -> f32 { ... }
+           ```
+        2. Build commands:
+           - `forge build --release --no-llvm-fallback`
+           - `forge build --release --llvm`
+        3. Run command:
+           - `./target/release/my_bench`
+    validations:
+      required: true
+
+  - type: input
+    id: flags
+    attributes:
+      label: Build profile and compiler flags
+      description: Profile, opt-level, LTO, codegen-units, `-C target-cpu`, `RUSTFLAGS`, or `Cargo.toml` `[profile.release]` overrides.
+      placeholder: --release (opt-level=3), default target-cpu, no RUSTFLAGS
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: CPU, OS, and target triple
+      description: Exact CPU model, OS, and target triple (ISA features like AVX2, AVX-512, or NEON matter a lot).
+      placeholder: Apple M4 Pro (macOS 15.3, aarch64-apple-darwin) or AMD Ryzen 7 8700GE (Linux, x86_64-unknown-linux-gnu)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Forge and rustc versions
+      description: Output of `forge --version` and `rustc -V`.
+      placeholder: forge 0.2.2 (abc1234), rustc 1.100.1
+    validations:
+      required: true
+
+  - type: textarea
+    id: profile
+    attributes:
+      label: Hot function, profiler output, or disassembly (optional)
+      description: If you profiled the binary (`perf`, `samply`, Instruments, `cargo flamegraph`) or inspected `objdump` / `forge` output, paste the hottest symbol or relevant snippet here.
+      render: text
+
+  - type: input
+    id: fallback
+    attributes:
+      label: LLVM fallbacks (optional)
+      description: Did `forge build --release --no-llvm-fallback` succeed with 0 LLVM fallbacks, or did any crate fall back?
+      placeholder: 0 LLVM fallbacks

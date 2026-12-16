@@ -1,0 +1,2051 @@
+//! Tests that compile Rust sources with the built backend plugin. They are
+//! skipped until the plugin exists (`FORGE_BACKEND`, a sibling of the test
+//! binary, or `target-plugin/release`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
+}
+
+fn plugin() -> Option<PathBuf> {
+    let lib_name = format!("librustc_codegen_forge.{}", if cfg!(target_os = "macos") { "dylib" } else { "so" });
+    let found = std::env::var_os("FORGE_BACKEND")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+        })
+        .or_else(|| Some(workspace_root().join("target-plugin/release").join(&lib_name)))
+        .filter(|p| p.is_file());
+    if found.is_none() {
+        eprintln!("skipped: {lib_name} not built yet");
+    }
+    found
+}
+
+fn rustc() -> Command {
+    Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("forge-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// `x86_64-apple-darwin` programs build and run on this Apple silicon Mac.
+fn rosetta_target() -> bool {
+    let has_std = rustc()
+        .args(["--print", "target-libdir", "--target", "x86_64-apple-darwin"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libstd-")));
+    has_std && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
+}
+
+/// C-variadic definitions and calls (`tests/interop/c_variadic.rs`) behave
+/// like LLVM's, against C, with a System V x86-64 `va_list` (natively, or
+/// under Rosetta 2) and with the pointer list of Apple arm64.
+#[test]
+fn c_variadic_definitions_match_llvm_and_c() {
+    let Some(plugin) = plugin() else { return };
+    let host = rustc().arg("-vV").output().unwrap();
+    let host = String::from_utf8_lossy(&host.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned)).unwrap();
+    let mut targets = Vec::new();
+    if cfg!(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))) {
+        targets.push(host);
+    }
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        targets.push("x86_64-apple-darwin".into());
+    }
+    if targets.is_empty() {
+        eprintln!("skipped: no target with C-variadic definitions on this host");
+        return;
+    }
+    let script = workspace_root().join("tests/run_c_variadic.sh");
+    for target in targets {
+        let dir = scratch("c-variadic");
+        let out = Command::new("sh")
+            .arg(&script)
+            .env("PLUGIN", &plugin)
+            .env("TARGET", &target)
+            .env("OPTS", "0 2")
+            .env("OUT", &dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "{target}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// `--emit=llvm-ir` succeeds and leaves the unit's Forge IR in the `.ll`
+/// file rustc expects (rustc failed to copy a file that was never written),
+/// here for one symbol declared with two types
+/// (`tests/ui/statics/issue-91050-{1,2}.rs`).
+#[test]
+fn emit_llvm_ir_writes_forge_ir() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("emit-ir");
+    let src = dir.join("clashing_statics.rs");
+    std::fs::write(
+        &src,
+        r#"
+pub mod before {
+    #[unsafe(no_mangle)]
+    pub static GLOBAL1: [u8; 1] = [1];
+    unsafe extern "C" {
+        pub static GLOBAL3: [u8; 1];
+    }
+    pub unsafe fn first() -> u8 {
+        unsafe { GLOBAL3[0] }
+    }
+}
+pub mod inner {
+    unsafe extern "C" {
+        pub static GLOBAL1: u8;
+        pub static GLOBAL2: u8;
+        pub static GLOBAL3: u8;
+    }
+    pub fn call() -> u8 {
+        unsafe { GLOBAL1 + GLOBAL2 + GLOBAL3 }
+    }
+}
+pub mod after {
+    #[unsafe(no_mangle)]
+    pub static GLOBAL2: [u8; 1] = [2];
+}
+"#,
+    )
+    .unwrap();
+    let compile = |emit: &str| {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=rlib", "--crate-name=clashing", "-Cno-prepopulate-passes"])
+            .arg(format!("--emit={emit}"))
+            .arg("--out-dir")
+            .arg(&dir)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "--emit={emit}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "--emit={emit}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let ll = dir.join("clashing.ll");
+    for emit in ["llvm-ir", "llvm-ir,obj", "llvm-ir,link"] {
+        let _ = std::fs::remove_file(&ll);
+        compile(emit);
+        let text = std::fs::read_to_string(&ll).unwrap_or_else(|e| panic!("--emit={emit}: {}: {e}", ll.display()));
+        assert!(text.starts_with("; Forge IR of codegen unit clashing."), "--emit={emit}: {text}");
+        for symbol in ["@GLOBAL1", "@GLOBAL2", "@GLOBAL3"] {
+            assert!(text.contains(symbol), "--emit={emit}: no {symbol} in {text}");
+        }
+    }
+    assert!(dir.join("clashing.o").is_file());
+    assert!(dir.join("libclashing.rlib").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each CGU owns both its local entry point and the data that points to
+/// it, including when Forge links the Rust IR into one module (#1316).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn global_asm_locals_across_cgus_and_crates() {
+    let Some(plugin) = plugin() else { return };
+    let plugin = plugin.canonicalize().unwrap();
+    let dir = scratch("global-asm-locals");
+    let p = if cfg!(target_vendor = "apple") { "_" } else { "" };
+    let (abi, jump, add) = if cfg!(target_arch = "x86_64") {
+        ("sysv64", "jmp", "lea rax, [rdi + {k}]")
+    } else {
+        ("C", "b", "add x0, x0, #{k}")
+    };
+    let local = |k| format!(r#"
+core::arch::global_asm!(
+    ".text", "{p}rep_enter:", ".cfi_startproc",
+    "{jump} 1f", "1:", "{jump} .Ladd", ".Ladd:", "{add}", "ret", ".cfi_endproc",
+    ".data", ".p2align 3", "{p}ptr:", ".quad {p}rep_enter", ".text",
+    k = const {k},
+);
+unsafe extern "{abi}" {{
+    fn rep_enter(x: u64) -> u64;
+    static ptr: unsafe extern "{abi}" fn(u64) -> u64;
+}}
+#[inline(never)]
+pub fn call(x: u64) -> u64 {{
+    unsafe {{
+        let y = rep_enter(x);
+        assert_eq!(y, ptr(x));
+        y
+    }}
+}}
+"#);
+    let lib = format!(r#"
+pub mod first {{
+    {}
+    core::arch::global_asm!(".globl {p}published", "{p}published:", "{jump} {p}rep_enter");
+}}
+pub mod second {{ {} }}
+"#, local(7), local(13));
+    let main = format!(r#"
+mod a {{
+    {}
+    // This local label must not capture main's call to the library.
+    core::arch::global_asm!("{p}published:", "{jump} {p}rep_enter");
+}}
+unsafe extern "{abi}" {{ fn published(x: u64) -> u64; }}
+fn main() {{
+    assert_eq!(aux::first::call(1), 8);
+    assert_eq!(aux::second::call(1), 14);
+    assert_eq!(unsafe {{ published(1) }}, 8);
+    assert_eq!(a::call(1), 12);
+}}
+"#, local(11));
+    std::fs::write(dir.join("aux.rs"), lib).unwrap();
+    std::fs::write(dir.join("main.rs"), main).unwrap();
+    for opt in ["0", "2"] {
+        let compile = |args: &[&str]| {
+            let out = rustc().current_dir(&dir)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .args(["--edition=2021", "-Ccodegen-units=16"])
+                .args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        compile(&["--crate-type=rlib", "aux.rs"]);
+        compile(&["--extern", "aux=libaux.rlib", "main.rs"]);
+        let out = Command::new(dir.join("main")).output().unwrap();
+        assert!(out.status.success(), "-Copt-level={opt}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GNU `as` before 2.41 also wants an architecture version for some
+/// extensions (`dotprod`, `i8mm`, `sha3`, ...): `.arch_extension` is not enough.
+fn gnu_as_before_2_41() -> bool {
+    let Ok(out) = Command::new("as").arg("--version").output() else { return false };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(line) = text.lines().next().filter(|l| l.starts_with("GNU assembler")) else { return false };
+    // "GNU assembler (GNU Binutils for Ubuntu) 2.42", "GNU assembler version 2.30-123.el8"
+    let number = |part: &str| part.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok();
+    let mut parts = line.split_whitespace().last().unwrap_or("").split('.').map(number);
+    matches!((parts.next().flatten(), parts.next().flatten()), (Some(2), Some(minor)) if minor < 41)
+}
+
+/// `asm!` blocks in functions whose target features the assembler's default
+/// lacks (`tests/rust/aarch64_feature_asm.rs`, with rten-gemm's `ummla`)
+/// assemble and print what LLVM's build prints; naked functions get their
+/// features too, and `-Ctarget-feature` reaches `global_asm!` and every
+/// function (#1198).
+#[test]
+fn aarch64_asm_is_assembled_with_its_target_features() {
+    if !cfg!(target_arch = "aarch64") {
+        eprintln!("skipped: not an aarch64 host");
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    if cfg!(target_os = "linux") && gnu_as_before_2_41() {
+        eprintln!("skipped: GNU as before 2.41");
+        return;
+    }
+    let dir = scratch("aarch64-feature-asm");
+    let compile = |forge: bool, args: &[&str]| {
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        let out = cmd.arg("--edition=2021").args(args).output().unwrap();
+        assert!(out.status.success(), "forge: {forge}, {args:?}:\n{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let src = workspace_root().join("tests/rust/aarch64_feature_asm.rs");
+    for opt in ["0", "2"] {
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}", if forge { "forge" } else { "llvm" }));
+            compile(forge, &[&format!("-Copt-level={opt}"), src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (run(false), run(true));
+        assert!(!llvm.is_empty());
+        assert_eq!(forge, llvm, "-Copt-level={opt}");
+    }
+    // Before 1.100, rustc's LLVM build lacks a naked function's features.
+    let naked = r#"
+#![feature(naked_functions_target_feature)]
+
+#[target_feature(enable = "i8mm")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn usmmla(acc: *mut u32, a: *const u8, b: *const u8) {
+    core::arch::naked_asm!("ldr q0, [x0]", "ldr q1, [x1]", "ldr q2, [x2]", "usmmla v0.4s, v1.16b, v2.16b", "str q0, [x0]", "ret")
+}
+"#;
+    let cli = r#"
+core::arch::global_asm!(".text", "cli_features_ummla:", "ummla v0.4s, v1.16b, v2.16b", "ret");
+
+pub fn plain(acc: core::arch::aarch64::uint32x4_t, a: core::arch::aarch64::uint8x16_t) -> core::arch::aarch64::uint32x4_t {
+    let mut r = acc;
+    unsafe { core::arch::asm!("ummla {r:v}.4s, {a:v}.16b, {a:v}.16b", r = inout(vreg) r, a = in(vreg) a, options(pure, nomem, nostack)) };
+    r
+}
+"#;
+    for (name, text, flag) in [("naked_features", naked, None), ("cli_features", cli, Some("-Ctarget-feature=+i8mm"))] {
+        let (lib, obj) = (dir.join(format!("{name}.rs")), dir.join(format!("{name}.o")));
+        std::fs::write(&lib, text).unwrap();
+        let mut args = vec!["--crate-type=lib", "--emit=obj", lib.to_str().unwrap(), "-o", obj.to_str().unwrap()];
+        args.extend(flag);
+        compile(true, &args);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `asm!` in `#[inline(always)]` functions without target features of their
+/// own, called from functions that enable them, as sha2 0.10 writes the
+/// SHA-256 (`sha2`) and SHA-512 (`sha3`) intrinsics: LLVM assembles the
+/// blocks inside their callers. The system assembler's default (armv8-a)
+/// has neither feature, and `-Ctarget-cpu=neoverse-n1` has no `sha3`.
+#[test]
+fn aarch64_inline_always_asm_is_assembled_with_its_callers_target_features() {
+    let Some(plugin) = plugin() else { return };
+    let target = "aarch64-unknown-linux-gnu";
+    // Natively, or cross with the target's `core` installed.
+    let has_core = rustc()
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libcore-")));
+    if !has_core {
+        eprintln!("skipped: no {target} standard library");
+        return;
+    }
+    if cfg!(target_os = "linux") && gnu_as_before_2_41() {
+        eprintln!("skipped: GNU as before 2.41");
+        return;
+    }
+    let dir = scratch("aarch64-inline-always-asm");
+    let lib = dir.join("lib.rs");
+    std::fs::write(
+        &lib,
+        r#"
+#![no_std]
+use core::arch::aarch64::{uint32x4_t, uint64x2_t};
+use core::arch::asm;
+
+#[inline(always)]
+unsafe fn sha256h(mut abcd: uint32x4_t, efgh: uint32x4_t, wk: uint32x4_t) -> uint32x4_t {
+    asm!("SHA256H {:q}, {:q}, {:v}.4S", inout(vreg) abcd, in(vreg) efgh, in(vreg) wk, options(pure, nomem, nostack, preserves_flags));
+    abcd
+}
+
+#[inline(always)]
+unsafe fn sha512h(mut ef: uint64x2_t, gh: uint64x2_t, kw: uint64x2_t) -> uint64x2_t {
+    asm!("SHA512H {:q}, {:q}, {:v}.2D", inout(vreg) ef, in(vreg) gh, in(vreg) kw, options(pure, nomem, nostack, preserves_flags));
+    ef
+}
+
+#[target_feature(enable = "sha2")]
+pub unsafe fn sha256_round(abcd: uint32x4_t, efgh: uint32x4_t, wk: uint32x4_t) -> uint32x4_t {
+    sha256h(abcd, efgh, wk)
+}
+
+#[target_feature(enable = "sha3")]
+pub unsafe fn sha512_round(ef: uint64x2_t, gh: uint64x2_t, kw: uint64x2_t) -> uint64x2_t {
+    sha512h(ef, gh, kw)
+}
+"#,
+    )
+    .unwrap();
+    let obj = dir.join("lib.o");
+    for flags in [
+        &["-Copt-level=0"][..],
+        &["-Copt-level=2"],
+        &["-Copt-level=0", "-Ctarget-cpu=neoverse-n1"],
+        &["-Copt-level=2", "-Ctarget-cpu=neoverse-n1"],
+    ] {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=lib", "--emit=obj", "--target", target])
+            .args(flags)
+            .arg(&lib)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flags:?}:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `cfg(target_feature)` for the x86-64 levels, with and without
+/// `-Ctarget-feature`, is LLVM's, but for the AVX-512 features of
+/// `x86-64-v4` that Forge does not report.
+#[test]
+fn x86_64_level_target_features_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let features = |backend: Option<&Path>, cpu: &str, flags: &str| {
+        let mut cmd = rustc();
+        if let Some(plugin) = backend {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        cmd.args(["--print=cfg", "--target=x86_64-unknown-linux-gnu"]).arg(format!("-Ctarget-cpu={cpu}"));
+        if !flags.is_empty() {
+            cmd.arg(format!("-Ctarget-feature={flags}"));
+        }
+        let out = cmd.env("RUSTC_BOOTSTRAP", "1").output().unwrap();
+        assert!(out.status.success(), "{cpu} {flags}: {}", String::from_utf8_lossy(&out.stderr));
+        let mut features: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("target_feature=\"")?.strip_suffix('"').map(str::to_owned))
+            .collect();
+        features.sort();
+        features
+    };
+    for (cpu, flags) in [
+        ("x86-64", ""),
+        ("x86-64-v2", ""),
+        ("x86-64-v3", ""),
+        ("x86-64-v4", ""),
+        ("x86-64", "+cmpxchg16b,+movbe,+f16c,+xsave"),
+        ("x86-64-v3", "-f16c,-movbe,-cmpxchg16b,-xsave"),
+        ("x86-64-v3", "-avx"),
+    ] {
+        let mut llvm = features(None, cpu, flags);
+        llvm.retain(|f| !f.starts_with("avx512"));
+        assert_eq!(features(Some(&plugin), cpu, flags), llvm, "-Ctarget-cpu={cpu} -Ctarget-feature={flags}");
+    }
+}
+
+/// `cfg(target_feature)` for AArch64 targets and CPUs, with and without
+/// `-Ctarget-feature`, matches LLVM for every feature Forge reports
+/// (`AARCH64_CFG_FEATURES`), keeping unlowered extensions out of `cfg`.
+#[test]
+fn aarch64_target_features_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let features = |backend: Option<&Path>, target: &str, cpu: Option<&str>, flags: &str| {
+        let mut cmd = rustc();
+        if let Some(plugin) = backend {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        cmd.args(["--print=cfg", &format!("--target={target}")]);
+        if let Some(cpu) = cpu {
+            cmd.arg(format!("-Ctarget-cpu={cpu}"));
+        }
+        if !flags.is_empty() {
+            cmd.arg(format!("-Ctarget-feature={flags}"));
+        }
+        let out = cmd.env("RUSTC_BOOTSTRAP", "1").output().unwrap();
+        assert!(out.status.success(), "{target} {cpu:?} {flags}: {}", String::from_utf8_lossy(&out.stderr));
+        let mut features: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("target_feature=\"")?.strip_suffix('"').map(str::to_owned))
+            .collect();
+        features.sort();
+        features
+    };
+    let forge_reported = [
+        "aes", "bti", "crc", "crt-static", "dit", "dpb", "dpb2", "flagm", "flagm2", "fp16", "jsconv", "lor", "lse",
+        "lse2", "neon", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "sha2", "sha3", "ssbs",
+        "vh",
+    ];
+    for (target, cpu, flags) in [
+        ("aarch64-apple-darwin", None, ""),
+        ("aarch64-apple-darwin", Some("apple-m1"), ""),
+        ("aarch64-apple-darwin", Some("apple-m2"), ""),
+        ("aarch64-apple-darwin", Some("apple-m4"), ""),
+        ("aarch64-apple-darwin", Some("generic"), ""),
+        ("aarch64-apple-darwin", None, "+jsconv"),
+        ("aarch64-apple-darwin", None, "-jsconv"),
+        ("aarch64-apple-darwin", None, "-sha2"),
+        ("aarch64-apple-darwin", None, "-rcpc"),
+        ("aarch64-unknown-linux-gnu", None, ""),
+        ("aarch64-unknown-linux-gnu", Some("neoverse-n1"), ""),
+        ("aarch64-unknown-linux-gnu", Some("neoverse-n2"), ""),
+        ("aarch64-unknown-linux-gnu", Some("apple-m1"), ""),
+        ("aarch64-unknown-linux-gnu", None, "+crc,+jsconv"),
+        ("aarch64-unknown-linux-musl", None, ""),
+        ("aarch64-unknown-linux-musl", Some("neoverse-n1"), ""),
+    ] {
+        let mut llvm = features(None, target, cpu, flags);
+        llvm.retain(|f| forge_reported.contains(&f.as_str()));
+        assert_eq!(
+            features(Some(&plugin), target, cpu, flags),
+            llvm,
+            "--target={target} -Ctarget-cpu={cpu:?} -Ctarget-feature={flags}"
+        );
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        let mut llvm = features(None, "aarch64-apple-darwin", Some("native"), "");
+        llvm.retain(|f| forge_reported.contains(&f.as_str()));
+        let forge = features(Some(&plugin), "aarch64-apple-darwin", Some("native"), "");
+
+        let target = rustc_target::spec::Target::expect_builtin(
+            &rustc_target::spec::TargetTuple::from_tuple("aarch64-apple-darwin"),
+        );
+        let rust_features = target.rust_target_features();
+        let implied = |feature: &str| {
+            rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+        };
+        let host_native = crate::host_aarch64_native_features();
+        let mut expected: Vec<String> =
+            crate::aarch64_target_config_features("native", &target.features, "", &host_native, &implied)
+                .into_iter()
+                .filter(|&f| f != "fp-armv8")
+                .map(str::to_owned)
+                .collect();
+        expected.sort();
+        assert!(
+            forge.len() > 1 && forge.iter().any(|f| f == "neon"),
+            "expected non-empty superset of neon for native host, got {forge:?}"
+        );
+        assert!(
+            forge.iter().all(|f| crate::AARCH64_CFG_FEATURES.contains(&f.as_str())),
+            "unexpected feature outside AARCH64_CFG_FEATURES: {forge:?}"
+        );
+        assert_eq!(forge, expected, "--target=aarch64-apple-darwin -Ctarget-cpu=native");
+
+        // Forge must always include every Forge-reported feature LLVM enables
+        // for `-Ctarget-cpu=native` (`llvm ⊆ forge`), even on virtualized
+        // macOS CI runners (or Apple Silicon chips unknown to LLVM) where
+        // LLVM's `getHostCPUName()` falls back to `"generic"` (`["neon"]`).
+        // Require exact parity when LLVM recognized the host CPU.
+        for f in &llvm {
+            assert!(
+                forge.contains(f),
+                "--target=aarch64-apple-darwin -Ctarget-cpu=native: missing LLVM feature {f} (forge={forge:?}, llvm={llvm:?})"
+            );
+        }
+        if llvm.as_slice() != ["neon"] {
+            assert_eq!(forge, llvm, "--target=aarch64-apple-darwin -Ctarget-cpu=native");
+        }
+    }
+}
+
+/// For every AArch64 CPU listed by `rustc --print=target-cpus` (plus LLVM's
+/// Apple/Cyclone aliases), Forge's reported feature set is always a subset of
+/// LLVM's (`forge ⊆ llvm`) so Forge never claims an unsupported feature.
+#[test]
+fn aarch64_cpu_table_is_subset_of_llvm() {
+    let target_name = "aarch64-unknown-linux-gnu";
+    let list = rustc()
+        .args(["--print=target-cpus", &format!("--target={target_name}")])
+        .env("RUSTC_BOOTSTRAP", "1")
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "--print=target-cpus failed: {}", String::from_utf8_lossy(&list.stderr));
+    let mut cpus: Vec<String> = String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .filter(|l| l.starts_with("    "))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|&cpu| cpu != "native")
+        .map(str::to_owned)
+        .collect();
+    assert!(!cpus.is_empty(), "expected non-empty AArch64 CPU list from --print=target-cpus");
+    for alias in ["apple-a8", "apple-a9", "apple-m1", "apple-m2", "apple-m3", "cyclone"] {
+        if !cpus.iter().any(|c| c == alias) {
+            cpus.push(alias.to_owned());
+        }
+    }
+    let target = rustc_target::spec::Target::expect_builtin(
+        &rustc_target::spec::TargetTuple::from_tuple(target_name),
+    );
+    let rust_features = target.rust_target_features();
+    let implied = |feature: &str| {
+        rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+    };
+    for cpu in &cpus {
+        let out = rustc()
+            .args(["--print=cfg", &format!("--target={target_name}"), &format!("-Ctarget-cpu={cpu}")])
+            .env("RUSTC_BOOTSTRAP", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cpu}: {}", String::from_utf8_lossy(&out.stderr));
+        let llvm: Vec<&str> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("target_feature=\"")?.strip_suffix('"'))
+            .collect();
+        let forge: Vec<&str> = crate::aarch64_target_config_features(cpu, &target.features, "", &[], &implied)
+            .into_iter()
+            .filter(|&f| f != "fp-armv8")
+            .collect();
+        for f in &forge {
+            assert!(
+                llvm.contains(f),
+                "--target={target_name} -Ctarget-cpu={cpu}: Forge reported `{f}` not in LLVM ({llvm:?})"
+            );
+        }
+    }
+}
+
+/// End-to-end `core::arch::aarch64::__jcvt` (`FJCVTZS`) lowering and NZCV
+/// flag-clobber safety across O0..O3.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_fjcvtzs_o0_to_o3() {
+    let Some(plugin) = plugin() else { return };
+    if !std::arch::is_aarch64_feature_detected!("jsconv") {
+        return;
+    }
+    let dir = scratch("aarch64-fjcvtzs");
+    let src = workspace_root().join("tests/rust/aarch64_fjcvtzs.rs");
+    for opt in ["0", "1", "2", "3"] {
+        let bin = dir.join(format!("fjcvtzs_O{opt}"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(format!("-Copt-level={opt}"))
+            .arg("-Ctarget-feature=+jsconv")
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "rustc -O{opt} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "fjcvtzs -O{opt} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `core::arch::x86_64::cmpxchg16b` is `lock cmpxchg16b`, not a call to
+/// libatomic (which Rust programs do not link): in the intrinsic's own
+/// function, and inlined where `-Ctarget-cpu=x86-64-v3` enables the feature
+/// for the whole crate.
+#[test]
+fn x86_64_cmpxchg16b_links_and_is_atomic() {
+    let Some(plugin) = plugin() else { return };
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let supported = std::is_x86_feature_detected!("cmpxchg16b");
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    let supported = false;
+    if !supported {
+        eprintln!("skipped: not an x86-64 Linux host with CMPXCHG16B");
+        return;
+    }
+    let dir = scratch("cmpxchg16b");
+    let src = dir.join("cmpxchg16b.rs");
+    std::fs::write(
+        &src,
+        r#"
+use core::arch::x86_64::cmpxchg16b;
+use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, SeqCst};
+
+#[repr(align(16))]
+struct Pair(core::cell::UnsafeCell<u128>);
+unsafe impl Sync for Pair {}
+
+static COUNTER: Pair = Pair(core::cell::UnsafeCell::new(0));
+
+fn main() {
+    let slot = Pair(core::cell::UnsafeCell::new(7));
+    let hit = unsafe { cmpxchg16b(slot.0.get(), 7, u128::MAX - 1, SeqCst, SeqCst) };
+    let miss = unsafe { cmpxchg16b(slot.0.get(), 7, 3, AcqRel, Acquire) };
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            std::thread::spawn(|| {
+                for _ in 0..20_000 {
+                    let mut old = 0;
+                    loop {
+                        let seen = unsafe { cmpxchg16b(COUNTER.0.get(), old, old + (1 << 64) + 1, SeqCst, Relaxed) };
+                        if seen == old {
+                            break;
+                        }
+                        old = seen;
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let counter = unsafe { cmpxchg16b(COUNTER.0.get(), 0, 0, SeqCst, SeqCst) };
+    println!("{hit:x} {miss:x} {:x} {counter:x} {}", unsafe { *slot.0.get() }, cfg!(target_feature = "cmpxchg16b"));
+}
+"#,
+    )
+    .unwrap();
+    for (cpu, cfg) in [("x86-64", false), ("x86-64-v3", true)] {
+        let bin = dir.join(format!("cmpxchg16b-{cpu}"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-O"])
+            .arg(format!("-Ctarget-cpu={cpu}"))
+            .arg("-o")
+            .arg(&bin)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cpu}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "{cpu}: {}", String::from_utf8_lossy(&run.stderr));
+        let max = u128::MAX - 1;
+        let counter = (80_000u128 << 64) + 80_000;
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), format!("7 {max:x} {max:x} {counter:x} {cfg}"), "{cpu}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `mem::swap` and `typed_swap_nonoverlapping` swap what LLVM's build
+/// swaps at every level, for values in registers and in memory: ZSTs,
+/// integers and floats of every width, arrays below and above the 64-byte
+/// inline copy, packed values at odd addresses, `MaybeUninit`, vectors,
+/// over-aligned and owning values, and a value swapped with itself. At
+/// -O0 no call to the intrinsic's fallback body is left.
+#[test]
+fn typed_swap_matches_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("typed-swap");
+    let src = dir.join("typed_swap.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![feature(core_intrinsics, portable_simd)]
+#![allow(internal_features)]
+use std::fmt::Debug;
+use std::hint::black_box;
+use std::intrinsics::typed_swap_nonoverlapping;
+use std::mem::{MaybeUninit, swap};
+use std::num::NonZeroU32;
+use std::simd::u32x4;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Zst;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pair {
+    a: u8,
+    b: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Packed {
+    a: u8,
+    b: u32,
+    c: u16,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct PackedU64(u64);
+
+#[repr(align(32))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Aligned([u64; 3]);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shape {
+    Dot,
+    Line(u16),
+    Box(u64, u8),
+}
+
+/// Swaps `a` and `b` with `mem::swap` and the intrinsic, then swaps the
+/// result with itself.
+#[inline(never)]
+fn check<T: Copy + Debug + PartialEq>(name: &str, a: T, b: T, self_swap: bool) {
+    let (mut x, mut y) = black_box((a, b));
+    swap(&mut x, &mut y);
+    assert!(x == b && y == a, "{name}");
+    println!("{name}: {x:?} {y:?}");
+    unsafe { typed_swap_nonoverlapping(&raw mut x, &raw mut y) };
+    assert!(x == a && y == b, "{name}");
+    if self_swap {
+        let p = black_box(&raw mut x);
+        unsafe { typed_swap_nonoverlapping(p, p) };
+        assert!(x == a, "{name}");
+    }
+    println!("{name}: {x:?} {y:?}");
+}
+
+/// The ub_checks of the fallback body reject `x == y` for values in memory
+/// in an optimized build with debug assertions, LLVM's and Forge's alike.
+const MEM_SELF_SWAP: bool = !cfg!(debug_checks);
+
+fn main() {
+    check("zst", Zst, Zst, true);
+    check("unit", (), (), true);
+    check("bool", true, false, true);
+    check("u8", 1u8, 0xfe, true);
+    check("u16", 0x1234u16, 0xfedc, true);
+    check("u32", 0x1234_5678u32, 0x9abc_def0, true);
+    check("u64", 0x0123_4567_89ab_cdefu64, !0x0123_4567_89ab_cdef, true);
+    check("u128", 0x0123_4567_89ab_cdef_0011_2233_4455_6677u128, u128::MAX - 7, true);
+    check("i128", i128::MIN + 3, -42i128, true);
+    check("f32", 1.5f32, -0.0, true);
+    check("f64", std::f64::consts::PI, f64::NEG_INFINITY, true);
+    check("char", 'é', '\u{10ffff}', true);
+    check("nonzero", NonZeroU32::new(7), None, true);
+    check("str", "left", "right side", true);
+    check("pair", Pair { a: 1, b: 0xdead_beef }, Pair { a: 0xff, b: 2 }, true);
+    check("tuple", (1u64, 2u64), (u64::MAX, 0), true);
+    check("simd", u32x4::from_array([1, 2, 3, 4]), u32x4::splat(9), true);
+    check("enum", Shape::Line(7), Shape::Box(u64::MAX, 3), MEM_SELF_SWAP);
+    check("enum-dot", Shape::Dot, Shape::Box(5, 6), MEM_SELF_SWAP);
+    check("u8x3", [1u8, 2, 3], [7, 8, 9], MEM_SELF_SWAP);
+    check("u8x24", std::array::from_fn::<u8, 24, _>(|i| i as u8), [0xa5; 24], MEM_SELF_SWAP);
+    check("u64x16", std::array::from_fn::<u64, 16, _>(|i| i as u64 * 0x0101_0101), [!0; 16], MEM_SELF_SWAP);
+    check("u8x200", [3u8; 200], [250u8; 200], MEM_SELF_SWAP);
+    check("aligned", Aligned([1, 2, 3]), Aligned([4, 5, 6]), MEM_SELF_SWAP);
+
+    // Owning values.
+    let (mut s, mut t) = black_box((String::from("first"), String::from("second string")));
+    swap(&mut s, &mut t);
+    let (mut v, mut w) = black_box((vec![1u64, 2, 3], Box::new([9u16; 5])));
+    let mut v2 = vec![7u64];
+    swap(&mut v, &mut v2);
+    let mut w2 = Box::new([1u16; 5]);
+    swap(&mut w, &mut w2);
+    println!("owned: {s} {t} {v:?} {v2:?} {w:?} {w2:?}");
+
+    // Packed values at odd addresses (alignment 1).
+    let mut buf = [0u8; 48];
+    let base = buf.as_mut_ptr();
+    unsafe {
+        let (p, q) = (base.add(1).cast::<Packed>(), base.add(9).cast::<Packed>());
+        p.write(Packed { a: 0x11, b: 0x2233_4455, c: 0x6677 });
+        q.write(Packed { a: 0x88, b: 0x99aa_bbcc, c: 0xddee });
+        swap(&mut *black_box(p), &mut *black_box(q));
+        let (r, u) = (base.add(19).cast::<PackedU64>(), base.add(29).cast::<PackedU64>());
+        r.write(PackedU64(0x0102_0304_0506_0708));
+        u.write(PackedU64(0xf0e0_d0c0_b0a0_9080));
+        swap(&mut *black_box(r), &mut *black_box(u));
+        if MEM_SELF_SWAP {
+            typed_swap_nonoverlapping(black_box(r), black_box(r));
+        }
+        let x = p.read();
+        let (a, b, c) = (x.a, x.b, x.c);
+        println!("packed: {a:x} {b:x} {c:x} {:x}", { r.read().0 });
+    }
+    println!("bytes: {buf:?}");
+
+    // MaybeUninit: only the initialized bytes move with meaning.
+    let mut a = MaybeUninit::new(0x1122_3344_5566_7788u64);
+    let mut b = MaybeUninit::<u64>::uninit();
+    swap(black_box(&mut a), black_box(&mut b));
+    println!("maybeuninit u64: {:x}", unsafe { b.assume_init() });
+    let mut c = MaybeUninit::<[u8; 24]>::uninit();
+    unsafe { c.as_mut_ptr().cast::<u8>().write_bytes(0x5a, 10) };
+    let mut d = MaybeUninit::new([0x33u8; 24]);
+    swap(black_box(&mut c), black_box(&mut d));
+    let head = unsafe { std::slice::from_raw_parts(d.as_ptr().cast::<u8>(), 10) };
+    println!("maybeuninit [u8; 24]: {head:?} {:?}", unsafe { c.assume_init() });
+    let mut e = MaybeUninit::new(Pair { a: 3, b: 4 });
+    let mut f = MaybeUninit::new(Pair { a: 5, b: 6 });
+    swap(black_box(&mut e), black_box(&mut f));
+    println!("maybeuninit pair: {:?} {:?}", unsafe { e.assume_init() }, unsafe { f.assume_init() });
+}
+"#,
+    )
+    .unwrap();
+    let configs: [(&str, &[&str]); 5] = [
+        ("O0", &["-Copt-level=0"]),
+        ("O1", &["-Copt-level=1"]),
+        ("O2", &["-Copt-level=2"]),
+        ("O3", &["-Copt-level=3"]),
+        ("O2-debug", &["-Copt-level=2", "-Cdebug-assertions=on", "--cfg=debug_checks"]),
+    ];
+    for (name, flags) in configs {
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{name}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+            let mut cmd = rustc();
+            if forge {
+                cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+            }
+            let out = cmd.arg("--edition=2024").args(flags).arg(&src).arg("-o").arg(&exe).output().unwrap();
+            assert!(out.status.success(), "forge: {forge}, {name}:\n{}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (run(false), run(true));
+        assert!(llvm.contains("maybeuninit pair"), "{name}: {llvm}");
+        assert_eq!(forge, llvm, "{name}");
+    }
+    // The fallback body's ub_checks run where LLVM's build runs them: for a
+    // value in memory swapped with itself, at -O2 with debug assertions,
+    // and not at -O0, where the swap is lowered in place.
+    let overlap = dir.join("overlap.rs");
+    std::fs::write(
+        &overlap,
+        r#"
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
+fn main() {
+    let mut a = std::hint::black_box([1u8, 2, 3]);
+    let p = std::hint::black_box(&raw mut a);
+    unsafe { std::intrinsics::typed_swap_nonoverlapping(p, p) };
+    println!("{a:?}");
+}
+"#,
+    )
+    .unwrap();
+    for (opt, checked) in [("0", false), ("2", true)] {
+        for forge in [false, true] {
+            let exe = dir.join(format!("overlap-{}-{opt}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+            let mut cmd = rustc();
+            if forge {
+                cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+            }
+            let out = cmd
+                .args(["--edition=2024", &format!("-Copt-level={opt}"), "-Cdebug-assertions=on"])
+                .arg(&overlap)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "forge: {forge}, -O{opt}:\n{}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&exe).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if checked {
+                assert!(!out.status.success(), "forge: {forge}, -O{opt}: the overlap went unchecked");
+                assert!(stderr.contains("ptr::swap_nonoverlapping requires"), "forge: {forge}, -O{opt}: {stderr}");
+            } else {
+                assert!(out.status.success(), "forge: {forge}, -O{opt}: {stderr}");
+                assert_eq!(String::from_utf8_lossy(&out.stdout), "[1, 2, 3]\n", "forge: {forge}, -O{opt}");
+            }
+        }
+    }
+    // -O0 lowers every swap in place: no call to the fallback body.
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Ccodegen-units=1", "--emit=llvm-ir", "--crate-name=typed_swap"])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(dir.join("typed_swap.ll")).unwrap();
+    assert!(ir.contains("4core3mem4swap"), "no `mem::swap` in the IR");
+    // rustc still hands over the fallback bodies, which the linker drops
+    // unreferenced: only their definitions may name them.
+    let calls: Vec<_> =
+        ir.lines().filter(|l| l.contains("typed_swap_nonoverlapping") && !l.starts_with("func @")).collect();
+    assert!(calls.is_empty(), "calls to the fallback body at -O0: {calls:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Over-aligned locals are native stack slots: a pure `#[repr(C, align(32))]`
+/// local is promoted away, and escaped `align(64)` locals stay aligned with a
+/// realigned frame instead of a dynamically rounded pointer.
+#[test]
+fn over_aligned_locals_match_llvm_and_promote() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("over-aligned");
+    let src = dir.join("over_aligned.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+#[repr(C, align(32))]
+#[derive(Copy, Clone)]
+struct A32 {
+    lo: [u64; 2],
+    hi: [u64; 2],
+}
+
+#[repr(C, align(64))]
+#[derive(Copy, Clone)]
+struct A64 {
+    a: [u64; 4],
+    b: [u64; 4],
+}
+
+#[inline(never)]
+fn promoted32(seed: u64) -> u64 {
+    let mut s = A32 { lo: [seed, seed.wrapping_mul(3)], hi: [seed ^ 7, seed.wrapping_add(1)] };
+    let p = &mut s;
+    p.lo[0] = p.hi[1].wrapping_add(7);
+    p.hi[1] ^= p.lo[1];
+    s.lo[0] ^ s.lo[1] ^ s.hi[0] ^ s.hi[1]
+}
+
+#[inline(never)]
+extern "C" fn touch32(p: *mut A32) -> u64 {
+    assert_eq!(p as usize % 32, 0);
+    unsafe {
+        (*p).lo[0] = (*p).lo[0].wrapping_add((*p).hi[1]);
+        (*p).lo[1] ^= (*p).hi[0];
+        (*p).hi[1]
+    }
+}
+
+#[inline(never)]
+fn local32(seed: u64) -> u64 {
+    let mut s = A32 { lo: [seed, seed.wrapping_mul(5)], hi: [seed ^ 11, seed.wrapping_add(3)] };
+    let r = touch32(&mut s);
+    r ^ s.lo[0] ^ s.lo[1] ^ s.hi[0] ^ s.hi[1]
+}
+
+#[inline(never)]
+fn escaped64(seed: u64) -> usize {
+    let mut s = A64 { a: [seed; 4], b: [seed.wrapping_mul(3); 4] };
+    s.a[0] = s.b[1].wrapping_add(7);
+    let p = &mut s;
+    p.a[1] ^= p.b[2];
+    black_box(p) as *mut A64 as usize
+}
+
+fn main() {
+    let x = black_box(0x1234_5678_9abc_def0u64);
+    let p = escaped64(x);
+    assert_eq!(p % 64, 0);
+    println!("{} {} {}", promoted32(x), local32(x), p % 64);
+}
+"#,
+    )
+    .unwrap();
+    for opt in ["0", "2"] {
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+            let mut cmd = rustc();
+            if forge {
+                cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+            }
+            let out = cmd
+                .args(["--edition=2021", &format!("-Copt-level={opt}")])
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "forge: {forge}, -O{opt}:\n{}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(true), run(false), "-O{opt}");
+    }
+    if cfg!(target_arch = "aarch64") {
+        let obj = dir.join("over_aligned.o");
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "-Copt-level=2", "--emit=obj"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        if let Ok(out) = Command::new("objdump").args(["-d", "--no-show-raw-insn"]).arg(&obj).output()
+            && out.status.success()
+        {
+            let asm = String::from_utf8_lossy(&out.stdout);
+            let func = |name: &str| {
+                let mut body = String::new();
+                let mut in_fn = false;
+                for line in asm.lines() {
+                    if line.ends_with(">:") {
+                        in_fn = line.contains(name);
+                    } else if in_fn {
+                        body.push_str(line);
+                        body.push('\n');
+                    }
+                }
+                body
+            };
+            let promoted = func("promoted32");
+            assert!(!promoted.is_empty(), "no promoted32:\n{asm}");
+            assert!(
+                !promoted.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "sp" || t == "and"),
+                "promoted32 still has a frame or realignment:\n{promoted}"
+            );
+            for name in ["local32", "escaped64"] {
+                let body = func(name);
+                let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(body.contains("and sp,"), "{name} did not realign sp natively:\n{body}");
+                assert!(!body.contains("and x"), "{name} still rounds a slot pointer at run time:\n{body}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `f32::clamp` / `f64::clamp`, the hand-written selects they become
+/// (`if x < y { x } else { y }` and the like), and the oscillator loop of
+/// #1248 give LLVM's bits at every level, natively and, on an Apple silicon
+/// Mac, as x86-64 under Rosetta 2 (where they are `minss`/`maxss`): NaNs of
+/// either sign with their payloads (a signaling one included) come back
+/// unchanged, `(-0.0).clamp(0.0, 1.0)` is `-0.0`, and bounds out of order or
+/// NaN panic with the same message.
+#[test]
+fn float_clamp_and_min_max_selects_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("float-clamp");
+    let src = dir.join("float_clamp.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+#[inline(never)]
+fn clamp32(x: f32, lo: f32, hi: f32) -> f32 {
+    x.clamp(lo, hi)
+}
+#[inline(never)]
+fn clamp64(x: f64, lo: f64, hi: f64) -> f64 {
+    x.clamp(lo, hi)
+}
+#[inline(never)]
+fn cutoff(x: f32) -> f32 {
+    x.clamp(20.0, 48_000.0 * 0.45)
+}
+#[inline(never)]
+fn unit(x: f64) -> f64 {
+    x.clamp(0.0, 1.0)
+}
+#[inline(never)]
+fn zeros(x: f32) -> f32 {
+    x.clamp(-0.0, 0.0)
+}
+#[inline(never)] fn lt_xy32(x: f32, y: f32) -> f32 { if x < y { x } else { y } }
+#[inline(never)] fn lt_yx32(x: f32, y: f32) -> f32 { if x < y { y } else { x } }
+#[inline(never)] fn gt_xy32(x: f32, y: f32) -> f32 { if x > y { x } else { y } }
+#[inline(never)] fn gt_yx32(x: f32, y: f32) -> f32 { if x > y { y } else { x } }
+#[inline(never)] fn le_xy32(x: f32, y: f32) -> f32 { if x <= y { x } else { y } }
+#[inline(never)] fn ge_yx32(x: f32, y: f32) -> f32 { if x >= y { y } else { x } }
+#[inline(never)] fn lt_xy64(x: f64, y: f64) -> f64 { if x < y { x } else { y } }
+#[inline(never)] fn lt_yx64(x: f64, y: f64) -> f64 { if x < y { y } else { x } }
+#[inline(never)] fn gt_xy64(x: f64, y: f64) -> f64 { if x > y { x } else { y } }
+#[inline(never)] fn gt_yx64(x: f64, y: f64) -> f64 { if x > y { y } else { x } }
+#[inline(never)] fn le_xy64(x: f64, y: f64) -> f64 { if x <= y { x } else { y } }
+#[inline(never)] fn ge_yx64(x: f64, y: f64) -> f64 { if x >= y { y } else { x } }
+
+const SR: f32 = 48_000.0;
+
+pub struct Voice { phase: [f32; 2], ic1: [f32; 2], ic2: [f32; 2], env: f32 }
+
+fn blep(t: f32, dt: f32) -> f32 {
+    if t < dt { let t = t / dt; t + t - t * t - 1.0 }
+    else if t > 1.0 - dt { let t = (t - 1.0) / dt; t * t + t + t + 1.0 }
+    else { 0.0 }
+}
+
+#[inline(never)]
+pub fn voice(v: &mut Voice, freqs: [f32; 2], cutoff: f32, k: f32, out: &mut [f32]) {
+    for o in out.iter_mut() {
+        v.env -= v.env * 1e-4;
+        let env = v.env;
+        let mut s = [0.0f32; 2];
+        for ((p, f), (x, (ic1, ic2))) in
+            v.phase.iter_mut().zip(freqs).zip(s.iter_mut().zip(v.ic1.iter_mut().zip(v.ic2.iter_mut())))
+        {
+            let dt = f / SR;
+            let saw = 2.0 * *p - 1.0 - blep(*p, dt);
+            *p = (*p + dt).fract();
+            let fc = (cutoff * (1.0 + env * 4.0)).clamp(20.0, SR * 0.45);
+            let g = (std::f32::consts::PI * fc / SR).tan();
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            let (a2, a3) = (g * a1, g * g * a1);
+            let v3 = saw - *ic2;
+            let v1 = a1 * *ic1 + a2 * v3;
+            let v2 = *ic2 + a2 * *ic1 + a3 * v3;
+            *ic1 = 2.0 * v1 - *ic1;
+            *ic2 = 2.0 * v2 - *ic2;
+            *x = v2;
+        }
+        *o += s[0] * 0.7 + s[1] * 0.3;
+    }
+}
+
+fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    match std::panic::catch_unwind(f) {
+        Ok(()) => "no panic".into(),
+        Err(e) => e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default(),
+    }
+}
+
+fn main() {
+    let g32: Vec<f32> = [0.0f32, -0.0, 1.0, -1.0, 0.5, 20.0, 19.999998, 21600.0, 21600.002, 3.4e38, -2.5, 1e-45, -1e-45,
+        f32::MIN_POSITIVE, f32::INFINITY, f32::NEG_INFINITY]
+        .into_iter()
+        .chain([0x7fc0_0000u32, 0xffc0_0000, 0x7fc0_1234, 0x7f80_0001, 0xff80_0042].map(f32::from_bits))
+        .collect();
+    let g64: Vec<f64> = [0.0f64, -0.0, 1.0, -1.0, 0.5, 20.0, 1e300, -2.5, 5e-324, -5e-324, f64::MIN_POSITIVE,
+        f64::INFINITY, f64::NEG_INFINITY]
+        .into_iter()
+        .chain([0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0000, 0x7ff8_0000_0000_1234, 0x7ff0_0000_0000_0001].map(f64::from_bits))
+        .collect();
+    let b32 = [(20.0f32, 21600.0f32), (0.0, 1.0), (-0.0, 0.0), (0.0, -0.0), (-0.0, -0.0), (1.0, 1.0),
+        (f32::NEG_INFINITY, f32::INFINITY), (-1.0, 0.0)];
+    let b64 = [(20.0f64, 21600.0f64), (0.0, 1.0), (-0.0, 0.0), (0.0, -0.0), (1.0, 1.0), (f64::NEG_INFINITY, f64::INFINITY)];
+    for &x in &g32 {
+        let mut line = format!("{:08x}:", x.to_bits());
+        for &(lo, hi) in &b32 {
+            line += &format!(" {:08x}", clamp32(black_box(x), black_box(lo), black_box(hi)).to_bits());
+        }
+        line += &format!(" | {:08x} {:08x}", cutoff(black_box(x)).to_bits(), zeros(black_box(x)).to_bits());
+        for &y in &g32 {
+            let (x, y) = (black_box(x), black_box(y));
+            line += &format!(" {:x},{:x},{:x},{:x},{:x},{:x}", lt_xy32(x, y).to_bits(), lt_yx32(x, y).to_bits(),
+                gt_xy32(x, y).to_bits(), gt_yx32(x, y).to_bits(), le_xy32(x, y).to_bits(), ge_yx32(x, y).to_bits());
+        }
+        println!("{line}");
+    }
+    for &x in &g64 {
+        let mut line = format!("{:016x}:", x.to_bits());
+        for &(lo, hi) in &b64 {
+            line += &format!(" {:016x}", clamp64(black_box(x), black_box(lo), black_box(hi)).to_bits());
+        }
+        line += &format!(" | {:016x}", unit(black_box(x)).to_bits());
+        for &y in &g64 {
+            let (x, y) = (black_box(x), black_box(y));
+            line += &format!(" {:x},{:x},{:x},{:x},{:x},{:x}", lt_xy64(x, y).to_bits(), lt_yx64(x, y).to_bits(),
+                gt_xy64(x, y).to_bits(), gt_yx64(x, y).to_bits(), le_xy64(x, y).to_bits(), ge_yx64(x, y).to_bits());
+        }
+        println!("{line}");
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    for (lo, hi) in [(1.0f32, 0.0f32), (f32::NAN, 1.0), (0.0, f32::NAN), (0.0, -1.0)] {
+        println!("clamp32({lo}, {hi}): {}", panics(move || { black_box(clamp32(black_box(0.5), black_box(lo), black_box(hi))); }));
+    }
+    for (lo, hi) in [(1.0f64, 0.0f64), (f64::NAN, 1.0), (0.0, f64::NAN)] {
+        println!("clamp64({lo}, {hi}): {}", panics(move || { black_box(clamp64(black_box(0.5), black_box(lo), black_box(hi))); }));
+    }
+    let mut v = Voice { phase: [0.1, 0.7], ic1: [0.0; 2], ic2: [0.0; 2], env: 1.0 };
+    let mut out = vec![0.0f32; 512];
+    for _ in 0..4 {
+        voice(black_box(&mut v), black_box([220.0, 330.5]), black_box(1200.0), black_box(0.5), black_box(&mut out));
+    }
+    let sum: u64 = out.iter().map(|x| u64::from(x.to_bits())).fold(0, |a, b| a.wrapping_mul(31).wrapping_add(b));
+    println!("voice: {sum:x} {:x} {:x}", v.ic1[0].to_bits(), v.ic2[1].to_bits());
+}
+"#,
+    )
+    .unwrap();
+    let host = rustc().arg("-vV").output().unwrap();
+    let host = String::from_utf8_lossy(&host.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned)).unwrap();
+    let mut targets = vec![host];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        targets.push("x86_64-apple-darwin".into());
+    }
+    for target in &targets {
+        for opt in ["0", "1", "2", "3"] {
+            let run = |forge: bool| {
+                let exe = dir.join(format!("{}-{target}-{opt}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+                let mut cmd = rustc();
+                if forge {
+                    cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+                }
+                let out = cmd
+                    .args(["--edition=2021", &format!("-Copt-level={opt}"), "--target", target])
+                    .arg(&src)
+                    .arg("-o")
+                    .arg(&exe)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "forge: {forge}, {target} -O{opt}:\n{}", String::from_utf8_lossy(&out.stderr));
+                let out = Command::new(&exe).output().unwrap();
+                assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let (llvm, forge) = (run(false), run(true));
+            assert!(llvm.contains("min > max, or either was NaN"), "{target} -O{opt}: {llvm}");
+            assert!(llvm.contains("voice: "), "{target} -O{opt}: {llvm}");
+            for (l, f) in llvm.lines().zip(forge.lines()) {
+                assert_eq!(f, l, "{target} -O{opt}");
+            }
+            assert_eq!(forge.lines().count(), llvm.lines().count(), "{target} -O{opt}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `core::arch::aarch64::vxarq_u64` (plus `veor3q_u64`, `vrax1q_u64`,
+/// `vbcaxq_u64`) compiles without LLVM fallback, emits native `xar`, and
+/// matches LLVM bit-for-bit across all lanes and edge immediates.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_sha3_xar_matches_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("aarch64-sha3-xar");
+    let src = dir.join("main.rs");
+    std::fs::write(
+        &src,
+        r#"
+use core::arch::aarch64::{uint64x2_t, vbcaxq_u64, veor3q_u64, vld1q_u64, vrax1q_u64, vst1q_u64, vxarq_u64};
+use std::hint::black_box;
+
+#[inline(never)]
+#[target_feature(enable = "sha3")]
+unsafe fn xar_all(a: [u64; 2], b: [u64; 2], c: [u64; 2]) -> [[u64; 2]; 8] {
+    let va: uint64x2_t = unsafe { vld1q_u64(a.as_ptr()) };
+    let vb: uint64x2_t = unsafe { vld1q_u64(b.as_ptr()) };
+    let vc: uint64x2_t = unsafe { vld1q_u64(c.as_ptr()) };
+    let res = [
+        vxarq_u64::<0>(va, vb),
+        vxarq_u64::<1>(va, vb),
+        vxarq_u64::<7>(va, vb),
+        vxarq_u64::<32>(va, vb),
+        vxarq_u64::<63>(va, vb),
+        veor3q_u64(va, vb, vc),
+        vrax1q_u64(va, vb),
+        vbcaxq_u64(va, vb, vc),
+    ];
+    let mut out = [[0u64; 2]; 8];
+    for i in 0..8 {
+        unsafe { vst1q_u64(out[i].as_mut_ptr(), res[i]) };
+    }
+    out
+}
+
+fn main() {
+    let pairs = [
+        ([0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210], [0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa], [0x0f0f_0f0f_f0f0_f0f0, 0x1357_9bdf_2468_ace0]),
+        ([0x8000_0000_0000_0001, 0x0000_0000_0000_0000], [0x0000_0000_0000_0001, 0x8000_0000_0000_0000], [0xffff_ffff_ffff_ffff, 0xdead_beef_cafe_babe]),
+        ([0xdead_beef_cafe_babe, 0x9e37_79b9_7f4a_7c15], [0xdead_beef_cafe_babe, 0x9e37_79b9_7f4a_7c15], [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321]),
+    ];
+    for (a, b, c) in pairs {
+        let out = unsafe { xar_all(black_box(a), black_box(b), black_box(c)) };
+        for row in out {
+            println!("{:016x} {:016x}", row[0], row[1]);
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    for opt in ["0", "2"] {
+        let build = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}", if forge { "forge" } else { "llvm" }));
+            let mut cmd = rustc();
+            if forge {
+                cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+            }
+            let out = cmd.args(["--edition=2024", &format!("-Copt-level={opt}")]).arg(&src).arg("-o").arg(&exe).output().unwrap();
+            assert!(out.status.success(), "forge={forge} -O{opt}:\n{}", String::from_utf8_lossy(&out.stderr));
+            exe
+        };
+        let llvm_exe = build(false);
+        let forge_exe = build(true);
+        // Verify Forge emitted native `xar` instructions for every immediate.
+        let obj_path = dir.join(format!("forge-{opt}.o"));
+        let obj_out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={opt}"), "--emit=obj"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .unwrap();
+        assert!(obj_out.status.success(), "obj -O{opt}:\n{}", String::from_utf8_lossy(&obj_out.stderr));
+        let obj_bytes = std::fs::read(&obj_path).unwrap();
+        let file = object::File::parse(obj_bytes.as_slice()).unwrap();
+        let words: Vec<u32> = object::Object::sections(&file)
+            .filter(|s| object::ObjectSection::kind(s) == object::SectionKind::Text)
+            .flat_map(|s| {
+                object::ObjectSection::data(&s)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for imm in [0u32, 1, 7, 32, 63] {
+            let expected = 0xCE80_0000 | (imm << 10);
+            assert!(
+                words.iter().any(|&w| (w & 0xFFE0_FC00) == expected),
+                "-O{opt}: expected native xar #{imm} ({expected:#x}) in emitted code"
+            );
+        }
+        if std::arch::is_aarch64_feature_detected!("sha3") {
+            let run = |exe: &Path| {
+                let out = Command::new(exe).output().unwrap();
+                assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+                String::from_utf8(out.stdout).unwrap()
+            };
+            assert_eq!(run(&forge_exe), run(&llvm_exe), "-O{opt}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `_mm256_permutevar8x32_ps` (`llvm.x86.avx2.permps`, #1334) is one native
+/// `vpermps`, not eight lane copies through the stack, with a run-time index
+/// vector and with the constant one of `fearless_simd`'s `deinterleave_f32x8`.
+/// It moves LLVM's bits at every level: NaN payloads (signaling ones
+/// included), `-0.0`, subnormals and infinities come back unchanged, and each
+/// index counts only its low three bits. Natively on an x86-64 host, and
+/// under Rosetta 2 on an Apple silicon Mac.
+#[test]
+fn x86_avx2_permps_is_one_vpermps_and_matches_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let host = rustc().arg("-vV").output().unwrap();
+    let host = String::from_utf8_lossy(&host.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned)).unwrap();
+    let target = if host.starts_with("x86_64-") {
+        host
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        "x86_64-apple-darwin".to_owned()
+    } else {
+        eprintln!("skipped: no x86-64 target runs here");
+        return;
+    };
+    let dir = scratch("x86-permps");
+    let src = dir.join("permps.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::arch::x86_64::*;
+use std::hint::black_box;
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub unsafe fn permute_lanes(src: &[u32; 8], idx: &[i32; 8]) -> [u32; 8] {
+    unsafe {
+        let r = _mm256_permutevar8x32_ps(_mm256_loadu_ps(src.as_ptr().cast()), _mm256_loadu_si256(idx.as_ptr().cast()));
+        std::mem::transmute(r)
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub unsafe fn deinterleave(src: &[u32; 8]) -> [u32; 8] {
+    unsafe {
+        let idx = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        std::mem::transmute(_mm256_permutevar8x32_ps(_mm256_loadu_ps(src.as_ptr().cast()), idx))
+    }
+}
+
+fn main() {
+    if !is_x86_feature_detected!("avx2") {
+        println!("no avx2");
+        return;
+    }
+    // Quiet and signaling NaNs of both signs with payloads, -0.0 and +0.0,
+    // subnormals, infinities and ordinary values.
+    let srcs: [[u32; 8]; 3] = [
+        [0x7fc0_1234, 0xff80_0042, 0x8000_0000, 0x0000_0001, 0x3fc0_0000, 0xff80_0000, 0x7f80_0001, 0x0000_0000],
+        [0xffc0_0000, 0x7fff_ffff, 0x8000_0001, 0x7f80_0000, 0xbf80_0000, 0x807f_ffff, 0xffbf_ffff, 0x0080_0000],
+        [0x9e37_79b9, 0x3c6e_f372, 0xdaa6_6d2b, 0x78dd_e6e4, 0x1715_609d, 0xb54c_da56, 0x5384_540f, 0xf1bb_cdc8],
+    ];
+    // Only the low three bits of each index count.
+    let idxs: [[i32; 8]; 5] = [
+        [0, 1, 2, 3, 4, 5, 6, 7],
+        [7, 6, 5, 4, 3, 2, 1, 0],
+        [8, -1, 0x7fff_fff9, i32::MIN | 2, 0x13, -4, 0x1d, -2],
+        [2, 10, -6, 0x0100_0002, 0x7fff_fffa, i32::MIN | 0x12, 0x22, 0x4000_0002],
+        [5, 0, 7, 7, 1, 3, 6, 2],
+    ];
+    for src in &srcs {
+        for idx in &idxs {
+            let got = unsafe { permute_lanes(black_box(src), black_box(idx)) };
+            let want: [u32; 8] = std::array::from_fn(|i| src[(idx[i] & 7) as usize]);
+            assert_eq!(got, want, "permute_lanes({src:08x?}, {idx:x?})");
+            println!("{got:08x?}");
+        }
+        let got = unsafe { deinterleave(black_box(src)) };
+        assert_eq!(got, [0, 2, 4, 6, 1, 3, 5, 7].map(|i| src[i]), "deinterleave({src:08x?})");
+        println!("{got:08x?}");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let compile = |forge: bool, opt: &str, emit: &str, out: &Path| {
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        let o = cmd
+            .args(["--edition=2024", &format!("-Copt-level={opt}"), "-Ccodegen-units=1", "--target", &target])
+            .arg(format!("--emit={emit}"))
+            .arg(&src)
+            .arg("-o")
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "forge: {forge}, -O{opt} --emit={emit}:\n{}", String::from_utf8_lossy(&o.stderr));
+    };
+    for opt in ["0", "1", "2", "3"] {
+        let ir = dir.join(format!("permps-{opt}.ll"));
+        compile(true, opt, "llvm-ir", &ir);
+        let ir = std::fs::read_to_string(&ir).unwrap();
+        assert!(ir.contains("call @__forge_x86_vpermps_256("), "-O{opt}: no native vpermps in the Forge IR:\n{ir}");
+
+        // Each function that permutes holds `vpermps` and no lane copy.
+        let obj = dir.join(format!("permps-{opt}.o"));
+        compile(true, opt, "obj", &obj);
+        match Command::new("objdump").args(["-d", "-M", "intel"]).arg(&obj).output() {
+            Ok(o) if o.status.success() => {
+                let asm = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                let mut funcs: Vec<(String, Vec<String>)> = Vec::new();
+                for line in asm.lines() {
+                    if let Some(name) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')).map(|(_, n)| n) {
+                        funcs.push((name.trim_start_matches('_').to_owned(), Vec::new()));
+                    } else if let Some((_, insns)) = funcs.last_mut() {
+                        insns.extend(line.split_whitespace().filter(|w| w.starts_with('v')).map(str::to_owned));
+                    }
+                }
+                let permuting: Vec<_> = funcs
+                    .iter()
+                    .filter(|(n, _)| n == "permute_lanes" || n == "deinterleave" || n.contains("permutevar8x32_ps"))
+                    .collect();
+                assert!(!permuting.is_empty(), "-O{opt}: no permuting function in:\n{asm}");
+                for (name, insns) in &permuting {
+                    for lane in ["vmovss", "vinsertps", "vextractps", "vpermd"] {
+                        assert!(!insns.iter().any(|m| m == lane), "-O{opt}: `{lane}` in {name}:\n{asm}");
+                    }
+                }
+                let count = |name: &str| {
+                    permuting.iter().filter(|(n, _)| opt == "0" || n == name).map(|(_, i)| i.iter().filter(|m| *m == "vpermps").count()).sum::<usize>()
+                };
+                for name in ["permute_lanes", "deinterleave"] {
+                    assert!(count(name) >= 1, "-O{opt}: no vpermps for {name}:\n{asm}");
+                }
+            }
+            _ => eprintln!("objdump unavailable: -O{opt} disassembly not checked"),
+        }
+
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+            compile(forge, opt, "link", &exe);
+            let out = Command::new(&exe).env("ROSETTA_ADVERTISE_AVX", "1").output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (run(false), run(true));
+        assert_eq!(forge, llvm, "-O{opt}");
+        if llvm.trim() == "no avx2" {
+            eprintln!("no AVX2 here: -O{opt} results not run");
+        } else {
+            assert_eq!(llvm.lines().count(), 18, "-O{opt}: {llvm}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for debuginfo locals:
+/// - Functions with an uninhabited argument do not panic at `-Copt-level=0 -Cdebuginfo=2`.
+/// - Local functions keep bare DWARF names (no undocumented crate prefix), so
+///   `b small_leaf` resolves and `.debug_info` omits variable DIEs at non-full
+///   debuginfo or `-O1+`.
+/// - `prologue_end` lands after prelude argument spills so breaking by function
+///   name (`b small_leaf`) shows exact argument values in `lldb`.
+#[test]
+fn debuginfo_uninhabited_arg_bare_names_and_entry_breakpoint() {
+    use object::{Object as _, ObjectSection as _};
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("debuginfo-locals-reg");
+    let src = dir.join("vars.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+pub enum Void {}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn absurd(a: u64, v: Void) -> u64 {
+    let _ = v;
+    a
+}
+
+#[inline(never)]
+fn small_leaf(a: i64, b: i64) -> i64 {
+    let x = a + b;
+    x * 2
+}
+
+fn main() {
+    let r = small_leaf(black_box(5), black_box(9));
+    assert_eq!(r, 28);
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Full debuginfo at -O0: uninhabited arg must compile cleanly, bare name
+    //    `small_leaf` must appear in DWARF (not `vars::small_leaf`), and
+    //    `b small_leaf` in lldb must show exact argument values `a = 5, b = 9`.
+    let exe_o0 = dir.join("vars-o0");
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cdebuginfo=2", "-Csplit-debuginfo=unpacked"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe_o0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "-O0 -g2 failed:\n{}", String::from_utf8_lossy(&out.stderr));
+
+    // Check object DWARF directly (distinct stem so unpacked `.rcgu.o` of `vars-o0` is preserved).
+    let obj_o0 = dir.join("vars-o0-obj.o");
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cdebuginfo=2", "-Ccodegen-units=1", "--emit=obj"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj_o0)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "-O0 -g2 --emit=obj failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let obj_bytes = std::fs::read(&obj_o0).unwrap();
+    let parsed = object::File::parse(&*obj_bytes).unwrap();
+    let info_o0 = parsed
+        .sections()
+        .find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info"))
+        .unwrap()
+        .data()
+        .unwrap();
+    assert!(info_o0.windows(b"small_leaf\0".len()).any(|w| w == b"small_leaf\0"), "missing bare small_leaf in .debug_info");
+    assert!(
+        !info_o0.windows(b"vars::small_leaf\0".len()).any(|w| w == b"vars::small_leaf\0"),
+        "unexpected crate-prefixed vars::small_leaf in .debug_info"
+    );
+
+    if Command::new("dwarfdump").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let v = Command::new("dwarfdump").args(["--verify"]).arg(&obj_o0).output().unwrap();
+        assert!(v.status.success(), "dwarfdump --verify failed:\n{}\n{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
+    }
+
+    // 2. Non-full debuginfo (-Cdebuginfo=1, line-tables-only) and -O2 -Cdebuginfo=2:
+    //    bare name `small_leaf` and zero variable DIEs (abbrev only has tags 1 and 2).
+    for (label, flags) in [
+        ("g1-o0", vec!["-Copt-level=0", "-Cdebuginfo=1"]),
+        ("lt-o0", vec!["-Copt-level=0", "-Cdebuginfo=line-tables-only"]),
+        ("g2-o2", vec!["-Copt-level=2", "-Cdebuginfo=2"]),
+    ] {
+        let obj = dir.join(format!("vars-{label}.o"));
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Ccodegen-units=1", "--emit=obj"])
+            .args(&flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj);
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{label} failed:\n{}", String::from_utf8_lossy(&o.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let parsed = object::File::parse(&*bytes).unwrap();
+        let abbrev = parsed
+            .sections()
+            .find(|s| s.name().is_ok_and(|n| n == ".debug_abbrev" || n == "__debug_abbrev"))
+            .unwrap()
+            .data()
+            .unwrap();
+        // No DW_TAG_formal_parameter (0x05) or DW_TAG_variable (0x34) in abbrev.
+        assert!(!abbrev.windows(3).any(|w| w == [4, 0x05, 0]), "{label}: unexpected formal_parameter abbrev");
+        assert!(!abbrev.windows(3).any(|w| w == [5, 0x34, 0]), "{label}: unexpected variable abbrev");
+        let info = parsed
+            .sections()
+            .find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info"))
+            .unwrap()
+            .data()
+            .unwrap();
+        assert!(
+            !info.windows(b"vars::small_leaf\0".len()).any(|w| w == b"vars::small_leaf\0"),
+            "{label}: unexpected crate-prefixed vars::small_leaf in .debug_info"
+        );
+    }
+
+    // 3. Live lldb check on macOS/host: `b small_leaf` stops after argument spills.
+    if cfg!(target_os = "macos") && Command::new("lldb").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let lldb = Command::new("lldb")
+            .args(["-b", "-o", "b small_leaf", "-o", "run", "-o", "frame variable", "-o", "continue"])
+            .arg(&exe_o0)
+            .output()
+            .unwrap();
+        let out = format!("{}\n{}", String::from_utf8_lossy(&lldb.stdout), String::from_utf8_lossy(&lldb.stderr));
+        assert!(lldb.status.success(), "lldb failed:\n{out}");
+        assert!(out.contains("a = 5"), "lldb missing `a = 5` on `b small_leaf`:\n{out}");
+        assert!(out.contains("b = 9"), "lldb missing `b = 9` on `b small_leaf`:\n{out}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AArch64 NEON dotprod intrinsics, inline `smmla`/`ummla`/`usmmla` lowering
+/// (zero `__forge_asm_*` thunks), and out-of-line `.arch_extension` propagation
+/// for `#[inline(always)]` helpers that omit `#[target_feature]`.
+#[test]
+fn aarch64_dotprod_and_inline_smmla_match_llvm() {
+    if !cfg!(target_arch = "aarch64") {
+        eprintln!("skipped: not an aarch64 host");
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("aarch64-dotprod-smmla");
+    let compile = |forge: bool, args: &[&str]| {
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        let out = cmd.arg("--edition=2021").env("RUSTC_BOOTSTRAP", "1").args(args).output().unwrap();
+        assert!(out.status.success(), "forge: {forge}, {args:?}:\n{}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    // 1. Differential execution of tests/rust/aarch64_dotprod_smmla.rs at -O0 and -O2.
+    let src = workspace_root().join("tests/rust/aarch64_dotprod_smmla.rs");
+    for opt in ["0", "2"] {
+        let run = |forge: bool| {
+            let exe = dir.join(format!("{}-{opt}", if forge { "forge" } else { "llvm" }));
+            compile(forge, &[&format!("-Copt-level={opt}"), src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+            let out = Command::new(&exe).output().unwrap();
+            assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (run(false), run(true));
+        assert!(!llvm.is_empty());
+        assert_eq!(forge, llvm, "-Copt-level={opt}");
+    }
+
+    // 2. Verify zero `__forge_asm_*` thunks in object output for inline smmla/ummla/usmmla.
+    use object::{Object, ObjectSymbol};
+    let obj = dir.join("inline_smmla.o");
+    compile(true, &["-Copt-level=2", "-Ccodegen-units=1", "--emit=obj", src.to_str().unwrap(), "-o", obj.to_str().unwrap()]);
+    let obj_bytes = std::fs::read(&obj).unwrap();
+    let parsed = object::File::parse(&*obj_bytes).unwrap();
+    for sym in parsed.symbols() {
+        if let Ok(name) = sym.name() {
+            assert!(!name.contains("__forge_asm_"), "unexpected out-of-line asm thunk: {name}");
+        }
+    }
+
+    // 3. Differential execution of unstable i8mm intrinsics (vusdot*, vsudot*, vmmlaq*, vusmmlaq*).
+    let i8mm_src = dir.join("i8mm_intrinsics.rs");
+    std::fs::write(
+        &i8mm_src,
+        r#"
+#![feature(stdarch_neon_i8mm)]
+use core::arch::aarch64::*;
+use std::arch::is_aarch64_feature_detected as has;
+
+#[target_feature(enable = "i8mm")]
+unsafe fn run() {
+    let ua = vld1q_u8([255, 254, 128, 1, 0, 255, 200, 100, 255, 255, 255, 255, 10, 20, 30, 40].as_ptr());
+    let ub = vld1q_u8([255, 1, 2, 3, 255, 254, 253, 252, 5, 6, 7, 8, 255, 0, 255, 128].as_ptr());
+    let sa = vld1q_s8([-128, 127, -1, 1, -128, 127, -64, 63, -128, -128, -128, -128, 127, 127, 127, 127].as_ptr());
+    let sb = vld1q_s8([-128, -1, 127, 2, 127, -128, 3, -5, 1, -1, 2, -2, -128, 127, -128, 127].as_ptr());
+    let ua8 = vld1_u8([255, 254, 128, 1, 0, 255, 200, 100].as_ptr());
+    let sb8 = vld1_s8([-128, -1, 127, 2, 127, -128, 3, -5].as_ptr());
+    let sacc = vld1q_s32([i32::MAX - 10, i32::MIN + 10, -1, 42].as_ptr());
+    let sacc2 = vld1_s32([i32::MAX - 5, i32::MIN + 5].as_ptr());
+    let uacc = vld1q_u32([u32::MAX - 50, 0, 1234, u32::MAX].as_ptr());
+
+    let mut out4 = [0i32; 4];
+    let mut out2 = [0i32; 2];
+    let mut uout4 = [0u32; 4];
+
+    vst1q_s32(out4.as_mut_ptr(), vusdotq_s32(sacc, ua, sb));
+    println!("vusdotq_s32 {out4:?}");
+    vst1_s32(out2.as_mut_ptr(), vusdot_s32(sacc2, ua8, sb8));
+    println!("vusdot_s32 {out2:?}");
+    vst1q_s32(out4.as_mut_ptr(), vusdotq_laneq_s32::<3>(sacc, ua, sb));
+    println!("vusdotq_laneq_s32 {out4:?}");
+    vst1q_s32(out4.as_mut_ptr(), vsudotq_laneq_s32::<2>(sacc, sb, ua));
+    println!("vsudotq_laneq_s32 {out4:?}");
+    vst1q_s32(out4.as_mut_ptr(), vmmlaq_s32(sacc, sa, sb));
+    println!("vmmlaq_s32 {out4:?}");
+    vst1q_u32(uout4.as_mut_ptr(), vmmlaq_u32(uacc, ua, ub));
+    println!("vmmlaq_u32 {uout4:?}");
+    vst1q_s32(out4.as_mut_ptr(), vusmmlaq_s32(sacc, ua, sb));
+    println!("vusmmlaq_s32 {out4:?}");
+}
+
+fn main() {
+    if has!("i8mm") {
+        unsafe { run() };
+    } else {
+        println!("i8mm: unavailable");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let run_i8mm = |forge: bool| {
+        let exe = dir.join(if forge { "i8mm-forge" } else { "i8mm-llvm" });
+        compile(forge, &["-Copt-level=2", i8mm_src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run_i8mm(true), run_i8mm(false));
+
+    // 4. Out-of-line asm wrapper in an `#[inline(always)]` helper without `#[target_feature]`:
+    //    explicit register operands force `codegen_out_of_line`, which inherits
+    //    `.arch_extension i8mm` from its caller in the same CGU.
+    if !(cfg!(target_os = "linux") && gnu_as_before_2_41()) {
+        let ool_src = dir.join("ool_caller_i8mm.rs");
+        std::fs::write(
+            &ool_src,
+            r#"
+use core::arch::aarch64::*;
+use core::arch::asm;
+
+#[inline(always)]
+unsafe fn smmla_ool(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    unsafe {
+        asm!(
+            "smmla v0.4s, v1.16b, v2.16b",
+            inout("v0") acc,
+            in("v1") a,
+            in("v2") b,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+#[target_feature(enable = "i8mm")]
+pub unsafe fn caller(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    unsafe { smmla_ool(acc, a, b) }
+}
+"#,
+        )
+        .unwrap();
+        let ool_obj = dir.join("ool_caller_i8mm.o");
+        compile(true, &["--crate-type=lib", "--emit=obj", ool_src.to_str().unwrap(), "-o", ool_obj.to_str().unwrap()]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Multiple `extern "C"` declarations sharing a `#[link_name]` with different
+/// signatures across CGUs (e.g. `fastly-sys` wasm host imports compiled for a
+/// native target) must lower cleanly at both `-O0` and `-O2` when CGUs are
+/// merged into one IR module.
+#[test]
+fn clashing_extern_call_signatures_across_cgus() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("clashing-extern-calls");
+    let src = dir.join("clashing_extern.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![allow(clashing_extern_declarations)]
+
+pub mod m1 {
+    extern "C" {
+        #[link_name = "shared_ext_lookup"]
+        fn lookup(a: u32, b: u32, c: *const u8, d: *mut u32) -> u32;
+    }
+    pub unsafe fn call_four(a: u32, b: u32, c: *const u8, d: *mut u32) -> u32 {
+        unsafe { lookup(a, b, c, d) }
+    }
+}
+
+pub mod m2 {
+    extern "C" {
+        #[link_name = "shared_ext_lookup"]
+        fn lookup(a: *const u8, b: usize, c: u32, d: *const u8, e: *mut u32) -> u32;
+    }
+    pub unsafe fn call_five(a: *const u8, b: usize, c: u32, d: *const u8, e: *mut u32) -> u32 {
+        unsafe { lookup(a, b, c, d, e) }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    for opt in ["0", "2"] {
+        for cgus in ["1", "4"] {
+            let out = rustc()
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .args([
+                    "--edition=2021",
+                    "--crate-type=rlib",
+                    "--crate-name=clashing_extern",
+                    &format!("-Copt-level={opt}"),
+                    &format!("-Ccodegen-units={cgus}"),
+                    "--out-dir",
+                ])
+                .arg(&dir)
+                .arg(&src)
+                .env("FORGE_VERIFY_EACH_PASS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "-O{opt} -Ccodegen-units={cgus} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 3- and 4-chunk wide `simd_shuffle` (including the 64-byte -> 16-byte
+/// `vld4q_u8` deinterleave pattern) lowers via vector shuffles and matches the
+/// expected lanes at `-O0` and `-O2`.
+#[test]
+fn wide_simd_shuffle_three_and_four_chunks_run_correctly() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wide-simd-shuffle");
+    let src = dir.join("wide_shuffle.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![allow(internal_features)]
+#![feature(core_intrinsics, repr_simd)]
+
+use core::intrinsics::simd::simd_shuffle;
+use std::hint::black_box;
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U8x64([u8; 64]);
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+struct U8x16([u8; 16]);
+
+#[repr(simd)]
+struct U32x16([u32; 16]);
+
+#[inline(never)]
+fn deinterleave4(a: U8x64, b: U8x64) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
+    unsafe {
+        const I0: U32x16 = U32x16([0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60]);
+        const I1: U32x16 = U32x16([1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61]);
+        const I2: U32x16 = U32x16([2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62]);
+        const I3: U32x16 = U32x16([3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63]);
+        let r0: U8x16 = simd_shuffle(a, b, I0);
+        let r1: U8x16 = simd_shuffle(a, b, I1);
+        let r2: U8x16 = simd_shuffle(a, b, I2);
+        let r3: U8x16 = simd_shuffle(a, b, I3);
+        (
+            core::mem::transmute(r0),
+            core::mem::transmute(r1),
+            core::mem::transmute(r2),
+            core::mem::transmute(r3),
+        )
+    }
+}
+
+#[inline(never)]
+fn shuffle3(a: U8x64, b: U8x64) -> [u8; 16] {
+    unsafe {
+        // Pulls from chunks 0 (0..15), 2 (32..47), and 5 (80..95).
+        const IDX: U32x16 = U32x16([0, 33, 82, 3, 36, 85, 6, 39, 88, 9, 42, 91, 12, 45, 94, 15]);
+        let r: U8x16 = simd_shuffle(a, b, IDX);
+        core::mem::transmute(r)
+    }
+}
+
+fn main() {
+    let a = black_box(U8x64(core::array::from_fn(|i| (i as u8).wrapping_mul(3).wrapping_add(1))));
+    let b = black_box(U8x64(core::array::from_fn(|i| ((i + 64) as u8).wrapping_mul(3).wrapping_add(1))));
+    let (r0, r1, r2, r3) = deinterleave4(a, b);
+    let av: [u8; 64] = unsafe { core::mem::transmute(a) };
+    let bv: [u8; 64] = unsafe { core::mem::transmute(b) };
+    for i in 0..16 {
+        assert_eq!(r0[i], av[i * 4]);
+        assert_eq!(r1[i], av[i * 4 + 1]);
+        assert_eq!(r2[i], av[i * 4 + 2]);
+        assert_eq!(r3[i], av[i * 4 + 3]);
+    }
+    let idx = [0usize, 33, 82, 3, 36, 85, 6, 39, 88, 9, 42, 91, 12, 45, 94, 15];
+    let got3 = shuffle3(a, b);
+    for (k, &src) in idx.iter().enumerate() {
+        let want = if src < 64 { av[src] } else { bv[src - 64] };
+        assert_eq!(got3[k], want, "lane {k}");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    for opt in ["0", "2"] {
+        let bin = dir.join(format!("wide_shuffle_O{opt}"));
+        let ir = dir.join(format!("wide_shuffle_O{opt}.ll"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", &format!("-Copt-level={opt}"), "--emit=link,llvm-ir", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "-O{opt} build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        if opt == "0" {
+            let ir_text = std::fs::read_to_string(&ir).unwrap();
+            assert!(ir_text.contains("shuffle"), "expected vector shuffle in IR:\n{ir_text}");
+        }
+        let run = Command::new(&bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "-O{opt} run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `-Zunstable-options -Cpanic=immediate-abort` lowers MIR `Assert` and panic
+/// calls directly to `trap` without emitting `core::panicking` calls.
+#[test]
+fn panic_immediate_abort_emits_trap_without_panic_calls() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("panic-immediate-abort");
+    let src = dir.join("imm_abort.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![no_std]
+
+#[unsafe(no_mangle)]
+pub fn idx(s: &[u8], i: usize) -> u8 {
+    s[i]
+}
+
+#[unsafe(no_mangle)]
+pub fn div(a: u32, b: u32) -> u32 {
+    a / b
+}
+"#,
+    )
+    .unwrap();
+
+    let ir_path = dir.join("imm_abort.ll");
+    let obj_path = dir.join("imm_abort.o");
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=imm_abort",
+            "-Zunstable-options",
+            "-Cpanic=immediate-abort",
+            "-Copt-level=2",
+            "--emit=llvm-ir,obj",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rustc failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(&ir_path).unwrap();
+    assert!(ir.contains("trap"), "expected trap in immediate-abort IR:\n{ir}");
+    assert!(!ir.contains("panicking"), "unexpected panicking call in immediate-abort IR:\n{ir}");
+    assert!(obj_path.is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

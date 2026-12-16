@@ -1,0 +1,16 @@
+[package]
+name = "forge-x86_64"
+description = "x86-64 backend of Forge: instruction selection, SysV and Win64 ABIs, encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+forge-ir.workspace = true
+forge-codegen.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+forge-object.workspace = true
+object = { workspace = true, features = ["read"] }

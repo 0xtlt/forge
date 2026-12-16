@@ -1,0 +1,99 @@
+name: Compile time or cache slower than Cargo/LLVM
+description: Report slow clean/incremental builds, unexpected cache misses, or native C/C++ cache overhead compared to Cargo or other build caches.
+title: "[Compile Perf]: "
+labels:
+  - perf
+  - forge-tool
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when clean builds, incremental rebuilds, or warm cache restores are slower than Cargo (LLVM) or other build caches.
+        Search existing issues first and keep the report focused on one project or bottleneck.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: I compared Forge against Cargo/LLVM (or another cache) using the same profile, features, and `-j` setting.
+          required: true
+
+  - type: dropdown
+    id: scenario
+    attributes:
+      label: Build scenario
+      description: Which build scenario is slower than expected?
+      options:
+        - Clean cold build (no cache)
+        - Warm rebuild (incremental source edit)
+        - Fresh target directory (store hit / priming)
+        - Native C/C++ build scripts (FORGE_NATIVE_CACHE / ccache)
+        - No-op build overhead
+        - Multiple scenarios
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Forge vs Cargo/LLVM timings
+      description: Share wall times for each build command (clean, edit, fresh target dir, no-op) and crate count if known.
+      placeholder: |
+        - Workspace: ~200 crates, `-j 8`, `--release`
+        - Clean build: Forge 40s vs Cargo 90s
+        - Fresh `CARGO_TARGET_DIR` (warm store): Forge 18s vs Cargo/other cache 12s
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Output of `forge timings` and `forge build --explain-misses`
+      description: Paste the summary lines from `forge timings` and (for cache misses) `forge build --explain-misses`. Redact private crate names or paths if needed.
+      placeholder: |
+        forge: 120 units from the store (420 MB hardlinked & copied), 2 compiled
+        forge: why 2 units were compiled (--explain-misses):
+        forge:      2  not stored: untracked build input
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Project, reproducer, or exact commands
+      description: Public repo + commit SHA (or minimal `Cargo.toml` / crate names like `rquickjs-sys`, `aws-lc-sys`) and exact build commands/env vars.
+      placeholder: |
+        - Repo/crates: public repo URL + commit SHA (or minimal Cargo.toml)
+        - Command: `FORGE_NATIVE_CACHE=1 forge build --release -j 8`
+        - Store & target on same filesystem: yes (hardlinks enabled)
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: CPU, OS, filesystem, and target triple
+      description: CPU core count, OS, filesystem (APFS, ext4, btrfs, NTFS), and whether `FORGE_STORE` and `CARGO_TARGET_DIR` are on the same filesystem.
+      placeholder: 8-core Linux x86_64 (ext4, FORGE_STORE and target on same FS)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Forge and rustc versions
+      description: Output of `forge --version` and `rustc -V` (and `forge doctor` summary if relevant).
+      placeholder: forge 0.2.2 (abc1234), rustc 1.100.1
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional context (optional)
+      description: Any LLVM fallbacks, custom `RUSTFLAGS`, sccache/ccache settings, or slow crates from `forge timings --json`.

@@ -1,0 +1,10 @@
+[package]
+name = "forge-interp"
+description = "Reference interpreter and random program generator for Forge IR (testing tool)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+forge-ir.workspace = true
+rustc-hash.workspace = true
