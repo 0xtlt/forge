@@ -1729,11 +1729,27 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
     }
 
     if Path::new("/usr/bin/c++").exists() {
-        for (name, src) in [
-            ("vector", "#include <vector>\nint v() { std::vector<int> xs{1}; return (int)xs.size(); }\n"),
-            ("ctime-cstdarg", "#include <ctime>\n#include <cstdarg>\nint v(std::time_t t) { return (int)t; }\n"),
+        for (name, hdr, src) in [
+            ("vector", None, "#include <vector>\nint v() { std::vector<int> xs{1}; return (int)xs.size(); }\n"),
+            ("ctime-cstdarg", None, "#include <ctime>\n#include <cstdarg>\nint v(std::time_t t) { return (int)t; }\n"),
+            (
+                "libcxx-digit-sep",
+                Some(
+                    "#if __cplusplus >= 201402L\n\
+                     inline bool is_cont(unsigned char c) { return (c & 0b1100'0000) != 0b1000'0000; }\n\
+                     inline unsigned mask(unsigned x) { return (x >> 11) + ((x >> 2) & 0b1'1111'1111); }\n\
+                     #else\n\
+                     inline bool is_cont(unsigned char c) { return (c & 0xc0) != 0x80; }\n\
+                     inline unsigned mask(unsigned x) { return (x >> 11) + ((x >> 2) & 0x1ff); }\n\
+                     #endif\n",
+                ),
+                "#include \"unicode_like.h\"\nint v(unsigned char c, unsigned x) { return is_cont(c) ? (int)mask(x) : 0; }\n",
+            ),
         ] {
             let f = Fixture::new(&format!("soundness-r5-cxx-{name}-direct"));
+            if let Some(h) = hdr {
+                f.write("unicode_like.h", h);
+            }
             f.write("a.cpp", src);
             let args = ["-c", "a.cpp", "-o", "a.o"];
             let out1 = f.cxx(&args, &[]);
@@ -1747,7 +1763,8 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
                 assert_eq!(
                     f.preprocesses(),
                     pre_after_first,
-                    "C++ {name} build {build} must hit direct mode without c++ -E"
+                    "C++ {name} build {build} must hit direct mode without c++ -E (argvs:\n{})",
+                    f.argvs()
                 );
             }
         }

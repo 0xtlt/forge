@@ -2153,6 +2153,39 @@ fn is_zero_fallback_macro_def(s: &[u8], i: usize) -> bool {
     rest == b"0" || rest == b"(0)"
 }
 
+/// Returns `true` if a `'` encountered inside a preprocessing number at
+/// `quote_pos` is a valid C++14/C23 digit separator on a logical line whose
+/// remainder `s[quote_pos..line_end]` cannot lexically diverge between
+/// C17/C++11 (no digit separators) and C23/C++14+ (digit separators) for any
+/// construct direct mode cares about (block comments, quotes/raw strings,
+/// escapes/UCNs, digraphs, directives, `__has_include*`, `__has_builtin`,
+/// `_Pragma`/`__pragma`).
+fn digit_sep_line_tail_is_safe(s: &[u8], quote_pos: usize, line_end: usize) -> bool {
+    let tail = &s[quote_pos..line_end];
+    if tail.iter().any(|&b| b >= 0x80 || matches!(b, b'"' | b'\\' | b'$' | b'#')) {
+        return false;
+    }
+    if memchr::memmem::find(tail, b"/*").is_some()
+        || memchr::memmem::find(tail, b"*/").is_some()
+        || memchr::memmem::find(tail, b"%:").is_some()
+        || memchr::memmem::find(tail, b"__has_include").is_some()
+        || memchr::memmem::find(tail, b"__has_builtin").is_some()
+        || memchr::memmem::find(tail, b"_Pragma").is_some()
+        || memchr::memmem::find(tail, b"__pragma").is_some()
+    {
+        return false;
+    }
+    for off in memchr::memchr_iter(b'\'', tail) {
+        let pos = quote_pos + off;
+        let prev_ok = pos > 0 && s[pos - 1].is_ascii_hexdigit();
+        let next_ok = pos + 1 < line_end && s[pos + 1].is_ascii_hexdigit();
+        if !prev_ok || !next_ok {
+            return false;
+        }
+    }
+    true
+}
+
 /// Scans a C/C++ source or header file for `#include`, `#include_next`,
 /// `#import`, `__has_include`, `__has_include_next`, and path/time-sensitive
 /// macros. Returns `None` if anything opaque is encountered.
@@ -2234,14 +2267,32 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             }
             continue;
         }
-        // Preprocessing numbers: bail out on `'` (C17 vs C++14/C23 digit
-        // separators), `\` (UCNs such as `1\u00e9'a`), and `$` (GNU extension).
+        // Preprocessing numbers: bail out on `\` (UCNs such as `1\u00e9'a`)
+        // and `$` (GNU extension). Allow C++14/C23 digit separators (such as
+        // `0b1100'0000` in LLVM 19 libc++ `<__format/unicode.h>`) only outside
+        // `#if`/`#elif` and only when the rest of the logical line is provably
+        // free of constructs whose lexing could diverge between C17 and
+        // C++14/C23.
         if b.is_ascii_digit() {
             at_line_start = false;
             i += 1;
             while i < s.len() {
-                if matches!(s[i], b'\'' | b'\\' | b'$') {
+                if matches!(s[i], b'\\' | b'$') {
                     return None;
+                }
+                if s[i] == b'\'' {
+                    if in_if_directive {
+                        return None;
+                    }
+                    let mut line_end = i + 1;
+                    while line_end < s.len() && !is_line_break(s[line_end]) {
+                        line_end += 1;
+                    }
+                    if !digit_sep_line_tail_is_safe(s, i, line_end) {
+                        return None;
+                    }
+                    i = line_end;
+                    break;
                 }
                 if matches!(s[i], b'e' | b'E' | b'p' | b'P') && matches!(s.get(i + 1), Some(b'+' | b'-')) {
                     i += 2;
@@ -3743,6 +3794,9 @@ lude "spliced.h"
 #include_next <limits.h>
 const char *s = "#include BAD /*";
 const char *f = __FILE__;
+int n = 1'000'000;
+if ((*__char & 0b1100'0000) != 0b1000'0000) {}
+uint32_t __upper_bound = (__entries[__i] >> 11) + ((__entries[__i] >> 2) & 0b1'1111'1111);
 "##;
         let scan = scan_source_for_direct(src).expect("valid C/C++ should scan cleanly");
         assert!(scan.uses_file_macro);
@@ -3756,6 +3810,17 @@ const char *f = __FILE__;
                 IncludeDirective { kind: IncludeKind::Angle, next: true, name: "limits.h".into() },
             ]
         );
+        // Lone CR after a digit separator must still end the logical line and track the next `#include`.
+        let cr_after_sep = scan_source_for_direct(b"int cr_num = 0xFF'FF;\r#include \"after_digit_sep_cr.h\"\n")
+            .expect("digit separator before lone CR should scan");
+        assert_eq!(
+            cr_after_sep.directives,
+            vec![IncludeDirective { kind: IncludeKind::Quote, next: false, name: "after_digit_sep_cr.h".into() }]
+        );
+        // `__FILE__` on the same logical line after a digit separator must still mark `uses_file_macro`.
+        let file_after_sep = scan_source_for_direct(b"int n = 1'000; const char *f = __FILE__;\n")
+            .expect("clean digit separator line with __FILE__ should scan");
+        assert!(file_after_sep.uses_file_macro);
 
         for opaque in [
             "#include COMPUTED_HEADER\n",
@@ -3791,9 +3856,21 @@ const char *f = __FILE__;
             "#embed \"data.bin\"\n",
             "#warning don't edit\n#embed \"data.bin\"\n",
             "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\n",
-            "int n = 1'000'000;\n",
             "#if Z(1'a') || __has_include(\"opt.h\")\n#endif\n",
+            "#if 0b1'000\n#endif\n",
             "double x = 1e+'a';\n",
+            "int x = 1'a';\n",
+            "int x = 1''000;\n",
+            "int x = 1'000; /*\n#include \"opt.h\"\n*/\n",
+            "int x = 1'000; //*\n#include \"opt.h\"\n*/\n",
+            "int x = 1'000; const char *s = \"/*\";\n",
+            "int x = 1'000 + __has_include(<opt.h>) + 2'000;\n",
+            "int x = 1'000; _Pragma(\"clang diagnostic ignored \\\"-Wdate-time\\\"\")\n",
+            "int x = 1'000; __pragma(warning(disable:1))\n",
+            "int x = 1'000 + 1\\u00e9;\n",
+            "int x = 1'000 + 1$a;\n",
+            "int x = 1'000; %:include \"opt.h\"\n",
+            "int x = 1'000; // don't\n",
             "const char *r = R\"delim(raw string)delim\";\n",
             "#define R\nconst char *s = R\"(\";\n#if __has_include(\"opt.h\")\n#endif\n",
             "const char *u8r = u8R\"(x)\";\n",
