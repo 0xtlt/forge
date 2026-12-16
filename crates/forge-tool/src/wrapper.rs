@@ -2639,6 +2639,37 @@ fn build_script_inputs(out: &Path, paths: &Paths, manifest_dir: Option<&str>, co
     })
 }
 
+/// Is `inv` a compiler invocation launched by a running build script into its
+/// own `OUT_DIR` (such as a compiler feature probe)?
+///
+/// While a build script is still running, Cargo has not written its finished
+/// transcript (`output` or `run/stdout`) yet, and on a rebuild that file still
+/// holds the previous run's transcript. Cargo itself never compiles a package
+/// crate with `--out-dir` inside `OUT_DIR`. Requiring no external crates or
+/// crate search directories ensures no proc-macro can run and silently depend
+/// on `rerun-if-changed` directory watches.
+fn is_build_script_probe(inv: &Invocation, cwd: &str, out_dir: &str, paths: &Paths) -> bool {
+    if paths.target_dir.is_empty()
+        || !inv.externs.is_empty()
+        || !inv.dep_dirs.is_empty()
+        || !inv.search_dirs.iter().all(|(kind, _)| matches!(*kind, "native" | "framework"))
+    {
+        return false;
+    }
+    let cwd = Path::new(cwd);
+    let (Ok(target), Ok(build_out), Ok(rustc_out)) = (
+        fs::canonicalize(cwd.join(&paths.target_dir)),
+        fs::canonicalize(cwd.join(out_dir)),
+        fs::canonicalize(cwd.join(inv.out_dir)),
+    ) else {
+        return false;
+    };
+    build_out != target
+        && build_out.starts_with(&target)
+        && build_out.file_name() == Some(OsStr::new("out"))
+        && rustc_out.starts_with(&build_out)
+}
+
 /// Existing files named in a flag's value (`link-arg=-Wl,-T,script.ld`,
 /// `profile-use=/x/merged.profdata`, ...).
 fn mentioned_files<'a>(value: &'a str, cwd: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
@@ -3607,9 +3638,14 @@ fn key_with_items(
     // Before the search directories: its one pass over the files answers
     // for a `-L native=` of the same directory too.
     let build_out = if let Some(out) = env.get("OUT_DIR") {
-        let manifest_dir = env.get("CARGO_MANIFEST_DIR").map(String::as_str);
-        let Some(script) = build_script_inputs(Path::new(out), paths, manifest_dir, None) else {
-            return (h.hex(), false, Some("untracked build input"), None);
+        let script = if is_build_script_probe(inv, cwd, out, paths) {
+            None
+        } else {
+            let manifest_dir = env.get("CARGO_MANIFEST_DIR").map(String::as_str);
+            let Some(script) = build_script_inputs(Path::new(out), paths, manifest_dir, None) else {
+                return (h.hex(), false, Some("untracked build input"), None);
+            };
+            Some(script)
         };
         // Below the target directory, as the unit spells it: an output that
         // holds the path is then never stored (`compile_with_outcome`).
@@ -3651,8 +3687,12 @@ fn key_with_items(
                 }
                 None => hash_inputs(&mut h, None),
             }
-            for field in &script.fields {
-                h.field(field);
+            if let Some(script) = script {
+                for field in &script.fields {
+                    h.field(field);
+                }
+            } else {
+                h.field("forge:build-script-probe");
             }
         } else if matches!(k.as_str(), "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH") {
             h.field(paths.norm_workspace(v).as_bytes());
@@ -3672,7 +3712,7 @@ fn key_with_items(
     if let (Some(dir), Some(trace)) = (trace_dir, trace) {
         let _ = fs::write(Path::new(&dir).join(format!("{}{}-{}", inv.crate_name, inv.extra_filename, &key[..12])), trace);
     }
-    (key, complete && uncacheable.is_none(), uncacheable, build_out.map(|(_, script)| script))
+    (key, complete && uncacheable.is_none(), uncacheable, build_out.and_then(|(_, script)| script))
 }
 
 /// The dimension, name and shown value (settings only) of an argument of
@@ -9462,6 +9502,107 @@ mod tests {
         fs::create_dir(unit.join("run")).unwrap();
         fs::rename(unit.join("output"), unit.join("run/stdout")).unwrap();
         assert_eq!(status(), (true, None));
+    }
+
+    #[test]
+    fn build_script_probes_in_out_dir_are_cacheable_and_ignore_stale_transcripts() {
+        let mut f = Fixture::new("build-script-probe");
+        let unit = f.dir.join("proj/target/release/build/foo-123");
+        let out = unit.join("out");
+        let probe_sub = out.join("probe");
+        let native_dir = f.dir.join("native-libs");
+        fs::create_dir_all(&probe_sub).unwrap();
+        fs::create_dir_all(&native_dir).unwrap();
+        f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+
+        let probe_cmd = |out_dir: &Path, extra_flags: &str| {
+            format!(
+                "--crate-name foo --edition=2021 src/probe.rs --crate-type lib --emit=dep-info,metadata --out-dir {} {extra_flags}",
+                out_dir.display()
+            )
+        };
+        let key_for = |f: &Fixture, out_dir: &Path, extra_flags: &str| {
+            let cmd = probe_cmd(out_dir, extra_flags);
+            let inv = parse_invocation(&cmd).unwrap();
+            level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], false)
+        };
+
+        // No transcript yet (build.rs is still running): probes into OUT_DIR/probe
+        // and directly into OUT_DIR are both cacheable, even with -L native=.
+        let (k_sub, complete_sub, reason_sub, script_sub) = key_for(&f, &probe_sub, "");
+        assert!(complete_sub && reason_sub.is_none() && script_sub.is_none());
+        let (k_root, complete_root, reason_root, script_root) = key_for(&f, &out, "");
+        assert!(complete_root && reason_root.is_none() && script_root.is_none());
+        let (_, complete_native, reason_native, _) = key_for(&f, &probe_sub, &format!("-L native={}", native_dir.display()));
+        assert!(complete_native && reason_native.is_none());
+
+        // A stale transcript left over from a previous run of build.rs (even one
+        // naming a missing rerun-if-changed path) must not affect or block probes.
+        fs::write(unit.join("output"), "cargo:rerun-if-changed=deleted-watch\ncargo:rustc-cfg=stale\n").unwrap();
+        let (k_sub_stale, complete_stale, reason_stale, script_stale) = key_for(&f, &probe_sub, "");
+        assert!(complete_stale && reason_stale.is_none() && script_stale.is_none());
+        assert_eq!(k_sub_stale, k_sub);
+        assert_eq!(key_for(&f, &out, "").0, k_root);
+
+        // Changes to OUT_DIR contents still change the probe's key.
+        fs::write(out.join("generated.rs"), "pub const X: u32 = 1;").unwrap();
+        assert_ne!(key_for(&f, &probe_sub, "").0, k_sub);
+    }
+
+    #[test]
+    fn build_script_probe_exemption_rejects_external_crates_and_escaped_paths() {
+        let mut f = Fixture::new("build-script-probe-closed");
+        let target = PathBuf::from(&f.paths.target_dir);
+        let unit = target.join("release/build/foo-123");
+        let out = unit.join("out");
+        let probe_sub = out.join("probe");
+        let sibling_out = target.join("release/build/foo-456/out");
+        let extra_dir = f.dir.join("extra-crates");
+        for dir in [&probe_sub, &sibling_out, &extra_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+
+        let status = |f: &Fixture, out_dir: &Path, extra_flags: &str| {
+            let cmd = format!(
+                "--crate-name foo --edition=2021 src/probe.rs --crate-type lib --emit=dep-info,metadata --out-dir {} {extra_flags}",
+                out_dir.display()
+            );
+            let inv = parse_invocation(&cmd).unwrap();
+            let (_, complete, reason, _) = level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], false);
+            (complete, reason)
+        };
+        let blocked = (false, Some("untracked build input"));
+        let dep_rlib = target.join("release/deps/libdep-1.rmeta");
+
+        // Normal crate outputs outside OUT_DIR still require a transcript.
+        assert_eq!(status(&f, &target.join("release/deps"), ""), blocked);
+        assert_eq!(status(&f, &sibling_out, ""), blocked);
+        // Lexical `..` escaping OUT_DIR must not bypass canonical containment.
+        assert_eq!(status(&f, &out.join("../../../../release/deps"), ""), blocked);
+        // Any flag that can load an external crate or proc-macro stays blocked.
+        assert_eq!(status(&f, &probe_sub, &format!("--extern dep={}", dep_rlib.display())), blocked);
+        assert_eq!(status(&f, &probe_sub, &format!("-L dependency={}", extra_dir.display())), blocked);
+        assert_eq!(status(&f, &probe_sub, &format!("-L {}", extra_dir.display())), blocked);
+        assert_eq!(status(&f, &probe_sub, &format!("-L crate={}", extra_dir.display())), blocked);
+
+        // Ambient OUT_DIR equal to target_dir, outside target_dir, or not named `out` stays blocked.
+        for bad_out in [target.clone(), f.dir.join("external/out"), target.join("release/build/foo-123/not_out")] {
+            fs::create_dir_all(&bad_out).unwrap();
+            let probe = bad_out.join("probe");
+            fs::create_dir_all(&probe).unwrap();
+            let mut other = Fixture::new("build-script-probe-bad-out");
+            other.paths.target_dir = f.paths.target_dir.clone();
+            other.env.insert("OUT_DIR".into(), bad_out.to_str().unwrap().into());
+            assert_eq!(status(&other, &probe, ""), blocked, "{}", bad_out.display());
+        }
+
+        #[cfg(unix)]
+        {
+            let link = out.join("escaped");
+            std::os::unix::fs::symlink(target.join("release/deps"), &link).unwrap();
+            assert_eq!(status(&f, &link, ""), blocked);
+        }
     }
 
     #[test]
