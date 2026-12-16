@@ -423,6 +423,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         )
                     )
                 }
+                InstData::Call { .. } => {
+                    old.get(idx + 1).is_some_and(|&next| matches!(*f.inst(next), InstData::Invoke { .. }))
+                }
                 _ => false,
             };
             if skip {
@@ -1791,6 +1794,10 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
         return Act::Keep;
     }
     let Some(d) = c.decls.funcs.get(callee.index()) else { return Act::Keep };
+    if d.linkage == Linkage::Import && c.f.num_results(inst) == 1 && matches!(d.name.as_str(), "__powisf2" | "__powidf2") {
+        let ty = if d.name == "__powisf2" { Type::F32 } else { Type::F64 };
+        return simplify_powi(c, inst, ty, args);
+    }
     let is_bcmp = d.name == "bcmp";
     if !(is_bcmp || d.name == "memcmp") || d.linkage != Linkage::Import || c.f.num_results(inst) != 1 {
         return Act::Keep;
@@ -1839,6 +1846,59 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
     let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [acc.unwrap(), zero] }, Type::I8);
     let v = if rty == Type::I8 { ne } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty: rty, arg: ne }, rty) };
     Act::Replace(v)
+}
+
+/// Maximum FP operations (`fmul` + optional reciprocal `fdiv`) emitted when
+/// expanding `__powisf2` / `__powidf2` for a constant `i32` exponent.
+const MAX_POWI_OPS: u32 = 4;
+
+/// Expand `__powisf2(a, k)` / `__powidf2(a, k)` for small constant exponents
+/// into the binary-exponentiation `fmul` chain (and `1.0 / r` for `k < 0`)
+/// matching compiler-rt's `__powi{s,d}f2`.
+fn simplify_powi(c: &mut Cx, inst: Inst, ty: Type, args: ValueList) -> Act {
+    let &[a, b] = c.f.list(args) else { return Act::Keep };
+    if c.ty(a) != ty || c.ty(b) != Type::I32 || c.ty(c.f.first_result(inst)) != ty {
+        return Act::Keep;
+    }
+    let Some(k_bits) = c.ic(b) else { return Act::Keep };
+    let k = k_bits as i32;
+    let m = k.unsigned_abs();
+    let muls = if m <= 1 { 0 } else { (31 - m.leading_zeros()) + (m.count_ones() - 1) };
+    let ops = muls + u32::from(k < 0);
+    if m > 16 || ops > MAX_POWI_OPS {
+        return Act::Keep;
+    }
+    let one_bits = match ty {
+        Type::F32 => 1.0f32.to_bits() as u128,
+        Type::F64 => 1.0f64.to_bits() as u128,
+        _ => return Act::Keep,
+    };
+    if m == 0 {
+        return c.konst(ty, one_bits).map_or(Act::Keep, Act::Replace);
+    }
+    let mut base = c.f.resolve(a);
+    let mut acc: Option<Value> = None;
+    let mut rem = m;
+    while rem != 0 {
+        if rem & 1 != 0 {
+            acc = Some(match acc {
+                None => base,
+                Some(r) => c.bin(BinaryOp::Fmul, r, base),
+            });
+        }
+        rem >>= 1;
+        if rem != 0 {
+            base = c.bin(BinaryOp::Fmul, base, base);
+        }
+    }
+    let r = acc.unwrap();
+    let res = if k < 0 {
+        let Some(one) = c.konst(ty, one_bits) else { return Act::Keep };
+        c.bin(BinaryOp::Fdiv, one, r)
+    } else {
+        r
+    };
+    Act::Replace(res)
 }
 
 /// `memcmp` of a constant length up to this many bytes whose sign is used
@@ -7208,5 +7268,149 @@ block2:
         verify_module(&m).unwrap();
         let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
         assert!(!ir.contains("icmp ne"), "multi-use decrement should keep direct brif for flag reuse:\n{ir}");
+    }
+
+    #[test]
+    fn const_powi_expands_small_exponents_matching_compiler_rt() {
+        fn ref_powidf2(mut a: f64, mut b: i32) -> f64 {
+            let recip = b < 0;
+            let mut r = 1.0f64;
+            loop {
+                if b & 1 != 0 {
+                    r *= a;
+                }
+                b /= 2;
+                if b == 0 {
+                    break;
+                }
+                a *= a;
+            }
+            if recip { 1.0 / r } else { r }
+        }
+        fn ref_powisf2(mut a: f32, mut b: i32) -> f32 {
+            let recip = b < 0;
+            let mut r = 1.0f32;
+            loop {
+                if b & 1 != 0 {
+                    r *= a;
+                }
+                b /= 2;
+                if b == 0 {
+                    break;
+                }
+                a *= a;
+            }
+            if recip { 1.0 / r } else { r }
+        }
+
+        let inputs_f64 = [
+            0.0f64,
+            -0.0,
+            1.0,
+            -1.0,
+            1.5,
+            -2.5,
+            1e-200,
+            1e200,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_1234),
+        ];
+        for k in [-8, -6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 16] {
+            let src = format!(
+                "decl @__powidf2(f64, i32) -> f64 import\nfunc @f(f64) -> f64 export {{\nblock0(x: f64):\n  k = iconst.i32 {k}\n  r = call @__powidf2(x, k)\n  return r\n}}"
+            );
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert!(!ir.contains("__powidf2"), "k={k} should inline:\n{ir}");
+            for &x in &inputs_f64 {
+                let got = forge_interp::Interpreter::new(&m).call(id, &[Val::f64(x)]).unwrap()[0].as_f64();
+                let want = ref_powidf2(x, k);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "k={k}, x={x}: expected NaN, got {got}");
+                    if k == 1 {
+                        assert_eq!(got.to_bits(), x.to_bits(), "k=1 should preserve NaN payload bits");
+                    }
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits(), "k={k}, x={x}: got {got} vs want {want}");
+                }
+            }
+        }
+
+        for k in [-2, 0, 2, 3] {
+            let src = format!(
+                "decl @__powisf2(f32, i32) -> f32 import\nfunc @f(f32) -> f32 export {{\nblock0(x: f32):\n  k = iconst.i32 {k}\n  r = call @__powisf2(x, k)\n  return r\n}}"
+            );
+            let mut m = parse_module(&src).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert!(!ir.contains("__powisf2"), "f32 k={k}:\n{ir}");
+            for x in [0.0f32, -0.0, 1.5, -2.5, f32::INFINITY, f32::NAN] {
+                let got = forge_interp::Interpreter::new(&m).call(id, &[Val::f32(x)]).unwrap()[0].as_f32();
+                let want = ref_powisf2(x, k);
+                if want.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits(), "f32 k={k}, x={x}");
+                }
+            }
+        }
+
+        // Exponents exceeding op budget / range stay calls.
+        for k in [15, -15, 17, i32::MIN] {
+            let src = format!(
+                "decl @__powidf2(f64, i32) -> f64 import\nfunc @f(f64) -> f64 export {{\nblock0(x: f64):\n  k = iconst.i32 {k}\n  r = call @__powidf2(x, k)\n  return r\n}}"
+            );
+            let mut m = parse_module(&src).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert!(ir.contains("__powidf2"), "k={k} should stay a call:\n{ir}");
+        }
+
+        // Dynamic exponent stays a call.
+        let dyn_src = "decl @__powidf2(f64, i32) -> f64 import\nfunc @f(f64, i32) -> f64 export {\nblock0(x: f64, k: i32):\n  r = call @__powidf2(x, k)\n  return r\n}";
+        let mut m = parse_module(dyn_src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(ir.contains("__powidf2"), "dynamic exponent should stay a call:\n{ir}");
+
+        // Invoking call immediately before `invoke` stays a call.
+        let inv_src = r#"
+decl @__powidf2(f64, i32) -> f64 import
+func @f(f64) -> f64 export {
+block0(x: f64):
+  k = iconst.i32 2
+  r = call @__powidf2(x, k)
+  invoke block1, unwind block2
+block1:
+  return r
+block2:
+  _lp = landingpad
+  trap 0
+}
+"#;
+        let mut m = parse_module(inv_src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert!(ir.contains("__powidf2"), "invoking call should not be rewritten:\n{ir}");
     }
 }
