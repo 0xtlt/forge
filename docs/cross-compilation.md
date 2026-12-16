@@ -18,10 +18,10 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `x86_64-unknown-linux-musl` | `linux-x64` | **Nothing**: static binary linked with the bundled `rust-lld` |
 | `aarch64-unknown-linux-gnu` | `linux-arm64-gnu` | Native on Linux. From a Mac, a Linux linker (see below) |
 | `x86_64-unknown-linux-gnu` | `linux-x64-gnu` | Native on Linux. From a Mac, a Linux linker (see below) |
-| `wasm32-unknown-unknown` | `wasm`, `wasm32` | `panic = "abort"`, or [unwinding](#unwinding) with `exception-handling` (see [WebAssembly](#webassembly)) |
-| `wasm32-wasip1` | `wasi`, `wasip1` | `panic = "abort"` |
-| `wasm32-wasip1-threads` | — | `panic = "abort"`. Threads over a shared memory (see [WebAssembly](#webassembly)) |
-| `wasm32-wasip2` | `wasip2` | `panic = "abort"`. The output is a component (see [WASI 0.2 components](#wasi-02-components)) |
+| `wasm32-unknown-unknown` | `wasm`, `wasm32` | **Nothing** (defaults to `panic = "abort"` in `rustc`, or [unwinding](#unwinding) with `exception-handling`; see [WebAssembly](#webassembly)) |
+| `wasm32-wasip1` | `wasi`, `wasip1` | **Nothing** (defaults to `panic = "abort"` in `rustc`) |
+| `wasm32-wasip1-threads` | - | **Nothing** (defaults to `panic = "abort"` in `rustc`). Threads over a shared memory (see [WebAssembly](#webassembly)) |
+| `wasm32-wasip2` | `wasip2` | **Nothing** (defaults to `panic = "abort"` in `rustc`). The output is a component (see [WASI 0.2 components](#wasi-02-components)) |
 | `aarch64-linux-android` | — | Android NDK, API level 29 or later |
 | `aarch64-apple-ios` / `aarch64-apple-ios-sim` | — | Xcode's iOS SDK |
 | `aarch64-apple-ios-macabi` | — | Xcode's macOS SDK (Mac Catalyst) |
@@ -112,7 +112,7 @@ wasmtime run target/wasm32-wasip2/release/app.wasm
 
 The `forge-wasm` crate compiles Forge IR directly into relocatable WebAssembly objects (Linking Convention v2), which `wasm-ld` / `rust-lld -flavor wasm` link. Limitations:
 
-- Units without `-Cpanic=abort` (including tests) are compiled with LLVM unless the `exception-handling` feature is on (see [Unwinding](#unwinding)), and `forge` prints a note when that happens.
+- Units with `-Cpanic=unwind` are compiled with LLVM unless the `exception-handling` feature is on (see [Unwinding](#unwinding)), and `forge` prints a note when that happens. Default `wasm32-*` builds (including tests) use `panic = "abort"` in `rustc` and are compiled by Forge without setting `panic = "abort"` in `Cargo.toml`.
 - WebAssembly 2.0 is the minimum (see below). Four [WebAssembly 3.0 features](#webassembly-30-features) are supported on top of it.
 
 ### WebAssembly 2.0 only
