@@ -155,6 +155,64 @@ pub mod after {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn black_box_reloads_the_aggregate_even_when_unused() {
+    use forge_ir::{InstData, MemFlags};
+
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("black-box-aggregate");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+#[unsafe(no_mangle)]
+pub fn used() -> u64 {
+    let a = std::hint::black_box([11u64, 31]);
+    a[0] + a[1]
+}
+#[unsafe(no_mangle)]
+pub fn unused(x: u8) {
+    std::hint::black_box([x; 15]);
+}
+"#,
+    )
+    .unwrap();
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-O", "-Cpanic=abort", "--emit=llvm-ir"])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(dir.join("probe.ll")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+    forge::optimize_module(&mut m, forge::OptLevel::O3);
+    for (name, size) in [("used", 16), ("unused", 15)] {
+        let id = m.decls.func_by_name(name).unwrap();
+        let f = m.bodies[id.index()].as_ref().unwrap();
+        let mut bytes = 0;
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Load { ty, flags, .. } if flags.contains(MemFlags::VOLATILE) => {
+                        assert!(ty.is_int() && ty.bits() <= 64);
+                        bytes += ty.bits() / 8;
+                    }
+                    InstData::Store { flags, .. } => assert!(!flags.contains(MemFlags::VOLATILE)),
+                    InstData::Return { args } if name == "used" => {
+                        assert!(f.iconst_value(f.list(args)[0]).is_none(), "folded through black_box");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(bytes, size, "{name}");
+    }
+}
+
 /// Each CGU owns both its local entry point and the data that points to
 /// it, including when Forge links the Rust IR into one module (#1316).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
