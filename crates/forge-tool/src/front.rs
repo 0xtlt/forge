@@ -5219,6 +5219,48 @@ fn invalidate_unit(u: &DiscoveredUnit) {
     let _ = fs::remove_file(&u.dep_file);
 }
 
+/// Whether any source of `u` is inside `workspace_root`.
+///
+/// Cargo's fingerprint dep-info stores source paths relative to the package
+/// root, so it cannot tell a workspace member from a registry crate. rustc's
+/// dep-info beside the unit's artifacts has the paths as Cargo spelled them:
+/// relative to the workspace root for workspace packages, absolute for
+/// dependencies outside it.
+fn unit_in_workspace(
+    u: &DiscoveredUnit,
+    workspace_root: &Path,
+    profile_dir: &Path,
+    classic_depfiles: &HashMap<(bool, String), PathBuf>,
+) -> bool {
+    let mut depfiles = Vec::new();
+    if let Some(out_dir) = &u.out_dir {
+        if let Ok(entries) = fs::read_dir(out_dir) {
+            depfiles.extend(entries.flatten().map(|e| e.path()).filter(|p| p.extension() == Some(OsStr::new("d"))));
+        }
+    } else if let Some(depfile) = classic_depfiles.get(&(u.fp_stem.starts_with("example-"), u.unit_hash.clone())) {
+        depfiles.push(depfile.clone());
+    }
+    let mut seen = false;
+    for depfile in depfiles {
+        let Ok(text) = fs::read_to_string(depfile) else { continue };
+        for path in depfile_input_paths(&text) {
+            let path = if path.is_absolute() { path } else { workspace_root.join(path) };
+            let path = crate::normalized_path(&path);
+            if path.starts_with(profile_dir) {
+                // Generated in the target directory, not a source of the unit.
+                continue;
+            }
+            seen = true;
+            if path.starts_with(workspace_root) || path.canonicalize().is_ok_and(|p| p.starts_with(workspace_root)) {
+                return true;
+            }
+        }
+    }
+    // No usable dep-info: assume the unit is ours. Invalidating it only costs a
+    // rebuild; reusing an LLVM artifact for workspace code would be wrong.
+    !seen
+}
+
 fn proc_macro_cache_file(artifact: &Path) -> PathBuf {
     let mut name = artifact.file_name().unwrap_or_default().to_os_string();
     name.push(".proc-macro");
@@ -5264,6 +5306,49 @@ fn depfile_target_paths(text: &str) -> Vec<PathBuf> {
             continue;
         }
         out.push(PathBuf::from(target.replace("\\ ", " ")));
+    }
+    out
+}
+
+/// The inputs of a rustc dep-info: the files after `target: ` on a rule and
+/// the file of every empty rule rustc writes for each source.
+fn depfile_input_paths(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((_, inputs)) = line.split_once(": ") {
+            out.extend(split_depfile_paths(inputs));
+        } else if let Some(input) = line.strip_suffix(':') {
+            out.extend(split_depfile_paths(input));
+        }
+    }
+    out
+}
+
+/// Split a dep-info rule on unescaped spaces. rustc escapes a space as `\ `.
+fn split_depfile_paths(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&' ') => {
+                cur.push(' ');
+                chars.next();
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(PathBuf::from(std::mem::take(&mut cur)));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(PathBuf::from(cur));
     }
     out
 }
@@ -5751,18 +5836,20 @@ fn discover_profile_units(profile_dir: &Path, scan_started: SystemTime) -> ScanP
 /// `forge check` and `cargo check` ↔ `forge build` never thrash. Host code
 /// plain cargo compiled is LLVM's, which a Forge build takes as it is
 /// whether or not it compiles host code itself (`--host-macros`): rustc
-/// loads it, and the program is the same. A unit `forge` compiled is
+/// loads it, and the program is the same. Only units whose sources are in
+/// `workspace_root` are invalidated: an external dependency Cargo built
+/// with LLVM is Cargo's artifact to keep. A unit `forge` compiled is
 /// cargo's to compile again: it depends on the configuration id of its
 /// scope.
-fn invalidate_plain_cargo_units(profile_dir: &Path) -> ScanOutcome {
-    scan_plain_cargo_units(profile_dir, true)
+fn invalidate_plain_cargo_units(profile_dir: &Path, workspace_root: &Path) -> ScanOutcome {
+    scan_plain_cargo_units(profile_dir, workspace_root, true)
 }
 
-fn refresh_plain_cargo_scan_cache(profile_dir: &Path) {
-    let _ = scan_plain_cargo_units(profile_dir, false);
+fn refresh_plain_cargo_scan_cache(profile_dir: &Path, workspace_root: &Path) {
+    let _ = scan_plain_cargo_units(profile_dir, workspace_root, false);
 }
 
-fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
+fn scan_plain_cargo_units(profile_dir: &Path, workspace_root: &Path, invalidate: bool) -> ScanOutcome {
     if !profile_dir.is_dir() {
         return ScanOutcome::NeedsPostBuildRefresh;
     }
@@ -5844,7 +5931,9 @@ fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
             if u.has_forge_dep {
                 continue;
             }
-            if classes[i] == Some(UnitClass::TargetCodegen) {
+            if classes[i] == Some(UnitClass::TargetCodegen)
+                && unit_in_workspace(u, workspace_root, profile_dir, &classic_depfiles)
+            {
                 invalidated_any = true;
                 if invalidate {
                     invalidate_unit(u);
@@ -5973,6 +6062,7 @@ fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
                 !is_host_only
             }
         };
+        let should_invalidate = should_invalidate && unit_in_workspace(u, workspace_root, profile_dir, &classic_depfiles);
         if should_invalidate {
             invalidated_any = true;
             if invalidate {
@@ -6008,9 +6098,10 @@ fn invalidate_plain_cargo_fingerprints(
         return Vec::new();
     };
     let build_dir = resolve_build_dir(parsed, cwd, project_dir, tc);
+    let ws_root = workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
     let mut refresh = Vec::new();
     let mut run_one = |dir: PathBuf| {
-        let outcome = invalidate_plain_cargo_units(&dir);
+        let outcome = invalidate_plain_cargo_units(&dir, &ws_root);
         if outcome != ScanOutcome::CacheHit {
             refresh.push((dir, outcome));
         }
@@ -6708,6 +6799,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
     }
     if status.as_ref().is_ok_and(|s| s.success()) {
+        let ws_root = workspace_root(&project_dir).unwrap_or_else(|| project_dir.clone());
         for (profile_dir, outcome) in refresh_after_build {
             // No unit went through the wrapper: the scan before the build
             // wrote what it would write again. (Skipping it is only ever
@@ -6715,7 +6807,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             if outcome == ScanOutcome::CleanWritten && session.is_some() && log.is_empty() {
                 continue;
             }
-            refresh_plain_cargo_scan_cache(&profile_dir);
+            refresh_plain_cargo_scan_cache(&profile_dir, &ws_root);
         }
     }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
@@ -9585,6 +9677,8 @@ mod tests {
     #[test]
     fn invalidate_plain_cargo_units_preserves_check_and_host_units_in_both_layouts() {
         let dir = store::test_dir("invalidate-fingerprints");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
         let fp_hex = |n: u64| -> String {
             let mut s = String::with_capacity(16);
             for b in n.to_le_bytes() {
@@ -9659,6 +9753,9 @@ mod tests {
             b"lib.rs",
             &[("libshared-9999999999999999.rlib", b"rlib"), ("shared-9999999999999999.d", b"")],
         );
+        let shared_src = dir.join("registry/src/shared-1.0.0/src/lib.rs");
+        let shared_d = fg.join("build/shared/9999999999999999/out/shared-9999999999999999.d");
+        fs::write(&shared_d, format!("{}: {}\n\n{}:\n", shared_d.display(), shared_src.display(), shared_src.display())).unwrap();
         let (target_bin_cargo, target_bin_dep) = add_fg(
             "app", "7777777777777777", "bin-app", 70,
             r#"{"profile":300,"deps":[[5,"mylib",false,60],[7,"pm",false,30],[2,"shared",false,90]]}"#,
@@ -9672,7 +9769,7 @@ mod tests {
             &[("other", b"bin"), ("other.d", b"")],
         );
 
-        invalidate_plain_cargo_units(&fg);
+        invalidate_plain_cargo_units(&fg, &ws);
         assert!(bs.exists(), "build script must stay intact");
         assert!(bs_dep.exists(), "renamed build script dep must stay intact");
         assert!(pm.exists(), "proc-macro must stay intact");
@@ -9680,27 +9777,27 @@ mod tests {
         assert!(check_lib.exists(), "check-only .rmeta unit must stay intact");
         assert!(target_bin_forge.exists(), "forge-built unit must stay intact");
         assert!(!target_lib_cargo.exists() && !target_lib_dep.exists(), "plain-cargo target lib hash+dep must be invalidated");
-        assert!(!shared_lib_cargo.exists() && !shared_lib_dep.exists(), "shared host+target lib hash+dep must be invalidated");
+        assert!(shared_lib_cargo.exists() && shared_lib_dep.exists(), "shared external lib hash+dep must be left for Cargo");
         assert!(!target_bin_cargo.exists() && !target_bin_dep.exists(), "plain-cargo target bin hash+dep must be invalidated");
 
         // Second clean pass writes `.forge-fp-scan`, and third pass hits it directly.
         #[cfg(any(unix, windows))]
         {
             std::thread::sleep(Duration::from_millis(25));
-            assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CleanWritten);
+            assert_eq!(invalidate_plain_cargo_units(&fg, &ws), ScanOutcome::CleanWritten);
             assert!(fg.join(FP_SCAN_CACHE_FILE).is_file());
-            assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CacheHit);
+            assert_eq!(invalidate_plain_cargo_units(&fg, &ws), ScanOutcome::CacheHit);
 
             // Editing a single Forge-built unit hits the incremental cache path.
             fs::write(&target_bin_forge_dep, b"main.rs\0__FORGE_CONFIG_ID\0cafebabe").unwrap();
             std::thread::sleep(Duration::from_millis(25));
-            assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CacheHit);
+            assert_eq!(invalidate_plain_cargo_units(&fg, &ws), ScanOutcome::CacheHit);
             assert!(target_bin_forge.exists());
 
             // Switching to plain-cargo on that unit misses the cache and invalidates it.
             fs::write(&target_bin_forge_dep, b"main.rs").unwrap();
             std::thread::sleep(Duration::from_millis(25));
-            assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::NeedsPostBuildRefresh);
+            assert_eq!(invalidate_plain_cargo_units(&fg, &ws), ScanOutcome::NeedsPostBuildRefresh);
             assert!(!target_bin_forge.exists() && !target_bin_forge_dep.exists());
         }
 
@@ -9745,7 +9842,7 @@ mod tests {
             b"main.rs",
             &["app-cccccccccccccccc.d", "app-cccccccccccccccc"],
         );
-        invalidate_plain_cargo_units(&cl);
+        invalidate_plain_cargo_units(&cl, &ws);
         assert!(cl_pm.exists(), "classic proc-macro must stay intact");
         assert!(cl_check.exists(), "classic check-only .rmeta must stay intact");
         assert!(!cl_bin.exists() && !cl_bin_dep.exists(), "classic plain-cargo bin hash+dep must be invalidated");
@@ -9760,6 +9857,7 @@ mod tests {
         // here is plain cargo's.
         let dir = store::test_dir("invalidate-fingerprints-scopes");
         let profile = dir.join("debug");
+        let ws = dir.clone();
         let add = |pkg: &str, hash: &str, stem: &str, scope: Option<ConfigScope>, files: &[(&str, &[u8])]| -> PathBuf {
             let unit = profile.join("build").join(pkg).join(hash);
             let (fp, out) = (unit.join("fingerprint"), unit.join("out"));
@@ -9786,7 +9884,7 @@ mod tests {
             add("mylib", "5555555555555555", "lib-mylib", Some(ConfigScope::Target), &[("libmylib-5.rlib", b"rlib")]),
             add("app", "6666666666666666", "bin-app", Some(ConfigScope::Target), &[("app", b"bin")]),
         ];
-        invalidate_plain_cargo_units(&profile);
+        invalidate_plain_cargo_units(&profile, &ws);
         for unit in &units {
             assert!(unit.exists(), "{}", unit.display());
         }
@@ -9797,7 +9895,7 @@ mod tests {
         // always Forge's to compile.
         let plain_pm = add("pm", "7777777777777777", "lib-pm", None, proc_macro);
         let plain_bin = add("app", "8888888888888888", "bin-app", None, &[("app", b"bin")]);
-        invalidate_plain_cargo_units(&profile);
+        invalidate_plain_cargo_units(&profile, &ws);
         assert!(plain_pm.exists() && !plain_bin.exists());
         for unit in &units {
             assert!(unit.exists(), "{}", unit.display());
@@ -9817,6 +9915,7 @@ mod tests {
             Plain,
         }
         let dir = store::test_dir("invalidate-fingerprints-large");
+        let ws = dir.clone();
         let count = FP_SCAN_PER_THREAD * FP_SCAN_THREADS + 9;
         let kind = |i: usize| [Unit::Forge, Unit::Check, Unit::Plain][i % 3];
         let dep_of = |unit: Unit| -> &'static [u8] {
@@ -9871,22 +9970,22 @@ mod tests {
                 })
                 .collect();
             assert!(par_ranges(count, |r| r).len() > 1 || std::thread::available_parallelism().map_or(1, |n| n.get()) == 1);
-            assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::NeedsPostBuildRefresh);
+            assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::NeedsPostBuildRefresh);
             kept(&units);
 
             #[cfg(any(unix, windows))]
             {
                 let mut units = units;
                 std::thread::sleep(Duration::from_millis(25));
-                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
-                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
+                assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::CleanWritten);
+                assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::CacheHit);
 
                 // Forge compiles a unit at the end of the list again: the
                 // cache answers, past the first thread's range.
                 let last_forge = (0..count).rev().find(|&i| kind(i) == Unit::Forge).unwrap();
                 fs::write(&units[last_forge].1, b"lib.rs\0__FORGE_CONFIG_ID\0cafebabe").unwrap();
                 std::thread::sleep(Duration::from_millis(25));
-                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
+                assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::CacheHit);
                 kept(&units);
 
                 // Plain cargo compiles it, writing its files in place (no
@@ -9894,10 +9993,10 @@ mod tests {
                 fs::write(&units[last_forge].1, b"lib.rs").unwrap();
                 units[last_forge].2 = Unit::Plain;
                 std::thread::sleep(Duration::from_millis(25));
-                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::NeedsPostBuildRefresh);
+                assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::NeedsPostBuildRefresh);
                 kept(&units);
                 std::thread::sleep(Duration::from_millis(25));
-                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
+                assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::CleanWritten);
 
                 // A new unit of a package plain cargo compiled (a new hash
                 // directory), and a new package: the scan starts over and
@@ -9907,13 +10006,45 @@ mod tests {
                 let (hash, dep) = add(&profile, classic, count, "ffffffffffff0002", Unit::Plain);
                 units.push((hash, dep, Unit::Plain));
                 std::thread::sleep(Duration::from_millis(25));
-                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::NeedsPostBuildRefresh);
+                assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::NeedsPostBuildRefresh);
                 kept(&units);
                 std::thread::sleep(Duration::from_millis(25));
-                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
-                assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
+                assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::CleanWritten);
+                assert_eq!(invalidate_plain_cargo_units(&profile, &ws), ScanOutcome::CacheHit);
             }
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalidate_plain_cargo_units_only_invalidates_workspace_members() {
+        let dir = store::test_dir("invalidate-workspace-only");
+        let ws = dir.join("ws");
+        let fg = dir.join("target/debug");
+        fs::create_dir_all(&ws).unwrap();
+        let add = |pkg: &str, hash: &str, fp_id: &str, source: &Path| -> (PathBuf, PathBuf) {
+            let unit = fg.join("build").join(pkg).join(hash);
+            let fp = unit.join("fingerprint");
+            let out = unit.join("out");
+            fs::create_dir_all(&fp).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            let stem = format!("lib-{pkg}");
+            let hash_file = fp.join(&stem);
+            let dep_file = fp.join(format!("dep-{stem}"));
+            fs::write(&hash_file, fp_id).unwrap();
+            fs::write(fp.join(format!("{stem}.json")), r#"{"profile":300,"deps":[]}"#).unwrap();
+            fs::write(&dep_file, b"lib.rs").unwrap();
+            fs::write(out.join(format!("lib{pkg}-{hash}.rlib")), b"rlib").unwrap();
+            let d = out.join(format!("{pkg}-{hash}.d"));
+            fs::write(&d, format!("{}: {}\n\n{}:\n", d.display(), source.display(), source.display())).unwrap();
+            (hash_file, dep_file)
+        };
+        let (member, member_dep) = add("member", "1111111111111111", "0000000000000001", Path::new("crates/member/src/lib.rs"));
+        let external_src = dir.join("registry/external/src/lib.rs");
+        let (external, external_dep) = add("external", "2222222222222222", "0000000000000002", &external_src);
+        assert_eq!(invalidate_plain_cargo_units(&fg, &ws), ScanOutcome::NeedsPostBuildRefresh);
+        assert!(!member.exists() && !member_dep.exists(), "workspace member must be invalidated");
+        assert!(external.exists() && external_dep.exists(), "external dependency must be left alone");
         fs::remove_dir_all(dir).unwrap();
     }
 
