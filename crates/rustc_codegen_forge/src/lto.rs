@@ -6484,15 +6484,22 @@ int main(void) {
     );
 
     // The merged dependency ABI is defined, and std's objects are in the
-    // archive (without them nothing defines the allocator shims).
-    let nm = Command::new("nm").arg(&archive).output().unwrap();
-    assert!(nm.status.success(), "nm failed");
-    let syms = String::from_utf8_lossy(&nm.stdout);
+    // archive (without them nothing defines the allocator shims). Read the
+    // archive with `object` instead of `nm`: Apple's nm exits non-zero on
+    // Mach-O archive members it cannot read, even when the archive is fine.
+    use object::read::{ReadCache, archive::ArchiveFile};
+    use object::{Object as _, ObjectSymbol as _};
+    let file = ReadCache::new(std::fs::File::open(&archive).unwrap());
+    let members = ArchiveFile::parse(&file).unwrap();
+    let mut syms: Vec<String> = Vec::new();
+    for member in members.members() {
+        let Ok(member) = member else { continue };
+        let Ok(data) = member.data(&file) else { continue };
+        let Ok(obj) = object::File::parse(data) else { continue };
+        syms.extend(obj.symbols().filter(|s| s.is_definition()).filter_map(|s| s.name().ok().map(str::to_owned)));
+    }
     for sym in ["forge_sl_entry", "forge_dep_export"] {
-        assert!(
-            syms.lines().any(|l| l.contains(sym) && l.contains(" T ")),
-            "{sym} is not defined in the archive:\n{syms}"
-        );
+        assert!(syms.iter().any(|s| s.contains(sym)), "{sym} is not defined in the archive: {syms:?}");
     }
 
     // A C program links the archive and runs: the archive is complete.
