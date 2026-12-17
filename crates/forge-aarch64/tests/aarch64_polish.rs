@@ -406,3 +406,60 @@ block4(res: i64):
             .map(|(n, s)| ([n, s, 0, 0], model(n, s))),
     );
 }
+
+#[test]
+fn stride2_interleaved_f32_deinterleave_and_interleave_uses_uzp_and_zip() {
+    // Models the deinterleave (uzp1/uzp2) + planar rotation + interleave (zip1/zip2)
+    // sequence emitted by `loop_vectorize` for stride-2 f32 loads and stores.
+    let ir = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+block0(x_p: i64, cos_p: i64, sin_p: i64, out_p: i64):
+  raw0 = load.v128 x_p
+  raw1 = load.v128 x_p+16
+  x0 = shuffle raw0, raw1, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+  x1 = shuffle raw0, raw1, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]
+  c = load.v128 cos_p
+  s = load.v128 sin_p
+  t0 = vfmul.f32x4 c, x0
+  t1 = vfmul.f32x4 s, x1
+  r0 = vfsub.f32x4 t0, t1
+  t2 = vfmul.f32x4 s, x0
+  t3 = vfmul.f32x4 c, x1
+  r1 = vfadd.f32x4 t2, t3
+  lo = shuffle r0, r1, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23]
+  hi = shuffle r0, r1, [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31]
+  store lo, out_p
+  store hi, out_p+16
+  z = iconst.i64 0
+  return z
+}
+"#;
+    let w = compile(ir);
+    // AdvSIMD Permute (Q=1, size=10 for .4s): 0x4e80_0800 | (opcode << 12)
+    // uzp1 = 0b001 (0x4e80_1800), zip1 = 0b011 (0x4e80_3800),
+    // uzp2 = 0b101 (0x4e80_5800), zip2 = 0b111 (0x4e80_7800).
+    let is_perm_4s = |opc: u32| move |insn: u32| (insn & 0xffe0_fc00) == (0x4e80_0800 | (opc << 12));
+    assert_eq!(count(&w, is_perm_4s(0b001)), 1, "expected 1 uzp1.4s: {w:08x?}");
+    assert_eq!(count(&w, is_perm_4s(0b101)), 1, "expected 1 uzp2.4s: {w:08x?}");
+    assert_eq!(count(&w, is_perm_4s(0b011)), 1, "expected 1 zip1.4s: {w:08x?}");
+    assert_eq!(count(&w, is_perm_4s(0b111)), 1, "expected 1 zip2.4s: {w:08x?}");
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let x: [f32; 8] = [-0.0, f32::from_bits(1), 1.5, -2.25, 3.0, 4.0, -5.5, 6.25];
+        let cos: [f32; 4] = [1.0, 0.0, 0.6, -0.8];
+        let sin: [f32; 4] = [0.0, 1.0, 0.8, 0.6];
+        let mut out = [0.0f32; 8];
+        let jit = common::guards::Jit::new(&w);
+        assert_eq!(
+            jit.call([x.as_ptr() as u64, cos.as_ptr() as u64, sin.as_ptr() as u64, out.as_mut_ptr() as u64]),
+            0
+        );
+        for i in 0..4 {
+            let exp0 = cos[i] * x[2 * i] - sin[i] * x[2 * i + 1];
+            let exp1 = sin[i] * x[2 * i] + cos[i] * x[2 * i + 1];
+            assert_eq!(out[2 * i].to_bits(), exp0.to_bits(), "even lane {i} bit mismatch");
+            assert_eq!(out[2 * i + 1].to_bits(), exp1.to_bits(), "odd lane {i} bit mismatch");
+        }
+    }
+}

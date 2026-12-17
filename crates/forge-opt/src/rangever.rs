@@ -111,6 +111,58 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed
 }
 
+/// Whether `b` belongs to a loop whose body contains SIMD vector operations
+/// (such as a loop produced by `loop_vectorize`).
+fn is_vec_loop_block(f: &Function, li: &forge_ir::analysis::LoopInfo, b: Block) -> bool {
+    let Some(lid) = li.block_loop[b.index()] else {
+        return false;
+    };
+    li.loops[lid as usize].blocks.iter().any(|&lb| {
+        f.block_insts(lb).iter().any(|&i| {
+            matches!(
+                *f.inst(i),
+                InstData::VBinary { .. }
+                    | InstData::VUnary { .. }
+                    | InstData::VSelect { .. }
+                    | InstData::Shuffle { .. }
+                    | InstData::Load { ty: Type::V128 | Type::V256, .. }
+            )
+        })
+    })
+}
+
+/// Whether `ph` is the merge preheader of a vectorized loop's scalar epilogue
+/// (`guard -> ph <- mid <- vec_loop`, where `guard` dominates `vec_loop` and
+/// `ph` merges the resumed induction value into `entry_args`). Versioning a
+/// short `0..VF*UF-1` epilogue bloats code and adds a guard on the hot exit
+/// path right after the vector loop finishes.
+fn is_vector_epilogue(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    li: &forge_ir::analysis::LoopInfo,
+    ph: Block,
+    entry_args: &[Value],
+) -> bool {
+    if !entry_args.iter().any(|&v| matches!(f.value_def(f.resolve(v)), ValueDef::Param(b, _) if b == ph)) {
+        return false;
+    }
+    let preds = cfg.preds(ph);
+    let vec_blk = preds.iter().find_map(|&p| {
+        if is_vec_loop_block(f, li, p) {
+            Some(p)
+        } else if li.block_loop[p.index()].is_none() {
+            let [gp] = cfg.preds(p) else { return None };
+            is_vec_loop_block(f, li, *gp).then_some(*gp)
+        } else {
+            None
+        }
+    });
+    let Some(vb) = vec_blk else {
+        return false;
+    };
+    preds.iter().any(|&p| p != vb && dt.dominates(p, vb))
+}
 /// Whether `b` (or a short unconditional-jump / `invoke` normal-edge chain
 /// from `b`) unconditionally traps or calls a `noreturn` function (e.g. a
 /// slice bounds-check panic under either `panic=abort` or `panic=unwind`).
@@ -268,6 +320,9 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         let [ee] = entry_edges[..] else { continue };
         let dest = edge(f, et, ee);
         let entry_args: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
+        if is_vector_epilogue(f, cfg, dt, li, ph, &entry_args) {
+            continue;
+        }
         let Some(lt) = f.terminator(latch) else { continue };
         let back: SmallVec<[usize; 2]> = (0..num_edges(f, lt)).filter(|&e| edge(f, lt, e).block == h).collect();
         let [be] = back[..] else { continue };
@@ -1246,5 +1301,53 @@ block7:
         let ir = forge_ir::print::function_to_string(m2.body(id2).unwrap(), Some(&m2.decls));
         assert!(ir.contains("isub"), "expected isub in guard:\n{ir}");
         assert!(!ir.contains("imul"), "unexpected imul in guard:\n{ir}");
+    }
+
+    #[test]
+    fn skips_vectorized_loop_epilogue_after_licm_preheader() {
+        let src = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @scale_checked(i64, i64, i64, i64, f32) export {
+  noalias_args 0 2
+block0(src: i64, n: i64, dst: i64, dlen: i64, k: f32):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block4
+block2:
+  ok = icmp ult i, dlen
+  brif ok, block3, block5
+block3:
+  two = iconst.i64 2
+  off = ishl i, two
+  ps = iadd src, off
+  pd = iadd dst, off
+  x = load.f32 notrap ps
+  y = fmul x, k
+  store notrap y, pd
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block4:
+  return
+block5: cold
+  call @panic_bounds(i, dlen)
+  trap 1
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("scale_checked").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(run_pass("loop_vectorize", f, &cx), "expected loop_vectorize to vectorize");
+        run_pass("licm", f, &cx);
+        assert!(
+            !run_pass("range_version", f, &cx),
+            "range_version must not clone the scalar epilogue of a vectorized loop:\n{}",
+            forge_ir::print::function_to_string(f, Some(&m.decls))
+        );
+        verify_module(&m).unwrap();
     }
 }
