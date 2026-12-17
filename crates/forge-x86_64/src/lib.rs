@@ -347,7 +347,80 @@ impl TargetIsa for X64Isa {
             s.emit.relocatable_jump_tables = self.elf() && ctx.relocatable_jump_tables;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), vregs, upper::enabled(&features));
+            let win64 = abi::uses_win64(&func.sig, s.lower.win64);
+            let max_stack_align = func
+                .slots
+                .iter()
+                .map(|sl| sl.align)
+                .chain(s.lower.extra_slots.iter().map(|&(_, align)| align))
+                .fold(s.lower.outgoing_align, u32::max);
+            // Sound upper bound on `Frame::locals` for the frameless-`rbp`
+            // path (SysV ELF, no canary, no EH, `max_stack_align <= 16`):
+            // - outgoing args rounded up to 16 bytes;
+            // - each IR/extra slot adds at most `size + (align - 1)` even
+            //   after lifetime coloring merges groups or reorders items;
+            // - each scalar vreg takes at most one 8 B unit (+ 7 B align <=
+            //   16 B), each vector vreg takes `vec_bytes` (+ align <= 2 *
+            //   vec_bytes, which also covers untied 8 B units), plus at most
+            //   one scalar alignment-hole unit and one vector scratch slot;
+            // - final 16-byte frame alignment adds at most 15 B (<= 16 B).
+            let vec_spill_bound: u64 = if vregs.zmm {
+                128
+            } else if vregs.ymm {
+                64
+            } else {
+                32
+            };
+            let spill_bound = s.lower.vreg_class.iter().fold(16u64 + vec_spill_bound, |acc, &c| {
+                let per_vreg = match c {
+                    forge_codegen::RegClass::Vector => vec_spill_bound,
+                    forge_codegen::RegClass::Int | forge_codegen::RegClass::Float => 16,
+                };
+                acc.saturating_add(per_vreg)
+            });
+            let slot_bound = func
+                .slots
+                .iter()
+                .map(|sl| u64::from(sl.size).saturating_add(u64::from(sl.align.max(1) - 1)))
+                .chain(
+                    s.lower
+                        .extra_slots
+                        .iter()
+                        .map(|&(size, align)| u64::from(size).saturating_add(u64::from(align.max(1) - 1))),
+                )
+                .fold(0u64, u64::saturating_add);
+            let outgoing_bound = u64::from(s.lower.outgoing_size).next_multiple_of(16);
+            let stack_bound = outgoing_bound
+                .saturating_add(slot_bound)
+                .saturating_add(spill_bound)
+                .saturating_add(16);
+            // A frameless SysV function with a call and a loop can allocate
+            // rbp as a sixth callee-saved GPR. Without calls the caller-saved
+            // GPRs already cover values in a loop, so the extra push/pop
+            // would not pay for itself; over-aligned frames, stack protectors,
+            // inline asm that uses the stack and frames that could reach
+            // 64 KiB (where Linux < 4.20 refuses to expand the stack on a
+            // negative-offset probe below rsp) keep the frame record.
+            let allow_rbp = self.elf()
+                && !self.darwin
+                && !win64
+                && self.frame_pointers.may_omit(s.lower.has_calls)
+                && s.lower.has_calls
+                && !s.lower.loop_parent.is_empty()
+                && s.lower.canary_slot.is_none()
+                && !s.lower.asm_stack
+                && s.emit.eh.is_none()
+                && max_stack_align <= 16
+                && stack_bound <= emit::FRAMELESS_RBP_STACK_MAX;
+            s.lower.allow_rbp = allow_rbp;
+            let base_env = self.select_env(win64, vregs, upper::enabled(&features));
+            let env_owned = allow_rbp.then(|| {
+                let mut e = base_env.clone();
+                e.allocatable[0].push(regs::RBP);
+                e.callee_saved = e.callee_saved.with(regs::RBP);
+                e
+            });
+            let env = env_owned.as_ref().unwrap_or(base_env);
             emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
         })();
         ctx.put_isa_scratch(s);
@@ -438,6 +511,7 @@ impl X64Isa {
             s.lower.canary_slot = canary_slot;
             s.lower.tls = None;
             s.lower.frame_pointers = FramePointers::Always;
+            s.lower.allow_rbp = false;
             s.lower.fast = ctx.fast;
             s.lower.cold_padding = Some(cold_padding);
             s.lower.funclet = funclet;
