@@ -217,7 +217,8 @@ pub fn with_upper(env: &RegEnv) -> RegEnv {
 }
 
 /// Allocatable-or-ABI register (appears as an allocator operand).
+/// `rbp` is allocatable in frameless functions (see `LowerCtx::allow_rbp`).
 #[inline]
 pub fn is_ra_preg(p: PReg) -> bool {
-    p.0 < 32 && p != RSP && p != RBP && p != R11 && p != XMM15
+    p.0 < 32 && p != RSP && p != R11 && p != XMM15
 }

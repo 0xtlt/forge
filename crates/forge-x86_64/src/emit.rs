@@ -494,6 +494,16 @@ const STACK_PROBE_PAGE: u32 = 4096;
 const STACK_PROBE_MAX_UNPROBED: u32 = 1024;
 /// Largest frame: rsp/rbp displacements are i32.
 const X86_FRAME_MAX: u64 = 0x7fff_0000;
+/// Largest frameless-`rbp` stack frame (`Frame::locals`) allowed on ELF.
+///
+/// `leaf_prologue` probes pages below `rsp` via negative `r11` offsets without
+/// moving `rsp` so the `rsp`-based DWARF CFA stays exact until the single
+/// `sub rsp, locals`. On Linux kernels older than 4.20, `__do_page_fault`
+/// refuses to expand the main-thread stack if a fault occurs more than
+/// `65536 + 256` bytes below `rsp`. Capping the conservative upper bound at
+/// 60 KiB guarantees `fr.locals < 65536` on every Linux kernel while keeping
+/// larger frames on the normal framed prologue (which steps `rsp` page by page).
+pub(crate) const FRAMELESS_RBP_STACK_MAX: u64 = 60 * 1024;
 /// Upper bound for non-Win64 frames with multi-gigabyte stack slots whose
 /// accessed base offsets still fit within `i32` displacements from `rsp`/`rbp`.
 const X86_HUGE_FRAME_MAX: u64 = 1u64 << 40;
@@ -2755,7 +2765,11 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     // saved when the Windows ABI requires it.
     let xscratch = if win64 && !calls_sysv && !lc.asm_regs.contains(xmm(5)) { 5 } else { 15 };
     let used = if win64 && xscratch == 15 { used.with(xmm(15)) } else { used };
-    let saved: Vec<PReg> = saved_gprs(win64).iter().copied().filter(|&p| used.contains(p)).collect();
+    let mut saved: Vec<PReg> = saved_gprs(win64).iter().copied().filter(|&p| used.contains(p)).collect();
+    let rbp_allocated = lc.allow_rbp && used.contains(crate::regs::RBP);
+    if rbp_allocated {
+        saved.push(crate::regs::RBP);
+    }
     let mut outgoing = align_up(lc.outgoing_size, 16);
     let mut saved_xmm = Vec::new();
     if win64 {
@@ -2903,15 +2917,19 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     // protector and inline asm that uses the stack keep theirs too, and so
     // does a frame of a page or more (see `fp` below) or one whose slots
     // are reached in fewer bytes from rbp (see `rsp_only`).
-    let leaf = lc.frame_pointers.may_omit(lc.has_calls)
-        && !(lc.asm_stack
-        || win64
-        || lc.win64
-        || darwin
-        || funclet
-        || realign > 0
-        || lc.canary_slot.is_some()
-        || ec.eh.is_some());
+    if lc.allow_rbp {
+        debug_assert!(realign == 0 && !lc.asm_stack && lc.canary_slot.is_none() && ec.eh.is_none());
+    }
+    let leaf = rbp_allocated
+        || (lc.frame_pointers.may_omit(lc.has_calls)
+            && !(lc.asm_stack
+                || win64
+                || lc.win64
+                || darwin
+                || funclet
+                || realign > 0
+                || lc.canary_slot.is_some()
+                || ec.eh.is_some()));
     // The frame size from which a leaf keeps its record: the prologue
     // probes it page by page.
     let leaf_max = u64::from(STACK_PROBE_PAGE) - 8;
@@ -2939,7 +2957,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     // it larger).
     let est = align_up_u64(items.iter().fold(outgoing as u64, |o, it| align_up_u64(o, it.2 as u64) + it.1 as u64), 8) + canary_bytes as u64;
     // Whether a leaf goes without its record (see `fp` below).
-    let mut rsp_only = leaf && align_up_u64(est, 16) < leaf_max;
+    let mut rsp_only = rbp_allocated || (leaf && align_up_u64(est, 16) < leaf_max);
     let mut fp_bias = 0;
     let mut bias_candidate = (0, 0);
     if !fast && !env_flag_frame_order() {
@@ -2978,7 +2996,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             let mut leaf_place = vec![1u8; items.len()];
             fill(0, &mut leaf_place);
             let exits = lc.insts.iter().filter(|mi| matches!(mi, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. })).count();
-            rsp_only = cost(&leaf_place, 4) <= cost(&place, 3) + 4 + exits.max(1) as u64;
+            rsp_only = rbp_allocated || cost(&leaf_place, 4) <= cost(&place, 3) + 4 + exits.max(1) as u64;
             if rsp_only {
                 place = leaf_place;
             }
@@ -3060,13 +3078,19 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     // An over-aligned slot realigns rsp: that prologue is needed even when
     // nothing else is kept on the stack (a zero-sized slot alone).
     let needs_frame = lc.has_calls || off > 0 || !saved.is_empty() || funclet || realign > 0;
-    let fp = needs_frame && (!rsp_only || align_up_u64(off, 16) >= leaf_max);
+    // Only force a frameless prologue past `leaf_max` when regalloc actually
+    // allocated `rbp`; large frames that never used `rbp` keep the normal
+    // framed prologue.
+    let fp = needs_frame && !rbp_allocated && (!rsp_only || align_up_u64(off, 16) >= leaf_max);
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
     // callee-saved pushes. Without the record, the return address and the
     // pushes take `8 + 8 * saved` bytes: stack slots and calls still get a
     // 16-byte aligned rsp, a leaf without slots moves no rsp at all.
     let odd = if fp { saved.len() % 2 == 1 } else { (off > 0 || lc.has_calls) && saved.len() % 2 == 0 };
     let locals = aligned_locals(off, if needs_frame && odd { 8 } else { 0 });
+    if rbp_allocated {
+        debug_assert!(locals <= FRAMELESS_RBP_STACK_MAX);
+    }
     if locals > X86_FRAME_MAX {
         let can_address = |o: i64| -> bool {
             let from_rsp = o >= 0 && o <= X86_FRAME_MAX as i64;
@@ -3332,6 +3356,7 @@ fn encode_cfi_rows(rows: &[(u32, CfiRow)], code_len: u32) -> Vec<u8> {
 fn dwarf_gpr(p: PReg) -> u8 {
     match p.0 {
         3 => 3,   // rbx
+        5 => 6,   // rbp (saved as a GPR in frameless functions)
         6 => 4,   // rsi
         7 => 5,   // rdi
         12 => 12, // r12
@@ -5036,8 +5061,8 @@ impl Emitter<'_> {
     }
 
     /// The prologue of a frame without a record (see [`Frame::fp`]): the
-    /// pushes, then the locals (less than a page), probed as [`Self::prologue`]
-    /// probes the rest of a frame below a page.
+    /// pushes, then the locals, probed page by page as [`Self::prologue`]
+    /// probes a framed allocation.
     fn leaf_prologue(&mut self) {
         let fr = self.frame;
         let mut cfa = 8u32;
@@ -5049,7 +5074,8 @@ impl Emitter<'_> {
             self.cfi_rows.push((at, CfiRow::Saved(dwarf_gpr(p), u64::from(cfa))));
         }
         if fr.locals > 0 {
-            debug_assert!(fr.locals < u64::from(STACK_PROBE_PAGE));
+            let page = u64::from(STACK_PROBE_PAGE);
+            let cfa_off = cfa + fr.locals as u32;
             if fr.locals == 8 {
                 // One slot (often only the call alignment) is a `push`:
                 // `sub rsp` after pushes costs a stack-engine sync and puts
@@ -5057,14 +5083,46 @@ impl Emitter<'_> {
                 // call's return address, the pops), which deep recursion
                 // pays on each level. The pushed value is never read.
                 self.push(hw(RAX));
-            } else {
+                self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_off)));
+            } else if fr.locals < page {
                 self.grp1_ri(5, Sz::Q, RSPH, fr.locals as i32);
-            }
-            self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa + fr.locals as u32)));
-            // Stack-clash protection: at most `STACK_PROBE_MAX_UNPROBED`
-            // bytes below the last push stay untouched.
-            if fr.locals > u64::from(STACK_PROBE_MAX_UNPROBED) {
-                self.probe_rsp();
+                self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_off)));
+                // Stack-clash protection: at most `STACK_PROBE_MAX_UNPROBED`
+                // bytes below the last push stay untouched.
+                if fr.locals > u64::from(STACK_PROBE_MAX_UNPROBED) {
+                    self.probe_rsp();
+                }
+            } else {
+                // Probe the pages below rsp strictly top-down without moving
+                // rsp, then make the single rsp transition (and its CFI row)
+                // atomically. Moving rsp page by page in a loop would leave
+                // the rsp-based CFA wrong inside the loop, and starting at
+                // rsp - locals would jump over a guard page. Addressing via a
+                // negative offset in r11 touches only the emitter scratch
+                // register (leaving r10 and all allocatable registers intact):
+                //   mov r11, -4096
+                // top:
+                //   test [rsp + r11], r11
+                //   sub r11, 4096
+                //   cmp r11, -locals
+                //   jge top
+                //   sub rsp, locals
+                debug_assert!(fr.locals < 65536);
+                let step = STACK_PROBE_PAGE as i32;
+                let neg_locals = -(fr.locals as i32);
+                self.mov_ri(R11H, (-i64::from(step)) as u64);
+                let top = self.code.len();
+                let mem = Mem { base: RSPH, index: R11H, shift: 0, disp: 0 };
+                enc::rm(self.code, 0, true, 0x85, R11H, mem, false);
+                self.grp1_ri(5, Sz::Q, R11H, step);
+                self.grp1_ri(7, Sz::Q, R11H, neg_locals);
+                self.jcc8_back(Cc::Ge, top);
+                self.grp1_ri(5, Sz::Q, RSPH, fr.locals as i32);
+                self.cfi_rows.push((self.pos(), CfiRow::CfaOffset(cfa_off)));
+                let rem = fr.locals % page;
+                if rem > u64::from(STACK_PROBE_MAX_UNPROBED) {
+                    self.probe_rsp();
+                }
             }
         }
         *self.prologue_end = self.pos();

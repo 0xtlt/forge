@@ -124,6 +124,9 @@ pub struct LowerCtx {
     /// An inline asm block uses the stack or names the frame pointer: the
     /// function keeps its frame record.
     pub asm_stack: bool,
+    /// The function omits its frame record and may allocate rbp as a
+    /// callee-saved GPR.
+    pub allow_rbp: bool,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
