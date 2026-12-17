@@ -754,7 +754,7 @@ block0(p: i64, m64: i64, m16: i16, m8: i8):
             ("vmovdqu8", "{k1}, zmmword ptr"),
             ("vmovdqu16", "zmmword ptr [rdi] {k1}, zmm"),
             ("vpternlogq", ", 0x96"),
-            ("vpermi2d", "zmm"),
+            ("vpermt2d", "zmm"),
             ("vpermw", "zmm"),
         ],
     ) else {

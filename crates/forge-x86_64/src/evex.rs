@@ -771,6 +771,7 @@ mod tests {
         assert_eq!(bytes(&VPMADD52LUQ, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0xF5, 0x28, 0xB4, 0xC2]);
         assert_eq!(bytes(&VPERMB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x48, 0x8D, 0xC2]);
         assert_eq!(bytes(&VPERMI2B, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x28, 0x75, 0xC2]);
+        assert_eq!(bytes(&VPERMT2B, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x28, 0x7D, 0xC2]);
         assert_eq!(bytes(&VPMULTISHIFTQB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0xF5, 0x48, 0x83, 0xC2]);
         assert_eq!(
             bytes(&VPMULTISHIFTQB, EvexArgs { rm: RegMem::Mem(Mem::base(0, 0)), bcst: true, ..rr(L512, 0, 1, 0) }),
