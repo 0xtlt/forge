@@ -63,6 +63,7 @@ pub mod pgo_split;
 mod prefix_lut;
 mod guarded_args;
 mod merge_steps;
+pub mod muldiv;
 pub mod rewalk;
 pub mod promote;
 pub mod reassoc;
@@ -162,6 +163,7 @@ pub struct Pass {
 pub const PASSES: &[Pass] = &[
     Pass { name: "cfg_simplify", run: cfg_simplify::run },
     Pass { name: "sroa", run: sroa::run },
+    Pass { name: "muldiv", run: muldiv::run },
     Pass { name: "instcombine", run: instcombine::run },
     Pass { name: "cse", run: cse::run },
     Pass { name: "dce", run: dce::run },
@@ -497,6 +499,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
             "ro_args",
             "cfg_simplify",
             "sroa",
+            "muldiv",
             "instcombine",
             "cse",
             "memcpyopt",
@@ -508,7 +511,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
             "compact",
         ],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "loop_fill", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "tre", "cfg_simplify", "compact"]
+            &["ro_args", "cfg_simplify", "loop_fill", "sroa", "muldiv", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "instcombine", "cse", "dce", "tre", "cfg_simplify", "compact"]
         }
     }
 }
@@ -521,6 +524,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O1 => &[
             "ro_args",
             "licm",
+            "muldiv",
             "instcombine",
             "loop_loads",
             "cse",
@@ -549,6 +553,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "licm",
             "coiv",
             "modiv",
+            "muldiv",
             "instcombine",
             "loop_loads",
             "cse",
@@ -613,6 +618,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "unroll",
             "cfg_simplify",
             "sroa",
+            "muldiv",
             "instcombine",
             "cse",
             "memcpyopt",
