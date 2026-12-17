@@ -921,3 +921,179 @@ fn elf_leaf_spills_take_short_displacements() {
         }
     }
 }
+
+/// A loop that calls a function with several values live across the call:
+/// under `may-omit` on ELF, rbp is a sixth callee-saved GPR (saved and
+/// restored with CFI) instead of a frame record.
+#[test]
+fn frameless_loop_calls_use_rbp_as_a_callee_saved_register() {
+    let ir = r#"
+decl @use(i64, i64, i64, i64, i64, i64) -> i64 import
+func @loop_call(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64):
+  z = iconst.i64 0
+  jump block1(z, a, b, c, d, e, f)
+block1(i: i64, s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t = call @use(s0, s1, s2, s3, s4, s5)
+  one = iconst.i64 1
+  ni = iadd i, one
+  n0 = iadd s0, t
+  n1 = iadd s1, t
+  n2 = iadd s2, t
+  n3 = iadd s3, t
+  n4 = iadd s4, t
+  n5 = iadd s5, t
+  jump block1(ni, n0, n1, n2, n3, n4, n5)
+block3:
+  r0 = iadd s0, s1
+  r1 = iadd r0, s2
+  r2 = iadd r1, s3
+  r3 = iadd r2, s4
+  r4 = iadd r3, s5
+  return r4
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    let code = &cf.code;
+    assert_eq!(count(code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {code:02x?}");
+    assert_eq!(code[0], 0x53, "push rbx: {code:02x?}");
+    assert!(code.starts_with(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x55]), "{code:02x?}");
+    let UnwindInfo::DwarfCfi(cfi) = &cf.unwind else { panic!("expected DWARF CFI") };
+    let ops = cfi_ops(cfi);
+    // DWARF rbp = 6: its save is DW_CFA_offset(6) = 0x86 at CFA - 56 bytes
+    // (return address + 5 callee-saved pushes + rbp), and the CFA stays rsp-relative.
+    assert!(ops.iter().any(|(op, a)| *op == 0x86 && a[0] * 8 == 56), "{ops:?}");
+    // Epilogue restores rbp: DW_CFA_restore(6) = 0xc6.
+    assert!(ops.iter().any(|(op, _)| *op == 0xc6), "{ops:?}");
+    assert!(ops.iter().all(|(op, _)| !matches!(op, 0x0c | 0x0d)), "{ops:?}");
+}
+
+/// A frameless function with a >4 KiB loop frame probes the stack pages.
+#[test]
+fn frameless_large_loop_frame_probes_the_stack() {
+    let ir = r#"
+decl @use(i64) -> i64 import
+func @probe(i64) export {
+  ss0 = slot 8192 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  store n, p
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t = call @use(i)
+  store t, p
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    assert_eq!(count(&cf.code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {:02x?}", cf.code);
+    // Stack-clash probes touch the page(s) while lowering rsp.
+    assert!(cf.code.windows(3).any(|w| w == [0x48, 0x81, 0xec]), "expected page probe/sub: {:02x?}", cf.code);
+}
+
+/// Over-aligned stack slots keep the frame record, so rbp stays the frame
+/// pointer rather than becoming an allocatable GPR.
+#[test]
+fn over_aligned_frameless_loop_keeps_the_frame_record() {
+    let ir = r#"
+decl @use(i64) -> i64 import
+func @aligned(i64) export {
+  ss0 = slot 32 align 32
+block0(n: i64):
+  p = stack_addr ss0
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t = call @use(i)
+  store t, p
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    assert_eq!(cf.code[0], 0x55, "push rbp: {:02x?}", cf.code);
+    assert!(cf.code.windows(3).any(|w| w == [0x48, 0x89, 0xe5]), "mov rbp, rsp: {:02x?}", cf.code);
+}
+
+/// Beyond four pages the frameless prologue probes in a loop.
+#[test]
+fn frameless_multipage_loop_frame_probes_in_a_loop() {
+    let ir = r#"
+decl @use(i64) -> i64 import
+func @probe_big(i64) export {
+  ss0 = slot 20480 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  store n, p
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t = call @use(i)
+  store t, p
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    assert_eq!(count(&cf.code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {:02x?}", cf.code);
+    // Probe pages downward in a loop on r11 before one final `sub rsp`.
+    assert!(cf.code.windows(3).any(|w| w == [0x49, 0x89, 0xe3]), "mov r11, rsp: {:02x?}", cf.code);
+    assert!(cf.code.windows(3).any(|w| w == [0x4d, 0x85, 0x1b]), "test [r11], r11: {:02x?}", cf.code);
+    assert_eq!(count(&cf.code, &[0x48, 0x81, 0xec]), 1, "one final sub rsp: {:02x?}", cf.code);
+    let (offs, _) = prologue_cfa(&cf);
+    assert!(offs.last().is_some_and(|&o| o > 20480), "CFA offset: {offs:?}");
+}
+
+/// A huge frame with a loop and call keeps the frame record instead of
+/// entering the bounded frameless-`rbp` path.
+#[test]
+fn huge_loop_frame_keeps_the_frame_record() {
+    let ir = r#"
+decl @use(i64) -> i64 import
+func @probe_huge(i64) export {
+  ss0 = slot 2000000000 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  store n, p
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t = call @use(i)
+  store t, p
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    assert_eq!(cf.code[0], 0x55, "push rbp: {:02x?}", cf.code);
+    assert!(cf.code.windows(3).any(|w| w == [0x48, 0x89, 0xe5]), "mov rbp, rsp: {:02x?}", cf.code);
+}

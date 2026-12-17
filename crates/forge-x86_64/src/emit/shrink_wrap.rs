@@ -671,6 +671,11 @@ pub(super) fn plan(
     if !enabled() || !frame.needs_frame || frame.win64 || frame.win64_abi || lc.canary_slot.is_some() || live.len() < 2 {
         return None;
     }
+    // `rbp` is deliberately absent here even when a frameless function
+    // allocates it as callee-saved: `is_forbidden_reg` rejects every guard
+    // instruction/edit touching physical `rbp`, so shrink-wrapping declines
+    // rather than treating it as a movable frame register.
+    debug_assert!(!regs::callee_saved().contains(RBP));
     let callee_saved = regs::callee_saved();
     // Zero-allocation fast reject: the entry block must not immediately execute
     // a call, stack-slot access, jump table, or trap, and there must be at

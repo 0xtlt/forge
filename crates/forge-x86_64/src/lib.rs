@@ -330,7 +330,51 @@ impl TargetIsa for X64Isa {
             s.emit.relocatable_jump_tables = self.elf() && ctx.relocatable_jump_tables;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
-            let env = self.select_env(abi::uses_win64(&func.sig, s.lower.win64), vregs, upper::enabled(&features));
+            let win64 = abi::uses_win64(&func.sig, s.lower.win64);
+            let max_stack_align = func
+                .slots
+                .iter()
+                .map(|sl| sl.align)
+                .chain(s.lower.extra_slots.iter().map(|&(_, align)| align))
+                .fold(s.lower.outgoing_align, u32::max);
+            // Conservative upper bound of the final frame: every vreg gets
+            // at most one spill slot (<= 9 units = 72 bytes) plus <= 64 bytes
+            // of alignment, so 1 KiB/vreg covers spills and their padding.
+            let nvregs = s.lower.vreg_class.len() as u64;
+            let stack_bound = func
+                .slots
+                .iter()
+                .map(|sl| u64::from(sl.size).saturating_add(64))
+                .chain(s.lower.extra_slots.iter().map(|&(size, _)| u64::from(size).saturating_add(64)))
+                .fold(u64::from(s.lower.outgoing_size).saturating_add(64), |a, b| a.saturating_add(b))
+                .saturating_add(nvregs.saturating_mul(1024))
+                .saturating_add(4096);
+            // A frameless SysV function with a call and a loop can allocate
+            // rbp as a sixth callee-saved GPR. Without calls the caller-saved
+            // GPRs already cover values in a loop, so the extra push/pop
+            // would not pay for itself; over-aligned frames, stack protectors,
+            // inline asm that uses the stack and huge frames that need
+            // rbp-relative addressing/CFI keep the frame record.
+            let allow_rbp = self.elf()
+                && !self.darwin
+                && !win64
+                && self.frame_pointers.may_omit(s.lower.has_calls)
+                && s.lower.has_calls
+                && !s.lower.loop_parent.is_empty()
+                && s.lower.canary_slot.is_none()
+                && !s.lower.asm_stack
+                && s.emit.eh.is_none()
+                && max_stack_align <= 16
+                && stack_bound < emit::X86_FRAME_MAX / 2;
+            s.lower.allow_rbp = allow_rbp;
+            let base_env = self.select_env(win64, vregs, upper::enabled(&features));
+            let env_owned = allow_rbp.then(|| {
+                let mut e = base_env.clone();
+                e.allocatable[0].push(regs::RBP);
+                e.callee_saved = e.callee_saved.with(regs::RBP);
+                e
+            });
+            let env = env_owned.as_ref().unwrap_or(base_env);
             emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
         })();
         ctx.put_isa_scratch(s);
@@ -419,6 +463,7 @@ impl X64Isa {
             s.lower.canary_slot = canary_slot;
             s.lower.tls = None;
             s.lower.frame_pointers = FramePointers::Always;
+            s.lower.allow_rbp = false;
             s.lower.fast = ctx.fast;
             s.lower.funclet = funclet;
             s.lower.landing_of = landing_of;
