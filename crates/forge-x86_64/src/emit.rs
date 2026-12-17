@@ -541,6 +541,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.eh_out.unwind_help_slot = Some((f.slots.len() + lc.extra_slots.len() - 1) as u32);
     }
     if !fast {
+        hoist_pool_consts(lc);
         machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool, &mut ec.scratch_u32);
     }
     // `env` has `xmm16..xmm31` exactly when the function allocates them.
@@ -2030,6 +2031,339 @@ fn reads_within_flags(insts: &[MInst], dead: &[bool], start: usize, end: usize, 
         if !mi.keeps_flags() { break; }
     }
     true
+}
+
+/// Hoists repeated `VAluPoolV` vector constants (`>= 2` identical constants
+/// inside a call-free loop) into the loop's single outside predecessor as a
+/// rematerializable `VConst` / `VConst256`, turning repeated RIP-relative
+/// memory-operand vector ops (e.g. `vandps xmm, xmm, [rip+...]` for `vfabs`
+/// or `vpshufb ymm, ymm, [rip+...]`) into shorter reg-reg instructions.
+fn hoist_pool_consts(lc: &mut LowerCtx) {
+    if lc.loop_parent.is_empty() || lc.mblocks.len() < 2 {
+        return;
+    }
+    let nb = lc.mblocks.len();
+    let nl = lc.loop_parent.len();
+    let mut id_to_idx = vec![NONE; lc.num_mblock_ids as usize];
+    for (b, mb) in lc.mblocks.iter().enumerate() {
+        if (mb.id as usize) < id_to_idx.len() {
+            id_to_idx[mb.id as usize] = b as u32;
+        }
+    }
+    let mut preds: Vec<smallvec::SmallVec<[u32; 2]>> = vec![smallvec::SmallVec::new(); nb];
+    let mut succs_idx: Vec<smallvec::SmallVec<[u32; 4]>> = vec![smallvec::SmallVec::new(); nb];
+    let mut succs = smallvec::SmallVec::<[u32; 4]>::new();
+    for b in 0..nb {
+        let mb = &lc.mblocks[b];
+        if mb.start < mb.end {
+            term_succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut succs);
+            for &su_id in &succs {
+                let Some(&su) = id_to_idx.get(su_id as usize) else { continue };
+                if su != NONE && (su as usize) < nb {
+                    preds[su as usize].push(b as u32);
+                    succs_idx[b].push(su);
+                }
+            }
+        }
+    }
+    // BFS reachability from entry block 0 so unreachable dead blocks never
+    // confuse dominance or preheader detection.
+    let mut reach = vec![false; nb];
+    let mut q: Vec<usize> = Vec::with_capacity(nb);
+    reach[0] = true;
+    q.push(0);
+    let mut head = 0usize;
+    while head < q.len() {
+        let u = q[head];
+        head += 1;
+        for &v in &succs_idx[u] {
+            let vi = v as usize;
+            if !reach[vi] {
+                reach[vi] = true;
+                q.push(vi);
+            }
+        }
+    }
+    let mb_in_loop = |lc: &LowerCtx, b: u32, target_loop: u32| -> bool {
+        let irb = lc.mblocks[b as usize].ir_block;
+        block_in_loop(lc, irb, target_loop)
+    };
+    let mut loop_blocks: Vec<smallvec::SmallVec<[u32; 4]>> = vec![smallvec::SmallVec::new(); nl];
+    let mut loop_has_call = vec![false; nl];
+    let mut loop_header = vec![NONE; nl];
+    for b in 0..nb {
+        if !reach[b] {
+            continue;
+        }
+        let irb = lc.mblocks[b].ir_block;
+        if irb == NONE {
+            continue;
+        }
+        let mut l = lc.loop_of.get(irb as usize).copied().unwrap_or(NONE);
+        while l != NONE {
+            let li = l as usize;
+            loop_blocks[li].push(b as u32);
+            if !loop_has_call[li] {
+                let mb = &lc.mblocks[b];
+                for i in mb.start..mb.end {
+                    if matches!(
+                        lc.insts[i as usize],
+                        MInst::Call { .. } | MInst::RawCall { .. } | MInst::CallInd { .. } | MInst::Invoke { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. }
+                    ) {
+                        loop_has_call[li] = true;
+                        break;
+                    }
+                }
+            }
+            if loop_header[li] == NONE && preds[b].iter().any(|&pr| reach[pr as usize] && !mb_in_loop(lc, pr, l)) {
+                loop_header[li] = b as u32;
+            }
+            l = lc.loop_parent[li];
+        }
+    }
+    let mut pre_inserts: Vec<(usize, MInst)> = Vec::new();
+    let mut rewrites: Vec<(usize, MInst)> = Vec::new();
+    let mut claimed = vec![false; lc.insts.len()];
+    let mut order: Vec<usize> = (0..nl).collect();
+    order.sort_by_key(|&li| loop_blocks[li].len());
+    for li in order {
+        let l = li as u32;
+        if loop_has_call[li] || loop_blocks[li].is_empty() || mb_in_loop(lc, 0, l) {
+            continue;
+        }
+        let hdr = loop_header[li];
+        if hdr == NONE || hdr == 0 {
+            continue;
+        }
+        let mut outside_preds: smallvec::SmallVec<[u32; 2]> = smallvec::SmallVec::new();
+        for &pr in &preds[hdr as usize] {
+            if reach[pr as usize] && !mb_in_loop(lc, pr, l) {
+                outside_preds.push(pr);
+            }
+        }
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let pre = outside_preds[0] as usize;
+        let pre_mb = &lc.mblocks[pre];
+        if pre_mb.start == pre_mb.end {
+            continue;
+        }
+        // Reject Invoke terminators (cannot insert after/before an invoking edge safely).
+        if matches!(lc.insts[pre_mb.end as usize - 1], MInst::Invoke { .. }) {
+            continue;
+        }
+        // Reject irreducible loops with outside entries into non-header blocks.
+        if loop_blocks[li]
+            .iter()
+            .any(|&b| b != hdr && preds[b as usize].iter().any(|&pr| reach[pr as usize] && !mb_in_loop(lc, pr, l)))
+        {
+            continue;
+        }
+        let mut counts: Vec<([u64; 2], bool, smallvec::SmallVec<[usize; 6]>)> = Vec::new();
+        for &b in &loop_blocks[li] {
+            let mb = &lc.mblocks[b as usize];
+            for i in mb.start as usize..mb.end as usize {
+                if claimed[i] {
+                    continue;
+                }
+                if let MInst::VAluPoolV { bits, wide, .. } = lc.insts[i] {
+                    if let Some(e) = counts.iter_mut().find(|e| e.0 == bits && e.1 == wide) {
+                        e.2.push(i);
+                    } else {
+                        counts.push((bits, wide, smallvec::smallvec![i]));
+                    }
+                }
+            }
+        }
+        let mut hoisted_here = 0usize;
+        for (bits, wide, idxs) in counts {
+            if idxs.len() < 2 || hoisted_here >= 2 {
+                continue;
+            }
+            let c = Reg::vreg(forge_codegen::VReg(lc.vreg_class.len() as u32));
+            lc.vreg_class.push(RegClass::Vector);
+            let def = if wide {
+                MInst::VConst256 { rd: c, bits: [bits[0], bits[1], bits[0], bits[1]] }
+            } else {
+                MInst::VConst { rd: c, bits }
+            };
+            pre_inserts.push((pre, def));
+            for i in idxs {
+                claimed[i] = true;
+                let MInst::VAluPoolV { op, rd, rn, .. } = lc.insts[i] else { unreachable!() };
+                let repl = if wide {
+                    MInst::VexAlu256 { op, rd, rn, rm: c }
+                } else {
+                    let comm = matches!(
+                        op,
+                        sse::ANDPS | sse::XORPS | sse::ORPS | sse::PAND | sse::POR | sse::PXOR
+                    );
+                    MInst::VAlu { op, comm, rd, rn, rm: c }
+                };
+                rewrites.push((i, repl));
+            }
+            hoisted_here += 1;
+        }
+    }
+    if pre_inserts.is_empty() {
+        return;
+    }
+    for (i, repl) in rewrites {
+        lc.insts[i] = repl;
+    }
+    let mut drop_inst = vec![false; lc.insts.len()];
+    if lc.avx {
+        let mut vuses = vec![0u32; lc.vreg_class.len()];
+        let infos = std::mem::take(&mut lc.call_infos);
+        for mi in &mut lc.insts {
+            mi.visit_operands(&infos, &mut |r, k| {
+                if k == OperandKind::Use
+                    && let Some(v) = r.as_vreg()
+                {
+                    vuses[v.index()] = vuses[v.index()].saturating_add(1);
+                }
+            });
+        }
+        for b in 0..nb {
+            let start = lc.mblocks[b].start as usize;
+            let end = lc.mblocks[b].end as usize;
+            for i in start..end {
+                if !claimed[i] {
+                    continue;
+                }
+                let MInst::VAlu { op, comm: true, rd, rn, rm: c } = lc.insts[i] else { continue };
+                let Some(rv) = rn.as_vreg() else { continue };
+                if vuses[rv.index()] != 1 {
+                    continue;
+                }
+                let scan_lo = i.saturating_sub(4).max(start);
+                for j in (scan_lo..i).rev() {
+                    match lc.insts[j] {
+                        MInst::Load { op: LoadOp::V128, rd: lrd, mem } if lrd == rn => {
+                            let (mem_ok, r0, r1) = match mem {
+                                AMode::Base { base, .. } => (base.as_vreg().is_some(), Some(base), None),
+                                AMode::Index { base, index, .. } => {
+                                    (base.as_vreg().is_some() && index.as_vreg().is_some(), Some(base), Some(index))
+                                }
+                                AMode::Slot { .. } | AMode::InArg { .. } | AMode::OutArg { .. } => (true, None, None),
+                                AMode::SlotIndex { index, .. } => (index.as_vreg().is_some(), Some(index), None),
+                            };
+                            let mut clobbered = false;
+                            if mem_ok {
+                                for k in (j + 1)..i {
+                                    if drop_inst[k] {
+                                        continue;
+                                    }
+                                    lc.insts[k].visit_operands(&infos, &mut |r, kind| {
+                                        if kind != OperandKind::Use
+                                            && (*r == rn || r0 == Some(*r) || r1 == Some(*r))
+                                        {
+                                            clobbered = true;
+                                        }
+                                    });
+                                    if clobbered {
+                                        break;
+                                    }
+                                }
+                            }
+                            if mem_ok && !clobbered {
+                                lc.insts[i] = MInst::VAluMem { op, rd, rn: c, mem };
+                                drop_inst[j] = true;
+                            }
+                            break;
+                        }
+                        MInst::Load { .. }
+                        | MInst::VAlu { .. }
+                        | MInst::VAluImm { .. }
+                        | MInst::VAluMem { .. }
+                        | MInst::VAluPoolV { .. }
+                        | MInst::VUn { .. }
+                        | MInst::VUnMem { .. }
+                        | MInst::VexAlu256 { .. }
+                        | MInst::VexBroadcastMem { .. }
+                        | MInst::VConst { .. }
+                        | MInst::VConst256 { .. }
+                        | MInst::Lea { .. }
+                        | MInst::Mov { .. }
+                        | MInst::MovImm { .. } => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+        lc.call_infos = infos;
+    }
+    let mut by_block: Vec<smallvec::SmallVec<[MInst; 2]>> = vec![smallvec::SmallVec::new(); nb];
+    for (b, mi) in pre_inserts {
+        by_block[b].push(mi);
+    }
+    let extra: usize = by_block.iter().map(|v| v.len()).sum();
+    let has_locs = lc.inst_locs.len() == lc.insts.len();
+    let mut new_insts = Vec::with_capacity(lc.insts.len() + extra);
+    let mut new_locs = if has_locs { Vec::with_capacity(lc.inst_locs.len() + extra) } else { Vec::new() };
+    for b in 0..nb {
+        let old_start = lc.mblocks[b].start as usize;
+        let old_end = lc.mblocks[b].end as usize;
+        let new_start = new_insts.len() as u32;
+        let has_drop = (old_start..old_end).any(|k| drop_inst[k]);
+        if !has_drop && (by_block[b].is_empty() || old_start == old_end) {
+            new_insts.extend_from_slice(&lc.insts[old_start..old_end]);
+            if has_locs {
+                new_locs.extend_from_slice(&lc.inst_locs[old_start..old_end]);
+            }
+        } else if by_block[b].is_empty() {
+            for k in old_start..old_end {
+                if !drop_inst[k] {
+                    new_insts.push(lc.insts[k]);
+                    if has_locs {
+                        new_locs.push(lc.inst_locs[k]);
+                    }
+                }
+            }
+        } else {
+            // Insert before the terminator (and before an adjacent flag-setting
+            // instruction if the terminator reads flags).
+            let mut split = old_end - 1;
+            // VConst / VConst256 never clobbers EFLAGS, so placing right before
+            // the terminator is safe even when a preceding cmp/test feeds Jcc;
+            // keeping it before an immediately-preceding cmp/test preserves
+            // macro-fusion of cmp+jcc.
+            if split > old_start
+                && matches!(lc.insts[split], MInst::CondBr { .. })
+                && !lc.insts[split - 1].keeps_flags()
+            {
+                split -= 1;
+            }
+            for k in old_start..split {
+                if !drop_inst[k] {
+                    new_insts.push(lc.insts[k]);
+                    if has_locs {
+                        new_locs.push(lc.inst_locs[k]);
+                    }
+                }
+            }
+            new_insts.extend_from_slice(&by_block[b]);
+            if has_locs {
+                let loc = lc.inst_locs[split];
+                new_locs.resize(new_locs.len() + by_block[b].len(), loc);
+            }
+            for k in split..old_end {
+                if !drop_inst[k] {
+                    new_insts.push(lc.insts[k]);
+                    if has_locs {
+                        new_locs.push(lc.inst_locs[k]);
+                    }
+                }
+            }
+        }
+        lc.mblocks[b].start = new_start;
+        lc.mblocks[b].end = new_insts.len() as u32;
+    }
+    lc.insts = new_insts;
+    if has_locs {
+        lc.inst_locs = new_locs;
+    }
 }
 
 /// Removes pure instructions whose virtual-register result is never used
@@ -8491,7 +8825,7 @@ mod tests {
 
     #[test]
     fn redirect_across_independent_instructions_but_preserve_live_registers() {
-        let tmp = Reg::vreg(VReg(0));
+        let tmp = Reg::vreg(forge_codegen::VReg(0));
         let load = |rd| MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Base { base: rr(RDI), disp: 0 } };
         let store = |rs| MInst::Store { op: StoreOp::Q64, rs, mem: AMode::Base { base: rr(RSI), disp: 8 } };
         let copy = MInst::Mov { rd: rr(RAX), rm: tmp };
@@ -8514,7 +8848,7 @@ mod tests {
 
     #[test]
     fn extensions_require_a_full_register_proof() {
-        let tmp = Reg::vreg(VReg(0));
+        let tmp = Reg::vreg(forge_codegen::VReg(0));
         let ext = |signed, from, rn| MInst::Ext { signed, from, to: Sz::Q, rd: rr(RAX), rn };
         let mul = |rd, sz| MInst::Alu { op: AluOp::Imul, sz, flags: false, rd, rn: rr(RDI), rm: rr(RSI) };
         assert_eq!(optimize(&[mul(tmp, Sz::L), ext(false, Sz::L, tmp)], &[]), [mul(rr(RAX), Sz::L)]);
@@ -8553,7 +8887,7 @@ mod tests {
 
     #[test]
     fn result_flag_reuse_respects_width_carry_and_every_reader() {
-        let tmp = Reg::vreg(VReg(0));
+        let tmp = Reg::vreg(forge_codegen::VReg(0));
         let test = MInst::Test { sz: Sz::Q, rn: tmp, rm: tmp };
         let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
         for op in [AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor] {
@@ -8575,7 +8909,7 @@ mod tests {
 
     #[test]
     fn zext32_alu_flags_satisfy_qword_test_only_for_valid_flags() {
-        let tmp = Reg::vreg(VReg(0));
+        let tmp = Reg::vreg(forge_codegen::VReg(0));
         let test_q = MInst::Test { sz: Sz::Q, rn: tmp, rm: tmp };
         let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
 
@@ -8742,12 +9076,12 @@ mod tests {
 
     #[test]
     fn zero_store_pairs_merge_only_across_what_cannot_observe_them() {
-        let base = Reg::vreg(VReg(0));
-        let other = Reg::vreg(VReg(1));
+        let base = Reg::vreg(forge_codegen::VReg(0));
+        let other = Reg::vreg(forge_codegen::VReg(1));
         let at = |disp| AMode::Base { base, disp };
         let zero = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: at(disp) };
         // The register the pass makes: the first vreg after the lowering's.
-        let z = Reg::vreg(VReg(4));
+        let z = Reg::vreg(forge_codegen::VReg(4));
         let vconst = MInst::VConst { rd: z, bits: [0, 0] };
         let wide = |disp| MInst::Store { op: StoreOp::V128, rs: z, mem: at(disp) };
         // Both orders; the merged store is at the lower address, in the
@@ -9735,4 +10069,134 @@ block4(res: i64):
             "pre-existing entry-block symbol must not be flagged in remat_keep_across_call"
         );
     }
+
+    #[test]
+    fn hoist_pool_consts_hoists_repeated_fabs_and_folds_avx_load() {
+        let ir = r#"func @sum_abs(i64, i64) -> v128 export target_features "avx" {
+block0(p: i64, n: i64):
+  z = vconst 0, 0
+  i0 = iconst.i64 0
+  ok0 = icmp ult i0, n
+  brif ok0, block1(i0, z), block2(z)
+block1(i: i64, acc: v128):
+  five = iconst.i64 5
+  off = ishl i, five
+  a0 = iadd p, off
+  v0 = load.v128 notrap a0
+  v1 = load.v128 notrap a0+16
+  f0 = vfabs.f32x4 v0
+  f1 = vfabs.f32x4 v1
+  s0 = vfadd.f32x4 acc, f0
+  s1 = vfadd.f32x4 s0, f1
+  one = iconst.i64 1
+  i1 = iadd i, one
+  more = icmp ult i1, n
+  brif more, block1(i1, s1), block2(s1)
+block2(res: v128):
+  return res
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut lc = LowerCtx::default();
+        lc.avx = true;
+        crate::lower::Lower { f, decls: &m.decls, c: &mut lc, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        let pool_before = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
+        assert_eq!(pool_before, 2, "expected 2 VAluPoolV before hoist");
+        hoist_pool_consts(&mut lc);
+        let pool_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
+        let mem_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluMem { op: sse::ANDPS, .. })).count();
+        let loads_after = lc.insts.iter().filter(|i| matches!(i, MInst::Load { op: LoadOp::V128, .. })).count();
+        assert_eq!(pool_after, 0, "repeated VAluPoolV should be hoisted");
+        assert_eq!(mem_after, 2, "single-use V128 loads should fold into VAluMem ANDPS on AVX");
+        assert_eq!(loads_after, 0, "folded V128 loads should be dropped");
+        use forge_codegen::TargetIsa;
+        let isa = crate::X64Isa::new(crate::Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+        let mut ctx = forge_codegen::CodegenContext::default();
+        isa.compile_function(&m.decls, f, &mut ctx).unwrap();
+    }
+
+    #[test]
+    fn hoist_pool_consts_avx_load_fold_bails_when_addr_reg_redefined() {
+        use crate::lower::MBlock;
+        use forge_codegen::reg::{RegClass, VReg};
+        let build = |use_index: bool, clobber: fn(Reg, Reg) -> MInst| -> LowerCtx {
+            let mut lc = LowerCtx::default();
+            lc.avx = true;
+            let mut alloc = |cls: RegClass| -> Reg {
+                let id = lc.vreg_class.len() as u32;
+                lc.vreg_class.push(cls);
+                Reg::vreg(VReg(id))
+            };
+            let base = alloc(RegClass::Int);
+            let idx = alloc(RegClass::Int);
+            let other = alloc(RegClass::Int);
+            let v0 = alloc(RegClass::Float);
+            let v1 = alloc(RegClass::Float);
+            let r0 = alloc(RegClass::Float);
+            let r1 = alloc(RegClass::Float);
+            let mem0 = if use_index {
+                AMode::Index { base, index: idx, shift: 0, disp: 0 }
+            } else {
+                AMode::Base { base, disp: 0 }
+            };
+            let mem1 = AMode::Base { base: other, disp: 0 };
+            let clobber_reg = if use_index { idx } else { base };
+
+            // block 0: preheader -> block 1
+            lc.num_mblock_ids = 2;
+            lc.loop_parent = vec![u32::MAX];
+            lc.loop_of = vec![u32::MAX, 0];
+            let b0_start = lc.insts.len() as u32;
+            lc.insts.push(MInst::Jump { target: 1 });
+            let b0_end = lc.insts.len() as u32;
+            lc.mblocks.push(MBlock { id: 0, ir_block: 0, start: b0_start, end: b0_end, ..MBlock::default() });
+
+            // block 1: self-loop with two VAluPoolV ANDPS ops; first load's
+            // base/index reg is redefined before the VAluPoolV use.
+            let b1_start = lc.insts.len() as u32;
+            lc.insts.push(MInst::Load { op: LoadOp::V128, rd: v0, mem: mem0 });
+            lc.insts.push(clobber(clobber_reg, other));
+            lc.insts.push(MInst::VAluPoolV {
+                op: sse::ANDPS,
+                rd: r0,
+                rn: v0,
+                bits: [0x7fff_ffff_7fff_ffff, 0x7fff_ffff_7fff_ffff],
+                wide: false,
+            });
+            lc.insts.push(MInst::Load { op: LoadOp::V128, rd: v1, mem: mem1 });
+            lc.insts.push(MInst::VAluPoolV {
+                op: sse::ANDPS,
+                rd: r1,
+                rn: v1,
+                bits: [0x7fff_ffff_7fff_ffff, 0x7fff_ffff_7fff_ffff],
+                wide: false,
+            });
+            lc.insts.push(MInst::Jump { target: 1 });
+            let b1_end = lc.insts.len() as u32;
+            lc.mblocks.push(MBlock { id: 1, ir_block: 1, start: b1_start, end: b1_end, ..MBlock::default() });
+            lc
+        };
+
+        type ClobberFn = fn(Reg, Reg) -> MInst;
+        let cases: [(&str, bool, ClobberFn); 4] = [
+            ("mov redefines base", false, |dst, src| MInst::Mov { rd: dst, rm: src }),
+            ("lea redefines base", false, |dst, src| MInst::Lea { sz: Sz::Q, rd: dst, mem: AMode::Base { base: src, disp: 16 } }),
+            ("load redefines base", false, |dst, src| MInst::Load { op: LoadOp::Q64, rd: dst, mem: AMode::Base { base: src, disp: 0 } }),
+            ("lea redefines index", true, |dst, src| MInst::Lea { sz: Sz::Q, rd: dst, mem: AMode::Base { base: src, disp: 8 } }),
+        ];
+
+        for (label, use_index, clobber) in cases {
+            let mut lc = build(use_index, clobber);
+            hoist_pool_consts(&mut lc);
+            let pool_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
+            let mem_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluMem { op: sse::ANDPS, .. })).count();
+            let loads_after = lc.insts.iter().filter(|i| matches!(i, MInst::Load { op: LoadOp::V128, .. })).count();
+            assert_eq!(pool_after, 0, "{label}: VAluPoolV should still hoist");
+            assert_eq!(mem_after, 1, "{label}: only the unclobbered second load may fold into VAluMem");
+            assert_eq!(loads_after, 1, "{label}: clobbered first V128 load must NOT be folded/dropped");
+        }
+    }
+
 }

@@ -2694,7 +2694,19 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     } else if vec_bits == 256 {
         // Keep YMM register pressure below 16 registers and avoid skipping
         // short/medium loops when a single 256-bit vector already carries >= 16 lanes.
-        if vf <= 8 && an.nvec <= 12 && live(2) <= 14 && stride2_pairs.is_empty() && stride2_store_pairs.is_empty() {
+        if nstores == 1
+            && accesses.len() <= 2
+            && nred == 0
+            && n_ordered_fp_red == 0
+            && vf <= 8
+            && an.nvec <= 10
+            && an.splats.len() <= 4
+            && stride2_pairs.is_empty()
+            && stride2_store_pairs.is_empty()
+            && rev.is_empty()
+        {
+            4
+        } else if vf <= 8 && an.nvec <= 12 && live(2) <= 14 && stride2_pairs.is_empty() && stride2_store_pairs.is_empty() {
             2
         } else {
             1
@@ -9740,4 +9752,45 @@ block0(skip: i64, n: i64, init_max: i32, init_min: i32):
             }
         }
     }
+
+    #[test]
+    fn vectorize_avx2_simple_transform_unrolls_4x() {
+        let src = r#"func @clamp_f32(i64, i64) export target_features "avx2" {
+block0(p: i64, n: i64):
+  zero = iconst.i64 0
+  lo = fconst.f32 0xbf800000
+  hi = fconst.f32 0x3f800000
+  jump block1(zero)
+block1(i: i64):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  sh = iconst.i64 2
+  off = ishl i, sh
+  addr = iadd p, off
+  x = load.f32 notrap addr
+  a = fmax x, lo
+  b = fmin a, hi
+  store notrap b, addr
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext)
+block3:
+  return
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[0].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let max_vstores = f.layout.iter().map(|&b| {
+            f.block_insts(b).iter().filter(|&&i| {
+                matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V256)
+            }).count()
+        }).max().unwrap_or(0);
+        assert_eq!(max_vstores, 4, "simple 1-store AVX2 transform should unroll 4x:\n{f}");
+    }
+
 }

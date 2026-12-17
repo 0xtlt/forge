@@ -27,17 +27,25 @@ pub(crate) enum PointerBase {
 pub(crate) struct Pointer {
     pub base: PointerBase,
     pub offset: i64,
+    pub align: Align,
 }
 
 impl Pointer {
     pub fn new(addr: Value) -> Self {
-        Pointer { base: PointerBase::Addr(addr), offset: 0 }
+        Pointer { base: PointerBase::Addr(addr), offset: 0, align: Align::ONE }
     }
-    pub fn stack_slot(ss: StackSlot) -> Self {
-        Pointer { base: PointerBase::Stack(ss), offset: 0 }
+    pub fn new_aligned(addr: Value, align: Align) -> Self {
+        Pointer { base: PointerBase::Addr(addr), offset: 0, align }
+    }
+    pub fn stack_slot_aligned(ss: StackSlot, align: Align) -> Self {
+        Pointer { base: PointerBase::Stack(ss), offset: 0, align }
     }
     pub fn dangling(align: Align) -> Self {
-        Pointer { base: PointerBase::Dangling(align), offset: 0 }
+        Pointer { base: PointerBase::Dangling(align), offset: 0, align }
+    }
+    pub fn with_align(mut self, align: Align) -> Self {
+        self.align = align;
+        self
     }
 
     pub fn get_addr(self, fx: &mut FunctionCx<'_, '_, '_>) -> Value {
@@ -56,12 +64,13 @@ impl Pointer {
     }
 
     pub fn offset_i64(self, fx: &mut FunctionCx<'_, '_, '_>, extra: i64) -> Self {
+        let align = self.align.restrict_for_offset(Size::from_bytes(extra.unsigned_abs()));
         match self.offset.checked_add(extra) {
-            Some(o) if i32::try_from(o).is_ok() => Pointer { base: self.base, offset: o },
+            Some(o) if i32::try_from(o).is_ok() => Pointer { base: self.base, offset: o, align },
             _ => {
                 let a = self.get_addr(fx);
                 let a = fx.bcx.iadd_imm(a, extra);
-                Pointer::new(a)
+                Pointer::new_aligned(a, align)
             }
         }
     }
@@ -70,17 +79,17 @@ impl Pointer {
         match self.base {
             PointerBase::Addr(v) => {
                 let a = fx.bcx.iadd(v, extra);
-                Pointer { base: PointerBase::Addr(a), offset: self.offset }
+                Pointer { base: PointerBase::Addr(a), offset: self.offset, align: Align::ONE }
             }
             PointerBase::Stack(ss) => {
                 let a = fx.bcx.stack_addr(ss, 0);
                 let a = fx.bcx.iadd(a, extra);
-                Pointer { base: PointerBase::Addr(a), offset: self.offset }
+                Pointer { base: PointerBase::Addr(a), offset: self.offset, align: Align::ONE }
             }
             PointerBase::Dangling(align) => {
                 let a = fx.bcx.iconst(fx.ptr_ty(), align.bytes() as i64);
                 let a = fx.bcx.iadd(a, extra);
-                Pointer { base: PointerBase::Addr(a), offset: self.offset }
+                Pointer { base: PointerBase::Addr(a), offset: self.offset, align: Align::ONE }
             }
         }
     }
@@ -102,14 +111,27 @@ impl Pointer {
         }
     }
 
+    fn align_flags(self, ty: Type) -> MemFlags {
+        let ab = self.align.bytes();
+        let mut fl = MemFlags::default();
+        if ab >= 16 {
+            fl = fl.with(MemFlags::ALIGN16);
+        }
+        if ab >= u64::from(ty.bytes()) {
+            fl = fl.with(MemFlags::ALIGNED);
+        }
+        fl
+    }
+
     pub fn load(self, fx: &mut FunctionCx<'_, '_, '_>, ty: Type, flags: MemFlags) -> Value {
         let (a, o, f) = self.addr_and_off(fx);
-        fx.bcx.load(ty, f.with(flags), a, o)
+        fx.bcx.load(ty, f.with(flags).with(self.align_flags(ty)), a, o)
     }
 
     pub fn store(self, fx: &mut FunctionCx<'_, '_, '_>, v: Value, flags: MemFlags) {
         let (a, o, f) = self.addr_and_off(fx);
-        fx.bcx.store(f.with(flags), v, a, o)
+        let ty = fx.bcx.ty(v);
+        fx.bcx.store(f.with(flags).with(self.align_flags(ty)), v, a, o)
     }
 }
 
@@ -555,17 +577,22 @@ impl<'tcx> CPlace<'tcx> {
             return CPlace::for_ptr(ptr, elem_layout);
         }
         let off = fx.bcx.imul_imm(index, size);
-        CPlace::for_ptr(ptr.offset_value(fx, off), elem_layout)
+        let align = ptr.align.restrict_for_offset(elem_layout.size);
+        CPlace::for_ptr(ptr.offset_value(fx, off).with_align(align), elem_layout)
     }
 
     pub fn place_deref(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> CPlace<'tcx> {
         let inner_layout = fx.layout_of(self.layout.ty.builtin_deref(true).unwrap());
         if inner_layout.is_unsized() && fx.type_has_metadata(inner_layout.ty) {
             let (addr, extra) = self.to_cvalue(fx).load_scalar_pair(fx);
-            CPlace::for_ptr_with_extra(Pointer::new(addr), extra, inner_layout)
+            let align = match inner_layout.ty.kind() {
+                ty::Slice(elem) => crate::layout_align(fx.layout_of(*elem)),
+                _ => Align::ONE,
+            };
+            CPlace::for_ptr_with_extra(Pointer::new_aligned(addr, align), extra, inner_layout)
         } else {
             let addr = self.to_cvalue(fx).load_scalar(fx);
-            CPlace::for_ptr(Pointer::new(addr), inner_layout)
+            CPlace::for_ptr(Pointer::new_aligned(addr, crate::layout_align(inner_layout)), inner_layout)
         }
     }
 

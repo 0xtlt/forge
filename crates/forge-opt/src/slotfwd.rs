@@ -581,7 +581,7 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
             flags.0 &= !MemFlags::STACK.0;
             let align = f.slots[s as usize].align;
             if cx.decls.datas[g.index()].align < align || !u64::from(at as u32).is_multiple_of(u64::from(align)) {
-                flags.0 &= !MemFlags::ALIGNED.0;
+                flags.0 &= !(MemFlags::ALIGNED.0 | MemFlags::ALIGN16.0);
             }
         }
     }

@@ -368,7 +368,7 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                     if let Some(fa) = facts.iter().find(|fa| fa.dst.covers(&l)) {
                         let k = l.off - fa.dst.off;
                         if let Ok(k) = i32::try_from(k) {
-                            let mut flags = flags.without(MemFlags::STACK).without(MemFlags::ALIGNED);
+                            let mut flags = flags.without(MemFlags::STACK).without(MemFlags::ALIGNED).without(MemFlags::ALIGN16);
                             if !matches!(fa.src_loc.base, Base::Slot(_)) {
                                 // Dereferenceable here, but not necessarily
                                 // wherever a speculating pass may move it.
@@ -738,7 +738,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
             };
             let l = loc(f, addr, offset as i64, 0);
             let Ok(rel) = i32::try_from(l.off - sl.off) else { break };
-            let flags = flags.without(MemFlags::STACK).without(MemFlags::ALIGNED);
+            let flags = flags.without(MemFlags::STACK).without(MemFlags::ALIGNED).without(MemFlags::ALIGN16);
             new.push((i, InstData::Store { flags, value, addr: d, offset: rel }));
         }
         if new.len() != stores.len() {
@@ -1283,11 +1283,11 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             match *f.inst(ai) {
                 InstData::Load { ty, flags, .. } => {
                     let a = addr_at(f, 0);
-                    f.insts[ai.index()] = InstData::Load { ty, flags: flags.without(MemFlags::ALIGNED), addr: a, offset: r };
+                    f.insts[ai.index()] = InstData::Load { ty, flags: flags.without(MemFlags::ALIGNED).without(MemFlags::ALIGN16), addr: a, offset: r };
                 }
                 InstData::Store { flags, value, .. } => {
                     let a = addr_at(f, 0);
-                    f.insts[ai.index()] = InstData::Store { flags: flags.without(MemFlags::ALIGNED), value, addr: a, offset: r };
+                    f.insts[ai.index()] = InstData::Store { flags: flags.without(MemFlags::ALIGNED).without(MemFlags::ALIGN16), value, addr: a, offset: r };
                 }
                 InstData::MemOp { kind, mut args } => {
                     args[operand as usize] = addr_at(f, r);

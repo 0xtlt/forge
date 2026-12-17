@@ -952,6 +952,52 @@ impl<'a> Lower<'a> {
         if !reads_b {
             self.consume(args[1]);
         }
+        if self.c.avx
+            && let InLanePlan::UnImm { src, op: sse::PSHUFD, imm } = plan
+        {
+            let src_arg = match src {
+                LaneSrc::A => args[0],
+                LaneSrc::B => args[1],
+            };
+            let src_val = self.f.resolve(src_arg);
+            let lane = imm & 3;
+            if imm == lane * 0x55
+                && let Some(d_load) = self.f.value_inst(src_val)
+                && self.c.inst_block[d_load.index()] == self.c.inst_block[inst.index()]
+                && self.c.inst_color[d_load.index()] == self.c.inst_color[inst.index()]
+                && let InstData::Load { ty: Type::V128, flags, addr, offset } = *self.f.inst(d_load)
+                && !flags.contains(MemFlags::VOLATILE)
+                && let Some(off) = offset.checked_add(i32::from(lane) * 4)
+            {
+                let addr_r = self.f.resolve(addr);
+                self.consume(src_arg);
+                self.c.uses[addr_r.index()] += 1;
+                let base = self.reg(addr_r);
+                self.emit(MInst::VexBroadcastMem {
+                    op: sse::BROADCASTSS,
+                    wide: false,
+                    rd,
+                    mem: AMode::Base { base, disp: off },
+                });
+                return;
+            }
+            let fp_domain = matches!(
+                self.f.value_inst_data(src_val),
+                Some(
+                    InstData::VBinary { shape: VecShape::F32x4 | VecShape::F64x2, .. }
+                    | InstData::VUnary { shape: VecShape::F32x4 | VecShape::F64x2, .. }
+                    | InstData::Splat { shape: VecShape::F32x4 | VecShape::F64x2, .. }
+                    | InstData::VFcmp { .. }
+                    | InstData::VSelect { .. }
+                    | InstData::Load { ty: Type::V128, .. },
+                )
+            );
+            if fp_domain {
+                let rn = self.reg(src_val);
+                self.emit(MInst::VAluImm { op: sse::SHUFPS, rd, rn, rm: rn, imm });
+                return;
+            }
+        }
         let ra = reads_a.then(|| self.reg(args[0]));
         let rb = reads_b.then(|| self.reg(args[1]));
         self.emit_in_lane_plan(false, plan, rd, ra, rb);
@@ -2589,4 +2635,21 @@ block0(a: v256, b: v256):
             }
         }
     }
+
+    #[test]
+    fn avx_broadcast_shuffle_of_load_v128_emits_vbroadcastss() {
+        let ir = r#"func @f(i64) -> v128 export target_features "avx" {
+block0(p: i64):
+  v = load.v128 notrap p
+  b0 = shuffle v, v, [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+  b2 = shuffle v, v, [8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11]
+  r = vfadd.f32x4 b0, b2
+  return r
+}
+"#;
+        let insts = lower(ir);
+        let bcasts = insts.iter().filter(|i| matches!(i, MInst::VexBroadcastMem { op: sse::BROADCASTSS, wide: false, .. })).count();
+        assert_eq!(bcasts, 2, "expected 2 vbroadcastss memory ops:\n{insts:#?}");
+    }
+
 }

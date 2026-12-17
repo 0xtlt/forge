@@ -332,12 +332,12 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             match base {
                 crate::alias::Base::Slot(s) => {
                     let slot = &f.slots[s.index()];
-                    let aligned = !flags.contains(MemFlags::ALIGNED) || (slot.align >= ty.bytes() && off % size == 0);
+                    let aligned = (!flags.contains(MemFlags::ALIGNED) || (slot.align >= ty.bytes() && off % size == 0)) && (!flags.contains(MemFlags::ALIGN16) || (slot.align >= 16 && off % 16 == 0));
                     aligned && off >= 0 && off <= i64::from(slot.size) - size
                 }
                 crate::alias::Base::Sym(Symbol::Data(id)) => {
                     let d = cx.decls.data(id);
-                    let aligned = !flags.contains(MemFlags::ALIGNED) || (d.align >= ty.bytes() && off % size == 0);
+                    let aligned = (!flags.contains(MemFlags::ALIGNED) || (d.align >= ty.bytes() && off % size == 0)) && (!flags.contains(MemFlags::ALIGN16) || (d.align >= 16 && off % 16 == 0));
                     // Exclude imports and weak definitions: a weak symbol may
                     // be overridden at link time by a smaller definition.
                     !matches!(d.linkage, Linkage::Import | Linkage::WeakImport | Linkage::Weak)
@@ -419,8 +419,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                         && {
                             let slot = &f.slots[s.index()];
                             let size = i64::from(ty.bytes());
-                            let aligned = !flags.contains(MemFlags::ALIGNED)
-                                || (slot.align >= ty.bytes() && l.off % size == 0);
+                            let aligned = (!flags.contains(MemFlags::ALIGNED)
+                                || (slot.align >= ty.bytes() && l.off % size == 0))
+                                && (!flags.contains(MemFlags::ALIGN16) || (slot.align >= 16 && l.off % 16 == 0));
                             size <= 8 && aligned && l.off >= 0 && l.off <= i64::from(slot.size) - size
                         });
                     let need_stack_proof = if in_arg || in_slot_notrap || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
@@ -432,8 +433,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                         let crate::alias::Base::Slot(s) = l.base else { continue };
                         let slot = &f.slots[s.index()];
                         let size = i64::from(ty.bytes());
-                        let aligned = !flags.contains(MemFlags::ALIGNED)
-                            || (slot.align >= ty.bytes() && l.off % size == 0);
+                        let aligned = (!flags.contains(MemFlags::ALIGNED)
+                            || (slot.align >= ty.bytes() && l.off % size == 0))
+                            && (!flags.contains(MemFlags::ALIGN16) || (slot.align >= 16 && l.off % 16 == 0));
                         if size > 8 || !aligned || l.off < 0 || l.off > i64::from(slot.size) - size {
                             continue;
                         }

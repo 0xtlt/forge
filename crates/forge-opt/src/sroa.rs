@@ -2951,14 +2951,15 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
         let InstData::Load { flags: lf, addr: la, offset: lo, .. } = *f.inst(l) else { unreachable!() };
         let InstData::Store { flags: sf, addr: sa, offset: so, .. } = *f.inst(st) else { unreachable!() };
         // Each piece sits at a multiple of its width from the start of the
-        // wider access: an aligned access stays aligned.
+        // wider access: an aligned access stays aligned, while `ALIGN16` only
+        // survives shifts that are multiples of 16 bytes.
         let (lf, sf) = (lf.without(MemFlags::BOOL), sf.without(MemFlags::BOOL));
         let mut loads = Vec::with_capacity(pieces.len());
         let mut stores = Vec::with_capacity(pieces.len());
         for &(p, ty) in &pieces {
-            let (li, lv) = make1(f, InstData::Load { ty, flags: lf, addr: la, offset: lo + p as i32 }, ty);
+            let (li, lv) = make1(f, InstData::Load { ty, flags: lf.shifted(p), addr: la, offset: lo + p as i32 }, ty);
             loads.push(li);
-            stores.push(f.make_inst(InstData::Store { flags: sf, value: lv, addr: sa, offset: so + p as i32 }, &[]));
+            stores.push(f.make_inst(InstData::Store { flags: sf.shifted(p), value: lv, addr: sa, offset: so + p as i32 }, &[]));
         }
         at.insert(l, loads);
         at.insert(st, stores);
@@ -7148,5 +7149,59 @@ block0(src: i64, dst: i64):
         let scalar_loads = count_insts(f, |d| matches!(d, InstData::Load { ty: Type::I64, .. }));
         assert!(memops >= 1, "expected post-call 160B memcpy to stay MemOp:\n{f}");
         assert_eq!(scalar_loads, 0, "large RW synced slot must not be scalarized:\n{f}");
+    }
+
+    #[test]
+    fn split_wide_copies_clears_align16_on_non_16b_piece() {
+        let src = r#"func @copy_f32_pair(i64, i64) export {
+  ss0 = slot 16 align 16
+block0(src: i64, dst: i64):
+  sp = stack_addr ss0
+  w = load.i64 notrap aligned align16 src
+  store notrap aligned align16 w, sp
+  a = load.f32 notrap aligned align16 sp
+  b = load.f32 notrap aligned sp+4
+  s = fadd a, b
+  store notrap aligned align16 s, sp
+  w2 = load.i64 notrap aligned align16 sp
+  store notrap aligned align16 w2, dst
+  return
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[0].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let mut saw_load0 = false;
+        let mut saw_load4 = false;
+        let mut saw_store0 = false;
+        let mut saw_store4 = false;
+        for (_, i) in f.layout_insts() {
+            match *f.inst(i) {
+                InstData::Load { ty: Type::F32, flags, offset: 0, .. } => {
+                    assert!(flags.contains(MemFlags::ALIGN16), "load at +0 should keep align16:\n{f}");
+                    saw_load0 = true;
+                }
+                InstData::Load { ty: Type::F32, flags, offset: 4, .. } => {
+                    assert!(!flags.contains(MemFlags::ALIGN16), "load at +4 must clear align16:\n{f}");
+                    saw_load4 = true;
+                }
+                InstData::Store { flags, value, offset: 0, .. } if f.value_type(value) == Type::F32 => {
+                    assert!(flags.contains(MemFlags::ALIGN16), "store at +0 should keep align16:\n{f}");
+                    saw_store0 = true;
+                }
+                InstData::Store { flags, value, offset: 4, .. } if f.value_type(value) == Type::F32 => {
+                    assert!(!flags.contains(MemFlags::ALIGN16), "store at +4 must clear align16:\n{f}");
+                    saw_store4 = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_load0 && saw_load4 && saw_store0 && saw_store4,
+            "expected split f32 loads and stores at +0 and +4:\n{f}"
+        );
     }
 }
