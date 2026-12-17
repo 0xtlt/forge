@@ -2372,7 +2372,7 @@ mod tests {
 
     const MASK: &str = "0xffffffff, 0xffffffff";
 
-    fn lower(ir: &str) -> Vec<MInst> {
+    fn lower_parts(ir: &str) -> (Vec<MInst>, Vec<MBlock>) {
         let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         let (_, f) = m.defined_funcs().next().unwrap();
@@ -2385,7 +2385,11 @@ mod tests {
         let mut c = LowerCtx::default();
         c.set_features(features, wide, false);
         Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        c.insts
+        (c.insts, c.mblocks)
+    }
+
+    fn lower(ir: &str) -> Vec<MInst> {
+        lower_parts(ir).0
     }
 
     /// A function of two `v128` returning one, with `body` computing `r`.
@@ -3078,10 +3082,38 @@ block3:
 
     #[test]
     fn nv12_row_lowers_duplicated_words_to_byte_shuffle() {
-        let insts = lower(NV12_ROW);
+        const MASK_QWORDS: [u64; 4] = [0x8004_0080_8004_0080, 0x800c_0880_800c_0880, 0x8004_0080_8004_0080, 0x800c_0880_800c_0880];
+        let (insts, blocks) = lower_parts(NV12_ROW);
         let n = |pred: &dyn Fn(&MInst) -> bool| insts.iter().filter(|i| pred(i)).count();
         assert_eq!(n(&|i| matches!(i, MInst::VexUnMem256 { op: sse::PMOVZXBD, .. })), 2, "{insts:#?}");
-        assert_eq!(n(&|i| matches!(i, MInst::VexAluPool256 { op: sse::PSHUFB, .. })), 1, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexAluPool256 { op: sse::PSHUFB, .. })), 0, "{insts:#?}");
+        assert_eq!(n(&|i| matches!(i, MInst::VexAlu256 { op: sse::PSHUFB, .. })), 1, "{insts:#?}");
+        // The shuffle mask is materialized once in the entry block and used
+        // as a register operand, not a per-block RIP-relative memory load.
+        let masks: Vec<_> = insts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, mi)| match mi {
+                MInst::VConst256 { bits, .. } if *bits == MASK_QWORDS => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(masks.len(), 1, "{insts:#?}");
+        let entry = blocks.iter().find(|mb| mb.id == 0).expect("entry block");
+        assert!(
+            (entry.start as usize..entry.end as usize).contains(&masks[0]),
+            "mask definition outside entry block {entry:?}: {insts:#?}"
+        );
+        let mask_reg = match insts[masks[0]] {
+            MInst::VConst256 { rd, .. } => rd,
+            _ => unreachable!(),
+        };
+        let shuffle = insts.iter().find_map(|mi| match *mi {
+            MInst::VexAlu256 { op: sse::PSHUFB, rd, rn, rm } => Some((rd, rn, rm)),
+            _ => None,
+        });
+        let (_, _, rm) = shuffle.expect("register vpshufb missing");
+        assert_eq!(rm, mask_reg, "{insts:#?}");
         // The loads were folded into the widening instructions, so no separate
         // load, splat duplicate, register-source widening, permute or shift remains.
         assert_eq!(n(&|i| matches!(i, MInst::Load { .. })), 0, "{insts:#?}");
@@ -3094,6 +3126,25 @@ block3:
                 assert!(matches!(mem, AMode::Index { .. } | AMode::Base { .. }), "{mem:?}");
             }
         }
+    }
+
+    #[test]
+    fn unrelated_i32x8_shift_does_not_materialize_duplicated_u16_mask() {
+        let insts = lower(r#"
+func @f(v256) -> v256 export target_features "avx2" {
+block0(a: v256):
+  sh0 = vconst 0x800000008, 0x800000008
+  sh8 = vconcat sh0, sh0
+  r = vishl.i32x8 a, sh8
+  return r
+}
+"#);
+        let mask = [0x8004_0080_8004_0080u64, 0x800c_0880_800c_0880, 0x8004_0080_8004_0080, 0x800c_0880_800c_0880];
+        assert!(
+            !insts.iter().any(|mi| matches!(*mi, MInst::VConst256 { bits, .. } if bits == mask)),
+            "unrelated shift got the duplicated-u16 mask: {insts:#?}"
+        );
+        assert!(!insts.iter().any(|mi| matches!(mi, MInst::VexAlu256 { op: sse::PSHUFB, .. })));
     }
 
     #[test]

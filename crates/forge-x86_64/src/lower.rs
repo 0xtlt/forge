@@ -164,6 +164,9 @@ pub struct LowerCtx {
     order: Vec<Block>,
     /// Vreg holding the incoming struct-return pointer (returned in rax).
     sret: Option<Reg>,
+    /// Virtual YMM register holding the duplicated-u16 `vpshufb` mask loaded
+    /// once at entry, when pre-scanned for a matching shift chain.
+    pub(super) pshufb_mask: Option<Reg>,
     // output
     pub insts: Vec<MInst>,
     pub mblocks: Vec<MBlock>,
@@ -814,6 +817,7 @@ impl<'a> Lower<'a> {
         c.has_v512_call_ret = false;
         c.consts512.clear();
         c.consts256.clear();
+        c.pshufb_mask = None;
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
@@ -894,6 +898,7 @@ impl<'a> Lower<'a> {
             let InstData::Iconst { imm, .. } = *f.value_inst_data(k)? else { return None };
             Some(imm as u64 & f.value_type(k).mask() & f.value_type(v).mask())
         };
+        let mut has_i32x8_shl = false;
         for &b in &c.order {
             let mut color = 0u32;
             for &inst in f.block_insts(b) {
@@ -943,6 +948,9 @@ impl<'a> Lower<'a> {
                         }
                     }
                     _ => {}
+                }
+                if matches!(d, InstData::VBinary { op: BinaryOp::Ishl, shape: VecShape::I32x8, .. }) {
+                    has_i32x8_shl = true;
                 }
                 // A lifetime marker emits nothing: loads fold across it. A
                 // sync barrier (an acquire/seqcst load, an atomic write or a
@@ -1136,6 +1144,28 @@ impl<'a> Lower<'a> {
             }
         } else if self.c.has_emit_order {
             self.c.loop_of.resize(f.blocks.len(), NONE);
+        }
+
+        let pre_scan_mask = !self.c.fast && self.c.avx2 && has_i32x8_shl;
+        if pre_scan_mask {
+            let mut found = false;
+            'scan: for idx in 0..self.c.order.len() {
+                let b = self.c.order[idx];
+                for &i in self.f.block_insts(b) {
+                    if matches!(
+                        self.f.inst(i),
+                        InstData::VBinary { op: BinaryOp::Ishl, shape: VecShape::I32x8, .. }
+                    ) && self.matches_duplicated_u16_shift_256(i)
+                    {
+                        found = true;
+                        break 'scan;
+                    }
+                }
+            }
+            if found {
+                let mask = self.new_vec();
+                self.c.pshufb_mask = Some(mask);
+            }
         }
 
         for k in 0..self.c.order.len() {
@@ -2167,6 +2197,9 @@ impl<'a> Lower<'a> {
         if is_entry {
             self.c.cur.clear();
             self.lower_params()?;
+            if let Some(mask) = self.c.pshufb_mask {
+                self.emit(MInst::VConst256 { rd: mask, bits: shuffle::duplicated_u16_shift_mask_qwords() });
+            }
             let cur = std::mem::take(&mut self.c.cur);
             self.c.rev.extend(cur.iter().rev());
             self.c.cur = cur;

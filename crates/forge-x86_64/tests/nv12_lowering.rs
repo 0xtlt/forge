@@ -146,14 +146,27 @@ fn nv12_row_folds_loads_and_duplicated_words_into_byte_shuffle() {
         assert!(line.contains("qword ptr [r") && !line.contains("rsp"), "folded widen source: {line}");
         assert!(line.contains("ymm"), "row widening must be 256-bit: {line}");
     }
-    assert!(has("vpshufb"), "byte shuffle missing:\n{dis}");
+    let shuffle_lines: Vec<_> = lines.iter().filter(|l| l.contains("vpshufb")).collect();
+    assert_eq!(shuffle_lines.len(), 1, "byte shuffle missing or duplicated:\n{dis}");
+    for line in &shuffle_lines {
+        assert!(line.contains("ymm"), "byte shuffle must be 256-bit: {line}");
+        assert!(!line.contains("rip") && !line.contains("ptr ["), "vpshufb still reads its mask from memory: {line}\n{dis}");
+    }
+    let mask_loads: Vec<_> = lines
+        .iter()
+        .filter(|l| (l.contains("vmovups") || l.contains("vmovdqu")) && l.contains("ptr [rip"))
+        .collect();
+    assert_eq!(mask_loads.len(), 1, "mask must be materialized once in a register:\n{dis}");
+    let mask_pos = lines.iter().position(|l| *l == *mask_loads[0]).unwrap();
+    let shuffle_pos = lines.iter().position(|l| l.contains("vpshufb")).unwrap();
+    assert!(mask_pos < shuffle_pos, "mask load is not hoisted before the shuffle:\n{dis}");
     assert!(!has("vpmovzxwd"), "u16 widen chain should be replaced:\n{dis}");
     assert!(!has("vpermd") && !has("vpslld"), "permute/shift chain should be replaced:\n{dis}");
     assert!(!has("vmovddup"), "redundant splat duplicate:\n{dis}");
     assert!(!has("vmovsd"), "separate 8-byte load was not folded:\n{dis}");
     assert!(!has("vinserti128"), "vconcat was not eliminated:\n{dis}");
     let insns = lines.iter().filter(|l| !l.contains("nop") && !l.contains("int3")).count();
-    assert!(insns <= 20, "row kernel is {insns} instructions:\n{dis}");
+    assert!(insns <= 21, "row kernel is {insns} instructions:\n{dis}");
 }
 
 #[test]
