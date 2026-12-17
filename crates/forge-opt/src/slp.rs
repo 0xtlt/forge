@@ -3015,6 +3015,20 @@ fn slp_loops(f: &mut Function, x86_64: bool) -> bool {
         if f.block_params(h).len() >= 2 && slp_loop(f, h, b, x86_64) {
             changed = true;
         }
+    }
+    changed
+}
+
+/// [`carry_lanes`] over every two-block loop: a pass of its own, after
+/// `dce`. The scalar operations SLP leaves dead are gone by then and no
+/// longer count as uses of the carried lanes; a lane with any other use
+/// stays scalar.
+pub fn run_carry_lanes(f: &mut Function, cx: &PassCtx) -> bool {
+    if f.ptr_32 && !cx.decls.wasm_simd() {
+        return false;
+    }
+    let mut changed = false;
+    for (h, b) in crate::vectorize::two_block_loops(f) {
         changed |= carry_lanes(f, h, b);
     }
     changed
@@ -3036,6 +3050,10 @@ fn slp_loops(f: &mut Function, x86_64: bool) -> bool {
 /// broadcasts the same lane of the current input for its own tap: that value
 /// is the next trip's parameter. Without one, the vector is carried and each
 /// lane is broadcast from it.
+///
+/// A parameter another live instruction reads stays scalar, so this runs
+/// after `dce` ([`run_carry_lanes`]): SLP leaves the scalar operations it
+/// replaced in the function until then, and they read the carried lanes.
 fn carry_lanes(f: &mut Function, h: Block, b: Block) -> bool {
     if f.block_params(h).len() < 2 || f.entry_block() == Some(h) {
         return false;
@@ -4137,7 +4155,7 @@ block3:
 
     #[test]
     fn sliding_window_splats_become_the_trips_broadcasts() {
-        let f = carried(&window(BROADCASTS, ["c1", "c2"], EXIT), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let f = carried(&window(BROADCASTS, ["c1", "c2"], EXIT), &["slp", "dce", "carry_lanes", "dce"], &[0, 1, 2, 7, 40]);
         let (h, b) = (f.layout[1], f.layout[2]);
         assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
@@ -4146,7 +4164,7 @@ block3:
 
     #[test]
     fn sliding_window_splats_broadcast_from_a_carried_vector() {
-        let f = carried(&window("", ["v", "v"], EXIT), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let f = carried(&window("", ["v", "v"], EXIT), &["slp", "dce", "carry_lanes", "dce"], &[0, 1, 2, 7, 40]);
         let (h, b) = (f.layout[1], f.layout[2]);
         assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
@@ -4188,7 +4206,7 @@ block3:
   return r
 }
 "#;
-        let f = carried(src, &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[0, 1, 2, 7, 40]);
         let (h, b) = (f.layout[1], f.layout[2]);
         assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
@@ -4198,7 +4216,7 @@ block3:
     #[test]
     fn lane_parameters_read_elsewhere_stay_scalars() {
         let exit = "  r = extractlane.i32x4 acc, 0\n  r2 = iadd r, x\n  r3 = iadd r2, y\n  return r3";
-        let f = carried(&window(BROADCASTS, ["c1", "c2"], exit), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let f = carried(&window(BROADCASTS, ["c1", "c2"], exit), &["slp", "dce", "carry_lanes", "dce"], &[0, 1, 2, 7, 40]);
         assert_eq!(kinds(&f, f.layout[2]).0, 2, "{f}");
     }
 
@@ -4235,7 +4253,7 @@ block3:
   return r
 }
 "#;
-        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[1, 2, 7, 40]);
         let h = f.layout[1];
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
         assert_eq!(tys, [Type::I64, Type::V128, Type::V128, Type::V128], "{f}");
@@ -4276,11 +4294,58 @@ block3:
   return r
 }
 "#;
-        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[1, 2, 7, 40]);
         let (h, b) = (f.layout[1], f.layout[2]);
         assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
         assert_eq!(tys, [Type::I64, Type::V128, Type::V128, Type::V128], "{f}");
+    }
+
+    /// SLP leaves the scalar operations it replaced in the function until
+    /// `dce`; while they are there they read the carried lane. The pass
+    /// runs after `dce`, so it still sees a lane that feeds one splat.
+    #[test]
+    fn carried_lane_is_found_after_the_scalar_operations_slp_replaced_die() {
+        let src = r#"
+func @f(i64) -> f32 export {
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a = fconst.f32 0x40a00000
+  b = fconst.f32 0x447a0000
+  k = vconst 0x1122334455667788, 0x99aabbccddeeff00
+  init = vconst 0, 0
+  jump block1(zero, a, b, init)
+block1(i: i64, x: f32, y: f32, acc: v128):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  v = vbxor.i32x4 acc, k
+  sx = splat.f32x4 x
+  sy = splat.f32x4 y
+  d0 = fmul x, y
+  d1 = fadd d0, x
+  u = vbxor.i32x4 acc, sx
+  w = viadd.i32x4 u, sy
+  s = viadd.i32x4 v, w
+  x2 = extractlane.f32x4 v, 2
+  y2 = extractlane.f32x4 v, 1
+  next = iadd i, one
+  jump block1(next, x2, y2, s)
+block3:
+  r = extractlane.i32x4 acc, 0
+  r2 = bitcast.f32 r
+  return r2
+}
+"#;
+        // Before `dce`, `x` has three uses and stays scalar.
+        let early = carried(src, &["slp", "carry_lanes", "dce"], &[1, 2, 7, 40]);
+        assert_eq!(kinds(&early, early.layout[2]), (2, 2, 0), "{early}");
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[1, 2, 7, 40]);
+        let (h, b) = (f.layout[1], f.layout[2]);
+        assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
+        let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
+        assert_eq!(tys, [Type::I64, Type::V128, Type::V128], "{f}");
     }
 
     /// A bitcast result may also feed scalar operations (some go dead only
@@ -4324,7 +4389,7 @@ block3:
   return r
 }
 "#;
-        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[1, 2, 7, 40]);
         let b = f.layout[2];
         // The shared-bitcast scalar splat stays; the two lane splats become
         // broadcasts of carried parameters. Their scalar uses keep the old
