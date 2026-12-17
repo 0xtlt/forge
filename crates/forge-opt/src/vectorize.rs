@@ -17,7 +17,10 @@
 //!   all-zero/any-nonzero reductions (a lane value tested for zero, combined
 //!   with `and`/`or` or a select), ordered floating-point reductions
 //!   (`fadd`/`fsub` of the param and a vectorized value, accumulated in strict
-//!   left-to-right IEEE-754 order with no reassociation), or unchanged.
+//!   left-to-right IEEE-754 order with no reassociation), accumulator-first
+//!   floating-point min/max reductions (`fmin`/`fmax` of the param and a
+//!   vectorized value, packed into lanes before one horizontal reduction), or
+//!   unchanged.
 //! * Only what the stores and reductions need is vectorized: unit-stride
 //!   loads and stores (address = loop-invariant base + induction * element
 //!   size), grouped contiguous tuples of `G` elements when every store
@@ -420,7 +423,10 @@ enum ZeroRedKind {
 enum ParamKind {
     /// `p' = p + step`.
     Ind { step: i64 },
-    /// `r' = op(r, x)` (`isub`: r on the left); `upd` is `r'`.
+    /// `r' = op(r, x)` (`isub`: r on the left); `upd` is `r'`. Float
+    /// `fmin`/`fmax` are allowed only with the accumulator on the left: on the
+    /// min/max total order any grouping of non-NaN lanes agrees, and a NaN
+    /// accumulator (all such lanes hold the same quieted init) wins every tie.
     Red { op: BinaryOp, upd: Value, x: Value },
     /// Boolean all-zero / any-nonzero reduction over a vector lane value `val`.
     ZeroRed { kind: ZeroRedKind, upd: Value, val: Value },
@@ -1369,6 +1375,7 @@ fn avx2_v256_ok(
             match op {
                 BinaryOp::Iadd | BinaryOp::Isub => true,
                 BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => t.bits() <= 32,
+                BinaryOp::Fmin | BinaryOp::Fmax => matches!(t, Type::F32 | Type::F64),
                 _ => false,
             }
         }
@@ -2027,6 +2034,20 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         if matches!(ty, Type::F32 | Type::F64) {
             let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(a)? else { return None };
             let (x, y) = (f.resolve(x), f.resolve(y));
+            if matches!(op, BinaryOp::Fmin | BinaryOp::Fmax) {
+                // Only accumulator-first min/max: `fmin/fmax` quiet the first
+                // of two NaNs, so lane packing and the horizontal fold must
+                // keep the same operand order as the scalar recurrence.
+                if x == p && y != p {
+                    let upd = a;
+                    if !defined_in_loop(upd) || uses.get(&p).copied().unwrap_or(0) != 1 || uses.get(&upd).copied().unwrap_or(0) != 1 {
+                        return None;
+                    }
+                    params.push(ParamKind::Red { op, upd, x: y });
+                    continue;
+                }
+                return None;
+            }
             let (other, acc_lhs) = match op {
                 BinaryOp::Fadd if x == p && y != p => (y, true),
                 BinaryOp::Fadd if y == p && x != p => (x, false),
@@ -9238,6 +9259,478 @@ block3:
             let cx_ae = PassCtx { decls: &mae.decls, level: crate::OptLevel::O3, attrs: None };
             assert!(run(mae.bodies[0].as_mut().unwrap(), &cx_ae), "AArch64 should vectorize elementwise i64 {op}");
             verify_module(&mae).unwrap();
+        }
+    }
+
+    // ---- accumulator-first float min/max reductions ----
+
+    fn float_minmax_edge_bits(ty: Type) -> Vec<u128> {
+        let mut v: Vec<u128> = match ty {
+            Type::F32 => [
+                0x0000_0000u32, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 0x0000_0001, 0x8000_0001,
+                0x007f_ffff, 0x807f_ffff, 0x0080_0000, 0x3f80_0000, 0xbf80_0000, 0x7f7f_ffff,
+                0xff7f_ffff, 0x7fc0_0000, 0xffc0_0000, 0x7fc0_1234, 0x7fc0_dead, 0x7f80_0001,
+                0x7fbf_abcd, 0xffbf_1234,
+            ].into_iter().map(u128::from).collect(),
+            Type::F64 => [
+                0x0000_0000_0000_0000u64, 0x8000_0000_0000_0000, 0x7ff0_0000_0000_0000,
+                0xfff0_0000_0000_0000, 0x0000_0000_0000_0001, 0x8000_0000_0000_0001,
+                0x000f_ffff_ffff_ffff, 0x800f_ffff_ffff_ffff, 0x0010_0000_0000_0000,
+                0x3ff0_0000_0000_0000, 0xbff0_0000_0000_0000, 0x7fef_ffff_ffff_ffff,
+                0xffef_ffff_ffff_ffff, 0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0000,
+                0x7ff8_0000_1234_5678, 0x7ff8_0000_dead_beef, 0x7ff0_0000_0000_0001,
+                0x7ff7_abcd_1234_5678, 0xfff7_1234_5678_9abc,
+            ].into_iter().map(u128::from).collect(),
+            _ => unreachable!(),
+        };
+        while v.len() < 160 {
+            let i = v.len();
+            let bits = match ty {
+                Type::F32 => ((i as f32) * 0.37 - 30.0).to_bits() as u128,
+                Type::F64 => (((i as f64) * 0.37 - 30.0).to_bits()) as u128,
+                _ => unreachable!(),
+            };
+            v.push(bits);
+        }
+        v
+    }
+
+    fn float_minmax_inits(ty: Type) -> Vec<u128> {
+        match ty {
+            Type::F32 => vec![
+                f32::NEG_INFINITY.to_bits() as u128,
+                f32::INFINITY.to_bits() as u128,
+                0x0000_0000,
+                0x8000_0000,
+                100.0f32.to_bits() as u128,
+                (-100.0f32).to_bits() as u128,
+                0x7fc0_1234,
+                0xffc0_5678,
+                0x7f80_0001,
+                0xff80_0002,
+            ],
+            Type::F64 => vec![
+                f64::NEG_INFINITY.to_bits() as u128,
+                f64::INFINITY.to_bits() as u128,
+                0x0000_0000_0000_0000,
+                0x8000_0000_0000_0000,
+                100.0f64.to_bits() as u128,
+                (-100.0f64).to_bits() as u128,
+                0x7ff8_0000_1234_5678,
+                0xfff8_0000_dead_beef,
+                0x7ff0_0000_0000_0001,
+                0xfff0_0000_0000_0002,
+            ],
+            _ => unreachable!(),
+        }
+    }
+
+    // A pointer-walk loop acc = op(acc, x) (or op(x, acc) when acc_first is false).
+    fn float_minmax_source(ty: Type, op: BinaryOp, acc_first: bool, avx2: bool) -> String {
+        let (t, bt, sh, step) = match ty {
+            Type::F32 => ("f32", "i32", 2, 4),
+            Type::F64 => ("f64", "i64", 3, 8),
+            _ => unreachable!(),
+        };
+        let bits = float_minmax_edge_bits(ty);
+        let data = match ty {
+            Type::F32 => f32_bytes_data(&bits.iter().map(|&b| f32::from_bits(b as u32)).collect::<Vec<_>>()),
+            Type::F64 => f64_bytes_data(&bits.iter().map(|&b| f64::from_bits(b as u64)).collect::<Vec<_>>()),
+            _ => unreachable!(),
+        };
+        let update = match (op, acc_first) {
+            (BinaryOp::Fmax, true) => "fmax acc, x",
+            (BinaryOp::Fmax, false) => "fmax x, acc",
+            (BinaryOp::Fmin, true) => "fmin acc, x",
+            (BinaryOp::Fmin, false) => "fmin x, acc",
+            _ => unreachable!(),
+        };
+        let features = if avx2 { " target_features \"avx2\"" } else { "" };
+        format!(
+            r#"
+data @mem local rodata align 32 = "{data}"
+func @kernel(i64, i64, {bt}) -> {bt} export{features} {{
+block0(pa: i64, n: i64, init_bits: {bt}):
+  p0 = nonnull.i64 pa
+  init = bitcast.{t} init_bits
+  sh = iconst.i64 {sh}
+  len = ishl n, sh
+  end = iadd p0, len
+  jump block1(p0, init)
+block1(p: i64, acc: {t}):
+  go = icmp ne p, end
+  brif go, block2, block3
+block2:
+  x = load.{t} notrap p
+  acc2 = {update}
+  step = iconst.i64 {step}
+  p2 = iadd p, step
+  jump block1(p2, acc2)
+block3:
+  bits = bitcast.{bt} acc
+  return bits
+}}
+func @drive(i64, i64, {bt}) -> {bt} export {{
+block0(skip: i64, n: i64, init_bits: {bt}):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n, init_bits)
+  return r
+}}
+"#
+        )
+    }
+
+    fn float_minmax_fold_source(ty: Type, op: BinaryOp, avx2: bool) -> String {
+        let (t, bt, sh) = match ty {
+            Type::F32 => ("f32", "i32", 2),
+            Type::F64 => ("f64", "i64", 3),
+            _ => unreachable!(),
+        };
+        let bits = float_minmax_edge_bits(ty);
+        let data = match ty {
+            Type::F32 => f32_bytes_data(&bits.iter().map(|&b| f32::from_bits(b as u32)).collect::<Vec<_>>()),
+            Type::F64 => f64_bytes_data(&bits.iter().map(|&b| f64::from_bits(b as u64)).collect::<Vec<_>>()),
+            _ => unreachable!(),
+        };
+        let update = if op == BinaryOp::Fmax { "fmax acc, x" } else { "fmin acc, x" };
+        let features = if avx2 { " target_features \"avx2\"" } else { "" };
+        format!(
+            r#"
+data @mem local rodata align 32 = "{data}"
+func @kernel(i64, i64, {bt}) -> {bt} export{features} {{
+block0(pa: i64, n: i64, init_bits: {bt}):
+  p0 = nonnull.i64 pa
+  init = bitcast.{t} init_bits
+  zero = iconst.i64 0
+  empty = icmp eq n, zero
+  brif empty, block3(init), block1
+block1:
+  jump block2(zero, init)
+block2(i: i64, acc: {t}):
+  sh = iconst.i64 {sh}
+  off = ishl i, sh
+  at = iadd p0, off
+  x = load.{t} notrap at
+  next = {update}
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq n, i2
+  brif done, block3(next), block2(i2, next)
+block3(r: {t}):
+  bits = bitcast.{bt} r
+  return bits
+}}
+func @drive(i64, i64, {bt}) -> {bt} export {{
+block0(skip: i64, n: i64, init_bits: {bt}):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n, init_bits)
+  return r
+}}
+"#
+        )
+    }
+
+    fn optimize_with_target(source: &str, target: &str) -> (Module, Module) {
+        let original = parse_module(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        crate::optimize_module_hooked_for_target(
+            &mut optimized,
+            crate::OptLevel::O3,
+            None,
+            target,
+            crate::InlinePolicy::Default,
+        );
+        verify_module(&optimized).unwrap();
+        (original, optimized)
+    }
+
+    fn assert_float_minmax_vector(m: &Module, ty: Type, op: BinaryOp, shape: VecShape) {
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        let mut vbinary = false;
+        let mut vreduce = false;
+        let mut extracts = 0usize;
+        for (_, i) in f.layout_insts() {
+            match *f.inst(i) {
+                InstData::VBinary { op: o, shape: s, .. } if o == op && s == shape => vbinary = true,
+                InstData::VReduce { op: o, shape: s, .. } if o == op && s == shape => vreduce = true,
+                InstData::ExtractLane { .. } => extracts += 1,
+                _ => {}
+            }
+        }
+        assert!(vbinary, "missing {op:?}.{shape:?} vector update:\n{f}");
+        assert!(vreduce, "missing {op:?}.{shape:?} horizontal reduction:\n{f}");
+        assert_eq!(extracts, 0, "float min/max reduction must pack lanes, not extract them one by one:\n{f}");
+        let _ = ty;
+    }
+
+    fn float_minmax_expected(ty: Type, op: BinaryOp, init: u128, bits: &[u128], acc_first: bool) -> u128 {
+        bits.iter().fold(init, |acc, &x| {
+            if acc_first {
+                float_minmax_bits(ty, acc, x, op == BinaryOp::Fmax)
+            } else {
+                float_minmax_bits(ty, x, acc, op == BinaryOp::Fmax)
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_float_minmax(
+        original: &Module,
+        optimized: &Module,
+        ty: Type,
+        op: BinaryOp,
+        bits: &[u128],
+        init: u128,
+        skips: &[usize],
+        lens: &[i64],
+        acc_first: bool,
+    ) {
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let elem = ty.bytes() as i64;
+        let mask = if ty == Type::F32 { u32::MAX as u64 } else { u64::MAX };
+        for &skip in skips {
+            for &n in lens {
+                let init_arg = match ty {
+                    Type::F32 => Val::i32(init as u32 as i32),
+                    Type::F64 => Val::i64(init as u64 as i64),
+                    _ => unreachable!(),
+                };
+                let args = [Val::i64((skip as i64) * elem), Val::i64(n), init_arg];
+                let before = run_outcome(original, driver, &args, 100_000);
+                let after = run_outcome(optimized, driver, &args, 100_000);
+                assert!(before.result.is_ok(), "{ty:?} {op:?} init={init:#x} skip={skip} n={n}: original {:?}", before.result);
+                assert!(after.result.is_ok(), "{ty:?} {op:?} init={init:#x} skip={skip} n={n}: optimized {:?}", after.result);
+                let got_before = before.result.as_ref().unwrap()[0].as_u64();
+                let got_after = after.result.as_ref().unwrap()[0].as_u64();
+                let expected = float_minmax_expected(ty, op, init, &bits[skip..skip + n as usize], acc_first) as u64;
+                assert_eq!(got_before & mask, expected & mask, "reference {ty:?} {op:?} init={init:#x} skip={skip} n={n}");
+                assert_eq!(got_after & mask, expected & mask, "optimized {ty:?} {op:?} init={init:#x} skip={skip} n={n}");
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("{ty:?} {op:?} init={init:#x} skip={skip} n={n}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn float_minmax_reductions_vectorize_and_refine() {
+        let lens = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 35, 36, 63, 64, 65, 127, 128, 129];
+        for ty in [Type::F32, Type::F64] {
+            let bits = float_minmax_edge_bits(ty);
+            for op in [BinaryOp::Fmax, BinaryOp::Fmin] {
+                for (target, avx2, shape) in [
+                    ("x86_64-unknown-linux-gnu", false, if ty == Type::F32 { VecShape::F32x4 } else { VecShape::F64x2 }),
+                    ("x86_64-unknown-linux-gnu", true, if ty == Type::F32 { VecShape::F32x8 } else { VecShape::F64x4 }),
+                    ("aarch64-unknown-linux-gnu", false, if ty == Type::F32 { VecShape::F32x4 } else { VecShape::F64x2 }),
+                ] {
+                    let source = float_minmax_source(ty, op, true, avx2);
+                    let (original, optimized) = optimize_with_target(&source, target);
+                    assert_float_minmax_vector(&optimized, ty, op, shape);
+                    for &init in &float_minmax_inits(ty) {
+                        check_float_minmax(&original, &optimized, ty, op, &bits, init, &[0, 1, 3], &lens, true);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_minmax_bottom_tested_fold_vectorizes_and_refines() {
+        let lens = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65];
+        for ty in [Type::F32, Type::F64] {
+            let bits = float_minmax_edge_bits(ty);
+            for op in [BinaryOp::Fmax, BinaryOp::Fmin] {
+                for (avx2, shape) in [
+                    (false, if ty == Type::F32 { VecShape::F32x4 } else { VecShape::F64x2 }),
+                    (true, if ty == Type::F32 { VecShape::F32x8 } else { VecShape::F64x4 }),
+                ] {
+                    let source = float_minmax_fold_source(ty, op, avx2);
+                    let (original, optimized) = optimize_with_target(&source, "x86_64-unknown-linux-gnu");
+                    assert_float_minmax_vector(&optimized, ty, op, shape);
+                    for &init in &float_minmax_inits(ty) {
+                        check_float_minmax(&original, &optimized, ty, op, &bits, init, &[0, 1], &lens, true);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_minmax_rhs_order_stays_scalar_and_refines() {
+        for ty in [Type::F32, Type::F64] {
+            let bits = float_minmax_edge_bits(ty);
+            for op in [BinaryOp::Fmax, BinaryOp::Fmin] {
+                let source = float_minmax_source(ty, op, false, false);
+                let (_, optimized, changed) = vectorize_kernel(&source);
+                assert!(!changed, "RHS-order float min/max must stay scalar:\n{optimized:#?}");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VBinary { op: o, .. } | InstData::VReduce { op: o, .. } if o == op)));
+                let (original_o3, optimized_o3) = optimize_with_target(&source, "x86_64-unknown-linux-gnu");
+                let f3 = optimized_o3.body(optimized_o3.decls.func_by_name("kernel").unwrap()).unwrap();
+                assert!(!f3.layout_insts().any(|(_, i)| matches!(*f3.inst(i), InstData::VBinary { op: o, .. } | InstData::VReduce { op: o, .. } if o == op)));
+                for &init in &float_minmax_inits(ty) {
+                    check_float_minmax(&original_o3, &optimized_o3, ty, op, &bits, init, &[0, 1], &[0, 1, 2, 3, 4, 7, 8, 9, 16, 17, 33], false);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_minmax_wasm_stays_scalar() {
+        let source = r#"
+ptr32
+wasm_simd
+data @mem local rodata align 16 zero 256
+func @kernel(i32, i32) -> f32 export {
+block0(pa: i32, n: i32):
+  zero = iconst.i32 0
+  init = fconst.f32 0xff800000
+  jump block1(pa, zero, init)
+block1(p: i32, i: i32, acc: f32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  x = load.f32 notrap p
+  acc2 = fmax acc, x
+  four = iconst.i32 4
+  p2 = iadd p, four
+  one = iconst.i32 1
+  i2 = iadd i, one
+  jump block1(p2, i2, acc2)
+block3:
+  return acc
+}
+"#;
+        let (_, optimized, changed) = vectorize_kernel(source);
+        assert!(!changed, "float min/max reductions must stay scalar on wasm32 for now:\n{optimized:#?}");
+    }
+
+    #[test]
+    fn float_minmax_mixed_width_store_and_reduction_refines() {
+        let a_bits = float_minmax_edge_bits(Type::F32);
+        let b_bits = float_minmax_edge_bits(Type::F64);
+        let a32 = f32_bytes_data(&a_bits.iter().map(|&b| f32::from_bits(b as u32)).collect::<Vec<_>>());
+        let b64 = f64_bytes_data(&b_bits.iter().map(|&b| f64::from_bits(b as u64)).collect::<Vec<_>>());
+        let source = format!(
+            r#"
+data @a32 local rodata align 32 = "{a32}"
+data @b64 local rodata align 32 = "{b64}"
+data @dst64 local data align 32 zero 1280
+func @kernel(i64, i64, i64, i64, i32) -> i32 export {{
+  noalias_args 0 1 2
+block0(pa: i64, pb: i64, pd: i64, n: i64, init_bits: i32):
+  init = bitcast.f32 init_bits
+  zero = iconst.i64 0
+  jump block1(zero, init)
+block1(i: i64, acc: f32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  three = iconst.i64 3
+  o32 = ishl i, two
+  o64 = ishl i, three
+  xa = iadd pa, o32
+  xb = iadd pb, o64
+  xd = iadd pd, o64
+  x = load.f32 notrap xa
+  y = load.f64 notrap xb
+  w = fadd y, y
+  store notrap w, xd
+  acc2 = fmax acc, x
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, acc2)
+block3:
+  bits = bitcast.i32 acc
+  return bits
+}}
+func @drive(i64, i64, i32) -> i32 export {{
+block0(skip: i64, n: i64, init_bits: i32):
+  base = symbol_addr @a32
+  pa = iadd base, skip
+  pb = symbol_addr @b64
+  pd = symbol_addr @dst64
+  r = call @kernel(pa, pb, pd, n, init_bits)
+  return r
+}}
+"#
+        );
+        let (original, optimized) = optimize_with_target(&source, "x86_64-unknown-linux-gnu");
+        assert_float_minmax_vector(&optimized, Type::F32, BinaryOp::Fmax, VecShape::F32x4);
+        let lens = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33];
+        for &init in &float_minmax_inits(Type::F32) {
+            check_float_minmax(&original, &optimized, Type::F32, BinaryOp::Fmax, &a_bits, init, &[0, 1, 3], &lens, true);
+        }
+    }
+
+    #[test]
+    fn float_minmax_two_reductions_in_one_loop_refine() {
+        let bits = float_minmax_edge_bits(Type::F32);
+        let data = f32_bytes_data(&bits.iter().map(|&b| f32::from_bits(b as u32)).collect::<Vec<_>>());
+        let source = format!(
+            r#"
+data @mem local rodata align 32 = "{data}"
+func @kernel(i64, i64, i32, i32) -> i64 export {{
+block0(pa: i64, n: i64, init_max: i32, init_min: i32):
+  p0 = nonnull.i64 pa
+  imax = bitcast.f32 init_max
+  imin = bitcast.f32 init_min
+  sh = iconst.i64 2
+  len = ishl n, sh
+  end = iadd p0, len
+  jump block1(p0, imax, imin)
+block1(p: i64, amax: f32, amin: f32):
+  go = icmp ne p, end
+  brif go, block2, block3
+block2:
+  x = load.f32 notrap p
+  mx = fmax amax, x
+  mn = fmin amin, x
+  four = iconst.i64 4
+  p2 = iadd p, four
+  jump block1(p2, mx, mn)
+block3:
+  bm = bitcast.i32 amax
+  bn = bitcast.i32 amin
+  wm = uext.i64 bm
+  wn = uext.i64 bn
+  both = bxor wm, wn
+  return both
+}}
+func @drive(i64, i64, i32, i32) -> i64 export {{
+block0(skip: i64, n: i64, init_max: i32, init_min: i32):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  r = call @kernel(p, n, init_max, init_min)
+  return r
+}}
+"#
+        );
+        for (target, shape) in [
+            ("x86_64-unknown-linux-gnu", VecShape::F32x4),
+            ("x86_64-unknown-linux-gnu", VecShape::F32x8),
+            ("aarch64-unknown-linux-gnu", VecShape::F32x4),
+        ] {
+            let src = if shape == VecShape::F32x8 { source.replacen(" export {", " export target_features \"avx2\" {", 1) } else { source.clone() };
+            let (original, optimized) = optimize_with_target(&src, target);
+            assert_float_minmax_vector(&optimized, Type::F32, BinaryOp::Fmax, shape);
+            assert_float_minmax_vector(&optimized, Type::F32, BinaryOp::Fmin, shape);
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for &init_max in &float_minmax_inits(Type::F32)[..4] {
+                for &init_min in &float_minmax_inits(Type::F32)[..4] {
+                    for &n in &[0i64, 1, 2, 3, 4, 7, 8, 9, 16, 17, 32, 33, 64, 65] {
+                        let args = [Val::i64(0), Val::i64(n), Val::i32(init_max as u32 as i32), Val::i32(init_min as u32 as i32)];
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        assert!(before.result.is_ok());
+                        let exp = (float_minmax_expected(Type::F32, BinaryOp::Fmax, init_max, &bits[..n as usize], true) ^ float_minmax_expected(Type::F32, BinaryOp::Fmin, init_min, &bits[..n as usize], true)) as u64;
+                        let want = exp & 0xffff_ffff;
+                        assert_eq!(before.result.as_ref().unwrap()[0].as_u64() & 0xffff_ffff, want);
+                        check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("n={n}: {e}"));
+                    }
+                }
+            }
         }
     }
 }

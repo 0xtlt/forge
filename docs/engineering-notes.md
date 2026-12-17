@@ -2870,8 +2870,9 @@ constant without a name, whose data each codegen unit names for itself.
 * Rust panic unwinding on Windows ARM64 MSVC. Foreign
   exceptions are treated like LLVM does (cleanups run, `catch_unwind`
   aborts on them) but are untested.
-* Vectorization of float reductions (would reorder sums: Rust has no
-  fast-math), strided or early-exit loops. Only the common
+* Vectorization of float reductions other than strict left-to-right
+  `fadd`/`fsub` and accumulator-first `fmin`/`fmax` (no general
+  reassociation: Rust has no fast-math), strided or early-exit loops. Only the common
   `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and
   larger SIMD types are emulated lane by lane.
 * Inline assembly with register classes outside

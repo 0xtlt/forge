@@ -1243,3 +1243,45 @@ int main(void) {
         assert!(out.trim_end().ends_with("bad 0"), "{tag}:\n{out}");
     }
 }
+
+/// Exact bit patterns for float min/max reductions, including distinct
+/// signaling/quiet NaN payloads, signed zeros and infinities. Unlike the
+/// lane-wise tests above, these return raw scalar bits so payload quieting
+/// and operand-order NaNs are compared exactly.
+#[test]
+fn vec_reduce_minmax_exact_bits() {
+    require_cc!();
+    let mut cases = Vec::new();
+    for s in FLOAT_SHAPES {
+        for op in ["fmin", "fmax"] {
+            let body = if s.lane_ty() == Type::F32 {
+                format!("q = vreduce_{op}.{s} a\n  bits = bitcast.i32 q\n  r = uext.i64 bits")
+            } else {
+                format!("q = vreduce_{op}.{s} a\n  r = bitcast.i64 q")
+            };
+            cases.push(Case { body, scalar: Some(Type::I64), fshape: None });
+        }
+    }
+    let mut ins = inputs();
+    // Pack four f32 lanes / two f64 lanes; every vector holds NaN/zero/inf
+    // payloads that distinguish operand order and double-NaN quieting.
+    let mut vectors: Vec<u128> = Vec::new();
+    let f32v = |l: [u32; 4]| (l[0] as u128) | ((l[1] as u128) << 32) | ((l[2] as u128) << 64) | ((l[3] as u128) << 96);
+    let f64v = |l: [u64; 2]| (l[0] as u128) | ((l[1] as u128) << 64);
+    vectors.push(f32v([0x7fc0_1234, 0x7fc0_dead, 0x7f80_0001, 0xffc0_0001]));
+    vectors.push(f32v([0x7f80_0001, 0x7fbf_abcd, 0xffbf_1234, 0x7fc0_5678]));
+    vectors.push(f32v([0x7f80_0000, 0x0000_0000, 0x8000_0000, 0x3f80_0000]));
+    vectors.push(f32v([0x8000_0000, 0x0000_0000, 0xffc0_1234, 0x7fc0_1234]));
+    vectors.push(f32v([0x0000_0000, 0x8000_0000, 0x8000_0000, 0x0000_0000]));
+    vectors.push(f64v([0x7ff8_0000_1234_5678, 0x7ff8_0000_dead_beef]));
+    vectors.push(f64v([0x7ff0_0000_0000_0001, 0x7ff7_abcd_1234_5678]));
+    vectors.push(f64v([0x7ff0_0000_0000_0000, 0x0000_0000_0000_0000]));
+    vectors.push(f64v([0x8000_0000_0000_0000, 0x0000_0000_0000_0000]));
+    vectors.push(f64v([0x7ff8_0000_0000_0000, 0x3ff0_0000_0000_0000]));
+    let n = vectors.len();
+    for k in 0..n {
+        ins.push([vectors[k], vectors[(k + 1) % n], vectors[(k + 3) % n]]);
+        ins.push([vectors[k], vectors[k], vectors[(k + 6) % n]]);
+    }
+    run_cases_with("vec_reduce_minmax_exact", &cases, &ins);
+}

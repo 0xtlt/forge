@@ -593,22 +593,25 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The reduction of an integer vector by an associative and commutative
-    /// operation the lanes have natively (wrapping add, min and max), folded
-    /// in halves: the high 128 bits onto the low ones, the high qword
-    /// (`pshufd`), the high dword, then shifts within the low dword, and
-    /// lane 0 read once. A byte sum ends in `psadbw`, which adds
-    /// the eight low bytes exactly: its low byte is their wrapping sum.
-    /// `log2(lanes)` vector operations instead of an extract and a scalar
-    /// operation per lane, in one dependency chain. Returns `false` (and
-    /// emits nothing) for the other reductions.
+    /// The reduction of a vector by an associative and commutative operation
+    /// the lanes have natively (wrapping add, integer min and max, and float
+    /// min/max), folded in halves: the high 128 bits onto the low ones, the
+    /// high qword (`pshufd`), the high dword, then shifts within the low dword,
+    /// and lane 0 read once. A byte sum ends in `psadbw`, which adds the eight
+    /// low bytes exactly: its low byte is their wrapping sum. `log2(lanes)`
+    /// vector operations instead of an extract and a scalar operation per
+    /// lane, in one dependency chain. Float min/max use the left-biased
+    /// vector op: a numeric lane always wins, and if every lane is NaN the
+    /// leftmost one (quieted) is returned, matching the ordered scalar fold.
+    /// Returns `false` (and emits nothing) for the other reductions.
     pub(super) fn vreduce_tree(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<bool> {
         let native = match op {
             BinaryOp::Iadd => true,
             BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => shape.lane_bits() < 64,
+            BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
             _ => false,
         };
-        if shape.is_float() || !native || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
+        if !native || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
             return Ok(false);
         }
         let (shape, mut acc) = if shape.bits() == 256 {
