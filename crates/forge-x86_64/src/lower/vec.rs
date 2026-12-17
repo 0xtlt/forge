@@ -2781,9 +2781,38 @@ block2:
     }
 
     #[test]
+    fn float_minmax_reductions_fold_halves() {
+        let pshufd = |i: &MInst| matches!(i, MInst::VUnImm { op: sse::PSHUFD, .. });
+        // (op, shape, vector op, vector op count, pshufd count)
+        for (op, shape, vop, ops, shufs) in [
+            ("fmin", "f32x4", sse::MINPS, 4, 2),
+            ("fmax", "f32x4", sse::MAXPS, 4, 2),
+            ("fmin", "f64x2", sse::MINPD, 2, 1),
+            ("fmax", "f64x2", sse::MAXPD, 2, 1),
+            ("fmin", "f32x8", sse::MINPS, 6, 2),
+            ("fmax", "f32x8", sse::MAXPS, 6, 2),
+            ("fmin", "f64x4", sse::MINPD, 4, 1),
+            ("fmax", "f64x4", sse::MAXPD, 4, 1),
+        ] {
+            let insts = reduce(op, shape);
+            let what = format!("{op}.{shape}: {insts:#?}");
+            assert_eq!(count(&insts, vop), ops, "{what}");
+            assert_eq!(n(&insts, pshufd), shufs, "{what}");
+            // No scalar lane-by-lane min/max fallback: only the final
+            // scalar return moves, and no integer lane extraction.
+            assert_eq!(n(&insts, |i| matches!(i, MInst::FMinMax { .. })), 0, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VExtr { .. } | MInst::XmmToGpr { .. })), 0, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::Alu { .. } | MInst::Cmov { .. } | MInst::FCmov { .. })), 0, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::FMov { .. })), 2, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VHalfHi { .. })), usize::from(VecShape::from_name(shape).unwrap().bits() == 256), "{what}");
+        }
+    }
+
+    #[test]
     fn reductions_without_a_lane_operation_stay_lane_by_lane() {
         // No 64-bit lane min or max before AVX-512, and float reductions
-        // keep their order (rounding and NaNs).
+        // that are not associative on the min/max total order keep their
+        // left-to-right order (rounding and NaNs).
         let insts = reduce("umax", "i64x2");
         assert_eq!(n(&insts, |i| matches!(i, MInst::VExtr { .. })), 2, "{insts:#?}");
         let insts = reduce("fadd", "f32x4");

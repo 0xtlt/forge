@@ -9552,6 +9552,13 @@ block0(skip: i64, n: i64, init_bits: {bt}):
                         check_float_minmax(&original, &optimized, ty, op, &bits, init, &[0, 1], &lens, true);
                     }
                 }
+                let source = float_minmax_fold_source(ty, op, false);
+                let (original, optimized) = optimize_with_target(&source, "aarch64-unknown-linux-gnu");
+                let shape = if ty == Type::F32 { VecShape::F32x4 } else { VecShape::F64x2 };
+                assert_float_minmax_vector(&optimized, ty, op, shape);
+                for &init in &float_minmax_inits(ty) {
+                    check_float_minmax(&original, &optimized, ty, op, &bits, init, &[0, 1], &lens, true);
+                }
             }
         }
     }
