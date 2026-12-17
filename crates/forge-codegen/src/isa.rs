@@ -458,7 +458,7 @@ pub struct CompiledFunction {
     /// increasing offset; empty without debug info.
     pub lines: Vec<(u32, u64)>,
     /// Place this function in the cold text section (`__TEXT,__text_cold` on Mach-O,
-    /// `.text.unlikely` on ELF, `.text$cold` on COFF).
+    /// `.text.unlikely` on ELF, `.text$z` on COFF).
     #[serde(default)]
     pub cold: bool,
     /// Base register or CFA that [`Self::debug_slots`] offsets are relative to.
@@ -616,6 +616,13 @@ pub struct CodegenContext {
     pub fast: bool,
     /// Preserve x86-64 ELF jump-table references for post-link tools.
     pub relocatable_jump_tables: bool,
+    /// Whether the function is cold enough to skip optional fetch padding:
+    /// placed in a cold section by the caller's layout, or (without one) a
+    /// `cold` declaration that a measured hot PGO entry count overrides.
+    /// `noreturn` alone never skips: diverging (`-> !`) functions commonly
+    /// host hot loops. `None` lets the target infer the same predicate.
+    /// Targets apply it only where cold text is link-isolated from hot text.
+    pub function_cold: Option<bool>,
 }
 
 impl CodegenContext {

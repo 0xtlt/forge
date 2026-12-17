@@ -648,6 +648,31 @@ pub fn compile_functions(
     compile_functions_with_layout(isa, module, threads, None, false, false)
 }
 
+/// Whether function `id` is placed in a cold section under `layout`.
+fn placed_cold(module: &ir::Module, layout: Option<&forge_opt::pgo::PgoLayout>, id: ir::FuncId) -> bool {
+    match layout {
+        Some(l) => l.is_cold.get(id.index()).copied().unwrap_or(false),
+        None => {
+            let d = module.decls.func(id);
+            d.cold || d.noreturn
+        }
+    }
+}
+
+/// Whether function `id` may skip optional fetch padding: it must be cold
+/// *and* end up in a cold section (a `noreturn`-only declaration is placed
+/// in the cold section, as on main, but never skips padding here, and a
+/// measured hot PGO entry count overrides a static `cold` hint). Diverging
+/// (`-> !`) functions commonly host hot worker/event loops, so `noreturn`
+/// alone never skips padding.
+fn padding_cold(module: &ir::Module, layout: Option<&forge_opt::pgo::PgoLayout>, id: ir::FuncId) -> bool {
+    match layout {
+        Some(l) => l.is_cold.get(id.index()).copied().unwrap_or(false),
+        None => module.decls.func(id).cold
+            && module.body(id).is_none_or(|f| f.pgo_entry_count.is_none_or(|count| count == 0)),
+    }
+}
+
 /// Compiles every defined function of `module`, emitting them in `layout.order`
 /// and marking cold functions with `CompiledFunction::cold = true` when `layout`
 /// is supplied.
@@ -688,6 +713,7 @@ fn compile_functions_with_layout(
             return Ok(compiled);
         }
         ctx.relocatable_jump_tables = relocatable_jump_tables;
+        ctx.function_cold = Some(padding_cold(module, layout, id));
         let mut compiled = isa.compile_function(decls, f, ctx)?;
         compiled.align = compiled.align.max(decls.func(id).align);
         if let (Some(c), Some(key)) = (&cache, key) {
@@ -733,13 +759,7 @@ fn compile_functions_with_layout(
     let mut funcs = Vec::with_capacity(work.len());
     for (k, r) in out.into_iter().enumerate() {
         let mut cf = r.unwrap()?;
-        cf.cold = match layout {
-            Some(l) => l.is_cold.get(work[k].0.index()).copied().unwrap_or(false),
-            None => {
-                let d = module.decls.func(work[k].0);
-                d.cold || d.noreturn
-            }
-        };
+        cf.cold = placed_cold(module, layout, work[k].0);
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
     }
@@ -1103,14 +1123,21 @@ block0(x: i64):
   r = iadd x, k
   return r
 }
+func @nr_fn(i64) export noreturn {
+block0(x: i64):
+  k = iconst.i64 3
+  r = iadd x, k
+  trap 1
+}
 "#;
         let m = ir::parse::parse_module(IR).unwrap();
-        for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"] {
             let opts = CompileOptions { triple: triple.to_string(), opt_level: OptLevel::O3, verify: true, threads: 1, ..Default::default() };
             let bytes = compile_module(m.clone(), &opts).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
             let mut saw_hot = false;
             let mut saw_cold = false;
+            let mut saw_nr = false;
             for sym in obj.symbols() {
                 let Ok(name) = sym.name() else { continue };
                 let Some(sec_idx) = sym.section_index() else { continue };
@@ -1131,9 +1158,158 @@ block0(x: i64):
                         assert!(sec_name.starts_with(".text.unlikely."), "{sec_name}");
                     }
                 }
+                if name == "nr_fn" || name == "_nr_fn" {
+                    saw_nr = true;
+                    if triple.contains("apple") {
+                        assert_eq!(sec_name, "__text_cold", "{sec_name}");
+                    } else {
+                        assert!(sec_name.starts_with(".text.unlikely."), "{sec_name}");
+                    }
+                }
             }
-            assert!(saw_hot && saw_cold, "{triple}: missing symbols");
+            assert!(saw_hot && saw_cold && saw_nr, "{triple}: missing symbols");
         }
+    }
+
+    #[test]
+    fn layout_cold_placement_controls_fetch_padding_without_shifting_hot_layout() {
+        fn loop_fn(name: &str, attrs: &str) -> String {
+            format!(
+                "func @{name}(i64, i64) -> i64 export{attrs} {{\nblock0(n: i64, x: i64):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  next = iadd i, one\n  jump block1(next, a)\nblock3:\n  return acc\n}}\n"
+            )
+        }
+        let m = ir::parse::parse_module(&format!("{}{}", loop_fn("hot_fn", ""), loop_fn("cold_fn", " cold"))).unwrap();
+        ir::verify::verify_module(&m).unwrap();
+        let ids: Vec<_> = m.defined_funcs().map(|(id, _)| id).collect();
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+            let isa = lookup_isa(triple).unwrap();
+            // Padding skips only where cold text is link-isolated from hot
+            // text (Mach-O `__text_cold`); on ELF shrinking cold functions
+            // would shift hot ones (rust-lld interleaves `.text.unlikely.*`).
+            let elf = triple.contains("linux");
+            let align = |funcs: &[(ir::FuncId, CompiledFunction)], name: &str| {
+                let id = m.decls.func_by_name(name).unwrap();
+                let (_, cf) = funcs.iter().find(|(fid, _)| *fid == id).unwrap();
+                (cf.align, cf.cold)
+            };
+
+            // Without a layout, cold/noreturn declarations route to the cold
+            // section; only isolated formats shrink the padding.
+            let (plain, _) = compile_functions_with_layout(&*isa, &m, 1, None, false, false).unwrap();
+            assert!(align(&plain, "hot_fn").0 >= 16, "{triple}");
+            let (a, cold) = align(&plain, "cold_fn");
+            assert!(cold, "{triple}: cold_fn routes to the cold section");
+            if elf {
+                assert!(a >= 16, "{triple}: ELF keeps cold fetch padding");
+            } else {
+                assert_eq!(a, 4, "{triple}");
+            }
+
+            // A layout that keeps a cold-declared function in hot `.text` (as
+            // pinned-hot or unmatched PGO does) must not shrink its alignment:
+            // that would shift every following hot function's fetch offsets.
+            let all_hot = forge_opt::pgo::PgoLayout { order: ids.clone(), is_cold: vec![false; ids.len()] };
+            let (pinned, _) = compile_functions_with_layout(&*isa, &m, 1, Some(&all_hot), false, false).unwrap();
+            assert!(align(&pinned, "cold_fn").0 >= 16, "{triple}: hot placement was shrunk");
+            assert!(!align(&pinned, "cold_fn").1);
+
+            // Conversely a layout that places an ordinary function in a cold
+            // section gets the same placement and (outside ELF) padding skip.
+            let mut is_cold = vec![false; ids.len()];
+            is_cold[m.decls.func_by_name("hot_fn").unwrap().index()] = true;
+            let placed = forge_opt::pgo::PgoLayout { order: ids.clone(), is_cold };
+            let (cold, _) = compile_functions_with_layout(&*isa, &m, 1, Some(&placed), false, false).unwrap();
+            let (a, c) = align(&cold, "hot_fn");
+            assert!(c, "{triple}");
+            if elf {
+                assert!(a >= 16, "{triple}");
+            } else {
+                assert_eq!(a, 4, "{triple}");
+            }
+        }
+    }
+
+    #[test]
+    fn cold_function_padding_does_not_shift_hot_text_bytes() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+        fn loop_fn(name: &str, attrs: &str) -> String {
+            format!(
+                "func @{name}(i64, i64) -> i64 export{attrs} {{\nblock0(n: i64, x: i64):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  next = iadd i, one\n  jump block1(next, a)\nblock3:\n  return acc\n}}\n"
+            )
+        }
+        let opts = CompileOptions {
+            triple: "x86_64-unknown-linux-gnu".into(),
+            opt_level: OptLevel::O3,
+            verify: true,
+            threads: 1,
+            function_sections: false,
+            ..Default::default()
+        };
+        let hot_only = ir::parse::parse_module(&loop_fn("hot_fn", "")).unwrap();
+        let with_cold = ir::parse::parse_module(&format!("{}{}", loop_fn("hot_fn", ""), loop_fn("cold_fn", " cold"))).unwrap();
+        let hot_obj = compile_module(hot_only, &opts).unwrap();
+        let cold_obj = compile_module(with_cold, &opts).unwrap();
+        let (a, b) = (object::File::parse(&*hot_obj).unwrap(), object::File::parse(&*cold_obj).unwrap());
+        let sec = |o: &object::File<'_>, name: &str| -> (Vec<u8>, u64) {
+            let s = o.section_by_name(name).unwrap();
+            (s.data().unwrap().to_vec(), o.symbols().find(|sym| sym.name().ok() == Some("hot_fn")).unwrap().address())
+        };
+        let (hot_a, addr_a) = sec(&a, ".text");
+        let (hot_b, addr_b) = sec(&b, ".text");
+        assert_eq!((hot_a, addr_a), (hot_b, addr_b), "cold function shifted hot .text");
+        let cold_sec = b.section_by_name(".text.unlikely.").expect("cold section");
+        assert!(cold_sec.size() > 0);
+        // Shrinking a cold function must not change the cold section's
+        // alignment either: rust-lld places input sections at their natural
+        // alignment, so a smaller `.text.unlikely.` alignment would shift
+        // every following section (see the fetch-padding gate).
+        assert!(cold_sec.align() >= 16, "cold section lost its fetch padding alignment: {}", cold_sec.align());
+        assert_eq!(cold_sec.align(), b.section_by_name(".text").unwrap().align());
+    }
+
+    #[test]
+    fn noreturn_functions_route_cold_but_keep_fetch_padding() {
+        fn loop_fn(name: &str, attrs: &str) -> String {
+            format!(
+                "func @{name}(i64, i64) export{attrs} {{\nblock0(n: i64, x: i64):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  next = iadd i, one\n  jump block1(next, a)\nblock3:\n  trap 1\n}}\n"
+            )
+        }
+        let m = ir::parse::parse_module(&format!("{}{}", loop_fn("plain_fn", ""), loop_fn("nr_fn", " noreturn"))).unwrap();
+        ir::verify::verify_module(&m).unwrap();
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin"] {
+            let isa = lookup_isa(triple).unwrap();
+            let (funcs, _) = compile_functions_with_layout(&*isa, &m, 1, None, false, false).unwrap();
+            let get = |name: &str| {
+                let id = m.decls.func_by_name(name).unwrap();
+                &funcs.iter().find(|(fid, _)| *fid == id).unwrap().1
+            };
+            let (plain, nr) = (get("plain_fn"), get("nr_fn"));
+            assert!(!plain.cold, "{triple}");
+            assert!(nr.cold, "{triple}: noreturn keeps its cold-section routing");
+            assert!(nr.align >= 16, "{triple}: noreturn lost fetch padding");
+            assert_eq!(nr.code, plain.code, "{triple}: only placement may differ for a `-> !` loop");
+        }
+    }
+
+    #[test]
+    fn pgo_zero_without_layout_keeps_fetch_padding_for_non_cold_function() {
+        // Without a layout a PGO-zero plain function is placed in hot
+        // `.text`, so it must keep hot fetch padding; only `cold`-declared
+        // functions skip padding there.
+        let ir = "func @plain_fn(i64, i64) -> i64 export {\nblock0(n: i64, x: i64):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  next = iadd i, one\n  jump block1(next, a)\nblock3:\n  return acc\n}\n";
+        let mk = |pgo: Option<u64>| {
+            let mut m = ir::parse::parse_module(ir).unwrap();
+            ir::verify::verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("plain_fn").unwrap();
+            m.bodies[id.index()].as_mut().unwrap().pgo_entry_count = pgo;
+            let isa = lookup_isa("x86_64-apple-darwin").unwrap();
+            let (funcs, _) = compile_functions_with_layout(&*isa, &m, 1, None, false, false).unwrap();
+            let (_, cf) = &funcs[0];
+            (cf.align, cf.cold)
+        };
+        let zero = mk(Some(0));
+        assert!(zero.0 >= 16, "base align kept: {zero:?}");
+        assert!(!zero.1, "PGO zero alone must not make a plain function cold-placed");
     }
 
     #[test]

@@ -286,6 +286,22 @@ impl TargetIsa for X64Isa {
     ) -> Result<CompiledFunction, CodegenError> {
         let features = X86Features::of(decls, func);
         let vregs = VecRegs::of(func, features)?;
+        // Cold functions skip optional fetch padding only where their cold
+        // text is link-isolated from hot text, so shrinking it cannot shift
+        // hot functions across fetch-block boundaries: Mach-O `__text_cold`
+        // and COFF `.text$z` are separate from the hot sections, while ELF
+        // linkers (rust-lld) interleave `.text.unlikely.*` with hot `.text`
+        // in input order. COFF weak definitions use per-symbol `.text$<name>`
+        // COMDAT subsections that merge with hot `.text` in name order rather
+        // than `.text$z`, so they keep padding too.
+        let isolated = match self.triple.format {
+            forge_codegen::BinaryFormat::MachO => true,
+            forge_codegen::BinaryFormat::Coff => decls
+                .func_by_name(&func.name)
+                .is_none_or(|id| decls.func(id).linkage != forge_ir::Linkage::Weak),
+            _ => false,
+        };
+        let cold_padding = (ctx.function_cold.unwrap_or_else(|| lower::inferred_padding_cold(decls, func))) && isolated;
         // Unwind edges in the form the lowering expects (already the case
         // for modules compiled through `forge::compile_module`).
         let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
@@ -301,7 +317,7 @@ impl TargetIsa for X64Isa {
             let o = forge_codegen::wineh::outline(func, decls)
                 .map_err(|e| CodegenError::Unsupported(format!("{}: MSVC C++ EH: {e}", func.name)))?;
             if let Some(o) = o {
-                return self.compile_funclets(decls, func, &o, ctx);
+                return self.compile_funclets(decls, func, &o, ctx, cold_padding);
             }
         }
         let legal = forge_codegen::legalize::legalize_i128(func, decls, &mut ctx.legalize)?;
@@ -327,6 +343,7 @@ impl TargetIsa for X64Isa {
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             s.lower.frame_pointers = self.frame_pointers;
             s.lower.fast = ctx.fast;
+            s.lower.cold_padding = Some(cold_padding);
             s.emit.relocatable_jump_tables = self.elf() && ctx.relocatable_jump_tables;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
@@ -351,6 +368,7 @@ impl X64Isa {
         func: &Function,
         o: &forge_codegen::wineh::Outlined,
         ctx: &mut CodegenContext,
+        cold_padding: bool,
     ) -> Result<CompiledFunction, CodegenError> {
         let named = |m: String| CodegenError::Unsupported(format!("{}: MSVC C++ EH: {m}", func.name));
         let id = decls.func_by_name(&func.name).ok_or_else(|| named("the function is not declared".into()))?;
@@ -382,7 +400,7 @@ impl X64Isa {
         }
         let slot_coloring = forge_codegen::stack_slots::color_stack_slots(func, decls, None, &orig_size, &orig_align);
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent { slot_coloring }, None, (features, vregs), ctx)?);
+        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent { slot_coloring }, None, (features, vregs), ctx, cold_padding)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
         for fl in &o.funclets[1..] {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
@@ -390,7 +408,7 @@ impl X64Isa {
             let legal = forge_codegen::legalize::legalize_i128(&fl.func, decls, &mut ctx.legalize)?;
             let fl_func = legal.as_ref().unwrap_or(&fl.func);
             let fl_vregs = VecRegs::of(fl_func, features)?;
-            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (features, fl_vregs), ctx)?);
+            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (features, fl_vregs), ctx, cold_padding)?);
         }
         funclets::assemble(o, pieces, id, typeinfo).map_err(|e| match e {
             CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
@@ -409,6 +427,7 @@ impl X64Isa {
         landing_of: Option<forge_ir::FuncId>,
         (features, vregs): (X86Features, VecRegs),
         ctx: &mut CodegenContext,
+        cold_padding: bool,
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
@@ -420,6 +439,7 @@ impl X64Isa {
             s.lower.tls = None;
             s.lower.frame_pointers = FramePointers::Always;
             s.lower.fast = ctx.fast;
+            s.lower.cold_padding = Some(cold_padding);
             s.lower.funclet = funclet;
             s.lower.landing_of = landing_of;
             s.emit.eh = Some(eh);
