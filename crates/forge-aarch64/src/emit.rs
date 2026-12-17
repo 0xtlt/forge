@@ -727,6 +727,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         } else {
             0
         };
+        if !fast && !fn_cold {
+            fuse_sub_cbnz(ec);
+        }
         // Resolve fixups.
         let mut ok = true;
         // A branch out of reach that is not a short bit test.
@@ -2041,6 +2044,87 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     ec.block_cold.sort_by_key(|b| b.0);
     ec.code = out;
     4 * chained
+}
+
+/// A countdown loop's `sub rd, rd, #1` followed by `cbnz rd, loop`:
+/// `subs rd, rd, #1; b.ne loop`. Both test whether the decremented value is
+/// nonzero, so the flags are only live across the branch; reject when the
+/// `cbnz` can be entered elsewhere or either way can read the flags before
+/// setting them. This is the loop form the bounded countdown pass leaves on
+/// AArch64 (`cbnz` and `subs`+`b.ne` are the same instruction count, but the
+/// flag-setting pair avoids the adjacent `sub`→`cbnz` dependency).
+fn fuse_sub_cbnz(ec: &mut EmitCtx) {
+    let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
+    let mut candidates: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for i in 0..ec.code.len() / 4 {
+        let at = (i * 4) as u32;
+        if at + 8 > ec.code.len() as u32 {
+            break;
+        }
+        let w_sub = word(&ec.code, at);
+        // SUB (immediate, no flags): W 0x51..., X 0xD1..., imm12 = 1,
+        // lsl #12 clear, rd == rn, a general register.
+        if w_sub & 0x7f80_0000 != 0x5100_0000
+            || w_sub & 0x0040_0000 != 0
+            || (w_sub >> 10) & 0xfff != 1
+        {
+            continue;
+        }
+        let rd = w_sub & 31;
+        if rd == 31 || rd != (w_sub >> 5) & 31 {
+            continue;
+        }
+        let w_c = word(&ec.code, at + 4);
+        // CBNZ rd, label; same width, not a hop over a long branch.
+        if w_c & 0x7f00_0000 != 0x3500_0000
+            || (w_c & 0x8000_0000) != (w_sub & 0x8000_0000)
+            || w_c & 31 != rd
+            || is_hop(w_c)
+        {
+            continue;
+        }
+        let Some(skip) = ec.fixups.iter().position(|f| f.at == at + 4 && matches!(f.kind, FixKind::B19 | FixKind::B19At)) else {
+            continue;
+        };
+        let Some(target) = ec.fixups[skip].target(ec) else { continue };
+        if target == NONE || target == at + 4 {
+            continue;
+        }
+        candidates.push((at, w_sub, w_c, skip as u32));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let ti = TargetIndex::build(ec);
+    let mut fix_at = vec![NONE; ec.code.len() / 4];
+    let mut targets: Vec<Option<u32>> = Vec::with_capacity(ec.fixups.len());
+    for (q, f) in ec.fixups.iter().enumerate() {
+        if matches!(f.kind, FixKind::B19 | FixKind::B19At | FixKind::B14 | FixKind::B14At | FixKind::B26 | FixKind::B26At) {
+            fix_at[f.at as usize / 4] = q as u32;
+        }
+        targets.push(f.target(ec));
+    }
+    let mut relocs: Vec<u32> = ec.relocs.iter().filter(|r| r.kind == RelocKind::Arm64Call26).map(|r| r.offset).collect();
+    relocs.sort_unstable();
+    let jump = |p: u32| match *fix_at.get(p as usize / 4)? {
+        NONE => relocs.binary_search(&p).is_ok().then_some(NONE),
+        q => targets.get(q as usize).copied().flatten(),
+    };
+    let leaves = !calls_local_code(&ec.code, ec.raw_branch_reg, jump);
+    for (at, w_sub, w_c, skip) in candidates {
+        if ti.branched_to(ec, skip as usize, at + 4) {
+            continue;
+        }
+        let Some(target) = targets.get(skip as usize).copied().flatten() else { continue };
+        let subs = (w_sub | 0x2000_0000).to_le_bytes();
+        let bne = (0x5400_0000 | (w_c & 0x00ff_ffe0) | 1).to_le_bytes();
+        ec.code[at as usize..at as usize + 4].copy_from_slice(&subs);
+        ec.code[at as usize + 4..at as usize + 8].copy_from_slice(&bne);
+        if !flags_dead_at(&ec.code, target, leaves, jump) || !flags_dead_at(&ec.code, at + 8, leaves, jump) {
+            ec.code[at as usize..at as usize + 4].copy_from_slice(&w_sub.to_le_bytes());
+            ec.code[at as usize + 4..at as usize + 8].copy_from_slice(&w_c.to_le_bytes());
+        }
+    }
 }
 
 /// NZCV that makes each condition true (its inverse: false).

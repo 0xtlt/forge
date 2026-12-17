@@ -624,3 +624,66 @@ block2:
     let w = compile(ir);
     assert_eq!(count(&w, is_stp_int_or_fp), 0, "MInst::Raw MMIO stores must not be paired into stp: {w:08x?}");
 }
+
+#[test]
+fn countdown_loop_uses_flag_setting_decrement() {
+    let ir = r#"
+func @count(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(n, z)
+block1(rem: i64, acc: i64):
+  c = icmp ne rem, z
+  brif c, block2, block3
+block2:
+  one = iconst.i64 1
+  na = iadd acc, rem
+  nr = isub rem, one
+  jump block1(nr, na)
+block3:
+  return acc
+}
+"#;
+    let w = compile(ir);
+    let is_subs = |w: u32| w & 0x7f80_0000 == 0x7100_0000 && (w >> 10) & 0xfff == 1 && w & 31 == (w >> 5) & 31;
+    let is_bne = |w: u32| w & 0xff00_0010 == 0x5400_0000 && w & 15 == 1;
+    let is_cbnz = |w: u32| w & 0x7f00_0000 == 0x3500_0000;
+    assert_eq!(count(&w, is_subs), 1, "expected subs decrement: {w:08x?}");
+    assert_eq!(count(&w, is_bne), 1, "expected b.ne loop branch: {w:08x?}");
+    assert_eq!(count(&w, is_cbnz), 0, "unexpected cbnz loop branch: {w:08x?}");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        for n in [0u64, 1, 2, 5, 50] {
+            assert_eq!(jit_call(&w, [n, 0, 0, 0]), n * (n + 1) / 2, "n={n}");
+        }
+    }
+}
+
+#[test]
+fn accumulate_multiply_and_shift_executes_like_scalar_math() {
+    let ir = r#"
+func @f(i64, i64, i64, i64) -> i64 export {
+block0(acc: i64, a: i64, b: i64, x: i64):
+  p = imul a, b
+  k = iconst.i64 11
+  s = ushr x, k
+  t = iadd p, s
+  r = iadd acc, t
+  return r
+}
+"#;
+    let w = compile(ir);
+    assert!(count(&w, is_madd_or_msub) >= 1, "expected one madd: {w:08x?}");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        for (acc, a, b, x) in [
+            (0u64, 0u64, 0u64, 0u64),
+            (1, 2, 3, 1 << 11),
+            (u64::MAX, 3, 5, u64::MAX),
+            (0x1234_5678, u64::MAX, u64::MAX, 0xdead_beef_cafe_babe),
+        ] {
+            let want = acc.wrapping_add(a.wrapping_mul(b)).wrapping_add(x >> 11);
+            assert_eq!(jit_call(&w, [acc, a, b, x]), want, "{acc} {a} {b} {x:#x}");
+        }
+    }
+}

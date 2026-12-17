@@ -2782,7 +2782,11 @@ impl<'a> Lower<'a> {
                 // Sink single-use pure computations feeding only the jump
                 // (e.g. `i + 1` computed at the top of a loop body) to just
                 // before it: the old and new values then don't overlap and
-                // the allocator can keep both in one register.
+                // the allocator can keep both in one register. Lower them
+                // in their source order: the arguments' order is the header
+                // parameter order, which is not the order that minimizes a
+                // hot loop's recurrence when several updates feed a backedge.
+                let mut fused: SmallVec<[Inst; 4]> = SmallVec::new();
                 for k in 0..dest.args.len() {
                     let a = f.list(dest.args)[k];
                     // (No side effect may lie between `d` and the jump: `d`
@@ -2793,9 +2797,17 @@ impl<'a> Lower<'a> {
                         && !matches!(f.inst(d), InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
                         && self.c.hoist_to[d.index()] == NONE
                     {
-                        self.c.fused[d.index()] = true;
-                        self.lower_inst(d)?;
+                        fused.push(d);
                     }
+                }
+                if fused.len() > 1 {
+                    let block = Block::new(self.cur_block as usize);
+                    let block_insts = f.block_insts(block);
+                    fused.sort_by_key(|&d| block_insts.iter().position(|&x| x == d).unwrap_or(usize::MAX));
+                }
+                for d in fused {
+                    self.c.fused[d.index()] = true;
+                    self.lower_inst(d)?;
                 }
                 let a0 = self.c.args_pool.len() as u32;
                 for k in 0..dest.args.len() {
