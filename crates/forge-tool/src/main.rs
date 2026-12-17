@@ -42,6 +42,8 @@
 
 mod audit;
 mod child;
+#[cfg(windows)]
+mod child_job;
 mod deps;
 mod dist;
 mod docker;
