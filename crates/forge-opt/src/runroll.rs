@@ -238,7 +238,7 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         for &x in [h, b].iter() {
             for &i in f.block_insts(x) {
                 let d = f.inst(i);
-                if is_pure_x86_intrinsic_call(decls, d) && decls.x86_64 {
+                if decls.x86_64 && is_pure_x86_intrinsic_call(decls, d) {
                     has_intrinsic = true;
                 } else if d.is_call()
                     || matches!(d, InstData::Load { flags, .. } | InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE))
@@ -323,7 +323,7 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     }
     for &i in f.block_insts(h) {
         let d = f.inst(i);
-        if is_pure_x86_intrinsic_call(decls, d) && decls.x86_64 {
+        if decls.x86_64 && is_pure_x86_intrinsic_call(decls, d) {
             continue;
         }
         if d.is_call() || matches!(d, InstData::Load { flags, .. } | InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE)) || matches!(d, InstData::Binary { op: BinaryOp::Fdiv, .. } | InstData::Unary { op: UnaryOp::Sqrt, .. }) {

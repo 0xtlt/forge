@@ -151,7 +151,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// as memory addresses. Each `(base + (x << k)) + (c << k)` keeps the constant
 /// at the outer add so instruction selection folds it into a displacement and
 /// CSE can share `x << k` across the unrolled copies.
-fn distribute_shared_shifts(f: &mut Function) -> bool {
+fn distribute_shared_shifts(f: &mut Function, uses: &[u32]) -> bool {
     #[derive(Clone)]
     struct ShiftUse {
         block: Block,
@@ -160,18 +160,14 @@ fn distribute_shared_shifts(f: &mut Function) -> bool {
         amt: u32,
     }
     let mut sums: FxHashMap<Value, (Block, Value, u128, Type)> = FxHashMap::default();
-    let mut has_shift = false;
     for &b in &f.layout {
-        let insts: Vec<Inst> = f.block_insts(b).to_vec();
-        for i in insts {
-            if matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. }) {
-                has_shift = true;
-            }
+        for &i in f.block_insts(b) {
             let InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } = *f.inst(i) else { continue };
             let raw = f.first_result(i);
             // Resolved operands may name another value through an alias left by
-            // an earlier replacement; only key live, unaliased definitions.
-            if f.resolve(raw) != raw {
+            // an earlier replacement; only key live, unaliased definitions that
+            // have at least two uses (a plan needs two shift uses).
+            if f.resolve(raw) != raw || uses.get(raw.index()).copied().unwrap_or(0) < 2 {
                 continue;
             }
             let ty = f.value_type(raw);
@@ -190,83 +186,54 @@ fn distribute_shared_shifts(f: &mut Function) -> bool {
             sums.insert(raw, (b, x, c, ty));
         }
     }
-    if !has_shift || sums.is_empty() {
+    if sums.is_empty() {
         return false;
     }
     let mut shift_uses: FxHashMap<Value, Vec<ShiftUse>> = FxHashMap::default();
-    let mut bad: FxHashSet<Value> = FxHashSet::default();
     for &b in &f.layout {
-        let insts: Vec<Inst> = f.block_insts(b).to_vec();
-        for i in insts {
-            match *f.inst(i) {
-                InstData::Binary { op: BinaryOp::Ishl, args: [a, sh] } => {
-                    let av = f.resolve(a);
-                    let raw = f.first_result(i);
-                    if f.resolve(raw) != raw {
-                        // A dead aliased shift still mentions its operands;
-                        // conservatively keep them from being rewritten.
-                        if sums.contains_key(&av) {
-                            bad.insert(av);
-                        }
-                        let sv = f.resolve(sh);
-                        if sums.contains_key(&sv) {
-                            bad.insert(sv);
-                        }
-                        continue;
-                    }
-                    if let Some(&(sb, _, _, sty)) = sums.get(&av) {
-                        let sh = f.resolve(sh);
-                        if sb == b
-                            && f.value_type(raw) == sty
-                            && let Some((_, k)) = iconst_of(f, sh)
-                            && let Some(amt) = u32::try_from(k % u128::from(sty.bits())).ok()
-                            && amt > 0
-                            && u128::from(amt) < u128::from(sty.bits())
-                        {
-                            shift_uses.entry(av).or_default().push(ShiftUse { block: b, inst: i, sh, amt });
-                            continue;
-                        }
-                        bad.insert(av);
-                    }
-                    let sv = f.resolve(sh);
-                    if sums.contains_key(&sv) {
-                        bad.insert(sv);
-                    }
-                }
-                _ => {
-                    f.for_each_arg(i, |v| {
-                        let rv = f.resolve(v);
-                        if sums.contains_key(&rv) {
-                            bad.insert(rv);
-                        }
-                    });
-                }
+        for &i in f.block_insts(b) {
+            let InstData::Binary { op: BinaryOp::Ishl, args: [a, sh] } = *f.inst(i) else { continue };
+            let av = f.resolve(a);
+            let raw = f.first_result(i);
+            // A dead aliased shift still mentions its operands; skipping it
+            // leaves their use counts unmatched below, rejecting the plan.
+            if f.resolve(raw) != raw {
+                continue;
+            }
+            let Some(&(sb, _, _, sty)) = sums.get(&av) else { continue };
+            let sh = f.resolve(sh);
+            if sb == b
+                && f.value_type(raw) == sty
+                && let Some((_, k)) = iconst_of(f, sh)
+                && let Some(amt) = u32::try_from(k % u128::from(sty.bits())).ok()
+                && amt > 0
+                && u128::from(amt) < u128::from(sty.bits())
+            {
+                shift_uses.entry(av).or_default().push(ShiftUse { block: b, inst: i, sh, amt });
             }
         }
     }
     let mut plans = Vec::new();
     let mut interesting: FxHashSet<Value> = FxHashSet::default();
-    for (&sumv, &(b, x, c, ty)) in &sums {
-        if bad.contains(&sumv) {
+    for (&sumv, &(_, x, c, ty)) in &sums {
+        let Some(su) = shift_uses.get(&sumv) else { continue };
+        // Every recorded use of the sum must be one of these valid shifts:
+        // non-shift uses, cross-block/dead/aliased shifts, duplicate self uses,
+        // and uses as a shift amount all leave the total count larger.
+        if su.len() < 2 || uses.get(sumv.index()).copied().unwrap_or(0) as usize != su.len() {
             continue;
         }
-        let Some(uses) = shift_uses.get(&sumv) else { continue };
-        if uses.len() < 2 {
-            continue;
-        }
-        for u in uses {
+        for u in su {
             interesting.insert(f.first_result(u.inst));
         }
-        plans.push((x, c, ty, uses.clone()));
-        let _ = b;
+        plans.push((x, c, ty, su.clone()));
     }
     if plans.is_empty() {
         return false;
     }
     let mut result_uses: FxHashMap<Value, Vec<(Block, Inst)>> = FxHashMap::default();
     for &b in &f.layout {
-        let insts: Vec<Inst> = f.block_insts(b).to_vec();
-        for i in insts {
+        for &i in f.block_insts(b) {
             let mut vals: SmallVec<[Value; 2]> = SmallVec::new();
             f.for_each_arg(i, |v| {
                 let rv = f.resolve(v);
@@ -302,8 +269,7 @@ fn distribute_shared_shifts(f: &mut Function) -> bool {
     let mut counts: FxHashMap<Value, (u32, u32)> =
         outer_vals.iter().map(|&v| (v, (0, 0))).collect();
     for &b in &f.layout {
-        let insts: Vec<Inst> = f.block_insts(b).to_vec();
-        for i in insts {
+        for &i in f.block_insts(b) {
             f.for_each_arg(i, |v| {
                 let rv = f.resolve(v);
                 if let Some(c) = counts.get_mut(&rv) {
@@ -414,12 +380,11 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
 }
 
 fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bool {
-    let distributed = !decls.ptr_32 && distribute_shared_shifts(f);
     let mut sc = COMBINE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let memcmp_id = decls.func_by_name("memcmp");
     let threeway = crate::options().threeway_fold;
     let entry = f.entry_block();
-    let mut changed = distributed;
+    let mut changed = false;
 
     // Single fused scan: count uses AND detect whether `vecload::run`,
     // `vecload::join_words`, `fold_ord_params`, `simplify_remainder_tests`, or
@@ -435,6 +400,8 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     let has_call_indirect = std::cell::Cell::new(false);
     // A symbol's address is passed to a block parameter.
     let has_symbol_edge = std::cell::Cell::new(false);
+    // A left shift could feed the shared-shift distribution prepass.
+    let has_shift = std::cell::Cell::new(false);
 
     let scan_uses = |f: &Function,
                      sc: &mut CombineScratch,
@@ -501,6 +468,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     }
                     InstData::AtomicLoad { addr, .. } => bump!(addr),
                     InstData::Binary { op, args: [a, b2] } => {
+                        if check_pre && op == BinaryOp::Ishl {
+                            has_shift.set(true);
+                        }
                         if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
                             *has_rem = true;
                         } else if check_pre && op == BinaryOp::Bor {
@@ -603,7 +573,11 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         &mut has_non_entry_int_param,
         &mut has_float_bitcast,
     );
-    let mut pre_changed = false;
+    let distributed = !decls.ptr_32 && has_shift.get() && distribute_shared_shifts(f, &sc.uses);
+    if distributed {
+        changed = true;
+    }
+    let mut pre_changed = distributed;
     if has_v128_cand && crate::vecload::run(f) {
         pre_changed = true;
     }
@@ -8745,6 +8719,68 @@ block0(x: i64):
         let ir = check(src, ns.map(|x| [Val::u64(x)]));
         assert_eq!(ir.matches(" = ishl ").count(), 2, "{ir}");
         assert!(!ir.contains("iconst.i64 104") && !ir.contains("iconst.i64 416"), "non-address uses must stay unexpanded:\n{ir}");
+    }
+
+    #[test]
+    fn shared_shift_sum_with_non_shift_use_is_left_unchanged() {
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(x: i64):
+  ss0 = slot 1024 align 8
+  base = stack_addr ss0
+  c = iconst.i64 1
+  sum = iadd x, c
+  three = iconst.i64 3
+  five = iconst.i64 5
+  s3 = ishl sum, three
+  s5 = ishl sum, five
+  p0 = iadd base, s3
+  p1 = iadd base, s5
+  store x, base+8
+  v0 = load.i64 notrap p0
+  v1 = load.i64 notrap p1
+  r = bxor v0, v1
+  extra = iadd r, sum
+  return extra
+}
+"#;
+        let ir = check(src, [0u64, 1, 7, u64::MAX].map(|x| [Val::u64(x)]));
+        assert_eq!(ir.matches(" = ishl ").count(), 2, "{ir}");
+        assert!(!ir.contains("iconst.i64 8") && !ir.contains("iconst.i64 32"), "mixed use must stay unexpanded:\n{ir}");
+    }
+
+    #[test]
+    fn shared_shift_sum_used_as_shift_amount_is_left_unchanged() {
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(x: i64):
+  ss0 = slot 1024 align 8
+  base = stack_addr ss0
+  c = iconst.i64 1
+  sum = iadd x, c
+  three = iconst.i64 3
+  five = iconst.i64 5
+  s3 = ishl sum, three
+  s5 = ishl sum, five
+  p0 = iadd base, s3
+  p1 = iadd base, s5
+  store x, base+8
+  v0 = load.i64 notrap p0
+  v1 = load.i64 notrap p1
+  r = bxor v0, v1
+  q = ishl r, sum
+  return q
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(ir.matches(" = ishl ").count(), 3, "{ir}");
+        assert!(!ir.contains("iconst.i64 8") && !ir.contains("iconst.i64 32"), "shift-amount use must stay unexpanded:\n{ir}");
     }
 
 }
