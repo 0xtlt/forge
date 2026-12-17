@@ -2083,3 +2083,88 @@ fn boolean_compare_flags_preserve_signed_unsigned_and_narrow_results() {
         assert_eq!(common::run_opt("boolean_compares", &ir, &c, opt), "ok\n", "{opt:?}");
     }
 }
+
+#[test]
+fn pair_copy_colored_stack_slots() {
+    require_cc!();
+    let ir = r#"
+func @sink_slot_reuse(i64, i64) export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(dst: i64, init: i64):
+  a = stack_addr ss0
+  x = stack_addr ss1
+  i0 = load.i64 init
+  i1 = load.i64 init+8
+  store i0, a
+  store i1, a+8
+  v0 = load.i64 notrap a
+  v1 = load.i64 notrap a+8
+  t = iconst.i64 153
+  store t, x
+  store v0, dst
+  store v1, dst+8
+  r = load.i64 notrap x
+  store r, dst+16
+  return
+}
+func @shift_slot_to_slot(i64, i64) export {
+  ss0 = slot 32 align 16
+  ss1 = slot 48 align 16
+block0(dst: i64, init: i64):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  i0 = load.i64 init
+  i1 = load.i64 init+8
+  i2 = load.i64 init+16
+  i3 = load.i64 init+24
+  store i0, a
+  store i1, a+8
+  store i2, a+16
+  store i3, a+24
+  v0 = load.i64 notrap a
+  v1 = load.i64 notrap a+8
+  v2 = load.i64 notrap a+16
+  v3 = load.i64 notrap a+24
+  store v0, b+8
+  store v1, b+16
+  store v2, b+24
+  store v3, b+32
+  w0 = load.i64 notrap b+8
+  store w0, dst
+  w1 = load.i64 notrap b+16
+  store w1, dst+8
+  w2 = load.i64 notrap b+24
+  store w2, dst+16
+  w3 = load.i64 notrap b+32
+  store w3, dst+24
+  return
+}
+"#;
+    let c = r#"
+#include <stdint.h>
+#include <stdio.h>
+void sink_slot_reuse(uint64_t *dst, const uint64_t *init);
+void shift_slot_to_slot(uint64_t *dst, const uint64_t *init);
+int main(void) {
+  uint64_t init[4] = {0x1111111111111111ULL, 0x2222222222222222ULL, 0x3333333333333333ULL, 0x4444444444444444ULL};
+  uint64_t d[4] = {0};
+  sink_slot_reuse(d, init);
+  if (d[0] != init[0] || d[1] != init[1] || d[2] != 153ULL) {
+    printf("sink mismatch: %llx %llx %llx\n", (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2]);
+    return 1;
+  }
+  uint64_t e[4] = {0};
+  shift_slot_to_slot(e, init);
+  if (e[0] != init[0] || e[1] != init[1] || e[2] != init[2] || e[3] != init[3]) {
+    printf("shift mismatch: %llx %llx %llx %llx\n", (unsigned long long)e[0], (unsigned long long)e[1], (unsigned long long)e[2], (unsigned long long)e[3]);
+    return 2;
+  }
+  puts("ok");
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("pair_copy_colored_stack_slots", ir, c, opt), "ok\n", "{opt:?}");
+    }
+}

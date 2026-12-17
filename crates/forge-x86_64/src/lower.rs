@@ -143,6 +143,9 @@ pub struct LowerCtx {
     fused: Vec<bool>,
     inst_block: Vec<u32>,
     inst_color: Vec<u32>,
+    /// Per stack-slot mask of 8-byte granules written by narrower (<16B) stores
+    /// anywhere in the function (bit 63 covers offsets < 0 or >= 504).
+    slot_narrow_mask: Vec<u64>,
     /// Payload masks that can read a rotate emitted by their sole predecessor.
     rotated_payloads: rustc_hash::FxHashMap<Inst, Reg>,
     // per block
@@ -563,6 +566,115 @@ fn root_of(root: &[u32], v: Value) -> Option<Value> {
     (r != NONE).then_some(Value(r))
 }
 
+/// True when `lower_memop` lowers this constant-length `MemOp` directly to
+/// `MInst::Load`/`MInst::Store` using folded `AMode` operands.
+pub(super) fn memop_uses_amode(kind: MemOpKind, len: u64, chunk: u64) -> bool {
+    match kind {
+        MemOpKind::Copy => len > 0 && len <= 8 * chunk,
+        MemOpKind::Move => (16..=64).contains(&len),
+        MemOpKind::Set => false,
+    }
+}
+
+fn mark_slot_narrow(mask: &mut [u64], slot: u32, off: i64, len: i64) {
+    let Some(m) = mask.get_mut(slot as usize) else { return };
+    if len <= 0 {
+        return;
+    }
+    let hi = off.saturating_add(len);
+    if off < 0 || hi > 63 * 8 {
+        *m |= 1u64 << 63;
+    }
+    if off < 63 * 8 && hi > 0 {
+        let g0 = (off.max(0) / 8).min(62) as u32;
+        let g1 = ((hi - 1).max(0) / 8).min(62) as u32;
+        for g in g0..=g1 {
+            *m |= 1u64 << g;
+        }
+    }
+}
+
+fn find_base_stack_slot(f: &Function, mut v: Value, depth: u8) -> Option<u32> {
+    for _ in 0..depth {
+        v = f.resolve(v);
+        match *f.value_inst_data(v)? {
+            InstData::StackAddr { slot, .. } => return Some(slot.0),
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => v = arg,
+            InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b] }
+                if f.value_type(v) == Type::I64 =>
+            {
+                if let Some(s) = find_base_stack_slot(f, a, depth - 1) {
+                    return Some(s);
+                }
+                return find_base_stack_slot(f, b, depth - 1);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn record_slot_narrow_store(
+    f: &Function,
+    const_root: &[u32],
+    mask: &mut [u64],
+    mut addr: Value,
+    offset: i32,
+    len: i32,
+) {
+    let mut off = i64::from(offset);
+    let iconst = |v: Value| -> Option<i64> {
+        let k = root_of(const_root, v)?;
+        let InstData::Iconst { imm, .. } = *f.value_inst_data(k)? else { return None };
+        Some((imm as u64 & f.value_type(k).mask() & f.value_type(v).mask()) as i64)
+    };
+    for _ in 0..4 {
+        addr = f.resolve(addr);
+        match f.value_inst_data(addr) {
+            Some(&InstData::StackAddr { slot, offset: slot_off }) => {
+                mark_slot_narrow(mask, slot.0, i64::from(slot_off).saturating_add(off), i64::from(len));
+                return;
+            }
+            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => addr = arg,
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args }) if f.value_type(addr) == Type::I64 => {
+                if let Some(c) = iconst(args[1]) {
+                    off = off.saturating_add(c);
+                    addr = args[0];
+                } else if let Some(c) = iconst(args[0]) {
+                    off = off.saturating_add(c);
+                    addr = args[1];
+                } else {
+                    if let Some(slot) = find_base_stack_slot(f, addr, 4)
+                        && let Some(m) = mask.get_mut(slot as usize)
+                    {
+                        *m = !0u64;
+                    }
+                    return;
+                }
+            }
+            Some(&InstData::Binary { op: BinaryOp::Isub, args: [a, b] }) if f.value_type(addr) == Type::I64 => {
+                if let Some(c) = iconst(b) {
+                    off = off.saturating_sub(c);
+                    addr = a;
+                } else {
+                    if let Some(slot) = find_base_stack_slot(f, a, 4)
+                        && let Some(m) = mask.get_mut(slot as usize)
+                    {
+                        *m = !0u64;
+                    }
+                    return;
+                }
+            }
+            _ => return,
+        }
+    }
+    if let Some(slot) = find_base_stack_slot(f, addr, 2)
+        && let Some(m) = mask.get_mut(slot as usize)
+    {
+        *m = !0u64;
+    }
+}
+
 pub(crate) fn load_op(ty: Type) -> LoadOp {
     match ty {
         Type::I8 => LoadOp::U8,
@@ -645,6 +757,8 @@ impl<'a> Lower<'a> {
         c.inst_block.resize(ni, NONE);
         c.inst_color.clear();
         c.inst_color.resize(ni, 0);
+        c.slot_narrow_mask.clear();
+        c.slot_narrow_mask.resize(f.slots.len(), 0);
         c.rotated_payloads.clear();
         c.in_edges.clear();
         c.in_edges.resize(nb, 0);
@@ -774,11 +888,62 @@ impl<'a> Lower<'a> {
                 .is_some_and(|decl| decl.linkage == Linkage::Import && crate::is_pure_x86_intrinsic(&decl.name)),
             _ => false,
         };
+        let memop_chunk = u64::from(crate::emit::copy_chunk(c.ymm, c.zmm));
+        let const_val = |v: Value| -> Option<u64> {
+            let k = root_of(&c.const_root, v)?;
+            let InstData::Iconst { imm, .. } = *f.value_inst_data(k)? else { return None };
+            Some(imm as u64 & f.value_type(k).mask() & f.value_type(v).mask())
+        };
         for &b in &c.order {
             let mut color = 0u32;
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
+                // Record stack-slot byte ranges written by narrower (<16B)
+                // stores so `pair_copy` does not widen a reload spanning them
+                // into a 16-byte `movups` (which triggers STLF stalls on Zen 4).
+                match *d {
+                    InstData::Store { value, addr, offset, .. } if f.value_type(value).bytes() < 16 => {
+                        record_slot_narrow_store(
+                            f,
+                            &c.const_root,
+                            &mut c.slot_narrow_mask,
+                            addr,
+                            offset,
+                            f.value_type(value).bytes() as i32,
+                        );
+                    }
+                    InstData::AtomicStore { value, addr, .. }
+                    | InstData::AtomicRmw { value, addr, .. }
+                    | InstData::AtomicCas { replacement: value, addr, .. }
+                        if f.value_type(value).bytes() < 16 =>
+                    {
+                        record_slot_narrow_store(
+                            f,
+                            &c.const_root,
+                            &mut c.slot_narrow_mask,
+                            addr,
+                            0,
+                            f.value_type(value).bytes() as i32,
+                        );
+                    }
+                    InstData::MemOp { kind, args: [dst, _, len] } => {
+                        if let Some(n) = const_val(len) {
+                            if n > 0 && n < 16 {
+                                record_slot_narrow_store(f, &c.const_root, &mut c.slot_narrow_mask, dst, 0, n as i32);
+                            } else if n >= 16
+                                && matches!(kind, MemOpKind::Copy | MemOpKind::Move)
+                                && matches!(n % 16, 1 | 2 | 4 | 8)
+                            {
+                                let rem = (n % 16) as i32;
+                                if let Ok(tail_off) = i32::try_from(n - u64::from(rem as u32)) {
+                                    record_slot_narrow_store(f, &c.const_root, &mut c.slot_narrow_mask, dst, tail_off, rem);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 // A lifetime marker emits nothing: loads fold across it. A
                 // sync barrier (an acquire/seqcst load, an atomic write or a
                 // fence) starts a new epoch: loads must not fold across it.
@@ -805,6 +970,18 @@ impl<'a> Lower<'a> {
                     let a = f.resolve(addr);
                     if f.value_inst(a).is_some_and(|di| c.inst_block[di.index()] == b.0) {
                         c.other_uses[a.index()] -= 1;
+                    }
+                } else if let InstData::MemOp { kind, args: [dst, src, len] } = *d
+                    && const_val(len).is_some_and(|n| memop_uses_amode(kind, n, memop_chunk))
+                {
+                    for addr in [dst, src] {
+                        let a = f.resolve(addr);
+                        if f.value_inst(a).is_some_and(|di| {
+                            c.inst_block[di.index()] == b.0
+                                && matches!(f.inst(di), InstData::Binary { op: BinaryOp::Iadd, .. })
+                        }) {
+                            c.other_uses[a.index()] -= 1;
+                        }
                     }
                 }
                 if let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *d

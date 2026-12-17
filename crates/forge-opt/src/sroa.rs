@@ -965,7 +965,8 @@ fn sroa_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
         return removed || relaxed;
     }
     let mut ir_changed = removed;
-    if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
+    let x86_64 = cx.is_some_and(|c| c.decls.x86_64);
+    if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an, x86_64) {
         ir_changed = true;
         an = analyze(f, rpo, an.derived, cx);
         regions = restrict(f, cfg, entry, &mut an, &mut reach);
@@ -1032,7 +1033,7 @@ fn sroa_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
 /// copy longer than [`WASM_MEMOP_INLINE`] bytes is expanded only for a slot
 /// whose fields are read or written one by one, which promotion then turns
 /// into values. A slot only ever copied in and out keeps its bulk copies.
-fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
+fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
     let mut todo = BitSet::new(f.insts.len());
     for su in &an.slots {
         if !su.bad {
@@ -1061,10 +1062,14 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
     if todo.is_empty() {
         return false;
     }
-    // Track promotable slots that participate in a slot-to-slot MemOp chain
-    // reaching a scalar access (or misaligned MemOp offset), so V128 chunking
-    // on one MemOp can never create a 16-byte overlap with a narrower chunking
-    // on a chained MemOp.
+    // Track promotable slots that cannot safely use V128 chunking:
+    // - slots in a slot-to-slot MemOp chain reaching a scalar access or
+    //   misaligned MemOp offset (so chained MemOps never produce conflicting
+    //   16-byte vs narrower cuts on a shared slot);
+    // - slots touched by a dynamic `memset` (which cannot use V128 constants)
+    //   or a non-readonly `nocapture` sync (avoiding wide-reload STLF stalls);
+    // - slots copied from an escaped slot with narrow (< 8B) stores (<= 64B),
+    //   preserving narrow cuts and avoiding STLF stalls.
     let mut v128_blocked = BitSet::new(f.slots.len());
     if !f.ptr_32 {
         let mut s2s_edges: Vec<(usize, usize)> = Vec::new();
@@ -1073,6 +1078,9 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
             if !su.bad && su.accesses.iter().any(|a| !a.ty.is_vector()) {
                 has_scalar.insert(si);
             }
+            if !su.bad && su.syncs.iter().any(|s| !s.readonly) {
+                v128_blocked.insert(si);
+            }
         }
         let mut s2s_slot = BitSet::new(f.slots.len());
         for &b in &f.layout {
@@ -1080,11 +1088,16 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                 if !todo.contains(i.index()) {
                     continue;
                 }
-                let InstData::MemOp { kind, args: [dst, src, _] } = *f.inst(i) else { continue };
+                let InstData::MemOp { kind, args: [dst, src, len_v] } = *f.inst(i) else { continue };
+                let d_slot = an.derived(f, dst).filter(|&(s, _)| !an.slots[s.index()].bad && an.slots[s.index()].memops.iter().any(|&(m, _)| m == i));
                 if kind == MemOpKind::Set {
+                    if iconst_of(f, f.resolve(src)).is_none()
+                        && let Some((ds, _)) = d_slot
+                    {
+                        v128_blocked.insert(ds.index());
+                    }
                     continue;
                 }
-                let d_slot = an.derived(f, dst).filter(|&(s, _)| !an.slots[s.index()].bad && an.slots[s.index()].memops.iter().any(|&(m, _)| m == i));
                 let s_slot = an.derived(f, src).filter(|&(s, _)| !an.slots[s.index()].bad && an.slots[s.index()].memops.iter().any(|&(m, _)| m == i));
                 if let (Some((ds, doff)), Some((ss, soff))) = (d_slot, s_slot) {
                     s2s_slot.insert(ds.index());
@@ -1094,11 +1107,26 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                         v128_blocked.insert(ds.index());
                         v128_blocked.insert(ss.index());
                     }
+                } else if let Some((ds, _)) = d_slot
+                    && let Some((_, len_u)) = iconst_of(f, len_v)
+                    && len_u <= 64
+                    && let Some((es, eo)) = an.derived(f, src)
+                    && (an.slots[es.index()].bad || !an.slots[es.index()].memops.iter().any(|&(m, _)| m == i))
+                    && an.slots[es.index()].accesses.iter().any(|acc| {
+                        let w = i64::from(acc.ty.bytes());
+                        if !acc.store || w <= 0 || w >= 8 {
+                            return false;
+                        }
+                        let rel = acc.off.wrapping_sub(eo);
+                        rel >= 0 && rel.checked_add(w).is_some_and(|e| e <= len_u as i64)
+                    })
+                {
+                    v128_blocked.insert(ds.index());
                 }
             }
         }
         for si in 0..f.slots.len() {
-            if has_scalar.contains(si) {
+            if has_scalar.contains(si) && s2s_slot.contains(si) {
                 v128_blocked.insert(si);
             }
         }
@@ -1138,7 +1166,8 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     // Starts of the vector ranges a slot accesses as one vector.
                     let mut vecs: SmallVec<[(i64, Type); 2]> = SmallVec::new();
                     let mut allow_v256 = false;
-                    let mut allow_v128 = !f.ptr_32 && len >= 32 && (kind != MemOpKind::Set || set_const.is_some());
+                    let min_v128 = if x86_64 { 16 } else { 32 };
+                    let mut allow_v128 = !f.ptr_32 && len >= min_v128 && (kind != MemOpKind::Set || set_const.is_some());
                     let mut add_cuts = |v: Value| {
                         if let Some((s, o)) = an.derived(f, v) {
                             // A slot that stays in memory here (not
@@ -4709,7 +4738,7 @@ block0(v0: i64, v1: i64):
         let f = module.bodies[0].as_mut().unwrap();
         let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
         let an = analyze(f, &rpo, Vec::new(), None);
-        assert!(expand_memops(f, &an));
+        assert!(expand_memops(f, &an, false));
         let mut seen = Vec::new();
         for (_, i) in f.layout_insts() {
             let (ty, flags, offset) = match *f.inst(i) {
@@ -4760,7 +4789,7 @@ block0(a: v256, p: i64):
         let f = module.bodies[0].as_mut().unwrap();
         let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
         let an = analyze(f, &rpo, Vec::new(), None);
-        assert!(expand_memops(f, &an));
+        assert!(expand_memops(f, &an, false));
         let mut p0 = None;
         let mut aligned_chunks = 0;
         let mut chunks = 0;
@@ -6882,5 +6911,170 @@ block3:
         );
         let args = [Val::f32(1.5), Val::f32(2.5), Val::f32(3.5), Val::i32(4)];
         assert_eq!(run_outcome(&before, id, &args, 500), run_outcome(&after, id, &args, 500));
+    }
+
+    #[test]
+    fn sroa_uses_v128_chunks_for_112_byte_slot_with_scalar_tag_and_skips_ptr32() {
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 112 align 8
+block0(dst: i64, src: i64):
+  p = stack_addr ss0
+  n = iconst.i64 112
+  memcpy p, src, n
+  tag = load.i64 notrap p
+  brif tag, block1, block2
+block1:
+  memcpy dst, p, n
+  return tag
+block2:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        assert!(!has_memop(f), "expected 112-byte slot copies to expand:\n{f}");
+        let v128_loads = count_insts(f, |d| matches!(d, InstData::Load { ty: Type::V128, .. }));
+        let v128_stores = count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::V128));
+        assert_eq!(v128_loads, 6, "expected 6 v128 loads for 104-byte payload:\n{f}");
+        assert_eq!(v128_stores, 6, "expected 6 v128 stores for 104-byte payload:\n{f}");
+        let mut vm_b = forge_interp::Interpreter::new(&before);
+        let mut vm_a = forge_interp::Interpreter::new(&after);
+        let src_b = vm_b.mem.malloc(112).unwrap();
+        let dst_b = vm_b.mem.malloc(112).unwrap();
+        let src_a = vm_a.mem.malloc(112).unwrap();
+        let dst_a = vm_a.mem.malloc(112).unwrap();
+        let payload: Vec<u8> = (1u8..=112).collect();
+        vm_b.mem.slice_mut(src_b, 112).unwrap().copy_from_slice(&payload);
+        vm_a.mem.slice_mut(src_a, 112).unwrap().copy_from_slice(&payload);
+        let rb = vm_b.call("f", &[Val::ptr(dst_b), Val::ptr(src_b)]).unwrap();
+        let ra = vm_a.call("f", &[Val::ptr(dst_a), Val::ptr(src_a)]).unwrap();
+        assert_eq!(rb, ra);
+        assert_eq!(vm_a.mem.slice(dst_a, 112).unwrap(), payload.as_slice());
+
+        // On ptr_32 (wasm32 without baseline SIMD), SROA must not emit v128 chunks.
+        let p32_src = r#"
+func @poll_copy32(i32, i32) -> i64 export {
+  ss0 = slot 112 align 8
+block0(dst: i32, src: i32):
+  p = stack_addr ss0
+  n = iconst.i32 112
+  memcpy p, src, n
+  tag = load.i64 notrap p
+  memcpy dst, p, n
+  return tag
+}
+"#;
+        let mut m32 = forge_ir::parse::parse_module(p32_src).unwrap();
+        m32.decls.ptr_32 = true;
+        m32.bodies[0].as_mut().unwrap().ptr_32 = true;
+        sroa(m32.bodies[0].as_mut().unwrap());
+        forge_ir::verify::verify_module(&m32).unwrap();
+        let f32 = m32.bodies[0].as_ref().unwrap();
+        assert_eq!(count_insts(f32, |d| matches!(d, InstData::Load { ty: Type::V128, .. })), 0, "{f32}");
+    }
+
+    #[test]
+    fn sroa_v128_chunk_threshold_is_16_on_x86_64_and_32_elsewhere() {
+        let run_swap = |len: u64, x86_64: bool| -> Module {
+            let src = format!(
+                r#"
+func @swap(i64, i64) export {{
+  ss0 = slot {len} align 8
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  n = iconst.i64 {len}
+  memcpy p, a, n
+  memcpy a, b, n
+  memcpy b, p, n
+  return
+}}
+"#
+            );
+            let before = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&before).unwrap();
+            let mut after = before.clone();
+            after.decls.x86_64 = x86_64;
+            let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(after.bodies[0].as_mut().unwrap(), &cx));
+            forge_ir::verify::verify_module(&after).unwrap();
+            {
+                let mut vm_b = forge_interp::Interpreter::new(&before);
+                let mut vm_a = forge_interp::Interpreter::new(&after);
+                let ab = vm_b.mem.malloc(len).unwrap();
+                let bb = vm_b.mem.malloc(len).unwrap();
+                let aa = vm_a.mem.malloc(len).unwrap();
+                let ba = vm_a.mem.malloc(len).unwrap();
+                let init_a: Vec<u8> = (1u8..=(len as u8)).collect();
+                let init_b: Vec<u8> = (101u8..=(100 + len as u8)).collect();
+                vm_b.mem.slice_mut(ab, len).unwrap().copy_from_slice(&init_a);
+                vm_b.mem.slice_mut(bb, len).unwrap().copy_from_slice(&init_b);
+                vm_a.mem.slice_mut(aa, len).unwrap().copy_from_slice(&init_a);
+                vm_a.mem.slice_mut(ba, len).unwrap().copy_from_slice(&init_b);
+                vm_b.call("swap", &[Val::ptr(ab), Val::ptr(bb)]).unwrap();
+                vm_a.call("swap", &[Val::ptr(aa), Val::ptr(ba)]).unwrap();
+                assert_eq!(vm_a.mem.slice(aa, len).unwrap(), vm_b.mem.slice(ab, len).unwrap());
+                assert_eq!(vm_a.mem.slice(ba, len).unwrap(), vm_b.mem.slice(bb, len).unwrap());
+            }
+            after
+        };
+
+        for (len, x86_v128, x86_i64, other_i64) in [(16, 1, 0, 2), (24, 1, 1, 3)] {
+            let mx = run_swap(len, true);
+            let fx = mx.bodies[0].as_ref().unwrap();
+            assert_eq!(
+                count_insts(fx, |d| matches!(d, InstData::Load { ty: Type::V128, .. })),
+                x86_v128,
+                "x86-64 {len}B swap should use v128 chunks:\n{fx}"
+            );
+            assert_eq!(
+                count_insts(fx, |d| matches!(d, InstData::Store { value, .. } if fx.value_type(*value) == Type::V128)),
+                x86_v128,
+                "x86-64 {len}B swap should store v128 chunks:\n{fx}"
+            );
+            assert_eq!(
+                count_insts(fx, |d| matches!(d, InstData::Load { ty: Type::I64, .. })),
+                x86_i64,
+                "x86-64 {len}B swap tail i64 count:\n{fx}"
+            );
+
+            let ma = run_swap(len, false);
+            let fa = ma.bodies[0].as_ref().unwrap();
+            assert_eq!(
+                count_insts(fa, |d| matches!(d, InstData::Load { ty: Type::V128, .. })),
+                0,
+                "non-x86-64 {len}B swap must stay scalar (threshold >= 32):\n{fa}"
+            );
+            assert_eq!(
+                count_insts(fa, |d| matches!(d, InstData::Store { value, .. } if fa.value_type(*value) == Type::V128)),
+                0,
+                "non-x86-64 {len}B swap must not store v128:\n{fa}"
+            );
+            assert_eq!(
+                count_insts(fa, |d| matches!(d, InstData::Load { ty: Type::I64, .. })),
+                other_i64,
+                "non-x86-64 {len}B swap should use scalar i64 loads:\n{fa}"
+            );
+            assert_eq!(
+                count_insts(fa, |d| matches!(d, InstData::Store { value, .. } if fa.value_type(*value) == Type::I64)),
+                other_i64,
+                "non-x86-64 {len}B swap should use scalar i64 stores:\n{fa}"
+            );
+        }
+
+        // Copies >= 32B still use v128 chunks on non-x86-64 targets.
+        let m32 = run_swap(32, false);
+        let f32 = m32.bodies[0].as_ref().unwrap();
+        assert_eq!(
+            count_insts(f32, |d| matches!(d, InstData::Load { ty: Type::V128, .. })),
+            2,
+            "non-x86-64 32B swap should still use v128 chunks:\n{f32}"
+        );
+        assert_eq!(
+            count_insts(f32, |d| matches!(d, InstData::Store { value, .. } if f32.value_type(*value) == Type::V128)),
+            2,
+            "non-x86-64 32B swap should still store v128 chunks:\n{f32}"
+        );
     }
 }
