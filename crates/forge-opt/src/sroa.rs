@@ -141,6 +141,10 @@ struct SyncUse {
 struct SlotUses {
     /// Not promotable at all (volatile or out-of-bounds accesses).
     bad: bool,
+    /// Saw a volatile `v128` load on this slot (e.g. `black_box` of a float aggregate).
+    volatile_v128_load: bool,
+    /// Saw a volatile access other than a `v128` load, or an out-of-bounds access.
+    other_bad: bool,
     /// Blocks where the address escapes. Everything reachable from them
     /// (the "escaped region") keeps using memory; the rest is promoted and
     /// the values are stored back on edges entering the escaped region.
@@ -283,6 +287,11 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                         let su = &mut a.slots[s.index()];
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
+                            if ty == Type::V128 {
+                                su.volatile_v128_load = true;
+                            } else {
+                                su.other_bad = true;
+                            }
                         } else {
                             su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: false, order });
                         }
@@ -295,6 +304,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                         let su = &mut a.slots[s.index()];
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
+                            su.other_bad = true;
                         } else {
                             su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: true, order });
                         }
@@ -334,7 +344,11 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                         for (k, &v) in f.list(args).iter().enumerate() {
                             if let Some((s, off)) = a.derived_of::<RESOLVED>(f, v) {
                                 let su = &mut a.slots[s.index()];
-                                if su.bad || su.escapes.contains(&entry) {
+                                if su.bad {
+                                    su.escape(b);
+                                    continue;
+                                }
+                                if su.escapes.contains(&entry) {
                                     continue;
                                 }
                                 let sum = *summary.get_or_insert_with(|| cx.and_then(|cx| crate::fnattr::summary_of(cx, callee)));
@@ -364,7 +378,11 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                     for (k, &v) in f.list(args).iter().enumerate() {
                         if let Some((s, off)) = a.derived_of::<RESOLVED>(f, v) {
                             let su = &mut a.slots[s.index()];
-                            if su.bad || su.escapes.contains(&entry) {
+                            if su.bad {
+                                su.escape(b);
+                                continue;
+                            }
+                            if su.escapes.contains(&entry) {
                                 continue;
                             }
                             let nc = *nocapture.get_or_insert_with(|| crate::fnattr::abi_nocapture(&f.sigs[sig.index()]));
@@ -411,6 +429,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
             || su.accesses.iter().any(|x| x.off < 0 || x.off > size - x.ty.bytes() as i64)
         {
             su.bad = true;
+            su.other_bad = true;
             continue;
         }
         if su.accesses.iter().any(|x| x.ty == Type::V256) {
@@ -2846,15 +2865,17 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
                             .is_some()
                 })
             };
+            let ssu_v128_volatile =
+                f32_halves.is_some() && ssu.volatile_v128_load && !ssu.other_bad && ssu.private();
             if ls == ss
                 || lsu.bad
-                || ssu.bad
+                || (ssu.bad && !ssu_v128_volatile)
                 || !lsu.memops.is_empty()
                 || !ssu.memops.is_empty()
                 || regions[ls.index()].is_some()
                 || regions[ss.index()].is_some()
-                || has_loop_wide(lsu, lo_base + i64::from(lo))
-                || has_loop_wide(ssu, so_base + i64::from(so))
+                || (!ssu_v128_volatile && has_loop_wide(lsu, lo_base + i64::from(lo)))
+                || (!ssu_v128_volatile && has_loop_wide(ssu, so_base + i64::from(so)))
             {
                 continue;
             }
@@ -6814,5 +6835,52 @@ block3:
         let loop_body = Block::new(2);
         let loop_mem = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count();
         assert_eq!(loop_mem, 0, "demoted sync at exit must still promote the preceding hot loop:\n{f}");
+    }
+
+    #[test]
+    fn splits_f32_backed_i64_copy_into_volatile_v128_slot_in_loop() {
+        let src = r#"
+func @f(f32, f32, f32, i32) -> f32 export {
+  ss0 = slot 16 align 4
+  ss1 = slot 16 align 16
+block0(x: f32, y: f32, z: f32, n: i32):
+  zero = fconst.f32 0x0
+  i0 = iconst.i32 0
+  jump block1(i0, zero)
+block1(i: i32, acc: f32):
+  cond = icmp slt i, n
+  brif cond, block2, block3
+block2:
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  one = fconst.f32 0x3f800000
+  store notrap stack x, p0
+  store notrap stack y, p0+4
+  store notrap stack z, p0+8
+  store notrap stack one, p0+12
+  w0 = load.i64 notrap stack p0
+  store notrap stack w0, p1
+  w1 = load.i64 notrap stack p0+8
+  store notrap stack w1, p1+8
+  v = load.v128 volatile p1
+  lane = extractlane.f32x4 v, 0
+  acc2 = fadd acc, lane
+  k1 = iconst.i32 1
+  i2 = iadd i, k1
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+"#;
+        let (before, after, id) = scalarize(src);
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0, "{f}");
+        assert_eq!(
+            count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::F32)),
+            4,
+            "{f}"
+        );
+        let args = [Val::f32(1.5), Val::f32(2.5), Val::f32(3.5), Val::i32(4)];
+        assert_eq!(run_outcome(&before, id, &args, 500), run_outcome(&after, id, &args, 500));
     }
 }
