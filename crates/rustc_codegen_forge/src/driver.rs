@@ -1101,13 +1101,29 @@ fn run_object_tool(
     cmd.arg("-o").arg(output).args(inputs).output()
 }
 
+#[cfg(test)]
 pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
+    assembler_command_with_target(triple, cc, None)
+}
+
+pub(crate) fn assembler_command_with_target(
+    triple: &str,
+    cc: Option<OsString>,
+    cflags_target: Option<&str>,
+) -> Command {
     let msvc = triple == "x86_64-pc-windows-msvc";
     let target_apple = triple.contains("apple");
     // Clang must produce COFF for MSVC even when the host uses ELF.
     // Apple targets and macOS's default `cc` are also clang and take `-target`.
+    // Bare `clang` drivers used for cross targets (such as NDK's `clang`
+    // configured via `CC_<triple>`) also need `-target`, honouring any
+    // explicit target triple (such as Android API levels) from `CFLAGS_<triple>`.
     let (program, target_flag) = match cc {
-        Some(cc) => (cc, msvc || target_apple),
+        Some(cc) => {
+            let needs_target =
+                msvc || target_apple || cflags_target.is_some() || (is_cross(triple) && is_clang_driver(&cc));
+            (cc, needs_target)
+        }
         None if msvc => ("clang".into(), true),
         None => match (!target_apple).then(|| cross_assembler(triple)).flatten() {
             Some(found) => found,
@@ -1118,7 +1134,7 @@ pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     };
     let mut cmd = Command::new(program);
     if target_flag {
-        cmd.arg("-target").arg(triple);
+        cmd.arg("-target").arg(cflags_target.unwrap_or(triple));
     }
     cmd
 }
@@ -1128,12 +1144,13 @@ pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
 pub(crate) fn uses_gnu_as(triple: &str) -> bool {
     use std::sync::{Mutex, OnceLock};
 
-    type Cache = Mutex<FxHashMap<(String, Option<OsString>), bool>>;
+    type Cache = Mutex<FxHashMap<(String, Option<OsString>, Option<String>), bool>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cc = target_cc(triple, |v| std::env::var_os(v));
+    let cflags_target = target_cflags_target(triple, |v| std::env::var_os(v));
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    *cache.entry((triple.to_owned(), cc)).or_insert_with_key(|(_, cc)| {
-        assembler_command(triple, cc.clone())
+    *cache.entry((triple.to_owned(), cc, cflags_target)).or_insert_with_key(|(_, cc, cflags_target)| {
+        assembler_command_with_target(triple, cc.clone(), cflags_target.as_deref())
             .env("LC_ALL", "C")
             .args(["-c", "-x", "assembler", "-Wa,--version", "-", "-o", if cfg!(windows) { "NUL" } else { "/dev/null" }])
             .output()
@@ -1165,7 +1182,12 @@ pub(crate) fn run_assembler(triple: &str, source: &Path, object: &Path) -> std::
         let _ = std::fs::remove_file(source.with_extension("rs"));
         return out;
     }
-    run_object_tool(assembler_command(triple, cc).arg("-c"), &[source], object)
+    let cflags_target = target_cflags_target(triple, |v| std::env::var_os(v));
+    run_object_tool(
+        assembler_command_with_target(triple, cc, cflags_target.as_deref()).arg("-c"),
+        &[source],
+        object,
+    )
 }
 
 /// rustup's MSVC toolchain needs no C compiler. Without one set or `clang` on
@@ -1213,11 +1235,110 @@ fn is_cross(triple: &str) -> bool {
         "arm64" => "aarch64",
         a => a,
     };
-    let os = ["windows", "linux", "macos", "freebsd", "netbsd", "openbsd", "android"]
-        .into_iter()
-        .find(|os| triple.contains(os))
-        .or(triple.contains("darwin").then_some("macos"));
+    let os = [
+        "android", "ios", "tvos", "watchos", "visionos", "windows", "linux", "macos", "freebsd", "netbsd", "openbsd",
+        "wasi", "wasm",
+    ]
+    .into_iter()
+    .find(|os| triple.contains(os))
+    .or(triple.contains("darwin").then_some("macos"));
     arch != std::env::consts::ARCH || os.is_some_and(|os| os != std::env::consts::OS)
+}
+
+/// Whether `program` names a bare `clang` driver (such as `clang`,
+/// `/path/to/clang`, `clang-18`, or `clang++`) rather than a
+/// target-prefixed driver (`aarch64-linux-android24-clang`) or GCC.
+fn is_clang_driver(program: &std::ffi::OsStr) -> bool {
+    let Some(stem) = Path::new(program).file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    let base = lower.strip_prefix("clang++").or_else(|| lower.strip_prefix("clang"));
+    match base {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix('-').is_some_and(|v| {
+            !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        }),
+        None => false,
+    }
+}
+
+/// Splits a `CFLAGS` string into shell-like words.
+fn split_cflags(raw: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                '\\' if !cfg!(windows) => {
+                    in_word = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+/// Extracts the last `--target`/`-target` value from a `CFLAGS` string, if any.
+fn extract_target_flag(cflags: &str) -> Option<String> {
+    let words = split_cflags(cflags);
+    let mut target = None;
+    let mut iter = words.iter();
+    while let Some(word) = iter.next() {
+        if let Some(val) = word.strip_prefix("--target=").or_else(|| word.strip_prefix("-target=")) {
+            if !val.is_empty() {
+                target = Some(val.to_string());
+            }
+        } else if (word == "--target" || word == "-target")
+            && let Some(val) = iter.next()
+            && !val.is_empty()
+        {
+            target = Some(val.clone());
+        }
+    }
+    target
 }
 
 /// The C compiler configured for `triple`, in the order of the `cc` crate:
@@ -1228,6 +1349,17 @@ pub(crate) fn target_cc(triple: &str, var: impl Fn(&str) -> Option<OsString>) ->
         .or_else(|| var(&format!("CC_{}", triple.replace('-', "_"))))
         .or_else(|| if is_cross(triple) { var("TARGET_CC") } else { None })
         .or_else(|| var("CC"))
+}
+
+/// Target triple extracted from `CFLAGS_<triple>` (also with `_` for `-`),
+/// `TARGET_CFLAGS` when cross compiling, or `CFLAGS`, in `cc`-crate order.
+pub(crate) fn target_cflags_target(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
+    let raw = var(&format!("CFLAGS_{triple}"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| var(&format!("CFLAGS_{}", triple.replace('-', "_"))).filter(|v| !v.is_empty()))
+        .or_else(|| if is_cross(triple) { var("TARGET_CFLAGS").filter(|v| !v.is_empty()) } else { None })
+        .or_else(|| var("CFLAGS").filter(|v| !v.is_empty()))?;
+    extract_target_flag(&raw.to_string_lossy())
 }
 
 fn on_path(program: &str) -> bool {
@@ -1426,6 +1558,60 @@ fn cross_assembly_uses_the_targets_c_compiler() {
     // Apple targets still pass `-target`.
     let apple = assembler_command("aarch64-apple-darwin", None);
     assert_eq!(apple.get_args().collect::<Vec<_>>(), ["-target", "aarch64-apple-darwin"]);
+}
+
+#[test]
+fn cross_assembly_with_clang_and_android_cflags_passes_target() {
+    let android = "aarch64-linux-android";
+    assert!(is_cross(android));
+
+    fn env_lookup<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name: &str| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v))
+    }
+
+    // cargo-ndk style: bare NDK clang in CC_<triple> with API-qualified --target in CFLAGS_<triple>.
+    let ndk_clang = "/opt/ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang";
+    let env = [
+        ("CC_aarch64-linux-android", ndk_clang),
+        ("CFLAGS_aarch64-linux-android", "--target=aarch64-linux-android24 -D__ANDROID_API__=24"),
+    ];
+    let cc = target_cc(android, env_lookup(&env));
+    let cflags_target = target_cflags_target(android, env_lookup(&env));
+    assert_eq!(cc, Some(OsString::from(ndk_clang)));
+    assert_eq!(cflags_target.as_deref(), Some("aarch64-linux-android24"));
+    let cmd = assembler_command_with_target(android, cc, cflags_target.as_deref());
+    assert_eq!(cmd.get_program(), ndk_clang);
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", "aarch64-linux-android24"]);
+
+    // Underscored CFLAGS_<triple> with separate `-target <triple>` and quoted flags.
+    let env_underscored = [
+        ("CC_aarch64_linux_android", ndk_clang),
+        ("CFLAGS_aarch64_linux_android", "-DMSG=\"hello world\" -target aarch64-linux-android28"),
+    ];
+    let cflags_target = target_cflags_target(android, env_lookup(&env_underscored));
+    assert_eq!(cflags_target.as_deref(), Some("aarch64-linux-android28"));
+    let cmd = assembler_command_with_target(android, target_cc(android, env_lookup(&env_underscored)), cflags_target.as_deref());
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", "aarch64-linux-android28"]);
+
+    // Bare `clang` / `clang-18` without CFLAGS passes `-target <triple>` for cross targets.
+    for clang in [ndk_clang, "clang", "clang-18", "clang++", "/usr/bin/clang-19.1", "clang.exe"] {
+        assert!(is_clang_driver(std::ffi::OsStr::new(clang)), "{clang}");
+        let cmd = assembler_command(android, Some(clang.into()));
+        assert_eq!(cmd.get_program(), clang);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", android], "{clang}");
+    }
+
+    // Target-prefixed NDK clang wrapper keeps its built-in API target when CFLAGS has no --target.
+    let prefixed = "/opt/ndk/bin/aarch64-linux-android24-clang";
+    assert!(!is_clang_driver(std::ffi::OsStr::new(prefixed)));
+    let cmd = assembler_command(android, Some(prefixed.into()));
+    assert_eq!(cmd.get_program(), prefixed);
+    assert_eq!(cmd.get_args().count(), 0);
+
+    // Non-clang compilers (gcc, cc, clang-cl) are not treated as bare clang drivers.
+    for other in ["gcc", "aarch64-linux-gnu-gcc", "cc", "clang-cl", "my-cc"] {
+        assert!(!is_clang_driver(std::ffi::OsStr::new(other)), "{other}");
+    }
 }
 
 #[test]

@@ -1341,7 +1341,11 @@ mod tests {
         let src = dir.path().join("test.s");
         let obj_path = dir.path().join("test.o");
         std::fs::write(&src, &elf_asm).unwrap();
-        let mut cmd = crate::driver::assembler_command(triple, crate::driver::target_cc(triple, |v| std::env::var_os(v)));
+        let mut cmd = crate::driver::assembler_command_with_target(
+            triple,
+            crate::driver::target_cc(triple, |v| std::env::var_os(v)),
+            crate::driver::target_cflags_target(triple, |v| std::env::var_os(v)).as_deref(),
+        );
         if let Ok(out) = cmd.arg("-c").arg(&src).arg("-o").arg(&obj_path).output() {
             assert!(
                 out.status.success(),
