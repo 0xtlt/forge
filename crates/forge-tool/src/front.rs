@@ -3860,43 +3860,55 @@ fn exec_pass_through_cargo(
 /// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
 /// environment of cargo (and so of every process it starts).
 pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
-    let (mut parsed, is_alias) = match expand_alias_outcome(args) {
-        AliasExpansion::Build(p) => (*p, true),
-        AliasExpansion::Plain => (parse_cargo_args(args), true),
-        AliasExpansion::None => (parse_cargo_args(args), false),
+    let (mut parsed, is_plain_alias, expanded_external) = match expand_alias_outcome(args) {
+        AliasExpansion::Build(p) => (*p, true, None),
+        AliasExpansion::External(expanded) => (parse_cargo_args(&expanded), false, Some(expanded)),
+        AliasExpansion::Plain => (parse_cargo_args(args), true, None),
+        AliasExpansion::None => (parse_cargo_args(args), false, None),
     };
+    let effective_args = expanded_external.as_deref().unwrap_or(args);
     if parsed.toolchain.is_none() {
         parsed.toolchain = plugin_explicit_toolchain();
     }
     parsed.timings_log = timings_log.map(Path::to_path_buf);
+    let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
     if plugin_custom_tool_override() {
+        if kind != Kind::Plain && no_llvm_fallback(&parsed) {
+            eprintln!(
+                "{}",
+                refused_error("a cargo subcommand overrode RUSTC/RUSTC_WRAPPER/RUSTDOC and would bypass Forge")
+            );
+            return 101;
+        }
         let cargo_bin = pass_through_cargo();
         return exec_pass_through_cargo(args, &parsed, &cargo_bin, timings_log, true);
     }
-    let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
     if kind == Kind::Plain {
         // Cargo's own non-compiling commands reject Forge's flags; third-party
         // `cargo-<subcmd>` plugins get their own arguments unchanged, with
         // `CARGO` pointed at `forge` so nested `$CARGO check|build|test` calls
         // route through Forge automatically. Cargo `[alias]` entries shadow
-        // external plugins, matching Cargo's own precedence.
+        // external plugins, matching Cargo's own precedence, while aliases that
+        // expand to an external plugin still launch that plugin via Forge.
         let builtin = parsed.subcommand.as_deref().is_some_and(|sub| PLAIN_BUILTINS.contains(&sub));
         let cargo_bin = pass_through_cargo();
-        if !builtin
-            && !is_alias
-            && let Some((sub, toolchain, sub_args)) = direct_external_subcommand(args)
-            && let Ok(forge_exe) = std::env::current_exe()
-        {
-            let effective_tc = toolchain.or(parsed.toolchain.as_deref());
-            let tc_bin = effective_tc.and_then(|tc| {
+        let resolve_tc_bin = |tc: Option<&str>| {
+            tc.and_then(|tc| {
                 let dir = invocation_dir(&parsed);
                 find_toolchain_in(Some(tc), &dir)
                     .ok()
                     .and_then(|t| t.cargo().parent().map(Path::to_path_buf))
-            });
-            if let Some(plugin) = find_external_subcommand(sub, &cargo_bin, tc_bin.as_deref()) {
+            })
+        };
+        if !builtin
+            && !is_plain_alias
+            && let Some(ext) = direct_external_subcommand(effective_args)
+            && let Ok(forge_exe) = std::env::current_exe()
+        {
+            let tc_bin = resolve_tc_bin(ext.toolchain.or(parsed.toolchain.as_deref()));
+            if let Some(plugin) = find_external_subcommand(ext.subcommand, &cargo_bin, tc_bin.as_deref()) {
                 let mut cmd = Command::new(plugin);
-                cmd.args(sub_args).env("CARGO", forge_exe).env(ENV_FROM_PLUGIN, "1");
+                cmd.args(ext.args).env("CARGO", forge_exe).env(ENV_FROM_PLUGIN, "1");
                 if !from_plugin() {
                     for &(var, snapshot, _) in PLUGIN_TOOL_VARS {
                         match std::env::var_os(var) {
@@ -3917,8 +3929,17 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
                         }
                     }
                 }
-                if let Some(tc) = toolchain {
+                if let Some(tc) = ext.toolchain {
                     cmd.env("RUSTUP_TOOLCHAIN", tc).env(ENV_PLUGIN_TOOLCHAIN, tc);
+                }
+                if ext.no_llvm_fallback {
+                    cmd.env("FORGE_NO_LLVM_FALLBACK", "1");
+                }
+                if let Some(hm) = ext.host_macros {
+                    cmd.env("FORGE_HOST_MACROS", if hm { "1" } else { "0" });
+                }
+                if ext.explain_misses {
+                    cmd.env("FORGE_EXPLAIN_MISSES", "1");
                 }
                 if offline_mode() && std::env::var_os("CARGO_NET_OFFLINE").is_none() {
                     cmd.env("CARGO_NET_OFFLINE", "true");
@@ -3928,6 +3949,20 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
                 }
                 return finish(crate::child::status(&mut cmd));
             }
+        }
+        if !builtin
+            && !is_plain_alias
+            && no_llvm_fallback(&parsed)
+            && let Some(sub) = parsed.subcommand.as_deref()
+            && find_external_subcommand(sub, &cargo_bin, resolve_tc_bin(parsed.toolchain.as_deref()).as_deref()).is_some()
+        {
+            eprintln!(
+                "{}",
+                refused_error(&format!(
+                    "external subcommand `{sub}` would run through plain cargo and bypass Forge (move global cargo flags after `{sub}`)"
+                ))
+            );
+            return 101;
         }
         let args = if builtin { without_forge_flags(args) } else { args.to_vec() };
         if !from_plugin() && !parsed.quiet && non_proxy_cargo(&cargo_bin) {
@@ -3957,13 +3992,24 @@ const PLAIN_BUILTINS: &[&str] = &[
     "uninstall", "update", "vendor", "verify-project", "version", "yank",
 ];
 
-/// Parses `[+toolchain] [-q|--quiet]... <subcmd> [args...]` when `<subcmd>` is
-/// a candidate third-party Cargo subcommand that can be launched directly with
-/// `CARGO=<forge>` without altering any argument after `<subcmd>`.
+#[derive(Debug, PartialEq, Eq)]
+struct DirectExternal<'a> {
+    subcommand: &'a str,
+    toolchain: Option<&'a str>,
+    args: &'a [String],
+    no_llvm_fallback: bool,
+    host_macros: Option<bool>,
+    explain_misses: bool,
+}
+
+/// Parses `[+toolchain] [-q|--quiet|--no-llvm-fallback|--host-macros|--no-host-macros|--explain-misses]... <subcmd> [args...]`
+/// when `<subcmd>` is a candidate third-party Cargo subcommand that can be
+/// launched directly with `CARGO=<forge>` without altering any argument after
+/// `<subcmd>`.
 ///
 /// Returns `None` when global Cargo options such as `-C`, `--config`, or `-Z`
 /// precede `<subcmd>`, so those continue through `cargo`.
-fn direct_external_subcommand(args: &[String]) -> Option<(&str, Option<&str>, &[String])> {
+fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
     let mut i = 0;
     let toolchain = if let Some(tc) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
         i = 1;
@@ -3971,15 +4017,41 @@ fn direct_external_subcommand(args: &[String]) -> Option<(&str, Option<&str>, &[
     } else {
         None
     };
+    let mut no_llvm_fallback = false;
+    let mut host_macros = None;
+    let mut explain_misses = false;
     while let Some(arg) = args.get(i).map(String::as_str) {
         match arg {
             "-q" | "--quiet" => i += 1,
+            "--no-llvm-fallback" => {
+                no_llvm_fallback = true;
+                i += 1;
+            }
+            "--host-macros" => {
+                host_macros = Some(true);
+                i += 1;
+            }
+            "--no-host-macros" => {
+                host_macros = Some(false);
+                i += 1;
+            }
+            "--explain-misses" => {
+                explain_misses = true;
+                i += 1;
+            }
             a if a.starts_with('-') || a.starts_with('+') => return None,
             sub => {
                 if kind_of(sub) != Kind::Plain || PLAIN_BUILTINS.contains(&sub) {
                     return None;
                 }
-                return Some((sub, toolchain, &args[i..]));
+                return Some(DirectExternal {
+                    subcommand: sub,
+                    toolchain,
+                    args: &args[i..],
+                    no_llvm_fallback,
+                    host_macros,
+                    explain_misses,
+                });
             }
         }
     }
@@ -4115,9 +4187,12 @@ enum AliasExpansion {
     None,
     /// The subcommand is a Cargo alias expanding to a compiling command Forge handles.
     Build(Box<CargoArgs>),
+    /// The subcommand is a Cargo alias expanding to a third-party external
+    /// subcommand (not a built-in, cycle, or empty alias), carrying the
+    /// expanded command line for direct plugin dispatch with `CARGO=<forge>`.
+    External(Vec<String>),
     /// The subcommand is a Cargo alias that stays on plain Cargo (plain built-in,
-    /// external subcommand, cycle, or empty). External plugin dispatch must not
-    /// shadow it.
+    /// cycle, or empty). External plugin dispatch must not shadow it.
     Plain,
 }
 
@@ -4142,7 +4217,7 @@ fn expand_alias_outcome_with(
             return if matched_any { AliasExpansion::Plain } else { AliasExpansion::None };
         }
         let Some(words) = lookup(&head, &name) else {
-            return if matched_any { AliasExpansion::Plain } else { AliasExpansion::None };
+            return if matched_any { AliasExpansion::External(expanded) } else { AliasExpansion::None };
         };
         matched_any = true;
         if words.is_empty() {
@@ -4168,7 +4243,7 @@ fn expand_alias_outcome_with(
 fn expand_alias_with(args: &[String], lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>) -> Option<CargoArgs> {
     match expand_alias_outcome_with(args, lookup) {
         AliasExpansion::Build(parsed) => Some(*parsed),
-        AliasExpansion::None | AliasExpansion::Plain => None,
+        AliasExpansion::None | AliasExpansion::External(_) | AliasExpansion::Plain => None,
     }
 }
 
@@ -11948,13 +12023,56 @@ mod tests {
         let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
 
         let a = argv(&["customprep", "run", "--check", "--llvm", "--", "--all-targets"]);
-        assert_eq!(direct_external_subcommand(&a), Some(("customprep", None, &a[0..])));
+        assert_eq!(
+            direct_external_subcommand(&a),
+            Some(DirectExternal {
+                subcommand: "customprep",
+                toolchain: None,
+                args: &a[0..],
+                no_llvm_fallback: false,
+                host_macros: None,
+                explain_misses: false,
+            })
+        );
 
         let b = argv(&["+nightly-2026-11-13", "nextest", "run", "--no-capture"]);
-        assert_eq!(direct_external_subcommand(&b), Some(("nextest", Some("nightly-2026-11-13"), &b[1..])));
+        assert_eq!(
+            direct_external_subcommand(&b),
+            Some(DirectExternal {
+                subcommand: "nextest",
+                toolchain: Some("nightly-2026-11-13"),
+                args: &b[1..],
+                no_llvm_fallback: false,
+                host_macros: None,
+                explain_misses: false,
+            })
+        );
 
         let c = argv(&["-q", "expand", "--lib"]);
-        assert_eq!(direct_external_subcommand(&c), Some(("expand", None, &c[1..])));
+        assert_eq!(
+            direct_external_subcommand(&c),
+            Some(DirectExternal {
+                subcommand: "expand",
+                toolchain: None,
+                args: &c[1..],
+                no_llvm_fallback: false,
+                host_macros: None,
+                explain_misses: false,
+            })
+        );
+
+        let d = argv(&["--no-llvm-fallback", "--no-host-macros", "--explain-misses", "ndk", "-t", "arm64-v8a", "build"]);
+        assert_eq!(
+            direct_external_subcommand(&d),
+            Some(DirectExternal {
+                subcommand: "ndk",
+                toolchain: None,
+                args: &d[3..],
+                no_llvm_fallback: true,
+                host_macros: Some(false),
+                explain_misses: true,
+            })
+        );
 
         // Cargo built-ins (both compiling and plain) are never treated as third-party subcommands.
         for builtin in ["build", "check", "test", "clippy", "clean", "metadata", "tree", "add", "rm", "remove", "help"] {
@@ -12032,6 +12150,9 @@ mod tests {
         let aliases: HashMap<&str, Vec<&str>> = HashMap::from([
             ("meta", vec!["metadata", "--format-version=1"]),
             ("br", vec!["build", "--release"]),
+            ("android", vec!["ndk", "-t", "arm64-v8a", "build"]),
+            ("loop_a", vec!["loop_b"]),
+            ("loop_b", vec!["loop_a"]),
         ]);
         let eval = |items: &[&str]| {
             expand_alias_outcome_with(&argv(items), |_, name| {
@@ -12041,6 +12162,12 @@ mod tests {
 
         assert!(matches!(eval(&["meta"]), AliasExpansion::Plain));
         assert!(matches!(eval(&["br"]), AliasExpansion::Build(_)));
+        assert!(matches!(eval(&["loop_a"]), AliasExpansion::Plain));
+        assert!(matches!(
+            eval(&["android", "--release"]),
+            AliasExpansion::External(ref expanded)
+                if expanded == &argv(&["ndk", "-t", "arm64-v8a", "build", "--release"])
+        ));
         assert!(matches!(eval(&["customprep", "run"]), AliasExpansion::None));
     }
 
