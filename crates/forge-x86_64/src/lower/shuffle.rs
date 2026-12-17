@@ -10,9 +10,12 @@
 //! - Disjoint `vbor`/`vbxor`/`viadd` combinations of two constant shuffles
 //! - 256-bit `VConcat(Shuffle, Shuffle)` combinations
 //! - 256-bit duplicated `zext.u16x4 << 8` chains lowered to `vpmovzxbd` +
-//!   `vpshufb` (one widening and one byte shuffle instead of widen+permute+shift)
+//!   `vpshufb` (one widening and one byte shuffle instead of widen+permute+shift);
+//!   the shuffle mask is materialized once in a YMM register at function entry
+//!   when pre-scanned, so the hot loop uses register-source `vpshufb` with no
+//!   per-block mask memory load.
 //!
-//! Any pattern that still needs `pshufb`/`vpshufb` folds non-zero masks into a
+//! Other patterns that need `pshufb`/`vpshufb` fold non-zero masks into a
 //! RIP-relative constant-pool memory operand (`VAluPoolV` / `VexAluPool256`)
 //! instead of materializing a separate mask register.
 
@@ -132,6 +135,19 @@ fn bytes_to_qwords_256(b: &[u8; 32]) -> [u64; 4] {
         u64::from_le_bytes(b[16..24].try_into().unwrap()),
         u64::from_le_bytes(b[24..32].try_into().unwrap()),
     ]
+}
+
+/// Mask that maps 8 widened bytes `[b0..b7]` to duplicated 16-bit pairs
+/// `[0,b0,b1,0]` at byte positions 1..2 of each dword in both 128-bit lanes.
+pub(super) const DUPLICATED_U16_SHIFT_MASK: [u8; 32] = [
+    0x80, 0, 4, 0x80, 0x80, 0, 4, 0x80, 0x80, 8, 12, 0x80, 0x80, 8, 12, 0x80,
+    0x80, 0, 4, 0x80, 0x80, 0, 4, 0x80, 0x80, 8, 12, 0x80, 0x80, 8, 12, 0x80,
+];
+
+/// The duplicated-u16 shuffle mask as `VConst256` qwords.
+#[inline]
+pub(super) fn duplicated_u16_shift_mask_qwords() -> [u64; 4] {
+    bytes_to_qwords_256(&DUPLICATED_U16_SHIFT_MASK)
 }
 
 /// Returns `Some(s)` if every non-zero byte in `lanes` comes from the single
@@ -1003,6 +1019,90 @@ impl<'a> Lower<'a> {
     /// `vpshufb` places each pair in byte positions 1 and 2 of two adjacent
     /// dwords. That removes the widening+permute+shift chain (3 ops) in favor
     /// of a single widen plus shuffle (2 ops).
+    /// Read-only pre-scan counterpart of
+    /// [`Self::try_lower_duplicated_u16_shift_256`]: true when `inst` is a
+    /// duplicated-u16 shift chain that the lowering will rewrite. Used before
+    /// lowering to reserve one mask register and emit `VConst256` once at
+    /// function entry (no fusing/mutation here).
+    pub(super) fn matches_duplicated_u16_shift_256(&self, inst: Inst) -> bool {
+        if !self.c.avx2 {
+            return false;
+        }
+        let f = self.f;
+        let InstData::VBinary { op, shape, args } = *f.inst(inst) else { return false };
+        if op != BinaryOp::Ishl || shape != VecShape::I32x8 {
+            return false;
+        }
+        let Some(shift) = self.const_qwords(args[1]) else { return false };
+        if shift.len() != 4 || shift.iter().any(|&q| q as u32 != 8 || (q >> 32) as u32 != 8) {
+            return false;
+        }
+        let src = f.resolve(args[0]);
+        let Some(d_perm) = self.fusable(src, inst) else { return false };
+        let InstData::Call { callee, args: perm_args } = *f.inst(d_perm) else { return false };
+        if self.decls.func(callee).name != "__forge_x86_vpermd_256" {
+            return false;
+        }
+        let plist = f.list(perm_args);
+        if plist.len() != 2 {
+            return false;
+        }
+        let perm_data = f.resolve(plist[0]);
+        let perm_idx = f.resolve(plist[1]);
+        let Some(q) = self.const_qwords(perm_idx) else { return false };
+        if q.len() != 4 {
+            return false;
+        }
+        let lanes = [
+            q[0] as u32,
+            (q[0] >> 32) as u32,
+            q[1] as u32,
+            (q[1] >> 32) as u32,
+            q[2] as u32,
+            (q[2] >> 32) as u32,
+            q[3] as u32,
+            (q[3] >> 32) as u32,
+        ];
+        if lanes != [0, 0, 1, 1, 2, 2, 3, 3] {
+            return false;
+        }
+        let Some(d_concat) = self.fusable(perm_data, d_perm) else { return false };
+        let InstData::VConcat { args: [lo, hi] } = *f.inst(d_concat) else { return false };
+        let (lo, hi) = (f.resolve(lo), f.resolve(hi));
+        if lo != hi || self.c.uses[lo.index()] != 2 {
+            return false;
+        }
+        let Some(d_shuffle) = f.value_inst(lo) else { return false };
+        if self.c.inst_block[d_shuffle.index()] != self.c.inst_block[inst.index()]
+            || self.c.fused[d_shuffle.index()]
+            || self.c.hoist_to[d_shuffle.index()] != NONE
+        {
+            return false;
+        }
+        let InstData::Shuffle { args: [sh_a, sh_b], idx } = *f.inst(d_shuffle) else { return false };
+        if idx != [0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23] {
+            return false;
+        }
+        if self.zero_vector(sh_b) != Some(Type::V128) {
+            return false;
+        }
+        // Read-only equivalent of `pmovzx_mem_operand(sh_a, inst, 8)`: the
+        // splat and its load fold into the widening when both are single-use
+        // in the user's block and memory color.
+        let src = f.resolve(sh_a);
+        let Some(d_splat) = self.fusable(src, inst) else { return false };
+        let InstData::Splat { shape: sp_shape, arg } = *f.inst(d_splat) else { return false };
+        if !matches!(sp_shape, VecShape::I64x2 | VecShape::F64x2) {
+            return false;
+        }
+        let arg = f.resolve(arg);
+        let Some(d_load) = self.fusable(arg, d_splat) else { return false };
+        if self.c.inst_color[d_load.index()] != self.c.inst_color[inst.index()] {
+            return false;
+        }
+        matches!(*f.inst(d_load), InstData::Load { ty: Type::I64 | Type::F64, flags, .. } if !flags.contains(MemFlags::VOLATILE))
+    }
+
     pub(super) fn try_lower_duplicated_u16_shift_256(
         &mut self,
         inst: Inst,
@@ -1077,11 +1177,11 @@ impl<'a> Lower<'a> {
         self.consume(sh_b);
         let tmp = self.new_vec();
         self.emit(MInst::VexUnMem256 { op: sse::PMOVZXBD, rd: tmp, mem });
-        const MASK: [u8; 32] = [
-            0x80, 0, 4, 0x80, 0x80, 0, 4, 0x80, 0x80, 8, 12, 0x80, 0x80, 8, 12, 0x80,
-            0x80, 0, 4, 0x80, 0x80, 0, 4, 0x80, 0x80, 8, 12, 0x80, 0x80, 8, 12, 0x80,
-        ];
-        self.emit_const_pshufb(true, rd, tmp, &MASK);
+        if let Some(mask_reg) = self.c.pshufb_mask {
+            self.emit(MInst::VexAlu256 { op: sse::PSHUFB, rd, rn: tmp, rm: mask_reg });
+        } else {
+            self.emit_const_pshufb(true, rd, tmp, &DUPLICATED_U16_SHIFT_MASK);
+        }
         true
     }
 
