@@ -786,7 +786,7 @@ pub fn tp_xyzw(x: f32, y: f32, z: f32, w: f32, n: u64) -> f32 {
         // so zero `insertps` instructions appear after the loop guard `jbe`.
         {
             let body = funcs.get("tp_xyzw").unwrap_or_else(|| panic!("{tag}: missing tp_xyzw"));
-            let after_guard = body.split("\tjbe\t").nth(1).unwrap_or_else(|| panic!("{tag} tp_xyzw: missing loop guard:\n{body}"));
+            let after_guard = body.split("\tjbe\t").nth(1).or_else(|| body.split("\tje\t").nth(1)).unwrap_or_else(|| panic!("{tag} tp_xyzw: missing loop guard:\n{body}"));
             assert!(
                 !after_guard.contains("insertps"),
                 "{tag} tp_xyzw: expected zero insertps inside loop body:\n{body}"

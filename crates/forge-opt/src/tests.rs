@@ -297,10 +297,10 @@ fn o1_pipeline_runs_licm_dse_memcpyopt_and_skips_expensive_passes() {
     use forge_ir::parse::parse_module;
 
     let o1_all = crate::pipeline(OptLevel::O1);
-    for required in ["ro_args", "memcpyopt", "dse", "licm", "ifconv", "loop_idiom", "loop_loads", "rotate", "promote", "slice_cmp", "small_copy", "fsched"] {
+    for required in ["ro_args", "memcpyopt", "dse", "licm", "ifconv", "loop_idiom", "loop_loads", "rotate", "countdown", "promote", "slice_cmp", "small_copy", "fsched"] {
         assert!(o1_all.contains(&required), "expected `{required}` in O1 pipeline: {o1_all:?}");
     }
-    for excluded in ["unroll", "runroll", "loop_vectorize", "slp", "peel", "tagsplit", "branch_dup", "heap2stack", "heapfwd"] {
+    for excluded in ["unroll", "runroll", "loop_vectorize", "slp", "carry_lanes", "peel", "tagsplit", "branch_dup", "heap2stack", "heapfwd"] {
         assert!(!o1_all.contains(&excluded), "expensive pass `{excluded}` must stay out of O1: {o1_all:?}");
     }
 

@@ -3015,6 +3015,20 @@ fn slp_loops(f: &mut Function, x86_64: bool) -> bool {
         if f.block_params(h).len() >= 2 && slp_loop(f, h, b, x86_64) {
             changed = true;
         }
+    }
+    changed
+}
+
+/// [`carry_lanes`] over every two-block loop: a pass of its own, after
+/// `dce`. The scalar operations SLP leaves dead are gone by then and no
+/// longer count as uses of the carried lanes; a lane with any other use
+/// stays scalar.
+pub fn run_carry_lanes(f: &mut Function, cx: &PassCtx) -> bool {
+    if f.ptr_32 && !cx.decls.wasm_simd() {
+        return false;
+    }
+    let mut changed = false;
+    for (h, b) in crate::vectorize::two_block_loops(f) {
         changed |= carry_lanes(f, h, b);
     }
     changed
@@ -3036,6 +3050,10 @@ fn slp_loops(f: &mut Function, x86_64: bool) -> bool {
 /// broadcasts the same lane of the current input for its own tap: that value
 /// is the next trip's parameter. Without one, the vector is carried and each
 /// lane is broadcast from it.
+///
+/// A parameter another live instruction reads stays scalar, so this runs
+/// after `dce` ([`run_carry_lanes`]): SLP leaves the scalar operations it
+/// replaced in the function until then, and they read the carried lanes.
 fn carry_lanes(f: &mut Function, h: Block, b: Block) -> bool {
     if f.block_params(h).len() < 2 || f.entry_block() == Some(h) {
         return false;
@@ -4137,7 +4155,7 @@ block3:
 
     #[test]
     fn sliding_window_splats_become_the_trips_broadcasts() {
-        let f = carried(&window(BROADCASTS, ["c1", "c2"], EXIT), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let f = carried(&window(BROADCASTS, ["c1", "c2"], EXIT), &["slp", "dce", "carry_lanes", "dce"], &[0, 1, 2, 7, 40]);
         let (h, b) = (f.layout[1], f.layout[2]);
         assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
@@ -4146,7 +4164,7 @@ block3:
 
     #[test]
     fn sliding_window_splats_broadcast_from_a_carried_vector() {
-        let f = carried(&window("", ["v", "v"], EXIT), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let f = carried(&window("", ["v", "v"], EXIT), &["slp", "dce", "carry_lanes", "dce"], &[0, 1, 2, 7, 40]);
         let (h, b) = (f.layout[1], f.layout[2]);
         assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
@@ -4188,7 +4206,7 @@ block3:
   return r
 }
 "#;
-        let f = carried(src, &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[0, 1, 2, 7, 40]);
         let (h, b) = (f.layout[1], f.layout[2]);
         assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
@@ -4198,7 +4216,7 @@ block3:
     #[test]
     fn lane_parameters_read_elsewhere_stay_scalars() {
         let exit = "  r = extractlane.i32x4 acc, 0\n  r2 = iadd r, x\n  r3 = iadd r2, y\n  return r3";
-        let f = carried(&window(BROADCASTS, ["c1", "c2"], exit), &["slp", "dce"], &[0, 1, 2, 7, 40]);
+        let f = carried(&window(BROADCASTS, ["c1", "c2"], exit), &["slp", "dce", "carry_lanes", "dce"], &[0, 1, 2, 7, 40]);
         assert_eq!(kinds(&f, f.layout[2]).0, 2, "{f}");
     }
 
@@ -4235,7 +4253,7 @@ block3:
   return r
 }
 "#;
-        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[1, 2, 7, 40]);
         let h = f.layout[1];
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
         assert_eq!(tys, [Type::I64, Type::V128, Type::V128, Type::V128], "{f}");
@@ -4276,11 +4294,58 @@ block3:
   return r
 }
 "#;
-        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[1, 2, 7, 40]);
         let (h, b) = (f.layout[1], f.layout[2]);
         assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
         let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
         assert_eq!(tys, [Type::I64, Type::V128, Type::V128, Type::V128], "{f}");
+    }
+
+    /// SLP leaves the scalar operations it replaced in the function until
+    /// `dce`; while they are there they read the carried lane. The pass
+    /// runs after `dce`, so it still sees a lane that feeds one splat.
+    #[test]
+    fn carried_lane_is_found_after_the_scalar_operations_slp_replaced_die() {
+        let src = r#"
+func @f(i64) -> f32 export {
+block0(n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  a = fconst.f32 0x40a00000
+  b = fconst.f32 0x447a0000
+  k = vconst 0x1122334455667788, 0x99aabbccddeeff00
+  init = vconst 0, 0
+  jump block1(zero, a, b, init)
+block1(i: i64, x: f32, y: f32, acc: v128):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  v = vbxor.i32x4 acc, k
+  sx = splat.f32x4 x
+  sy = splat.f32x4 y
+  d0 = fmul x, y
+  d1 = fadd d0, x
+  u = vbxor.i32x4 acc, sx
+  w = viadd.i32x4 u, sy
+  s = viadd.i32x4 v, w
+  x2 = extractlane.f32x4 v, 2
+  y2 = extractlane.f32x4 v, 1
+  next = iadd i, one
+  jump block1(next, x2, y2, s)
+block3:
+  r = extractlane.i32x4 acc, 0
+  r2 = bitcast.f32 r
+  return r2
+}
+"#;
+        // Before `dce`, `x` has three uses and stays scalar.
+        let early = carried(src, &["slp", "carry_lanes", "dce"], &[1, 2, 7, 40]);
+        assert_eq!(kinds(&early, early.layout[2]), (2, 2, 0), "{early}");
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[1, 2, 7, 40]);
+        let (h, b) = (f.layout[1], f.layout[2]);
+        assert_eq!(kinds(&f, b), (0, 0, 2), "{f}");
+        let tys: Vec<_> = f.block_params(h).iter().map(|&p| f.value_type(p)).collect();
+        assert_eq!(tys, [Type::I64, Type::V128, Type::V128], "{f}");
     }
 
     /// A bitcast result may also feed scalar operations (some go dead only
@@ -4324,7 +4389,7 @@ block3:
   return r
 }
 "#;
-        let f = carried(src, &["slp", "dce"], &[1, 2, 7, 40]);
+        let f = carried(src, &["slp", "dce", "carry_lanes", "dce"], &[1, 2, 7, 40]);
         let b = f.layout[2];
         // The shared-bitcast scalar splat stays; the two lane splats become
         // broadcasts of carried parameters. Their scalar uses keep the old
@@ -6522,5 +6587,305 @@ block0(src: ptr, dst: ptr, lo: i64, hi: i64):
         assert!(crate::run_pass("slp", ma.bodies[0].as_mut().unwrap(), &cx_a), "AArch64 SLP should vectorize i64 clamp");
         verify_module(&ma).unwrap();
         assert!(has_i64_minmax(ma.bodies[0].as_ref().unwrap()), "AArch64 SLP should emit I64x2 smax/smin:\n{}", ma.bodies[0].as_ref().unwrap());
+    }
+
+    /// A scalar lane already owned by one vector bundle must not be rebuilt in
+    /// a second bundle when the operands arrive in another order. The two store
+    /// groups share the scalar `fadd`s in reverse order; the second group has
+    /// to stay scalar instead of emitting a second vector `fadd` and `fmul`
+    /// that re-reads/rebuilds the owned lanes (the forwarding regression).
+    #[test]
+    fn slp_does_not_rebuild_owned_lanes_for_reordered_operands() {
+        let src = r#"
+func @kernel(i64, f32) local {
+block0(dst: i64, x: f32):
+  c0 = fconst.f32 0x3f800000
+  c1 = fconst.f32 0x40000000
+  c2 = fconst.f32 0x40400000
+  c3 = fconst.f32 0x40800000
+  d0 = fconst.f32 0x3f000000
+  d1 = fconst.f32 0x3e800000
+  d2 = fconst.f32 0xbf000000
+  d3 = fconst.f32 0xbe800000
+  p0 = fadd x, c0
+  p1 = fadd x, c1
+  p2 = fadd x, c2
+  p3 = fadd x, c3
+  store notrap p0, dst
+  store notrap p1, dst+4
+  store notrap p2, dst+8
+  store notrap p3, dst+12
+  q0 = fmul p3, d0
+  q1 = fmul p2, d1
+  q2 = fmul p1, d2
+  q3 = fmul p0, d3
+  store notrap q0, dst+16
+  store notrap q1, dst+20
+  store notrap q2, dst+24
+  store notrap q3, dst+28
+  return
+}
+func @drive(f32) -> i64 export {
+  ss0 = slot 32 align 16
+block0(x: f32):
+  d = stack_addr ss0
+  call @kernel(d, x)
+  r0 = load.i64 d
+  r1 = load.i64 d+8
+  r2 = load.i64 d+16
+  r3 = load.i64 d+24
+  a = bxor r0, r1
+  b = bxor r2, r3
+  r = bxor a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let text = format!("{}", m.body(id).unwrap());
+        assert_eq!(text.matches("vfadd.f32x4").count(), 1, "owned lanes rebuilt into a second vector op:\n{text}");
+        assert_eq!(text.matches("vfmul.f32x4").count(), 0, "shared lanes rebuilt into a vector op:\n{text}");
+
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for x in [0.0f32, 1.5, -2.25, f32::INFINITY, f32::NAN] {
+            let args = [Val::new(Type::F32, x.to_bits() as u128)];
+            check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&m, drive, &args, 500))
+                .unwrap_or_else(|e| panic!("x={x}: {e}\n{text}"));
+        }
+    }
+
+    /// A loaded `f64` lane reused as a splat operand must not become a shuffle
+    /// broadcast feeding a second wide store: the first pair already widens the
+    /// load, and splatting that owned lane into a vector `fmul` would turn two
+    /// scalar stores into one 16-byte store over narrower memory.
+    #[test]
+    fn slp_does_not_splat_an_f64_load_lane_into_a_wider_store() {
+        let src = r#"
+func @kernel(i64, i64) local {
+  noalias_args 0 1
+block0(dst: i64, src: i64):
+  x = load.f64 notrap src
+  y = load.f64 notrap src+8
+  c1 = fconst.f64 0x3ff8000000000000
+  c2 = fconst.f64 0xc002000000000000
+  c3 = fconst.f64 0x400c000000000000
+  c4 = fconst.f64 0xc013000000000000
+  a = fadd x, c1
+  b = fadd y, c2
+  store notrap a, dst
+  store notrap b, dst+8
+  c = fmul x, c3
+  d = fmul x, c4
+  store notrap c, dst+16
+  store notrap d, dst+24
+  return
+}
+func @drive(f64, f64) -> i64 export {
+  ss0 = slot 32 align 16
+  ss1 = slot 16 align 16
+block0(x: f64, y: f64):
+  d = stack_addr ss0
+  s = stack_addr ss1
+  store x, s
+  store y, s+8
+  call @kernel(d, s)
+  r0 = load.i64 d
+  r1 = load.i64 d+8
+  r2 = load.i64 d+16
+  r3 = load.i64 d+24
+  a = bxor r0, r1
+  b = bxor r2, r3
+  r = bxor a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let text = format!("{}", m.body(id).unwrap());
+        assert_eq!(text.matches("vfadd.f64x2").count(), 1, "expected only the first f64 pair packed:\n{text}");
+        assert_eq!(text.matches("shuffle").count(), 0, "owned f64 lane splatted through a shuffle:\n{text}");
+        assert_eq!(text.matches("vfmul.f64x2").count(), 0, "second f64 store pair widened:\n{text}");
+
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for (x, y) in [(1.5f64, -2.0f64), (-0.0, f64::NAN), (f64::INFINITY, 4.25)] {
+            let args = [
+                Val::new(Type::F64, x.to_bits() as u128),
+                Val::new(Type::F64, y.to_bits() as u128),
+            ];
+            check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&m, drive, &args, 500))
+                .unwrap_or_else(|e| panic!("x={x} y={y}: {e}\n{text}"));
+        }
+    }
+
+    /// Overlapping lane loads must not be rebuilt into a misaligned 16-byte
+    /// load behind the first packed group: the second four-lane store group
+    /// reuses `src+4..src+16`, already owned by the first bundle's load, and
+    /// stays scalar instead of emitting a second `load.v128` at `src+4`.
+    #[test]
+    fn slp_does_not_rebuild_overlapping_lane_loads() {
+        let src = r#"
+func @kernel(i64, i64) local {
+  noalias_args 0 1
+block0(dst: i64, src: i64):
+  k0 = fconst.f32 0x3f800000
+  k1 = fconst.f32 0x40000000
+  k2 = fconst.f32 0x40400000
+  k3 = fconst.f32 0x40800000
+  k4 = fconst.f32 0x3f000000
+  k5 = fconst.f32 0x3e800000
+  k6 = fconst.f32 0xbf000000
+  k7 = fconst.f32 0xbe800000
+  l0 = load.f32 notrap src
+  l1 = load.f32 notrap src+4
+  l2 = load.f32 notrap src+8
+  l3 = load.f32 notrap src+12
+  l4 = load.f32 notrap src+16
+  a0 = fmul l0, k0
+  a1 = fmul l1, k1
+  a2 = fmul l2, k2
+  a3 = fmul l3, k3
+  store notrap a0, dst
+  store notrap a1, dst+4
+  store notrap a2, dst+8
+  store notrap a3, dst+12
+  b0 = fmul l1, k4
+  b1 = fmul l2, k5
+  b2 = fmul l3, k6
+  b3 = fmul l4, k7
+  store notrap b0, dst+16
+  store notrap b1, dst+20
+  store notrap b2, dst+24
+  store notrap b3, dst+28
+  return
+}
+func @drive(f32, f32, f32, f32, f32) -> i64 export {
+  ss0 = slot 32 align 16
+  ss1 = slot 32 align 16
+block0(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32):
+  d = stack_addr ss0
+  s = stack_addr ss1
+  store v0, s
+  store v1, s+4
+  store v2, s+8
+  store v3, s+12
+  store v4, s+16
+  call @kernel(d, s)
+  r0 = load.i64 d
+  r1 = load.i64 d+8
+  r2 = load.i64 d+16
+  r3 = load.i64 d+24
+  a = bxor r0, r1
+  b = bxor r2, r3
+  r = bxor a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let text = format!("{}", m.body(id).unwrap());
+        assert_eq!(text.matches("load.v128").count(), 1, "overlapping lane loads rebuilt:\n{text}");
+        assert!(!text.contains("load.v128 notrap src+4"), "misaligned overlapping load:\n{text}");
+        assert_eq!(text.matches("vfmul.f32x4").count(), 1, "shared lane loads rebuilt:\n{text}");
+
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for vals in [
+            [1.0f32, 2.0, 3.0, 4.0, 5.0],
+            [-0.0, -1.5, f32::INFINITY, f32::NAN, 2.25],
+        ] {
+            let args: Vec<Val> = vals.iter().map(|x| Val::new(Type::F32, x.to_bits() as u128)).collect();
+            check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&m, drive, &args, 500))
+                .unwrap_or_else(|e| panic!("vals={vals:?}: {e}\n{text}"));
+        }
+    }
+
+    /// A serial float dependency chain across loop trips stays scalar: no
+    /// vector math or lane gathers/inserts are introduced on the dependency
+    /// chain, and the left-linear `acc * k + x` order is bit-exact.
+    #[test]
+    fn slp_keeps_serial_float_chain_scalar() {
+        let src = r#"
+func @kernel(i64, i64) -> f32 local {
+  noalias_args 0
+block0(p: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  k = fconst.f32 0x3f800001
+  init = fconst.f32 0x00000000
+  jump block1(zero, init)
+block1(i: i64, acc: f32):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  off = ishl i, two
+  addr = iadd p, off
+  x = load.f32 notrap addr
+  m = fmul acc, k
+  a = fadd m, x
+  next = iadd i, one
+  jump block1(next, a)
+block3:
+  return acc
+}
+func @drive(f32, f32, f32, f32, i64) -> f32 export {
+  ss0 = slot 16 align 16
+block0(v0: f32, v1: f32, v2: f32, v3: f32, n: i64):
+  s = stack_addr ss0
+  store v0, s
+  store v1, s+4
+  store v2, s+8
+  store v3, s+12
+  r = call @kernel(s, n)
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("kernel").unwrap();
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        let cx = crate::PassCtx { decls: &orig.decls, level: crate::OptLevel::O3, attrs: None };
+
+        let mut slp_only = orig.clone();
+        assert!(!crate::run_pass("slp", slp_only.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&slp_only).unwrap();
+        let mut piped = orig.clone();
+        crate::run_passes(crate::pipeline_late(crate::OptLevel::O3), piped.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&piped).unwrap();
+        for m in [&slp_only, &piped] {
+            let text = format!("{}", m.body(id).unwrap());
+            for bad in ["vfmul", "vfadd", "vreduce", "insertlane", "shuffle"] {
+                assert!(!text.contains(bad), "{bad} introduced on serial float chain:\n{text}");
+            }
+        }
+
+        for vals in [
+            [1e20f32, -1e20, 1.0, 2.0],
+            [-0.0, 1.5, f32::NAN, -f32::INFINITY],
+            [0.0, 2.25, -3.5, 4.75],
+        ] {
+            for n in 0..=4 {
+                let mut args: Vec<Val> = vals.iter().map(|x| Val::new(Type::F32, x.to_bits() as u128)).collect();
+                args.push(Val::i64(n));
+                check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&slp_only, drive, &args, 500))
+                    .unwrap_or_else(|e| panic!("slp n={n} vals={vals:?}: {e}"));
+                check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&piped, drive, &args, 500))
+                    .unwrap_or_else(|e| panic!("pipeline n={n} vals={vals:?}: {e}"));
+            }
+        }
     }
 }
