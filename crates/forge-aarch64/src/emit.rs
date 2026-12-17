@@ -3698,15 +3698,32 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         }
     }
 
+    let is_dead_pad = |pos: u32| -> bool {
+        if pos < 4 {
+            return false;
+        }
+        let Some(prev) = word_at(&ec.code, pos - 4) else {
+            return false;
+        };
+        let is_uncond = prev & 0xfc00_0000 == 0x1400_0000 // b
+            || prev & 0xffff_fc1f == 0xd65f_0000 // ret
+            || prev & 0xffff_fc1f == 0xd61f_0000; // br
+        is_uncond && !(pos >= 8 && word_at(&ec.code, pos - 8).is_some_and(is_hop))
+    };
+
     let n = merged.len();
+    let dead_pad: Vec<bool> = merged.iter().map(|&(t, _, _)| is_dead_pad(t)).collect();
     let mut want: Vec<u32> = merged
         .iter()
-        .map(|&(t, end, tight)| {
-            if tight && end - t <= 32 {
-                let has_code_call = (t..end).step_by(4).any(|p| {
+        .enumerate()
+        .map(|(i, &(t, end, tight))| {
+            let has_code_call = || {
+                (t..end).step_by(4).any(|p| {
                     word_at(&ec.code, p).is_some_and(|w| w & 0xfc00_0000 == 0x9400_0000 || w & 0xffff_fc1f == 0xd63f_0000)
-                });
-                if !has_code_call { 32 } else { 16 }
+                })
+            };
+            if (tight && end - t <= 32 && !has_code_call()) || (call_free[i] && dead_pad[i] && !has_code_call()) {
+                32
             } else {
                 16
             }
@@ -3728,9 +3745,11 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
             } else {
                 (w - (t & (w - 1))) & (w - 1)
             };
-            // Cap per-loop NOP padding at 12 B (3 NOPs) like LLVM's max-bytes:
-            // if 32 B alignment would emit >3 NOPs, fall back to 16 B (<= 12 B).
-            if w == 32 && pad > 12 {
+            // Cap executed fallthrough NOP padding at 12 B (3 NOPs) like LLVM's
+            // max-bytes: if 32 B alignment would emit >3 executed NOPs, fall
+            // back to 16 B (<= 12 B). Padding after an unconditional barrier
+            // (`b`/`br`/`ret`) is never executed, so allow up to 28 B there.
+            if w == 32 && !dead_pad[i] && pad > 12 {
                 w = 16;
                 pad = (16 - (t & 15)) & 15;
             }
@@ -10565,6 +10584,49 @@ mod loop_align_and_large_fn_tests {
         // Hot function, genuinely hot loop -> align!
         let (align, added) = run(Some(100), 1000);
         assert!(align >= 16 && added > 0, "expected hot loop alignment, got ({align}, {added})");
+    }
+
+    #[test]
+    fn align_loops_uses_32b_dead_pad_after_unconditional_branch() {
+        let mut lc = LowerCtx::default();
+        lc.loop_parent = vec![NONE];
+        lc.loop_of = vec![0];
+        lc.loop_has_call = vec![false];
+        let mut ec = EmitCtx {
+            forward: vec![0],
+            loop_header_of: vec![0],
+            // Unconditional `b` at offset 4, followed by a 64-byte call-free loop at offset 8.
+            // 8 -> 32 requires 24 B (6 unreachable NOPs), allowed because offset 4 is an
+            // unconditional branch and not preceded by a long-branch hop.
+            code: vec![0u8; 72],
+            ..Default::default()
+        };
+        ec.code[4..8].copy_from_slice(&enc_b(0).to_le_bytes());
+        ec.code[68..72].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
+        ec.label_off = vec![8];
+        ec.fixups = vec![Fixup { at: 68, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
+        let (align, added) = align_loops(&lc, &mut ec, 0);
+        assert_eq!(align, FN_LOOP_ALIGN);
+        assert_eq!(added, 6);
+        assert_eq!(ec.label_off[0], 32);
+
+        // When preceded by a long-branch hop (`b.cc +8; b far`), the padding position is
+        // reachable by fallthrough, so it must stay capped at 16 B (2 NOPs here).
+        let mut ec_hop = EmitCtx {
+            forward: vec![0],
+            loop_header_of: vec![0],
+            code: vec![0u8; 72],
+            ..Default::default()
+        };
+        ec_hop.code[0..4].copy_from_slice(&enc_bcond(Cond::Eq, 8).to_le_bytes());
+        ec_hop.code[4..8].copy_from_slice(&enc_b(0).to_le_bytes());
+        ec_hop.code[68..72].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
+        ec_hop.label_off = vec![8];
+        ec_hop.fixups = vec![Fixup { at: 68, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
+        let (align_hop, added_hop) = align_loops(&lc, &mut ec_hop, 0);
+        assert_eq!(align_hop, FN_LOOP_ALIGN);
+        assert_eq!(added_hop, 2);
+        assert_eq!(ec_hop.label_off[0], 16);
     }
 
     #[test]

@@ -280,12 +280,21 @@ fn emission_order(
         let b_loop = li.block_loop[b.index()];
         let prefer_fast_latch = if let Some(bl) = b_loop
             && !has_call_blk.is_empty()
+            && !has_call_blk.contains(b.index())
             && succs.len() == 2
             && succs.iter().all(|&s| li.block_loop[s.index()] == b_loop && !cold.contains(s.index()))
             && (fast_latch.contains(succs[0].index()) ^ fast_latch.contains(succs[1].index()))
         {
-            let side = if fast_latch.contains(succs[0].index()) { succs[1] } else { succs[0] };
-            li.loops[bl as usize].blocks.iter().any(|&x| has_call_blk.contains(x.index()) && dt.dominates(side, x))
+            let (fast, side) = if fast_latch.contains(succs[0].index()) {
+                (succs[0], succs[1])
+            } else {
+                (succs[1], succs[0])
+            };
+            // `side` must be a forward side arm, not a back-edge to the loop
+            // header (which trivially dominates every call in the loop).
+            side != li.loops[bl as usize].header
+                && cfg.preds(fast).len() == 1
+                && li.loops[bl as usize].blocks.iter().any(|&x| has_call_blk.contains(x.index()) && dt.dominates(side, x))
         } else {
             false
         };
@@ -894,13 +903,24 @@ impl Chains {
             let tail = self.tail[head.index()];
             let tail_jumps_to_h = match f.terminator(tail).map(|t| f.inst(t)) {
                 Some(InstData::Jump { dest }) => dest.block == h,
-                // For a `brif` latch, only rotate a top-tested loop guard (one
-                // arm stays in `lp`, one arm exits `lp`); an already-rotated
-                // loop body whose header `brif` branches internally stays first
-                // so it falls into its latch.
+                // For a `brif` latch, only rotate a compact 2-block call-free
+                // loop whose header is a pure top-tested guard (one arm stays
+                // in `lp`, one arm exits `lp`, no memory accesses or calls in
+                // `h` or calls in `tail`). Rotating multi-block, call-bearing,
+                // or body-bearing headers behind a `brif` latch saves no
+                // branches per iteration while inverting entry fallthroughs
+                // and adding taken branches on short loops.
                 Some(InstData::Brif { then_dest, else_dest, .. })
-                    if then_dest.block != else_dest.block
-                        && lp.blocks.contains(&h_then.block) != lp.blocks.contains(&h_else.block) =>
+                    if lp.blocks.len() == 2
+                        && then_dest.block != else_dest.block
+                        && lp.blocks.contains(&h_then.block) != lp.blocks.contains(&h_else.block)
+                        && !f.block_insts(h).iter().any(|&i| {
+                            let d = f.inst(i);
+                            d.reads_memory() || d.writes_memory() || d.is_call()
+                        })
+                        && !f.block_insts(tail).iter().any(|&i| {
+                            matches!(*f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. })
+                        }) =>
                 {
                     let other = if then_dest.block == h {
                         Some(else_dest.block)
@@ -1777,5 +1797,81 @@ block5(r: i64):
         // unconditional jump latch even when the header `brif` branches
         // internally within the loop.
         assert_eq!(next(&f, b[4]), Some(b[1]), "emit_order: {:?}", f.emit_order);
+    }
+
+    #[test]
+    fn brif_latch_does_not_rotate_memory_loading_header() {
+        let (f, b) = lay_out(
+            r#"
+func @parse_digits(i64, i64) -> i64 export {
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  has = icmp ne len, z
+  brif has, block1(ptr, len, z), block4(z)
+block1(p: i64, rem: i64, acc: i64):
+  ch = load.i8 notrap p
+  c0 = iconst.i8 48
+  d = isub ch, c0
+  ten8 = iconst.i8 10
+  ok = icmp ult d, ten8
+  brif ok, block2, block3
+block2:
+  one = iconst.i64 1
+  ten = iconst.i64 10
+  p1 = iadd p, one
+  rem1 = isub rem, one
+  d64 = uext.i64 d
+  m = imul acc, ten
+  acc1 = iadd m, d64
+  z2 = iconst.i64 0
+  more = icmp ne rem1, z2
+  brif more, block1(p1, rem1, acc1), block4(acc1)
+block3:
+  err = iconst.i64 -1
+  return err
+block4(r: i64):
+  return r
+}
+"#,
+        );
+        // Header block1 loads the next byte and block2 is already the bottom-tested
+        // counter latch; keep block1 ahead of block2 so entry falls through cleanly.
+        assert_eq!(next(&f, b[1]), Some(b[2]), "emit_order: {:?}", f.emit_order);
+    }
+
+    #[test]
+    fn prefer_fast_latch_ignores_backedge_to_call_loop_header() {
+        let (f, b) = lay_out(
+            r#"
+decl @scan_chunk(i64) -> i64 import
+func @search_loop(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  jump block1(p)
+block1(cur: i64):
+  pos = call @scan_chunk(cur)
+  ok = icmp ult pos, n
+  brif ok, block2(pos), block5
+block2(x: i64):
+  one = iconst.i64 1
+  x1 = iadd x, one
+  z = iconst.i64 0
+  nz = icmp ne x1, z
+  brif nz, block3(x1), block1(x1)
+block3(y: i64):
+  done = icmp eq y, n
+  brif done, block4(y), block1(y)
+block4(r: i64):
+  return r
+block5:
+  z2 = iconst.i64 0
+  return z2
+}
+"#,
+        );
+        // block2's back-edge to header block1 is not a call-side branch; block1
+        // must stay before block2 rather than rotating block2 ahead of the header.
+        let pos1 = f.emit_order.iter().position(|&x| x == b[1]).unwrap();
+        let pos2 = f.emit_order.iter().position(|&x| x == b[2]).unwrap();
+        assert!(pos1 < pos2, "header block1 should precede block2: {:?}", f.emit_order);
     }
 }

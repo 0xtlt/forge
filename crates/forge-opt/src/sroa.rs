@@ -683,7 +683,7 @@ fn demote_syncs_to_escapes(su: &mut SlotUses) {
 /// entry-escape fast path and skip unnecessary analysis work.
 fn prefilter_hopeless_syncs(f: &Function, an: &mut Analysis) {
     for si in 0..an.slots.len() {
-        let (bad, has_escapes, sync_len, has_rw, has_accesses, has_memops) = {
+        let (bad, has_escapes, sync_len, rw_syncs, has_accesses, has_memops) = {
             let su = &an.slots[si];
             if su.bad || !su.escapes.is_empty() || su.syncs.is_empty() {
                 continue;
@@ -692,7 +692,7 @@ fn prefilter_hopeless_syncs(f: &Function, an: &mut Analysis) {
                 su.bad,
                 !su.escapes.is_empty(),
                 su.syncs.len(),
-                su.syncs.iter().any(|s| !s.readonly),
+                su.syncs.iter().filter(|s| !s.readonly).count(),
                 !su.accesses.is_empty(),
                 !su.memops.is_empty(),
             )
@@ -704,11 +704,18 @@ fn prefilter_hopeless_syncs(f: &Function, an: &mut Analysis) {
             demote_syncs_to_escapes(&mut an.slots[si]);
             continue;
         }
-        if has_rw {
-            if sync_len > MAX_RW_SYNC_OPS / 2 {
-                demote_syncs_to_escapes(&mut an.slots[si]);
-                continue;
-            }
+        let ro_syncs = sync_len - rw_syncs;
+        let ops_per_field = ro_syncs + 2 * rw_syncs;
+        let max_fields = if rw_syncs > 0 {
+            MAX_RW_SYNC_FIELDS.min(MAX_RW_SYNC_OPS / ops_per_field)
+        } else {
+            MAX_RO_SYNC_FIELDS.min(MAX_RO_SYNC_OPS / ops_per_field)
+        };
+        if max_fields == 0 {
+            demote_syncs_to_escapes(&mut an.slots[si]);
+            continue;
+        }
+        if rw_syncs > 0 {
             let has_store = an.slots[si].accesses.iter().any(|a| a.store)
                 || (has_memops && an.slots[si].memops.iter().any(|&(m, _)| {
                     matches!(*f.inst(m), InstData::MemOp { args: [dst, ..], .. }
@@ -716,8 +723,27 @@ fn prefilter_hopeless_syncs(f: &Function, an: &mut Analysis) {
                 }));
             if !has_store {
                 demote_syncs_to_escapes(&mut an.slots[si]);
+                continue;
             }
-        } else if sync_len > MAX_RO_SYNC_OPS {
+        }
+        // Demote before `expand_memops` whenever the slot already exceeds the
+        // sync field cap (via direct accesses or a bulk MemOp wider than
+        // `max_fields` max-width chunks). Otherwise `expand_memops` would
+        // scalarize large struct copies (e.g. 160B points across `nocapture`
+        // calls) that `filter_unprofitable_syncs` immediately demotes later.
+        let max_chunk: u64 = if an.v256_slots.contains(si) {
+            32
+        } else if !f.ptr_32 && rw_syncs == 0 {
+            16
+        } else {
+            8
+        };
+        let memop_exceeds = has_memops
+            && an.slots[si].memops.iter().any(|&(m, _)| {
+                matches!(*f.inst(m), InstData::MemOp { args: [_, _, len_v], .. }
+                    if iconst_of(f, len_v).is_some_and(|(_, len)| len > (max_fields as u128) * u128::from(max_chunk)))
+            });
+        if memop_exceeds || (has_accesses && partition(&an.slots[si].accesses, true).0.len() > max_fields) {
             demote_syncs_to_escapes(&mut an.slots[si]);
         }
     }
@@ -7076,5 +7102,51 @@ block0(a: i64, b: i64):
             2,
             "non-x86-64 32B swap should still store v128 chunks:\n{f32}"
         );
+    }
+
+    #[test]
+    fn large_rw_nocapture_slot_demotes_before_memop_expansion() {
+        let src = r#"
+func @mut_point(i64) export {
+block0(p: i64):
+  v = load.i64 notrap p
+  one = iconst.i64 1
+  v1 = iadd v, one
+  store notrap v1, p
+  return
+}
+
+func @caller(i64, i64) export {
+  ss0 = slot 160 align 8
+block0(src: i64, dst: i64):
+  p = stack_addr ss0
+  n = iconst.i64 160
+  memcpy p, src, n
+  call @mut_point(p)
+  memcpy dst, p, n
+  return
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let decls = m.decls.clone();
+        let table = crate::fnattr::solve_module(&m.bodies, &decls).unwrap();
+        let cx = PassCtx {
+            decls: &decls,
+            level: crate::OptLevel::O3,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+        let caller_id = m.decls.func_by_name("caller").unwrap();
+        let f = m.bodies[caller_id.index()].as_mut().unwrap();
+        let _ = run(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(caller_id).unwrap();
+        // A 160B slot exceeds MAX_RW_SYNC_FIELDS (2) and must demote before
+        // `expand_memops` so its post-call bulk memcpy stays a MemOp instead
+        // of being scalarized into 20 i64 loads and stores.
+        let memops = count_insts(f, |d| matches!(d, InstData::MemOp { kind: MemOpKind::Copy, .. }));
+        let scalar_loads = count_insts(f, |d| matches!(d, InstData::Load { ty: Type::I64, .. }));
+        assert!(memops >= 1, "expected post-call 160B memcpy to stay MemOp:\n{f}");
+        assert_eq!(scalar_loads, 0, "large RW synced slot must not be scalarized:\n{f}");
     }
 }
