@@ -15,9 +15,9 @@
 //!   inductions too, integer reductions (`iadd isub smin smax umin umax` of
 //!   the param and a value, the param used nowhere else), boolean
 //!   all-zero/any-nonzero reductions (a lane value tested for zero, combined
-//!   with `and`/`or` or a select) or unchanged.
-//!   Float reductions are never vectorized (no reassociation without
-//!   fast-math).
+//!   with `and`/`or` or a select), ordered floating-point reductions
+//!   (`fadd`/`fsub` of the param and a vectorized value, accumulated in strict
+//!   left-to-right IEEE-754 order with no reassociation), or unchanged.
 //! * Only what the stores and reductions need is vectorized: unit-stride
 //!   loads and stores (address = loop-invariant base + induction * element
 //!   size), grouped contiguous tuples of `G` elements when every store
@@ -182,6 +182,7 @@ fn quick_reduction(pk: &ParamKind) -> bool {
     match *pk {
         ParamKind::Red { op, .. } => matches!(op, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor),
         ParamKind::ZeroRed { .. } | ParamKind::Ind { .. } | ParamKind::Same => true,
+        ParamKind::OrderedFpRed { .. } => false,
     }
 }
 
@@ -423,6 +424,10 @@ enum ParamKind {
     Red { op: BinaryOp, upd: Value, x: Value },
     /// Boolean all-zero / any-nonzero reduction over a vector lane value `val`.
     ZeroRed { kind: ZeroRedKind, upd: Value, val: Value },
+    /// Ordered floating-point reduction `r' = fadd(r, x)` / `fadd(x, r)` / `fsub(r, x)`.
+    /// `x` is computed in SIMD lanes and accumulated into scalar `r` in strict
+    /// left-to-right IEEE-754 order without reassociation.
+    OrderedFpRed { op: BinaryOp, upd: Value, x: Value, acc_lhs: bool },
     /// Not changed by the loop.
     Same,
 }
@@ -852,7 +857,7 @@ impl Analyzer<'_> {
             ValueDef::Param(b, i) if b == self.h => match self.params[i as usize] {
                 ParamKind::Ind { step } => Kind::Uni { stride: step, hoist: false },
                 ParamKind::Same => Kind::Uni { stride: 0, hoist: true },
-                ParamKind::Red { .. } | ParamKind::ZeroRed { .. } => return None,
+                ParamKind::Red { .. } | ParamKind::ZeroRed { .. } | ParamKind::OrderedFpRed { .. } => return None,
             },
             ValueDef::Param(..) => Kind::Uni { stride: 0, hoist: true },
             ValueDef::Result(i, _) if !self.in_loop.contains_key(&i) => Kind::Uni { stride: 0, hoist: true },
@@ -1271,6 +1276,7 @@ fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
                     && wasm_simd_ok(&InstData::VReduce { op: comb, shape, arg: z })
             }
             ParamKind::ZeroRed { .. } => false,
+            ParamKind::OrderedFpRed { .. } => true,
             _ => true,
         })
 }
@@ -1363,6 +1369,7 @@ fn avx2_v256_ok(
             }
         }
         ParamKind::ZeroRed { val, .. } => f.value_type(val).bits() <= 32,
+        ParamKind::OrderedFpRed { .. } => true,
         _ => true,
     })
 }
@@ -2013,8 +2020,23 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             params.push(ParamKind::Same);
             continue;
         }
+        if matches!(ty, Type::F32 | Type::F64) {
+            let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(a)? else { return None };
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            let (other, acc_lhs) = match op {
+                BinaryOp::Fadd if x == p && y != p => (y, true),
+                BinaryOp::Fadd if y == p && x != p => (x, false),
+                BinaryOp::Fsub if x == p && y != p => (y, true),
+                _ => return None,
+            };
+            let upd = a;
+            if !defined_in_loop(upd) || uses.get(&p).copied().unwrap_or(0) != 1 || uses.get(&upd).copied().unwrap_or(0) != 1 {
+                return None;
+            }
+            params.push(ParamKind::OrderedFpRed { op, upd, x: other, acc_lhs });
+            continue;
+        }
         if !ty.is_int() || ty.bits() > 64 {
-            // Float accumulators would need reassociation; v128/i128 params are left alone.
             return None;
         }
         if let Some((kind, val)) = match_zero_red(f, p, a) {
@@ -2209,6 +2231,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         }
     }
     let mut nred = 0;
+    let mut n_ordered_fp_red = 0;
     let mut widen: Vec<Option<Widen>> = vec![None; params.len()];
     for (k, pk) in params.iter().enumerate() {
         match *pk {
@@ -2290,11 +2313,36 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 an.vec_operand(val, 0)?;
                 nred += 1;
             }
+            ParamKind::OrderedFpRed { x, upd, .. } => {
+                an.record_width(f.value_type(upd))?;
+                an.vec_operand(x, 0)?;
+                n_ordered_fp_red += 1;
+            }
             _ => {}
         }
     }
-    if nstores == 0 && nred == 0 {
+    if nstores == 0 && nred == 0 && n_ordered_fp_red == 0 {
         return None;
+    }
+    // An ordered-FP-only loop with no vector computation (e.g. a bare `sum += a[i]`)
+    // gains nothing over scalar unrolling once lane extraction is paid.
+    if nstores == 0 && nred == 0 && n_ordered_fp_red > 0 {
+        let has_vec_compute = an.kinds.iter().any(|(&v, k)| {
+            matches!(k, Kind::Vec | Kind::Mask(_))
+                && match f.value_inst_data(v) {
+                    Some(
+                        InstData::Binary { .. }
+                            | InstData::Select { .. }
+                            | InstData::Icmp { .. }
+                            | InstData::Fcmp { .. },
+                    ) => true,
+                    Some(InstData::Unary { op, .. }) => !matches!(op, UnaryOp::NonNull | UnaryOp::Bitcast),
+                    _ => false,
+                }
+        });
+        if !has_vec_compute {
+            return None;
+        }
     }
     // Pairwise widening sums (`Widen::Extend` / `Widen::Masked`) require the narrow
     // source to fill the full vector (`max_w == src_w`). Demote mismatches to a
@@ -2538,12 +2586,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     // else bounds it, as long as every part's values stay in registers:
     // the accumulators and the body's vectors of each part, the temporaries
     // of a widening sum, and one register per splat or constant.
-    let live = |parts: usize| parts * (nred + an.nvec) + nwiden + an.splats.len();
+    let live = |parts: usize| parts * (nred + an.nvec) + n_ordered_fp_red + nwiden + an.splats.len();
     let quick = quick_uf2 && params.iter().all(quick_reduction);
     let wide = wide_uf
         && !quick
         && nstores == 0
-        && nred > 0
+        && (nred > 0 || n_ordered_fp_red > 0)
         && rev.is_empty()
         && stride2_pairs.is_empty()
         && !kinds.values().any(|&kind| kind == Kind::PackedDwords);
@@ -2564,6 +2612,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     let pm_uf = if vec_bits == 256 { MAX_UF / 2 } else { MAX_UF };
     let mut part_major = stream_stores
         && nred == 0
+        && n_ordered_fp_red == 0
         && rev.is_empty()
         && stride2_pairs.is_empty()
         && stride2_store_pairs.is_empty()
@@ -2588,10 +2637,10 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         });
     let mut uf = if part_major {
         pm_uf as u32
-    } else if wide && max_uf && live(MAX_UF) <= MAX_UF_REGS {
+    } else if wide && max_uf && n_ordered_fp_red == 0 && live(MAX_UF) <= MAX_UF_REGS {
         MAX_UF as u32
     } else if wide && live(WIDE_UF) <= WIDE_UF_REGS {
-        WIDE_UF as u32
+        if n_ordered_fp_red > 0 && vec_bits == 256 { 2 } else { WIDE_UF as u32 }
     } else if vec_bits == 256 {
         // Keep YMM register pressure below 16 registers and avoid skipping
         // short/medium loops when a single 256-bit vector already carries >= 16 lanes.
@@ -2827,7 +2876,7 @@ fn analyze_grouped(
     sides: SmallVec<[(Inst, Block); 8]>,
     target: Target,
 ) -> Option<Plan> {
-    if params.iter().any(|p| matches!(p, ParamKind::Red { .. } | ParamKind::ZeroRed { .. })) {
+    if params.iter().any(|p| matches!(p, ParamKind::Red { .. } | ParamKind::ZeroRed { .. } | ParamKind::OrderedFpRed { .. })) {
         return None;
     }
     let store_count = body
@@ -4412,12 +4461,12 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     // (A widening sum keeps one accumulator a part: its step is one
     // accumulating instruction.)
     let nacc = |k: usize| -> u32 {
-        let paired = match plan.params[k] {
-            ParamKind::Red { .. } => plan.widen[k].is_none(),
-            ParamKind::ZeroRed { .. } => true,
-            _ => false,
-        };
-        if paired && uf as usize == MAX_UF { uf / 2 } else { uf }
+        match plan.params[k] {
+            ParamKind::OrderedFpRed { .. } => 1,
+            ParamKind::Red { .. } if plan.widen[k].is_none() && uf as usize == MAX_UF => uf / 2,
+            ParamKind::ZeroRed { .. } if uf as usize == MAX_UF => uf / 2,
+            _ => uf,
+        }
     };
     let red_shape = |f: &Function, k: usize| -> VecShape {
         match plan.params[k] {
@@ -4441,6 +4490,9 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 for u in 0..nacc(k) {
                     vacc[k][u as usize] = f.append_block_param(vb, vty);
                 }
+            }
+            ParamKind::OrderedFpRed { .. } => {
+                vacc[k][0] = f.append_block_param(vb, ptys[k]);
             }
             ParamKind::Same => {}
         }
@@ -4956,6 +5008,26 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 let z = em.vconst_of(f, vty, 0, 0);
                 acc_init[k] = [z; MAX_UF];
             }
+            ParamKind::OrderedFpRed { op, x, upd, acc_lhs } => {
+                let t = lane_ty_of(f, upd);
+                let shape = plan.shape_for(t);
+                let mut acc = vacc[k][0];
+                for u in 0..uf {
+                    let vx = em.vec(f, x, u);
+                    for lane in 0..vf {
+                        let elem = push(
+                            f,
+                            &mut em.vb_insts,
+                            InstData::ExtractLane { shape, lane: lane as u8, arg: vx },
+                            t,
+                        );
+                        let args = if acc_lhs { [acc, elem] } else { [elem, acc] };
+                        acc = push(f, &mut em.vb_insts, InstData::Binary { op, args }, t);
+                    }
+                }
+                vacc_next[k][0] = acc;
+                acc_init[k][0] = em.gparams[k];
+            }
             _ => {}
         }
     }
@@ -4981,7 +5053,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 loop_args.push(next_iv[k]);
                 init_args.push(em.gparams[k]);
             }
-            ParamKind::Red { .. } | ParamKind::ZeroRed { .. } => {
+            ParamKind::Red { .. } | ParamKind::ZeroRed { .. } | ParamKind::OrderedFpRed { .. } => {
                 for u in 0..nacc(k) as usize {
                     loop_args.push(vacc_next[k][u]);
                     init_args.push(acc_init[k][u]);
@@ -5246,6 +5318,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 };
                 final_args.push(fin);
             }
+            ParamKind::OrderedFpRed { .. } => final_args.push(vacc_next[k][0]),
         }
     }
     let dest = f.block_call(rest, &final_args);
@@ -8436,5 +8509,347 @@ block0(n: i64):
             check_refines(&run_outcome(&original, driver, &args, 100_000), &run_outcome(&optimized, driver, &args, 100_000))
                 .unwrap_or_else(|e| panic!("n={n}: {e}"));
         }
+    }
+
+    fn f32_bytes_data(xs: &[f32]) -> String {
+        xs.iter().flat_map(|x| x.to_le_bytes()).map(|b| format!("\\{b:02x}")).collect()
+    }
+
+    fn f64_bytes_data(xs: &[f64]) -> String {
+        xs.iter().flat_map(|x| x.to_le_bytes()).map(|b| format!("\\{b:02x}")).collect()
+    }
+
+    /// Ordered `f32` dot product with an in-loop `b[i]` bounds check: vectorizes
+    /// contiguous loads and `fmul.4s`, hoists the bounds check into the vector
+    /// guard, preserves strict left-to-right IEEE-754 `fadd` order (non-associative
+    /// magnitudes, signed zeros, subnormals, NaN payloads), and preserves exact
+    /// out-of-bounds panic index semantics.
+    #[test]
+    fn ordered_f32_dot_product_vectorizes_with_strict_ieee754_order_and_bce() {
+        let a_vals: Vec<f32> = (0..36)
+            .map(|i| match i % 7 {
+                0 => 1e10_f32,
+                1 => 1.0_f32,
+                2 => -1e10_f32,
+                3 => -0.0_f32,
+                4 => f32::from_bits(1),
+                5 => -f32::from_bits(3),
+                _ => (i as f32) * 0.137 - 2.5,
+            })
+            .collect();
+        let b_vals: Vec<f32> = (0..36)
+            .map(|i| match i % 5 {
+                0 => 1.0_f32,
+                1 => -0.0_f32,
+                2 => 0.5_f32,
+                3 => 1e-6_f32,
+                _ => -(i as f32) * 0.271 + 1.25,
+            })
+            .collect();
+        let src = format!(
+            r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+data @a local rodata align 16 = "{da}"
+data @b local rodata align 16 = "{db}"
+func @dot(i64, i64, i64, i64, f32) -> f32 export {{
+  noalias_args 0 2
+block0(pa: i64, na: i64, pb: i64, nb: i64, init: f32):
+  z = iconst.i64 0
+  jump block1(z, init)
+block1(i: i64, acc: f32):
+  go = icmp ugt na, i
+  brif go, block2, block4
+block2:
+  one = iconst.i64 1
+  inext = iadd i, one
+  two = iconst.i64 2
+  off = ishl i, two
+  xa = iadd pa, off
+  x = load.f32 notrap xa
+  ok = icmp ugt nb, i
+  brif ok, block3, block5
+block3:
+  xb = iadd pb, off
+  y = load.f32 notrap xb
+  prod = fmul x, y
+  acc2 = fadd acc, prod
+  jump block1(inext, acc2)
+block4:
+  return acc
+block5: cold
+  call @panic_bounds(i, nb)
+  trap 1
+}}
+func @drive(i64, i64, i32) -> i32 export {{
+block0(na: i64, nb: i64, init_bits: i32):
+  pa = symbol_addr @a
+  pb = symbol_addr @b
+  init = bitcast.f32 init_bits
+  r = call @dot(pa, na, pb, nb, init)
+  bits = bitcast.i32 r
+  return bits
+}}
+"#,
+            da = f32_bytes_data(&a_vals),
+            db = f32_bytes_data(&b_vals),
+        );
+        let (orig, opt) = o3(&src);
+        let f = opt.body(opt.decls.func_by_name("dot").unwrap()).unwrap();
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(
+                *f.inst(i),
+                InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F32x4, .. }
+            )),
+            "expected vectorized fmul.f32x4:\n{f}"
+        );
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(
+                *f.inst(i),
+                InstData::ExtractLane { shape: VecShape::F32x4, .. }
+            )),
+            "expected ordered lane extraction:\n{f}"
+        );
+        assert!(
+            !f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VReduce { .. })),
+            "ordered FP reduction must not emit unordered VReduce:\n{f}"
+        );
+
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for &init_bits in &[0u32, 0x8000_0000u32, 0x7fc0_1234u32, (1e10_f32).to_bits()] {
+            for na in [0i64, 1, 3, 4, 5, 15, 16, 17, 20, 31, 32, 33, 36] {
+                for nb in [na, 0, na - 1, na / 2, 36] {
+                    if nb < 0 {
+                        continue;
+                    }
+                    let args = [Val::i64(na), Val::i64(nb), Val::i32(init_bits as i32)];
+                    let before = run_outcome(&orig, drive, &args, 100_000);
+                    let after = run_outcome(&opt, drive, &args, 100_000);
+                    check_refines(&before, &after)
+                        .unwrap_or_else(|e| panic!("init={init_bits:#x} na={na} nb={nb}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Ordered `f64` reductions (`fadd` with accumulator on RHS and `fsub` with
+    /// accumulator on LHS), bottom-tested loop shape, mixed-width `f64` store +
+    /// `f32` ordered reduction, and target coverage (x86-64 AVX2 and wasm32 SIMD128).
+    #[test]
+    fn ordered_fp_reductions_cover_f64_sub_rhs_mixed_width_and_targets() {
+        let a64: Vec<f64> = (0..20)
+            .map(|i| match i % 4 {
+                0 => 1e16,
+                1 => 1.0,
+                2 => -1e16,
+                _ => -0.0,
+            })
+            .collect();
+        let b64: Vec<f64> = (0..20).map(|i| if i % 3 == 0 { -0.0 } else { 0.5 + i as f64 }).collect();
+        let src64 = format!(
+            r#"
+data @a local rodata align 16 = "{da}"
+data @b local rodata align 16 = "{db}"
+func @dot_rhs_and_sub(i64, i64, i64, f64, f64) -> f64 export {{
+block0(pa: i64, pb: i64, n: i64, s0: f64, d0: f64):
+  z = iconst.i64 0
+  jump block1(z, s0, d0)
+block1(i: i64, s: f64, d: f64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  xa = iadd pa, off
+  xb = iadd pb, off
+  x = load.f64 notrap xa
+  y = load.f64 notrap xb
+  p = fmul x, y
+  s2 = fadd p, s
+  d2 = fsub d, p
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, s2, d2)
+block3:
+  r = fadd s, d
+  return r
+}}
+func @drive(i64, i64, i64) -> i64 export {{
+block0(n: i64, s0_bits: i64, d0_bits: i64):
+  pa = symbol_addr @a
+  pb = symbol_addr @b
+  s0 = bitcast.f64 s0_bits
+  d0 = bitcast.f64 d0_bits
+  r = call @dot_rhs_and_sub(pa, pb, n, s0, d0)
+  bits = bitcast.i64 r
+  return bits
+}}
+"#,
+            da = f64_bytes_data(&a64),
+            db = f64_bytes_data(&b64),
+        );
+        let (orig, opt) = o3(&src64);
+        let f = opt.body(opt.decls.func_by_name("dot_rhs_and_sub").unwrap()).unwrap();
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(
+                *f.inst(i),
+                InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F64x2, .. }
+            )),
+            "expected f64x2 fmul:\n{f}"
+        );
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for &(s0, d0) in &[(0u64, 0u64), (1u64 << 63, 1u64 << 63), (0x7ff8_0000_0000_1234u64, 0u64)] {
+            for n in [0i64, 1, 2, 3, 7, 8, 9, 16, 19, 20] {
+                let args = [Val::i64(n), Val::i64(s0 as i64), Val::i64(d0 as i64)];
+                check_refines(&run_outcome(&orig, drive, &args, 100_000), &run_outcome(&opt, drive, &args, 100_000))
+                    .unwrap_or_else(|e| panic!("n={n}: {e}"));
+            }
+        }
+
+        // Mixed width (`f64` store + `f32` ordered reduction -> `vf = 2` active lanes in `f32x4`).
+        let a32: Vec<f32> = (0..16).map(|i| (i as f32) * 0.25 - 1.5).collect();
+        let b64_src: Vec<f64> = (0..16).map(|i| (i as f64) * 0.5 + 1.0).collect();
+        let mixed = format!(
+            r#"
+data @a32 local rodata align 16 = "{da32}"
+data @b64 local rodata align 16 = "{db64}"
+data @dst64 local data align 16 zero 128
+func @mixed(i64, i64, i64, i64) -> f32 export {{
+  noalias_args 0 1 2
+block0(pa: i64, pb: i64, pd: i64, n: i64):
+  z = iconst.i64 0
+  s0 = fconst.f32 0x0
+  jump block1(z, s0)
+block1(i: i64, s: f32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  three = iconst.i64 3
+  o32 = ishl i, two
+  o64 = ishl i, three
+  xa = iadd pa, o32
+  xb = iadd pb, o64
+  xd = iadd pd, o64
+  x = load.f32 notrap xa
+  sq = fmul x, x
+  y = load.f64 notrap xb
+  w = fadd y, y
+  store notrap w, xd
+  s2 = fadd s, sq
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, s2)
+block3:
+  return s
+}}
+func @drive(i64) -> i32 export {{
+block0(n: i64):
+  pa = symbol_addr @a32
+  pb = symbol_addr @b64
+  pd = symbol_addr @dst64
+  r = call @mixed(pa, pb, pd, n)
+  bits = bitcast.i32 r
+  return bits
+}}
+"#,
+            da32 = f32_bytes_data(&a32),
+            db64 = f64_bytes_data(&b64_src),
+        );
+        let (orig_m, opt_m) = o3(&mixed);
+        let fm = opt_m.body(opt_m.decls.func_by_name("mixed").unwrap()).unwrap();
+        assert!(
+            fm.layout_insts().any(|(_, i)| matches!(
+                *fm.inst(i),
+                InstData::ExtractLane { shape: VecShape::F32x4, lane: 1, .. }
+            )),
+            "expected f32x4 lane extraction:\n{fm}"
+        );
+        assert!(
+            !fm.layout_insts().any(|(_, i)| matches!(
+                *fm.inst(i),
+                InstData::ExtractLane { shape: VecShape::F32x4, lane: 2 | 3, .. }
+            )),
+            "mixed-width vf=2 must never extract inactive lanes 2 or 3:\n{fm}"
+        );
+        let dm = orig_m.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 2, 3, 4, 5, 8, 9, 15, 16] {
+            let args = [Val::i64(n)];
+            check_refines(&run_outcome(&orig_m, dm, &args, 100_000), &run_outcome(&opt_m, dm, &args, 100_000))
+                .unwrap_or_else(|e| panic!("mixed n={n}: {e}"));
+        }
+
+        // wasm32 SIMD128 and x86-64 AVX2 both verify cleanly.
+        let wasm_dot = r#"
+ptr32
+wasm_simd
+func @dot(i32, i32, i32) -> f32 export {
+block0(pa: i32, pb: i32, n: i32):
+  z = iconst.i32 0
+  s0 = fconst.f32 0x0
+  jump block1(z, s0)
+block1(i: i32, s: f32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i32 2
+  off = ishl i, two
+  xa = iadd pa, off
+  xb = iadd pb, off
+  x = load.f32 notrap xa
+  y = load.f32 notrap xb
+  p = fmul x, y
+  s2 = fadd s, p
+  one = iconst.i32 1
+  inext = iadd i, one
+  jump block1(inext, s2)
+block3:
+  return s
+}
+"#;
+        let mut wm = parse_module(wasm_dot).unwrap();
+        crate::optimize_module(&mut wm, crate::OptLevel::O3);
+        verify_module(&wm).unwrap();
+        let wf = wm.body(wm.decls.func_by_name("dot").unwrap()).unwrap();
+        assert!(wf.layout_insts().any(|(_, i)| matches!(*wf.inst(i), InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F32x4, .. })));
+        for (_, i) in wf.layout_insts() {
+            assert!(wasm_simd_ok(wf.inst(i)), "{:?} unsupported on wasm32:\n{wf}", wf.inst(i));
+        }
+
+        let avx2_dot = r#"
+func @dot(i64, i64, i64) -> f32 export target_features "avx2" {
+block0(pa: i64, pb: i64, n: i64):
+  z = iconst.i64 0
+  s0 = fconst.f32 0x0
+  jump block1(z, s0)
+block1(i: i64, s: f32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  xa = iadd pa, off
+  xb = iadd pb, off
+  x = load.f32 notrap xa
+  y = load.f32 notrap xb
+  p = fmul x, y
+  s2 = fadd s, p
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, s2)
+block3:
+  return s
+}
+"#;
+        let mut am = parse_module(avx2_dot).unwrap();
+        crate::optimize_module_hooked_for_target(
+            &mut am,
+            crate::OptLevel::O3,
+            None,
+            "x86_64-unknown-linux-gnu",
+            crate::InlinePolicy::Default,
+        );
+        verify_module(&am).unwrap();
+        let af = am.body(am.decls.func_by_name("dot").unwrap()).unwrap();
+        assert!(af.layout_insts().any(|(_, i)| matches!(*af.inst(i), InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F32x8, .. })), "{af}");
     }
 }

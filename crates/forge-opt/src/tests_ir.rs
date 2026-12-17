@@ -16770,7 +16770,9 @@ block8: cold
         check_runs(s, &m, &runs);
     };
     unchanged(&src.replace("  v10 = icmp ult v9, v1\n", "  v30 = iconst.i64 3\n  v31 = imul v9, v30\n  v10 = icmp ult v31, v1\n"), "stride 3");
-    unchanged(&src.replace("block6:\n  return v4\n", "block6:\n  return v6\n"), "loop value after it");
+    // Unknown-trip loops with live-out header params stay unversioned so short
+    // calls do not pay guard overhead.
+    unchanged(&src.replace("block6:\n  return v4\n", "block6:\n  return v6\n"), "unknown-trip live-out");
     // `i32` indexes: `x = i + (k << 32)` is `i + k`, not `i`.
     let narrow = r#"
 decl @panic_bounds(i32, i32) import cold noreturn

@@ -44,9 +44,14 @@
 //!   side leaves the loop, with `len` defined before it and `x` a sum of the
 //!   header's parameters and invariants that moves by `+2^k`
 //!   (`k <= MAX_CHECK_SHIFT`) or `-1` each trip, of the test's type;
-//! * every value of the loop used after it is used only behind the failing
-//!   side of one of those checks (the panic that reports the index): the
-//!   copy never goes there.
+//! * every value of the loop used after it is either behind the failing side
+//!   of one of those checks (the panic that reports the index, which the copy
+//!   never reaches), or defined in the header and used only in blocks dominated
+//!   by the normal exit (forwarded as block parameters across the exit merge,
+//!   when the loop has a statically known trip count of at least
+//!   [`MIN_LIVE_OUT_TRIPS`]);
+//! * the loop is not the scalar tail of a SIMD loop or fully-unrolled vector
+//!   body emitted by `loop_vectorize`.
 //!
 //! The sums are those of [`crate::carry`] (wrapping, at most 64 bits wide,
 //! with the parameters' steps from what the latch passes them). Only at
@@ -73,6 +78,152 @@ const MAX_CHECKS: usize = 8;
 const MAX_EXIT_SHIFT: u32 = 6;
 /// Maximum power-of-two shift for forward check strides (up to 16x).
 const MAX_CHECK_SHIFT: u32 = 4;
+/// Minimum statically known trip count required to version a loop whose
+/// header values are live-out (amortizing entry guard overhead on loops
+/// that `loop_vectorize` declined).
+const MIN_LIVE_OUT_TRIPS: u64 = 32;
+
+/// Whether `b` contains vector memory or arithmetic ops emitted by
+/// `loop_vectorize`.
+fn has_simd_ops(f: &Function, b: Block) -> bool {
+    f.block_insts(b).iter().any(|&i| match *f.inst(i) {
+        InstData::Load { ty, .. } => ty.is_vector(),
+        InstData::Store { value, .. } => f.value_type(value).is_vector(),
+        InstData::VBinary { .. }
+        | InstData::VUnary { .. }
+        | InstData::VSelect { .. }
+        | InstData::Shuffle { .. } => true,
+        _ => false,
+    })
+}
+
+/// Whether `b` belongs to a loop whose own blocks contain SIMD ops and that
+/// does not contain `outside`.
+fn is_simd_loop_exit_pred(
+    f: &Function,
+    li: &forge_ir::analysis::LoopInfo,
+    b: Block,
+    outside: Block,
+) -> bool {
+    let Some(lp) = li.block_loop[b.index()] else {
+        return false;
+    };
+    !li.loops[lp as usize].blocks.contains(&outside)
+        && li.loops[lp as usize]
+            .blocks
+            .iter()
+            .any(|&lb| li.block_loop[lb.index()] == Some(lp) && has_simd_ops(f, lb))
+}
+
+/// Whether `b` is an exit block of a SIMD loop (a SIMD self-loop emitted by
+/// `loop_vectorize`, a `runroll`-cloned SIMD loop, or a merge of their exits,
+/// possibly through one jump bridge).
+fn is_simd_exit(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    li: &forge_ir::analysis::LoopInfo,
+    b: Block,
+    depth: usize,
+) -> bool {
+    let preds = cfg.preds(b);
+    if preds.is_empty() {
+        return false;
+    }
+    preds.iter().all(|&p| {
+        if p == b {
+            return false;
+        }
+        if is_simd_loop_exit_pred(f, li, p, b) {
+            return true;
+        }
+        depth > 0
+            && matches!(f.terminator(p).map(|t| f.inst(t)), Some(InstData::Jump { dest }) if dest.block == b)
+            && is_simd_exit(f, cfg, li, p, depth - 1)
+    })
+}
+
+/// Whether `b` is a straight-line SIMD body (such as a fully-unrolled vector
+/// loop) or a single-predecessor jump bridge from one.
+fn is_simd_straight_body(f: &Function, cfg: &forge_ir::analysis::Cfg, mut b: Block) -> bool {
+    for _ in 0..2 {
+        if has_simd_ops(f, b) {
+            return true;
+        }
+        let &[p] = cfg.preds(b) else { return false };
+        if p == b
+            || !matches!(f.terminator(p).map(|t| f.inst(t)), Some(InstData::Jump { dest }) if dest.block == b)
+        {
+            return false;
+        }
+        b = p;
+    }
+    false
+}
+
+/// Whether `ph` is the preheader of a vectorized loop's scalar tail/epilogue
+/// emitted by `loop_vectorize` (directly after a SIMD loop, behind a `licm`
+/// merge preheader, after a `runroll`-cloned SIMD loop, or after a
+/// fully-unrolled straight-line SIMD body).
+fn is_vector_tail(
+    f: &Function,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &forge_ir::analysis::DomTree,
+    li: &forge_ir::analysis::LoopInfo,
+    ph: Block,
+    entry_args: &[Value],
+) -> bool {
+    if is_simd_exit(f, cfg, li, ph, 1) {
+        return true;
+    }
+    let preds = cfg.preds(ph);
+    if preds.len() < 2 {
+        return false;
+    }
+    let ph_is_jump = matches!(f.terminator(ph).map(|t| f.inst(t)), Some(InstData::Jump { .. }));
+    let forwards_ph_param =
+        entry_args.iter().any(|&a| matches!(f.value_def(f.resolve(a)), ValueDef::Param(b, _) if b == ph));
+    preds.iter().any(|&p| {
+        if (ph_is_jump || forwards_ph_param) && is_simd_exit(f, cfg, li, p, 1) {
+            return true;
+        }
+        if !forwards_ph_param {
+            return false;
+        }
+        if is_simd_loop_exit_pred(f, li, p, ph) && preds.iter().any(|&q| q != p && dt.dominates(q, p)) {
+            return true;
+        }
+        ph_is_jump
+            && matches!(f.terminator(p).map(|t| f.inst(t)), Some(InstData::Jump { dest }) if dest.block == ph)
+            && is_simd_straight_body(f, cfg, p)
+    })
+}
+
+/// Statically known trip count of the loop when `dist` folds to a constant
+/// aligned to `1 << step_shift` and any ordered start guard always holds.
+fn constant_trips(
+    f: &Function,
+    ty: Type,
+    dist: &Lin,
+    step_shift: u32,
+    start: &Option<(Lin, Value, bool)>,
+) -> Option<u64> {
+    if let Some((lo0, hi, signed)) = start
+        && start_truth(f, ty, lo0, *hi, *signed) != Some(true)
+    {
+        return None;
+    }
+    let mut raw = u128::from(dist.k);
+    for &(v, c) in &dist.terms {
+        let (_, bits) = iconst_of(f, v)?;
+        raw = raw.wrapping_add(bits.wrapping_mul(u128::from(c)));
+    }
+    let d = mask(ty, raw) as u64;
+    let step_mask = (1u64 << step_shift) - 1;
+    if (d & step_mask) != 0 {
+        return None;
+    }
+    Some(d >> step_shift)
+}
 
 /// If `dd` (mod `ty`'s width) is `+2^sh` or `-2^sh` with `sh <= max_shift`
 /// and `sh < ty.bits()`, returns `(sh, is_positive)`.
@@ -111,58 +262,6 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed
 }
 
-/// Whether `b` belongs to a loop whose body contains SIMD vector operations
-/// (such as a loop produced by `loop_vectorize`).
-fn is_vec_loop_block(f: &Function, li: &forge_ir::analysis::LoopInfo, b: Block) -> bool {
-    let Some(lid) = li.block_loop[b.index()] else {
-        return false;
-    };
-    li.loops[lid as usize].blocks.iter().any(|&lb| {
-        f.block_insts(lb).iter().any(|&i| {
-            matches!(
-                *f.inst(i),
-                InstData::VBinary { .. }
-                    | InstData::VUnary { .. }
-                    | InstData::VSelect { .. }
-                    | InstData::Shuffle { .. }
-                    | InstData::Load { ty: Type::V128 | Type::V256, .. }
-            )
-        })
-    })
-}
-
-/// Whether `ph` is the merge preheader of a vectorized loop's scalar epilogue
-/// (`guard -> ph <- mid <- vec_loop`, where `guard` dominates `vec_loop` and
-/// `ph` merges the resumed induction value into `entry_args`). Versioning a
-/// short `0..VF*UF-1` epilogue bloats code and adds a guard on the hot exit
-/// path right after the vector loop finishes.
-fn is_vector_epilogue(
-    f: &Function,
-    cfg: &forge_ir::analysis::Cfg,
-    dt: &forge_ir::analysis::DomTree,
-    li: &forge_ir::analysis::LoopInfo,
-    ph: Block,
-    entry_args: &[Value],
-) -> bool {
-    if !entry_args.iter().any(|&v| matches!(f.value_def(f.resolve(v)), ValueDef::Param(b, _) if b == ph)) {
-        return false;
-    }
-    let preds = cfg.preds(ph);
-    let vec_blk = preds.iter().find_map(|&p| {
-        if is_vec_loop_block(f, li, p) {
-            Some(p)
-        } else if li.block_loop[p.index()].is_none() {
-            let [gp] = cfg.preds(p) else { return None };
-            is_vec_loop_block(f, li, *gp).then_some(*gp)
-        } else {
-            None
-        }
-    });
-    let Some(vb) = vec_blk else {
-        return false;
-    };
-    preds.iter().any(|&p| p != vb && dt.dominates(p, vb))
-}
 /// Whether `b` (or a short unconditional-jump / `invoke` normal-edge chain
 /// from `b`) unconditionally traps or calls a `noreturn` function (e.g. a
 /// slice bounds-check panic under either `panic=abort` or `panic=unwind`).
@@ -215,6 +314,14 @@ struct Candidate {
     blocks: Vec<Block>,
     /// The single outside entry edge into the loop: `(terminator, edge_idx)`.
     entry: (Inst, usize),
+    /// Normal exit block and which edge of `header`'s terminator leaves to it.
+    out: Block,
+    exit_edge: usize,
+    /// Whether `out` has `header` as its sole predecessor (so live-out params attach directly to `out`).
+    out_sole_pred: bool,
+    /// Values defined in `header` used directly after the normal exit (not behind a failing check),
+    /// paired with their outside user blocks dominated by `out`.
+    live_outs: SmallVec<[(Value, SmallVec<[Block; 2]>); 4]>,
     ty: Type,
     /// Raw distance `dist` before dividing by `1 << step_shift` to obtain `n`.
     dist: Lin,
@@ -320,7 +427,7 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         let [ee] = entry_edges[..] else { continue };
         let dest = edge(f, et, ee);
         let entry_args: SmallVec<[Value; 8]> = f.list(dest.args).iter().copied().collect();
-        if is_vector_epilogue(f, cfg, dt, li, ph, &entry_args) {
+        if is_vector_tail(f, cfg, dt, li, ph, &entry_args) {
             continue;
         }
         let Some(lt) = f.terminator(latch) else { continue };
@@ -407,16 +514,22 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
             IntCC::Ult | IntCC::Ugt | IntCC::Slt | IntCC::Sgt => {
                 let signed = matches!(cc, IntCC::Slt | IntCC::Sgt);
                 let (lo, hi) = if matches!(cc, IntCC::Ult | IntCC::Slt) { (a, b) } else { (b, a) };
-                if !invariant(f.resolve(hi)) {
+                let hi = f.resolve(hi);
+                let hi_const = iconst_of(f, hi);
+                if !invariant(hi) && hi_const.is_none() {
                     continue;
                 }
                 let Some((lo0, dx)) = value_lin(f, lo).and_then(|x| trip(&x)) else { continue };
                 let Some((sh, true)) = pow2_step(ty, dx, MAX_EXIT_SHIFT) else { continue };
-                let mut dist = Lin::atom(f.resolve(hi));
+                let mut dist = if let Some((_, bits)) = hi_const {
+                    Lin { terms: SmallVec::new(), k: bits as u64 }
+                } else {
+                    Lin::atom(hi)
+                };
                 if dist.add_scaled(&lo0, u64::MAX).is_none() {
                     continue;
                 }
-                let start = (lo0, f.resolve(hi), signed);
+                let start = (lo0, hi, signed);
                 if start_truth(f, ty, &start.0, start.1, signed) == Some(false) {
                     continue;
                 }
@@ -472,39 +585,81 @@ fn pick(f: &Function, decls: &ModuleDecls, done: &[Block]) -> Option<Candidate> 
         if !typed(&dist) || !checks.iter().all(|c| typed(&c.x0)) || start.as_ref().is_some_and(|s| !typed(&s.0)) {
             continue;
         }
-        // Values of the loop used after it: only past the failing side of
-        // a check (single predecessors up to it), which the copy drops.
+        // Values of the loop used after it: either behind the failing side of
+        // a check (which the copy drops), or defined in the header and used
+        // only in blocks dominated by the normal exit (forwarded via block
+        // params on the exit merge).
         let users = users.get_or_insert_with(|| outside_users(f));
-        let mut seen: SmallVec<[Block; 8]> = SmallVec::new();
+        let in_header = |v: Value| match f.value_def(v) {
+            ValueDef::Param(b, _) => b == h,
+            ValueDef::Result(i, _) => iblock.get(i.index()).copied() == Some(h),
+            ValueDef::Alias(_) => false,
+        };
+        let out_preds = cfg.preds(out);
+        let out_sole_pred = out_preds == [h];
+        let out_dominated_by_h =
+            out_sole_pred || out_preds.iter().all(|&p| p == h || (dt.is_reachable(p) && dt.dominates(out, p)));
+        let behind_check = |u: Block| -> bool {
+            let mut cur = u;
+            for _ in 0..MAX_CHAIN {
+                let [p] = cfg.preds(cur) else { return false };
+                if in_loop.contains(p.index()) {
+                    return checks.iter().any(|c| {
+                        c.block == *p
+                            && f.terminator(*p)
+                                .is_some_and(|t| edge(f, t, 1 - c.keep).block == cur && edge(f, t, c.keep).block != cur)
+                    });
+                }
+                cur = *p;
+            }
+            false
+        };
+        let mut live_outs: SmallVec<[(Value, SmallVec<[Block; 2]>); 4]> = SmallVec::new();
         for &bb in &l.blocks {
             let params = f.block_params(bb).iter().copied();
             let results = f.block_insts(bb).iter().flat_map(|&i| f.inst_results(i));
             for v in params.chain(results) {
+                let mut out_users: SmallVec<[Block; 2]> = SmallVec::new();
                 for &u in users.get(v.index()).map_or(&[][..], |u| &u[..]) {
-                    if in_loop.contains(u.index()) || seen.contains(&u) {
+                    if in_loop.contains(u.index()) || behind_check(u) {
                         continue;
                     }
-                    seen.push(u);
-                    let mut cur = u;
-                    let mut ok = false;
-                    for _ in 0..MAX_CHAIN {
-                        let [p] = cfg.preds(cur) else { break };
-                        if in_loop.contains(p.index()) {
-                            ok = checks.iter().any(|c| {
-                                c.block == *p
-                                    && f.terminator(*p).is_some_and(|t| edge(f, t, 1 - c.keep).block == cur && edge(f, t, c.keep).block != cur)
-                            });
-                            break;
-                        }
-                        cur = *p;
+                    if in_header(v) && out_dominated_by_h && dt.dominates(out, u) {
+                        out_users.push(u);
+                        continue;
                     }
-                    if !ok {
-                        continue 'loops;
-                    }
+                    continue 'loops;
+                }
+                if !out_users.is_empty() {
+                    live_outs.push((v, out_users));
                 }
             }
         }
-        return Some(Candidate { header: h, blocks: l.blocks.clone(), entry: (et, ee), ty, dist, step_shift, start, checks });
+        // Live-out header forwarding versions loops that `loop_vectorize`
+        // declined (such as serial accumulator chains). On unknown or short
+        // trip counts, the entry guard and exit merge cost more than the
+        // removed bounds checks; require a statically known trip count that
+        // amortizes the guard.
+        if !live_outs.is_empty()
+            && constant_trips(f, ty, &dist, step_shift, &start).is_none_or(|n| n < MIN_LIVE_OUT_TRIPS)
+        {
+            continue;
+        }
+        let exit_edge = if body_on_true { 1 } else { 0 };
+        return Some(Candidate {
+            header: h,
+            blocks: l.blocks.clone(),
+            entry: (et, ee),
+            out,
+            exit_edge,
+            out_sole_pred,
+            live_outs,
+            ty,
+            dist,
+            step_shift,
+            start,
+            checks,
+        });
     }
     None
 }
@@ -614,13 +769,118 @@ fn emit_lin(f: &mut Function, b: Block, l: &Lin, ty: Type) -> Value {
 }
 
 fn version(f: &mut Function, c: &Candidate) -> Block {
-    let bmap = crate::tagsplit::clone_blocks(f, &c.blocks);
+    let (bmap, vmap) = crate::tagsplit::clone_blocks_mapped(f, &c.blocks);
     let copy = bmap[&c.header];
+    // Forward header values used directly after the normal exit through
+    // block parameters on the exit merge (preserving dominance now that
+    // both `c.header` and `copy` exit to `c.out`).
+    if !c.live_outs.is_empty() {
+        let ht = f.terminator(c.header).expect("header has exit terminator");
+        let ct = f.terminator(copy).expect("cloned header has exit terminator");
+        let mut orig_args: SmallVec<[Value; 8]> = f.list(edge(f, ht, c.exit_edge).args).iter().copied().collect();
+        let mut copy_args: SmallVec<[Value; 8]> = f.list(edge(f, ct, c.exit_edge).args).iter().copied().collect();
+        let mut merged_params: SmallVec<[Value; 4]> = SmallVec::with_capacity(c.live_outs.len());
+        if c.out_sole_pred {
+            for &(v, _) in &c.live_outs {
+                merged_params.push(f.append_block_param(c.out, f.value_type(v)));
+                orig_args.push(v);
+                copy_args.push(vmap[&v]);
+            }
+            let orig_list = f.make_list(&orig_args);
+            let copy_list = f.make_list(&copy_args);
+            edge_mut(f, ht, c.exit_edge).args = orig_list;
+            edge_mut(f, ct, c.exit_edge).args = copy_list;
+        } else {
+            let join = f.create_block();
+            let mut forward_params: SmallVec<[Value; 4]> = SmallVec::with_capacity(orig_args.len());
+            for &a in &orig_args {
+                forward_params.push(f.append_block_param(join, f.value_type(a)));
+            }
+            for &(v, _) in &c.live_outs {
+                merged_params.push(f.append_block_param(join, f.value_type(v)));
+                orig_args.push(v);
+                copy_args.push(vmap[&v]);
+            }
+            let to_out = f.block_call(c.out, &forward_params);
+            let j = f.make_inst(InstData::Jump { dest: to_out }, &[]);
+            f.append_inst(join, j);
+            let pos = f.layout.iter().position(|&b| b == c.out).unwrap();
+            f.layout.insert(pos, join);
+            *edge_mut(f, ht, c.exit_edge) = f.block_call(join, &orig_args);
+            *edge_mut(f, ct, c.exit_edge) = f.block_call(join, &copy_args);
+        }
+        if f.has_aliases() {
+            resolve_aliases(f);
+        }
+        for ((v, out_users), p_v) in c.live_outs.iter().zip(merged_params) {
+            for &u in out_users {
+                let n = f.block_insts(u).len();
+                for idx in 0..n {
+                    let inst = f.block_insts(u)[idx];
+                    f.map_args(inst, |a| if a == *v { p_v } else { a });
+                }
+            }
+        }
+    }
     // In the copy, every check passes.
     for ch in &c.checks {
         let t = f.terminator(bmap[&ch.block]).expect("a check ends its block");
         let dest = edge(f, t, ch.keep);
         *f.inst_mut(t) = InstData::Jump { dest };
+    }
+    // Collapse check-eliminated unconditional jump chains inside the cloned
+    // body right away so downstream passes (`carry_store`, `slp`, `bump`)
+    // see one body block instead of artificial split boundaries.
+    let mut cloned: SmallVec<[Block; 16]> = c.blocks.iter().map(|b| bmap[b]).collect();
+    loop {
+        let mut merged_any = false;
+        let mut idx = 0;
+        while idx < cloned.len() {
+            let b = cloned[idx];
+            let next_b = match f.terminator(b).map(|t| *f.inst(t)) {
+                Some(InstData::Jump { dest })
+                    if dest.block != b
+                        && dest.block != copy
+                        && f.list(dest.args).is_empty()
+                        && f.block_params(dest.block).is_empty()
+                        && cloned.contains(&dest.block) =>
+                {
+                    let dst = dest.block;
+                    let mut preds = 0usize;
+                    for &cb in &cloned {
+                        if let Some(ct) = f.terminator(cb) {
+                            for e in 0..num_edges(f, ct) {
+                                if edge(f, ct, e).block == dst {
+                                    preds += 1;
+                                }
+                            }
+                        }
+                    }
+                    (preds == 1).then_some(dst)
+                }
+                _ => None,
+            };
+            if let Some(dst) = next_b {
+                f.blocks[b.index()].insts.pop();
+                let moved = std::mem::take(&mut f.blocks[dst.index()].insts);
+                f.blocks[b.index()].insts.extend(moved);
+                if let Some(pos) = f.layout.iter().position(|&x| x == dst) {
+                    f.layout.remove(pos);
+                }
+                if let Some(pos) = cloned.iter().position(|&x| x == dst) {
+                    cloned.remove(pos);
+                    if pos < idx {
+                        idx -= 1;
+                    }
+                }
+                merged_any = true;
+            } else {
+                idx += 1;
+            }
+        }
+        if !merged_any {
+            break;
+        }
     }
     // Emit the guard in the preheader when it is a plain jump, or split the
     // single entry edge from a branch/switch into a fresh guard block.
@@ -667,8 +927,13 @@ fn version(f: &mut Function, c: &Candidate) -> Block {
         && start_truth(f, ty, lo0, *hi, *signed) != Some(true)
     {
         let lo0 = emit_lin(f, guard_blk, lo0, ty);
+        let hi_val = if let Some((_, bits)) = iconst_of(f, *hi) {
+            emit(f, const_data(ty, bits).expect("integer constant"), ty)
+        } else {
+            *hi
+        };
         let cc = if *signed { IntCC::Sle } else { IntCC::Ule };
-        let ge = emit(f, InstData::Icmp { cc, args: [lo0, *hi] }, Type::I8);
+        let ge = emit(f, InstData::Icmp { cc, args: [lo0, hi_val] }, Type::I8);
         and(f, ge);
     }
     let n = if let Some(base) = folded_n {
@@ -1349,5 +1614,395 @@ block5: cold
             forge_ir::print::function_to_string(f, Some(&m.decls))
         );
         verify_module(&m).unwrap();
+    }
+
+    /// Fixed-trip (>= 32) indexed dot product where the accumulator and loop
+    /// counter are live-out from the loop header into the normal exit block
+    /// (and `i` is also used in the bounds-check panic block). Eliminated check
+    /// blocks inside the cloned body collapse into one block.
+    #[test]
+    fn live_out_header_values_version_and_preserve_panic_index() {
+        let src = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @dot32(i64, i64, i64) -> f32 local {
+block0(a: i64, b: i64, nb: i64):
+  z = iconst.i64 0
+  s0 = fconst.f32 0x0
+  jump block1(z, s0)
+block1(i: i64, acc: f32):
+  na = iconst.i64 32
+  go = icmp ugt na, i
+  brif go, block2, block4
+block2:
+  one = iconst.i64 1
+  inext = iadd i, one
+  two = iconst.i64 2
+  off = ishl i, two
+  pa = iadd a, off
+  x = load.f32 notrap pa
+  ok = icmp ugt nb, i
+  brif ok, block3, block5
+block3:
+  pb = iadd b, off
+  y = load.f32 notrap pb
+  prod = fmul x, y
+  acc2 = fadd acc, prod
+  jump block1(inext, acc2)
+block4:
+  return acc
+block5: cold
+  call @panic_bounds(i, nb)
+  trap 1
+}
+func @drive(i64) -> i32 export {
+  ss0 = slot 128 align 4
+  ss1 = slot 128 align 4
+block0(nb: i64):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  z = iconst.i64 0
+  n = iconst.i64 32
+  f1 = fconst.f32 0x3f800000
+  f2 = fconst.f32 0x40000000
+  jump block1(z)
+block1(k: i64):
+  go = icmp ult k, n
+  brif go, block2, block3
+block2:
+  sh = iconst.i64 2
+  off = ishl k, sh
+  pa = iadd a, off
+  pb = iadd b, off
+  store f1, pa
+  store f2, pb
+  one = iconst.i64 1
+  kn = iadd k, one
+  jump block1(kn)
+block3:
+  r = call @dot32(a, b, nb)
+  bits = bitcast.i32 r
+  return bits
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("dot32").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+        assert_eq!(ir.matches("call @panic_bounds").count(), 1, "{ir}");
+        assert_eq!(ir.matches("fmul ").count(), 2, "{ir}");
+        // Cloned loop has only its header + 1 collapsed body block (2 blocks total,
+        // not 3 with an intermediate unconditional jump).
+        assert_eq!(m.body(id).unwrap().layout.len(), 8, "{ir}");
+
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for nb in [0, 1, 15, 31, 32, 40] {
+            let args = [Val::i64(nb)];
+            check_refines(&run_outcome(&orig, drive, &args, 100_000), &run_outcome(&m, drive, &args, 100_000))
+                .unwrap_or_else(|e| panic!("nb={nb}: {e}"));
+        }
+    }
+
+    /// Header value used both in a panic block and in a subsequent loop header
+    /// (so `out` has a backedge and requires a fresh join block).
+    #[test]
+    fn live_out_into_post_loop_header_inserts_join_and_refines() {
+        let src = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @two_loops(i64, i64) -> i64 export {
+block0(len: i64, extra: i64):
+  n = iconst.i64 32
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block4(z)
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block6
+block3:
+  one = iconst.i64 1
+  inext = iadd i, one
+  acc2 = iadd acc, inext
+  jump block1(inext, acc2)
+block4(j: i64):
+  more = icmp ult j, extra
+  brif more, block5, block7
+block5:
+  one2 = iconst.i64 1
+  jnext = iadd j, one2
+  jump block4(jnext)
+block6: cold
+  call @panic_bounds(i, len)
+  trap 1
+block7:
+  res = iadd acc, i
+  return res
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("two_loops").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        assert!(run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+
+        for (len, extra) in [(0, 0), (1, 1), (16, 2), (31, 3), (32, 0), (40, 2)] {
+            let args = [Val::i64(len), Val::i64(extra)];
+            check_refines(&run_outcome(&orig, id, &args, 100_000), &run_outcome(&m, id, &args, 100_000))
+                .unwrap_or_else(|e| panic!("len={len} extra={extra}: {e}"));
+        }
+    }
+
+    /// Unknown-trip or short constant-trip loops with live-out header values
+    /// (such as serial hash/polynomial chains) and scalar tails of SIMD loops
+    /// must not be versioned.
+    #[test]
+    fn skips_short_or_unknown_live_out_and_vector_tail_loops() {
+        let unknown_live_out = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @poly(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, n: i64, b: i64, len: i64):
+  z = iconst.i64 0
+  init = iconst.i64 7
+  jump block1(z, init)
+block1(i: i64, h: i64):
+  go = icmp ult i, n
+  brif go, block2, block4
+block2:
+  ok = icmp ult i, len
+  brif ok, block3, block5
+block3:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  pa = iadd a, off
+  pb = iadd b, off
+  va = load.i64 notrap pa
+  vb = load.i64 notrap pb
+  x = bxor va, vb
+  c31 = iconst.i64 31
+  hm = imul h, c31
+  h2 = iadd hm, x
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, h2)
+block4:
+  return h
+block5: cold
+  call @panic_bounds(i, len)
+  trap 1
+}
+"#;
+        let short_const_live_out = unknown_live_out
+            .replace("func @poly(i64, i64, i64, i64)", "func @poly16(i64, i64, i64)")
+            .replace("block0(a: i64, n: i64, b: i64, len: i64):", "block0(a: i64, b: i64, len: i64):\n  n = iconst.i64 16");
+        let vector_tail = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @tail(i64, i64, i64, i64) export {
+block0(a: i64, n: i64, b: i64, len: i64):
+  z = iconst.i64 0
+  mask = iconst.i64 -4
+  vn = band n, mask
+  has_vec = icmp ne vn, z
+  brif has_vec, block1(z), block3(z)
+block1(vi: i64):
+  sh = iconst.i64 2
+  voff = ishl vi, sh
+  pa = iadd a, voff
+  pb = iadd b, voff
+  vx = load.v128 notrap pa
+  store notrap vx, pb
+  four = iconst.i64 4
+  vnext = iadd vi, four
+  more = icmp ne vnext, vn
+  brif more, block1(vnext), block2
+block2:
+  jump block3(vnext)
+block3(start: i64):
+  jump block4(start)
+block4(i: i64):
+  go = icmp ult i, n
+  brif go, block5, block7
+block5:
+  ok = icmp ult i, len
+  brif ok, block6, block8
+block6:
+  sh2 = iconst.i64 2
+  off = ishl i, sh2
+  pa2 = iadd a, off
+  pb2 = iadd b, off
+  x = load.i32 notrap pa2
+  store notrap x, pb2
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block4(inext)
+block7:
+  return
+block8: cold
+  call @panic_bounds(i, len)
+  trap 1
+}
+"#;
+        for (name, src) in [
+            ("poly", unknown_live_out),
+            ("poly16", short_const_live_out.as_str()),
+            ("tail", vector_tail),
+        ] {
+            let mut m = parse_module(src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name(name).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(
+                !run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx),
+                "{name} must not be versioned"
+            );
+            verify_module(&m).unwrap();
+        }
+    }
+
+    /// Scalar tails after a fully-unrolled straight-line SIMD body or a
+    /// `runroll`-cloned SIMD loop merging into a shared exit must not be
+    /// versioned (even when the scalar tail bound is an in-header constant).
+    #[test]
+    fn skips_unrolled_and_runrolled_vector_tail_loops() {
+        let unrolled_tail = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @unrolled_tail(i64, i64, i64, i64) export {
+block0(dst: i64, dlen: i64, src: i64, slen: i64):
+  z = iconst.i64 0
+  c31 = iconst.i64 31
+  ok_s = icmp ugt slen, c31
+  ok_d = icmp ugt dlen, c31
+  ok = band ok_s, ok_d
+  brif ok, block1, block2(z)
+block1:
+  v1 = vconst 0x101010101010101, 0x101010101010101
+  x0 = load.v128 notrap src
+  x1 = load.v128 notrap src+16
+  y0 = viadd.i8x16 x0, v1
+  y1 = viadd.i8x16 x1, v1
+  store notrap y0, dst
+  store notrap y1, dst+16
+  c32 = iconst.i64 32
+  jump block2(c32)
+block2(start: i64):
+  jump block3(start)
+block3(i: i64):
+  n = iconst.i64 32
+  go = icmp ult i, n
+  brif go, block4, block6
+block4:
+  in_s = icmp ult i, slen
+  brif in_s, block5, block7
+block5:
+  in_d = icmp ult i, dlen
+  brif in_d, block8, block9
+block8:
+  ps = iadd src, i
+  pd = iadd dst, i
+  v = load.i8 notrap ps
+  one8 = iconst.i8 1
+  w = iadd v, one8
+  store notrap w, pd
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block3(inext)
+block6:
+  return
+block7: cold
+  call @panic_bounds(i, slen)
+  trap 1
+block9: cold
+  call @panic_bounds(i, dlen)
+  trap 1
+}
+"#;
+        let runrolled_tail = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @runrolled_tail(i64, i64, i64, i64) export {
+block0(dst: i64, dlen: i64, src: i64, slen: i64):
+  z = iconst.i64 0
+  c31 = iconst.i64 31
+  c32 = iconst.i64 32
+  ok_s = icmp ugt slen, c31
+  ok_d = icmp ugt dlen, c31
+  ok = band ok_s, ok_d
+  brif ok, block1(z), block6(z)
+block1(vi: i64):
+  more4 = icmp ne vi, c32
+  brif more4, block2, block3(vi)
+block2:
+  sh = iconst.i64 2
+  off = ishl vi, sh
+  ps = iadd src, off
+  pd = iadd dst, off
+  vx = load.v128 notrap ps
+  store notrap vx, pd
+  step = iconst.i64 32
+  vnext = iadd vi, step
+  cont = icmp ne vnext, c32
+  brif cont, block1(vnext), block5
+block3(ri: i64):
+  jump block4(ri)
+block4(vj: i64):
+  sh2 = iconst.i64 2
+  off2 = ishl vj, sh2
+  ps2 = iadd src, off2
+  pd2 = iadd dst, off2
+  vx2 = load.v128 notrap ps2
+  store notrap vx2, pd2
+  four = iconst.i64 4
+  vjnext = iadd vj, four
+  cont2 = icmp ne vjnext, c32
+  brif cont2, block4(vjnext), block5
+block5:
+  jump block6(c32)
+block6(start: i64):
+  jump block7(start)
+block7(i: i64):
+  n = iconst.i64 32
+  go = icmp ult i, n
+  brif go, block8, block11
+block8:
+  in_s = icmp ult i, slen
+  brif in_s, block9, block12
+block9:
+  in_d = icmp ult i, dlen
+  brif in_d, block10, block13
+block10:
+  sh3 = iconst.i64 2
+  off3 = ishl i, sh3
+  ps3 = iadd src, off3
+  pd3 = iadd dst, off3
+  x = load.i32 notrap ps3
+  store notrap x, pd3
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block7(inext)
+block11:
+  return
+block12: cold
+  call @panic_bounds(i, slen)
+  trap 1
+block13: cold
+  call @panic_bounds(i, dlen)
+  trap 1
+}
+"#;
+        for (name, src) in [("unrolled_tail", unrolled_tail), ("runrolled_tail", runrolled_tail)] {
+            let mut m = parse_module(src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name(name).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            assert!(
+                !run_pass("range_version", m.bodies[id.index()].as_mut().unwrap(), &cx),
+                "{name} must not be versioned"
+            );
+            verify_module(&m).unwrap();
+        }
     }
 }
