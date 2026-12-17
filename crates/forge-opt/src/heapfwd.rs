@@ -469,6 +469,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
                 if let InstData::Load { flags, .. } = f.inst_mut(i) {
                     *flags = flags
                         .without(MemFlags::ALIGNED)
+                        .without(MemFlags::ALIGN16)
                         .without(MemFlags::READONLY)
                         .without(MemFlags::SCOPED)
                         .without(MemFlags::STACK);

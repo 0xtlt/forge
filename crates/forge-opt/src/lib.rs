@@ -642,6 +642,11 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
+            // Re-run unroll for loops whose body shrank after sroa/cse/ifconv
+            // (e.g. outer fixed-trip loops whose inner loop was unrolled above)
+            // or whose bounds became constant after jump_thread/loop_unswitch.
+            "unroll",
+            "cfg_simplify",
             // Fills and SIMD get the loops they recognize as they are; scalar
             // unrolling takes those they decline.
             "loop_idiom",

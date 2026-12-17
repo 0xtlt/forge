@@ -177,7 +177,7 @@ fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
         for a in acc.iter().filter(|a| a.3) {
             flags = MemFlags(flags.0 & a.2.0);
             if a.0 != start || a.1.bytes() != ty.bytes() {
-                flags = flags.without(MemFlags::ALIGNED);
+                flags = flags.without(MemFlags::ALIGNED).without(MemFlags::ALIGN16);
             }
         }
         let flags = flags.without(MemFlags::READONLY).without(MemFlags::SCOPED).without(MemFlags::BOOL);
@@ -439,7 +439,7 @@ fn rewrite_callee(f: &mut Function, plan: &Plan) {
                 // The slot is aligned for every field: an access at a
                 // multiple of its size is aligned.
                 let aligned = (*offset as u32).is_multiple_of(ty.bytes());
-                let base = flags.without(MemFlags::READONLY).without(MemFlags::SCOPED).without(MemFlags::ALIGNED);
+                let base = flags.without(MemFlags::READONLY).without(MemFlags::SCOPED).without(MemFlags::ALIGNED).without(MemFlags::ALIGN16);
                 let base = base.with(MemFlags::NOTRAP).with(MemFlags::STACK);
                 *flags = if aligned { base.with(MemFlags::ALIGNED) } else { base };
             }
@@ -525,6 +525,7 @@ fn rewrite_calls(f: &mut Function, plans: &[Option<Plan>]) -> bool {
                     let align = f.slots[slot.index()].align;
                     let size = x.ty.bytes();
                     let at = (base as i64 + x.off as i64) as u64;
+                    flags = flags.without(MemFlags::ALIGN16);
                     flags = if align >= size && at.is_multiple_of(size as u64) { flags.with(MemFlags::ALIGNED) } else { flags.without(MemFlags::ALIGNED) };
                 }
                 let st = f.make_inst(InstData::Store { flags, value: v, addr: dest, offset: x.off }, &[]);

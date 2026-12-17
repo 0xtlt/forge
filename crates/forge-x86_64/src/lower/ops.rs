@@ -103,6 +103,18 @@ impl<'a> Lower<'a> {
                     let rn = self.reg(wide);
                     let mem = self.amode(addr, offset as i64, inst);
                     self.emit(MInst::VHalfHiStore { rn, mem });
+                } else if !flags.contains(MemFlags::VOLATILE)
+                    && matches!(ty, Type::I64 | Type::I32)
+                    && let Some(d_ext) = self.fusable(value, inst)
+                    && let InstData::ExtractLane { shape, lane: 0, arg: vec_v } = *self.f.inst(d_ext)
+                    && ((ty == Type::I64 && matches!(shape, VecShape::I64x2 | VecShape::I64x4))
+                        || (ty == Type::I32 && matches!(shape, VecShape::I32x4 | VecShape::I32x8)))
+                {
+                    self.fuse(d_ext);
+                    let rs = self.reg(vec_v);
+                    let mem = self.amode(addr, offset as i64, inst);
+                    let op = if ty == Type::I64 { StoreOp::F64 } else { StoreOp::F32 };
+                    self.emit(MInst::Store { op, rs, mem });
                 } else {
                     let rs = self.reg(value);
                     let mem = self.amode(addr, offset as i64, inst);
@@ -3113,6 +3125,14 @@ impl<'a> Lower<'a> {
                     return Ok(true);
                 }
                 if op == sse::VPERMD
+                    && let Some(imm) = self.vpermd_to_vpermq_imm(args[1])
+                {
+                    self.consume(args[1]);
+                    let rn = self.reg(args[0]);
+                    self.emit(MInst::VexUnImm256 { op: sse::VPERMQ, rd, rn, imm });
+                    return Ok(true);
+                }
+                if op == sse::VPERMD
                     && let Some(src) = self.vpermd_low_half_source(args[0], args[1], inst)
                 {
                     let idx = self.reg(args[1]);
@@ -3255,6 +3275,46 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit shift-imm intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                if amt < 16
+                    && let Some(d_and) = self.fusable(args[0], inst)
+                    && let InstData::VBinary { op: BinaryOp::Band, args: [ba, bb], .. } = *self.f.inst(d_and)
+                {
+                    let mask_and_data = self
+                        .const_qwords(bb)
+                        .map(|q| (q, ba, bb))
+                        .or_else(|| self.const_qwords(ba).map(|q| (q, bb, ba)));
+                    if let Some((q, data, mask_v)) = mask_and_data
+                        && q.len() == 4
+                        && q[0] == q[2]
+                        && q[1] == q[3]
+                    {
+                        let mut bytes = [0u8; 16];
+                        bytes[..8].copy_from_slice(&q[0].to_le_bytes());
+                        bytes[8..].copy_from_slice(&q[1].to_le_bytes());
+                        if bytes.iter().all(|&b| b == 0 || b == 0xff) {
+                            let mut shuf = [0x80u8; 16];
+                            for (j, dst) in shuf.iter_mut().enumerate() {
+                                let src = if ext == 3 {
+                                    j + amt as usize
+                                } else if j >= amt as usize {
+                                    j - amt as usize
+                                } else {
+                                    16
+                                };
+                                if src < 16 && bytes[src] == 0xff {
+                                    *dst = src as u8;
+                                }
+                            }
+                            let lo = u64::from_le_bytes(shuf[..8].try_into().unwrap());
+                            let hi = u64::from_le_bytes(shuf[8..].try_into().unwrap());
+                            self.fuse(d_and);
+                            self.consume(mask_v);
+                            let rn = self.reg(data);
+                            self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits: [lo, hi], wide: true });
+                            return Ok(true);
+                        }
+                    }
+                }
                 let rn = self.reg(args[0]);
                 self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext, rd, rn, amt });
             }
@@ -3336,10 +3396,18 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 128-to-256 widen intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
-                if let Some(read_bytes) = Self::pmovzx_read_bytes_256(op)
-                    && let Some(mem) = self.pmovzx_mem_operand(args[0], inst, read_bytes)
-                {
-                    self.emit(MInst::VexUnMem256 { op, rd, mem });
+                if let Some(read_bytes) = Self::pmovzx_read_bytes_256(op) {
+                    if let Some(mem) = self.pmovzx_mem_operand(args[0], inst, read_bytes) {
+                        self.emit(MInst::VexUnMem256 { op, rd, mem });
+                        return Ok(true);
+                    }
+                    if let Some(mem) = self.pmovzx_half_mem_operand(args[0], inst, read_bytes) {
+                        self.emit(MInst::VUnMem { op, rd, mem });
+                        return Ok(true);
+                    }
+                    let src = self.pmovzx_unwrap_low64(args[0], inst, read_bytes);
+                    let rn = self.reg(src);
+                    self.emit(MInst::VexUn256 { op, rd, rn });
                     return Ok(true);
                 }
                 let rn = self.reg(args[0]);

@@ -1157,7 +1157,7 @@ fn narrow_float_loads(f: &mut Function) -> bool {
             }
 
             if !hi_bitcasts.is_empty() {
-                let (ni, nv) = make1(f, InstData::Load { ty: Type::F32, flags: nflags, addr, offset: hi_off }, Type::F32);
+                let (ni, nv) = make1(f, InstData::Load { ty: Type::F32, flags: nflags.shifted(4), addr, offset: hi_off }, Type::F32);
                 f.copy_loc(ld, ni);
                 batch.push(ni);
                 for u in hi_bitcasts {
@@ -1171,7 +1171,7 @@ fn narrow_float_loads(f: &mut Function) -> bool {
                     removed.insert(s.index());
                 }
             } else if !has_store && hi_has_int {
-                let (ni, nv) = make1(f, InstData::Load { ty: Type::I32, flags: nflags, addr, offset: hi_off }, Type::I32);
+                let (ni, nv) = make1(f, InstData::Load { ty: Type::I32, flags: nflags.shifted(4), addr, offset: hi_off }, Type::I32);
                 f.copy_loc(ld, ni);
                 batch.push(ni);
                 for t in hi_truncs {
@@ -5763,6 +5763,45 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             {
                 return Act::Replace(v);
             }
+            // insertlane(v, const, l) => v when lane l of v already holds that
+            // constant (e.g. `_mm_cvtsi32_si128` inserting 0 into lanes 1..3
+            // of a zero vector).
+            if shape.bits() == 128
+                && let Some((_, xb)) = const_of(c.f, x)
+            {
+                let (a0, a1) = lane_bytes(shape, lane);
+                let mut cur = v;
+                for _ in 0..16 {
+                    if let Some(vb) = c.vc(cur) {
+                        if fold::lane(shape, vb, lane as u32) == xb {
+                            return Act::Replace(v);
+                        }
+                        break;
+                    }
+                    match c.def(cur) {
+                        Some(InstData::InsertLane { shape: s2, lane: l2, args: [prev, y] }) => {
+                            let (b0, b1) = lane_bytes(s2, l2);
+                            if (a0, a1) == (b0, b1) {
+                                if const_of(c.f, y).is_some_and(|(_, yb)| yb == xb) {
+                                    return Act::Replace(v);
+                                }
+                                break;
+                            } else if a1 <= b0 || b1 <= a0 {
+                                cur = prev;
+                            } else {
+                                break;
+                            }
+                        }
+                        Some(InstData::Splat { shape: s2, arg }) if s2.lane_bits() == shape.lane_bits() => {
+                            if const_of(c.f, arg).is_some_and(|(_, yb)| yb == xb) {
+                                return Act::Replace(v);
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             if let Some((n, d)) = covering_insert(c, shape, lane, v) {
                 return Act::RewriteOperand(n, d);
             }
@@ -5784,6 +5823,50 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             }
         }
         InstData::VBinary { op, shape, args: [a, b] } => {
+            if shape.bits() == 128
+                && matches!(
+                    op,
+                    BinaryOp::Fadd
+                        | BinaryOp::Fsub
+                        | BinaryOp::Fmul
+                        | BinaryOp::Iadd
+                        | BinaryOp::Isub
+                        | BinaryOp::Band
+                        | BinaryOp::Bor
+                        | BinaryOp::Bxor
+                )
+                && c.single_use(a)
+                && c.single_use(b)
+                && let (
+                    Some(InstData::Shuffle { args: [a0, a1], idx: ia }),
+                    Some(InstData::Shuffle { args: [b0, b1], idx: ib }),
+                ) = (c.def(a), c.def(b))
+                && ia == ib
+                && c.f.resolve(a0) == c.f.resolve(a1)
+                && c.f.resolve(b0) == c.f.resolve(b1)
+            {
+                let w = (shape.lane_bits() / 8) as usize;
+                let nl = 16 / w;
+                let mut seen = 0u32;
+                let mut bijective = true;
+                for l in 0..nl {
+                    let base = usize::from(ia[l * w]);
+                    if base >= 16 || !base.is_multiple_of(w) || !(0..w).all(|k| usize::from(ia[l * w + k]) == base + k) {
+                        bijective = false;
+                        break;
+                    }
+                    let bit = 1u32 << (base / w);
+                    if seen & bit != 0 {
+                        bijective = false;
+                        break;
+                    }
+                    seen |= bit;
+                }
+                if bijective {
+                    let v = c.ins(InstData::VBinary { op, shape, args: [a0, b0] }, Type::V128);
+                    return Act::Rewrite(InstData::Shuffle { args: [v, v], idx: ia });
+                }
+            }
             let (ca, cb) = (c.vc(a), c.vc(b));
             if let (Some(x), Some(y)) = (ca, cb) {
                 if let Some(r) = fold::vbinary(op, shape, x, y) {
@@ -8932,5 +9015,107 @@ block0(x: i64):
         let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
         assert_eq!(ir.matches(" = ishl ").count(), 3, "{ir}");
         assert!(!ir.contains("iconst.i64 8") && !ir.contains("iconst.i64 32"), "shift-amount use must stay unexpanded:\n{ir}");
+    }
+
+    #[test]
+    fn instcombine_drops_redundant_const_insertlane_and_folds_bijective_shuffle() {
+        let src = r#"func @redundant_ins(i32) -> v128 export {
+block0(x: i32):
+  z = vconst 0, 0
+  v0 = insertlane.i32x4 z, x, 0
+  c0 = iconst.i32 0
+  v1 = insertlane.i32x4 v0, c0, 1
+  v2 = insertlane.i32x4 v1, c0, 2
+  v3 = insertlane.i32x4 v2, c0, 3
+  return v3
+}
+
+func @bijective_shuf(v128, v128) -> v128 export {
+block0(a: v128, b: v128):
+  sa = shuffle a, a, [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]
+  sb = shuffle b, b, [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]
+  r = viadd.i32x4 sa, sb
+  return r
+}
+
+func @non_bijective_shuf(v128, v128) -> v128 export {
+block0(a: v128, b: v128):
+  sa = shuffle a, a, [0, 1, 2, 3, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15]
+  sb = shuffle b, b, [0, 1, 2, 3, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15]
+  r = viadd.i32x4 sa, sb
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+        }
+        verify_module(&m).unwrap();
+        let f_ins = m.body(m.decls.func_by_name("redundant_ins").unwrap()).unwrap();
+        let ins_cnt = f_ins.layout_insts().filter(|&(_, i)| matches!(*f_ins.inst(i), InstData::InsertLane { .. })).count();
+        assert_eq!(ins_cnt, 1, "redundant zero inserts should be eliminated:\n{f_ins}");
+
+        let f_bij = m.body(m.decls.func_by_name("bijective_shuf").unwrap()).unwrap();
+        let shuf_bij = f_bij.layout_insts().filter(|&(_, i)| matches!(*f_bij.inst(i), InstData::Shuffle { .. })).count();
+        assert_eq!(shuf_bij, 1, "bijective shuffles should pull out of viadd:\n{f_bij}");
+
+        let f_non = m.body(m.decls.func_by_name("non_bijective_shuf").unwrap()).unwrap();
+        let shuf_non = f_non.layout_insts().filter(|&(_, i)| matches!(*f_non.inst(i), InstData::Shuffle { .. })).count();
+        assert_eq!(shuf_non, 2, "non-bijective shuffle must not be pulled out:\n{f_non}");
+    }
+
+    #[test]
+    fn split_i64_load_clears_align16_on_high_half() {
+        let src = r#"func @both_f32(i64) -> f32 export {
+block0(p: i64):
+  w = load.i64 notrap aligned align16 p
+  lo_i = trunc.i32 w
+  lo_f = bitcast.f32 lo_i
+  c32 = iconst.i64 32
+  hi_s = ushr w, c32
+  hi_i = trunc.i32 hi_s
+  hi_f = bitcast.f32 hi_i
+  r = fadd lo_f, hi_f
+  return r
+}
+
+func @lo_f32_hi_i32(i64, i64) -> i32 export {
+block0(p: i64, out_f: i64):
+  w = load.i64 notrap aligned align16 p
+  lo_i = trunc.i32 w
+  lo_f = bitcast.f32 lo_i
+  store notrap lo_f, out_f
+  c32 = iconst.i64 32
+  hi_s = ushr w, c32
+  hi_i = trunc.i32 hi_s
+  return hi_i
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+        }
+        verify_module(&m).unwrap();
+        for (name, hi_ty) in [("both_f32", Type::F32), ("lo_f32_hi_i32", Type::I32)] {
+            let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+            let mut saw_lo = false;
+            let mut saw_hi = false;
+            for (_, i) in f.layout_insts() {
+                if let InstData::Load { ty, flags, offset, .. } = *f.inst(i) {
+                    if offset == 0 && ty == Type::F32 {
+                        assert!(flags.contains(MemFlags::ALIGN16), "{name} low half should keep align16:\n{f}");
+                        saw_lo = true;
+                    } else if offset == 4 && ty == hi_ty {
+                        assert!(!flags.contains(MemFlags::ALIGN16), "{name} high half at +4 must clear align16:\n{f}");
+                        assert!(flags.contains(MemFlags::ALIGNED), "{name} high half at +4 should keep aligned:\n{f}");
+                        saw_hi = true;
+                    }
+                }
+            }
+            assert!(saw_lo && saw_hi, "{name} expected split loads at +0 and +4:\n{f}");
+        }
     }
 }

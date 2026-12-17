@@ -1111,7 +1111,7 @@ fn in_bounds_slot(f: &Function, key: &StoreKey) -> Option<StackSlotData> {
 fn nonfaulting(f: &Function, key: &StoreKey) -> bool {
     let size = key.ty.bytes();
     key.flags.contains(MemFlags::NOTRAP) || in_bounds_slot(f, key).is_some_and(|slot| {
-        !key.flags.contains(MemFlags::ALIGNED) || (slot.align >= size && i64::from(key.offset) % i64::from(size) == 0)
+        (!key.flags.contains(MemFlags::ALIGNED) || (slot.align >= size && i64::from(key.offset) % i64::from(size) == 0)) && (!key.flags.contains(MemFlags::ALIGN16) || (slot.align >= 16 && i64::from(key.offset) % 16 == 0))
     })
 }
 

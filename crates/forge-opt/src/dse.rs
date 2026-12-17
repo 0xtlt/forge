@@ -477,7 +477,7 @@ fn merge_half_stores(f: &mut Function) -> bool {
                         None
                     }
                 {
-                    let flags = MemFlags(flags.0 & fl0.0).without(MemFlags::ALIGNED);
+                    let flags = MemFlags(flags.0 & fl0.0).without(MemFlags::ALIGNED).without(MemFlags::ALIGN16);
                     f.insts[i.index()] = InstData::Store { flags, value: merged, addr, offset: o0 };
                     dead.push(k0);
                     first = None;

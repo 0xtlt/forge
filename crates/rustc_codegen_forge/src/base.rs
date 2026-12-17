@@ -688,7 +688,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         };
         if align <= 16 || native_slot {
             let ss = self.bcx.func.create_stack_slot(size.max(1), align);
-            Pointer::stack_slot(ss)
+            Pointer::stack_slot_aligned(ss, rustc_abi::Align::from_bytes(u64::from(align)).unwrap_or(rustc_abi::Align::ONE))
         } else {
             // Over-aligned: allocate extra space and realign dynamically.
             let padded = size.checked_add(align).unwrap_or_else(|| {
@@ -700,7 +700,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
             let mask = self.bcx.iconst(ptr_ty, (align - 1) as i64);
             let t = self.bcx.iadd(base, mask);
             let m = self.bcx.iconst(ptr_ty, !((align as i64) - 1));
-            Pointer::new(self.bcx.band(t, m))
+            Pointer::new_aligned(self.bcx.band(t, m), rustc_abi::Align::from_bytes(u64::from(align)).unwrap_or(rustc_abi::Align::ONE))
         }
     }
 
@@ -767,7 +767,10 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
                     .find(|&u| u <= widest && u <= rem && (unaligned_ok || (align >= u && off % u == 0)))
                     .unwrap_or(1);
                 let ty = Type::int((unit * 8) as u32).unwrap();
-                let flags = if align >= unit { MemFlags::ALIGNED } else { MemFlags::default() };
+                let mut flags = if align >= unit { MemFlags::ALIGNED } else { MemFlags::default() };
+                if align >= 16 && off % 16 == 0 {
+                    flags = flags.with(MemFlags::ALIGN16);
+                }
                 let v = src.offset_i64(self, off as i64).load(self, ty, flags);
                 dst.offset_i64(self, off as i64).store(self, v, flags);
                 off += unit;
