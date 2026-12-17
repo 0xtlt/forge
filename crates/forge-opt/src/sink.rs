@@ -391,17 +391,27 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                 // on the back edge.
                 let mut iv_in_0 = false;
                 let mut iv_in_1 = false;
+                let mut iv_in_merge = false;
                 for &u in &users[iv.index()] {
+                    if u == i {
+                        continue;
+                    }
                     let ub = inst_block[u.index()];
                     if ub.is_valid() && dt.is_reachable(ub) {
                         if dt.dominates(targets[0], ub) {
                             iv_in_0 = true;
                         } else if dt.dominates(targets[1], ub) {
                             iv_in_1 = true;
+                        } else if ub != b && dt.dominates(b, ub) {
+                            // `iv` is still used at or after a post-diamond
+                            // merge dominated by `b`, so neither arm can update
+                            // `iv` in place.
+                            iv_in_merge = true;
+                            break;
                         }
                     }
                 }
-                if iv_in_0 != iv_in_1 {
+                if !iv_in_merge && iv_in_0 != iv_in_1 {
                     let r = f.first_result(i);
                     let ty = f.value_type(r);
                     let InstData::Binary { args: [x, y], .. } = d else { unreachable!() };
@@ -946,6 +956,46 @@ block4:
         assert!(
             !f.block_insts(b2).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
             "must not clone addr into block2 when user list hits an unreachable block:\n{ir}"
+        );
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn case_c1_skips_when_base_is_live_at_post_diamond_merge() {
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(p: i64):
+  b = load.i8 notrap p
+  one = iconst.i64 1
+  p1 = iadd p, one
+  lim = iconst.i8 128
+  non_ascii = icmp uge b, lim
+  brif non_ascii, block1, block2
+block1:
+  b2 = load.i8 notrap p1
+  two = iconst.i64 2
+  p2 = iadd p, two
+  u2 = uext.i64 b2
+  jump block3(p2, u2)
+block2:
+  u1 = uext.i64 b
+  jump block3(p1, u1)
+block3(next_p: i64, ch: i64):
+  diff = isub next_p, p
+  res = iadd diff, ch
+  return res
+}
+"#;
+        let (_orig, m, _) = apply(src);
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.body(id).unwrap();
+        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+        // `p` is still used at merge `block3` (`isub next_p, p`), so cloning
+        // `p1 = iadd p, 1` into `block2` cannot update `p` in place.
+        let b2 = f.layout[2];
+        assert!(
+            !f.block_insts(b2).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
+            "must not clone iv step into block2 when base is live at merge:\n{ir}"
         );
         verify_module(&m).unwrap();
     }
