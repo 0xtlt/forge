@@ -2542,6 +2542,14 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
     }
     ra.remat.resize(nv, false);
     ra.cheap_remat = true;
+    if !lc.remat_keep_across_call.is_empty() {
+        ra.remat_keep_across_call.resize(nv, false);
+        for &v in &lc.remat_keep_across_call {
+            if (v as usize) < nv {
+                ra.remat_keep_across_call[v as usize] = true;
+            }
+        }
+    }
     ec.remat_def.clear();
     ec.remat_def.resize(nv, NONE);
     let ext_remat = !fast && forge_codegen::regalloc::ext_remat_enabled();
@@ -9366,5 +9374,239 @@ mod tests {
             assert_eq!(parity_cf.code, full_cf.code, "{triple_str}: fast=false parity mismatch");
             assert_eq!(parity_cf.relocs, full_cf.relocs, "{triple_str}: reloc parity mismatch");
         }
+    }
+
+    #[test]
+    fn symbol_addr_hoists_out_of_call_free_and_side_call_loops_with_cap() {
+        use forge_codegen::TargetIsa;
+        let triple = forge_codegen::Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let isa = crate::X64Isa::new(triple);
+
+        // 1. Call-free byte-scan loop: `symbol_addr @tbl` hoists to preheader
+        //    so its relocation appears BEFORE the loop body.
+        let call_free_ir = r#"
+data @tbl local rodata align 1 = "\00\00\01\00"
+func @scan(i64, i64) -> i64 export {
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  c0 = icmp ugt len, z
+  brif c0, block1(z), block3(len)
+block1(i: i64):
+  sym = symbol_addr @tbl
+  p = iadd ptr, i
+  b = load.i8 notrap p
+  be = uext.i64 b
+  tp = iadd sym, be
+  e = load.i8 notrap tp
+  brif e, block3(i), block2
+block2:
+  one = iconst.i64 1
+  i1 = iadd i, one
+  more = icmp ugt len, i1
+  brif more, block1(i1), block3(len)
+block3(res: i64):
+  return res
+}
+"#;
+        let m = forge_ir::parse::parse_module(call_free_ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut lc = LowerCtx::default();
+        crate::lower::Lower { f, decls: &m.decls, c: &mut lc, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        // Hoisted into block0 (preheader), not emitted in block1 (loop header).
+        let b0 = &lc.mblocks[0];
+        let b1 = &lc.mblocks[1];
+        assert!(
+            lc.insts[b0.start as usize..b0.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { .. })),
+            "expected SymbolAddr hoisted into preheader"
+        );
+        assert!(
+            !lc.insts[b1.start as usize..b1.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { .. })),
+            "expected no SymbolAddr remaining in loop body"
+        );
+        let cf = isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::new()).unwrap();
+        assert_eq!(cf.relocs.len(), 1, "expected a single hoisted table relocation");
+
+        // 2. Loop with a rare side-call: `symbol_addr @tbl` on the call-free
+        //    fast cycle is hoisted and marked `remat_keep_across_call`.
+        let side_call_ir = r#"
+data @tbl local rodata align 1 = "\00\00\01\00"
+decl @on_hit(i8) import
+func @scan_cb(i64, i64) -> i64 export {
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  c0 = icmp ugt len, z
+  brif c0, block1(z, z), block4(z)
+block1(i: i64, hits: i64):
+  sym = symbol_addr @tbl
+  p = iadd ptr, i
+  b = load.i8 notrap p
+  be = uext.i64 b
+  tp = iadd sym, be
+  e = load.i8 notrap tp
+  brif e, block2, block3(hits)
+block2:
+  call @on_hit(e)
+  one = iconst.i64 1
+  h1 = iadd hits, one
+  jump block3(h1)
+block3(h: i64):
+  one2 = iconst.i64 1
+  i1 = iadd i, one2
+  more = icmp ugt len, i1
+  brif more, block1(i1, h), block4(h)
+block4(res: i64):
+  return res
+}
+"#;
+        let m2 = forge_ir::parse::parse_module(side_call_ir).unwrap();
+        forge_ir::verify::verify_module(&m2).unwrap();
+        let (_, f2) = m2.defined_funcs().next().unwrap();
+        let mut lc2 = LowerCtx::default();
+        crate::lower::Lower { f: f2, decls: &m2.decls, c: &mut lc2, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert!(!lc2.remat_keep_across_call.is_empty(), "expected remat_keep_across_call set for fast-cycle symbol");
+        let cf2 = isa.compile_function(&m2.decls, f2, &mut forge_codegen::CodegenContext::new()).unwrap();
+        let tbl_relocs = cf2.relocs.iter().filter(|r| matches!(r.target, forge_codegen::RelocTarget::Data(_))).count();
+        assert_eq!(tbl_relocs, 1, "expected table address kept in callee-saved reg across side call");
+
+        // 3. Per-loop cap: a loop referencing 4 distinct lookup tables hoists
+        //    at most 2 to avoid register-pressure blowups.
+        let capped_ir = r#"
+data @t0 local rodata align 1 = "\01\02"
+data @t1 local rodata align 1 = "\03\04"
+data @t2 local rodata align 1 = "\05\06"
+data @t3 local rodata align 1 = "\07\08"
+func @four_tables(i64, i64) -> i64 export {
+block0(n: i64, idx: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  s0 = symbol_addr @t0
+  s1 = symbol_addr @t1
+  s2 = symbol_addr @t2
+  s3 = symbol_addr @t3
+  p0 = iadd s0, idx
+  p1 = iadd s1, idx
+  p2 = iadd s2, idx
+  p3 = iadd s3, idx
+  b0 = load.i8 notrap p0
+  b1 = load.i8 notrap p1
+  b2 = load.i8 notrap p2
+  b3 = load.i8 notrap p3
+  u0 = uext.i64 b0
+  u1 = uext.i64 b1
+  u2 = uext.i64 b2
+  u3 = uext.i64 b3
+  a0 = iadd u0, u1
+  a1 = iadd u2, u3
+  a2 = iadd a0, a1
+  acc1 = iadd acc, a2
+  one = iconst.i64 1
+  i1 = iadd i, one
+  more = icmp ult i1, n
+  brif more, block1(i1, acc1), block2
+block2:
+  return acc1
+}
+"#;
+        let m3 = forge_ir::parse::parse_module(capped_ir).unwrap();
+        forge_ir::verify::verify_module(&m3).unwrap();
+        let (_, f3) = m3.defined_funcs().next().unwrap();
+        let mut lc3 = LowerCtx::default();
+        crate::lower::Lower { f: f3, decls: &m3.decls, c: &mut lc3, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        let pre_syms = lc3.insts[lc3.mblocks[0].start as usize..lc3.mblocks[0].end as usize]
+            .iter()
+            .filter(|i| matches!(i, MInst::SymbolAddr { .. }))
+            .count();
+        assert_eq!(pre_syms, 2, "expected per-loop symbol hoist cap of 2");
+
+        // 4. GOT-indirect (`import`) symbols must not be hoisted out of loops.
+        let got_ir = r#"
+data @ext_tbl import rodata align 1 = ""
+func @scan_ext(i64, i64) -> i64 export {
+block0(ptr: i64, len: i64):
+  z = iconst.i64 0
+  c0 = icmp ugt len, z
+  brif c0, block1(z), block3(len)
+block1(i: i64):
+  sym = symbol_addr @ext_tbl
+  p = iadd ptr, i
+  b = load.i8 notrap p
+  be = uext.i64 b
+  tp = iadd sym, be
+  e = load.i8 notrap tp
+  brif e, block3(i), block2
+block2:
+  one = iconst.i64 1
+  i1 = iadd i, one
+  more = icmp ugt len, i1
+  brif more, block1(i1), block3(len)
+block3(res: i64):
+  return res
+}
+"#;
+        let m4 = forge_ir::parse::parse_module(got_ir).unwrap();
+        forge_ir::verify::verify_module(&m4).unwrap();
+        let (_, f4) = m4.defined_funcs().next().unwrap();
+        let mut lc4 = LowerCtx::default();
+        crate::lower::Lower { f: f4, decls: &m4.decls, c: &mut lc4, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        let pre_has_sym = lc4
+            .mblocks
+            .iter()
+            .filter(|mb| mb.ir_block == 0)
+            .any(|mb| lc4.insts[mb.start as usize..mb.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { .. })));
+        let body_has_got_sym = lc4
+            .mblocks
+            .iter()
+            .filter(|mb| mb.ir_block == 1)
+            .any(|mb| lc4.insts[mb.start as usize..mb.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { got: true, .. })));
+        assert!(!pre_has_sym, "expected GOT symbol not hoisted into preheader");
+        assert!(
+            body_has_got_sym,
+            "expected GOT symbol kept inside loop body: mblocks={:?}, insts={:?}",
+            lc4.mblocks, lc4.insts
+        );
+
+        // 5. Pre-existing entry-block `SymbolAddr` (not hoisted for the loop)
+        //    must not be flagged in `remat_keep_across_call`.
+        let pre_entry_ir = r#"
+data @tbl local rodata align 1 = "\00\00\01\00"
+decl @on_hit(i8) import
+func @scan_pre_entry(i64, i64) -> i64 export {
+block0(ptr: i64, len: i64):
+  sym = symbol_addr @tbl
+  z = iconst.i64 0
+  c0 = icmp ugt len, z
+  brif c0, block1(z, z), block4(z)
+block1(i: i64, hits: i64):
+  p = iadd ptr, i
+  b = load.i8 notrap p
+  be = uext.i64 b
+  tp = iadd sym, be
+  e = load.i8 notrap tp
+  brif e, block2, block3(hits)
+block2:
+  call @on_hit(e)
+  one = iconst.i64 1
+  h1 = iadd hits, one
+  jump block3(h1)
+block3(h: i64):
+  one2 = iconst.i64 1
+  i1 = iadd i, one2
+  more = icmp ugt len, i1
+  brif more, block1(i1, h), block4(h)
+block4(res: i64):
+  return res
+}
+"#;
+        let m5 = forge_ir::parse::parse_module(pre_entry_ir).unwrap();
+        forge_ir::verify::verify_module(&m5).unwrap();
+        let (_, f5) = m5.defined_funcs().next().unwrap();
+        let mut lc5 = LowerCtx::default();
+        crate::lower::Lower { f: f5, decls: &m5.decls, c: &mut lc5, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert!(
+            lc5.remat_keep_across_call.is_empty(),
+            "pre-existing entry-block symbol must not be flagged in remat_keep_across_call"
+        );
     }
 }

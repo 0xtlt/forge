@@ -239,6 +239,33 @@ fn emission_order(
     for lp in &li.loops {
         headers.insert(lp.header.index());
     }
+    // Call-free direct latches of a natural loop: when a loop block splits
+    // between a call-free latch back to its header and a side branch that
+    // dominates a call (e.g. a rare match/escape handler that calls out), keep
+    // the fast latch as the fallthrough so the hot scan pays one taken branch
+    // per iteration, not two.
+    let mut fast_latch = BitSet::new(n);
+    let mut has_call_blk = BitSet::new(n);
+    for (li_idx, lp) in li.loops.iter().enumerate() {
+        let h = lp.header;
+        for &b in &lp.blocks {
+            if !cold.contains(b.index())
+                && f.block_insts(b).iter().any(|&i| {
+                    matches!(*f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. })
+                })
+            {
+                has_call_blk.insert(b.index());
+            }
+        }
+        for &p in cfg.preds(h) {
+            if li.block_loop[p.index()] == Some(li_idx as u32)
+                && !cold.contains(p.index())
+                && !has_call_blk.contains(p.index())
+            {
+                fast_latch.insert(p.index());
+            }
+        }
+    }
     let mut freq = vec![0.0f64; n];
     freq[entry.index()] = 1.0;
     let mut fallthroughs = vec![[(Block::INVALID, 0.0); 2]; n];
@@ -250,6 +277,18 @@ fn emission_order(
         let succs = cfg.succs(b);
         let inside = succs.iter().any(|&s| stays(b, s));
         let is_cold = cold.contains(b.index());
+        let b_loop = li.block_loop[b.index()];
+        let prefer_fast_latch = if let Some(bl) = b_loop
+            && !has_call_blk.is_empty()
+            && succs.len() == 2
+            && succs.iter().all(|&s| li.block_loop[s.index()] == b_loop && !cold.contains(s.index()))
+            && (fast_latch.contains(succs[0].index()) ^ fast_latch.contains(succs[1].index()))
+        {
+            let side = if fast_latch.contains(succs[0].index()) { succs[1] } else { succs[0] };
+            li.loops[bl as usize].blocks.iter().any(|&x| has_call_blk.contains(x.index()) && dt.dominates(side, x))
+        } else {
+            false
+        };
         let term = f.terminator(b).map(|t| *f.inst(t));
         let probability = |s: Block| {
             if (!is_cold && cold.contains(s.index()))
@@ -258,6 +297,8 @@ fn emission_order(
                 1e-4
             } else if inside && !stays(b, s) {
                 1.0 / 15.0
+            } else if prefer_fast_latch && !fast_latch.contains(s.index()) {
+                0.25
             } else {
                 1.0
             }
@@ -846,12 +887,33 @@ impl Chains {
             if !self.next[h.index()].is_valid() || f.block_insts(h).len() > 8 || cold.contains(h.index()) {
                 continue;
             }
-            let Some(InstData::Brif { .. }) = f.terminator(h).map(|t| f.inst(t)) else {
+            let Some(InstData::Brif { then_dest: h_then, else_dest: h_else, .. }) = f.terminator(h).map(|t| *f.inst(t)) else {
                 continue;
             };
             let head = self.head[h.index()];
             let tail = self.tail[head.index()];
-            if matches!(f.terminator(tail).map(|t| f.inst(t)), Some(InstData::Jump { dest }) if dest.block == h) {
+            let tail_jumps_to_h = match f.terminator(tail).map(|t| f.inst(t)) {
+                Some(InstData::Jump { dest }) => dest.block == h,
+                // For a `brif` latch, only rotate a top-tested loop guard (one
+                // arm stays in `lp`, one arm exits `lp`); an already-rotated
+                // loop body whose header `brif` branches internally stays first
+                // so it falls into its latch.
+                Some(InstData::Brif { then_dest, else_dest, .. })
+                    if then_dest.block != else_dest.block
+                        && lp.blocks.contains(&h_then.block) != lp.blocks.contains(&h_else.block) =>
+                {
+                    let other = if then_dest.block == h {
+                        Some(else_dest.block)
+                    } else if else_dest.block == h {
+                        Some(then_dest.block)
+                    } else {
+                        None
+                    };
+                    other.is_some_and(|o| !lp.blocks.contains(&o) || cold.contains(o.index()))
+                }
+                _ => false,
+            };
+            if tail_jumps_to_h {
                 rotate[head.index()] = h;
                 rotated.insert(h.index());
             }
@@ -1622,5 +1684,98 @@ block5(r: i32):
         assert!(!f.blocks[b[4].index()].cold);
         // Second run must be idempotent.
         assert!(!layout(f, Some(&module.decls)), "ext-tsp layout must be idempotent");
+    }
+
+    #[test]
+    fn rotates_small_header_behind_brif_latch() {
+        let (f, b) = lay_out(
+            r#"
+func @brif_latch(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp ult i, n
+  brif c, block2, block4(n)
+block2:
+  hit = icmp eq i, k
+  one = iconst.i64 1
+  i1 = iadd i, one
+  brif hit, block3, block1(i1)
+block3:
+  return i
+block4(r: i64):
+  return r
+}
+"#,
+        );
+        // Header block1 is rotated after its `brif` latch block2 so the hot
+        // continuation falls straight into the loop test.
+        assert_eq!(next(&f, b[2]), Some(b[1]), "emit_order: {:?}", f.emit_order);
+    }
+
+    #[test]
+    fn prefers_call_free_latch_fallthrough_over_call_side_branch() {
+        let (f, b) = lay_out(
+            r#"
+decl @on_hit(i64) import
+func @scan(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  c0 = icmp ult z, n
+  brif c0, block1(z), block4
+block1(i: i64):
+  one = iconst.i64 1
+  i1 = iadd i, one
+  hit = icmp eq i, k
+  brif hit, block2, block3
+block2:
+  call @on_hit(i)
+  more2 = icmp ult i1, n
+  brif more2, block1(i1), block4
+block3:
+  more3 = icmp ult i1, n
+  brif more3, block1(i1), block4
+block4:
+  return n
+}
+"#,
+        );
+        // Fast call-free latch block3 is placed right after block1 so the
+        // non-matching path falls through with a single taken branch per turn.
+        assert_eq!(next(&f, b[1]), Some(b[3]), "emit_order: {:?}", f.emit_order);
+    }
+
+    #[test]
+    fn jump_latch_still_rotates_header_with_internal_brif() {
+        let (f, b) = lay_out(
+            r#"
+func @internal_brif_jump_latch(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  c = icmp eq i, k
+  brif c, block2, block3
+block2:
+  one = iconst.i64 1
+  i1 = iadd i, one
+  more = icmp ult i1, n
+  brif more, block4(i1), block5(i1)
+block3:
+  two = iconst.i64 2
+  i2 = iadd i, two
+  jump block4(i2)
+block4(next_i: i64):
+  jump block1(next_i)
+block5(r: i64):
+  return r
+}
+"#,
+        );
+        // Existing jump-latch rotation still places the small header after its
+        // unconditional jump latch even when the header `brif` branches
+        // internally within the loop.
+        assert_eq!(next(&f, b[4]), Some(b[1]), "emit_order: {:?}", f.emit_order);
     }
 }

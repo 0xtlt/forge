@@ -135,6 +135,12 @@ impl<'a> Lower<'a> {
             InstData::SymbolAddr { sym, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 let (target, got) = self.symbol_target(sym)?;
+                if !got
+                    && self.c.keep_sym_inst.get(inst.index()).copied().unwrap_or(false)
+                    && let Some(v) = rd.as_vreg()
+                {
+                    self.c.remat_keep_across_call.push(v.0);
+                }
                 self.emit(MInst::SymbolAddr { rd, target, offset, got });
             }
             InstData::TlsAddr { data } if let Some(initial) = self.static_tls_block(data) => {

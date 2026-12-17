@@ -22,7 +22,7 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
-use crate::util::{make1, resolve_args};
+use crate::util::{iconst_of, make1, resolve_args};
 
 /// Maximum number of distinct branch/switch arms into which an `iconst` may be
 /// cloned when it is unused in the defining block and on at least one other arm.
@@ -58,6 +58,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     }
     let ana = crate::util::analyses_dom(f);
     let dt = ana.dt();
+    let may_loop = f.opt_size == OptSize::None && crate::util::may_have_loops(f);
+    let mut loops_ana: Option<std::rc::Rc<crate::util::Analyses>> = None;
     let mut inst_block = vec![Block::INVALID; f.insts.len()];
     let mut users: Vec<SmallVec<[Inst; 2]>> = vec![SmallVec::new(); f.values.len()];
     for &b in &f.layout {
@@ -77,11 +79,14 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         }
         let succ_count = cfg.succs(b).len();
         let targets: SmallVec<[Block; 2]> = cfg.succs(b).iter().copied().filter(|&t| target_of(b, t)).collect();
+        let b_term = f.terminator(b);
+        let is_two_way_brif = targets.len() == 2
+            && b_term.is_some_and(|t| matches!(*f.inst(t), InstData::Brif { then_dest, else_dest, .. } if then_dest.block != else_dest.block));
         moved.clear();
         let n = f.block_insts(b).len();
         // A call (including the call of an invoke), store, atomic access,
         // fence or volatile load can change what a later read observes.
-        let mut loads_ok = f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. }));
+        let mut loads_ok = b_term.is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. }));
         for k in (0..n.saturating_sub(1)).rev() {
             let i = f.block_insts(b)[k];
             let d = *f.inst(i);
@@ -91,31 +96,242 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                 continue;
             }
             let is_iconst = matches!(d, InstData::Iconst { .. });
+            // Cheap integer step `iv +/- const` across a 2-way `brif` whose
+            // two targets both have `b` as their sole predecessor.
+            let iv_step_base: Option<Value> = if f.opt_size == OptSize::None
+                && is_two_way_brif
+                && f.num_results(i) == 1
+                && let InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] } = d
+            {
+                let (rx, ry) = (f.resolve(x), f.resolve(y));
+                let base = match (d, iconst_of(f, rx).is_some(), iconst_of(f, ry).is_some()) {
+                    (InstData::Binary { op: BinaryOp::Iadd, .. }, true, false) => Some(ry),
+                    (InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }, false, true) => Some(rx),
+                    _ => None,
+                };
+                base.filter(|&v| f.value_type(v).is_int() && f.value_type(v).bits() <= 64)
+            } else {
+                None
+            };
             let mut used_targets: SmallVec<[Block; 4]> = SmallVec::new();
             let mut ok = true;
+            let mut has_in_b_use = false;
+            let mut in_b_addr_only = true;
             'uses: for r in f.inst_results(i) {
                 for &u in &users[r.index()] {
                     let ub = inst_block[u.index()];
-                    if ub == b || !ub.is_valid() || !dt.is_reachable(ub) {
+                    if !ub.is_valid() || !dt.is_reachable(ub) {
                         ok = false;
+                        in_b_addr_only = false;
                         break 'uses;
+                    }
+                    if ub == b {
+                        has_in_b_use = true;
+                        let is_mem_addr = match *f.inst(u) {
+                            InstData::Load { addr, .. } => f.resolve(addr) == r,
+                            InstData::Store { addr, value, .. } => f.resolve(addr) == r && f.resolve(value) != r,
+                            _ => false,
+                        };
+                        in_b_addr_only &= is_mem_addr;
+                        ok = false;
+                        continue;
                     }
                     let Some(&t) = targets.iter().find(|&&t| dt.dominates(t, ub)) else {
                         ok = false;
+                        in_b_addr_only = false;
                         break 'uses;
                     };
                     if !used_targets.contains(&t) {
-                        if !is_iconst && !used_targets.is_empty() {
+                        if !is_iconst && iv_step_base.is_none() && !used_targets.is_empty() {
                             ok = false;
+                            in_b_addr_only = false;
                             break 'uses;
                         }
                         used_targets.push(t);
                         if used_targets.len() > MAX_CONST_CLONE_ARMS {
                             ok = false;
+                            in_b_addr_only = false;
                             break 'uses;
                         }
                     }
                 }
+            }
+            // Case C2: `base +/- idx` used only as Load/Store address(es) in a
+            // loop block `b`, plus uses dominated by one exit/cold/call single-
+            // pred target `t`. Cloning the add into `t` leaves `other_uses == 0`
+            // in `b` so the backend folds `[base + idx]` directly into the load.
+            if !ok
+                && may_loop
+                && has_in_b_use
+                && in_b_addr_only
+                && used_targets.len() == 1
+                && f.num_results(i) == 1
+                && let InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] } = d
+                && f.value_type(f.first_result(i)) == Type::I64
+            {
+                let t = used_targets[0];
+                let (rx, ry) = (f.resolve(x), f.resolve(y));
+                let live_past_b = |v: Value| {
+                    iconst_of(f, v).is_some()
+                        || users[v.index()].iter().any(|&u| {
+                            let ub = inst_block[u.index()];
+                            ub.is_valid() && (ub != b || Some(u) == b_term)
+                        })
+                };
+                // If an operand `v` died in `b` only because `bump` rewrote its
+                // later uses through `step = iadd(v, c)` (which IS live past
+                // `b`), we can recover `v` in `t` as `step + (-c)` without
+                // extending `v`'s live range across `step` in `b`.
+                let find_live_or_step = |v: Value| -> Option<(Value, Option<(Value, i64)>)> {
+                    if live_past_b(v) {
+                        return Some((v, None));
+                    }
+                    if f.value_type(v) != Type::I64 {
+                        return None;
+                    }
+                    for &u in &users[v.index()] {
+                        if u == i || inst_block[u.index()] != b || f.num_results(u) != 1 {
+                            continue;
+                        }
+                        if let InstData::Binary { op: BinaryOp::Iadd, args: [a, b2] } = *f.inst(u) {
+                            let (ra, rb) = (f.resolve(a), f.resolve(b2));
+                            let delta = if ra == v {
+                                iconst_of(f, rb).map(|(_, c)| c as i64)
+                            } else if rb == v {
+                                iconst_of(f, ra).map(|(_, c)| c as i64)
+                            } else {
+                                None
+                            };
+                            if let Some(c) = delta {
+                                let step = f.first_result(u);
+                                if live_past_b(step) {
+                                    return Some((v, Some((step, c))));
+                                }
+                            }
+                        }
+                    }
+                    None
+                };
+                if let (Some((_, x_step)), Some((_, y_step))) = (find_live_or_step(rx), find_live_or_step(ry)) {
+                    let li = loops_ana.get_or_insert_with(|| crate::util::analyses_loops(f)).li();
+                    if let Some(bl) = li.block_loop[b.index()] {
+                        let in_loop_bl = |blk: Block| -> bool {
+                            let mut cur = li.block_loop[blk.index()];
+                            while let Some(l) = cur {
+                                if l == bl {
+                                    return true;
+                                }
+                                cur = li.loops[l as usize].parent;
+                            }
+                            false
+                        };
+                        let t_exits = !in_loop_bl(t);
+                        let t_cold = f.blocks[t.index()].cold;
+                        let blk_has_call = |blk: Block| {
+                            f.block_insts(blk).iter().any(|&bi| {
+                                matches!(*f.inst(bi), InstData::Call { .. } | InstData::CallIndirect { .. })
+                            })
+                        };
+                        let t_call_side = !t_exits
+                            && !t_cold
+                            && li.loops[bl as usize]
+                                .blocks
+                                .iter()
+                                .any(|&blk| dt.dominates(t, blk) && blk_has_call(blk))
+                            && cfg.succs(b).iter().any(|&s| {
+                                s != t && in_loop_bl(s) && !f.blocks[s.index()].cold && !blk_has_call(s)
+                            });
+                        if t_exits || t_cold || t_call_side {
+                            let r = f.first_result(i);
+                            let mut emitted_for_t: SmallVec<[Inst; 5]> = SmallVec::new();
+                            let mut resolve_op = |f: &mut Function,
+                                                  orig: Value,
+                                                  step: Option<(Value, i64)>,
+                                                  inst_block: &mut Vec<Block>,
+                                                  users: &mut Vec<SmallVec<[Inst; 2]>>|
+                             -> Value {
+                                if let Some((sv, c)) = step {
+                                    let (ki, kv) = make1(
+                                        f,
+                                        InstData::Iconst { ty: Type::I64, imm: c.wrapping_neg() },
+                                        Type::I64,
+                                    );
+                                    f.copy_loc(i, ki);
+                                    let (si, rv) = make1(
+                                        f,
+                                        InstData::Binary { op: BinaryOp::Iadd, args: [sv, kv] },
+                                        Type::I64,
+                                    );
+                                    f.copy_loc(i, si);
+                                    let max_i = ki.index().max(si.index());
+                                    if inst_block.len() <= max_i {
+                                        inst_block.resize(max_i + 1, Block::INVALID);
+                                    }
+                                    let max_v = kv.index().max(rv.index());
+                                    if users.len() <= max_v {
+                                        users.resize_with(max_v + 1, SmallVec::new);
+                                    }
+                                    inst_block[ki.index()] = t;
+                                    inst_block[si.index()] = t;
+                                    users[sv.index()].push(si);
+                                    users[kv.index()].push(si);
+                                    emitted_for_t.push(ki);
+                                    emitted_for_t.push(si);
+                                    rv
+                                } else {
+                                    orig
+                                }
+                            };
+                            let tx = resolve_op(f, rx, x_step, &mut inst_block, &mut users);
+                            let ty_v = resolve_op(f, ry, y_step, &mut inst_block, &mut users);
+                            let InstData::Binary { op, .. } = d else { unreachable!() };
+                            let (ci, cv) = make1(f, InstData::Binary { op, args: [tx, ty_v] }, Type::I64);
+                            f.copy_loc(i, ci);
+                            if inst_block.len() <= ci.index() {
+                                inst_block.resize(ci.index() + 1, Block::INVALID);
+                            }
+                            if users.len() <= cv.index() {
+                                users.resize_with(cv.index() + 1, SmallVec::new);
+                            }
+                            inst_block[ci.index()] = t;
+                            users[tx.index()].push(ci);
+                            if ty_v != tx {
+                                users[ty_v.index()].push(ci);
+                            }
+                            emitted_for_t.push(ci);
+                            // Push in reverse execution order so `moved.iter().rev()`
+                            // emits `[ki, si, ..., ci]` in valid SSA order at top of `t`.
+                            for &ei in emitted_for_t.iter().rev() {
+                                moved.push((ei, t));
+                            }
+                            let orig_users = users[r.index()].clone();
+                            let mut kept_users: SmallVec<[Inst; 2]> = SmallVec::new();
+                            let mut rewritten: SmallVec<[Inst; 4]> = SmallVec::new();
+                            for u in orig_users {
+                                let ub = inst_block[u.index()];
+                                if ub == b {
+                                    kept_users.push(u);
+                                    continue;
+                                }
+                                if rewritten.contains(&u) {
+                                    continue;
+                                }
+                                rewritten.push(u);
+                                if f.inst(u).is_terminator()
+                                    || f.inst(u).is_call()
+                                    || matches!(f.inst(u), InstData::Return { .. })
+                                {
+                                    crate::thread::clone_lists(f, u);
+                                }
+                                resolve_args(f, u);
+                                f.map_args(u, |v| if v == r { cv } else { v });
+                                users[cv.index()].push(u);
+                            }
+                            users[r.index()] = kept_users;
+                        }
+                    }
+                }
+                continue;
             }
             // An unused instruction is left to dce.
             if !ok || used_targets.is_empty() {
@@ -165,6 +381,74 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                     users[cv.index()].push(u);
                 }
                 inst_block[i.index()] = Block::INVALID;
+            } else if let Some(iv) = iv_step_base
+                && used_targets.len() == 2
+            {
+                // Case C1: `iv +/- const` is used in both arms of a 2-way `brif`,
+                // while `iv` itself is live in one arm and dead in the other.
+                // Cloning the step into both arms lets the arm where `iv` dies
+                // update `iv` in place instead of holding both live and copying
+                // on the back edge.
+                let mut iv_in_0 = false;
+                let mut iv_in_1 = false;
+                for &u in &users[iv.index()] {
+                    let ub = inst_block[u.index()];
+                    if ub.is_valid() && dt.is_reachable(ub) {
+                        if dt.dominates(targets[0], ub) {
+                            iv_in_0 = true;
+                        } else if dt.dominates(targets[1], ub) {
+                            iv_in_1 = true;
+                        }
+                    }
+                }
+                if iv_in_0 != iv_in_1 {
+                    let r = f.first_result(i);
+                    let ty = f.value_type(r);
+                    let InstData::Binary { args: [x, y], .. } = d else { unreachable!() };
+                    let (rx, ry) = (f.resolve(x), f.resolve(y));
+                    let orig_users = users[r.index()].clone();
+                    let mut clones: SmallVec<[(Block, Value); 2]> = SmallVec::new();
+                    users[rx.index()].retain(|u| *u != i);
+                    if ry != rx {
+                        users[ry.index()].retain(|u| *u != i);
+                    }
+                    for &t in &used_targets {
+                        let (ci, cv) = make1(f, d, ty);
+                        f.copy_loc(i, ci);
+                        if inst_block.len() <= ci.index() {
+                            inst_block.resize(ci.index() + 1, Block::INVALID);
+                        }
+                        if users.len() <= cv.index() {
+                            users.resize_with(cv.index() + 1, SmallVec::new);
+                        }
+                        inst_block[ci.index()] = t;
+                        moved.push((ci, t));
+                        users[rx.index()].push(ci);
+                        if ry != rx {
+                            users[ry.index()].push(ci);
+                        }
+                        clones.push((t, cv));
+                    }
+                    let mut rewritten: SmallVec<[Inst; 4]> = SmallVec::new();
+                    for u in orig_users {
+                        if rewritten.contains(&u) {
+                            continue;
+                        }
+                        rewritten.push(u);
+                        let ub = inst_block[u.index()];
+                        let &(_, cv) = clones.iter().find(|&&(t, _)| dt.dominates(t, ub)).unwrap();
+                        if f.inst(u).is_terminator()
+                            || f.inst(u).is_call()
+                            || matches!(f.inst(u), InstData::Return { .. })
+                        {
+                            crate::thread::clone_lists(f, u);
+                        }
+                        resolve_args(f, u);
+                        f.map_args(u, |v| if v == r { cv } else { v });
+                        users[cv.index()].push(u);
+                    }
+                    inst_block[i.index()] = Block::INVALID;
+                }
             }
         }
         if moved.is_empty() {
@@ -424,5 +708,245 @@ block2:
   return n
 }
 "#).2);
+    }
+
+    #[test]
+    fn clones_iv_step_across_two_way_brif_when_base_dies_on_one_arm() {
+        use forge_interp::{check_refines, run_outcome};
+        let (orig, m, changed) = apply(r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(n: i64, k: i64, acc0: i64):
+  z = iconst.i64 0
+  c0 = icmp ult z, n
+  brif c0, block1(z, acc0), block4(acc0)
+block1(i: i64, acc: i64):
+  one = iconst.i64 1
+  i1 = iadd i, one
+  hit = icmp eq i, k
+  brif hit, block2, block3
+block2:
+  s = iadd i, i1
+  res = iadd acc, s
+  jump block4(res)
+block3:
+  more = icmp ult i1, n
+  brif more, block1(i1, acc), block4(acc)
+block4(out: i64):
+  return out
+}
+"#);
+        assert!(changed);
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.body(id).unwrap();
+        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+        // `i1 = iadd i, one` is cloned out of block1 into block2 and block3 so
+        // `i` dies at `i + 1` in block3 (in-place increment, no back-edge copy).
+        assert!(
+            !f.block_insts(f.layout[1]).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
+            "expected i+1 cloned out of block1:\n{ir}"
+        );
+        for (n, k) in [(0i64, 0), (1, 0), (5, 2), (5, 9)] {
+            let args = [Val::i64(n), Val::i64(k), Val::i64(7)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+
+        // Negative: when `i` is live in BOTH arms, do not clone `i + 1`.
+        assert!(!apply(r#"
+func @f(i64, i64) -> i64 export {
+block0(i: i64, cond: i64):
+  one = iconst.i64 1
+  i1 = iadd i, one
+  brif cond, block1, block2
+block1:
+  a = iadd i, i1
+  return a
+block2:
+  b = isub i1, i
+  return b
+}
+"#).2);
+    }
+
+    #[test]
+    fn rematerializes_load_addr_add_into_loop_exit_arm() {
+        use forge_interp::{check_refines, run_outcome};
+        let (orig, m, changed) = apply(r#"
+data @buf local rodata align 1 = "\00\00\07\00"
+func @f(i64, i64) -> i64 export {
+block0(base: i64, len: i64):
+  z = iconst.i64 0
+  c0 = icmp ult z, len
+  brif c0, block1(z), block4(z)
+block1(i: i64):
+  addr = iadd base, i
+  b = load.i8 notrap addr
+  one = iconst.i64 1
+  i1 = iadd i, one
+  brif b, block2, block3
+block2:
+  res = isub addr, base
+  jump block4(res)
+block3:
+  more = icmp ult i1, len
+  brif more, block1(i1), block4(len)
+block4(out: i64):
+  return out
+}
+"#);
+        assert!(changed);
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.body(id).unwrap();
+        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+        // `block2` gets its own `iadd` (via `i1 + (-1)` since `i` died in block1),
+        // leaving `addr` in `block1` with only its `load` use.
+        let b2 = f.layout[2];
+        assert!(
+            f.block_insts(b2).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
+            "expected rematerialized address add in exit block:\n{ir}"
+        );
+        let buf = orig.decls.data_by_name("buf").unwrap();
+        let base = Interpreter::new(&orig).symbol_addr(Symbol::Data(buf));
+        for len in [0u64, 1, 2, 3, 4] {
+            let args = [Val::u64(base), Val::u64(len)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+    }
+
+    #[test]
+    fn case_c2_does_not_pick_self_as_step() {
+        use forge_interp::{check_refines, run_outcome};
+        let src = r#"
+data @buf local rodata align 1 = "\00\00\07\00\00\00\00\00\00\00\00\00\00\00\00\00"
+func @f(i64, i64) -> i64 export {
+block0(base: i64, len: i64):
+  z = iconst.i64 0
+  c0 = icmp ult z, len
+  brif c0, block1(z), block4(z)
+block1(i: i64):
+  p = iadd base, i
+  eight = iconst.i64 8
+  q = iadd p, eight
+  b = load.i8 notrap q
+  one = iconst.i64 1
+  i1 = iadd i, one
+  brif b, block2, block3
+block2:
+  res = isub q, base
+  jump block4(res)
+block3:
+  more = icmp ult i1, len
+  brif more, block1(i1), block4(len)
+block4(out: i64):
+  return out
+}
+"#;
+        let (orig, m, _) = apply(src);
+        let id = m.decls.func_by_name("f").unwrap();
+        let buf = orig.decls.data_by_name("buf").unwrap();
+        let base = Interpreter::new(&orig).symbol_addr(Symbol::Data(buf));
+        for len in [0u64, 1, 2, 3, 4] {
+            let args = [Val::u64(base), Val::u64(len)];
+            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        }
+
+        // Also exercise the full O2/O3 pipeline with large 64-bit offsets that
+        // do not fold into load displacements.
+        let pipeline_srcs = [
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(base: i64, len: i64):
+  z = iconst.i64 0
+  c0 = icmp ult z, len
+  brif c0, block1(z), block4(z)
+block1(i: i64):
+  p = iadd base, i
+  off = iconst.i64 4294967296
+  q = iadd p, off
+  b = load.i8 notrap q
+  one = iconst.i64 1
+  i1 = iadd i, one
+  brif b, block2, block3
+block2:
+  res = isub q, base
+  jump block4(res)
+block3:
+  more = icmp ult i1, len
+  brif more, block1(i1), block4(len)
+block4(out: i64):
+  return out
+}
+"#,
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(base: i64, end: i64):
+  jump block1(base)
+block1(p: i64):
+  off = iconst.i64 4294967296
+  q = iadd p, off
+  b = load.i8 notrap q
+  one = iconst.i64 1
+  p1 = iadd p, one
+  brif b, block2, block3
+block2:
+  res = isub q, base
+  return res
+block3:
+  more = icmp ult p1, end
+  brif more, block1(p1), block4
+block4:
+  z = iconst.i64 0
+  return z
+}
+"#,
+        ];
+        for psrc in pipeline_srcs {
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut pm = parse_module(psrc).unwrap();
+                verify_module(&pm).unwrap();
+                crate::optimize_module(&mut pm, level);
+                verify_module(&pm).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn case_c2_aborts_on_unreachable_user() {
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(base: i64, len: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  addr = iadd base, i
+  b = load.i8 notrap addr
+  one = iconst.i64 1
+  i1 = iadd i, one
+  brif b, block2, block3
+block2:
+  r = isub addr, base
+  return r
+block5:
+  q = iadd addr, addr
+  return q
+block3:
+  more = icmp ult i1, len
+  brif more, block1(i1), block4
+block4:
+  x = iadd addr, base
+  return x
+}
+"#;
+        let (_orig, m, _) = apply(src);
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.body(id).unwrap();
+        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
+        // `addr` must not be rematerialized into `block2` when its user list
+        // contains an unreachable block (`block5`) and a non-dominated use in `block4`.
+        let b2 = f.layout[2];
+        assert!(
+            !f.block_insts(b2).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
+            "must not clone addr into block2 when user list hits an unreachable block:\n{ir}"
+        );
+        verify_module(&m).unwrap();
     }
 }
