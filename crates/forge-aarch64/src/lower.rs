@@ -1165,29 +1165,105 @@ impl<'a> Lower<'a> {
         }
         // Loops containing a call: a constant hoisted above one lives across
         // the call (callee-saved register or rematerialized in the loop).
+        const MAX_HOISTED_SYMS: u8 = 2;
+        const MAX_SYM_LOOP_BLOCKS: usize = 16;
+        const MAX_SYM_LOOP_INSTS: usize = 64;
+
+        let block_has_call: Vec<bool> = f
+            .blocks
+            .iter()
+            .map(|blk| {
+                !blk.cold
+                    && blk.insts.iter().any(|&i| match f.inst(i) {
+                        InstData::Call { callee, .. } => {
+                            if let Some(lc) = forge_codegen::legalize::func_id_libcall(*callee) {
+                                !lc.noreturn()
+                            } else {
+                                let d = self.decls.func(*callee);
+                                !d.cold && !d.noreturn
+                            }
+                        }
+                        InstData::CallIndirect { .. } => true,
+                        InstData::MemOp { args, .. } => {
+                            f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. }))
+                        }
+                        _ => false,
+                    })
+            })
+            .collect();
         let mut has_call = std::mem::take(&mut self.c.hoist_has_call);
         has_call.clear();
-        has_call.extend(li.loops.iter().map(|lp| {
-            lp.blocks.iter().any(|&b| {
-                if f.blocks[b.index()].cold {
-                    return false;
+        has_call.extend(li.loops.iter().map(|lp| lp.blocks.iter().any(|&b| block_has_call[b.index()])));
+        self.c.loop_has_call.extend(has_call.iter().copied());
+        let loop_small_enough: Vec<bool> = li
+            .loops
+            .iter()
+            .map(|lp| {
+                lp.blocks.len() <= MAX_SYM_LOOP_BLOCKS
+                    && lp
+                        .blocks
+                        .iter()
+                        .filter(|&&b| !f.blocks[b.index()].cold)
+                        .map(|&b| f.block_insts(b).len())
+                        .sum::<usize>()
+                        <= MAX_SYM_LOOP_INSTS
+            })
+            .collect();
+        let mut on_call_free_cycle = vec![false; f.blocks.len()];
+        if f.opt_size == forge_ir::OptSize::None {
+            let mut in_lp = vec![false; f.blocks.len()];
+            let mut fwd = vec![false; f.blocks.len()];
+            let mut bwd = vec![false; f.blocks.len()];
+            let mut work: Vec<Block> = Vec::new();
+            for (li_idx, lp) in li.loops.iter().enumerate() {
+                if !has_call[li_idx] || !loop_small_enough[li_idx] {
+                    continue;
                 }
-                f.block_insts(b).iter().any(|&i| match f.inst(i) {
-                    InstData::Call { callee, .. } => {
-                        if let Some(lc) = forge_codegen::legalize::func_id_libcall(*callee) {
-                            !lc.noreturn()
-                        } else {
-                            let d = self.decls.func(*callee);
-                            !d.cold && !d.noreturn
+                let h = lp.header;
+                if f.blocks[h.index()].cold || block_has_call[h.index()] {
+                    continue;
+                }
+                for &b in &lp.blocks {
+                    in_lp[b.index()] = true;
+                }
+                fwd[h.index()] = true;
+                work.push(h);
+                while let Some(u) = work.pop() {
+                    for &s in self.c.cfg.succs(u) {
+                        let si = s.index();
+                        if in_lp[si] && !fwd[si] && !f.blocks[si].cold && !block_has_call[si] {
+                            fwd[si] = true;
+                            work.push(s);
                         }
                     }
-                    InstData::CallIndirect { .. } => true,
-                    InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
-                    _ => false,
-                })
-            })
-        }));
-        self.c.loop_has_call.extend(has_call.iter().copied());
+                }
+                for &p in self.c.cfg.preds(h) {
+                    let pi = p.index();
+                    if in_lp[pi] && !bwd[pi] && !f.blocks[pi].cold && !block_has_call[pi] {
+                        bwd[pi] = true;
+                        work.push(p);
+                    }
+                }
+                while let Some(u) = work.pop() {
+                    for &p in self.c.cfg.preds(u) {
+                        let pi = p.index();
+                        if in_lp[pi] && !bwd[pi] && !f.blocks[pi].cold && !block_has_call[pi] {
+                            bwd[pi] = true;
+                            work.push(p);
+                        }
+                    }
+                }
+                for &b in &lp.blocks {
+                    let bi = b.index();
+                    if fwd[bi] && bwd[bi] {
+                        on_call_free_cycle[bi] = true;
+                    }
+                    in_lp[bi] = false;
+                    fwd[bi] = false;
+                    bwd[bi] = false;
+                }
+            }
+        }
         // (Per function: the environment is read once.)
         static CALL_AWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let call_aware = *CALL_AWARE.get_or_init(|| std::env::var_os("FORGE_HOIST_OUTERMOST").is_none());
@@ -1203,6 +1279,7 @@ impl<'a> Lower<'a> {
                 });
             }
         }
+        let mut hoisted_syms = vec![0u8; li.loops.len()];
         for &b in &self.c.order {
             let Some(l0) = li.block_loop[b.index()] else { continue };
             // Outermost enclosing loop (ignoring call presence): used for
@@ -1230,8 +1307,40 @@ impl<'a> Lower<'a> {
             if let Some(pre) = call_free_pre {
                 self.c.block_hoist[b.index()] = pre.0;
             }
+            let b_cold = f.blocks[b.index()].cold;
+            let sym_pre = if let Some(pre) = call_free_pre {
+                loop_small_enough[l0 as usize].then_some(pre)
+            } else if on_call_free_cycle[b.index()] {
+                dt.idom(li.loops[l0 as usize].header).filter(|pre| self.c.reachable[pre.index()])
+            } else {
+                None
+            };
             for &inst in f.block_insts(b) {
                 let d = f.inst(inst);
+                if let InstData::SymbolAddr { sym, .. } = *d {
+                    // Skip GOT-indirect symbols so register pressure does not
+                    // spill a GOT load across the loop.
+                    if !b_cold
+                        && let Some(pre) = sym_pre
+                        && hoisted_syms[l0 as usize] < MAX_HOISTED_SYMS
+                        && matches!(self.symbol_target(sym), Ok((_, false)))
+                    {
+                        let r = f.first_result(inst);
+                        // Hoist only when used in `b` itself (a non-cold loop block),
+                        // leaving cold-only symbols for `plan_sink_cold`.
+                        let used_in_b = f.block_insts(b).iter().any(|&ui| {
+                            let mut hit = false;
+                            f.for_each_arg(ui, |v| hit |= f.resolve(v) == r);
+                            hit
+                        });
+                        if used_in_b {
+                            self.c.hoist_to[inst.index()] = pre.0;
+                            self.c.hoisted[pre.index()].push(inst);
+                            hoisted_syms[l0 as usize] += 1;
+                        }
+                    }
+                    continue;
+                }
                 let is_const = matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
                     || Self::is_const_splat(f, d);
                 let is_stack_addr = matches!(d, InstData::StackAddr { .. });
@@ -6375,6 +6484,120 @@ block6:
         rotate_loops(f2, &mut ord2, &mut scratch);
         // Three latches back to block1: keep header-first for linear scan.
         assert_eq!(ord2, f2.layout);
+    }
+
+    #[test]
+    fn symbol_addr_hoists_out_of_scan_loops_with_cap_on_aarch64() {
+        let ir = r#"
+data @t0 local rodata align 1 = "\00\01"
+data @t1 local rodata align 1 = "\00\02"
+data @t2 local rodata align 1 = "\00\03"
+func @scan_tables(i64, i64) -> i64 export {
+block0(n: i64, idx: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  s0 = symbol_addr @t0
+  s1 = symbol_addr @t1
+  s2 = symbol_addr @t2
+  p0 = iadd s0, idx
+  p1 = iadd s1, idx
+  p2 = iadd s2, idx
+  b0 = load.i8 notrap p0
+  b1 = load.i8 notrap p1
+  b2 = load.i8 notrap p2
+  u0 = uext.i64 b0
+  u1 = uext.i64 b1
+  u2 = uext.i64 b2
+  a0 = iadd u0, u1
+  a1 = iadd a0, u2
+  acc1 = iadd acc, a1
+  one = iconst.i64 1
+  i1 = iadd i, one
+  more = icmp ult i1, n
+  brif more, block1(i1, acc1), block2
+block2:
+  return acc1
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut lc = LowerCtx::default();
+        Lower {
+            f,
+            decls: &m.decls,
+            c: &mut lc,
+            platform: Platform::Darwin,
+            lse: false,
+            crc: false,
+            dotprod: false,
+            fp16: false,
+            x18: false,
+            cur_block: 0,
+        }
+        .run()
+        .unwrap();
+        let pre_syms = lc.insts[lc.mblocks[0].start as usize..lc.mblocks[0].end as usize]
+            .iter()
+            .filter(|i| matches!(i, MInst::SymbolAddr { .. }))
+            .count();
+        let body_syms = lc.insts[lc.mblocks[1].start as usize..lc.mblocks[1].end as usize]
+            .iter()
+            .filter(|i| matches!(i, MInst::SymbolAddr { .. }))
+            .count();
+        assert_eq!(pre_syms, 2, "expected 2 symbols hoisted into preheader");
+        assert_eq!(body_syms, 1, "expected 3rd symbol kept in body by cap");
+
+        // GOT-indirect (`import`) symbols must not be hoisted out of the loop.
+        let got_ir = r#"
+data @ext_tbl import rodata align 1 = ""
+func @scan_ext(i64, i64) -> i64 export {
+block0(n: i64, idx: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  s = symbol_addr @ext_tbl
+  p = iadd s, idx
+  b = load.i8 notrap p
+  u = uext.i64 b
+  acc1 = iadd acc, u
+  one = iconst.i64 1
+  i1 = iadd i, one
+  more = icmp ult i1, n
+  brif more, block1(i1, acc1), block2
+block2:
+  return acc1
+}
+"#;
+        let mg = forge_ir::parse::parse_module(got_ir).unwrap();
+        forge_ir::verify::verify_module(&mg).unwrap();
+        let (_, fg) = mg.defined_funcs().next().unwrap();
+        let mut lcg = LowerCtx::default();
+        Lower {
+            f: fg,
+            decls: &mg.decls,
+            c: &mut lcg,
+            platform: Platform::Darwin,
+            lse: false,
+            crc: false,
+            dotprod: false,
+            fp16: false,
+            x18: false,
+            cur_block: 0,
+        }
+        .run()
+        .unwrap();
+        let pre_got = lcg.insts[lcg.mblocks[0].start as usize..lcg.mblocks[0].end as usize]
+            .iter()
+            .filter(|i| matches!(i, MInst::SymbolAddr { .. }))
+            .count();
+        let body_got = lcg.insts[lcg.mblocks[1].start as usize..lcg.mblocks[1].end as usize]
+            .iter()
+            .filter(|i| matches!(i, MInst::SymbolAddr { .. }))
+            .count();
+        assert_eq!(pre_got, 0, "expected GOT symbol not hoisted into preheader");
+        assert_eq!(body_got, 1, "expected GOT symbol kept inside loop body");
     }
 }
 

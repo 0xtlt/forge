@@ -165,6 +165,11 @@ pub struct RaFunc {
     /// stack. The value has a register up to the call, and is recreated
     /// where it is next used after it.
     pub cheap_remat: bool,
+    /// Optional per-vreg override for [`RaFunc::cheap_remat`]: vregs marked
+    /// `true` (e.g. a loop-invariant symbol address hoisted out of a loop with
+    /// a call-free fast cycle) remain rematerializable under register pressure
+    /// but are allowed to keep a callee-saved register across calls.
+    pub remat_keep_across_call: Vec<bool>,
     /// Per-block coldness flags (e.g., panic/error/unlikely slow paths).
     /// Indexed by block; missing entries or an empty vec mean `false`.
     pub block_cold: Vec<bool>,
@@ -200,6 +205,7 @@ impl RaFunc {
         self.remat.clear();
         self.remat_base.clear();
         self.cheap_remat = false;
+        self.remat_keep_across_call.clear();
         self.block_cold.clear();
         self.block_pgo.clear();
         self.upper = PRegSet::EMPTY;
@@ -2433,6 +2439,7 @@ pub struct RegAllocator {
     /// registers the call clobbers: the callee-saved ones with
     /// [`RaFunc::cheap_remat`], none otherwise (see [`CallHits`]).
     remat_call_mask: PRegSet,
+    remat_keep_across_call: Vec<bool>,
     remat_base: Vec<u32>,
     remat_base_covers: Vec<bool>,
     has_remat_base: bool,
@@ -3006,6 +3013,10 @@ impl RegAllocator {
         self.remat_flags.clear();
         self.remat_flags.extend_from_slice(&f.remat);
         self.remat_call_mask = if f.cheap_remat { env.callee_saved } else { PRegSet::EMPTY };
+        self.remat_keep_across_call.clear();
+        if !f.remat_keep_across_call.is_empty() {
+            self.remat_keep_across_call.extend_from_slice(&f.remat_keep_across_call);
+        }
         self.remat_base.clear();
         self.has_remat_base = false;
         if ext_remat_enabled() && !f.remat_base.is_empty() {
@@ -4214,7 +4225,11 @@ impl RegAllocator {
         let std_mask = self.std_mask_for(cur.class);
         let std_hit = if !std_mask.is_empty() { self.next_std_clobber(scan, cur, start, limit) } else { None };
         let mut hits = CallHits { std_mask, std_hit, remat_mask: PRegSet::EMPTY, remat_hit: None };
-        if std_hit.is_some() && !self.remat_call_mask.is_empty() && self.is_remat(cur.vreg) {
+        if std_hit.is_some()
+            && !self.remat_call_mask.is_empty()
+            && self.is_remat(cur.vreg)
+            && !self.remat_keep_across_call.get(cur.vreg as usize).copied().unwrap_or(false)
+        {
             hits.remat_mask = self.remat_call_mask;
             let mut hit = std_hit;
             while let Some(p) = hit

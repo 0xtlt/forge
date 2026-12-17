@@ -151,6 +151,12 @@ pub struct LowerCtx {
     pub(crate) mblock_of: Vec<u32>,
     hoist_to: Vec<u32>,
     hoisted: Vec<Vec<Inst>>,
+    /// Per-IR-inst flag: `SymbolAddr` used on a call-free fast cycle of a loop
+    /// that also contains a side-call; keeps its vreg eligible for a
+    /// callee-saved register across calls while remaining rematerializable.
+    pub(crate) keep_sym_inst: Vec<bool>,
+    /// Vreg indices of `keep_sym_inst` definitions populated during lowering.
+    pub(crate) remat_keep_across_call: Vec<u32>,
     reachable: Vec<bool>,
     order: Vec<Block>,
     /// Vreg holding the incoming struct-return pointer (returned in rax).
@@ -650,6 +656,8 @@ impl<'a> Lower<'a> {
         c.reachable.resize(nb, false);
         c.hoist_to.clear();
         c.hoist_to.resize(ni, NONE);
+        c.keep_sym_inst.clear();
+        c.remat_keep_across_call.clear();
         for h in &mut c.hoisted {
             h.clear();
         }
@@ -944,7 +952,7 @@ impl<'a> Lower<'a> {
                 if !f.pgo_block_counts.is_empty() {
                     self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
                 }
-                self.plan_constant_hoisting(&dt, &li);
+                self.plan_constant_hoisting(&cfg, &dt, &li);
                 self.keep_looped_masks(&li);
             } else if self.c.has_emit_order {
                 self.c.loop_of.resize(f.blocks.len(), NONE);
@@ -1069,42 +1077,169 @@ impl<'a> Lower<'a> {
     /// Loop-invariant constant hoisting (forge-opt leaves constants in
     /// place): every constant defined inside a loop is materialized at the
     /// end of the preheader of the outermost enclosing loop without calls.
-    /// Under register pressure the allocator rematerializes them.
-    fn plan_constant_hoisting(&mut self, dt: &forge_ir::analysis::DomTree, li: &forge_ir::analysis::LoopInfo) {
+    /// Loop-invariant `SymbolAddr` values (e.g. lookup tables) are also
+    /// hoisted out of small/medium loops (up to `MAX_HOISTED_SYMS` per loop)
+    /// when the loop is call-free or the defining/using block lies on a
+    /// call-free fast cycle through the loop header. Under register pressure
+    /// the allocator rematerializes them instead of spilling.
+    fn plan_constant_hoisting(
+        &mut self,
+        cfg: &forge_ir::analysis::Cfg,
+        dt: &forge_ir::analysis::DomTree,
+        li: &forge_ir::analysis::LoopInfo,
+    ) {
+        const MAX_HOISTED_SYMS: u8 = 2;
+        const MAX_SYM_LOOP_BLOCKS: usize = 16;
+        const MAX_SYM_LOOP_INSTS: usize = 64;
+
         let f = self.f;
         if li.loops.is_empty() {
             return;
         }
+        let block_has_call: Vec<bool> = f
+            .blocks
+            .iter()
+            .map(|blk| {
+                !blk.cold
+                    && blk.insts.iter().any(|&i| match f.inst(i) {
+                        InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. } => true,
+                        InstData::MemOp { args, .. } => {
+                            f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. }))
+                        }
+                        _ => false,
+                    })
+            })
+            .collect();
         let has_call: Vec<bool> = li
             .loops
             .iter()
+            .map(|lp| lp.blocks.iter().any(|&b| block_has_call[b.index()]))
+            .collect();
+        let loop_small_enough: Vec<bool> = li
+            .loops
+            .iter()
             .map(|lp| {
-                lp.blocks.iter().any(|&b| {
-                    !f.blocks[b.index()].cold
-                        && f.block_insts(b).iter().any(|&i| match f.inst(i) {
-                            InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. } => true,
-                            InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
-                            _ => false,
-                        })
-                })
+                lp.blocks.len() <= MAX_SYM_LOOP_BLOCKS
+                    && lp
+                        .blocks
+                        .iter()
+                        .filter(|&&b| !f.blocks[b.index()].cold)
+                        .map(|&b| f.block_insts(b).len())
+                        .sum::<usize>()
+                        <= MAX_SYM_LOOP_INSTS
             })
             .collect();
-        for &b in &self.c.order {
-            let Some(mut l) = li.block_loop[b.index()] else { continue };
-            if has_call[l as usize] {
-                continue;
-            }
-            while let Some(p) = li.loops[l as usize].parent {
-                if has_call[p as usize] {
-                    break;
+        // For loops that contain a call on a side branch, identify blocks on a
+        // call-free cycle through the loop header (e.g. a byte-scan fast path
+        // that only calls out on a match/escape).
+        let mut on_call_free_cycle = vec![false; f.blocks.len()];
+        if !self.c.opt_size {
+            let mut in_lp = vec![false; f.blocks.len()];
+            let mut fwd = vec![false; f.blocks.len()];
+            let mut bwd = vec![false; f.blocks.len()];
+            let mut work: Vec<Block> = Vec::new();
+            for (li_idx, lp) in li.loops.iter().enumerate() {
+                if !has_call[li_idx] || !loop_small_enough[li_idx] {
+                    continue;
                 }
-                l = p;
+                let h = lp.header;
+                if f.blocks[h.index()].cold || block_has_call[h.index()] {
+                    continue;
+                }
+                for &b in &lp.blocks {
+                    in_lp[b.index()] = true;
+                }
+                // Forward reachability from `h` avoiding calls/cold blocks.
+                fwd[h.index()] = true;
+                work.push(h);
+                while let Some(u) = work.pop() {
+                    for &s in cfg.succs(u) {
+                        let si = s.index();
+                        if in_lp[si] && !fwd[si] && !f.blocks[si].cold && !block_has_call[si] {
+                            fwd[si] = true;
+                            work.push(s);
+                        }
+                    }
+                }
+                // Backward reachability to `h` from in-loop preds avoiding calls/cold blocks.
+                for &p in cfg.preds(h) {
+                    let pi = p.index();
+                    if in_lp[pi] && !bwd[pi] && !f.blocks[pi].cold && !block_has_call[pi] {
+                        bwd[pi] = true;
+                        work.push(p);
+                    }
+                }
+                while let Some(u) = work.pop() {
+                    for &p in cfg.preds(u) {
+                        let pi = p.index();
+                        if in_lp[pi] && !bwd[pi] && !f.blocks[pi].cold && !block_has_call[pi] {
+                            bwd[pi] = true;
+                            work.push(p);
+                        }
+                    }
+                }
+                for &b in &lp.blocks {
+                    let bi = b.index();
+                    if fwd[bi] && bwd[bi] {
+                        on_call_free_cycle[bi] = true;
+                    }
+                    in_lp[bi] = false;
+                    fwd[bi] = false;
+                    bwd[bi] = false;
+                }
             }
-            let Some(pre) = dt.idom(li.loops[l as usize].header) else { continue };
-            if !self.c.reachable[pre.index()] {
-                continue;
-            }
+        }
+
+        let mut hoisted_syms = vec![0u8; li.loops.len()];
+        for &b in &self.c.order {
+            let Some(l0) = li.block_loop[b.index()] else { continue };
+            let call_free_pre = if has_call[l0 as usize] {
+                None
+            } else {
+                let mut l = l0;
+                while let Some(p) = li.loops[l as usize].parent {
+                    if has_call[p as usize] {
+                        break;
+                    }
+                    l = p;
+                }
+                dt.idom(li.loops[l as usize].header).filter(|pre| self.c.reachable[pre.index()])
+            };
+            let sym_pre = if let Some(pre) = call_free_pre {
+                loop_small_enough[l0 as usize].then_some((pre, false))
+            } else if on_call_free_cycle[b.index()] {
+                dt.idom(li.loops[l0 as usize].header)
+                    .filter(|pre| self.c.reachable[pre.index()])
+                    .map(|pre| (pre, true))
+            } else {
+                None
+            };
+            let b_cold = f.blocks[b.index()].cold;
             for &inst in f.block_insts(b) {
+                if let InstData::SymbolAddr { sym, .. } = *f.inst(inst) {
+                    // Skip GOT-indirect symbols: GOT loads cannot be
+                    // rematerialized on x86-64 and would spill under pressure.
+                    if !b_cold
+                        && let Some((pre, across_call)) = sym_pre
+                        && hoisted_syms[l0 as usize] < MAX_HOISTED_SYMS
+                        && matches!(self.symbol_target(sym), Ok((_, false)))
+                    {
+                        let r = f.first_result(inst);
+                        if self.c.other_uses[r.index()] > 0 {
+                            self.c.hoist_to[inst.index()] = pre.0;
+                            self.c.hoisted[pre.index()].push(inst);
+                            hoisted_syms[l0 as usize] += 1;
+                            if across_call {
+                                if self.c.keep_sym_inst.is_empty() {
+                                    self.c.keep_sym_inst.resize(f.insts.len(), false);
+                                }
+                                self.c.keep_sym_inst[inst.index()] = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(pre) = call_free_pre else { continue };
                 // Only constants that cost a register anyway: floats and
                 // vectors (integer constants fold into immediates), such as
                 // a `splat` of an integer constant, the vector constant of
