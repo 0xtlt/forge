@@ -6462,7 +6462,10 @@ impl Emitter<'_> {
                         me.evex_rr(&evex::VMOVDQA64, ll, d, s, s, 0, Mask::NONE);
                     }
                 };
-                if d == a || (d != b && d != c) {
+                if d == b && let Some(alt) = crate::inst::permt2(op) {
+                    // `rd` holds the first table: `vpermt2* rd, idx, b`.
+                    self.evex_rr(alt, ll, d, a, c, imm, Mask::NONE);
+                } else if d == a || (d != b && d != c) {
                     copy(self, d, a);
                     self.evex_rr(op, ll, d, b, c, imm, Mask::NONE);
                 } else if let Some(op213) = crate::inst::fma213(op) {
@@ -8058,9 +8061,20 @@ mod tests {
     use crate::lower::MBlock;
     use forge_codegen::VReg;
 
-    /// AVX-512 with IFMA and VL, as dalek's IFMA backend compiles.
+    /// AVX-512 with IFMA, VL, BW and VBMI, as dalek's IFMA and byte-permute
+    /// backends compile.
     fn encode_evex(mi: &MInst) -> Vec<u8> {
-        let features = crate::X86Features { avx: true, avx2: true, fma: true, avx512f: true, avx512vl: true, avx512ifma: true, ..Default::default() };
+        let features = crate::X86Features {
+            avx: true,
+            avx2: true,
+            fma: true,
+            avx512f: true,
+            avx512vl: true,
+            avx512bw: true,
+            avx512ifma: true,
+            avx512vbmi: true,
+            ..Default::default()
+        };
         encode_inst_with(mi, false, features, true).unwrap()
     }
 
@@ -8098,6 +8112,44 @@ mod tests {
         assert_eq!(madd, want);
         assert!(!MInst::EvexTern { op: &evex::VPMADD52LUQ, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
         assert!(MInst::EvexTern { op: &evex::VPTERNLOGD, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+    }
+
+    /// `vpermi2* rd, a, b` reads its index from `rd`, while `vpermt2* rd,
+    /// idx, b` reads the first table from `rd`. When the result takes the
+    /// first table's register it uses the `vpermt2*` form; elsewhere it
+    /// copies the index into the destination first.
+    #[test]
+    fn evex_permute2_reads_either_tied_input_from_its_destination() {
+        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
+        let ll = VecLen::L512;
+        for (i2, t2) in [
+            (&evex::VPERMI2B, &evex::VPERMT2B),
+            (&evex::VPERMI2W, &evex::VPERMT2W),
+            (&evex::VPERMI2D, &evex::VPERMT2D),
+            (&evex::VPERMI2Q, &evex::VPERMT2Q),
+            (&evex::VPERMI2PS, &evex::VPERMT2PS),
+            (&evex::VPERMI2PD, &evex::VPERMT2PD),
+        ] {
+            assert_eq!(crate::inst::permt2(i2).map(|o| o.name), Some(t2.name));
+            assert!(crate::inst::permt2(t2).is_none());
+            assert!(MInst::EvexTern { op: i2, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+            assert!(!MInst::EvexTern { op: t2, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+            // `rd`, index, first table, second table.
+            let perm = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: i2, ll, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm: 0 });
+            // `rd` is the index: `vpermi2*` in place.
+            assert_eq!(perm(1, 1, 2, 3), evex_bytes(i2, ll, 1, 2, 3, 0));
+            // `rd` is the first table: `vpermt2*` in place.
+            assert_eq!(perm(2, 1, 2, 3), evex_bytes(t2, ll, 2, 1, 3, 0));
+            // `rd` is elsewhere: copy the index into `rd`, then `vpermi2*`.
+            let mut copied = evex_bytes(&evex::VMOVDQA64, ll, 4, 1, 1, 0);
+            copied.extend(evex_bytes(i2, ll, 4, 2, 3, 0));
+            assert_eq!(perm(4, 1, 2, 3), copied);
+            // `rd` is the second table: work in the scratch register.
+            let mut copied = evex_bytes(&evex::VMOVDQA64, ll, 15, 1, 1, 0);
+            copied.extend(evex_bytes(i2, ll, 15, 2, 3, 0));
+            copied.extend(evex_bytes(&evex::VMOVDQA64, ll, 3, 15, 15, 0));
+            assert_eq!(perm(3, 1, 2, 3), copied);
+        }
     }
 
     /// `vfmadd231 rd, b, c` with the addend in `rd`; `rd` holding a factor

@@ -1308,9 +1308,10 @@ impl MInst {
             // `cmov` inverts its condition when `rd` holds `rn`.
             MInst::Cmov { cc, .. } => !matches!(cc, Cc::FEq | Cc::FNe),
             // `vpternlog` permutes its truth table (`tern_permute`) when
-            // `rd` holds another input. (`vpmadd52*` and `vpermt2*` read a
-            // different operand from their destination.)
-            MInst::EvexTern { op, .. } => is_ternlog(op) || fma213(op).is_some(),
+            // `rd` holds another input, and `vpermi2*` becomes `vpermt2*`
+            // when `rd` holds the first table. (`vpmadd52*` reads a
+            // different operand from its destination.)
+            MInst::EvexTern { op, .. } => is_ternlog(op) || fma213(op).is_some() || permt2(op).is_some(),
             MInst::EvexTernMem { .. } => true,
             _ => false,
         }
@@ -1432,6 +1433,25 @@ pub fn fma213(op: &crate::evex::EvexOp) -> Option<&'static crate::evex::EvexOp> 
         (&VFNMADD231PD, &VFNMADD213PD),
         (&VFNMSUB231PS, &VFNMSUB213PS),
         (&VFNMSUB231PD, &VFNMSUB213PD),
+    ];
+    PAIRS.iter().find(|(a, _)| a.name == op.name).map(|&(_, b)| b)
+}
+
+/// The `vpermt2*` form of a `vpermi2*` row, which `MInst::EvexTern` uses
+/// when its result takes the first table instead of the index. `vpermi2*`
+/// overwrites the index (`rd` = index, `vvvv` = first table, `rm` = second)
+/// and `vpermt2*` overwrites the first table (`rd` = first table, `vvvv` =
+/// index, `rm` = second): the same permute with the two-address operand
+/// swapped.
+pub fn permt2(op: &crate::evex::EvexOp) -> Option<&'static crate::evex::EvexOp> {
+    use crate::evex::*;
+    const PAIRS: [(&EvexOp, &EvexOp); 6] = [
+        (&VPERMI2B, &VPERMT2B),
+        (&VPERMI2W, &VPERMT2W),
+        (&VPERMI2D, &VPERMT2D),
+        (&VPERMI2Q, &VPERMT2Q),
+        (&VPERMI2PS, &VPERMT2PS),
+        (&VPERMI2PD, &VPERMT2PD),
     ];
     PAIRS.iter().find(|(a, _)| a.name == op.name).map(|&(_, b)| b)
 }
