@@ -971,12 +971,16 @@ block6:
     let drv = orig.decls.func_by_name("drive").unwrap();
     check_refines(&run_outcome(&orig, drv, &[Val::i64(4)], 50_000), &run_outcome(&opt, drv, &[Val::i64(4)], 50_000)).unwrap();
 
-    // Op without native AVX2 v256 lowering (i64 smin): falls back cleanly to v128.
-    let no_v256_src = make(" target_features \"avx2\"", "i64", 3, "c = iconst.i64 100\n  y = smin x, c", "iadd n, zero");
+    // Op without native AVX2 v256 lowering (i64 sshr by constant): falls back cleanly to v128.
+    let no_v256_src = make(" target_features \"avx2\"", "i64", 3, "c = iconst.i64 3\n  y = sshr x, c", "iadd n, zero");
     let (_, opt_fb, changed_fb) = run_loop_vec_for_target(&no_v256_src, true, OptLevel::O3);
     assert!(changed_fb);
-    assert!(!has_v256(&opt_fb, "kernel"), "i64 smin must fall back to v128 on AVX2");
+    assert!(!has_v256(&opt_fb, "kernel"), "i64 sshr must fall back to v128 on AVX2");
     assert!(has_v128(&opt_fb, "kernel"));
+    // 64-bit lane min/max is declined on x86-64 (lowered scalarized through the stack).
+    let i64_smin_src = make(" target_features \"avx2\"", "i64", 3, "c = iconst.i64 100\n  y = smin x, c", "iadd n, zero");
+    let (_, _, changed_smin) = run_loop_vec_for_target(&i64_smin_src, true, OptLevel::O3);
+    assert!(!changed_smin, "i64 smin must be declined on x86-64");
 }
 
 #[test]

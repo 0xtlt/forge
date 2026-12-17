@@ -1430,7 +1430,10 @@ fn cases() -> Vec<Case> {
         }
     }
 
+    t.c(MInst::SeqCstFence, "lock or qword ptr [rsp], 0");
     t.c(MInst::Mfence, "mfence");
+    t.c(MInst::Lfence, "lfence");
+    t.c(MInst::Sfence, "sfence");
     t.c(MInst::CallInd { rn: rax, info: 0 }, "call rax");
     t.c(MInst::CallInd { rn: r10, info: 0 }, "call r10");
     t.c(MInst::CallInd { rn: rbx, info: 0 }, "call rbx");

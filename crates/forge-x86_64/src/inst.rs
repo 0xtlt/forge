@@ -911,7 +911,14 @@ pub enum MInst {
     /// rax (early def) = old value of [mem]; [mem] = op(old, rs), via a
     /// `cmpxchg` loop.
     AtomicRmwLoop { op: RmwOp, sz: Sz, mem: AMode, rs: Reg },
+    /// Full memory barrier emitted as `lock or qword ptr [rsp], 0` (clobbers EFLAGS).
+    SeqCstFence,
+    /// Explicit hardware `mfence` instruction (`0F AE F0`).
     Mfence,
+    /// Explicit hardware `lfence` instruction (`0F AE E8`).
+    Lfence,
+    /// Explicit hardware `sfence` instruction (`0F AE F8`).
+    Sfence,
     /// Non-faulting cache hint: ModRM extension 0=NTA, 1=T0, 2=T1, 3=T2.
     Prefetch { hint: u8, mem: AMode },
 
@@ -1208,7 +1215,15 @@ impl MInst {
                 amode(mem, &mut v);
                 v(rs, Use)
             }
-            MInst::Mfence | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } => {}
+            MInst::SeqCstFence
+            | MInst::Mfence
+            | MInst::Lfence
+            | MInst::Sfence
+            | MInst::Jump { .. }
+            | MInst::Invoke { .. }
+            | MInst::Trap { .. }
+            | MInst::CondBr { .. }
+            | MInst::CmpBr3 { .. } => {}
             MInst::Call { info, .. }
             | MInst::RawCall { info, .. }
             | MInst::Asm { info, .. }

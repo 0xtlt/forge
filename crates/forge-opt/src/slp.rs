@@ -56,7 +56,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let mut touched = SmallVec::<[Block; 4]>::new();
-    let packed = slp_inner(f, Some(&mut touched));
+    let packed = slp_inner(f, cx.decls.x86_64, Some(&mut touched));
     let mut changed = packed;
     if packed {
         changed |= crate::vecload::run(f);
@@ -443,22 +443,22 @@ pub fn run_pairs(f: &mut Function, cx: &PassCtx) -> bool {
     if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
-    slp_pairs(f)
+    slp_pairs_inner(f, cx.decls.x86_64)
 }
 
 pub fn slp(f: &mut Function) -> bool {
-    slp_inner(f, None)
+    slp_inner(f, false, None)
 }
 
-fn slp_inner(f: &mut Function, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_inner(f: &mut Function, x86_64: bool, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     if f.layout.is_empty() {
         return false;
     }
     let mut changed = false;
     if may_have_loops(f) {
-        changed |= slp_loops(f);
+        changed |= slp_loops(f, x86_64);
     }
-    changed |= slp_stores(f, touched);
+    changed |= slp_stores(f, x86_64, touched);
     changed
 }
 
@@ -542,6 +542,7 @@ struct Graph<'a> {
     blk: Block,
     pos: FxHashMap<Inst, u32>,
     lp: Option<&'a LoopCx>,
+    x86_64: bool,
     nodes: Vec<Node>,
     memo: FxHashMap<Lanes, u32>,
     /// Memo table for `V128` lane-mask nodes: `(cond_lanes, lane_bits) -> (node_id, bool_01)`,
@@ -584,13 +585,14 @@ struct Parts {
 }
 
 impl<'a> Graph<'a> {
-    fn new(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>) -> Self {
+    fn new(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, x86_64: bool) -> Self {
         let pos = f.block_insts(blk).iter().enumerate().map(|(k, &i)| (i, k as u32)).collect();
         Graph {
             f,
             blk,
             pos,
             lp,
+            x86_64,
             nodes: Vec::new(),
             memo: FxHashMap::default(),
             mask_memo: FxHashMap::default(),
@@ -621,12 +623,13 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn from_parts(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, p: Parts) -> Self {
+    fn from_parts(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, x86_64: bool, p: Parts) -> Self {
         Graph {
             f,
             blk,
             pos: p.pos,
             lp,
+            x86_64,
             nodes: p.nodes,
             memo: p.memo,
             mask_memo: p.mask_memo,
@@ -952,7 +955,7 @@ impl<'a> Graph<'a> {
                     None
                 }
                 InstData::Binary { op, .. } => {
-                    vbinary_ok(op, shape)?;
+                    vbinary_ok(op, shape, self.x86_64)?;
                     if f.ptr_32 && !wasm_simd_ok(&InstData::VBinary { op, shape, args: [Value::INVALID; 2] }) {
                         return None;
                     }
@@ -1314,14 +1317,17 @@ impl<'a> Graph<'a> {
     }
 }
 
-fn vbinary_ok(op: BinaryOp, shape: VecShape) -> Option<()> {
+fn vbinary_ok(op: BinaryOp, shape: VecShape, x86_64: bool) -> Option<()> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
         matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
     } else {
         match op {
             Imul => shape != VecShape::I64x2,
-            Iadd | Isub | Band | Bor | Bxor | Smin | Smax | Umin | Umax => true,
+            // x86-64 lowers 64-bit lane min/max scalarized through the stack;
+            // AArch64 NEON lowers them in registers with cmgt/cmhi + bsl.
+            Smin | Smax | Umin | Umax => !(x86_64 && shape == VecShape::I64x2),
+            Iadd | Isub | Band | Bor | Bxor => true,
             _ => false,
         }
     };
@@ -2230,10 +2236,14 @@ struct StoreSeed {
 }
 
 #[inline]
-fn is_hreduce_op(f: &Function, op: BinaryOp, ty: Type) -> bool {
+fn is_hreduce_op(f: &Function, op: BinaryOp, ty: Type, x86_64: bool) -> bool {
     let ok = match ty {
         Type::F32 | Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::Fmin | BinaryOp::Fmax),
-        Type::I32 | Type::I64 => matches!(op, BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax),
+        Type::I32 => matches!(op, BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax),
+        Type::I64 => {
+            op == BinaryOp::Iadd
+                || (!x86_64 && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax))
+        }
         _ => false,
     };
     ok && (!f.ptr_32 || VecShape::from_lane(ty).is_some_and(|shape| wasm_simd_ok(&InstData::VReduce { op, shape, arg: Value::INVALID })))
@@ -2248,10 +2258,11 @@ fn match_hreduce(
     pos: &FxHashMap<Inst, u32>,
     uses: &[u32],
     root: Inst,
+    x86_64: bool,
 ) -> Option<(BinaryOp, Lanes, SmallVec<[Inst; 3]>)> {
     let InstData::Binary { op, args: [x, y] } = *f.inst(root) else { return None };
     let ty = f.value_type(x);
-    if !is_hreduce_op(f, op, ty) {
+    if !is_hreduce_op(f, op, ty, x86_64) {
         return None;
     }
     let (x, y) = (f.resolve(x), f.resolve(y));
@@ -2315,7 +2326,7 @@ fn match_hreduce(
     }
 }
 
-fn slp_stores(f: &mut Function, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     let is_pack_bin = |v: Value| {
         let v = f.resolve(v);
         let v = match f.value_inst_data(v) {
@@ -2368,7 +2379,7 @@ fn slp_stores(f: &mut Function, mut touched: Option<&mut SmallVec<[Block; 4]>>) 
                 InstData::Load { ty: Type::V128, .. } => {
                     has_v128_load = true;
                 }
-                InstData::Binary { op, args: [x, _] } if !has_h && is_hreduce_op(f, op, f.value_type(x)) => {
+                InstData::Binary { op, args: [x, _] } if !has_h && is_hreduce_op(f, op, f.value_type(x), x86_64) => {
                     has_h = true;
                 }
                 InstData::Unary { op: UnaryOp::Bitcast, ty: Type::I32 | Type::I64, arg }
@@ -2403,7 +2414,7 @@ fn slp_stores(f: &mut Function, mut touched: Option<&mut SmallVec<[Block; 4]>>) 
         let mut run_stlf_only = false;
         loop {
             let fr: &Function = f;
-            let mut g = Graph::new(fr, b, None);
+            let mut g = Graph::new(fr, b, None, x86_64);
             let mut seeds: Vec<StoreSeed> = Vec::new();
             let mut deferred_stlf = false;
             if has_stores {
@@ -2626,7 +2637,7 @@ fn slp_stores(f: &mut Function, mut touched: Option<&mut SmallVec<[Block; 4]>>) 
                 if g.owner.contains_key(&i) || g.mask_owner.contains(&i) || g.hroots.contains(&i) {
                     continue;
                 }
-                let Some((op, lanes, chain)) = match_hreduce(fr, &g.pos, uc, i) else { continue };
+                let Some((op, lanes, chain)) = match_hreduce(fr, &g.pos, uc, i, x86_64) else { continue };
                 if chain.iter().any(|c| g.owner.contains_key(c) || g.hroots.contains(c)) {
                     continue;
                 }
@@ -2793,6 +2804,10 @@ fn pair_seed(f: &Function, i: Inst, roots: bool) -> bool {
 /// lane's (it is pure and does not depend on it), so that the vector code
 /// precedes every user of the first result.
 pub fn slp_pairs(f: &mut Function) -> bool {
+    slp_pairs_inner(f, false)
+}
+
+fn slp_pairs_inner(f: &mut Function, x86_64: bool) -> bool {
     let mut changed = false;
     for k in 0..f.layout.len() {
         let b = f.layout[k];
@@ -2809,10 +2824,10 @@ pub fn slp_pairs(f: &mut Function) -> bool {
             continue;
         }
         if divs >= 2 {
-            changed |= pack_block(f, b, false);
+            changed |= pack_block(f, b, false, x86_64);
         }
         if roots >= 2 {
-            changed |= pack_block(f, b, true);
+            changed |= pack_block(f, b, true, x86_64);
         }
     }
     changed
@@ -2822,9 +2837,9 @@ pub fn slp_pairs(f: &mut Function) -> bool {
 /// pairing hoists the second lane's computation before the cost model
 /// decides, and a pass that reports no change must leave the function as it
 /// was (`run_pass_indices` skips it later assuming exactly that).
-fn pack_block(f: &mut Function, b: Block, roots: bool) -> bool {
+fn pack_block(f: &mut Function, b: Block, roots: bool, x86_64: bool) -> bool {
     let before: Vec<Inst> = f.block_insts(b).to_vec();
-    if slp_pairs_block(f, b, roots) {
+    if slp_pairs_block(f, b, roots, x86_64) {
         return true;
     }
     f.blocks[b.index()].insts = before;
@@ -2879,7 +2894,7 @@ fn hoist_slice(f: &mut Function, b: Block, a: Inst, c: Inst) -> bool {
     true
 }
 
-fn slp_pairs_block(f: &mut Function, b: Block, roots: bool) -> bool {
+fn slp_pairs_block(f: &mut Function, b: Block, roots: bool, x86_64: bool) -> bool {
     // Pair the seeds in block order: neighbours of the same shape.
     let seeds: Vec<Inst> = f.block_insts(b).iter().copied().filter(|&i| pair_seed(f, i, roots)).collect();
     let similar = |f: &Function, a: Inst, c: Inst| {
@@ -2915,7 +2930,7 @@ fn slp_pairs_block(f: &mut Function, b: Block, roots: bool) -> bool {
     let mut no_pack: FxHashSet<Value> = FxHashSet::default();
     let mut round = 0;
     let (mut g, users) = loop {
-        let mut g = Graph::new(fr, b, None);
+        let mut g = Graph::new(fr, b, None, x86_64);
         g.no_pack = no_pack.clone();
         let mut tops: FxHashSet<u32> = FxHashSet::default();
         for &(a, c) in &pairs {
@@ -2983,7 +2998,7 @@ fn slp_pairs_block(f: &mut Function, b: Block, roots: bool) -> bool {
 
 // -------------------------------------------------------------- loop seeds
 
-fn slp_loops(f: &mut Function) -> bool {
+fn slp_loops(f: &mut Function, x86_64: bool) -> bool {
     let loops = crate::vectorize::two_block_loops(f);
     if loops.is_empty() {
         return false;
@@ -2997,7 +3012,7 @@ fn slp_loops(f: &mut Function) -> bool {
     });
     changed |= has_vector_bitcast && retype_vector_params(f, &loops);
     for (h, b) in loops {
-        if f.block_params(h).len() >= 2 && slp_loop(f, h, b) {
+        if f.block_params(h).len() >= 2 && slp_loop(f, h, b, x86_64) {
             changed = true;
         }
         changed |= carry_lanes(f, h, b);
@@ -3462,7 +3477,7 @@ fn top_op(f: &Function, mut v: Value) -> Option<(std::mem::Discriminant<InstData
     None
 }
 
-fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
+fn slp_loop(f: &mut Function, h: Block, b: Block, x86_64: bool) -> bool {
     if !f.block_params(b).is_empty() {
         return false;
     }
@@ -3550,7 +3565,7 @@ fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
             }
         }
         let lp = LoopCx { h, exit: exit.block, preheader, bundles: bundles.clone(), param_lane, in_loop: in_loop.clone() };
-        let mut g = Graph::new(fr, b, Some(&lp));
+        let mut g = Graph::new(fr, b, Some(&lp), x86_64);
         for (bi, bd) in bundles.iter().enumerate() {
             let lanes: Lanes = bd.iter().map(|&pi| params[pi]).collect();
             let ty = fr.value_type(lanes[0]);
@@ -3621,7 +3636,7 @@ fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
             }
         }
     };
-    let mut g = Graph::from_parts(fr, b, Some(&lp), parts);
+    let mut g = Graph::from_parts(fr, b, Some(&lp), x86_64, parts);
     // Param bundles whose lanes have mixed types: the node type is lane 0's;
     // extracts use each value's own type (same width).
     // Horizontal seeds: op(a, b) with [a, b] packing.
@@ -3635,7 +3650,10 @@ fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
         let ty = fr.value_type(x);
         let ok = match ty {
             Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::Fmin | BinaryOp::Fmax),
-            Type::I64 => matches!(op, BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax),
+            Type::I64 => {
+                op == BinaryOp::Iadd
+                    || (!x86_64 && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax))
+            }
             _ => false,
         };
         let ok = ok
@@ -6453,5 +6471,56 @@ block3:
         );
         let args = [Val::f32(1.25), Val::f32(-0.5), Val::f32(2.0), Val::f32(1.0), Val::i64(5)];
         check_refines(&run_outcome(&orig, id2, &args, 500), &run_outcome(&m, id2, &args, 500)).unwrap();
+    }
+
+    #[test]
+    fn i64_minmax_slp_declined_on_x86_64_but_vectorized_on_aarch64() {
+        // Two consecutive i64 clamps (`x.max(lo).min(hi)`): must not produce I64x2
+        // Smin/Smax on x86-64 (where 64-bit min/max lowers scalarized through the stack),
+        // while AArch64 NEON vectorizes both lanes in registers.
+        let src = r#"
+func @clamp_i64(ptr, ptr, i64, i64) export {
+  noalias_args 0 1
+block0(src: ptr, dst: ptr, lo: i64, hi: i64):
+  x0 = load.i64 notrap src
+  x1 = load.i64 notrap src+8
+  a0 = smax x0, lo
+  a1 = smax x1, lo
+  b0 = smin a0, hi
+  b1 = smin a1, hi
+  store notrap b0, dst
+  store notrap b1, dst+8
+  return
+}
+"#;
+        let has_i64_minmax = |f: &Function| {
+            f.layout_insts().any(|(_, i)| {
+                matches!(
+                    *f.inst(i),
+                    InstData::VBinary {
+                        op: forge_ir::BinaryOp::Smin
+                            | forge_ir::BinaryOp::Smax
+                            | forge_ir::BinaryOp::Umin
+                            | forge_ir::BinaryOp::Umax,
+                        shape: forge_ir::VecShape::I64x2,
+                        ..
+                    }
+                )
+            })
+        };
+
+        let mut mx = parse_module(src).unwrap();
+        mx.decls.x86_64 = true;
+        let cx_x = crate::PassCtx { decls: &mx.decls, level: crate::OptLevel::O3, attrs: None };
+        let _ = crate::run_pass("slp", mx.bodies[0].as_mut().unwrap(), &cx_x);
+        verify_module(&mx).unwrap();
+        assert!(!has_i64_minmax(mx.bodies[0].as_ref().unwrap()), "x86-64 SLP must not emit I64x2 smax/smin:\n{}", mx.bodies[0].as_ref().unwrap());
+
+        let mut ma = parse_module(src).unwrap();
+        ma.decls.x86_64 = false;
+        let cx_a = crate::PassCtx { decls: &ma.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(crate::run_pass("slp", ma.bodies[0].as_mut().unwrap(), &cx_a), "AArch64 SLP should vectorize i64 clamp");
+        verify_module(&ma).unwrap();
+        assert!(has_i64_minmax(ma.bodies[0].as_ref().unwrap()), "AArch64 SLP should emit I64x2 smax/smin:\n{}", ma.bodies[0].as_ref().unwrap());
     }
 }
