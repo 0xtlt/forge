@@ -381,6 +381,14 @@ mod neon {
                 vpmaxnm_f32: vget_low_f32, vcombine_f32, vdup_n_f32;
                 vpminnm_f32: vget_low_f32, vcombine_f32, vdup_n_f32;
             }
+            for (lanes, expected) in [
+                ([1e30, 1.0, -1e30, 1.0], 0.0_f32),
+                ([1e30, -1e30, 1.0, 1.0], 2.0),
+                ([-0.0; 4], -0.0),
+            ] {
+                let sum = vaddvq_f32(vld1q_f32(black_box(&lanes).as_ptr()));
+                assert_eq!(sum.to_bits(), expected.to_bits(), "{lanes:?}");
+            }
             // A NaN lane must come out of `fmaxp`/`fminp` as a NaN.
             let nan = vld1q_f32([f32::NAN, 1.0, -0.0, 0.0].as_ptr());
             let m: [u32; 4] = transmute(vpmaxq_f32(black_box(nan), black_box(nan)));

@@ -4971,9 +4971,24 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             }
             finish_dest(fx, d);
         }
+        // NEON FADDP sums adjacent pairs at each level, not a left fold.
+        "faddv" => {
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let px = mem(fx, x);
+            assert!(l.count.is_power_of_two());
+            let mut sums: smallvec::SmallVec<[Value; 8]> = (0..l.count).map(|i| read_lane(fx, px, &l, i)).collect();
+            while sums.len() > 1 {
+                for i in 0..sums.len() / 2 {
+                    sums[i] = fx.bcx.binary(BinaryOp::Fadd, sums[2 * i], sums[2 * i + 1]);
+                }
+                sums.truncate(sums.len() / 2);
+            }
+            ret.write_cvalue(fx, CValue::by_val(sums[0], ret.layout()));
+        }
         // Across-lane reductions to a scalar (result may be wider, e.g. i32 for u8 lanes).
         "umaxv" | "smaxv" | "uminv" | "sminv" | "uaddv" | "saddv" | "fmaxv" | "fminv" | "fmaxnmv" | "fminnmv"
-        | "faddv" | "uaddlv" | "saddlv" => {
+        | "uaddlv" | "saddlv" => {
             let x = op(fx, 0);
             let l = lanes(fx, x.layout().ty);
             let px = mem(fx, x);
