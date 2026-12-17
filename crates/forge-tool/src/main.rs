@@ -127,8 +127,8 @@ fn usage_text() -> &'static str {
          \x20                  Linux glibc hosts, and one that rustc cannot load, or that crashes it,\n\
          \x20                  goes back to LLVM by itself; --host-macros turns it on again (the last\n\
          \x20                  flag wins, and a flag wins over FORGE_HOST_MACROS)\n\
-         \x20     --no-llvm-fallback  fail instead of compiling target code with LLVM (also\n\
-         \x20                  FORGE_NO_LLVM_FALLBACK=1; for CI and release gates)\n\
+         \x20     --no-llvm-fallback  fail instead of falling back to LLVM for target code, proc-macros\n\
+         \x20                  or host libraries (also FORGE_NO_LLVM_FALLBACK=1; for CI and release gates)\n\
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves up to\n\
          \x20                  4 cores free on AC, and is eco on battery: half the P-cores, low clocks\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\

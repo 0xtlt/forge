@@ -336,10 +336,11 @@ pub struct Ctx {
     /// Opt-out of rustup's bundled `rust-lld` default on native Linux GNU
     /// hosts (`FORGE_NO_LLD=1`).
     pub no_lld: NoLld,
-    /// `--no-llvm-fallback`: Forge compiles every unit of target code it
-    /// would, even one an earlier build gave to LLVM, and a unit it fails on
-    /// fails the build instead of being given to LLVM (no marker is
-    /// written). See [`refuses_llvm`].
+    /// `--no-llvm-fallback`: Forge compiles every unit it would (target code,
+    /// and proc-macros / host libraries when `host_macros` is active), even
+    /// one an earlier build gave to LLVM, and a unit it fails on fails the
+    /// build instead of being given to LLVM (no marker is written). See
+    /// [`refuses_llvm`].
     pub no_llvm_fallback: bool,
     /// `--explain-misses`: record what went into each unit's key, and say
     /// why each unit was compiled (see `explain.rs`).
@@ -822,7 +823,8 @@ impl<'a> Invocation<'a> {
     /// to LLVM under `-Zbuild-std` are not refused: the prebuilt standard
     /// library a build without it links is LLVM's too.
     fn refused(&self, ctx: &Ctx) -> Option<String> {
-        if !(ctx.no_llvm_fallback && self.target_code(ctx) && self.target.is_none_or(supported_target) && self.emit.contains(&"link")) {
+        let covered = self.target_code(ctx) || (ctx.host_macros && self.host_code(ctx));
+        if !(ctx.no_llvm_fallback && covered && self.target.is_none_or(supported_target) && self.emit.contains(&"link")) {
             return None;
         }
         let forge = ctx.backend.as_deref()?;
@@ -5307,6 +5309,9 @@ struct HostRecord {
     /// Forge produced the artifact, or `None` for an LLVM-compiled
     /// pass-through dependency node.
     marker: Option<String>,
+    /// The name of the unit's LLVM-only marker when LLVM produced this
+    /// artifact because of a persisted or inline `llvm-only` fallback.
+    llvm_marker: Option<String>,
     externs: Vec<PathBuf>,
 }
 
@@ -5334,8 +5339,16 @@ impl HostRecord {
             proc_macro: inv.crate_types.contains(&"proc-macro"),
             crate_name: inv.crate_name.to_owned(),
             marker: marker.map(|m| m.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+            llvm_marker: None,
             externs: inv.externs.iter().filter_map(|e| e.path.map(PathBuf::from)).collect(),
         }
+    }
+
+    fn with_llvm_marker(mut self, marker: Option<&Path>) -> HostRecord {
+        if self.marker.is_none() {
+            self.llvm_marker = marker.map(|m| m.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        }
+        self
     }
 
     fn file(dir: &Path, lib: &str) -> PathBuf {
@@ -5356,8 +5369,12 @@ impl HostRecord {
     fn text(&self, stamp: &str) -> String {
         debug_assert!(!stamp.contains(['\t', '\n']), "{stamp:?} would split the record's head");
         let kind = if self.proc_macro { "proc-macro" } else { "lib" };
-        let marker = self.marker.as_deref().unwrap_or("-");
-        let mut text = format!("2\t{kind}\t{}\t{marker}\t{stamp}\n", self.crate_name);
+        let marker_field: std::borrow::Cow<'_, str> = match (self.marker.as_deref(), self.llvm_marker.as_deref()) {
+            (Some(m), _) => std::borrow::Cow::Borrowed(m),
+            (None, Some(m)) => std::borrow::Cow::Owned(format!("llvm:{m}")),
+            (None, None) => std::borrow::Cow::Borrowed("-"),
+        };
+        let mut text = format!("2\t{kind}\t{}\t{marker_field}\t{stamp}\n", self.crate_name);
         for e in &self.externs {
             text += &format!("{}\n", e.display());
         }
@@ -5376,11 +5393,18 @@ impl HostRecord {
             return None;
         }
         // The marker is a file of this store, whatever the record says; `-`
-        // denotes an LLVM-compiled pass-through dependency node.
-        let marker = if marker == "-" {
-            None
-        } else if marker.len() == 64 && marker.bytes().all(|b| b.is_ascii_hexdigit()) {
-            Some(marker.to_string())
+        // denotes an LLVM-compiled pass-through dependency node, and
+        // `llvm:<hex>` denotes a unit compiled with LLVM due to a persisted
+        // `llvm-only` marker.
+        let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let (marker, llvm_marker) = if marker == "-" {
+            (None, None)
+        } else if let Some(m) = marker.strip_prefix("llvm:")
+            && is_hex64(m)
+        {
+            (None, Some(m.to_string()))
+        } else if is_hex64(marker) {
+            (Some(marker.to_string()), None)
         } else {
             return None;
         };
@@ -5390,6 +5414,7 @@ impl HostRecord {
             proc_macro: kind == "proc-macro",
             crate_name: crate_name.to_string(),
             marker,
+            llvm_marker,
             externs: lines.map(PathBuf::from).collect(),
         };
         Some((record, stamp))
@@ -5441,15 +5466,69 @@ impl HostRecord {
 /// artifact, or `None` for an LLVM-compiled pass-through dependency node. Any
 /// unit: it compiled, so what its last failure left to decide is decided (see
 /// [`note_host_failure`]).
+#[cfg(test)]
 fn host_unit_done(ctx: &Ctx, inv: &Invocation, forge_marker: Option<&Path>) {
+    host_unit_done_with_llvm(ctx, inv, forge_marker, None);
+}
+
+fn host_unit_done_with_llvm(ctx: &Ctx, inv: &Invocation, forge_marker: Option<&Path>, llvm_marker: Option<&Path>) {
     if !ctx.host_macros {
         return;
     }
     if inv.host_recordable() {
-        HostRecord::of(inv, forge_marker).write();
+        HostRecord::of(inv, forge_marker).with_llvm_marker(llvm_marker).write();
     }
     let _ = fs::remove_file(host_state(ctx, inv, "pending"));
     let _ = fs::remove_file(host_state(ctx, inv, "cleared"));
+}
+
+fn scan_host_llvm_fallbacks_in(out_dir: &Path, llvm_only: &Path, out: &mut Vec<(String, String)>) {
+    let Ok(rd) = fs::read_dir(out_dir.join(".forge-host")) else {
+        return;
+    };
+    let mut names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    names.sort();
+    for lib in names {
+        let Some(rec) = HostRecord::read(out_dir, &lib) else {
+            continue;
+        };
+        let Some(hex) = rec.llvm_marker.as_deref() else {
+            continue;
+        };
+        let marker = llvm_only.join(hex);
+        if fs::symlink_metadata(&marker).is_ok_and(|md| md.is_file()) {
+            out.push((rec.crate_name, marker_reason(&marker)));
+        }
+    }
+}
+
+/// Host proc-macros and libraries in `profile_dir` (supporting both classic
+/// `<profile>/deps/` and Cargo fine-grained `<profile>/build/<pkg>/<hash>/out/`
+/// layouts) whose current artifact was compiled with LLVM due to a persisted
+/// `llvm-only` marker that still exists in `store_root`. Returned as
+/// `(crate_name, reason)` pairs in deterministic order so the front-end
+/// reports persisted host fallbacks on every build, including when Cargo
+/// considers the macro up to date.
+pub fn persisted_host_llvm_fallbacks(profile_dir: &Path, store_root: &Path) -> Vec<(String, String)> {
+    let llvm_only = store_root.join(store::STORE_VERSION).join("llvm-only");
+    let mut out = Vec::new();
+    // Classic Cargo layout: `<profile>/deps/.forge-host/`.
+    scan_host_llvm_fallbacks_in(&profile_dir.join("deps"), &llvm_only, &mut out);
+    // Fine-grained Cargo build-dir layout: `<profile>/build/<pkg>/<hash>/out/.forge-host/`.
+    if let Ok(pkgs) = fs::read_dir(profile_dir.join("build")) {
+        let mut pkg_dirs: Vec<PathBuf> = pkgs.flatten().map(|e| e.path()).collect();
+        pkg_dirs.sort();
+        for pkg_dir in pkg_dirs {
+            scan_host_llvm_fallbacks_in(&pkg_dir.join("out"), &llvm_only, &mut out);
+            let Ok(hashes) = fs::read_dir(pkg_dir) else { continue };
+            let mut hash_dirs: Vec<PathBuf> = hashes.flatten().map(|e| e.path()).collect();
+            hash_dirs.sort();
+            for hash_dir in hash_dirs {
+                scan_host_llvm_fallbacks_in(&hash_dir.join("out"), &llvm_only, &mut out);
+            }
+        }
+    }
+    out
 }
 
 /// The proc-macros with Forge-compiled code (either the proc-macro itself or a
@@ -5740,6 +5819,19 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
         return false;
     }
     let reason = one_line(format!("{HOST_REASON}{why}"));
+    if ctx.no_llvm_fallback {
+        // Under `--no-llvm-fallback`, never demote proc-macros or host
+        // libraries to LLVM (and write no marker or pending state). Log each
+        // suspect macro as refused so the front-end reports why fallback was
+        // refused and fails the build without blaming the crate that loaded it.
+        let mut seen = HashSet::new();
+        for m in &suspects {
+            if seen.insert(m.crate_name.as_str()) {
+                session_line(ctx, "refused", &m.crate_name, 0, 0, &reason);
+            }
+        }
+        return true;
+    }
     let done = demote_host_macros(ctx, &suspects, &reason);
     if !done.markers.is_empty() {
         // The failure, then the markers it wrote; a later one adds its own.
@@ -6036,12 +6128,10 @@ fn incremental_dir(args: &[String]) -> Option<PathBuf> {
     dir
 }
 
-/// `--no-llvm-fallback` keeps this unit on Forge: target code. Host code
-/// Forge compiles with `--host-macros` (proc-macros and their libraries)
-/// still goes back to LLVM when it fails, as it is LLVM's without the
-/// option, and the target crate that loaded it is not blamed.
-fn refuses_llvm(ctx: &Ctx, inv: &Invocation) -> bool {
-    ctx.no_llvm_fallback && !(ctx.host_macros && inv.host_code(ctx))
+/// `--no-llvm-fallback` keeps every unit Forge compiles on Forge, including
+/// proc-macros and host libraries when `--host-macros` is active.
+fn refuses_llvm(ctx: &Ctx, _inv: &Invocation) -> bool {
+    ctx.no_llvm_fallback
 }
 
 /// The session log's kind for a unit `--no-llvm-fallback` stops before
@@ -8212,10 +8302,10 @@ fn run_invocation(
         return 101;
     }
     let explicit_backend = inv.has_explicit_codegen_backend();
-    let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
-    let uses_forge = marker.as_ref().is_some_and(|m| refuses_llvm(&ctx, &inv) || !m.exists());
+    let all_marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
+    let uses_forge = all_marker.as_ref().is_some_and(|m| refuses_llvm(&ctx, &inv) || !m.exists());
     crate::timings::note_backend(uses_forge);
-    if let Some(m) = marker.as_ref().filter(|_| !uses_forge) {
+    if let Some(m) = all_marker.as_ref().filter(|_| !uses_forge) {
         // An earlier build gave up on this unit: the front-end says so in
         // every build that has it, a program is not all Forge's code.
         session_log(&ctx, "llvm", &inv, 0, 0, &marker_reason(m));
@@ -8223,13 +8313,13 @@ fn run_invocation(
     // Another backend links this unit, and cannot make the native code its
     // dependencies left to the link (see `Invocation::deferred_side`):
     // the front-end runs cargo again, the libraries compiled whole.
-    if !uses_forge && ctx.backend.is_some() && inv.llvm_link_needs_whole_libraries(marker.is_some() || explicit_backend) {
+    if !uses_forge && ctx.backend.is_some() && inv.llvm_link_needs_whole_libraries(all_marker.is_some() || explicit_backend) {
         session_log(&ctx, "eager", &inv, 0, 0, "");
         let backend = if explicit_backend { "the selected backend" } else { "LLVM" };
         eprintln!("forge: `{}` is linked by {backend}: compiling its dependencies' native code first", inv.crate_name);
         return 101;
     }
-    let marker = marker.filter(|_| uses_forge);
+    let marker = all_marker.as_deref().filter(|_| uses_forge);
     // Rustc does not manage Forge sidecars. In particular an LLVM compile
     // or a store hit with no sidecar must retire the previous producer's IR.
     if inv.crate_types.iter().any(|t| matches!(*t, "lib" | "rlib")) && inv.emit.contains(&"link") {
@@ -8239,13 +8329,13 @@ fn run_invocation(
             return 1;
         }
     }
-    let res = run_unit(&ctx, &inv, compiler, rargs, expanded, marker.as_deref(), is_response_file, cargo_incr_dir, warm_cargo_incr);
+    let res = run_unit(&ctx, &inv, compiler, rargs, expanded, marker, is_response_file, cargo_incr_dir, warm_cargo_incr);
     if res.code == 0 {
-        let forge_marker = match res.backend {
-            UnitBackend::Forge => marker.as_deref(),
-            UnitBackend::Llvm => None,
+        let (forge_marker, llvm_marker) = match res.backend {
+            UnitBackend::Forge => (marker, None),
+            UnitBackend::Llvm => (None, all_marker.as_deref().filter(|m| m.exists())),
         };
-        host_unit_done(&ctx, &inv, forge_marker);
+        host_unit_done_with_llvm(&ctx, &inv, forge_marker, llvm_marker);
     }
     res.code
 }
@@ -11898,6 +11988,7 @@ mod tests {
         let marker = "0123456789abcdef".repeat(4);
         let record = HostRecord::of(&inv, Some(Path::new(&marker)));
         let llvm_record = HostRecord::of(&inv, None);
+        let llvm_fallback_record = HostRecord::of(&inv, None).with_llvm_marker(Some(Path::new(&marker)));
         fs::create_dir_all(&record.dir).unwrap();
         fs::write(record.artifact(), "six").unwrap();
         let md = fs::metadata(record.artifact()).unwrap();
@@ -11909,10 +12000,19 @@ mod tests {
             assert_eq!(HostRecord::parse(&record.dir, &record.lib, &text), Some((record.clone(), stamp.as_str())), "{text:?}");
             let llvm_text = llvm_record.text(stamp);
             assert_eq!(HostRecord::parse(&llvm_record.dir, &llvm_record.lib, &llvm_text), Some((llvm_record.clone(), stamp.as_str())), "{llvm_text:?}");
+            let fallback_text = llvm_fallback_record.text(stamp);
+            assert_eq!(
+                HostRecord::parse(&llvm_fallback_record.dir, &llvm_fallback_record.lib, &fallback_text),
+                Some((llvm_fallback_record.clone(), stamp.as_str())),
+                "{fallback_text:?}"
+            );
         }
         // Written and read back by this platform.
         record.write();
         assert_eq!(HostRecord::of_artifact(&record.artifact()), Some(record.clone()));
+        llvm_fallback_record.write();
+        assert_eq!(HostRecord::of_artifact(&llvm_fallback_record.artifact()), Some(llvm_fallback_record.clone()));
+        assert!(!llvm_fallback_record.has_forge_code());
         llvm_record.write();
         assert_eq!(HostRecord::of_artifact(&llvm_record.artifact()), Some(llvm_record.clone()));
         // The stamp with a tab, records version 1 wrote, and malformed markers are none.
@@ -11923,6 +12023,7 @@ mod tests {
             head("1", &marker, &stamps[0]),
             head("2", "", &stamps[0]),
             head("2", "not-a-marker", &stamps[0]),
+            head("2", "llvm:not-a-marker", &stamps[0]),
         ] {
             assert_eq!(HostRecord::parse(&record.dir, &record.lib, &text), None, "{text:?}");
         }
@@ -11963,7 +12064,7 @@ mod tests {
     }
 
     #[test]
-    fn no_llvm_fallback_refuses_target_code_and_lets_host_code_go_back() {
+    fn no_llvm_fallback_refuses_target_and_host_code() {
         let mut f = Fixture::new("strict-host");
         f.ctx.host_macros = true;
         f.ctx.no_llvm_fallback = true;
@@ -11971,8 +12072,11 @@ mod tests {
         fs::File::create_new(&session).unwrap();
         f.ctx.session = Some(session.clone());
         let t = f.paths.target_dir.clone();
-        let mac = host_cmdline(&f, "mac", "proc-macro", &[]);
-        let mac = parse_invocation(&mac).unwrap();
+        let dep_cmd = host_cmdline(&f, "dep", "lib", &[]);
+        let dep = parse_invocation(&dep_cmd).unwrap();
+        host_unit(&f, &dep);
+        let mac_cmd = host_cmdline(&f, "mac", "proc-macro", &["dep"]);
+        let mac = parse_invocation(&mac_cmd).unwrap();
         host_unit(&f, &mac);
         let user = format!(
             "{} --extern mac={t}/release/build/mac/out/libmac-1.{}",
@@ -11983,30 +12087,133 @@ mod tests {
         fs::create_dir_all(user.out_dir).unwrap();
         let target = f.cmdline();
         let target = parse_invocation(&target).unwrap();
-        assert!(refuses_llvm(&f.ctx, &user) && refuses_llvm(&f.ctx, &target) && !refuses_llvm(&f.ctx, &mac));
+        assert!(refuses_llvm(&f.ctx, &user) && refuses_llvm(&f.ctx, &target) && refuses_llvm(&f.ctx, &mac) && refuses_llvm(&f.ctx, &dep));
+        assert!(!retries_inline(&f.ctx, &mac, true) && !retries_inline(&f.ctx, &dep, true));
         let before = SystemTime::now();
         let log = || fs::read_to_string(&session).unwrap();
         let unsupported = b"{\"$message_type\":\"diagnostic\",\"message\":\"forge failed to compile x.cgu.0: unsupported\"}\n";
 
-        // A proc-macro of Forge's that rustc cannot load goes back to LLVM
-        // as without the option; the crate that loaded it is not blamed.
+        // A proc-macro of Forge's that rustc cannot load is refused under
+        // `--no-llvm-fallback`: no marker is written, no fallback is logged,
+        // and the crate that loaded it is not blamed.
         let user_marker = llvm_only_marker(&f.ctx, &user);
         let unloadable = b"{\"$message_type\":\"diagnostic\",\"message\":\"can't find crate for `mac`\"}\n";
         note_failure(&f.ctx, &user, Some(&user_marker), FAILED, unloadable, before);
-        assert!(llvm_only_marker(&f.ctx, &mac).exists() && !user_marker.exists());
-        assert!(log().starts_with("fallback\tmac\t") && !log().contains("refused"), "{}", log());
+        assert!(!llvm_only_marker(&f.ctx, &mac).exists());
+        assert!(!llvm_only_marker(&f.ctx, &dep).exists());
+        assert!(!user_marker.exists());
+        assert!(
+            log().starts_with(&format!("refused\tmac\t0\t0\t{HOST_REASON}could not be loaded by rustc"))
+                && !log().contains("fallback\t")
+                && !log().contains("refused\tuser\t"),
+            "{}",
+            log()
+        );
+
+        // A proc-macro crash during macro expansion is also refused without writing markers.
+        fs::write(&session, b"").unwrap();
+        note_failure(&f.ctx, &user, Some(&user_marker), KILLED, b"", before);
+        assert!(!llvm_only_marker(&f.ctx, &mac).exists());
+        assert!(!llvm_only_marker(&f.ctx, &dep).exists());
+        assert!(
+            log().starts_with(&format!("refused\tmac\t0\t0\t{HOST_REASON}was loaded by a rustc that")),
+            "{}",
+            log()
+        );
 
         // Target code the backend fails on: refused, and not remembered.
+        fs::write(&session, b"").unwrap();
         let target_marker = llvm_only_marker(&f.ctx, &target);
         note_failure(&f.ctx, &target, Some(&target_marker), FAILED, unsupported, before);
         assert!(!target_marker.exists());
-        assert!(log().ends_with("refused\tfoo\t0\t0\tforge failed to compile x.cgu.0: unsupported\n"), "{}", log());
+        assert_eq!(log(), "refused\tfoo\t0\t0\tforge failed to compile x.cgu.0: unsupported\n");
 
-        // Host code the backend fails on goes back to LLVM.
+        // Host code (proc-macro and cross host library) the backend fails on
+        // is also refused without writing a marker.
+        fs::write(&session, b"").unwrap();
         let mac_marker = llvm_only_marker(&f.ctx, &mac);
-        fs::remove_file(&mac_marker).unwrap();
         note_failure(&f.ctx, &mac, Some(&mac_marker), FAILED, unsupported, before);
-        assert_eq!(marker_reason(&mac_marker), "forge failed to compile x.cgu.0: unsupported");
+        assert!(!mac_marker.exists());
+        assert_eq!(log(), "refused\tmac\t0\t0\tforge failed to compile x.cgu.0: unsupported\n");
+
+        fs::write(&session, b"").unwrap();
+        let cross_ctx = Ctx { cross: true, ..f.ctx.clone() };
+        let dep_marker = llvm_only_marker(&cross_ctx, &dep);
+        assert!(dep.host_code(&cross_ctx) && refuses_llvm(&cross_ctx, &dep));
+        note_failure(&cross_ctx, &dep, Some(&dep_marker), FAILED, unsupported, before);
+        assert!(!dep_marker.exists());
+        assert_eq!(log(), "refused\tdep\t0\t0\tforge failed to compile x.cgu.0: unsupported\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_llvm_only_marker_is_ignored_under_no_llvm_fallback_and_reported_without_it() {
+        let mut f = Fixture::new("strict-persisted-host");
+        f.ctx.host_macros = true;
+        f.ctx.cross = true;
+        f.ctx.no_store = true;
+        let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
+        f.ctx.session = Some(session.clone());
+
+        let mac_cmd = host_cmdline(&f, "mac", "proc-macro", &[]);
+        let mac = parse_invocation(&mac_cmd).unwrap();
+        fs::create_dir_all(mac.out_dir).unwrap();
+        let mac_marker = llvm_only_marker(&f.ctx, &mac);
+        let reason = format!("{HOST_REASON}was loaded by a rustc that crashed, twice, before macro expansion was over (compiling `app`)");
+        marker_store(&f.ctx).write_file(&mac_marker, format!("mac: {reason}\n").as_bytes()).unwrap();
+
+        let compiler = vec!["/bin/sh".to_string()];
+        let backend_log = f.dir.join("backend.log");
+        let script = format!(
+            "out=''; has_backend=0; prev=''; \
+             for a in \"$@\"; do \
+                 case \"$prev\" in --out-dir) out=\"$a\" ;; esac; \
+                 case \"$a\" in -Zcodegen-backend=*) has_backend=1 ;; esac; \
+                 prev=\"$a\"; \
+             done; \
+             printf '%s\\n' \"$has_backend\" >> '{}'; \
+             if [ \"$has_backend\" = 1 ] && [ \"${{TEST_FAIL_FORGE:-0}}\" = 1 ]; then \
+                 echo '{{\"$message_type\":\"diagnostic\",\"message\":\"forge failed to compile mac.cgu.0: unsupported\"}}' >&2; \
+                 exit 101; \
+             fi; \
+             printf 'mac' > \"$out/libmac-1.{dll}\"",
+            backend_log.display(),
+            dll = std::env::consts::DLL_EXTENSION,
+        );
+        let run = |ctx: &Ctx, extra_env: &str| {
+            let expanded = args(&mac_cmd);
+            let rargs: Vec<String> = ["-c".into(), format!("{extra_env}{script}"), "sh".into()]
+                .into_iter()
+                .chain(expanded.iter().cloned())
+                .collect();
+            let inv = Invocation::parse(expanded.iter().map(String::as_str)).unwrap();
+            run_invocation(ctx.clone(), inv, &compiler, &rargs, &expanded, false, None, false)
+        };
+
+        // Without `--no-llvm-fallback`, the persisted marker puts `mac` on LLVM
+        // and records `llvm:<marker>` in `.forge-host/` so subsequent up-to-date
+        // builds report it too (for both fine-grained and classic layouts).
+        assert_eq!(run(&f.ctx, ""), 0);
+        assert_eq!(fs::read_to_string(&backend_log).unwrap().trim(), "0");
+        let profile_dir = Path::new(&f.paths.target_dir).join("release");
+        assert_eq!(
+            persisted_host_llvm_fallbacks(&profile_dir, &f.ctx.store_root),
+            vec![("mac".to_string(), reason.clone())]
+        );
+
+        // With `--no-llvm-fallback`, Forge ignores the persisted `llvm-only`
+        // marker and compiles with Forge; if Forge fails, the build fails hard
+        // with `refused` and never falls back to LLVM.
+        let _ = fs::remove_file(&backend_log);
+        fs::write(&session, b"").unwrap();
+        let strict_ctx = Ctx { no_llvm_fallback: true, ..f.ctx.clone() };
+        assert_eq!(run(&strict_ctx, "TEST_FAIL_FORGE=1; "), 101);
+        assert_eq!(fs::read_to_string(&backend_log).unwrap().trim(), "1");
+        assert_eq!(
+            fs::read_to_string(&session).unwrap(),
+            "refused\tmac\t0\t0\tforge failed to compile mac.cgu.0: unsupported\n"
+        );
     }
 
     /// RUSTFLAGS can take target code Forge would compile to another
