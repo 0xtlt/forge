@@ -5756,4 +5756,304 @@ block8:
             check_refines(&run_outcome(&orig, i128_fn, &[w128], 500), &run_outcome(&m, i128_fn, &[w128], 500)).unwrap();
         }
     }
+
+    /// A scalar lane already owned by one vector bundle must not be rebuilt in
+    /// a second bundle when the operands arrive in another order. The two store
+    /// groups share the scalar `fadd`s in reverse order; the second group has
+    /// to stay scalar instead of emitting a second vector `fadd` and `fmul`
+    /// that re-reads/rebuilds the owned lanes (the forwarding regression).
+    #[test]
+    fn slp_does_not_rebuild_owned_lanes_for_reordered_operands() {
+        let src = r#"
+func @kernel(i64, f32) local {
+block0(dst: i64, x: f32):
+  c0 = fconst.f32 0x3f800000
+  c1 = fconst.f32 0x40000000
+  c2 = fconst.f32 0x40400000
+  c3 = fconst.f32 0x40800000
+  d0 = fconst.f32 0x3f000000
+  d1 = fconst.f32 0x3e800000
+  d2 = fconst.f32 0xbf000000
+  d3 = fconst.f32 0xbe800000
+  p0 = fadd x, c0
+  p1 = fadd x, c1
+  p2 = fadd x, c2
+  p3 = fadd x, c3
+  store notrap p0, dst
+  store notrap p1, dst+4
+  store notrap p2, dst+8
+  store notrap p3, dst+12
+  q0 = fmul p3, d0
+  q1 = fmul p2, d1
+  q2 = fmul p1, d2
+  q3 = fmul p0, d3
+  store notrap q0, dst+16
+  store notrap q1, dst+20
+  store notrap q2, dst+24
+  store notrap q3, dst+28
+  return
+}
+func @drive(f32) -> i64 export {
+  ss0 = slot 32 align 16
+block0(x: f32):
+  d = stack_addr ss0
+  call @kernel(d, x)
+  r0 = load.i64 d
+  r1 = load.i64 d+8
+  r2 = load.i64 d+16
+  r3 = load.i64 d+24
+  a = bxor r0, r1
+  b = bxor r2, r3
+  r = bxor a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let text = format!("{}", m.body(id).unwrap());
+        assert_eq!(text.matches("vfadd.f32x4").count(), 1, "owned lanes rebuilt into a second vector op:\n{text}");
+        assert_eq!(text.matches("vfmul.f32x4").count(), 0, "shared lanes rebuilt into a vector op:\n{text}");
+
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for x in [0.0f32, 1.5, -2.25, f32::INFINITY, f32::NAN] {
+            let args = [Val::new(Type::F32, x.to_bits() as u128)];
+            check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&m, drive, &args, 500))
+                .unwrap_or_else(|e| panic!("x={x}: {e}\n{text}"));
+        }
+    }
+
+    /// A loaded `f64` lane reused as a splat operand must not become a shuffle
+    /// broadcast feeding a second wide store: the first pair already widens the
+    /// load, and splatting that owned lane into a vector `fmul` would turn two
+    /// scalar stores into one 16-byte store over narrower memory.
+    #[test]
+    fn slp_does_not_splat_an_f64_load_lane_into_a_wider_store() {
+        let src = r#"
+func @kernel(i64, i64) local {
+  noalias_args 0 1
+block0(dst: i64, src: i64):
+  x = load.f64 notrap src
+  y = load.f64 notrap src+8
+  c1 = fconst.f64 0x3ff8000000000000
+  c2 = fconst.f64 0xc002000000000000
+  c3 = fconst.f64 0x400c000000000000
+  c4 = fconst.f64 0xc013000000000000
+  a = fadd x, c1
+  b = fadd y, c2
+  store notrap a, dst
+  store notrap b, dst+8
+  c = fmul x, c3
+  d = fmul x, c4
+  store notrap c, dst+16
+  store notrap d, dst+24
+  return
+}
+func @drive(f64, f64) -> i64 export {
+  ss0 = slot 32 align 16
+  ss1 = slot 16 align 16
+block0(x: f64, y: f64):
+  d = stack_addr ss0
+  s = stack_addr ss1
+  store x, s
+  store y, s+8
+  call @kernel(d, s)
+  r0 = load.i64 d
+  r1 = load.i64 d+8
+  r2 = load.i64 d+16
+  r3 = load.i64 d+24
+  a = bxor r0, r1
+  b = bxor r2, r3
+  r = bxor a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let text = format!("{}", m.body(id).unwrap());
+        assert_eq!(text.matches("vfadd.f64x2").count(), 1, "expected only the first f64 pair packed:\n{text}");
+        assert_eq!(text.matches("shuffle").count(), 0, "owned f64 lane splatted through a shuffle:\n{text}");
+        assert_eq!(text.matches("vfmul.f64x2").count(), 0, "second f64 store pair widened:\n{text}");
+
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for (x, y) in [(1.5f64, -2.0f64), (-0.0, f64::NAN), (f64::INFINITY, 4.25)] {
+            let args = [
+                Val::new(Type::F64, x.to_bits() as u128),
+                Val::new(Type::F64, y.to_bits() as u128),
+            ];
+            check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&m, drive, &args, 500))
+                .unwrap_or_else(|e| panic!("x={x} y={y}: {e}\n{text}"));
+        }
+    }
+
+    /// Overlapping lane loads must not be rebuilt into a misaligned 16-byte
+    /// load behind the first packed group: the second four-lane store group
+    /// reuses `src+4..src+16`, already owned by the first bundle's load, and
+    /// stays scalar instead of emitting a second `load.v128` at `src+4`.
+    #[test]
+    fn slp_does_not_rebuild_overlapping_lane_loads() {
+        let src = r#"
+func @kernel(i64, i64) local {
+  noalias_args 0 1
+block0(dst: i64, src: i64):
+  k0 = fconst.f32 0x3f800000
+  k1 = fconst.f32 0x40000000
+  k2 = fconst.f32 0x40400000
+  k3 = fconst.f32 0x40800000
+  k4 = fconst.f32 0x3f000000
+  k5 = fconst.f32 0x3e800000
+  k6 = fconst.f32 0xbf000000
+  k7 = fconst.f32 0xbe800000
+  l0 = load.f32 notrap src
+  l1 = load.f32 notrap src+4
+  l2 = load.f32 notrap src+8
+  l3 = load.f32 notrap src+12
+  l4 = load.f32 notrap src+16
+  a0 = fmul l0, k0
+  a1 = fmul l1, k1
+  a2 = fmul l2, k2
+  a3 = fmul l3, k3
+  store notrap a0, dst
+  store notrap a1, dst+4
+  store notrap a2, dst+8
+  store notrap a3, dst+12
+  b0 = fmul l1, k4
+  b1 = fmul l2, k5
+  b2 = fmul l3, k6
+  b3 = fmul l4, k7
+  store notrap b0, dst+16
+  store notrap b1, dst+20
+  store notrap b2, dst+24
+  store notrap b3, dst+28
+  return
+}
+func @drive(f32, f32, f32, f32, f32) -> i64 export {
+  ss0 = slot 32 align 16
+  ss1 = slot 32 align 16
+block0(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32):
+  d = stack_addr ss0
+  s = stack_addr ss1
+  store v0, s
+  store v1, s+4
+  store v2, s+8
+  store v3, s+12
+  store v4, s+16
+  call @kernel(d, s)
+  r0 = load.i64 d
+  r1 = load.i64 d+8
+  r2 = load.i64 d+16
+  r3 = load.i64 d+24
+  a = bxor r0, r1
+  b = bxor r2, r3
+  r = bxor a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(crate::run_pass("slp", m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        let text = format!("{}", m.body(id).unwrap());
+        assert_eq!(text.matches("load.v128").count(), 1, "overlapping lane loads rebuilt:\n{text}");
+        assert!(!text.contains("load.v128 notrap src+4"), "misaligned overlapping load:\n{text}");
+        assert_eq!(text.matches("vfmul.f32x4").count(), 1, "shared lane loads rebuilt:\n{text}");
+
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for vals in [
+            [1.0f32, 2.0, 3.0, 4.0, 5.0],
+            [-0.0, -1.5, f32::INFINITY, f32::NAN, 2.25],
+        ] {
+            let args: Vec<Val> = vals.iter().map(|x| Val::new(Type::F32, x.to_bits() as u128)).collect();
+            check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&m, drive, &args, 500))
+                .unwrap_or_else(|e| panic!("vals={vals:?}: {e}\n{text}"));
+        }
+    }
+
+    /// A serial float dependency chain across loop trips stays scalar: no
+    /// vector math or lane gathers/inserts are introduced on the dependency
+    /// chain, and the left-linear `acc * k + x` order is bit-exact.
+    #[test]
+    fn slp_keeps_serial_float_chain_scalar() {
+        let src = r#"
+func @kernel(i64, i64) -> f32 local {
+  noalias_args 0
+block0(p: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  k = fconst.f32 0x3f800001
+  init = fconst.f32 0x00000000
+  jump block1(zero, init)
+block1(i: i64, acc: f32):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  off = ishl i, two
+  addr = iadd p, off
+  x = load.f32 notrap addr
+  m = fmul acc, k
+  a = fadd m, x
+  next = iadd i, one
+  jump block1(next, a)
+block3:
+  return acc
+}
+func @drive(f32, f32, f32, f32, i64) -> f32 export {
+  ss0 = slot 16 align 16
+block0(v0: f32, v1: f32, v2: f32, v3: f32, n: i64):
+  s = stack_addr ss0
+  store v0, s
+  store v1, s+4
+  store v2, s+8
+  store v3, s+12
+  r = call @kernel(s, n)
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let id = orig.decls.func_by_name("kernel").unwrap();
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        let cx = crate::PassCtx { decls: &orig.decls, level: crate::OptLevel::O3, attrs: None };
+
+        let mut slp_only = orig.clone();
+        assert!(!crate::run_pass("slp", slp_only.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&slp_only).unwrap();
+        let mut piped = orig.clone();
+        crate::run_passes(crate::pipeline_late(crate::OptLevel::O3), piped.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&piped).unwrap();
+        for m in [&slp_only, &piped] {
+            let text = format!("{}", m.body(id).unwrap());
+            for bad in ["vfmul", "vfadd", "vreduce", "insertlane", "shuffle"] {
+                assert!(!text.contains(bad), "{bad} introduced on serial float chain:\n{text}");
+            }
+        }
+
+        for vals in [
+            [1e20f32, -1e20, 1.0, 2.0],
+            [-0.0, 1.5, f32::NAN, -f32::INFINITY],
+            [0.0, 2.25, -3.5, 4.75],
+        ] {
+            for n in 0..=4 {
+                let mut args: Vec<Val> = vals.iter().map(|x| Val::new(Type::F32, x.to_bits() as u128)).collect();
+                args.push(Val::i64(n));
+                check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&slp_only, drive, &args, 500))
+                    .unwrap_or_else(|e| panic!("slp n={n} vals={vals:?}: {e}"));
+                check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&piped, drive, &args, 500))
+                    .unwrap_or_else(|e| panic!("pipeline n={n} vals={vals:?}: {e}"));
+            }
+        }
+    }
 }
