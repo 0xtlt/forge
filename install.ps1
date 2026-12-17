@@ -3,11 +3,13 @@
 #   irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1))) -Version v0.1.0
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1))) -Nightly
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1))) -BinName rforge
 #
 # Environment:
-#   FORGE_VERSION  release tag (v0.1.0), `latest` (default) or `nightly`
-#   FORGE_HOME     install root (default ~\.forge)
-#   FORGE_REPO     GitHub repository (default 0xtlt/forge)
+#   FORGE_VERSION   release tag (v0.1.0), `latest` (default) or `nightly`
+#   FORGE_HOME      install root (default ~\.forge)
+#   FORGE_REPO      GitHub repository (default 0xtlt/forge)
+#   FORGE_BIN_NAME  binary name in $FORGE_HOME\bin (default `forge`, with `rforge` alias)
 #
 # Downloads forge-<tag>-x86_64-pc-windows-msvc.tar.gz and SHA256SUMS.txt from
 # the GitHub release, checks the archive's SHA-256, unpacks it into
@@ -16,15 +18,42 @@
 [CmdletBinding()]
 param(
     [string]$Version = $(if ($env:FORGE_VERSION) { $env:FORGE_VERSION } else { 'latest' }),
-    [switch]$Nightly
+    [switch]$Nightly,
+    [string]$BinName = $(if ($env:FORGE_BIN_NAME) { $env:FORGE_BIN_NAME } else { 'forge' })
 )
 
 # Everything runs from a function, so a truncated download runs nothing.
 function Install-Forge {
-    param([string]$Version, [bool]$Nightly)
+    param([string]$Version, [bool]$Nightly, [string]$BinName)
     $ErrorActionPreference = 'Stop'
     function Say([string]$m) { [Console]::Error.WriteLine("forge-install: $m") }
     function Fail([string]$m) { throw $m }
+
+    function Test-ReservedBinName([string]$name) {
+        $stem = if ($name -imatch '\.exe$') { $name.Substring(0, $name.Length - 4) } else { $name }
+        $stem -imatch '^(cc|c\+\+|gcc|g\+\+|clang|clang\+\+|ld|lld|cargo|rustc|rustup|con|prn|aux|nul|com[1-9]|lpt[1-9])$'
+    }
+    function Test-ValidBinName([string]$name) {
+        if ([string]::IsNullOrEmpty($name) -or $name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { return $false }
+        $stem = if ($name -imatch '\.exe$') { $name.Substring(0, $name.Length - 4) } else { $name }
+        if ([string]::IsNullOrEmpty($stem) -or $stem -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { return $false }
+        -not (Test-ReservedBinName $stem)
+    }
+
+    if ([string]::IsNullOrEmpty($BinName) -or $BinName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+        Fail "invalid binary name '$BinName': must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    }
+    if ($BinName -imatch '\.exe$') {
+        $BinName = $BinName.Substring(0, $BinName.Length - 4)
+        if ([string]::IsNullOrEmpty($BinName) -or $BinName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+            Fail "invalid binary name '$BinName': must match ^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        }
+    }
+    if (Test-ReservedBinName $BinName) {
+        Fail "invalid binary name '$BinName': reserved name cannot be used"
+    }
+    if ($BinName -ieq 'forge') { $BinName = 'forge' }
+    $binFile = "$BinName.exe"
 
     $repo = if ($env:FORGE_REPO) { $env:FORGE_REPO } else { '0xtlt/forge' }
     if ($repo -notmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$') {
@@ -107,6 +136,36 @@ function Install-Forge {
         # under `Stop`, so this one call runs with `Continue`.
         $ok = & { $ErrorActionPreference = 'Continue'; & "$unpacked\bin\forge.exe" --forge-version *> $null; $LASTEXITCODE -eq 0 }
         if (-not $ok) { Fail "the forge binary in $asset does not run on this machine" }
+        if ($BinName -ine 'forge') {
+            $supportsBinName = & { $ErrorActionPreference = 'Continue'; & "$unpacked\bin\forge.exe" setup --supports-bin-name *> $null; $LASTEXITCODE -eq 0 }
+            if (-not $supportsBinName) {
+                Fail "Forge $tag does not support custom -BinName installs; install with -Nightly or a release that supports -BinName (nothing was changed)"
+            }
+        }
+
+        $binNameFile = Join-Path $home_ 'bin-name'
+        $prevBinName = $null
+        if ((Test-Path -LiteralPath $binNameFile -PathType Leaf) -and -not (& $isLink $binNameFile)) {
+            $item = Get-Item -LiteralPath $binNameFile -Force
+            if ($item.Length -le 256) {
+                $rawPrev = Get-Content -LiteralPath $binNameFile -TotalCount 1 -ErrorAction SilentlyContinue
+                if ($null -ne $rawPrev) {
+                    $rawPrev = $rawPrev.Trim()
+                    if (Test-ValidBinName $rawPrev) {
+                        if ($rawPrev -imatch '\.exe$') { $rawPrev = $rawPrev.Substring(0, $rawPrev.Length - 4) }
+                        if ($rawPrev -ieq 'forge') { $rawPrev = 'forge' }
+                        $prevBinName = $rawPrev
+                    }
+                }
+            }
+        }
+        $wasDefaultInstall = ($null -eq $prevBinName) -and (Test-Path -LiteralPath (Join-Path $home_ 'bin\forge.exe') -PathType Leaf)
+        function Remove-BinIfPresent([string]$path) {
+            if ((Test-Path -LiteralPath $path) -and -not (Test-Path -LiteralPath $path -PathType Container)) {
+                $old = Join-Path $stage ("old-" + [guid]::NewGuid().ToString('N'))
+                Move-Item -LiteralPath $path -Destination $old
+            }
+        }
 
         # A running forge.exe (or a loaded backend) cannot be replaced, but it
         # can be renamed: move the old file aside, then move the new one in.
@@ -130,7 +189,31 @@ function Install-Forge {
             Install-File $extra (Join-Path $home_ "backend\$($sub.Name)\$plugin")
         }
         Install-File "$unpacked\backend\$plugin" (Join-Path $home_ "backend\$plugin")
-        Install-File "$unpacked\bin\forge.exe" (Join-Path $home_ 'bin\forge.exe')
+        $binPath = Join-Path $home_ "bin\$binFile"
+        if ($BinName -ieq 'forge') {
+            $rforgeStaged = Join-Path $stage 'rforge.exe'
+            Copy-Item -LiteralPath "$unpacked\bin\forge.exe" -Destination $rforgeStaged -Force
+            Install-File "$unpacked\bin\forge.exe" $binPath
+            Install-File $rforgeStaged (Join-Path $home_ 'bin\rforge.exe')
+            if (Test-Path -LiteralPath $binNameFile) {
+                Remove-Item -LiteralPath $binNameFile -Force
+            }
+            if ($prevBinName -and ($prevBinName -ine 'forge') -and ($prevBinName -ine 'rforge')) {
+                Remove-BinIfPresent (Join-Path $home_ "bin\$prevBinName.exe")
+            }
+        } else {
+            Install-File "$unpacked\bin\forge.exe" $binPath
+            $binNameStaged = Join-Path $stage 'bin-name'
+            [IO.File]::WriteAllText($binNameStaged, "$BinName`n")
+            Install-File $binNameStaged $binNameFile
+            Remove-BinIfPresent (Join-Path $home_ 'bin\forge.exe')
+            if ($wasDefaultInstall -and ($BinName -ine 'rforge')) {
+                Remove-BinIfPresent (Join-Path $home_ 'bin\rforge.exe')
+            }
+            if ($prevBinName -and ($prevBinName -ine $BinName) -and ($prevBinName -ine 'forge')) {
+                Remove-BinIfPresent (Join-Path $home_ "bin\$prevBinName.exe")
+            }
+        }
         # An archive without a manifest must not leave the previous release's.
         $manifest = Join-Path $home_ 'manifest.json'
         if (Test-Path -LiteralPath "$unpacked\manifest.json" -PathType Leaf) {
@@ -168,8 +251,8 @@ function Install-Forge {
         try {
             $env:FORGE_HOME = $home_
             Remove-Item Env:FORGE_BACKEND -ErrorAction SilentlyContinue
-            & (Join-Path $home_ 'bin\forge.exe') setup | Out-Host
-            if ($LASTEXITCODE -ne 0) { Fail "forge setup failed; run ``$home_\bin\forge.exe doctor`` for details" }
+            & $binPath setup | Out-Host
+            if ($LASTEXITCODE -ne 0) { Fail "$BinName setup failed; run ``$binPath doctor`` for details" }
         } finally {
             $env:FORGE_HOME = $oldHome
             if ($null -ne $oldBackend) { $env:FORGE_BACKEND = $oldBackend }
@@ -184,6 +267,46 @@ function Install-Forge {
 
     Say "Forge $tag is installed."
     $bin = Join-Path $home_ 'bin'
+    if ($BinName -ieq 'forge') {
+        $otherForge = $null
+        $resolvedBin = (Resolve-Path -LiteralPath $bin).Path.TrimEnd('\')
+        foreach ($cmd in Get-Command forge -CommandType Application -All -ErrorAction SilentlyContinue) {
+            $candDir = (Split-Path -Parent $cmd.Source).TrimEnd('\')
+            if ($candDir -ieq $resolvedBin) { continue }
+            $isForge = $false
+            $proc = $null
+            try {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $cmd.Source
+                $psi.Arguments = '--forge-version'
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardInput = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                $proc.StandardInput.Close()
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                if ($proc.WaitForExit(2000)) {
+                    $isForge = ($proc.ExitCode -eq 0)
+                } else {
+                    try { $proc.Kill() } catch {}
+                    try { [void]$proc.WaitForExit(1000) } catch {}
+                }
+            } catch {
+                $isForge = $false
+            } finally {
+                if ($null -ne $proc) { $proc.Dispose() }
+            }
+            if (-not $isForge) { $otherForge = $cmd.Source; break }
+        }
+        if ($otherForge) {
+            Say "note: another 'forge' binary was found on PATH ($otherForge)"
+            Say "  'rforge.exe' is also installed in $bin so you can use Forge without PATH conflicts."
+            Say "  To avoid placing 'forge.exe' in $bin at all, re-run with: -BinName rforge"
+        }
+    }
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not (($env:Path -split ';') -contains $bin) -and -not (($userPath -split ';') -contains $bin)) {
         Write-Host "`nAdd Forge to your PATH (for new terminals):`n"
@@ -191,11 +314,15 @@ function Install-Forge {
     }
     Write-Host "Windows support is experimental: set FORGE_EXPERIMENTAL_WINDOWS=1 for Forge to compile (else rustc uses LLVM):`n"
     Write-Host "    `$env:FORGE_EXPERIMENTAL_WINDOWS = '1'`n"
-    Write-Host "Then run ``forge doctor``. Update later with ``forge self-update``."
+    if ($BinName -ieq 'forge') {
+        Write-Host "Then run ``forge doctor`` (or ``rforge doctor``). Update later with ``forge self-update``."
+    } else {
+        Write-Host "Then run ``$BinName doctor``. Update later with ``$BinName self-update``."
+    }
 }
 
 try {
-    Install-Forge -Version $Version -Nightly:$Nightly
+    Install-Forge -Version $Version -Nightly:$Nightly -BinName $BinName
 } catch {
     [Console]::Error.WriteLine("forge-install: error: $($_.Exception.Message)")
     # `exit` would close the shell of an `irm | iex` install.

@@ -52,6 +52,14 @@ forge self-update --check    # what is installed and what is available
 forge --version              # Forge's version, then the version of the cargo it wraps
 ```
 
+**Using Foundry's `forge` too?** `install.sh` (and `install.ps1`) installs an `rforge` alias alongside `forge` in `~/.forge/bin`, so `rforge build`, `rforge doctor`, and `rforge self-update` work out of the box without PATH conflicts. To avoid placing `forge` in `~/.forge/bin` at all, install under a custom name with `--bin-name` (or `FORGE_BIN_NAME`):
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --bin-name rforge
+```
+
+On Windows PowerShell, pass `-BinName rforge` (or set `$env:FORGE_BIN_NAME = 'rforge'`). Later `rforge self-update` updates the installed binary name in place without creating `forge`.
+
 ### Tool managers (mise, ubi, ...)
 
 A tool manager that installs a single binary from the GitHub release (for example `mise use ubi:0xtlt/forge`, or mise's `github:` backend) installs the `forge` CLI alone, without the codegen backend. Run `forge setup` once after installing it:
