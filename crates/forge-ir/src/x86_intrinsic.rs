@@ -31,6 +31,8 @@ pub enum X86IntrinsicKind {
     RawCall,
     /// Advisory cache prefetch hint (`prefetch`).
     Prefetch,
+    /// Hardware x86-64 fence instruction (`mfence`, `lfence`, `sfence`).
+    Fence,
     /// Two-operand 128-bit SSE/SSSE3/SSE4.1/AES/SHA vector ALU instruction.
     SseBinary,
     /// Two-operand 128-bit SSE/PCLMUL/SHA/SSE4.1 instruction with an immediate byte.
@@ -294,6 +296,9 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("cpuid", X86IntrinsicKind::RawCall, X86ImmKind::None, false),
     spec("xgetbv", X86IntrinsicKind::RawCall, X86ImmKind::None, false),
     spec("prefetch", X86IntrinsicKind::Prefetch, X86ImmKind::None, false),
+    spec("mfence", X86IntrinsicKind::Fence, X86ImmKind::None, false),
+    spec("lfence", X86IntrinsicKind::Fence, X86ImmKind::None, false),
+    spec("sfence", X86IntrinsicKind::Fence, X86ImmKind::None, false),
 
     // SSE / SSSE3 / SSE4.1 / AES-NI / SHA-NI binary vector ops: (v128, v128) -> v128.
     spec("pmulhw", X86IntrinsicKind::SseBinary, X86ImmKind::None, true),

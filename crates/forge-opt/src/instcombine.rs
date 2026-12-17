@@ -2817,6 +2817,19 @@ fn rejoined(c: &Cx, a: Value, b: Value) -> Option<Value> {
         return None;
     }
     for (lo, hi) in [(a, b), (b, a)] {
+        if let Some(InstData::Binary { op: BinaryOp::Band, args: [x, m] }) = c.def(hi)
+            && let Some(m) = c.ic(m)
+            && m != 0
+        {
+            let k = m.trailing_zeros();
+            let all = mask(ty, u128::MAX);
+            if k > 0 && k < w && m == (all & (all << k)) {
+                let x = c.f.resolve(x);
+                if c.ty(x) == ty && low_part(c, lo, k) == Some(x) {
+                    return Some(x);
+                }
+            }
+        }
         let Some(InstData::Binary { op: BinaryOp::Ishl, args: [h, k] }) = c.def(hi) else { continue };
         let Some(k) = c.ic(k).filter(|&k| k > 0 && k < w as u128) else { continue };
         let k = k as u32;
@@ -3028,10 +3041,18 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
     // Patterns on the defining instructions.
     let da = c.def(a);
     let db = c.def(b);
-    // Shifting back clears exactly the low k bits. Filling them cannot
-    // carry, and the OR overwrites those same bits of the original value.
+    // Shifting back or masking off clears the low bits; adding the exact
+    // complement mask cannot carry, so the add is a bitwise OR on `x`.
     if op == Iadd && (cb.is_some() || ty == Type::I128) {
         for (shift, m, imm) in [(da, b, cb), (db, a, ca)] {
+            if let Some(InstData::Binary { op: Band, args: [x, km] }) = shift
+                && let Some(mask_v) = c.ic(km)
+                && let Some(mv) = imm.or_else(|| const128(c.f, m, 0))
+                && (mask_v & mv) == 0
+                && (mask_v | mv) == all
+            {
+                return Act::Rewrite(InstData::Binary { op: Bor, args: [x, m] });
+            }
             if let Some(InstData::Binary { op: Ishl, args: [hi, l] }) = shift
                 && let Some(InstData::Binary { op: Ushr, args: [x, r] }) = c.def(hi)
                 && let Some(k) = c.ic(l)
@@ -3516,6 +3537,14 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
                         return Act::Rewrite(InstData::Binary { op: Band, args: [x, m] });
                     }
                 }
+            }
+            // `(x >> k) << k` -> `x & (-1 << k)`.
+            if op == Ishl
+                && let Some(InstData::Binary { op: Ushr | Sshr, args: [x, y] }) = da
+                && c.ic(y).is_some_and(|k1| k1 % w as u128 == amt)
+                && let Some(m) = c.konst(ty, all & (all << amt))
+            {
+                return Act::Rewrite(InstData::Binary { op: Band, args: [x, m] });
             }
             if matches!(op, Ishl | Ushr) {
                 if let Some(InstData::Binary { op: op2, args: [x, y] }) = da
@@ -4957,6 +4986,22 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
                     return Act::Rewrite(InstData::Select { cond, args: [a, one] });
                 }
             }
+        }
+    }
+    // `lo <= x && x <= hi` / `x < lo || x > hi` as if-conversion leaves them.
+    if ty == Type::I8 && matches!(cmp, Some(InstData::Icmp { .. })) {
+        let (op, other) = if c.ic(b) == Some(0) {
+            (Some(BinaryOp::Band), a)
+        } else if c.ic(a) == Some(1) {
+            (Some(BinaryOp::Bor), b)
+        } else {
+            (None, a)
+        };
+        if let Some(op) = op
+            && matches!(c.def(other), Some(InstData::Icmp { .. }))
+            && let Some(act) = combine_compares(c, op, cond, other)
+        {
+            return act;
         }
     }
     match cmp {
@@ -7110,7 +7155,7 @@ block0(x: {ty}):
 
     #[test]
     fn shift_roundtrip_requires_matching_shifts_and_mask() {
-        for (op, k, m) in [("ushr", 2, 7), ("ushr", 3, 5), ("sshr", 3, 7)] {
+        for (op, k, m) in [("ushr", 2, 7), ("ushr", 3, 5), ("sshr", 2, 7)] {
             let src = format!("func @f(i32) -> i32 export {{
 block0(x: i32):
   a = iconst.i32 {k}
@@ -8368,5 +8413,111 @@ block2:
         assert_eq!(run_outcome(&m, id_z, &[Val::u64(10), Val::i8(1)], 100).result, Err(forge_interp::Trap::DivByZero));
         assert_eq!(run_outcome(&m, id_z, &[Val::u64(10), Val::i8(0)], 100).result, Ok(vec![Val::u64(10), Val::u64(0)]));
         assert_eq!(run_outcome(&m, id_z, &[Val::u64(u64::MAX), Val::i8(0)], 100).result, Ok(vec![Val::u64(u64::MAX), Val::u64(0)]));
+    }
+
+    #[test]
+    fn shift_right_then_left_folds_to_mask_on_all_widths() {
+        for (ty_name, w, amts) in [
+            ("i8", 8u32, &[1u32, 3, 7][..]),
+            ("i16", 16, &[1, 5, 15]),
+            ("i32", 32, &[1, 8, 31]),
+            ("i64", 64, &[1, 16, 63]),
+            ("i128", 128, &[1, 16, 63]),
+        ] {
+            for rshift in ["ushr", "sshr"] {
+                for &amt in amts {
+                    // Also test unreduced shift amount (amt + w) on the right shift.
+                    for r_amt in [amt, amt + w] {
+                        let src = format!(
+                            "func @f({ty_name}) -> {ty_name} export {{
+block0(x: {ty_name}):
+  k1 = iconst.{ty_name} {r_amt}
+  k2 = iconst.{ty_name} {amt}
+  r = {rshift} x, k1
+  y = ishl r, k2
+  return y
+}}"
+                        );
+                        let orig = parse_module(&src).unwrap();
+                        let mut m = orig.clone();
+                        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+                        crate::run_passes(&["instcombine", "dce"], m.bodies[0].as_mut().unwrap(), &cx);
+                        verify_module(&m).unwrap();
+                        let ir = forge_ir::print::function_to_string(m.bodies[0].as_ref().unwrap(), None);
+                        assert!(ir.contains("band") && !ir.contains("ishl") && !ir.contains(rshift), "{ty_name} {rshift} {r_amt}/{amt}:\n{ir}");
+                        let id = m.decls.func_by_name("f").unwrap();
+                        let samples: &[u128] = &[0, 1, 0x7f, 0x80, 0xaa, 0xffff, 0x1234_5678_9abc_def0, u128::MAX];
+                        for &s in samples {
+                            let val = match w {
+                                8 => Val::i8(s as i8),
+                                16 => Val::i16(s as i16),
+                                32 => Val::i32(s as i32),
+                                64 => Val::u64(s as u64),
+                                128 => Val::new(Type::I128, s),
+                                _ => unreachable!(),
+                            };
+                            forge_interp::check_refines(&run_outcome(&orig, id, &[val], 100), &run_outcome(&m, id, &[val], 100))
+                                .unwrap_or_else(|e| panic!("{ty_name} {rshift} {r_amt}/{amt} x={s:#x}: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // i128 with amt >= 64 cannot fit in sign-extended imm64: must stay valid without panicking.
+        let wide128 = "func @f(i128) -> i128 export {
+block0(x: i128):
+  k = iconst.i128 127
+  r = ushr x, k
+  y = ishl r, k
+  return y
+}";
+        let mut m128 = parse_module(wide128).unwrap();
+        let cx = PassCtx { decls: &m128.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], m128.bodies[0].as_mut().unwrap(), &cx);
+        verify_module(&m128).unwrap();
+    }
+
+    #[test]
+    fn select_of_compares_combines_range_checks() {
+        let src = "func @in_upper(i8) -> i8 export {
+block0(c: i8):
+  lo = iconst.i8 65
+  hi = iconst.i8 90
+  z = iconst.i8 0
+  ge = icmp uge c, lo
+  le = icmp ule c, hi
+  r = select ge, le, z
+  return r
+}
+func @out_upper(i8) -> i8 export {
+block0(c: i8):
+  lo = iconst.i8 65
+  hi = iconst.i8 90
+  one = iconst.i8 1
+  lt = icmp ult c, lo
+  gt = icmp ugt c, hi
+  r = select lt, one, gt
+  return r
+}";
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+        }
+        verify_module(&m).unwrap();
+        for name in ["in_upper", "out_upper"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            let icmps = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Icmp { .. })).count();
+            let selects = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Select { .. })).count();
+            assert_eq!((icmps, selects), (1, 0), "{name}:\n{f}");
+            for c in 0u8..=255 {
+                let args = [Val::i8(c as i8)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                    .unwrap_or_else(|e| panic!("{name} c={c}: {e}"));
+            }
+        }
     }
 }

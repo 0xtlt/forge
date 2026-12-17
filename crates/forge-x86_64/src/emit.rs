@@ -7077,7 +7077,13 @@ impl Emitter<'_> {
                 self.lock_cmpxchg(sz, m, R11H);
                 self.jcc8_back(Cc::Ne, top);
             }
+            // lock or qword ptr [rsp], 0 (clobbers EFLAGS; keeps_flags() is false).
+            // Uses 8-byte width at [rsp] to match the 8-byte return address (avoiding
+            // partial STLF stalls) without relying on a red zone (safe on Linux/macOS/Windows).
+            MInst::SeqCstFence => self.code.extend_from_slice(&[0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00]),
             MInst::Mfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xF0]),
+            MInst::Lfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
+            MInst::Sfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
 
             MInst::SymbolAddr { rd, target, offset, got } => {
                 let d = h(rd);
@@ -8686,7 +8692,10 @@ mod tests {
             // and arithmetic are not looked into.
             def(base),
             MInst::CallInd { rn: other, info: 0 },
+            MInst::SeqCstFence,
             MInst::Mfence,
+            MInst::Lfence,
+            MInst::Sfence,
             MInst::CmpImm { sz: Sz::Q, rn: other, imm: 1 },
         ] {
             let code = [def(other), zero(8), barrier, zero(16), used];

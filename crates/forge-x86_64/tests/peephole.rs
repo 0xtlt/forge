@@ -2837,3 +2837,97 @@ fn sync_atomic_loads_end_the_copy_epoch() {
         (&relaxed, Run::Buffer(want, Some(w0))),
     ]);
 }
+
+#[test]
+fn seqcst_fence_uses_lock_or_rsp_and_clobbers_flags() {
+    assert!(!forge_x86_64::inst::MInst::SeqCstFence.keeps_flags());
+    let lock_or_rsp = [0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00];
+    let mfence = [0x0F, 0xAE, 0xF0];
+    let lfence = [0x0F, 0xAE, 0xE8];
+    let sfence = [0x0F, 0xAE, 0xF8];
+
+    // Explicit hardware fence intrinsics must emit exact mfence/lfence/sfence bytes,
+    // never `lock or qword ptr [rsp], 0`.
+    for (sym, want) in [
+        ("__forge_x86_mfence", mfence),
+        ("__forge_x86_lfence", lfence),
+        ("__forge_x86_sfence", sfence),
+    ] {
+        let f = compile(&format!(
+            "decl @{sym}() import
+func @f() export {{
+block0:
+  call @{sym}()
+  return
+}}"
+        ));
+        assert_eq!(count(&f.code, &want), 1, "{sym}: expected {:02x?} in {:02x?}", want, f.code);
+        assert_eq!(count(&f.code, &lock_or_rsp), 0, "{sym}: unexpected lock or [rsp], 0: {:02x?}", f.code);
+    }
+
+    // Compare used both before (select) and after (brif) a SeqCst fence:
+    // flags from before the fence must NOT be reused after `lock or qword ptr [rsp], 0`.
+    let cmp_across_fence = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  a = iconst.i64 11
+  b = iconst.i64 29
+  c = icmp eq x, y
+  s0 = select c, a, b
+  fence seqcst
+  brif c, block1, block2
+block1:
+  r1 = iadd s0, a
+  return r1
+block2:
+  r2 = iadd s0, b
+  return r2
+}",
+    );
+    // Bitwise `and` flags must NOT be reused across a SeqCst fence either.
+    let and_across_fence = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  m = iconst.i64 3
+  a = iconst.i64 100
+  b = iconst.i64 200
+  k = band x, m
+  s0 = select k, a, b
+  fence seqcst
+  s1 = select k, y, a
+  r = iadd s0, s1
+  return r
+}",
+    );
+    for (name, f) in [("cmp_across_fence", &cmp_across_fence), ("and_across_fence", &and_across_fence)] {
+        assert_eq!(count(&f.code, &lock_or_rsp), 1, "{name}: expected lock or qword ptr [rsp], 0: {:02x?}", f.code);
+        assert_eq!(count(&f.code, &mfence), 0, "{name}: unexpected mfence: {:02x?}", f.code);
+    }
+
+    run(
+        "fence-flags",
+        &[
+            (
+                &cmp_across_fence,
+                Run::Values(vec![
+                    (0, 0, 22),
+                    (7, 7, 22),
+                    (0, 1, 58),
+                    (7, 8, 58),
+                    (u64::MAX, u64::MAX, 22),
+                    (u64::MAX, 0, 58),
+                ]),
+            ),
+            (
+                &and_across_fence,
+                Run::Values(vec![
+                    (0, 5, 300),
+                    (4, 5, 300),
+                    (1, 5, 105),
+                    (3, 7, 107),
+                    (u64::MAX, 9, 109),
+                ]),
+            ),
+        ],
+    );
+}

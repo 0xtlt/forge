@@ -4803,11 +4803,19 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         store_v(fx, ret, r, rt);
         return;
     }
-    // x86: spin-loop hint and fences.
+    // x86: spin-loop hint and explicit hardware fences.
     match name {
         "llvm.x86.sse2.pause" => return,
-        "llvm.x86.sse2.mfence" | "llvm.x86.sse2.lfence" | "llvm.x86.sse.sfence" => {
-            fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
+        "llvm.x86.sse2.mfence" => {
+            fx.lib_call("__forge_x86_mfence", &[], &[], &[]);
+            return;
+        }
+        "llvm.x86.sse2.lfence" => {
+            fx.lib_call("__forge_x86_lfence", &[], &[], &[]);
+            return;
+        }
+        "llvm.x86.sse.sfence" => {
+            fx.lib_call("__forge_x86_sfence", &[], &[], &[]);
             return;
         }
         // `_addcarry_u{32,64}` / `_subborrow_u{32,64}`: baseline `adc`/`sbb`,

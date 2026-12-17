@@ -55,9 +55,10 @@ use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let x86_64 = cx.decls.x86_64;
     let mut changed = false;
     for (h, b) in crate::vectorize::two_block_loops(f) {
-        changed |= try_memset(f, h, b) || try_memset_countdown(f, h, b);
+        changed |= try_memset(f, h, b, x86_64) || try_memset_countdown(f, h, b, x86_64);
     }
     if changed {
         remove_unreachable_blocks(f);
@@ -449,7 +450,7 @@ impl FillByte {
         if ty == Type::I8 && invariant {
             return Some(Self::Invariant(value));
         }
-        let (_, bits) = iconst_of(f, value)?;
+        let (_, bits) = const_of(f, value)?;
         let byte = bits as u8;
         (1..ty.bytes()).all(|i| (bits >> (8 * i)) as u8 == byte).then_some(Self::Constant(byte))
     }
@@ -466,7 +467,81 @@ impl FillByte {
     }
 }
 
-fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
+/// The pointer form of [`try_memset`] (`for x in s.iter_mut() { *x = k }`).
+///
+/// Requires `MemFlags::NOTRAP` so that whenever `p != end` on entry, the loop
+/// stays within a single valid object (implying `p < end` and
+/// `(end - p) % sizeof(T) == 0`, with no address-space wraparound).
+#[allow(clippy::too_many_arguments)]
+fn memset_pointer_walk(f: &mut Function, h: Block, b: Block, p: Value, end: Value, store: Inst, exit: Block, exit_args: &[Value]) -> bool {
+    if exit == h || exit == b {
+        return false;
+    }
+    let InstData::Store { flags, value, offset, .. } = *f.inst(store) else { return false };
+    let vty = f.value_type(value);
+    if flags.contains(MemFlags::VOLATILE)
+        || !flags.contains(MemFlags::NOTRAP)
+        || !matches!(vty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64)
+    {
+        return false;
+    }
+    let in_loop = |f: &Function, v: Value| match f.value_def(f.resolve(v)) {
+        ValueDef::Param(pb, _) => pb == h || pb == b,
+        ValueDef::Result(i, _) => f.block_insts(h).contains(&i) || f.block_insts(b).contains(&i),
+        ValueDef::Alias(_) => true,
+    };
+    if in_loop(f, end) || exit_args.iter().any(|&a| in_loop(f, a)) {
+        return false;
+    }
+    let invariant = !in_loop(f, value);
+    let Some(byte) = FillByte::from_store(f, value, invariant) else { return false };
+    for &blk in &f.layout {
+        if blk == h || blk == b {
+            continue;
+        }
+        for &i in f.block_insts(blk) {
+            let mut bad = false;
+            f.for_each_arg(i, |v| bad |= in_loop(f, f.resolve(v)));
+            if bad {
+                return false;
+            }
+        }
+    }
+    let pty = f.ptr_ty();
+    f.blocks[h.index()].insts.clear();
+    let m = f.create_block();
+    let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Ne, args: [p, end] }, Type::I8);
+    f.append_inst(h, ci);
+    let mc = f.block_call(m, &[]);
+    let ec = f.block_call(exit, exit_args);
+    let br = f.make_inst(InstData::Brif { cond: cv, then_dest: mc, else_dest: ec }, &[]);
+    f.append_inst(h, br);
+    let at = f.layout.iter().position(|&x| x == h).unwrap();
+    f.layout.insert(at + 1, m);
+    let mut mi: Vec<Inst> = Vec::new();
+    let k = byte.materialize(f, &mut mi);
+    let (li, len) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [end, p] }, pty);
+    mi.push(li);
+    let mut dst = p;
+    if offset != 0 {
+        let (oi, oc) = make1(f, const_data(pty, offset as i64 as u64 as u128).unwrap(), pty);
+        let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [p, oc] }, pty);
+        mi.extend([oi, ai]);
+        dst = av;
+    }
+    mi.push(f.make_inst(InstData::MemOp { kind: MemOpKind::Set, args: [dst, k, len] }, &[]));
+    let ec2 = f.block_call(exit, exit_args);
+    mi.push(f.make_inst(InstData::Jump { dest: ec2 }, &[]));
+    for i in mi {
+        f.append_inst(m, i);
+    }
+    true
+}
+
+fn try_memset(f: &mut Function, h: Block, b: Block, x86_64: bool) -> bool {
+    if f.name == "memset" {
+        return false;
+    }
     let hp = f.block_params(h);
     if hp.len() != 1 || f.entry_block() == Some(b) {
         return false;
@@ -490,7 +565,10 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
         (false, true) => (false, then_dest),
         _ => return false,
     };
-    if !hbody.iter().all(|&i| matches!(f.inst(i), InstData::Icmp { .. } | InstData::Iconst { .. })) {
+    if !hbody.iter().all(|&i| {
+        matches!(f.inst(i), InstData::Icmp { .. } | InstData::Iconst { .. })
+            || (x86_64 && matches!(f.inst(i), InstData::Fconst { .. }))
+    }) {
         return false;
     }
     let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond)) else { return false };
@@ -507,7 +585,12 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     }
     // Body (constants aside, in any order): [idx = p << s;] addr = base + (p | idx);
     // store k, addr + off; p' = p + 1; jump H(p').
-    let bi: Vec<Inst> = f.block_insts(b).iter().copied().filter(|&i| !matches!(f.inst(i), InstData::Iconst { .. })).collect();
+    let bi: Vec<Inst> = f
+        .block_insts(b)
+        .iter()
+        .copied()
+        .filter(|&i| !matches!(f.inst(i), InstData::Iconst { .. }) && !(x86_64 && matches!(f.inst(i), InstData::Fconst { .. })))
+        .collect();
     let Some((&bt, brest)) = bi.split_last() else { return false };
     let InstData::Jump { dest } = *f.inst(bt) else { return false };
     if dest.block != h || f.list(dest.args).len() != 1 {
@@ -532,6 +615,14 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     let InstData::Binary { op: BinaryOp::Iadd, args: [i0, i1] } = *f.inst(ni) else { return false };
     let (i0, i1) = (f.resolve(i0), f.resolve(i1));
     let one = if i0 == p { i1 } else if i1 == p { i0 } else { return false };
+    // A slice iterator walks a pointer: store k at p + off, step p by the
+    // store size, until p == end. The bytes are end - p0 from p0 + off.
+    // Gated to x86-64: on AArch64 inline NEON vector fills outperform memset calls.
+    let vsize = u128::from(f.value_type(value).bytes());
+    if x86_64 && addr == p && ne_form && defs.len() == 1 && iconst_of(f, one).map(|x| x.1) == Some(vsize) {
+        let exit_args: Vec<Value> = f.list(exit.args).to_vec();
+        return memset_pointer_walk(f, h, b, p, n, store, exit.block, &exit_args);
+    }
     if iconst_of(f, one).map(|x| x.1) != Some(1) {
         return false;
     }
@@ -566,9 +657,11 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     // (modulo 2^32) are the ones the loop writes unless it covers the whole
     // address space, address 0 included, which is in no object.
     let vty = f.value_type(value);
+    let ok_ty = matches!(vty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        || (x86_64 && matches!(vty, Type::F32 | Type::F64));
     if flags.contains(MemFlags::VOLATILE)
         || (f.ptr_32 && !flags.contains(MemFlags::NOTRAP))
-        || !matches!(vty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        || !ok_ty
         || vty.bytes() != 1 << shift
     {
         return false;
@@ -650,7 +743,10 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
 
 /// The countdown form (see the module docs): `H(c, i)` stores and tests
 /// `c`, `B` decrements it.
-fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
+fn try_memset_countdown(f: &mut Function, h: Block, b: Block, x86_64: bool) -> bool {
+    if f.name == "memset" {
+        return false;
+    }
     let hp = f.block_params(h).to_vec();
     let pty = f.ptr_ty();
     if hp.len() != 2 || hp.iter().any(|&p| f.value_type(p) != pty) || matches!(f.entry_block(), Some(e) if e == h || e == b) {
@@ -662,7 +758,11 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
         ValueDef::Alias(_) => true,
     };
     let no_consts = |f: &Function, blk: Block| -> Vec<Inst> {
-        f.block_insts(blk).iter().copied().filter(|&i| !matches!(f.inst(i), InstData::Iconst { .. })).collect()
+        f.block_insts(blk)
+            .iter()
+            .copied()
+            .filter(|&i| !matches!(f.inst(i), InstData::Iconst { .. }) && !(x86_64 && matches!(f.inst(i), InstData::Fconst { .. })))
+            .collect()
     };
     // B: c' = c - 1; jump H(c', i') (either parameter order).
     let [dec, bt] = no_consts(f, b)[..] else { return false };
@@ -764,9 +864,11 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     // One byte repeated, adjacent stores that cannot trap (so the count
     // `c0 + 1` does not wrap).
     let vty = f.value_type(value);
+    let ok_ty = matches!(vty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        || (x86_64 && matches!(vty, Type::F32 | Type::F64));
     if flags.contains(MemFlags::VOLATILE)
         || !flags.contains(MemFlags::NOTRAP)
-        || !matches!(vty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        || !ok_ty
         || vty.bytes() != 1 << shift
     {
         return false;
@@ -865,7 +967,12 @@ block3:
 }";
 
     fn fill_pass(src: &str, expected: bool) -> Module {
+        fill_pass_target(src, false, expected)
+    }
+
+    fn fill_pass_target(src: &str, x86_64: bool, expected: bool) -> Module {
         let mut m = forge_ir::parse::parse_module(src).unwrap();
+        m.decls.x86_64 = x86_64;
         let f = m.bodies[0].as_mut().unwrap();
         assert_eq!(run(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None }), expected);
         forge_ir::verify::verify_module(&m).unwrap();
@@ -941,6 +1048,183 @@ block3:
         vm.mem.slice_mut(base, 9).unwrap()[1] = 0x82;
         assert_eq!(vm.call("fill", &[Val::ptr(base), Val::u64(7)]).unwrap()[0].as_u64(), 8);
         assert_eq!(vm.mem.slice(base, 9).unwrap(), &[0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0]);
+    }
+
+    #[test]
+    fn pointer_walk_and_float_zero_fills_are_x86_64_only_and_reject_unsound_cases() {
+        // Slice-iterator pointer walk storing +0.0f32 -> memset on x86-64, inline on AArch64.
+        let ptr_walk_f32 = "func @fill(ptr, ptr) export {
+block0(p0: ptr, end: ptr):
+  jump block1(p0)
+block1(p: ptr):
+  more = icmp ne p, end
+  brif more, block2, block3
+block2:
+  z = fconst.f32 0x0
+  store notrap z, p
+  step = iconst.i64 4
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}";
+        // Non-x86-64 (AArch64 / wasm32) keeps inline vector fill loops intact.
+        fill_pass_target(ptr_walk_f32, false, false);
+        let m = fill_pass_target(ptr_walk_f32, true, true);
+        let f = m.bodies[0].as_ref().unwrap();
+        let count = |op| f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count();
+        assert_eq!((count("memset"), count("store")), (1, 0), "{f}");
+        let mut vm = Interpreter::new(&m);
+        let base = vm.mem.malloc(24).unwrap();
+        // Empty slice (p == end) must not touch memory.
+        vm.mem.slice_mut(base, 24).unwrap().fill(0x55);
+        vm.call("fill", &[Val::ptr(base), Val::ptr(base)]).unwrap();
+        assert!(vm.mem.slice(base, 24).unwrap().iter().all(|&b| b == 0x55));
+        // Non-empty slice fills exact byte range.
+        vm.call("fill", &[Val::ptr(base + 4), Val::ptr(base + 20)]).unwrap();
+        for (i, &v) in vm.mem.slice(base, 24).unwrap().iter().enumerate() {
+            assert_eq!(v, if (4..20).contains(&i) { 0 } else { 0x55 });
+        }
+
+        // Integer pointer walk is also x86-64 only.
+        let ptr_walk_i8 = "func @fill(ptr, ptr, i8) export {
+block0(p0: ptr, end: ptr, byte: i8):
+  jump block1(p0)
+block1(p: ptr):
+  more = icmp ne p, end
+  brif more, block2, block3
+block2:
+  store notrap byte, p
+  step = iconst.i64 1
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}";
+        fill_pass_target(ptr_walk_i8, false, false);
+        fill_pass_target(ptr_walk_i8, true, true);
+
+        // Pointer walk with non-zero store offset and +0.0f64.
+        let ptr_walk_f64_off = "func @fill(ptr, ptr) export {
+block0(p0: ptr, end: ptr):
+  jump block1(p0)
+block1(p: ptr):
+  more = icmp ne p, end
+  brif more, block2, block3
+block2:
+  z = fconst.f64 0x0
+  store notrap z, p+8
+  step = iconst.i64 8
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}";
+        fill_pass_target(ptr_walk_f64_off, false, false);
+        let m64 = fill_pass_target(ptr_walk_f64_off, true, true);
+        let mut vm64 = Interpreter::new(&m64);
+        let b64 = vm64.mem.malloc(32).unwrap();
+        vm64.mem.slice_mut(b64, 32).unwrap().fill(0xaa);
+        vm64.call("fill", &[Val::ptr(b64), Val::ptr(b64 + 16)]).unwrap();
+        for (i, &v) in vm64.mem.slice(b64, 32).unwrap().iter().enumerate() {
+            assert_eq!(v, if (8..24).contains(&i) { 0 } else { 0xaa });
+        }
+
+        // Negative zero (-0.0f32 = 0x8000_0000, -0.0f64 = 0x8000_0000_0000_0000) has
+        // non-identical bytes and must NOT become a memset.
+        fill_pass_target(&ptr_walk_f32.replace("fconst.f32 0x0", "fconst.f32 0x80000000"), true, false);
+        fill_pass_target(&ptr_walk_f64_off.replace("fconst.f64 0x0", "fconst.f64 0x8000000000000000"), true, false);
+
+        // Pointer walk without `notrap` must be rejected (guards wraparound / non-divisible length).
+        fill_pass_target(&ptr_walk_f32.replace("store notrap", "store"), true, false);
+
+        // Pointer walk passing loop phi `p` in `exit_args` must be rejected.
+        let ptr_walk_exit_p = "func @fill(ptr, ptr) -> ptr export {
+block0(p0: ptr, end: ptr):
+  jump block1(p0)
+block1(p: ptr):
+  more = icmp ne p, end
+  brif more, block2, block3(p)
+block2:
+  z = fconst.f32 0x0
+  store notrap z, p
+  step = iconst.i64 4
+  next = iadd p, step
+  jump block1(next)
+block3(res: ptr):
+  return res
+}";
+        fill_pass_target(ptr_walk_exit_p, true, false);
+
+        // Indexed f32 +0.0 fill becomes memset on x86-64, stays inline on AArch64; -0.0 is rejected.
+        let indexed_f32 = "func @fill(ptr, i64) export {
+block0(base: ptr, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  jump block1(zero)
+block1(i: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  off = ishl i, two
+  addr = iadd base, off
+  z = fconst.f32 0x0
+  store notrap z, addr
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}";
+        fill_pass_target(indexed_f32, false, false);
+        fill_pass_target(indexed_f32, true, true);
+        fill_pass_target(&indexed_f32.replace("fconst.f32 0x0", "fconst.f32 0x80000000"), true, false);
+    }
+
+    #[test]
+    fn memset_function_is_not_rewritten_into_self_recursion() {
+        let indexed_memset = BYTE_FILL.replace("func @fill(", "func @memset(");
+        let countdown_memset = "func @memset(ptr, i64) -> i64 export {
+block0(base: ptr, n: i64):
+  byte = load.i8 base+1
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, n)
+block1(i: i64, remaining: i64):
+  addr = iadd base, i
+  store notrap byte, addr
+  next = iadd i, one
+  brif remaining, block2, block3
+block2:
+  less = isub remaining, one
+  jump block1(next, less)
+block3:
+  return next
+}";
+        let ptr_walk_memset = "func @memset(ptr, ptr, i8) export {
+block0(p0: ptr, end: ptr, byte: i8):
+  jump block1(p0)
+block1(p: ptr):
+  more = icmp ne p, end
+  brif more, block2, block3
+block2:
+  store notrap byte, p
+  step = iconst.i64 1
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}";
+        for x86_64 in [false, true] {
+            for src in [&indexed_memset, countdown_memset, ptr_walk_memset] {
+                let m = fill_pass_target(src, x86_64, false);
+                let f = m.bodies[0].as_ref().unwrap();
+                assert!(
+                    !f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::MemOp { kind: MemOpKind::Set, .. })),
+                    "memset must not rewrite to MemOp::Set (x86_64={x86_64}):\n{f}"
+                );
+            }
+        }
     }
 }
 
@@ -1019,6 +1303,27 @@ block3:
         assert!(changed);
         let f = m.bodies[0].as_ref().unwrap();
         assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::MemOp { kind: MemOpKind::Set, .. })), "{f}");
+    }
+
+    #[test]
+    fn ptr32_pointer_walk_is_declined_on_non_x86_64() {
+        let src = "ptr32
+func @fill(i32, i32) export {
+block0(p0: i32, end: i32):
+  jump block1(p0)
+block1(p: i32):
+  more = icmp ne p, end
+  brif more, block2, block3
+block2:
+  z = fconst.f32 0x0
+  store notrap z, p-4
+  step = iconst.i32 4
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}";
+        assert!(!pass(src).0);
     }
 }
 

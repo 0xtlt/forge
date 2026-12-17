@@ -275,7 +275,7 @@ impl<'a> Lower<'a> {
             }
             InstData::Fence { order } => {
                 if order == AtomicOrdering::SeqCst {
-                    self.emit(MInst::Mfence);
+                    self.emit(MInst::SeqCstFence);
                 }
             }
             // Used by the frame layout (stack slot coloring) only.
@@ -3429,6 +3429,18 @@ impl<'a> Lower<'a> {
                 let rm = self.reg(args[1]);
                 self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
             }
+            K::Fence => {
+                if !args.is_empty() || !sig.params.is_empty() || !sig.returns.is_empty() {
+                    return unsupported("fence intrinsic signature");
+                }
+                let mi = match spec.name {
+                    "mfence" => MInst::Mfence,
+                    "lfence" => MInst::Lfence,
+                    "sfence" => MInst::Sfence,
+                    _ => return unsupported(format!("fence intrinsic {}", spec.name)),
+                };
+                self.emit(mi);
+            }
             K::Prefetch => {
                 if args.len() != 4
                     || sig.params.iter().map(|p| p.ty).collect::<Vec<_>>() != [Type::PTR, Type::I32, Type::I32, Type::I32]
@@ -4805,6 +4817,45 @@ block1(v6: i64, v7: i64):
     }
 
     #[test]
+    fn hardware_fence_intrinsics_lower_separately_from_seqcst_fence() {
+        for (sym, expected) in [
+            ("__forge_x86_mfence", MInst::Mfence),
+            ("__forge_x86_lfence", MInst::Lfence),
+            ("__forge_x86_sfence", MInst::Sfence),
+        ] {
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(sym, Signature::new(&[], &[]), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", Signature::new(&[], &[]));
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            b.call(callee, &[], &[]);
+            b.ret(&[]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|&&i| i == expected).count(), 1, "{sym}: {:?}", c.insts);
+            assert!(!c.insts.contains(&MInst::SeqCstFence), "{sym} must not emit SeqCstFence: {:?}", c.insts);
+        }
+
+        let decls = ModuleDecls::default();
+        let mut f = Function::new("test_seqcst", Signature::new(&[], &[]));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        b.fence(forge_ir::AtomicOrdering::SeqCst);
+        b.ret(&[]);
+        b.seal_all_blocks();
+        let mut c = super::super::LowerCtx::default();
+        Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert_eq!(c.insts.iter().filter(|&&i| i == MInst::SeqCstFence).count(), 1, "{:?}", c.insts);
+        assert!(!c.insts.contains(&MInst::Mfence), "{:?}", c.insts);
+    }
+
+    #[test]
     fn sse_comparisons_keep_predicate_and_operand_order() {
         for (name, expected) in [("cmpps", sse::CMPPS), ("cmpss", sse::CMPSS),
             ("cmppd", sse::CMPPD), ("cmpsd", sse::CMPSD)] {
@@ -5587,6 +5638,7 @@ block0(s: f64, v: v128):
                 K::RawCall if spec.name == "cpuid" => (vec![Type::I32, Type::I32], vec![Type::I64, Type::I64]),
                 K::RawCall => (vec![Type::I32], vec![Type::I64]),
                 K::Prefetch => (vec![Type::PTR, Type::I32, Type::I32, Type::I32], vec![]),
+                K::Fence => (vec![], vec![]),
                 K::SseBinary | K::SseBinaryImm => (vec![Type::V128, Type::V128], vec![Type::V128]),
                 K::SseUnary | K::SseUnaryImm | K::SseEstimate | K::SseConvert => (vec![Type::V128], vec![Type::V128]),
                 K::SseScalarCvtToSi => {
@@ -5765,6 +5817,9 @@ block0(s: f64, v: v128):
                         | MInst::CallInd { .. }
                         | MInst::RawCall { .. }
                         | MInst::Prefetch { .. }
+                        | MInst::Mfence
+                        | MInst::Lfence
+                        | MInst::Sfence
                         | MInst::VexBroadcastMem { .. }
                         | MInst::VexMaskLoad { .. }
                         | MInst::VexMaskStore { .. }

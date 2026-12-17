@@ -958,7 +958,7 @@ impl Analyzer<'_> {
                 // Lane-wise vector op.
                 let shape = Self::shape(ty)?;
                 if !(self.target.widen_loads && op == BinaryOp::Imul && ty == Type::I64 && unsigned_dword(f, a) && unsigned_dword(f, b)) {
-                    vbinary_ok(op, shape)?;
+                    vbinary_ok(op, shape, self.target)?;
                 }
                 // On x86-64, avoid emitting slow scalarized shift loops:
                 // - constant shifts are native on i16/i32/i64 (and i8 ishl/ushr);
@@ -1055,7 +1055,8 @@ impl Analyzer<'_> {
                     if let (Kind::Uni { stride: 0, hoist: hl }, Kind::Uni { stride: 0, hoist: hr }) = (kl, kr) {
                         return Some(Kind::Uni { stride: 0, hoist: hl && hr });
                     }
-                    Self::shape(ty)?;
+                    let shape = Self::shape(ty)?;
+                    vbinary_ok(BinaryOp::Umax, shape, self.target)?;
                     self.record_width(ty)?;
                     self.vec_operand(lhs, depth)?;
                     self.vec_operand(rhs, depth)?;
@@ -1146,7 +1147,7 @@ fn vector_intcc(f: &Function, cc: IntCC, args: [Value; 2]) -> IntCC {
     }
 }
 
-fn vbinary_ok(op: BinaryOp, shape: VecShape) -> Option<()> {
+fn vbinary_ok(op: BinaryOp, shape: VecShape, target: Target) -> Option<()> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
         matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
@@ -1154,7 +1155,10 @@ fn vbinary_ok(op: BinaryOp, shape: VecShape) -> Option<()> {
         match op {
             // No 64-bit lane multiply on NEON.
             Imul => shape != VecShape::I64x2,
-            Iadd | Isub | Band | Bor | Bxor | Ishl | Ushr | Sshr | Smin | Smax | Umin | Umax => true,
+            // x86-64 lowers 64-bit lane min/max scalarized through the stack;
+            // AArch64 NEON lowers them in registers with cmgt/cmhi + bsl.
+            Smin | Smax | Umin | Umax => !(target.x86_64 && shape.lane_bits() == 64),
+            Iadd | Isub | Band | Bor | Bxor | Ishl | Ushr | Sshr => true,
             _ => false,
         }
     };
@@ -2064,12 +2068,37 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 continue;
             }
         }
+        // `hit |= cond` / `ok &= cond` on a 0/1 value that starts as 0 or 1:
+        // equivalent to unsigned maximum / minimum of 0/1 lanes.
+        // On AArch64, 64-bit compares process only 2 lanes per vector and pay
+        // narrowing overhead into 8-bit lanes, so skip 64-bit Icmp there.
+        let op = match op {
+            BinaryOp::Bor | BinaryOp::Band
+                if ty == Type::I8
+                    && (x == p) != (y == p)
+                    && matches!(
+                        f.value_inst_data(if x == p { y } else { x }),
+                        Some(&InstData::Icmp { args: [cmp_a, _], .. })
+                            if target.x86_64 || f.value_type(cmp_a) != Type::I64
+                    )
+                    && entries.iter().all(|&(t, e)| {
+                        f.list(edge(f, t, e as usize).args).get(k).is_some_and(|&v| iconst_of(f, f.resolve(v)).is_some_and(|(_, c)| c <= 1))
+                    }) =>
+            {
+                if op == BinaryOp::Bor { BinaryOp::Umax } else { BinaryOp::Umin }
+            }
+            _ => op,
+        };
         let other = match op {
             BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax if x == p => y,
             BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax if y == p => x,
             BinaryOp::Isub if x == p && y != p => y,
             _ => return None,
         };
+        // x86-64 lowers 64-bit min/max lanes one by one through the stack.
+        if target.x86_64 && ty == Type::I64 && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax) {
+            return None;
+        }
         // `r` feeds only its update, the update only the latch.
         let upd = a;
         if !defined_in_loop(upd) || uses.get(&p).copied().unwrap_or(0) != 1 || uses.get(&upd).copied().unwrap_or(0) != 1 {
@@ -3078,7 +3107,7 @@ fn analyze_grouped(
                     GroupExpr::Load { inst0: insts[0], flags: common_flags }
                 }
                 InstData::Binary { op, .. } => {
-                    vbinary_ok(op, shape)?;
+                    vbinary_ok(op, shape, self.an.target)?;
                     let mut lhs_v = TupleVals::new();
                     let mut rhs_v = TupleVals::new();
                     for &bi in &insts {
@@ -8851,5 +8880,364 @@ block3:
         verify_module(&am).unwrap();
         let af = am.body(am.decls.func_by_name("dot").unwrap()).unwrap();
         assert!(af.layout_insts().any(|(_, i)| matches!(*af.inst(i), InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F32x8, .. })), "{af}");
+    }
+
+    #[test]
+    fn boolean_or_and_reductions_vectorize_and_refine() {
+        for (op, cc, rhs, expected_red, init) in [
+            ("bor", "eq", 0u8, BinaryOp::Umax, 0u8),
+            ("bor", "eq", 0u8, BinaryOp::Umax, 1u8),
+            ("band", "ult", 128u8, BinaryOp::Umin, 1u8),
+            ("band", "ult", 128u8, BinaryOp::Umin, 0u8),
+        ] {
+            let src = format!(
+                r#"
+func @scan_u8(ptr, i64) -> i8 export {{
+block0(p: ptr, n: i64):
+  z = iconst.i64 0
+  init = iconst.i8 {init}
+  jump block1(z, init)
+block1(i: i64, acc: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  at = iadd p, i
+  x = load.i8 notrap at
+  k = iconst.i8 {rhs}
+  cond = icmp {cc} x, k
+  next_acc = {op} acc, cond
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, next_acc)
+block3:
+  return acc
+}}
+"#
+            );
+            let orig = parse_module(&src).unwrap();
+            let mut opt = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut opt,
+                crate::OptLevel::O3,
+                None,
+                "x86_64-unknown-linux-gnu",
+                crate::InlinePolicy::Default,
+            );
+            verify_module(&opt).unwrap();
+            let f = opt.body(opt.decls.func_by_name("scan_u8").unwrap()).unwrap();
+            assert!(
+                f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VReduce { op: r, shape: VecShape::I8x16, .. } if r == expected_red)),
+                "expected {expected_red:?} VReduce for {op} init={init}:\n{f}"
+            );
+
+            // Verify AArch64 also vectorizes 8-bit bool reductions.
+            let mut arm = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut arm,
+                crate::OptLevel::O3,
+                None,
+                "aarch64-unknown-linux-gnu",
+                crate::InlinePolicy::Default,
+            );
+            verify_module(&arm).unwrap();
+            let af = arm.body(arm.decls.func_by_name("scan_u8").unwrap()).unwrap();
+            assert!(
+                af.layout_insts().any(|(_, i)| matches!(*af.inst(i), InstData::VReduce { op: r, shape: VecShape::I8x16, .. } if r == expected_red)),
+                "expected AArch64 {expected_red:?} VReduce for {op} init={init}:\n{af}"
+            );
+
+            // Verify wasm32 with simd128 does not emit unsupported VReduce on i8x16.
+            let wasm_src = format!(
+                r#"ptr32
+func @scan_u8_w(i32, i32) -> i8 export {{
+block0(p: i32, n: i32):
+  z = iconst.i32 0
+  init = iconst.i8 {init}
+  jump block1(z, init)
+block1(i: i32, acc: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  at = iadd p, i
+  x = load.i8 notrap at
+  k = iconst.i8 {rhs}
+  cond = icmp {cc} x, k
+  next_acc = {op} acc, cond
+  one = iconst.i32 1
+  inext = iadd i, one
+  jump block1(inext, next_acc)
+block3:
+  return acc
+}}
+"#
+            );
+            let mut wm = parse_module(&wasm_src).unwrap();
+            wm.decls.wasm_features.insert(forge_ir::WasmFeatures::SIMD128);
+            let wcx = PassCtx { decls: &wm.decls, level: crate::OptLevel::O3, attrs: None };
+            let _ = run(wm.bodies[0].as_mut().unwrap(), &wcx);
+            verify_module(&wm).unwrap();
+            let wf = wm.bodies[0].as_ref().unwrap();
+            assert!(
+                !wf.layout_insts().any(|(_, i)| matches!(wf.inst(i), InstData::VReduce { .. })),
+                "wasm32 must not emit unsupported VReduce:\n{wf}"
+            );
+
+            // Check semantics for 0-trip, short, exact-vector, and scalar-tail lengths.
+            for n in [0usize, 1, 7, 15, 16, 17, 32, 35, 64, 67] {
+                for pattern in [0u8, 1, 2, 3] {
+                    let mut buf = vec![1u8; n.max(1)];
+                    match pattern {
+                        0 => buf.fill(0),
+                        1 => buf.fill(200),
+                        2 if n > 0 => buf[n - 1] = 200,
+                        3 if n > 0 => buf[0] = 0,
+                        _ => {}
+                    }
+                    let mut vm_o = forge_interp::Interpreter::new(&orig);
+                    let mut vm_p = forge_interp::Interpreter::new(&opt);
+                    let po = vm_o.mem.malloc(buf.len() as u64).unwrap();
+                    let pp = vm_p.mem.malloc(buf.len() as u64).unwrap();
+                    vm_o.mem.slice_mut(po, buf.len() as u64).unwrap().copy_from_slice(&buf);
+                    vm_p.mem.slice_mut(pp, buf.len() as u64).unwrap().copy_from_slice(&buf);
+                    let ro = vm_o.call("scan_u8", &[forge_interp::Val::ptr(po), forge_interp::Val::u64(n as u64)]).unwrap();
+                    let rp = vm_p.call("scan_u8", &[forge_interp::Val::ptr(pp), forge_interp::Val::u64(n as u64)]).unwrap();
+                    assert_eq!(ro, rp, "op={op} init={init} n={n} pattern={pattern}");
+                }
+            }
+        }
+
+        // Non-boolean initial accumulator (2) must NOT be rewritten to umax.
+        let non_bool = r#"
+func @scan_bad_init(ptr, i64) -> i8 export {
+block0(p: ptr, n: i64):
+  z = iconst.i64 0
+  init = iconst.i8 2
+  jump block1(z, init)
+block1(i: i64, acc: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  at = iadd p, i
+  x = load.i8 notrap at
+  zero = iconst.i8 0
+  cond = icmp eq x, zero
+  next_acc = bor acc, cond
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, next_acc)
+block3:
+  return acc
+}
+"#;
+        let mut m = parse_module(non_bool).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(!loop_vectorize(f), "non-0/1 init must not vectorize as umax:\n{f}");
+
+        // Multi-entry loop with narrowing i32 compare feeding an i8 `|=` reduction.
+        let multi_i32 = r#"
+func @scan_i32_multi(ptr, i64, i8) -> i8 export {
+block0(p: ptr, n: i64, flag: i8):
+  z = iconst.i64 0
+  init0 = iconst.i8 0
+  init1 = iconst.i8 1
+  brif flag, block1(z, init1), block1(z, init0)
+block1(i: i64, acc: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  two = iconst.i64 2
+  off = ishl i, two
+  at = iadd p, off
+  x = load.i32 notrap at
+  k = iconst.i32 42
+  cond = icmp eq x, k
+  next_acc = bor acc, cond
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, next_acc)
+block3:
+  return acc
+}
+"#;
+        let orig_mi = parse_module(multi_i32).unwrap();
+        for x86_64 in [true, false] {
+            let mut opt_mi = orig_mi.clone();
+            opt_mi.decls.x86_64 = x86_64;
+            let cx_mi = PassCtx { decls: &opt_mi.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(opt_mi.bodies[0].as_mut().unwrap(), &cx_mi), "i32 multi-entry bool reduction should vectorize (x86_64={x86_64})");
+            verify_module(&opt_mi).unwrap();
+            for flag in [0i8, 1i8] {
+                for n in [0usize, 1, 3, 4, 5, 16, 19] {
+                    for hit in [false, true] {
+                        let mut vals = vec![7u32; n.max(1)];
+                        if hit && n > 0 {
+                            vals[n - 1] = 42;
+                        }
+                        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        let mut vm_o = forge_interp::Interpreter::new(&orig_mi);
+                        let mut vm_p = forge_interp::Interpreter::new(&opt_mi);
+                        let po = vm_o.mem.malloc(bytes.len() as u64).unwrap();
+                        let pp = vm_p.mem.malloc(bytes.len() as u64).unwrap();
+                        vm_o.mem.slice_mut(po, bytes.len() as u64).unwrap().copy_from_slice(&bytes);
+                        vm_p.mem.slice_mut(pp, bytes.len() as u64).unwrap().copy_from_slice(&bytes);
+                        let ro = vm_o
+                            .call("scan_i32_multi", &[forge_interp::Val::ptr(po), forge_interp::Val::u64(n as u64), forge_interp::Val::i8(flag)])
+                            .unwrap();
+                        let rp = vm_p
+                            .call("scan_i32_multi", &[forge_interp::Val::ptr(pp), forge_interp::Val::u64(n as u64), forge_interp::Val::i8(flag)])
+                            .unwrap();
+                        assert_eq!(ro, rp, "x86_64={x86_64} flag={flag} n={n} hit={hit}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bool_reduction_i64_icmp_skipped_on_aarch64_but_enabled_on_x86_64() {
+        for (ty, shift) in [(Type::I8, 0), (Type::I16, 1), (Type::I32, 2), (Type::I64, 3)] {
+            for (op, init) in [("bor", 0), ("band", 1)] {
+                let addr_step = if shift == 0 {
+                    "  at = iadd p, i".to_string()
+                } else {
+                    format!("  sh = iconst.i64 {shift}\n  off = ishl i, sh\n  at = iadd p, off")
+                };
+                let src = format!(
+                    r#"
+func @scan_{ty}_{op}(ptr, i64) -> i8 export {{
+block0(p: ptr, n: i64):
+  z = iconst.i64 0
+  init = iconst.i8 {init}
+  jump block1(z, init)
+block1(i: i64, acc: i8):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+{addr_step}
+  x = load.{ty} notrap at
+  k = iconst.{ty} 7
+  cond = icmp ult x, k
+  next_acc = {op} acc, cond
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext, next_acc)
+block3:
+  return acc
+}}
+"#
+                );
+                let mut mx = parse_module(&src).unwrap();
+                mx.decls.x86_64 = true;
+                let cx_x = PassCtx { decls: &mx.decls, level: crate::OptLevel::O3, attrs: None };
+                assert!(run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should vectorize {ty} {op} bool reduction");
+                verify_module(&mx).unwrap();
+
+                let mut ma = parse_module(&src).unwrap();
+                ma.decls.x86_64 = false;
+                let cx_a = PassCtx { decls: &ma.decls, level: crate::OptLevel::O3, attrs: None };
+                let changed_a = run(ma.bodies[0].as_mut().unwrap(), &cx_a);
+                verify_module(&ma).unwrap();
+                assert_eq!(changed_a, ty != Type::I64, "AArch64 bool reduction expectation mismatch for {ty} {op}");
+            }
+        }
+    }
+
+    #[test]
+    fn u64_usub_sat_declined_on_x86_64_but_vectorized_on_aarch64() {
+        let src = r#"
+func @usub_sat_u64(ptr, ptr, ptr, i64) export {
+  noalias_args 0 1 2
+block0(pa: ptr, pb: ptr, pc: ptr, n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  aa = iadd pa, off
+  ab = iadd pb, off
+  ac = iadd pc, off
+  x = load.i64 notrap aa
+  y = load.i64 notrap ab
+  d, of = usub_overflow x, y
+  zero = iconst.i64 0
+  r = select of, zero, d
+  store notrap r, ac
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext)
+block3:
+  return
+}
+"#;
+        let mut mx = parse_module(src).unwrap();
+        mx.decls.x86_64 = true;
+        let cx_x = PassCtx { decls: &mx.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(!run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should decline u64 saturating_sub");
+
+        let mut ma = parse_module(src).unwrap();
+        ma.decls.x86_64 = false;
+        let cx_a = PassCtx { decls: &ma.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(ma.bodies[0].as_mut().unwrap(), &cx_a), "AArch64 should vectorize u64 saturating_sub");
+        verify_module(&ma).unwrap();
+    }
+
+    #[test]
+    fn i64_minmax_declined_on_x86_64_but_vectorized_on_aarch64() {
+        for op in ["umax", "umin", "smax", "smin"] {
+            let red_src = fold_kernel(Type::I64, op, 0);
+            let mut mx = parse_module(&red_src).unwrap();
+            mx.decls.x86_64 = true;
+            let cx_x = PassCtx { decls: &mx.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(!run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should decline i64 {op} reduction");
+
+            let mut ma = parse_module(&red_src).unwrap();
+            ma.decls.x86_64 = false;
+            let cx_a = PassCtx { decls: &ma.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(ma.bodies[0].as_mut().unwrap(), &cx_a), "AArch64 should vectorize i64 {op} reduction");
+            verify_module(&ma).unwrap();
+
+            // Elementwise 64-bit min/max store loop.
+            let map_src = format!(
+                r#"
+func @map_{op}(ptr, ptr, ptr, i64) export {{
+  noalias_args 0 1 2
+block0(pa: ptr, pb: ptr, pc: ptr, n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  aa = iadd pa, off
+  ab = iadd pb, off
+  ac = iadd pc, off
+  x = load.i64 notrap aa
+  y = load.i64 notrap ab
+  r = {op} x, y
+  store notrap r, ac
+  one = iconst.i64 1
+  inext = iadd i, one
+  jump block1(inext)
+block3:
+  return
+}}
+"#
+            );
+            let mut mxe = parse_module(&map_src).unwrap();
+            mxe.decls.x86_64 = true;
+            let cx_xe = PassCtx { decls: &mxe.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(!run(mxe.bodies[0].as_mut().unwrap(), &cx_xe), "x86-64 should decline elementwise i64 {op}");
+
+            let mut mae = parse_module(&map_src).unwrap();
+            mae.decls.x86_64 = false;
+            let cx_ae = PassCtx { decls: &mae.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(mae.bodies[0].as_mut().unwrap(), &cx_ae), "AArch64 should vectorize elementwise i64 {op}");
+            verify_module(&mae).unwrap();
+        }
     }
 }
