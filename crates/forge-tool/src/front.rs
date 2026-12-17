@@ -3348,6 +3348,9 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
             format!("forge: warning: {what}: using LLVM for it and for the host libraries it links, and continuing the build")
         };
     }
+    if let Some(mac) = reason.strip_prefix(crate::wrapper::HOST_LIB_REASON) {
+        return format!("forge: warning: `{krate}` (a host library of the proc-macro {mac}) is compiled with LLVM");
+    }
     let what = backend_failure(krate, reason);
     if earlier {
         format!("forge: warning: {what} in an earlier build: `{krate}` is compiled with LLVM")
@@ -7291,17 +7294,52 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         eprintln!("{warning}");
     }
     // The units an earlier build gave up on are compiled with LLVM without
-    // another attempt: say it in every build that has them.
-    for line in log.lines().filter(|l| l.starts_with("llvm\t")) {
-        let f: Vec<&str> = line.split('\t').collect();
-        // A host library that went back to LLVM with a proc-macro: the
-        // proc-macro's line says it.
-        if f.get(4).is_some_and(|r| r.starts_with(crate::wrapper::HOST_LIB_REASON)) {
+    // another attempt: say it in every build that has them, including
+    // up-to-date proc-macros and host libraries recorded in `.forge-host/`.
+    let mut earlier_llvm: Vec<(String, String)> = log
+        .lines()
+        .filter(|l| l.starts_with("llvm\t"))
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            (f.len() >= 2).then(|| (f[1].to_string(), f.get(4).copied().unwrap_or("").to_string()))
+        })
+        .collect();
+    if !strict
+        && let Some((store_root, _, _)) = &host_state
+        && let Some(prof) = profile_dir_name(&parsed.profile)
+    {
+        let ws_hint = cached_ws_root.get_or_insert_with(|| workspace_root(&project_dir)).clone();
+        let build_dir = cached_build_dir.get_or_insert_with(|| {
+            resolve_build_dir_exact(parsed, &cwd, &project_dir, ws_hint.as_deref(), Some(&tc))
+        });
+        if let Ok(dir) = build_dir {
+            earlier_llvm.extend(crate::wrapper::persisted_host_llvm_fallbacks(&dir.join(prof), store_root));
+        }
+    }
+    let mut host_lib_earlier: Vec<(String, String)> = Vec::new();
+    for (krate, reason) in earlier_llvm {
+        if reason.starts_with(crate::wrapper::HOST_LIB_REASON) {
+            host_lib_earlier.push((krate, reason));
             continue;
         }
-        if !warned.iter().any(|w| w == f[1]) {
-            eprintln!("{}", fallback_warning(f[1], f.get(4).unwrap_or(&""), true));
-            warned.push(f[1].to_string());
+        if !warned.iter().any(|w| w == &krate) {
+            eprintln!("{}", fallback_warning(&krate, &reason, true));
+            warned.push(krate);
+        }
+    }
+    for (krate, reason) in host_lib_earlier {
+        // A host library that went back to LLVM with a proc-macro: skip only
+        // when the owning proc-macro was already reported above.
+        let owner = reason
+            .strip_prefix(crate::wrapper::HOST_LIB_REASON)
+            .and_then(|rest| rest.strip_prefix('`'))
+            .and_then(|rest| rest.strip_suffix('`'));
+        if owner.is_some_and(|mac| warned.iter().any(|w| w == mac)) {
+            continue;
+        }
+        if !warned.iter().any(|w| w == &krate) {
+            eprintln!("{}", fallback_warning(&krate, &reason, true));
+            warned.push(krate);
         }
     }
     // `--no-llvm-fallback`: what the backend failed on, and LLVM did not
@@ -7310,7 +7348,17 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     for line in log.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let why = match f[0] {
-            "refused" => format!("{}: LLVM would compile it", backend_failure(f[1], f.get(4).unwrap_or(&""))),
+            "refused" => {
+                let reason = f.get(4).unwrap_or(&"");
+                if let Some(what) = reason.strip_prefix(crate::wrapper::HOST_REASON) {
+                    format!(
+                        "the proc-macro `{}`, compiled by the Forge backend, {what}: LLVM would compile it and the host libraries it links",
+                        f[1]
+                    )
+                } else {
+                    format!("{}: LLVM would compile it", backend_failure(f[1], reason))
+                }
+            }
             crate::wrapper::REFUSED_UNIT => format!("`{}` {}", f[1], f.get(4).unwrap_or(&"")),
             _ => continue,
         };
