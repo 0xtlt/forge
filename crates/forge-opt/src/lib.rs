@@ -61,6 +61,7 @@ pub mod polyiv;
 pub mod pgo;
 pub mod pgo_split;
 mod prefix_lut;
+pub mod countdown;
 mod guarded_args;
 mod merge_steps;
 pub mod muldiv;
@@ -199,6 +200,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
+    Pass { name: "countdown", run: countdown::run },
     Pass { name: "promote", run: promote::run },
     Pass { name: "loop_loads", run: loop_loads::run },
     Pass { name: "carry_store", run: carry::run },
@@ -361,7 +363,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "loop_fill" | "rotate" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
+            | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
             "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
@@ -537,6 +539,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "cfg_simplify",
             "loop_idiom",
             "rotate",
+            "countdown",
             "promote",
             "dce",
             "cfg_simplify",
@@ -580,6 +583,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "jump_thread",
             "branch_dup",
             "rotate",
+            "countdown",
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
@@ -661,6 +665,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "jump_thread",
             "branch_dup",
             "rotate",
+            "countdown",
             // Rotated loops run their body at least once: what they keep
             // storing to one location is stored once on exit.
             "promote",
@@ -801,18 +806,18 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "dse" | "fsched" | "reassoc" | "poly_iv"
                         | "layout" | "compact" | "coiv" | "modiv" | "hoist" | "sink"
-                        | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
+                        | "bump" | "rotate" | "countdown" | "branch_dup" | "slp" | "slp_pairs"
                 ),
                 dirties_thread: !matches!(
                     name,
                     "ro_args" | "dce" | "dse" | "memcpyopt" | "heap2stack" | "heapfwd"
                         | "fsched" | "reassoc" | "layout" | "compact" | "hoist" | "sink"
-                        | "bump" | "rotate" | "branch_dup" | "slp" | "slp_pairs"
+                        | "bump" | "rotate" | "countdown" | "branch_dup" | "slp" | "slp_pairs"
                         | "small_copy" | "slice_cmp"
                 ),
                 dirties_mem: !matches!(
                     name,
-                    "ro_args" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
+                    "ro_args" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate" | "countdown"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
@@ -820,7 +825,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 dirties_heap: !matches!(
                     name,
-                    "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate"
+                    "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate" | "countdown"
                         | "branch_dup" | "slp" | "slp_pairs" | "fsched" | "reassoc" | "layout"
                         | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
@@ -836,7 +841,7 @@ pub(crate) fn options() -> &'static Options {
                     "ro_args" | "dce" | "dse" | "fsched" | "reassoc"
                         | "memcpyopt" | "heapfwd" | "eqprop" | "coiv" | "modiv" | "poly_iv"
                         | "slp" | "slp_pairs" | "hoist" | "sink" | "tagphi"
-                        | "sroa" | "instcombine" | "cse" | "licm"
+                        | "sroa" | "instcombine" | "cse" | "licm" | "countdown"
                 ),
                 cfg_read_first: matches!(
                     name,
