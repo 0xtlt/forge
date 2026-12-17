@@ -39,9 +39,29 @@ struct Cx<'a> {
     /// `memcmp` calls whose result is only compared with zero (any order).
     memcmp_sign: &'a [Inst],
     uses: &'a mut [u32],
+    /// Definition-site unsigned upper bounds recorded before strength-reducing
+    /// `udiv`/`urem` (`u128::MAX` = unknown).
+    known_umax: &'a mut Vec<u128>,
+    /// Block-scoped unsigned upper bounds from dominating branches.
+    dom_bounds: &'a [(Value, u128)],
 }
 
 impl Cx<'_> {
+    fn umax(&self, v: Value) -> u128 {
+        umax_bounded(self.f, v, 0, 4, self.known_umax, self.dom_bounds)
+    }
+    fn record_umax(&mut self, v: Value, bound: u128) {
+        let rv = self.f.resolve(v);
+        let full = mask(self.f.value_type(rv), u128::MAX);
+        if bound >= full {
+            return;
+        }
+        let idx = rv.index();
+        if idx >= self.known_umax.len() {
+            self.known_umax.resize(idx + 1, u128::MAX);
+        }
+        self.known_umax[idx] = self.known_umax[idx].min(bound);
+    }
     fn konst(&mut self, ty: Type, bits: u128) -> Option<Value> {
         let (i, v) = make_const(self.f, ty, bits)?;
         self.out.push(i);
@@ -132,6 +152,7 @@ struct CombineScratch {
     memcmp_eq: Vec<Inst>,
     memcmp_sign: Vec<Inst>,
     memcmp_calls: Vec<(Value, Inst, bool)>,
+    known_umax: Vec<u128>,
 }
 
 thread_local! {
@@ -392,8 +413,15 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     // Operands only need resolving once something has been replaced (passes
     // leave no aliased operands behind).
     let mut alias_bloom = 0u64;
-    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_sign, memcmp_calls } = sc;
+    let dom_bounds = if order.len() > 1 { DomUpperBounds::compute(f, order, ana.as_ref().unwrap()) } else { None };
+    let mut cur_bounds: SmallVec<[(Value, u128); 8]> = SmallVec::new();
+    let CombineScratch { mut out, mut uses, memcmp_eq, memcmp_sign, memcmp_calls, mut known_umax } = sc;
+    known_umax.clear();
     for &b in order {
+        cur_bounds.clear();
+        if let Some(db) = &dom_bounds {
+            db.fill_for_block(f, b, &mut cur_bounds);
+        }
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
         let mut dirty_out = false;
         out.clear();
@@ -455,7 +483,16 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             loop {
                 let prev_len = out.len();
                 let act = {
-                    let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq, memcmp_sign: &memcmp_sign, uses: &mut uses };
+                    let mut c = Cx {
+                        f,
+                        out: &mut out,
+                        decls,
+                        memcmp_eq: &memcmp_eq,
+                        memcmp_sign: &memcmp_sign,
+                        uses: &mut uses,
+                        known_umax: &mut known_umax,
+                        dom_bounds: &cur_bounds,
+                    };
                     simplify(&mut c, inst)
                 };
                 if !dirty_out && (out.len() != prev_len || !matches!(act, Act::Keep)) {
@@ -536,8 +573,11 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         && memcmp_eq.capacity() <= 1 << 16
         && memcmp_sign.capacity() <= 1 << 16
         && memcmp_calls.capacity() <= 1 << 16
+        && known_umax.capacity() <= 1 << 16
     {
-        let _ = COMBINE_SCRATCH.try_with(|s| *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_sign, memcmp_calls });
+        let _ = COMBINE_SCRATCH.try_with(|s| {
+            *s.borrow_mut() = CombineScratch { out, uses, memcmp_eq, memcmp_sign, memcmp_calls, known_umax };
+        });
     }
     changed
 }
@@ -1518,6 +1558,253 @@ fn same_value(f: &Function, a: Value, b: Value) -> bool {
     }
 }
 
+/// Dominating branch upper bounds (`icmp` + `brif` targeting a
+/// single-predecessor block), stored as two persistent linked chains per block
+/// (unsigned upper bounds `u(x) <= k` and non-negative signed upper bounds
+/// `s(x) <= k`).
+struct DomUpperBounds {
+    umax_arena: Vec<(Value, u128, u32)>,
+    block_umax: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum BranchFact {
+    Umax(Value, u128),
+    Smax(Value, u128),
+}
+
+impl DomUpperBounds {
+    fn compute(f: &Function, order: &[Block], ana: &crate::util::Analyses) -> Option<Self> {
+        let cfg = &ana.cfg;
+        let mut raw_facts: Vec<(Block, BranchFact)> = Vec::new();
+        for &b in order {
+            let Some(term) = f.terminator(b) else { continue };
+            let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+            if then_dest.block == else_dest.block {
+                continue;
+            }
+            let then_single = cfg.preds(then_dest.block).len() == 1;
+            let else_single = cfg.preds(else_dest.block).len() == 1;
+            if !then_single && !else_single {
+                continue;
+            }
+            let Some(&InstData::Icmp { cc, args: [lhs, rhs] }) = f.value_inst_data(f.resolve(cond)) else { continue };
+            let (x, cc, k) = match (iconst_of(f, lhs), iconst_of(f, rhs)) {
+                (None, Some((_, k))) => (f.resolve(lhs), cc, k),
+                (Some((_, k)), None) => (f.resolve(rhs), cc.swap(), k),
+                _ => continue,
+            };
+            let ty = f.value_type(x);
+            if !ty.is_int() {
+                continue;
+            }
+            let full = mask(ty, u128::MAX);
+            let smax = fold::signed_max_bits(ty);
+            let push_unsigned = |raw_facts: &mut Vec<(Block, BranchFact)>, target: Block, val: Value, bound: u128| {
+                let vty = f.value_type(val);
+                let vfull = mask(vty, u128::MAX);
+                if bound < vfull {
+                    raw_facts.push((target, BranchFact::Umax(val, bound)));
+                }
+                match f.value_inst_data(val) {
+                    Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => {
+                        let a = f.resolve(arg);
+                        let afull = mask(f.value_type(a), u128::MAX);
+                        let ab = bound.min(afull);
+                        if ab < afull {
+                            raw_facts.push((target, BranchFact::Umax(a, ab)));
+                        }
+                    }
+                    Some(&InstData::Unary { op: UnaryOp::Sext, arg, .. })
+                        if bound <= fold::signed_max_bits(vty) =>
+                    {
+                        let a = f.resolve(arg);
+                        let asmax = fold::signed_max_bits(f.value_type(a));
+                        let ab = bound.min(asmax);
+                        if ab < mask(f.value_type(a), u128::MAX) {
+                            raw_facts.push((target, BranchFact::Umax(a, ab)));
+                        }
+                    }
+                    // Modular range check `(base - lo) <=u bound` with `lo + bound <= full`
+                    // proves `lo <=u base <=u lo + bound`.
+                    Some(&InstData::Binary { op: BinaryOp::Isub, args: [base, c] }) => {
+                        if let Some((_, lo)) = iconst_of(f, c)
+                            && let Some(hi) = lo.checked_add(bound)
+                            && hi < vfull
+                        {
+                            raw_facts.push((target, BranchFact::Umax(f.resolve(base), hi)));
+                        }
+                    }
+                    Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b2] }) => {
+                        let pair = iconst_of(f, b2)
+                            .map(|(_, off)| (a, off))
+                            .or_else(|| iconst_of(f, a).map(|(_, off)| (b2, off)));
+                        if let Some((base, off)) = pair {
+                            let lo = mask(vty, off.wrapping_neg());
+                            if let Some(hi) = lo.checked_add(bound)
+                                && hi < vfull
+                            {
+                                raw_facts.push((target, BranchFact::Umax(f.resolve(base), hi)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            let push_signed = |raw_facts: &mut Vec<(Block, BranchFact)>, target: Block, val: Value, bound: u128| {
+                raw_facts.push((target, BranchFact::Smax(val, bound)));
+                if let Some(&InstData::Unary { op: UnaryOp::Sext, arg, .. }) = f.value_inst_data(val) {
+                    let a = f.resolve(arg);
+                    let asmax = fold::signed_max_bits(f.value_type(a));
+                    if bound <= asmax {
+                        raw_facts.push((target, BranchFact::Smax(a, bound)));
+                    }
+                }
+            };
+            match cc {
+                IntCC::Ule if then_single => push_unsigned(&mut raw_facts, then_dest.block, x, k),
+                IntCC::Ult if then_single && k > 0 => push_unsigned(&mut raw_facts, then_dest.block, x, k - 1),
+                IntCC::Ugt if else_single => push_unsigned(&mut raw_facts, else_dest.block, x, k),
+                IntCC::Uge if else_single && k > 0 => push_unsigned(&mut raw_facts, else_dest.block, x, k - 1),
+                IntCC::Eq if then_single => push_unsigned(&mut raw_facts, then_dest.block, x, k),
+                IntCC::Ne if else_single => push_unsigned(&mut raw_facts, else_dest.block, x, k),
+                IntCC::Sle => {
+                    let sk = sext(ty, k);
+                    if then_single && sk >= 0 {
+                        push_signed(&mut raw_facts, then_dest.block, x, sk as u128);
+                    }
+                    if else_single && sk >= -1 && smax < full {
+                        push_unsigned(&mut raw_facts, else_dest.block, x, smax);
+                    }
+                }
+                IntCC::Slt => {
+                    let sk = sext(ty, k);
+                    if then_single && sk > 0 {
+                        push_signed(&mut raw_facts, then_dest.block, x, (sk - 1) as u128);
+                    }
+                    if else_single && sk >= 0 && smax < full {
+                        push_unsigned(&mut raw_facts, else_dest.block, x, smax);
+                    }
+                }
+                IntCC::Sgt => {
+                    let sk = sext(ty, k);
+                    if then_single && sk >= -1 && smax < full {
+                        push_unsigned(&mut raw_facts, then_dest.block, x, smax);
+                    }
+                    if else_single && sk >= 0 {
+                        push_signed(&mut raw_facts, else_dest.block, x, sk as u128);
+                    }
+                }
+                IntCC::Sge => {
+                    let sk = sext(ty, k);
+                    if then_single && sk >= 0 && smax < full {
+                        push_unsigned(&mut raw_facts, then_dest.block, x, smax);
+                    }
+                    if else_single && sk > 0 {
+                        push_signed(&mut raw_facts, else_dest.block, x, (sk - 1) as u128);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if raw_facts.is_empty() {
+            return None;
+        }
+        let dt = forge_ir::analysis::DomTree::compute(f, cfg);
+        let mut by_block: Vec<SmallVec<[BranchFact; 2]>> = vec![SmallVec::new(); f.blocks.len()];
+        for (blk, fact) in raw_facts {
+            if dt.idom(blk).is_some() {
+                by_block[blk.index()].push(fact);
+            }
+        }
+        let mut umax_arena: Vec<(Value, u128, u32)> = Vec::new();
+        let mut smax_arena: Vec<(Value, u128, u32)> = Vec::new();
+        let mut block_umax = vec![u32::MAX; f.blocks.len()];
+        let mut block_smax = vec![u32::MAX; f.blocks.len()];
+        let lookup = |arena: &[(Value, u128, u32)], mut head: u32, v: Value| -> Option<u128> {
+            let mut best = None;
+            let mut steps = 0;
+            while head != u32::MAX && steps < 32 {
+                let (bv, k, prev) = arena[head as usize];
+                if bv == v {
+                    best = Some(best.map_or(k, |b: u128| b.min(k)));
+                }
+                head = prev;
+                steps += 1;
+            }
+            best
+        };
+        for &b in order {
+            let mut uh = dt.idom(b).map_or(u32::MAX, |p| block_umax[p.index()]);
+            let mut sh = dt.idom(b).map_or(u32::MAX, |p| block_smax[p.index()]);
+            for &fact in &by_block[b.index()] {
+                match fact {
+                    BranchFact::Umax(v, k) => {
+                        let mut eff = k;
+                        if eff <= fold::signed_max_bits(f.value_type(v))
+                            && let Some(sk) = lookup(&smax_arena, sh, v)
+                        {
+                            eff = eff.min(sk);
+                        }
+                        if lookup(&umax_arena, uh, v).is_none_or(|old| eff < old) {
+                            let idx = umax_arena.len() as u32;
+                            umax_arena.push((v, eff, uh));
+                            uh = idx;
+                        }
+                    }
+                    BranchFact::Smax(v, sk) => {
+                        if lookup(&smax_arena, sh, v).is_none_or(|old| sk < old) {
+                            let idx = smax_arena.len() as u32;
+                            smax_arena.push((v, sk, sh));
+                            sh = idx;
+                        }
+                        let smax_ty = fold::signed_max_bits(f.value_type(v));
+                        let nonneg = lookup(&umax_arena, uh, v).is_some_and(|u| u <= smax_ty)
+                            || umax_of(f, v, 0) <= smax_ty;
+                        if nonneg && lookup(&umax_arena, uh, v).is_none_or(|old| sk < old) {
+                            let idx = umax_arena.len() as u32;
+                            umax_arena.push((v, sk, uh));
+                            uh = idx;
+                        }
+                    }
+                }
+            }
+            block_umax[b.index()] = uh;
+            block_smax[b.index()] = sh;
+        }
+        if umax_arena.is_empty() {
+            return None;
+        }
+        Some(Self { umax_arena, block_umax })
+    }
+
+    fn fill_for_block(&self, f: &Function, b: Block, out: &mut SmallVec<[(Value, u128); 8]>) {
+        let mut head = self.block_umax[b.index()];
+        let mut steps = 0;
+        while head != u32::MAX && steps < 32 {
+            let (v, k, prev) = self.umax_arena[head as usize];
+            let rv = f.resolve(v);
+            if let Some(entry) = out.iter_mut().find(|(ev, _)| *ev == rv) {
+                entry.1 = entry.1.min(k);
+            } else if out.len() < 16 {
+                out.push((rv, k));
+            }
+            head = prev;
+            steps += 1;
+        }
+    }
+}
+
+/// High 128 bits of the 256-bit unsigned product `a * b`.
+fn umulhi_u128(a: u128, b: u128) -> u128 {
+    let m = u128::from(u64::MAX);
+    let (a0, a1) = (a & m, a >> 64);
+    let (b0, b1) = (b & m, b >> 64);
+    let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+    let mid = (p00 >> 64) + (p01 & m) + (p10 & m);
+    p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64)
+}
+
 /// An upper bound on the unsigned value of `v`.
 pub fn umax_of(f: &Function, v: Value, depth: u32) -> u128 {
     umax_upto(f, v, depth, 4)
@@ -1525,17 +1812,41 @@ pub fn umax_of(f: &Function, v: Value, depth: u32) -> u128 {
 
 /// `umax_of` looking `limit` instructions deep.
 pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
-    let umax_of = |f: &Function, v: Value, depth: u32| umax_upto(f, v, depth, limit);
-    let ty = f.value_type(v);
+    umax_bounded(f, v, depth, limit, &[], &[])
+}
+
+fn umax_bounded(
+    f: &Function,
+    v: Value,
+    depth: u32,
+    limit: u32,
+    known_umax: &[u128],
+    dom_bounds: &[(Value, u128)],
+) -> u128 {
+    let umax_of = |f: &Function, v: Value, depth: u32| umax_bounded(f, v, depth, limit, known_umax, dom_bounds);
+    let rv = f.resolve(v);
+    let ty = f.value_type(rv);
     let full = mask(ty, u128::MAX);
-    if ty.is_float() || depth > limit {
+    if ty.is_float() {
         return full;
     }
-    let Some(d) = f.value_inst_data(v) else { return full };
+    let mut cap = full;
+    if let Some(&k) = known_umax.get(rv.index()) {
+        cap = cap.min(k);
+    }
+    for &(bv, k) in dom_bounds {
+        if bv == rv {
+            cap = cap.min(k);
+        }
+    }
+    if cap == 0 || depth > limit {
+        return cap;
+    }
+    let Some(d) = f.value_inst_data(rv) else { return cap };
     let r = match *d {
         InstData::Iconst { ty, imm } => mask(ty, imm as i128 as u128),
         InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
-        InstData::Overflow { .. } if matches!(f.values[f.resolve(v).index()].def, ValueDef::Result(_, 1)) => 1,
+        InstData::Overflow { .. } if matches!(f.values[rv.index()].def, ValueDef::Result(_, 1)) => 1,
         InstData::VBitmask { shape, .. } => (1 << shape.lanes()) - 1,
         InstData::Load { flags, .. } if flags.contains(MemFlags::BOOL) => 1,
         // A narrowed value is at most what it was, and at most what the
@@ -1574,6 +1885,42 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
                 Some((_, c)) if c != 0 => umax_of(f, a, depth + 1) / c,
                 _ => umax_of(f, a, depth + 1),
             },
+            BinaryOp::Sdiv => match iconst_of(f, b) {
+                Some((_, c)) if c != 0 && c <= fold::signed_max_bits(ty) => {
+                    let ma = umax_of(f, a, depth + 1);
+                    if ma <= fold::signed_max_bits(ty) { ma / c } else { full }
+                }
+                _ => full,
+            },
+            BinaryOp::Srem => match iconst_of(f, b) {
+                Some((_, c)) if c != 0 && c <= fold::signed_max_bits(ty) => {
+                    let ma = umax_of(f, a, depth + 1);
+                    if ma <= fold::signed_max_bits(ty) { (c - 1).min(ma) } else { full }
+                }
+                _ => full,
+            },
+            BinaryOp::Imul => {
+                let ma = umax_of(f, a, depth + 1);
+                if ma == 0 {
+                    0
+                } else {
+                    let mb = umax_of(f, b, depth + 1);
+                    match ma.checked_mul(mb) {
+                        Some(p) if p <= full => p,
+                        _ => full,
+                    }
+                }
+            }
+            BinaryOp::Umulhi => {
+                let ma = umax_of(f, a, depth + 1);
+                if ma == 0 {
+                    0
+                } else {
+                    let mb = umax_of(f, b, depth + 1);
+                    let w = ty.bits();
+                    if w <= 64 { (ma * mb) >> w } else { umulhi_u128(ma, mb) }
+                }
+            }
             BinaryOp::Bor | BinaryOp::Bxor => {
                 let ma = umax_of(f, a, depth + 1);
                 if ma == full {
@@ -1621,7 +1968,7 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
         }
         _ => full,
     };
-    r.min(full)
+    r.min(cap)
 }
 
 fn simplify(c: &mut Cx, inst: Inst) -> Act {
@@ -2027,10 +2374,26 @@ const MAX_MEMOP_INLINE: u128 = 64;
 
 /// Expands a small memcpy/memmove/memset between non-stack pointers (stack
 /// slots are left to SROA, which chunks along their field layout).
+///
+/// On x86-64, constant-length `memcpy` of 16 bytes or more from a non-data
+/// source stays a `MemOp` so `memcpyopt`, inlining/SROA, and the x86-64
+/// backend's 16-byte SSE2 `movups` lowering handle it directly without
+/// scalarizing into GPR pairs. Other targets (such as AArch64 and wasm32)
+/// expand `memcpy` to scalar chunks, and `memmove` always expands to scalar
+/// chunks so small loop-carried arrays stay promotable to registers and avoid
+/// store-to-load forwarding stalls.
 fn expand_memop(c: &mut Cx, kind: MemOpKind, dst: Value, src: Value, len: u64) -> bool {
     use crate::alias::{Base, decompose};
     let is_slot = |c: &Cx, v: Value| matches!(decompose(c.f, v, 0).0, Base::Slot(_));
     if is_slot(c, dst) || (kind != MemOpKind::Set && is_slot(c, src)) {
+        return false;
+    }
+    if c.decls.x86_64
+        && !c.f.ptr_32
+        && kind == MemOpKind::Copy
+        && len >= 16
+        && !matches!(decompose(c.f, src, 0).0, Base::Sym(Symbol::Data(_)))
+    {
         return false;
     }
     let mut chunks: smallvec::SmallVec<[(i32, Type); 8]> = smallvec::SmallVec::new();
@@ -2145,7 +2508,7 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
     if let Some(term) = guarded_switch(c.f, arg, table) {
         return Act::Rewrite(term);
     }
-    if umax_of(c.f, arg, 0) <= 1 {
+    if c.umax(arg) <= 1 {
         let (t, e) = (dest_for(c, 1), dest_for(c, 0));
         return Act::Rewrite(InstData::Brif { cond: arg, then_dest: t, else_dest: e });
     }
@@ -2206,7 +2569,7 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
         }
         return Act::Keep;
     }
-    if op == UToF && from.is_int() && umax_of(c.f, arg, 0) <= fold::signed_max_bits(from) {
+    if op == UToF && from.is_int() && c.umax(arg) <= fold::signed_max_bits(from) {
         return Act::Rewrite(InstData::Unary { op: SToF, ty, arg });
     }
     let Some(inner) = c.def(arg) else { return Act::Keep };
@@ -2581,7 +2944,7 @@ fn pow2_reciprocal(ty: Type, c: u128) -> Option<u128> {
     Some(sign | inv << mant_bits)
 }
 
-fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> Act {
+fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> Act {
     use BinaryOp::*;
     let ty = c.ty(a);
     let ca = const_of(c.f, a).map(|x| x.1);
@@ -3228,16 +3591,24 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if k == 0 {
                 return Act::Keep;
             }
-            if k.is_power_of_two() {
-                return c
-                    .konst(ty, k.trailing_zeros() as u128)
-                    .map_or(Act::Keep, |s| Act::Rewrite(InstData::Binary { op: Ushr, args: [a, s] }));
-            }
-            if umax_of(c.f, a, 0) < k {
+            let max = c.umax(a);
+            if max < k {
                 return zero(c);
             }
-            match udiv_const(c, a, k) {
-                Some(q) => Act::Replace(q),
+            let q_max = max / k;
+            if k.is_power_of_two() {
+                if let Some(s) = c.konst(ty, k.trailing_zeros() as u128) {
+                    let r = c.f.first_result(inst);
+                    c.record_umax(r, q_max);
+                    return Act::Rewrite(InstData::Binary { op: Ushr, args: [a, s] });
+                }
+                return Act::Keep;
+            }
+            match udiv_const(c, a, k, max) {
+                Some(q) => {
+                    c.record_umax(q, q_max);
+                    Act::Replace(q)
+                }
                 None => Act::Keep,
             }
         }
@@ -3248,16 +3619,37 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if k == 0 {
                 return Act::Keep;
             }
-            if k.is_power_of_two() {
-                return c.konst(ty, k - 1).map_or(Act::Keep, |m| Act::Rewrite(InstData::Binary { op: Band, args: [a, m] }));
-            }
-            if umax_of(c.f, a, 0) < k {
+            let max = c.umax(a);
+            if max < k {
                 return Act::Replace(a);
             }
-            match udiv_const(c, a, k) {
+            let r_max = (k - 1).min(max);
+            if k.is_power_of_two() {
+                if let Some(m) = c.konst(ty, k - 1) {
+                    let r = c.f.first_result(inst);
+                    c.record_umax(r, r_max);
+                    return Act::Rewrite(InstData::Binary { op: Band, args: [a, m] });
+                }
+                return Act::Keep;
+            }
+            if max / k == 1 {
+                if let (Some(kv), Some(neg_kv), Some(zv)) =
+                    (c.wide_const(ty, k), c.wide_const(ty, mask(ty, k.wrapping_neg())), c.konst(ty, 0))
+                {
+                    let ge = c.ins(InstData::Icmp { cc: IntCC::Uge, args: [a, kv] }, Type::I8);
+                    let adj = c.ins(InstData::Select { cond: ge, args: [neg_kv, zv] }, ty);
+                    let r = c.f.first_result(inst);
+                    c.record_umax(r, r_max);
+                    return Act::Rewrite(InstData::Binary { op: Iadd, args: [a, adj] });
+                }
+                return Act::Keep;
+            }
+            match udiv_const(c, a, k, max) {
                 Some(q) => {
-                    let Some(kv) = c.konst(ty, k) else { return Act::Keep };
+                    let Some(kv) = c.wide_const(ty, k) else { return Act::Keep };
                     let p = c.bin(Imul, q, kv);
+                    let r = c.f.first_result(inst);
+                    c.record_umax(r, r_max);
                     Act::Rewrite(InstData::Binary { op: Isub, args: [a, p] })
                 }
                 None => Act::Keep,
@@ -3273,6 +3665,9 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if k == 0 {
                 return Act::Keep;
             }
+            if sk > 0 && c.umax(a) <= fold::signed_max_bits(ty) {
+                return Act::Rewrite(InstData::Binary { op: Udiv, args: [a, b] });
+            }
             match sdiv_const(c, a, sk) {
                 Some(q) => Act::Replace(q),
                 None => Act::Keep,
@@ -3284,6 +3679,9 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
             if k == 0 {
                 return Act::Keep;
+            }
+            if sk > 0 && c.umax(a) <= fold::signed_max_bits(ty) {
+                return Act::Rewrite(InstData::Binary { op: Urem, args: [a, b] });
             }
             let Some(q) = sdiv_const(c, a, sk) else { return Act::Keep };
             let p = if sk.unsigned_abs().is_power_of_two() {
@@ -3300,7 +3698,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if k == 0 {
                 return Act::Replace(b);
             }
-            if k == all || umax_of(c.f, a, 0) <= k {
+            if k == all || c.umax(a) <= k {
                 return Act::Replace(a);
             }
             Act::Keep
@@ -3309,7 +3707,7 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if k == 0 {
                 return Act::Replace(a);
             }
-            if k == all || umax_of(c.f, a, 0) <= k {
+            if k == all || c.umax(a) <= k {
                 return Act::Replace(b);
             }
             Act::Keep
@@ -3428,28 +3826,79 @@ fn reassoc_bitop(c: &mut Cx, op: BinaryOp, _a: Value, k: u128, da: Option<InstDa
     Act::Keep
 }
 
-/// `a / k` (unsigned, k not a power of two, k > 1) via a reciprocal.
-fn udiv_const(c: &mut Cx, a: Value, k: u128) -> Option<Value> {
+/// `a / k` (unsigned, k not a power of two, k > 1, k <= max) via a reciprocal.
+fn udiv_const(c: &mut Cx, a: Value, k: u128, max: u128) -> Option<Value> {
     let ty = c.ty(a);
     let w = ty.bits();
-    if k > (1u128 << (w - 1)) {
+    if max / k == 1 {
         // Quotient is 0 or 1.
-        let kv = c.konst(ty, k)?;
+        let kv = c.wide_const(ty, k)?;
         let cmp = c.ins(InstData::Icmp { cc: IntCC::Uge, args: [a, kv] }, Type::I8);
         return Some(if ty == Type::I8 { cmp } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: cmp }, ty) });
     }
     if w < 32 {
-        // Widen to i32 and use the i32 sequence with a narrow input range.
+        // Widen to i32 and use the narrowest valid sequence for `max`.
         let x = c.ins(InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: a }, Type::I32);
-        let q = udiv_magic(c, x, k, 32, w)?;
+        let q = if let Some((m, shift)) = magic::low_product(k, 32, max) {
+            let product = c.bin_imm(BinaryOp::Imul, x, m)?;
+            c.bin_imm(BinaryOp::Ushr, product, shift as u128)?
+        } else {
+            udiv_magic(c, x, k, 32, w.min(128 - max.leading_zeros()))?
+        };
         return Some(c.ins(InstData::Unary { op: UnaryOp::Trunc, ty, arg: q }, ty));
     }
-    let max = umax_of(c.f, a, 0);
+    let as_i32 = |c: &mut Cx, v: Value| -> Value {
+        if let Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) = c.def(v) {
+            let at = c.ty(arg);
+            if at == Type::I32 {
+                return c.f.resolve(arg);
+            }
+            if at.bits() < 32 {
+                return c.ins(InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg }, Type::I32);
+            }
+        }
+        c.ins(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg: v }, Type::I32)
+    };
+    // Narrow bounded dividends to 32-bit low-product multiply when the product
+    // fits in u32 (avoiding 64-bit multiplies and REX.W prefixes).
+    if max <= u32::MAX as u128
+        && let Some((m, shift)) = magic::low_product(k, 32, max)
+    {
+        if w == 32 {
+            let product = c.bin_imm(BinaryOp::Imul, a, m)?;
+            return c.bin_imm(BinaryOp::Ushr, product, shift as u128);
+        }
+        let x32 = as_i32(c, a);
+        let product = c.bin_imm(BinaryOp::Imul, x32, m)?;
+        let q32 = c.bin_imm(BinaryOp::Ushr, product, shift as u128)?;
+        return Some(c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: q32 }, ty));
+    }
     if w <= 64
         && let Some((m, shift)) = magic::low_product(k, w, max)
     {
         let product = c.bin_imm(BinaryOp::Imul, a, m)?;
         return c.bin_imm(BinaryOp::Ushr, product, shift as u128);
+    }
+    // Narrow 64-bit / 128-bit dividends known <= u32::MAX to 32-bit magic
+    // multiply (avoids 64-bit `movabs` + 128-bit `mul` / `umulh`).
+    if w > 32 && max <= u32::MAX as u128 {
+        let x32 = as_i32(c, a);
+        let q32 = udiv_magic(c, x32, k, 32, 32.min(128 - max.leading_zeros()))?;
+        return Some(c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: q32 }, ty));
+    }
+    // Narrow 128-bit dividends known <= u64::MAX to 64-bit magic multiply.
+    if w == 128 && max <= u64::MAX as u128 {
+        let x64 = match c.def(a) {
+            Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) if c.ty(arg) == Type::I64 => c.f.resolve(arg),
+            _ => c.ins(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I64, arg: a }, Type::I64),
+        };
+        let q64 = if let Some((m, shift)) = magic::low_product(k, 64, max) {
+            let product = c.bin_imm(BinaryOp::Imul, x64, m)?;
+            c.bin_imm(BinaryOp::Ushr, product, shift as u128)?
+        } else {
+            udiv_magic(c, x64, k, 64, 64.min(128 - max.leading_zeros()))?
+        };
+        return Some(c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: q64 }, ty));
     }
     udiv_magic(c, a, k, w, w.min(128 - max.leading_zeros()))
 }
@@ -3576,8 +4025,8 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
         }
     }
     let plain = match op {
-        Uadd if umax_of(c.f, a, 0) <= mask(ty, u128::MAX) - umax_of(c.f, b, 0) => Some(BinaryOp::Iadd),
-        Usub if unsigned_min(c, a, 0) >= umax_of(c.f, b, 0) => Some(BinaryOp::Isub),
+        Uadd if c.umax(a) <= mask(ty, u128::MAX) - c.umax(b) => Some(BinaryOp::Iadd),
+        Usub if unsigned_min(c, a, 0) >= c.umax(b) => Some(BinaryOp::Isub),
         Sadd | Ssub => {
             let (alo, ahi) = signed_bounds(c, a);
             let (blo, bhi) = signed_bounds(c, b);
@@ -4000,7 +4449,7 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         _ => {}
     }
     // Range facts.
-    let um = umax_of(c.f, a, 0);
+    let um = c.umax(a);
     if let Some(t) = icmp_unsigned_limit(cc, um, k) {
         return res(c, t);
     }
@@ -7532,5 +7981,392 @@ block0(old: i32, r: i8, g: i8, b: i8):
             let args = [Val::i32(old), Val::new(Type::I8, 0xaa), Val::new(Type::I8, 0xbb), Val::new(Type::I8, 0xcc)];
             forge_interp::check_refines(&run_outcome(&orig_p, idp, &args, 100), &run_outcome(&mp, idp, &args, 100)).unwrap();
         }
+    }
+
+    #[test]
+    fn non_stack_memcpy_preserves_memop_only_on_x86_64_and_memmove_stays_scalar() {
+        for len in [16u64, 24, 32, 48, 64] {
+            let src = format!(r#"
+func @copy(i64, i64) export {{
+block0(dst: i64, src: i64):
+  n = iconst.i64 {len}
+  memcpy dst, src, n
+  return
+}}
+"#);
+            // On x86-64, constant-length `memcpy >= 16` stays `MemOp` for SSE2 `movups` lowering.
+            let mut mx = parse_module(&src).unwrap();
+            mx.decls.x86_64 = true;
+            let cxx = PassCtx { decls: &mx.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], mx.bodies[0].as_mut().unwrap(), &cxx);
+            verify_module(&mx).unwrap();
+            let ir_x86 = forge_ir::print::function_to_string(mx.bodies[0].as_ref().unwrap(), None);
+            assert!(ir_x86.contains("memcpy"), "len={len} should stay MemOp on x86-64:\n{ir_x86}");
+
+            // On AArch64, `memcpy` 16..=64 expands to scalar chunks (matching main's lowering).
+            let mut ma = parse_module(&src).unwrap();
+            ma.decls.aarch64 = true;
+            let cxa = PassCtx { decls: &ma.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["instcombine", "dce"], ma.bodies[0].as_mut().unwrap(), &cxa);
+            verify_module(&ma).unwrap();
+            let ir_a64 = forge_ir::print::function_to_string(ma.bodies[0].as_ref().unwrap(), None);
+            assert!(!ir_a64.contains("memcpy"), "len={len} should expand on AArch64:\n{ir_a64}");
+            assert!(ir_a64.contains("load.i64"), "len={len} should expand to scalar i64 loads on AArch64:\n{ir_a64}");
+            assert!(!ir_a64.contains("v128"), "len={len} must not emit v128 on AArch64:\n{ir_a64}");
+        }
+
+        // Non-stack `memmove` of 16..=64 bytes stays on scalar `i64` chunks on both
+        // x86-64 and AArch64 so small shift registers remain promotable to GPRs.
+        for len in [16u64, 24, 32, 48, 64] {
+            let mv_src = format!(r#"
+func @mv(i64, i64) export {{
+block0(dst: i64, src: i64):
+  n = iconst.i64 {len}
+  memmove dst, src, n
+  return
+}}
+"#);
+            for (is_x86, label) in [(true, "x86-64"), (false, "aarch64")] {
+                let mut mv_m = parse_module(&mv_src).unwrap();
+                mv_m.decls.x86_64 = is_x86;
+                mv_m.decls.aarch64 = !is_x86;
+                let cx = PassCtx { decls: &mv_m.decls, level: crate::OptLevel::O2, attrs: None };
+                crate::run_passes(&["instcombine", "dce"], mv_m.bodies[0].as_mut().unwrap(), &cx);
+                verify_module(&mv_m).unwrap();
+                let mv_ir = forge_ir::print::function_to_string(mv_m.bodies[0].as_ref().unwrap(), None);
+                assert!(!mv_ir.contains("memmove"), "len={len} on {label} should expand:\n{mv_ir}");
+                assert!(mv_ir.contains("load.i64"), "len={len} on {label} should use scalar i64 chunks:\n{mv_ir}");
+                assert!(!mv_ir.contains("v128"), "len={len} on {label} must not emit v128 for memmove:\n{mv_ir}");
+            }
+        }
+
+        // On ptr_32 (e.g. wasm32 without baseline SIMD), neither `memcpy` nor `memmove`
+        // keeps `MemOp` or emits `v128`.
+        let p32_src = r#"
+func @copy32(i32, i32) export {
+block0(dst: i32, src: i32):
+  n = iconst.i32 32
+  memcpy dst, src, n
+  memmove dst, src, n
+  return
+}
+"#;
+        let mut p32_m = parse_module(p32_src).unwrap();
+        p32_m.decls.ptr_32 = true;
+        p32_m.bodies[0].as_mut().unwrap().ptr_32 = true;
+        let cx32 = PassCtx { decls: &p32_m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "dce"], p32_m.bodies[0].as_mut().unwrap(), &cx32);
+        verify_module(&p32_m).unwrap();
+        let p32_ir = forge_ir::print::function_to_string(p32_m.bodies[0].as_ref().unwrap(), None);
+        assert!(!p32_ir.contains("memcpy") && !p32_ir.contains("memmove"), "ptr_32 should expand both:\n{p32_ir}");
+        assert!(!p32_ir.contains("v128"), "ptr_32 must not emit v128:\n{p32_ir}");
+    }
+
+    #[test]
+    fn udiv_urem_bound_propagation_eliminates_redundant_mod_and_narrows_magic() {
+        // 1. Dominating `icmp ule year, 9999` proves `year / 100 <= 99`,
+        //    so `(year / 100) % 100 == year / 100` and `year / 100` narrows to 32-bit imul+shr.
+        let guarded = r#"
+func @fmt_guarded(i64) -> i64, i64, i64 export {
+block0(year: i64):
+  lim = iconst.i64 9999
+  ok = icmp ule year, lim
+  brif ok, block1, block2
+block1:
+  k100 = iconst.i64 100
+  k10 = iconst.i64 10
+  hi = udiv year, k100
+  lo = urem year, k100
+  hi_mod = urem hi, k100
+  hi_tens = udiv hi_mod, k10
+  return hi_mod, lo, hi_tens
+block2:
+  z = iconst.i64 0
+  return z, z, z
+}
+"#;
+        let orig = parse_module(guarded).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("fmt_guarded").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), None);
+        assert!(!ir.contains("umulhi"), "bounded year formatting must not use umulhi:\n{ir}");
+        assert!(!ir.contains("urem"), "urem must fold or lower:\n{ir}");
+        // Only 3 imuls remain: `year / 100` (i32), `hi * 100` for `lo`, and `hi / 10` (i32).
+        let imul_count = m.body(id).unwrap().layout_insts().filter(|&(_, i)| {
+            matches!(*m.body(id).unwrap().inst(i), InstData::Binary { op: BinaryOp::Imul, .. })
+        }).count();
+        assert_eq!(imul_count, 3, "redundant (year/100)%100 should be eliminated:\n{ir}");
+        for y in [0u64, 1, 99, 100, 1999, 2026, 9998, 9999, 10000, 12345, u64::MAX] {
+            let args = [Val::u64(y)];
+            forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+
+        // 2. Chained `urem x, 10000` -> `udiv y, 100` -> `urem q, 100`:
+        //    bound survives strength-reduction of both `urem` and `udiv`.
+        let chained = r#"
+func @fmt_urem(i64) -> i64, i64 export {
+block0(raw: i64):
+  k10000 = iconst.i64 10000
+  k100 = iconst.i64 100
+  y = urem raw, k10000
+  q = udiv y, k100
+  q_mod = urem q, k100
+  return q, q_mod
+}
+"#;
+        let orig2 = parse_module(chained).unwrap();
+        let mut m2 = orig2.clone();
+        let id2 = m2.decls.func_by_name("fmt_urem").unwrap();
+        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "cse", "dce"], m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
+        verify_module(&m2).unwrap();
+        let f2 = m2.body(id2).unwrap();
+        let ir2 = forge_ir::print::function_to_string(f2, None);
+        // `q` and `q_mod` must return the exact same SSA value.
+        let ret_args: Vec<Value> = f2.layout_insts().find_map(|(_, i)| match *f2.inst(i) {
+            InstData::Return { args } => Some(f2.list(args).to_vec()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(ret_args[0], ret_args[1], "q % 100 must fold to q:\n{ir2}");
+        for x in [0u64, 99, 100, 9999, 10000, 123456789, u64::MAX] {
+            let args = [Val::u64(x)];
+            forge_interp::check_refines(&run_outcome(&orig2, id2, &args, 100), &run_outcome(&m2, id2, &args, 100)).unwrap();
+        }
+
+        // 3. Modular range check `(year - 1) <= 9998` and signed `0 <= year && year <= 9999`.
+        let signed_and_range = r#"
+func @fmt_signed(i64) -> i64 export {
+block0(year: i64):
+  z = iconst.i64 0
+  c0 = icmp sge year, z
+  brif c0, block1, block3
+block1:
+  lim = iconst.i64 9999
+  c1 = icmp sle year, lim
+  brif c1, block2, block3
+block2:
+  k100 = iconst.i64 100
+  q = sdiv year, k100
+  r = srem q, k100
+  return r
+block3:
+  return z
+}
+func @fmt_range(i64) -> i64 export {
+block0(year: i64):
+  one = iconst.i64 1
+  off = isub year, one
+  span = iconst.i64 9998
+  ok = icmp ule off, span
+  brif ok, block1, block2
+block1:
+  k100 = iconst.i64 100
+  q = udiv year, k100
+  r = urem q, k100
+  return r
+block2:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let orig3 = parse_module(signed_and_range).unwrap();
+        let mut m3 = orig3.clone();
+        let cx3 = PassCtx { decls: &m3.decls, level: crate::OptLevel::O2, attrs: None };
+        for name in ["fmt_signed", "fmt_range"] {
+            let id3 = m3.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "cse", "dce"], m3.bodies[id3.index()].as_mut().unwrap(), &cx3);
+            let ir3 = forge_ir::print::function_to_string(m3.body(id3).unwrap(), None);
+            assert!(!ir3.contains("umulhi") && !ir3.contains("smulhi"), "{name} must not use wide mulhi:\n{ir3}");
+            let imuls = m3.body(id3).unwrap().layout_insts().filter(|&(_, i)| {
+                matches!(*m3.body(id3).unwrap().inst(i), InstData::Binary { op: BinaryOp::Imul, .. })
+            }).count();
+            assert_eq!(imuls, 1, "{name} should eliminate redundant % 100:\n{ir3}");
+            for y in [i64::MIN, -100, -1, 0, 1, 99, 100, 2026, 9999, 10000, i64::MAX] {
+                let args = [Val::i64(y)];
+                forge_interp::check_refines(&run_outcome(&orig3, id3, &args, 100), &run_outcome(&m3, id3, &args, 100)).unwrap();
+            }
+        }
+        verify_module(&m3).unwrap();
+
+        // 4. Dividend bounded by `u32::MAX` (too large for low_product) narrows to 32-bit `umulhi.i32`.
+        let narrow32 = r#"
+func @div_u32_in_i64(i64) -> i64 export {
+block0(x: i64):
+  lim = iconst.i64 1000000000
+  ok = icmp ule x, lim
+  brif ok, block1, block2
+block1:
+  k100 = iconst.i64 100
+  q = udiv x, k100
+  return q
+block2:
+  z = iconst.i64 0
+  return z
+}
+"#;
+        let orig4 = parse_module(narrow32).unwrap();
+        let mut m4 = orig4.clone();
+        let id4 = m4.decls.func_by_name("div_u32_in_i64").unwrap();
+        let cx4 = PassCtx { decls: &m4.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_passes(&["instcombine", "cse", "dce"], m4.bodies[id4.index()].as_mut().unwrap(), &cx4);
+        verify_module(&m4).unwrap();
+        let f4 = m4.body(id4).unwrap();
+        let ir4 = forge_ir::print::function_to_string(f4, None);
+        let has_umulhi64 = f4.layout_insts().any(|(_, i)| {
+            matches!(*f4.inst(i), InstData::Binary { op: BinaryOp::Umulhi, args: [a, _] } if f4.value_type(a) == Type::I64)
+        });
+        assert!(!has_umulhi64, "u32-bounded i64 division should narrow to i32 magic:\n{ir4}");
+        for x in [0u64, 99, 100, 123_456_789, 1_000_000_000, 1_000_000_001, u64::MAX] {
+            let args = [Val::u64(x)];
+            forge_interp::check_refines(&run_outcome(&orig4, id4, &args, 100), &run_outcome(&m4, id4, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn udiv_urem_bound_edge_cases_and_branch_isolation() {
+        // 1. Boundary conditions: max == d - 1 folds; max == d does NOT;
+        //    max == 2*d - 1 uses compare/select; max == 2*d does NOT; d == 1; d == 0 traps.
+        let edges = r#"
+func @max_lt_d(i64) -> i64, i64 export {
+block0(x: i64):
+  lim = iconst.i64 99
+  ok = icmp ule x, lim
+  brif ok, block1, block2
+block1:
+  d = iconst.i64 100
+  q = udiv x, d
+  r = urem x, d
+  return q, r
+block2:
+  z = iconst.i64 0
+  return z, z
+}
+func @max_eq_d(i64) -> i64, i64 export {
+block0(x: i64):
+  lim = iconst.i64 100
+  ok = icmp ule x, lim
+  brif ok, block1, block2
+block1:
+  d = iconst.i64 100
+  q = udiv x, d
+  r = urem x, d
+  return q, r
+block2:
+  z = iconst.i64 0
+  return z, z
+}
+func @max_2d_minus_1(i64) -> i64, i64 export {
+block0(x: i64):
+  lim = iconst.i64 199
+  ok = icmp ule x, lim
+  brif ok, block1, block2
+block1:
+  d = iconst.i64 100
+  q = udiv x, d
+  r = urem x, d
+  return q, r
+block2:
+  z = iconst.i64 0
+  return z, z
+}
+func @max_2d(i64) -> i64, i64 export {
+block0(x: i64):
+  lim = iconst.i64 200
+  ok = icmp ule x, lim
+  brif ok, block1, block2
+block1:
+  d = iconst.i64 100
+  q = udiv x, d
+  r = urem x, d
+  return q, r
+block2:
+  z = iconst.i64 0
+  return z, z
+}
+func @div_zero_and_one(i64, i8) -> i64, i64 export {
+block0(x: i64, c: i8):
+  lim = iconst.i64 50
+  ok = icmp ule x, lim
+  brif ok, block1, block3
+block1:
+  brif c, block2, block3
+block2:
+  z = iconst.i64 0
+  q0 = udiv x, z
+  r0 = urem x, z
+  return q0, r0
+block3:
+  one = iconst.i64 1
+  q1 = udiv x, one
+  r1 = urem x, one
+  return q1, r1
+}
+func @no_else_leak(i64) -> i64, i64 export {
+block0(x: i64):
+  lim = iconst.i64 99
+  ok = icmp ule x, lim
+  brif ok, block1, block2
+block1:
+  d1 = iconst.i64 100
+  q1 = udiv x, d1
+  r1 = urem x, d1
+  return q1, r1
+block2:
+  d2 = iconst.i64 100
+  q2 = udiv x, d2
+  r2 = urem x, d2
+  return q2, r2
+}
+func @sle_without_nonneg(i64) -> i64, i64 export {
+block0(x: i64):
+  lim = iconst.i64 99
+  ok = icmp sle x, lim
+  brif ok, block1, block2
+block1:
+  d = iconst.i64 100
+  q = udiv x, d
+  r = urem x, d
+  return q, r
+block2:
+  z = iconst.i64 0
+  return z, z
+}
+"#;
+        let orig = parse_module(edges).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "cse", "dce"], f, &cx);
+        }
+        verify_module(&m).unwrap();
+
+        // max == d - 1 must have 0 imuls and 0 udivs.
+        let id_lt = m.decls.func_by_name("max_lt_d").unwrap();
+        let ir_lt = forge_ir::print::function_to_string(m.body(id_lt).unwrap(), None);
+        assert!(!ir_lt.contains("imul") && !ir_lt.contains("udiv") && !ir_lt.contains("urem"), "{ir_lt}");
+
+        // max == 2*d - 1 must have 0 imuls (compare + select only).
+        let id_2dm1 = m.decls.func_by_name("max_2d_minus_1").unwrap();
+        let ir_2dm1 = forge_ir::print::function_to_string(m.body(id_2dm1).unwrap(), None);
+        assert!(!ir_2dm1.contains("imul") && !ir_2dm1.contains("umulhi"), "{ir_2dm1}");
+
+        // Exhaustive boundary verification via interpreter refinement.
+        for name in ["max_lt_d", "max_eq_d", "max_2d_minus_1", "max_2d", "no_else_leak", "sle_without_nonneg"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            for x in [0u64, 1, 98, 99, 100, 101, 198, 199, 200, 201, 12345, i64::MAX as u64, (i64::MIN as u64), u64::MAX - 1, u64::MAX] {
+                let args = [Val::u64(x)];
+                forge_interp::check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100))
+                    .unwrap_or_else(|e| panic!("{name} x={x}: {e}"));
+            }
+        }
+
+        // Division by zero must still trap even when dividend is bounded.
+        let id_z = m.decls.func_by_name("div_zero_and_one").unwrap();
+        assert_eq!(run_outcome(&m, id_z, &[Val::u64(10), Val::i8(1)], 100).result, Err(forge_interp::Trap::DivByZero));
+        assert_eq!(run_outcome(&m, id_z, &[Val::u64(10), Val::i8(0)], 100).result, Ok(vec![Val::u64(10), Val::u64(0)]));
+        assert_eq!(run_outcome(&m, id_z, &[Val::u64(u64::MAX), Val::i8(0)], 100).result, Ok(vec![Val::u64(u64::MAX), Val::u64(0)]));
     }
 }

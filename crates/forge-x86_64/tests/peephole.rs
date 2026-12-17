@@ -2740,8 +2740,26 @@ block0(p: i64, q: i64):
     );
     // LSLS descending in both: same base, the first store misses the second load.
     let same_base = on_buffer(" l1 = load.i64 p+8\n store l1, p+16\n l2 = load.i64 p\n store l2, p+8\n return z\n");
-    // LSLS descending from a stack slot into an entry parameter.
+    // LSLS descending from a stack slot (populated by a 16-byte store, so no
+    // narrow-store STLF hazard) into an entry parameter.
     let slot_src = compile(
+        "func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(p: i64, q: i64):
+  z = iconst.i64 0
+  a = stack_addr ss0
+  v = load.v128 p
+  store v, a
+  l1 = load.i64 a+8
+  store l1, q+16
+  l2 = load.i64 a
+  store l2, q+8
+  return z
+}",
+    );
+    // Same LSLS shape, but `ss0` was written by two 8-byte stores: must stay
+    // scalar to avoid a store-to-load forwarding stall on Zen 4.
+    let slot_src_narrow = compile(
         "func @f(i64, i64) -> i64 export {
   ss0 = slot 16 align 8
 block0(p: i64, q: i64):
@@ -2760,9 +2778,10 @@ block0(p: i64, q: i64):
     );
     // The second load's address is an `iadd` constant, the rest offsets.
     let mixed = on_buffer(" k = iconst.i64 8\n s = iadd p, k\n l1 = load.i64 p\n l2 = load.i64 s\n store l1, p+8\n store l2, p+16\n return z\n");
-    for f in [&slot_dst, &same_base, &slot_src, &mixed] {
+    for f in [&slot_dst, &same_base, &mixed] {
         assert_eq!(sse_stores(f), 1, "{:02x?}", f.code);
     }
+    assert_eq!(sse_stores(&slot_src), 2, "{:02x?}", slot_src.code);
 
     // First store overlaps the second load: the load must see the new data.
     let overlap = on_buffer(" l1 = load.i64 p\n store l1, p+8\n l2 = load.i64 p+8\n store l2, p+16\n return z\n");
@@ -2773,7 +2792,7 @@ block0(p: i64, q: i64):
     let vol_store = on_buffer(" l1 = load.i64 p\n store volatile l1, p+8\n l2 = load.i64 p+8\n store l2, p+16\n return z\n");
     // Two pointer parameters may alias.
     let alias = on_buffer(" l1 = load.i64 p\n store l1, q+8\n l2 = load.i64 p+8\n store l2, q+16\n return z\n");
-    for f in [&overlap, &reverse, &vol_load, &vol_store, &alias] {
+    for f in [&slot_src_narrow, &overlap, &reverse, &vol_load, &vol_store, &alias] {
         assert_eq!(sse_stores(f), 0, "{:02x?}", f.code);
     }
 
@@ -2782,6 +2801,7 @@ block0(p: i64, q: i64):
         (&slot_dst, Run::Buffer(buffer(&[]), Some(w0 ^ w1))),
         (&same_base, Run::Buffer(buffer(&[(1, w0), (2, w1)]), Some(0))),
         (&slot_src, Run::Buffer(buffer(&[(1, 0x1111_1111_1111_1111), (2, 0x2222_2222_2222_2222)]), Some(0))),
+        (&slot_src_narrow, Run::Buffer(buffer(&[(1, 0x1111_1111_1111_1111), (2, 0x2222_2222_2222_2222)]), Some(0))),
         (&mixed, Run::Buffer(buffer(&[(1, w0), (2, w1)]), Some(0))),
         (&overlap, Run::Buffer(buffer(&[(1, w0), (2, w0)]), Some(0))),
         (&reverse, Run::Buffer(buffer(&[(1, w0)]), Some(0))),
