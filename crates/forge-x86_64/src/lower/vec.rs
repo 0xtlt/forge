@@ -593,22 +593,25 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The reduction of an integer vector by an associative and commutative
-    /// operation the lanes have natively (wrapping add, min and max), folded
-    /// in halves: the high 128 bits onto the low ones, the high qword
-    /// (`pshufd`), the high dword, then shifts within the low dword, and
-    /// lane 0 read once. A byte sum ends in `psadbw`, which adds
-    /// the eight low bytes exactly: its low byte is their wrapping sum.
-    /// `log2(lanes)` vector operations instead of an extract and a scalar
-    /// operation per lane, in one dependency chain. Returns `false` (and
-    /// emits nothing) for the other reductions.
+    /// The reduction of a vector by an associative and commutative operation
+    /// the lanes have natively (wrapping add, integer min and max, and float
+    /// min/max), folded in halves: the high 128 bits onto the low ones, the
+    /// high qword (`pshufd`), the high dword, then shifts within the low dword,
+    /// and lane 0 read once. A byte sum ends in `psadbw`, which adds the eight
+    /// low bytes exactly: its low byte is their wrapping sum. `log2(lanes)`
+    /// vector operations instead of an extract and a scalar operation per
+    /// lane, in one dependency chain. Float min/max use the left-biased
+    /// vector op: a numeric lane always wins, and if every lane is NaN the
+    /// leftmost one (quieted) is returned, matching the ordered scalar fold.
+    /// Returns `false` (and emits nothing) for the other reductions.
     pub(super) fn vreduce_tree(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<bool> {
         let native = match op {
             BinaryOp::Iadd => true,
             BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => shape.lane_bits() < 64,
+            BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
             _ => false,
         };
-        if shape.is_float() || !native || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
+        if !native || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
             return Ok(false);
         }
         let (shape, mut acc) = if shape.bits() == 256 {
@@ -2778,9 +2781,38 @@ block2:
     }
 
     #[test]
+    fn float_minmax_reductions_fold_halves() {
+        let pshufd = |i: &MInst| matches!(i, MInst::VUnImm { op: sse::PSHUFD, .. });
+        // (op, shape, vector op, vector op count, pshufd count)
+        for (op, shape, vop, ops, shufs) in [
+            ("fmin", "f32x4", sse::MINPS, 4, 2),
+            ("fmax", "f32x4", sse::MAXPS, 4, 2),
+            ("fmin", "f64x2", sse::MINPD, 2, 1),
+            ("fmax", "f64x2", sse::MAXPD, 2, 1),
+            ("fmin", "f32x8", sse::MINPS, 6, 2),
+            ("fmax", "f32x8", sse::MAXPS, 6, 2),
+            ("fmin", "f64x4", sse::MINPD, 4, 1),
+            ("fmax", "f64x4", sse::MAXPD, 4, 1),
+        ] {
+            let insts = reduce(op, shape);
+            let what = format!("{op}.{shape}: {insts:#?}");
+            assert_eq!(count(&insts, vop), ops, "{what}");
+            assert_eq!(n(&insts, pshufd), shufs, "{what}");
+            // No scalar lane-by-lane min/max fallback: only the final
+            // scalar return moves, and no integer lane extraction.
+            assert_eq!(n(&insts, |i| matches!(i, MInst::FMinMax { .. })), 0, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VExtr { .. } | MInst::XmmToGpr { .. })), 0, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::Alu { .. } | MInst::Cmov { .. } | MInst::FCmov { .. })), 0, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::FMov { .. })), 2, "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VHalfHi { .. })), usize::from(VecShape::from_name(shape).unwrap().bits() == 256), "{what}");
+        }
+    }
+
+    #[test]
     fn reductions_without_a_lane_operation_stay_lane_by_lane() {
         // No 64-bit lane min or max before AVX-512, and float reductions
-        // keep their order (rounding and NaNs).
+        // that are not associative on the min/max total order keep their
+        // left-to-right order (rounding and NaNs).
         let insts = reduce("umax", "i64x2");
         assert_eq!(n(&insts, |i| matches!(i, MInst::VExtr { .. })), 2, "{insts:#?}");
         let insts = reduce("fadd", "f32x4");

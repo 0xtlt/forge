@@ -73,6 +73,7 @@ pub(crate) fn gen_loop_kernel(seed: u64) -> String {
     let ptr_iv = g.rng.chance(1, 4);
     let nred = if int { g.rng.below(3) } else { 0 };
     let float_red = !int && g.rng.chance(1, 5);
+    let float_red_op = ["fadd", "fmin", "fmax"][g.rng.below(3) as usize];
     let cc = ["ult", "slt", "ne"][g.rng.below(3) as usize];
     let mut src = String::from("decl @malloc(i64) -> i64 import\n\nfunc @kern(i64, i64, i64, i64, ");
     write!(src, "{ty}) -> i64 local {{\nblock0(v0: i64, v1: i64, v2: i64, v3: i64, v4: {ty}):\n").unwrap();
@@ -242,7 +243,8 @@ pub(crate) fn gen_loop_kernel(seed: u64) -> String {
     }
     if let Some(fr) = &fred {
         let x = leaves[leaves.len() - 1].clone();
-        largs.push(g.ins(format!("fadd {fr}, {x}")));
+        let r = format!("{float_red_op} {fr}, {x}");
+        largs.push(g.ins(r));
     }
     g.line(format!("jump block1({})", largs.join(", ")));
     src.push_str(&g.out);
