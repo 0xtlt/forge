@@ -8575,6 +8575,9 @@ pub fn setup_cmd(args: &[String]) -> i32 {
 }
 
 pub fn setup_cmd_with_toolchain(explicit_toolchain: Option<&str>, args: &[String]) -> i32 {
+    if args == ["--supports-bin-name"] {
+        return 0;
+    }
     let (explicit, download) = match parse_setup_args(args) {
         Ok(parsed) => parsed,
         Err(e) if e.is_empty() => {
@@ -8722,7 +8725,8 @@ pub fn setup_cmd_with_toolchain(explicit_toolchain: Option<&str>, args: &[String
         return 1;
     }
 
-    let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
+    let bin_name = crate::self_update::installed_bin_name(&home);
+    let bin = bin_dir.join(crate::self_update::bin_file_name(&bin_name));
     // Where each plugin went, and whether it is a new one (not the plugin
     // already in that slot, installed again in place).
     let mut installed: Vec<(PathBuf, Toolchain, Marker, bool)> = Vec::with_capacity(resolved.len());
@@ -8772,7 +8776,18 @@ pub fn setup_cmd_with_toolchain(explicit_toolchain: Option<&str>, args: &[String
     }
     let bin_step = || -> std::io::Result<()> {
         store::create_private_dir_all(&bin_dir)?;
-        install_binary(&std::env::current_exe()?, &bin)
+        let exe = std::env::current_exe()?;
+        install_binary(&exe, &bin)?;
+        if bin_name == crate::self_update::DEFAULT_BIN_NAME {
+            ensure_rforge_alias(&bin_dir, &bin, &exe)?;
+            let bin_name_file = home.join(crate::self_update::BIN_NAME_FILE);
+            if fs::symlink_metadata(&bin_name_file).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = fs::remove_file(&bin_name_file);
+            }
+        } else if crate::self_update::read_recorded_bin_name(&home).as_deref() != Some(bin_name.as_str()) {
+            crate::self_update::write_recorded_bin_name(&home, &bin_name)?;
+        }
+        Ok(())
     };
     if let Err(e) = bin_step() {
         eprintln!("forge: setup failed: {e}");
@@ -8820,6 +8835,41 @@ pub fn setup_cmd_with_toolchain(explicit_toolchain: Option<&str>, args: &[String
     0
 }
 
+fn ensure_rforge_alias(bin_dir: &Path, #[allow(unused_variables)] bin: &Path, #[allow(unused_variables)] current_exe: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let alias = bin_dir.join(crate::self_update::ALIAS_BIN_NAME);
+        if let Ok(md) = fs::symlink_metadata(&alias) {
+            if md.file_type().is_symlink()
+                && fs::read_link(&alias).ok().as_deref() == Some(Path::new(crate::self_update::DEFAULT_BIN_NAME))
+            {
+                return Ok(());
+            }
+            if md.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("{} is a directory", alias.display()),
+                ));
+            }
+        }
+        let tmp = store::temp_sibling(&alias);
+        std::os::unix::fs::symlink(crate::self_update::DEFAULT_BIN_NAME, &tmp)?;
+        if let Err(e) = fs::rename(&tmp, &alias) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let alias = bin_dir.join(crate::self_update::bin_file_name(crate::self_update::ALIAS_BIN_NAME));
+        if current_exe.canonicalize().is_ok_and(|a| alias.canonicalize().is_ok_and(|b| a == b)) {
+            return Ok(());
+        }
+        install_binary(bin, &alias)
+    }
+}
+
 fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
     if source.canonicalize()? == dest.canonicalize().unwrap_or_default() {
         return Ok(());
@@ -8864,6 +8914,8 @@ mod tests {
         for help in ["--help", "-h"] {
             assert_eq!(setup_cmd(&[help.to_string()]), 0, "{help}");
         }
+        assert_eq!(setup_cmd(&["--supports-bin-name".to_string()]), 0);
+        assert_eq!(setup_cmd(&["--supports-bin-name".to_string(), "--bogus".to_string()]), 2);
         assert_eq!(setup_cmd(&["--bogus".to_string()]), 2);
         // A following option is not --backend's value (cargo refuses it too).
         for args in [["--backend", "--help"], ["--backend", "-h"], ["--backend", "--force"]] {

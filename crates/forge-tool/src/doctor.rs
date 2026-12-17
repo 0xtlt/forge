@@ -72,28 +72,42 @@ pub fn install_hint(toolchain: &str) -> String {
     format!("rustup toolchain install {toolchain} --profile minimal")
 }
 
-/// Is `forge` the one `forge setup` installed (or this one)?
+/// Is the installed binary (`forge`, or the custom `--bin-name`) on PATH?
 pub fn forge_on_path() -> Option<Check> {
     const WHAT: &str = "PATH";
-    let bin = store::forge_home().join("bin");
-    let installed = bin.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
+    let home = store::forge_home();
+    let bin_name = crate::self_update::installed_bin_name(&home);
+    let bin = home.join("bin");
+    let installed = bin.join(crate::self_update::bin_file_name(&bin_name));
     let installed_here = installed.is_file();
     let same = |a: &Path, b: &Path| a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
     let running = |found: &Path| std::env::current_exe().is_ok_and(|exe| same(found, &exe));
-    Some(match on_path("forge") {
+    let setup_cmd = format!("{bin_name} setup");
+    let is_default = bin_name == crate::self_update::DEFAULT_BIN_NAME;
+    Some(match on_path(&bin_name) {
         Some(found) if installed_here && same(&found, &installed) => Check::new(Level::Pass, WHAT, found.display().to_string()),
         // This forge, a tool manager's say: the copy need not come first.
         Some(found) if installed_here && running(&found) => {
-            Check::new(Level::Pass, WHAT, format!("{} (this forge; `forge setup` keeps a copy in {})", found.display(), bin.display()))
+            Check::new(Level::Pass, WHAT, format!("{} (this forge; `{setup_cmd}` keeps a copy in {})", found.display(), bin.display()))
         }
         // Foundry has a `forge` too.
         Some(found) if installed_here => {
-            Check::new(Level::Warn, WHAT, format!("`forge` is {}, not {}", found.display(), installed.display())).fix(path_hint(&bin))
+            let alias_note = if is_default {
+                let alias_installed = bin.join(crate::self_update::bin_file_name(crate::self_update::ALIAS_BIN_NAME));
+                on_path(crate::self_update::ALIAS_BIN_NAME)
+                    .filter(|r| same(r, &installed) || (alias_installed.is_file() && same(r, &alias_installed)))
+                    .map(|r| format!(" (`{}` resolves to {})", crate::self_update::ALIAS_BIN_NAME, r.display()))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Check::new(Level::Warn, WHAT, format!("`{bin_name}` is {}, not {}{alias_note}", found.display(), installed.display()))
+                .fix(path_hint(&bin))
         }
         None if installed_here => Check::new(Level::Warn, WHAT, format!("{} is not on PATH", bin.display())).fix(path_hint(&bin)),
-        Some(found) if running(&found) => Check::new(Level::Pass, WHAT, format!("{} (not installed by `forge setup`)", found.display())),
-        Some(found) => Check::new(Level::Warn, WHAT, format!("`forge` is {}, another program", found.display())).fix("forge setup"),
-        None => Check::new(Level::Warn, WHAT, "no `forge` on PATH").fix("forge setup"),
+        Some(found) if running(&found) => Check::new(Level::Pass, WHAT, format!("{} (not installed by `{setup_cmd}`)", found.display())),
+        Some(found) => Check::new(Level::Warn, WHAT, format!("`{bin_name}` is {}, another program", found.display())).fix(setup_cmd),
+        None => Check::new(Level::Warn, WHAT, format!("no `{bin_name}` on PATH")).fix(setup_cmd),
     })
 }
 

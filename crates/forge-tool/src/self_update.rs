@@ -52,9 +52,203 @@ const ALLOWED_SIGNERS: &str = include_str!("../../../keys/allowed_signers");
 const SIGNER_IDENTITY: &str = "releases@forge.prismsdk.dev";
 const SIGNATURE_NAMESPACE: &str = "file";
 
-/// The `forge` binary, relative to an install (and to a release archive).
+/// The default installed CLI binary name.
+pub(crate) const DEFAULT_BIN_NAME: &str = "forge";
+/// The alias installed alongside `forge` on default installs.
+pub(crate) const ALIAS_BIN_NAME: &str = "rforge";
+/// Optional file in `$FORGE_HOME` recording a custom binary name from `--bin-name`.
+pub(crate) const BIN_NAME_FILE: &str = "bin-name";
+
+/// The `forge` binary, relative to a release archive.
 fn forge_bin() -> PathBuf {
-    Path::new("bin").join(format!("forge{}", std::env::consts::EXE_SUFFIX))
+    Path::new("bin").join(format!("{DEFAULT_BIN_NAME}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Strips a trailing `.exe` (case-insensitive) for cross-platform reserved-name checks.
+fn strip_exe_suffix(name: &str) -> &str {
+    if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+/// Strips a trailing `.exe` on Windows (case-insensitive); unchanged on Unix.
+pub(crate) fn bin_name_stem(name: &str) -> &str {
+    if cfg!(windows) { strip_exe_suffix(name) } else { name }
+}
+
+/// Reserved compiler drivers, Rust toolchain binaries, and Windows device names
+/// that must not be used as a custom `--bin-name`.
+fn is_reserved_bin_name(name: &str) -> bool {
+    let stem = strip_exe_suffix(name).to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "cc" | "c++"
+            | "gcc"
+            | "g++"
+            | "clang"
+            | "clang++"
+            | "ld"
+            | "lld"
+            | "cargo"
+            | "rustc"
+            | "rustup"
+            | "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Whether `name` is a safe, non-reserved single binary name:
+/// `^[A-Za-z0-9][A-Za-z0-9._-]*$` (including after stripping `.exe` on Windows),
+/// and not a reserved compiler/toolchain or Windows device name.
+pub(crate) fn valid_bin_name(name: &str) -> bool {
+    let ok = |s: &str| {
+        let bytes = s.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    ok(name) && ok(bin_name_stem(name)) && !is_reserved_bin_name(name)
+}
+
+/// Executable file name inside `$FORGE_HOME/bin` for logical `name`.
+pub(crate) fn bin_file_name(name: &str) -> String {
+    let stem = bin_name_stem(name);
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn normalize_bin_stem(raw: &str) -> Option<String> {
+    if !valid_bin_name(raw) {
+        return None;
+    }
+    let stem = bin_name_stem(raw);
+    if stem.eq_ignore_ascii_case(DEFAULT_BIN_NAME) {
+        Some(DEFAULT_BIN_NAME.to_string())
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+fn file_name_stem(path: &Path) -> Option<String> {
+    normalize_bin_stem(path.file_name()?.to_str()?)
+}
+
+/// Reads `$FORGE_HOME/bin-name` if it is a small regular file containing a valid name.
+pub(crate) fn read_recorded_bin_name(home: &Path) -> Option<String> {
+    let path = home.join(BIN_NAME_FILE);
+    let md = fs::symlink_metadata(&path).ok()?;
+    if !md.file_type().is_file() || md.len() > 256 {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    normalize_bin_stem(text.trim())
+}
+
+/// Atomically records a custom binary name in `$FORGE_HOME/bin-name`.
+pub(crate) fn write_recorded_bin_name(home: &Path, name: &str) -> std::io::Result<()> {
+    let Some(stem) = normalize_bin_stem(name) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid binary name: {name}")));
+    };
+    let dest = home.join(BIN_NAME_FILE);
+    let tmp = store::temp_sibling(&dest);
+    let written = store::create_private_file(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{stem}\n").as_bytes()));
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, &dest)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// If `bin_dir` has no default `forge` binary and contains exactly one regular
+/// non-hidden installed executable with a valid name, returns its stem.
+fn single_installed_bin(bin_dir: &Path) -> Option<String> {
+    let mut found = None;
+    for entry in fs::read_dir(bin_dir).ok()?.flatten() {
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else { continue };
+        if !md.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if name.starts_with('.') || name.ends_with(".debug") {
+            continue;
+        }
+        if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+            continue;
+        }
+        let Some(stem) = normalize_bin_stem(&name) else { continue };
+        if stem == DEFAULT_BIN_NAME {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(stem);
+    }
+    found
+}
+
+/// Resolves which logical binary name (e.g. `"forge"`, `"rforge"`, `"forge-rust"`)
+/// belongs to `home`, preserving default installs (`forge` + `rforge` alias) and
+/// custom `--bin-name` installs alike.
+pub(crate) fn installed_bin_name_for(home: &Path, current_exe: Option<&Path>, argv0: Option<&Path>) -> String {
+    if let Some(recorded) = read_recorded_bin_name(home) {
+        return recorded;
+    }
+
+    let bin_dir = home.join("bin");
+    let default_bin = bin_dir.join(bin_file_name(DEFAULT_BIN_NAME));
+    if fs::symlink_metadata(&default_bin).is_ok() {
+        return DEFAULT_BIN_NAME.to_string();
+    }
+
+    if let (Ok(bin_canon), Some(exe_canon)) = (bin_dir.canonicalize(), current_exe.and_then(|p| p.canonicalize().ok()))
+        && exe_canon.parent() == Some(bin_canon.as_path())
+        && let Some(stem) = file_name_stem(&exe_canon)
+    {
+        return stem;
+    }
+
+    if let Some(name) = argv0.and_then(file_name_stem).filter(|n| n != DEFAULT_BIN_NAME) {
+        return name;
+    }
+    if let Some(name) = current_exe.and_then(file_name_stem).filter(|n| n != DEFAULT_BIN_NAME) {
+        return name;
+    }
+
+    if let Some(single) = single_installed_bin(&bin_dir) {
+        return single;
+    }
+
+    DEFAULT_BIN_NAME.to_string()
+}
+
+pub(crate) fn installed_bin_name(home: &Path) -> String {
+    let exe = std::env::current_exe().ok();
+    let argv0 = std::env::args_os().next().map(PathBuf::from);
+    installed_bin_name_for(home, exe.as_deref(), argv0.as_deref())
 }
 
 /// What this binary is: set by the release workflows at build time.
@@ -378,10 +572,11 @@ fn run(opts: &Options) -> Result<(), String> {
     };
     let fresh = up_to_date(&current, &opts.request, &tag, remote_sha.as_deref());
     if opts.check {
+        let cmd_name = installed_bin_name(&store::forge_home());
         println!("installed  {}", current.headline());
         let short = remote_sha.as_deref().map(|s| format!(" ({})", s.chars().take(12).collect::<String>())).unwrap_or_default();
         println!("available  {tag}{short} for {target}");
-        println!("{}", if fresh { "up to date" } else { "update available: forge self-update" });
+        println!("{}", if fresh { "up to date".into() } else { format!("update available: {cmd_name} self-update") });
         return Ok(());
     }
     if fresh && !opts.force {
@@ -427,6 +622,18 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         return Err(format!("the forge binary in {asset} does not run on this machine"));
     }
 
+    let target_bin = installed_bin_name(&home);
+    if target_bin != DEFAULT_BIN_NAME {
+        let mut cap = Command::new(&new_bin);
+        cap.args(["setup", "--supports-bin-name"]);
+        let supported = crate::child::output(&mut cap).is_ok_and(|o| o.status.success());
+        if !supported {
+            return Err(format!(
+                "Forge {tag} does not support custom binary name `{target_bin}`; try `{target_bin} self-update --nightly` or a release that supports --bin-name (nothing was changed)"
+            ));
+        }
+    }
+
     // The primary backend loads into the rustc it was built against: install
     // that toolchain before touching the current install, so a failure leaves
     // the old Forge in place.
@@ -446,11 +653,10 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         }
     }
 
-    let mut files = plugins.clone();
-    files.push(forge_bin());
+    let mut non_bin_files = plugins.clone();
     let has_manifest = if manifest.is_file() {
         regular_file(&manifest)?;
-        files.push(PathBuf::from("manifest.json"));
+        non_bin_files.push(PathBuf::from("manifest.json"));
         true
     } else {
         false
@@ -458,7 +664,7 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     // Give setup a clean release layout. It can write markers for several
     // toolchains before failing, so none of those writes may hit the live home.
     let prepared = stage.path().canonicalize().map_err(|e| io(stage.path(), e))?;
-    for file in &files {
+    for file in non_bin_files.iter().chain(std::iter::once(&forge_bin())) {
         let staged = prepared.join(file);
         let parent = staged.parent().expect("staged file has a parent");
         store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
@@ -482,7 +688,7 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         let marker = crate::front::version_marker(&plugin);
         let staged = prepared.join(&marker);
         match fs::symlink_metadata(&staged) {
-            Ok(m) if m.is_file() => files.push(marker),
+            Ok(m) if m.is_file() => non_bin_files.push(marker),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("forge: setup produced no toolchain marker for {}", plugin.display());
             }
@@ -490,8 +696,8 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
             Err(e) => return Err(io(&staged, e)),
         }
     }
-    let mut swaps = Vec::with_capacity(files.len() + usize::from(!has_manifest));
-    for file in files {
+    let mut swaps = Vec::with_capacity(non_bin_files.len() + 3);
+    for file in non_bin_files {
         let dest = home.join(&file);
         if let Some(parent) = dest.parent().filter(|p| *p != home) {
             store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
@@ -503,8 +709,57 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         // A release without a manifest must remove the previous release's copy.
         swaps.push((None, home.join("manifest.json")));
     }
+    stage_binary_swaps(&home, &prepared, &target_bin, &mut swaps)?;
     replace_files_atomically(&home, &swaps)?;
     println!("forge {tag} installed in {}", home.display());
+    Ok(())
+}
+
+/// Adds atomic binary swaps for `target_bin` from `prepared` into `home`:
+/// - default (`forge`): updates `bin/forge` and ensures `bin/rforge` alias exists.
+/// - custom (`<NAME>`): updates `bin/<NAME>` and `bin-name`, without creating `bin/forge`.
+fn stage_binary_swaps(
+    home: &Path,
+    prepared: &Path,
+    target_bin: &str,
+    swaps: &mut Vec<(Option<PathBuf>, PathBuf)>,
+) -> Result<(), String> {
+    let target_bin = normalize_bin_stem(target_bin).ok_or_else(|| format!("invalid binary name: {target_bin}"))?;
+    let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let bin_dir = home.join("bin");
+    store::create_private_dir_all(&bin_dir).map_err(|e| io(&bin_dir, e))?;
+    reject_symlink(&bin_dir)?;
+
+    let staged_bin = prepared.join(forge_bin());
+    let dest_bin = bin_dir.join(bin_file_name(&target_bin));
+    swaps.push((Some(staged_bin.clone()), dest_bin));
+
+    if target_bin == DEFAULT_BIN_NAME {
+        #[cfg(unix)]
+        {
+            let alias_staged = prepared.join("bin").join(ALIAS_BIN_NAME);
+            let _ = fs::remove_file(&alias_staged);
+            std::os::unix::fs::symlink(DEFAULT_BIN_NAME, &alias_staged).map_err(|e| io(&alias_staged, e))?;
+            swaps.push((Some(alias_staged), bin_dir.join(ALIAS_BIN_NAME)));
+        }
+        #[cfg(windows)]
+        {
+            let alias_file = bin_file_name(ALIAS_BIN_NAME);
+            let alias_staged = prepared.join("bin").join(&alias_file);
+            fs::copy(&staged_bin, &alias_staged).map_err(|e| io(&alias_staged, e))?;
+            swaps.push((Some(alias_staged), bin_dir.join(&alias_file)));
+        }
+        let bin_name_dest = home.join(BIN_NAME_FILE);
+        if fs::symlink_metadata(&bin_name_dest).is_ok() {
+            swaps.push((None, bin_name_dest));
+        }
+    } else {
+        let staged_name = prepared.join(BIN_NAME_FILE);
+        store::create_private_file(&staged_name)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{target_bin}\n").as_bytes()))
+            .map_err(|e| io(&staged_name, e))?;
+        swaps.push((Some(staged_name), home.join(BIN_NAME_FILE)));
+    }
     Ok(())
 }
 
@@ -769,7 +1024,21 @@ fn back_up(to: &Path, dst: &Path, moved: bool) -> Result<Option<PathBuf>, String
         Ok(md) if md.file_type().is_file() => {
             fs::hard_link(to, dst).or_else(|_| fs::copy(to, dst).map(|_| ())).map_err(|e| io(dst, e))?
         }
-        Ok(md) if md.is_symlink() => fs::hard_link(to, dst).map_err(|e| io(dst, e))?,
+        Ok(md) if md.is_symlink() => {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(to).map_err(|e| io(to, e))?;
+                std::os::unix::fs::symlink(&target, dst).map_err(|e| io(dst, e))?;
+            }
+            #[cfg(not(unix))]
+            {
+                if moved {
+                    fs::rename(to, dst).map_err(|e| io(to, e))?;
+                } else {
+                    fs::hard_link(to, dst).map_err(|e| io(dst, e))?;
+                }
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io(to, e)),
         Ok(_) => return Err(format!("{} is not an installed file", to.display())),
@@ -1355,6 +1624,184 @@ mod tests {
         replace_files_atomically(&stage, &[(None, manifest)]).unwrap();
         assert_eq!(fs::read_to_string(&existing).unwrap(), "v2-existing");
         assert_eq!(fs::read_to_string(&brand_new).unwrap(), "v2-brand-new");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bin_name_validation_accepts_safe_names_and_rejects_unsafe_ones() {
+        for good in ["forge", "Forge", "FORGE", "rforge", "RForge", "forge-rust", "forge_2.0", "a.b-c_1", "com0", "com10"] {
+            assert!(valid_bin_name(good), "expected valid: {good}");
+        }
+        assert_eq!(normalize_bin_stem("Forge").as_deref(), Some("forge"));
+        assert_eq!(normalize_bin_stem("FORGE").as_deref(), Some("forge"));
+        assert_eq!(normalize_bin_stem("forge-rust").as_deref(), Some("forge-rust"));
+
+        for bad in [
+            "", ".", "..", ".hidden", ".exe", "-f", "--nightly", "_leading",
+            "../evil", "foo/bar", "foo\\bar", "foo bar", "foo\tbar", "foo\nbar", "a;b", "a$b",
+            // Reserved compiler drivers and Rust tools (case-insensitive, with or without .exe).
+            "cc", "CC", "cc.exe", "c++", "gcc", "GCC", "gcc.exe", "g++", "clang", "CLANG", "clang++",
+            "ld", "LD", "lld", "LLD.exe", "cargo", "CARGO", "cargo.exe", "rustc", "RUSTC.EXE", "rustup", "RustUp",
+            // Windows reserved device names (case-insensitive, with or without .exe).
+            "con", "CON", "con.exe", "prn", "PRN.exe", "aux", "AUX", "nul", "NUL.EXE",
+            "com1", "COM5", "com9", "com3.exe", "lpt1", "LPT4", "lpt9", "LPT9.exe",
+        ] {
+            assert!(!valid_bin_name(bad), "expected invalid: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn installed_bin_name_detects_default_alias_and_custom_layouts() {
+        let root = store::test_dir("bin-name-resolve");
+        let fresh = root.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        assert_eq!(
+            installed_bin_name_for(&fresh, Some(Path::new("/opt/bin/forge")), Some(Path::new("forge"))),
+            "forge"
+        );
+        // Case-insensitive `Forge`/`FORGE` normalizes to default `forge` on all platforms.
+        assert_eq!(
+            installed_bin_name_for(&fresh, Some(Path::new("/opt/bin/Forge")), Some(Path::new("Forge"))),
+            "forge"
+        );
+        assert_eq!(
+            installed_bin_name_for(&fresh, Some(Path::new("/opt/bin/FORGE")), Some(Path::new("FORGE"))),
+            "forge"
+        );
+        // Fresh home invoked via a custom binary name or external symlink preserves that name.
+        assert_eq!(
+            installed_bin_name_for(&fresh, Some(Path::new("/opt/bin/forge-rust")), Some(Path::new("/opt/bin/forge-rust"))),
+            "forge-rust"
+        );
+        assert_eq!(
+            installed_bin_name_for(&fresh, Some(Path::new("/opt/bin/forge")), Some(Path::new("/opt/bin/rforge"))),
+            "rforge"
+        );
+
+        // Default install (`bin/forge` + `bin/rforge -> forge`): both invocations resolve to `forge`.
+        let default_home = root.join("default");
+        let default_bin_dir = default_home.join("bin");
+        fs::create_dir_all(&default_bin_dir).unwrap();
+        let default_exe = default_bin_dir.join(bin_file_name("forge"));
+        fs::write(&default_exe, "exe").unwrap();
+        #[cfg(unix)]
+        {
+            let alias = default_bin_dir.join("rforge");
+            std::os::unix::fs::symlink("forge", &alias).unwrap();
+            assert_eq!(installed_bin_name_for(&default_home, Some(&alias), Some(&alias)), "forge");
+        }
+        assert_eq!(installed_bin_name_for(&default_home, Some(&default_exe), Some(&default_exe)), "forge");
+
+        // Recorded `bin-name` takes precedence.
+        let custom_home = root.join("custom");
+        fs::create_dir_all(custom_home.join("bin")).unwrap();
+        write_recorded_bin_name(&custom_home, "forge-rust").unwrap();
+        assert_eq!(
+            installed_bin_name_for(&custom_home, Some(Path::new("/other/forge")), Some(Path::new("forge"))),
+            "forge-rust"
+        );
+
+        // Unrecorded custom binary in `$FORGE_HOME/bin` (no `bin/forge`) is detected.
+        let manual_home = root.join("manual");
+        let manual_bin_dir = manual_home.join("bin");
+        fs::create_dir_all(&manual_bin_dir).unwrap();
+        let manual_exe = manual_bin_dir.join(bin_file_name("forge-rust"));
+        fs::write(&manual_exe, "exe").unwrap();
+        assert_eq!(installed_bin_name_for(&manual_home, Some(&manual_exe), Some(&manual_exe)), "forge-rust");
+        assert_eq!(
+            installed_bin_name_for(&manual_home, Some(Path::new("/other/forge")), Some(Path::new("forge"))),
+            "forge-rust"
+        );
+
+        // Invalid or symlinked `bin-name` metadata is ignored.
+        let bad_home = root.join("bad");
+        fs::create_dir_all(&bad_home).unwrap();
+        fs::write(bad_home.join(BIN_NAME_FILE), "../evil\n").unwrap();
+        assert_eq!(read_recorded_bin_name(&bad_home), None);
+        #[cfg(unix)]
+        {
+            let target = root.join("outside-name");
+            fs::write(&target, "forge-rust\n").unwrap();
+            let sym_home = root.join("sym");
+            fs::create_dir_all(&sym_home).unwrap();
+            std::os::unix::fs::symlink(&target, sym_home.join(BIN_NAME_FILE)).unwrap();
+            assert_eq!(read_recorded_bin_name(&sym_home), None);
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stage_binary_swaps_preserves_default_alias_and_custom_name() {
+        let root = store::test_dir("stage-bin-swaps");
+
+        // 1. Default install updates `bin/forge`, ensures `bin/rforge` alias, and rolls back cleanly.
+        let default_home = root.join("default-home");
+        let default_prepared = root.join("default-prepared");
+        store::create_private_dir_all(&default_home).unwrap();
+        fs::create_dir_all(default_prepared.join("bin")).unwrap();
+        fs::write(default_prepared.join(forge_bin()), "new-default-bin").unwrap();
+        let mut swaps = Vec::new();
+        stage_binary_swaps(&default_home, &default_prepared, DEFAULT_BIN_NAME, &mut swaps).unwrap();
+        replace_files_atomically(&default_home, &swaps).unwrap();
+        assert_eq!(fs::read_to_string(default_home.join(forge_bin())).unwrap(), "new-default-bin");
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(default_home.join("bin/rforge")).unwrap(), Path::new("forge"));
+        #[cfg(windows)]
+        assert_eq!(fs::read_to_string(default_home.join("bin/rforge.exe")).unwrap(), "new-default-bin");
+
+        // Rollback preserves previous `rforge` symlink when a later swap fails.
+        #[cfg(unix)]
+        {
+            let fail_prepared = root.join("fail-prepared");
+            fs::create_dir_all(fail_prepared.join("bin")).unwrap();
+            fs::write(fail_prepared.join(forge_bin()), "broken-release").unwrap();
+            let blocked = default_home.join("blocked");
+            fs::create_dir_all(&blocked).unwrap();
+            fs::write(blocked.join("keep"), "stay").unwrap();
+            let mut fail_swaps = Vec::new();
+            stage_binary_swaps(&default_home, &fail_prepared, DEFAULT_BIN_NAME, &mut fail_swaps).unwrap();
+            let dummy = fail_prepared.join("dummy");
+            fs::write(&dummy, "x").unwrap();
+            fail_swaps.push((Some(dummy), blocked));
+            assert!(replace_files_atomically(&default_home, &fail_swaps).is_err());
+            assert_eq!(fs::read_to_string(default_home.join(forge_bin())).unwrap(), "new-default-bin");
+            assert_eq!(fs::read_link(default_home.join("bin/rforge")).unwrap(), Path::new("forge"));
+        }
+
+        // 2. Custom install (`forge-rust`) updates only `bin/forge-rust` and never creates `bin/forge`.
+        let custom_home = root.join("custom-home");
+        let custom_prepared = root.join("custom-prepared");
+        store::create_private_dir_all(&custom_home).unwrap();
+        fs::create_dir_all(custom_prepared.join("bin")).unwrap();
+        fs::write(custom_prepared.join(forge_bin()), "new-custom-bin").unwrap();
+        let mut custom_swaps = Vec::new();
+        stage_binary_swaps(&custom_home, &custom_prepared, "forge-rust", &mut custom_swaps).unwrap();
+        replace_files_atomically(&custom_home, &custom_swaps).unwrap();
+        assert_eq!(
+            fs::read_to_string(custom_home.join("bin").join(bin_file_name("forge-rust"))).unwrap(),
+            "new-custom-bin"
+        );
+        assert_eq!(read_recorded_bin_name(&custom_home).as_deref(), Some("forge-rust"));
+        assert!(!custom_home.join(forge_bin()).exists());
+        assert!(!custom_home.join("bin").join(bin_file_name(ALIAS_BIN_NAME)).exists());
+
+        // 3. Case-insensitive `Forge` behaves identically to default install (`bin/forge` + `bin/rforge`).
+        let case_home = root.join("case-home");
+        let case_prepared = root.join("case-prepared");
+        store::create_private_dir_all(&case_home).unwrap();
+        fs::create_dir_all(case_prepared.join("bin")).unwrap();
+        fs::write(case_prepared.join(forge_bin()), "case-default-bin").unwrap();
+        let mut case_swaps = Vec::new();
+        stage_binary_swaps(&case_home, &case_prepared, "Forge", &mut case_swaps).unwrap();
+        replace_files_atomically(&case_home, &case_swaps).unwrap();
+        assert_eq!(fs::read_to_string(case_home.join(forge_bin())).unwrap(), "case-default-bin");
+        assert!(!case_home.join(BIN_NAME_FILE).exists());
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(case_home.join("bin/rforge")).unwrap(), Path::new("forge"));
+        #[cfg(windows)]
+        assert_eq!(fs::read_to_string(case_home.join("bin/rforge.exe")).unwrap(), "case-default-bin");
 
         let _ = fs::remove_dir_all(root);
     }
