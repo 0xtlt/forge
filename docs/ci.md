@@ -216,9 +216,13 @@ the same Cargo fingerprints:
   code, `__FORGE_CHECK_CONFIG_ID` for metadata-only checks) in each unit's `.d`
   dep-info file.
 - Before a codegen command (`build`, `test`, `run`), Forge's front-end
+  checks a target-local guard recording Cargo's `.rustc_info.json` identity
+  and content hash plus the hash of the validated fingerprint-scan cache from
+  its last invocation. Cargo rewrites `.rustc_info.json` when its rustc or
+  wrapper configuration changes, so a matching guard skips the scan; a
+  missing, rewritten, corrupt, or mismatched guard runs the scan and
   invalidates plain-Cargo LLVM target codegen fingerprints in that profile
-  directory (those lacking a Forge configuration ID) so Forge does not reuse
-  LLVM target artifacts.
+  directory.
 - Going the other way, when plain `cargo` runs after `forge` in the same
   `target/` (for example a `cargo xtask` alias, `cargo build`, or
   `cargo clippy`), those configuration ID variables are unset, so Cargo treats

@@ -27,6 +27,7 @@ use crate::install::Json;
 use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
 use crate::scheduler;
 use crate::hash::{self, Hasher};
+use crate::fingerprint_guard::SCAN_CACHE_FILE;
 use crate::store::{self, GcOpts, Store, human, parse_size};
 use crate::wrapper::{ConfigScope, FORGE_TARGETS, HOST_TARGET};
 
@@ -5592,8 +5593,7 @@ fn profile_dir_name(profile: &str) -> Option<&str> {
     }
 }
 
-const FP_SCAN_CACHE_FILE: &str = ".forge-fp-scan";
-const FP_SCAN_CACHE_MAGIC: &[u8; 5] = b"FFPS\x03";
+const SCAN_CACHE_MAGIC: &[u8; 5] = b"FFPS\x03";
 
 fn encode_file_identity(id: &store::FileIdentity, out: &mut Vec<u8>) {
     out.extend_from_slice(&id.dev.to_le_bytes());
@@ -5698,7 +5698,7 @@ fn decode_os_str(raw: &[u8]) -> Option<OsString> {
 impl FpScanCache {
     fn encode(&self) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(self.dirs.len() * 96 + self.units.len() * 80 + 64);
-        out.extend_from_slice(FP_SCAN_CACHE_MAGIC);
+        out.extend_from_slice(SCAN_CACHE_MAGIC);
         out.extend_from_slice(&u32::try_from(self.non_forge_lib_hashes.len()).ok()?.to_le_bytes());
         for &h in &self.non_forge_lib_hashes {
             out.extend_from_slice(&h.to_le_bytes());
@@ -5729,10 +5729,10 @@ impl FpScanCache {
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.get(..FP_SCAN_CACHE_MAGIC.len()) != Some(FP_SCAN_CACHE_MAGIC) {
+        if bytes.get(..SCAN_CACHE_MAGIC.len()) != Some(SCAN_CACHE_MAGIC) {
             return None;
         }
-        let mut pos = FP_SCAN_CACHE_MAGIC.len();
+        let mut pos = SCAN_CACHE_MAGIC.len();
         let take_u8 = |pos: &mut usize| -> Option<u8> {
             let b = *bytes.get(*pos)?;
             *pos += 1;
@@ -5796,7 +5796,7 @@ impl FpScanCache {
 
 fn write_fp_scan_cache(profile_dir: &Path, cache: &FpScanCache) {
     let Some(bytes) = cache.encode() else { return };
-    let path = profile_dir.join(FP_SCAN_CACHE_FILE);
+    let path = profile_dir.join(SCAN_CACHE_FILE);
     let (tmp, mut file) = loop {
         let tmp = store::temp_sibling(&path);
         if tmp == path {
@@ -6059,7 +6059,7 @@ fn discover_units_in_fp_dir(
 }
 
 fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
-    let cache_path = profile_dir.join(FP_SCAN_CACHE_FILE);
+    let cache_path = profile_dir.join(SCAN_CACHE_FILE);
     let Ok(raw) = fs::read(&cache_path) else { return false };
     let Some(mut cache) = FpScanCache::decode(&raw) else { return false };
 
@@ -6414,6 +6414,53 @@ fn discover_profile_units(profile_dir: &Path, scan_started: SystemTime) -> ScanP
     scan
 }
 
+#[cfg(test)]
+fn invalidate_plain_cargo_units(profile_dir: &Path) -> ScanOutcome {
+    let target_root = profile_dir.parent().unwrap_or(profile_dir);
+    invalidate_plain_cargo_units_at(profile_dir, target_root)
+}
+
+#[cfg(test)]
+fn invalidate_plain_cargo_units_at(profile_dir: &Path, target_root: &Path) -> ScanOutcome {
+    invalidate_plain_cargo_units_at_started(profile_dir, target_root, SystemTime::now())
+}
+
+#[cfg(test)]
+fn invalidate_plain_cargo_units_at_started(profile_dir: &Path, target_root: &Path, scan_started: SystemTime) -> ScanOutcome {
+    match validate_profile_for_build_at(profile_dir, target_root, scan_started) {
+        ProfileValidation::Guarded => ScanOutcome::CacheHit,
+        ProfileValidation::Scanned(outcome) => outcome,
+    }
+}
+
+enum ProfileValidation {
+    Guarded,
+    Scanned(ScanOutcome),
+}
+
+/// Validates `profile_dir` before a codegen build: a sealed Cargo rustc-info
+/// guard proves no other Cargo invocation wrote units since the scan cache
+/// was validated; otherwise scan and invalidate plain-Cargo target units.
+fn validate_profile_for_build(profile_dir: &Path, target_root: &Path) -> ProfileValidation {
+    validate_profile_for_build_at(profile_dir, target_root, SystemTime::now())
+}
+
+fn validate_profile_for_build_at(profile_dir: &Path, target_root: &Path, scan_started: SystemTime) -> ProfileValidation {
+    if crate::fingerprint_guard::guard_matches(profile_dir, target_root) {
+        return ProfileValidation::Guarded;
+    }
+    crate::fingerprint_guard::unseal(profile_dir);
+    ProfileValidation::Scanned(scan_plain_cargo_units_at(profile_dir, true, scan_started))
+}
+
+fn refresh_plain_cargo_scan_cache(profile_dir: &Path) -> ScanOutcome {
+    scan_plain_cargo_units(profile_dir, false)
+}
+
+fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
+    scan_plain_cargo_units_at(profile_dir, invalidate, SystemTime::now())
+}
+
 /// Invalidates Cargo fingerprints for target codegen units in `profile_dir`
 /// that were built by plain `cargo` (LLVM, lacking any of `forge`'s
 /// configuration ids in their recorded dep-info: see `wrapper::ConfigScope`),
@@ -6425,19 +6472,10 @@ fn discover_profile_units(profile_dir: &Path, scan_started: SystemTime) -> ScanP
 /// loads it, and the program is the same. A unit `forge` compiled is
 /// cargo's to compile again: it depends on the configuration id of its
 /// scope.
-fn invalidate_plain_cargo_units(profile_dir: &Path) -> ScanOutcome {
-    scan_plain_cargo_units(profile_dir, true)
-}
-
-fn refresh_plain_cargo_scan_cache(profile_dir: &Path) {
-    let _ = scan_plain_cargo_units(profile_dir, false);
-}
-
-fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
+fn scan_plain_cargo_units_at(profile_dir: &Path, invalidate: bool, scan_started: SystemTime) -> ScanOutcome {
     if !profile_dir.is_dir() {
         return ScanOutcome::NeedsPostBuildRefresh;
     }
-    let scan_started = SystemTime::now();
     if try_fp_scan_cache(profile_dir, scan_started) {
         return ScanOutcome::CacheHit;
     }
@@ -6470,7 +6508,7 @@ fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
                 return ScanOutcome::CleanWritten;
             }
         }
-        let _ = fs::remove_file(profile_dir.join(FP_SCAN_CACHE_FILE));
+        let _ = fs::remove_file(profile_dir.join(SCAN_CACHE_FILE));
         ScanOutcome::NeedsPostBuildRefresh
     };
 
@@ -6524,7 +6562,7 @@ fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
         }
         if invalidated_any {
             if invalidate {
-                let _ = fs::remove_file(profile_dir.join(FP_SCAN_CACHE_FILE));
+                let _ = fs::remove_file(profile_dir.join(SCAN_CACHE_FILE));
             }
             return ScanOutcome::NeedsPostBuildRefresh;
         }
@@ -6659,12 +6697,18 @@ fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
 
     if invalidated_any {
         if invalidate {
-            let _ = fs::remove_file(profile_dir.join(FP_SCAN_CACHE_FILE));
+            let _ = fs::remove_file(profile_dir.join(SCAN_CACHE_FILE));
         }
         ScanOutcome::NeedsPostBuildRefresh
     } else {
         finish_clean(watched_dirs, &units, non_forge_lib_hashes, all_settled)
     }
+}
+
+struct ProfileScan {
+    profile_dir: PathBuf,
+    target_root: PathBuf,
+    validation: ProfileValidation,
 }
 
 fn invalidate_plain_cargo_fingerprints(
@@ -6674,7 +6718,7 @@ fn invalidate_plain_cargo_fingerprints(
     tc: &Toolchain,
     targets: &[String],
     pre_resolved_build_dir: Option<&Result<PathBuf, BuildDirUnresolved>>,
-) -> Vec<(PathBuf, ScanOutcome)> {
+) -> Vec<ProfileScan> {
     // Cargo refuses the profile name: it builds nothing to invalidate.
     let Some(prof) = profile_dir_name(&parsed.profile) else {
         return Vec::new();
@@ -6686,10 +6730,8 @@ fn invalidate_plain_cargo_fingerprints(
     };
     let mut refresh = Vec::new();
     let mut run_one = |dir: PathBuf| {
-        let outcome = invalidate_plain_cargo_units(&dir);
-        if outcome != ScanOutcome::CacheHit {
-            refresh.push((dir, outcome));
-        }
+        let validation = validate_profile_for_build(&dir, &build_dir);
+        refresh.push(ProfileScan { profile_dir: dir, target_root: build_dir.clone(), validation });
     };
     if targets.is_empty() {
         run_one(build_dir.join(prof));
@@ -6706,6 +6748,40 @@ fn invalidate_plain_cargo_fingerprints(
         }
     }
     refresh
+}
+
+struct BuildCompletion {
+    success: bool,
+    session_present: bool,
+    log_empty: bool,
+}
+
+fn finish_profile_guards(scans: Vec<ProfileScan>, completion: BuildCompletion) {
+    if completion.success {
+        for scan in scans {
+            let ProfileValidation::Scanned(pre) = scan.validation else {
+                continue;
+            };
+            // No unit went through the wrapper: the scan before the build
+            // wrote what it would write again. (Skipping it is only ever
+            // slower: the next build checks every stamp it recorded.)
+            let unchanged = pre == ScanOutcome::CleanWritten && completion.session_present && completion.log_empty;
+            let outcome = if pre == ScanOutcome::CacheHit || unchanged {
+                pre
+            } else {
+                refresh_plain_cargo_scan_cache(&scan.profile_dir)
+            };
+            if outcome == ScanOutcome::NeedsPostBuildRefresh {
+                crate::fingerprint_guard::unseal(&scan.profile_dir);
+            } else {
+                let _ = crate::fingerprint_guard::seal(&scan.profile_dir, &scan.target_root);
+            }
+        }
+    } else {
+        for scan in &scans {
+            crate::fingerprint_guard::unseal(&scan.profile_dir);
+        }
+    }
 }
 
 /// Runs the cargo command `parsed` with the backend, the store and the
@@ -7473,17 +7549,14 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             noted.push(line.to_string());
         }
     }
-    if status.as_ref().is_ok_and(|s| s.success()) {
-        for (profile_dir, outcome) in refresh_after_build {
-            // No unit went through the wrapper: the scan before the build
-            // wrote what it would write again. (Skipping it is only ever
-            // slower: the next build checks every stamp it recorded.)
-            if outcome == ScanOutcome::CleanWritten && session.is_some() && log.is_empty() {
-                continue;
-            }
-            refresh_plain_cargo_scan_cache(&profile_dir);
-        }
-    }
+    finish_profile_guards(
+        refresh_after_build,
+        BuildCompletion {
+            success: status.as_ref().is_ok_and(|s| s.success()),
+            session_present: session.is_some(),
+            log_empty: log.is_empty(),
+        },
+    );
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
@@ -10506,7 +10579,7 @@ mod tests {
         {
             std::thread::sleep(Duration::from_millis(25));
             assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CleanWritten);
-            assert!(fg.join(FP_SCAN_CACHE_FILE).is_file());
+            assert!(fg.join(SCAN_CACHE_FILE).is_file());
             assert_eq!(invalidate_plain_cargo_units(&fg), ScanOutcome::CacheHit);
 
             // Editing a single Forge-built unit hits the incremental cache path.
@@ -10620,6 +10693,48 @@ mod tests {
         for unit in &units {
             assert!(unit.exists(), "{}", unit.display());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sealed_profile_guard_skips_the_scan_until_cargo_rustc_info_changes() {
+        let dir = store::test_dir("invalidate-guard");
+        let target = dir.join("target");
+        let profile = target.join("debug");
+        let add_unit = |pkg: &str, hash: &str, stem: &str, dep: &[u8], output: &str| -> (PathBuf, PathBuf) {
+            let unit = profile.join("build").join(pkg).join(hash);
+            let fp = unit.join("fingerprint");
+            let out = unit.join("out");
+            fs::create_dir_all(&fp).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            fs::write(fp.join(stem), "0100000000000000").unwrap();
+            fs::write(fp.join(format!("{stem}.json")), r#"{"profile":100,"deps":[]}"#).unwrap();
+            let dep_file = fp.join(format!("dep-{stem}"));
+            fs::write(&dep_file, dep).unwrap();
+            let artifact = out.join(output);
+            fs::write(&artifact, b"artifact").unwrap();
+            (fp.join(stem), dep_file)
+        };
+
+        let (forge_hash, _) = add_unit("app", "1111111111111111", "bin-app", b"main.rs\0__FORGE_CONFIG_ID\0deadbeef", "app");
+        let (plain_hash, plain_dep) = add_unit("app", "2222222222222222", "bin-plain", b"main.rs", "plain");
+        fs::write(target.join(".rustc_info.json"), b"{\"rustc_fingerprint\":\"forge\"}").unwrap();
+        let scan_started = SystemTime::now() + Duration::from_secs(5);
+
+        assert_eq!(invalidate_plain_cargo_units_at_started(&profile, &target, scan_started), ScanOutcome::NeedsPostBuildRefresh);
+        assert!(!plain_hash.exists() && !plain_dep.exists());
+        assert_eq!(invalidate_plain_cargo_units_at_started(&profile, &target, scan_started), ScanOutcome::CleanWritten);
+        assert!(crate::fingerprint_guard::seal(&profile, &target));
+
+        let (extra_hash, extra_dep) = add_unit("extra", "3333333333333333", "bin-extra", b"main.rs", "extra");
+        assert_eq!(invalidate_plain_cargo_units_at_started(&profile, &target, scan_started), ScanOutcome::CacheHit);
+        assert!(extra_hash.exists() && extra_dep.exists());
+
+        fs::write(target.join(".rustc_info.json"), b"{\"rustc_fingerprint\":\"plain\"}").unwrap();
+        assert_eq!(invalidate_plain_cargo_units_at_started(&profile, &target, scan_started), ScanOutcome::NeedsPostBuildRefresh);
+        assert!(!extra_hash.exists() && !extra_dep.exists());
+        assert!(forge_hash.exists());
+        assert!(!crate::fingerprint_guard::guard_matches(&profile, &target));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -12581,6 +12696,116 @@ mod tests {
         // End-to-end `resolve_build_dir_exact` also resolves distinct paths under isolated `FORGE_HOME`.
         assert_eq!(resolve_build_dir_exact(&build_cmd, &ws, &ws, None, Some(&tc)), Ok(ws_bd));
         assert_eq!(resolve_build_dir_exact(&build_cmd, &excluded, &excluded, None, Some(&tc)), Ok(excluded_bd));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn guarded_profile_is_unsealed_when_the_build_fails() {
+        let dir = store::test_dir("guarded-failure-unseal");
+        let target = dir.join("target");
+        let profile = target.join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(SCAN_CACHE_FILE), b"cache").unwrap();
+        fs::write(target.join(".rustc_info.json"), b"{\"rustc_fingerprint\":1}").unwrap();
+        assert!(crate::fingerprint_guard::seal(&profile, &target));
+        assert!(crate::fingerprint_guard::guard_matches(&profile, &target));
+        let validation = validate_profile_for_build(&profile, &target);
+        assert!(matches!(validation, ProfileValidation::Guarded));
+        let scan = ProfileScan { profile_dir: profile.clone(), target_root: target.clone(), validation };
+        finish_profile_guards(
+            vec![scan],
+            BuildCompletion {
+                success: false,
+                session_present: true,
+                log_empty: true,
+            },
+        );
+        assert!(!profile.join(crate::fingerprint_guard::GUARD_FILE).exists());
+        assert!(!crate::fingerprint_guard::guard_matches(&profile, &target));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_cargo_rewrites_rustc_info_when_the_wrapper_configuration_changes() {
+        let dir = store::test_dir("guard-real-cargo");
+        let project = dir.join("proj");
+        let target = dir.join("target");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"guard_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let cargo = std::env::var_os("CARGO")
+            .map(PathBuf::from)
+            .or_else(|| option_env!("CARGO").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("cargo"));
+        let rustc = std::env::var_os("RUSTC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let sibling = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+                if sibling.is_file() { sibling } else { PathBuf::from("rustc") }
+            });
+        let wrapper_source = dir.join("wrapper.rs");
+        fs::write(
+            &wrapper_source,
+            "fn main() {\n    let mut args = std::env::args_os().skip(1);\n    let program = args.next().expect(\"compiler\");\n    let status = std::process::Command::new(program).args(args).status().expect(\"run compiler\");\n    std::process::exit(status.code().unwrap_or(1));\n}\n",
+        )
+        .unwrap();
+        let wrapper_a = dir.join("wrapper-a.exe");
+        let wrapper_b = dir.join("wrapper-b.exe");
+        for wrapper in [&wrapper_a, &wrapper_b] {
+            let out = Command::new(&rustc)
+                .args(["-O", "--edition=2021"])
+                .arg(&wrapper_source)
+                .arg("-o")
+                .arg(wrapper)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "wrapper compile failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let run_build = |wrapper: Option<&Path>| {
+            let mut cmd = Command::new(&cargo);
+            cmd.current_dir(&project)
+                .args(["build", "--offline"])
+                .env("CARGO_TARGET_DIR", &target)
+                .env("CARGO_TERM_COLOR", "never")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+                .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS");
+            if let Some(wrapper) = wrapper {
+                cmd.env("RUSTC_WRAPPER", wrapper);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "cargo build failed: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let profile = target.join("debug");
+        let info_file = target.join(".rustc_info.json");
+        let read_info = || fs::read(&info_file).unwrap();
+
+        run_build(None);
+        let plain = read_info();
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(SCAN_CACHE_FILE), b"cache").unwrap();
+        assert!(crate::fingerprint_guard::seal(&profile, &target));
+        assert!(crate::fingerprint_guard::guard_matches(&profile, &target));
+
+        run_build(Some(&wrapper_a));
+        let with_a = read_info();
+        assert_ne!(plain, with_a);
+        assert!(!crate::fingerprint_guard::guard_matches(&profile, &target));
+
+        assert!(crate::fingerprint_guard::seal(&profile, &target));
+        run_build(Some(&wrapper_a));
+        assert_eq!(with_a, read_info());
+        assert!(crate::fingerprint_guard::guard_matches(&profile, &target));
+
+        run_build(Some(&wrapper_b));
+        assert_ne!(with_a, read_info());
+        assert!(!crate::fingerprint_guard::guard_matches(&profile, &target));
 
         fs::remove_dir_all(dir).unwrap();
     }

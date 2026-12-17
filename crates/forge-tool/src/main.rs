@@ -50,6 +50,7 @@ mod docker;
 mod doctor;
 mod explain;
 mod file_lock;
+mod fingerprint_guard;
 #[cfg(target_os = "macos")]
 mod framework;
 mod front;
