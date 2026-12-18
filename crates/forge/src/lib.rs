@@ -270,6 +270,23 @@ pub fn compile_module_hooked_to<W: std::io::Write>(
     .map(|((), stats)| stats)
 }
 
+/// Propagates a size-focused [`InlinePolicy`] onto every defined function body,
+/// preserving any stricter per-function [`ir::OptSize`] (e.g. from LTO deps).
+/// `InlinePolicy::Default` and `InlinePolicy::ShareCallees` leave existing
+/// per-function settings untouched.
+fn propagate_opt_size(module: &mut ir::Module, policy: InlinePolicy) {
+    let size = match policy {
+        InlinePolicy::Size => ir::OptSize::Size,
+        InlinePolicy::MinSize => ir::OptSize::MinSize,
+        _ => ir::OptSize::None,
+    };
+    if size != ir::OptSize::None {
+        for f in module.bodies.iter_mut().flatten() {
+            f.opt_size = f.opt_size.max(size);
+        }
+    }
+}
+
 fn compile_module_inner<T>(
     mut module: ir::Module,
     opts: &CompileOptions,
@@ -339,6 +356,12 @@ fn compile_module_inner<T>(
             }
         }
     }
+    // Propagate a size-focused inline policy to individual bodies before
+    // optimization so passes that inspect `Function::opt_size` directly
+    // (instcombine, muldiv, cfg_simplify, sink, fastpath, etc.) and any
+    // `after_inline` hook see the module's size policy, while preserving
+    // stricter per-crate settings imported by LTO.
+    propagate_opt_size(&mut module, opts.inline_policy);
     let started = phase_start();
     forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
     add_phase_time(&OPT_NANOS, started);
@@ -367,18 +390,6 @@ fn compile_module_inner<T>(
             }
         }
         forge_opt::inline::remove_dead_functions(&mut module);
-    }
-    // Propagate the module's inline policy to individual bodies before post-opt
-    // PGO and codegen, preserving stricter per-crate settings imported by LTO.
-    let size = match opts.inline_policy {
-        InlinePolicy::Size => ir::OptSize::Size,
-        InlinePolicy::MinSize => ir::OptSize::MinSize,
-        _ => ir::OptSize::None,
-    };
-    if size != ir::OptSize::None {
-        for f in module.bodies.iter_mut().flatten() {
-            f.opt_size = f.opt_size.max(size);
-        }
     }
     let pgo_layout = match &opts.pgo {
         PgoMode::Off => None,
@@ -433,6 +444,10 @@ fn compile_module_inner<T>(
             Some(layout)
         }
     };
+    // Stamp any helper functions synthesized during optimization or post-opt
+    // PGO (cold_outline, cold_args, merge_funcs, share_dealloc_alignments,
+    // pgo::instrument_module, etc.) before codegen.
+    propagate_opt_size(&mut module, opts.inline_policy);
     lap("prepare");
     let started = phase_start();
     let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();
@@ -507,6 +522,7 @@ pub fn compile_module_deferred_with_marker(
     module.decls.x86_64 = opts.triple.starts_with("x86_64-");
     module.decls.aarch64 = opts.triple.starts_with("aarch64-") || opts.triple.starts_with("arm64-");
     module.decls.msvc_eh = opts.triple.ends_with("-windows-msvc");
+    propagate_opt_size(&mut module, opts.inline_policy);
     forge_opt::optimize_module_early_with_policy(&mut module, opts.opt_level, opts.inline_policy, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);
     stub_object(&*isa, &marker.map_err(Error)?)
@@ -1950,5 +1966,155 @@ block0(x: i64):
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_policy_propagates_opt_size_before_optimization() {
+        use object::{Object, ObjectSection, ObjectSymbol};
+
+        // Both functions divide by non-pow2 constant 10. `udiv_plain` starts
+        // with `opt_size == None` (just like `rustc_codegen_forge` passes for
+        // the root crate's own functions); `udiv_minsize` starts with
+        // `opt_size z` (simulating a `-Oz` LTO dependency in a mixed build).
+        let src = r#"
+func @udiv_plain(i64) -> i64 export {
+block0(x: i64):
+  ten = iconst.i64 10
+  q = udiv x, ten
+  return q
+}
+func @udiv_minsize(i64) -> i64 export {
+  opt_size z
+block0(x: i64):
+  ten = iconst.i64 10
+  q = udiv x, ten
+  return q
+}
+"#;
+        let base_mod = ir::parse::parse_module(src).unwrap();
+        assert_eq!(
+            base_mod.body(base_mod.decls.func_by_name("udiv_plain").unwrap()).unwrap().opt_size,
+            ir::OptSize::None
+        );
+        assert_eq!(
+            base_mod.body(base_mod.decls.func_by_name("udiv_minsize").unwrap()).unwrap().opt_size,
+            ir::OptSize::MinSize
+        );
+
+        let inspect_fn = |m: &ir::Module, name: &str| -> (ir::OptSize, bool, bool) {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.body(id).unwrap();
+            let has_udiv = f
+                .layout_insts()
+                .any(|(_, i)| matches!(f.inst(i), ir::InstData::Binary { op: ir::BinaryOp::Udiv, .. }));
+            let has_umulhi = f
+                .layout_insts()
+                .any(|(_, i)| matches!(f.inst(i), ir::InstData::Binary { op: ir::BinaryOp::Umulhi, .. }));
+            (f.opt_size, has_udiv, has_umulhi)
+        };
+
+        let aarch64_has_udiv_and_umulh = |obj_bytes: &[u8], sym_name: &str| -> (bool, bool) {
+            let obj = object::File::parse(obj_bytes).unwrap();
+            let sym = obj
+                .symbols()
+                .find(|s| s.name().ok() == Some(sym_name))
+                .unwrap_or_else(|| panic!("missing symbol {sym_name}"));
+            let sec = obj.section_by_index(sym.section_index().unwrap()).unwrap();
+            let data = sec.data().unwrap();
+            let start = (sym.address() - sec.address()) as usize;
+            let end = if sym.size() > 0 { start + sym.size() as usize } else { data.len() };
+            let code = &data[start..end];
+            let mut has_udiv = false;
+            let mut has_umulh = false;
+            for &chunk in code.as_chunks::<4>().0 {
+                let word = u32::from_le_bytes(chunk);
+                // AArch64 64-bit UDIV Xd, Xn, Xm
+                if (word & 0xffe0_fc00) == 0x9ac0_0800 {
+                    has_udiv = true;
+                }
+                // AArch64 64-bit UMULH Xd, Xn, Xm
+                if (word & 0xffe0_fc00) == 0x9bc0_7c00 {
+                    has_umulh = true;
+                }
+            }
+            (has_udiv, has_umulh)
+        };
+
+        let run_hooked = |inline_policy: InlinePolicy| {
+            let opts = CompileOptions {
+                triple: "aarch64-unknown-linux-gnu".to_string(),
+                opt_level: OptLevel::O2,
+                inline_policy,
+                verify: true,
+                threads: 1,
+                ..Default::default()
+            };
+            let mut plain_ir = None;
+            let mut minsize_ir = None;
+            let mut hook = |m: &ir::Module| {
+                plain_ir = Some(inspect_fn(m, "udiv_plain"));
+                minsize_ir = Some(inspect_fn(m, "udiv_minsize"));
+            };
+            let (obj_bytes, _) = compile_module_hooked(base_mod.clone(), &opts, Some(&mut hook)).unwrap();
+            (
+                plain_ir.unwrap(),
+                minsize_ir.unwrap(),
+                aarch64_has_udiv_and_umulh(&obj_bytes, "udiv_plain"),
+                aarch64_has_udiv_and_umulh(&obj_bytes, "udiv_minsize"),
+            )
+        };
+
+        // InlinePolicy::MinSize (-Oz): stamps MinSize before optimize(), so
+        // instcombine keeps scalar `udiv` by 10 instead of expanding to magic
+        // multiply (in both early IR and final machine code).
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::MinSize);
+        assert_eq!(plain_ir, (ir::OptSize::MinSize, true, false), "MinSize must keep udiv in early IR");
+        assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false));
+        assert_eq!(plain_mc, (true, false), "MinSize must emit hardware udiv instead of umulh");
+        assert_eq!(minsize_mc, (true, false));
+
+        // InlinePolicy::Default: leaves per-function opt_size untouched, so
+        // `udiv_plain` expands to magic multiply (`umulhi` / `umulh`) while
+        // `udiv_minsize` preserves its per-function `MinSize` and keeps `udiv`.
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::Default);
+        assert_eq!(plain_ir, (ir::OptSize::None, false, true), "Default must expand udiv by 10 to umulhi");
+        assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false), "Default must preserve per-function MinSize");
+        assert_eq!(plain_mc, (false, true), "Default must emit magic multiply umulh for udiv_plain");
+        assert_eq!(minsize_mc, (true, false), "Default must keep hardware udiv for udiv_minsize");
+
+        // InlinePolicy::Size (-Os): upgrades `None` to `Size` while preserving
+        // stricter per-function `MinSize` (`max(Size, MinSize) == MinSize`).
+        let (plain_ir, minsize_ir, plain_mc, minsize_mc) = run_hooked(InlinePolicy::Size);
+        assert_eq!(plain_ir, (ir::OptSize::Size, false, true), "Size upgrades None to Size and keeps magic multiply");
+        assert_eq!(minsize_ir, (ir::OptSize::MinSize, true, false), "Size must preserve stricter per-function MinSize");
+        assert_eq!(plain_mc, (false, true));
+        assert_eq!(minsize_mc, (true, false));
+
+        // Deferred library compilation must also propagate `InlinePolicy::MinSize`
+        // before early optimization so serialized LTO bitcode keeps `udiv`.
+        let deferred_opts = CompileOptions {
+            triple: "aarch64-unknown-linux-gnu".to_string(),
+            opt_level: OptLevel::O2,
+            inline_policy: InlinePolicy::MinSize,
+            verify: true,
+            threads: 1,
+            ..Default::default()
+        };
+        let mut deferred_plain = None;
+        let mut deferred_hook = |m: &ir::Module| {
+            deferred_plain = Some(inspect_fn(m, "udiv_plain"));
+        };
+        compile_module_deferred(
+            base_mod,
+            &deferred_opts,
+            &mut deferred_hook,
+            "__forge_deferred_native_code_test",
+        )
+        .unwrap();
+        assert_eq!(
+            deferred_plain.unwrap(),
+            (ir::OptSize::MinSize, true, false),
+            "compile_module_deferred at MinSize must stamp opt_size and keep udiv before early opt"
+        );
     }
 }
