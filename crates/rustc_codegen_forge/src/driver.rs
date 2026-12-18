@@ -86,6 +86,12 @@ pub(crate) struct ForgeModule {
     /// The module holds the whole crate (its CGUs are linked, or it has
     /// only one).
     whole_crate: bool,
+    /// Stable crate identity (`tcx.stable_crate_id(LOCAL_CRATE).as_u64()`),
+    /// used to scope per-CGU body cache files without cross-crate collisions.
+    stable_crate_id: u64,
+    /// Encoded `-Cdebuginfo` level (`debuginfo_tag`), hashed into per-CGU
+    /// cache scope keys so compiles with different debuginfo never collide.
+    debuginfo: u8,
     /// Canonical names of symbols from merged crates that whole-program dylib
     /// LTO internalized or pruned, to drop from `CrateInfo::linked_symbols`.
     dropped_linked_symbols: Vec<String>,
@@ -106,6 +112,8 @@ impl ForgeModule {
             lto: &crate::lto::Role::None,
             lto_private: Vec::new(),
             whole_crate: false,
+            stable_crate_id: 0,
+            debuginfo: 0,
             dropped_linked_symbols: Vec::new(),
         }
     }
@@ -671,7 +679,161 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     m.lto = lto;
     m.lto_private = lto_private;
     m.whole_crate = whole_crate;
+    m.stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
+    m.debuginfo = debuginfo_tag(tcx.sess.opts.debuginfo);
     m
+}
+
+fn debuginfo_tag(level: rustc_session::config::DebugInfo) -> u8 {
+    use rustc_session::config::DebugInfo;
+    match level {
+        DebugInfo::None => 0,
+        DebugInfo::LineDirectivesOnly => 1,
+        DebugInfo::LineTablesOnly => 2,
+        DebugInfo::Limited => 3,
+        DebugInfo::Full => 4,
+    }
+}
+
+/// Opt-in per-CGU O1+ function opt/codegen cache mode (`FORGE_CGU_CACHE`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CguCacheMode {
+    Off,
+    On,
+    Verify,
+}
+
+fn parse_cgu_cache_mode(val: Option<&str>) -> CguCacheMode {
+    let Some(v) = val else {
+        return CguCacheMode::Off;
+    };
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("verify") {
+        CguCacheMode::Verify
+    } else if v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("on")
+    {
+        CguCacheMode::On
+    } else {
+        CguCacheMode::Off
+    }
+}
+
+fn cgu_cache_mode() -> CguCacheMode {
+    parse_cgu_cache_mode(std::env::var("FORGE_CGU_CACHE").ok().as_deref())
+}
+
+const CGU_BODY_CACHE_OPTS: forge_ir::body_cache::BodyCacheOptions =
+    forge_ir::body_cache::BodyCacheOptions {
+        allow_non_whole_program: true,
+        allow_debug: true,
+        min_funcs: 16,
+        min_insts: 32,
+    };
+
+fn hash_cgu_field(h: &mut blake3::Hasher, data: &[u8]) {
+    h.update(&(data.len() as u64).to_le_bytes());
+    h.update(data);
+}
+
+/// Collision-free BLAKE3 scope key for a per-CGU function cache file.
+/// Covers compiler/plugin identity, target triple, crate identity, CGU name,
+/// and every compilation option that can change per-CGU O1+ output.
+fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> String {
+    use crate::backend::{FramePointers, InlinePolicy, PgoMode, TlsModel};
+    let mut h = blake3::Hasher::new();
+    hash_cgu_field(&mut h, b"forge-cgu-body-cache-v1");
+    hash_cgu_field(&mut h, cache_id);
+    hash_cgu_field(&mut h, module.opts.triple.as_bytes());
+    hash_cgu_field(&mut h, &module.stable_crate_id.to_le_bytes());
+    hash_cgu_field(&mut h, name.as_bytes());
+
+    let o = &module.opts;
+    let d = &module.module.decls;
+    let inline_tag: u8 = match o.inline_policy {
+        InlinePolicy::Default => 0,
+        InlinePolicy::ShareCallees => 1,
+        InlinePolicy::Size => 2,
+        InlinePolicy::MinSize => 3,
+    };
+    let fp_tag: u8 = match o.frame_pointers {
+        FramePointers::Always => 0,
+        FramePointers::NonLeaf => 1,
+        FramePointers::MayOmit => 2,
+    };
+    let tls_model_tag: u8 = match o.tls.model {
+        TlsModel::GeneralDynamic => 0,
+        TlsModel::LocalDynamic => 1,
+        TlsModel::InitialExec => 2,
+        TlsModel::LocalExec => 3,
+    };
+    hash_cgu_field(
+        &mut h,
+        &[
+            level_number(o.opt_level),
+            inline_tag,
+            u8::from(module.whole_crate),
+            module.debuginfo,
+            u8::from(d.debug.is_some()),
+            u8::from(d.unwind),
+            u8::from(d.unreachable_traps),
+            u8::from(d.no_trap_after_noreturn),
+            u8::from(d.commute_float_nans),
+            u8::from(d.ptr_32),
+            u8::from(d.msvc_eh),
+            d.wasm_features.bits(),
+            u8::from(o.tls.shared),
+            u8::from(o.tls.local_definitions),
+            tls_model_tag,
+            fp_tag,
+            u8::from(o.static_reloc),
+            u8::from(o.relocatable_jump_tables),
+            u8::from(o.function_sections),
+            u8::from(o.no_unique_section_names),
+            u8::from(o.fold_identical),
+            u8::from(o.verify),
+        ],
+    );
+    match &o.system_alloc {
+        None => hash_cgu_field(&mut h, &[0]),
+        Some(sa) => {
+            hash_cgu_field(&mut h, &[1]);
+            hash_cgu_field(&mut h, &sa.malloc_align.to_le_bytes());
+            for n in &sa.names {
+                hash_cgu_field(&mut h, n.as_bytes());
+            }
+        }
+    }
+    hash_cgu_field(&mut h, &(o.import_redirects.len() as u64).to_le_bytes());
+    for (from, to) in &o.import_redirects {
+        hash_cgu_field(&mut h, from.as_bytes());
+        hash_cgu_field(&mut h, to.as_bytes());
+    }
+    hash_cgu_field(&mut h, &(o.private_statics.len() as u64).to_le_bytes());
+    for n in &o.private_statics {
+        hash_cgu_field(&mut h, n.as_bytes());
+    }
+    match &o.pgo {
+        PgoMode::Off => hash_cgu_field(&mut h, &[0]),
+        PgoMode::Gen { output_path, atomic } => {
+            hash_cgu_field(&mut h, &[1, u8::from(*atomic)]);
+            hash_cgu_field(&mut h, output_path.as_bytes());
+        }
+        PgoMode::Use(profile) => {
+            hash_cgu_field(&mut h, &[2]);
+            hash_cgu_field(&mut h, &profile.content_hash());
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn cgu_body_cache_path(module: &ForgeModule, name: &str) -> Option<PathBuf> {
+    let root = crate::lto::cache_root()?;
+    let cache_id = std::env::var_os("__FORGE_LTO_CACHE_ID")?;
+    let key = cgu_body_cache_key(cache_id.as_encoded_bytes(), module, name);
+    Some(root.join("cgu").join(format!("{key}.fcache")))
 }
 
 fn level_number(l: crate::backend::OptLevel) -> u8 {
@@ -1413,6 +1575,8 @@ fn link_cgus(
     let mut lto_private: Vec<String> = Vec::new();
     let mut assembly_linker = None;
     let mut asm_objects = Vec::new();
+    let mut stable_crate_id = 0u64;
+    let mut debuginfo = 0u8;
     for (name, mut m) in modules {
         // After the IR merge, imports of the same name are indistinguishable.
         // Keep each global assembly namespace separate, even at -O (#1316).
@@ -1421,6 +1585,10 @@ fn link_cgus(
             asm_objects.extend(object);
             m.asm.clear();
         }
+        if stable_crate_id == 0 {
+            stable_crate_id = m.stable_crate_id;
+        }
+        debuginfo = debuginfo.max(m.debuginfo);
         opts.get_or_insert(m.opts);
         assembly_linker = assembly_linker.or(m.assembly_linker);
         dump_ir |= m.dump_ir;
@@ -1480,7 +1648,93 @@ fn link_cgus(
     fm.lto = lto;
     fm.lto_private = lto_private;
     fm.whole_crate = true;
+    fm.stable_crate_id = stable_crate_id;
+    fm.debuginfo = debuginfo;
     (names.swap_remove(0), fm)
+}
+
+#[test]
+fn parse_cgu_cache_mode_values() {
+    assert_eq!(parse_cgu_cache_mode(None), CguCacheMode::Off);
+    assert_eq!(parse_cgu_cache_mode(Some("")), CguCacheMode::Off);
+    assert_eq!(parse_cgu_cache_mode(Some("0")), CguCacheMode::Off);
+    assert_eq!(parse_cgu_cache_mode(Some("off")), CguCacheMode::Off);
+    assert_eq!(parse_cgu_cache_mode(Some("false")), CguCacheMode::Off);
+    assert_eq!(parse_cgu_cache_mode(Some("1")), CguCacheMode::On);
+    assert_eq!(parse_cgu_cache_mode(Some("true")), CguCacheMode::On);
+    assert_eq!(parse_cgu_cache_mode(Some("True")), CguCacheMode::On);
+    assert_eq!(parse_cgu_cache_mode(Some("yes")), CguCacheMode::On);
+    assert_eq!(parse_cgu_cache_mode(Some("YES")), CguCacheMode::On);
+    assert_eq!(parse_cgu_cache_mode(Some("on")), CguCacheMode::On);
+    assert_eq!(parse_cgu_cache_mode(Some("On")), CguCacheMode::On);
+    assert_eq!(parse_cgu_cache_mode(Some("verify")), CguCacheMode::Verify);
+    assert_eq!(parse_cgu_cache_mode(Some("VERIFY")), CguCacheMode::Verify);
+    assert_eq!(parse_cgu_cache_mode(Some("unknown")), CguCacheMode::Off);
+}
+
+#[test]
+fn cgu_body_cache_key_distinguishes_every_option() {
+    use crate::backend::{CompileOptions, FramePointers, InlinePolicy, OptLevel, TlsModel};
+    let make_base = || {
+        let mut opts = CompileOptions {
+            triple: "aarch64-apple-darwin".into(),
+            opt_level: OptLevel::O1,
+            verify: false,
+            threads: 0,
+            function_sections: true,
+            import_redirects: Vec::new(),
+            private_statics: Vec::new(),
+            inline_policy: InlinePolicy::Default,
+            system_alloc: None,
+            tls: Default::default(),
+            frame_pointers: FramePointers::NonLeaf,
+            static_reloc: false,
+            no_unique_section_names: false,
+            fold_identical: true,
+            pgo: Default::default(),
+            fast_o0: false,
+            relocatable_jump_tables: false,
+        };
+        opts.tls.model = TlsModel::GeneralDynamic;
+        let mut fm = ForgeModule::new(crate::backend::ir::Module::new(), opts);
+        fm.stable_crate_id = 0x0123_4567_89ab_cdef;
+        fm.debuginfo = 0;
+        fm
+    };
+    let base_fm = make_base();
+    let base = cgu_body_cache_key(b"cache-id-1", &base_fm, "cgu.0");
+    assert_eq!(base.len(), 64);
+    assert_eq!(base, cgu_body_cache_key(b"cache-id-1", &base_fm, "cgu.0"));
+    assert_ne!(base, cgu_body_cache_key(b"cache-id-2", &base_fm, "cgu.0"));
+    assert_ne!(base, cgu_body_cache_key(b"cache-id-1", &base_fm, "cgu.1"));
+
+    type Mutation = (&'static str, fn(&mut ForgeModule));
+    let mutations: &[Mutation] = &[
+        ("triple", |m| m.opts.triple = "x86_64-unknown-linux-gnu".into()),
+        ("stable_crate_id", |m| m.stable_crate_id ^= 1),
+        ("opt_level", |m| m.opts.opt_level = OptLevel::O2),
+        ("inline_policy", |m| m.opts.inline_policy = InlinePolicy::Size),
+        ("whole_crate", |m| m.whole_crate = true),
+        ("debuginfo", |m| m.debuginfo = 4),
+        ("decls.debug", |m| m.module.decls.debug = Some(Default::default())),
+        ("decls.unwind", |m| m.module.decls.unwind = true),
+        ("tls.shared", |m| m.opts.tls.shared = !m.opts.tls.shared),
+        ("tls.local_definitions", |m| m.opts.tls.local_definitions = !m.opts.tls.local_definitions),
+        ("tls.model", |m| m.opts.tls.model = TlsModel::InitialExec),
+        ("frame_pointers", |m| m.opts.frame_pointers = FramePointers::Always),
+        ("static_reloc", |m| m.opts.static_reloc = true),
+        ("relocatable_jump_tables", |m| m.opts.relocatable_jump_tables = true),
+        ("function_sections", |m| m.opts.function_sections = false),
+        ("no_unique_section_names", |m| m.opts.no_unique_section_names = true),
+        ("fold_identical", |m| m.opts.fold_identical = false),
+        ("verify", |m| m.opts.verify = true),
+    ];
+    for (label, mutate) in mutations {
+        let mut fm = make_base();
+        mutate(&mut fm);
+        let key = cgu_body_cache_key(b"cache-id-1", &fm, "cgu.0");
+        assert_ne!(base, key, "mutating {label} must change per-CGU cache scope key");
+    }
 }
 
 #[test]
@@ -2578,16 +2832,38 @@ fn emit_module(
         let mut written = Ok(());
         let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
         let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut hook) } else { None };
-        let body_cache = cache.as_ref().filter(|_| is_whole_program).and_then(|(object, _)| {
+        let whole_program_body_cache = cache.as_ref().filter(|_| is_whole_program).and_then(|(object, _)| {
             let mut key = crate::lto::Key::new();
             key.field(std::env::var_os("__FORGE_LTO_CACHE_ID")?.as_encoded_bytes());
             key.field(module.opts.triple.as_bytes());
             key.field(name.as_bytes());
             Some(object.with_file_name(format!("{}.bodies", key.hex())))
         });
+        let cgu_mode = cgu_cache_mode();
+        let cgu_body_cache = (cgu_mode != CguCacheMode::Off
+            && !is_whole_program
+            && kind == ModuleKind::Regular
+            && !module.dump_ir
+            && !matches!(module.opts.opt_level, crate::backend::OptLevel::O0)
+            && matches!(module.opts.pgo, crate::backend::PgoMode::Off))
+            .then(|| cgu_body_cache_path(&module, &name))
+            .flatten();
+        let cgu_cache_active = cgu_body_cache.is_some();
+        let verify_cache_path = (cgu_mode == CguCacheMode::Verify)
+            .then(|| cgu_body_cache.clone())
+            .flatten();
+        let verify_module = verify_cache_path.as_ref().map(|_| module.module.clone());
+        let (body_cache, body_cache_opts) = if let Some(path) = whole_program_body_cache {
+            (Some(path), forge_ir::body_cache::BodyCacheOptions::default())
+        } else if let Some(path) = cgu_body_cache {
+            (Some(path), CGU_BODY_CACHE_OPTS)
+        } else {
+            (None, forge_ir::body_cache::BodyCacheOptions::default())
+        };
         let mut write_err: Option<std::io::Error> = None;
-        let (bytes, _) = prof.generic_activity_with_arg("forge compile module", &*name)
-            .run(|| forge_ir::body_cache::with_body_cache(body_cache, || {
+        let overlap_write = verify_module.is_none();
+        let (compile_res, cache_stats) = prof.generic_activity_with_arg("forge compile module", &*name)
+            .run(|| forge_ir::body_cache::with_body_cache_opts(body_cache, body_cache_opts, || {
                 let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
                 if let Ok((bytes, _)) = &res {
                     if let (Some((object, hint)), true) = (&cache, is_whole_program) {
@@ -2602,14 +2878,49 @@ fn emit_module(
                     }
                     // Overlap writing the object file to disk with any
                     // background FunctionCache publish threads.
-                    match std::fs::write(&tmp_file, bytes) {
-                        Ok(()) => obj_written = true,
-                        Err(e) => write_err = Some(e),
+                    if overlap_write {
+                        match std::fs::write(&tmp_file, bytes) {
+                            Ok(()) => obj_written = true,
+                            Err(e) => write_err = Some(e),
+                        }
                     }
                 }
                 res
-            }))
-            .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+            }));
+        let (bytes, _) = compile_res.map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+        if let Some(fresh_module) = verify_module {
+            let (fresh_bytes, _) = forge_ir::body_cache::with_body_cache(None, || {
+                crate::backend::compile_module_hooked(fresh_module, &module.opts, None)
+            })
+            .map_err(|e| format!("forge failed to compile {name} (verify fresh): {e}"))?;
+            if bytes != fresh_bytes {
+                let mut cache_files = Vec::new();
+                if let Some(cache_path) = &verify_cache_path {
+                    for ext in ["early", "bodies", "codegen"] {
+                        let p = cache_path.with_extension(ext);
+                        let _ = std::fs::remove_file(&p);
+                        cache_files.push(p.display().to_string());
+                    }
+                }
+                return Err(format!(
+                    "FORGE_CGU_CACHE=verify mismatch for {name}: cached {} bytes vs fresh {} bytes (purged cache files: {})",
+                    bytes.len(),
+                    fresh_bytes.len(),
+                    cache_files.join(", "),
+                ));
+            }
+        }
+        if cgu_cache_active && forge_ir::time::enabled() {
+            forge_ir::time::print(format_args!(
+                "cgu {name}: cgu-cache early {}/{} bodies {}/{} codegen {}/{}",
+                cache_stats.early.hits,
+                cache_stats.early.total(),
+                cache_stats.bodies.hits,
+                cache_stats.bodies.total(),
+                cache_stats.codegen.hits,
+                cache_stats.codegen.total(),
+            ));
+        }
         if let Some(e) = write_err {
             return Err(format!("error writing object file: {e}"));
         }
@@ -2662,7 +2973,10 @@ impl ExtraBackendMethods for ForgeDriver {
     fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _module_name: &str, methods: &[AllocatorMethod]) -> ForgeModule {
         let mut mcx = ModuleCx::new(tcx);
         crate::shims::codegen_allocator(&mut mcx, methods);
-        ForgeModule::new(mcx.module, compile_options(tcx))
+        let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
+        m.stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
+        m.debuginfo = debuginfo_tag(tcx.sess.opts.debuginfo);
+        m
     }
 
     #[cfg(forge_rustc_1_100)]
