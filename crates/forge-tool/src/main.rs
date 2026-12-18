@@ -192,7 +192,9 @@ fn usage_text() -> &'static str {
          \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
-         \x20 FORGE_FAST_NOOP=1|shadow (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
+         \x20 FORGE_TURBO=true|1 (enable preview speedups: FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto; explicit flags override),\n\
+         \x20 FORGE_FAST_NOOP=1|shadow|0 (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
+         \x20 FORGE_CGU_CACHE=1|verify|0 (per-CGU function opt/codegen cache at O1+; verify checks byte parity),\n\
          \x20 FORGE_LINKER=auto|wild|mold|lld|system (select linker on Linux GNU, or lld on Windows MSVC; also [build] linker in config.toml),\n\
          \x20 FORGE_DEV_DYLIB=1 (Linux GNU and macOS dev bin/test links: bundle third-party deps into a cached dylib),\n\
          \x20 FORGE_TRACE=front (print front-end startup timing spans to stderr),\n\

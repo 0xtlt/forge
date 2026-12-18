@@ -4879,12 +4879,147 @@ fn linux_gnu_no_lld_env(host: &str, rustc_version: &str, no_lld: bool) -> Option
     }
 }
 
+/// Meta-flag enabling Forge's opt-in preview speedups at once (`1`, `true`, `yes`, `on`):
+/// - `FORGE_FAST_NOOP=1` (direct no-op build seal)
+/// - `FORGE_CGU_CACHE=1` (per-CGU function opt/codegen cache at O1+)
+/// - `FORGE_LINKER=auto` (fast linker selection with automatic fallback; below `[build] linker`)
+///
+/// Any explicitly set individual flag (or `[build] linker` in config.toml) always wins over
+/// `FORGE_TURBO`. Excluded from `wrapper::tracks_env` and stripped from Cargo's child
+/// environment so flipping it never splits unrelated store keys.
+pub(crate) const FORGE_TURBO_ENV: &str = "FORGE_TURBO";
+
+/// Per-CGU O1+ function opt/codegen cache environment variable read by the plugin.
+pub(crate) const FORGE_CGU_CACHE_ENV: &str = "FORGE_CGU_CACHE";
+
+/// Parse `FORGE_TURBO`:
+/// - `1`, `true`, `yes`, `on` (ASCII case-insensitive, trimmed) -> `(true, None)`
+/// - `0`, `false`, `no`, `off`, empty, or unset -> `(false, None)`
+/// - anything else -> `(false, Some(warning))`
+pub(crate) fn parse_turbo_var(val: Option<&OsStr>) -> (bool, Option<String>) {
+    let Some(raw) = val else {
+        return (false, None);
+    };
+    let Some(s) = raw.to_str() else {
+        return (
+            false,
+            Some("unknown FORGE_TURBO value (non-UTF-8; expected 1, true, yes, on, 0, false, no, or off); ignoring FORGE_TURBO".into()),
+        );
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return (false, None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => (true, None),
+        "0" | "false" | "no" | "off" => (false, None),
+        _ => (
+            false,
+            Some(format!(
+                "unknown FORGE_TURBO value `{trimmed}` (expected 1, true, yes, on, 0, false, no, or off); ignoring FORGE_TURBO"
+            )),
+        ),
+    }
+}
+
+/// Whether `FORGE_TURBO` is currently enabled in the process environment.
+pub(crate) fn turbo_enabled() -> bool {
+    parse_turbo_var(std::env::var_os(FORGE_TURBO_ENV).as_deref()).0
+}
+
+/// Effective `FORGE_CGU_CACHE` setting resolved by the front-end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CguCacheSetting {
+    Off,
+    On,
+    Verify,
+}
+
+impl CguCacheSetting {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::On => "1",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+/// Source of an effective turbo-managed feature setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingSource {
+    ExplicitEnv,
+    Turbo,
+    Default,
+}
+
+/// Resolve effective `FORGE_CGU_CACHE` from explicit env and `FORGE_TURBO`.
+/// Any explicit non-empty `FORGE_CGU_CACHE` always wins over `FORGE_TURBO`.
+pub(crate) fn resolve_cgu_cache_setting(
+    env_val: Option<&OsStr>,
+    turbo: bool,
+) -> (CguCacheSetting, SettingSource) {
+    if let Some(raw) = env_val
+        && raw.to_str().is_none_or(|s| !s.trim().is_empty())
+    {
+        let mode = match raw.to_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("verify") => CguCacheSetting::Verify,
+            Some("1" | "true" | "yes" | "on") => CguCacheSetting::On,
+            _ => CguCacheSetting::Off,
+        };
+        return (mode, SettingSource::ExplicitEnv);
+    }
+    if turbo {
+        (CguCacheSetting::On, SettingSource::Turbo)
+    } else {
+        (CguCacheSetting::Off, SettingSource::Default)
+    }
+}
+
+/// Snapshot of active `FORGE_TURBO` state and per-feature overrides for `forge doctor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurboStatus {
+    pub enabled: bool,
+    pub warning: Option<String>,
+    pub fast_noop: crate::noop_seal::Mode,
+    pub fast_noop_explicit: bool,
+    pub cgu_cache: CguCacheSetting,
+    pub cgu_cache_explicit: bool,
+}
+
+pub(crate) fn resolve_turbo_status(
+    turbo_env: Option<&OsStr>,
+    fast_noop_env: Option<&OsStr>,
+    cgu_cache_env: Option<&OsStr>,
+) -> TurboStatus {
+    let (enabled, warning) = parse_turbo_var(turbo_env);
+    let fast_noop_explicit = fast_noop_env.is_some_and(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()));
+    let fast_noop = crate::noop_seal::Mode::from_vars(fast_noop_env, turbo_env);
+    let (cgu_cache, cgu_source) = resolve_cgu_cache_setting(cgu_cache_env, enabled);
+    TurboStatus {
+        enabled,
+        warning,
+        fast_noop,
+        fast_noop_explicit,
+        cgu_cache,
+        cgu_cache_explicit: cgu_source == SettingSource::ExplicitEnv,
+    }
+}
+
+pub(crate) fn describe_turbo_status() -> TurboStatus {
+    let turbo = std::env::var_os(FORGE_TURBO_ENV);
+    let fast_noop = std::env::var_os(crate::noop_seal::FORGE_FAST_NOOP_ENV);
+    let cgu_cache = std::env::var_os(FORGE_CGU_CACHE_ENV);
+    resolve_turbo_status(turbo.as_deref(), fast_noop.as_deref(), cgu_cache.as_deref())
+}
+
 /// Where the active linker setting came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkerSource {
     EnvForgeLinker,
     EnvForgeNoLld,
     Config,
+    Turbo,
     Default,
 }
 
@@ -4894,6 +5029,7 @@ impl LinkerSource {
             Self::EnvForgeLinker => "FORGE_LINKER",
             Self::EnvForgeNoLld => "FORGE_NO_LLD=1",
             Self::Config => "[build] linker in config.toml",
+            Self::Turbo => "FORGE_TURBO",
             Self::Default => "default",
         }
     }
@@ -4919,11 +5055,12 @@ pub(crate) struct ResolvedLinker {
 }
 
 /// Resolve the user's linker preference with precedence:
-/// `FORGE_LINKER` env > `FORGE_NO_LLD=1` env (`system`) > `[build] linker` in `$FORGE_HOME/config.toml` > host default.
+/// `FORGE_LINKER` env > `FORGE_NO_LLD=1` env (`system`) > `[build] linker` in `$FORGE_HOME/config.toml` > `FORGE_TURBO` (`auto`) > host default.
 fn resolve_linker_setting(
     env_linker: Option<&str>,
     env_no_lld: bool,
     config_linker: Result<Option<String>, String>,
+    turbo: bool,
 ) -> (Option<crate::wrapper::LinkerPreference>, Option<String>, LinkerSource) {
     use crate::wrapper::LinkerPreference;
     let mut warning = None;
@@ -4942,20 +5079,25 @@ fn resolve_linker_setting(
         Ok(Some(raw)) if !raw.trim().is_empty() => {
             let trimmed = raw.trim();
             match LinkerPreference::parse(trimmed) {
-                Some(pref) => (Some(pref), warning, LinkerSource::Config),
+                Some(pref) => return (Some(pref), warning, LinkerSource::Config),
                 None => {
                     let cfg_warn = format!(
-                        "unknown [build] linker value `{trimmed}` in config.toml (expected auto, wild, mold, lld, or system); using default linker"
+                        "unknown [build] linker value `{trimmed}` in config.toml (expected auto, wild, mold, lld, or system); ignoring [build] linker"
                     );
-                    (None, warning.or(Some(cfg_warn)), LinkerSource::Default)
+                    warning = warning.or(Some(cfg_warn));
                 }
             }
         }
-        Ok(_) => (None, warning, LinkerSource::Default),
+        Ok(_) => {}
         Err(why) => {
-            let cfg_warn = format!("ignoring invalid [build] in config.toml ({why}); using default linker");
-            (None, warning.or(Some(cfg_warn)), LinkerSource::Default)
+            let cfg_warn = format!("ignoring invalid [build] in config.toml ({why})");
+            warning = warning.or(Some(cfg_warn));
         }
+    }
+    if turbo {
+        (Some(LinkerPreference::Auto), warning, LinkerSource::Turbo)
+    } else {
+        (None, warning, LinkerSource::Default)
     }
 }
 
@@ -5109,10 +5251,11 @@ fn resolve_build_linker_with(
     env_linker: Option<&str>,
     env_no_lld: bool,
     config_linker: Result<Option<String>, String>,
+    turbo: bool,
     create_shim: bool,
 ) -> ResolvedLinker {
     use crate::wrapper::{ExternalLinkerKind, ForgeLinker, LinkerPreference};
-    let (pref, mut warning, source) = resolve_linker_setting(env_linker, env_no_lld, config_linker);
+    let (pref, mut warning, source) = resolve_linker_setting(env_linker, env_no_lld, config_linker, turbo);
 
     if host.ends_with("-unknown-linux-gnu") {
         let disable_rustc_lld = host == "x86_64-unknown-linux-gnu" && rustc_version_at_least(rustc_version, 1, 90);
@@ -5244,6 +5387,7 @@ pub(crate) fn describe_active_linker(host: &str, rustc_version: &str, sysroot: O
     let env_no_lld = std::env::var_os("FORGE_NO_LLD").is_some_and(|v| !v.is_empty() && v != "0");
     let config_linker = store::load_trusted_build_linker(&forge_home);
     let path_env = std::env::var_os("PATH");
+    let turbo = turbo_enabled();
     resolve_build_linker_with(
         host,
         rustc_version,
@@ -5253,6 +5397,7 @@ pub(crate) fn describe_active_linker(host: &str, rustc_version: &str, sysroot: O
         env_linker.as_deref(),
         env_no_lld,
         config_linker,
+        turbo,
         false,
     )
 }
@@ -5310,6 +5455,8 @@ fn compilation_config<'a>(
     let codegen = |name: &str| {
         name != FORGE_TRACE_ENV
             && name != crate::noop_seal::FORGE_FAST_NOOP_ENV
+            && name != FORGE_TURBO_ENV
+            && name != FORGE_CGU_CACHE_ENV
             && ((plugin && name.starts_with("FORGE_")) || name.ends_with("_DEPLOYMENT_TARGET"))
             && crate::wrapper::tracks_env(name)
     };
@@ -7694,10 +7841,22 @@ fn run_cargo_traced(
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
     clear_plugin_env(&mut cmd);
-    // Never forward FORGE_TRACE or FORGE_FAST_NOOP to Cargo or wrapper
+    // Never forward FORGE_TRACE, FORGE_FAST_NOOP, or FORGE_TURBO to Cargo or wrapper
     // subprocesses so they cannot enter `wrapper::tracks_env` and bust store keys.
+    let (turbo_on, turbo_warning) = parse_turbo_var(std::env::var_os(FORGE_TURBO_ENV).as_deref());
     cmd.env_remove(FORGE_TRACE_ENV);
     cmd.env_remove(crate::noop_seal::FORGE_FAST_NOOP_ENV);
+    cmd.env_remove(FORGE_TURBO_ENV);
+    if let Some(ref warn) = turbo_warning {
+        emit_note(&mut replay_notes, parsed.quiet, &format!("warning: {warn}"));
+    }
+    // `FORGE_TURBO`: enable per-CGU O1+ function opt/codegen cache unless `FORGE_CGU_CACHE` is
+    // explicitly set by the user.
+    let (_, cgu_cache_source) = resolve_cgu_cache_setting(std::env::var_os(FORGE_CGU_CACHE_ENV).as_deref(), turbo_on);
+    if cgu_cache_source == SettingSource::Turbo {
+        cmd.env(FORGE_CGU_CACHE_ENV, "1");
+    }
+    // `FORGE_DEV_DYLIB=1` stays a separate, explicit opt-in: `FORGE_TURBO` does not enable it.
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
@@ -7829,6 +7988,7 @@ fn run_cargo_traced(
         env_linker.as_deref(),
         no_lld,
         config_linker,
+        turbo_on,
         true,
     );
     if let Some(ref warn) = resolved_linker.warning {
@@ -11085,28 +11245,39 @@ mod tests {
         assert_eq!(LinkerPreference::parse("SYSTEM"), Some(LinkerPreference::System));
         assert_eq!(LinkerPreference::parse("gold"), None);
 
-        // Precedence: FORGE_LINKER > FORGE_NO_LLD=1 > [build] linker > default.
-        let (pref, warn, src) = resolve_linker_setting(Some("wild"), true, Ok(Some("mold".into())));
+        // Precedence: FORGE_LINKER > FORGE_NO_LLD=1 > [build] linker > FORGE_TURBO (auto) > default.
+        let (pref, warn, src) = resolve_linker_setting(Some("wild"), true, Ok(Some("mold".into())), true);
         assert_eq!((pref, warn, src), (Some(LinkerPreference::Wild), None, LinkerSource::EnvForgeLinker));
 
-        let (pref, warn, src) = resolve_linker_setting(None, true, Ok(Some("auto".into())));
+        let (pref, warn, src) = resolve_linker_setting(None, true, Ok(Some("auto".into())), true);
         assert_eq!((pref, warn, src), (Some(LinkerPreference::System), None, LinkerSource::EnvForgeNoLld));
 
-        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(Some("mold".into())));
+        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(Some("mold".into())), true);
         assert_eq!((pref, warn, src), (Some(LinkerPreference::Mold), None, LinkerSource::Config));
 
-        // Invalid `FORGE_LINKER` warns and falls through to `FORGE_NO_LLD=1` / `[build] linker` / default.
-        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), true, Ok(Some("wild".into())));
+        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(None), true);
+        assert_eq!((pref, warn, src), (Some(LinkerPreference::Auto), None, LinkerSource::Turbo));
+
+        let (pref, warn, src) = resolve_linker_setting(None, false, Ok(None), false);
+        assert_eq!((pref, warn, src), (None, None, LinkerSource::Default));
+
+        // Invalid `FORGE_LINKER` warns and falls through to `FORGE_NO_LLD=1` / `[build] linker` / `FORGE_TURBO` / default.
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), true, Ok(Some("wild".into())), false);
         assert_eq!(pref, Some(LinkerPreference::System));
         assert_eq!(src, LinkerSource::EnvForgeNoLld);
         assert!(warn.as_deref().is_some_and(|w| w.contains("bogus") && w.contains("auto, wild, mold, lld, or system")));
 
-        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(Some("wild".into())));
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(Some("wild".into())), false);
         assert_eq!(pref, Some(LinkerPreference::Wild));
         assert_eq!(src, LinkerSource::Config);
         assert!(warn.as_deref().is_some_and(|w| w.contains("bogus")));
 
-        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(None));
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(None), true);
+        assert_eq!(pref, Some(LinkerPreference::Auto));
+        assert_eq!(src, LinkerSource::Turbo);
+        assert!(warn.as_deref().is_some_and(|w| w.contains("bogus")));
+
+        let (pref, warn, src) = resolve_linker_setting(Some("bogus"), false, Ok(None), false);
         assert_eq!(pref, None);
         assert_eq!(src, LinkerSource::Default);
         assert!(warn.as_deref().is_some_and(|w| w.contains("bogus")));
@@ -11183,6 +11354,7 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r.active_kind, "mold");
@@ -11217,6 +11389,7 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_wild.active_kind, "wild");
@@ -11241,11 +11414,61 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_auto_fallback.active_kind, "lld");
         assert_eq!(r_auto_fallback.env_linker, None);
         assert_eq!(r_auto_fallback.warning, None);
+
+        // `FORGE_TURBO=true` enables `auto` on Linux GNU, while explicit `FORGE_LINKER`,
+        // `FORGE_NO_LLD=1`, and `[build] linker` still take precedence.
+        let r_turbo = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            false,
+            Ok(None),
+            true,
+            true,
+        );
+        assert_eq!(r_turbo.active_kind, "wild");
+        assert_eq!(r_turbo.source, LinkerSource::Turbo);
+        assert_eq!(r_turbo.warning, None);
+
+        let r_turbo_cfg = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            false,
+            Ok(Some("lld".into())),
+            true,
+            true,
+        );
+        assert_eq!(r_turbo_cfg.active_kind, "lld");
+        assert_eq!(r_turbo_cfg.source, LinkerSource::Config);
+        assert_eq!(r_turbo_cfg.env_linker, None);
+
+        let r_turbo_no_lld = resolve_build_linker_with(
+            "x86_64-unknown-linux-gnu",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            true,
+            Ok(None),
+            true,
+            true,
+        );
+        assert_eq!(r_turbo_no_lld.active_kind, "system");
+        assert_eq!(r_turbo_no_lld.source, LinkerSource::EnvForgeNoLld);
 
         // Explicit `wild` missing prints an actionable warning and falls back to `rust-lld`.
         let r_missing = resolve_build_linker_with(
@@ -11257,6 +11480,7 @@ mod tests {
             Some("wild"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_missing.active_kind, "lld");
@@ -11273,13 +11497,14 @@ mod tests {
             Some("system"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_sys.active_kind, "system");
         assert_eq!(r_sys.env_no_lld, Some("disable-rustc"));
         assert_eq!(r_sys.env_linker, None);
 
-        // Windows MSVC: default and `auto` stay on `link.exe`; explicit `lld` emits `__FORGE_LINKER=lld`.
+        // Windows MSVC: default and `auto` (including via `FORGE_TURBO`) stay on `link.exe`; explicit `lld` emits `__FORGE_LINKER=lld`.
         let r_win_auto = resolve_build_linker_with(
             "x86_64-pc-windows-msvc",
             v1_90,
@@ -11289,11 +11514,29 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_win_auto.active_kind, "link.exe");
         assert_eq!(r_win_auto.env_linker, None);
         assert_eq!(r_win_auto.warning, None);
+
+        let r_win_turbo = resolve_build_linker_with(
+            "x86_64-pc-windows-msvc",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            false,
+            Ok(None),
+            true,
+            true,
+        );
+        assert_eq!(r_win_turbo.active_kind, "link.exe");
+        assert_eq!(r_win_turbo.source, LinkerSource::Turbo);
+        assert_eq!(r_win_turbo.env_linker, None);
+        assert_eq!(r_win_turbo.warning, None);
 
         let r_win_lld = resolve_build_linker_with(
             "x86_64-pc-windows-msvc",
@@ -11304,13 +11547,14 @@ mod tests {
             Some("lld"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_win_lld.active_kind, "lld");
         assert_eq!(r_win_lld.env_linker.as_deref(), Some("lld"));
         assert_eq!(r_win_lld.warning, None);
 
-        // macOS: default/auto/lld stay silent on `ld-prime`; explicit `wild` warns.
+        // macOS: default/auto/lld/turbo stay silent on `ld-prime`; explicit `wild` warns.
         let r_mac_auto = resolve_build_linker_with(
             "aarch64-apple-darwin",
             v1_90,
@@ -11320,11 +11564,29 @@ mod tests {
             Some("auto"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_mac_auto.active_kind, "ld-prime");
         assert_eq!(r_mac_auto.env_linker, None);
         assert_eq!(r_mac_auto.warning, None);
+
+        let r_mac_turbo = resolve_build_linker_with(
+            "aarch64-apple-darwin",
+            v1_90,
+            Some(&sysroot),
+            &home,
+            Some(bin_dir.as_os_str()),
+            None,
+            false,
+            Ok(None),
+            true,
+            true,
+        );
+        assert_eq!(r_mac_turbo.active_kind, "ld-prime");
+        assert_eq!(r_mac_turbo.source, LinkerSource::Turbo);
+        assert_eq!(r_mac_turbo.env_linker, None);
+        assert_eq!(r_mac_turbo.warning, None);
 
         let r_mac_wild = resolve_build_linker_with(
             "aarch64-apple-darwin",
@@ -11335,6 +11597,7 @@ mod tests {
             Some("wild"),
             false,
             Ok(None),
+            false,
             true,
         );
         assert_eq!(r_mac_wild.active_kind, "ld-prime");
@@ -14382,6 +14645,64 @@ mod tests {
             );
             assert_eq!(base, with_noop, "FORGE_FAST_NOOP={mode} must not change compilation_config");
         }
+        for scope in [ConfigScope::Target, ConfigScope::Host, ConfigScope::Check] {
+            let scope_base = compilation_config(scope, std::iter::empty(), std::iter::empty());
+            for (var, val) in [
+                (FORGE_TURBO_ENV, "true"),
+                (FORGE_TURBO_ENV, "1"),
+                (FORGE_TURBO_ENV, "0"),
+                (FORGE_CGU_CACHE_ENV, "1"),
+                (FORGE_CGU_CACHE_ENV, "verify"),
+                (FORGE_CGU_CACHE_ENV, "0"),
+            ] {
+                let with_var = compilation_config(
+                    scope,
+                    [(OsString::from(var), OsString::from(val))].into_iter(),
+                    std::iter::empty(),
+                );
+                assert_eq!(scope_base, with_var, "{scope:?}: {var}={val} must not change compilation_config");
+            }
+        }
+    }
+
+    #[test]
+    fn forge_turbo_parsing_and_feature_resolution() {
+        let os = |s: &'static str| Some(OsStr::new(s));
+        for truthy in ["1", "true", "TRUE", " True ", "yes", "YES", "on", "ON"] {
+            assert_eq!(parse_turbo_var(os(truthy)), (true, None), "truthy={truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", "no", "NO", "off", "OFF", "", "   "] {
+            assert_eq!(parse_turbo_var(os(falsy)), (false, None), "falsy={falsy}");
+        }
+        assert_eq!(parse_turbo_var(None), (false, None));
+        let (on, warn) = parse_turbo_var(os("ludicrous"));
+        assert!(!on);
+        assert!(warn.as_deref().is_some_and(|w| w.contains("ludicrous") && w.contains("FORGE_TURBO")));
+
+        // FORGE_CGU_CACHE resolution: explicit env always wins over FORGE_TURBO.
+        assert_eq!(resolve_cgu_cache_setting(None, false), (CguCacheSetting::Off, SettingSource::Default));
+        assert_eq!(resolve_cgu_cache_setting(None, true), (CguCacheSetting::On, SettingSource::Turbo));
+        assert_eq!(resolve_cgu_cache_setting(os(""), true), (CguCacheSetting::On, SettingSource::Turbo));
+        assert_eq!(resolve_cgu_cache_setting(os("0"), true), (CguCacheSetting::Off, SettingSource::ExplicitEnv));
+        assert_eq!(resolve_cgu_cache_setting(os("false"), true), (CguCacheSetting::Off, SettingSource::ExplicitEnv));
+        assert_eq!(resolve_cgu_cache_setting(os("verify"), true), (CguCacheSetting::Verify, SettingSource::ExplicitEnv));
+        assert_eq!(resolve_cgu_cache_setting(os("1"), false), (CguCacheSetting::On, SettingSource::ExplicitEnv));
+
+        // Combined TurboStatus reflects active flags and explicit overrides.
+        let status_on = resolve_turbo_status(os("true"), None, None);
+        assert!(status_on.enabled);
+        assert_eq!(status_on.warning, None);
+        assert_eq!(status_on.fast_noop, crate::noop_seal::Mode::Enforce);
+        assert!(!status_on.fast_noop_explicit);
+        assert_eq!(status_on.cgu_cache, CguCacheSetting::On);
+        assert!(!status_on.cgu_cache_explicit);
+
+        let status_overridden = resolve_turbo_status(os("1"), os("0"), os("verify"));
+        assert!(status_overridden.enabled);
+        assert_eq!(status_overridden.fast_noop, crate::noop_seal::Mode::Off);
+        assert!(status_overridden.fast_noop_explicit);
+        assert_eq!(status_overridden.cgu_cache, CguCacheSetting::Verify);
+        assert!(status_overridden.cgu_cache_explicit);
     }
 
     #[test]

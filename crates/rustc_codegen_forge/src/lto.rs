@@ -2624,8 +2624,8 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_TIMINGS_LOG",
         // Native Forge PGO (hashed explicitly into LTO and library cache keys).
         "FORGE_PGO_GEN", "FORGE_PGO_ATOMIC", "FORGE_PGO_USE",
-        // Opt-in per-CGU function body/codegen cache (`1` or `verify`).
-        "FORGE_CGU_CACHE",
+        // Opt-in per-CGU function body/codegen cache (`1` or `verify`) and turbo meta-flag.
+        "FORGE_CGU_CACHE", "FORGE_TURBO",
     ];
     KNOWN.contains(&name)
 }
@@ -2828,6 +2828,7 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_SCHEDULER_MEM"));
     assert!(is_known_forge_env("FORGE_STORE_INCREMENTAL"));
     assert!(is_known_forge_env("FORGE_CGU_CACHE"));
+    assert!(is_known_forge_env("FORGE_TURBO"));
     assert!(is_known_forge_env("FORGE_TOOLCHAIN"));
     assert!(!is_known_forge_env("FORGE_OPT"));
     assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));

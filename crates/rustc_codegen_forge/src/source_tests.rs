@@ -3735,6 +3735,222 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Hardening test for `FORGE_CGU_CACHE=verify` across multi-CGU O1 and O2
+/// builds with a 1-function edit, plus cache isolation when changing `FORGE_OPT`,
+/// target features (`-Ctarget-feature`), or debuginfo (`-Cdebuginfo`).
+#[test]
+fn per_cgu_body_cache_multi_cgu_verify_and_target_features_isolation() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("cgu-body-cache-multi");
+    let src = dir.join("lib.rs");
+    let cache_dir = dir.join("lto-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Two distinct submodules, each with 18 non-trivial functions, compiled with
+    // `-Ccodegen-units=4` so multiple CGUs cross the 16-function cache floor.
+    let write_multi_source = |mod_b_bias: u64| {
+        let mut s = String::from("#![allow(dead_code)]\n");
+        for (mod_name, is_edited) in [("alpha", false), ("beta", true)] {
+            s.push_str(&format!("pub mod {mod_name} {{\n"));
+            for idx in 0..18usize {
+                let bias = if is_edited && idx == 17 {
+                    mod_b_bias
+                } else {
+                    (idx as u64).wrapping_mul(31).wrapping_add(if is_edited { 7 } else { 3 })
+                };
+                s.push_str(&format!(
+                    r#"
+#[inline(never)]
+pub fn calc_{idx}(mut a: u64, mut b: u64, n: usize) -> u64 {{
+    let mut acc = {bias}u64;
+    for i in 0..n {{
+        let k = (i as u64).wrapping_add({idx}u64);
+        a = a.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(b ^ k);
+        b = b.rotate_left(((i + {idx}) & 31) as u32).wrapping_add(a);
+        if (a ^ b) & 1 != 0 {{
+            acc = acc.wrapping_add(a ^ b.rotate_right(5));
+        }} else {{
+            acc = acc.wrapping_sub(b ^ a.rotate_left(9));
+        }}
+        acc ^= acc >> 13;
+    }}
+    acc ^ a.rotate_left(11) ^ b.rotate_right(17)
+}}
+"#
+                ));
+            }
+            s.push_str("}\n");
+        }
+        std::fs::write(&src, s).unwrap();
+    };
+
+    let parse_all_cache_stats = |stderr: &str| -> Vec<[(usize, usize); 3]> {
+        let mut out = Vec::new();
+        for line in stderr.lines() {
+            let Some(rest) = line.split("cgu-cache ").nth(1) else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            let mut phases = [(0usize, 0usize); 3];
+            for (slot, label) in phases.iter_mut().zip(["early", "bodies", "codegen"]) {
+                assert_eq!(parts.next(), Some(label), "unexpected cgu-cache line: {line}");
+                let frac = parts.next().unwrap_or_else(|| panic!("missing fraction in: {line}"));
+                let (h, t) = frac.split_once('/').unwrap_or_else(|| panic!("bad fraction in: {line}"));
+                *slot = (h.parse().unwrap(), t.parse().unwrap());
+            }
+            out.push(phases);
+        }
+        out
+    };
+
+    let extract_objs = |rlib: &[u8]| -> Vec<(String, Vec<u8>)> {
+        let archive = object::read::archive::ArchiveFile::parse(rlib).unwrap();
+        let mut objs = Vec::new();
+        for member in archive.members() {
+            let member = member.unwrap();
+            let name = String::from_utf8_lossy(member.name()).into_owned();
+            if name.ends_with(".o") {
+                let mut parts = name.split('.');
+                let krate = parts.next().unwrap_or("");
+                let cgu = parts.next().unwrap_or("");
+                objs.push((format!("{krate}.{cgu}"), member.data(rlib).unwrap().to_vec()));
+            }
+        }
+        objs.sort_by(|a, b| a.0.cmp(&b.0));
+        objs
+    };
+
+    let compile = |tag: &str,
+                   opt: &str,
+                   debuginfo: Option<&str>,
+                   target_feature: Option<&str>,
+                   incr_dir: &Path,
+                   cgu_cache: Option<&str>,
+                   forge_opt: Option<&str>| {
+        let out_dir = dir.join(format!("out-{tag}"));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut cmd = rustc();
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args([
+                "--edition=2021",
+                "--crate-type=rlib",
+                "--crate-name=cgu_cache_multi",
+                "-Ccodegen-units=4",
+                "-Cpanic=abort",
+            ])
+            .arg(format!("-Copt-level={opt}"))
+            .arg(format!("-Cincremental={}", incr_dir.display()))
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg(&src)
+            .env("FORGE_TIME", "1")
+            .env("__FORGE_LTO_CACHE", &cache_dir)
+            .env("__FORGE_LTO_CACHE_ID", "test-multi-cgu-cache-id-v1");
+        if let Some(dbg) = debuginfo {
+            cmd.arg(format!("-Cdebuginfo={dbg}"));
+        }
+        if let Some(tf) = target_feature {
+            cmd.arg(format!("-Ctarget-feature={tf}"));
+        }
+        if let Some(mode) = cgu_cache {
+            cmd.env("FORGE_CGU_CACHE", mode);
+        }
+        if let Some(fo) = forge_opt {
+            cmd.env("FORGE_OPT", fo);
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{tag} failed:\n{stderr}");
+        let rlib = std::fs::read(out_dir.join("libcgu_cache_multi.rlib")).unwrap();
+        let objs = extract_objs(&rlib);
+        assert!(objs.len() >= 2, "{tag}: expected multiple CGU .o members, got {}", objs.len());
+        (objs, stderr)
+    };
+
+    // 1. Multi-CGU O1 and O2: cold populate -> 1-function edit -> `FORGE_CGU_CACHE=verify`
+    //    produces 0 byte mismatches and matches fresh `FORGE_CGU_CACHE=0` byte-for-byte.
+    for opt in ["1", "2"] {
+        let incr_dir = dir.join(format!("incr-o{opt}"));
+        write_multi_source(100);
+        let (_, cold_stderr) = compile(&format!("o{opt}-cold"), opt, None, None, &incr_dir, Some("1"), None);
+        let cold_stats = parse_all_cache_stats(&cold_stderr);
+        assert!(
+            cold_stats.len() >= 2,
+            "O{opt} cold: expected >= 2 cached CGUs, got {cold_stats:?}:\n{cold_stderr}"
+        );
+        assert!(
+            cold_stats.iter().all(|cgu| cgu.iter().all(|&(h, t)| h == 0 && t >= 16)),
+            "O{opt} cold: expected 0 hits across all CGUs, got {cold_stats:?}:\n{cold_stderr}"
+        );
+
+        // Edit 1 function in `beta`, run `FORGE_CGU_CACHE=verify`.
+        write_multi_source(200);
+        let (verify_objs, verify_stderr) =
+            compile(&format!("o{opt}-verify"), opt, None, None, &incr_dir, Some("verify"), None);
+        assert!(
+            !verify_stderr.contains("FORGE_CGU_CACHE=verify mismatch"),
+            "O{opt} verify reported byte mismatch:\n{verify_stderr}"
+        );
+        let verify_stats = parse_all_cache_stats(&verify_stderr);
+        assert!(
+            verify_stats.iter().any(|cgu| cgu.iter().all(|&(h, _)| h >= 15)),
+            "O{opt} verify: expected warm hits on unchanged functions, got {verify_stats:?}:\n{verify_stderr}"
+        );
+
+        let incr_fresh = dir.join(format!("incr-o{opt}-fresh"));
+        let (fresh_objs, _) = compile(&format!("o{opt}-fresh"), opt, None, None, &incr_fresh, Some("0"), None);
+        assert_eq!(verify_objs, fresh_objs, "O{opt} multi-CGU verify output must match fresh compile");
+    }
+
+    // 2. Changing target features must never hit the baseline cache key.
+    let extra_feature = if cfg!(target_arch = "aarch64") {
+        "+crc"
+    } else if cfg!(target_arch = "x86_64") {
+        "+popcnt"
+    } else {
+        ""
+    };
+    if !extra_feature.is_empty() {
+        let incr_tf = dir.join("incr-tf");
+        let (tf_objs, tf_stderr) =
+            compile("o2-tf", "2", None, Some(extra_feature), &incr_tf, Some("verify"), None);
+        let tf_stats = parse_all_cache_stats(&tf_stderr);
+        assert!(
+            tf_stats.len() >= 2 && tf_stats.iter().all(|cgu| cgu.iter().all(|&(h, _)| h == 0)),
+            "target-feature={extra_feature} must not hit baseline O2 cache, got {tf_stats:?}:\n{tf_stderr}"
+        );
+        let incr_tf_fresh = dir.join("incr-tf-fresh");
+        let (tf_fresh, _) =
+            compile("o2-tf-fresh", "2", None, Some(extra_feature), &incr_tf_fresh, Some("0"), None);
+        assert_eq!(tf_objs, tf_fresh, "target-feature={extra_feature} output must match fresh");
+    }
+
+    // 3. Changing `FORGE_OPT` disables cache_root() automatically (never returns stale body).
+    let incr_fopt = dir.join("incr-fopt");
+    let (_, fopt_stderr) = compile("o2-fopt", "2", None, None, &incr_fopt, Some("verify"), Some("1"));
+    assert!(
+        parse_all_cache_stats(&fopt_stderr).is_empty(),
+        "FORGE_OPT must disable per-CGU cache:\n{fopt_stderr}"
+    );
+
+    // 4. Changing `-Cdebuginfo=2` gets a fresh scope key (0 hits against debuginfo=0).
+    let incr_dbg = dir.join("incr-dbg");
+    let (_, dbg_stderr) = compile("o2-dbg", "2", Some("2"), None, &incr_dbg, Some("verify"), None);
+    let dbg_stats = parse_all_cache_stats(&dbg_stderr);
+    assert!(
+        dbg_stats.len() >= 2 && dbg_stats.iter().all(|cgu| cgu.iter().all(|&(h, _)| h == 0)),
+        "debuginfo=2 must not hit debuginfo=0 cache, got {dbg_stats:?}:\n{dbg_stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn core_prefetch_intrinsics_lower_to_x86_64_hints() {
     let Some(plugin) = plugin() else { return };

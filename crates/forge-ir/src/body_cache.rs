@@ -1345,4 +1345,82 @@ mod tests {
 
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn per_cgu_body_cache_isolates_opt_target_features_and_debuginfo() {
+        let dir = std::env::temp_dir().join(format!("forge-body-cache-isolation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cgu-iso.fcache");
+
+        let mut m = Module::new();
+        m.decls.whole_program = false;
+        for i in 0..16 {
+            let name = format!("fn_{i}");
+            let id = m.declare_func(&name, Signature::default(), Linkage::Export);
+            let mut f = Function::new(name, Signature::default());
+            f.insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
+            f.results.resize(32, crate::Results::default());
+            m.define_func(id, f);
+        }
+        let id0 = FuncId::new(0);
+        let opts = BodyCacheOptions {
+            allow_non_whole_program: true,
+            allow_debug: true,
+            min_funcs: 16,
+            min_insts: 32,
+        };
+
+        // Populate a baseline O1 entry with no extra target features and no debuginfo.
+        let (base_key, _) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let c = FunctionCache::open(&m, "codegen", || (1u8, "base-features", 0u8)).unwrap();
+            let k = c.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(c.restore::<Vec<u8>>(id0, k).is_none());
+            c.record(id0, k, &vec![0xAAu8, 0xBB, 0xCC]);
+            c.publish();
+            k
+        });
+
+        // Different opt-level (`extra` parameter), target features, or debuginfo
+        // must produce distinct keys and never return the stale baseline payload.
+        for (label, extra) in [
+            ("opt-level O2", (2u8, "base-features", 0u8)),
+            ("target-feature +crc", (1u8, "base-features,+crc", 0u8)),
+            ("debuginfo=2", (1u8, "base-features", 2u8)),
+        ] {
+            let (changed_key, stats) = with_body_cache_opts(Some(path.clone()), opts, || {
+                let c = FunctionCache::open(&m, "codegen", || extra).unwrap();
+                let k = c.key(m.body(id0).unwrap(), &m.decls).unwrap();
+                assert!(
+                    c.restore::<Vec<u8>>(id0, k).is_none(),
+                    "{label} must never restore stale cached body"
+                );
+                k
+            });
+            assert_ne!(base_key, changed_key, "{label} must produce a distinct body key");
+            assert_eq!(stats.codegen.hits, 0, "{label} must have 0 cache hits");
+        }
+
+        // Different module-level arch / feature flags must also isolate keys.
+        let mut with_wasm_simd = m.clone();
+        with_wasm_simd.decls.wasm_features.insert(crate::WasmFeatures::SIMD128);
+        let (simd_key, _) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let c = FunctionCache::open(&with_wasm_simd, "codegen", || (1u8, "base-features", 0u8)).unwrap();
+            let k = c.key(with_wasm_simd.body(id0).unwrap(), &with_wasm_simd.decls).unwrap();
+            assert!(c.restore::<Vec<u8>>(id0, k).is_none());
+            k
+        });
+        assert_ne!(base_key, simd_key, "target SIMD feature change must change body key");
+
+        // Same config still hits cleanly.
+        let (_, hit_stats) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let c = FunctionCache::open(&m, "codegen", || (1u8, "base-features", 0u8)).unwrap();
+            let k = c.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            assert_eq!(k, base_key);
+            assert_eq!(c.restore::<Vec<u8>>(id0, k).unwrap(), vec![0xAA, 0xBB, 0xCC]);
+        });
+        assert_eq!(hit_stats.codegen.hits, 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
