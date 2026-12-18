@@ -2021,14 +2021,20 @@ fn file_sha(path: &Path) -> Option<String> {
 
 /// One entry below a hashed directory: a link's spelling, or a file.
 enum TreeEntry {
-    File(PathBuf, fs::Metadata),
+    File(PathBuf, Option<store::FileIdentity>),
     Link(String),
 }
 
 /// Every file and link below `dir`, in the order they are hashed. `None` for
 /// a tree that cannot be identified (a cycle, a socket, an unreadable entry).
-fn tree_entries(dir: &Path) -> Option<Vec<(String, TreeEntry)>> {
-    fn walk(dir: PathBuf, rel: &str, parents: &mut Vec<PathBuf>, out: &mut Vec<(String, TreeEntry)>) -> Option<()> {
+fn tree_entries(dir: &Path, need_identity: bool) -> Option<Vec<(String, TreeEntry)>> {
+    fn walk(
+        dir: PathBuf,
+        rel: &str,
+        need_identity: bool,
+        parents: &mut Vec<PathBuf>,
+        out: &mut Vec<(String, TreeEntry)>,
+    ) -> Option<()> {
         if parents.contains(&dir) {
             return None;
         }
@@ -2052,9 +2058,12 @@ fn tree_entries(dir: &Path) -> Option<Vec<(String, TreeEntry)>> {
                 md = fs::metadata(&path).ok()?;
             }
             if md.is_dir() {
-                walk(path, &name, parents, out)?;
+                walk(path, &name, need_identity, parents, out)?;
             } else if md.is_file() {
-                out.push((name, TreeEntry::File(path, md)));
+                let id = need_identity
+                    .then(|| store::FileIdentity::from_path_with_metadata(&path, &md))
+                    .flatten();
+                out.push((name, TreeEntry::File(path, id)));
             } else {
                 return None;
             }
@@ -2063,19 +2072,19 @@ fn tree_entries(dir: &Path) -> Option<Vec<(String, TreeEntry)>> {
         Some(())
     }
     let mut entries = Vec::new();
-    walk(dir.to_owned(), "", &mut Vec::new(), &mut entries)?;
+    walk(dir.to_owned(), "", need_identity, &mut Vec::new(), &mut entries)?;
     // A link and the file behind it share a name.
     entries.sort_by(|a, b| (&a.0, matches!(a.1, TreeEntry::Link(_))).cmp(&(&b.0, matches!(b.1, TreeEntry::Link(_)))));
     Some(entries)
 }
 
 /// Hash of the names and contents of every file below `dir`.
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 fn tree_hash(dir: &Path) -> Option<String> {
     memoized_tree_hash(dir, None)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 fn memoized_tree_hash(dir: &Path, memo: Option<&Path>) -> Option<String> {
     memoized_tree_state(dir, memo).and_then(|(d, ok)| ok.then_some(d))
 }
@@ -2117,21 +2126,23 @@ fn memoized_out_dir_state(out_dir: &str, memo: Option<&Path>) -> Option<(String,
 fn tree_state(dir: &Path, memo: Option<&Path>, out_dir: Option<&str>) -> Option<(String, bool)> {
     let dir = fs::canonicalize(dir).ok()?;
     let started = SystemTime::now();
-    let entries = tree_entries(&dir)?;
-    let memo = memo.filter(|_| cfg!(unix));
+    let entries = tree_entries(&dir, memo.is_some())?;
     // The answer for an `OUT_DIR` also depends on how its path is spelled.
-    let names = |entries: &[(String, TreeEntry)]| {
-        let stamp = tree_stamp(&dir, entries);
+    // Fails closed (`None`) whenever any file lacks a stable FileIdentity
+    // (such as non-NTFS/ReFS filesystems without FileId128/ChangeTime).
+    let names = |entries: &[(String, TreeEntry)]| -> Option<(String, Option<String>)> {
+        let stamp = tree_stamp(&dir, entries)?;
         let relative = out_dir.map(|spelled| {
             let mut h = Hasher::derive_key("forge store v2 out-dir stamp");
             h.field(&stamp);
             h.field(spelled);
             format!("out-dir-{}", h.hex())
         });
-        (format!("tree-{stamp}"), relative)
+        Some((format!("tree-{stamp}"), relative))
     };
-    let (plain_name, relative_name) = names(&entries);
-    if let Some(text) = memo.and_then(|memo| fs::read_to_string(memo.join(relative_name.as_ref().unwrap_or(&plain_name))).ok())
+    let memo_names = memo.and_then(|_| names(&entries));
+    if let (Some(memo), Some((plain_name, relative_name))) = (memo, &memo_names)
+        && let Ok(text) = fs::read_to_string(memo.join(relative_name.as_ref().unwrap_or(plain_name)))
         && text.len() == 64
     {
         return Some((text, true));
@@ -2170,11 +2181,15 @@ fn tree_state(dir: &Path, memo: Option<&Path>, out_dir: Option<&str>) -> Option<
     let (plain, relative) = (plain.hex(), relative.map(Hasher::hex));
     // A file written while it was read, or so recently that another write
     // could leave the same times, has no answer to remember yet.
-    let settled = entries.iter().all(|(_, e)| !matches!(e, TreeEntry::File(_, md) if !store::settled(md, started)));
-    if let Some(memo) = memo
+    let settled = entries.iter().all(|(_, e)| match e {
+        TreeEntry::File(_, Some(id)) => id.settled(started),
+        TreeEntry::File(_, None) => false,
+        TreeEntry::Link(_) => true,
+    });
+    if let (Some(memo), Some((plain_name, relative_name))) = (memo, memo_names)
         && complete
         && settled
-        && tree_entries(&dir).is_some_and(|now| names(&now) == (plain_name.clone(), relative_name.clone()))
+        && tree_entries(&dir, true).is_some_and(|now| names(&now).as_ref() == Some(&(plain_name.clone(), relative_name.clone())))
     {
         let _ = write_artifact_record(&memo.join(plain_name), &plain);
         if let (Some(name), Some(digest)) = (relative_name, &relative) {
@@ -2223,9 +2238,19 @@ fn is_artifact_record(name: &str, bytes: &[u8]) -> bool {
     let mut fields = line.split('\t');
     let version = fields.next();
     let fields: Vec<_> = fields.collect();
-    matches!(version, Some("1" | "2" | "3"))
-        && (2..=4).contains(&fields.len())
-        && fields.iter().all(|f| f.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'))
+    let is_stamp_or_hex = |f: &str| f.bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
+    match version {
+        Some("1" | "2" | "3") => {
+            (2..=4).contains(&fields.len())
+                && fields.iter().all(|f| *f == "-" || is_stamp_or_hex(f))
+        }
+        Some("v4") => match fields.as_slice() {
+            ["-", "-", "0"] => true,
+            ["-", "-", "0", st] => !st.is_empty() && is_stamp_or_hex(st),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn is_linker_script_or_thin_archive(path: &Path, name: &str, bytes: &[u8]) -> bool {
@@ -2256,29 +2281,33 @@ fn is_linker_script_or_thin_archive(path: &Path, name: &str, bytes: &[u8]) -> bo
     })
 }
 
-fn tree_stamp(dir: &Path, entries: &[(String, TreeEntry)]) -> String {
+fn hash_file_identity(h: &mut Hasher, id: store::FileIdentity) {
+    // Unlike the modification time, a program cannot set the change time
+    // (Unix st_ctime / Windows NTFS & ReFS ChangeTime).
+    h.field(id.dev.to_le_bytes());
+    h.field(id.ino.to_le_bytes());
+    h.field(id.len.to_le_bytes());
+    h.field(id.mtime.to_le_bytes());
+    h.field(id.mtime_nsec.to_le_bytes());
+    h.field(id.ctime.to_le_bytes());
+    h.field(id.ctime_nsec.to_le_bytes());
+}
+
+fn tree_stamp(dir: &Path, entries: &[(String, TreeEntry)]) -> Option<String> {
     let mut h = Hasher::derive_key("forge store v2 tree stamp");
     h.field(dir.as_os_str().as_encoded_bytes());
     for (name, entry) in entries {
         h.field(name);
         match entry {
-            TreeEntry::File(path, md) => {
+            TreeEntry::File(path, id) => {
+                let id = (*id)?;
                 h.field(path.as_os_str().as_encoded_bytes());
-                h.field(stamp(md));
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    // Unlike the modification time, a program cannot set
-                    // the change time.
-                    for n in [md.dev(), md.ino(), md.ctime() as u64, md.ctime_nsec() as u64] {
-                        h.field(n.to_le_bytes());
-                    }
-                }
+                hash_file_identity(&mut h, id);
             }
             TreeEntry::Link(target) => h.field(target),
         }
     }
-    h.hex()
+    Some(h.hex())
 }
 
 /// What the processes of one build remember for each other, next to the
@@ -2475,7 +2504,7 @@ enum ExternalLibKind {
 
 enum ExternalDirEntry {
     Dir,
-    File { resolved: PathBuf, md: fs::Metadata },
+    File { resolved: PathBuf, md: Box<fs::Metadata>, id: Option<store::FileIdentity> },
 }
 
 fn classify_library_header(header: &[u8], apple: bool) -> Option<ExternalLibKind> {
@@ -2527,6 +2556,7 @@ fn hash_library_streaming(
     expected_kind: ExternalLibKind,
     apple: bool,
     expected_md: &fs::Metadata,
+    expected_id: Option<store::FileIdentity>,
     max_bytes: u64,
 ) -> Option<String> {
     let mut file = open_library_file(path).ok()?;
@@ -2534,8 +2564,9 @@ fn hash_library_streaming(
     if !open_md.is_file() || open_md.len() != expected_md.len() || open_md.len() > max_bytes {
         return None;
     }
-    #[cfg(unix)]
-    if extern_stamp(&open_md) != extern_stamp(expected_md) {
+    if let Some(expected_id) = expected_id
+        && store::FileIdentity::from_file(&file) != Some(expected_id)
+    {
         return None;
     }
     let mut hasher = blake3::Hasher::new();
@@ -2571,6 +2602,7 @@ fn scan_external_lib_entries(
     canon_dir: &Path,
     max_entries: usize,
     max_bytes: u64,
+    need_identity: bool,
 ) -> Option<Vec<(OsString, ExternalDirEntry)>> {
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
@@ -2590,7 +2622,10 @@ fn scan_external_lib_entries(
             if total_bytes > max_bytes {
                 return None;
             }
-            entries.push((name, ExternalDirEntry::File { resolved: path, md: lmd }));
+            let id = need_identity
+                .then(|| store::FileIdentity::from_path_with_metadata(&path, &lmd))
+                .flatten();
+            entries.push((name, ExternalDirEntry::File { resolved: path, md: Box::new(lmd), id }));
         } else if ft.is_symlink() {
             let target_md = fs::metadata(&path).ok()?;
             if target_md.is_dir() {
@@ -2605,7 +2640,10 @@ fn scan_external_lib_entries(
                 if total_bytes > max_bytes {
                     return None;
                 }
-                entries.push((name, ExternalDirEntry::File { resolved, md: resolved_md }));
+                let id = need_identity
+                    .then(|| store::FileIdentity::from_path_with_metadata(&resolved, &resolved_md))
+                    .flatten();
+                entries.push((name, ExternalDirEntry::File { resolved, md: Box::new(resolved_md), id }));
             } else {
                 // Never open FIFOs, sockets, or devices.
                 return None;
@@ -2624,7 +2662,7 @@ fn external_dir_stamp(
     canon_dir: &Path,
     apple: Option<bool>,
     entries: &[(OsString, ExternalDirEntry)],
-) -> String {
+) -> Option<String> {
     let mut h = Hasher::derive_key(context);
     h.field(canon_dir.as_os_str().as_encoded_bytes());
     if let Some(apple) = apple {
@@ -2633,26 +2671,19 @@ fn external_dir_stamp(
     for (name, entry) in entries {
         h.field(name.as_encoded_bytes());
         match entry {
-            ExternalDirEntry::File { resolved, md } => {
+            ExternalDirEntry::File { resolved, md, id } => {
+                let id = (*id)?;
                 h.field("file");
                 h.field(resolved.as_os_str().as_encoded_bytes());
                 h.field(stamp(md));
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    // Unlike the modification time, a program cannot set
-                    // the change time.
-                    for n in [md.dev(), md.ino(), md.ctime() as u64, md.ctime_nsec() as u64] {
-                        h.field(n.to_le_bytes());
-                    }
-                }
+                hash_file_identity(&mut h, id);
             }
             ExternalDirEntry::Dir => {
                 h.field("dir");
             }
         }
     }
-    h.hex()
+    Some(h.hex())
 }
 
 fn read_memo_digest(memo: Option<&Path>, name: &str) -> Option<String> {
@@ -2669,14 +2700,15 @@ fn read_memo_digest(memo: Option<&Path>, name: &str) -> Option<String> {
 fn external_archive_dir(dir: &Path, memo: Option<&Path>) -> Option<String> {
     let canon_dir = fs::canonicalize(dir).ok()?;
     let started = SystemTime::now();
-    let entries = scan_external_lib_entries(&canon_dir, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES)?;
+    let entries = scan_external_lib_entries(&canon_dir, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES, memo.is_some() || cfg!(unix))?;
     if entries.iter().any(|(_, e)| !matches!(e, ExternalDirEntry::File { .. })) {
         return None;
     }
-    let memo = memo.filter(|_| cfg!(unix));
-    let stamp_hex = external_dir_stamp("forge store v2 external archive dir stamp", &canon_dir, None, &entries);
-    let memo_name = format!("extarch-{stamp_hex}");
-    if let Some(digest) = read_memo_digest(memo, &memo_name) {
+    let stamp_hex = memo.and_then(|_| external_dir_stamp("forge store v2 external archive dir stamp", &canon_dir, None, &entries));
+    let memo_name = stamp_hex.as_ref().map(|s| format!("extarch-{s}"));
+    if let Some(name) = &memo_name
+        && let Some(digest) = read_memo_digest(memo, name)
+    {
         return Some(digest);
     }
     // Pass 1: verify every file has the regular `ar` magic before hashing any bytes.
@@ -2691,20 +2723,24 @@ fn external_archive_dir(dir: &Path, memo: Option<&Path>) -> Option<String> {
     let mut h = Hasher::derive_key("forge store v2 archive dir");
     let mut remaining_bytes = MAX_EXTERNAL_LIB_BYTES;
     for (name, entry) in &entries {
-        let ExternalDirEntry::File { resolved, md } = entry else {
+        let ExternalDirEntry::File { resolved, md, id } = entry else {
             return None;
         };
-        let digest = hash_library_streaming(resolved, ExternalLibKind::Archive, false, md, remaining_bytes)?;
+        let digest = hash_library_streaming(resolved, ExternalLibKind::Archive, false, md, *id, remaining_bytes)?;
         remaining_bytes = remaining_bytes.checked_sub(md.len())?;
         h.field(name.as_encoded_bytes());
         h.field(digest);
     }
     let digest = h.hex();
-    let settled = entries.iter().all(|(_, e)| !matches!(e, ExternalDirEntry::File { md, .. } if !store::settled(md, started)));
-    if let Some(memo) = memo
+    let settled = entries.iter().all(|(_, e)| match e {
+        ExternalDirEntry::File { id: Some(id), .. } => id.settled(started),
+        ExternalDirEntry::File { id: None, .. } => false,
+        ExternalDirEntry::Dir => true,
+    });
+    if let (Some(memo), Some(stamp_hex), Some(memo_name)) = (memo, stamp_hex, memo_name)
         && settled
-        && scan_external_lib_entries(&canon_dir, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES).is_some_and(|now| {
-            external_dir_stamp("forge store v2 external archive dir stamp", &canon_dir, None, &now) == stamp_hex
+        && scan_external_lib_entries(&canon_dir, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES, true).is_some_and(|now| {
+            external_dir_stamp("forge store v2 external archive dir stamp", &canon_dir, None, &now).as_deref() == Some(stamp_hex.as_str())
         })
     {
         let _ = write_artifact_record(&memo.join(&memo_name), &digest);
@@ -2736,8 +2772,8 @@ fn external_lib_dir_with_limits(
     max_entries: usize,
     max_bytes: u64,
 ) -> Option<String> {
-    external_lib_dir_with(dir, apple, memo, max_entries, max_bytes, |path, kind, md, limit| {
-        hash_library_streaming(path, kind, apple, md, limit)
+    external_lib_dir_with(dir, apple, memo, max_entries, max_bytes, |path, kind, md, id, limit| {
+        hash_library_streaming(path, kind, apple, md, id, limit)
     })
 }
 
@@ -2747,17 +2783,18 @@ fn external_lib_dir_with(
     memo: Option<&Path>,
     max_entries: usize,
     max_bytes: u64,
-    mut hash_file: impl FnMut(&Path, ExternalLibKind, &fs::Metadata, u64) -> Option<String>,
+    mut hash_file: impl FnMut(&Path, ExternalLibKind, &fs::Metadata, Option<store::FileIdentity>, u64) -> Option<String>,
 ) -> Option<String> {
     let canon_dir = fs::canonicalize(dir).ok()?;
     let started = SystemTime::now();
     // Pass 1a: enumerate immediate entries, enforce bounds, and reject special
     // files or broken symlinks without opening any file.
-    let entries = scan_external_lib_entries(&canon_dir, max_entries, max_bytes)?;
-    let memo = memo.filter(|_| cfg!(unix));
-    let stamp_hex = external_dir_stamp("forge store v2 external lib dir stamp", &canon_dir, Some(apple), &entries);
-    let memo_name = format!("extlib-{stamp_hex}");
-    if let Some(digest) = read_memo_digest(memo, &memo_name) {
+    let entries = scan_external_lib_entries(&canon_dir, max_entries, max_bytes, memo.is_some() || cfg!(unix))?;
+    let stamp_hex = memo.and_then(|_| external_dir_stamp("forge store v2 external lib dir stamp", &canon_dir, Some(apple), &entries));
+    let memo_name = stamp_hex.as_ref().map(|s| format!("extlib-{s}"));
+    if let Some(name) = &memo_name
+        && let Some(digest) = read_memo_digest(memo, name)
+    {
         return Some(digest);
     }
     // Pass 1b: inspect only the 8-byte header of every file so any unsupported
@@ -2777,8 +2814,8 @@ fn external_lib_dir_with(
     for ((name, entry), kind) in entries.iter().zip(kinds) {
         h.field(name.as_encoded_bytes());
         match (entry, kind) {
-            (ExternalDirEntry::File { resolved, md }, Some(expected_kind)) => {
-                let digest = hash_file(resolved, expected_kind, md, remaining_bytes)?;
+            (ExternalDirEntry::File { resolved, md, id }, Some(expected_kind)) => {
+                let digest = hash_file(resolved, expected_kind, md, *id, remaining_bytes)?;
                 remaining_bytes = remaining_bytes.checked_sub(md.len())?;
                 h.field("file");
                 h.field(digest);
@@ -2790,11 +2827,15 @@ fn external_lib_dir_with(
     let digest = h.hex();
     // A file written while it was read, or so recently that another write
     // could leave the same times, has no answer to remember yet.
-    let settled = entries.iter().all(|(_, e)| !matches!(e, ExternalDirEntry::File { md, .. } if !store::settled(md, started)));
-    if let Some(memo) = memo
+    let settled = entries.iter().all(|(_, e)| match e {
+        ExternalDirEntry::File { id: Some(id), .. } => id.settled(started),
+        ExternalDirEntry::File { id: None, .. } => false,
+        ExternalDirEntry::Dir => true,
+    });
+    if let (Some(memo), Some(stamp_hex), Some(memo_name)) = (memo, stamp_hex, memo_name)
         && settled
-        && scan_external_lib_entries(&canon_dir, max_entries, max_bytes).is_some_and(|now| {
-            external_dir_stamp("forge store v2 external lib dir stamp", &canon_dir, Some(apple), &now) == stamp_hex
+        && scan_external_lib_entries(&canon_dir, max_entries, max_bytes, true).is_some_and(|now| {
+            external_dir_stamp("forge store v2 external lib dir stamp", &canon_dir, Some(apple), &now).as_deref() == Some(stamp_hex.as_str())
         })
     {
         let _ = write_artifact_record(&memo.join(&memo_name), &digest);
@@ -3272,6 +3313,21 @@ fn write_manifest_reader_with_stamp(
     let _ = write_artifact_record(&manifest_reader_file(artifact), &record);
 }
 
+/// Records a stamp-keyed manifest-reader marker without hashing artifact bytes
+/// (used by warm-incremental libraries).
+fn write_manifest_reader_stamp_only(artifact: &Path, reads: bool, stamp: Option<&str>) {
+    let dylib = is_dylib_path(artifact);
+    if !is_rlib_or_rmeta(artifact) && !dylib {
+        return;
+    }
+    let Some(st) = stamp else {
+        let _ = fs::remove_file(manifest_reader_file(artifact));
+        return;
+    };
+    let combined = reads || (dylib && file_reads_manifest(artifact));
+    let _ = write_artifact_record(&manifest_reader_file(artifact), &format!("2\t{}\t-\t{st}\n", combined as u8));
+}
+
 /// Reads the verified manifest-reader bit recorded by Forge for an extern-able
 /// artifact (`.rlib`, `.rmeta`, or `.so`/`.dylib`/`.dll`). Returns `None` when
 /// absent or stale so callers fall back conservatively.
@@ -3291,13 +3347,11 @@ fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
         return None;
     }
     if let Some(recorded_stamp) = recorded_stamp
-        && let Ok(md) = fs::metadata(artifact)
-        && store::settled(&md, started)
-        && extern_stamp(&md).as_deref() == Some(recorded_stamp)
+        && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
     {
         return Some(flag);
     }
-    if file_sha(artifact).as_deref() == Some(recorded_sha) {
+    if recorded_sha != "-" && file_sha(artifact).as_deref() == Some(recorded_sha) {
         return Some(flag);
     }
     None
@@ -3375,6 +3429,38 @@ fn write_impure_macro_with_stamp(
     let _ = write_artifact_record(&impure_macro_file(artifact), &record);
 }
 
+/// Records a stamp-keyed impure-macro marker without hashing artifact bytes
+/// (used by warm-incremental libraries).
+fn write_impure_macro_stamp_only(artifact: &Path, dep: ImpureDep, stamp: Option<&str>) {
+    let dylib = is_dylib_path(artifact);
+    if !is_rlib_or_rmeta(artifact) && !dylib {
+        return;
+    }
+    if dep == ImpureDep::FallbackImpure && !dylib {
+        let _ = fs::remove_file(impure_macro_file(artifact));
+        return;
+    }
+    let Some(st) = stamp else {
+        let _ = fs::remove_file(impure_macro_file(artifact));
+        return;
+    };
+    let own_impure = if !dylib {
+        false
+    } else {
+        fs::read(artifact).ok().is_some_and(|bytes| {
+            let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&bytes);
+            write_proc_macro_marker(artifact, is_pm, Some(st));
+            is_pm && crate::macro_scan::dylib_is_impure(&bytes)
+        })
+    };
+    if dep == ImpureDep::FallbackImpure && !own_impure {
+        let _ = fs::remove_file(impure_macro_file(artifact));
+        return;
+    }
+    let combined = dep.is_verified_impure() || own_impure;
+    let _ = write_artifact_record(&impure_macro_file(artifact), &format!("2\t{}\t-\t{st}\n", combined as u8));
+}
+
 /// Reads the verified impure-macro bit recorded by Forge for an extern-able
 /// artifact. Returns `None` when absent or stale so callers fall back
 /// conservatively.
@@ -3394,13 +3480,11 @@ fn cached_impure_macro(artifact: &Path) -> Option<bool> {
         return None;
     }
     let verified = if let Some(recorded_stamp) = recorded_stamp
-        && let Ok(md) = fs::metadata(artifact)
-        && store::settled(&md, started)
-        && extern_stamp(&md).as_deref() == Some(recorded_stamp)
+        && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
     {
         true
     } else {
-        file_sha(artifact).as_deref() == Some(recorded_sha)
+        recorded_sha != "-" && file_sha(artifact).as_deref() == Some(recorded_sha)
     };
     if !verified {
         return None;
@@ -3418,9 +3502,7 @@ fn scan_dylib_cached(path: &Path) -> DylibScan {
     if let Ok(text) = fs::read_to_string(&cache) {
         let trimmed = text.trim_end();
         if let Some(rest) = trimmed.strip_prefix("1\t")
-            && let Ok(md) = fs::metadata(path)
-            && store::settled(&md, started)
-            && let Some(cur_stamp) = extern_stamp(&md)
+            && let Some(cur_stamp) = settled_extern_stamp(path, started)
         {
             let mut parts = rest.split('\t');
             if let (Some(code), Some(_recorded_sha), Some(recorded_stamp), None) =
@@ -3644,10 +3726,7 @@ fn scan_non_cargo_target_files(target_dir: &Path, out_dir: &Path, max_entries: u
 
 fn is_proc_macro_dylib_fast(path: &Path) -> bool {
     let started = SystemTime::now();
-    if let Ok(md) = fs::metadata(path)
-        && store::settled(&md, started)
-        && let Some(cur_stamp) = extern_stamp(&md)
-    {
+    if let Some(cur_stamp) = settled_extern_stamp(path, started) {
         if let Ok(text) = fs::read_to_string(proc_macro_marker_file(path))
             && let Some(rest) = text.trim_end().strip_prefix("1\t")
             && let Some((flag, recorded_stamp)) = rest.split_once('\t')
@@ -3790,9 +3869,7 @@ fn dylib_reads_manifest(path: &Path) -> bool {
     if let Ok(text) = fs::read_to_string(&cache) {
         let trimmed = text.trim_end();
         if let Some(rest) = trimmed.strip_prefix("1\t")
-            && let Ok(md) = fs::metadata(path)
-            && store::settled(&md, started)
-            && let Some(cur_stamp) = extern_stamp(&md)
+            && let Some(cur_stamp) = settled_extern_stamp(path, started)
             && let Some((flag, recorded_stamp)) = rest.split_once('\t')
             && recorded_stamp == cur_stamp
         {
@@ -3843,28 +3920,41 @@ pub(crate) fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
     result
 }
 
-/// Stable per-file identity stamp on Unix (including ctime, which user-space
-/// cannot reset when preserving mtime). Used only when [`store::settled`] holds.
+/// Stable per-file identity stamp from `fs::Metadata` (Unix only; use
+/// [`extern_stamp_path`] / [`settled_extern_stamp`] for cross-platform Unix +
+/// Windows `FileIdentity` stamps).
 pub(crate) fn extern_stamp(md: &fs::Metadata) -> Option<String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        Some(format!(
-            "{}:{}:{}:{}:{}:{}:{}",
-            md.dev(),
-            md.ino(),
-            md.len(),
-            md.mtime(),
-            md.mtime_nsec(),
-            md.ctime(),
-            md.ctime_nsec(),
-        ))
+        store::FileIdentity::from_metadata(md).map(|id| id.stamp_string())
     }
     #[cfg(not(unix))]
     {
         let _ = md;
         None
     }
+}
+
+/// Stable per-file identity stamp on Unix (`dev:ino:len:mtime:ctime`) and
+/// Windows (`vol:fileid128:len:lastwrite:changetime`), including unforgeable
+/// change times (`st_ctime` / NTFS & ReFS `ChangeTime`).
+#[cfg(test)]
+fn extern_stamp_path(path: &Path) -> Option<String> {
+    store::FileIdentity::from_path(path).map(|id| id.stamp_string())
+}
+
+fn extern_stamp_path_with_metadata(path: &Path, md: &fs::Metadata) -> Option<String> {
+    store::FileIdentity::from_path_with_metadata(path, md).map(|id| id.stamp_string())
+}
+
+fn settled_extern_stamp(path: &Path, at: SystemTime) -> Option<String> {
+    let id = store::FileIdentity::from_path(path)?;
+    id.settled(at).then(|| id.stamp_string())
+}
+
+fn settled_extern_stamp_with_metadata(path: &Path, md: &fs::Metadata, at: SystemTime) -> Option<String> {
+    let id = store::FileIdentity::from_path_with_metadata(path, md)?;
+    id.settled(at).then(|| id.stamp_string())
 }
 
 /// Reads `path` and returns its bytes together with a verified stamp taken
@@ -3879,23 +3969,29 @@ pub(crate) fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String
 fn read_with_stamp_and_metadata(path: &Path) -> io::Result<(Vec<u8>, Option<String>, Option<fs::Metadata>)> {
     let mut file = fs::File::open(path)?;
     let md = file.metadata()?;
+    #[cfg(unix)]
+    let id_before = store::FileIdentity::from_metadata(&md);
+    #[cfg(not(unix))]
+    let id_before = store::FileIdentity::from_file(&file);
     let mut data = Vec::with_capacity(md.len() as usize);
     file.read_to_end(&mut data)?;
-    let stamp = extern_stamp(&md).filter(|st| {
-        data.len() as u64 == md.len()
-            && fs::metadata(path).ok().and_then(|now| extern_stamp(&now)).as_deref() == Some(st.as_str())
-    });
+    let stamp = id_before
+        .filter(|id| data.len() as u64 == id.len && store::FileIdentity::from_path(path) == Some(*id))
+        .map(|id| id.stamp_string());
+    #[cfg(unix)]
     let expected_md = (stamp.is_some()
         && md.is_file()
         && fs::symlink_metadata(path).is_ok_and(|now| now.is_file() && extern_stamp(&now) == stamp))
         .then_some(md);
+    #[cfg(not(unix))]
+    let expected_md = None;
     Ok((data, stamp, expected_md))
 }
 
 /// Records the identity of a test output file next to it.
 #[cfg(test)]
 fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
-    let stamp = fs::metadata(artifact).ok().and_then(|md| extern_stamp(&md));
+    let stamp = extern_stamp_path(artifact);
     write_id_with_stamp(artifact, k1, sha, complete, stamp.as_deref());
 }
 
@@ -3912,24 +4008,71 @@ fn write_id_with_stamp(artifact: &Path, k1: &str, sha: &str, complete: bool, sta
     let _ = write_artifact_record(&id_file(artifact), &record);
 }
 
+/// Writes a lightweight `v4` no-content-id record for a warm-incremental
+/// output whose K1 and output BLAKE3 hash were intentionally skipped.
+fn write_warm_incr_id_with_stamp(artifact: &Path, stamp: Option<&str>) {
+    if artifact.extension().is_some_and(|ext| ext == "forge-lto") {
+        return;
+    }
+    let record = match stamp {
+        Some(st) => format!("v4\t-\t-\t0\t{st}\n"),
+        None => "v4\t-\t-\t0\n".to_string(),
+    };
+    let _ = write_artifact_record(&id_file(artifact), &record);
+}
+
+thread_local! {
+    static EXTERN_HASH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_OUTPUT_HASH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn reset_hash_counts() {
+    EXTERN_HASH_COUNT.with(|c| c.set(0));
+    LAST_OUTPUT_HASH_COUNT.with(|c| c.set(0));
+}
+
+fn take_extern_hash_count() -> usize {
+    EXTERN_HASH_COUNT.with(|c| c.replace(0))
+}
+
+fn set_last_output_hash_count(n: usize) {
+    LAST_OUTPUT_HASH_COUNT.with(|c| c.set(n));
+}
+
+fn last_output_hash_count() -> usize {
+    LAST_OUTPUT_HASH_COUNT.with(|c| c.get())
+}
+
+fn log_hash_stats(ctx: &Ctx, inv: &Invocation, output_hashes: usize, extern_hashes: usize) {
+    if std::env::var_os("FORGE_VERBOSE").is_some() {
+        session_log(ctx, "hash", inv, 0, 0, &format!("outputs={output_hashes} externs={extern_hashes}"));
+    }
+}
+
 /// The identity of a file passed as `--extern`, and whether it covers the
 /// object code of everything below it.
 fn extern_id(artifact: &Path) -> (String, bool) {
     let started = SystemTime::now();
-    let Ok(md) = fs::metadata(artifact) else { return ("missing".into(), false) };
     let id_text = fs::read_to_string(id_file(artifact)).ok();
-    if let Some(text) = id_text.as_deref()
-        && let Some(rest) = text.trim_end().strip_prefix("3\t")
-    {
-        let mut parts = rest.split('\t');
-        if let (Some(recorded), Some(k1), Some(complete), Some(recorded_stamp), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
-            && store::settled(&md, started)
-            && extern_stamp(&md).as_deref() == Some(recorded_stamp)
-        {
-            return (unit_id(k1, recorded), complete == "1");
+    if let Some(text) = id_text.as_deref() {
+        let trimmed = text.trim_end();
+        if let Some(rest) = trimmed.strip_prefix("3\t") {
+            let mut parts = rest.split('\t');
+            if let (Some(recorded), Some(k1), Some(complete), Some(recorded_stamp), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+                && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
+            {
+                return (unit_id(k1, recorded), complete == "1");
+            }
+        } else if trimmed.starts_with("v4\t") {
+            // Producer took the warm-incremental fast lane and skipped K1 + output
+            // BLAKE3 hashing; hash on demand for this cacheable consumer.
+            EXTERN_HASH_COUNT.with(|c| c.set(c.get() + 1));
+            let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
+            return (format!("raw:{sha}"), false);
         }
     }
+    EXTERN_HASH_COUNT.with(|c| c.set(c.get() + 1));
     let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
     if let Some(text) = id_text.as_deref()
         && let Some(rest) = text.trim_end().strip_prefix("3\t").or_else(|| text.trim_end().strip_prefix("2\t"))
@@ -5775,17 +5918,21 @@ struct HostRecord {
     externs: Vec<PathBuf>,
 }
 
-/// The identity a [`HostRecord`] keeps of its artifact: on Unix the stamp
-/// `--extern` artifacts have ([`extern_stamp`]: device, inode, length,
-/// times, and the ctime a rewrite cannot put back), elsewhere
-/// [`portable_artifact_stamp`]. One field of the record's tab-separated
-/// head: no tab or newline in it.
 fn artifact_stamp(md: &fs::Metadata) -> String {
     extern_stamp(md).unwrap_or_else(|| portable_artifact_stamp(md))
 }
 
-/// [`artifact_stamp`] where there is no [`extern_stamp`] (Windows): the
-/// length and modification time of [`stamp`], joined by `:` instead of its
+/// The identity a [`HostRecord`] keeps of its artifact: on Unix and Windows the
+/// [`extern_stamp_path`] identity (device/volume, inode/file-id, length, times,
+/// and unforgeable ctime/ChangeTime), elsewhere [`portable_artifact_stamp`].
+/// One field of the record's tab-separated head: no tab or newline in it.
+fn artifact_stamp_path(path: &Path) -> Option<String> {
+    let md = fs::metadata(path).ok()?;
+    Some(extern_stamp_path_with_metadata(path, &md).unwrap_or_else(|| portable_artifact_stamp(&md)))
+}
+
+/// [`artifact_stamp_path`] fallback where there is no [`extern_stamp_path`]:
+/// the length and modification time of [`stamp`], joined by `:` instead of its
 /// tab.
 fn portable_artifact_stamp(md: &fs::Metadata) -> String {
     stamp(md).replace('\t', ":")
@@ -5883,8 +6030,7 @@ impl HostRecord {
     fn read(dir: &Path, lib: &str) -> Option<HostRecord> {
         let text = fs::read_to_string(Self::file(dir, lib)).ok()?;
         let (record, stamp) = Self::parse(dir, lib, &text)?;
-        let md = fs::metadata(record.artifact()).ok()?;
-        (artifact_stamp(&md) == stamp).then_some(record)
+        (artifact_stamp_path(&record.artifact()).as_deref() == Some(stamp)).then_some(record)
     }
 
     /// The record of the unit that made `artifact` (an `.rlib`, an
@@ -5916,8 +6062,8 @@ impl HostRecord {
     }
 
     fn write(&self) {
-        let Ok(md) = fs::metadata(self.artifact()) else { return };
-        let _ = write_artifact_record(&Self::file(&self.dir, &self.lib), &self.text(&artifact_stamp(&md)));
+        let Some(stamp) = artifact_stamp_path(&self.artifact()) else { return };
+        let _ = write_artifact_record(&Self::file(&self.dir, &self.lib), &self.text(&stamp));
     }
 }
 
@@ -7319,15 +7465,16 @@ impl Unit<'_> {
         }
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (o, staged) in m.outputs.iter().zip(staged) {
-            let (dest, restored, md) = staged.publish_with_metadata()?;
+            let (dest, restored, identity) = staged.publish_with_identity()?;
             match restored {
                 Method::Clone => cloned_bytes = cloned_bytes.saturating_add(o.size),
                 Method::Hardlink => hardlinked_bytes = hardlinked_bytes.saturating_add(o.size),
                 Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
             }
-            // The stamp describes the verified staging file before rename.
-            // If publication changes its ctime, extern_id will hash the file.
-            let stamp = md.as_ref().and_then(extern_stamp);
+            // The stamp describes the verified staging file before rename (or on
+            // Windows, the verified post-rename FileIdentity of the same file).
+            // If publication changes its ctime on Unix, extern_id hashes the file.
+            let stamp = identity.as_ref().map(store::FileIdentity::stamp_string);
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
             write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None);
@@ -7385,23 +7532,33 @@ impl Unit<'_> {
         mut why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
     ) -> (UnitResult, store::InflightOutcome) {
+        set_last_output_hash_count(0);
         let initial_backend = if self.uses_forge { UnitBackend::Forge } else { UnitBackend::Llvm };
+        let warm_incr_fast = why_not == Some("incremental") && !self.ctx.cold;
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let target_dir = Path::new(&self.paths.target_dir);
-        let loads_mr = if skip_outputs { false } else { self.inv.loads_manifest_reader() };
-        let loads_impure = if skip_outputs { ImpureDep::Clean } else { self.inv.loads_impure_macro() };
+        let loads_mr = if skip_outputs || warm_incr_fast { false } else { self.inv.loads_manifest_reader() };
+        let loads_impure = if skip_outputs || warm_incr_fast { ImpureDep::Clean } else { self.inv.loads_impure_macro() };
         let side_effect_snapshot = if why_not.is_none() {
             SideEffectSnapshot::capture(self.inv, target_dir)
         } else {
             None
         };
         unlink_readonly_or_shared_outputs(self.inv.out_dir, &self.inv.output_stem());
+        if warm_incr_fast && !skip_outputs {
+            // Retire any stale v3 `.forge-ids` record for the pipelined `.rmeta`
+            // before rustc starts so `before_line` can forward the artifact line
+            // immediately while any cacheable pipelined consumer falls back to
+            // on-demand hashing.
+            let rmeta = self.inv.out_dir.join(format!("lib{}.rmeta", self.inv.output_stem()));
+            let _ = fs::remove_file(id_file(&rmeta));
+        }
         let started = SystemTime::now();
         // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
         // timestamp a new output just before SystemTime::now(). Snapshot this
         // unit's names so such outputs still reach the manifest.
         #[cfg(any(windows, target_os = "linux"))]
-        let before = (!skip_outputs).then(|| {
+        let before = (!skip_outputs && !warm_incr_fast).then(|| {
             collect_outputs(self.inv, UNIX_EPOCH, &HashSet::new(), None).ok().map(|files| {
                 files.into_iter().map(|file| (file.path, file.modified)).collect::<HashMap<_, _>>()
             })
@@ -7456,11 +7613,13 @@ impl Unit<'_> {
             data: Option<store::HashedBytes>,
         }
         let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
+        let output_hashes = std::sync::atomic::AtomicUsize::new(0);
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: write its id BEFORE forwarding the line, then run
         // leak scanning AFTER forwarding so dependents start immediately.
+        // Warm-incremental units skip content hashing and forward immediately.
         let before_line = |line: &[u8]| -> Option<(PathBuf, store::HashedBytes, String, SystemTime)> {
-            if skip_outputs {
+            if skip_outputs || warm_incr_fast {
                 return None;
             }
             if contains(line, b"\"emit\":\"metadata\"")
@@ -7468,6 +7627,7 @@ impl Unit<'_> {
             {
                 let read_started = SystemTime::now();
                 let Ok((data, stamp)) = read_with_stamp(&path) else { return None };
+                output_hashes.fetch_add(1, Ordering::Relaxed);
                 let hashed = store::HashedBytes::new(data);
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
                 write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
@@ -7624,7 +7784,63 @@ impl Unit<'_> {
             if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
                 install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
             }
+            set_last_output_hash_count(output_hashes.load(Ordering::Relaxed));
             session_log(self.ctx, "miss", self.inv, 0, ms, reason);
+            return (UnitResult { code: 0, backend }, store::InflightOutcome::Unshareable);
+        }
+        if let Some(reason) = why_not && warm_incr_fast {
+            let mut fast_outputs = Vec::new();
+            if let Some(reported) = reported_outputs(self.inv, &String::from_utf8_lossy(&stderr_all)) {
+                for rel in reported {
+                    let path = self.inv.out_dir.join(&rel);
+                    if (is_rlib_or_rmeta(&path) || is_dylib_path(&path)) && !fast_outputs.contains(&path) {
+                        fast_outputs.push(path);
+                    }
+                }
+            }
+            if fast_outputs.is_empty()
+                && let Ok(outputs) = collect_outputs(self.inv, started, &HashSet::new(), None)
+            {
+                for o in outputs {
+                    if (is_rlib_or_rmeta(&o.path) || is_dylib_path(&o.path)) && !fast_outputs.contains(&o.path) {
+                        fast_outputs.push(o.path);
+                    }
+                }
+            }
+            if fast_outputs.is_empty() {
+                let stem = self.inv.output_stem();
+                for name in [
+                    format!("lib{stem}.rmeta"),
+                    format!("lib{stem}.rlib"),
+                    format!("lib{stem}.dylib"),
+                    format!("lib{stem}.so"),
+                    format!("{stem}.dll"),
+                    format!("lib{stem}.dll"),
+                ] {
+                    let path = self.inv.out_dir.join(name);
+                    if path.is_file() && !fast_outputs.contains(&path) {
+                        fast_outputs.push(path);
+                    }
+                }
+            }
+            let mut bytes = 0u64;
+            if !fast_outputs.is_empty() {
+                let loads_mr = self.inv.loads_manifest_reader();
+                let loads_impure = self.inv.loads_impure_macro();
+                for path in &fast_outputs {
+                    let id = store::FileIdentity::from_path(path);
+                    let stamp = id.as_ref().map(store::FileIdentity::stamp_string);
+                    bytes += id.map_or_else(|| fs::metadata(path).map_or(0, |md| md.len()), |id| id.len);
+                    write_warm_incr_id_with_stamp(path, stamp.as_deref());
+                    write_manifest_reader_stamp_only(path, loads_mr, stamp.as_deref());
+                    write_impure_macro_stamp_only(path, loads_impure, stamp.as_deref());
+                }
+            }
+            if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
+                install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
+            }
+            set_last_output_hash_count(output_hashes.load(Ordering::Relaxed));
+            session_log(self.ctx, "miss", self.inv, bytes, ms, reason);
             return (UnitResult { code: 0, backend }, store::InflightOutcome::Unshareable);
         }
         let reported = reported_outputs(self.inv, &String::from_utf8_lossy(&stderr_all));
@@ -7664,9 +7880,7 @@ impl Unit<'_> {
         let mut pending_outputs = Vec::new();
         for OutputFile { rel, path, exec, .. } in outputs {
             if let Some(meta) = pipelined.remove(&path)
-                && let Ok(md) = fs::metadata(&path)
-                && store::settled(&md, meta.read_started)
-                && extern_stamp(&md).as_deref() == Some(meta.stamp.as_str())
+                && settled_extern_stamp(&path, meta.read_started).as_deref() == Some(meta.stamp.as_str())
             {
                 record_leak(meta.leak, &mut why_not);
                 bytes += meta.size;
@@ -7682,6 +7896,7 @@ impl Unit<'_> {
         }
         let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>)> {
             let (data, stamp, expected_md) = read_with_stamp_and_metadata(&path).ok()?;
+            output_hashes.fetch_add(1, Ordering::Relaxed);
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
@@ -7768,6 +7983,7 @@ impl Unit<'_> {
                 store::InflightOutcome::Unshareable
             }
         };
+        set_last_output_hash_count(output_hashes.load(Ordering::Relaxed));
         (UnitResult { code: 0, backend }, outcome)
     }
 
@@ -7805,8 +8021,7 @@ impl Unit<'_> {
             }
             if let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
                 && let Some(cached_stamp) = cached.stamp.as_deref()
-                && store::settled(&md, cached.read_started)
-                && extern_stamp(&md).as_deref() == Some(cached_stamp)
+                && settled_extern_stamp_with_metadata(&real, &md, cached.read_started).as_deref() == Some(cached_stamp)
                 && (!self.clippy || cached.cargo_lint.is_some())
                 && (!check_static_link || cached.static_native_link.is_some())
             {
@@ -7946,7 +8161,7 @@ impl Unit<'_> {
                     if let Ok(md) = fs::symlink_metadata(path.as_path())
                         && md.is_file()
                         && md.len() == o.size
-                        && let Some(stamp) = extern_stamp(&md)
+                        && let Some(stamp) = extern_stamp_path_with_metadata(path, &md)
                     {
                         write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
                         write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
@@ -8385,7 +8600,9 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     // store unit: another compiler at the same path is told apart by its
     // full identity (on Unix, the change time a rewrite cannot restore),
     // not by its size and modification time.
-    let identity = fs::metadata(rustc).map(|md| extern_stamp(&md).unwrap_or_else(|| stamp(&md))).unwrap_or_default();
+    let identity = fs::metadata(rustc)
+        .map(|md| extern_stamp_path_with_metadata(Path::new(rustc), &md).unwrap_or_else(|| stamp(&md)))
+        .unwrap_or_default();
     h.field(identity);
     for a in args {
         h.field(a);
@@ -9427,8 +9644,10 @@ fn run_unit(
         };
     }
 
+    reset_hash_counts();
     let mut why_not = inv.uncacheable.or_else(|| inv.link_cache_blocker(std::env::var_os("LIB").as_deref()));
-    if inv.loads_impure_macro().is_impure() {
+    let warm_incr_fast = why_not == Some("incremental") && !ctx.cold;
+    if !warm_incr_fast && inv.loads_impure_macro().is_impure() {
         why_not = why_not.or(Some("loads impure proc-macro"));
     }
     if target_dir.is_none() {
@@ -9444,7 +9663,7 @@ fn run_unit(
     if !template_safe_path(&paths.target_dir) || !template_safe_path(&paths.out_dir) || paths.build_out.as_ref().is_some_and(|b| !template_safe_path(&b.0)) {
         why_not = why_not.or(Some("special characters in the target path"));
     }
-    let skip_store_work = why_not.is_some() && !inv.can_be_extern();
+    let skip_store_work = (why_not.is_some() && !inv.can_be_extern()) || warm_incr_fast;
     let mut resolved = None;
     let (k1, complete, build_script) = if skip_store_work {
         (String::new(), false, None)
@@ -9467,6 +9686,7 @@ fn run_unit(
         }
         (k1, complete, build_script)
     };
+    let extern_hashes = take_extern_hash_count();
     let store = Store::new(&ctx.store_root);
     // The backend keys whole-program objects and local library outputs on
     // their IR. Rustc still generates metadata specific to each checkout.
@@ -9541,6 +9761,7 @@ fn run_unit(
         };
         // Fast path: check local L1 store first with zero lock or network overhead.
         if try_restore(&mut hashes) {
+            log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
         }
         // Cross-worktree single-flight deduplication: acquired BEFORE any
@@ -9554,15 +9775,20 @@ fn run_unit(
                         // case a previous leader finished right before us.
                         if try_restore(&mut hashes) {
                             guard.finish(store::InflightOutcome::Shared);
+                            log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
                         // Query L2 S3 remote cache (populates L1 atomically on hit).
                         if unit.try_fetch_s3(&mut hashes, check_static_link) {
                             guard.finish(store::InflightOutcome::Shared);
+                            log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
                         let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes);
                         guard.finish(outcome);
+                        if res.code == 0 {
+                            log_hash_stats(ctx, inv, last_output_hash_count(), extern_hashes);
+                        }
                         return res;
                     }
                     Ok(store::InflightLock::Waiter(waiter)) => {
@@ -9575,6 +9801,7 @@ fn run_unit(
                                 if outcome != store::InflightOutcome::Failed {
                                     hashes.clear();
                                     if try_restore(&mut hashes) {
+                                        log_hash_stats(ctx, inv, 0, extern_hashes);
                                         return UnitResult { code: 0, backend: initial_backend };
                                     }
                                 }
@@ -9592,6 +9819,7 @@ fn run_unit(
                             store::WaitResult::LeaderCrashed => {
                                 hashes.clear();
                                 if try_restore(&mut hashes) {
+                                    log_hash_stats(ctx, inv, 0, extern_hashes);
                                     return UnitResult { code: 0, backend: initial_backend };
                                 }
                                 // Leader exited without recording a terminal outcome
@@ -9606,6 +9834,7 @@ fn run_unit(
                     // degrade gracefully without single-flight.
                     Err(_) => {
                         if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                            log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
                         break;
@@ -9613,10 +9842,15 @@ fn run_unit(
                 }
             }
         } else if unit.try_fetch_s3(&mut hashes, check_static_link) {
+            log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
         }
     }
-    unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes).0
+    let res = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes).0;
+    if res.code == 0 {
+        log_hash_stats(ctx, inv, last_output_hash_count(), extern_hashes);
+    }
+    res
 }
 
 #[cfg(test)]
@@ -10522,7 +10756,18 @@ mod tests {
         let sha = "a".repeat(64);
         let stamp = "16777234:410697468:6551:1796887409:520383954:1796887409:520451913";
         let id = format!("3\t{sha}\t{sha}\t1\t{stamp}\n");
-        for record in [id.clone(), format!("2\t{sha}\t{sha}\t0\n"), format!("3\t{sha}\t\t0\t{stamp}\n"), format!("2\t0\t{sha}\t{stamp}\n"), format!("2\t1\t{sha}\n"), format!("1\t0\t{stamp}\n")] {
+        for record in [
+            id.clone(),
+            format!("2\t{sha}\t{sha}\t0\n"),
+            format!("3\t{sha}\t\t0\t{stamp}\n"),
+            format!("2\t0\t{sha}\t{stamp}\n"),
+            format!("2\t1\t{sha}\n"),
+            format!("2\t0\t-\t{stamp}\n"),
+            format!("2\t1\t-\t{stamp}\n"),
+            format!("1\t0\t{stamp}\n"),
+            format!("v4\t-\t-\t0\t{stamp}\n"),
+            "v4\t-\t-\t0\n".to_string(),
+        ] {
             assert!(is_artifact_record("/.forge-ids/libprobe.rmeta", record.as_bytes()), "{record:?}");
             assert!(is_artifact_record("/probe/.forge-ids/libprobe.rmeta.manifest-reader", record.as_bytes()), "{record:?}");
         }
@@ -10534,6 +10779,7 @@ mod tests {
         let long = format!("3\t{}\t{sha}\n", "a".repeat(600));
         for text in [
             "", "\n", "3\n", "3\t1\n", "pub fn generated() {}\n", "3\tpub fn generated() {}\t1\n", "4\t0\t1:2:3\n", "0\t0\t1:2:3\n",
+            "v4\t-\t-\t1\t1:2:3\n", "v4\t-\t-\t0\t\n", "v4\t-\t-\t0\t/work/target\n",
             "3\t0\t1:2:3", "3\t0\t1:2:3\n3\t0\t1:2:3\n", "3\t0\t1:2:3\r\n", "3\t0\t1\t2\t3\t4\n", "3\t0\t/work/target\n", long.as_str(),
         ] {
             assert!(!is_artifact_record("/.forge-ids/libprobe.rmeta", text.as_bytes()), "{text:?}");
@@ -12452,8 +12698,11 @@ mod tests {
         fs::create_dir_all(&record.dir).unwrap();
         fs::write(record.artifact(), "six").unwrap();
         let md = fs::metadata(record.artifact()).unwrap();
-        let stamps: Vec<String> = extern_stamp(&md).into_iter().chain([portable_artifact_stamp(&md)]).collect();
-        assert_eq!(stamps.len(), if cfg!(unix) { 2 } else { 1 });
+        let stamps: Vec<String> = extern_stamp_path(&record.artifact())
+            .into_iter()
+            .chain([portable_artifact_stamp(&md)])
+            .collect();
+        assert_eq!(stamps.len(), if cfg!(any(unix, windows)) { 2 } else { 1 });
         for stamp in &stamps {
             assert!(!stamp.contains(['\t', '\n']), "{stamp:?}");
             let text = record.text(stamp);
@@ -13506,7 +13755,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn external_native_dir_memoizes_until_library_changes() {
         let mut f = Fixture::new("external-native-memo");
         f.ctx.session = Some(f.dir.join("forge-session"));
@@ -13531,9 +13780,9 @@ mod tests {
             Some(&memo),
             MAX_EXTERNAL_LIB_ENTRIES,
             MAX_EXTERNAL_LIB_BYTES,
-            |path, kind, md, limit| {
+            |path, kind, md, id, limit| {
                 hashed_files += 1;
-                hash_library_streaming(path, kind, false, md, limit)
+                hash_library_streaming(path, kind, false, md, id, limit)
             },
         )
         .unwrap();
@@ -13551,9 +13800,9 @@ mod tests {
             Some(&memo),
             MAX_EXTERNAL_LIB_ENTRIES,
             MAX_EXTERNAL_LIB_BYTES,
-            |path, kind, md, limit| {
+            |path, kind, md, id, limit| {
                 hashed_files += 1;
-                hash_library_streaming(path, kind, false, md, limit)
+                hash_library_streaming(path, kind, false, md, id, limit)
             },
         )
         .unwrap();
@@ -13617,9 +13866,9 @@ mod tests {
             Some(&memo),
             MAX_EXTERNAL_LIB_ENTRIES,
             MAX_EXTERNAL_LIB_BYTES,
-            |path, kind, md, limit| {
+            |path, kind, md, id, limit| {
                 hashed_files += 1;
-                hash_library_streaming(path, kind, false, md, limit)
+                hash_library_streaming(path, kind, false, md, id, limit)
             },
         );
         assert!(result.is_none());
@@ -13639,9 +13888,9 @@ mod tests {
             None,
             MAX_EXTERNAL_LIB_ENTRIES,
             MAX_EXTERNAL_LIB_BYTES,
-            |path, kind, md, limit| {
+            |path, kind, md, id, limit| {
                 hashed_files += 1;
-                hash_library_streaming(path, kind, false, md, limit)
+                hash_library_streaming(path, kind, false, md, id, limit)
             },
         );
         assert!(result.is_some());
@@ -13668,9 +13917,9 @@ mod tests {
             None,
             MAX_EXTERNAL_LIB_ENTRIES,
             1500,
-            |path, kind, md, limit| {
+            |path, kind, md, id, limit| {
                 hashed_files += 1;
-                hash_library_streaming(path, kind, false, md, limit)
+                hash_library_streaming(path, kind, false, md, id, limit)
             },
         );
         assert!(over_bytes.is_none());
@@ -13682,9 +13931,9 @@ mod tests {
             None,
             MAX_EXTERNAL_LIB_ENTRIES,
             4096,
-            |path, kind, md, limit| {
+            |path, kind, md, id, limit| {
                 hashed_files += 1;
-                hash_library_streaming(path, kind, false, md, limit)
+                hash_library_streaming(path, kind, false, md, id, limit)
             },
         );
         assert!(within_bytes.is_some());
@@ -13789,7 +14038,7 @@ mod tests {
         assert_eq!(tree_hash(&out), None);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn tree_hash_is_remembered_until_a_file_changes() {
         let dir = store::test_dir("tree-memo");
@@ -17699,5 +17948,90 @@ mod tests {
         assert_eq!(uncapped.files.len(), 6);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn extern_id_v3_hits_and_invalidates_on_mtime_preserving_rewrite() {
+        let dir = store::test_dir("extern-stamp-v3");
+        let rlib = dir.join("libdemo-1234.rlib");
+        fs::write(&rlib, b"first-content").unwrap();
+
+        let (bytes, stamp) = read_with_stamp(&rlib).unwrap();
+        let stamp = stamp.expect("platform with FileIdentity produces a stamp");
+        assert!(!stamp.contains(['\t', '\n']), "stamp must fit a single record field: {stamp:?}");
+        assert!(
+            stamp.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'),
+            "stamp must be valid in .forge-ids: {stamp:?}"
+        );
+
+        let sha = hash::hex_of(&bytes);
+        let k1 = "1".repeat(64);
+        write_id_with_stamp(&rlib, &k1, &sha, true, Some(&stamp));
+        write_manifest_reader_stamp_only(&rlib, true, Some(&stamp));
+        write_impure_macro_stamp_only(&rlib, ImpureDep::VerifiedImpure, Some(&stamp));
+
+        // Wait past the filesystem clock tick so settled() holds.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // v3 stamp hit must NOT hash the artifact bytes.
+        let _ = take_extern_hash_count();
+        assert_eq!(extern_id(&rlib), (unit_id(&k1, &sha), true));
+        assert_eq!(take_extern_hash_count(), 0, "settled v3 record must avoid BLAKE3 re-hash");
+        assert_eq!(cached_manifest_reader(&rlib), Some(true));
+        assert_eq!(cached_impure_macro(&rlib), Some(true));
+
+        // Same-length, mtime-preserving rewrite must invalidate the v3 stamp
+        // (Unix st_ctime / Windows ChangeTime) and fall back to hashing.
+        let old_mtime = fs::metadata(&rlib).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let mut f = fs::File::options().write(true).truncate(true).open(&rlib).unwrap();
+        f.write_all(b"other-content").unwrap();
+        f.set_modified(old_mtime).unwrap();
+        drop(f);
+
+        let new_sha = hash::hex_of(b"other-content");
+        let _ = take_extern_hash_count();
+        assert_eq!(extern_id(&rlib), (format!("raw:{new_sha}"), false));
+        assert_eq!(take_extern_hash_count(), 1, "modified artifact must re-hash");
+        // Stamp-only sidecars (`sha == "-"`) must return None once invalidated.
+        assert_eq!(cached_manifest_reader(&rlib), None);
+        assert_eq!(cached_impure_macro(&rlib), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn extern_id_v4_warm_incr_record_falls_back_to_on_demand_hash() {
+        let dir = store::test_dir("extern-v4-fallback");
+        let rlib = dir.join("libincr-1234.rlib");
+        fs::write(&rlib, b"version-one").unwrap();
+
+        let stamp = extern_stamp_path(&rlib).expect("FileIdentity stamp");
+        write_warm_incr_id_with_stamp(&rlib, Some(&stamp));
+        let raw_record = fs::read_to_string(id_file(&rlib)).unwrap();
+        assert_eq!(raw_record, format!("v4\t-\t-\t0\t{stamp}\n"));
+        assert!(is_artifact_record("/.forge-ids/libincr-1234.rlib", raw_record.as_bytes()));
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // A cacheable consumer reading a v4 record must hash on demand and mark complete=false.
+        let _ = take_extern_hash_count();
+        let sha1 = hash::hex_of(b"version-one");
+        assert_eq!(extern_id(&rlib), (format!("raw:{sha1}"), false));
+        assert_eq!(take_extern_hash_count(), 1);
+
+        // Editing the incremental producer changes the on-demand raw hash.
+        fs::write(&rlib, b"version-two").unwrap();
+        let stamp2 = extern_stamp_path(&rlib).expect("FileIdentity stamp");
+        write_warm_incr_id_with_stamp(&rlib, Some(&stamp2));
+        let sha2 = hash::hex_of(b"version-two");
+        let _ = take_extern_hash_count();
+        assert_eq!(extern_id(&rlib), (format!("raw:{sha2}"), false));
+        assert_eq!(take_extern_hash_count(), 1);
+        assert_ne!(sha1, sha2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
