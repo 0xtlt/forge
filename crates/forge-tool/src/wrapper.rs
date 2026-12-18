@@ -347,6 +347,12 @@ pub struct Ctx {
     /// `--explain-misses`: record what went into each unit's key, and say
     /// why each unit was compiled (see `explain.rs`).
     pub explain: bool,
+    /// Opt-in automatic dev dylib (`FORGE_DEV_DYLIB=1` / `__FORGE_DEV_DYLIB=1`)
+    /// bundling third-party dependencies on native Linux GNU and macOS dev links.
+    pub dev_dylib: bool,
+    /// Set by the front-end when `FORGE_RELOCATE_WORKSPACE=0` while
+    /// `__FORGE_WORKSPACE_ROOT` is still forwarded for `dev_dylib`.
+    pub no_relocate: bool,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -567,6 +573,14 @@ impl Ctx {
         !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
     }
 
+    /// May `dev_dylib` pass `-Zunstable-options --extern force:...` on this
+    /// unit? Allowed on nightly `rustc` or when Forge already passes
+    /// `RUSTC_BOOTSTRAP=1` for its own backend; never on plain stable `--llvm`
+    /// builds or when `RUSTC_BOOTSTRAP=-1`.
+    pub(crate) fn can_use_dev_dylib_unstable(&self, uses_forge: bool) -> bool {
+        !rustc_bootstrap_disabled() && (self.rustc_nightly || (uses_forge && self.rustc_bootstrap))
+    }
+
     pub fn from_env() -> Option<Ctx> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let bootstrap_disabled = rustc_bootstrap_disabled();
@@ -607,6 +621,11 @@ impl Ctx {
                 },
             },
             no_llvm_fallback: var("__FORGE_NO_LLVM_FALLBACK").is_some(),
+            dev_dylib: match var(crate::dev_dylib::INTERNAL_ENV_FLAG).as_deref() {
+                Some(v) => crate::dev_dylib::parse_toggle(Some(v)),
+                None => crate::dev_dylib::parse_toggle(var(crate::dev_dylib::ENV_FLAG).as_deref()),
+            },
+            no_relocate: var(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV).is_some(),
         })
     }
 }
@@ -1011,7 +1030,7 @@ impl<'a> Invocation<'a> {
         self.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative())
     }
 
-    fn has_explicit_lto(&self) -> bool {
+    pub(crate) fn has_explicit_lto(&self) -> bool {
         codegen_options(self.hashed.iter().copied()).any(|(key, val)| {
             key == "lto" && !matches!(val, Some("false" | "off" | "no" | "n"))
         })
@@ -1477,7 +1496,7 @@ impl<'a> Invocation<'a> {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
 
-    fn is_build_script(&self, has_cargo_bin_name: bool) -> bool {
+    pub(crate) fn is_build_script(&self, has_cargo_bin_name: bool) -> bool {
         // Cargo always sets `CARGO_BIN_NAME` for user `[[bin]]` / `[[example]]`
         // targets and never for `build.rs` build scripts.
         !self.is_test
@@ -1646,6 +1665,9 @@ impl Workspace {
     /// (`inv.uncacheable == Some("incremental")`) so `-Zremap-cwd-prefix` stays
     /// identical between cold store builds and subsequent local incremental edits.
     fn of_relocatable(ctx: &Ctx, inv: &Invocation, cwd: &Path, manifest_dir: Option<&str>) -> Option<Workspace> {
+        if ctx.no_relocate {
+            return None;
+        }
         let root = ctx.workspace_root.as_deref()?;
         if !matches!(inv.uncacheable, None | Some("incremental")) || root.parent().is_none() {
             return None;
@@ -2090,8 +2112,8 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// wrapper. The plugin does not know them, and they are not in the key.
 /// The rest only configure `forge` subcommands (watch, docker, self-update,
 /// deps, audit, install) and never reach a compilation.
-const FRONT_END_ONLY_ENV: &[&str] = &[
-    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
+pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
+    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
 ];
@@ -2109,7 +2131,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // compiles does not depend on it).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
-          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER",
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV,
@@ -2367,6 +2389,9 @@ fn out_dir_relative_digest(bytes: &[u8], out_dir: &str) -> Option<String> {
 /// reads exactly like one: a version, then up to four fields of digests,
 /// flags and stamps, on one line.
 fn is_artifact_record(name: &str, bytes: &[u8]) -> bool {
+    if crate::dev_dylib::is_graph_record(name, bytes) {
+        return true;
+    }
     let in_ids = name.rsplit_once('/').is_some_and(|(dir, _)| dir.rsplit('/').next() == Some(".forge-ids"));
     let Some(line) = std::str::from_utf8(bytes).ok().filter(|_| in_ids && bytes.len() <= 512).and_then(|text| text.strip_suffix('\n')) else {
         return false;
@@ -3394,6 +3419,7 @@ fn retire_artifact_records(artifact: &Path) {
     let _ = fs::remove_file(manifest_reader_file(artifact));
     let _ = fs::remove_file(impure_macro_file(artifact));
     let _ = fs::remove_file(proc_macro_marker_file(artifact));
+    let _ = fs::remove_file(crate::dev_dylib::graph_file(artifact));
 }
 
 fn retire_warm_incr_records(inv: &Invocation) {
@@ -3424,7 +3450,7 @@ fn is_rlib_or_rmeta(path: &Path) -> bool {
         .is_some_and(|x| x == "rlib" || x == "rmeta")
 }
 
-fn is_dylib_path(path: &Path) -> bool {
+pub(crate) fn is_dylib_path(path: &Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())
         .is_some_and(|x| x == "dylib" || x == "so" || x == "dll")
@@ -3891,7 +3917,7 @@ fn scan_non_cargo_target_files(target_dir: &Path, out_dir: &Path, max_entries: u
     TargetFileScan { files, truncated }
 }
 
-fn is_proc_macro_dylib_fast(path: &Path) -> bool {
+pub(crate) fn is_proc_macro_dylib_fast(path: &Path) -> bool {
     let started = SystemTime::now();
     if let Some(cur_stamp) = settled_extern_stamp(path, started) {
         if let Ok(text) = fs::read_to_string(proc_macro_marker_file(path))
@@ -4220,7 +4246,7 @@ fn log_hash_stats(ctx: &Ctx, inv: &Invocation, output_hashes: usize, extern_hash
 
 /// The identity of a file passed as `--extern`, and whether it covers the
 /// object code of everything below it.
-fn extern_id(artifact: &Path) -> (String, bool) {
+pub(crate) fn extern_id(artifact: &Path) -> (String, bool) {
     let started = SystemTime::now();
     let id_text = fs::read_to_string(id_file(artifact)).ok();
     if let Some(text) = id_text.as_deref() {
@@ -5233,7 +5259,7 @@ fn checkout_remaps(
 }
 
 /// Codegen options accept both hyphens and underscores in their names.
-fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl Iterator<Item = (Cow<'a, str>, Option<&'a str>)> {
+pub(crate) fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl Iterator<Item = (Cow<'a, str>, Option<&'a str>)> {
     args.filter(|(flag, _)| matches!(*flag, "-C" | "--codegen")).map(|(_, option)| {
         let (key, value) = option.split_once('=').map_or((option, None), |(key, value)| (key, Some(value)));
         let key = if key.contains('_') { Cow::Owned(key.replace('_', "-")) } else { Cow::Borrowed(key) };
@@ -5419,7 +5445,7 @@ fn has_explicit_linker_features(args: &[(&str, &str)]) -> bool {
     codegen_options(args.iter().copied()).any(|(key, _)| key == "linker-features")
 }
 
-fn rustc_sysroot<'a>(ctx: &'a Ctx, inv: &'a Invocation, rustc: Option<&'a str>) -> Option<&'a Path> {
+pub(crate) fn rustc_sysroot<'a>(ctx: &'a Ctx, inv: &'a Invocation, rustc: Option<&'a str>) -> Option<&'a Path> {
     if let Some((_, dir)) = inv.hashed.iter().rev().find(|(flag, _)| *flag == "--sysroot") {
         return Some(Path::new(dir));
     }
@@ -7097,7 +7123,7 @@ fn retry_with_llvm(inv: &Invocation, rerun: &Rerun<'_>, first: &[u8], held: &Hel
 }
 
 /// Does `stderr` contain a rustc linker failure diagnostic (human-readable or JSON)?
-fn is_linker_failure(stderr: &[u8]) -> bool {
+pub(crate) fn is_linker_failure(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
     text.lines().any(|line| {
         (line.contains("linking with `") && line.contains("` failed"))
@@ -7238,6 +7264,120 @@ fn retry_with_linker_fallback(
             Retry::Failed
         }
         Err(_) => Retry::NotRun,
+    }
+}
+
+/// A link unit with injected `--extern force:forge_devdeps=<dylib>` failed due
+/// to a dependency-format conflict or linker error. Retry the link unit ONCE
+/// without the injected dev-dylib flags (normal static link).
+///
+/// On static retry success, writes a bounded 7-day negative cache marker for
+/// that `T`-hash and prints one concise stderr note. On static retry failure,
+/// leaves the negative cache untouched. When that failure is a link failure
+/// and the unit has a fallible primary linker (`linker_fallback`, from
+/// `FORGE_LINKER=auto|wild|mold`), the static flags then get that linker's
+/// fallback ([`retry_with_linker_fallback`]); otherwise the static failure is
+/// surfaced.
+#[allow(clippy::too_many_arguments)]
+fn retry_with_dev_dylib_fallback(
+    ctx: &Ctx,
+    inv: &Invocation,
+    rerun: &Rerun<'_>,
+    fb: &crate::dev_dylib::DevDylibFallback,
+    linker_fallback: Option<&LinkerFallback>,
+    first: &[u8],
+    held: &Held,
+    started: SystemTime,
+) -> Retry {
+    let Some(stripped) = crate::dev_dylib::strip_injected_flags(rerun.extra, &fb.injected_flags) else {
+        return Retry::NotRun;
+    };
+    let mut extra = stripped.clone();
+    let told: Vec<&[u8]> = held.told(first).collect();
+    let announced = told
+        .iter()
+        .rev()
+        .find(|line| announces_metadata(line))
+        .and_then(|line| std::str::from_utf8(line).ok().and_then(reported_artifact));
+    let own = match &announced {
+        Some(metadata) => {
+            let Ok(dir) = crate::private_tmp::PrivateDir::new("dev-dylib-retry") else { return Retry::NotRun };
+            let path = dir.path().join(metadata.file_name().unwrap_or(OsStr::new("lib.rmeta")));
+            let mut emit = format!("--emit=metadata={}", path.display());
+            if inv.emit.contains(&"dep-info") {
+                emit.push_str(&format!(",dep-info={}", dir.path().join(format!("{}.d", inv.output_stem())).display()));
+            }
+            if dir.path().to_str().is_none_or(|d| d.contains(',')) {
+                return Retry::NotRun;
+            }
+            extra.push(emit);
+            Some(dir)
+        }
+        None => None,
+    };
+    // A failure that the linker fallback may still fix waits for it.
+    let mut forward = Forward {
+        hold_failure: linker_fallback.is_some(),
+        hidden: own.as_ref().map(crate::private_tmp::PrivateDir::path),
+        ..Forward::default()
+    };
+    for line in told {
+        *forward.seen.entry(line).or_default() += 1;
+    }
+    remove_partial_outputs(inv);
+    let run = run_rustc(
+        rerun.compiler,
+        rerun.args,
+        &extra,
+        rerun.sdkroot,
+        rerun.bootstrap,
+        rerun.paths,
+        rerun.job.clone(),
+        rerun.rel_out_dir,
+        &mut forward,
+        |_| {},
+        |_| {},
+    );
+    let static_held = forward.held.take();
+    drop(own);
+    let (exit, stderr) = match run {
+        Ok((Exit { code: Some(0), .. }, stderr, _)) => {
+            release_held(&stderr, static_held.as_ref());
+            let note = format!("forge: dev-dylib link failed for `{}`, retried statically", inv.crate_name);
+            crate::dev_dylib::write_fallback_marker(&fb.marker_path, &format!("{note}\n"));
+            eprintln!("{note}");
+            session_log(ctx, "dev-dylib-fallback", inv, 0, 0, &fb.dylib_hash);
+            return Retry::Compiled;
+        }
+        Ok((exit, stderr, _)) => (exit, stderr),
+        Err(_) => return Retry::NotRun,
+    };
+    if let Some(lfb) = linker_fallback
+        && is_linker_failure(&stderr)
+        && backend_failure_reason(exit.code, &stderr).is_none()
+        && !host_may_be_to_blame(ctx, inv, exit, &stderr, started)
+    {
+        let static_rerun = Rerun { extra: &stripped, job: rerun.job.clone(), ..*rerun };
+        let all_told = Held { from: stderr.len(), passed: Vec::new() };
+        let held_back = static_held.as_ref().unwrap_or(&all_told);
+        let chained = retry_with_linker_fallback(ctx, inv, &static_rerun, lfb, &stderr, held_back);
+        if chained != Retry::NotRun {
+            return chained;
+        }
+    }
+    release_held(&stderr, static_held.as_ref());
+    Retry::Failed
+}
+
+fn record_rlib_graph_for_unit(ctx: &Ctx, inv: &Invocation<'_>) {
+    if !ctx.dev_dylib {
+        return;
+    }
+    if inv.crate_types.iter().any(|t| matches!(*t, "lib" | "rlib")) && inv.emit.contains(&"link") {
+        let rlib = inv.out_dir.join(format!("lib{}.rlib", inv.output_stem()));
+        if rlib.is_file() {
+            crate::dev_dylib::record_rlib_graph(ctx, inv, &rlib);
+        }
     }
 }
 
@@ -8032,6 +8172,7 @@ impl Unit<'_> {
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
             write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None);
+            crate::dev_dylib::record_rlib_graph(self.ctx, self.inv, &dest);
         }
         let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
             Method::Hardlink
@@ -8072,12 +8213,13 @@ impl Unit<'_> {
         why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
     ) -> i32 {
-        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes, None).0.code
+        self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes, None, None).0.code
     }
 
     /// Runs rustc, stores outputs when shareable, and reports exit status,
     /// producing backend, and single-flight outcome (`Shared`, `Unshareable`,
     /// or `Failed`).
+    #[allow(clippy::too_many_arguments)]
     fn compile_with_outcome(
         &self,
         compiler: &[String],
@@ -8086,6 +8228,7 @@ impl Unit<'_> {
         mut why_not: Option<&'static str>,
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         linker_fallback: Option<&LinkerFallback>,
+        dev_dylib_fallback: Option<&crate::dev_dylib::DevDylibFallback>,
     ) -> (UnitResult, store::InflightOutcome) {
         set_last_output_hash_count(0);
         let initial_backend = if self.uses_forge { UnitBackend::Forge } else { UnitBackend::Llvm };
@@ -8247,7 +8390,7 @@ impl Unit<'_> {
         };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
-        let mut forward = Forward { hold_failure: self.inline_retry || linker_fallback.is_some(), ..Forward::default() };
+        let mut forward = Forward { hold_failure: self.inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(), ..Forward::default() };
         let mut run = run_rustc(
             compiler,
             args,
@@ -8315,7 +8458,26 @@ impl Unit<'_> {
                 rel_out_dir: self.incr.rel_out_dir,
             };
             let mut linker_handled = false;
-            if let Some(fb) = linker_fallback
+            if let Some(fb) = dev_dylib_fallback
+                && crate::dev_dylib::is_dev_dylib_failure(&stderr_all)
+                && backend_failure_reason(exit.code, &stderr_all).is_none()
+                && !host_may_be_to_blame(self.ctx, self.inv, exit, &stderr_all, started)
+            {
+                let all_told = Held { from: stderr_all.len(), passed: Vec::new() };
+                let held_back = forward.held.as_ref().unwrap_or(&all_told);
+                match retry_with_dev_dylib_fallback(self.ctx, self.inv, &rerun, fb, linker_fallback, &stderr_all, held_back, started) {
+                    Retry::Compiled => {
+                        linker_retried = true;
+                        linker_handled = true;
+                    }
+                    Retry::Failed => {
+                        return (UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }, store::InflightOutcome::Failed);
+                    }
+                    Retry::NotRun => {}
+                }
+            }
+            if !linker_handled
+                && let Some(fb) = linker_fallback
                 && is_linker_failure(&stderr_all)
                 && backend_failure_reason(exit.code, &stderr_all).is_none()
                 && !host_may_be_to_blame(self.ctx, self.inv, exit, &stderr_all, started)
@@ -8366,6 +8528,7 @@ impl Unit<'_> {
             }
         }
         if retried {
+            record_rlib_graph_for_unit(self.ctx, self.inv);
             session_log(self.ctx, "miss", self.inv, 0, ms, "compiled with LLVM: the Forge backend failed");
             return (UnitResult { code: 0, backend: UnitBackend::Llvm }, store::InflightOutcome::Unshareable);
         }
@@ -8433,6 +8596,7 @@ impl Unit<'_> {
                     }
                     let stamp = id.as_ref().map(store::FileIdentity::stamp_string);
                     write_warm_incr_records(self.inv, path, stamp.as_deref());
+                    crate::dev_dylib::record_rlib_graph(self.ctx, self.inv, path);
                 }
             }
             if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
@@ -8537,6 +8701,11 @@ impl Unit<'_> {
         }
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
+        }
+        if self.ctx.dev_dylib {
+            for rec in &recorded {
+                crate::dev_dylib::record_rlib_graph(self.ctx, self.inv, &rec.path);
+            }
         }
         let pending_incremental = if why_not.is_none()
             && self.incr.store_session
@@ -9077,7 +9246,7 @@ impl Unit<'_> {
 
 /// A crate of the standard library's build (`cargo -Zbuild-std` passes
 /// `-Z force-unstable-if-unmarked` to those, and to nothing else).
-fn is_sysroot_crate(args: &[String]) -> bool {
+pub(crate) fn is_sysroot_crate(args: &[String]) -> bool {
     args.windows(2).any(|w| w[0] == "-Z" && same_flag_name(&w[1], "force-unstable-if-unmarked"))
         || args.iter().any(|a| a.strip_prefix("-Z").is_some_and(|v| same_flag_name(v, "force-unstable-if-unmarked")))
 }
@@ -10242,6 +10411,39 @@ fn run_unit(
     let sdkroot = sdkroot.as_deref();
     let bootstrap = uses_forge && ctx.rustc_bootstrap;
     let cache_dir = store::forge_home().join("cache");
+    let mut dev_dylib_fallback: Option<crate::dev_dylib::DevDylibFallback> = None;
+    if ctx.dev_dylib {
+        match crate::dev_dylib::prepare_link(
+            ctx,
+            inv,
+            compiler,
+            expanded,
+            &extra,
+            sdkroot,
+            uses_forge,
+            bootstrap,
+            clippy,
+            &cache_dir,
+        ) {
+            crate::dev_dylib::PrepareOutcome::Inactive => {}
+            crate::dev_dylib::PrepareOutcome::SkippedWithNote { note, detail } => {
+                eprintln!("{note}");
+                session_log(ctx, "dev-dylib-skip", inv, 0, 0, &detail);
+            }
+            crate::dev_dylib::PrepareOutcome::Ready { fallback, dylib_built, member_count } => {
+                extra.extend(fallback.injected_flags.iter().cloned());
+                session_log(
+                    ctx,
+                    if dylib_built { "dev-dylib-build" } else { "dev-dylib-hit" },
+                    inv,
+                    0,
+                    0,
+                    &format!("{}:{member_count}", fallback.dylib_hash),
+                );
+                dev_dylib_fallback = Some(fallback);
+            }
+        }
+    }
     if ctx.no_store {
         unlink_readonly_or_shared_outputs(inv.out_dir, &inv.output_stem());
         let linker_fallback = linker_fallback_spec.and_then(|spec| {
@@ -10250,11 +10452,15 @@ fn run_unit(
         });
         let job = inv.job_profile();
         // Nothing of Forge's is in this rustc: its failures are its own.
-        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() {
-            return UnitResult { code: exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)), backend: initial_backend };
+        if marker.is_none() && !ctx.host_macros && linker_fallback.is_none() && dev_dylib_fallback.is_none() {
+            let code = exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
+            if code == 0 {
+                record_rlib_graph_for_unit(ctx, inv);
+            }
+            return UnitResult { code, backend: initial_backend };
         }
         let started = SystemTime::now();
-        let mut forward = Forward { hold_failure: inline_retry || linker_fallback.is_some(), ..Forward::default() };
+        let mut forward = Forward { hold_failure: inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(), ..Forward::default() };
         let mut run = run_rustc(compiler, rargs, &extra, sdkroot, bootstrap, None, Some(job.clone()), None, &mut forward, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
@@ -10268,10 +10474,24 @@ fn run_unit(
         return match run {
             Ok((Exit { code: Some(0), .. }, stderr, _)) => {
                 release_held(&stderr, forward.held.as_ref());
+                record_rlib_graph_for_unit(ctx, inv);
                 UnitResult { code: 0, backend: initial_backend }
             }
             Ok((exit, stderr, _)) => {
                 let rerun = Rerun { compiler, args: rargs, extra: &extra, sdkroot, bootstrap, paths: None, job: Some(job), rel_out_dir: None };
+                if let Some(fb) = &dev_dylib_fallback
+                    && crate::dev_dylib::is_dev_dylib_failure(&stderr)
+                    && backend_failure_reason(exit.code, &stderr).is_none()
+                    && !host_may_be_to_blame(ctx, inv, exit, &stderr, started)
+                {
+                    let all_told = Held { from: stderr.len(), passed: Vec::new() };
+                    let held_back = forward.held.as_ref().unwrap_or(&all_told);
+                    match retry_with_dev_dylib_fallback(ctx, inv, &rerun, fb, linker_fallback.as_ref(), &stderr, held_back, started) {
+                        Retry::Compiled => return UnitResult { code: 0, backend: initial_backend },
+                        Retry::Failed => return UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend },
+                        Retry::NotRun => {}
+                    }
+                }
                 if let Some(fb) = &linker_fallback
                     && is_linker_failure(&stderr)
                     && backend_failure_reason(exit.code, &stderr).is_none()
@@ -10287,17 +10507,27 @@ fn run_unit(
                 }
                 let retry = inline_retry.then_some(&rerun);
                 if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry) {
+                    record_rlib_graph_for_unit(ctx, inv);
                     UnitResult { code: 0, backend: UnitBackend::Llvm }
                 } else {
                     UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }
                 }
             }
-            Err(_) => UnitResult { code: exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job)), backend: initial_backend },
+            Err(_) => {
+                let code = exec_plain_with_job(compiler, rargs, &extra, sdkroot, bootstrap, Some(job));
+                if code == 0 {
+                    record_rlib_graph_for_unit(ctx, inv);
+                }
+                UnitResult { code, backend: initial_backend }
+            }
         };
     }
 
     reset_hash_counts();
     let mut why_not = inv.uncacheable.or_else(|| inv.link_cache_blocker(std::env::var_os("LIB").as_deref()));
+    if dev_dylib_fallback.is_some() {
+        why_not = why_not.or(Some("dev-dylib"));
+    }
     let warm_incr_fast = why_not == Some("incremental") && !ctx.cold;
     if !warm_incr_fast && inv.loads_impure_macro().is_impure() {
         why_not = why_not.or(Some("loads impure proc-macro"));
@@ -10447,7 +10677,7 @@ fn run_unit(
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
-                        let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref());
+                        let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref(), dev_dylib_fallback.as_ref());
                         guard.finish(outcome);
                         if res.code == 0 {
                             log_hash_stats(ctx, inv, last_output_hash_count(), extern_hashes);
@@ -10509,7 +10739,7 @@ fn run_unit(
             return UnitResult { code: 0, backend: initial_backend };
         }
     }
-    let res = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref()).0;
+    let res = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref(), dev_dylib_fallback.as_ref()).0;
     if res.code == 0 {
         log_hash_stats(ctx, inv, last_output_hash_count(), extern_hashes);
     }
@@ -10905,6 +11135,8 @@ mod tests {
                     linker: ForgeLinker::Default,
                     no_llvm_fallback: false,
                     explain: false,
+                    dev_dylib: false,
+                    no_relocate: false,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -17999,6 +18231,7 @@ mod tests {
             Some("test"),
             &HashMap::new(),
             Some(&wild_fb),
+            None,
         );
         assert_eq!(res.code, 0);
         assert_eq!(outcome, store::InflightOutcome::Unshareable);
@@ -18021,7 +18254,7 @@ mod tests {
         assert!(next_fb.is_none());
         assert_eq!(next_extra, wild_fb.spec.fallback_flags);
         assert_eq!(next_hashed, vec!["forge:linux-rust-lld".to_string()]);
-        let (res, _) = unit.compile_with_outcome(&compiler, &[], &next_extra, Some("test"), &HashMap::new(), next_fb.as_ref());
+        let (res, _) = unit.compile_with_outcome(&compiler, &[], &next_extra, Some("test"), &HashMap::new(), next_fb.as_ref(), None);
         assert_eq!(res.code, 0);
         let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
         assert_eq!(lines.len(), 1);
@@ -18060,6 +18293,7 @@ mod tests {
             Some("test"),
             &HashMap::new(),
             Some(&win_fb),
+            None,
         );
         assert_eq!(res.code, 0);
         assert!(has_fresh_linker_fallback_marker(&win_marker));
@@ -18079,6 +18313,7 @@ mod tests {
             Some("test"),
             &HashMap::new(),
             Some(&compile_fb),
+            None,
         );
         assert_eq!(res.code, 1);
         assert_eq!(outcome, store::InflightOutcome::Failed);
@@ -18104,10 +18339,204 @@ mod tests {
             Some("test"),
             &HashMap::new(),
             Some(&persist_fb),
+            None,
         );
         assert_eq!(res.code, 1);
         assert_eq!(outcome, store::InflightOutcome::Failed);
         assert!(!persist_marker.exists());
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_dylib_env_exclusion_and_fallback_retry_and_negative_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(!tracks_env("FORGE_DEV_DYLIB"));
+        assert!(!keys_env("FORGE_DEV_DYLIB"));
+        assert!(FRONT_END_ONLY_ENV.contains(&"FORGE_DEV_DYLIB"));
+
+        let f = Fixture::new("dev-dylib-fallback");
+        let log_file = f.dir.join("invocations.log");
+        let script = f.dir.join("fake-rustc.sh");
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             case \" $* \" in\n\
+               *\" --fail-compile \"*)\n\
+                 echo 'error[E0308]: mismatched types' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *\" --fail-always-link \"*)\n\
+                 echo 'error: linking with `cc` failed: exit status: 1' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *\" --fail-compile-static \"*)\n\
+                 case \" $* \" in\n\
+                   *\"force:forge_devdeps=\"*) echo 'error: cannot satisfy dependencies so `foo` only shows up once' >&2 ;;\n\
+                   *) echo 'error[E0308]: mismatched types' >&2 ;;\n\
+                 esac\n\
+                 exit 1\n\
+                 ;;\n\
+               *\" -Clink-arg=-B/shim-wild \"*)\n\
+                 echo 'error: linking with `cc` failed: exit status: 1' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *\"force:forge_devdeps=\"*)\n\
+                 echo 'error: cannot satisfy dependencies so `foo` only shows up once' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n\
+             exit 0\n",
+            log_file.display()
+        );
+        fs::write(&script, &body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let args = [
+            "--crate-name", "app", "src/main.rs", "--crate-type", "bin",
+            "--emit=dep-info,link", "--out-dir", &f.paths.out_dir,
+        ];
+        let inv = Invocation::parse(args).unwrap();
+        let store = Store::new(&f.ctx.store_root);
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            inline_retry: false,
+            ctx: &f.ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: String::new(),
+            complete: false,
+            build_script: None,
+            sdkroot: None,
+            clippy: false,
+            incr: IncrementalPlan::default(),
+            key_parts: None,
+        };
+        let compiler = vec![script.to_string_lossy().into_owned()];
+        let cache_dir = f.dir.join("cache");
+        let injected = vec![
+            "-Zunstable-options".to_string(),
+            "--extern=force:forge_devdeps=/tmp/libforge_devdeps-0123456789abcdef.dylib".to_string(),
+            "-Clink-arg=-Wl,-rpath,@loader_path".to_string(),
+        ];
+
+        // 1. Dependency-format conflict -> retries once statically, succeeds, writes negative cache marker.
+        let marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "0123456789abcdef0123456789abcdef");
+        let fb = crate::dev_dylib::DevDylibFallback {
+            injected_flags: injected.clone(),
+            marker_path: marker.clone(),
+            dylib_hash: "0123456789abcdef".to_string(),
+        };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &[],
+            &injected,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            None,
+            Some(&fb),
+        );
+        assert_eq!(res.code, 0);
+        assert_eq!(outcome, store::InflightOutcome::Unshareable);
+        assert!(crate::dev_dylib::has_fresh_fallback_marker(&marker));
+        let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("force:forge_devdeps="));
+        assert!(!lines[1].contains("force:forge_devdeps="));
+
+        // 2. User type error -> NO retry and NO negative cache marker.
+        let _ = fs::remove_file(&log_file);
+        let compile_marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let compile_fb = crate::dev_dylib::DevDylibFallback { marker_path: compile_marker.clone(), ..fb.clone() };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &["--fail-compile".into()],
+            &injected,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            None,
+            Some(&compile_fb),
+        );
+        assert_eq!(res.code, 1);
+        assert_eq!(outcome, store::InflightOutcome::Failed);
+        assert!(!compile_marker.exists());
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
+
+        // 3. Persistent link error (fails in both dylib and static) -> retries once, fails, writes NO marker.
+        let _ = fs::remove_file(&log_file);
+        let persist_marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let persist_fb = crate::dev_dylib::DevDylibFallback { marker_path: persist_marker.clone(), ..fb };
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &["--fail-always-link".into()],
+            &injected,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            None,
+            Some(&persist_fb),
+        );
+        assert_eq!(res.code, 1);
+        assert_eq!(outcome, store::InflightOutcome::Failed);
+        assert!(!persist_marker.exists());
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 2);
+
+        // 4. `FORGE_DEV_DYLIB=1` with `FORGE_LINKER=wild`: the dylib link and its static retry both fail
+        //    in `wild`, so the static flags get the `rust-lld` fallback, which links. The linker
+        //    marker is written; the dev-dylib one is not (the static link with `wild` failed too).
+        let _ = fs::remove_file(&log_file);
+        let chain_marker = crate::dev_dylib::fallback_marker_path(&cache_dir, "cccccccccccccccccccccccccccccccc");
+        let chain_fb = crate::dev_dylib::DevDylibFallback { marker_path: chain_marker.clone(), ..persist_fb };
+        let wild_marker = linker_fallback_marker_path(&cache_dir, &f.ctx, &inv, "forge:linux-linker=wild:0.4");
+        let wild_fb = LinkerFallback {
+            spec: LinkerFallbackSpec {
+                primary_name: "wild",
+                fallback_name: "rust-lld",
+                primary_flags: vec!["-Clinker-features=-lld".into(), "-Clink-arg=-B/shim-wild".into()],
+                fallback_flags: vec!["-Clink-arg=-B/sysroot/gcc-ld".into(), "-Clink-arg=-fuse-ld=lld".into()],
+                primary_tag: "forge:linux-linker=wild:0.4".into(),
+                fallback_tag: Some("forge:linux-rust-lld"),
+            },
+            marker_path: wild_marker.clone(),
+        };
+        let chain_extra: Vec<String> = wild_fb.spec.primary_flags.iter().chain(&injected).cloned().collect();
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &[],
+            &chain_extra,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            Some(&wild_fb),
+            Some(&chain_fb),
+        );
+        assert_eq!(res.code, 0);
+        assert_eq!(outcome, store::InflightOutcome::Unshareable);
+        assert!(has_fresh_linker_fallback_marker(&wild_marker));
+        assert!(!chain_marker.exists());
+        let lines: Vec<String> = fs::read_to_string(&log_file).unwrap().lines().map(String::from).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("force:forge_devdeps=") && lines[0].contains("-B/shim-wild"));
+        assert!(!lines[1].contains("force:forge_devdeps=") && lines[1].contains("-B/shim-wild"));
+        assert!(!lines[2].contains("force:forge_devdeps=") && !lines[2].contains("-B/shim-wild"));
+        assert!(lines[2].contains("-Clink-arg=-fuse-ld=lld"));
+
+        // 5. Same flags, but the static retry fails to compile: no linker retry, no marker, the unit fails.
+        let _ = fs::remove_file(&log_file);
+        let _ = fs::remove_file(&wild_marker);
+        let (res, outcome) = unit.compile_with_outcome(
+            &compiler,
+            &["--fail-compile-static".into()],
+            &chain_extra,
+            Some("dev-dylib"),
+            &HashMap::new(),
+            Some(&wild_fb),
+            Some(&chain_fb),
+        );
+        assert_eq!(res.code, 1);
+        assert_eq!(outcome, store::InflightOutcome::Failed);
+        assert!(!wild_marker.exists());
+        assert!(!chain_marker.exists());
         assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 2);
     }
 

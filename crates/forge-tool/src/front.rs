@@ -5296,7 +5296,7 @@ fn compilation_config<'a>(
         ConfigScope::Target => (
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_NO_LLVM_FALLBACK"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB"],
             true,
         ),
         ConfigScope::Host => (
@@ -7852,6 +7852,13 @@ fn run_cargo_traced(
     // LLVM is a note, or with the option, an error that stops the build.
     let strict = no_llvm_fallback(parsed);
     cmd.env_remove("FORGE_NO_LLVM_FALLBACK").env_remove("__FORGE_NO_LLVM_FALLBACK");
+    let dev_dylib = crate::dev_dylib::parse_toggle(std::env::var(crate::dev_dylib::ENV_FLAG).ok().as_deref());
+    cmd.env_remove(crate::dev_dylib::ENV_FLAG)
+        .env_remove(crate::dev_dylib::INTERNAL_ENV_FLAG)
+        .env_remove(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV);
+    if dev_dylib {
+        cmd.env(crate::dev_dylib::INTERNAL_ENV_FLAG, "1");
+    }
     // The wrapper sets the plugin's LLVM switch for one rustc only.
     cmd.env_remove(crate::wrapper::LLVM_CODEGEN_ENV);
     if strict {
@@ -8232,6 +8239,13 @@ fn run_cargo_traced(
             cmd.env("__FORGE_ALLOW_UNSTABLE_REMAP", "1");
         }
         cmd.env("__FORGE_WORKSPACE_ROOT", root);
+    } else if dev_dylib
+        && let Some(root) = resolve_ws_root()
+    {
+        cmd.env("__FORGE_WORKSPACE_ROOT", root);
+        if !relocate {
+            cmd.env(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV, "1");
+        }
     }
     // rustc's parallel frontend. Measured on cold release builds:
     // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
@@ -11113,6 +11127,19 @@ mod tests {
         let check_base = compilation_config(ConfigScope::Check, std::iter::empty(), std::iter::empty());
         let check_linker = compilation_config(ConfigScope::Check, [(OsString::from("__FORGE_LINKER"), OsString::from("wild\t/shim\tWild 0.4"))].into_iter(), std::iter::empty());
         assert_eq!(check_base, check_linker);
+
+        // `compilation_config` tracks `__FORGE_DEV_DYLIB` on Target scope only,
+        // ignores raw `FORGE_DEV_DYLIB`, and leaves Host and Check scopes unchanged.
+        let target_base = compilation_config(ConfigScope::Target, std::iter::empty(), std::iter::empty());
+        let target_raw = compilation_config(ConfigScope::Target, [(OsString::from("FORGE_DEV_DYLIB"), OsString::from("1"))].into_iter(), std::iter::empty());
+        let target_on = compilation_config(ConfigScope::Target, [(OsString::from("__FORGE_DEV_DYLIB"), OsString::from("1"))].into_iter(), std::iter::empty());
+        assert_eq!(target_base, target_raw, "Target ignores raw FORGE_DEV_DYLIB");
+        assert_ne!(target_base, target_on, "Target tracks __FORGE_DEV_DYLIB");
+        for scope in [ConfigScope::Host, ConfigScope::Check] {
+            let base = compilation_config(scope, std::iter::empty(), std::iter::empty());
+            let with_dd = compilation_config(scope, [(OsString::from("__FORGE_DEV_DYLIB"), OsString::from("1"))].into_iter(), std::iter::empty());
+            assert_eq!(base, with_dd, "{scope:?} ignores __FORGE_DEV_DYLIB");
+        }
     }
 
     #[test]
