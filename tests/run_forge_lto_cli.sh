@@ -109,13 +109,20 @@ RS
         __FORGE_LTO_CACHE="$T/helper-cache" __FORGE_LTO_CACHE_ID=lto-cli-test FORGE_TIME=1 \
             rustc -Clto=fat helper_main.rs --extern helper=libhelper.rlib -o got-helper-cache
     }
-    if helper_cached 2> helper-cold.log && ./got-helper-cache && grep -q "whole program of 2 crates" helper-cold.log \
-        && helper_cached 2> helper-warm.log && ./got-helper-cache && grep -q "whole program from the store" helper-warm.log; then
-        ok "cached whole-program object keeps generated assembly"
+    # Use the same output pathname in all three builds.
+    if FORGE_TIME=1 rustc -Clto=fat helper_main.rs --extern helper=libhelper.rlib -o got-helper-cache 2> helper-uncached.log \
+        && ./got-helper-cache && grep -q "whole program of 2 crates" helper-uncached.log \
+        && cp got-helper-cache helper-uncached \
+        && helper_cached 2> helper-cold.log && ./got-helper-cache && grep -q "whole program of 2 crates" helper-cold.log \
+        && cmp -s helper-uncached got-helper-cache \
+        && helper_cached 2> helper-warm.log && ./got-helper-cache && grep -q "whole program from the store" helper-warm.log \
+        && cmp -s helper-uncached got-helper-cache; then
+        ok "uncached, cold and warm whole-program executables match byte for byte"
     else
-        cat helper-cold.log
-        if [ -f helper-warm.log ]; then cat helper-warm.log; fi
-        fail "cached whole-program object keeps generated assembly"
+        for log in helper-uncached.log helper-cold.log helper-warm.log; do
+            if [ -f "$log" ]; then cat "$log"; fi
+        done
+        fail "whole-program executables differ or a build/store check failed"
     fi
 
     cat > helper_reloc.rs <<'RS'
