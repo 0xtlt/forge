@@ -1656,6 +1656,76 @@ fn no_conflict(mops: &[MemOp], alias: &AliasInfo, lo: u32, hi: u32, loc: &Loc, w
     })
 }
 
+/// Cross-checks packed load and store groups after each has an assigned
+/// position. Per-lane checks above cannot see that a different group moves
+/// its own scalar lanes to one wide access: two overlapping groups must keep
+/// every aliasing scalar pair on the same side after both moves. Per-lane
+/// checks already protect movement against unowned scalar accesses.
+fn packed_memory_groups_ordered(g: &Graph, alias: &AliasInfo) -> bool {
+    struct Group {
+        at: u32,
+        write: bool,
+        wide: Loc,
+        lanes: Vec<(u32, Loc)>,
+    }
+    let f = g.f;
+    let mut groups: Vec<Group> = Vec::new();
+    for n in &g.nodes {
+        let NK::Load { addr, offset, loads, .. } = &n.nk else { continue };
+        if loads.len() < 2 {
+            continue;
+        }
+        let mut lanes = Vec::with_capacity(loads.len());
+        for &i in loads {
+            let &InstData::Load { ty, addr: a, offset: o, .. } = f.inst(i) else { unreachable!() };
+            lanes.push((g.pos[&i], crate::alias::loc(f, a, o as i64, ty.bytes() as u64)));
+        }
+        groups.push(Group {
+            at: n.at,
+            write: false,
+            wide: crate::alias::loc(f, *addr, i64::from(*offset), 16),
+            lanes,
+        });
+    }
+    for r in &g.roots {
+        let Root::Store { stores, at, .. } = r else { continue };
+        if stores.len() < 2 {
+            continue;
+        }
+        let mut lanes = Vec::with_capacity(stores.len());
+        for &i in stores {
+            let &InstData::Store { value, addr: a, offset: o, .. } = f.inst(i) else { unreachable!() };
+            let sz = f.value_type(value).bytes() as u64;
+            lanes.push((g.pos[&i], crate::alias::loc(f, a, o as i64, sz)));
+        }
+        let &InstData::Store { addr, offset, .. } = f.inst(stores[0]) else { unreachable!() };
+        groups.push(Group {
+            at: *at,
+            write: true,
+            wide: crate::alias::loc(f, addr, i64::from(offset), 16),
+            lanes,
+        });
+    }
+    for (k, a) in groups.iter().enumerate() {
+        for b in &groups[k + 1..] {
+            if !(a.write || b.write) || !alias.may_alias(&a.wide, &b.wide) {
+                continue;
+            }
+            // At equal positions emission places nodes (loads) before roots
+            // (stores).
+            let a_before_b = a.at < b.at || (a.at == b.at && !a.write && b.write);
+            for &(pa, ref la) in &a.lanes {
+                for &(pb, ref lb) in &b.lanes {
+                    if alias.may_alias(la, lb) && ((pa < pb) != a_before_b) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Placement and cost check; returns false if the graph cannot be emitted.
 fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec<[Inst; 2]>)]) -> bool {
     let f = g.f;
@@ -1720,14 +1790,16 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
         g.nodes[id].at = at;
         g.nodes[id].hoist = hoist;
     }
-    // Store roots: after the last scalar store, no conflicting access between.
+    // Replace the last scalar store in place. Nodes are emitted before roots
+    // at a shared position, so using hi + 1 would let a packed load starting
+    // at the next instruction read the old bytes before this store.
     for r in &mut g.roots {
         if let Root::Store { stores, node, at, .. } = r {
             let ps: SmallVec<[u32; 4]> = stores.iter().map(|i| g.pos[i]).collect();
             let hi = *ps.iter().max().unwrap();
             let &InstData::Store { value, addr, offset, .. } = f.inst(stores[0]) else { unreachable!() };
             let esz = f.value_type(value).bytes() as i64;
-            // Each scalar store moves down from `ps[k]` to `hi + 1`; check
+            // Each scalar store moves down from `ps[k]` to `hi`; check
             // only accesses strictly in `(ps[k], hi]` against that lane.
             for (k, &pk) in ps.iter().enumerate() {
                 if pk < hi {
@@ -1740,8 +1812,11 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
             if g.nodes[*node as usize].at > hi {
                 return false;
             }
-            *at = hi + 1;
+            *at = hi;
         }
+    }
+    if !packed_memory_groups_ordered(g, alias) {
+        return false;
     }
     // Horizontal and return roots: node must be ready before the root inst.
     for r in &g.roots {
@@ -1759,7 +1834,7 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
     let term = g.pos.len() as u32 - 1;
     for r in &g.roots {
         let (node, lim) = match *r {
-            Root::Store { node, at, .. } => (node, at - 1),
+            Root::Store { node, at, .. } => (node, at),
             Root::Horizontal { inst, node, .. } => (node, g.pos[&inst]),
             Root::Return { term, node, .. } => (node, g.pos[&term]),
             Root::InsertChain { inst, node } => (node, g.pos[&inst]),
@@ -4186,6 +4261,85 @@ fn as_type(f: &mut Function, out: &mut Vec<Inst>, v: Value, ty: Type) -> Value {
 mod tests {
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{Block, Function, InstData, Type, parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn slp_rejects_interleaved_aliasing_memory_groups() {
+        for (ty, step) in [("i32", 4i64), ("i64", 8)] {
+            let lanes = (16 / step) as usize;
+            let mut src = String::from("func @f(i64, i64) local {\n  noalias_args 0 1\nblock0(p: i64, out: i64):\n");
+            for k in 0..lanes {
+                src.push_str(&format!("  sa{k} = iconst.{ty} {}\n  sb{k} = iconst.{ty} {}\n", k + 1, k + 7));
+                src.push_str(&format!("  sv{k} = iadd sa{k}, sb{k}\n  rc{k} = iconst.{ty} {}\n", k + 11));
+            }
+            src.push_str("  store notrap sv0, p\n");
+            src.push_str(&format!("  ll1 = load.{ty} notrap p+{step}\n  store notrap sv1, p+{step}\n"));
+            for k in 2..lanes {
+                let off = k as i64 * step;
+                src.push_str(&format!("  ll{k} = load.{ty} notrap p+{off}\n  store notrap sv{k}, p+{off}\n"));
+            }
+            src.push_str(&format!("  ll0 = load.{ty} notrap p\n"));
+            for k in 0..lanes {
+                let off = k as i64 * step;
+                src.push_str(&format!("  lv{k} = iadd ll{k}, rc{k}\n  store notrap lv{k}, out+{off}\n"));
+            }
+            src.push_str("  return\n}\n");
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let f = m.bodies[0].as_mut().unwrap();
+            assert!(!super::slp(f), "{ty}: crossed packed groups must remain scalar:\n{f}");
+        }
+    }
+
+    #[test]
+    fn slp_stores_precede_the_next_packed_load() {
+        // The first load in group 2 reads the destination of group 1
+        // immediately after its final store. Both groups must pack in order.
+        for (ty, step) in [("i32", 4), ("i64", 8)] {
+            let mut src = String::from("func @f(i64, i64, i64, i64) local {\n  noalias_args 0 1 2 3\nblock0(a: i64, b: i64, d: i64, out: i64):\n");
+            for (prefix, input, dest) in [("x", "a", "d"), ("y", "d", "out")] {
+                for i in (0..16).step_by(step) {
+                    src.push_str(&format!(
+                        "  {prefix}l{i} = load.{ty} notrap {input}+{i}\n  {prefix}r{i} = load.{ty} notrap b+{i}\n  {prefix}s{i} = iadd {prefix}l{i}, {prefix}r{i}\n  store notrap {prefix}s{i}, {dest}+{i}\n"
+                    ));
+                }
+            }
+            src.push_str(r#"  return
+}
+func @drive(i64, i64) -> i64, i64 export {
+  ss0 = slot 64 align 16
+block0(x: i64, y: i64):
+  a = stack_addr ss0
+  b = stack_addr ss0+16
+  d = stack_addr ss0+32
+  out = stack_addr ss0+48
+  store x, a
+  store y, a+8
+  store y, b
+  store x, b+8
+  store x, d
+  store y, d+8
+  call @f(a, b, d, out)
+  lo = load.i64 out
+  hi = load.i64 out+8
+  return lo, hi
+}
+"#);
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let f = m.bodies[0].as_mut().unwrap();
+            assert!(super::slp(f), "{f}");
+            let packed = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128));
+            assert_eq!(packed.count(), 2, "{f}");
+            verify_module(&m).unwrap();
+            let drive = m.decls.func_by_name("drive").unwrap();
+            let args = [Val::i64(0x1234_5678), Val::i64(-3)];
+            let before = run_outcome(&orig, drive, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&m, drive, &args, 1000)).unwrap();
+        }
+    }
 
     /// `dst[0..32] = key ^ src[0..32]` with the 256-bit key xored in two
     /// halves (a cipher's keystream): with AVX2 on x86-64, one 32-byte load,
