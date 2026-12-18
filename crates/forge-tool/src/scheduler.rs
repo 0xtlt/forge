@@ -1512,17 +1512,23 @@ mod mem {
     }
 
     /// Sweeps any unlocked stale files in `<root>/mem-active/`.
-    pub(super) fn sweep_stale_markers(root: &Path) {
+    /// Returns `true` when no live memory reservations remain.
+    pub(super) fn sweep_stale_markers(root: &Path) -> bool {
         let active_dir = root.join("mem-active");
-        let Ok(rd) = fs::read_dir(&active_dir) else { return };
-        let Ok(Some(lock)) = lock_mem(root, Duration::ZERO) else { return };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let _ = marker_is_alive(&path);
+        let Ok(rd) = fs::read_dir(&active_dir) else { return true };
+        let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        let state_nonempty = fs::metadata(root.join("mem-state.tsv")).is_ok_and(|md| md.len() > 0);
+        if entries.is_empty() && !state_nonempty {
+            return true;
+        }
+        let Ok(Some(lock)) = lock_mem(root, Duration::ZERO) else { return false };
+        for path in &entries {
+            let _ = marker_is_alive(path);
         }
         let (live, _) = load_live_reservations(root, &active_dir, None, true);
         let _ = save_reservations(root, &live);
         let _ = lock.unlock();
+        live.is_empty()
     }
 
     #[cfg(test)]
@@ -2014,6 +2020,26 @@ mod broker {
     }
 }
 
+/// Marker file written when a clean build ends (after its initial sweep saw
+/// no other live builds or memory markers). Its mtime reflects when that clean
+/// build finished, so dead build directories stay at most one build duration
+/// plus `SWEEP_INTERVAL` before the next sweep removes them.
+const SWEEP_STAMP: &str = "sweep.stamp";
+/// Amortize stale-build and memory-marker sweeps to at most once per minute
+/// after the last clean build ended.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+fn sweep_is_fresh(root: &Path, now: SystemTime, ttl: Duration) -> bool {
+    if ttl.is_zero() {
+        return false;
+    }
+    fs::metadata(root.join(SWEEP_STAMP))
+        .ok()
+        .and_then(|md| md.modified().ok())
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_some_and(|age| age < ttl)
+}
+
 /// The front-end's side: one build.
 pub struct Build {
     root: PathBuf,
@@ -2024,19 +2050,66 @@ pub struct Build {
     owner: Option<Slot>,
     /// Cargo is given a jobserver from outside.
     jobserver: bool,
+    /// Write `SWEEP_STAMP` on a clean drop so follow-up builds can skip
+    /// redundant stale-build and memory-marker sweeps for `SWEEP_INTERVAL`.
+    write_sweep_stamp: bool,
 }
 
 impl Build {
     /// `root`: the scheduler's directory.
     pub fn start(root: &Path, slots: usize, jobs: usize) -> io::Result<Build> {
+        Self::start_with_ttl(root, slots, jobs, SWEEP_INTERVAL)
+    }
+
+    fn create_build_dir(builds: &Path) -> io::Result<(PathBuf, Slot)> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = builds.join(format!("{}-{nanos}", std::process::id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut private = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.create(&dir)?;
+        let owner = Handle::new(open(&dir.join("owner"))?).lock_shared()?;
+        Ok((dir, owner))
+    }
+
+    fn start_with_ttl(root: &Path, slots: usize, jobs: usize, sweep_ttl: Duration) -> io::Result<Build> {
         let builds = root.join("builds");
+        let slots_dir = root.join("slots");
+        // Fast path: when a recent build already verified `builds/` and
+        // `mem-active/` were clean, skip directory re-creation, `read_dir(builds)`,
+        // per-entry owner probing, and `mem::sweep_stale_markers`. Take a shared
+        // lock on `builds.lock` so a concurrent sweeper (which takes an exclusive
+        // lock) cannot race with creating our directory and locking `owner`.
+        if sweep_is_fresh(root, SystemTime::now(), sweep_ttl) && slots_dir.is_dir() {
+            let fast = (|| -> io::Result<Build> {
+                let making = open(&root.join("builds.lock"))?;
+                making.lock_shared()?;
+                let (dir, owner) = Self::create_build_dir(&builds)?;
+                Ok(Build {
+                    root: root.into(),
+                    dir,
+                    slots,
+                    jobs,
+                    owner: Some(owner),
+                    jobserver: false,
+                    write_sweep_stamp: false,
+                })
+            })();
+            match fast {
+                Ok(build) => return Ok(build),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         create_root(root)?;
-        crate::store::create_private_dir_all(&root.join("slots"))?;
+        crate::store::create_private_dir_all(&slots_dir)?;
         crate::store::create_private_dir_all(&builds)?;
         // A directory whose owner nobody has locked is a dead build's: not
         // one that is just being made, under this lock.
         let making = open(&root.join("builds.lock"))?;
         making.lock()?;
+        let mut other_live = false;
         for entry in fs::read_dir(&builds)?.flatten() {
             let owner = File::options().write(true).open(entry.path().join("owner"));
             let dead = match &owner {
@@ -2046,20 +2119,25 @@ impl Build {
             if dead {
                 // (Still locked: see `keep`.)
                 let _ = fs::remove_dir_all(entry.path());
+            } else {
+                other_live = true;
             }
         }
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = builds.join(format!("{}-{nanos}", std::process::id()));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut private = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
-        private.create(&dir)?;
-        let owner = Handle::new(open(&dir.join("owner"))?).lock_shared()?;
-        if mem::memory_gating_enabled() {
-            mem::sweep_stale_markers(root);
-        }
-        Ok(Build { root: root.into(), dir, slots, jobs, owner: Some(owner), jobserver: false })
+        let (dir, owner) = Self::create_build_dir(&builds)?;
+        let mem_clean = if mem::memory_gating_enabled() {
+            mem::sweep_stale_markers(root)
+        } else {
+            true
+        };
+        Ok(Build {
+            root: root.into(),
+            dir,
+            slots,
+            jobs,
+            owner: Some(owner),
+            jobserver: false,
+            write_sweep_stamp: !other_live && mem_clean,
+        })
     }
 
     /// Cargo uses a jobserver from outside, which its rustcs keep.
@@ -2113,6 +2191,11 @@ impl Drop for Build {
         // Not while a wrapper that cargo left behind uses it.
         if let Ok(Some(_lock)) = owner.try_lock() {
             let _ = fs::remove_dir_all(&self.dir);
+            if self.write_sweep_stamp {
+                let _ = write_private(&self.root.join(SWEEP_STAMP), b"");
+            }
+        } else {
+            let _ = fs::remove_file(self.root.join(SWEEP_STAMP));
         }
     }
 }
@@ -3259,5 +3342,63 @@ Cached:          8000000 kB
             drop(build);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn lazy_sweep_amortizes_when_stamp_is_fresh_and_sweeps_when_stale() {
+        let dir = crate::store::test_dir("scheduler-lazy-sweep");
+        // First build runs a full sweep and writes the stamp on clean drop.
+        drop(Build::start(&dir, 2, 2).unwrap());
+        let stamp = dir.join(SWEEP_STAMP);
+        assert!(stamp.is_file(), "clean build drop should create sweep stamp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&stamp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Plant a stale dead build directory while the stamp is fresh.
+        let stale = dir.join("builds/stale-dead");
+        fs::create_dir(&stale).unwrap();
+
+        // Within SWEEP_INTERVAL, Build::start takes the fast path without sweeping.
+        let fast = Build::start_with_ttl(&dir, 2, 2, SWEEP_INTERVAL).unwrap();
+        let fast_dir = fast.dir.clone();
+        assert!(fast_dir.join("owner").is_file());
+        assert!(stale.exists(), "fresh sweep stamp should skip stale-build scan");
+        drop(fast);
+        assert!(!fast_dir.exists(), "fast-path build still cleans its own dir on drop");
+        assert!(stale.exists(), "fast-path drop does not sweep unrelated dirs");
+
+        // Once the sweep TTL has elapsed (simulated with Duration::ZERO), the
+        // full sweep runs and removes the stale directory.
+        drop(Build::start_with_ttl(&dir, 2, 2, Duration::ZERO).unwrap());
+        assert!(!stale.exists(), "expired sweep stamp must trigger stale-build sweep");
+        assert_eq!(fs::read_dir(dir.join("builds")).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lazy_sweep_recovers_if_builds_dir_was_deleted_while_stamp_fresh() {
+        let dir = crate::store::test_dir("scheduler-lazy-recover");
+        drop(Build::start(&dir, 2, 2).unwrap());
+        assert!(dir.join(SWEEP_STAMP).is_file());
+        fs::remove_dir_all(dir.join("builds")).unwrap();
+        let build = Build::start(&dir, 2, 2).unwrap();
+        assert!(build.dir.join("owner").is_file());
+        drop(build);
+        assert_eq!(fs::read_dir(dir.join("builds")).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mem_sweep_skips_lock_and_rewrite_when_empty() {
+        let dir = crate::store::test_dir("scheduler-mem-sweep-empty");
+        fs::create_dir_all(dir.join("mem-active")).unwrap();
+        assert!(mem::sweep_stale_markers(&dir));
+        assert!(!dir.join("mem.lock").exists(), "empty mem-active should not open mem.lock");
+        assert!(!dir.join("mem-state.tsv").exists(), "empty mem-active should not write mem-state.tsv");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -304,6 +304,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
 struct Profile<'a> {
     panic: Option<&'a str>,
     lto: Option<&'a str>,
+    rustflags: Option<Vec<String>>,
     release: bool,
     /// Packages given an explicit non-zero `opt-level` in `[profile.<name>.package.<pkg>]`
     /// (typically host proc-macro/build-script dependencies like `syn` or `proc-macro2`
@@ -362,6 +363,7 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
             let lto = profile.get("lto")?;
             lto.as_str().or_else(|| lto.as_bool().map(|b| if b { "true" } else { "false" }))
         });
+        settings.rustflags = settings.rustflags.or_else(|| profile.get("rustflags").and_then(toml_rustflags));
         if let Some(pkgs) = profile.get("package").and_then(|p| p.as_table()) {
             for (spec, item) in pkgs.iter() {
                 if item.get("opt-level").is_none() {
@@ -3194,6 +3196,515 @@ fn frontend_threads(threads: usize, asked: bool, broken: bool) -> Option<usize> 
     if broken && !asked { Some(1) } else { (threads > 1).then_some(threads) }
 }
 
+/// Explicit frontend thread configuration parsed from `RUSTFLAGS`,
+/// `CARGO_ENCODED_RUSTFLAGS`, Cargo config `rustflags`, `profile-rustflags`,
+/// or `forge rustc -- ...`. Used only for accurate `FORGE_VERBOSE` reporting:
+/// `wrapper::frontend_threads_arg` already leaves units that carry their own
+/// `--jobs-frontend` or `-Zthreads` untouched without broadcasting them into
+/// build-wide `__FORGE_THREADS` (which would alter store keys of host/dep units).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExplicitFrontendThreads {
+    /// Explicit positive thread count (e.g. `--jobs-frontend=16`, `-Zthreads=1`).
+    Count(usize),
+    /// Non-numeric or zero value (e.g. `-Zthreads=0`, meaning rustc's own default):
+    /// leave `-Zthreads` unset so Forge neither caps nor conflicts with rustc.
+    Passthrough,
+}
+
+fn parse_explicit_thread_value(val: &str) -> ExplicitFrontendThreads {
+    match val.trim().parse::<usize>() {
+        Ok(n) if n > 0 => ExplicitFrontendThreads::Count(n),
+        _ => ExplicitFrontendThreads::Passthrough,
+    }
+}
+
+/// Extracts the last explicit `--jobs-frontend` or `-Zthreads` setting from
+/// rustc flag tokens.
+fn rustflags_frontend_threads<'a>(tokens: impl IntoIterator<Item = &'a str>) -> Option<ExplicitFrontendThreads> {
+    let mut found = None;
+    let mut iter = tokens.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--jobs-frontend" {
+            found = Some(iter.next().map_or(ExplicitFrontendThreads::Passthrough, parse_explicit_thread_value));
+        } else if let Some(val) = arg.strip_prefix("--jobs-frontend=") {
+            found = Some(parse_explicit_thread_value(val));
+        } else if arg == "-Z" {
+            if let Some(next) = iter.next() {
+                if let Some(val) = next.strip_prefix("threads=") {
+                    found = Some(parse_explicit_thread_value(val));
+                } else if next == "threads" {
+                    found = Some(ExplicitFrontendThreads::Passthrough);
+                }
+            }
+        } else if let Some(rest) = arg.strip_prefix("-Z") {
+            if let Some(val) = rest.strip_prefix("threads=") {
+                found = Some(parse_explicit_thread_value(val));
+            } else if rest == "threads" {
+                found = Some(ExplicitFrontendThreads::Passthrough);
+            }
+        }
+    }
+    found
+}
+
+/// Reads Cargo config files applicable to `cwd` (`$CARGO_HOME`, ancestors, `cwd`)
+/// in lowest-to-highest precedence order. Matches Cargo's `config` > `config.toml` rule.
+fn read_cargo_config_texts(cwd: &Path, cargo_home: &Path) -> Vec<(PathBuf, String)> {
+    let mut dirs: Vec<PathBuf> = cwd.ancestors().map(|d| d.join(".cargo")).collect();
+    dirs.push(cargo_home.to_path_buf());
+    dirs.reverse();
+    let mut out = Vec::new();
+    for dir in dirs {
+        for name in ["config", "config.toml"] {
+            let path = dir.join(name);
+            if let Ok(text) = fs::read_to_string(&path) {
+                out.push((path, text));
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn get_config_texts<'a>(cache: &'a mut Option<Vec<(PathBuf, String)>>, cwd: &Path) -> &'a [(PathBuf, String)] {
+    cache.get_or_insert_with(|| {
+        let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+        read_cargo_config_texts(cwd, &cargo_home)
+    })
+}
+
+/// Returns whether `time.log` must be created for this build.
+/// Avoids creating/opening/reading/deleting `time.log` on normal builds where
+/// `FORGE_TIME` is unset in the environment and not mentioned in Cargo config.
+fn time_log_needed(env_enabled: bool, overrides: &[String], config_texts: &[(PathBuf, String)]) -> bool {
+    env_enabled
+        || overrides
+            .iter()
+            .any(|o| !o.contains('=') || o.contains(forge::ir::time::ENV) || o.contains("include"))
+        || config_texts
+            .iter()
+            .any(|(_, text)| text.contains(forge::ir::time::ENV) || text.contains("include"))
+}
+
+fn target_cfg_atom_matches(atom: &str, target: &str) -> bool {
+    let atom = atom.trim();
+    if atom == "windows" {
+        return target.contains("-windows-");
+    }
+    if atom == "unix" {
+        return !target.contains("-windows-") && !target.starts_with("wasm");
+    }
+    let Some((key, raw_val)) = atom.split_once('=') else {
+        return false;
+    };
+    let key = key.trim();
+    let val = raw_val.trim().trim_matches('"');
+    match key {
+        "target_os" => match val {
+            "windows" => target.contains("-windows-"),
+            "macos" => target.contains("-apple-darwin"),
+            "ios" => target.contains("-apple-ios"),
+            "linux" => target.contains("-linux-"),
+            "android" => target.contains("-android"),
+            "freebsd" => target.contains("-freebsd"),
+            "wasi" => target.contains("-wasi"),
+            "none" => target.ends_with("-none") || target.contains("-none-"),
+            other => target.contains(&format!("-{other}")),
+        },
+        "target_arch" => target.starts_with(&format!("{val}-")),
+        "target_env" => !val.is_empty() && (target.ends_with(&format!("-{val}")) || target.contains(&format!("-{val}-"))),
+        "target_vendor" => target.contains(&format!("-{val}-")),
+        _ => false,
+    }
+}
+
+fn target_cfg_expr_matches(expr: &str, target: &str) -> bool {
+    let expr = expr.trim();
+    if let Some(inner) = expr.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+        let inner = inner.trim();
+        return inner.is_empty() || split_cfg_args(inner).all(|part| target_cfg_expr_matches(part, target));
+    }
+    if let Some(inner) = expr.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
+        return split_cfg_args(inner).any(|part| target_cfg_expr_matches(part, target));
+    }
+    if let Some(inner) = expr.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
+        return !target_cfg_expr_matches(inner, target);
+    }
+    target_cfg_atom_matches(expr, target)
+}
+
+fn split_cfg_args(s: &str) -> impl Iterator<Item = &str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut start = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b'"' => in_str = !in_str,
+            b'(' if !in_str => depth += 1,
+            b')' if !in_str => depth = depth.saturating_sub(1),
+            b',' if !in_str && depth == 0 => {
+                parts.push(s[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts.into_iter()
+}
+
+fn target_table_key_matches(key: &str, target: &str) -> bool {
+    if key == target {
+        return true;
+    }
+    key.strip_prefix("cfg(")
+        .and_then(|s| s.strip_suffix(')'))
+        .is_some_and(|expr| target_cfg_expr_matches(expr, target))
+}
+
+fn collect_config_docs_with_includes(
+    path: &Path,
+    text: &str,
+    depth: usize,
+    out: &mut Vec<toml_edit::Document<String>>,
+) {
+    let Ok(doc) = toml_edit::Document::parse(text.to_owned()) else {
+        return;
+    };
+    if depth < 4
+        && let Some(parent) = path.parent()
+        && let Some(inc) = doc.get("include")
+    {
+        let mut inc_paths: Vec<String> = Vec::new();
+        if let Some(s) = inc.as_str() {
+            inc_paths.push(s.to_owned());
+        } else if let Some(arr) = inc.as_array() {
+            for elem in arr.iter() {
+                if let Some(s) = elem.as_str() {
+                    inc_paths.push(s.to_owned());
+                } else if let Some(tbl) = elem.as_inline_table()
+                    && let Some(s) = tbl.get("path").and_then(|v| v.as_str())
+                {
+                    inc_paths.push(s.to_owned());
+                }
+            }
+        }
+        for rel in inc_paths {
+            let inc_path = parent.join(rel);
+            if let Ok(inc_text) = fs::read_to_string(&inc_path) {
+                collect_config_docs_with_includes(&inc_path, &inc_text, depth + 1, out);
+            }
+        }
+    }
+    out.push(doc);
+}
+
+fn config_docs_for_thread_scan(
+    cwd: &Path,
+    overrides: &[String],
+    config_texts: &[(PathBuf, String)],
+) -> Vec<toml_edit::Document<String>> {
+    let mentions_hint = |s: &str| s.contains("jobs-frontend") || s.contains("threads") || s.contains("include");
+    let maybe_relevant = config_texts.iter().any(|(_, text)| mentions_hint(text))
+        || overrides.iter().any(|o| !o.contains('=') || mentions_hint(o));
+    if !maybe_relevant {
+        return Vec::new();
+    }
+    let mut docs = Vec::new();
+    for (path, text) in config_texts {
+        if mentions_hint(text) {
+            collect_config_docs_with_includes(path, text, 0, &mut docs);
+        }
+    }
+    for spec in overrides {
+        let path = cwd.join(spec);
+        if !spec.contains('=') && path.is_file() {
+            if let Ok(text) = fs::read_to_string(&path)
+                && mentions_hint(&text)
+            {
+                collect_config_docs_with_includes(&path, &text, 0, &mut docs);
+            }
+        } else if mentions_hint(spec)
+            && let Ok(doc) = toml_edit::Document::parse(spec.clone())
+        {
+            docs.push(doc);
+        }
+    }
+    docs
+}
+
+fn profile_rustflags_from_docs(docs: &[toml_edit::Document<String>], profile_name: &str) -> Option<ExplicitFrontendThreads> {
+    let mut found = None;
+    for doc in docs {
+        let Some(profiles) = doc.get("profile") else { continue };
+        let mut name = profile_name;
+        let mut chain = Vec::new();
+        for _ in 0..8 {
+            let Some(tbl) = profiles.get(name) else { break };
+            if let Some(flags) = tbl.get("rustflags").and_then(toml_rustflags) {
+                chain.push(flags);
+            }
+            let Some(parent) = tbl.get("inherits").and_then(|v| v.as_str()) else { break };
+            name = parent;
+        }
+        // Apply inherited profile first, then child profile so child wins.
+        for flags in chain.into_iter().rev() {
+            if let Some(explicit) = rustflags_frontend_threads(flags.iter().map(String::as_str)) {
+                found = Some(explicit);
+            }
+        }
+    }
+    found
+}
+
+/// Detects an explicit user `--jobs-frontend` or `-Zthreads` across Cargo's
+/// rustflags sources (`CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`,
+/// `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`,
+/// `CARGO_PROFILE_<PROFILE>_RUSTFLAGS`, Cargo config `build`/`target`/`profile`
+/// rustflags, `Cargo.toml` `[profile.<p>].rustflags`, `--config`, and
+/// `forge rustc -- ...`).
+#[allow(clippy::too_many_arguments)]
+fn explicit_rustflags_frontend_threads_with(
+    cwd: &Path,
+    subcommand: Option<&str>,
+    cargo_args: &[String],
+    overrides: &[String],
+    config_texts: &[(PathBuf, String)],
+    profile_name: &str,
+    manifest_profile_rustflags: Option<&[String]>,
+    targets: &[String],
+    host: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<ExplicitFrontendThreads> {
+    let docs = config_docs_for_thread_scan(cwd, overrides, config_texts);
+
+    // 1. Base rustflags (Cargo precedence: CARGO_ENCODED_RUSTFLAGS > RUSTFLAGS > target > build).
+    let mut result = if let Some(val) = env("CARGO_ENCODED_RUSTFLAGS") {
+        rustflags_frontend_threads(val.split('\x1f'))
+    } else if let Some(val) = env("RUSTFLAGS") {
+        rustflags_frontend_threads(val.split_whitespace())
+    } else {
+        let active_targets: Vec<&str> = if targets.is_empty() {
+            vec![host]
+        } else {
+            targets.iter().map(String::as_str).collect()
+        };
+        let build_env = env("CARGO_BUILD_RUSTFLAGS");
+        let build_config = docs.iter().rev().find_map(|doc| {
+            doc.get("build").and_then(|b| b.get("rustflags")).and_then(toml_rustflags)
+        });
+        let mut found_target_or_build = None;
+        for target in active_targets {
+            let target_var = format!("CARGO_TARGET_{}_RUSTFLAGS", target.to_uppercase().replace(['-', '.'], "_"));
+            if let Some(val) = env(&target_var) {
+                if let Some(explicit) = rustflags_frontend_threads(val.split_whitespace()) {
+                    found_target_or_build = Some(explicit);
+                }
+                continue;
+            }
+            let mut target_flags = Vec::new();
+            for doc in &docs {
+                let Some(table) = doc.get("target").and_then(|t| t.as_table_like()) else { continue };
+                for (key, item) in table.iter() {
+                    if target_table_key_matches(key, target)
+                        && let Some(flags) = item.get("rustflags").and_then(toml_rustflags)
+                    {
+                        target_flags.extend(flags);
+                    }
+                }
+            }
+            if !target_flags.is_empty() {
+                if let Some(explicit) = rustflags_frontend_threads(target_flags.iter().map(String::as_str)) {
+                    found_target_or_build = Some(explicit);
+                }
+                continue;
+            }
+            if let Some(val) = &build_env {
+                if let Some(explicit) = rustflags_frontend_threads(val.split_whitespace()) {
+                    found_target_or_build = Some(explicit);
+                }
+                continue;
+            }
+            if let Some(flags) = &build_config
+                && let Some(explicit) = rustflags_frontend_threads(flags.iter().map(String::as_str))
+            {
+                found_target_or_build = Some(explicit);
+            }
+        }
+        found_target_or_build
+    };
+
+    // 2. Profile rustflags (`-Zprofile-rustflags`), appended after base rustflags by Cargo.
+    if let Some(flags) = manifest_profile_rustflags
+        && let Some(explicit) = rustflags_frontend_threads(flags.iter().map(String::as_str))
+    {
+        result = Some(explicit);
+    }
+    if let Some(explicit) = profile_rustflags_from_docs(&docs, profile_name) {
+        result = Some(explicit);
+    }
+    let profile_var = format!("CARGO_PROFILE_{}_RUSTFLAGS", profile_name.to_uppercase().replace('-', "_"));
+    if let Some(val) = env(&profile_var)
+        && let Some(explicit) = rustflags_frontend_threads(val.split_whitespace())
+    {
+        result = Some(explicit);
+    }
+
+    // 3. `forge rustc ... -- <rustc flags>`.
+    if subcommand == Some("rustc")
+        && let Some(pos) = cargo_args.iter().position(|a| a == "--")
+        && let Some(explicit) = rustflags_frontend_threads(cargo_args[pos + 1..].iter().map(String::as_str))
+    {
+        result = Some(explicit);
+    }
+
+    result
+}
+
+/// Label for `FORGE_VERBOSE`'s front-end thread count: reflects an explicit
+/// `--jobs-frontend` / `-Zthreads` in rustflags when present, otherwise the
+/// build's `__FORGE_THREADS` budget (default 1).
+fn verbose_frontend_threads_label(threads: Option<usize>, explicit: Option<ExplicitFrontendThreads>) -> String {
+    match explicit {
+        Some(ExplicitFrontendThreads::Count(n)) => n.to_string(),
+        Some(ExplicitFrontendThreads::Passthrough) => "user".to_string(),
+        None => threads.unwrap_or(1).to_string(),
+    }
+}
+
+/// Environment variable enabling opt-in front-end startup timing spans
+/// (`FORGE_TRACE=front`, `FORGE_TRACE=all`, `FORGE_TRACE=1`, or comma-separated
+/// list containing `front`). Stripped unconditionally from Cargo's environment
+/// so it can never reach `wrapper::tracks_env` or split store keys.
+const FORGE_TRACE_ENV: &str = "FORGE_TRACE";
+
+fn trace_enables(val: Option<&OsStr>, target: &str) -> bool {
+    let Some(s) = val.and_then(OsStr::to_str) else {
+        return false;
+    };
+    s.split(',').any(|part| {
+        let p = part.trim();
+        p.eq_ignore_ascii_case(target) || p.eq_ignore_ascii_case("all") || p == "1"
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum FrontSpan {
+    ArgsAndAlias = 0,
+    StoreAndToolchain = 1,
+    PowerAndSession = 2,
+    ChooseBackend = 3,
+    ManifestAndProfile = 4,
+    FpInvalidate = 5,
+    ColdAndFrontend = 6,
+    SchedulerStart = 7,
+    CargoWait = 8,
+    PostCargo = 9,
+}
+
+impl FrontSpan {
+    const COUNT: usize = 10;
+    const ALL: [(FrontSpan, &'static str); Self::COUNT] = [
+        (FrontSpan::ArgsAndAlias, "args_and_alias"),
+        (FrontSpan::StoreAndToolchain, "store_and_toolchain"),
+        (FrontSpan::PowerAndSession, "power_and_session"),
+        (FrontSpan::ChooseBackend, "choose_backend"),
+        (FrontSpan::ManifestAndProfile, "manifest_and_profile"),
+        (FrontSpan::FpInvalidate, "fp_invalidate"),
+        (FrontSpan::ColdAndFrontend, "cold_and_frontend"),
+        (FrontSpan::SchedulerStart, "scheduler_start"),
+        (FrontSpan::CargoWait, "cargo_wait"),
+        (FrontSpan::PostCargo, "post_cargo"),
+    ];
+}
+
+struct FrontTraceInner {
+    started: Instant,
+    active: Option<(FrontSpan, Instant)>,
+    spans: [Duration; FrontSpan::COUNT],
+}
+
+/// Lightweight opt-in startup span tracer for `front::cargo_with` / `front::run_cargo`.
+/// When disabled (`FrontTrace(None)`), all operations are a single branch on `None`
+/// with zero `Instant::now()` calls and zero allocations.
+struct FrontTrace(Option<FrontTraceInner>);
+
+impl FrontTrace {
+    fn from_env() -> Self {
+        Self::from_var(std::env::var_os(FORGE_TRACE_ENV).as_deref())
+    }
+
+    fn from_var(val: Option<&OsStr>) -> Self {
+        if trace_enables(val, "front") {
+            Self::enabled()
+        } else {
+            Self(None)
+        }
+    }
+
+    fn enabled() -> Self {
+        Self(Some(FrontTraceInner {
+            started: Instant::now(),
+            active: None,
+            spans: [Duration::ZERO; FrontSpan::COUNT],
+        }))
+    }
+
+    fn enter(&mut self, span: FrontSpan) {
+        if let Some(inner) = self.0.as_mut() {
+            let now = Instant::now();
+            if let Some((prev, start)) = inner.active.replace((span, now)) {
+                inner.spans[prev as usize] += now.saturating_duration_since(start);
+            }
+        }
+    }
+
+    fn pause(&mut self) {
+        if let Some(inner) = self.0.as_mut()
+            && let Some((prev, start)) = inner.active.take()
+        {
+            inner.spans[prev as usize] += start.elapsed();
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn format_summary(&mut self) -> Option<String> {
+        use std::fmt::Write as _;
+        self.pause();
+        let inner = self.0.as_ref()?;
+        let total = inner.started.elapsed();
+        let mut out = String::from("forge: trace front (ms):\n");
+        for (span, name) in FrontSpan::ALL {
+            let ms = inner.spans[span as usize].as_secs_f64() * 1e3;
+            let _ = writeln!(out, "  {name:<20} {ms:>8.2} ms");
+        }
+        let total_ms = total.as_secs_f64() * 1e3;
+        let _ = writeln!(out, "  {:<20} {total_ms:>8.2} ms", "total");
+        Some(out)
+    }
+
+    fn finish(&mut self) {
+        if let Some(summary) = self.format_summary() {
+            eprint!("{summary}");
+        }
+        self.0 = None;
+    }
+}
+
+impl Drop for FrontTrace {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// Which units of a build may get `-Zthreads`, an option rustc takes on a
 /// nightly toolchain, or on a stable one with `RUSTC_BOOTSTRAP=1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3860,6 +4371,8 @@ fn exec_pass_through_cargo(
 /// [`cargo`], with `FORGE_TIMINGS_LOG` set to `timings_log` in the
 /// environment of cargo (and so of every process it starts).
 pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
+    let mut trace = FrontTrace::from_env();
+    trace.enter(FrontSpan::ArgsAndAlias);
     let (mut parsed, is_plain_alias, expanded_external) = match expand_alias_outcome(args) {
         AliasExpansion::Build(p) => (*p, true, None),
         AliasExpansion::External(expanded) => (parse_cargo_args(&expanded), false, Some(expanded)),
@@ -3872,7 +4385,9 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     }
     parsed.timings_log = timings_log.map(Path::to_path_buf);
     let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
+    trace.pause();
     if plugin_custom_tool_override() {
+        trace.disarm();
         if kind != Kind::Plain && no_llvm_fallback(&parsed) {
             eprintln!(
                 "{}",
@@ -3884,6 +4399,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         return exec_pass_through_cargo(args, &parsed, &cargo_bin, timings_log, true);
     }
     if kind == Kind::Plain {
+        trace.disarm();
         // Cargo's own non-compiling commands reject Forge's flags; third-party
         // `cargo-<subcmd>` plugins get their own arguments unchanged, with
         // `CARGO` pointed at `forge` so nested `$CARGO check|build|test` calls
@@ -3977,11 +4493,13 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     }
     if parsed.subcommand.as_deref() == Some("install") {
         // `install --path`: the project's release build, and a copy.
+        trace.disarm();
         if let Some(code) = crate::install::run(&mut parsed) {
             return code;
         }
+        trace = FrontTrace::from_env();
     }
-    run_cargo(&parsed, kind, false).code
+    run_cargo_traced(&parsed, kind, false, trace).code
 }
 
 /// Cargo's own commands that `kind_of` passes through: an alias of the same
@@ -4384,7 +4902,9 @@ fn compilation_config<'a>(
         ConfigScope::Check => ("forge store v2 cargo check config", &[], &["__FORGE_RELOCATE"], false),
     };
     let codegen = |name: &str| {
-        ((plugin && name.starts_with("FORGE_")) || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
+        name != FORGE_TRACE_ENV
+            && ((plugin && name.starts_with("FORGE_")) || name.ends_with("_DEPLOYMENT_TARGET"))
+            && crate::wrapper::tracks_env(name)
     };
     let keep = |name: &str| settings.contains(&name) || options.contains(&name) || codegen(name);
     let mut vars: BTreeMap<String, OsString> = inherited.filter_map(|(name, value)| {
@@ -6705,11 +7225,16 @@ fn invalidate_plain_cargo_fingerprints(
 /// parallel frontend set up. A path install builds only its selected
 /// binaries and consumes Cargo's JSON artifact messages.
 pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun {
+    run_cargo_traced(parsed, kind, install_bins, FrontTrace::from_env())
+}
+
+fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trace: FrontTrace) -> CargoRun {
     let note = |msg: &str| {
         if !parsed.quiet {
             eprintln!("forge: {msg}");
         }
     };
+    trace.enter(FrontSpan::StoreAndToolchain);
     let cwd = invocation_dir(parsed);
     let project_dir = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
     let store_root = Store::resolve_root(&project_dir).path;
@@ -6725,6 +7250,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         note(&notice);
     }
+    trace.enter(FrontSpan::PowerAndSession);
     let (budget, jobs) = match power_plan(parsed, &tc) {
         Ok(plan) => plan,
         Err(e) => {
@@ -6751,13 +7277,35 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
     clear_plugin_env(&mut cmd);
+    // Never forward FORGE_TRACE to Cargo or wrapper subprocesses so it cannot
+    // enter `wrapper::tracks_env` and bust store keys.
+    cmd.env_remove(FORGE_TRACE_ENV);
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
+    let mut cached_config_texts: Option<Vec<(PathBuf, String)>> = None;
     // `FORGE_TIME`: the plugin's lines go to a file of the session, which
     // this process copies to its own stderr, and never to rustc's
-    // (`forge_ir::time`). Also when only cargo's `[env]` sets the variable.
-    let time_lines = session_dir.as_ref().and_then(|(dir, _)| TimeLines::create(dir));
+    // (`forge_ir::time`). Only create `time.log` when `FORGE_TIME` is enabled
+    // in the environment or referenced by Cargo configuration / `--config`.
+    let time_env_enabled = forge::ir::time::enabled();
+    let needs_time_log = if time_env_enabled
+        || parsed
+            .config_args
+            .overrides
+            .iter()
+            .any(|o| !o.contains('=') || o.contains(forge::ir::time::ENV) || o.contains("include"))
+    {
+        true
+    } else {
+        let texts = get_config_texts(&mut cached_config_texts, &cwd);
+        time_log_needed(false, &parsed.config_args.overrides, texts)
+    };
+    let time_lines = if needs_time_log {
+        session_dir.as_ref().and_then(|(dir, _)| TimeLines::create(dir))
+    } else {
+        None
+    };
     match &time_lines {
         Some(lines) => cmd.env(forge::ir::time::LOG_ENV, &lines.path),
         None => cmd.env_remove(forge::ir::time::LOG_ENV),
@@ -6768,10 +7316,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let bin = tc.rustc.parent().unwrap_or(Path::new(""));
     cmd.env("RUSTC", &tc.rustc);
     let rustdoc = bin.join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
+    let rustdoc_exists = rustdoc.is_file();
     cmd.env_remove("__FORGE_RUSTDOC").env_remove("__FORGE_RUSTDOC_BACKEND_FLAG");
-    if rustdoc.exists() {
+    if rustdoc_exists {
         cmd.env("RUSTDOC", &rustdoc);
     }
+    let current_exe = std::env::current_exe();
     if tc.name().is_some()
         && let Some(name) = bin.parent().and_then(|t| t.file_name())
     {
@@ -6875,7 +7425,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut backend_targets = None;
     let mut cached_ws_root: Option<Option<PathBuf>> = None;
     let mut cached_build_dir: Option<Result<PathBuf, BuildDirUnresolved>> = None;
-    match choose_backend(parsed, kind, &tc) {
+    let mut profile_rustflags: Option<Vec<String>> = None;
+    trace.enter(FrontSpan::ChooseBackend);
+    let backend_choice = choose_backend(parsed, kind, &tc);
+    trace.enter(FrontSpan::ManifestAndProfile);
+    match backend_choice {
         Ok((plugin, targets)) => {
             backend_targets = Some(targets.clone());
             // A check takes this path for its host code only: what is said
@@ -6899,6 +7453,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             let project = (!elsewhere).then(|| read_manifest(&dir)).flatten();
             let manifest = (!elsewhere).then(|| workspace_manifest(&dir, project.as_ref())).flatten();
             let profile = profile_settings(manifest.as_deref(), &parsed.profile);
+            profile_rustflags = profile.rustflags.clone();
             let configured = std::env::var(&var).ok();
             let panic = configured.as_deref().or(profile.panic).unwrap_or("unwind");
             let panic_abort = crate::wrapper::is_panic_abort(panic);
@@ -6909,7 +7464,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 let in_config = cargo_config_mentions_from(&cwd, &["rustdocflags"]);
                 doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy())
             });
-            let rustdoc_wrapper = rustdoc.is_file().then(|| std::env::current_exe().ok()).flatten();
+            let rustdoc_wrapper = rustdoc_exists.then(|| current_exe.as_ref().ok().cloned()).flatten();
             // The target code this build gives to LLVM, known before
             // anything is changed: `--no-llvm-fallback` stops here.
             // (A check has no target code to give.)
@@ -7040,11 +7595,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // needs none of the target code LLVM made, and the next plain
             // `cargo build` would only compile it again.
             if generates_code && (!elsewhere || temp_target.is_none()) {
+                trace.enter(FrontSpan::FpInvalidate);
                 let ws_hint = cached_ws_root.get_or_insert_with(|| workspace_root(&project_dir)).clone();
                 let resolved = cached_build_dir.get_or_insert_with(|| {
                     resolve_build_dir_exact(parsed, &cwd, &project_dir, ws_hint.as_deref(), Some(&tc))
                 });
                 refresh_after_build = invalidate_plain_cargo_fingerprints(parsed, &cwd, &dir, &tc, &targets, Some(resolved));
+                trace.enter(FrontSpan::ManifestAndProfile);
             }
             if let Some(doc_flags) = doc_flags {
                 // Doc tests another backend compiles link the libraries'
@@ -7055,7 +7612,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 match doc_flags {
                     Some((flags, added_backend)) => {
                         let mut forward_flags = true;
-                        if added_backend && rustdoc.is_file() {
+                        if added_backend && rustdoc_exists {
                             cmd.env("__FORGE_RUSTDOC_BACKEND_FLAG", format!("-Zcodegen-backend={}", plugin.display()));
                         }
                         if added_backend && wasm_target {
@@ -7111,6 +7668,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID").env_remove("__FORGE_RUSTC_BOOTSTRAP");
         }
     }
+    trace.enter(FrontSpan::ColdAndFrontend);
     if jobs.forward {
         // Right after the subcommand: what follows can be the program's.
         let at = parsed.subcommand_at + 1;
@@ -7201,7 +7759,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
     // its jobserver, so the machine is not oversubscribed. Build scripts and
     // small crates get one thread, unless `FORGE_THREADS` says how many
-    // every unit has (see `wrapper::one_frontend_thread`).
+    // every unit has (see `wrapper::one_frontend_thread`). Units that already
+    // carry `--jobs-frontend` or `-Zthreads` in rustflags keep their own flag
+    // (`wrapper::frontend_threads_arg`), leaving host/dep store keys intact.
     let asked = std::env::var("FORGE_THREADS").is_ok_and(|v| !v.is_empty());
     let threads = frontend_threads(budget.threads, asked, broken);
     let llvm_threads = frontend_threads(budget.llvm_threads, asked, broken);
@@ -7229,6 +7789,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         let apple_release = tc.host() == "aarch64-apple-darwin" && parsed.profile == "release";
         cmd.env("__FORGE_ADAPTIVE_THREADS", power::adaptive_threads_env(effective_cores, packages, apple_release));
     }
+    trace.enter(FrontSpan::SchedulerStart);
     // Every build of the machine shares its cores. A number of jobs the user
     // asked for is theirs to have, if it is more than the mode's.
     let scheduled = if std::env::var("FORGE_SCHEDULER").is_ok_and(|v| v == "0") {
@@ -7251,23 +7812,56 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         cmd.env("__FORGE_CLAMP", "1");
     }
     if std::env::var_os("FORGE_VERBOSE").is_some() {
-        note(&format!("{} jobs, {} front-end thread(s){}", jobs.count, threads.unwrap_or(1), if clamp { ", utility QoS" } else { "" }));
+        let explicit_rustflags = if asked {
+            None
+        } else {
+            let texts = get_config_texts(&mut cached_config_texts, &cwd);
+            if profile_rustflags.is_none()
+                && !elsewhere
+                && (parsed.config_args.unstable.iter().any(|z| z == "profile-rustflags")
+                    || texts.iter().any(|(_, t)| t.contains("profile-rustflags")))
+            {
+                let project = read_manifest(&project_dir);
+                let manifest = workspace_manifest(&project_dir, project.as_ref());
+                let profile = profile_settings(manifest.as_deref(), &parsed.profile);
+                profile_rustflags = profile.rustflags;
+            }
+            let targets = backend_targets.as_deref().unwrap_or(&parsed.targets);
+            explicit_rustflags_frontend_threads_with(
+                &cwd,
+                parsed.subcommand.as_deref(),
+                &parsed.cargo,
+                &parsed.config_args.overrides,
+                texts,
+                &parsed.profile,
+                profile_rustflags.as_deref(),
+                targets,
+                tc.host(),
+                |name| std::env::var(name).ok(),
+            )
+        };
+        let thread_label = verbose_frontend_threads_label(threads, explicit_rustflags);
+        note(&format!("{} jobs, {} front-end thread(s){}", jobs.count, thread_label, if clamp { ", utility QoS" } else { "" }));
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
-    let note_dir = fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
+    let note_dir = if parsed.project.is_some() {
+        fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone())
+    } else {
+        project_dir.clone()
+    };
     let eager_note = eager_note_path(&cmd, &store_root, &note_dir);
     if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
     set_config_ids(&mut cmd);
-    match std::env::current_exe() {
+    match &current_exe {
         Ok(exe) => {
             if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
                 note(&wrapper_override_note(&other, parsed.no_store, &store_root, native_cache_root.as_deref()));
             }
-            if kind == Kind::Tests && rustdoc.exists() {
-                cmd.env("RUSTDOC", &exe).env("__FORGE_RUSTDOC", &rustdoc);
+            if kind == Kind::Tests && rustdoc_exists {
+                cmd.env("RUSTDOC", exe).env("__FORGE_RUSTDOC", &rustdoc);
             }
             cmd.env("RUSTC_WRAPPER", exe).env("__FORGE_WRAPPER", "1");
             cmd.env("__FORGE_STORE", &store_root);
@@ -7309,8 +7903,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     };
     // With `FORGE_TIME` on here, as the plugin prints them; otherwise
     // (cargo's `[env]`), once cargo is done.
-    let time_copy = time_lines.map(|lines| lines.copy_to_stderr(forge::ir::time::enabled()));
+    trace.enter(FrontSpan::CargoWait);
+    let time_copy = time_lines.map(|lines| lines.copy_to_stderr(time_env_enabled));
     let mut status = spawn(&mut cmd);
+    trace.enter(FrontSpan::PostCargo);
     let mut fallbacks = 0;
     let mut warned: Vec<String> = Vec::new();
     let mut log = read_log();
@@ -7347,7 +7943,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(store, rustc_id, backend_id));
             set_config_ids(&mut cmd);
         }
+        trace.enter(FrontSpan::CargoWait);
         status = spawn(&mut cmd);
+        trace.enter(FrontSpan::PostCargo);
         log = read_log();
     }
     if let Some(copy) = time_copy {
@@ -7527,6 +8125,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     drop(scheduled);
     // The store keeps what was compiled; dropping the directory removes it.
     drop(temp_target);
+    trace.finish();
     CargoRun { code: finish(status), stdout, rustc_version: tc.version }
 }
 
@@ -12821,5 +13420,224 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forge_trace_gating_and_summary_formatting() {
+        fn os(s: &str) -> Option<&OsStr> {
+            Some(OsStr::new(s))
+        }
+        assert!(!trace_enables(None, "front"));
+        for off in ["", "0", "false", "wrapper", "front_extra", "none"] {
+            assert!(!trace_enables(os(off), "front"), "{off:?}");
+        }
+        for on in ["front", "FRONT", "all", "ALL", "1", "wrapper,front", "wrapper, front ,other"] {
+            assert!(trace_enables(os(on), "front"), "{on:?}");
+        }
+
+        // Disabled trace is zero-overhead (`None`) and formats nothing.
+        let mut disabled = FrontTrace::from_var(os("wrapper"));
+        assert!(disabled.0.is_none());
+        disabled.enter(FrontSpan::ArgsAndAlias);
+        assert!(disabled.format_summary().is_none());
+
+        // Enabled trace prints every canonical span name and `total` with 2 decimal places.
+        let mut enabled = FrontTrace::from_var(os("front"));
+        assert!(enabled.0.is_some());
+        enabled.enter(FrontSpan::ArgsAndAlias);
+        enabled.enter(FrontSpan::StoreAndToolchain);
+        enabled.enter(FrontSpan::PowerAndSession);
+        enabled.enter(FrontSpan::ChooseBackend);
+        enabled.enter(FrontSpan::ManifestAndProfile);
+        enabled.enter(FrontSpan::FpInvalidate);
+        enabled.enter(FrontSpan::ColdAndFrontend);
+        enabled.enter(FrontSpan::SchedulerStart);
+        enabled.enter(FrontSpan::CargoWait);
+        enabled.enter(FrontSpan::PostCargo);
+        let summary = enabled.format_summary().expect("enabled trace formats summary");
+        enabled.disarm();
+        assert!(summary.starts_with("forge: trace front (ms):\n"), "{summary}");
+        for span in [
+            "args_and_alias",
+            "store_and_toolchain",
+            "power_and_session",
+            "choose_backend",
+            "manifest_and_profile",
+            "fp_invalidate",
+            "cold_and_frontend",
+            "scheduler_start",
+            "cargo_wait",
+            "post_cargo",
+            "total",
+        ] {
+            let line = summary
+                .lines()
+                .find(|l| l.trim_start().starts_with(span))
+                .unwrap_or_else(|| panic!("missing span `{span}` in:\n{summary}"));
+            assert!(line.ends_with(" ms"), "{line}");
+            let num = line.trim_end_matches(" ms").rsplit_once(' ').unwrap().1;
+            let (_, frac) = num.split_once('.').unwrap_or_else(|| panic!("expected 2 decimals in `{line}`"));
+            assert_eq!(frac.len(), 2, "{line}");
+        }
+
+        // Turning FORGE_TRACE on must never change Cargo's compilation_config id.
+        let base = compilation_config(ConfigScope::Target, std::iter::empty(), std::iter::empty());
+        let with_trace = compilation_config(
+            ConfigScope::Target,
+            [(OsString::from(FORGE_TRACE_ENV), OsString::from("front,wrapper"))].into_iter(),
+            std::iter::empty(),
+        );
+        assert_eq!(base, with_trace);
+    }
+
+    #[test]
+    fn lazy_time_log_only_enables_when_forge_time_or_config_needs_it() {
+        let plain_cfg = vec![(PathBuf::from(".cargo/config.toml"), "[build]\njobs = 8\n".to_string())];
+        assert!(!time_log_needed(false, &[], &plain_cfg));
+        assert!(time_log_needed(true, &[], &plain_cfg));
+        assert!(time_log_needed(false, &["env.FORGE_TIME=\"1\"".into()], &plain_cfg));
+        assert!(time_log_needed(false, &["extra.toml".into()], &plain_cfg));
+        assert!(time_log_needed(
+            false,
+            &[],
+            &[(PathBuf::from(".cargo/config.toml"), "[env]\nFORGE_TIME = \"1\"\n".to_string())]
+        ));
+        assert!(time_log_needed(
+            false,
+            &[],
+            &[(PathBuf::from(".cargo/config.toml"), "include = \"other.toml\"\n".to_string())]
+        ));
+    }
+
+    #[test]
+    fn rustflags_frontend_threads_parses_all_forms_and_last_wins() {
+        let parse_tokens = |s: &str| rustflags_frontend_threads(s.split_whitespace());
+        assert_eq!(parse_tokens("-C opt-level=1 -Zunstable-options"), None);
+        assert_eq!(parse_tokens("-Zunstable-options --jobs-frontend=16"), Some(ExplicitFrontendThreads::Count(16)));
+        assert_eq!(parse_tokens("-Zunstable-options --jobs-frontend 12"), Some(ExplicitFrontendThreads::Count(12)));
+        assert_eq!(parse_tokens("-Zthreads=8"), Some(ExplicitFrontendThreads::Count(8)));
+        assert_eq!(parse_tokens("-Z threads=6"), Some(ExplicitFrontendThreads::Count(6)));
+        assert_eq!(parse_tokens("--jobs-frontend=1"), Some(ExplicitFrontendThreads::Count(1)));
+        assert_eq!(parse_tokens("-Zthreads=0"), Some(ExplicitFrontendThreads::Passthrough));
+        assert_eq!(parse_tokens("--jobs-frontend=0"), Some(ExplicitFrontendThreads::Passthrough));
+        assert_eq!(parse_tokens("-Zthreads=4 --jobs-frontend=16"), Some(ExplicitFrontendThreads::Count(16)));
+        assert_eq!(parse_tokens("--jobs-frontend=16 -Zthreads=2"), Some(ExplicitFrontendThreads::Count(2)));
+    }
+
+    #[test]
+    fn explicit_rustflags_frontend_threads_respects_cargo_sources_and_precedence() {
+        let dir = store::test_dir("explicit-frontend-threads");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join(".cargo")).unwrap();
+        let host = "x86_64-pc-windows-msvc";
+        let none_env = |_: &str| None;
+
+        // 1. `.cargo/config.toml` `[profile.dev].rustflags` (#1459 Finding 3.1).
+        let cfg_path = proj.join(".cargo/config.toml");
+        let cfg_text = "[profile.dev]\nrustflags = [\"-Zunstable-options\", \"--jobs-frontend=16\"]\n".to_string();
+        let texts = vec![(cfg_path.clone(), cfg_text)];
+        assert_eq!(
+            explicit_rustflags_frontend_threads_with(&proj, Some("build"), &[], &[], &texts, "dev", None, &[], host, none_env),
+            Some(ExplicitFrontendThreads::Count(16))
+        );
+        // Unrelated profile does not inherit dev's profile-rustflags.
+        assert_eq!(
+            explicit_rustflags_frontend_threads_with(&proj, Some("build"), &[], &[], &texts, "release", None, &[], host, none_env),
+            None
+        );
+
+        // 2. Target-specific config rustflags match host and cfg predicates, not unrelated targets.
+        let target_cfg = vec![(
+            cfg_path.clone(),
+            "[target.x86_64-pc-windows-msvc]\nrustflags = [\"-Zunstable-options\", \"--jobs-frontend=16\"]\n\
+             [target.aarch64-apple-darwin]\nrustflags = [\"-Zthreads=4\"]\n"
+                .to_string(),
+        )];
+        assert_eq!(
+            explicit_rustflags_frontend_threads_with(&proj, Some("build"), &[], &[], &target_cfg, "dev", None, &[], host, none_env),
+            Some(ExplicitFrontendThreads::Count(16))
+        );
+        assert_eq!(
+            explicit_rustflags_frontend_threads_with(
+                &proj,
+                Some("build"),
+                &[],
+                &[],
+                &target_cfg,
+                "dev",
+                None,
+                &[],
+                "x86_64-unknown-linux-gnu",
+                none_env,
+            ),
+            None
+        );
+
+        // 3. `CARGO_ENCODED_RUSTFLAGS` overrides `RUSTFLAGS` and config `build.rustflags`.
+        let env = |name: &str| match name {
+            "CARGO_ENCODED_RUSTFLAGS" => Some("-Zunstable-options\x1f--jobs-frontend=10".into()),
+            "RUSTFLAGS" => Some("-Zthreads=3".into()),
+            _ => None,
+        };
+        assert_eq!(
+            explicit_rustflags_frontend_threads_with(&proj, Some("build"), &[], &[], &target_cfg, "dev", None, &[], host, env),
+            Some(ExplicitFrontendThreads::Count(10))
+        );
+
+        // 4. `Cargo.toml` `[profile.dev].rustflags` (manifest profile-rustflags) overrides base RUSTFLAGS.
+        let manifest_flags = vec!["-Zunstable-options".into(), "--jobs-frontend=14".into()];
+        assert_eq!(
+            explicit_rustflags_frontend_threads_with(
+                &proj,
+                Some("build"),
+                &[],
+                &[],
+                &[],
+                "dev",
+                Some(&manifest_flags),
+                &[],
+                host,
+                |n| (n == "RUSTFLAGS").then(|| "-Zthreads=2".into()),
+            ),
+            Some(ExplicitFrontendThreads::Count(14))
+        );
+
+        // 5. `forge rustc -- --jobs-frontend=12` overrides profile-rustflags.
+        let rustc_args: Vec<String> = ["rustc", "--", "--jobs-frontend=12"].iter().map(|s| (*s).into()).collect();
+        assert_eq!(
+            explicit_rustflags_frontend_threads_with(
+                &proj,
+                Some("rustc"),
+                &rustc_args,
+                &[],
+                &texts,
+                "dev",
+                None,
+                &[],
+                host,
+                none_env,
+            ),
+            Some(ExplicitFrontendThreads::Count(12))
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verbose_frontend_threads_label_reports_explicit_rustflags_without_changing_budget() {
+        assert_eq!(verbose_frontend_threads_label(Some(2), None), "2");
+        assert_eq!(verbose_frontend_threads_label(None, None), "1");
+        assert_eq!(
+            verbose_frontend_threads_label(Some(2), Some(ExplicitFrontendThreads::Count(16))),
+            "16"
+        );
+        assert_eq!(
+            verbose_frontend_threads_label(Some(2), Some(ExplicitFrontendThreads::Count(1))),
+            "1"
+        );
+        assert_eq!(
+            verbose_frontend_threads_label(Some(2), Some(ExplicitFrontendThreads::Passthrough)),
+            "user"
+        );
     }
 }
