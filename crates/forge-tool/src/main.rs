@@ -190,6 +190,7 @@ fn usage_text() -> &'static str {
          \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
+         \x20 FORGE_TRACE=front (print front-end startup timing spans to stderr),\n\
          \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
          IR tools (`-` as the output: stdout):\n  forge compile in.fir [-o out.o] [-O0..-O3] [--verify] [--target T] [-j N]\n\
          \x20 forge disasm in.fir [-O0..-O3] [--verify] [--target T] [-j N]\n  forge opt in.fir [-O0..-O3]   (print optimized IR)\n\
