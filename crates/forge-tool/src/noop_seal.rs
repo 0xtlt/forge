@@ -4766,4 +4766,9 @@ f = { path = "crates/f" }
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn forge_dev_dylib_is_tracked_in_noop_seal_env() {
+        assert!(!ENV_DENYLIST.contains(&crate::dev_dylib::ENV_FLAG));
+    }
 }
