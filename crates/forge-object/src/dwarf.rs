@@ -300,14 +300,18 @@ fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, file
 /// them). One range emits `DW_AT_low_pc` + `DW_AT_high_pc`; multiple ranges
 /// (e.g. `__text` + `__text_cold` under PGO) emit `DW_AT_low_pc = 0` +
 /// `DW_AT_ranges` backed by `.debug_ranges` / `__debug_ranges`.
+/// Emits DWARF debug sections into `obj` and returns the number of new local
+/// symbols created on `obj` (ELF section symbols for `.debug_abbrev`,
+/// `.debug_line`, `.debug_str`, and `.debug_ranges` when present; 0 on Mach-O
+/// or when `fns` is empty).
 pub(crate) fn emit<'a>(
     obj: &mut Object,
     dbg: &'a DebugInfo,
     fns: &[DebugRange<'a>],
     cu_ranges: &[(SymbolId, i64, u64)],
-) -> Result<(), ObjectError> {
+) -> Result<usize, ObjectError> {
     if fns.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let macho = obj.format() == BinaryFormat::MachO;
     let section = |obj: &mut Object, name: &str| -> SectionId {
@@ -622,16 +626,21 @@ pub(crate) fn emit<'a>(
     for (at, sym, addend) in info_relocs {
         obj.add_relocation(info_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
     }
+    let mut created_local_syms = 0usize;
     if !macho {
         // Section offsets are relocated on ELF (the linker
         // concatenates or merges the sections); Mach-O keeps them as written.
         let a = obj.section_symbol(abbrev_sec);
+        created_local_syms += 1;
         let l = obj.section_symbol(line_sec);
+        created_local_syms += 1;
         let s = obj.section_symbol(str_sec);
+        created_local_syms += 1;
         obj.add_relocation(info_sec, Relocation { offset: abbrev_at, symbol: a, addend: 0, flags: abs(32) }).map_err(err)?;
         obj.add_relocation(info_sec, Relocation { offset: stmt_at, symbol: l, addend: 0, flags: abs(32) }).map_err(err)?;
         if let (Some(at), Some(rsec)) = (ranges_at, ranges_sec) {
             let r = obj.section_symbol(rsec);
+            created_local_syms += 1;
             obj.add_relocation(info_sec, Relocation { offset: at, symbol: r, addend: 0, flags: abs(32) }).map_err(err)?;
         }
         for (at, str_off) in strp_relocs {
@@ -642,7 +651,7 @@ pub(crate) fn emit<'a>(
             .map_err(err)?;
         }
     }
-    Ok(())
+    Ok(created_local_syms)
 }
 
 #[cfg(test)]
