@@ -4863,8 +4863,9 @@ fn rustc_version_at_least(version: &str, min_major: u32, min_minor: u32) -> bool
 }
 
 /// Value of `__FORGE_NO_LLD` forwarded to the wrapper on native Linux GNU hosts.
-/// Returns `None` on non-Linux-GNU hosts so `FORGE_NO_LLD=1` never alters Cargo's
-/// `compilation_config` digest where it has no effect.
+/// Returns `None` on other hosts so `FORGE_NO_LLD=1` never alters Cargo's
+/// `compilation_config` digest where it has no effect. On Windows MSVC, where it
+/// has one, it is forwarded as `__FORGE_LINKER=system` (see `resolve_build_linker_with`).
 fn linux_gnu_no_lld_env(host: &str, rustc_version: &str, no_lld: bool) -> Option<&'static str> {
     if !no_lld || !host.ends_with("-unknown-linux-gnu") {
         return None;
@@ -5098,6 +5099,21 @@ fn resolve_linker_setting(
         (Some(LinkerPreference::Auto), warning, LinkerSource::Turbo)
     } else {
         (None, warning, LinkerSource::Default)
+    }
+}
+
+/// Does `FORGE_HOST_LINKER` keep the configured linker for build scripts and
+/// proc-macros, and what to say about a value Forge does not know? Only Windows
+/// MSVC hosts change that linker: elsewhere the variable does nothing, and must
+/// not change what cargo records.
+fn resolve_keep_host_linker(host: &str, raw: Option<&str>) -> (bool, Option<String>) {
+    let Some(raw) = raw.filter(|_| host.ends_with("-pc-windows-msvc")) else { return (false, None) };
+    match crate::wrapper::parse_keep_host_linker(raw) {
+        Some(keep) => (keep, None),
+        None => (
+            false,
+            Some(format!("unknown FORGE_HOST_LINKER value `{}` (expected keep or auto); ignoring FORGE_HOST_LINKER", raw.trim())),
+        ),
     }
 }
 
@@ -5350,7 +5366,18 @@ fn resolve_build_linker_with(
                 path: None,
                 source,
             },
-            None | Some(LinkerPreference::Auto | LinkerPreference::System) => ResolvedLinker {
+            // The wrapper then leaves the linker of build scripts and
+            // proc-macros alone too (`FORGE_HOST_LINKER`).
+            Some(LinkerPreference::System) => ResolvedLinker {
+                env_linker: ForgeLinker::System { disable_rustc_lld: false }.encode_env(),
+                env_no_lld: None,
+                warning,
+                active_kind: "link.exe",
+                version: None,
+                path: None,
+                source,
+            },
+            None | Some(LinkerPreference::Auto) => ResolvedLinker {
                 env_linker: None,
                 env_no_lld: None,
                 warning,
@@ -5441,13 +5468,13 @@ fn compilation_config<'a>(
         ConfigScope::Target => (
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB"],
             true,
         ),
         ConfigScope::Host => (
             "forge store v2 cargo host config",
             &["__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER"],
             false,
         ),
         ConfigScope::Check => ("forge store v2 cargo check config", &[], &["__FORGE_RELOCATE"], false),
@@ -7999,6 +8026,15 @@ fn run_cargo_traced(
     }
     if let Some(ref val) = resolved_linker.env_linker {
         cmd.env("__FORGE_LINKER", val);
+    }
+    cmd.env_remove(crate::wrapper::HOST_LINKER_ENV).env_remove(crate::wrapper::INTERNAL_HOST_LINKER_ENV);
+    let (keep_host_linker, host_linker_warning) =
+        resolve_keep_host_linker(tc.host(), std::env::var(crate::wrapper::HOST_LINKER_ENV).ok().as_deref());
+    if let Some(warn) = host_linker_warning {
+        emit_note(&mut replay_notes, parsed.quiet, &format!("warning: {warn}"));
+    }
+    if keep_host_linker {
+        cmd.env(crate::wrapper::INTERNAL_HOST_LINKER_ENV, "keep");
     }
     cmd.env_remove("__FORGE_CROSS");
     // Proc-macros and host libraries through Forge too (see `wrapper.rs`,
@@ -11188,7 +11224,7 @@ mod tests {
         assert_ne!(key(&base), key(&[("FORGE_LTO", "auto")]));
         for extra in [
             ("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"),
-            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"), ("FORGE_NO_LLD", "1"),
+            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"), ("FORGE_NO_LLD", "1"), ("FORGE_HOST_LINKER", "keep"),
             ("FORGE_NO_LLVM_FALLBACK", "1"),
             // A build unplugged half way goes on where it was.
             ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_ADAPTIVE_THREADS", "1"), ("__FORGE_SYSROOT", "/sysroot"),
@@ -11207,6 +11243,22 @@ mod tests {
         let host = |generation| key(&[base[0], base[1], ("__FORGE_HOST_MACROS", generation)]);
         assert_ne!(key(&base), host("1"));
         assert_ne!(host("1"), host("1-0123456789abcdef"));
+    }
+
+    #[test]
+    fn host_linker_setting_only_reaches_the_wrapper_on_windows_msvc() {
+        for host in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            assert_eq!(resolve_keep_host_linker(host, None), (false, None));
+            assert_eq!(resolve_keep_host_linker(host, Some("auto")), (false, None));
+            assert_eq!(resolve_keep_host_linker(host, Some("keep")), (true, None));
+            let (keep, warning) = resolve_keep_host_linker(host, Some("radlink"));
+            assert!(!keep && warning.is_some_and(|w| w.contains("FORGE_HOST_LINKER value `radlink`")));
+        }
+        for host in ["x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            for raw in ["keep", "radlink"] {
+                assert_eq!(resolve_keep_host_linker(host, Some(raw)), (false, None), "{host}");
+            }
+        }
     }
 
     #[test]
@@ -11554,6 +11606,36 @@ mod tests {
         assert_eq!(r_win_lld.env_linker.as_deref(), Some("lld"));
         assert_eq!(r_win_lld.warning, None);
 
+        // Windows MSVC: `system`, however it is asked for, reaches the wrapper, which then keeps the
+        // configured linker for build scripts and proc-macros. Explicit settings still win over the
+        // `FORGE_NO_LLD=1` and config.toml spellings, and the default and `FORGE_TURBO` forward nothing.
+        let windows = |env: Option<&str>, no_lld: bool, config: Option<&str>, turbo: bool| {
+            let r = resolve_build_linker_with(
+                "x86_64-pc-windows-msvc",
+                v1_90,
+                Some(&sysroot),
+                &home,
+                Some(bin_dir.as_os_str()),
+                env,
+                no_lld,
+                Ok(config.map(str::to_owned)),
+                turbo,
+                true,
+            );
+            assert_eq!((r.env_no_lld, r.warning), (None, None));
+            (r.env_linker, r.active_kind)
+        };
+        let system = (Some("system".to_string()), "link.exe");
+        assert_eq!(crate::wrapper::ForgeLinker::parse_env("system"), Some(crate::wrapper::ForgeLinker::System { disable_rustc_lld: false }));
+        for turbo in [false, true] {
+            assert_eq!(windows(Some("system"), false, Some("lld"), turbo), system);
+            assert_eq!(windows(None, true, None, turbo), system);
+            assert_eq!(windows(None, false, Some("system"), turbo), system);
+            assert_eq!(windows(None, false, None, turbo), (None, "link.exe"));
+            assert_eq!(windows(Some("auto"), true, Some("system"), turbo), (None, "link.exe"));
+            assert_eq!(windows(Some("lld"), true, Some("system"), turbo), (Some("lld".to_string()), "lld"));
+        }
+
         // macOS: default/auto/lld/turbo stay silent on `ld-prime`; explicit `wild` warns.
         let r_mac_auto = resolve_build_linker_with(
             "aarch64-apple-darwin",
@@ -11682,7 +11764,7 @@ mod tests {
         // the units that only write metadata.
         let host = [
             ("__FORGE_UNWIND", ""), ("__FORGE_CROSS", "1"), ("__FORGE_HOST_MACROS", "1"), ("__FORGE_HOST_MACROS", "1-0123456789abcdef"),
-            ("__FORGE_NO_LLD", "1"), ("__FORGE_NO_LLD", "disable-rustc"),
+            ("__FORGE_NO_LLD", "1"), ("__FORGE_NO_LLD", "disable-rustc"), ("__FORGE_HOST_LINKER", "keep"),
         ];
         for extra in host {
             assert_ne!(key(ConfigScope::Target, &base), key(ConfigScope::Target, &with(extra)), "{extra:?}");
