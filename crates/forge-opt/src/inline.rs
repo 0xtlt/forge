@@ -595,7 +595,10 @@ struct ModInfo {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PgoSite {
     Unknown,
-    Cold,
+    /// Call site inside an untrained / PGO-cold function (`pgo_entry_count == Some(0)`).
+    ColdFunc,
+    /// Zero-count block inside a PGO-executed function (`pgo_entry_count > Some(0)`).
+    ColdBlock,
     Warm,
     Hot,
     VeryHot,
@@ -605,6 +608,11 @@ impl PgoSite {
     #[inline]
     fn is_hot(self) -> bool {
         matches!(self, PgoSite::Hot | PgoSite::VeryHot)
+    }
+
+    #[inline]
+    fn is_cold(self) -> bool {
+        matches!(self, PgoSite::ColdFunc | PgoSite::ColdBlock)
     }
 }
 
@@ -683,7 +691,7 @@ fn compute_pgo_cutoffs(m: &Module) -> (u64, u64) {
 #[inline]
 fn classify_pgo_site(f: &Function, b: Block, info: &ModInfo) -> PgoSite {
     if f.pgo_entry_count == Some(0) {
-        return PgoSite::Cold;
+        return PgoSite::ColdFunc;
     }
     if f.pgo_entry_count.is_none() || f.pgo_block_counts.is_empty() {
         return PgoSite::Unknown;
@@ -692,7 +700,7 @@ fn classify_pgo_site(f: &Function, b: Block, info: &ModInfo) -> PgoSite {
     if c == crate::pgo::PGO_COUNT_UNKNOWN {
         PgoSite::Unknown
     } else if c == 0 {
-        PgoSite::Cold
+        PgoSite::ColdBlock
     } else if c >= info.pgo_very_hot_cutoff {
         PgoSite::VeryHot
     } else if c >= info.pgo_hot_cutoff {
@@ -3364,6 +3372,27 @@ const MIN_SIZE_THRESHOLD: usize = 6;
 /// inlining `Unexpected::fmt` and dropping ~24 kB of `core::num::flt2dec` and
 /// float tables on `serde_json` Wasm LTO builds).
 const SIZE_SINGLE_SITE_THRESHOLD: usize = 120;
+/// Maximum IR cost for moving a single-site local callee into an untrained
+/// (`pgo_entry_count == Some(0)`) caller. Eliminates the out-of-line function,
+/// its prologue/epilogue, call setup, and `.eh_frame` FDE without inflating
+/// stack frames or register pressure on fixed-register targets.
+const PGO_COLD_SINGLE_SITE_THRESHOLD: usize = SIZE_SINGLE_SITE_THRESHOLD;
+/// Maximum stack-slot bytes allowed on a single-site local callee moved into
+/// an untrained (`pgo_entry_count == Some(0)`) caller.
+const PGO_COLD_SINGLE_SITE_MAX_SLOTS: u32 = 256;
+/// Extra IR cost above the call sequence overhead (`2 + params / 2`) allowed
+/// for tiny acyclic helpers at an untrained (`pgo_entry_count == Some(0)`)
+/// call site, matching LLVM's `inline-cold-callsite-threshold` spirit where
+/// small wrappers, getters, casts, and arithmetic helpers break even or shrink
+/// code size.
+const PGO_COLD_FUNC_TINY_SLACK: usize = 8;
+/// Extra IR cost above the call sequence overhead (`2 + params / 2`) allowed
+/// for tiny acyclic helpers in a zero-count block of a PGO-executed caller
+/// (`pgo_entry_count > Some(0)`). Kept tight so only strictly size-neutral or
+/// size-reducing helpers enter a hot caller's cold block without bloating I-cache.
+const PGO_COLD_BLOCK_TINY_SLACK: usize = TINY_SLACK;
+/// Maximum stack-slot bytes allowed on a tiny helper inlined at a PGO-cold site.
+const PGO_COLD_TINY_MAX_SLOTS: u32 = 32;
 
 /// The blocks of `f` that run in at most one call of `f` out of
 /// `1 << RARE_SHIFT`, by a static estimate: every `switch` (a `match` on
@@ -3789,12 +3818,48 @@ fn should_inline(
     if d.inline == InlineHint::Always && !pruned_only {
         return Some((cd.cost, false));
     }
-    if pgo_site == PgoSite::Cold {
-        return None;
-    }
     let single_site = d.linkage == Linkage::Local
         && info.call_sites[callee.index()] == 1
         && !info.addr_taken.contains(callee.index());
+    if pgo_site.is_cold() {
+        if level == OptLevel::O0 || pruned_only || cold_site || d.cold || d.noreturn {
+            return None;
+        }
+        // Inside an untrained / PGO-cold function (`pgo_entry_count == Some(0)`),
+        // moving a single-site local callee removes the out-of-line function, its
+        // prologue/epilogue, call setup, and `.eh_frame` FDE for a net size win.
+        // Never apply this inside a cold block of a PGO-executed caller
+        // (`PgoSite::ColdBlock`), where inlining a medium/large handler would
+        // bloat the hot caller's I-cache.
+        if pgo_site == PgoSite::ColdFunc
+            && single_site
+            && cd.cost <= PGO_COLD_SINGLE_SITE_THRESHOLD
+            && cd.slot_bytes <= PGO_COLD_SINGLE_SITE_MAX_SLOTS
+        {
+            return Some((cd.cost, false));
+        }
+        // Allow tiny size-neutral / size-reducing acyclic helpers (wrappers,
+        // getters, casts, simple arithmetic) even at PGO-cold call sites.
+        if !cd.has_loop
+            && cd.slot_bytes <= PGO_COLD_TINY_MAX_SLOTS
+            && !cd.cold_return
+        {
+            let call_overhead = 2 + d.sig.params.len() / 2;
+            let mut tiny_limit = match pgo_site {
+                PgoSite::ColdFunc if caller_size >= 2 => call_overhead + PGO_COLD_BLOCK_TINY_SLACK,
+                PgoSite::ColdFunc => call_overhead + PGO_COLD_FUNC_TINY_SLACK,
+                PgoSite::ColdBlock => call_overhead + PGO_COLD_BLOCK_TINY_SLACK,
+                _ => unreachable!(),
+            };
+            if caller_size >= 2 {
+                tiny_limit = tiny_limit.min(MIN_SIZE_THRESHOLD);
+            }
+            if cd.cost <= tiny_limit {
+                return Some((cd.cost, false));
+            }
+        }
+        return None;
+    }
     if cold_site || d.cold || d.noreturn || (decls.ptr_32 && level >= OptLevel::O3 && cd.cold_return && !single_site && (cd.has_loop || cd.cost > SIZE_THRESHOLD)) {
         return None;
     }
@@ -5052,7 +5117,7 @@ fn inline_into(
                 let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| dn.is_simd_feature_leaf_site(d, cost, partial));
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
-                if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
+                if choice.is_none() && !pgo_site.is_cold() && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
                     && !d.cold && !d.noreturn
                     && dn.partial.is_none()
                     && (!xcrate(callee) || dn.cost <= COLD_TAIL_MAX)
@@ -5264,7 +5329,7 @@ fn inline_into(
                             pgo_xcrate_hot()
                         } else if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body, &depth, lvl_depth, &mut key_home) {
                             O2_THRESHOLD + O2_THRESHOLD / 2
-                        } else if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && pgo_site != PgoSite::Cold {
+                        } else if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && !pgo_site.is_cold() {
                             if lvl_depth != 0 {
                                 if dn.is_leaf() && !dn.has_loop {
                                     if d.inline == InlineHint::Hint { 72 } else { 48 }
@@ -5311,7 +5376,7 @@ fn inline_into(
                             && caller_size == 0
                             && level >= OptLevel::O2
                             && !decls.ptr_32
-                            && pgo_site != PgoSite::Cold
+                            && !pgo_site.is_cold()
                             && !cold
                             && !pad
                             && decls.func(fid).explicit_target_features
@@ -5328,7 +5393,7 @@ fn inline_into(
                         } else {
                             xlimit
                         };
-                        let xfast = if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && pgo_site != PgoSite::Cold && !cold && !pad && !is_rare && !dn.has_loop {
+                        let xfast = if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && !pgo_site.is_cold() && !cold && !pad && !is_rare && !dn.has_loop {
                             xlimit.max(16)
                         } else {
                             xlimit
@@ -5338,7 +5403,7 @@ fn inline_into(
                                 let pruned = if xoverride.is_none()
                                     && level >= OptLevel::O3
                                     && !decls.ptr_32
-                                    && pgo_site != PgoSite::Cold
+                                    && !pgo_site.is_cold()
                                     && !cold
                                     && !pad
                                     && !is_rare
@@ -5617,7 +5682,7 @@ fn inline_into(
                 // (A call that `SHARED_THRESHOLD` or a benefit gate cut down to
                 // its fast side still takes the whole body of a result that is
                 // dropped at once.)
-                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && pgo_site != PgoSite::Cold && !ponly && level >= OptLevel::O2 && caller_size == 0 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && !pgo_site.is_cold() && !ponly && level >= OptLevel::O2 && caller_size == 0 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
@@ -5690,7 +5755,7 @@ fn inline_into(
                         && caller_size == 0
                         && level >= OptLevel::O2
                         && !decls.ptr_32
-                        && pgo_site != PgoSite::Cold
+                        && !pgo_site.is_cold()
                         && !cold
                         && !pad
                         && !partial
@@ -14860,5 +14925,307 @@ block0(x: i64, y: i64):
                 "{caller} must stay capped at REPEAT_MAX for {callee}:\n{m}"
             );
         }
+    }
+
+    #[test]
+    fn pgo_cold_untrained_caller_inlines_single_site_local_and_tiny_helpers() {
+        // Build a non-trivial chain that cannot fold away in instcombine.
+        let chain = |n: usize| {
+            let mut body = String::new();
+            let _ = writeln!(body, "  k = iconst.i64 3");
+            let _ = writeln!(body, "  v0 = imul x, k");
+            for i in 1..n {
+                if i % 2 == 1 {
+                    let _ = writeln!(body, "  v{i} = bxor v{}, x", i - 1);
+                } else {
+                    let _ = writeln!(body, "  v{i} = imul v{}, k", i - 1);
+                }
+            }
+            body
+        };
+
+        // `single_local`: ~40 insts (> TINY_MAX=24, <= PGO_COLD_SINGLE_SITE_THRESHOLD=120),
+        // local with 1 call site in untrained `cold_caller`. Must inline and vanish.
+        // `huge_single_local`: ~150 insts (> PGO_COLD_SINGLE_SITE_THRESHOLD=120),
+        // local with 1 call site in untrained `cold_caller`. Must stay out of line.
+        // `tiny_small`: 3 insts, exported (multi-caller). Must inline.
+        // `tiny_wrap`: 7 insts (> TINY_SLACK+2, <= PGO_COLD_FUNC_TINY_SLACK+2),
+        // exported (so `tiny_callees` cannot inline it). Must inline via `should_inline`.
+        // `large_shared`: ~36 insts, exported (multi-site). Must stay out of line.
+        // `never_local`: 3 insts, local single-site, `noinline`. Must stay out of line.
+        let src = format!(
+            r#"func @single_local(i64) -> i64 local {{
+block0(x: i64):
+{}  return v39
+}}
+func @huge_single_local(i64) -> i64 local {{
+block0(x: i64):
+{}  return v149
+}}
+func @tiny_small(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 7
+  a = imul x, k
+  b = bxor a, x
+  c = iadd b, k
+  return c
+}}
+func @tiny_wrap(i64) -> i64 export {{
+block0(x: i64):
+{}  return v6
+}}
+func @large_shared(i64) -> i64 export {{
+block0(x: i64):
+{}  return v35
+}}
+func @never_local(i64) -> i64 local noinline {{
+block0(x: i64):
+  k = iconst.i64 5
+  a = iadd x, k
+  b = bxor a, x
+  return b
+}}
+func @cold_caller(i64) -> i64 export {{
+block0(x: i64):
+  r1 = call @single_local(x)
+  r2 = call @huge_single_local(r1)
+  r3 = call @tiny_small(r2)
+  r4 = call @tiny_wrap(r3)
+  r5 = call @large_shared(r4)
+  r6 = call @never_local(r5)
+  return r6
+}}
+func @other_cold_caller(i64) -> i64 export {{
+block0(x: i64):
+  r1 = call @large_shared(x)
+  return r1
+}}
+"#,
+            chain(40),
+            chain(150),
+            chain(7),
+            chain(36),
+        );
+
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        for body in m.bodies.iter_mut().flatten() {
+            body.pgo_entry_count = Some(0);
+            body.pgo_block_counts = vec![0; body.blocks.len()];
+        }
+        let before = m.clone();
+
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+
+        let caller_id = m.decls.func_by_name("cold_caller").unwrap();
+        let caller = m.body(caller_id).unwrap();
+        let calls_fn = |name: &str| {
+            let cid = m.decls.func_by_name(name).unwrap();
+            caller
+                .layout_insts()
+                .any(|(_, i)| matches!(*caller.inst(i), InstData::Call { callee, .. } if callee == cid))
+        };
+
+        assert!(!calls_fn("single_local"), "untrained caller must inline single-site local callee:\n{m}");
+        assert!(
+            m.body(m.decls.func_by_name("single_local").unwrap()).is_none(),
+            "inlined single-site local callee must be removed as dead"
+        );
+        assert!(calls_fn("huge_single_local"), "untrained caller must not inline huge single-site callee:\n{m}");
+        assert!(!calls_fn("tiny_small"), "untrained caller must inline 3-inst tiny helper:\n{m}");
+        assert!(!calls_fn("tiny_wrap"), "untrained caller must inline 7-inst tiny helper:\n{m}");
+        assert!(calls_fn("large_shared"), "untrained caller must not inline large multi-site callee:\n{m}");
+        assert!(calls_fn("never_local"), "untrained caller must never inline noinline callee:\n{m}");
+
+        // Check semantic equivalence via interpreter.
+        let mut i1 = forge_interp::Interpreter::new(&before);
+        let mut i2 = forge_interp::Interpreter::new(&m);
+        for x in [0i64, 1, 7, -42, 12345] {
+            let a = i1.call("cold_caller", &[forge_interp::Val::i64(x)]).unwrap();
+            let b = i2.call("cold_caller", &[forge_interp::Val::i64(x)]).unwrap();
+            assert_eq!(a, b, "semantic mismatch for x={x}");
+        }
+    }
+
+    #[test]
+    fn pgo_hot_caller_cold_block_keeps_single_site_handler_out_of_line_but_inlines_tiny() {
+        let mut handler_body = String::new();
+        let _ = writeln!(handler_body, "  k = iconst.i64 3");
+        let _ = writeln!(handler_body, "  v0 = imul x, k");
+        for i in 1..40 {
+            if i % 2 == 1 {
+                let _ = writeln!(handler_body, "  v{i} = bxor v{}, x", i - 1);
+            } else {
+                let _ = writeln!(handler_body, "  v{i} = imul v{}, k", i - 1);
+            }
+        }
+
+        // `hot_caller` has `pgo_entry_count == Some(10_000)`:
+        // - `block1` is hot (10_000).
+        // - `block2` is PGO-cold (`count == 0`, `PgoSite::ColdBlock`, NOT statically `cold`), calling:
+        //   * `single_err_handler`: 40-inst single-site local function (NOT marked `cold`).
+        //     Must NOT inline into hot caller's cold block (preserves hot I-cache density).
+        //   * `tiny_cold_helper`: 2-inst exported helper (`<= call_overhead + PGO_COLD_BLOCK_TINY_SLACK`).
+        //     Must inline (smaller than the call sequence itself).
+        //   * `never_tiny`: 1-inst `noinline` helper. Must NOT inline.
+        // - `block3` is PGO-cold (`count == 0`) calling `single_cold_handler` (explicitly `cold`).
+        //   Must NOT inline.
+        let src = format!(
+            r#"func @single_err_handler(i64) -> i64 local {{
+block0(x: i64):
+{handler_body}  return v39
+}}
+func @single_cold_handler(i64) -> i64 local cold {{
+block0(x: i64):
+{handler_body}  return v39
+}}
+func @tiny_cold_helper(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 11
+  a = iadd x, k
+  b = bxor a, x
+  return b
+}}
+func @never_tiny(i64) -> i64 local noinline {{
+block0(x: i64):
+  k = iconst.i64 1
+  a = iadd x, k
+  return a
+}}
+func @hot_caller(i64, i8) -> i64 export {{
+block0(x: i64, mode: i8):
+  switch mode, block1 [1: block2, 2: block3]
+block1:
+  k = iconst.i64 2
+  r = imul x, k
+  return r
+block2:
+  e1 = call @single_err_handler(x)
+  e2 = call @tiny_cold_helper(e1)
+  e3 = call @never_tiny(e2)
+  return e3
+block3:
+  c1 = call @single_cold_handler(x)
+  return c1
+}}
+"#
+        );
+
+        let mut m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        for name in ["single_err_handler", "single_cold_handler", "tiny_cold_helper", "never_tiny"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(0);
+            f.pgo_block_counts = vec![0; f.blocks.len()];
+        }
+        let caller_id = m.decls.func_by_name("hot_caller").unwrap();
+        {
+            let c = m.bodies[caller_id.index()].as_mut().unwrap();
+            c.pgo_entry_count = Some(10_000);
+            c.pgo_block_counts = vec![10_000, 10_000, 0, 0];
+        }
+        let before = m.clone();
+
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+
+        let caller = m.body(caller_id).unwrap();
+        let calls_fn = |name: &str| {
+            let cid = m.decls.func_by_name(name).unwrap();
+            caller
+                .layout_insts()
+                .any(|(_, i)| matches!(*caller.inst(i), InstData::Call { callee, .. } if callee == cid))
+        };
+
+        assert!(
+            calls_fn("single_err_handler"),
+            "hot caller's cold block must NOT inline medium/large single-site error handler:\n{m}"
+        );
+        assert!(
+            calls_fn("single_cold_handler"),
+            "hot caller's cold block must NOT inline explicitly cold single-site handler:\n{m}"
+        );
+        assert!(
+            !calls_fn("tiny_cold_helper"),
+            "hot caller's cold block should inline tiny size-reducing helper:\n{m}"
+        );
+        assert!(
+            calls_fn("never_tiny"),
+            "hot caller's cold block must never inline noinline helper:\n{m}"
+        );
+
+        let mut i1 = forge_interp::Interpreter::new(&before);
+        let mut i2 = forge_interp::Interpreter::new(&m);
+        for (x, mode) in [(7, 0), (7, 1), (7, 2), (0, 1), (-5, 2), (99, 0)] {
+            let a = i1.call("hot_caller", &[forge_interp::Val::i64(x), forge_interp::Val::i8(mode)]).unwrap();
+            let b = i2.call("hot_caller", &[forge_interp::Val::i64(x), forge_interp::Val::i8(mode)]).unwrap();
+            assert_eq!(a, b, "semantic mismatch for x={x}, mode={mode}");
+        }
+    }
+
+    #[test]
+    fn pgo_cold_respects_o0_and_stack_slot_cap() {
+        let mut work = String::new();
+        let _ = writeln!(work, "  k = iconst.i64 3");
+        let _ = writeln!(work, "  v0 = imul v, k");
+        for i in 1..30 {
+            if i % 2 == 1 {
+                let _ = writeln!(work, "  v{i} = bxor v{}, x", i - 1);
+            } else {
+                let _ = writeln!(work, "  v{i} = imul v{}, k", i - 1);
+            }
+        }
+        let src = format!(
+            r#"decl @sink_ptr(i64) import nounwind
+func @big_frame_single(i64) -> i64 local {{
+  ss0 = slot 512 align 8
+block0(x: i64):
+  p0 = stack_addr ss0
+  store notrap x, p0
+  call @sink_ptr(p0)
+  v = load.i64 notrap p0
+{work}  return v29
+}}
+func @tiny_helper(i64) -> i64 local {{
+block0(x: i64):
+  k = iconst.i64 9
+  r = iadd x, k
+  return r
+}}
+func @cold_caller(i64) -> i64 export {{
+block0(x: i64):
+  a = call @big_frame_single(x)
+  b = call @tiny_helper(a)
+  return b
+}}
+"#
+        );
+        let run = |level: OptLevel| {
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            for body in m.bodies.iter_mut().flatten() {
+                body.pgo_entry_count = Some(0);
+                body.pgo_block_counts = vec![0; body.blocks.len()];
+            }
+            optimize_module_with_inlining(&mut m, level);
+            verify_module(&m).unwrap();
+            let caller = m.body(m.decls.func_by_name("cold_caller").unwrap()).unwrap();
+            let calls_fn = |name: &str| {
+                let cid = m.decls.func_by_name(name).unwrap();
+                caller
+                    .layout_insts()
+                    .any(|(_, i)| matches!(*caller.inst(i), InstData::Call { callee, .. } if callee == cid))
+            };
+            (calls_fn("big_frame_single"), calls_fn("tiny_helper"))
+        };
+
+        assert_eq!(run(OptLevel::O0), (true, true), "O0 must not inline at PGO-cold sites");
+        assert_eq!(
+            run(OptLevel::O3),
+            (true, false),
+            "O3 must keep large-frame single-site callee out of line while inlining tiny helper"
+        );
     }
 }
