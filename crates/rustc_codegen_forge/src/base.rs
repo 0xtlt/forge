@@ -153,15 +153,25 @@ impl<'tcx> ModuleCx<'tcx> {
         module.decls.no_trap_after_noreturn = true;
         module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
         module.decls.commute_float_nans = true;
-        if tcx.sess.opts.debuginfo != rustc_session::config::DebugInfo::None && !crate::env_flag("FORGE_NO_DEBUGINFO") {
-            module.decls.debug = Some(Box::new(forge_ir::DebugInfo {
-                producer: "forge (rustc_codegen_forge)".to_string(),
-                name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
-                comp_dir: tcx.sess.source_map().working_dir().path(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string_lossy().into_owned(),
-                files: Vec::new(),
-                funcs: Vec::new(),
-                vars: Vec::new(),
-            }));
+        if !crate::env_flag("FORGE_NO_DEBUGINFO") {
+            let level = match tcx.sess.opts.debuginfo {
+                rustc_session::config::DebugInfo::None => None,
+                rustc_session::config::DebugInfo::LineDirectivesOnly
+                | rustc_session::config::DebugInfo::LineTablesOnly => Some(forge_ir::DebugLevel::LineTablesOnly),
+                rustc_session::config::DebugInfo::Limited => Some(forge_ir::DebugLevel::Limited),
+                rustc_session::config::DebugInfo::Full => Some(forge_ir::DebugLevel::Full),
+            };
+            if let Some(level) = level {
+                module.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+                    producer: "forge (rustc_codegen_forge)".to_string(),
+                    name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
+                    comp_dir: tcx.sess.source_map().working_dir().path(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string_lossy().into_owned(),
+                    files: Vec::new(),
+                    funcs: Vec::new(),
+                    vars: Vec::new(),
+                    level,
+                }));
+            }
         }
         let sess_x86_avx_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
             let list: Vec<String> = tcx

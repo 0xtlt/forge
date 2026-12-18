@@ -2350,16 +2350,16 @@ fn main() {
     assert!(out.status.success(), "-O0 -g2 --emit=obj failed:\n{}", String::from_utf8_lossy(&out.stderr));
     let obj_bytes = std::fs::read(&obj_o0).unwrap();
     let parsed = object::File::parse(&*obj_bytes).unwrap();
-    let info_o0 = parsed
+    let str_o0 = parsed
         .sections()
-        .find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info"))
+        .find(|s| s.name().is_ok_and(|n| n == ".debug_str" || n == "__debug_str"))
         .unwrap()
         .data()
         .unwrap();
-    assert!(info_o0.windows(b"small_leaf\0".len()).any(|w| w == b"small_leaf\0"), "missing bare small_leaf in .debug_info");
+    assert!(str_o0.windows(b"small_leaf\0".len()).any(|w| w == b"small_leaf\0"), "missing bare small_leaf in .debug_str");
     assert!(
-        !info_o0.windows(b"vars::small_leaf\0".len()).any(|w| w == b"vars::small_leaf\0"),
-        "unexpected crate-prefixed vars::small_leaf in .debug_info"
+        !str_o0.windows(b"vars::small_leaf\0".len()).any(|w| w == b"vars::small_leaf\0"),
+        "unexpected crate-prefixed vars::small_leaf in .debug_str"
     );
 
     if Command::new("dwarfdump").arg("--version").output().is_ok_and(|o| o.status.success()) {
@@ -2395,16 +2395,28 @@ fn main() {
         // No DW_TAG_formal_parameter (0x05) or DW_TAG_variable (0x34) in abbrev.
         assert!(!abbrev.windows(3).any(|w| w == [4, 0x05, 0]), "{label}: unexpected formal_parameter abbrev");
         assert!(!abbrev.windows(3).any(|w| w == [5, 0x34, 0]), "{label}: unexpected variable abbrev");
-        let info = parsed
+        let strtab = parsed
             .sections()
-            .find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info"))
+            .find(|s| s.name().is_ok_and(|n| n == ".debug_str" || n == "__debug_str"))
             .unwrap()
             .data()
             .unwrap();
         assert!(
-            !info.windows(b"vars::small_leaf\0".len()).any(|w| w == b"vars::small_leaf\0"),
-            "{label}: unexpected crate-prefixed vars::small_leaf in .debug_info"
+            !strtab.windows(b"vars::small_leaf\0".len()).any(|w| w == b"vars::small_leaf\0"),
+            "{label}: unexpected crate-prefixed vars::small_leaf in .debug_str"
         );
+        if label == "lt-o0" {
+            // LineTablesOnly emits compact gmlt subprograms (no linkage_name, decl_file, decl_line).
+            assert!(!abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "{label}: unexpected DW_AT_linkage_name");
+            assert!(!abbrev.windows(2).any(|w| w == [0x3a, 0x0f]), "{label}: unexpected DW_AT_decl_file");
+            assert!(!abbrev.windows(2).any(|w| w == [0x3b, 0x0f]), "{label}: unexpected DW_AT_decl_line");
+        } else {
+            assert!(abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "{label}: missing DW_AT_linkage_name");
+        }
+        if Command::new("dwarfdump").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let v = Command::new("dwarfdump").args(["--verify"]).arg(&obj).output().unwrap();
+            assert!(v.status.success(), "{label}: dwarfdump --verify failed:\n{}\n{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
+        }
     }
 
     // 3. Live lldb check on macOS/host: `b small_leaf` stops after argument spills.
@@ -2419,6 +2431,99 @@ fn main() {
         assert!(out.contains("a = 5"), "lldb missing `a = 5` on `b small_leaf`:\n{out}");
         assert!(out.contains("b = 9"), "lldb missing `b = 9` on `b small_leaf`:\n{out}");
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `-Cdebuginfo=line-tables-only` produces valid compact DWARF (omitting
+/// `DW_AT_linkage_name` / `DW_AT_decl_file` / `DW_AT_decl_line`) while keeping
+/// full function paths and `file:line` frames in `RUST_BACKTRACE=1`.
+#[test]
+fn debuginfo_line_tables_only_compact_and_backtrace() {
+    use object::{Object as _, ObjectSection as _};
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("debuginfo-lt-bt");
+    let src = dir.join("bt.rs");
+    std::fs::write(
+        &src,
+        r#"
+#[inline(never)]
+fn inner_boom(x: u64) -> u64 {
+    if x == 7 {
+        panic!("boom {x}");
+    }
+    x + 1
+}
+
+#[inline(never)]
+fn outer_step(x: u64) -> u64 {
+    let r = inner_boom(std::hint::black_box(x));
+    std::hint::black_box(r + 1)
+}
+
+fn main() {
+    let _ = outer_step(std::hint::black_box(7));
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Compare object DWARF at line-tables-only vs limited.
+    let obj_lt = dir.join("bt-lt.o");
+    let obj_lim = dir.join("bt-lim.o");
+    for (flag, out_path) in [("-Cdebuginfo=line-tables-only", &obj_lt), ("-Cdebuginfo=1", &obj_lim)] {
+        let o = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=2", "-Ccodegen-units=1", "--emit=obj", flag])
+            .arg(&src)
+            .arg("-o")
+            .arg(out_path)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{flag} failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let measure = |path: &std::path::Path| -> (usize, usize, Vec<u8>) {
+        let bytes = std::fs::read(path).unwrap();
+        let parsed = object::File::parse(&*bytes).unwrap();
+        let info_len = parsed.sections().find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info")).unwrap().data().unwrap().len();
+        let str_len = parsed.sections().find(|s| s.name().is_ok_and(|n| n == ".debug_str" || n == "__debug_str")).unwrap().data().unwrap().len();
+        let abbrev = parsed.sections().find(|s| s.name().is_ok_and(|n| n == ".debug_abbrev" || n == "__debug_abbrev")).unwrap().data().unwrap().to_vec();
+        (info_len, str_len, abbrev)
+    };
+    let (lt_info, lt_str, lt_abbrev) = measure(&obj_lt);
+    let (lim_info, lim_str, lim_abbrev) = measure(&obj_lim);
+    assert!(!lt_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "line-tables-only must omit DW_AT_linkage_name");
+    assert!(lim_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "debuginfo=1 must keep DW_AT_linkage_name");
+    assert!(lt_info + lt_str < lim_info + lim_str, "lt={} lim={}", lt_info + lt_str, lim_info + lim_str);
+
+    // 2. Link & run with RUST_BACKTRACE=1 at -Cdebuginfo=line-tables-only.
+    let exe = dir.join("bt-exe");
+    let mut build = rustc();
+    build
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=2", "-Cdebuginfo=line-tables-only"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe);
+    if cfg!(target_os = "macos") {
+        build.arg("-Csplit-debuginfo=packed");
+    }
+    let o = build.output().unwrap();
+    assert!(o.status.success(), "link failed:\n{}", String::from_utf8_lossy(&o.stderr));
+
+    if cfg!(target_os = "macos") && Command::new("dwarfdump").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let dsym = dir.join("bt-exe.dSYM");
+        let v = Command::new("dwarfdump").args(["--verify"]).arg(&dsym).output().unwrap();
+        assert!(v.status.success(), "dwarfdump --verify dSYM failed:\n{}\n{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
+    }
+
+    let run = Command::new(&exe).env("RUST_BACKTRACE", "1").output().unwrap();
+    assert!(!run.status.success(), "expected panic exit");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("inner_boom"), "backtrace missing inner_boom:\n{stderr}");
+    assert!(stderr.contains("outer_step"), "backtrace missing outer_step:\n{stderr}");
+    assert!(stderr.contains("bt.rs:5"), "backtrace missing bt.rs:5:\n{stderr}");
+    assert!(stderr.contains("bt.rs:12"), "backtrace missing bt.rs:12:\n{stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

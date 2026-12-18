@@ -635,7 +635,17 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "personality" => personality = Some(p.sym()?.to_string()),
                 "debug" => {
                     let (producer, name, comp_dir) = (p.string()?, p.string()?, p.string()?);
-                    m.decls.debug = Some(Box::new(DebugInfo { producer, name, comp_dir, ..Default::default() }));
+                    let level = if p.at_eol() {
+                        crate::DebugLevel::default()
+                    } else {
+                        match p.ident()? {
+                            "line_tables_only" => crate::DebugLevel::LineTablesOnly,
+                            "limited" => crate::DebugLevel::Limited,
+                            "full" => crate::DebugLevel::Full,
+                            other => return p.err(format!("unknown debug level `{other}`")),
+                        }
+                    };
+                    m.decls.debug = Some(Box::new(DebugInfo { producer, name, comp_dir, level, ..Default::default() }));
                 }
                 "dfile" | "dfunc" => {
                     let Some(dbg) = m.decls.debug.as_mut() else { return p.err(format!("{kw} without debug")) };

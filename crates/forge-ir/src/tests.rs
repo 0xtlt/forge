@@ -2084,6 +2084,7 @@ fn debug_vars_wire_compat_i64_offsets_and_bounds_checks() {
         files: vec!["lib.rs".into()],
         funcs: vec![DebugFunc { func: f, name: "u::f".into(), linkage_name: "f".into(), file: 0, line: 1 }],
         vars: Vec::new(),
+        ..Default::default()
     }));
 
     // Empty vars keep flags2 bit 0x08 cleared so existing forge-lto 7 payloads
@@ -2160,6 +2161,7 @@ fn debug_vars_wire_compat_i64_offsets_and_bounds_checks() {
             slot: Some(0),
             offset: 0,
         }],
+        ..Default::default()
     }));
     let merged = crate::try_merge_modules(vec![m, m2]).unwrap();
     verify_module(&merged).unwrap();
@@ -2172,6 +2174,48 @@ fn debug_vars_wire_compat_i64_offsets_and_bounds_checks() {
     assert_eq!(mdbg.files[gvar.file as usize], "other.rs");
     assert!(mdbg.has_vars_for(mf));
     assert!(mdbg.has_vars_for(mg));
+}
+
+#[test]
+fn debug_level_text_wire_and_merge_roundtrip() {
+    use crate::DebugLevel;
+
+    for (tag, want) in [
+        ("", DebugLevel::Full),
+        (" full", DebugLevel::Full),
+        (" limited", DebugLevel::Limited),
+        (" line_tables_only", DebugLevel::LineTablesOnly),
+    ] {
+        let src = format!(
+            "debug \"forge\" \"unit\" \"/src\"{tag}\ndfile \"a.rs\"\ndfunc @f \"u::f\" 0 1\n\
+             func @f() export {{\nblock0:\n  return\n}}\n"
+        );
+        let m = parse_module(&src).unwrap();
+        assert_eq!(m.decls.debug.as_ref().unwrap().level, want);
+        // Text round-trip preserves level.
+        let reparsed = parse_module(&m.to_string()).unwrap();
+        assert_eq!(reparsed.decls.debug.as_ref().unwrap().level, want);
+        // Wire (`forge-lto 7`) round-trip preserves level.
+        let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+        let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+        assert_eq!(decoded.decls.debug.as_ref().unwrap().level, want);
+    }
+
+    // Merging preserves LineTablesOnly when all inputs are LineTablesOnly,
+    // and widens to the richest level when mixed.
+    let make = |sym: &str, level: &str| {
+        parse_module(&format!(
+            "debug \"forge\" \"u\" \"/src\" {level}\ndfile \"a.rs\"\ndfunc @{sym} \"u::{sym}\" 0 1\n\
+             func @{sym}() export {{\nblock0:\n  return\n}}\n"
+        ))
+        .unwrap()
+    };
+    let merged_lt = crate::try_merge_modules(vec![make("a", "line_tables_only"), make("b", "line_tables_only")]).unwrap();
+    assert_eq!(merged_lt.decls.debug.as_ref().unwrap().level, DebugLevel::LineTablesOnly);
+    let merged_mixed = crate::try_merge_modules(vec![make("a", "line_tables_only"), make("b", "limited")]).unwrap();
+    assert_eq!(merged_mixed.decls.debug.as_ref().unwrap().level, DebugLevel::Limited);
+    let merged_full = crate::try_merge_modules(vec![make("a", "limited"), make("b", "full")]).unwrap();
+    assert_eq!(merged_full.decls.debug.as_ref().unwrap().level, DebugLevel::Full);
 }
 
 #[test]
@@ -2212,6 +2256,7 @@ fn debug_vars_sorting_invariant_and_lookup_above_32() {
             .map(|(i, &func)| DebugFunc { func, name: format!("f{i}"), linkage_name: format!("f{i}"), file: 0, line: (i + 1) as u32 })
             .collect(),
         vars: unsorted_vars,
+        ..Default::default()
     }));
 
     // verify_module must reject unsorted DebugVar entries rather than letting

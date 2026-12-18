@@ -654,6 +654,7 @@ mod tests {
             files: vec!["a.rs".into()],
             funcs,
             vars,
+            ..Default::default()
         };
         let slots: Vec<(u32, i64)> = (0..NV as u32).map(|j| (j, -8 - 8 * i64::from(j))).collect();
         let cv: Vec<CvFunc<'_>> = dbg

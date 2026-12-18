@@ -242,7 +242,7 @@ fn the_object_has_a_line_program_with_the_rows_of_each_function() {
             let bytes = forge::compile_module(module(true), &opts).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
             let section = |name: &str| obj.sections().find(|s| s.name().is_ok_and(|n| n == format!(".debug_{name}") || n == format!("__debug_{name}")));
-            assert!(section("info").is_some() && section("abbrev").is_some(), "{triple}");
+            assert!(section("info").is_some() && section("abbrev").is_some() && section("str").is_some(), "{triple}");
             let (files, sequences) = line_program(section("line").unwrap().data().unwrap());
             assert_eq!(files, ["lib.rs", "other.rs"], "{triple}");
             // `leaf` is a local function: inlined at O2, its code is gone.
@@ -426,14 +426,14 @@ block0(v0: i64):
         let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: forge::OptLevel::O0, verify: true, threads: 1, ..Default::default() };
         let bytes = forge::compile_module(m.clone(), &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let info = obj
+        let strtab = obj
             .sections()
-            .find(|s| s.name().is_ok_and(|n| n == ".debug_info" || n == "__debug_info"))
+            .find(|s| s.name().is_ok_and(|n| n == ".debug_str" || n == "__debug_str"))
             .unwrap()
             .data()
             .unwrap();
         for want in [b"arg_x\0".as_slice(), b"local_k\0", b"arg_y\0", b"pair\0", b"vars::Pair\0"] {
-            assert!(info.windows(want.len()).any(|w| w == want), "{triple}: missing {:?}", String::from_utf8_lossy(want));
+            assert!(strtab.windows(want.len()).any(|w| w == want), "{triple}: missing {:?}", String::from_utf8_lossy(want));
         }
         if has_dwarfdump {
             let p = std::env::temp_dir().join(format!("forge_dbg_vars_{triple}_{}.o", std::process::id()));
@@ -652,4 +652,78 @@ block2: cold
         "S_DEFRANGE_REGISTER_REL must be clamped to parent body length {parent_len}, not total {}",
         cf.code.len()
     );
+}
+
+#[test]
+fn line_tables_only_emits_compact_dwarf_and_deduplicates_debug_str() {
+    let mut m_full = module(true);
+    let mut m_lt = module(true);
+    m_lt.decls.debug.as_mut().unwrap().level = forge::ir::DebugLevel::LineTablesOnly;
+    // Duplicate function name across two entries to test `.debug_str` dedup.
+    let work_id = m_lt.decls.func_by_name("work").unwrap();
+    let leaf_id = m_lt.decls.func_by_name("leaf").unwrap();
+    for m in [&mut m_full, &mut m_lt] {
+        let dbg = m.decls.debug.as_mut().unwrap();
+        for df in &mut dbg.funcs {
+            if df.func == work_id || df.func == leaf_id {
+                df.name = "shared::generic::helper".into();
+            }
+        }
+    }
+
+    let dwarfdump = [
+        "llvm-dwarfdump",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/llvm-dwarfdump",
+        "dwarfdump",
+    ]
+    .into_iter()
+    .find(|bin| std::process::Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success()));
+
+    for triple in TRIPLES {
+        let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: forge::OptLevel::O0, verify: true, threads: 1, ..Default::default() };
+        let lt_bytes = forge::compile_module(m_lt.clone(), &opts).unwrap();
+        let full_bytes = forge::compile_module(m_full.clone(), &opts).unwrap();
+
+        let lt_obj = object::File::parse(&*lt_bytes).unwrap();
+        let full_obj = object::File::parse(&*full_bytes).unwrap();
+        let sec = |obj: &object::File<'_>, name: &str| -> Vec<u8> {
+            obj.sections()
+                .find(|s| s.name().is_ok_and(|n| n == format!(".debug_{name}") || n == format!("__debug_{name}")))
+                .unwrap()
+                .data()
+                .unwrap()
+                .to_vec()
+        };
+
+        let lt_abbrev = sec(&lt_obj, "abbrev");
+        let lt_info = sec(&lt_obj, "info");
+        let lt_str = sec(&lt_obj, "str");
+        let full_abbrev = sec(&full_obj, "abbrev");
+        let full_info = sec(&full_obj, "info");
+        let full_str = sec(&full_obj, "str");
+
+        // LineTablesOnly omits DW_AT_linkage_name (0x6e) and decl_file/line; Full keeps them.
+        assert!(!lt_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "{triple}: unexpected DW_AT_linkage_name");
+        assert!(full_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "{triple}: missing DW_AT_linkage_name");
+        // Shared def path appears once in `.debug_str` / `__debug_str`.
+        let needle = b"shared::generic::helper\0";
+        assert_eq!(lt_str.windows(needle.len()).filter(|w| *w == needle).count(), 1, "{triple}");
+        assert!(lt_info.len() < full_info.len(), "{triple}: lt={} full={}", lt_info.len(), full_info.len());
+        assert!(lt_str.len() < full_str.len(), "{triple}: lt_str={} full_str={}", lt_str.len(), full_str.len());
+
+        if let Some(bin) = dwarfdump {
+            for (tag, bytes) in [("lt", &lt_bytes), ("full", &full_bytes)] {
+                let p = std::env::temp_dir().join(format!("forge_lt_{triple}_{tag}_{}.o", std::process::id()));
+                std::fs::write(&p, bytes).unwrap();
+                let out = std::process::Command::new(bin).args(["--verify"]).arg(&p).output().unwrap();
+                let _ = std::fs::remove_file(&p);
+                assert!(
+                    out.status.success(),
+                    "{triple} {tag}: {bin} --verify failed:\n{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
 }

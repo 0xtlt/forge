@@ -2182,6 +2182,7 @@ mod tests {
                 dv(mixed_id, "d0", 8),
                 dv(mixed_id, "d1", 9),
             ],
+            ..Default::default()
         }));
 
         // `big_frame` has NO debug vars of its own even though `other_fn` and

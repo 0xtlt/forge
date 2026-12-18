@@ -15,8 +15,8 @@ use smallvec::SmallVec;
 
 use crate::{
     AbiParam, ArgExt, ArgPurpose, AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall,
-    BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, DebugTypeKind,
-    DebugVar, FloatCC,
+    BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, DebugLevel,
+    DebugTypeKind, DebugVar, FloatCC,
     FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
     SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
@@ -1335,10 +1335,12 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
     // existed: a module without them encodes as it always did.
     let wasm_ext = decls.wasm_features.bits() & !WasmFeatures::SIMD128.bits();
     let has_debug_vars = decls.debug.as_ref().is_some_and(|d| !d.vars.is_empty());
+    let has_debug_level = decls.debug.as_ref().is_some_and(|d| d.level != DebugLevel::default());
     let flags2 = (decls.commute_float_nans as u8)
         | ((!decls.data_aliases.is_empty() as u8) << 1)
         | (((wasm_ext != 0) as u8) << 2)
-        | ((has_debug_vars as u8) << 3);
+        | ((has_debug_vars as u8) << 3)
+        | ((has_debug_level as u8) << 4);
     w.u8(flags2);
     if wasm_ext != 0 {
         w.u8(wasm_ext);
@@ -1389,6 +1391,9 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
                 w.vars64(dv.offset);
             }
         }
+        if has_debug_level {
+            w.u8(dbg.level as u8);
+        }
     }
 }
 
@@ -1404,11 +1409,12 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     // Every bit is a flag (0x80: `wasm_simd`).
     let flags = r.u8()?;
     let flags2 = r.u8()?;
-    if flags2 & !0x0f != 0 {
+    if flags2 & !0x1f != 0 {
         return Err(invalid());
     }
     let has_debug_vars = (flags2 & 0x08) != 0;
-    if has_debug_vars && (flags & 0x20) == 0 {
+    let has_debug_level = (flags2 & 0x10) != 0;
+    if (has_debug_vars || has_debug_level) && (flags & 0x20) == 0 {
         return Err(invalid());
     }
     // 0x04: a byte of the wasm features other than `simd128` follows
@@ -1484,7 +1490,12 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
         } else {
             Vec::new()
         };
-        Some(Box::new(DebugInfo { producer, name, comp_dir, files, funcs: dfuncs, vars: dvars }))
+        let level = if has_debug_level {
+            DebugLevel::from_u8(r.u8()?).ok_or_else(invalid)?
+        } else {
+            DebugLevel::default()
+        };
+        Some(Box::new(DebugInfo { producer, name, comp_dir, files, funcs: dfuncs, vars: dvars, level }))
     } else {
         None
     };
