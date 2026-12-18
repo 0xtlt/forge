@@ -1,9 +1,10 @@
 //! Merge equivalent local monomorphizations, on compact, numbered SSA.
 //! In whole-program O2+ builds `merge_direct_duplicates_pre_late` merges
 //! direct duplicates before `argfacts` and the late per-function pipeline,
-//! keeping only bodies whose `opt_cap`, argument facts and PGO counts agree,
-//! so duplicates are optimized and codegen'd once; `run_sized` merges them
-//! again after that pipeline, where those facts no longer block a match.
+//! keeping only bodies whose `opt_cap`, `opt_size`, `pre_opt` and argument
+//! facts agree while summing PGO counts into the representative, so duplicates
+//! are optimized and codegen'd once; `run_sized` merges them again after that
+//! pipeline, where those facts no longer block a match.
 //! `FORGE_NO_ICF` turns both off. Direct-only duplicates can share an entry
 //! point. A body specialized on one callee can also be shared through
 //! wrappers that bind that callee to an extra pointer argument (on wasm32
@@ -151,7 +152,11 @@ fn same_tables(f: &Function, g: &Function) -> bool {
         && f.results == g.results
         && f.pool == g.pool
         && f.layout == g.layout
-        && f.blocks == g.blocks
+        && f.blocks.len() == g.blocks.len()
+        && f.blocks
+            .iter()
+            .zip(&g.blocks)
+            .all(|(a, b)| a.params == b.params && a.insts == b.insts)
         && f.sigs == g.sigs
         && f.slots == g.slots
         && f.switches == g.switches
@@ -164,8 +169,277 @@ fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
         && f.ro_args == g.ro_args
         && f.noalias_args == g.noalias_args
         && f.deref_args == g.deref_args
-        && f.pgo_entry_count == g.pgo_entry_count
-        && f.pgo_block_counts == g.pgo_block_counts
+}
+
+/// Deterministic DFS preorder of `f`'s blocks starting from `entry_block()`,
+/// visiting each terminator's successors in source order. Two functions with
+/// identical CFGs produce the same canonical block order even if PGO block
+/// layout and compaction permuted their `Block` IDs differently.
+fn canon_dfs_blocks(f: &Function) -> Vec<Block> {
+    let mut order = Vec::with_capacity(f.layout.len());
+    let Some(entry) = f.entry_block() else {
+        return order;
+    };
+    let mut visited = BitSet::new(f.blocks.len());
+    let mut stack: SmallVec<[Block; 16]> = SmallVec::new();
+    stack.push(entry);
+    while let Some(b) = stack.pop() {
+        if !visited.insert(b.index()) {
+            continue;
+        }
+        order.push(b);
+        let succs = f.successors(b);
+        for &s in succs.iter().rev() {
+            if !visited.contains(s.index()) {
+                stack.push(s);
+            }
+        }
+    }
+    if order.len() < f.layout.len() {
+        for &b in &f.layout {
+            if visited.insert(b.index()) {
+                order.push(b);
+            }
+        }
+    }
+    order
+}
+
+type CanonView = Option<(Function, Vec<Block>)>;
+
+#[cfg(test)]
+thread_local! {
+    static CANON_CLONE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns a compacted copy of `f` in canonical DFS block order together with
+/// `canon_to_orig` (mapping canonical block index `k` to `f`'s original
+/// `Block`), or `None` if `f` is already in identity DFS block order.
+fn canonicalize_for_merge(f: &Function) -> CanonView {
+    if f.layout.is_empty() {
+        return None;
+    }
+    let canon = canon_dfs_blocks(f);
+    let is_identity = canon == f.layout
+        && f.layout.len() == f.blocks.len()
+        && f.layout.iter().enumerate().all(|(k, &b)| b.index() == k);
+    if is_identity {
+        return None;
+    }
+    #[cfg(test)]
+    CANON_CLONE_COUNT.with(|c| c.set(c.get() + 1));
+    let mut clone = f.clone();
+    clone.layout = canon.clone();
+    crate::compact::compact(&mut clone);
+    Some((clone, canon))
+}
+
+/// Hash one instruction using only fields invariant under block permutation
+/// and compaction (no `Block`, `Value`, `Inst`, `StackSlot`, `SigRef`, or
+/// `SwitchRef` IDs).
+fn coarse_inst_hash(f: &Function, i: Inst, is_cand: &[bool]) -> u64 {
+    let mut h = FxHasher::default();
+    let d = *f.inst(i);
+    std::mem::discriminant(&d).hash(&mut h);
+    for v in f.inst_results(i) {
+        f.value_type(v).hash(&mut h);
+    }
+    match d {
+        InstData::Iconst { ty, imm } => (ty, imm).hash(&mut h),
+        InstData::Fconst { ty, bits } => (ty, bits).hash(&mut h),
+        InstData::Unary { op, ty, .. } => (op, ty).hash(&mut h),
+        InstData::Binary { op, .. } => op.hash(&mut h),
+        InstData::Overflow { op, .. } => op.hash(&mut h),
+        InstData::Icmp { cc, .. } => {
+            // `canonical_inst` may swap operands and invert `cc` when
+            // renumbered value IDs invert order across block permutations.
+            let a = cc as u8;
+            let b = cc.swap() as u8;
+            (a.min(b), a.max(b)).hash(&mut h);
+        }
+        InstData::Fcmp { cc, .. } => cc.hash(&mut h),
+        InstData::Load { ty, flags, offset, .. } => (ty, flags, offset).hash(&mut h),
+        InstData::Store { flags, offset, .. } => (flags, offset).hash(&mut h),
+        InstData::StackAddr { slot, offset } => (f.slots[slot.index()], offset).hash(&mut h),
+        InstData::Lifetime { kind, slot } => (kind, f.slots[slot.index()]).hash(&mut h),
+        InstData::SymbolAddr { sym, offset } => (sym, offset).hash(&mut h),
+        InstData::TlsAddr { data } => data.hash(&mut h),
+        InstData::Call { callee, args } => {
+            let masked = if is_cand[callee.index()] {
+                FuncId::new(CAND_PLACEHOLDER as usize)
+            } else {
+                callee
+            };
+            (masked, args.len).hash(&mut h);
+        }
+        InstData::CallIndirect { sig, args, .. } => {
+            f.sigs[sig.index()].hash(&mut h);
+            args.len.hash(&mut h);
+        }
+        InstData::MemOp { kind, .. } => kind.hash(&mut h),
+        InstData::AtomicLoad { ty, order, .. } => (ty, order).hash(&mut h),
+        InstData::AtomicStore { order, .. } => order.hash(&mut h),
+        InstData::AtomicRmw { op, ty, order, .. } => (op, ty, order).hash(&mut h),
+        InstData::AtomicCas { ty, order, .. } => (ty, order).hash(&mut h),
+        InstData::Fence { order } => order.hash(&mut h),
+        InstData::Vconst { bits } => bits.hash(&mut h),
+        InstData::Splat { shape, .. } | InstData::VBitmask { shape, .. } => shape.hash(&mut h),
+        InstData::ExtractLane { shape, lane, .. } | InstData::InsertLane { shape, lane, .. } => {
+            (shape, lane).hash(&mut h);
+        }
+        InstData::VUnary { op, shape, .. } => (op, shape).hash(&mut h),
+        InstData::VBinary { op, shape, .. } | InstData::VReduce { op, shape, .. } => (op, shape).hash(&mut h),
+        InstData::VIcmp { cc, shape, .. } => (cc, shape).hash(&mut h),
+        InstData::VFcmp { cc, shape, .. } => (cc, shape).hash(&mut h),
+        InstData::Shuffle { idx, .. } => idx.hash(&mut h),
+        InstData::VHalf { hi, .. } => hi.hash(&mut h),
+        InstData::Jump { dest } => dest.args.len.hash(&mut h),
+        InstData::Brif { then_dest, else_dest, .. } => (then_dest.args.len, else_dest.args.len).hash(&mut h),
+        InstData::Switch { table, .. } => {
+            let sw = &f.switches[table.index()];
+            (sw.cases.len(), sw.default.args.len).hash(&mut h);
+            for &(lbl, bc) in &sw.cases {
+                (lbl, bc.args.len).hash(&mut h);
+            }
+        }
+        InstData::Return { args } => args.len.hash(&mut h),
+        InstData::Trap { code } => code.hash(&mut h),
+        InstData::Invoke { normal, unwind, catch } => (normal.args.len, unwind.args.len, catch).hash(&mut h),
+        InstData::Select { .. }
+        | InstData::VariadicStart
+        | InstData::VSelect { .. }
+        | InstData::VConcat { .. }
+        | InstData::LandingPad => {}
+    }
+    h.finish()
+}
+
+/// Zero-allocation, block-order-invariant coarse fingerprint used to pre-bucket
+/// PGO candidates before canonicalizing only multi-member buckets.
+fn coarse_pgo_fingerprint(
+    f: &Function,
+    decl: &FuncDecl,
+    is_cand: &[bool],
+    pre_late: bool,
+    dispatch_key: Option<(FuncId, Block)>,
+) -> u64 {
+    let mut h = FxHasher::default();
+    f.sig.hash(&mut h);
+    f.aarch64_fp16.hash(&mut h);
+    f.stack_protector.hash(&mut h);
+    (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align, decl.inline).hash(&mut h);
+    decl.target_features.hash(&mut h);
+    dispatch_key.hash(&mut h);
+    if pre_late {
+        f.opt_cap.hash(&mut h);
+        f.opt_size.hash(&mut h);
+        f.pre_opt.hash(&mut h);
+        f.ro_args.hash(&mut h);
+        f.noalias_args.hash(&mut h);
+        f.deref_args.hash(&mut h);
+    }
+    f.layout.len().hash(&mut h);
+    let mut total_params = 0usize;
+    let mut total_insts = 0usize;
+    let mut block_sum = 0u64;
+    let mut block_xor = 0u64;
+    for &b in &f.layout {
+        let bd = &f.blocks[b.index()];
+        total_params += bd.params.len();
+        total_insts += bd.insts.len();
+        let mut bh = FxHasher::default();
+        bd.params.len().hash(&mut bh);
+        for &p in &bd.params {
+            f.value_type(p).hash(&mut bh);
+        }
+        bd.insts.len().hash(&mut bh);
+        for &i in &bd.insts {
+            coarse_inst_hash(f, i, is_cand).hash(&mut bh);
+        }
+        let bval = bh.finish();
+        block_sum = block_sum.wrapping_add(bval);
+        block_xor ^= bval.rotate_left(17);
+    }
+    (total_params, total_insts, block_sum, block_xor).hash(&mut h);
+    h.finish()
+}
+
+fn add_pgo_block_count(a: u64, b: u64) -> u64 {
+    use crate::pgo::{PGO_COUNT_MAX, PGO_COUNT_UNKNOWN};
+    if a == PGO_COUNT_UNKNOWN || b == PGO_COUNT_UNKNOWN {
+        PGO_COUNT_UNKNOWN
+    } else {
+        a.saturating_add(b).min(PGO_COUNT_MAX)
+    }
+}
+
+/// Fold `dup`'s PGO entry and per-block execution counts into `rep`, mapping
+/// each canonical block index `k` through `rep_canon` and `dup_canon` so
+/// functions whose `Block` IDs were permuted differently (for example by PGO
+/// block layout) still sum matching CFG blocks 1:1.
+fn merge_pgo_counts(
+    rep: &mut Function,
+    dup: &Function,
+    rep_canon: Option<&[Block]>,
+    dup_canon: Option<&[Block]>,
+) {
+    let rep_orig_entry = rep.pgo_entry_count;
+    let dup_orig_entry = dup.pgo_entry_count;
+    rep.pgo_entry_count = match (rep_orig_entry, dup_orig_entry) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let nb = rep_canon.map_or(rep.blocks.len(), |c| c.len());
+    debug_assert_eq!(nb, dup_canon.map_or(dup.blocks.len(), |c| c.len()));
+    let rep_block = |k: usize| rep_canon.map_or(Block::new(k), |c| c[k]);
+    let dup_block = |k: usize| dup_canon.map_or(Block::new(k), |c| c[k]);
+
+    match (rep.pgo_block_counts.is_empty(), dup.pgo_block_counts.is_empty()) {
+        (true, true) => {}
+        (false, false) => {
+            if rep.pgo_block_counts.len() < rep.blocks.len() {
+                rep.pgo_block_counts.resize(rep.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
+            }
+            for k in 0..nb {
+                let rb = rep_block(k).index();
+                let db = dup_block(k).index();
+                let a = rep.pgo_block_counts[rb];
+                let b = dup
+                    .pgo_block_counts
+                    .get(db)
+                    .copied()
+                    .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                rep.pgo_block_counts[rb] = add_pgo_block_count(a, b);
+            }
+        }
+        (true, false) => {
+            // If `rep` had a positive entry count with no per-block counts,
+            // do not poison it with `dup`'s block counts (which may be all zero).
+            if !rep_orig_entry.is_some_and(|c| c > 0) {
+                let mut mapped = vec![0u64; rep.blocks.len()];
+                for k in 0..nb {
+                    let rb = rep_block(k).index();
+                    let db = dup_block(k).index();
+                    mapped[rb] = dup
+                        .pgo_block_counts
+                        .get(db)
+                        .copied()
+                        .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                }
+                rep.pgo_block_counts = mapped;
+            }
+        }
+        (false, true) => {
+            // If `dup` had a positive entry count with no per-block counts,
+            // `rep`'s per-block counts no longer reflect all executions.
+            if dup_orig_entry.is_some_and(|c| c > 0) {
+                rep.pgo_block_counts.clear();
+            }
+        }
+    }
 }
 
 /// Sentinel class id used to mask candidate callees during structural bucketing.
@@ -331,7 +605,7 @@ pub(crate) fn merge_direct_duplicates_pre_late(m: &mut Module) {
     merge_direct_duplicates_impl(m, true, None);
 }
 
-fn merge_direct_duplicates(m: &mut Module) {
+pub(crate) fn merge_direct_duplicates(m: &mut Module) {
     merge_direct_duplicates_impl(m, false, None);
 }
 
@@ -440,94 +714,266 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
     for &id in &candidates {
         is_cand[id.index()] = true;
     }
+    let module_has_pgo = candidates.iter().any(|&id| {
+        m.body(id)
+            .is_some_and(|f| f.pgo_entry_count.is_some() || !f.pgo_block_counts.is_empty())
+    });
     // Step 1: coarse structural partition ignoring which candidate callee a
     // direct call targets (fixed non-candidate callees stay exact).
+    // When PGO data is present, pre-bucket with a zero-allocation, block-order-
+    // invariant coarse key and only canonicalize (clone + compact) candidates
+    // in multi-member coarse buckets, dropping temporary clones per bucket so
+    // peak RSS stays bounded on large whole-program PGO builds.
     let nc = candidates.len();
     let threads = forge_ir::threads::limit().min(nc / 64 + 1);
-    let hashes: Vec<u64> = if threads <= 1 {
-        candidates
-            .iter()
-            .map(|&id| structural_fingerprint(m.body(id).unwrap(), m.decls.func(id), &is_cand, pre_late))
-            .collect()
-    } else {
-        let out: Vec<std::sync::atomic::AtomicU64> = (0..nc).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
-        let next = AtomicUsize::new(0);
-        let m_ref = &*m;
-        let is_cand_ref = &is_cand;
-        forge_ir::threads::run(threads, || {
-            loop {
-                let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= nc {
-                    break;
-                }
-                let id = candidates[k];
-                let h = structural_fingerprint(m_ref.body(id).unwrap(), m_ref.decls.func(id), is_cand_ref, pre_late);
-                out[k].store(h, Ordering::Relaxed);
-            }
-        });
-        out.into_iter().map(|a| a.into_inner()).collect()
-    };
     let all_same: Vec<u32> = is_cand.iter().map(|&c| if c { CAND_PLACEHOLDER } else { NOT_CAND }).collect();
     let mut class: Vec<u32> = vec![NOT_CAND; nf];
-    let mut groups: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
-    let mut buckets = FxHashMap::<u64, SmallVec<[u32; 1]>>::with_capacity_and_hasher(nc, Default::default());
-    for (&id, h) in candidates.iter().zip(hashes) {
-        let f = m.body(id).unwrap();
-        let decl = m.decls.func(id);
-        let key = helpers.map_or(h, |d| {
-            let mut hash = FxHasher::default();
-            (h, d.arms[&id].0).hash(&mut hash);
-            hash.finish()
-        });
-        let bucket = buckets.entry(key).or_default();
-        if let Some(&gid) = bucket.iter().find(|&&gid| {
-            let rep = groups[gid as usize][0];
-            if helpers.is_some_and(|h| h.arms[&id].0 != h.arms[&rep].0) {
-                return false;
-            }
-            let d = m.decls.func(rep);
-            let g = m.body(rep).unwrap();
-            // A body merged across different inline hints would hand the
-            // call sites of a `never` function to an `always` one (inlined
-            // by the late/tiny pass that runs after this merge), or lose an
-            // `always` one to a `never` representative.
-            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align, decl.inline) == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align, d.inline)
-                && decl.target_features == d.target_features
-                && same_tables(f, g)
-                && (!pre_late || same_pre_late_facts(f, g))
-                && (m.decls.whole_program || f.emit_order == g.emit_order)
-                && same_insts_modulo(f, g, &all_same)
-        }) {
-            class[id.index()] = gid;
-            groups[gid as usize].push(id);
-        } else {
-            let gid = groups.len() as u32;
-            class[id.index()] = gid;
-            groups.push(SmallVec::from_slice(&[id]));
-            bucket.push(gid);
-        }
-    }
-    let mut multi: Vec<SmallVec<[FuncId; 2]>> = groups.into_iter().filter(|g| g.len() > 1).collect();
-    if multi.is_empty() {
-        return;
-    }
-    let mut next_class = nc as u32;
-    // Pre-extract each non-singleton candidate's sequence of candidate callees
-    // (guaranteed to align 1:1 across members of the same structural group).
+    let mut multi: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
     let mut callees: FxHashMap<FuncId, SmallVec<[FuncId; 4]>> = FxHashMap::default();
-    for grp in &multi {
-        for &id in grp {
-            let f = m.body(id).unwrap();
-            let list: SmallVec<[FuncId; 4]> = f
-                .insts
+    let mut canon_blocks: FxHashMap<FuncId, Vec<Block>> = FxHashMap::default();
+    let mut next_class: u32;
+
+    if !module_has_pgo {
+        let hashes: Vec<u64> = if threads <= 1 {
+            candidates
                 .iter()
-                .filter_map(|d| match *d {
-                    InstData::Call { callee, .. } if is_cand[callee.index()] => Some(callee),
-                    _ => None,
-                })
-                .collect();
-            callees.insert(id, list);
+                .map(|&id| structural_fingerprint(m.body(id).unwrap(), m.decls.func(id), &is_cand, pre_late))
+                .collect()
+        } else {
+            let out: Vec<std::sync::atomic::AtomicU64> = (0..nc).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+            let next = AtomicUsize::new(0);
+            let m_ref = &*m;
+            let is_cand_ref = &is_cand;
+            forge_ir::threads::run(threads, || {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= nc {
+                        break;
+                    }
+                    let id = candidates[k];
+                    let h = structural_fingerprint(m_ref.body(id).unwrap(), m_ref.decls.func(id), is_cand_ref, pre_late);
+                    out[k].store(h, Ordering::Relaxed);
+                }
+            });
+            out.into_iter().map(|a| a.into_inner()).collect()
+        };
+        let mut groups: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
+        let mut buckets = FxHashMap::<u64, SmallVec<[u32; 1]>>::with_capacity_and_hasher(nc, Default::default());
+        for (&id, h) in candidates.iter().zip(hashes) {
+            let f = m.body(id).unwrap();
+            let decl = m.decls.func(id);
+            let key = helpers.map_or(h, |d| {
+                let mut hash = FxHasher::default();
+                (h, d.arms[&id].0).hash(&mut hash);
+                hash.finish()
+            });
+            let bucket = buckets.entry(key).or_default();
+            if let Some(&gid) = bucket.iter().find(|&&gid| {
+                let rep = groups[gid as usize][0];
+                if helpers.is_some_and(|h| h.arms[&id].0 != h.arms[&rep].0) {
+                    return false;
+                }
+                let d = m.decls.func(rep);
+                let g = m.body(rep).unwrap();
+                // A body merged across different inline hints would hand the
+                // call sites of a `never` function to an `always` one (inlined
+                // by the late/tiny pass that runs after this merge), or lose an
+                // `always` one to a `never` representative.
+                (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align, decl.inline)
+                    == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align, d.inline)
+                    && decl.target_features == d.target_features
+                    && same_tables(f, g)
+                    && (!pre_late || same_pre_late_facts(f, g))
+                    && (m.decls.whole_program || f.emit_order == g.emit_order)
+                    && same_insts_modulo(f, g, &all_same)
+            }) {
+                class[id.index()] = gid;
+                groups[gid as usize].push(id);
+            } else {
+                let gid = groups.len() as u32;
+                class[id.index()] = gid;
+                groups.push(SmallVec::from_slice(&[id]));
+                bucket.push(gid);
+            }
         }
+        multi = groups.into_iter().filter(|g| g.len() > 1).collect();
+        if multi.is_empty() {
+            return;
+        }
+        next_class = nc as u32;
+        // Pre-extract each non-singleton candidate's sequence of candidate callees
+        // (guaranteed to align 1:1 across members of the same structural group).
+        for grp in &multi {
+            for &id in grp {
+                let f = m.body(id).unwrap();
+                let list: SmallVec<[FuncId; 4]> = f
+                    .insts
+                    .iter()
+                    .filter_map(|d| match *d {
+                        InstData::Call { callee, .. } if is_cand[callee.index()] => Some(callee),
+                        _ => None,
+                    })
+                    .collect();
+                callees.insert(id, list);
+            }
+        }
+    } else {
+        let coarse_keys: Vec<u64> = if threads <= 1 {
+            candidates
+                .iter()
+                .map(|&id| {
+                    let dk = helpers.map(|h| h.arms[&id].0);
+                    coarse_pgo_fingerprint(m.body(id).unwrap(), m.decls.func(id), &is_cand, pre_late, dk)
+                })
+                .collect()
+        } else {
+            let out: Vec<std::sync::atomic::AtomicU64> = (0..nc).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+            let next = AtomicUsize::new(0);
+            let m_ref = &*m;
+            let is_cand_ref = &is_cand;
+            forge_ir::threads::run(threads, || {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= nc {
+                        break;
+                    }
+                    let id = candidates[k];
+                    let dk = helpers.map(|h| h.arms[&id].0);
+                    let h = coarse_pgo_fingerprint(m_ref.body(id).unwrap(), m_ref.decls.func(id), is_cand_ref, pre_late, dk);
+                    out[k].store(h, Ordering::Relaxed);
+                }
+            });
+            out.into_iter().map(|a| a.into_inner()).collect()
+        };
+        let mut coarse_groups: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
+        let mut coarse_map = FxHashMap::<u64, usize>::with_capacity_and_hasher(nc, Default::default());
+        for (&id, key) in candidates.iter().zip(coarse_keys) {
+            match coarse_map.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    coarse_groups[*e.get()].push(id);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let idx = coarse_groups.len();
+                    e.insert(idx);
+                    coarse_groups.push(SmallVec::from_slice(&[id]));
+                }
+            }
+        }
+        let mut next_gid = 0u32;
+        for cgrp in coarse_groups {
+            if cgrp.len() == 1 {
+                class[cgrp[0].index()] = next_gid;
+                next_gid += 1;
+                continue;
+            }
+            let c_len = cgrp.len();
+            let c_threads = threads.min(c_len / 64 + 1);
+            let (hashes, mut views): (Vec<u64>, Vec<CanonView>) = if c_threads <= 1 {
+                let mut hashes = Vec::with_capacity(c_len);
+                let mut views = Vec::with_capacity(c_len);
+                for &id in &cgrp {
+                    let orig = m.body(id).unwrap();
+                    let canon = canonicalize_for_merge(orig);
+                    let view = canon.as_ref().map_or(orig, |(f, _)| f);
+                    hashes.push(structural_fingerprint(view, m.decls.func(id), &is_cand, pre_late));
+                    views.push(canon);
+                }
+                (hashes, views)
+            } else {
+                let slots: Vec<OnceLock<(u64, CanonView)>> = (0..c_len).map(|_| OnceLock::new()).collect();
+                let next = AtomicUsize::new(0);
+                let m_ref = &*m;
+                let is_cand_ref = &is_cand;
+                let cgrp_ref = &cgrp;
+                forge_ir::threads::run(c_threads, || {
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= c_len {
+                            break;
+                        }
+                        let id = cgrp_ref[k];
+                        let orig = m_ref.body(id).unwrap();
+                        let canon = canonicalize_for_merge(orig);
+                        let view = canon.as_ref().map_or(orig, |(f, _)| f);
+                        let h = structural_fingerprint(view, m_ref.decls.func(id), is_cand_ref, pre_late);
+                        let _ = slots[k].set((h, canon));
+                    }
+                });
+                let mut hashes = Vec::with_capacity(c_len);
+                let mut views = Vec::with_capacity(c_len);
+                for slot in slots {
+                    let (h, c) = slot.into_inner().unwrap();
+                    hashes.push(h);
+                    views.push(c);
+                }
+                (hashes, views)
+            };
+            let mut local_groups: Vec<SmallVec<[usize; 2]>> = Vec::new();
+            let mut fine_buckets = FxHashMap::<u64, SmallVec<[usize; 1]>>::with_capacity_and_hasher(c_len, Default::default());
+            for (idx, (&id, h)) in cgrp.iter().zip(hashes).enumerate() {
+                let f = views[idx].as_ref().map_or_else(|| m.body(id).unwrap(), |(f, _)| f);
+                let decl = m.decls.func(id);
+                let key = helpers.map_or(h, |d| {
+                    let mut hash = FxHasher::default();
+                    (h, d.arms[&id].0).hash(&mut hash);
+                    hash.finish()
+                });
+                let bucket = fine_buckets.entry(key).or_default();
+                if let Some(&lgid) = bucket.iter().find(|&&lgid| {
+                    let rep_idx = local_groups[lgid][0];
+                    let rep = cgrp[rep_idx];
+                    if helpers.is_some_and(|h| h.arms[&id].0 != h.arms[&rep].0) {
+                        return false;
+                    }
+                    let d = m.decls.func(rep);
+                    let g = views[rep_idx].as_ref().map_or_else(|| m.body(rep).unwrap(), |(f, _)| f);
+                    (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align, decl.inline)
+                        == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align, d.inline)
+                        && decl.target_features == d.target_features
+                        && same_tables(f, g)
+                        && (!pre_late || same_pre_late_facts(f, g))
+                        && same_insts_modulo(f, g, &all_same)
+                }) {
+                    local_groups[lgid].push(idx);
+                } else {
+                    let lgid = local_groups.len();
+                    local_groups.push(SmallVec::from_slice(&[idx]));
+                    bucket.push(lgid);
+                }
+            }
+            for lgrp in local_groups {
+                let gid = next_gid;
+                next_gid += 1;
+                for &idx in &lgrp {
+                    class[cgrp[idx].index()] = gid;
+                }
+                if lgrp.len() > 1 {
+                    let mut grp = SmallVec::with_capacity(lgrp.len());
+                    for &idx in &lgrp {
+                        let id = cgrp[idx];
+                        grp.push(id);
+                        let f = views[idx].as_ref().map_or_else(|| m.body(id).unwrap(), |(f, _)| f);
+                        let list: SmallVec<[FuncId; 4]> = f
+                            .insts
+                            .iter()
+                            .filter_map(|d| match *d {
+                                InstData::Call { callee, .. } if is_cand[callee.index()] => Some(callee),
+                                _ => None,
+                            })
+                            .collect();
+                        callees.insert(id, list);
+                        if let Some((_, order)) = views[idx].take() {
+                            canon_blocks.insert(id, order);
+                        }
+                    }
+                    multi.push(grp);
+                }
+            }
+        }
+        if multi.is_empty() {
+            return;
+        }
+        next_class = next_gid;
     }
     // Step 2: partition refinement (bisimulation) to fixpoint. Handles
     // self-recursion, mutual recursion, and arbitrarily deep call chains.
@@ -598,27 +1044,102 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
     let musttail = MustTail::new(&m.decls);
     for grp in multi {
         // Prefer an address-taken member as representative so non-address-taken
-        // duplicates can be deleted outright without adding a thunk.
-        let rep = grp.iter().copied().find(|id| address_taken.contains(id.index())).unwrap_or(grp[0]);
+        // duplicates can be deleted outright without adding a thunk; break ties
+        // by highest PGO entry count and then least restrictive `opt_size`
+        // (keeping the first member on equal keys for deterministic output).
+        let rep = {
+            let rep_key = |id: FuncId| {
+                let body = m.body(id);
+                (
+                    address_taken.contains(id.index()),
+                    body.and_then(|f| f.pgo_entry_count).unwrap_or(0),
+                    u8::MAX - body.map_or(0, |f| f.opt_size.level()),
+                )
+            };
+            let mut best = grp[0];
+            let mut best_key = rep_key(best);
+            for &id in &grp[1..] {
+                let key = rep_key(id);
+                if key > best_key {
+                    best = id;
+                    best_key = key;
+                }
+            }
+            best
+        };
+        let rep_canon = canon_blocks.get(&rep).map(Vec::as_slice);
+        let mut rep_body = m.bodies[rep.index()].take().unwrap();
+        let nb = rep_canon.map_or(rep_body.blocks.len(), |c| c.len());
+        let rep_block = |k: usize| rep_canon.map_or(Block::new(k), |c| c[k]);
+        let mut all_cold: SmallVec<[bool; 16]> = (0..nb).map(|k| rep_body.blocks[rep_block(k).index()].cold).collect();
+        let mut any_cold: SmallVec<[bool; 16]> = all_cold.clone();
+        let mut best_emit_count = rep_body.pgo_entry_count.unwrap_or(0);
+        let mut best_emit_order: Option<Vec<Block>> = None;
         for &dup in &grp {
             if dup == rep {
                 continue;
             }
+            let dup_canon = canon_blocks.get(&dup).map(Vec::as_slice);
+            let dup_block = |k: usize| dup_canon.map_or(Block::new(k), |c| c[k]);
+            let dup_body = m.body(dup).unwrap();
+            // Do not let a size-optimized duplicate (e.g. a cold `-Oz` copy)
+            // downgrade a speed-optimized peer before `pgo_split` / codegen.
+            if !pre_late && dup_body.opt_size < rep_body.opt_size {
+                rep_body.opt_size = dup_body.opt_size;
+            }
+            for k in 0..nb {
+                let c = dup_body.blocks[dup_block(k).index()].cold;
+                all_cold[k] &= c;
+                any_cold[k] |= c;
+            }
+            if !dup_body.emit_order.is_empty() && dup_body.pgo_entry_count.unwrap_or(0) > best_emit_count {
+                let mut dup_to_rep = vec![Block::INVALID; dup_body.blocks.len()];
+                for k in 0..nb {
+                    dup_to_rep[dup_block(k).index()] = rep_block(k);
+                }
+                let mapped: Vec<Block> = dup_body
+                    .emit_order
+                    .iter()
+                    .filter_map(|&b| {
+                        let t = dup_to_rep.get(b.index()).copied().unwrap_or(Block::INVALID);
+                        t.is_valid().then_some(t)
+                    })
+                    .collect();
+                if mapped.len() == rep_body.layout.len() {
+                    best_emit_count = dup_body.pgo_entry_count.unwrap_or(0);
+                    best_emit_order = Some(mapped);
+                }
+            }
+            merge_pgo_counts(&mut rep_body, dup_body, rep_canon, dup_canon);
             canonical[dup.index()] = rep;
             if !address_taken.contains(dup.index()) {
                 m.bodies[dup.index()] = None;
-            } else if let Some(f) = m.body(dup)
-                && f.num_live_insts() > 10
-                && f.sig.variadic_from.is_none()
-                && f.sig.call_conv == CallConv::default()
-                && !f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
+            } else if dup_body.num_live_insts() > 10
+                && dup_body.sig.variadic_from.is_none()
+                && dup_body.sig.call_conv == CallConv::default()
+                && !dup_body.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
                 // Named by its address, a duplicate that leaves with a
                 // guaranteed tail call keeps its body.
-                && !musttail.in_body(f)
+                && !musttail.in_body(dup_body)
             {
                 thunks.push((dup, rep));
             }
         }
+        let entry_idx = rep_body.entry_block().map(|b| b.index());
+        let hot_pgo = crate::pgo::has_hot_pgo(&rep_body);
+        for k in 0..nb {
+            let rb = rep_block(k).index();
+            let zero_in_hot = hot_pgo
+                && Some(rb) != entry_idx
+                && rep_body.pgo_block_counts.get(rb).copied() == Some(0);
+            // Preserve `all_cold[k]` for non-zero blocks so blocks marked cold
+            // in every member (such as trap or landing-pad blocks) stay cold.
+            rep_body.blocks[rb].cold = if zero_in_hot { any_cold[k] } else { all_cold[k] };
+        }
+        if let Some(order) = best_emit_order {
+            rep_body.emit_order = order;
+        }
+        m.bodies[rep.index()] = Some(rep_body);
     }
     for f in m.bodies.iter_mut().flatten() {
         for d in &mut f.insts {
@@ -675,10 +1196,18 @@ pub fn run(m: &mut Module) {
 /// parameterized merging of warm functions at `-Os` and above
 /// (`size_level > 0`), shared-callee merging of warm functions only at `-Oz`
 /// (`size_level > 1`).
+#[cfg(test)]
 pub fn run_sized(m: &mut Module, size_level: u8) {
+    run_sized_inner(m, size_level, true);
+}
+
+/// Runs parameterized and shared-callee merging (plus direct-duplicate merging
+/// when `run_direct` is true; `lib.rs` passes `false` when a pre-`pgo_split`
+/// direct pass just ran and `pgo_split` outlined no new cold helpers).
+pub(crate) fn run_sized_inner(m: &mut Module, size_level: u8, run_direct: bool) {
     let timing = crate::options().time;
     let t0 = timing.then(std::time::Instant::now);
-    if std::env::var_os("FORGE_NO_ICF").is_none() {
+    if run_direct && std::env::var_os("FORGE_NO_ICF").is_none() {
         merge_direct_duplicates(m);
     }
     let direct_ms = t0.map(|t| t.elapsed().as_secs_f64() * 1e3);
@@ -3512,9 +4041,10 @@ block0(n: i64):
     /// A body its producing crate already optimized (`pre_opt`) and a fresh
     /// one make different inlining decisions in the late pipeline: the
     /// inliner judges a callee once in the first and afresh in the second.
-    /// The pre-late merge keeps `opt_cap`, `opt_size`, argument facts and
-    /// PGO counts apart for the same reason; `pre_opt`, which the late
-    /// inliner reads, was not in that list.
+    /// The pre-late merge keeps `opt_cap`, `opt_size` and argument facts apart
+    /// for the same reason (while PGO counts are summed into the merged
+    /// representative); `pre_opt`, which the late inliner reads, was not in
+    /// that list.
     #[test]
     fn pre_late_merge_keeps_pre_opt_apart() {
         let mut m = forge_ir::parse::parse_module(r#"
@@ -4513,5 +5043,700 @@ block0(x: i64):
             "large non-cold vtable entry must still keep differing loop calls direct:\n{looped}"
         );
         assert_eq!(eval(&looped, 3), lb);
+    }
+
+    #[test]
+    fn direct_duplicates_merge_across_different_pgo_counts_and_sum_counts() {
+        let eval = |m: &Module, x: i64| Interpreter::new(m).call("driver", &[Val::i64(x)]).unwrap();
+
+        // Subcase 1: identical block order, different entry and block counts.
+        let same_order_src = r#"
+func @a(i64) -> i64 local {
+block0(x: i64):
+  c0 = iconst.i64 5
+  cond = icmp sgt x, c0
+  brif cond, block1, block2
+block1:
+  r1 = imul x, c0
+  return r1
+block2:
+  r2 = iadd x, c0
+  return r2
+}
+func @b(i64) -> i64 local {
+block0(x: i64):
+  c0 = iconst.i64 5
+  cond = icmp sgt x, c0
+  brif cond, block1, block2
+block1:
+  r1 = imul x, c0
+  return r1
+block2:
+  r2 = iadd x, c0
+  return r2
+}
+func @driver(i64) -> i64 export {
+block0(x: i64):
+  p = call @a(x)
+  q = call @b(x)
+  s = iadd p, q
+  return s
+}
+"#;
+        for pre_late in [true, false] {
+            let mut m = forge_ir::parse::parse_module(same_order_src).unwrap();
+            m.decls.whole_program = true;
+            let a = m.decls.func_by_name("a").unwrap();
+            let b = m.decls.func_by_name("b").unwrap();
+            {
+                let fa = m.bodies[a.index()].as_mut().unwrap();
+                fa.pgo_entry_count = Some(700);
+                fa.pgo_block_counts = vec![700, 600, 100];
+                let fb = m.bodies[b.index()].as_mut().unwrap();
+                fb.pgo_entry_count = Some(300);
+                fb.pgo_block_counts = vec![300, 50, 250];
+            }
+            let before = [0, 5, 9].map(|x| eval(&m, x));
+            if pre_late {
+                merge_direct_duplicates_pre_late(&mut m);
+            } else {
+                merge_direct_duplicates(&mut m);
+            }
+            forge_ir::verify::verify_module(&m).unwrap();
+            let surviving: Vec<_> = [a, b].into_iter().filter(|&id| m.body(id).is_some()).collect();
+            assert_eq!(surviving.len(), 1, "pre_late={pre_late}: duplicates should merge:\n{m}");
+            let rep = m.body(surviving[0]).unwrap();
+            assert_eq!(rep.pgo_entry_count, Some(1000), "pre_late={pre_late}");
+            assert_eq!(rep.pgo_block_counts, vec![1000, 650, 350], "pre_late={pre_late}");
+            assert_eq!([0, 5, 9].map(|x| eval(&m, x)), before);
+        }
+
+        // Subcase 2: structurally identical CFGs with genuinely swapped `Block` IDs
+        // (`Block(1)` = else, `Block(2)` = then in `@b`, after `compact`, while
+        // `@a` has `Block(1)` = then, `Block(2)` = else). Counts must map by CFG
+        // block, never by raw `Block::index()`.
+        for (a_hotter, pre_late) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut m = forge_ir::parse::parse_module(same_order_src).unwrap();
+            m.decls.whole_program = true;
+            let a = m.decls.func_by_name("a").unwrap();
+            let b = m.decls.func_by_name("b").unwrap();
+            // Swap `b`'s block layout (`[entry, else, then]`) and compact so
+            // `b` has `Block(1) = else` and `Block(2) = then` (`brif cond, block2, block1`).
+            {
+                let fb = m.bodies[b.index()].as_mut().unwrap();
+                fb.layout.swap(1, 2);
+                crate::compact::compact(fb);
+                let term = fb.terminator(fb.entry_block().unwrap()).unwrap();
+                let InstData::Brif { then_dest, else_dest, .. } = *fb.inst(term) else {
+                    panic!("expected brif");
+                };
+                assert_eq!(else_dest.block, Block::new(1));
+                assert_eq!(then_dest.block, Block::new(2));
+            }
+            if a_hotter {
+                let fa = m.bodies[a.index()].as_mut().unwrap();
+                fa.pgo_entry_count = Some(700);
+                fa.pgo_block_counts = vec![700, 600, 100]; // entry=700, then=600, else=100
+                let fb = m.bodies[b.index()].as_mut().unwrap();
+                fb.pgo_entry_count = Some(300);
+                fb.pgo_block_counts = vec![300, 250, 50]; // entry=300, else=250, then=50
+            } else {
+                let fa = m.bodies[a.index()].as_mut().unwrap();
+                fa.pgo_entry_count = Some(300);
+                fa.pgo_block_counts = vec![300, 50, 250]; // entry=300, then=50, else=250
+                let fb = m.bodies[b.index()].as_mut().unwrap();
+                fb.pgo_entry_count = Some(700);
+                fb.pgo_block_counts = vec![700, 100, 600]; // entry=700, else=100, then=600
+            }
+            let before = [0, 5, 9].map(|x| eval(&m, x));
+            if pre_late {
+                merge_direct_duplicates_pre_late(&mut m);
+            } else {
+                merge_direct_duplicates(&mut m);
+            }
+            forge_ir::verify::verify_module(&m).unwrap();
+            let surviving: Vec<_> = [a, b].into_iter().filter(|&id| m.body(id).is_some()).collect();
+            assert_eq!(surviving.len(), 1, "a_hotter={a_hotter} pre_late={pre_late}:\n{m}");
+            let rep_id = surviving[0];
+            let rep = m.body(rep_id).unwrap();
+            assert_eq!(rep.pgo_entry_count, Some(1000));
+            if rep_id == a {
+                // @a: block0=entry, block1=then(600+50=650), block2=else(100+250=350)
+                assert_eq!(rep.pgo_block_counts, vec![1000, 650, 350]);
+            } else {
+                // @b: block0=entry, block1=else(100+250=350), block2=then(600+50=650)
+                assert_eq!(rep.pgo_block_counts, vec![1000, 350, 650]);
+            }
+            assert_eq!([0, 5, 9].map(|x| eval(&m, x)), before);
+        }
+
+        // Subcase 3: saturating arithmetic clamps block counts at `PGO_COUNT_MAX`
+        // (never colliding with `PGO_COUNT_UNKNOWN`) and handles `Some + None`.
+        {
+            let mut m = forge_ir::parse::parse_module(same_order_src).unwrap();
+            m.decls.whole_program = true;
+            let a = m.decls.func_by_name("a").unwrap();
+            let b = m.decls.func_by_name("b").unwrap();
+            let fa = m.bodies[a.index()].as_mut().unwrap();
+            fa.pgo_entry_count = Some(u64::MAX - 5);
+            fa.pgo_block_counts = vec![crate::pgo::PGO_COUNT_MAX - 5, 10, 0];
+            let fb = m.bodies[b.index()].as_mut().unwrap();
+            fb.pgo_entry_count = Some(100);
+            fb.pgo_block_counts = vec![100, 20, 0];
+            merge_direct_duplicates_pre_late(&mut m);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let rep_id = [a, b].into_iter().find(|&id| m.body(id).is_some()).unwrap();
+            let rep = m.body(rep_id).unwrap();
+            assert_eq!(rep.pgo_entry_count, Some(u64::MAX));
+            assert_eq!(rep.pgo_block_counts, vec![crate::pgo::PGO_COUNT_MAX, 30, 0]);
+            assert_ne!(rep.pgo_block_counts[0], crate::pgo::PGO_COUNT_UNKNOWN);
+        }
+        {
+            let mut m = forge_ir::parse::parse_module(same_order_src).unwrap();
+            m.decls.whole_program = true;
+            let a = m.decls.func_by_name("a").unwrap();
+            let b = m.decls.func_by_name("b").unwrap();
+            // @a has None, @b has Some with swapped block order (`Block(1)=else, Block(2)=then`).
+            let fb = m.bodies[b.index()].as_mut().unwrap();
+            fb.layout.swap(1, 2);
+            crate::compact::compact(fb);
+            fb.pgo_entry_count = Some(400);
+            fb.pgo_block_counts = vec![400, 120, 280];
+            merge_direct_duplicates_pre_late(&mut m);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let rep_id = [a, b].into_iter().find(|&id| m.body(id).is_some()).unwrap();
+            let rep = m.body(rep_id).unwrap();
+            assert_eq!(rep.pgo_entry_count, Some(400));
+            if rep_id == b {
+                assert_eq!(rep.pgo_block_counts, vec![400, 120, 280]);
+            } else {
+                assert_eq!(rep.pgo_block_counts, vec![400, 280, 120]);
+            }
+        }
+    }
+
+    #[test]
+    fn hot_and_cold_identical_duplicates_merge_before_pgo_split_and_stay_hot() {
+        let build_module = |whole_program: bool, cold_addr_taken: bool| {
+            let mut src = String::from("decl @sink(i64) -> i64 import nounwind\n");
+            // Two identical functions whose `block1` has > 12 instructions so
+            // `pgo_split` splits it when zero-count inside a hot function, and
+            // whose total size + external calls prevent inlining into `@driver`.
+            for name in ["f_cold", "f_hot"] {
+                src += &format!(
+                    r#"
+func @{name}(i64) -> i64 local {{
+block0(x: i64):
+  z = iconst.i64 0
+  cond = icmp eq x, z
+  brif cond, block1, block2
+block1:
+  c1 = iconst.i64 17
+  t0 = call @sink(x)
+  t1 = iadd t0, c1
+  t2 = imul t1, c1
+  t3 = call @sink(t2)
+  t4 = bxor t3, t1
+  t5 = iadd t4, c1
+  t6 = imul t5, t2
+  t7 = call @sink(t6)
+  t8 = iadd t7, t4
+  t9 = imul t8, c1
+  t10 = bxor t9, t6
+  t11 = iadd t10, t8
+  return t11
+block2:
+  c2 = iconst.i64 31
+  h0 = call @sink(x)
+  h1 = iadd h0, c2
+  h2 = imul h1, c2
+  h3 = call @sink(h2)
+  h4 = iadd h3, h1
+  h5 = bxor h4, h2
+  h6 = iadd h5, c2
+  h7 = imul h6, h1
+  h8 = call @sink(h7)
+  h9 = iadd h8, h5
+  return h9
+}}
+"#
+                );
+            }
+            // Call each helper from multiple call sites so the inliner keeps
+            // them out-of-line in both whole-program and single-crate modes.
+            if cold_addr_taken {
+                src += "data @vtable export rodata align 8 zero 8 reloc 0 @f_cold\n";
+                src += r#"
+func @driver(i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(x: i64):
+  vt = symbol_addr @vtable
+  fp = load.i64 vt
+  a = call_indirect sig0, fp(x)
+  b0 = call @f_hot(x)
+  b1 = call @f_hot(b0)
+  b2 = call @f_hot(b1)
+  b3 = call @f_hot(b2)
+  c0 = call @f_cold(x)
+  c1 = call @f_cold(c0)
+  c2 = call @f_cold(c1)
+  c3 = call @f_cold(c2)
+  s0 = iadd a, b3
+  s1 = iadd s0, c3
+  return s1
+}
+"#;
+            } else {
+                src += r#"
+func @driver(i64) -> i64 export {
+block0(x: i64):
+  a0 = call @f_cold(x)
+  a1 = call @f_cold(a0)
+  a2 = call @f_cold(a1)
+  a3 = call @f_cold(a2)
+  b0 = call @f_hot(x)
+  b1 = call @f_hot(b0)
+  b2 = call @f_hot(b1)
+  b3 = call @f_hot(b2)
+  s = iadd a3, b3
+  return s
+}
+"#;
+            }
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            m.decls.whole_program = whole_program;
+            let f_cold = m.decls.func_by_name("f_cold").unwrap();
+            let f_hot = m.decls.func_by_name("f_hot").unwrap();
+            {
+                let fc = m.bodies[f_cold.index()].as_mut().unwrap();
+                fc.pgo_entry_count = Some(0);
+                fc.pgo_block_counts = vec![0, 0, 0];
+                let fh = m.bodies[f_hot.index()].as_mut().unwrap();
+                fh.pgo_entry_count = Some(1000);
+                fh.pgo_block_counts = vec![1000, 0, 1000];
+            }
+            m
+        };
+        let eval = |m: &Module, x: i64| {
+            let mut interp = Interpreter::new(m);
+            interp.register_host("sink", |_, args| Ok(vec![Val::i64(args[0].bits.wrapping_mul(3).wrapping_add(1) as i64)]));
+            interp.call("driver", &[Val::i64(x)]).unwrap()
+        };
+
+        for (whole_program, cold_addr_taken, cold_pre_opt) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let mut m = build_module(whole_program, cold_addr_taken);
+            if cold_pre_opt {
+                let f_cold = m.decls.func_by_name("f_cold").unwrap();
+                m.bodies[f_cold.index()].as_mut().unwrap().pre_opt = true;
+            }
+            let before = [0, 7].map(|x| eval(&m, x));
+
+            crate::optimize_module(&mut m, crate::OptLevel::O2);
+            forge_ir::verify::verify_module(&m).unwrap();
+
+            let f_cold = m.decls.func_by_name("f_cold").unwrap();
+            let f_hot = m.decls.func_by_name("f_hot").unwrap();
+            let surviving: Vec<_> = [f_cold, f_hot]
+                .into_iter()
+                .filter(|&id| m.body(id).is_some())
+                .collect();
+            assert_eq!(
+                surviving.len(),
+                1,
+                "whole_program={whole_program} cold_addr_taken={cold_addr_taken} cold_pre_opt={cold_pre_opt}: expected merge before pgo_split:\n{m}"
+            );
+            let rep_id = surviving[0];
+            if cold_addr_taken {
+                assert_eq!(rep_id, f_cold, "address-taken f_cold must be representative");
+            }
+            let rep = m.body(rep_id).unwrap();
+            assert_eq!(
+                rep.pgo_entry_count,
+                Some(1000),
+                "surviving representative must stay hot (entry_count=1000)"
+            );
+            // Only one `.cold.` helper should be outlined for the single merged body.
+            let cold_helpers = m
+                .defined_funcs()
+                .filter(|(id, _)| m.decls.func(*id).name.contains(".cold."))
+                .count();
+            assert_eq!(cold_helpers, 1, "expected 1 split cold helper:\n{m}");
+
+            // Representative must remain in the hot partition of C3/HFSort layout.
+            let c3 = crate::pgo::compute_c3_layout(&m);
+            assert!(
+                !c3.is_cold[rep_id.index()],
+                "merged representative must stay hot in C3 layout (whole_program={whole_program}, cold_addr_taken={cold_addr_taken}, cold_pre_opt={cold_pre_opt})"
+            );
+
+            assert_eq!([0, 7].map(|x| eval(&m, x)), before);
+        }
+    }
+
+    #[test]
+    fn pgo_insensitive_direct_merge_still_respects_non_pgo_attributes() {
+        let src = r#"
+func @base(i64) -> i64 local {
+block0(x: i64):
+  c = iconst.i64 9
+  y = iadd x, c
+  return y
+}
+func @diff_opt_size(i64) -> i64 local {
+block0(x: i64):
+  c = iconst.i64 9
+  y = iadd x, c
+  return y
+}
+func @diff_cold(i64) -> i64 local cold {
+block0(x: i64):
+  c = iconst.i64 9
+  y = iadd x, c
+  return y
+}
+func @diff_features(i64) -> i64 local {
+block0(x: i64):
+  c = iconst.i64 9
+  y = iadd x, c
+  return y
+}
+func @diff_abi(i64) -> i64 local {
+block0(x: i64):
+  c = iconst.i64 9
+  y = iadd x, c
+  return y
+}
+func @diff_align(i64) -> i64 local {
+block0(x: i64):
+  c = iconst.i64 9
+  y = iadd x, c
+  return y
+}
+func @diff_body(i64) -> i64 local {
+block0(x: i64):
+  c = iconst.i64 11
+  y = iadd x, c
+  return y
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        m.decls.whole_program = true;
+        let fid = |m: &Module, name: &str| m.decls.func_by_name(name).unwrap();
+        let names = [
+            "base",
+            "diff_opt_size",
+            "diff_cold",
+            "diff_features",
+            "diff_abi",
+            "diff_align",
+            "diff_body",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let id = fid(&m, name);
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some((i as u64 + 1) * 100);
+            f.pgo_block_counts = vec![(i as u64 + 1) * 100];
+        }
+        let opt_size_id = fid(&m, "diff_opt_size");
+        m.bodies[opt_size_id.index()].as_mut().unwrap().opt_size = OptSize::Size;
+        let feat_id = fid(&m, "diff_features");
+        m.decls.funcs[feat_id.index()].target_features = TargetFeatures::new(vec!["avx2".into()]);
+        let abi_id = fid(&m, "diff_abi");
+        m.decls.funcs[abi_id.index()].sig.call_conv = CallConv::Win64;
+        m.bodies[abi_id.index()].as_mut().unwrap().sig.call_conv = CallConv::Win64;
+        let align_id = fid(&m, "diff_align");
+        m.decls.funcs[align_id.index()].align = 64;
+
+        let before_count = m.defined_funcs().count();
+        merge_direct_duplicates_pre_late(&mut m);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(
+            m.defined_funcs().count(),
+            before_count,
+            "non-PGO attribute/body differences must still prevent pre-late merge:\n{m}"
+        );
+
+        // Post-late merge ignores `opt_size` (late pipeline already ran), so
+        // only `diff_opt_size` may fold with `base`; all other differences stay apart.
+        merge_direct_duplicates(&mut m);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(m.defined_funcs().count(), before_count - 1, "{m}");
+        for kept in ["diff_cold", "diff_features", "diff_abi", "diff_align", "diff_body"] {
+            assert!(
+                m.body(fid(&m, kept)).is_some(),
+                "{kept} must not merge with base:\n{m}"
+            );
+        }
+    }
+
+    #[test]
+    fn pgo_coarse_bucketing_skips_canonical_clones_for_singletons() {
+        let mut src = String::new();
+        // Two identical candidates (dup_b will have swapped block IDs).
+        for name in ["dup_a", "dup_b"] {
+            src += &format!(
+                r#"
+func @{name}(i64) -> i64 local {{
+block0(x: i64):
+  c0 = iconst.i64 5
+  cond = icmp sgt x, c0
+  brif cond, block1, block2
+block1:
+  r1 = imul x, c0
+  return r1
+block2:
+  r2 = iadd x, c0
+  return r2
+}}
+"#
+            );
+        }
+        // Ten unique singleton candidates whose layouts will also be permuted
+        // out of DFS order so `canonicalize_for_merge` would clone every one
+        // of them if coarse pre-bucketing did not filter singletons first.
+        for i in 0..10 {
+            let k = 100 + i;
+            src += &format!(
+                r#"
+func @uniq_{i}(i64) -> i64 local {{
+block0(x: i64):
+  c0 = iconst.i64 {k}
+  cond = icmp sgt x, c0
+  brif cond, block1, block2
+block1:
+  r1 = imul x, c0
+  return r1
+block2:
+  r2 = iadd x, c0
+  return r2
+}}
+"#
+            );
+        }
+        src += r#"
+func @driver(i64) -> i64 export {
+block0(x: i64):
+  a = call @dup_a(x)
+  b = call @dup_b(x)
+  s = iadd a, b
+  return s
+}
+"#;
+        for pre_late in [true, false] {
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            m.decls.whole_program = true;
+            let dup_a = m.decls.func_by_name("dup_a").unwrap();
+            let dup_b = m.decls.func_by_name("dup_b").unwrap();
+            {
+                let fa = m.bodies[dup_a.index()].as_mut().unwrap();
+                fa.pgo_entry_count = Some(600);
+                fa.pgo_block_counts = vec![600, 500, 100];
+                let fb = m.bodies[dup_b.index()].as_mut().unwrap();
+                fb.layout.swap(1, 2);
+                crate::compact::compact(fb);
+                fb.pgo_entry_count = Some(400);
+                fb.pgo_block_counts = vec![400, 350, 50]; // entry=400, else=350, then=50
+            }
+            for i in 0..10 {
+                let id = m.decls.func_by_name(&format!("uniq_{i}")).unwrap();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                f.layout.swap(1, 2);
+                crate::compact::compact(f);
+                f.pgo_entry_count = Some(10 + i as u64);
+                f.pgo_block_counts = vec![10 + i as u64, 5, 5 + i as u64];
+            }
+
+            CANON_CLONE_COUNT.with(|c| c.set(0));
+            if pre_late {
+                merge_direct_duplicates_pre_late(&mut m);
+            } else {
+                merge_direct_duplicates(&mut m);
+            }
+            let clones = CANON_CLONE_COUNT.with(|c| c.get());
+            forge_ir::verify::verify_module(&m).unwrap();
+
+            assert_eq!(
+                clones, 1,
+                "pre_late={pre_late}: only non-identity member of multi-member coarse bucket (dup_b) may clone"
+            );
+            assert!(m.body(dup_a).is_some());
+            assert!(m.body(dup_b).is_none());
+            let rep = m.body(dup_a).unwrap();
+            assert_eq!(rep.pgo_entry_count, Some(1000));
+            assert_eq!(rep.pgo_block_counts, vec![1000, 550, 450]);
+            for i in 0..10 {
+                let id = m.decls.func_by_name(&format!("uniq_{i}")).unwrap();
+                assert!(m.body(id).is_some(), "uniq_{i} must remain unmerged");
+            }
+        }
+    }
+
+    #[test]
+    fn pgo_merge_preserves_trap_cold_flags_and_fast_opt_size() {
+        // Subcase 1: a block marked cold in every member (such as a trap or
+        // landing-pad block) must stay cold even with a non-zero combined PGO
+        // count, while a block cold in only one member becomes warm.
+        let trap_src = r#"
+func @t0(i64) -> i64 local {
+block0(x: i64):
+  z = iconst.i64 0
+  c = icmp eq x, z
+  brif c, block1, block2
+block1:
+  trap 1
+block2:
+  r = iadd x, x
+  return r
+}
+func @t1(i64) -> i64 local {
+block0(x: i64):
+  z = iconst.i64 0
+  c = icmp eq x, z
+  brif c, block1, block2
+block1:
+  trap 1
+block2:
+  r = iadd x, x
+  return r
+}
+func @driver(i64) -> i64 export {
+block0(x: i64):
+  a = call @t0(x)
+  b = call @t1(a)
+  return b
+}
+"#;
+        {
+            let mut m = forge_ir::parse::parse_module(trap_src).unwrap();
+            m.decls.whole_program = true;
+            let t0 = m.decls.func_by_name("t0").unwrap();
+            let t1 = m.decls.func_by_name("t1").unwrap();
+            {
+                let f0 = m.bodies[t0.index()].as_mut().unwrap();
+                f0.blocks[1].cold = true;
+                f0.blocks[2].cold = true;
+                f0.pgo_entry_count = Some(1000);
+                f0.pgo_block_counts = vec![1000, 5, 995];
+                let f1 = m.bodies[t1.index()].as_mut().unwrap();
+                f1.blocks[1].cold = true;
+                f1.blocks[2].cold = false;
+                f1.pgo_entry_count = Some(200);
+                f1.pgo_block_counts = vec![200, 3, 197];
+            }
+            merge_direct_duplicates(&mut m);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let rep = m.body(t0).unwrap();
+            assert!(m.body(t1).is_none());
+            assert_eq!(rep.pgo_block_counts, vec![1200, 8, 1192]);
+            assert!(
+                rep.blocks[1].cold,
+                "trap block marked cold in every member must stay cold even with count > 0"
+            );
+            assert!(
+                !rep.blocks[2].cold,
+                "block warm in a member with count > 0 should not stay cold"
+            );
+        }
+
+        // Subcase 2: a cold address-taken `-Oz` (`MinSize`) duplicate merging
+        // with a hot O2 (`OptSize::None`) peer before `pgo_split` must not
+        // leave the surviving representative as `MinSize` (which would block
+        // `pgo_split` and downgrade hot codegen).
+        let mut oz_src = String::from("decl @sink(i64) -> i64 import nounwind\n");
+        for name in ["f_cold_oz", "f_hot_o2"] {
+            oz_src += &format!(
+                r#"
+func @{name}(i64) -> i64 local {{
+block0(x: i64):
+  z = iconst.i64 0
+  cond = icmp eq x, z
+  brif cond, block1, block2
+block1:
+  c1 = iconst.i64 17
+  t0 = call @sink(x)
+  t1 = iadd t0, c1
+  t2 = imul t1, c1
+  t3 = call @sink(t2)
+  t4 = bxor t3, t1
+  t5 = iadd t4, c1
+  t6 = imul t5, t2
+  t7 = call @sink(t6)
+  t8 = iadd t7, t4
+  t9 = imul t8, c1
+  t10 = bxor t9, t6
+  t11 = iadd t10, t8
+  return t11
+block2:
+  c2 = iconst.i64 31
+  h0 = call @sink(x)
+  h1 = iadd h0, c2
+  h2 = imul h1, c2
+  h3 = call @sink(h2)
+  h4 = iadd h3, h1
+  h5 = bxor h4, h2
+  h6 = iadd h5, c2
+  h7 = imul h6, h1
+  h8 = call @sink(h7)
+  h9 = iadd h8, h5
+  return h9
+}}
+"#
+            );
+        }
+        oz_src += "data @vtable export rodata align 8 zero 8 reloc 0 @f_cold_oz\n";
+        oz_src += r#"
+func @driver(i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(x: i64):
+  vt = symbol_addr @vtable
+  fp = load.i64 vt
+  a = call_indirect sig0, fp(x)
+  b0 = call @f_hot_o2(x)
+  b1 = call @f_hot_o2(b0)
+  b2 = call @f_hot_o2(b1)
+  b3 = call @f_hot_o2(b2)
+  c0 = call @f_cold_oz(x)
+  c1 = call @f_cold_oz(c0)
+  c2 = call @f_cold_oz(c1)
+  c3 = call @f_cold_oz(c2)
+  s0 = iadd a, b3
+  s1 = iadd s0, c3
+  return s1
+}
+"#;
+        let mut m = forge_ir::parse::parse_module(&oz_src).unwrap();
+        m.decls.whole_program = true;
+        let f_cold_oz = m.decls.func_by_name("f_cold_oz").unwrap();
+        let f_hot_o2 = m.decls.func_by_name("f_hot_o2").unwrap();
+        {
+            let fc = m.bodies[f_cold_oz.index()].as_mut().unwrap();
+            fc.opt_size = OptSize::MinSize;
+            fc.pgo_entry_count = Some(0);
+            fc.pgo_block_counts = vec![0, 0, 0];
+            let fh = m.bodies[f_hot_o2.index()].as_mut().unwrap();
+            fh.opt_size = OptSize::None;
+            fh.pgo_entry_count = Some(1000);
+            fh.pgo_block_counts = vec![1000, 0, 1000];
+        }
+        crate::optimize_module(&mut m, crate::OptLevel::O2);
+        forge_ir::verify::verify_module(&m).unwrap();
+
+        assert!(m.body(f_cold_oz).is_some(), "address-taken f_cold_oz must be representative");
+        assert!(m.body(f_hot_o2).is_none(), "f_hot_o2 should fold into f_cold_oz before pgo_split:\n{m}");
+        let rep = m.body(f_cold_oz).unwrap();
+        assert_eq!(rep.opt_size, OptSize::None, "hot O2 peer must upgrade rep.opt_size from MinSize");
+        assert_eq!(rep.pgo_entry_count, Some(1000));
+        let cold_helpers = m
+            .defined_funcs()
+            .filter(|(id, _)| m.decls.func(*id).name.contains(".cold."))
+            .count();
+        assert_eq!(cold_helpers, 1, "upgraded representative should still split via pgo_split:\n{m}");
+        let c3 = crate::pgo::compute_c3_layout(&m);
+        assert!(!c3.is_cold[f_cold_oz.index()]);
     }
 }
