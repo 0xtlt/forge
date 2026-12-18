@@ -6131,11 +6131,9 @@ fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
     for &dir_idx in &changed_fp_dirs {
         let dir = &cache.dirs[dir_idx];
         let fp_dir = profile_dir.join(&dir.rel_path);
-        let Ok(md) = fs::metadata(&fp_dir) else { return false };
-        if !md.is_dir() {
+        let store::DirIdentity::Dir(Some(new_stamp)) = store::FileIdentity::dir_from_path(&fp_dir) else {
             return false;
-        }
-        let Some(new_stamp) = store::FileIdentity::from_path_with_metadata(&fp_dir, &md) else { return false };
+        };
         if !new_stamp.settled(scan_started) {
             all_settled = false;
         }
@@ -6296,11 +6294,10 @@ impl ScanPart {
         }
     }
 
-    /// Watches the directory `rel_path` (`entry`: its path and metadata, `None`
-    /// when it does not exist), and returns its index.
-    fn record(&mut self, kind: WatchedDirKind, rel_path: OsString, entry: Option<(&Path, &fs::Metadata)>) -> u32 {
-        let stamp = entry.and_then(|(path, md)| {
-            let id = store::FileIdentity::from_path_with_metadata(path, md);
+    /// Watches the directory `rel_path` (`entry`: `Some(id)` when the
+    /// directory exists, `None` when it does not), and returns its index.
+    fn record(&mut self, kind: WatchedDirKind, rel_path: OsString, entry: Option<Option<store::FileIdentity>>) -> u32 {
+        let stamp = entry.and_then(|id| {
             self.found.all_settled &= id.is_some_and(|id| id.settled(self.found.scan_started));
             id
         });
@@ -6331,30 +6328,27 @@ fn dir_entries(dir: &Path) -> Vec<(PathBuf, OsString)> {
 fn scan_fine_grained_pkgs(pkgs: &[(PathBuf, OsString)], scan_started: SystemTime) -> ScanPart {
     let mut part = ScanPart::new(scan_started);
     for (pkg_path, pkg_name) in pkgs {
-        let Ok(pkg_md) = fs::metadata(pkg_path) else { continue };
-        if !pkg_md.is_dir() {
+        let store::DirIdentity::Dir(pkg_id) = store::FileIdentity::dir_from_path(pkg_path) else {
             continue;
-        }
+        };
         let mut pkg_rel = PathBuf::from("build");
         pkg_rel.push(pkg_name);
-        part.record(WatchedDirKind::Pkg, pkg_rel.clone().into_os_string(), Some((pkg_path, &pkg_md)));
+        part.record(WatchedDirKind::Pkg, pkg_rel.clone().into_os_string(), Some(pkg_id));
         let Ok(hashes) = fs::read_dir(pkg_path) else { continue };
         for hash_entry in hashes.flatten() {
             let hash_name = hash_entry.file_name();
             let Some(unit_hash) = hash_name.to_str() else { continue };
             let hash_path = hash_entry.path();
             let fp_dir = hash_path.join("fingerprint");
-            match fs::metadata(&fp_dir) {
-                Ok(fp_md) if fp_md.is_dir() => {
+            match store::FileIdentity::dir_from_path(&fp_dir) {
+                store::DirIdentity::Dir(fp_id) => {
                     let fp_rel = pkg_rel.join(&hash_name).join("fingerprint");
-                    let dir_idx = part.record(WatchedDirKind::FpFineGrained, fp_rel.into_os_string(), Some((&fp_dir, &fp_md)));
+                    let dir_idx = part.record(WatchedDirKind::FpFineGrained, fp_rel.into_os_string(), Some(fp_id));
                     discover_units_in_fp_dir(&fp_dir, Some(hash_path.join("out")), unit_hash, UnitLayout::FineGrained, dir_idx, &mut part.found);
                 }
                 _ => {
-                    if let Ok(hash_md) = fs::metadata(&hash_path)
-                        && hash_md.is_dir()
-                    {
-                        part.record(WatchedDirKind::OtherHashDir, pkg_rel.join(&hash_name).into_os_string(), Some((&hash_path, &hash_md)));
+                    if let store::DirIdentity::Dir(hash_id) = store::FileIdentity::dir_from_path(&hash_path) {
+                        part.record(WatchedDirKind::OtherHashDir, pkg_rel.join(&hash_name).into_os_string(), Some(hash_id));
                     }
                 }
             }
@@ -6368,17 +6362,16 @@ fn scan_fine_grained_pkgs(pkgs: &[(PathBuf, OsString)], scan_started: SystemTime
 fn scan_classic_fp_dirs(entries: &[(PathBuf, OsString)], scan_started: SystemTime) -> ScanPart {
     let mut part = ScanPart::new(scan_started);
     for (dir_path, name) in entries {
-        let Ok(dir_md) = fs::metadata(dir_path) else { continue };
-        if !dir_md.is_dir() {
-            continue;
-        }
         let Some(name_str) = name.to_str() else { continue };
         let Some((_, unit_hash)) = name_str.rsplit_once('-') else { continue };
         if !is_hex16(unit_hash) {
             continue;
         }
+        let store::DirIdentity::Dir(dir_id) = store::FileIdentity::dir_from_path(dir_path) else {
+            continue;
+        };
         let fp_rel = Path::new(".fingerprint").join(name);
-        let dir_idx = part.record(WatchedDirKind::FpClassic, fp_rel.into_os_string(), Some((dir_path, &dir_md)));
+        let dir_idx = part.record(WatchedDirKind::FpClassic, fp_rel.into_os_string(), Some(dir_id));
         discover_units_in_fp_dir(dir_path, None, unit_hash, UnitLayout::Classic, dir_idx, &mut part.found);
     }
     part
@@ -6390,9 +6383,9 @@ fn discover_profile_units(profile_dir: &Path, scan_started: SystemTime) -> ScanP
     let mut scan = ScanPart::new(scan_started);
     for (root, classic) in [("build", false), (".fingerprint", true)] {
         let root_dir = profile_dir.join(root);
-        match fs::metadata(&root_dir) {
-            Ok(md) if md.is_dir() => {
-                scan.record(WatchedDirKind::Root, OsString::from(root), Some((&root_dir, &md)));
+        match store::FileIdentity::dir_from_path(&root_dir) {
+            store::DirIdentity::Dir(root_id) => {
+                scan.record(WatchedDirKind::Root, OsString::from(root), Some(root_id));
                 let entries = dir_entries(&root_dir);
                 let parts = par_ranges(entries.len(), |range| {
                     if classic {
@@ -6405,10 +6398,10 @@ fn discover_profile_units(profile_dir: &Path, scan_started: SystemTime) -> ScanP
                     scan.append(part);
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            store::DirIdentity::NotFound => {
                 scan.record(WatchedDirKind::Root, OsString::from(root), None);
             }
-            _ => scan.found.all_settled = false,
+            store::DirIdentity::NotDir | store::DirIdentity::OtherError => scan.found.all_settled = false,
         }
     }
     scan
@@ -12583,5 +12576,250 @@ mod tests {
         assert_eq!(resolve_build_dir_exact(&build_cmd, &excluded, &excluded, None, Some(&tc)), Ok(excluded_bd));
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalidate_plain_cargo_units_catches_rustc_info_cache_disabled_and_killed_builds() {
+        let dir = store::test_dir("invalidate-plain-cargo-soundness");
+        let project = dir.join("proj");
+        let target = dir.join("target");
+        fs::create_dir_all(project.join("dep/src")).unwrap();
+        fs::create_dir_all(project.join("stall_pm/src")).unwrap();
+        fs::create_dir_all(project.join("app/src")).unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"dep\", \"stall_pm\", \"app\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join("dep/Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(project.join("dep/src/lib.rs"), "pub fn val() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            project.join("stall_pm/Cargo.toml"),
+            "[package]\nname = \"stall_pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join("stall_pm/src/lib.rs"),
+            concat!(
+                "extern crate proc_macro;\n",
+                "use proc_macro::TokenStream;\n",
+                "use std::path::Path;\n",
+                "use std::time::{Duration, Instant};\n",
+                "#[proc_macro]\n",
+                "pub fn gate(_: TokenStream) -> TokenStream {\n",
+                "    if let Ok(ready) = std::env::var(\"FORGE_TEST_STALL_READY\") {\n",
+                "        let _ = std::fs::write(&ready, b\"ready\");\n",
+                "        let stop = std::env::var(\"FORGE_TEST_STALL_STOP\").unwrap_or_default();\n",
+                "        let start = Instant::now();\n",
+                "        while start.elapsed() < Duration::from_secs(30) {\n",
+                "            if !stop.is_empty() && Path::new(&stop).exists() {\n",
+                "                break;\n",
+                "            }\n",
+                "            std::thread::sleep(Duration::from_millis(25));\n",
+                "        }\n",
+                "        return \"compile_error!(\\\"stopped\\\");\".parse().unwrap();\n",
+                "    }\n",
+                "    TokenStream::new()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\nstall_pm = { path = \"../stall_pm\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join("app/src/main.rs"),
+            "stall_pm::gate!();\nfn main() { println!(\"{}\", dep::val()); }\n",
+        )
+        .unwrap();
+
+        let cargo = std::env::var_os("CARGO")
+            .map(PathBuf::from)
+            .or_else(|| option_env!("CARGO").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("cargo"));
+        let rustc = std::env::var_os("RUSTC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let sibling = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+                if sibling.is_file() { sibling } else { PathBuf::from("rustc") }
+            });
+
+        // Build a minimal wrapper that invokes rustc and appends a Forge
+        // configuration dependency to every emitted `.d` file in `--out-dir`.
+        let wrapper_src = dir.join("forge_sim_wrapper.rs");
+        fs::write(
+            &wrapper_src,
+            concat!(
+                "use std::fs::{self, OpenOptions};\n",
+                "use std::io::Write;\n",
+                "use std::path::PathBuf;\n",
+                "use std::process::Command;\n",
+                "fn main() {\n",
+                "    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();\n",
+                "    let status = Command::new(&args[0]).args(&args[1..]).status().expect(\"run rustc\");\n",
+                "    let code = status.code().unwrap_or(1);\n",
+                "    if code == 0 {\n",
+                "        let mut out_dir: Option<PathBuf> = None;\n",
+                "        let mut iter = args[1..].iter();\n",
+                "        while let Some(arg) = iter.next() {\n",
+                "            if arg == \"--out-dir\" {\n",
+                "                out_dir = iter.next().map(PathBuf::from);\n",
+                "            }\n",
+                "        }\n",
+                "        if let Some(dir) = out_dir {\n",
+                "            if let Ok(entries) = fs::read_dir(dir) {\n",
+                "                for entry in entries.flatten() {\n",
+                "                    let path = entry.path();\n",
+                "                    if path.extension().and_then(|e| e.to_str()) == Some(\"d\") {\n",
+                "                        if let Ok(mut f) = OpenOptions::new().append(true).open(&path) {\n",
+                "                            let _ = writeln!(f, \"\\n# env-dep:__FORGE_CONFIG_ID=sim\");\n",
+                "                        }\n",
+                "                    }\n",
+                "                }\n",
+                "            }\n",
+                "        }\n",
+                "    }\n",
+                "    std::process::exit(code);\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let wrapper = dir.join(format!("forge-sim-wrapper{}", std::env::consts::EXE_SUFFIX));
+        let compile_wrapper = Command::new(&rustc)
+            .args(["--edition=2021"])
+            .arg(&wrapper_src)
+            .arg("-o")
+            .arg(&wrapper)
+            .output()
+            .unwrap();
+        assert!(
+            compile_wrapper.status.success(),
+            "wrapper compile failed: {}",
+            String::from_utf8_lossy(&compile_wrapper.stderr)
+        );
+
+        let base_cmd = |args: &[&str], with_wrapper: bool| {
+            let mut cmd = Command::new(&cargo);
+            cmd.current_dir(&project)
+                .args(args)
+                .env("CARGO_TARGET_DIR", &target)
+                .env("CARGO_TERM_COLOR", "never")
+                .env("RUSTC", &rustc)
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .env_remove("CARGO_BUILD_PIPELINING")
+                .env_remove("CARGO_CACHE_RUSTC_INFO")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+                .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("FORGE_TEST_STALL_READY")
+                .env_remove("FORGE_TEST_STALL_STOP");
+            if with_wrapper {
+                cmd.env("RUSTC_WRAPPER", &wrapper).env("__FORGE_CONFIG_ID", "sim");
+            } else {
+                cmd.env_remove("__FORGE_CONFIG_ID");
+            }
+            cmd
+        };
+
+        let profile = target.join("debug");
+        let info_path = target.join(".rustc_info.json");
+
+        // 1. Initial Forge-marked build populates `target/debug` and `.rustc_info.json`.
+        let out = base_cmd(&["build", "-p", "app", "--offline"], true).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(info_path.is_file(), "expected Cargo to write .rustc_info.json");
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
+        assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
+
+        // 2. Plain `cargo` with `CARGO_CACHE_RUSTC_INFO=0` rebuilds `dep` without
+        //    touching `.rustc_info.json`. Forge's scan cache must still detect
+        //    and invalidate `dep`.
+        let info_bytes_before = fs::read(&info_path).unwrap();
+        let info_id_before = store::FileIdentity::from_path(&info_path);
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(project.join("dep/src/lib.rs"), "pub fn val() -> u32 { 2 }\n").unwrap();
+        let plain = base_cmd(&["build", "-p", "dep", "--offline"], false)
+            .env("CARGO_CACHE_RUSTC_INFO", "0")
+            .output()
+            .unwrap();
+        assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+        assert_eq!(fs::read(&info_path).unwrap(), info_bytes_before);
+        assert_eq!(store::FileIdentity::from_path(&info_path), info_id_before);
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            invalidate_plain_cargo_units(&profile),
+            ScanOutcome::NeedsPostBuildRefresh,
+            "plain cargo build with CARGO_CACHE_RUSTC_INFO=0 must not hit scan cache"
+        );
+        let rebuild_after_nocache = base_cmd(&["build", "-p", "dep", "--offline"], true).output().unwrap();
+        let stderr = String::from_utf8_lossy(&rebuild_after_nocache.stderr);
+        assert!(rebuild_after_nocache.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("Compiling dep"),
+            "dep must rebuild after invalidating CARGO_CACHE_RUSTC_INFO=0 unit:\n{stderr}"
+        );
+
+        // Re-warm the scan cache after rebuilding cleanly.
+        let out = base_cmd(&["build", "-p", "app", "--offline"], true).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CleanWritten);
+        assert_eq!(invalidate_plain_cargo_units(&profile), ScanOutcome::CacheHit);
+
+        // 3. Plain `cargo` killed mid-run after `dep` finishes compiling (with
+        //    pipelining off and `-j1`, `app`'s proc-macro only runs once `dep`
+        //    has written its plain-Cargo fingerprint and rlib): Forge's scan
+        //    cache must still detect and invalidate `dep`.
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(project.join("dep/src/lib.rs"), "pub fn val() -> u32 { 3 }\n").unwrap();
+        let ready_file = dir.join("stall-ready");
+        let stop_file = dir.join("stall-stop");
+        let mut child = base_cmd(&["build", "-p", "app", "--offline", "-j1"], false)
+            .env("CARGO_BUILD_PIPELINING", "false")
+            .env("FORGE_TEST_STALL_READY", &ready_file)
+            .env("FORGE_TEST_STALL_STOP", &stop_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready_file.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("plain cargo exited before reaching app proc-macro stall: {status}");
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for plain cargo stall");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::write(&stop_file, b"stop");
+        std::thread::sleep(Duration::from_millis(60));
+
+        assert_eq!(
+            invalidate_plain_cargo_units(&profile),
+            ScanOutcome::NeedsPostBuildRefresh,
+            "mid-run killed plain cargo build must not hit scan cache"
+        );
+        let rebuild_after_kill = base_cmd(&["build", "-p", "dep", "--offline"], true).output().unwrap();
+        let stderr = String::from_utf8_lossy(&rebuild_after_kill.stderr);
+        assert!(rebuild_after_kill.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("Compiling dep"),
+            "dep must rebuild after invalidating mid-run killed plain cargo unit:\n{stderr}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

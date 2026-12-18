@@ -633,3 +633,86 @@ fn shared_host_target_dep_and_renamed_build_dep_settle_in_one_run() {
         "warm forge build unexpectedly re-ran build.rs:\n{fb2_err}"
     );
 }
+
+#[test]
+fn forge_rebuilds_after_rustc_info_cache_disabled_and_killed_plain_cargo() {
+    let Some(plugin) = find_matching_backend() else {
+        return;
+    };
+    let sb = Sandbox::new_workspace("rustc-info-and-kill");
+    let info_path = sb.0.join("proj/target/.rustc_info.json");
+
+    // 1. Warm Forge build populates `target/debug`, `.forge-fp-scan`, and `.rustc_info.json`.
+    let fb1 = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], Some(&plugin), &[]);
+    let fb1_err = String::from_utf8_lossy(&fb1.stderr);
+    assert!(fb1.status.success(), "{fb1_err}");
+    assert!(info_path.is_file(), "expected .rustc_info.json after forge build");
+
+    let fb_warm = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], Some(&plugin), &[]);
+    let fb_warm_err = String::from_utf8_lossy(&fb_warm.stderr);
+    assert!(fb_warm.status.success(), "{fb_warm_err}");
+    assert!(
+        !fb_warm_err.contains("Compiling"),
+        "expected warm forge build to be a no-op:\n{fb_warm_err}"
+    );
+
+    // 2. Plain `cargo` with `CARGO_CACHE_RUSTC_INFO=0` rebuilds `mylib` without
+    //    rewriting `.rustc_info.json`. The next `forge build` must rebuild `mylib`.
+    let info_before = fs::read(&info_path).unwrap();
+    fs::write(
+        sb.0.join("proj/mylib/src/lib.rs"),
+        "#[inline(never)]\npub fn helper(n: u64) -> u64 { n.wrapping_mul(5).wrapping_add(2) }\n",
+    )
+    .unwrap();
+    let cb_nocache = sb.cargo(
+        &["build", "-p", "mylib", "--offline"],
+        &[("CARGO_CACHE_RUSTC_INFO", "0")],
+    );
+    let cb_nocache_err = String::from_utf8_lossy(&cb_nocache.stderr);
+    assert!(cb_nocache.status.success(), "{cb_nocache_err}");
+    assert!(cb_nocache_err.contains("Compiling mylib"), "{cb_nocache_err}");
+    assert_eq!(
+        fs::read(&info_path).unwrap(),
+        info_before,
+        "CARGO_CACHE_RUSTC_INFO=0 should leave .rustc_info.json untouched"
+    );
+
+    let fb_after_nocache = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], Some(&plugin), &[]);
+    let fb_after_nocache_err = String::from_utf8_lossy(&fb_after_nocache.stderr);
+    assert!(fb_after_nocache.status.success(), "{fb_after_nocache_err}");
+    assert!(
+        fb_after_nocache_err.contains("Compiling mylib"),
+        "forge reused plain-cargo LLVM mylib built with CARGO_CACHE_RUSTC_INFO=0:\n{fb_after_nocache_err}"
+    );
+
+    // 3. Plain `cargo` exits/fails mid-run after compiling `mylib` (before `app`
+    //    completes), with `CARGO_CACHE_RUSTC_INFO=0`. The next `forge build`
+    //    must still invalidate and rebuild `mylib`.
+    let orig_main = fs::read_to_string(sb.0.join("proj/app/src/main.rs")).unwrap();
+    fs::write(
+        sb.0.join("proj/mylib/src/lib.rs"),
+        "#[inline(never)]\npub fn helper(n: u64) -> u64 { n.wrapping_mul(7).wrapping_add(3) }\n",
+    )
+    .unwrap();
+    fs::write(
+        sb.0.join("proj/app/src/main.rs"),
+        "fn main() { compile_error!(\"stop mid-run\"); }\n",
+    )
+    .unwrap();
+    let cb_partial = sb.cargo(
+        &["build", "-p", "app", "--offline", "-j1"],
+        &[("CARGO_CACHE_RUSTC_INFO", "0"), ("CARGO_BUILD_PIPELINING", "false")],
+    );
+    let cb_partial_err = String::from_utf8_lossy(&cb_partial.stderr);
+    assert!(!cb_partial.status.success(), "expected partial plain cargo build to fail:\n{cb_partial_err}");
+    assert!(cb_partial_err.contains("Compiling mylib"), "{cb_partial_err}");
+
+    fs::write(sb.0.join("proj/app/src/main.rs"), orig_main).unwrap();
+    let fb_after_partial = sb.forge(&["build", "-p", "app", "--no-store", "--offline"], Some(&plugin), &[]);
+    let fb_after_partial_err = String::from_utf8_lossy(&fb_after_partial.stderr);
+    assert!(fb_after_partial.status.success(), "{fb_after_partial_err}");
+    assert!(
+        fb_after_partial_err.contains("Compiling mylib"),
+        "forge reused plain-cargo LLVM mylib from partial/aborted cargo build:\n{fb_after_partial_err}"
+    );
+}

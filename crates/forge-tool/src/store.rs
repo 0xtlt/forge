@@ -747,6 +747,15 @@ pub(crate) struct FileIdentity {
     pub ctime_nsec: i64,
 }
 
+/// Result of inspecting a path expected to be a directory in a single open/stat.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DirIdentity {
+    Dir(Option<FileIdentity>),
+    NotDir,
+    NotFound,
+    OtherError,
+}
+
 impl FileIdentity {
     #[cfg(unix)]
     pub(crate) fn from_metadata(md: &fs::Metadata) -> Option<Self> {
@@ -793,6 +802,33 @@ impl FileIdentity {
         }
     }
 
+    /// Checks whether `path` is a directory and captures its `FileIdentity` in
+    /// a single `stat` on Unix or a single metadata-only handle open on Windows.
+    pub(crate) fn dir_from_path(path: &Path) -> DirIdentity {
+        #[cfg(unix)]
+        {
+            match fs::metadata(path) {
+                Ok(md) if md.is_dir() => DirIdentity::Dir(Self::from_metadata(&md)),
+                Ok(_) => DirIdentity::NotDir,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => DirIdentity::NotFound,
+                Err(_) => DirIdentity::OtherError,
+            }
+        }
+        #[cfg(windows)]
+        {
+            win_file_id::dir_from_path(path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            match fs::metadata(path) {
+                Ok(md) if md.is_dir() => DirIdentity::Dir(None),
+                Ok(_) => DirIdentity::NotDir,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => DirIdentity::NotFound,
+                Err(_) => DirIdentity::OtherError,
+            }
+        }
+    }
+
     /// Reuses an existing `fs::Metadata` on Unix (zero extra `stat` syscalls)
     /// and queries by path on non-Unix platforms.
     pub(crate) fn from_path_with_metadata(path: &Path, md: &fs::Metadata) -> Option<Self> {
@@ -834,13 +870,16 @@ impl FileIdentity {
 mod win_file_id {
     use std::ffi::c_void;
     use std::fs;
+    use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
-    use super::FileIdentity;
+    use super::{DirIdentity, FileIdentity};
 
     const FILE_BASIC_INFO_CLASS: u32 = 0;
+    const FILE_STANDARD_INFO_CLASS: u32 = 1;
     const FILE_ID_INFO_CLASS: u32 = 18;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     /// 100-nanosecond ticks between 1601-01-01 and 1970-01-01.
     const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 
@@ -853,6 +892,17 @@ mod win_file_id {
         change_time: i64,
         file_attributes: u32,
         _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileStandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        number_of_links: u32,
+        delete_pending: u8,
+        directory: u8,
+        _pad: [u8; 2],
     }
 
     #[repr(C)]
@@ -899,18 +949,22 @@ mod win_file_id {
         Some((secs, nsec))
     }
 
-    pub(super) fn from_file(file: &fs::File) -> Option<FileIdentity> {
+    fn finish_identity(file: &fs::File, basic: &FileBasicInfo, is_dir: bool) -> Option<FileIdentity> {
         // SAFETY: `FILE_ID_INFO_CLASS` (18) fills `FILE_ID_INFO`, matching `FileIdInfo`.
         let id_info: FileIdInfo = unsafe { query(file, FILE_ID_INFO_CLASS)? };
         let ino = u128::from_le_bytes(id_info.file_id);
         if id_info.volume_serial_number == 0 || ino == 0 {
             return None;
         }
-        // SAFETY: `FILE_BASIC_INFO_CLASS` (0) fills `FILE_BASIC_INFO`, matching `FileBasicInfo`.
-        let basic: FileBasicInfo = unsafe { query(file, FILE_BASIC_INFO_CLASS)? };
         let (mtime, mtime_nsec) = filetime_to_unix(basic.last_write_time)?;
         let (ctime, ctime_nsec) = filetime_to_unix(basic.change_time)?;
-        let len = file.metadata().ok()?.len();
+        let len = if is_dir {
+            0
+        } else {
+            // SAFETY: `FILE_STANDARD_INFO_CLASS` (1) fills `FILE_STANDARD_INFO`, matching `FileStandardInfo`.
+            let standard: FileStandardInfo = unsafe { query(file, FILE_STANDARD_INFO_CLASS)? };
+            u64::try_from(standard.end_of_file).ok()?
+        };
         Some(FileIdentity {
             dev: id_info.volume_serial_number,
             ino,
@@ -922,9 +976,32 @@ mod win_file_id {
         })
     }
 
+    pub(super) fn from_file(file: &fs::File) -> Option<FileIdentity> {
+        // SAFETY: `FILE_BASIC_INFO_CLASS` (0) fills `FILE_BASIC_INFO`, matching `FileBasicInfo`.
+        let basic: FileBasicInfo = unsafe { query(file, FILE_BASIC_INFO_CLASS)? };
+        let is_dir = basic.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        finish_identity(file, &basic, is_dir)
+    }
+
     pub(super) fn from_path(path: &Path) -> Option<FileIdentity> {
         let file = super::open_attributes(path).ok()?;
         from_file(&file)
+    }
+
+    pub(super) fn dir_from_path(path: &Path) -> DirIdentity {
+        let file = match super::open_attributes(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return DirIdentity::NotFound,
+            Err(_) => return DirIdentity::OtherError,
+        };
+        // SAFETY: `FILE_BASIC_INFO_CLASS` (0) fills `FILE_BASIC_INFO`, matching `FileBasicInfo`.
+        let Some(basic) = (unsafe { query::<FileBasicInfo>(&file, FILE_BASIC_INFO_CLASS) }) else {
+            return DirIdentity::OtherError;
+        };
+        if basic.file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return DirIdentity::NotDir;
+        }
+        DirIdentity::Dir(finish_identity(&file, &basic, true))
     }
 }
 
@@ -13872,6 +13949,12 @@ mod tests {
         assert!(id_a.same_file(&id_after));
         assert_eq!(id_a.len, id_after.len);
         assert_ne!(id_a, id_after, "mtime-preserving rewrite must change file identity");
+
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        assert_eq!(FileIdentity::dir_from_path(&sub), DirIdentity::Dir(FileIdentity::from_path(&sub)));
+        assert_eq!(FileIdentity::dir_from_path(&a), DirIdentity::NotDir);
+        assert_eq!(FileIdentity::dir_from_path(&dir.join("missing")), DirIdentity::NotFound);
 
         let _ = fs::remove_dir_all(&dir);
     }
