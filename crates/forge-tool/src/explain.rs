@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 use std::time::SystemTime;
 
 use crate::store::{esc, unesc};
+use crate::wrapper::{PACK_EVENT, PACK_RESTORED, PACK_SKIPPED, PACK_STORED};
 
 /// At most this many records of one package are compared: the newest.
 pub(crate) const MAX_RECORDS: usize = 256;
@@ -319,6 +320,40 @@ pub(crate) fn summary(log: &str) -> Option<String> {
     Some(s)
 }
 
+/// What became of the build's incremental packs, from its session log: how
+/// many crates have one stored or restored, and why the others have none, most
+/// common reason first.
+pub(crate) fn pack_summary(log: &str) -> Option<String> {
+    let (mut stored, mut bytes, mut restored) = (0usize, 0u64, 0usize);
+    let mut skipped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for line in log.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let &[PACK_EVENT, krate, size, _, detail] = f.as_slice() else { continue };
+        if let Some(why) = detail.strip_prefix(PACK_SKIPPED) {
+            skipped.entry(why).or_default().push(krate);
+        } else if detail == PACK_STORED {
+            stored += 1;
+            bytes += size.parse::<u64>().unwrap_or(0);
+        } else if detail == PACK_RESTORED {
+            restored += 1;
+        }
+    }
+    let count: usize = skipped.values().map(Vec::len).sum();
+    if stored + restored + count == 0 {
+        return None;
+    }
+    let mut s = format!("forge: incremental packs: {stored} stored ({}), {restored} restored, {count} skipped", crate::size::human(bytes));
+    let mut rows: Vec<_> = skipped.into_iter().collect();
+    rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
+    for (why, crates) in rows {
+        let _ = write!(s, "\nforge: {:>6}  {}: {}", crates.len(), printable(why), printable(&crates[..crates.len().min(3)].join(", ")));
+        if crates.len() > 3 {
+            let _ = write!(s, ", +{} other", crates.len() - 3);
+        }
+    }
+    Some(s)
+}
+
 /// `forge store explain`: the stored variants of `package` (`records`,
 /// with their times), grouped by version and target, each compared with
 /// the newest of its group. Everything taken from a record is
@@ -395,6 +430,22 @@ mod tests {
             item("linker", "-C link-arg", "a", ""),
             item("linker", "-C link-arg", "b", ""),
         ]
+    }
+
+    #[test]
+    fn pack_summaries_count_each_reason_once() {
+        let line = |krate: &str, size: u64, detail: &str| format!("{PACK_EVENT}\t{krate}\t{size}\t0\t{detail}\n");
+        assert_eq!(pack_summary("miss\tapp\t10\t5\tstored\n"), None);
+        let mut log = format!("miss\tapp\t10\t5\tstored\n{}{}", line("a", 1024, PACK_STORED), line("b", 2048, PACK_STORED));
+        log += &line("c", 0, PACK_RESTORED);
+        log += &line("late", 0, &format!("{PACK_SKIPPED}names /x"));
+        for krate in ["d", "e", "f", "g", "h"] {
+            log += &line(krate, 0, &format!("{PACK_SKIPPED}has a build script"));
+        }
+        let expected = "forge: incremental packs: 2 stored (3.0 KiB), 1 restored, 6 skipped\n\
+                        forge:      5  has a build script: d, e, f, +2 other\n\
+                        forge:      1  names /x: late";
+        assert_eq!(pack_summary(&log).as_deref(), Some(expected));
     }
 
     #[test]

@@ -1090,9 +1090,9 @@ replaced by placeholders in keys, dep-info and diagnostics, and the
 lets a registry crate with a build script be shared between projects.
 
 On MSVC, two more things would hold the target directory. The CodeView debug
-info of an object names the object file by its full path (`S_OBJNAME`), in
-the unit's output directory: that directory is remapped too, to
-`/forge-objects`. And the linker always writes a PDB, which names every
+info LLVM writes names the object file by its full path (`S_OBJNAME`), in
+the unit's output directory: for a unit with debug info, that directory is
+remapped too, to `/forge-objects`. Forge leaves the name empty. And the linker always writes a PDB, which names every
 object and archive it read; the DLL or executable carries the PDB's
 signature and the time of the link, so it also changes from one link to the
 next, and with it the key of every crate built against a proc-macro. A build
@@ -1174,11 +1174,14 @@ wrapper leaves Cargo's incremental flag alone when `CARGO_INCREMENTAL` is set,
 when the rustflags name an incremental directory, or when a custom build or
 target directory layout cannot be resolved.
 
-Eligible workspace crates whose `--out-dir` is workspace-relative are compiled
-with `-Zremap-cwd-prefix=.` and a relative `--out-dir`. Registry dependencies
+Eligible workspace crates are compiled with `-Zremap-cwd-prefix=.`, and on Unix
+with a relative `--out-dir` when it is in the workspace. Registry dependencies
 never pass `-C incremental` and never enter `v2/incr/` or `v2/incr-packs/`. On
 a cold miss, `rustc` runs in an isolated temporary incremental directory. After
-leak scanning, the finalized session is streamed outside all locks through
+leak scanning (any file naming the workspace, the target directory, the unit's
+output directory or the session's own, as spelled or canonical, keeps the
+session local, as does a directory that cannot be resolved; on Windows in any case, with either slash, with escaped
+backslashes and in UTF-16), the finalized session is streamed outside all locks through
 BLAKE3 and zstd level 1 into a deterministic `FINCR002` pack in `v2/tmp/`, then
 published under a non-blocking shared `v2/incr.lock` to
 `v2/incr-packs/<ab>/<pack_blake3>.zst` with a `forge-incr\t2` record under
@@ -1205,13 +1208,21 @@ leaving compiled units intact; `forge store gc` acquires `v2/gc.lock` then
 `v2/incr.lock`, enforces `incr_max_size`, sheds optional V2 incremental packs
 before evicting compiled units when `store.max_size` is tight, and sweeps
 orphan records and packs.
-When `CARGO_TARGET_DIR` lies outside the workspace, `--out-dir` cannot be made
-workspace-relative and the session would name the checkout: a cold miss still
-runs `rustc` in a fresh incremental directory and installs the session in the
-checkout's own `<incremental>/`, so the first edit there is incremental, but
-nothing goes to `v2/incr/` or `v2/incr-packs/` and store hits stage no pointer.
-Warm edits there get the cold build's `--remap-path-prefix` mapping of the
-workspace, which `rustc` requires to keep the session.
+When `CARGO_TARGET_DIR` lies outside the workspace, and always on Windows,
+`--out-dir` stays absolute. The session does not name it: `rustc` only hashes
+it, as an input of the queries that use it. A session restored for another
+output directory is therefore sound. Forge compiles only the edited codegen
+units from it. LLVM's units read the output directory, so LLVM compiles them
+again the first time, and reuses them when the directory is the same.
+
+A session stays local when a path mapping names the target directory, since
+`rustc` discards a session whose mappings changed: the `OUT_DIR` of a crate
+with a build script, and the objects of a crate LLVM compiles for MSVC with
+debug info. A cold miss still installs such a session in the checkout's own
+`<incremental>/`, so the first edit there is incremental, but nothing goes to
+`v2/incr/` or `v2/incr-packs/`. `FORGE_VERBOSE=1` prints an `incr-pack` line for
+each pack stored, restored or skipped, with the reason, and a build with it or
+under `forge timings` ends with the count for each reason.
 
 `FORGE_RELOCATE_WORKSPACE=0` turns all of this off (the next build compiles
 the workspace's crates again). Because `DW_AT_comp_dir` is `.` and cacheable
@@ -1227,9 +1238,8 @@ when `CARGO_TARGET_DIR` lies outside the workspace. While incremental warming
 is active (default for local Forge dev builds outside CI, or with
 `FORGE_STORE_INCREMENTAL=1`), warm edits retain the cold session's `.` path
 mapping across warm edits (set `FORGE_STORE_INCREMENTAL=0` to revert warm
-edits to unmapped local paths). Checkout-specific mappings such as `build.rs`
-`OUT_DIR` or MSVC `/forge-objects` allow local reuse only; portable
-`v2/incr-packs/` stay Unix-only.
+edits to unmapped local paths). On Windows, portable `v2/incr-packs/` cover the
+MSVC targets only.
 
 For a local release library, rustc regenerates checkout-specific metadata.
 If its lowered IR, target, compiler and code-generation options match, the
