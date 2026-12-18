@@ -2313,14 +2313,9 @@ fn is_system_lib_dir(dir: &Path) -> bool {
     }
 }
 
-fn is_valid_dylib_magic(path: &Path, apple: bool) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 4];
-    if file.read_exact(&mut magic).is_err() {
-        return false;
-    }
+fn is_valid_dylib_magic_bytes(bytes: &[u8], apple: bool) -> bool {
+    let Some(magic) = bytes.get(..4) else { return false };
+    let Ok(magic) = <[u8; 4]>::try_from(magic) else { return false };
     if apple {
         matches!(
             magic,
@@ -2336,6 +2331,17 @@ fn is_valid_dylib_magic(path: &Path, apple: bool) -> bool {
     } else {
         magic == *b"\x7fELF"
     }
+}
+
+fn is_valid_dylib_magic(path: &Path, apple: bool) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    is_valid_dylib_magic_bytes(&magic, apple)
 }
 
 /// Key a standard Unix system library search path without walking the entire
@@ -2456,9 +2462,12 @@ fn source_links_static_native(data: &[u8]) -> bool {
     false
 }
 
-/// A flat external archive directory can be keyed exactly. Other search
-/// paths can contain linker scripts, thin archives with external members,
-/// or an entire SDK. Let rustc resolve those on each build.
+/// A flat external archive directory can be keyed exactly, preserving the
+/// original `forge store v2 archive dir` digest for directories containing
+/// only regular `ar` archives. Native directories that fail this rule are
+/// handled by [`external_lib_dir`]; other search paths (framework/crate/all)
+/// can contain linker scripts, thin archives with external members, or an
+/// entire SDK, and stay unkeyed so rustc resolves them on each build.
 fn external_archive_dir(dir: &Path) -> Option<String> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
@@ -2478,13 +2487,177 @@ fn external_archive_dir(dir: &Path) -> Option<String> {
     Some(h.hex())
 }
 
+/// Key a non-system external native library search directory that is not a
+/// flat archive directory (for example a Homebrew `lib/` holding `.dylib`,
+/// `.a`, `pkgconfig/` and symlinks). Immediate entries are sorted by name:
+/// directories, including symlinked directories, contribute only their name
+/// and a directory tag because the linker's `-L` lookup does not recurse.
+/// Regular files and file symlinks must be a normal `ar` archive
+/// (`!<arch>\n`) or have the target's shared-library magic (Mach-O for Apple
+/// targets, ELF otherwise), and their full bytes are content-hashed. Thin
+/// archives, linker scripts, unknown regular files, broken links, and
+/// non-file/non-dir entries fail closed so the unit stays unkeyed. Every
+/// library entry is hashed, not only explicit `-l` names, because native
+/// dependencies can be linked from metadata.
+fn external_lib_dir(dir: &Path, apple: bool) -> Option<String> {
+    let library_digest = |path: &Path| -> Option<String> {
+        let bytes = fs::read(path).ok()?;
+        (bytes.starts_with(b"!<arch>\n") || is_valid_dylib_magic_bytes(&bytes, apple))
+            .then(|| hash::hex_of(&bytes))
+    };
+    let mut entries: Vec<(std::ffi::OsString, Option<String>)> = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let path = entry.path();
+        let kind = fs::symlink_metadata(&path).ok()?.file_type();
+        if kind.is_dir() {
+            entries.push((name, None));
+        } else if kind.is_file() {
+            entries.push((name, Some(library_digest(&path)?)));
+        } else if kind.is_symlink() {
+            let target = fs::metadata(&path).ok()?;
+            if target.is_dir() {
+                entries.push((name, None));
+            } else if target.is_file() {
+                entries.push((name, Some(library_digest(&path)?)));
+            } else {
+                return None;
+            }
+        } else {
+            // Never open FIFOs, sockets or devices.
+            return None;
+        }
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Hasher::derive_key("forge store v2 external lib dir");
+    for (name, digest) in entries {
+        h.field(name.as_encoded_bytes());
+        match digest {
+            Some(digest) => {
+                h.field("file");
+                h.field(digest);
+            }
+            None => h.field("dir"),
+        }
+    }
+    Some(h.hex())
+}
+
+/// Validate one rustc `-l` value for [`external_lib_dir_key`]. The new
+/// external path hashes every immediate library entry, so a `-l` that can
+/// read a nested path, a verbatim filename, or a framework elsewhere in the
+/// filesystem must stay unkeyed. Unknown kinds and modifiers also fail closed.
+fn explicit_lib_is_local(val: &str) -> bool {
+    let (kind, rest) = val.split_once('=').unwrap_or(("", val));
+    let mut kind_parts = kind.split(':');
+    let base_kind = kind_parts.next().unwrap_or("");
+    if !matches!(base_kind, "" | "dylib" | "static" | "static-nobundle" | "raw-dylib") {
+        return false;
+    }
+    for modifiers in kind_parts {
+        for modifier in modifiers.split(',') {
+            if !matches!(modifier, "+whole-archive" | "-whole-archive" | "+bundle" | "-bundle" | "-verbatim") {
+                return false;
+            }
+        }
+    }
+    let bad = |name: &str| name.is_empty() || name.contains(['/', '\\', ':']);
+    match rest.split_once(':') {
+        Some((orig, rename)) => !bad(orig) && !bad(rename),
+        None => !bad(rest),
+    }
+}
+
+/// Reject raw linker library requests that name nested or verbatim paths.
+/// `-Wl,` arguments are split into linker tokens; a bare `-l` consumes the
+/// next token, including across separate link-arg flags.
+fn raw_link_args_are_local(inv: &Invocation) -> bool {
+    fn token_is_local(token: &str, expect_library: &mut bool) -> bool {
+        let pathlike = |s: &str| s.contains(['/', '\\', ':']);
+        if *expect_library {
+            *expect_library = false;
+            if pathlike(token) {
+                return false;
+            }
+        }
+        if matches!(token, "-l" | "--library") {
+            *expect_library = true;
+            true
+        } else if let Some(rest) = token.strip_prefix("-l") {
+            !pathlike(rest)
+        } else if let Some(rest) = token.strip_prefix("--library=") {
+            !pathlike(rest)
+        } else {
+            true
+        }
+    }
+    let mut expect_library = false;
+    for &(flag, value) in &inv.hashed {
+        if !matches!(flag, "-C" | "--codegen" | "-Z") {
+            continue;
+        }
+        let (option, arg) = value.split_once('=').unwrap_or((value, ""));
+        let multiple = match (flag, option) {
+            ("-C" | "--codegen", "link-arg" | "link_arg") | ("-Z", "pre-link-arg" | "pre_link_arg") => false,
+            ("-C" | "--codegen", "link-args" | "link_args") | ("-Z", "pre-link-args" | "pre_link_args") => true,
+            _ => continue,
+        };
+        if multiple {
+            for raw in arg.split_whitespace() {
+                if let Some(wl) = raw.strip_prefix("-Wl,") {
+                    for piece in wl.split(',') {
+                        if !token_is_local(piece, &mut expect_library) {
+                            return false;
+                        }
+                    }
+                } else if !token_is_local(raw, &mut expect_library) {
+                    return false;
+                }
+            }
+        } else if let Some(wl) = arg.strip_prefix("-Wl,") {
+            for piece in wl.split(',') {
+                if !token_is_local(piece, &mut expect_library) {
+                    return false;
+                }
+            }
+        } else if !token_is_local(arg, &mut expect_library) {
+            return false;
+        }
+    }
+    !expect_library
+}
+
+/// Apply the new external native directory rule only to non-system native
+/// search directories whose explicit `-l` and raw linker library requests
+/// stay within the search directory.
+fn external_lib_dir_key(dir: &Path, inv: &Invocation, native: bool) -> Option<String> {
+    if !native
+        || is_system_lib_dir(dir)
+        || inv.hashed.iter().any(|&(flag, value)| flag == "-l" && !explicit_lib_is_local(value))
+        || !raw_link_args_are_local(inv)
+    {
+        return None;
+    }
+    external_lib_dir(dir, inv.effective_target().contains("-apple-"))
+}
+
 /// Hash a library search directory into `h`: false when the linker may read
-/// something there that the digest does not pin.
-fn hash_search_dir(h: &mut Hasher, dir: &Path, paths: &Paths, inv: &Invocation, memo: Option<&Path>) -> bool {
+/// something there that the digest does not pin. Directories inside the
+/// target tree are content-hashed as trees. System library directories use
+/// the lazy explicit-`-l` key ([`system_lib_dir_key`]), and flat external
+/// archive directories keep the exact legacy [`external_archive_dir`] key.
+/// Native search directories (`-L native=` or a linker `-L`) that match
+/// neither use [`external_lib_dir_key`] above; other kinds (framework/crate/all)
+/// stay conservative and return false when the old keys do not apply.
+fn hash_search_dir(h: &mut Hasher, dir: &Path, paths: &Paths, inv: &Invocation, memo: Option<&Path>, native: bool) -> bool {
     let state = if dir.starts_with(&paths.target_dir) {
         memoized_tree_state(dir, memo)
     } else {
-        system_lib_dir_key(dir, inv).or_else(|| external_archive_dir(dir)).map(|digest| (digest, true))
+        system_lib_dir_key(dir, inv)
+            .or_else(|| external_archive_dir(dir))
+            .or_else(|| external_lib_dir_key(dir, inv, native))
+            .map(|digest| (digest, true))
     };
     match state {
         Some((digest, complete)) => {
@@ -3605,7 +3778,7 @@ fn key_with_items(
                     };
                     if let Some(dir) = search_dir {
                         let dir = unquote(dir);
-                        if !dir.is_empty() && !hash_search_dir(&mut h, &Path::new(cwd).join(dir), paths, inv, memo.as_deref()) {
+                        if !dir.is_empty() && !hash_search_dir(&mut h, &Path::new(cwd).join(dir), paths, inv, memo.as_deref(), true) {
                             hash_inputs(&mut h, None);
                         }
                     } else if matches!(piece, "-rpath" | "-install_name" | "-id") {
@@ -3696,7 +3869,7 @@ fn key_with_items(
         h.field(kind);
         h.field(paths.norm(path).as_bytes());
         let dir = Path::new(cwd).join(path);
-        if !hash_search_dir(&mut h, &dir, paths, inv, memo.as_deref()) {
+        if !hash_search_dir(&mut h, &dir, paths, inv, memo.as_deref(), matches!(*kind, "native")) {
             hash_inputs(&mut h, None);
         }
     }
@@ -12715,6 +12888,300 @@ mod tests {
         let argv: Vec<String> = args(&f.cmdline()).into_iter().chain(["-C".into(), format!("link-arg=-L{d}")]).collect();
         let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
         assert_eq!(level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).2, None);
+    }
+
+    #[test]
+    fn external_native_dir_keys_validated_mixed_libraries() {
+        let f = Fixture::new("external-native-mixed");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        let archive = dir.join("libext.a");
+        let dylib = dir.join("libext.dylib");
+        let subdir = dir.join("pkgconfig");
+        fs::create_dir(&subdir).unwrap();
+        let nested = subdir.join("libext.pc");
+        for (target, magic, changed_magic) in [
+            (
+                "aarch64-apple-darwin",
+                b"\xcf\xfa\xed\xfe\x00\x00\x00\x00".as_slice(),
+                b"\xcf\xfa\xed\xfe\x00\x00\x00\x01".as_slice(),
+            ),
+            (
+                "x86_64-unknown-linux-gnu",
+                b"\x7fELF\x02\x01\x01\x00".as_slice(),
+                b"\x7fELF\x02\x01\x01\x01".as_slice(),
+            ),
+        ] {
+            let cmd = format!("{} -L native={} --target={target}", f.cmdline(), dir.display());
+            let inv = parse_invocation(&cmd).unwrap();
+            let key = || level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+            fs::write(&archive, b"!<arch>\nv1").unwrap();
+            fs::write(&dylib, magic).unwrap();
+            fs::write(&nested, "pc-v1").unwrap();
+            let (first, _, reason, _) = key();
+            assert_eq!(reason, None, "{target}");
+
+            // Contents of subdirectories are not part of the key (-L does not recurse).
+            fs::write(&nested, "pc-v2").unwrap();
+            assert_eq!(key().0, first, "{target}: pkgconfig contents are ignored");
+
+            // Same-size/same-mtime rewrites of archives and dylibs change the key.
+            let archive_mtime = fs::metadata(&archive).unwrap().modified().unwrap();
+            fs::write(&archive, b"!<arch>\nv2").unwrap();
+            fs::File::options().write(true).open(&archive).unwrap().set_modified(archive_mtime).unwrap();
+            let (archive_key, _, reason, _) = key();
+            assert_eq!(reason, None, "{target}");
+            assert_ne!(archive_key, first, "{target}: archive content");
+            let dylib_mtime = fs::metadata(&dylib).unwrap().modified().unwrap();
+            fs::write(&dylib, changed_magic).unwrap();
+            fs::File::options().write(true).open(&dylib).unwrap().set_modified(dylib_mtime).unwrap();
+            let (dylib_key, _, reason, _) = key();
+            assert_eq!(reason, None, "{target}");
+            assert_ne!(dylib_key, archive_key, "{target}: dylib content");
+
+            // Adding and removing a library entry changes the key.
+            let extra = dir.join("libextra.dylib");
+            fs::write(&extra, magic).unwrap();
+            let (with_extra, _, reason, _) = key();
+            assert_eq!(reason, None, "{target}");
+            assert_ne!(with_extra, dylib_key, "{target}: added library");
+            fs::remove_file(&extra).unwrap();
+            assert_eq!(key().0, dylib_key, "{target}: removed library");
+
+            // Removing a directory changes the key; turning it into a file
+            // changes the entry kind while staying cacheable; recreating it
+            // returns to the same directory-only digest.
+            fs::remove_file(&nested).unwrap();
+            fs::remove_dir(&subdir).unwrap();
+            let (without_subdir, _, reason, _) = key();
+            assert_eq!(reason, None, "{target}");
+            assert_ne!(without_subdir, dylib_key, "{target}: removed directory");
+            fs::write(&subdir, b"!<arch>\nfile-not-dir").unwrap();
+            let (file_instead, _, reason, _) = key();
+            assert_eq!(reason, None, "{target}");
+            assert_ne!(file_instead, without_subdir, "{target}: dir became file");
+            fs::remove_file(&subdir).unwrap();
+            fs::create_dir(&subdir).unwrap();
+            assert_eq!(key().0, dylib_key, "{target}: recreated directory ignores contents");
+            fs::write(&nested, "pc-v1").unwrap();
+        }
+    }
+
+    #[test]
+    fn external_native_dir_rejects_unvalidated_entries_and_non_native_kinds() {
+        let f = Fixture::new("external-native-reject");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("pkgconfig")).unwrap();
+        fs::write(dir.join("libext.a"), b"!<arch>\nvalid").unwrap();
+        fs::write(dir.join("libext.so"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        let cmd = format!("{} -L native={} --target=x86_64-unknown-linux-gnu", f.cmdline(), dir.display());
+        let inv = parse_invocation(&cmd).unwrap();
+        let key = || level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+        let (_, _, reason, _) = key();
+        assert_eq!(reason, None);
+
+        for (name, bytes) in [
+            ("libthin.a", b"!<thin>\n/ext/a.o/\n".as_slice()),
+            ("libscript.so", b"/* GNU ld script */\nGROUP ( /ext/libfoo.so.1 )\n".as_slice()),
+            ("libmac.dylib", b"\xcf\xfa\xed\xfe\x00\x00\x00\x00".as_slice()),
+            ("notes.txt", b"plain unknown file".as_slice()),
+        ] {
+            let bad = dir.join(name);
+            fs::write(&bad, bytes).unwrap();
+            let (_, complete, reason, _) = key();
+            assert!(!complete, "{name}");
+            assert_eq!(reason, Some("untracked build input"), "{name}");
+            fs::remove_file(&bad).unwrap();
+        }
+        // Apple targets require Mach-O; this directory holds an ELF library.
+        let apple_cmd = format!("{} -L native={} --target=aarch64-apple-darwin", f.cmdline(), dir.display());
+        let apple_inv = parse_invocation(&apple_cmd).unwrap();
+        let (_, complete, reason, _) = level1_key(&f.ctx, &apple_inv, "/project", &f.paths, &f.env, &[], true);
+        assert!(!complete);
+        assert_eq!(reason, Some("untracked build input"));
+
+        // Other search kinds never adopt the mixed-directory rule.
+        for kind in ["framework", "crate", "all"] {
+            let cmd = format!("{} -L {kind}={} --target=x86_64-unknown-linux-gnu", f.cmdline(), dir.display());
+            let inv = parse_invocation(&cmd).unwrap();
+            let (_, complete, reason, _) = level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+            assert!(!complete, "{kind}");
+            assert_eq!(reason, Some("untracked build input"), "{kind}");
+        }
+    }
+
+    #[test]
+    fn external_native_dir_validates_explicit_and_raw_library_requests() {
+        let f = Fixture::new("external-native-requests");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("pkgconfig")).unwrap();
+        let archive = dir.join("libfoo.a");
+        fs::write(&archive, b"!<arch>\nv1").unwrap();
+        let base = f.cmdline().replace("--crate-type lib", "--crate-type bin");
+        let run = |extra: &str| {
+            let cmd = format!("{base} -L native={} --target=x86_64-unknown-linux-gnu {extra}", dir.display());
+            let inv = parse_invocation(&cmd).unwrap();
+            level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true)
+        };
+        let (first, _, reason, _) = run("-l static=foo");
+        assert_eq!(reason, None);
+        fs::write(&archive, b"!<arch>\nv2").unwrap();
+        let (second, _, reason, _) = run("-l static=foo");
+        assert_eq!(reason, None);
+        assert_ne!(second, first, "local explicit library stays content-sensitive");
+        let (raw_first, _, reason, _) = run("-C link-arg=-Wl,-l,foo");
+        assert_eq!(reason, None);
+        fs::write(&archive, b"!<arch>\nv3").unwrap();
+        let (raw_second, _, reason, _) = run("-C link-arg=-Wl,-l,foo");
+        assert_eq!(reason, None);
+        assert_ne!(raw_second, raw_first, "local raw library stays content-sensitive");
+
+        for extra in [
+            "-l static:+verbatim=/abs/libfoo.a",
+            "-l static:+whole-archive,+verbatim=libfoo.a",
+            "-l static=../libfoo",
+            "-l static=foo/bar",
+            "-l static=foo\\bar",
+            "-l static=:foo",
+            "-l static=foo:",
+            "-l framework=CoreFoundation",
+            "-l unknown=foo",
+            "-C link-arg=-Wl,-l,../libfoo.a",
+            "-C link-arg=-Wl,-l:../libfoo.a",
+            "-C link-arg=-l:../libfoo.a",
+            "-C link-arg=-l../libfoo.a",
+            "-C link-arg=-l -C link-arg=../libfoo.a",
+        ] {
+            let (_, _, reason, _) = run(extra);
+            assert_eq!(reason, Some("untracked build input"), "{extra}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn external_lib_dir_key_skips_system_directories_when_system_key_bails() {
+        let f = Fixture::new("external-native-system-gate");
+        let cmd = format!("{} -l static:+verbatim=/abs/libfoo.a --target=x86_64-unknown-linux-gnu", f.cmdline());
+        let inv = parse_invocation(&cmd).unwrap();
+        let system = Path::new("/usr/lib");
+        assert!(is_system_lib_dir(system));
+        assert!(system_lib_dir_key(system, &inv).is_none(), "system keying must bail on +verbatim");
+        assert!(external_lib_dir_key(system, &inv, true).is_none(), "new external path must never digest a system dir");
+
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("pkgconfig")).unwrap();
+        fs::write(dir.join("libfoo.a"), b"!<arch>\n").unwrap();
+        assert!(external_lib_dir_key(&dir, &inv, true).is_none());
+        let ok = format!("{} --target=x86_64-unknown-linux-gnu", f.cmdline());
+        let ok_inv = parse_invocation(&ok).unwrap();
+        assert!(external_lib_dir_key(&dir, &ok_inv, false).is_none());
+        assert!(external_lib_dir_key(&dir, &ok_inv, true).is_some());
+    }
+
+    #[test]
+    fn linker_search_args_use_validated_external_native_dirs() {
+        let f = Fixture::new("linker-search-mixed");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        let archive = dir.join("libext.a");
+        let dylib = dir.join("libext.so");
+        let subdir = dir.join("pkgconfig");
+        fs::create_dir(&subdir).unwrap();
+        let nested = subdir.join("libext.pc");
+        let base: Vec<String> = args(&f.cmdline().replace("--crate-type lib", "--crate-type bin"));
+        let forms: Vec<Vec<String>> = vec![
+            vec!["-C".into(), format!("link-arg=-L{}", dir.display())],
+            vec!["-C".into(), format!("link-arg=-Wl,-L,{}", dir.display())],
+            vec!["-C".into(), "link-arg=-L".into(), "-C".into(), format!("link-arg={}", dir.display())],
+            vec!["-Z".into(), format!("pre-link-arg=-L{}", dir.display())],
+        ];
+        for extra in forms {
+            let argv: Vec<String> = base
+                .iter()
+                .cloned()
+                .chain(["--target=x86_64-unknown-linux-gnu".to_string()])
+                .chain(extra.clone())
+                .collect();
+            let inv = Invocation::parse(argv.iter().map(String::as_str)).unwrap();
+            let key = || level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+            fs::write(&archive, b"!<arch>\nv1").unwrap();
+            fs::write(&dylib, b"\x7fELF\x02\x01\x01\x00").unwrap();
+            fs::write(&nested, "pc-v1").unwrap();
+            let (first, _, reason, _) = key();
+            assert_eq!(reason, None, "{extra:?}");
+            fs::write(&nested, "pc-v2").unwrap();
+            assert_eq!(key().0, first, "{extra:?}: subdir contents ignored");
+            fs::write(&archive, b"!<arch>\nv2").unwrap();
+            let (changed, _, reason, _) = key();
+            assert_eq!(reason, None, "{extra:?}");
+            assert_ne!(changed, first, "{extra:?}: archive content");
+            fs::write(&dylib, b"GROUP ( /ext/libfoo.so.1 )\n").unwrap();
+            let (_, complete, reason, _) = key();
+            assert!(!complete, "{extra:?}");
+            assert_eq!(reason, Some("untracked build input"), "{extra:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn external_native_dir_handles_file_and_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let f = Fixture::new("external-native-symlinks");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("libext.a"), b"!<arch>\nv1").unwrap();
+        let real_dylib = f.dir.join("real-libext.so");
+        fs::write(&real_dylib, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        symlink(&real_dylib, dir.join("libext.so")).unwrap();
+        let pkgconfig = dir.join("pkgconfig");
+        fs::create_dir(&pkgconfig).unwrap();
+        fs::write(pkgconfig.join("libext.pc"), "pc-v1").unwrap();
+        let real_sub = f.dir.join("real-sub");
+        fs::create_dir(&real_sub).unwrap();
+        fs::write(real_sub.join("nested"), "nested-v1").unwrap();
+        symlink(&real_sub, dir.join("linked-dir")).unwrap();
+        let cmd = format!("{} -L native={} --target=x86_64-unknown-linux-gnu", f.cmdline(), dir.display());
+        let inv = parse_invocation(&cmd).unwrap();
+        let key = || level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+        let (first, _, reason, _) = key();
+        assert_eq!(reason, None);
+
+        // Changing bytes behind a file symlink changes the key.
+        fs::write(&real_dylib, b"\x7fELF\x02\x01\x01\x01").unwrap();
+        let (dylib_changed, _, reason, _) = key();
+        assert_eq!(reason, None);
+        assert_ne!(dylib_changed, first);
+
+        // A symlinked directory is only a name+dir entry; its contents are ignored.
+        fs::write(real_sub.join("nested"), "nested-v2").unwrap();
+        assert_eq!(key().0, dylib_changed);
+        // Switching a symlink from a directory to a file changes its kind/key.
+        fs::remove_file(dir.join("linked-dir")).unwrap();
+        symlink(&real_dylib, dir.join("linked-dir")).unwrap();
+        let (kinds_changed, _, reason, _) = key();
+        assert_eq!(reason, None);
+        assert_ne!(kinds_changed, dylib_changed);
+        fs::remove_file(dir.join("linked-dir")).unwrap();
+        symlink(&real_sub, dir.join("linked-dir")).unwrap();
+
+        // Broken symlinks and symlinks to unknown files fail closed.
+        symlink(f.dir.join("missing-target"), dir.join("libbroken.so")).unwrap();
+        let (_, complete, reason, _) = key();
+        assert!(!complete);
+        assert_eq!(reason, Some("untracked build input"));
+        fs::remove_file(dir.join("libbroken.so")).unwrap();
+        let script = f.dir.join("real-script.so");
+        fs::write(&script, b"GROUP ( /ext/libfoo.so.1 )\n").unwrap();
+        symlink(&script, dir.join("libscript.so")).unwrap();
+        let (_, complete, reason, _) = key();
+        assert!(!complete);
+        assert_eq!(reason, Some("untracked build input"));
+        fs::remove_file(dir.join("libscript.so")).unwrap();
+        assert_eq!(key().0, dylib_changed);
     }
 
     #[test]
