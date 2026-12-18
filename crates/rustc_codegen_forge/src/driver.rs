@@ -355,8 +355,12 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
         opt_level: opt,
         verify: cfg!(debug_assertions) || crate::env_flag("FORGE_VERIFY"),
-        // rustc already runs one worker per CGU; keep per-module work on this thread.
-        threads: 1,
+        // 0 joins `forge_ir::threads`'s jobserver budget: rustc's worker for
+        // this CGU holds one token, and function-level threads take extra free
+        // tokens when straggler CGUs remain at the tail, while small modules
+        // stay on one thread via `compile_functions_with_layout`'s
+        // `1 + insts / 2000` threshold.
+        threads: 0,
         function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections),
         import_redirects: allocator_redirects(tcx),
         private_statics: Vec::new(),
