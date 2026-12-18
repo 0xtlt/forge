@@ -3734,3 +3734,296 @@ pub fn work_{idx}(mut x: u64, mut y: u64, n: usize) -> u64 {{
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn core_prefetch_intrinsics_lower_to_x86_64_hints() {
+    let Some(plugin) = plugin() else { return };
+    let Some(target) = [
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
+    ]
+    .into_iter()
+    .find(|t| has_target_core(t)) else {
+        eprintln!("skipped: no x86_64 core sysroot installed");
+        return;
+    };
+    let dir = scratch("core-prefetch-x86");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![no_std]
+#![feature(core_intrinsics, hint_prefetch)]
+#![allow(internal_features)]
+
+use core::hint::{self, Locality};
+use core::intrinsics;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn read_l0(p: *const u8) -> u32 { intrinsics::prefetch_read_data::<u8, 0>(p); 1 }
+#[unsafe(no_mangle)]
+pub extern "C" fn read_l1(p: *const u8) -> u32 { intrinsics::prefetch_read_data::<u8, 1>(p); 2 }
+#[unsafe(no_mangle)]
+pub extern "C" fn read_l2(p: *const u8) -> u32 { intrinsics::prefetch_read_data::<u8, 2>(p); 3 }
+#[unsafe(no_mangle)]
+pub extern "C" fn read_l3(p: *const u8) -> u32 { intrinsics::prefetch_read_data::<u8, 3>(p); 4 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn write_l0(p: *const u64) -> u32 { intrinsics::prefetch_write_data::<u64, 0>(p); 5 }
+#[unsafe(no_mangle)]
+pub extern "C" fn write_l1(p: *const u64) -> u32 { intrinsics::prefetch_write_data::<u64, 1>(p); 6 }
+#[unsafe(no_mangle)]
+pub extern "C" fn write_l2(p: *const u64) -> u32 { intrinsics::prefetch_write_data::<u64, 2>(p); 7 }
+#[unsafe(no_mangle)]
+pub extern "C" fn write_l3(p: *const u64) -> u32 { intrinsics::prefetch_write_data::<u64, 3>(p); 8 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn icache_read(p: *const ()) -> u32 { intrinsics::prefetch_read_instruction::<(), 3>(p); 9 }
+#[unsafe(no_mangle)]
+pub extern "C" fn icache_write(p: *const ()) -> u32 { intrinsics::prefetch_write_instruction::<(), 2>(p); 10 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn invalid_locality(p: *const u8) -> u32 {
+    intrinsics::prefetch_read_data::<u8, -1>(p);
+    intrinsics::prefetch_read_data::<u8, 4>(p);
+    intrinsics::prefetch_write_data::<u8, 99>(p);
+    intrinsics::prefetch_read_instruction::<u8, -5>(p);
+    intrinsics::prefetch_write_instruction::<u8, 7>(p);
+    11
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hint_read_l1(p: *const u8) -> u32 { hint::prefetch_read(p, Locality::L1); 12 }
+#[unsafe(no_mangle)]
+pub extern "C" fn hint_read_l2(p: *const u8) -> u32 { hint::prefetch_read(p, Locality::L2); 13 }
+#[unsafe(no_mangle)]
+pub extern "C" fn hint_read_l3(p: *const u8) -> u32 { hint::prefetch_read(p, Locality::L3); 14 }
+#[unsafe(no_mangle)]
+pub extern "C" fn hint_read_nta(p: *const u8) -> u32 { hint::prefetch_read_non_temporal(p, Locality::L1); 15 }
+#[unsafe(no_mangle)]
+pub extern "C" fn hint_write_l1(p: *mut u8) -> u32 { hint::prefetch_write(p, Locality::L1); 16 }
+#[unsafe(no_mangle)]
+pub extern "C" fn hint_write_nta(p: *const u8) -> u32 { hint::prefetch_write_non_temporal(p, Locality::L2); 17 }
+#[unsafe(no_mangle)]
+pub extern "C" fn hint_icache(p: *const u8) -> u32 { hint::prefetch_read_instruction(p, Locality::L1); 18 }
+"#,
+    )
+    .unwrap();
+    let out = rustc()
+        .env("RUSTC_BOOTSTRAP", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=probe",
+            "--target",
+            target,
+            "-Copt-level=2",
+            "-Ccodegen-units=1",
+            "--emit=llvm-ir,obj",
+        ])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{target} compile failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let ir = std::fs::read_to_string(dir.join("probe.ll")).unwrap();
+    let mut ir_funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut cur_ir: Option<String> = None;
+    for line in ir.lines() {
+        if let Some(rest) = line.strip_prefix("func @") {
+            let name = rest.split('(').next().unwrap_or("").trim_start_matches('_').to_owned();
+            cur_ir = Some(name);
+        } else if line == "}" {
+            cur_ir = None;
+        } else if let Some(ref name) = cur_ir {
+            let entry = ir_funcs.entry(name.clone()).or_default();
+            entry.push_str(line);
+            entry.push('\n');
+        }
+    }
+    for name in [
+        "read_l0", "read_l1", "read_l2", "read_l3", "write_l0", "write_l1", "write_l2", "write_l3",
+        "icache_read", "icache_write", "hint_read_l1", "hint_read_l2", "hint_read_l3",
+        "hint_read_nta", "hint_write_l1", "hint_write_nta", "hint_icache",
+    ] {
+        let body = ir_funcs.get(name).unwrap_or_else(|| panic!("missing {name} in Forge IR:\n{ir}"));
+        assert!(
+            body.contains("@__forge_x86_prefetch("),
+            "{name}: expected @__forge_x86_prefetch in Forge IR:\n{body}"
+        );
+    }
+    let invalid_ir = ir_funcs.get("invalid_locality").unwrap_or_else(|| panic!("missing invalid_locality in Forge IR:\n{ir}"));
+    assert!(
+        !invalid_ir.contains("@__forge_x86_prefetch("),
+        "invalid_locality must ignore out-of-range locality hints:\n{invalid_ir}"
+    );
+
+    if let Some(objdump) = find_llvm_objdump() {
+        let obj = dir.join("probe.o");
+        let args: &[&str] = if objdump.file_name().is_some_and(|n| n.to_string_lossy().contains("llvm-objdump")) {
+            &["-d", "--x86-asm-syntax=intel"]
+        } else {
+            &["-d", "-M", "intel"]
+        };
+        let dis = Command::new(&objdump).args(args).arg(&obj).output().unwrap();
+        assert!(dis.status.success(), "{}", String::from_utf8_lossy(&dis.stderr));
+        let asm = String::from_utf8_lossy(&dis.stdout).to_ascii_lowercase();
+        let mut funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut cur: Option<String> = None;
+        for line in asm.lines() {
+            if let Some(name) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')).map(|(_, n)| n) {
+                cur = Some(name.trim_start_matches('_').to_owned());
+            } else if let Some(ref name) = cur {
+                let entry = funcs.entry(name.clone()).or_default();
+                entry.push_str(line);
+                entry.push('\n');
+            }
+        }
+        for (name, expected) in [
+            ("read_l0", "prefetchnta"),
+            ("read_l1", "prefetcht2"),
+            ("read_l2", "prefetcht1"),
+            ("read_l3", "prefetcht0"),
+            ("write_l0", "prefetchnta"),
+            ("write_l1", "prefetcht2"),
+            ("write_l2", "prefetcht1"),
+            ("write_l3", "prefetcht0"),
+            ("hint_read_l1", "prefetcht0"),
+            ("hint_read_l2", "prefetcht1"),
+            ("hint_read_l3", "prefetcht2"),
+            ("hint_read_nta", "prefetchnta"),
+            ("hint_write_l1", "prefetcht0"),
+            ("hint_write_nta", "prefetchnta"),
+        ] {
+            let body = funcs.get(name).unwrap_or_else(|| panic!("missing {name} in disassembly:\n{asm}"));
+            assert!(
+                body.contains(expected),
+                "{name}: expected `{expected}` in disassembly:\n{body}"
+            );
+            assert!(
+                !body.contains("\tcall"),
+                "{name}: unexpected call instruction in disassembly:\n{body}"
+            );
+        }
+        for name in ["icache_read", "icache_write", "hint_icache", "invalid_locality"] {
+            let body = funcs.get(name).unwrap_or_else(|| panic!("missing {name} in disassembly:\n{asm}"));
+            assert!(
+                !body.contains("prefetch"),
+                "{name}: unexpected prefetch instruction in disassembly:\n{body}"
+            );
+            assert!(
+                !body.contains("\tcall"),
+                "{name}: unexpected call instruction in disassembly:\n{body}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn core_prefetch_intrinsics_run_without_faulting_and_keep_side_effects() {
+    let Some(plugin) = plugin() else { return };
+    let host = rustc().arg("-vV").output().unwrap();
+    let host = String::from_utf8_lossy(&host.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("host: ").map(str::to_owned))
+        .unwrap();
+    let mut targets = vec![host];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        targets.push("x86_64-apple-darwin".into());
+    }
+    let dir = scratch("core-prefetch-run");
+    let src = dir.join("run.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![feature(core_intrinsics, hint_prefetch)]
+#![allow(internal_features)]
+
+use std::hint::{self, Locality, black_box};
+use std::intrinsics;
+
+#[inline(never)]
+fn track(calls: &mut usize, p: *const u8) -> *const u8 {
+    *calls += 1;
+    black_box(p)
+}
+
+fn main() {
+    let data = [19u8; 128];
+    let mut calls = 0usize;
+    let ptrs = [
+        std::ptr::null(),
+        1usize as *const u8,
+        usize::MAX as *const u8,
+        data.as_ptr(),
+        unsafe { data.as_ptr().add(63) },
+    ];
+    for p in ptrs {
+        intrinsics::prefetch_read_data::<u8, 0>(track(&mut calls, p));
+        intrinsics::prefetch_read_data::<u8, 1>(track(&mut calls, p));
+        intrinsics::prefetch_read_data::<u8, 2>(track(&mut calls, p));
+        intrinsics::prefetch_read_data::<u8, 3>(track(&mut calls, p));
+        intrinsics::prefetch_write_data::<u8, 0>(track(&mut calls, p));
+        intrinsics::prefetch_write_data::<u8, 1>(track(&mut calls, p));
+        intrinsics::prefetch_write_data::<u8, 2>(track(&mut calls, p));
+        intrinsics::prefetch_write_data::<u8, 3>(track(&mut calls, p));
+        intrinsics::prefetch_read_instruction::<u8, 0>(track(&mut calls, p));
+        intrinsics::prefetch_read_instruction::<u8, 3>(track(&mut calls, p));
+        intrinsics::prefetch_write_instruction::<u8, 0>(track(&mut calls, p));
+        intrinsics::prefetch_write_instruction::<u8, 3>(track(&mut calls, p));
+        // Out-of-range locality must still evaluate pointer side effects and never fault.
+        intrinsics::prefetch_read_data::<u8, -1>(track(&mut calls, p));
+        intrinsics::prefetch_write_data::<u8, 4>(track(&mut calls, p));
+        hint::prefetch_read(track(&mut calls, p), Locality::L1);
+        hint::prefetch_read(track(&mut calls, p), Locality::L2);
+        hint::prefetch_read(track(&mut calls, p), Locality::L3);
+        hint::prefetch_read_non_temporal(track(&mut calls, p), Locality::L1);
+        hint::prefetch_write(track(&mut calls, p).cast_mut(), Locality::L1);
+        hint::prefetch_write_non_temporal(track(&mut calls, p), Locality::L2);
+        hint::prefetch_read_instruction(track(&mut calls, p), Locality::L3);
+    }
+    assert_eq!(calls, ptrs.len() * 21);
+    assert_eq!(data.iter().copied().map(u64::from).sum::<u64>(), 19 * 128);
+}
+"#,
+    )
+    .unwrap();
+    for target in targets {
+        for opt in ["0", "2"] {
+            let bin = dir.join(format!("run-{target}-O{opt}"));
+            let compile = rustc()
+                .env("RUSTC_BOOTSTRAP", "1")
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .args(["--edition=2021", "--target", &target])
+                .arg(format!("-Copt-level={opt}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(
+                compile.status.success(),
+                "{target} O{opt} compile failed:\n{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let run = Command::new(&bin).output().unwrap();
+            assert!(
+                run.status.success(),
+                "{target} O{opt} run failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
