@@ -80,6 +80,7 @@ fn build<'a>(
         _ => return Err(ObjectError(format!("ELF for {:?} is not supported yet", triple.arch))),
     };
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let min_func_align = crate::min_func_align(arch);
     let abs64 = if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 };
     let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
     // `SHF_GNU_RETAIN` (set on a `#[used]` static below) is a GNU extension:
@@ -169,7 +170,7 @@ fn build<'a>(
             func_off.push(func_off[rep]);
             continue;
         }
-        let align = cf.align.max(4) as u64;
+        let align = u64::from(cf.align.max(min_func_align));
         let (sec, off) = if split {
             let sec = if cf.cold {
                 let mut name = b".text.unlikely.".to_vec();
@@ -3862,5 +3863,115 @@ block0:
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x86_64_function_align_floor_is_1_and_aarch64_stays_4() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+        // x86-64 per-function sections: align 1, 4, 8, 16 and cold align 1.
+        let mut m = forge_ir::Module::default();
+        let f1 = m.declare_func("f_align1", Default::default(), Linkage::Export);
+        let f1_dup = m.declare_func("f_align1_dup", Default::default(), Linkage::Export);
+        let f1_cold = m.declare_func("f_cold1", Default::default(), Linkage::Export);
+        let f4 = m.declare_func("f_align4", Default::default(), Linkage::Export);
+        let f8 = m.declare_func("f_align8", Default::default(), Linkage::Export);
+        let f16 = m.declare_func("f_align16", Default::default(), Linkage::Export);
+        let f16_same_code = m.declare_func("f_align16_same", Default::default(), Linkage::Export);
+        let funcs = vec![
+            (f1, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+            (f1_dup, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+            (f1_cold, CompiledFunction { code: vec![0xC3], align: 1, cold: true, ..Default::default() }),
+            (f4, CompiledFunction { code: vec![0xC3], align: 4, ..Default::default() }),
+            (f8, CompiledFunction { code: vec![0xC3], align: 8, ..Default::default() }),
+            (f16, CompiledFunction { code: vec![0x55, 0x5D, 0xC3], align: 16, ..Default::default() }),
+            // Identical code to f1, but stricter alignment: ICF must not fold into align-1 representative.
+            (f16_same_code, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 16, ..Default::default() }),
+        ];
+        let x86_triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(
+            &x86_triple,
+            &m.decls,
+            &funcs,
+            &ObjectOptions { unwind_info: true, fold_identical: true, function_sections: true, ..Default::default() },
+        )
+        .unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(obj.section_by_name(".text.f_align1").unwrap().align(), 1);
+        assert_eq!(obj.section_by_name(".text.unlikely.f_cold1").unwrap().align(), 1);
+        assert_eq!(obj.section_by_name(".text.f_align4").unwrap().align(), 4);
+        assert_eq!(obj.section_by_name(".text.f_align8").unwrap().align(), 8);
+        assert_eq!(obj.section_by_name(".text.f_align16").unwrap().align(), 16);
+        assert_eq!(obj.section_by_name(".text.f_align16_same").unwrap().align(), 16);
+        // f_align1_dup folded into .text.f_align1; f_align16_same kept its own 16-byte aligned section.
+        assert!(obj.section_by_name(".text.f_align1_dup").is_none());
+        let s1 = obj.symbol_by_name("f_align1").unwrap();
+        let s1_dup = obj.symbol_by_name("f_align1_dup").unwrap();
+        let s16_same = obj.symbol_by_name("f_align16_same").unwrap();
+        assert_eq!(s1.section_index(), s1_dup.section_index());
+        assert_ne!(s1.section_index(), s16_same.section_index());
+
+        // x86-64 shared .text (function_sections = false): odd-length align-1 functions pack tightly.
+        let mut ms = forge_ir::Module::default();
+        let sa = ms.declare_func("sa", Default::default(), Linkage::Export);
+        let sb = ms.declare_func("sb", Default::default(), Linkage::Export);
+        let sc = ms.declare_func("sc", Default::default(), Linkage::Export);
+        let shared_only1 = vec![
+            (sa, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+            (sb, CompiledFunction { code: vec![0x50, 0x58, 0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+        ];
+        let bytes_s1 = write(
+            &x86_triple,
+            &ms.decls,
+            &shared_only1,
+            &ObjectOptions { unwind_info: false, fold_identical: false, function_sections: false, ..Default::default() },
+        )
+        .unwrap();
+        let obj_s1 = object::File::parse(&*bytes_s1).unwrap();
+        let text_s1 = obj_s1.section_by_name(".text").unwrap();
+        assert_eq!(text_s1.align(), 1);
+        assert_eq!(text_s1.data().unwrap().len(), 8);
+        assert_eq!(obj_s1.symbol_by_name("sa").unwrap().address(), 0);
+        assert_eq!(obj_s1.symbol_by_name("sb").unwrap().address(), 3);
+
+        // Adding an align-16 function pads from 8 to 16 with int3 and raises .text sh_addralign to 16.
+        let mut shared_mixed = shared_only1;
+        shared_mixed.push((sc, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }));
+        let bytes_sm = write(
+            &x86_triple,
+            &ms.decls,
+            &shared_mixed,
+            &ObjectOptions { unwind_info: false, fold_identical: false, function_sections: false, ..Default::default() },
+        )
+        .unwrap();
+        let obj_sm = object::File::parse(&*bytes_sm).unwrap();
+        let text_sm = obj_sm.section_by_name(".text").unwrap();
+        assert_eq!(text_sm.align(), 16);
+        assert_eq!(obj_sm.symbol_by_name("sc").unwrap().address(), 16);
+        assert!(text_sm.data().unwrap()[8..16].iter().all(|&b| b == 0xCC));
+
+        // AArch64: align 0 and align 1 are still clamped to 4 bytes.
+        let mut ma = forge_ir::Module::default();
+        let a0 = ma.declare_func("a_align0", Default::default(), Linkage::Export);
+        let a1 = ma.declare_func("a_align1", Default::default(), Linkage::Export);
+        let a1_cold = ma.declare_func("a_cold1", Default::default(), Linkage::Export);
+        let ret_arm = 0xD65F_03C0u32.to_le_bytes().to_vec();
+        let arm_funcs = vec![
+            (a0, CompiledFunction { code: ret_arm.clone(), align: 0, ..Default::default() }),
+            (a1, CompiledFunction { code: ret_arm.clone(), align: 1, ..Default::default() }),
+            (a1_cold, CompiledFunction { code: ret_arm, align: 1, cold: true, ..Default::default() }),
+        ];
+        let arm_triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let arm_bytes = write(
+            &arm_triple,
+            &ma.decls,
+            &arm_funcs,
+            &ObjectOptions { unwind_info: false, fold_identical: false, function_sections: true, ..Default::default() },
+        )
+        .unwrap();
+        let arm_obj = object::File::parse(&*arm_bytes).unwrap();
+        assert_eq!(arm_obj.section_by_name(".text.a_align0").unwrap().align(), 4);
+        assert_eq!(arm_obj.section_by_name(".text.a_align1").unwrap().align(), 4);
+        assert_eq!(arm_obj.section_by_name(".text.unlikely.a_cold1").unwrap().align(), 4);
     }
 }
