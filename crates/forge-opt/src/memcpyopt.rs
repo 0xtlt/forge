@@ -54,48 +54,204 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, decompose, loc};
 use crate::util::*;
 
+/// Stack slot that `v` derives from via `StackAddr` and constant `iadd`/`isub`
+/// offsets, matching `AliasInfo`'s `slot_of` walk.
+fn direct_slot_of(f: &Function, mut v: Value, resolved: bool) -> Option<StackSlot> {
+    let is_iconst = |x: Value| matches!(f.value_inst_data(x), Some(InstData::Iconst { .. }));
+    for _ in 0..64 {
+        if !resolved {
+            v = f.resolve(v);
+        }
+        let d = f.value_inst_data(v)?;
+        match *d {
+            InstData::StackAddr { slot, .. } => return Some(slot),
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                if is_iconst(y) {
+                    v = x;
+                } else if is_iconst(x) {
+                    v = y;
+                } else {
+                    return None;
+                }
+            }
+            InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if is_iconst(y) => {
+                v = x;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Each transformation starts from a copy with a known, nonzero length.
-    let mut has_copy = false;
-    let mut has_slot_to_slot = false;
-    let mut has_sret_call = false;
+    // Collect candidate signals without building CFG or alias facts first.
+    let resolved = crate::util::pipe_operands_resolved(f);
     let has_slots = !f.slots.is_empty();
+    let entry = f.layout.first().copied();
+    let mut copy_count = 0u32;
+    let mut has_load = false;
+    let mut may_forward = false;
+    let mut copy_dsts: SmallVec<[(Inst, Loc); 16]> = SmallVec::new();
+    let mut has_slot_to_slot = false;
+    let mut slot_to_slot_src_mask = 0u64;
+    let mut slot_to_slot_src_high = false;
+    let mut has_rename_cand = false;
+    let mut has_sret_call = false;
+    let mut slot_src_mask = 0u64;
+    let mut slot_src_high = false;
+    let mut narrow_src_mask = 0u64;
+    let mut narrow_src_high = false;
+    let mut entry_escaped = 0u64;
     for &b in &f.layout {
+        let is_entry = has_slots && Some(b) == entry;
         for &i in f.block_insts(b) {
             match *f.inst(i) {
+                InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE) => {
+                    has_load = true;
+                }
                 InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } => {
-                    if const_len(f, n).is_some() {
-                        has_copy = true;
-                        if !has_slots {
-                            break;
-                        }
-                        if !has_slot_to_slot
-                            && let (Base::Slot(ss), _) = decompose(f, s, 0)
-                            && let (Base::Slot(sd), _) = decompose(f, d, 0)
-                            && ss != sd
+                    if let Some(len) = const_len(f, n) {
+                        copy_count += 1;
+                        let dl = loc(f, d, 0, len);
+                        let sl = loc(f, s, 0, len);
+                        if dl.base != Base::Unknown
+                            && sl.base != Base::Unknown
+                            && !(dl.base == sl.base && dl.overlaps(&sl, f.ptr_32))
+                            && !may_forward
                         {
-                            has_slot_to_slot = true;
+                            if copy_dsts.len() < 16 {
+                                copy_dsts.push((i, dl));
+                            } else {
+                                may_forward = true;
+                            }
+                        }
+                        if has_slots {
+                            match sl.base {
+                                Base::Slot(ss) => {
+                                    if ss.index() < 64 {
+                                        slot_src_mask |= 1u64 << ss.index();
+                                    } else {
+                                        slot_src_high = true;
+                                    }
+                                    if len >= NARROW_MIN_SAVED as u64 {
+                                        if ss.index() < 64 {
+                                            narrow_src_mask |= 1u64 << ss.index();
+                                        } else {
+                                            narrow_src_high = true;
+                                        }
+                                    }
+                                    if let Base::Slot(sd) = dl.base
+                                        && ss != sd
+                                    {
+                                        has_slot_to_slot = true;
+                                        if ss.index() < 64 {
+                                            slot_to_slot_src_mask |= 1u64 << ss.index();
+                                        } else {
+                                            slot_to_slot_src_high = true;
+                                        }
+                                        if !has_rename_cand && sl.off == 0 && dl.off == 0 {
+                                            let (ssz, sal) = (f.slots[ss.index()].size, f.slots[ss.index()].align);
+                                            let (dsz, dal) = (f.slots[sd.index()].size, f.slots[sd.index()].align);
+                                            if ssz >= MERGE_RENAME_MIN && len == u64::from(ssz) && ssz == dsz && sal == dal {
+                                                has_rename_cand = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                Base::Unknown => slot_src_high = true,
+                                _ => {}
+                            }
                         }
                     }
                 }
-                InstData::Call { callee, .. }
-                    if has_slots
-                        && !has_sret_call
-                        && cx.decls.func(callee).sig.params.iter().any(|p| p.purpose == ArgPurpose::StructReturn) =>
-                {
-                    has_sret_call = true;
+                InstData::Call { callee, args } if has_slots => {
+                    if !has_sret_call
+                        && cx.decls.func(callee).sig.params.iter().any(|p| p.purpose == ArgPurpose::StructReturn)
+                    {
+                        has_sret_call = true;
+                    }
+                    if is_entry {
+                        for &a in f.list(args) {
+                            if let Some(s) = direct_slot_of(f, a, resolved)
+                                && s.index() < 64
+                            {
+                                entry_escaped |= 1u64 << s.index();
+                            }
+                        }
+                    }
+                }
+                InstData::CallIndirect { callee, args, .. } if is_entry => {
+                    if let Some(s) = direct_slot_of(f, callee, resolved)
+                        && s.index() < 64
+                    {
+                        entry_escaped |= 1u64 << s.index();
+                    }
+                    for &a in f.list(args) {
+                        if let Some(s) = direct_slot_of(f, a, resolved)
+                            && s.index() < 64
+                        {
+                            entry_escaped |= 1u64 << s.index();
+                        }
+                    }
+                }
+                InstData::Return { args } if is_entry => {
+                    for &a in f.list(args) {
+                        if let Some(s) = direct_slot_of(f, a, resolved)
+                            && s.index() < 64
+                        {
+                            entry_escaped |= 1u64 << s.index();
+                        }
+                    }
+                }
+                InstData::Store { value, .. } if is_entry => {
+                    if let Some(s) = direct_slot_of(f, value, resolved)
+                        && s.index() < 64
+                    {
+                        entry_escaped |= 1u64 << s.index();
+                    }
                 }
                 _ => {}
             }
         }
-        if has_copy && (!has_slots || (has_slot_to_slot && has_sret_call)) {
-            break;
-        }
     }
-    if !has_copy {
+    if copy_count == 0 {
         return false;
     }
+    let has_unescaped_slot_src = has_slots && (slot_src_high || (slot_src_mask & !entry_escaped) != 0);
+    let has_narrow_cand = has_slots && (narrow_src_high || (narrow_src_mask & !entry_escaped) != 0);
+    let has_merge_slot_cand = has_slots && (slot_to_slot_src_high || (slot_to_slot_src_mask & !entry_escaped) != 0);
+    if !may_forward && !copy_dsts.is_empty() && (has_load || copy_count >= 2) {
+        'fwd_scan: for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                        let l = loc(f, addr, offset as i64, ty.bytes() as u64);
+                        if l.base != Base::Unknown && copy_dsts.iter().any(|(_, dl)| dl.covers(&l)) {
+                            may_forward = true;
+                            break 'fwd_scan;
+                        }
+                    }
+                    InstData::MemOp { kind: MemOpKind::Copy, args: [_, s, n] } if copy_count >= 2 => {
+                        if let Some(len) = const_len(f, n) {
+                            let sl = loc(f, s, 0, len);
+                            if sl.base != Base::Unknown
+                                && copy_dsts.iter().any(|(ci, dl)| *ci != i && dl.covers(&sl))
+                            {
+                                may_forward = true;
+                                break 'fwd_scan;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     if !has_slots {
+        if !may_forward {
+            return false;
+        }
         let ana = crate::util::analyses_rpo(f);
         let shared = AliasInfo::try_shared(f, true);
         let owned;
@@ -114,8 +270,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if changed {
         crate::alias::forget_shared();
     }
-    changed |= has_slot_to_slot && merge_slots(f);
-    if has_slot_to_slot && merge_renamed_slots(f, cx) {
+    if (has_merge_slot_cand || changed) && merge_slots(f) {
+        changed = true;
+    }
+    if (has_rename_cand || changed) && merge_renamed_slots(f, cx) {
         changed = true;
         crate::alias::forget_shared();
     }
@@ -126,6 +284,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             crate::alias::forget_shared();
         }
     }
+    if !changed && !has_unescaped_slot_src && !may_forward {
+        return false;
+    }
     let ana = crate::util::analyses_rpo(f);
     let shared = AliasInfo::try_shared(f, !changed);
     let mut owned = None;
@@ -133,7 +294,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         Some(s) => s,
         None => owned.insert(AliasInfo::shared_recycled(f, ana.rpo(), cx, !changed)),
     };
-    let built = build_in_place(f, cx, alias_ref, &ana);
+    let built = (changed || has_unescaped_slot_src) && build_in_place(f, cx, alias_ref, &ana);
     if built {
         drop(shared);
         changed = true;
@@ -148,13 +309,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     // Only reuse the slot facts while the instructions that produced them
     // are unchanged. Forwarding can introduce a new address or remove a copy.
-    if forward(f, cx, alias_ref, &ana) {
+    if (changed || may_forward) && forward(f, cx, alias_ref, &ana) {
         drop(shared);
         let (escaped, slots) = AliasInfo::slots(f);
         narrow_copies(f, &escaped, &slots);
         return true;
     }
-    narrow_copies(f, &alias_ref.escaped, &alias_ref.slot_of) || changed
+    ((changed || has_narrow_cand) && narrow_copies(f, &alias_ref.escaped, &alias_ref.slot_of)) || changed
 }
 
 /// Push a stack-to-stack `memcpy(D, S, len)` at the head of a join block `J`
@@ -1414,8 +1575,25 @@ fn reachable_after(cfg: &forge_ir::analysis::Cfg, b: Block, seen: &mut [bool], w
     Some(true)
 }
 
+fn has_rename_candidate(f: &Function) -> bool {
+    for &b in &f.layout {
+        for &mc in f.block_insts(b) {
+            let InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } = *f.inst(mc) else { continue };
+            let Some(len) = const_len(f, n) else { continue };
+            let (Base::Slot(ss), 0) = decompose(f, s, 0) else { continue };
+            let (Base::Slot(sd), 0) = decompose(f, d, 0) else { continue };
+            let (ssz, sal) = (f.slots[ss.index()].size, f.slots[ss.index()].align);
+            let (dsz, dal) = (f.slots[sd.index()].size, f.slots[sd.index()].align);
+            if ss != sd && ssz >= MERGE_RENAME_MIN && len == u64::from(ssz) && ssz == dsz && sal == dal {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn merge_renamed_scan(f: &mut Function, cx: &PassCtx) -> bool {
-    if f.slots.len() < 2 {
+    if f.slots.len() < 2 || !has_rename_candidate(f) {
         return false;
     }
     let ana = crate::util::analyses_dom(f);
@@ -2929,5 +3107,129 @@ block0(x: i64):
             assert!(expected.result.is_ok());
             check_refines(&expected, &run_outcome(&opt, id, &args, 1000)).unwrap();
         }
+    }
+
+    #[test]
+    fn prefilter_skips_non_candidates_and_keeps_forwarding_in_any_layout_order() {
+        // Non-slot copy with no reader of destination: skipped cleanly.
+        let plain_copy = r#"
+func @plain_copy(i64, i64) export {
+block0(dst: i64, src: i64):
+  n = iconst.i64 32
+  memcpy dst, src, n
+  return
+}
+"#;
+        let (_, _, changed) = optimize_func(plain_copy, "plain_copy");
+        assert!(!changed);
+
+        // Slot escaped in entry block and copied to unread pointer: skipped cleanly.
+        let escaped_slot_copy = r#"
+decl @init(i64) import
+func @escaped_copy(i64) export {
+  ss0 = slot 24 align 8
+block0(out: i64):
+  p = stack_addr ss0
+  call @init(p)
+  n = iconst.i64 24
+  memcpy out, p, n
+  return
+}
+"#;
+        let (_, _, changed) = optimize_func(escaped_slot_copy, "escaped_copy");
+        assert!(!changed);
+
+        // No-slot copy followed by a load from its destination must still forward.
+        let fwd_load = r#"
+data @dst local data align 8 zero 32
+data @src local data align 8 zero 32
+func @fwd_load() -> i64 export {
+block0:
+  dst = symbol_addr @dst
+  src = symbol_addr @src
+  n = iconst.i64 32
+  memcpy dst, src, n
+  v = load.i64 dst+8
+  return v
+}
+"#;
+        let (_, opt, changed) = optimize_func(fwd_load, "fwd_load");
+        assert!(changed);
+        let id = opt.decls.func_by_name("fwd_load").unwrap();
+        let f = opt.body(id).unwrap();
+        let src_val = f
+            .layout_insts()
+            .find_map(|(_, i)| match *f.inst(i) {
+                InstData::SymbolAddr { sym: Symbol::Data(d), .. } if opt.decls.data(d).name == "src" => {
+                    Some(f.first_result(i))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { addr, offset: 8, .. } if f.resolve(addr) == src_val)),
+            "load should forward to src+8:\n{f}"
+        );
+
+        // Copy-then-load where the successor block appears earlier in `f.layout`
+        // must still be recognized by the prefilter and forwarded.
+        let mut m_rev = parse_module(r#"
+data @dst local data align 8 zero 32
+data @src local data align 8 zero 32
+func @rev_layout() -> i64 export {
+block0:
+  dst = symbol_addr @dst
+  src = symbol_addr @src
+  jump block2
+block1:
+  v = load.i64 dst+8
+  return v
+block2:
+  n = iconst.i64 32
+  memcpy dst, src, n
+  jump block1
+}
+"#).unwrap();
+        verify_module(&m_rev).unwrap();
+        let id = m_rev.decls.func_by_name("rev_layout").unwrap();
+        let cx = PassCtx { decls: &m_rev.decls, level: crate::OptLevel::O2, attrs: None };
+        let changed = crate::run_pass("memcpyopt", m_rev.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m_rev).unwrap();
+        assert!(changed, "reverse-layout copy forwarding must not be skipped");
+
+        // Copy-to-copy forwarding without slots must also pass the prefilter.
+        let fwd_copy = r#"
+data @a local data align 8 zero 32
+data @b local data align 8 zero 32
+data @c local data align 8 zero 32
+func @fwd_copy() export {
+block0:
+  a = symbol_addr @a
+  b = symbol_addr @b
+  c = symbol_addr @c
+  n = iconst.i64 32
+  memcpy b, a, n
+  memcpy c, b, n
+  return
+}
+"#;
+        let (_, opt_c, changed_c) = optimize_func(fwd_copy, "fwd_copy");
+        assert!(changed_c, "no-slot copy-to-copy forwarding must not be skipped");
+        let id_c = opt_c.decls.func_by_name("fwd_copy").unwrap();
+        let f_c = opt_c.body(id_c).unwrap();
+        let a_val = f_c
+            .layout_insts()
+            .find_map(|(_, i)| match *f_c.inst(i) {
+                InstData::SymbolAddr { sym: Symbol::Data(d), .. } if opt_c.decls.data(d).name == "a" => {
+                    Some(f_c.first_result(i))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let reads_a = f_c
+            .layout_insts()
+            .filter(|&(_, i)| matches!(*f_c.inst(i), InstData::MemOp { kind: MemOpKind::Copy, args: [_, s, _] } if f_c.resolve(s) == a_val))
+            .count();
+        assert_eq!(reads_a, 2, "second copy should forward source to @a:\n{f_c}");
     }
 }
