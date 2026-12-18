@@ -2282,8 +2282,10 @@ fn is_linker_script_or_thin_archive(path: &Path, name: &str, bytes: &[u8]) -> bo
 }
 
 fn hash_file_identity(h: &mut Hasher, id: store::FileIdentity) {
-    // Unlike the modification time, a program cannot set the change time
-    // (Unix st_ctime / Windows NTFS & ReFS ChangeTime).
+    // On Unix, st_ctime cannot be backdated by user space. On Windows NTFS/ReFS,
+    // ChangeTime catches ordinary file rewrites and mtime-preserving copies
+    // (without defending against adversarial FILE_WRITE_ATTRIBUTES updates via
+    // FILE_BASIC_INFO).
     h.field(id.dev.to_le_bytes());
     h.field(id.ino.to_le_bytes());
     h.field(id.len.to_le_bytes());
@@ -3251,6 +3253,35 @@ fn proc_macro_marker_file(artifact: &Path) -> PathBuf {
     artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
 }
 
+fn retire_artifact_records(artifact: &Path) {
+    let _ = fs::remove_file(id_file(artifact));
+    let _ = fs::remove_file(manifest_reader_file(artifact));
+    let _ = fs::remove_file(impure_macro_file(artifact));
+    let _ = fs::remove_file(proc_macro_marker_file(artifact));
+}
+
+fn retire_warm_incr_records(inv: &Invocation) {
+    let stem = inv.output_stem();
+    retire_artifact_records(&inv.out_dir.join(format!("lib{stem}.rmeta")));
+    retire_artifact_records(&inv.out_dir.join(format!("lib{stem}.rlib")));
+    if inv.crate_types.iter().any(|t| matches!(*t, "proc-macro" | "dylib")) {
+        for name in [
+            format!("lib{stem}.dylib"),
+            format!("lib{stem}.so"),
+            format!("{stem}.dll"),
+            format!("lib{stem}.dll"),
+        ] {
+            retire_artifact_records(&inv.out_dir.join(name));
+        }
+    }
+}
+
+fn write_warm_incr_records(inv: &Invocation, path: &Path, stamp: Option<&str>) {
+    write_warm_incr_id_with_stamp(path, stamp);
+    write_manifest_reader_stamp_only(path, inv.loads_manifest_reader(), stamp);
+    write_impure_macro_stamp_only(path, inv.loads_impure_macro(), stamp);
+}
+
 fn is_rlib_or_rmeta(path: &Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())
@@ -3936,8 +3967,10 @@ pub(crate) fn extern_stamp(md: &fs::Metadata) -> Option<String> {
 }
 
 /// Stable per-file identity stamp on Unix (`dev:ino:len:mtime:ctime`) and
-/// Windows (`vol:fileid128:len:lastwrite:changetime`), including unforgeable
-/// change times (`st_ctime` / NTFS & ReFS `ChangeTime`).
+/// Windows (`vol:fileid128:len:lastwrite:changetime`). Unix `st_ctime` cannot
+/// be backdated by user space; Windows NTFS/ReFS `ChangeTime` catches ordinary
+/// file rewrites and mtime-preserving copies (without defending against
+/// adversarial `FILE_WRITE_ATTRIBUTES` updates via `FILE_BASIC_INFO`).
 #[cfg(test)]
 fn extern_stamp_path(path: &Path) -> Option<String> {
     store::FileIdentity::from_path(path).map(|id| id.stamp_string())
@@ -5923,8 +5956,8 @@ fn artifact_stamp(md: &fs::Metadata) -> String {
 }
 
 /// The identity a [`HostRecord`] keeps of its artifact: on Unix and Windows the
-/// [`extern_stamp_path`] identity (device/volume, inode/file-id, length, times,
-/// and unforgeable ctime/ChangeTime), elsewhere [`portable_artifact_stamp`].
+/// [`extern_stamp_path`] identity (device/volume, inode/file-id, length, mtime,
+/// and Unix `st_ctime` / Windows `ChangeTime`), elsewhere [`portable_artifact_stamp`].
 /// One field of the record's tab-separated head: no tab or newline in it.
 fn artifact_stamp_path(path: &Path) -> Option<String> {
     let md = fs::metadata(path).ok()?;
@@ -7546,12 +7579,11 @@ impl Unit<'_> {
         };
         unlink_readonly_or_shared_outputs(self.inv.out_dir, &self.inv.output_stem());
         if warm_incr_fast && !skip_outputs {
-            // Retire any stale v3 `.forge-ids` record for the pipelined `.rmeta`
-            // before rustc starts so `before_line` can forward the artifact line
-            // immediately while any cacheable pipelined consumer falls back to
-            // on-demand hashing.
-            let rmeta = self.inv.out_dir.join(format!("lib{}.rmeta", self.inv.output_stem()));
-            let _ = fs::remove_file(id_file(&rmeta));
+            // Retire stale id and sidecar files for `.rmeta`, `.rlib`, and any
+            // dylib output before rustc starts so neither pipelined consumers
+            // nor later builds can observe stale records on in-place overwrites
+            // or mid-compile failures.
+            retire_warm_incr_records(self.inv);
         }
         let started = SystemTime::now();
         // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
@@ -7613,18 +7645,32 @@ impl Unit<'_> {
             data: Option<store::HashedBytes>,
         }
         let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
+        let pipelined_fast: std::cell::RefCell<HashMap<PathBuf, store::FileIdentity>> = Default::default();
         let output_hashes = std::sync::atomic::AtomicUsize::new(0);
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: write its id BEFORE forwarding the line, then run
         // leak scanning AFTER forwarding so dependents start immediately.
-        // Warm-incremental units skip content hashing and forward immediately.
+        // Warm-incremental units skip content hashing and instead write a
+        // lightweight `v4` record and stamp-only sidecars (1 stat + cached
+        // `loads_manifest_reader`/`loads_impure_macro` evaluation on the first
+        // metadata line, zero output hashing) before forwarding so pipelined
+        // consumers stay off the dylib scan fallback.
         let before_line = |line: &[u8]| -> Option<(PathBuf, store::HashedBytes, String, SystemTime)> {
-            if skip_outputs || warm_incr_fast {
+            if skip_outputs {
                 return None;
             }
             if contains(line, b"\"emit\":\"metadata\"")
                 && let Some(path) = std::str::from_utf8(line).ok().and_then(reported_artifact)
             {
+                if warm_incr_fast {
+                    let id = store::FileIdentity::from_path(&path);
+                    let stamp = id.as_ref().map(store::FileIdentity::stamp_string);
+                    write_warm_incr_records(self.inv, &path, stamp.as_deref());
+                    if let Some(id) = id {
+                        pipelined_fast.borrow_mut().insert(path, id);
+                    }
+                    return None;
+                }
                 let read_started = SystemTime::now();
                 let Ok((data, stamp)) = read_with_stamp(&path) else { return None };
                 output_hashes.fetch_add(1, Ordering::Relaxed);
@@ -7698,6 +7744,10 @@ impl Unit<'_> {
         {
             let first = *exit;
             pipelined.borrow_mut().clear();
+            pipelined_fast.borrow_mut().clear();
+            if warm_incr_fast && !skip_outputs {
+                retire_warm_incr_records(self.inv);
+            }
             if let Some(fresh) = &fresh_incr {
                 let _ = fresh.reset();
             }
@@ -7825,15 +7875,15 @@ impl Unit<'_> {
             }
             let mut bytes = 0u64;
             if !fast_outputs.is_empty() {
-                let loads_mr = self.inv.loads_manifest_reader();
-                let loads_impure = self.inv.loads_impure_macro();
+                let pipelined_fast = pipelined_fast.into_inner();
                 for path in &fast_outputs {
                     let id = store::FileIdentity::from_path(path);
-                    let stamp = id.as_ref().map(store::FileIdentity::stamp_string);
                     bytes += id.map_or_else(|| fs::metadata(path).map_or(0, |md| md.len()), |id| id.len);
-                    write_warm_incr_id_with_stamp(path, stamp.as_deref());
-                    write_manifest_reader_stamp_only(path, loads_mr, stamp.as_deref());
-                    write_impure_macro_stamp_only(path, loads_impure, stamp.as_deref());
+                    if id.is_some() && pipelined_fast.get(path) == id.as_ref() {
+                        continue;
+                    }
+                    let stamp = id.as_ref().map(store::FileIdentity::stamp_string);
+                    write_warm_incr_records(self.inv, path, stamp.as_deref());
                 }
             }
             if let (Some(fresh), Some((crate_dir, session_dir, session_path))) = (&fresh_incr, &located_session) {
@@ -9367,6 +9417,25 @@ fn read_small_source(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     (buf.len() as u64 <= max_bytes).then_some(buf)
 }
 
+/// Tracked-but-not-in-crate-hash lint flag carrying the first 16 ASCII
+/// alphanumeric chars of the unit's Forge config id. Drops stale rustc
+/// incremental sessions when `FORGE_*` knobs or an in-place rebuilt plugin
+/// change without altering SVH, compiled outputs, or K1 store keys.
+fn forge_config_lint_flag(
+    ctx: &Ctx,
+    inv: &Invocation,
+    uses_forge: bool,
+    clippy: bool,
+    env_var: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    if !uses_forge || clippy {
+        return None;
+    }
+    let id = env_var(inv.config_scope(ctx).env())?;
+    let id = id.get(..16).filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric()))?;
+    Some(format!("-Aclippy::forge_config_{id}"))
+}
+
 /// Compiles the unit, or takes it from the store. `marker`: Forge compiles
 /// it, and this is where to note that it cannot.
 #[allow(clippy::too_many_arguments)]
@@ -9533,6 +9602,19 @@ fn run_unit(
     }
     default_cross_linker(ctx, inv, &mut extra);
     let mut hashed_extra = extra.clone();
+    // rustc reuses a CGU's object while its queries stay green. The `FORGE_*`
+    // settings the plugin reads (FORGE_OPT, FORGE_NO_UNWIND, ...) and a plugin
+    // rebuilt in place are not among them: cargo reruns the unit when the
+    // config id changes, and rustc would still link objects compiled under the
+    // old one. `-A` for a lint of a tool that is not running is never checked,
+    // and lint options are tracked for incremental reuse but left out of the
+    // crate hash: a new id drops the session, the same id keeps it, and no
+    // output or SVH changes. Every Forge unit gets it, incremental or not, so a
+    // session made by a cold build (or taken from `incr-packs`) matches the warm
+    // builds that reuse it.
+    if let Some(flag) = forge_config_lint_flag(ctx, inv, uses_forge, clippy, |k| std::env::var(k).ok()) {
+        extra.push(flag);
+    }
     if let Some(tag) = default_linux_gnu_linker(ctx, inv, compiler.last().map(String::as_str), &mut extra) {
         // Key the linker choice so `FORGE_NO_LLD=1` and default `rust-lld`
         // link units never collide in the store.
@@ -18033,5 +18115,219 @@ mod tests {
         assert_ne!(sha1, sha2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forge_config_lint_flag_only_for_non_clippy_forge_units_and_keeps_k1_stable() {
+        let mut f = Fixture::new("forge-config-lint-flag");
+        f.ctx.backend = Some("/plugin/librustc_codegen_forge.dylib".into());
+        f.ctx.host_macros = false;
+
+        let target_cmd = f.cmdline();
+        let target_inv = parse_invocation(&target_cmd).unwrap();
+        assert_eq!(target_inv.config_scope(&f.ctx), ConfigScope::Target);
+
+        let host_cmd = target_cmd.replace("--crate-type lib", "--crate-type proc-macro");
+        let host_inv = parse_invocation(&host_cmd).unwrap();
+        assert_eq!(host_inv.config_scope(&f.ctx), ConfigScope::Host);
+
+        let env = |k: &str| match k {
+            "__FORGE_CONFIG_ID" => Some("0123456789abcdef9999999999999999".to_string()),
+            "__FORGE_HOST_CONFIG_ID" => Some("fedcba98765432109999999999999999".to_string()),
+            _ => None,
+        };
+
+        // Non-clippy Forge unit gets the 16-char config lint flag.
+        let flag = forge_config_lint_flag(&f.ctx, &target_inv, true, false, env);
+        assert_eq!(flag.as_deref(), Some("-Aclippy::forge_config_0123456789abcdef"));
+
+        // LLVM units, host-scope LLVM units, and clippy-driver units get none.
+        assert_eq!(forge_config_lint_flag(&f.ctx, &target_inv, false, false, env), None);
+        assert_eq!(forge_config_lint_flag(&f.ctx, &host_inv, false, false, env), None);
+        let clippy = format!("/tc/bin/clippy-driver{}", std::env::consts::EXE_SUFFIX);
+        assert!(is_clippy_driver(&clippy));
+        assert_eq!(
+            forge_config_lint_flag(&f.ctx, &target_inv, true, is_clippy_driver(&clippy), env),
+            None,
+        );
+
+        // Short or non-alphanumeric config ids are ignored safely.
+        assert_eq!(forge_config_lint_flag(&f.ctx, &target_inv, true, false, |_| Some("0123456789abcde".into())), None);
+        assert_eq!(forge_config_lint_flag(&f.ctx, &target_inv, true, false, |_| Some("0123456789abcd-f".into())), None);
+
+        // The flag is added after `let mut hashed_extra = extra.clone();`, so K1 does not move.
+        let mut extra = Vec::new();
+        default_cross_linker(&f.ctx, &target_inv, &mut extra);
+        let hashed_extra_without = extra.clone();
+        let mut extra_with = extra.clone();
+        let hashed_extra_with = extra_with.clone();
+        if let Some(flag) = forge_config_lint_flag(&f.ctx, &target_inv, true, false, env) {
+            extra_with.push(flag);
+        }
+        assert_eq!(extra_with.len(), hashed_extra_with.len() + 1);
+        assert_eq!(extra_with.last().map(String::as_str), Some("-Aclippy::forge_config_0123456789abcdef"));
+        let k1_without = level1_key(&f.ctx, &target_inv, "/p", &f.paths, &f.env, &hashed_extra_without, true).0;
+        let k1_with = level1_key(&f.ctx, &target_inv, "/p", &f.paths, &f.env, &hashed_extra_with, true).0;
+        assert_eq!(k1_without, k1_with);
+    }
+
+    #[test]
+    fn rustc_accepts_forge_config_lint_flag_with_deny_warnings() {
+        let dir = store::test_dir("rustc-forge-config-lint");
+        let src = dir.join("lib.rs");
+        fs::write(&src, "#![forbid(warnings)]\n#![deny(unknown_lints)]\npub fn answer() -> u32 { 42 }\n").unwrap();
+        let rustc = option_env!("RUSTC")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+                let sibling = Path::new(env!("CARGO")).parent()?.join(exe);
+                sibling.is_file().then_some(sibling)
+            })
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        let out = std::process::Command::new(rustc)
+            .args([
+                "--crate-type=lib",
+                "--edition=2021",
+                "-Dwarnings",
+                "-Dunknown-lints",
+                "-Aclippy::forge_config_0123456789abcdef",
+            ])
+            .arg(&src)
+            .arg("--out-dir")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "rustc failed: {stderr}");
+        assert!(stderr.is_empty(), "expected empty stderr with -Dwarnings, got: {stderr}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_incremental_fast_lane_retires_stale_records_and_writes_rmeta_in_before_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new("warm-incr-before-line");
+        let out = PathBuf::from(&f.paths.out_dir);
+        let stem = "foo-abc";
+        let rmeta = out.join(format!("lib{stem}.rmeta"));
+        let rlib = out.join(format!("lib{stem}.rlib"));
+        let incr_dir = f.dir.join("incr");
+        fs::create_dir_all(&incr_dir).unwrap();
+
+        let cmd = format!("{} -C incremental={}", f.cmdline(), incr_dir.display());
+        let inv = parse_invocation(&cmd).unwrap();
+        assert_eq!(inv.uncacheable, Some("incremental"));
+        let store = Store::new(&f.ctx.store_root);
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            inline_retry: false,
+            ctx: &f.ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: String::new(),
+            complete: false,
+            build_script: None,
+            sdkroot: None,
+            clippy: false,
+            incr: IncrementalPlan::default(),
+            key_parts: None,
+        };
+
+        let seed_stale = || {
+            for art in [&rmeta, &rlib] {
+                fs::write(art, b"stale-artifact").unwrap();
+                let stamp = extern_stamp_path(art).unwrap();
+                let sha = hash::hex_of(b"stale-artifact");
+                write_id_with_stamp(art, &"9".repeat(64), &sha, true, Some(&stamp));
+                write_manifest_reader_stamp_only(art, true, Some(&stamp));
+                write_impure_macro_stamp_only(art, ImpureDep::VerifiedImpure, Some(&stamp));
+                write_proc_macro_marker(art, true, Some(&stamp));
+            }
+        };
+
+        let write_script = |path: &Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            while let Err(e) = std::process::Command::new(path).arg("--ready").status() {
+                assert_eq!(e.raw_os_error(), Some(libc::ETXTBSY), "{e}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // 1. Even if rustc fails immediately, stale id + sidecar files for BOTH
+        //    `.rmeta` and `.rlib` are already retired before rustc runs.
+        seed_stale();
+        let fail_rustc = f.dir.join("fail-rustc");
+        write_script(&fail_rustc, "#!/bin/sh\n[ \"$1\" = --ready ] && exit 0\nexit 1\n");
+        let code = unit.compile(&[fail_rustc.to_str().unwrap().to_string()], &[], &[], Some("incremental"), &HashMap::new());
+        assert_eq!(code, 1);
+        for art in [&rmeta, &rlib] {
+            assert!(!id_file(art).exists(), "stale id file survived for {}", art.display());
+            assert!(!manifest_reader_file(art).exists(), "stale manifest-reader survived for {}", art.display());
+            assert!(!impure_macro_file(art).exists(), "stale impure-macro survived for {}", art.display());
+            assert!(!proc_macro_marker_file(art).exists(), "stale proc-macro marker survived for {}", art.display());
+        }
+
+        // 2. On a normal warm-incremental compile, `before_line` writes the v4
+        //    `.rmeta` record and stamp-only sidecars BEFORE rustc exits (and
+        //    before Cargo receives the artifact line), with zero output hashing.
+        seed_stale();
+        let ok_rustc = f.dir.join("ok-rustc");
+        let observed = f.dir.join("observed-in-flight");
+        let rmeta_id = id_file(&rmeta);
+        let rmeta_mr = manifest_reader_file(&rmeta);
+        let rmeta_imp = impure_macro_file(&rmeta);
+        let rlib_id = id_file(&rlib);
+        write_script(
+            &ok_rustc,
+            &format!(
+                "#!/bin/sh\n\
+                 [ \"$1\" = --ready ] && exit 0\n\
+                 printf 'new-meta' > '{rmeta}'\n\
+                 printf '{{\"$message_type\":\"artifact\",\"artifact\":\"{rmeta}\",\"emit\":\"metadata\"}}\\n' >&2\n\
+                 i=0\n\
+                 while [ $i -lt 100 ]; do\n\
+                     if [ -f '{rmeta_id}' ] && [ -f '{rmeta_mr}' ] && [ -f '{rmeta_imp}' ]; then\n\
+                         printf 'ok' > '{observed}'\n\
+                         break\n\
+                     fi\n\
+                     sleep 0.02\n\
+                     i=$((i + 1))\n\
+                 done\n\
+                 [ ! -f '{rlib_id}' ] || exit 42\n\
+                 printf 'new-rlib' > '{rlib}'\n\
+                 printf '{{\"$message_type\":\"artifact\",\"artifact\":\"{rlib}\",\"emit\":\"link\"}}\\n' >&2\n",
+                rmeta = rmeta.display(),
+                rlib = rlib.display(),
+                rmeta_id = rmeta_id.display(),
+                rmeta_mr = rmeta_mr.display(),
+                rmeta_imp = rmeta_imp.display(),
+                rlib_id = rlib_id.display(),
+                observed = observed.display(),
+            ),
+        );
+        reset_hash_counts();
+        let code = unit.compile(&[ok_rustc.to_str().unwrap().to_string()], &[], &[], Some("incremental"), &HashMap::new());
+        assert_eq!(code, 0);
+        assert_eq!(last_output_hash_count(), 0, "warm-incremental fast lane must hash zero outputs");
+        assert_eq!(
+            fs::read_to_string(&observed).unwrap_or_default(),
+            "ok",
+            "before_line must write v4 .rmeta record and sidecars before rustc finishes",
+        );
+
+        for art in [&rmeta, &rlib] {
+            let id_text = fs::read_to_string(id_file(art)).unwrap();
+            assert!(id_text.starts_with("v4\t-\t-\t0\t"), "expected v4 record for {}, got {id_text:?}", art.display());
+            let mr_text = fs::read_to_string(manifest_reader_file(art)).unwrap();
+            assert!(mr_text.starts_with("2\t0\t-\t"), "expected stamp-only manifest-reader for {}, got {mr_text:?}", art.display());
+            let imp_text = fs::read_to_string(impure_macro_file(art)).unwrap();
+            assert!(imp_text.starts_with("2\t0\t-\t"), "expected stamp-only impure-macro for {}, got {imp_text:?}", art.display());
+        }
     }
 }
