@@ -255,6 +255,7 @@ enum Requirement {
     HasSlpSeed,
     HasLoopAndStore,
     HasFpHeavy,
+    HasDiv64,
     BlockLayout,
 }
 
@@ -277,6 +278,10 @@ impl FuncFlags {
     const MEMCOPY: u16 = 1 << 10;
     const MULTI_RET: u16 = 1 << 11;
     const FLOAT: u16 = 1 << 12;
+    /// A 64-bit `udiv` or `sdiv`: `instcombine` (also run inside `unroll`)
+    /// turns the `sdiv` of a nonnegative value by a positive constant into
+    /// a `udiv` with no rescan of these flags before `muldiv`.
+    const DIV64: u16 = 1 << 13;
 
     fn compute(f: &Function, cx: &PassCtx) -> Self {
         let mut bits = 0u16;
@@ -302,6 +307,11 @@ impl FuncFlags {
                     InstData::Invoke { .. } | InstData::LandingPad if check_unwind => bits |= Self::INVOKE,
                     InstData::Binary { op: forge_ir::BinaryOp::Fdiv, .. }
                     | InstData::Unary { op: forge_ir::UnaryOp::Sqrt, .. } => bits |= Self::FP_HEAVY,
+                    InstData::Binary { op: forge_ir::BinaryOp::Udiv | forge_ir::BinaryOp::Sdiv, .. }
+                        if bits & Self::DIV64 == 0 && f.value_type(f.first_result(i)) == forge_ir::Type::I64 =>
+                    {
+                        bits |= Self::DIV64;
+                    }
                     InstData::Unary { op: forge_ir::UnaryOp::Bitcast, arg, .. }
                         if bits & Self::FLOAT == 0 && f.value_type(arg).is_float() =>
                     {
@@ -377,6 +387,7 @@ impl Requirement {
             "slp" => Self::HasSlpSeed,
             "carry_lanes" => Self::Loop,
             "slp_pairs" => Self::HasFpHeavy,
+            "muldiv" => Self::HasDiv64,
             "layout" => Self::BlockLayout,
             _ => Self::None,
         }
@@ -389,6 +400,7 @@ impl Requirement {
             Self::Loop | Self::HasLoopAndStore => f.layout.len() < 2,
             Self::HasRoArgs => f.ro_args.is_empty(),
             Self::HasUnwind => !cx.decls.unwind,
+            Self::HasDiv64 => f.opt_size.level() != 0 || cx.decls.ptr_32 || !(cx.decls.x86_64 || cx.decls.aarch64),
             _ => false,
         }
     }
@@ -409,6 +421,7 @@ impl Requirement {
                 | Self::HasSlpSeed
                 | Self::HasLoopAndStore
                 | Self::HasFpHeavy
+                | Self::HasDiv64
         )
     }
 
@@ -437,6 +450,12 @@ impl Requirement {
             }
             Self::HasLoopAndStore => flags.unwrap().has_all(FuncFlags::LOOP | FuncFlags::STORE),
             Self::HasFpHeavy => flags.unwrap().has(FuncFlags::FP_HEAVY),
+            Self::HasDiv64 => {
+                f.opt_size.level() == 0
+                    && !cx.decls.ptr_32
+                    && (cx.decls.x86_64 || cx.decls.aarch64)
+                    && flags.unwrap().has(FuncFlags::DIV64)
+            }
             // Layout clears a previously set emission order even when the
             // entry is the only remaining block.
             Self::BlockLayout => f.layout.len() >= 2 || !f.emit_order.is_empty(),
@@ -997,8 +1016,9 @@ fn run_pass_at(
     let mut changed = run_body && (PASSES[idx].run)(func, cx);
     // Instructions a pass left after an invoking call run on the normal
     // edge only: give them their block, so that the next pass does not
-    // take their values for available on the unwind path.
-    if (force_invoke_check || (changed && may_have_invoke))
+    // take their values for available on the unwind path. `compact` only
+    // renumbers what is there: it moves no instruction past an invoke.
+    if (force_invoke_check || (changed && may_have_invoke && !opts.steps[idx].is_compact))
         && forge_ir::unwind::has_invoke_tail(func)
         && forge_ir::unwind::split_invoke_tails(func)
     {
@@ -1387,7 +1407,7 @@ fn run_pipeline(
                 heapfwd_clean_epoch = heap_epoch;
             }
             // (Instructions made and left unused are no reported change.)
-            if made != (func.values.len(), func.insts.len()) {
+            if !step.is_compact && made != (func.values.len(), func.insts.len()) {
                 compact_epoch += 1;
                 alias::share(false);
             }
