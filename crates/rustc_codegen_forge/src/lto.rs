@@ -2603,7 +2603,7 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
 fn is_known_forge_env(name: &str) -> bool {
     const KNOWN: &[&str] = &[
         "FORGE_LTO", "FORGE_DYLIB_LTO", "FORGE_DYLIB_EXPORTS", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_VERIFY", "FORGE_STORE_INCREMENTAL", "FORGE_HOME", "FORGE_BACKEND",
-        "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC",
+        "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_TOOLCHAIN",
         "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
         // These configure Cargo's native compiler cache or the Docker linker
         // and runner. The cached object precedes native assembly and linking.
@@ -2615,6 +2615,8 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_TIMINGS_LOG",
         // Native Forge PGO (hashed explicitly into LTO and library cache keys).
         "FORGE_PGO_GEN", "FORGE_PGO_ATOMIC", "FORGE_PGO_USE",
+        // Opt-in per-CGU function body/codegen cache (`1` or `verify`).
+        "FORGE_CGU_CACHE",
     ];
     KNOWN.contains(&name)
 }
@@ -2816,6 +2818,9 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_MAX_MEMORY"));
     assert!(is_known_forge_env("FORGE_SCHEDULER_MEM"));
     assert!(is_known_forge_env("FORGE_STORE_INCREMENTAL"));
+    assert!(is_known_forge_env("FORGE_CGU_CACHE"));
+    assert!(is_known_forge_env("FORGE_TOOLCHAIN"));
+    assert!(!is_known_forge_env("FORGE_OPT"));
     assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));
 }
 

@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
@@ -12,14 +12,110 @@ use crate::{FuncId, Function, InstData, Module, ModuleDecls, Symbol};
 use bincode::Options;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+/// Configuration for a [`with_body_cache_opts`] scope.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BodyCacheOptions {
+    /// Allow caching modules whose `decls.whole_program` is `false`
+    /// (for example per-CGU O1+ compiles).
+    pub allow_non_whole_program: bool,
+    /// Allow caching modules with debug info (`decls.debug.is_some()`).
+    /// Per-function debug variable slots are hashed into each body key.
+    pub allow_debug: bool,
+    /// Minimum number of defined functions required before opening a snapshot.
+    pub min_funcs: usize,
+    /// Minimum IR instruction count in a function before computing its key.
+    pub min_insts: usize,
+}
+
+impl Default for BodyCacheOptions {
+    fn default() -> Self {
+        Self {
+            allow_non_whole_program: false,
+            allow_debug: false,
+            min_funcs: 512,
+            min_insts: 32,
+        }
+    }
+}
+
+/// Hit and miss counts for one cached phase (`early`, `bodies`, or `codegen`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhaseStats {
+    pub hits: usize,
+    pub misses: usize,
+}
+
+impl PhaseStats {
+    pub fn total(self) -> usize {
+        self.hits + self.misses
+    }
+}
+
+/// Per-phase hit/miss counts recorded during a [`with_body_cache_opts`] scope.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BodyCacheStats {
+    pub early: PhaseStats,
+    pub bodies: PhaseStats,
+    pub codegen: PhaseStats,
+}
+
+impl BodyCacheStats {
+    pub fn any_activity(self) -> bool {
+        self.early.total() > 0 || self.bodies.total() > 0 || self.codegen.total() > 0
+    }
+}
+
+#[derive(Default)]
+struct PhaseCounters {
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+impl PhaseCounters {
+    fn snapshot(&self) -> PhaseStats {
+        PhaseStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScopeCounters {
+    early: PhaseCounters,
+    bodies: PhaseCounters,
+    codegen: PhaseCounters,
+}
+
+impl ScopeCounters {
+    fn for_ext(&self, ext: &str) -> Option<&PhaseCounters> {
+        match ext {
+            "early" => Some(&self.early),
+            "bodies" => Some(&self.bodies),
+            "codegen" => Some(&self.codegen),
+            _ => None,
+        }
+    }
+
+    fn snapshot(&self) -> BodyCacheStats {
+        BodyCacheStats {
+            early: self.early.snapshot(),
+            bodies: self.bodies.snapshot(),
+            codegen: self.codegen.snapshot(),
+        }
+    }
+}
+
 struct Scope {
     path: PathBuf,
+    opts: BodyCacheOptions,
+    counters: Arc<ScopeCounters>,
     prefetched: FxHashMap<String, JoinHandle<Option<FxHashMap<FuncId, Entry>>>>,
     pending_publishes: FxHashMap<String, JoinHandle<()>>,
 }
 
 impl Scope {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, opts: BodyCacheOptions, counters: Arc<ScopeCounters>) -> Self {
         let mut prefetched = FxHashMap::default();
         // Prefetch existing phase snapshots in the background while earlier
         // phases run so edit builds do not stall on disk I/O + LZ4 + bincode.
@@ -35,6 +131,8 @@ impl Scope {
         }
         Self {
             path,
+            opts,
+            counters,
             prefetched,
             pending_publishes: FxHashMap::default(),
         }
@@ -57,6 +155,16 @@ thread_local! {
 /// The rustc driver supplies a store generation for this compiler, target,
 /// crate and set of dependency modules. Other optimizer callers run normally.
 pub fn with_body_cache<R>(path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    with_body_cache_opts(path, BodyCacheOptions::default(), f).0
+}
+
+/// Like [`with_body_cache`], with explicit [`BodyCacheOptions`] and per-phase
+/// hit/miss statistics returned once all background snapshot writes complete.
+pub fn with_body_cache_opts<R>(
+    path: Option<PathBuf>,
+    opts: BodyCacheOptions,
+    f: impl FnOnce() -> R,
+) -> (R, BodyCacheStats) {
     struct Restore(Option<Scope>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -65,9 +173,12 @@ pub fn with_body_cache<R>(path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
             }
         }
     }
-    let next = path.map(Scope::new);
-    let _restore = Restore(SCOPE.replace(next));
-    f()
+    let counters = Arc::new(ScopeCounters::default());
+    let next = path.map(|p| Scope::new(p, opts, Arc::clone(&counters)));
+    let restore = Restore(SCOPE.replace(next));
+    let out = f();
+    drop(restore);
+    (out, counters.snapshot())
 }
 
 type Digest = [u8; 32];
@@ -115,6 +226,9 @@ const ENTRY_BUDGET: usize = MAX_BYTES as usize - 9;
 pub struct FunctionCache {
     path: PathBuf,
     extension: String,
+    min_insts: usize,
+    counters: Arc<ScopeCounters>,
+    phase_hits: AtomicUsize,
     common: blake3::Hasher,
     /// Lazily computed per-`DataId` hashes (only referenced data decls are hashed).
     data: Vec<OnceLock<Digest>>,
@@ -291,14 +405,19 @@ impl FunctionCache {
         extension: &str,
         context: impl FnOnce() -> C,
     ) -> Option<Self> {
-        let (path, prefetched) = SCOPE.with_borrow_mut(|scope| {
+        let (path, opts, counters, prefetched) = SCOPE.with_borrow_mut(|scope| {
             let scope = scope.as_mut()?;
             // Wait if an earlier publish for this same extension is still running.
             if let Some(h) = scope.pending_publishes.remove(extension) {
                 let _ = h.join();
             }
             let prefetched = scope.prefetched.remove(extension);
-            Some((scope.path.with_extension(extension), prefetched))
+            Some((
+                scope.path.with_extension(extension),
+                scope.opts,
+                Arc::clone(&scope.counters),
+                prefetched,
+            ))
         })?;
         struct Prefetch(Option<JoinHandle<Option<FxHashMap<FuncId, Entry>>>>);
         impl Drop for Prefetch {
@@ -309,9 +428,9 @@ impl FunctionCache {
             }
         }
         let mut prefetched = Prefetch(prefetched);
-        if !module.decls.whole_program
-            || module.decls.debug.is_some()
-            || module.defined_funcs().count() < 512
+        if (!opts.allow_non_whole_program && !module.decls.whole_program)
+            || (!opts.allow_debug && module.decls.debug.is_some())
+            || module.defined_funcs().count() < opts.min_funcs
         {
             return None;
         }
@@ -319,7 +438,7 @@ impl FunctionCache {
         // The declaration and summary of every callee, including those an
         // indirect call may resolve to while being optimized.
         let mut common = blake3::Hasher::new();
-        common.update(b"forge-fn-cache-v7");
+        common.update(b"forge-fn-cache-v8");
         common.update(path.file_name()?.as_encoded_bytes());
         common.update(&hash_value(&context()));
         let mut common_buf = Vec::with_capacity(64 + d.home.len() * 4 + d.funcs.len() * 64);
@@ -337,8 +456,9 @@ impl FunctionCache {
             // The flags byte above is full. Bit 0: x86-64-specific cost
             // decisions (`tagsplit` in the early pipeline, the vectorizers
             // in the late one, both cached per function). Bit 1: aarch64
-            // target (arch-dependent target-feature implications).
-            w.u8((d.x86_64 as u8) | ((d.aarch64 as u8) << 1));
+            // target (arch-dependent target-feature implications). Bit 2:
+            // whole-program visibility mode.
+            w.u8((d.x86_64 as u8) | ((d.aarch64 as u8) << 1) | ((d.whole_program as u8) << 2));
             if let Some(p) = d.personality {
                 w.varu32(p.0);
             }
@@ -361,6 +481,9 @@ impl FunctionCache {
         Some(Self {
             path,
             extension: extension.to_string(),
+            min_insts: opts.min_insts,
+            counters,
+            phase_hits: AtomicUsize::new(0),
             common,
             data,
             previous,
@@ -368,8 +491,41 @@ impl FunctionCache {
         })
     }
 
+    fn note_hit(&self) {
+        self.phase_hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(c) = self.counters.for_ext(&self.extension) {
+            c.hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn note_miss(&self) {
+        if let Some(c) = self.counters.for_ext(&self.extension) {
+            c.misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn saturating_dec(counter: &AtomicUsize) -> bool {
+        let mut cur = counter.load(Ordering::Relaxed);
+        while let Some(next) = cur.checked_sub(1) {
+            match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+
+    fn convert_hit_to_miss(&self) {
+        if Self::saturating_dec(&self.phase_hits)
+            && let Some(c) = self.counters.for_ext(&self.extension)
+        {
+            Self::saturating_dec(&c.hits);
+            c.misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn key(&self, f: &Function, decls: &ModuleDecls) -> Option<Digest> {
-        if f.insts.len() < 32 || f.pgo_entry_count.is_some() || !f.pgo_block_counts.is_empty() {
+        if f.insts.len() < self.min_insts || f.pgo_entry_count.is_some() || !f.pgo_block_counts.is_empty() {
             return None;
         }
         let key = |scratch: &mut KeyScratch| {
@@ -377,6 +533,30 @@ impl FunctionCache {
             let scratch = &mut *guard.0;
             let mut h = self.common.clone();
             h.update(&hash_function_with(f, &mut scratch.buf));
+            // Codegen pins debug-variable stack slots and emits `debug_slots`
+            // based on `decls.debug.vars` for this function. Hash those exact
+            // inputs so debug-variable changes invalidate the cached body/code.
+            if let Some(dbg) = decls.debug.as_deref()
+                && !dbg.vars.is_empty()
+                && let Some(fid) = decls.func_by_name(&f.name)
+                && dbg.has_vars_for(fid)
+            {
+                let mut var_count = 0u64;
+                dbg.for_each_var(fid, |_| var_count += 1);
+                h.update(&[1]);
+                h.update(&var_count.to_le_bytes());
+                dbg.for_each_var(fid, |dv| match dv.slot {
+                    Some(slot) => {
+                        h.update(&[1]);
+                        h.update(&slot.to_le_bytes());
+                    }
+                    None => {
+                        h.update(&[0]);
+                    }
+                });
+            } else {
+                h.update(&[0]);
+            }
             // Late passes can read the data a symbol_addr names, and fold a
             // load of a relocation into a new symbol_addr. Include the entire
             // reachable data graph, even when a particular pass reads less.
@@ -419,17 +599,23 @@ impl FunctionCache {
     /// [`Self::restore_with_function`] so fields skipped by `Function`'s legacy
     /// serde layout (`ptr_32`, `stack_protector`, `opt_size`) are preserved.
     pub fn restore<T: serde::de::DeserializeOwned>(&self, id: FuncId, key: Digest) -> Option<T> {
-        let saved = self.previous.get(&id)?;
-        if saved.key != key {
+        let Some(saved) = self.previous.get(&id).filter(|s| s.key == key) else {
+            self.note_miss();
             return None;
-        }
+        };
         let mut slice = saved.body.as_slice();
-        let value = bincode::DefaultOptions::new()
+        let Some(value) = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .with_limit(MAX_BYTES)
             .deserialize_from(&mut slice)
-            .ok()?;
-        slice.is_empty().then_some(value)
+            .ok()
+            .filter(|_| slice.is_empty())
+        else {
+            self.note_miss();
+            return None;
+        };
+        self.note_hit();
+        Some(value)
     }
 
     /// Record a generic bincode-serialized cache payload (e.g. `CompiledFunction`).
@@ -448,13 +634,20 @@ impl FunctionCache {
 
     /// Restore a [`Function`] encoded in the lossless wire format.
     pub fn restore_function(&self, id: FuncId, key: Digest) -> Option<Function> {
-        let saved = self.previous.get(&id)?;
-        if saved.key != key {
+        let Some(saved) = self.previous.get(&id).filter(|s| s.key == key) else {
+            self.note_miss();
             return None;
-        }
+        };
         let mut r = crate::wire::Reader::new(&saved.body);
-        let (f, _) = crate::wire::read_function(&mut r, None).ok()?;
-        r.is_empty().then_some(f)
+        let Some((f, _)) = crate::wire::read_function(&mut r, None)
+            .ok()
+            .filter(|_| r.is_empty())
+        else {
+            self.note_miss();
+            return None;
+        };
+        self.note_hit();
+        Some(f)
     }
 
     /// Record a [`Function`] in the lossless wire format (preserving `ptr_32`,
@@ -468,29 +661,49 @@ impl FunctionCache {
 
     /// Restore `(meta, Function)` encoded as `[u32 meta_len][bincode meta][wire function]`.
     pub fn restore_with_function<M: serde::de::DeserializeOwned>(&self, id: FuncId, key: Digest) -> Option<(M, Function)> {
-        let saved = self.previous.get(&id)?;
-        if saved.key != key {
+        let Some(saved) = self.previous.get(&id).filter(|s| s.key == key) else {
+            self.note_miss();
             return None;
-        }
-        let (len_bytes, rest) = saved.body.split_first_chunk::<4>()?;
+        };
+        let Some((len_bytes, rest)) = saved.body.split_first_chunk::<4>() else {
+            self.note_miss();
+            return None;
+        };
         let meta_len = u32::from_le_bytes(*len_bytes) as usize;
-        let (meta_bytes, func_bytes) = rest.split_at_checked(meta_len)?;
+        let Some((meta_bytes, func_bytes)) = rest.split_at_checked(meta_len) else {
+            self.note_miss();
+            return None;
+        };
         let mut slice = meta_bytes;
-        let meta = bincode::DefaultOptions::new()
+        let Some(meta) = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .with_limit(MAX_BYTES)
             .deserialize_from(&mut slice)
-            .ok()?;
-        if !slice.is_empty() {
+            .ok()
+            .filter(|_| slice.is_empty())
+        else {
+            self.note_miss();
             return None;
-        }
+        };
         let mut r = crate::wire::Reader::new(func_bytes);
-        let (f, _) = crate::wire::read_function(&mut r, None).ok()?;
-        r.is_empty().then_some((meta, f))
+        let Some((f, _)) = crate::wire::read_function(&mut r, None)
+            .ok()
+            .filter(|_| r.is_empty())
+        else {
+            self.note_miss();
+            return None;
+        };
+        self.note_hit();
+        Some((meta, f))
     }
 
     /// Record `(meta, Function)` as `[u32 meta_len][bincode meta][wire function]`.
     pub fn record_with_function<M: serde::Serialize>(&self, id: FuncId, key: Digest, meta: &M, f: &Function) {
+        if self.previous.get(&id).is_some_and(|saved| saved.key == key) {
+            // The caller rejected a hit returned by `restore_with_function`
+            // (for example, queried callee summaries changed).
+            self.convert_hit_to_miss();
+        }
         let mut body = vec![0u8; 4];
         if bincode::DefaultOptions::new()
             .with_fixint_encoding()
@@ -512,6 +725,13 @@ impl FunctionCache {
         let changes = self.changed.into_inner().unwrap();
         // A handful of misses costs less to redo than replacing a large snapshot.
         if changes.entries.len() <= self.previous.len() / 100 && changes.cutoff.is_none() {
+            if self.phase_hits.load(Ordering::Relaxed) > 0 {
+                let now = std::time::SystemTime::now();
+                let _ = std::fs::File::options()
+                    .write(true)
+                    .open(&self.path)
+                    .and_then(|f| f.set_modified(now));
+            }
             return;
         }
         let path = self.path;
@@ -976,6 +1196,152 @@ mod tests {
             assert_ne!(base, k, "{name} must change the body key");
             assert!(c.restore_function(id, k).is_none(), "{name}: restored a body recorded for another module");
         }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn per_cgu_opts_support_non_whole_program_debug_vars_and_stats() {
+        let dir = std::env::temp_dir().join(format!("forge-body-cache-cgu-opts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cgu.fcache");
+
+        let mut m = Module::new();
+        m.decls.whole_program = false;
+        for i in 0..16 {
+            let name = format!("f{i}");
+            let id = m.declare_func(&name, Signature::default(), Linkage::Export);
+            let mut f = Function::new(name, Signature::default());
+            f.insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
+            f.results.resize(32, crate::Results::default());
+            m.define_func(id, f);
+        }
+        let id0 = FuncId::new(0);
+        let id1 = FuncId::new(1);
+        let opts = BodyCacheOptions {
+            allow_non_whole_program: true,
+            allow_debug: true,
+            min_funcs: 16,
+            min_insts: 32,
+        };
+
+        // Default whole-program options still refuse non-whole-program modules.
+        with_body_cache(Some(path.clone()), || {
+            assert!(FunctionCache::open(&m, "bodies", || 1u8).is_none());
+        });
+
+        // Cold build records entries and counts misses.
+        let (k0, cold_stats) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let early = FunctionCache::open(&m, "early", || 1u8).unwrap();
+            let k_early = early.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(early.restore_with_function::<u64>(id0, k_early).is_none());
+            early.record_with_function(id0, k_early, &7u64, m.body(id0).unwrap());
+            early.publish();
+
+            let bodies = FunctionCache::open(&m, "bodies", || 1u8).unwrap();
+            let k_bodies = bodies.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(bodies.restore_function(id0, k_bodies).is_none());
+            bodies.record_function(id0, k_bodies, m.body(id0).unwrap());
+            bodies.publish();
+
+            let codegen = FunctionCache::open(&m, "codegen", || 1u8).unwrap();
+            let k_cg = codegen.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(codegen.restore::<Vec<u8>>(id0, k_cg).is_none());
+            codegen.record(id0, k_cg, &vec![1u8, 2, 3]);
+            codegen.publish();
+            k_bodies
+        });
+        assert_eq!(cold_stats.early, PhaseStats { hits: 0, misses: 1 });
+        assert_eq!(cold_stats.bodies, PhaseStats { hits: 0, misses: 1 });
+        assert_eq!(cold_stats.codegen, PhaseStats { hits: 0, misses: 1 });
+
+        // Warm build hits and counts hits; rejecting a restored early entry
+        // via `record_with_function` flips that hit back into a miss.
+        let (_, warm_stats) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let early = FunctionCache::open(&m, "early", || 1u8).unwrap();
+            let k_early = early.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(early.restore_with_function::<u64>(id0, k_early).is_some());
+            early.record_with_function(id0, k_early, &8u64, m.body(id0).unwrap());
+            early.publish();
+
+            let bodies = FunctionCache::open(&m, "bodies", || 1u8).unwrap();
+            let k_bodies = bodies.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            assert_eq!(k_bodies, k0);
+            assert!(bodies.restore_function(id0, k_bodies).is_some());
+            bodies.publish();
+
+            let codegen = FunctionCache::open(&m, "codegen", || 1u8).unwrap();
+            let k_cg = codegen.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            assert_eq!(codegen.restore::<Vec<u8>>(id0, k_cg).unwrap(), vec![1u8, 2, 3]);
+            codegen.publish();
+        });
+        assert_eq!(warm_stats.early, PhaseStats { hits: 0, misses: 1 });
+        assert_eq!(warm_stats.bodies, PhaseStats { hits: 1, misses: 0 });
+        assert_eq!(warm_stats.codegen, PhaseStats { hits: 1, misses: 0 });
+
+        // Calling `record_with_function` for an existing key without a prior hit
+        // (e.g. after a corrupt decode miss) must never underflow `hits`.
+        let (_, no_underflow_stats) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let early = FunctionCache::open(&m, "early", || 1u8).unwrap();
+            let k_early = early.key(m.body(id0).unwrap(), &m.decls).unwrap();
+            early.record_with_function(id0, k_early, &9u64, m.body(id0).unwrap());
+            early.publish();
+        });
+        assert_eq!(no_underflow_stats.early, PhaseStats { hits: 0, misses: 0 });
+
+        // Flipping `whole_program` changes the key.
+        let mut wp = m.clone();
+        wp.decls.whole_program = true;
+        let (k_wp, _) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let c = FunctionCache::open(&wp, "bodies", || 1u8).unwrap();
+            c.key(wp.body(id0).unwrap(), &wp.decls).unwrap()
+        });
+        assert_ne!(k0, k_wp, "whole_program flag must change FunctionCache key");
+
+        // Adding debug vars for `id1` leaves `id0`'s key intact, while adding
+        // or changing debug vars for `id0` invalidates `id0`'s key.
+        let mut with_dbg = m.clone();
+        with_dbg.decls.debug = Some(Box::new(crate::DebugInfo {
+            vars: vec![crate::DebugVar {
+                func: id1,
+                name: "x".into(),
+                type_name: "u64".into(),
+                type_size: 8,
+                type_kind: crate::DebugTypeKind::Unsigned,
+                file: 0,
+                line: 1,
+                arg: false,
+                slot: Some(0),
+                offset: 0,
+            }],
+            ..Default::default()
+        }));
+        let (k_dbg_other, _) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let c = FunctionCache::open(&with_dbg, "bodies", || 1u8).unwrap();
+            c.key(with_dbg.body(id0).unwrap(), &with_dbg.decls).unwrap()
+        });
+        assert_eq!(k0, k_dbg_other, "debug vars on another function must not affect id0");
+
+        with_dbg.decls.debug.as_mut().unwrap().vars.insert(
+            0,
+            crate::DebugVar {
+                func: id0,
+                name: "y".into(),
+                type_name: "u64".into(),
+                type_size: 8,
+                type_kind: crate::DebugTypeKind::Unsigned,
+                file: 0,
+                line: 2,
+                arg: false,
+                slot: Some(1),
+                offset: 0,
+            },
+        );
+        let (k_dbg_self, _) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let c = FunctionCache::open(&with_dbg, "bodies", || 1u8).unwrap();
+            c.key(with_dbg.body(id0).unwrap(), &with_dbg.decls).unwrap()
+        });
+        assert_ne!(k0, k_dbg_self, "debug vars on id0 must change id0's key");
 
         std::fs::remove_dir_all(dir).unwrap();
     }
