@@ -421,6 +421,8 @@ pub mod sse {
     pub const CVTDQ2PD: SseOp = s(0x0FE6);
     pub const CVTPS2PD: SseOp = n(0x0F5A);
     pub const CVTPD2PS: SseOp = p(0x0F5A);
+    /// F16C (`VEX` only): low half lanes of `rm` to `f32`.
+    pub const VCVTPH2PS: SseOp = p(0x0F3813);
     pub const BLENDPS: SseOp = p(0x0F3A0C);
     pub const BLENDPD: SseOp = p(0x0F3A0D);
     pub const BLENDVPS: SseOp = p(0x0F3A4A);
@@ -770,6 +772,10 @@ pub enum MInst {
     VexUnMem256 { op: SseOp, rd: Reg, mem: AMode },
     /// 256-bit non-destructive VEX 2-operand op with immediate: `rd = op(rn, imm)` (`L=1`).
     VexUnImm256 { op: SseOp, rd: Reg, rn: Reg, imm: u8 },
+    /// F16C `vcvtps2ph rd, rn, imm`: the `f32` lanes of `rn` (`ymm` when
+    /// `wide`) to half lanes of the `xmm` register `rd`, zero above them.
+    /// The source is ModRM.reg and the destination ModRM.rm.
+    Vcvtps2ph { wide: bool, rd: Reg, rn: Reg, imm: u8 },
     /// 256-bit non-destructive VEX shift-by-immediate (`VEX.NDD.256`, `op` is PSHIFT group, `ext` is `/n`).
     VexShiftImm256 { op: SseOp, ext: u8, rd: Reg, rn: Reg, amt: u8 },
     /// 256-bit non-destructive VEX 4-operand `is4` blend (`vpblendvb`): `rd = op(rn, rm, mask)`.
@@ -1085,6 +1091,7 @@ impl MInst {
             | MInst::VHalfHi { rd, rn }
             | MInst::VexUn256 { rd, rn, .. }
             | MInst::VexUnImm256 { rd, rn, .. }
+            | MInst::Vcvtps2ph { rd, rn, .. }
             | MInst::VexShiftImm256 { rd, rn, .. }
             | MInst::VexMovmsk256 { rd, rn, .. }
             | MInst::VAluPool { rd, rn, .. }
@@ -1406,6 +1413,7 @@ impl MInst {
                 | MInst::VexUnMem256 { .. }
                 | MInst::VUnMem { .. }
                 | MInst::VexUnImm256 { .. }
+                | MInst::Vcvtps2ph { .. }
                 | MInst::VexShiftImm256 { .. }
                 | MInst::VexBlendv256 { .. }
                 | MInst::VexBlendv { .. }

@@ -2898,7 +2898,7 @@ constant without a name, whose data each codegen unit names for itself.
 * Half SIMD arithmetic. Scalar f16 and f128 arithmetic, casts, and ABI are
   supported on AArch64 and x86-64 (direct `q`/`xmm` registers on AAPCS64
   and SysV x86-64, indirect/sret on Win64). On x86-64, half SIMD
-  shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
+  shuffles, half-to-f32 casts, the F16C f32-to-half intrinsics, and f32-to-half casts in functions with F16C are supported.
   Apple and Windows AArch64, Windows x64 GNU and System V x86-64 (Linux, macOS) support C-variadic definitions, including passing and copying a `va_list`; on System V x86-64 the definition spills the free argument registers to a register save area and `va_arg` follows the AMD64 ABI for integers, pointers, `f64`, `i128` and `f128`. Other targets (AArch64 Linux) support calls to variadic functions only. `extern "sysv64"` and `extern "win64"` variadic functions can be called on every x86-64 target. `--emit=llvm-ir` writes the Forge IR of each codegen unit. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).

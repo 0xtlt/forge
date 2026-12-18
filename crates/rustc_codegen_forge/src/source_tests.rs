@@ -2368,6 +2368,349 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The F16C conversions (#1556) are one instruction each in a function with
+/// the feature, from `#[target_feature]` or from the target CPU: no helper
+/// call, no lane copies and no stack slot. Without the feature a cast keeps
+/// the software helper, and no F16C instruction appears.
+#[test]
+fn x86_f16c_conversions_are_in_line() {
+    use object::{Object as _, ObjectSymbol as _};
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !target_has_std(target) {
+        eprintln!("skipped: {target} sysroot not installed");
+        return;
+    }
+    let Some(objdump) = find_llvm_objdump() else {
+        eprintln!("skipped: llvm-objdump/objdump not found");
+        return;
+    };
+    let dir = scratch("x86-f16c");
+    let src = dir.join("f16c.rs");
+    std::fs::write(
+        &src,
+        r#"
+#![feature(core_intrinsics, repr_simd, f16)]
+#![allow(internal_features)]
+#![no_std]
+use core::arch::x86_64::*;
+use core::intrinsics::simd::{simd_cast, simd_shuffle};
+
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct H<const N: usize>([f16; N]);
+#[repr(simd)]
+#[derive(Copy, Clone)]
+pub struct F<const N: usize>([f32; N]);
+#[repr(simd)]
+struct Idx<const N: usize>([u32; N]);
+
+macro_rules! f16c {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? $body:block)*) => {$(
+        #[unsafe(no_mangle)]
+        #[inline(never)]
+        #[target_feature(enable = "f16c")]
+        pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? { unsafe { $body } }
+    )*};
+}
+f16c! {
+    fn decode4(src: u64, out: &mut [f32; 4]) {
+        _mm_storeu_ps(out.as_mut_ptr(), _mm_cvtph_ps(_mm_cvtsi64_si128(src as i64)))
+    }
+    fn decode4_mem(src: &[u16; 4], out: &mut [f32; 4]) {
+        _mm_storeu_ps(out.as_mut_ptr(), _mm_cvtph_ps(_mm_loadl_epi64(src.as_ptr().cast())))
+    }
+    fn decode8(src: &[u16; 8], out: &mut [f32; 8]) {
+        _mm256_storeu_ps(out.as_mut_ptr(), _mm256_cvtph_ps(_mm_loadu_si128(src.as_ptr().cast())))
+    }
+    fn encode4(src: &[f32; 4]) -> u64 {
+        _mm_cvtsi128_si64(_mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_loadu_ps(src.as_ptr()))) as u64
+    }
+    fn encode4_down(src: &[f32; 4]) -> u64 {
+        _mm_cvtsi128_si64(_mm_cvtps_ph::<_MM_FROUND_TO_NEG_INF>(_mm_loadu_ps(src.as_ptr()))) as u64
+    }
+    fn encode4_up(src: &[f32; 4]) -> u64 {
+        _mm_cvtsi128_si64(_mm_cvtps_ph::<_MM_FROUND_TO_POS_INF>(_mm_loadu_ps(src.as_ptr()))) as u64
+    }
+    fn encode4_zero(src: &[f32; 4]) -> u64 {
+        _mm_cvtsi128_si64(_mm_cvtps_ph::<_MM_FROUND_TO_ZERO>(_mm_loadu_ps(src.as_ptr()))) as u64
+    }
+    fn encode8(src: &[f32; 8], out: &mut [u16; 8]) {
+        _mm_storeu_si128(out.as_mut_ptr().cast(), _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(src.as_ptr())))
+    }
+    fn encode8_zero(src: &[f32; 8], out: &mut [u16; 8]) {
+        _mm_storeu_si128(out.as_mut_ptr().cast(), _mm256_cvtps_ph::<_MM_FROUND_TO_ZERO>(_mm256_loadu_ps(src.as_ptr())))
+    }
+    fn cast_up4(src: &H<4>, out: &mut F<4>) { *out = simd_cast(*src) }
+    fn cast_up8(src: &H<8>, out: &mut F<8>) { *out = simd_cast(*src) }
+    fn cast_down4(src: &F<4>, out: &mut H<4>) { *out = simd_cast(*src) }
+    fn cast_down8(src: &F<8>, out: &mut H<8>) { *out = simd_cast(*src) }
+    fn low_half(src: &H<8>, out: &mut F<4>) {
+        let low: H<4> = simd_shuffle(*src, *src, const { Idx([0u32, 1, 2, 3]) });
+        *out = simd_cast(low)
+    }
+    fn high_half(src: &H<8>, out: &mut F<4>) {
+        let high: H<4> = simd_shuffle(*src, *src, const { Idx([4u32, 5, 6, 7]) });
+        *out = simd_cast(high)
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn plain_up4(src: &H<4>, out: &mut F<4>) { *out = unsafe { simd_cast(*src) } }
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn plain_up8(src: &H<8>, out: &mut F<8>) { *out = unsafe { simd_cast(*src) } }
+"#,
+    )
+    .unwrap();
+
+    // The body of each function, with the symbols its relocations name.
+    let disassemble = |tag: &str, opt: &str, cpu: Option<&str>| {
+        let obj = dir.join(format!("f16c-{tag}-{opt}.o"));
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("FORGE_VERIFY_EACH_PASS", "1")
+            .args(["--edition=2024", "--crate-type=lib", "-Cpanic=abort", "-Ccodegen-units=1", "--emit=obj", "--target", target])
+            .arg(format!("-Copt-level={opt}"))
+            .args(cpu.map(|c| format!("-Ctarget-cpu={c}")))
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{tag} -O{opt}:\n{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(&objdump).args(["-d", "-r", "-M", "intel", "--no-show-raw-insn"]).arg(&obj).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let mut funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut cur = String::new();
+        for line in String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().lines() {
+            if let Some((_, name)) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')) {
+                cur = name.to_owned();
+            } else if !cur.is_empty() {
+                let body = funcs.entry(cur.clone()).or_default();
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        // Equal functions share one body, shown under one of their names.
+        let data = std::fs::read(&obj).unwrap();
+        let file = object::File::parse(&*data).unwrap();
+        let symbols: Vec<_> = file
+            .symbols()
+            .filter(|s| s.kind() == object::SymbolKind::Text)
+            .map(|s| ((s.section_index(), s.address()), s.name().unwrap().to_ascii_lowercase()))
+            .collect();
+        for (at, name) in &symbols {
+            if !funcs.contains_key(name)
+                && let Some(body) = symbols.iter().filter(|(a, _)| a == at).find_map(|(_, n)| funcs.get(n)).cloned()
+            {
+                funcs.insert(name.clone(), body);
+            }
+        }
+        funcs
+    };
+    // Function, instruction, its width and its rounding immediate.
+    let converting: [(&str, &str, &str, Option<u8>); 15] = [
+        ("decode4", "vcvtph2ps", "xmm", None),
+        ("decode4_mem", "vcvtph2ps", "xmm", None),
+        ("decode8", "vcvtph2ps", "ymm", None),
+        ("encode4", "vcvtps2ph", "xmm", Some(0)),
+        ("encode4_down", "vcvtps2ph", "xmm", Some(1)),
+        ("encode4_up", "vcvtps2ph", "xmm", Some(2)),
+        ("encode4_zero", "vcvtps2ph", "xmm", Some(3)),
+        ("encode8", "vcvtps2ph", "ymm", Some(0)),
+        ("encode8_zero", "vcvtps2ph", "ymm", Some(3)),
+        ("cast_up4", "vcvtph2ps", "xmm", None),
+        ("cast_up8", "vcvtph2ps", "ymm", None),
+        ("cast_down4", "vcvtps2ph", "xmm", Some(0)),
+        ("cast_down8", "vcvtps2ph", "ymm", Some(0)),
+        ("low_half", "vcvtph2ps", "xmm", None),
+        ("high_half", "vcvtph2ps", "xmm", None),
+    ];
+    for (tag, cpu) in [("feature", None), ("v3", Some("x86-64-v3")), ("znver4", Some("znver4"))] {
+        let funcs = disassemble(tag, "3", cpu);
+        let body = |name: &str| funcs.get(name).unwrap_or_else(|| panic!("{tag}: no {name} in {:?}", funcs.keys()));
+        for (name, insn, width, round) in converting {
+            let asm = body(name);
+            let lines: Vec<&str> = asm.lines().filter(|l| l.contains(insn)).collect();
+            assert_eq!(lines.len(), 1, "{tag} {name}: expected one {insn}:\n{asm}");
+            assert!(lines[0].contains(width), "{tag} {name}: {insn} is not on {width}:\n{asm}");
+            if let Some(round) = round {
+                let imm = lines[0].rsplit(',').next().unwrap().trim();
+                let imm = imm.strip_prefix("0x").map_or_else(|| imm.parse(), |h| u8::from_str_radix(h, 16));
+                assert_eq!(imm, Ok(round), "{tag} {name}:\n{asm}");
+            }
+            for bad in ["call", "__forge_f16_", "memset", "vpextrw", "vpinsrw", "vmovddup", "rsp"] {
+                assert!(!asm.contains(bad), "{tag} {name}: `{bad}` in\n{asm}");
+            }
+        }
+        for name in ["decode4_mem", "decode8", "cast_up4", "cast_up8", "low_half"] {
+            let asm = body(name);
+            assert!(asm.lines().any(|l| l.contains("vcvtph2ps") && l.contains("ptr [")), "{tag} {name}: load not folded:\n{asm}");
+        }
+        for (name, width) in [("plain_up4", "xmm"), ("plain_up8", "ymm")] {
+            let asm = body(name);
+            if cpu.is_some() {
+                assert!(asm.lines().any(|l| l.contains("vcvtph2ps") && l.contains(width)), "{tag} {name}:\n{asm}");
+                assert!(!asm.contains("call"), "{tag} {name}:\n{asm}");
+            } else {
+                assert!(asm.contains("call") && asm.contains("__forge_f16_extend_"), "{tag} {name}: no helper call:\n{asm}");
+                assert!(!asm.contains("vcvtph2ps"), "{tag} {name}: F16C without the feature:\n{asm}");
+            }
+        }
+    }
+    // No level calls the helper from a function with the feature.
+    for opt in ["0", "1", "2", "s"] {
+        let funcs = disassemble("v3", opt, Some("x86-64-v3"));
+        for (name, asm) in &funcs {
+            assert!(!asm.contains("__forge_f16_") && !asm.contains("vpextrw"), "-O{opt} {name}:\n{asm}");
+        }
+        for insn in ["vcvtph2ps", "vcvtps2ph"] {
+            assert!(funcs.values().any(|asm| asm.contains(insn)), "-O{opt}: no {insn}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tests/rust/simd_f16_x86.rs` gives LLVM's results: all 65,536 halves
+/// through the software helper, and, where the CPU has F16C, through
+/// `vcvtph2ps`, with `vcvtps2ph` in each rounding mode and casts of 1 to 32
+/// lanes. Then a rounding mode known only at run time, which LLVM rejects,
+/// rounds as the constant one does, and a constant that is no byte is an
+/// error. Natively on an x86-64 host, and under Rosetta 2 on an Apple
+/// silicon Mac.
+#[test]
+fn x86_f16c_conversions_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let host = rustc().arg("-vV").output().unwrap();
+    let host = String::from_utf8_lossy(&host.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_owned)).unwrap();
+    let target = if host.starts_with("x86_64-") {
+        host
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta_target() {
+        "x86_64-apple-darwin".to_owned()
+    } else {
+        eprintln!("skipped: no x86-64 target runs here");
+        return;
+    };
+    let dir = scratch("x86-f16c-run");
+    // Rust 1.100 replaced the "unadjusted" ABI of LLVM's intrinsics.
+    let (abi, feature) = if cfg!(forge_rustc_1_100) { ("llvm-intrinsic", "") } else { ("unadjusted", ", abi_unadjusted") };
+    let intrinsics = format!(
+        r#"
+#![feature(link_llvm_intrinsics, simd_ffi{feature})]
+#![allow(internal_features)]
+use std::arch::x86_64::*;
+
+unsafe extern "{abi}" {{
+    #[link_name = "llvm.x86.vcvtps2ph.128"]
+    fn cvt4(a: __m128, mode: i32) -> __m128i;
+    #[link_name = "llvm.x86.vcvtps2ph.256"]
+    fn cvt8(a: __m256, mode: i32) -> __m128i;
+}}
+"#
+    );
+    for (mode, valid) in [(-1, false), (0, true), (255, true), (256, false)] {
+        let src = dir.join("constant.rs");
+        let body = r#"
+#[target_feature(enable = "f16c")]
+pub unsafe fn constant(a: __m128, b: __m256) -> [__m128i; 2] { unsafe { [cvt4(a, MODE), cvt8(b, MODE)] } }
+"#;
+        std::fs::write(&src, format!("{intrinsics}{}", body.replace("MODE", &mode.to_string()))).unwrap();
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=lib", "--emit=obj", "-Copt-level=3", "--target", &target])
+            .arg(&src)
+            .arg("-o")
+            .arg(dir.join("constant.o"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), valid, "constant mode {mode}:\n{stderr}");
+        assert!(valid || stderr.contains("F16C rounding mode must be an immediate byte"), "constant mode {mode}:\n{stderr}");
+    }
+    let run_time_mode = dir.join("mode.rs");
+    std::fs::write(
+        &run_time_mode,
+        intrinsics + r#"
+use std::hint::black_box;
+use std::mem::transmute;
+
+#[inline(never)]
+#[target_feature(enable = "f16c")]
+unsafe fn any4(a: __m128, mode: i32) -> __m128i { unsafe { cvt4(a, mode) } }
+#[inline(never)]
+#[target_feature(enable = "f16c")]
+unsafe fn any8(a: __m256, mode: i32) -> __m128i { unsafe { cvt8(a, mode) } }
+#[target_feature(enable = "f16c")]
+unsafe fn const4(a: __m128, mode: i32) -> __m128i {
+    match mode & 7 {
+        0 => _mm_cvtps_ph::<0>(a),
+        1 => _mm_cvtps_ph::<1>(a),
+        2 => _mm_cvtps_ph::<2>(a),
+        3 => _mm_cvtps_ph::<3>(a),
+        _ => _mm_cvtps_ph::<4>(a),
+    }
+}
+#[target_feature(enable = "f16c")]
+unsafe fn const8(a: __m256, mode: i32) -> __m128i {
+    match mode & 7 {
+        0 => _mm256_cvtps_ph::<0>(a),
+        1 => _mm256_cvtps_ph::<1>(a),
+        2 => _mm256_cvtps_ph::<2>(a),
+        3 => _mm256_cvtps_ph::<3>(a),
+        _ => _mm256_cvtps_ph::<4>(a),
+    }
+}
+fn main() {
+    let x: [u32; 8] = [0x3f80_1000, 0xbf80_1000, 0x3f80_1800, 0x477f_f000, 1, 0x7f80_0001, 0xff80_0000, 0xb300_0001];
+    for mode in 0..256 {
+        unsafe {
+            let (a, b): (__m128, __m256) = (transmute([x[0], x[1], x[2], x[3]]), transmute(x));
+            let got: [[u16; 8]; 2] = [transmute(any4(a, black_box(mode))), transmute(any8(b, black_box(mode)))];
+            let want: [[u16; 8]; 2] = [transmute(const4(a, mode)), transmute(const8(b, mode))];
+            assert_eq!(got, want, "mode {mode}");
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let differential = workspace_root().join("tests/rust/simd_f16_x86.rs");
+    for opt in ["0", "3"] {
+        let compile = |src: &Path, forge: bool| {
+            let name = format!("{}-{}-{opt}", src.file_stem().unwrap().to_str().unwrap(), if forge { "forge" } else { "llvm" });
+            let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            let mut cmd = rustc();
+            if forge {
+                cmd.arg(format!("-Zcodegen-backend={}", plugin.display())).env("FORGE_VERIFY_EACH_PASS", "1");
+            }
+            let out = cmd
+                .args(["--edition=2021", &format!("-Copt-level={opt}"), "--target", &target])
+                .arg(src)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{name}:\n{}", String::from_utf8_lossy(&out.stderr));
+            exe
+        };
+        let run = |exe: &Path, args: &[&str]| {
+            let out = Command::new(exe).args(args).env("ROSETTA_ADVERTISE_AVX", "1").output().unwrap();
+            assert!(out.status.success(), "{} {args:?}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (llvm, forge) = (compile(&differential, false), compile(&differential, true));
+        assert_eq!(run(&forge, &[]), run(&llvm, &[]), "-O{opt}");
+        if run(&llvm, &["features"]).trim() != "true" {
+            eprintln!("no F16C here: -O{opt} instructions not run");
+            continue;
+        }
+        assert_eq!(run(&forge, &["native"]), run(&llvm, &["native"]), "-O{opt} with F16C");
+        run(&compile(&run_time_mode, true), &[]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Regression test for debuginfo locals:
 /// - Functions with an uninhabited argument do not panic at `-Copt-level=0 -Cdebuginfo=2`.
 /// - Local functions keep bare DWARF names (no undocumented crate prefix), so

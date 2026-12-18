@@ -82,6 +82,7 @@ impl LowerCtx {
         self.avx = features.avx;
         self.avx2 = features.avx2;
         self.fma = features.fma;
+        self.f16c = features.f16c;
         self.vpclmulqdq = features.vpclmulqdq;
         self.ymm = ymm;
         self.zmm = zmm;
@@ -99,6 +100,8 @@ pub struct LowerCtx {
     pub avx2: bool,
     /// Function target features enable FMA3 (`+fma`, or `+avx512f` which implies it).
     pub fma: bool,
+    /// Function target features enable F16C (`+f16c`, or `+avx512f` which implies it).
+    pub f16c: bool,
     /// Function target features enable VPCLMULQDQ (`+vpclmulqdq`).
     pub vpclmulqdq: bool,
     /// Function uses 256-bit `ymm` values (`avx && func.uses_v256()`).

@@ -96,6 +96,13 @@ pub enum X86IntrinsicKind {
     AvxFloatUnaryImm128,
     /// Width-changing AVX float conversion (`v128 -> v256` or `v256 -> v128`).
     AvxFloatConvert,
+    /// F16C half-to-float conversion (`vcvtph2ps`, `+f16c`): `(v128) -> v`,
+    /// the low four half lanes (`_128`) or all eight (`_256`).
+    F16cExtend,
+    /// F16C float-to-half conversion (`vcvtps2ph`, `+f16c`): `(v) -> v128`.
+    /// The immediate is the rounding mode; the bits above the converted
+    /// lanes are zero.
+    F16cTruncate,
     /// 128-bit or 256-bit AVX variable float blend (`vblendvps`/`vblendvpd`).
     AvxBlendv,
     /// 128-bit or 256-bit AVX sign-bit test (`vtestps`/`vtestpd`): `(v, v) -> i32`.
@@ -626,6 +633,12 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("cvttpd2dq_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
     spec("cvtpd2ps_256", X86IntrinsicKind::AvxFloatConvert, X86ImmKind::None, true),
 
+    // F16C conversions (`+f16c`): (v128) -> v, (v) -> v128.
+    spec("vcvtph2ps_128", X86IntrinsicKind::F16cExtend, X86ImmKind::None, true),
+    spec("vcvtph2ps_256", X86IntrinsicKind::F16cExtend, X86ImmKind::None, true),
+    spec("vcvtps2ph_128", X86IntrinsicKind::F16cTruncate, X86ImmKind::U8, true),
+    spec("vcvtps2ph_256", X86IntrinsicKind::F16cTruncate, X86ImmKind::U8, true),
+
     // AVX variable float blends (`+avx`, `is4`): (v, v, mask) -> v.
     spec("blendvps_128", X86IntrinsicKind::AvxBlendv, X86ImmKind::None, true),
     spec("blendvpd_128", X86IntrinsicKind::AvxBlendv, X86ImmKind::None, true),
@@ -1063,6 +1076,25 @@ mod tests {
                 assert!(lookup_x86_intrinsic(&valid).is_some(), "`{valid}` should be valid");
                 let invalid = format!("{X86_INTRINSIC_PREFIX}{}_{max}", entry.name);
                 assert!(lookup_x86_intrinsic(&invalid).is_none(), "`{invalid}` should be rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn f16c_conversions_are_pure_and_take_any_rounding_immediate() {
+        for width in ["128", "256"] {
+            let extend = format!("{X86_INTRINSIC_PREFIX}vcvtph2ps_{width}");
+            let (spec, imm) = lookup_x86_intrinsic(&extend).unwrap();
+            assert_eq!((spec.kind, spec.pure, imm), (X86IntrinsicKind::F16cExtend, true, None));
+            assert!(lookup_x86_intrinsic(&format!("{extend}_0")).is_none(), "`vcvtph2ps` has no immediate");
+
+            let truncate = format!("{X86_INTRINSIC_PREFIX}vcvtps2ph_{width}");
+            for round in 0..=255u8 {
+                let (spec, imm) = lookup_x86_intrinsic(&format!("{truncate}_{round}")).unwrap();
+                assert_eq!((spec.kind, spec.pure, imm), (X86IntrinsicKind::F16cTruncate, true, Some(round)));
+            }
+            for bad in [truncate.clone(), format!("{truncate}_256"), format!("{truncate}_-1")] {
+                assert!(lookup_x86_intrinsic(&bad).is_none(), "`{bad}` should be rejected");
             }
         }
     }

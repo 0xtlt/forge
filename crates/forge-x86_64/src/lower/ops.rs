@@ -4125,6 +4125,62 @@ impl<'a> Lower<'a> {
                 let rn = self.reg(args[0]);
                 self.emit(MInst::VexUn256 { op, rd, rn });
             }
+            K::F16cExtend => {
+                // Its own CPUID bit: neither AVX nor AVX2 provides it.
+                if !self.c.f16c {
+                    return unsupported(format!("F16C intrinsic `{}` requires the `f16c` target feature", spec.name));
+                }
+                let (wide, out_ty) = match spec.name {
+                    "vcvtph2ps_128" => (false, Type::V128),
+                    "vcvtph2ps_256" => (true, Type::V256),
+                    _ => return unsupported(format!("F16C extension intrinsic {}", spec.name)),
+                };
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != Type::V128
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != out_ty
+                {
+                    return unsupported("F16C extension intrinsic signature");
+                }
+                let op = sse::VCVTPH2PS;
+                let rd = self.vreg(self.f.first_result(inst));
+                // It reads as many bytes as a `pmovzx` of as many words; the
+                // 128-bit form takes the low half of a 16-byte load too.
+                let src = if wide { args[0] } else { self.pmovzx_unwrap_low64(args[0], inst, 8) };
+                let mem = if wide { None } else { self.pmovzx_mem_operand(src, inst, 8) };
+                let mem = mem.or_else(|| self.pmovzx_mem_operand(src, inst, 16));
+                if let Some(mem) = mem {
+                    self.emit(if wide { MInst::VexUnMem256 { op, rd, mem } } else { MInst::VUnMem { op, rd, mem } });
+                } else if wide {
+                    let rn = self.reg(src);
+                    self.emit(MInst::VexUn256 { op, rd, rn });
+                } else {
+                    let rn = self.low_qword_reg(src, inst);
+                    self.emit(MInst::VUn { op, rd, rn });
+                }
+            }
+            K::F16cTruncate => {
+                if !self.c.f16c {
+                    return unsupported(format!("F16C intrinsic `{}` requires the `f16c` target feature", spec.name));
+                }
+                let (wide, in_ty) = match spec.name {
+                    "vcvtps2ph_128" => (false, Type::V128),
+                    "vcvtps2ph_256" => (true, Type::V256),
+                    _ => return unsupported(format!("F16C truncation intrinsic {}", spec.name)),
+                };
+                if args.len() != 1
+                    || sig.params.len() != 1
+                    || sig.params[0].ty != in_ty
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V128
+                {
+                    return unsupported("F16C truncation intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                self.emit(MInst::Vcvtps2ph { wide, rd, rn, imm: imm.unwrap() });
+            }
             K::AvxBlendv => {
                 if !self.c.avx {
                     return unsupported("AVX blendv instructions require the `avx` target feature on x86-64");
@@ -5693,6 +5749,80 @@ block0(s: f64, v: v128):
         }
     }
 
+    /// `vcvtph2ps` reads 8 or 16 bytes: a load feeds it directly, and the
+    /// 64 bits of a splat need no `movddup`. Both stay where the value has
+    /// another use or a store may come between.
+    #[test]
+    fn f16c_conversions_lower_to_one_instruction() {
+        let lower = |ir: &str| {
+            let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let (_, f) = module.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx { avx: true, f16c: true, ymm: f.uses_v256(), ..Default::default() };
+            Lower { f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{:?}", c.insts);
+            c.insts
+        };
+        let extend = |ty: &str, body: &str| {
+            let width = if ty == "v256" { 256 } else { 128 };
+            lower(&format!(
+                "decl @__forge_x86_vcvtph2ps_{width}(v128) -> {ty} import nounwind
+func @f(i64, i64, f64) -> {ty} export {{
+block0(p: i64, n: i64, d: f64):
+{body}
+  r = call @__forge_x86_vcvtph2ps_{width}(h)
+  return r
+}}"
+            ))
+        };
+        let splats = |insts: &[MInst]| insts.iter().filter(|i| matches!(i, MInst::VUn { op: sse::MOVDDUP, .. })).count();
+
+        let i = extend("v128", "  x = load.f64 p+8\n  h = splat.f64x2 x");
+        assert!(i.iter().any(|i| matches!(i, MInst::VUnMem { op: sse::VCVTPH2PS, mem: AMode::Base { disp: 8, .. }, .. })), "{i:?}");
+        assert_eq!(splats(&i), 0, "{i:?}");
+        for body in ["  h = load.v128 p+8", "  x = load.v128 p+8\n  l = extractlane.i64x2 x, 0\n  h = splat.i64x2 l"] {
+            let i = extend("v128", body);
+            assert!(i.iter().any(|i| matches!(i, MInst::VUnMem { op: sse::VCVTPH2PS, mem: AMode::Base { disp: 8, .. }, .. })), "{i:?}");
+        }
+        let i = extend("v256", "  h = load.v128 p+16");
+        assert!(i.iter().any(|i| matches!(i, MInst::VexUnMem256 { op: sse::VCVTPH2PS, mem: AMode::Base { disp: 16, .. }, .. })), "{i:?}");
+
+        let i = extend("v128", "  h = load.v128 volatile p");
+        assert!(i.iter().any(|i| matches!(i, MInst::VUn { op: sse::VCVTPH2PS, .. })), "{i:?}");
+
+        // A store between the load and the conversion keeps the load.
+        let i = extend("v128", "  x = load.f64 p\n  store n, p\n  h = splat.f64x2 x");
+        assert!(i.iter().any(|i| matches!(i, MInst::VUn { op: sse::VCVTPH2PS, .. })), "{i:?}");
+        assert!(i.iter().any(|i| matches!(i, MInst::Load { .. })), "{i:?}");
+
+        for body in ["  h = splat.f64x2 d", "  h = splat.i64x2 n"] {
+            let i = extend("v128", body);
+            assert_eq!(i.iter().filter(|i| matches!(i, MInst::VUn { op: sse::VCVTPH2PS, .. })).count(), 1, "{i:?}");
+            assert_eq!(splats(&i), 0, "{i:?}");
+        }
+
+        for (ty, width) in [("v128", 128), ("v256", 256)] {
+            for round in [0u8, 1, 2, 3, 4, 8, 255] {
+                let i = lower(&format!(
+                    "decl @__forge_x86_vcvtps2ph_{width}_{round}({ty}) -> v128 import nounwind
+func @f({ty}) -> v128 export {{
+block0(x: {ty}):
+  r = call @__forge_x86_vcvtps2ph_{width}_{round}(x)
+  return r
+}}"
+                ));
+                let found: Vec<_> = i
+                    .iter()
+                    .filter_map(|i| match i {
+                        MInst::Vcvtps2ph { wide, imm, .. } => Some((*wide, *imm)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(found, [(width == 256, round)], "{i:?}");
+            }
+        }
+    }
+
     #[test]
     fn every_registered_x86_intrinsic_lowers_and_matches_purity() {
         use crate::{X86ImmKind, X86IntrinsicKind as K, X86_INTRINSICS, X86_INTRINSIC_PREFIX};
@@ -5752,6 +5882,12 @@ block0(s: f64, v: v128):
                     "cvtdq2pd_256" | "cvtps2pd_256" => (vec![Type::V128], vec![Type::V256]),
                     _ => (vec![Type::V256], vec![Type::V128]),
                 },
+                K::F16cExtend => {
+                    (vec![Type::V128], vec![if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 }])
+                }
+                K::F16cTruncate => {
+                    (vec![if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 }], vec![Type::V128])
+                }
                 K::AvxBlendv => {
                     let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
                     (vec![t, t, t], vec![t])
@@ -5819,7 +5955,9 @@ block0(s: f64, v: v128):
                     | K::Avx2Binary128
             );
             let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
+            let needs_f16c = matches!(spec.kind, K::F16cExtend | K::F16cTruncate);
             let needs_avx = needs_avx2
+                || needs_f16c
                 || matches!(
                     spec.kind,
                     K::AvxPtest256
@@ -5846,6 +5984,7 @@ block0(s: f64, v: v128):
                 avx: needs_avx,
                 avx2: needs_avx2,
                 fma: needs_fma,
+                f16c: needs_f16c,
                 vpclmulqdq: needs_vpclmulqdq,
                 ymm: needs_avx && uses_v256,
                 ..Default::default()
@@ -5853,6 +5992,16 @@ block0(s: f64, v: v128):
             Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }
                 .run()
                 .unwrap_or_else(|e| panic!("failed to lower `{sym}`: {e}"));
+
+            // F16C is its own CPUID bit: no other feature provides it.
+            if needs_f16c {
+                let mut without =
+                    super::super::LowerCtx { avx: true, avx2: true, fma: true, ymm: uses_v256, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut without, darwin: true, cur_block: 0, cur_pos: 0 }
+                    .run()
+                    .expect_err(&format!("`{sym}` must be rejected without f16c"));
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+            }
 
             // VPCLMULQDQ is not part of AVX2: the 256-bit carry-less multiply
             // must be rejected when only AVX and AVX2 are enabled.
