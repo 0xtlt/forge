@@ -640,11 +640,18 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         compact_unwind(&frame, prologue_off)
     };
     // Also at least the alignment of every `asm!` block (`place_aligned_asm`).
-    // `skip_fetch_padding` (-Os/-Oz, or cold functions whose cold text is
-    // link-isolated) keeps only the alignment required by data, inline
-    // assembly and explicit function alignment. The object writer also honors
-    // explicit function alignment.
-    let mut align = loop_align.max(if lc.skip_fetch_padding { 4 } else { 16 });
+    // Size-optimized (-Os/-Oz) functions default to 1-byte alignment (matching
+    // LLVM), keeping only the alignment required by inline data/tables, inline
+    // assembly, or explicit function alignment. Link-isolated cold functions
+    // without `opt_size` keep a 4-byte floor.
+    let base_align = if lc.opt_size {
+        1
+    } else if lc.skip_fetch_padding {
+        4
+    } else {
+        16
+    };
+    let mut align = loop_align.max(base_align);
     if !ec.pool.is_empty() {
         align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0xCC));
         for &(at, idx) in ec.pool_fix.iter() {
@@ -672,6 +679,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 jump_tables.push(forge_codegen::JumpTable { lea: lea_at, targets: targets.collect() });
                 continue;
             }
+            align = align.max(4);
             while !ec.code.len().is_multiple_of(4) {
                 ec.code.push(0xCC);
             }
@@ -689,6 +697,11 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 }
             }
         }
+    }
+    if !frame.funclet
+        && let Some(fid) = decls.func_by_name(&f.name)
+    {
+        align = align.max(decls.func(fid).align);
     }
     // Landing pads: the call-site table (the pool after the code is never
     // a return address; the table covers it all the same).
@@ -10386,6 +10399,102 @@ block2(res: v128):
         hoist_pool_consts(&mut lc);
         let pool_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
         assert_eq!(pool_after, 2, "high-pressure vector loop must keep VAluPoolV folded instead of hoisting");
+    }
+
+    #[test]
+    fn opt_size_function_alignment_is_one_unless_required() {
+        use forge_codegen::{CodegenContext, TargetIsa, Triple};
+
+        let compile = |triple: &str, ir: &str, relocatable_jt: bool, cold: Option<bool>| -> CompiledFunction {
+            let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let isa = crate::X64Isa::new(Triple::parse(triple).unwrap());
+            let mut ctx = CodegenContext::default();
+            ctx.relocatable_jump_tables = relocatable_jt;
+            ctx.function_cold = cold;
+            isa.compile_function(&m.decls, f, &mut ctx).unwrap()
+        };
+        let linux = "x86_64-unknown-linux-gnu";
+        let darwin = "x86_64-apple-darwin";
+        let win64 = "x86_64-pc-windows-msvc";
+
+        // 1. Plain -Oz and -Os functions (including loops) align to 1 byte on all x86-64 targets.
+        for triple in [linux, darwin, win64] {
+            for policy in ["s", "z"] {
+                let simple = format!(
+                    "func @plain(i64, i64) -> i64 export {{\n  opt_size {policy}\nblock0(a: i64, b: i64):\n  r = iadd a, b\n  return r\n}}\n"
+                );
+                let cf = compile(triple, &simple, false, None);
+                assert_eq!(cf.align, 1, "{triple}: opt_size {policy} plain function must have align 1");
+
+                let looped = format!(
+                    "func @looped(i64, i64) -> i64 export {{\n  opt_size {policy}\nblock0(n: i64, x: i64):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  next = iadd i, one\n  jump block1(next, a)\nblock3:\n  return acc\n}}\n"
+                );
+                let cf = compile(triple, &looped, false, None);
+                assert_eq!(cf.align, 1, "{triple}: opt_size {policy} loop function must have align 1");
+            }
+        }
+
+        // 2. Non-size-optimized functions preserve existing alignment (small
+        // power-of-two >= 4, loops >= 16, link-isolated cold non-opt_size == 4).
+        let plain_speed = "func @plain(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  r = iadd a, b\n  return r\n}\n";
+        let cf_plain_speed = compile(linux, plain_speed, false, None);
+        assert!(cf_plain_speed.align >= 4 && cf_plain_speed.align.is_power_of_two(), "got {}", cf_plain_speed.align);
+
+        let loop_speed = "func @looped(i64, i64) -> i64 export {\nblock0(n: i64, x: i64):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  next = iadd i, one\n  jump block1(next, a)\nblock3:\n  return acc\n}\n";
+        let cf_loop_speed = compile(linux, loop_speed, false, None);
+        assert!(cf_loop_speed.align >= 16, "O2/O3 loop function must stay >= 16B aligned, got {}", cf_loop_speed.align);
+        let cf_loop_cold = compile(darwin, loop_speed, false, Some(true));
+        assert_eq!(cf_loop_cold.align, 4, "link-isolated cold non-opt_size function keeps 4-byte floor");
+
+        // 3. Explicit function alignment attribute is preserved under -Oz.
+        let explicit_align = "func @aligned(i64) -> i64 export align 16 {\n  opt_size z\nblock0(x: i64):\n  return x\n}\n";
+        let cf_explicit = compile(linux, explicit_align, false, None);
+        assert_eq!(cf_explicit.align, 16, "-Oz function with explicit align 16 must preserve align 16");
+
+        // 4. Literal pool alignment is preserved under -Oz (8-byte f64 constant).
+        let literal_pool = "func @fp(f64) -> f64 export {\n  opt_size z\nblock0(x: f64):\n  c = fconst.f64 0x400921fb54442d18\n  r = fadd x, c\n  return r\n}\n";
+        let cf_pool = compile(linux, literal_pool, false, None);
+        assert_eq!(cf_pool.align, 8, "-Oz function with f64 literal pool must preserve 8-byte alignment");
+
+        // 5. Switch value table alignment (8 bytes) is preserved under -Oz.
+        let mut vt_cases = Vec::new();
+        let mut vt_arms = String::new();
+        for i in 0..8u64 {
+            vt_cases.push(format!("{i}: block{}", i + 1));
+            let val = 0x0123_4567_89ab_cdef_i64.wrapping_mul(i as i64 | 1);
+            vt_arms.push_str(&format!("block{}:\n  v{i} = iconst.i64 {val}\n  jump block10(v{i})\n", i + 1));
+        }
+        let value_table_ir = format!(
+            "func @vt(i32) -> i64 export {{\n  opt_size z\nblock0(x: i32):\n  switch x, block9 [{}]\n{vt_arms}block9:\n  d = iconst.i64 7\n  jump block10(d)\nblock10(r: i64):\n  return r\n}}\n",
+            vt_cases.join(", ")
+        );
+        let cf_vt = compile(linux, &value_table_ir, false, None);
+        assert_eq!(cf_vt.align, ValueTables::ALIGN as u32, "-Oz function with switch value table must preserve 8-byte alignment");
+
+        // 6. Inline jump table alignment (4 bytes) is preserved under -Oz;
+        // out-of-line relocatable jump tables keep 1-byte function alignment.
+        let mut jt_cases = Vec::new();
+        let mut jt_arms = String::new();
+        for i in 0..8u64 {
+            jt_cases.push(format!("{i}: block{}", i + 1));
+            jt_arms.push_str(&format!(
+                "block{}:\n  k{i} = iconst.i64 {}\n  r{i} = iadd y, k{i}\n  return r{i}\n",
+                i + 1,
+                (i + 1) * 100
+            ));
+        }
+        let jt_ir = format!(
+            "func @jt(i32, i64) -> i64 export {{\n  opt_size z\nblock0(x: i32, y: i64):\n  switch x, block9 [{}]\n{jt_arms}block9:\n  return y\n}}\n",
+            jt_cases.join(", ")
+        );
+        let cf_jt_inline = compile(linux, &jt_ir, false, None);
+        assert!(cf_jt_inline.jump_tables.is_empty(), "expected inline jump table");
+        assert_eq!(cf_jt_inline.align, 4, "-Oz function with inline jump table must preserve 4-byte alignment");
+        let cf_jt_reloc = compile(linux, &jt_ir, true, None);
+        assert!(!cf_jt_reloc.jump_tables.is_empty(), "expected out-of-line relocatable jump table");
+        assert_eq!(cf_jt_reloc.align, 1, "-Oz function with out-of-line jump table keeps 1-byte alignment");
     }
 
 }

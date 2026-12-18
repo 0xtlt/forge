@@ -2937,7 +2937,7 @@ fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     // Find a call-free > 64 B loop body whose conditional backedge triggers
     // JCC-erratum phase pinning (`phase == 16`, `w == 32`) by sweeping the
     // number of body operations, and verify that its function alignment steps
-    // up to 64 bytes under -O3 while staying 4-byte aligned under -Oz.
+    // up to 64 bytes under -O3 while staying 1-byte aligned under -Oz.
     let mut found_ir = None;
     for ops in 14..=40 {
         let mut ir = String::from(
@@ -2979,5 +2979,5 @@ fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     let isa = forge_x86_64::X64Isa::new(forge_codegen::Triple::parse("x86_64-unknown-linux-gnu").unwrap());
     let (_, f) = m.defined_funcs().next().unwrap();
     let cf_oz = forge_codegen::TargetIsa::compile_function(&isa, &m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
-    assert_eq!(cf_oz.align, 4, "-Oz function must stay 4-byte aligned");
+    assert_eq!(cf_oz.align, 1, "-Oz function must stay 1-byte aligned");
 }

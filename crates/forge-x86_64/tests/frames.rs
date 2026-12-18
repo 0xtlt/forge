@@ -29,7 +29,7 @@ fn size_policy_skips_optional_function_and_loop_padding() {
     let speed = compile(&ir, LINUX);
     for policy in ["s", "z"] {
         let sized = compile(&ir.replace("export {\n", &format!("export {{\n  opt_size {policy}\n")), LINUX);
-        assert_eq!(sized.align, 4);
+        assert_eq!(sized.align, 1);
         assert!(sized.code.len() <= speed.code.len());
     }
     assert!(speed.align >= 16);
