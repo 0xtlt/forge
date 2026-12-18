@@ -2,7 +2,8 @@
 //! of one block into 128-bit vector operations.
 //!
 //! Seeds (each a bundle of `L = 128 / W` scalars of `W`-bit lanes, W = 32
-//! or 64):
+//! or 64; on AArch64 also a complete contiguous 16-byte run of `16 x i8`
+//! or `8 x i16` stores of simple add/sub/bitwise lane ops):
 //! * consecutive stores of one block (same base, offsets `off + k*W/8`);
 //! * loop-carried values: consecutive header params of a two-block loop
 //!   (`H: brif c, B, E`, `B: ...; jump H(..)`) become one `v128` param when
@@ -55,8 +56,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
+    // Narrow 8/16-bit store packing is AArch64-only. Keep it out of every
+    // other target (including modules with no target flags set).
+    let narrow = cx.decls.aarch64 && !cx.decls.x86_64 && !f.ptr_32;
     let mut touched = SmallVec::<[Block; 4]>::new();
-    let packed = slp_inner(f, cx.decls.x86_64, Some(&mut touched));
+    let packed = slp_inner(f, cx.decls.x86_64, narrow, Some(&mut touched));
     let mut changed = packed;
     if packed {
         changed |= crate::vecload::run(f);
@@ -447,10 +451,10 @@ pub fn run_pairs(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 pub fn slp(f: &mut Function) -> bool {
-    slp_inner(f, false, None)
+    slp_inner(f, false, false, None)
 }
 
-fn slp_inner(f: &mut Function, x86_64: bool, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_inner(f: &mut Function, x86_64: bool, narrow: bool, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     if f.layout.is_empty() {
         return false;
     }
@@ -458,7 +462,7 @@ fn slp_inner(f: &mut Function, x86_64: bool, touched: Option<&mut SmallVec<[Bloc
     if may_have_loops(f) {
         changed |= slp_loops(f, x86_64);
     }
-    changed |= slp_stores(f, x86_64, touched);
+    changed |= slp_stores(f, x86_64, narrow, touched);
     if changed {
         fold_vbin_shuffles(f);
     }
@@ -642,6 +646,8 @@ struct Graph<'a> {
     pos: FxHashMap<Inst, u32>,
     lp: Option<&'a LoopCx>,
     x86_64: bool,
+    /// AArch64-only narrow (8/16-bit lane) computed-store graph.
+    narrow: bool,
     nodes: Vec<Node>,
     memo: FxHashMap<Lanes, u32>,
     /// Memo table for `V128` lane-mask nodes: `(cond_lanes, lane_bits) -> (node_id, bool_01)`,
@@ -672,6 +678,7 @@ struct Graph<'a> {
 /// What emission needs from an analyzed graph (no borrow of the function).
 struct Parts {
     pos: FxHashMap<Inst, u32>,
+    narrow: bool,
     nodes: Vec<Node>,
     lane_of: FxHashMap<Value, (u32, u8)>,
     owner: FxHashMap<Inst, u32>,
@@ -684,7 +691,7 @@ struct Parts {
 }
 
 impl<'a> Graph<'a> {
-    fn new(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, x86_64: bool) -> Self {
+    fn new(f: &'a Function, blk: Block, lp: Option<&'a LoopCx>, x86_64: bool, narrow: bool) -> Self {
         let pos = f.block_insts(blk).iter().enumerate().map(|(k, &i)| (i, k as u32)).collect();
         Graph {
             f,
@@ -692,6 +699,7 @@ impl<'a> Graph<'a> {
             pos,
             lp,
             x86_64,
+            narrow,
             nodes: Vec::new(),
             memo: FxHashMap::default(),
             mask_memo: FxHashMap::default(),
@@ -710,6 +718,7 @@ impl<'a> Graph<'a> {
     fn into_parts(self) -> Parts {
         Parts {
             pos: self.pos,
+            narrow: self.narrow,
             nodes: self.nodes,
             lane_of: self.lane_of,
             owner: self.owner,
@@ -729,6 +738,7 @@ impl<'a> Graph<'a> {
             pos: p.pos,
             lp,
             x86_64,
+            narrow: p.narrow,
             nodes: p.nodes,
             memo: p.memo,
             mask_memo: p.mask_memo,
@@ -847,13 +857,18 @@ impl<'a> Graph<'a> {
         if !(ty.is_int() || ty.is_float()) || ty.bits() * lanes.len() as u32 != 128 || lanes.iter().any(|&v| f.value_type(v) != ty) {
             return None;
         }
+        // Narrow lanes only exist in the AArch64 computed-store graph.
+        if ty.bits() < 32 && !self.narrow {
+            return None;
+        }
         let shape = VecShape::from_lane(ty)?;
         // All lanes already live in one packed node of the same lane count and
         // width: reuse it directly (identity) or via one intra-vector shuffle
-        // (broadcast of one lane or lane permutation).
+        // (broadcast of one lane or lane permutation). The shuffle mask holds
+        // four lanes; the narrow shapes never take this path.
         if let Some(&(src, lane0)) = self.lane_of.get(&lanes[0]) {
             let src_nd = &self.nodes[src as usize];
-            if src_nd.lanes.len() == lanes.len() && src_nd.ty.bits() == ty.bits() {
+            if lanes.len() <= 4 && src_nd.lanes.len() == lanes.len() && src_nd.ty.bits() == ty.bits() {
                 let mut mask = [0u8; 4];
                 mask[0] = lane0;
                 let mut ok = true;
@@ -923,8 +938,12 @@ impl<'a> Graph<'a> {
         if let Some(id) = self.build_op(&lanes, ty, shape, depth) {
             return Some(id);
         }
-        // Gather of available scalars.
+        // Gather of available scalars. Narrow computed stores only pack
+        // contiguous lanes/leaves, never an arbitrary 16/8-scalar gather.
         if lanes.iter().any(|v| self.lane_of.contains_key(v)) {
+            return None;
+        }
+        if ty.bits() < 32 {
             return None;
         }
         Some(self.leaf(lanes, NK::Gather, ty))
@@ -1072,6 +1091,9 @@ impl<'a> Graph<'a> {
             }
         }
         let d0 = *f.inst(insts[0]);
+        if ty.bits() < 32 && !matches!(d0, InstData::Load { .. }) && !is_narrow_slp_op(&d0) {
+            return None;
+        }
         let cp = self.checkpoint();
         let res = (|| -> Option<u32> {
             match d0 {
@@ -1281,7 +1303,7 @@ impl<'a> Graph<'a> {
                             return None;
                         }
                         let (bk, ok) = decompose(f, a, o as i64);
-                        if bk != b0 || ok != o0 + k as i64 * lt.bytes() as i64 {
+                        if bk != b0 || Some(ok) != o0.checked_add(k as i64 * lt.bytes() as i64) {
                             return None;
                         }
                         common = common.common(fl);
@@ -1656,6 +1678,76 @@ fn no_conflict(mops: &[MemOp], alias: &AliasInfo, lo: u32, hi: u32, loc: &Loc, w
     })
 }
 
+/// Cross-checks packed load and store groups after each has an assigned
+/// position. Per-lane checks above cannot see that a different group moves
+/// its own scalar lanes to one wide access: two overlapping groups must keep
+/// every aliasing scalar pair on the same side after both moves. Per-lane
+/// checks already protect movement against unowned scalar accesses.
+fn packed_memory_groups_ordered(g: &Graph, alias: &AliasInfo) -> bool {
+    struct Group {
+        at: u32,
+        write: bool,
+        wide: Loc,
+        lanes: Vec<(u32, Loc)>,
+    }
+    let f = g.f;
+    let mut groups: Vec<Group> = Vec::new();
+    for n in &g.nodes {
+        let NK::Load { addr, offset, loads, .. } = &n.nk else { continue };
+        if loads.len() < 2 {
+            continue;
+        }
+        let mut lanes = Vec::with_capacity(loads.len());
+        for &i in loads {
+            let &InstData::Load { ty, addr: a, offset: o, .. } = f.inst(i) else { unreachable!() };
+            lanes.push((g.pos[&i], crate::alias::loc(f, a, o as i64, ty.bytes() as u64)));
+        }
+        groups.push(Group {
+            at: n.at,
+            write: false,
+            wide: crate::alias::loc(f, *addr, i64::from(*offset), 16),
+            lanes,
+        });
+    }
+    for r in &g.roots {
+        let Root::Store { stores, at, .. } = r else { continue };
+        if stores.len() < 2 {
+            continue;
+        }
+        let mut lanes = Vec::with_capacity(stores.len());
+        for &i in stores {
+            let &InstData::Store { value, addr: a, offset: o, .. } = f.inst(i) else { unreachable!() };
+            let sz = f.value_type(value).bytes() as u64;
+            lanes.push((g.pos[&i], crate::alias::loc(f, a, o as i64, sz)));
+        }
+        let &InstData::Store { addr, offset, .. } = f.inst(stores[0]) else { unreachable!() };
+        groups.push(Group {
+            at: *at,
+            write: true,
+            wide: crate::alias::loc(f, addr, i64::from(offset), 16),
+            lanes,
+        });
+    }
+    for (k, a) in groups.iter().enumerate() {
+        for b in &groups[k + 1..] {
+            if !(a.write || b.write) || !alias.may_alias(&a.wide, &b.wide) {
+                continue;
+            }
+            // At equal positions emission places nodes (loads) before roots
+            // (stores).
+            let a_before_b = a.at < b.at || (a.at == b.at && !a.write && b.write);
+            for &(pa, ref la) in &a.lanes {
+                for &(pb, ref lb) in &b.lanes {
+                    if alias.may_alias(la, lb) && ((pa < pb) != a_before_b) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Placement and cost check; returns false if the graph cannot be emitted.
 fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec<[Inst; 2]>)]) -> bool {
     let f = g.f;
@@ -1720,14 +1812,16 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
         g.nodes[id].at = at;
         g.nodes[id].hoist = hoist;
     }
-    // Store roots: after the last scalar store, no conflicting access between.
+    // Replace the last scalar store in place. Nodes are emitted before roots
+    // at a shared position, so using hi + 1 would let a packed load starting
+    // at the next instruction read the old bytes before this store.
     for r in &mut g.roots {
         if let Root::Store { stores, node, at, .. } = r {
             let ps: SmallVec<[u32; 4]> = stores.iter().map(|i| g.pos[i]).collect();
             let hi = *ps.iter().max().unwrap();
             let &InstData::Store { value, addr, offset, .. } = f.inst(stores[0]) else { unreachable!() };
             let esz = f.value_type(value).bytes() as i64;
-            // Each scalar store moves down from `ps[k]` to `hi + 1`; check
+            // Each scalar store moves down from `ps[k]` to `hi`; check
             // only accesses strictly in `(ps[k], hi]` against that lane.
             for (k, &pk) in ps.iter().enumerate() {
                 if pk < hi {
@@ -1740,8 +1834,11 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
             if g.nodes[*node as usize].at > hi {
                 return false;
             }
-            *at = hi + 1;
+            *at = hi;
         }
+    }
+    if !packed_memory_groups_ordered(g, alias) {
+        return false;
     }
     // Horizontal and return roots: node must be ready before the root inst.
     for r in &g.roots {
@@ -1759,7 +1856,7 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
     let term = g.pos.len() as u32 - 1;
     for r in &g.roots {
         let (node, lim) = match *r {
-            Root::Store { node, at, .. } => (node, at - 1),
+            Root::Store { node, at, .. } => (node, at),
             Root::Horizontal { inst, node, .. } => (node, g.pos[&inst]),
             Root::Return { term, node, .. } => (node, g.pos[&term]),
             Root::InsertChain { inst, node } => (node, g.pos[&inst]),
@@ -2350,6 +2447,63 @@ fn is_slp_store_val(f: &Function, value: Value) -> bool {
 }
 
 #[inline]
+fn is_narrow_slp_op(d: &InstData) -> bool {
+    matches!(
+        *d,
+        InstData::Binary {
+            op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor,
+            ..
+        }
+    )
+}
+
+#[inline]
+fn is_narrow_slp_store_val(f: &Function, value: Value) -> bool {
+    f.value_inst_data(f.resolve(value)).is_some_and(is_narrow_slp_op)
+}
+
+/// Cheap syntactic prefilter for the AArch64 narrow store packer: a block
+/// has a complete contiguous 16-byte (`16 x i8` or `8 x i16`) run of stores
+/// whose values are the same simple lane op. Keeps the graph/alias work off
+/// unrelated functions with byte/short stores.
+fn has_narrow_store_group(f: &Function, b: Block) -> bool {
+    let mut groups: FxHashMap<(Base, Type), Vec<(i64, Value)>> = FxHashMap::default();
+    for &i in f.block_insts(b) {
+        let InstData::Store { flags, value, addr, offset } = *f.inst(i) else { continue };
+        if flags.contains(MemFlags::VOLATILE) {
+            continue;
+        }
+        let ty = f.value_type(value);
+        if !matches!(ty, Type::I8 | Type::I16) || !is_narrow_slp_store_val(f, value) {
+            continue;
+        }
+        let (base, off) = decompose(f, addr, i64::from(offset));
+        if base == Base::Unknown {
+            continue;
+        }
+        groups.entry((base, ty)).or_default().push((off, f.resolve(value)));
+    }
+    for ((_, ty), mut v) in groups {
+        let esz = i64::from(ty.bytes());
+        let l = (16 / esz) as usize;
+        if v.len() < l {
+            continue;
+        }
+        v.sort_by_key(|&(o, _)| o);
+        v.dedup_by_key(|x| x.0);
+        for group in v.windows(l) {
+            if group.windows(2).all(|w| w[0].0.checked_add(esz) == Some(w[1].0)) {
+                let lanes: Lanes = group.iter().map(|x| x.1).collect();
+                if lanes_same_slp_op(f, &lanes) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
 fn lanes_same_slp_op(f: &Function, lanes: &[Value]) -> bool {
     let Some(&v0) = lanes.first() else { return false };
     let ty0 = f.value_type(v0);
@@ -2697,7 +2851,7 @@ fn match_hreduce(
     }
 }
 
-fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     let is_pack_bin = |v: Value| {
         let v = f.resolve(v);
         let v = match f.value_inst_data(v) {
@@ -2711,6 +2865,8 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
     for &b in &f.layout {
         let mut nstores = 0usize;
         let mut nstores_any = 0usize;
+        let mut narrow_i8 = 0usize;
+        let mut narrow_i16 = 0usize;
         let mut has_v128_load = false;
         let mut has_store128 = false;
         let mut has_insert = false;
@@ -2739,14 +2895,21 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
         for &i in f.block_insts(b) {
             match *f.inst(i) {
                 InstData::Store { flags, value, .. } if !flags.contains(MemFlags::VOLATILE) => {
-                    let bits = f.value_type(value).bits();
+                    let ty = f.value_type(value);
+                    let bits = ty.bits();
                     if matches!(bits, 32 | 64) {
                         nstores_any += 1;
                         if is_slp_store_val(f, value) {
                             nstores += 1;
                         }
-                    } else if bits == 128 && f.value_type(value) == Type::I128 && is_slp_store_val(f, value) {
+                    } else if bits == 128 && ty == Type::I128 && is_slp_store_val(f, value) {
                         has_store128 = true;
+                    } else if narrow && matches!(ty, Type::I8 | Type::I16) && is_narrow_slp_store_val(f, value) {
+                        if ty == Type::I8 {
+                            narrow_i8 += 1;
+                        } else if ty == Type::I16 {
+                            narrow_i16 += 1;
+                        }
                     }
                 }
                 InstData::Load { ty: Type::V128, .. } => {
@@ -2774,7 +2937,12 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
                 break;
             }
         }
-        let has_stores = nstores >= 2 || has_store128 || (has_v128_load && nstores_any >= 2);
+        // Only pay for address decomposition when a block could hold a full
+        // 16-byte narrow run.
+        let has_narrow = narrow
+            && (narrow_i8 >= 16 || narrow_i16 >= 8)
+            && has_narrow_store_group(f, b);
+        let has_stores = nstores >= 2 || has_store128 || (has_v128_load && nstores_any >= 2) || has_narrow;
         let has_ret = ret_direct_fp || (ret_packed_cand && has_fp_pack_bitcast);
         if has_stores || has_insert || has_h || has_ret {
             cand_blocks.push((b, has_stores, has_insert, has_h, has_ret));
@@ -2792,7 +2960,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
         let mut run_stlf_only = false;
         loop {
             let fr: &Function = f;
-            let mut g = Graph::new(fr, b, None, x86_64);
+            let mut g = Graph::new(fr, b, None, x86_64, narrow);
             let mut seeds: Vec<StoreSeed> = Vec::new();
             let mut deferred_stlf = false;
             if has_stores {
@@ -2860,10 +3028,16 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
                             }
                             continue;
                         }
-                        if !(ty.is_int() || ty.is_float()) || !matches!(ty.bits(), 32 | 64) {
+                        let narrow_ty = matches!(ty, Type::I8 | Type::I16);
+                        if narrow_ty {
+                            if !narrow || run_stlf_only || !is_narrow_slp_store_val(fr, value) {
+                                continue;
+                            }
+                        } else if !(ty.is_int() || ty.is_float()) || !matches!(ty.bits(), 32 | 64) {
                             continue;
                         }
-                        let in_v128_load = !v128_loads.is_empty()
+                        let in_v128_load = !narrow_ty
+                            && !v128_loads.is_empty()
                             && v128_loads.iter().any(|(&(lb, lo), lps)| {
                                 lb == base && off >= lo && off < lo + 16 && lps.iter().any(|&lp| g.pos[&i] < lp)
                             });
@@ -2871,7 +3045,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
                             if !in_v128_load {
                                 continue;
                             }
-                        } else if !in_v128_load && !is_slp_store_val(fr, value) {
+                        } else if !narrow_ty && !in_v128_load && !is_slp_store_val(fr, value) {
                             continue;
                         }
                         let key = (base, VecShape::from_lane(ty).unwrap().as_int().lane_ty());
@@ -2888,11 +3062,12 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
                     }
                     let esz = key.1.bytes() as i64;
                     let l = (16 / esz) as usize;
+                    let narrow_ty = matches!(key.1, Type::I8 | Type::I16);
                     v.sort_by_key(|&(o, _)| o);
                     v.dedup_by_key(|x| x.0);
                     let mut k = 0;
                     while k + l <= v.len() {
-                        if !(0..l).all(|j| v[k + j].0 == v[k].0 + j as i64 * esz) {
+                        if !(0..l).all(|j| Some(v[k + j].0) == v[k].0.checked_add(j as i64 * esz)) {
                             k += 1;
                             continue;
                         }
@@ -2904,7 +3079,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
                                 _ => unreachable!(),
                             })
                             .collect();
-                        let stlf_match = feeds_v128_load(key.0, v[k].0, &st);
+                        let stlf_match = !narrow_ty && feeds_v128_load(key.0, v[k].0, &st);
                         if run_stlf_only && !stlf_match {
                             k += 1;
                             continue;
@@ -2939,7 +3114,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, mut touched: Option<&mut SmallVec<
                                 deferred_stlf = true;
                             }
                         }
-                        // Standard 4x32-bit or 2x64-bit computed-value store seed
+                        // Standard 16-byte computed-value store seed
                         // (without STLF bonus on pass 1 so normal vertical store
                         // trees still beat horizontal reductions and never receive
                         // cross-subsidy), or a 16-byte group feeding a `load.v128`
@@ -3334,7 +3509,7 @@ fn slp_pairs_block(f: &mut Function, b: Block, roots: bool, x86_64: bool) -> boo
     let mut no_pack: FxHashSet<Value> = FxHashSet::default();
     let mut round = 0;
     let (mut g, users) = loop {
-        let mut g = Graph::new(fr, b, None, x86_64);
+        let mut g = Graph::new(fr, b, None, x86_64, false);
         g.no_pack = no_pack.clone();
         let mut tops: FxHashSet<u32> = FxHashSet::default();
         for &(a, c) in &pairs {
@@ -3988,7 +4163,7 @@ fn slp_loop(f: &mut Function, h: Block, b: Block, x86_64: bool) -> bool {
             }
         }
         let lp = LoopCx { h, exit: exit.block, preheader, bundles: bundles.clone(), param_lane, in_loop: in_loop.clone() };
-        let mut g = Graph::new(fr, b, Some(&lp), x86_64);
+        let mut g = Graph::new(fr, b, Some(&lp), x86_64, false);
         for (bi, bd) in bundles.iter().enumerate() {
             let lanes: Lanes = bd.iter().map(|&pi| params[pi]).collect();
             let ty = fr.value_type(lanes[0]);
@@ -4185,7 +4360,167 @@ fn as_type(f: &mut Function, out: &mut Vec<Inst>, v: Value, ty: Type) -> Value {
 #[cfg(test)]
 mod tests {
     use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::{Block, Function, InstData, Type, parse::parse_module, verify::verify_module};
+    use forge_ir::{
+        BinaryOp, Block, Function, InstData, MemFlags, Type, VecShape, parse::parse_module, verify::verify_module,
+    };
+
+    fn run_slp_target(src: &str, x86_64: bool, aarch64: bool) -> (forge_ir::Module, forge_ir::Module, bool) {
+        let orig = parse_module(src).unwrap_or_else(|e| panic!("parse: {e}\n{src}"));
+        verify_module(&orig).unwrap_or_else(|e| panic!("input: {e}\n{src}"));
+        let mut m = orig.clone();
+        m.decls.x86_64 = x86_64;
+        m.decls.aarch64 = aarch64;
+        let decls = m.decls.clone();
+        let cx = crate::PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+        let mut changed = false;
+        for f in m.bodies.iter_mut().flatten() {
+            changed |= crate::run_pass("slp", f, &cx);
+            crate::run_pass("dce", f, &cx);
+            forge_ir::verify::verify_function(f, Some(&decls)).unwrap_or_else(|e| panic!("after slp: {e}\n{f}"));
+        }
+        (orig, m, changed)
+    }
+
+    fn narrow_stores_fn(
+        name: &str,
+        ty: &str,
+        op: &str,
+        load_step: i64,
+        store_offsets: &[i64],
+        flags: (&str, &str),
+        noalias: bool,
+    ) -> String {
+        let suffix = |off: i64| match off {
+            0 => String::new(),
+            o if o > 0 => format!("+{o}"),
+            o => format!("{o}"),
+        };
+        let mut s = format!("func @{name}(i64, i64, i64) local {{\n");
+        if noalias {
+            s.push_str("  noalias_args 0 1 2\n");
+        }
+        s.push_str("block0(a: i64, b: i64, d: i64):\n");
+        for (k, &so) in store_offsets.iter().enumerate() {
+            let lo = k as i64 * load_step;
+            let fl = if k == 0 { flags.0 } else { flags.1 };
+            s.push_str(&format!("  l{k} = load.{ty} {fl}a{}\n", suffix(lo)));
+            s.push_str(&format!("  r{k} = load.{ty} {fl}b{}\n", suffix(lo)));
+            s.push_str(&format!("  s{k} = {op} l{k}, r{k}\n"));
+            s.push_str(&format!("  store {fl}s{k}, d{}\n", suffix(so)));
+        }
+        s.push_str("  return\n}\n");
+        s
+    }
+
+    const NOTRAP: (&str, &str) = ("notrap ", "notrap ");
+
+    fn narrow_offsets(lanes: usize, esz: i64) -> Vec<i64> {
+        (0..lanes).map(|k| k as i64 * esz).collect()
+    }
+
+    #[test]
+    fn slp_rejects_interleaved_aliasing_memory_groups() {
+        for (ty, step) in [("i32", 4i64), ("i64", 8)] {
+            let lanes = (16 / step) as usize;
+            let mut src = String::from("func @f(i64, i64) local {\n  noalias_args 0 1\nblock0(p: i64, out: i64):\n");
+            for k in 0..lanes {
+                src.push_str(&format!("  sa{k} = iconst.{ty} {}\n  sb{k} = iconst.{ty} {}\n", k + 1, k + 7));
+                src.push_str(&format!("  sv{k} = iadd sa{k}, sb{k}\n  rc{k} = iconst.{ty} {}\n", k + 11));
+            }
+            src.push_str("  store notrap sv0, p\n");
+            src.push_str(&format!("  ll1 = load.{ty} notrap p+{step}\n  store notrap sv1, p+{step}\n"));
+            for k in 2..lanes {
+                let off = k as i64 * step;
+                src.push_str(&format!("  ll{k} = load.{ty} notrap p+{off}\n  store notrap sv{k}, p+{off}\n"));
+            }
+            src.push_str(&format!("  ll0 = load.{ty} notrap p\n"));
+            for k in 0..lanes {
+                let off = k as i64 * step;
+                src.push_str(&format!("  lv{k} = iadd ll{k}, rc{k}\n  store notrap lv{k}, out+{off}\n"));
+            }
+            src.push_str("  return\n}\n");
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let f = m.bodies[0].as_mut().unwrap();
+            assert!(!super::slp(f), "{ty}: crossed packed groups must remain scalar:\n{f}");
+        }
+    }
+
+    #[test]
+    fn aarch64_narrow_slp_rejects_interleaved_aliasing_memory_groups() {
+        for (ty, step) in [("i8", 1i64), ("i16", 2)] {
+            let lanes = (16 / step) as usize;
+            let mut src = String::from("func @f(i64, i64) local {\n  noalias_args 0 1\nblock0(p: i64, out: i64):\n");
+            for k in 0..lanes {
+                src.push_str(&format!("  sa{k} = iconst.{ty} {}\n  sb{k} = iconst.{ty} {}\n", k + 1, k + 7));
+                src.push_str(&format!("  sv{k} = iadd sa{k}, sb{k}\n  rc{k} = iconst.{ty} {}\n", k + 11));
+            }
+            src.push_str("  store notrap sv0, p\n");
+            src.push_str(&format!("  ll1 = load.{ty} notrap p+{step}\n  store notrap sv1, p+{step}\n"));
+            for k in 2..lanes {
+                let off = k as i64 * step;
+                src.push_str(&format!("  ll{k} = load.{ty} notrap p+{off}\n  store notrap sv{k}, p+{off}\n"));
+            }
+            src.push_str(&format!("  ll0 = load.{ty} notrap p\n"));
+            for k in 0..lanes {
+                let off = k as i64 * step;
+                src.push_str(&format!("  lv{k} = iadd ll{k}, rc{k}\n  store notrap lv{k}, out+{off}\n"));
+            }
+            src.push_str("  return\n}\n");
+            let (_, m, changed) = run_slp_target(&src, false, true);
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            assert!(!changed, "{ty}: crossed packed groups must remain scalar:\n{f}");
+        }
+    }
+
+    #[test]
+    fn slp_stores_precede_the_next_packed_load() {
+        // The first load in group 2 reads the destination of group 1
+        // immediately after its final store. Both groups must pack in order.
+        for (ty, step) in [("i32", 4), ("i64", 8), ("i8", 1), ("i16", 2)] {
+            let mut src = String::from("func @f(i64, i64, i64, i64) local {\n  noalias_args 0 1 2 3\nblock0(a: i64, b: i64, d: i64, out: i64):\n");
+            for (prefix, input, dest) in [("x", "a", "d"), ("y", "d", "out")] {
+                for i in (0..16).step_by(step) {
+                    src.push_str(&format!(
+                        "  {prefix}l{i} = load.{ty} notrap {input}+{i}\n  {prefix}r{i} = load.{ty} notrap b+{i}\n  {prefix}s{i} = iadd {prefix}l{i}, {prefix}r{i}\n  store notrap {prefix}s{i}, {dest}+{i}\n"
+                    ));
+                }
+            }
+            src.push_str(r#"  return
+}
+func @drive(i64, i64) -> i64, i64 export {
+  ss0 = slot 64 align 16
+block0(x: i64, y: i64):
+  a = stack_addr ss0
+  b = stack_addr ss0+16
+  d = stack_addr ss0+32
+  out = stack_addr ss0+48
+  store x, a
+  store y, a+8
+  store y, b
+  store x, b+8
+  store x, d
+  store y, d+8
+  call @f(a, b, d, out)
+  lo = load.i64 out
+  hi = load.i64 out+8
+  return lo, hi
+}
+"#);
+            let (orig, m, changed) = run_slp_target(&src, false, true);
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            assert!(changed, "{f}");
+            let packed = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128));
+            assert_eq!(packed.count(), 2, "{f}");
+            verify_module(&m).unwrap();
+            let drive = m.decls.func_by_name("drive").unwrap();
+            let args = [Val::i64(0x1234_5678), Val::i64(-3)];
+            let before = run_outcome(&orig, drive, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&m, drive, &args, 1000)).unwrap();
+        }
+    }
 
     /// `dst[0..32] = key ^ src[0..32]` with the 256-bit key xored in two
     /// halves (a cipher's keystream): with AVX2 on x86-64, one 32-byte load,
@@ -7421,5 +7756,406 @@ block0(a: v128, b: v128):
         let fr = mr.bodies[0].as_ref().unwrap();
         let shufs = fr.layout_insts().filter(|&(_, i)| matches!(*fr.inst(i), InstData::Shuffle { .. })).count();
         assert_eq!(shufs, 1, "two identical bijective shuffles should fold to one:\n{fr}");
+    }
+
+    #[test]
+    fn aarch64_narrow_slp_packs_simple_contiguous_stores() {
+        let ops = [
+            ("iadd", BinaryOp::Iadd),
+            ("isub", BinaryOp::Isub),
+            ("band", BinaryOp::Band),
+            ("bor", BinaryOp::Bor),
+            ("bxor", BinaryOp::Bxor),
+        ];
+        for (shape, ty, lanes, esz) in [
+            (VecShape::I8x16, "i8", 16usize, 1i64),
+            (VecShape::I16x8, "i16", 8usize, 2i64),
+        ] {
+            for (op_name, op) in ops {
+                let src = narrow_stores_fn("f", ty, op_name, esz, &narrow_offsets(lanes, esz), NOTRAP, true);
+                let (_, m, changed) = run_slp_target(&src, false, true);
+                assert!(changed, "{shape} {op_name} should pack:\n{src}");
+                let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+                let vops = f
+                    .layout_insts()
+                    .filter(|&(_, i)| matches!(*f.inst(i), InstData::VBinary { op: o, shape: s, .. } if o == op && s == shape))
+                    .count();
+                let vloads = f
+                    .layout_insts()
+                    .filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. }))
+                    .count();
+                let vstores = f
+                    .layout_insts()
+                    .filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128))
+                    .count();
+                assert_eq!(vops, 1, "{shape} {op_name} should emit one vector op:\n{f}");
+                assert_eq!((vloads, vstores), (2, 1), "{shape} {op_name} should emit 2 vector loads and 1 vector store:\n{f}");
+            }
+            let src = narrow_stores_fn("f", ty, "iadd", esz, &narrow_offsets(lanes, esz), NOTRAP, true);
+            for (x86_64, aarch64) in [(true, false), (false, false)] {
+                let (_, m, changed) = run_slp_target(&src, x86_64, aarch64);
+                assert!(!changed, "{shape} must stay scalar on x86_64={x86_64} aarch64={aarch64}:\n{}", m.body(m.decls.func_by_name("f").unwrap()).unwrap());
+                let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+                assert!(
+                    !f.layout_insts().any(|(_, i)| {
+                        matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })
+                            || matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128)
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_narrow_slp_does_not_invent_vector_alignment() {
+        let offsets = narrow_offsets(16, 1);
+        let src = narrow_stores_fn("f", "i8", "iadd", 1, &offsets, ("notrap aligned ", "notrap aligned "), true);
+        let (_, m, changed) = run_slp_target(&src, false, true);
+        assert!(changed, "natural-aligned scalar accesses should still pack:\n{src}");
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let mut n = 0;
+        for &(_, i) in f.layout_insts().collect::<Vec<_>>().iter() {
+            match *f.inst(i) {
+                InstData::Load { ty: Type::V128, flags, .. } => {
+                    n += 1;
+                    assert!(flags.contains(MemFlags::NOTRAP), "flags: {flags:?}\n{f}");
+                    assert!(!flags.contains(MemFlags::ALIGNED), "scalar alignment must not widen to vector alignment:\n{f}");
+                    assert!(!flags.contains(MemFlags::ALIGN16), "scalar alignment must not become ALIGN16:\n{f}");
+                }
+                InstData::Store { flags, value, .. } if f.value_type(value) == Type::V128 => {
+                    n += 1;
+                    assert!(flags.contains(MemFlags::NOTRAP), "flags: {flags:?}\n{f}");
+                    assert!(!flags.contains(MemFlags::ALIGNED), "scalar alignment must not widen to vector alignment:\n{f}");
+                    assert!(!flags.contains(MemFlags::ALIGN16), "scalar alignment must not become ALIGN16:\n{f}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(n, 3, "expected 2 vector loads and 1 vector store:\n{f}");
+
+        let src = narrow_stores_fn("f", "i8", "iadd", 1, &offsets, ("notrap aligned align16 ", "notrap aligned "), true);
+        let (_, m, changed) = run_slp_target(&src, false, true);
+        assert!(changed, "align16 scalar accesses should pack:\n{src}");
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let mut n = 0;
+        for &(_, i) in f.layout_insts().collect::<Vec<_>>().iter() {
+            match *f.inst(i) {
+                InstData::Load { ty: Type::V128, flags, .. } => {
+                    n += 1;
+                    assert!(flags.contains(MemFlags::ALIGNED) && flags.contains(MemFlags::ALIGN16), "flags: {flags:?}\n{f}");
+                }
+                InstData::Store { flags, value, .. } if f.value_type(value) == Type::V128 => {
+                    n += 1;
+                    assert!(flags.contains(MemFlags::ALIGNED) && flags.contains(MemFlags::ALIGN16), "flags: {flags:?}\n{f}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(n, 3, "expected 2 vector loads and 1 vector store:\n{f}");
+    }
+
+    #[test]
+    fn aarch64_narrow_slp_refines_with_canary_and_words() {
+        let bytes = narrow_stores_fn("bytes", "i8", "iadd", 1, &narrow_offsets(16, 1), NOTRAP, true);
+        let words = narrow_stores_fn("words", "i16", "iadd", 2, &narrow_offsets(8, 2), NOTRAP, true);
+        let drive = r#"
+func @drive(i64, i64) -> i64, i64, i64, i64, i8 export {
+  ss0 = slot 32 align 16
+  ss1 = slot 16 align 16
+  ss2 = slot 32 align 16
+  ss3 = slot 16 align 16
+  ss4 = slot 16 align 16
+  ss5 = slot 16 align 16
+block0(x: i64, y: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  pd = stack_addr ss2
+  qa = stack_addr ss3
+  qb = stack_addr ss4
+  qd = stack_addr ss5
+  store x, pa
+  store y, pa+8
+  store y, pb
+  store y, pb+8
+  store x, qa
+  store y, qa+8
+  store y, qb
+  store y, qb+8
+  canary = iconst.i8 90
+  store canary, pd+16
+  call @bytes(pa, pb, pd)
+  call @words(qa, qb, qd)
+  r0 = load.i64 pd
+  r1 = load.i64 pd+8
+  b = load.i8 pd+16
+  w0 = load.i64 qd
+  w1 = load.i64 qd+8
+  return r0, r1, w0, w1, b
+}
+"#;
+        let src = format!("{bytes}{words}{drive}");
+        let (orig, m, changed) = run_slp_target(&src, false, true);
+        assert!(changed, "expected narrow bytes and words to pack:\n{src}");
+        let bid = m.decls.func_by_name("bytes").unwrap();
+        let wid = m.decls.func_by_name("words").unwrap();
+        let bf = m.body(bid).unwrap();
+        let wf = m.body(wid).unwrap();
+        let vstores = |f: &Function| {
+            f.layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128))
+                .count()
+        };
+        let scalar_stores = |f: &Function| {
+            f.layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if matches!(f.value_type(value), Type::I8 | Type::I16)))
+                .count()
+        };
+        assert_eq!(vstores(bf), 1, "bytes:\n{bf}");
+        assert_eq!(scalar_stores(bf), 0, "bytes:\n{bf}");
+        assert!(format!("{bf}").contains("viadd.i8x16"), "{bf}");
+        assert_eq!(vstores(wf), 1, "words:\n{wf}");
+        assert_eq!(scalar_stores(wf), 0, "words:\n{wf}");
+        assert!(format!("{wf}").contains("viadd.i16x8"), "{wf}");
+
+        let drive_id = m.decls.func_by_name("drive").unwrap();
+        for (x, y) in [
+            (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64),
+            (0xffff_ffff_ffff_ffffu64, 0),
+            (0x7f80_7f80_7f80_7f80u64, 0x0101_0101_0101_0101u64),
+        ] {
+            let args = [Val::i64(x as i64), Val::i64(y as i64)];
+            let before = run_outcome(&orig, drive_id, &args, 1000);
+            assert!(before.result.is_ok(), "original driver trapped: {:?}", before.result);
+            let after = run_outcome(&m, drive_id, &args, 1000);
+            assert_eq!(after.result, before.result);
+            check_refines(&before, &after).unwrap();
+        }
+    }
+
+    #[test]
+    fn aarch64_narrow_slp_negative_controls() {
+        let offsets16 = narrow_offsets(16, 1);
+        let duplicate = narrow_stores_fn("f", "i16", "iadd", 2, &[0, 2, 4, 6, 8, 10, 12, 12], NOTRAP, true);
+        assert!(!run_slp_target(&duplicate, false, true).2);
+        let volatile = narrow_stores_fn("f", "i8", "iadd", 1, &offsets16, ("volatile ", "notrap "), true);
+        assert!(!run_slp_target(&volatile, false, true).2);
+
+        // Partial run: only a complete 16-byte group is a seed.
+        for (ty, lanes, esz) in [("i8", 15usize, 1i64), ("i16", 7usize, 2i64)] {
+            let src = narrow_stores_fn("f", ty, "iadd", esz, &narrow_offsets(lanes, esz), NOTRAP, true);
+            let (_, m, changed) = run_slp_target(&src, false, true);
+            assert!(!changed, "partial {ty} run must stay scalar:\n{}", m.body(m.decls.func_by_name("f").unwrap()).unwrap());
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })));
+            assert!(!format!("{f}").contains("viadd."));
+        }
+
+        // Hole in the offsets.
+        let hole = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let src = narrow_stores_fn("f", "i8", "iadd", 1, &hole, NOTRAP, true);
+        let (_, m, changed) = run_slp_target(&src, false, true);
+        assert!(!changed, "non-contiguous offsets must stay scalar:\n{}", m.body(m.decls.func_by_name("f").unwrap()).unwrap());
+
+        // Mixed lane operations.
+        let mut mixed = narrow_stores_fn("f", "i8", "iadd", 1, &offsets16, NOTRAP, true);
+        for k in (1..16).step_by(2) {
+            mixed = mixed.replace(&format!("  s{k} = iadd"), &format!("  s{k} = isub"));
+        }
+        let (_, m, changed) = run_slp_target(&mixed, false, true);
+        assert!(!changed, "mixed lane ops must stay scalar:\n{}", m.body(m.decls.func_by_name("f").unwrap()).unwrap());
+
+        // Unsupported opcode.
+        let src = narrow_stores_fn("f", "i8", "imul", 1, &offsets16, NOTRAP, true);
+        let (_, m, changed) = run_slp_target(&src, false, true);
+        assert!(!changed, "imul must stay scalar:\n{}", m.body(m.decls.func_by_name("f").unwrap()).unwrap());
+
+        // Contiguous stores but non-contiguous source loads: no arbitrary gather.
+        let src = narrow_stores_fn("f", "i8", "iadd", 2, &offsets16, NOTRAP, true);
+        let (_, m, changed) = run_slp_target(&src, false, true);
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        assert!(!changed, "non-contiguous lane loads must not gather:\n{f}");
+        assert!(!format!("{f}").contains("insertlane"), "{f}");
+        assert!(
+            !f.layout_insts().any(|(_, i)| {
+                matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })
+                    || matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128)
+            })
+        );
+
+        // Interleaved stores and loads without noalias cannot reorder safely.
+        let src = narrow_stores_fn("f", "i8", "iadd", 1, &offsets16, NOTRAP, false);
+        let (_, m, changed) = run_slp_target(&src, false, true);
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        assert!(!changed, "may-alias interleaved accesses must stay scalar:\n{f}");
+        assert!(
+            !f.layout_insts().any(|(_, i)| {
+                matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })
+                    || matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128)
+            })
+        );
+
+        // A store to a source byte between the scalar accesses blocks the load move.
+        let mut src = narrow_stores_fn("f", "i8", "iadd", 1, &offsets16, NOTRAP, true);
+        src = src.replace("  store notrap s0, d\n", "  store notrap s0, d\n  store notrap s0, a+1\n");
+        let (_, m, changed) = run_slp_target(&src, false, true);
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        assert!(!changed, "a store to a loaded source byte must block packing:\n{f}");
+        assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })));
+
+    }
+
+    #[test]
+    fn aarch64_narrow_slp_rolls_back_failed_group_and_refines() {
+        let mut src = String::from(
+            "func @rollback(i64, i64, i64, i64) local {\n  noalias_args 0 1 2 3\nblock0(a: i64, b: i64, c: i64, d: i64):\n",
+        );
+        // First group: contiguous stores, but its loads are non-contiguous,
+        // so the graph attempt must roll back completely.
+        for k in 0..16 {
+            let lo = k * 2;
+            src.push_str(&format!("  la{k} = load.i8 notrap a+{lo}\n"));
+            src.push_str(&format!("  ra{k} = load.i8 notrap b+{lo}\n"));
+            src.push_str(&format!("  sa{k} = iadd la{k}, ra{k}\n"));
+            src.push_str(&format!("  store notrap sa{k}, d+{k}\n"));
+        }
+        // Second group: same base/type, separated by a gap; valid contiguous loads.
+        for k in 0..16 {
+            src.push_str(&format!("  lb{k} = load.i8 notrap b+{k}\n"));
+            src.push_str(&format!("  rb{k} = load.i8 notrap c+{k}\n"));
+            src.push_str(&format!("  sb{k} = iadd lb{k}, rb{k}\n"));
+            src.push_str(&format!("  store notrap sb{k}, d+{}\n", 32 + k));
+        }
+        src.push_str("  return\n}\n");
+        src.push_str(
+            r#"
+func @drive(i64, i64) -> i64, i64, i64, i64 export {
+  ss0 = slot 32 align 16
+  ss1 = slot 32 align 16
+  ss2 = slot 32 align 16
+  ss3 = slot 64 align 16
+block0(x: i64, y: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  pc = stack_addr ss2
+  pd = stack_addr ss3
+  store x, pa
+  store y, pa+8
+  store x, pa+16
+  store y, pa+24
+  store y, pb
+  store x, pb+8
+  store y, pb+16
+  store x, pb+24
+  store x, pc
+  store y, pc+8
+  store x, pc+16
+  store y, pc+24
+  call @rollback(pa, pb, pc, pd)
+  r0 = load.i64 pd
+  r1 = load.i64 pd+8
+  r2 = load.i64 pd+32
+  r3 = load.i64 pd+40
+  return r0, r1, r2, r3
+}
+"#,
+        );
+        let (orig, m, changed) = run_slp_target(&src, false, true);
+        assert!(changed, "the valid second group should still pack after the failed first attempt");
+        let rid = m.decls.func_by_name("rollback").unwrap();
+        let f = m.body(rid).unwrap();
+        let vstores = f
+            .layout_insts()
+            .filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128))
+            .count();
+        let scalar_stores = f
+            .layout_insts()
+            .filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::I8))
+            .count();
+        assert_eq!(vstores, 1, "only the valid group should become one vector store:\n{f}");
+        assert_eq!(scalar_stores, 16, "failed group stores must remain scalar:\n{f}");
+        let drive = m.decls.func_by_name("drive").unwrap();
+        for (x, y) in [
+            (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64),
+            (0x8080_8080_8080_8080u64, 0x7f7f_7f7f_7f7f_7f7f),
+        ] {
+            let args = [Val::i64(x as i64), Val::i64(y as i64)];
+            let before = run_outcome(&orig, drive, &args, 1000);
+            assert!(before.result.is_ok(), "original rollback driver trapped: {:?}", before.result);
+            let after = run_outcome(&m, drive, &args, 1000);
+            assert_eq!(after.result, before.result);
+            check_refines(&before, &after).unwrap();
+        }
+    }
+
+    #[test]
+    fn aarch64_narrow_slp_keeps_external_lane_uses_and_refines() {
+        let mut src = narrow_stores_fn("ext", "i8", "iadd", 1, &narrow_offsets(16, 1), NOTRAP, true);
+        src = src
+            .replace("func @ext(i64, i64, i64) local {", "func @ext(i64, i64, i64) -> i8 local {")
+            .replace("  return\n}\n", "  return s7\n}\n");
+        src.push_str(
+            r#"
+func @drive(i64, i64) -> i64 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+  ss2 = slot 16 align 16
+block0(x: i64, y: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  pd = stack_addr ss2
+  store x, pa
+  store y, pa+8
+  store y, pb
+  store x, pb+8
+  r8 = call @ext(pa, pb, pd)
+  r64 = uext.i64 r8
+  c0 = load.i64 pd
+  c1 = load.i64 pd+8
+  t0 = iadd c0, c1
+  t1 = iadd r64, t0
+  return t1
+}
+"#,
+        );
+        let (orig, m, changed) = run_slp_target(&src, false, true);
+        assert!(changed, "expected narrow stores with an external lane use to pack:\n{src}");
+        let f = m.body(m.decls.func_by_name("ext").unwrap()).unwrap();
+        let extracts = f
+            .layout_insts()
+            .filter(|&(_, i)| matches!(*f.inst(i), InstData::ExtractLane { shape: VecShape::I8x16, .. }))
+            .count();
+        assert_eq!(extracts, 1, "expected one external-lane extract:\n{f}");
+        assert!(format!("{f}").contains("extractlane.i8x16"), "{f}");
+        let drive = m.decls.func_by_name("drive").unwrap();
+        for (x, y) in [
+            (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64),
+            (0xffff_0000_ffff_0000u64, 0x1111_2222_3333_4444),
+        ] {
+            let args = [Val::i64(x as i64), Val::i64(y as i64)];
+            let before = run_outcome(&orig, drive, &args, 1000);
+            assert!(before.result.is_ok(), "original external-use driver trapped: {:?}", before.result);
+            let after = run_outcome(&m, drive, &args, 1000);
+            assert_eq!(after.result, before.result);
+            check_refines(&before, &after).unwrap();
+        }
+    }
+
+    #[test]
+    fn aarch64_narrow_slp_pipeline_gate() {
+        let src = narrow_stores_fn("bytes", "i8", "iadd", 1, &narrow_offsets(16, 1), NOTRAP, true)
+            .replace(" local {", " export {");
+        let mut arm = parse_module(&src).unwrap();
+        verify_module(&arm).unwrap();
+        crate::optimize_module_hooked_for_target(&mut arm, crate::OptLevel::O2, None, "aarch64-apple-darwin", crate::InlinePolicy::Default);
+        verify_module(&arm).unwrap();
+        let arm_f = arm.body(arm.decls.func_by_name("bytes").unwrap()).unwrap();
+        assert!(format!("{arm_f}").contains("viadd.i8x16"), "AArch64 pipeline should pack narrow stores:\n{arm_f}");
+
+        let mut x86 = parse_module(&src).unwrap();
+        verify_module(&x86).unwrap();
+        crate::optimize_module_hooked_for_target(&mut x86, crate::OptLevel::O2, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default);
+        verify_module(&x86).unwrap();
+        let x86_f = x86.body(x86.decls.func_by_name("bytes").unwrap()).unwrap();
+        assert!(!format!("{x86_f}").contains("viadd.i8x16"), "x86-64 pipeline must not pack narrow stores:\n{x86_f}");
     }
 }
