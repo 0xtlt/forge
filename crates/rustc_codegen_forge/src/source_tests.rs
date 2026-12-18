@@ -1825,6 +1825,92 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The iterator of `str::split(char)` and `lines()` lives in registers: the
+/// `memcmp` of its needle folds only after the last `sroa` before the loop
+/// transforms, and its slot is promoted by the one after them. Same results
+/// as LLVM's build.
+#[test]
+fn str_split_iterators_are_promoted_and_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("split-promoted");
+    let src = dir.join("split_promoted.rs");
+    std::fs::write(
+        &src,
+        r#"
+#[inline(never)]
+fn split_parse(text: &str) -> i64 {
+    text.split(',').map(|s| s.parse::<i64>().unwrap()).sum()
+}
+
+#[inline(never)]
+fn split_count(text: &str) -> usize {
+    text.split(',').count()
+}
+
+#[inline(never)]
+fn lines_len(text: &str) -> usize {
+    text.lines().map(|l| l.len()).sum()
+}
+
+fn main() {
+    let numbers = (0..200i64).map(|i| (i * i * 7919 - 100_000).to_string()).collect::<Vec<_>>().join(",");
+    println!("{}", split_parse(&numbers));
+    for text in ["", ",", "a", ",a,,b,", "no comma in sixteen or more bytes", &numbers, "\u{e9},\u{20ac},\u{1f600}"] {
+        println!("{}", split_count(text));
+    }
+    for text in ["", "\n", "a\r\nb\n\nc", "one\ntwo\r\n", &numbers.replace(',', "\n")] {
+        println!("{}", lines_len(text));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let build = |forge: bool, emit: &str, out: &Path| {
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        let res = cmd
+            .args(["--edition=2021", "-Copt-level=3", "-Ccodegen-units=1", "-Cpanic=abort", emit])
+            .arg(&src)
+            .arg("-o")
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(res.status.success(), "forge: {forge}, {emit}:\n{}", String::from_utf8_lossy(&res.stderr));
+    };
+    let run = |forge: bool| {
+        let exe = dir.join(format!("{}{}", if forge { "forge" } else { "llvm" }, std::env::consts::EXE_SUFFIX));
+        build(forge, "--emit=link", &exe);
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run(true), run(false));
+    if cfg!(target_arch = "aarch64") {
+        let obj = dir.join("split_promoted.o");
+        build(true, "--emit=obj", &obj);
+        if let Ok(out) = Command::new("objdump").args(["-d", "--no-show-raw-insn"]).arg(&obj).output()
+            && out.status.success()
+        {
+            let asm = String::from_utf8_lossy(&out.stdout);
+            for name in ["split_parse", "split_count", "lines_len"] {
+                let body: Vec<&str> = asm
+                    .lines()
+                    .skip_while(|l| !(l.ends_with(">:") && l.contains(name)))
+                    .skip(1)
+                    .take_while(|l| !l.ends_with(">:"))
+                    .collect();
+                assert!(!body.is_empty(), "no {name}:\n{asm}");
+                // The frame's own register saves are pairs at both ends.
+                let refs = body.iter().filter(|l| l.contains("[sp") || l.contains("[x29")).count();
+                assert!(refs <= 16, "{name} keeps its iterator on the stack ({refs} accesses):\n{}", body.join("\n"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `f32::clamp` / `f64::clamp`, the hand-written selects they become
 /// (`if x < y { x } else { y }` and the like), and the oscillator loop of
 /// #1248 give LLVM's bits at every level, natively and, on an Apple silicon
