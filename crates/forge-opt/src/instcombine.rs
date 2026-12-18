@@ -49,6 +49,11 @@ struct Cx<'a> {
     cur_block: Block,
     /// Defining block of each instruction (`Block::INVALID` when absent).
     inst_block: &'a mut Vec<Block>,
+    /// Edges of the function (`None` for a single block, which has no loop).
+    cfg: Option<&'a forge_ir::analysis::Cfg>,
+    /// Terminator of `cur_block`, whose instructions are detached while it
+    /// is rewritten.
+    cur_term: Option<Inst>,
 }
 
 impl Cx<'_> {
@@ -78,6 +83,25 @@ impl Cx<'_> {
         self.f
             .value_inst(self.f.resolve(v))
             .is_some_and(|i| self.inst_block.get(i.index()).copied() == Some(self.cur_block))
+    }
+    /// Whether `v` is computed from a block parameter `p` to which some edge
+    /// passes a value computed from the result of `inst`. `inst` is then a
+    /// step of the recurrence `p` carries from trip to trip of a loop (`acc'
+    /// = acc + x`), and `v` is ready only after the previous trip's step.
+    fn carried_through(&self, v: Value, inst: Inst) -> bool {
+        let Some(cfg) = self.cfg else { return false };
+        let f = &*self.f;
+        let r = f.first_result(inst);
+        computed_from(f, v, |w| {
+            let ValueDef::Param(h, k) = f.value_def(w) else { return false };
+            cfg.preds(h).iter().any(|&pb| {
+                let Some(t) = (if pb == self.cur_block { self.cur_term } else { f.terminator(pb) }) else { return false };
+                (0..num_edges(f, t)).any(|e| {
+                    let dest = edge(f, t, e);
+                    dest.block == h && f.list(dest.args).get(usize::from(k)).is_some_and(|&a| computed_from(f, a, |w| w == r))
+                })
+            })
+        })
     }
     fn konst(&mut self, ty: Type, bits: u128) -> Option<Value> {
         let (i, v) = make_const(self.f, ty, bits)?;
@@ -139,6 +163,30 @@ impl Cx<'_> {
     fn single_use(&self, v: Value) -> bool {
         self.uses.get(self.f.resolve(v).index()) == Some(&1)
     }
+}
+
+/// Instructions [`computed_from`] looks through.
+const MAX_FROM: u32 = 16;
+
+/// Whether `pred` holds for `v` or for a value `v` is computed from, looking
+/// through up to [`MAX_FROM`] instructions (`false` past that).
+fn computed_from(f: &Function, v: Value, mut pred: impl FnMut(Value) -> bool) -> bool {
+    let mut stack: SmallVec<[Value; 8]> = SmallVec::new();
+    stack.push(v);
+    let mut budget = MAX_FROM;
+    while let Some(v) = stack.pop() {
+        let v = f.resolve(v);
+        if pred(v) {
+            return true;
+        }
+        let Some(i) = f.value_inst(v) else { continue };
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        f.for_each_arg(i, |a| stack.push(a));
+    }
+    false
 }
 
 // Track an upper bound on uses during the walk, which detaches the block
@@ -671,6 +719,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             db.fill_for_block(f, b, &mut cur_bounds);
         }
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let cur_term = old.last().copied().filter(|&t| f.inst(t).is_terminator());
         let mut dirty_out = false;
         out.clear();
         for (idx, &inst) in old.iter().enumerate() {
@@ -742,6 +791,8 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         dom_bounds: &cur_bounds,
                         cur_block: b,
                         inst_block: &mut inst_block,
+                        cfg: ana.as_deref().map(|a| &a.cfg),
+                        cur_term,
                     };
                     simplify(&mut c, inst)
                 };
@@ -3497,6 +3548,12 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
     // same-block guard avoids undoing loop-invariant sums hoisted into a
     // preheader by `reassoc::loop_operands` + `licm`, and the single-use guard
     // guarantees instruction count never grows.
+    //
+    // `(x + C) + y` puts one more addition between `y` and the sum. When the
+    // sum is a step of a recurrence `y` is computed from (`acc' = acc + (x +
+    // 1)`), that addition is on the path from trip to trip, and `acc` is no
+    // longer an operand of its update, which is what `loop_vectorize` and
+    // `reassoc` take for a reduction: such a `y` keeps its place.
     if op == Iadd && ca.is_none() && cb.is_none() {
         let add_const = |v: Value, d: Option<InstData>| -> Option<(Value, Value, u128)> {
             if !c.single_use(v) || !c.same_block(v) {
@@ -3522,15 +3579,15 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
                     return Act::Rewrite(InstData::Binary { op: Iadd, args: [xy, kv] });
                 }
             }
-            (Some((x, kv, _)), None) => {
+            (Some((x, kv, _)), None) if !c.carried_through(b, inst) => {
                 let xy = c.bin(Iadd, x, b);
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [xy, kv] });
             }
-            (None, Some((y, kv, _))) => {
+            (None, Some((y, kv, _))) if !c.carried_through(a, inst) => {
                 let xy = c.bin(Iadd, a, y);
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [xy, kv] });
             }
-            (None, None) => {}
+            _ => {}
         }
     }
     // Distribute `x + select(c, a, b)` when one arm is 0 (and `x` is not itself
@@ -9893,5 +9950,269 @@ block0(p: i32, n: i32):
                 check_refines(&run_outcome(&orig, min_id, &args, 100), &run_outcome(&m, min_id, &args, 100)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn add_const_reassoc_keeps_loop_carried_reductions_one_step() {
+        use forge_interp::check_refines;
+
+        // Reductions: `acc` is computed into the value the back edge passes for
+        // it, so `acc + (x + 1)` must not become `(acc + x) + 1`.
+        let src = r#"
+func @reduce(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  zero = iconst.i64 0
+  jump block1(zero, seed)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  c3 = iconst.i64 3
+  x = imul i, c3
+  one = iconst.i64 1
+  t = iadd x, one
+  acc2 = iadd acc, t
+  inc = iconst.i64 1
+  i2 = iadd i, inc
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+func @reduce_swapped(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  zero = iconst.i64 0
+  jump block1(zero, seed)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  c3 = iconst.i64 3
+  x = imul i, c3
+  one = iconst.i64 1
+  t = iadd one, x
+  acc2 = iadd t, acc
+  inc = iconst.i64 1
+  i2 = iadd i, inc
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+func @two_steps(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  zero = iconst.i64 0
+  jump block1(zero, seed)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  c3 = iconst.i64 3
+  a = imul i, c3
+  one = iconst.i64 1
+  t1 = iadd a, one
+  s1 = iadd acc, t1
+  c5 = iconst.i64 5
+  b = imul i, c5
+  two = iconst.i64 2
+  t2 = iadd b, two
+  s2 = iadd s1, t2
+  inc = iconst.i64 1
+  i2 = iadd i, inc
+  jump block1(i2, s2)
+block3:
+  return acc
+}
+func @through_xor(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  zero = iconst.i64 0
+  jump block1(zero, seed)
+block1(i: i64, h: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  c3 = iconst.i64 3
+  x = imul i, c3
+  one = iconst.i64 1
+  t = iadd x, one
+  s = iadd h, t
+  k = iconst.i64 -7046029254386353131
+  h2 = bxor s, k
+  inc = iconst.i64 1
+  i2 = iadd i, inc
+  jump block1(i2, h2)
+block3:
+  return h
+}
+func @bottom(i64, i64) -> i64 export {
+block0(n: i64, seed: i64):
+  zero = iconst.i64 0
+  jump block1(zero, seed)
+block1(i: i64, acc: i64):
+  c3 = iconst.i64 3
+  x = imul i, c3
+  one = iconst.i64 1
+  t = iadd x, one
+  acc2 = iadd acc, t
+  i2 = iadd i, one
+  go = icmp ult i2, n
+  brif go, block1(i2, acc2), block2(acc2)
+block2(r: i64):
+  return r
+}
+func @ptr_walk(i64, i64, i64) -> i64 export {
+block0(p0: i64, n: i64, end: i64):
+  zero = iconst.i64 0
+  jump block1(p0, zero)
+block1(p: i64, acc: i64):
+  go = icmp ult p, end
+  brif go, block2, block3
+block2:
+  c8 = iconst.i64 8
+  off = iadd n, c8
+  addr = iadd p, off
+  acc2 = bxor acc, addr
+  c16 = iconst.i64 16
+  p2 = iadd p, c16
+  jump block1(p2, acc2)
+block3:
+  return acc
+}
+func @entry_base(i64, i64) -> i64 export {
+block0(base: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  c8 = iconst.i64 8
+  off = iadd i, c8
+  addr = iadd base, off
+  acc2 = bxor acc, addr
+  inc = iconst.i64 1
+  i2 = iadd i, inc
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+            assert!(!crate::run_pass("instcombine", f, &cx), "must reach fixpoint:\n{f}");
+        }
+        verify_module(&m).unwrap();
+
+        // Instructions from `v` down to `acc` on the longest path.
+        fn steps_from(f: &Function, v: Value, acc: Value) -> Option<usize> {
+            let v = f.resolve(v);
+            if v == acc {
+                return Some(0);
+            }
+            let InstData::Binary { args, .. } = *f.value_inst_data(v)? else { return None };
+            args.iter().filter_map(|&a| steps_from(f, a, acc)).max().map(|d| d + 1)
+        }
+        // Steps on the recurrence of the second parameter of `block1`.
+        let carried_steps = |name: &str| -> usize {
+            let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+            let h = f.layout[1];
+            let acc = f.block_params(h)[1];
+            let mut steps = None;
+            for &b in &f.layout {
+                let Some(t) = f.terminator(b) else { continue };
+                for e in 0..num_edges(f, t) {
+                    let dest = edge(f, t, e);
+                    if dest.block == h && b != f.layout[0] {
+                        steps = steps_from(f, f.list(dest.args)[1], acc);
+                    }
+                }
+            }
+            steps.unwrap_or_else(|| panic!("{name}: back edge does not carry acc:\n{f}"))
+        };
+        for (name, want) in [("reduce", 1), ("reduce_swapped", 1), ("two_steps", 2), ("through_xor", 2), ("bottom", 1)] {
+            let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!(carried_steps(name), want, "{name}: constant was moved onto the loop-carried chain:\n{f}");
+        }
+
+        // Address sums whose base is no reduction still take the constant out.
+        for name in ["ptr_walk", "entry_base"] {
+            let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+            let folded = f.layout_insts().any(|(_, i)| {
+                matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }
+                    if f.iconst_value(f.resolve(k)) == Some(8)
+                        && matches!(f.value_inst_data(f.resolve(x)), Some(InstData::Binary { op: BinaryOp::Iadd, .. })))
+            });
+            assert!(folded, "{name}: `p + (n + 8)` should become `(p + n) + 8`:\n{f}");
+        }
+
+        let vals = [0u64, 1, 7, u64::MAX, i64::MIN as u64];
+        for name in ["reduce", "reduce_swapped", "two_steps", "through_xor", "bottom"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            for n in [0u64, 1, 2, 9] {
+                for &seed in &vals {
+                    let args = [Val::u64(n), Val::u64(seed)];
+                    check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
+                }
+            }
+        }
+        let walk = m.decls.func_by_name("ptr_walk").unwrap();
+        for p0 in [0u64, 3] {
+            for &n in &vals {
+                for end in [0u64, 40, 160] {
+                    let args = [Val::u64(p0), Val::u64(n), Val::u64(end)];
+                    check_refines(&run_outcome(&orig, walk, &args, 10_000), &run_outcome(&m, walk, &args, 10_000)).unwrap();
+                }
+            }
+        }
+        let entry = m.decls.func_by_name("entry_base").unwrap();
+        for &base in &vals {
+            for n in [0u64, 1, 9] {
+                let args = [Val::u64(base), Val::u64(n)];
+                check_refines(&run_outcome(&orig, entry, &args, 10_000), &run_outcome(&m, entry, &args, 10_000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn add_const_reassoc_leaves_sum_reduction_vectorizable() {
+        // `sum = sum.wrapping_add(x.wrapping_mul(3).wrapping_add(1))` over a
+        // `u32` slice: the update stays `sum + t`, which `loop_vectorize`
+        // takes for a reduction.
+        let src = r#"
+func @kernel(i64, i64) -> i32 export {
+block0(xs: i64, n: i64):
+  zero = iconst.i64 0
+  z32 = iconst.i32 0
+  jump block1(zero, z32)
+block1(i: i64, sum: i32):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  c2 = iconst.i64 2
+  off = ishl i, c2
+  addr = iadd xs, off
+  x = load.i32 notrap aligned addr
+  c3 = iconst.i32 3
+  mx = imul x, c3
+  one = iconst.i32 1
+  t = iadd mx, one
+  sum2 = iadd sum, t
+  inc = iconst.i64 1
+  i2 = iadd i, inc
+  jump block1(i2, sum2)
+block3:
+  return sum
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        m.decls.aarch64 = true;
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[0].as_mut().unwrap();
+        crate::run_passes(&["instcombine", "dce"], f, &cx);
+        assert!(crate::run_pass("loop_vectorize", f, &cx), "sum reduction must vectorize after instcombine:\n{f}");
+        verify_module(&m).unwrap();
     }
 }
