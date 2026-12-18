@@ -278,11 +278,17 @@ fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
     }
 }
 
+struct DispatchHelpers {
+    // Switch identity and explicit destination of the helper's call.
+    arms: FxHashMap<FuncId, ((FuncId, Block), Block)>,
+    few_sites: usize,
+}
+
 /// Only compare direct callees of wide switch arms (the 1/16 tier in
 /// `rare_blocks`). Multiple cases may target the same block.
-pub(crate) fn merge_dispatch_helpers(m: &mut Module) {
-    let mut helpers = BitSet::new(m.decls.funcs.len());
-    for (_, f) in m.defined_funcs() {
+pub(crate) fn merge_dispatch_helpers(m: &mut Module, few_sites: usize) {
+    let mut arms = FxHashMap::default();
+    for (caller, f) in m.defined_funcs() {
         if f.layout.len() < 16 || f.switches.is_empty() {
             continue;
         }
@@ -293,19 +299,31 @@ pub(crate) fn merge_dispatch_helpers(m: &mut Module) {
             if cases.len() < 16 {
                 continue;
             }
+            // Equal bodies must have equal lengths, so reject undersized
+            // buckets before paying for a module-wide scan.
+            let mut sizes = FxHashMap::<usize, Vec<_>>::default();
             for (_, arm) in cases {
                 if seen.insert(arm.block.index()) {
                     for &i in f.block_insts(arm.block) {
-                        if let InstData::Call { callee, .. } = *f.inst(i) && m.body(callee).is_some() {
-                            helpers.insert(callee.index());
+                        if let InstData::Call { callee, .. } = *f.inst(i)
+                            && let Some(body) = m.body(callee)
+                            && m.decls.func(callee).linkage == Linkage::Local
+                            && !matches!(m.decls.func(callee).inline, InlineHint::Always | InlineHint::Never)
+                        {
+                            sizes.entry(body.insts.len()).or_default().push((callee, arm.block));
                         }
                     }
                 }
             }
+            for group in sizes.values().filter(|g| g.len() > few_sites) {
+                for &(callee, arm) in group {
+                    arms.insert(callee, ((caller, b), arm));
+                }
+            }
         }
     }
-    if helpers.count() > crate::inline::O3_FEW_SITES as usize {
-        merge_direct_duplicates_impl(m, true, Some(&helpers));
+    if arms.len() > few_sites {
+        merge_direct_duplicates_impl(m, true, Some(DispatchHelpers { arms, few_sites }));
     }
 }
 
@@ -317,7 +335,7 @@ fn merge_direct_duplicates(m: &mut Module) {
     merge_direct_duplicates_impl(m, false, None);
 }
 
-fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, helpers: Option<&BitSet>) {
+fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Option<DispatchHelpers>) {
     // These entry points may be named by something other than a direct
     // call, even when they have local linkage.
     let nf = m.decls.funcs.len();
@@ -334,7 +352,23 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, helpers: Option<
     }
     let live_funcs: Vec<&Function> = m.defined_funcs().map(|(_, f)| f).collect();
     let addr_threads = forge_ir::threads::limit().min(live_funcs.len() / 64 + 1);
-    if addr_threads <= 1 {
+    if let Some(h) = &mut dispatch {
+        // A second call would lose its own inlining opportunity. Exclude
+        // such helpers before refinement, in the same walk as symbol uses.
+        let mut seen = BitSet::new(nf);
+        for f in &live_funcs {
+            for (_, i) in f.layout_insts() {
+                match *f.inst(i) {
+                    InstData::SymbolAddr { sym: Symbol::Func(id), .. } => { address_taken.insert(id.index()); }
+                    InstData::Call { callee, .. } if !seen.insert(callee.index()) => { h.arms.remove(&callee); }
+                    _ => {}
+                }
+            }
+        }
+        if h.arms.len() <= h.few_sites {
+            return;
+        }
+    } else if addr_threads <= 1 {
         for f in &live_funcs {
             for (_, i) in f.layout_insts() {
                 if let InstData::SymbolAddr { sym: Symbol::Func(id), .. } = *f.inst(i) {
@@ -376,12 +410,13 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, helpers: Option<
     }
     // Before inlining, leave address-taken entries and noinline bodies
     // alone even in whole-program mode; never introduce forwarding thunks.
-    let whole = m.decls.whole_program && helpers.is_none();
+    let helpers = dispatch.as_ref();
+    let allow_thunks = m.decls.whole_program && helpers.is_none();
     let personality = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality"));
     let candidates: Vec<_> = m.defined_funcs().filter_map(|(id, f)| {
         let decl = m.decls.func(id);
         (decl.linkage == Linkage::Local
-            && helpers.is_none_or(|set| set.contains(id.index()))
+            && helpers.is_none_or(|h| h.arms.contains_key(&id))
             && Some(id) != personality
             && decl.name != "rust_eh_personality"
             // Outside whole-program mode, keep individually named no-inline
@@ -390,7 +425,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, helpers: Option<
             // drop_glue entries) join the bisimulation: direct calls rewrite to
             // the canonical representative, and address-taken duplicates shrink
             // to tiny forwarding thunks so their addresses stay distinct.
-            && (whole || (!address_taken.contains(id.index()) && decl.inline != InlineHint::Never))
+            && (allow_thunks || (!address_taken.contains(id.index()) && decl.inline != InlineHint::Never))
             && !decl.name.starts_with("__forge_")
             && decl.sig == f.sig).then_some(id)
     }).collect();
@@ -439,9 +474,17 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, helpers: Option<
     for (&id, h) in candidates.iter().zip(hashes) {
         let f = m.body(id).unwrap();
         let decl = m.decls.func(id);
-        let bucket = buckets.entry(h).or_default();
+        let key = helpers.map_or(h, |d| {
+            let mut hash = FxHasher::default();
+            (h, d.arms[&id].0).hash(&mut hash);
+            hash.finish()
+        });
+        let bucket = buckets.entry(key).or_default();
         if let Some(&gid) = bucket.iter().find(|&&gid| {
             let rep = groups[gid as usize][0];
+            if helpers.is_some_and(|h| h.arms[&id].0 != h.arms[&rep].0) {
+                return false;
+            }
             let d = m.decls.func(rep);
             let g = m.body(rep).unwrap();
             // A body merged across different inline hints would hand the
@@ -452,7 +495,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, helpers: Option<
                 && decl.target_features == d.target_features
                 && same_tables(f, g)
                 && (!pre_late || same_pre_late_facts(f, g))
-                && (whole || f.emit_order == g.emit_order)
+                && (m.decls.whole_program || f.emit_order == g.emit_order)
                 && same_insts_modulo(f, g, &all_same)
         }) {
             class[id.index()] = gid;
@@ -541,8 +584,11 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, helpers: Option<
     }
     // Leave small groups to the normal merge: they may still qualify for
     // the inliner's few-site budget. Only count groups after refinement.
-    if helpers.is_some() {
-        multi.retain(|g| g.len() > crate::inline::O3_FEW_SITES as usize);
+    if let Some(h) = helpers {
+        multi.retain(|g| {
+            g.len() > h.few_sites
+                && g.iter().map(|id| h.arms[id].1).collect::<rustc_hash::FxHashSet<_>>().len() > h.few_sites
+        });
     }
     if multi.is_empty() {
         return;
