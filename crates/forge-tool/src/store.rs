@@ -848,6 +848,26 @@ impl FileIdentity {
         self.dev == other.dev && self.ino == other.ino
     }
 
+    /// Canonical identity stamp string for `.forge-ids` and sidecar caches.
+    /// Contains only ASCII digits/hex (plus optional leading `-` on pre-1970
+    /// timestamps) and `:`, never tabs or newlines.
+    pub(crate) fn stamp_string(&self) -> String {
+        #[cfg(windows)]
+        {
+            format!(
+                "{}:{:032x}:{}:{}:{}:{}:{}",
+                self.dev, self.ino, self.len, self.mtime, self.mtime_nsec, self.ctime, self.ctime_nsec,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            format!(
+                "{}:{}:{}:{}:{}:{}:{}",
+                self.dev, self.ino, self.len, self.mtime, self.mtime_nsec, self.ctime, self.ctime_nsec,
+            )
+        }
+    }
+
     pub(crate) fn settled(&self, at: SystemTime) -> bool {
         let to_time = |secs: i64, nsec: i64| -> Option<SystemTime> {
             let secs = u64::try_from(secs).ok()?;
@@ -2730,6 +2750,8 @@ pub(super) struct StagedOutput {
     published: bool,
     #[cfg(unix)]
     verified_metadata: Option<fs::Metadata>,
+    #[cfg(windows)]
+    verified_identity: Option<FileIdentity>,
 }
 
 #[cfg(unix)]
@@ -2893,11 +2915,56 @@ impl StagedOutput {
         } else {
             None
         };
+        #[cfg(windows)]
+        if let Some(verified) = self.verified_identity.take()
+            && FileIdentity::from_path(&self.tmp) != Some(verified)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+        }
         #[cfg(not(unix))]
         let md = None;
         fs::rename(&self.tmp, &self.dest)?;
         self.published = true;
         Ok((std::mem::take(&mut self.dest), self.method, md))
+    }
+
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    pub(crate) fn publish_with_identity(mut self) -> io::Result<(PathBuf, Method, Option<FileIdentity>)> {
+        #[cfg(unix)]
+        {
+            let (dest, method, md) = self.publish_with_metadata()?;
+            let id = md.as_ref().and_then(FileIdentity::from_metadata);
+            Ok((dest, method, id))
+        }
+        #[cfg(windows)]
+        {
+            let verified = self.verified_identity.take();
+            if let Some(verified) = verified
+                && FileIdentity::from_path(&self.tmp) != Some(verified)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed before publication"));
+            }
+            fs::rename(&self.tmp, &self.dest)?;
+            self.published = true;
+            let dest = std::mem::take(&mut self.dest);
+            // NTFS rename updates ChangeTime without altering file content or LastWriteTime.
+            // Accept the post-rename identity only if it still refers to the exact verified
+            // file (`dev` + `ino`) with matching length and modification time.
+            let identity = verified.and_then(|v| {
+                FileIdentity::from_path(&dest).filter(|now| {
+                    now.same_file(&v)
+                        && now.len == v.len
+                        && now.mtime == v.mtime
+                        && now.mtime_nsec == v.mtime_nsec
+                })
+            });
+            Ok((dest, self.method, identity))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let (dest, method, _) = self.publish_with_metadata()?;
+            Ok((dest, method, None))
+        }
     }
 }
 
@@ -5639,11 +5706,14 @@ impl Store {
             }
         };
         let method = if new_file.is_some() { Method::Copy } else { Method::Clone };
-        let staged = StagedOutput {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut staged = StagedOutput {
             tmp,
             dest,
             method,
             published: false,
+            #[cfg(windows)]
+            verified_identity: None,
         };
         if let Some(mut to) = new_file {
             // Stream-copy (or direct zstd decompress when `gc` holds the
@@ -5654,16 +5724,30 @@ impl Store {
             // publish unverified bytes.
             self.stream_blob_to_file(&blob, &output.sha, output.size, &mut to, bytes)?;
             #[cfg(windows)]
-            touch_file_now(&to)?;
+            {
+                touch_file_now(&to)?;
+                drop(to);
+                staged.verified_identity = FileIdentity::from_path(&staged.tmp).filter(|id| id.len == output.size);
+            }
         } else {
             let mut file = open_regular(&staged.tmp)?;
             if file.metadata()?.len() != output.size {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
             }
+            #[cfg(windows)]
+            let before_id = FileIdentity::from_file(&file);
             verify_file_stream(&mut file, &output.sha, output.size, bytes)?;
             drop(file);
             #[cfg(windows)]
-            touch_file_now(&fs::File::options().write(true).open(&staged.tmp)?)?;
+            {
+                let f = fs::File::options().read(true).write(true).open(&staged.tmp)?;
+                if before_id.is_some() && FileIdentity::from_file(&f) != before_id {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "staged output changed during verification"));
+                }
+                touch_file_now(&f)?;
+                drop(f);
+                staged.verified_identity = FileIdentity::from_path(&staged.tmp).filter(|id| id.len == output.size);
+            }
         }
         Ok(staged)
     }
