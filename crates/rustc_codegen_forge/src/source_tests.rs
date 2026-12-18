@@ -3198,3 +3198,203 @@ fn incremental_cgu_reuse_survives_item_adding_edit() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Per-CGU codegen joins `forge_ir::threads` (`threads: 0`) so straggler CGUs
+/// can fan out across free jobserver tokens (#1459). Compiling an incremental
+/// multi-function 2-CGU crate with `FORGE_CODEGEN_THREADS=1` vs `=8` must
+/// produce byte-for-byte identical `.o` and `.rlib` outputs, while crossing
+/// `compile_functions_with_layout`'s `> 2000` IR-instruction threshold so the
+/// parallel worker path genuinely runs under `=8`.
+#[test]
+fn per_cgu_parallel_codegen_is_deterministic_across_thread_counts() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("per-cgu-parallel-det");
+    let incr = dir.join("incr");
+    let out_dir = dir.join("out");
+    let src = dir.join("lib.rs");
+
+    // Two modules -> two CGUs in an incremental build. Each module holds 48
+    // `#[inline(never)]` functions with enough branches and arithmetic that
+    // each CGU stays well above the 2000-instruction parallel threshold even
+    // after `-Copt-level=1` optimization.
+    let mut source = String::new();
+    for (mod_idx, mod_name) in ["a", "b"].into_iter().enumerate() {
+        source.push_str(&format!("pub mod {mod_name} {{\n"));
+        for i in 0..48u64 {
+            let k1 = (mod_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15u64).wrapping_add(i * 2 + 1);
+            let k2 = (mod_idx as u64 + 3).wrapping_mul(0xbf58_476d_1ce4_e5b9u64).wrapping_add(i * 4 + 3);
+            let k3 = (mod_idx as u64 + 5).wrapping_mul(0x94d0_49bb_1331_11ebu64).wrapping_add(i * 6 + 5);
+            source.push_str(&format!(
+                r#"
+    #[inline(never)]
+    pub fn f_{i}(mut x: u64, mut y: u64, slice: &[u64; 8]) -> u64 {{
+        let mut acc = x.wrapping_mul({k1}) ^ y.wrapping_add({k2});
+        let mut idx = 0usize;
+        while idx < 8 {{
+            let v = slice[idx];
+            if (acc ^ v) & 1 != 0 {{
+                x = x.rotate_left(((idx as u32) + 7) & 31).wrapping_add(v.wrapping_mul({k3}));
+                acc = acc.wrapping_mul({k1}).wrapping_add(x ^ (y >> 3));
+            }} else {{
+                y = y.rotate_right(((idx as u32) + 11) & 31).wrapping_sub(v ^ {k2});
+                acc = (acc ^ y).wrapping_add(x.wrapping_mul({k3}));
+            }}
+            if (acc & 6) == 2 {{
+                acc ^= x.wrapping_add(y).rotate_left(13);
+            }} else if (acc & 6) == 4 {{
+                acc = acc.wrapping_sub(x ^ y.rotate_right(9));
+            }} else {{
+                acc = acc.wrapping_add((x & y).wrapping_mul({k1}));
+            }}
+            idx += 1;
+        }}
+        acc ^ x.rotate_left(17) ^ y.rotate_right(19)
+    }}
+"#
+            ));
+        }
+        source.push_str("}\n");
+    }
+    std::fs::write(&src, source).unwrap();
+
+    let run = |opt_flag: &str, incremental: bool, threads: &str| {
+        let _ = std::fs::remove_dir_all(&incr);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args([
+                "--edition=2021",
+                "--crate-type=rlib",
+                "--crate-name=per_cgu_det",
+                "-Ccodegen-units=2",
+                "-Cpanic=abort",
+                "--emit=link,llvm-ir",
+            ])
+            .arg(format!("-Copt-level={opt_flag}"));
+        if incremental {
+            cmd.arg("-C").arg(format!("incremental={}", incr.display()));
+        }
+        let out = cmd
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg(&src)
+            // Clear inherited jobserver variables so `FORGE_CODEGEN_THREADS`
+            // directly controls `forge_ir::threads::limit()`.
+            .env_remove("CARGO_MAKEFLAGS")
+            .env_remove("MAKEFLAGS")
+            .env_remove("MFLAGS")
+            .env_remove("FORGE_NO_JOBSERVER_THREADS")
+            .env_remove("FORGE_OPT")
+            .env_remove("__FORGE_TIME_LOG")
+            .env("FORGE_TIME", "1")
+            .env("FORGE_CODEGEN_THREADS", threads)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "-O{opt_flag} incr={incremental} threads={threads} failed:\n{stderr}");
+
+        let mut irs: Vec<(String, String)> = Vec::new();
+        let mut rlib: Option<Vec<u8>> = None;
+        for entry in std::fs::read_dir(&out_dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("ll") => irs.push((name, std::fs::read_to_string(&path).unwrap())),
+                Some("rlib") => rlib = Some(std::fs::read(&path).unwrap()),
+                _ => {}
+            }
+        }
+        irs.sort_by(|a, b| a.0.cmp(&b.0));
+        let rlib = rlib.expect("expected .rlib output");
+
+        // Extract every per-CGU `.o` object from the rlib archive. In
+        // incremental builds rustc names CGU objects
+        // `<crate>.<cgu>.<session_disambiguator>.rcgu.o`, so normalize the
+        // key to `<crate>.<cgu>` when matching across fresh incremental dirs.
+        let archive = object::read::archive::ArchiveFile::parse(&*rlib).unwrap();
+        let mut objs: Vec<(String, Vec<u8>)> = Vec::new();
+        for member in archive.members() {
+            let member = member.unwrap();
+            let name = String::from_utf8_lossy(member.name()).into_owned();
+            if name.ends_with(".o") {
+                let key = if incremental {
+                    let mut parts = name.split('.');
+                    let krate = parts.next().unwrap_or("");
+                    let cgu = parts.next().unwrap_or("");
+                    format!("{krate}.{cgu}")
+                } else {
+                    name
+                };
+                objs.push((key, member.data(&*rlib).unwrap().to_vec()));
+            }
+        }
+        objs.sort_by(|a, b| a.0.cmp(&b.0));
+        (objs, rlib, irs, stderr)
+    };
+
+    // Incremental -O0 and -O1 (per-CGU `.o` objects), plus non-incremental -O0
+    // (full `.rlib` + `.o` objects, without rustc's random incremental session
+    // disambiguator in member filenames).
+    for (opt_flag, opt_level, incremental) in [
+        ("0", forge::OptLevel::O0, true),
+        ("1", forge::OptLevel::O1, true),
+        ("0", forge::OptLevel::O0, false),
+    ] {
+        let (objs_1, rlib_1, irs_1, stderr_1) = run(opt_flag, incremental, "1");
+        let (objs_8, rlib_8, _irs_8, stderr_8) = run(opt_flag, incremental, "8");
+
+        let min_cgus = if incremental { 2 } else { 1 };
+        let cgu_count = stderr_1.lines().filter(|l| l.contains("cgu ") && l.contains("backend ")).count();
+        assert!(
+            cgu_count >= min_cgus,
+            "-O{opt_flag} incr={incremental}: expected at least {min_cgus} CGUs, got {cgu_count}:\n{stderr_1}"
+        );
+        assert!(
+            objs_1.len() >= min_cgus,
+            "-O{opt_flag} incr={incremental}: expected at least {min_cgus} per-CGU .o members in rlib, got {}",
+            objs_1.len()
+        );
+
+        // Verify that at least one CGU exceeds `compile_functions_with_layout`'s
+        // 2000-instruction threshold (even after optimization) so `=8` genuinely
+        // enters the parallel worker path (`1 + total / 2000 > 1`).
+        let mut max_cgu_insts = 0usize;
+        let mut max_cgu_funcs = 0usize;
+        for (_name, ir_text) in &irs_1 {
+            let mut m = forge_ir::parse::parse_module(ir_text).unwrap();
+            forge::optimize_module(&mut m, opt_level);
+            let funcs = m.defined_funcs().count();
+            let insts: usize = m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum();
+            if insts > max_cgu_insts {
+                max_cgu_insts = insts;
+                max_cgu_funcs = funcs;
+            }
+        }
+        assert!(
+            max_cgu_insts > 2000 && max_cgu_funcs >= 2,
+            "-O{opt_flag} incr={incremental}: expected a CGU with >2000 live IR insts and >=2 funcs to trigger parallel codegen, got max_cgu_insts={max_cgu_insts}, max_cgu_funcs={max_cgu_funcs}"
+        );
+
+        assert_eq!(
+            objs_1.len(),
+            objs_8.len(),
+            "-O{opt_flag} incr={incremental}: object file count mismatch between threads=1 and threads=8"
+        );
+        for ((name_1, bytes_1), (name_8, bytes_8)) in objs_1.iter().zip(objs_8.iter()) {
+            assert_eq!(name_1, name_8, "-O{opt_flag} incr={incremental}: object CGU key mismatch");
+            assert_eq!(
+                bytes_1, bytes_8,
+                "-O{opt_flag} incr={incremental}: object {name_1} differed between FORGE_CODEGEN_THREADS=1 and =8\nstderr_1:\n{stderr_1}\nstderr_8:\n{stderr_8}"
+            );
+        }
+        if !incremental {
+            assert_eq!(
+                rlib_1, rlib_8,
+                "-O{opt_flag}: rlib differed between FORGE_CODEGEN_THREADS=1 and =8"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
