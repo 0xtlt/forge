@@ -3020,6 +3020,10 @@ pub struct StoreConfig {
     /// `store.incr_max_size`: maximum bytes kept in `v2/incr-packs/`
     /// (default: [`DEFAULT_INCR_MAX_BYTES`]; `0` disables incremental pack caching).
     pub incr_max_size: Option<u64>,
+    /// `store.pure_macros`: proc-macro crate names (or `["*"]`) explicitly
+    /// declared pure/cache-safe by the user so crates depending on them do not
+    /// bypass the shared store.
+    pub pure_macros: Vec<String>,
     /// `[store.s3]`: optional S3-compatible remote L2 build cache settings.
     pub s3: Option<crate::s3::S3StoreConfig>,
     /// Parse error from `[store.s3]`, kept isolated so `[store]` (`path`,
@@ -3133,6 +3137,47 @@ fn escape_toml_basic_string(s: &str) -> String {
     out
 }
 
+/// Normalizes one `store.pure_macros` / `FORGE_PURE_MACROS` entry: accepts `"*"`
+/// or a non-empty Rust crate/package name (`-` normalized to `_`).
+pub fn normalize_pure_macro_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return Ok("*".to_string());
+    }
+    if trimmed.is_empty() {
+        return Err("empty proc-macro name".to_string());
+    }
+    let normalized = trimmed.replace('-', "_");
+    let valid = normalized
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !normalized.bytes().all(|b| b == b'_');
+    if !valid {
+        return Err(format!(
+            "invalid proc-macro name `{trimmed}` (expected a crate name such as \"sqlx-macros\" or \"*\")"
+        ));
+    }
+    Ok(normalized)
+}
+
+fn parse_pure_macros_array(item: &toml_edit::Item) -> Result<Vec<String>, String> {
+    let Some(arr) = item.as_array() else {
+        return Err("`store.pure_macros` must be an array of crate names (e.g. [\"sqlx-macros\", \"ts-rs-macros\"])".to_string());
+    };
+    let mut set = std::collections::BTreeSet::new();
+    for val in arr.iter() {
+        let Some(s) = val.as_str() else {
+            return Err("every entry in `store.pure_macros` must be a string".to_string());
+        };
+        let norm = normalize_pure_macro_entry(s)?;
+        if norm == "*" {
+            return Ok(vec!["*".to_string()]);
+        }
+        set.insert(norm);
+    }
+    Ok(set.into_iter().collect())
+}
+
 impl StoreConfig {
     pub fn parse(text: &str) -> Result<StoreConfig, String> {
         let doc = toml_edit::Document::parse(text).map_err(|e| format!("invalid TOML: {e}"))?;
@@ -3208,6 +3253,9 @@ impl StoreConfig {
                 None => return Err("`store.incr_max_size` must be a size such as \"384M\", \"1G\", \"0\" or a number of bytes".to_string()),
             }
         }
+        if let Some(item) = store_table.get("pure_macros") {
+            cfg.pure_macros = parse_pure_macros_array(item)?;
+        }
         if let Some(s3_item) = store_table.get("s3") {
             match s3_item.as_table_like() {
                 Some(s3_table) => match crate::s3::S3StoreConfig::parse_table(s3_table) {
@@ -3230,7 +3278,11 @@ impl StoreConfig {
 
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
-        if self.path.is_some() || self.max_size.is_some() || self.incr_max_size.is_some() {
+        if self.path.is_some()
+            || self.max_size.is_some()
+            || self.incr_max_size.is_some()
+            || !self.pure_macros.is_empty()
+        {
             out.push_str("[store]\n");
         }
         if let Some(path) = &self.path {
@@ -3241,6 +3293,14 @@ impl StoreConfig {
         }
         if let Some(bytes) = self.incr_max_size {
             let _ = writeln!(out, "incr_max_size = \"{}\"", format_size(bytes));
+        }
+        if !self.pure_macros.is_empty() {
+            let items: Vec<String> = self
+                .pure_macros
+                .iter()
+                .map(|m| escape_toml_basic_string(m))
+                .collect();
+            let _ = writeln!(out, "pure_macros = [{}]", items.join(", "));
         }
         if !self.projects.is_empty() {
             if !out.is_empty() {
@@ -3463,6 +3523,36 @@ pub fn load_trusted_build_linker(home: &Path) -> Result<Option<String>, String> 
     };
     let trimmed = linker.trim();
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+/// Loads only `[store] pure_macros` from `$FORGE_HOME/config.toml` when the
+/// file is trusted and explicitly defines `[store] pure_macros`.
+///
+/// Returns `Ok(None)` when `home` is relative, `config.toml` is missing or
+/// untrusted, the file fails top-level TOML parsing, or `store.pure_macros` is
+/// absent. Returns `Err` only when `[store]` or `store.pure_macros` is present
+/// with an invalid type or value.
+pub fn load_trusted_pure_macros(home: &Path) -> Result<Option<Vec<String>>, String> {
+    if !home.is_absolute() {
+        return Ok(None);
+    }
+    let path = config_path(home);
+    let Ok(Some(text)) = read_trusted_config(&path) else {
+        return Ok(None);
+    };
+    let Ok(doc) = toml_edit::Document::parse(&text) else {
+        return Ok(None);
+    };
+    let Some(store_item) = doc.get("store") else {
+        return Ok(None);
+    };
+    let Some(store_table) = store_item.as_table_like() else {
+        return Err("`[store]` must be a table".to_string());
+    };
+    let Some(item) = store_table.get("pure_macros") else {
+        return Ok(None);
+    };
+    parse_pure_macros_array(item).map(Some)
 }
 
 /// Writes `$FORGE_HOME/config.toml` atomically (`0600` temp file in
@@ -14137,6 +14227,36 @@ mod tests {
         save_store_config(&home, &combined).unwrap();
         assert_eq!(load_trusted_build_linker(&home).unwrap().as_deref(), Some("wild"));
         assert_eq!(load_trusted_build_linker(Path::new(".relative")).unwrap(), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn store_config_pure_macros_parses_round_trips_and_enforces_trust() {
+        let cfg = StoreConfig::parse("[store]\npure_macros = [\"ts-rs-macros\", \"sqlx_macros\", \"sqlx-macros\"]\n").unwrap();
+        assert_eq!(cfg.pure_macros, vec!["sqlx_macros", "ts_rs_macros"]);
+        assert_eq!(StoreConfig::parse(&cfg.to_toml()).unwrap(), cfg);
+
+        let wild = StoreConfig::parse("[store]\npure_macros = [\"sqlx-macros\", \"*\"]\n").unwrap();
+        assert_eq!(wild.pure_macros, vec!["*"]);
+        assert_eq!(StoreConfig::parse(&wild.to_toml()).unwrap(), wild);
+
+        for bad in [
+            "[store]\npure_macros = \"sqlx-macros\"\n",
+            "[store]\npure_macros = [123]\n",
+            "[store]\npure_macros = [\"\"]\n",
+            "[store]\npure_macros = [\"bad/name\"]\n",
+            "[store]\npure_macros = [\"___\"]\n",
+        ] {
+            assert!(StoreConfig::parse(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        let home = test_dir("pure-macros-config");
+        save_store_config(&home, &cfg).unwrap();
+        assert_eq!(
+            load_trusted_pure_macros(&home).unwrap(),
+            Some(vec!["sqlx_macros".to_string(), "ts_rs_macros".to_string()])
+        );
+        assert_eq!(load_trusted_pure_macros(Path::new(".relative")).unwrap(), None);
         let _ = fs::remove_dir_all(&home);
     }
 }

@@ -8055,6 +8055,42 @@ fn run_cargo_traced(
     if dev_dylib {
         cmd.env(crate::dev_dylib::INTERNAL_ENV_FLAG, "1");
     }
+    cmd.env_remove(crate::wrapper::PURE_MACROS_ENV)
+        .env_remove(crate::wrapper::INTERNAL_PURE_MACROS_ENV);
+    let pure_macros = match std::env::var(crate::wrapper::PURE_MACROS_ENV) {
+        Ok(raw) => {
+            let (policy, invalid) = crate::wrapper::PureMacroPolicy::parse_env(&raw);
+            for tok in invalid {
+                emit_note(
+                    &mut replay_notes,
+                    parsed.quiet,
+                    &format!("warning: ignoring invalid {env} entry `{tok}`", env = crate::wrapper::PURE_MACROS_ENV),
+                );
+            }
+            policy
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            emit_note(
+                &mut replay_notes,
+                parsed.quiet,
+                &format!("warning: ignoring non-UTF-8 {}", crate::wrapper::PURE_MACROS_ENV),
+            );
+            crate::wrapper::PureMacroPolicy::default()
+        }
+        Err(std::env::VarError::NotPresent) => match store::load_trusted_pure_macros(&forge_home) {
+            Ok(Some(entries)) => crate::wrapper::PureMacroPolicy::from_entries(&entries),
+            Ok(None) => crate::wrapper::PureMacroPolicy::default(),
+            Err(why) => {
+                emit_note(
+                    &mut replay_notes,
+                    parsed.quiet,
+                    &format!("warning: ignoring invalid [store] pure_macros in config.toml ({why})"),
+                );
+                crate::wrapper::PureMacroPolicy::default()
+            }
+        },
+    };
+    cmd.env(crate::wrapper::INTERNAL_PURE_MACROS_ENV, pure_macros.to_internal_env());
     // The wrapper sets the plugin's LLVM switch for one rustc only.
     cmd.env_remove(crate::wrapper::LLVM_CODEGEN_ENV);
     if strict {

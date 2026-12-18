@@ -356,6 +356,90 @@ pub struct Ctx {
     /// Set by the front-end when `FORGE_RELOCATE_WORKSPACE=0` while
     /// `__FORGE_WORKSPACE_ROOT` is still forwarded for `dev_dylib`.
     pub no_relocate: bool,
+    /// Proc-macro crates explicitly declared pure/cache-safe via
+    /// `FORGE_PURE_MACROS` or `[store] pure_macros` in `$FORGE_HOME/config.toml`.
+    pub pure_macros: PureMacroPolicy,
+}
+
+/// Public environment variable declaring proc-macro crates as pure/cache-safe
+/// (comma/whitespace-separated crate names, `"*"` to allow all, or `""`/`"none"`
+/// to clear `[store] pure_macros` from `$FORGE_HOME/config.toml`).
+pub(crate) const PURE_MACROS_ENV: &str = "FORGE_PURE_MACROS";
+/// Internal environment variable forwarded by the front-end to `wrapper.rs`.
+pub(crate) const INTERNAL_PURE_MACROS_ENV: &str = "__FORGE_PURE_MACROS";
+
+/// Sentinel recorded when an impure proc-macro dylib filename does not yield a
+/// valid crate name. Never matched by a named allowlist (only by `"*"`).
+const UNKNOWN_IMPURE_MACRO: &str = "?";
+
+/// User policy declaring specific proc-macro crates (or `"*"` for all) as
+/// pure/cache-safe so downstream units do not bypass the shared store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PureMacroPolicy {
+    pub allow_all: bool,
+    pub allowed: BTreeSet<String>,
+}
+
+impl PureMacroPolicy {
+    /// Parses a comma- or whitespace-separated `FORGE_PURE_MACROS` value.
+    /// Returns the parsed policy alongside any rejected tokens so the
+    /// front-end can emit a clear warning without failing open.
+    pub(crate) fn parse_env(raw: &str) -> (Self, Vec<String>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return (Self::default(), Vec::new());
+        }
+        let mut policy = Self::default();
+        let mut invalid = Vec::new();
+        for tok in trimmed.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+            match store::normalize_pure_macro_entry(tok) {
+                Ok(norm) if norm == "*" => {
+                    policy.allow_all = true;
+                    policy.allowed.clear();
+                }
+                Ok(norm) => {
+                    if !policy.allow_all {
+                        policy.allowed.insert(norm);
+                    }
+                }
+                Err(_) => invalid.push(tok.to_owned()),
+            }
+        }
+        (policy, invalid)
+    }
+
+    pub(crate) fn from_entries(entries: &[String]) -> Self {
+        let mut policy = Self::default();
+        for entry in entries {
+            if let Ok(norm) = store::normalize_pure_macro_entry(entry) {
+                if norm == "*" {
+                    policy.allow_all = true;
+                    policy.allowed.clear();
+                    break;
+                }
+                policy.allowed.insert(norm);
+            }
+        }
+        policy
+    }
+
+    pub(crate) fn allows(&self, crate_name: &str) -> bool {
+        if self.allow_all {
+            return true;
+        }
+        if crate_name == UNKNOWN_IMPURE_MACRO {
+            return false;
+        }
+        self.allowed.contains(crate_name)
+    }
+
+    pub(crate) fn to_internal_env(&self) -> String {
+        if self.allow_all {
+            "*".to_string()
+        } else {
+            self.allowed.iter().cloned().collect::<Vec<_>>().join(",")
+        }
+    }
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -651,6 +735,17 @@ impl Ctx {
                 None => crate::dev_dylib::parse_toggle(var(crate::dev_dylib::ENV_FLAG).as_deref()),
             },
             no_relocate: var(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV).is_some(),
+            pure_macros: match std::env::var(INTERNAL_PURE_MACROS_ENV) {
+                Ok(v) => PureMacroPolicy::parse_env(&v).0,
+                Err(_) => match std::env::var(PURE_MACROS_ENV) {
+                    Ok(v) => PureMacroPolicy::parse_env(&v).0,
+                    Err(_) => store::load_trusted_pure_macros(&store::forge_home())
+                        .ok()
+                        .flatten()
+                        .map(|entries| PureMacroPolicy::from_entries(&entries))
+                        .unwrap_or_default(),
+                },
+            },
         })
     }
 }
@@ -733,30 +828,48 @@ pub struct Invocation<'a> {
     /// Memoized result of [`Invocation::loads_manifest_reader`].
     loads_manifest_reader: OnceLock<bool>,
     /// Memoized result of [`Invocation::loads_impure_macro`].
-    loads_impure_macro: OnceLock<ImpureDep>,
+    loads_impure_macro: OnceLock<ImpureDeps>,
 }
 
-/// Whether a compilation unit can load an impure proc-macro (directly or
-/// transitively through a re-exporting library).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImpureDep {
-    Clean,
-    /// Detected via a verified `--extern` sidecar or direct dylib inspection;
-    /// propagates a `1` sidecar onto this unit's extern-able outputs.
-    VerifiedImpure,
+/// Policy-independent set of impure proc-macro crate names reachable by a
+/// compilation unit (directly or transitively through a re-exporting library).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ImpureDeps {
+    /// Detected via verified `--extern` sidecars or direct proc-macro dylib
+    /// inspection; propagated verbatim onto this unit's extern-able outputs
+    /// regardless of the active `FORGE_PURE_MACROS` allowlist.
+    verified: BTreeSet<String>,
     /// Detected conservatively via `-L` fallback because an `--extern` lacked
-    /// a Forge sidecar; bypasses the shared store for this unit without
-    /// persisting a `1` sidecar onto unrelated non-dylib artifacts.
-    FallbackImpure,
+    /// a verified Forge sidecar; applies to this unit's caching decision
+    /// without persisting onto unrelated non-dylib artifacts.
+    fallback: BTreeSet<String>,
 }
 
-impl ImpureDep {
-    fn is_impure(self) -> bool {
-        self != ImpureDep::Clean
+impl ImpureDeps {
+    fn has_fallback(&self) -> bool {
+        !self.fallback.is_empty()
     }
 
-    fn is_verified_impure(self) -> bool {
-        self == ImpureDep::VerifiedImpure
+    fn blocked_names(&self, policy: &PureMacroPolicy) -> Vec<&str> {
+        if policy.allow_all {
+            return Vec::new();
+        }
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for name in self.verified.iter().chain(&self.fallback) {
+            if !policy.allows(name) {
+                names.insert(name.as_str());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    fn is_blocked(&self, policy: &PureMacroPolicy) -> bool {
+        !policy.allow_all
+            && self
+                .verified
+                .iter()
+                .chain(&self.fallback)
+                .any(|name| !policy.allows(name))
     }
 }
 
@@ -1407,14 +1520,15 @@ impl<'a> Invocation<'a> {
     /// or filesystem mutations), either directly or transitively through a
     /// re-exporting library?
     ///
-    /// Uses the same verified sidecar propagation graph as
-    /// [`Invocation::loads_manifest_reader`] so unrelated crates sharing a
-    /// `deps/` directory keep hitting the shared store normally.
-    fn loads_impure_macro(&self) -> ImpureDep {
-        *self.loads_impure_macro.get_or_init(|| self.compute_loads_impure_macro())
+    /// Returns the policy-independent set of reachable impure proc-macro crate
+    /// names so callers can filter against `FORGE_PURE_MACROS` while recording
+    /// truthful sidecar provenance on outputs.
+    fn loads_impure_macro(&self) -> &ImpureDeps {
+        self.loads_impure_macro.get_or_init(|| self.compute_loads_impure_macro())
     }
 
-    fn compute_loads_impure_macro(&self) -> ImpureDep {
+    fn compute_loads_impure_macro(&self) -> ImpureDeps {
+        let mut deps = ImpureDeps::default();
         let mut need_dep_dir_scan = false;
         for e in &self.externs {
             let Some(path) = e.path.map(Path::new) else {
@@ -1429,11 +1543,10 @@ impl<'a> Invocation<'a> {
                             let p = entry.path();
                             if is_dylib_path(&p) && dylib_matches_crate(&p, &crate_name) {
                                 matched_dylib = true;
-                                match cached_impure_macro(&p) {
-                                    Some(true) => return ImpureDep::VerifiedImpure,
-                                    Some(false) => {}
+                                match cached_impure_macros(&p) {
+                                    Some(names) => deps.verified.extend(names),
                                     None => match scan_dylib_cached(&p) {
-                                        DylibScan::Impure => return ImpureDep::VerifiedImpure,
+                                        DylibScan::Impure(names) => deps.verified.extend(names),
                                         DylibScan::Pure => {}
                                         DylibScan::Other => need_dep_dir_scan = true,
                                     },
@@ -1448,11 +1561,10 @@ impl<'a> Invocation<'a> {
                 continue;
             };
             if is_dylib_path(path) {
-                match cached_impure_macro(path) {
-                    Some(true) => return ImpureDep::VerifiedImpure,
-                    Some(false) => {}
+                match cached_impure_macros(path) {
+                    Some(names) => deps.verified.extend(names),
                     None => match scan_dylib_cached(path) {
-                        DylibScan::Impure => return ImpureDep::VerifiedImpure,
+                        DylibScan::Impure(names) => deps.verified.extend(names),
                         // A `proc-macro` crate cannot re-export another proc-macro,
                         // so a verified pure proc-macro dylib needs no dep-dir scan.
                         DylibScan::Pure => {}
@@ -1463,9 +1575,8 @@ impl<'a> Invocation<'a> {
                     },
                 }
             } else {
-                match cached_impure_macro(path) {
-                    Some(true) => return ImpureDep::VerifiedImpure,
-                    Some(false) => {}
+                match cached_impure_macros(path) {
+                    Some(names) => deps.verified.extend(names),
                     None => need_dep_dir_scan = true,
                 }
             }
@@ -1480,7 +1591,7 @@ impl<'a> Invocation<'a> {
             fallback_dirs.extend(self.dep_dirs.iter().copied());
         }
         if fallback_dirs.is_empty() {
-            return ImpureDep::Clean;
+            return deps;
         }
         let own_stem = self.output_stem();
         let mut files = Vec::new();
@@ -1495,11 +1606,12 @@ impl<'a> Invocation<'a> {
         }
         files.sort_unstable();
         files.dedup();
-        if files.iter().any(|p| dylib_is_impure_cached(p)) {
-            ImpureDep::FallbackImpure
-        } else {
-            ImpureDep::Clean
+        for p in &files {
+            if let DylibScan::Impure(names) = scan_dylib_cached(p) {
+                deps.fallback.extend(names);
+            }
         }
+        deps
     }
 
     /// Can a downstream crate pass this unit's outputs via `--extern`?
@@ -2139,7 +2251,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// deps, audit, install) and never reach a compilation.
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
-    "FORGE_TURBO",
+    "FORGE_TURBO", PURE_MACROS_ENV,
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
 ];
@@ -2158,7 +2270,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
-          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE",
+          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE", PURE_MACROS_ENV,
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV,
           // The plugin's wall times, and nothing else: no output depends on
@@ -3467,7 +3579,7 @@ fn retire_warm_incr_records(inv: &Invocation) {
 fn write_warm_incr_records(inv: &Invocation, path: &Path, stamp: Option<&str>) {
     write_warm_incr_id_with_stamp(path, stamp);
     write_manifest_reader_stamp_only(path, inv.loads_manifest_reader(), stamp);
-    write_impure_macro_stamp_only(path, inv.loads_impure_macro(), stamp);
+    write_impure_macro_stamp_only(path, inv.crate_name, inv.loads_impure_macro(), stamp);
 }
 
 fn is_rlib_or_rmeta(path: &Path) -> bool {
@@ -3495,6 +3607,32 @@ fn dylib_matches_crate(path: &Path, crate_name: &str) -> bool {
     };
     let rest = stem.strip_prefix("lib").unwrap_or(stem);
     rest == crate_name || rest.strip_prefix(crate_name).is_some_and(|tail| tail.starts_with('-'))
+}
+
+/// Extracts the normalized Rust crate name from a compiled proc-macro dylib
+/// filename (`libsqlx_macros-<hash>.so` / `.dylib` or `sqlx_macros-<hash>.dll`).
+fn dylib_crate_name(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let is_dll = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+    let rest = if is_dll {
+        stem
+    } else {
+        stem.strip_prefix("lib").unwrap_or(stem)
+    };
+    let raw = rest.split_once('-').map_or(rest, |(name, _)| name);
+    let norm = store::normalize_pure_macro_entry(raw).ok()?;
+    (norm != "*").then_some(norm)
+}
+
+fn normalized_own_crate_name(crate_name: &str, artifact: &Path) -> String {
+    store::normalize_pure_macro_entry(crate_name)
+        .ok()
+        .filter(|n| n != "*")
+        .or_else(|| dylib_crate_name(artifact))
+        .unwrap_or_else(|| UNKNOWN_IMPURE_MACRO.to_owned())
 }
 
 fn is_own_output_dylib(path: &Path, own_stem: &str) -> bool {
@@ -3576,11 +3714,11 @@ fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
     None
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DylibScan {
     Other,
     Pure,
-    Impure,
+    Impure(BTreeSet<String>),
 }
 
 fn write_proc_macro_marker(artifact: &Path, is_pm: bool, stamp: Option<&str>) {
@@ -3589,28 +3727,68 @@ fn write_proc_macro_marker(artifact: &Path, is_pm: bool, stamp: Option<&str>) {
     }
 }
 
-/// Reads an existing `2\t<flag>\t<sha>` sidecar flag when its recorded SHA
-/// already matches `sha`, avoiding a redundant full-file dylib read when
-/// refreshing stamps after hardlinking.
-fn existing_impure_flag_for_sha(artifact: &Path, sha: &str) -> Option<bool> {
-    let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
-    let rest = text.trim_end().strip_prefix("2\t")?;
-    let mut parts = rest.split('\t');
-    let flag = match parts.next()? {
-        "0" => false,
-        "1" => true,
-        _ => return None,
-    };
-    let recorded_sha = parts.next()?;
-    (recorded_sha == sha).then_some(flag)
+fn parse_impure_name_list(raw: &str) -> Option<BTreeSet<String>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    for tok in raw.split(',') {
+        if tok == UNKNOWN_IMPURE_MACRO {
+            names.insert(tok.to_owned());
+        } else {
+            let norm = store::normalize_pure_macro_entry(tok).ok()?;
+            if norm == "*" {
+                return None;
+            }
+            names.insert(norm);
+        }
+    }
+    Some(names)
 }
 
-/// Records whether a compiled or restored extern-able artifact (`.rlib`,
-/// `.rmeta`, or `.so`/`.dylib`/`.dll`) is an impure proc-macro dylib or
-/// transitively depends on one.
+fn format_impure_sidecar(names: &BTreeSet<String>, sha: &str, stamp: Option<&str>) -> String {
+    if names.is_empty() {
+        match stamp {
+            Some(st) => format!("2\t0\t{sha}\t{st}\n"),
+            None => format!("2\t0\t{sha}\n"),
+        }
+    } else {
+        let joined = names.iter().cloned().collect::<Vec<_>>().join(",");
+        match stamp {
+            Some(st) => format!("3\t{joined}\t{sha}\t{st}\n"),
+            None => format!("3\t{joined}\t{sha}\n"),
+        }
+    }
+}
+
+/// Reads existing verified impure-macro names when their recorded SHA already
+/// matches `sha`, avoiding a redundant full-file dylib read when refreshing
+/// stamps after hardlinking.
+fn existing_impure_names_for_sha(artifact: &Path, sha: &str) -> Option<BTreeSet<String>> {
+    let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
+    let trimmed = text.trim_end();
+    if let Some(rest) = trimmed.strip_prefix("2\t") {
+        let mut parts = rest.split('\t');
+        let flag = parts.next()?;
+        let recorded_sha = parts.next()?;
+        return (flag == "0" && recorded_sha == sha).then(BTreeSet::new);
+    }
+    if let Some(rest) = trimmed.strip_prefix("3\t") {
+        let mut parts = rest.split('\t');
+        let names = parse_impure_name_list(parts.next()?)?;
+        let recorded_sha = parts.next()?;
+        return (recorded_sha == sha).then_some(names);
+    }
+    None
+}
+
+/// Records the policy-independent set of impure proc-macro crate names
+/// associated with a compiled or restored extern-able artifact (`.rlib`,
+/// `.rmeta`, or `.so`/`.dylib`/`.dll`).
 fn write_impure_macro_with_stamp(
     artifact: &Path,
-    dep: ImpureDep,
+    crate_name: &str,
+    deps: &ImpureDeps,
     sha: &str,
     stamp: Option<&str>,
     data: Option<&[u8]>,
@@ -3619,43 +3797,50 @@ fn write_impure_macro_with_stamp(
     if !is_rlib_or_rmeta(artifact) && !dylib {
         return;
     }
-    if dep == ImpureDep::FallbackImpure && !dylib {
+    if deps.has_fallback() && !dylib {
         return;
     }
-    let own_impure = if !dylib {
-        false
+    let own_names = if !dylib {
+        BTreeSet::new()
     } else if let Some(bytes) = data {
         let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(bytes);
         write_proc_macro_marker(artifact, is_pm, stamp);
-        is_pm && crate::macro_scan::dylib_is_impure(bytes)
-    } else if let Some(prev) = existing_impure_flag_for_sha(artifact, sha) {
+        if is_pm && crate::macro_scan::dylib_is_impure(bytes) {
+            BTreeSet::from([normalized_own_crate_name(crate_name, artifact)])
+        } else {
+            BTreeSet::new()
+        }
+    } else if let Some(prev) = existing_impure_names_for_sha(artifact, sha) {
         prev
     } else {
-        fs::read(artifact).ok().is_some_and(|bytes| {
+        let impure = fs::read(artifact).ok().is_some_and(|bytes| {
             let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&bytes);
             write_proc_macro_marker(artifact, is_pm, stamp);
             is_pm && crate::macro_scan::dylib_is_impure(&bytes)
-        })
+        });
+        if impure {
+            BTreeSet::from([normalized_own_crate_name(crate_name, artifact)])
+        } else {
+            BTreeSet::new()
+        }
     };
-    if dep == ImpureDep::FallbackImpure && !own_impure {
+    if deps.has_fallback() && own_names.is_empty() {
         return;
     }
-    let combined = dep.is_verified_impure() || own_impure;
-    let record = match stamp {
-        Some(st) => format!("2\t{}\t{sha}\t{st}\n", combined as u8),
-        None => format!("2\t{}\t{sha}\n", combined as u8),
-    };
+    let mut combined = deps.verified.clone();
+    combined.extend(own_names);
+    let record = format_impure_sidecar(&combined, sha, stamp);
     let _ = write_artifact_record(&impure_macro_file(artifact), &record);
 }
 
 /// Records a stamp-keyed impure-macro marker without hashing artifact bytes
 /// (used by warm-incremental libraries).
-fn write_impure_macro_stamp_only(artifact: &Path, dep: ImpureDep, stamp: Option<&str>) {
+fn write_impure_macro_stamp_only(artifact: &Path, crate_name: &str, deps: &ImpureDeps, stamp: Option<&str>) {
     let dylib = is_dylib_path(artifact);
     if !is_rlib_or_rmeta(artifact) && !dylib {
         return;
     }
-    if dep == ImpureDep::FallbackImpure && !dylib {
+    if deps.has_fallback() && !dylib {
         let _ = fs::remove_file(impure_macro_file(artifact));
         return;
     }
@@ -3663,36 +3848,50 @@ fn write_impure_macro_stamp_only(artifact: &Path, dep: ImpureDep, stamp: Option<
         let _ = fs::remove_file(impure_macro_file(artifact));
         return;
     };
-    let own_impure = if !dylib {
-        false
+    let own_names = if !dylib {
+        BTreeSet::new()
     } else {
-        fs::read(artifact).ok().is_some_and(|bytes| {
+        let impure = fs::read(artifact).ok().is_some_and(|bytes| {
             let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&bytes);
             write_proc_macro_marker(artifact, is_pm, Some(st));
             is_pm && crate::macro_scan::dylib_is_impure(&bytes)
-        })
+        });
+        if impure {
+            BTreeSet::from([normalized_own_crate_name(crate_name, artifact)])
+        } else {
+            BTreeSet::new()
+        }
     };
-    if dep == ImpureDep::FallbackImpure && !own_impure {
+    if deps.has_fallback() && own_names.is_empty() {
         let _ = fs::remove_file(impure_macro_file(artifact));
         return;
     }
-    let combined = dep.is_verified_impure() || own_impure;
-    let _ = write_artifact_record(&impure_macro_file(artifact), &format!("2\t{}\t-\t{st}\n", combined as u8));
+    let mut combined = deps.verified.clone();
+    combined.extend(own_names);
+    let record = format_impure_sidecar(&combined, "-", Some(st));
+    let _ = write_artifact_record(&impure_macro_file(artifact), &record);
 }
 
-/// Reads the verified impure-macro bit recorded by Forge for an extern-able
-/// artifact. Returns `None` when absent or stale so callers fall back
-/// conservatively.
-fn cached_impure_macro(artifact: &Path) -> Option<bool> {
+/// Reads the verified impure proc-macro crate names recorded by Forge for an
+/// extern-able artifact. Returns `None` when absent, stale, or a legacy v2 `1`
+/// record lacking crate-name provenance so callers fall back safely.
+fn cached_impure_macros(artifact: &Path) -> Option<BTreeSet<String>> {
     let started = SystemTime::now();
     let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
-    let rest = text.trim_end().strip_prefix("2\t")?;
-    let mut parts = rest.split('\t');
-    let flag = match parts.next()? {
-        "0" => false,
-        "1" => true,
-        _ => return None,
+    let trimmed = text.trim_end();
+    let (names, rest) = if let Some(rest) = trimmed.strip_prefix("2\t") {
+        let (flag, after) = rest.split_once('\t')?;
+        if flag != "0" {
+            // Legacy v2 impure bit carries no crate-name provenance; force rescan/fallback.
+            return None;
+        }
+        (BTreeSet::new(), after)
+    } else {
+        let rest = trimmed.strip_prefix("3\t")?;
+        let (raw_names, after) = rest.split_once('\t')?;
+        (parse_impure_name_list(raw_names)?, after)
     };
+    let mut parts = rest.split('\t');
     let recorded_sha = parts.next()?;
     let recorded_stamp = parts.next();
     if parts.next().is_some() {
@@ -3708,7 +3907,7 @@ fn cached_impure_macro(artifact: &Path) -> Option<bool> {
     if !verified {
         return None;
     }
-    Some(flag)
+    Some(names)
 }
 
 /// Classifies a dylib via static binary inspection, caching the result
@@ -3730,16 +3929,20 @@ fn scan_dylib_cached(path: &Path) -> DylibScan {
             {
                 match code {
                     "0" => return DylibScan::Other,
-                    "1" => return DylibScan::Impure,
+                    "1" => {
+                        let name = dylib_crate_name(path)
+                            .unwrap_or_else(|| UNKNOWN_IMPURE_MACRO.to_owned());
+                        return DylibScan::Impure(BTreeSet::from([name]));
+                    }
                     "2" => return DylibScan::Pure,
                     _ => {}
                 }
             }
-        } else if trimmed.starts_with("2\t")
-            && let Some(flag) = cached_impure_macro(path)
+        } else if (trimmed.starts_with("2\t") || trimmed.starts_with("3\t"))
+            && let Some(names) = cached_impure_macros(path)
         {
-            if flag {
-                return DylibScan::Impure;
+            if !names.is_empty() {
+                return DylibScan::Impure(names);
             }
             return if is_proc_macro_dylib_fast(path) {
                 DylibScan::Pure
@@ -3756,7 +3959,8 @@ fn scan_dylib_cached(path: &Path) -> DylibScan {
     let (scan, code) = if !is_pm {
         (DylibScan::Other, "0")
     } else if crate::macro_scan::dylib_is_impure(&data) {
-        (DylibScan::Impure, "1")
+        let name = dylib_crate_name(path).unwrap_or_else(|| UNKNOWN_IMPURE_MACRO.to_owned());
+        (DylibScan::Impure(BTreeSet::from([name])), "1")
     } else {
         (DylibScan::Pure, "2")
     };
@@ -3766,10 +3970,9 @@ fn scan_dylib_cached(path: &Path) -> DylibScan {
     scan
 }
 
-/// Checks whether a proc-macro dylib has impure capabilities via static binary
-/// inspection.
+#[cfg(test)]
 fn dylib_is_impure_cached(path: &Path) -> bool {
-    scan_dylib_cached(path) == DylibScan::Impure
+    matches!(scan_dylib_cached(path), DylibScan::Impure(_))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3980,13 +4183,18 @@ pub(crate) fn is_proc_macro_dylib_fast(path: &Path) -> bool {
 }
 
 impl SideEffectSnapshot {
-    fn capture(inv: &Invocation, target_dir: &Path) -> Option<Self> {
-        let has_direct_pm = inv.externs.iter().any(|e| {
-            e.path
-                .map(Path::new)
-                .is_some_and(|p| is_dylib_path(p) && is_proc_macro_dylib_fast(p))
+    fn capture(inv: &Invocation, target_dir: &Path, pure_macros: &PureMacroPolicy) -> Option<Self> {
+        if pure_macros.allow_all {
+            return None;
+        }
+        let has_untrusted_direct_pm = inv.externs.iter().any(|e| {
+            e.path.map(Path::new).is_some_and(|p| {
+                is_dylib_path(p)
+                    && is_proc_macro_dylib_fast(p)
+                    && !dylib_crate_name(p).is_some_and(|name| pure_macros.allows(&name))
+            })
         });
-        if !has_direct_pm {
+        if !has_untrusted_direct_pm {
             return None;
         }
         let before = scan_non_cargo_target_files(target_dir, inv.out_dir, MAX_TARGET_SIDE_EFFECT_ENTRIES);
@@ -8323,7 +8531,7 @@ impl Unit<'_> {
             let stamp = identity.as_ref().map(store::FileIdentity::stamp_string);
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
-            write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None);
+            write_impure_macro_with_stamp(&dest, self.inv.crate_name, loads_impure, &o.sha, stamp.as_deref(), None);
             crate::dev_dylib::record_rlib_graph(self.ctx, self.inv, &dest);
         }
         let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
@@ -8387,10 +8595,11 @@ impl Unit<'_> {
         let warm_incr_fast = why_not == Some("incremental") && !self.ctx.cold;
         let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let target_dir = Path::new(&self.paths.target_dir);
+        let empty_impure = ImpureDeps::default();
         let loads_mr = if skip_outputs || warm_incr_fast { false } else { self.inv.loads_manifest_reader() };
-        let loads_impure = if skip_outputs || warm_incr_fast { ImpureDep::Clean } else { self.inv.loads_impure_macro() };
+        let loads_impure = if skip_outputs || warm_incr_fast { &empty_impure } else { self.inv.loads_impure_macro() };
         let side_effect_snapshot = if why_not.is_none() {
-            SideEffectSnapshot::capture(self.inv, target_dir)
+            SideEffectSnapshot::capture(self.inv, target_dir, &self.ctx.pure_macros)
         } else {
             None
         };
@@ -8494,7 +8703,7 @@ impl Unit<'_> {
                 let hashed = store::HashedBytes::new(data);
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
                 write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
-                write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+                write_impure_macro_with_stamp(&path, self.inv.crate_name, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
                 return stamp.map(|stamp| (path, hashed, stamp, read_started));
             }
             None
@@ -8699,7 +8908,8 @@ impl Unit<'_> {
                 install_fresh_session(&fresh.real_incr_dir, crate_dir, session_dir, session_path);
             }
             set_last_output_hash_count(output_hashes.load(Ordering::Relaxed));
-            session_log(self.ctx, "miss", self.inv, 0, ms, reason);
+            let detail = self.miss_detail(reason);
+            session_log(self.ctx, "miss", self.inv, 0, ms, &detail);
             return (UnitResult { code: 0, backend }, store::InflightOutcome::Unshareable);
         }
         if let Some(reason) = why_not && warm_incr_fast {
@@ -8815,7 +9025,7 @@ impl Unit<'_> {
             let hashed = store::HashedBytes::new(data);
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
-            write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+            write_impure_macro_with_stamp(&path, self.inv.crate_name, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
             let (leak, kept) = if need_leak_check {
@@ -8899,12 +9109,23 @@ impl Unit<'_> {
                 if shared { store::InflightOutcome::Shared } else { store::InflightOutcome::Unshareable }
             }
             Err(why) => {
-                session_log(self.ctx, "miss", self.inv, bytes, ms, why);
+                let detail = self.miss_detail(why);
+                session_log(self.ctx, "miss", self.inv, bytes, ms, &detail);
                 store::InflightOutcome::Unshareable
             }
         };
         set_last_output_hash_count(output_hashes.load(Ordering::Relaxed));
         (UnitResult { code: 0, backend }, outcome)
+    }
+
+    fn miss_detail(&self, reason: &'static str) -> Cow<'static, str> {
+        if reason == "loads impure proc-macro" {
+            let names = self.inv.loads_impure_macro().blocked_names(&self.ctx.pure_macros);
+            if !names.is_empty() {
+                return Cow::Owned(format!("{reason}: {}", names.join(", ")));
+            }
+        }
+        Cow::Borrowed(reason)
     }
 
     /// How the unit was stored, and whether other checkouts of the workspace
@@ -9085,7 +9306,7 @@ impl Unit<'_> {
                     {
                         write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
                         write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
-                        write_impure_macro_with_stamp(path, loads_impure, &o.sha, Some(&stamp), None);
+                        write_impure_macro_with_stamp(path, self.inv.crate_name, loads_impure, &o.sha, Some(&stamp), None);
                     }
                 }
                 Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
@@ -9695,7 +9916,7 @@ pub fn run(args: &[String]) -> i32 {
     let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
         && !user_asks_incremental
         && inv.strip_cold_incremental(lib_env.as_deref())
-        && !inv.loads_impure_macro().is_impure()
+        && !inv.loads_impure_macro().is_blocked(&ctx.pure_macros)
         && let Some((args, incr_dir)) = take_cargo_incremental(rargs, inv.out_dir)
     {
         inv.uncacheable = None;
@@ -9706,7 +9927,7 @@ pub fn run(args: &[String]) -> i32 {
         if !ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
             && !user_asks_incremental
             && inv.strip_cold_incremental(lib_env.as_deref())
-            && !inv.loads_impure_macro().is_impure()
+            && !inv.loads_impure_macro().is_blocked(&ctx.pure_macros)
             && let Some(incr_dir) = cargo_incremental_dir(rargs, inv.out_dir)
         {
             cargo_incr_dir = Some(incr_dir);
@@ -10681,7 +10902,7 @@ fn run_unit(
         why_not = why_not.or(Some("dev-dylib"));
     }
     let warm_incr_fast = why_not == Some("incremental") && !ctx.cold;
-    if !warm_incr_fast && inv.loads_impure_macro().is_impure() {
+    if !warm_incr_fast && inv.loads_impure_macro().is_blocked(&ctx.pure_macros) {
         why_not = why_not.or(Some("loads impure proc-macro"));
     }
     if target_dir.is_none() {
@@ -11303,6 +11524,7 @@ mod tests {
                     explain: false,
                     dev_dylib: false,
                     no_relocate: false,
+                    pure_macros: PureMacroPolicy::default(),
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -19777,30 +19999,44 @@ mod tests {
 
         let pure_sha = hash::hex_of(b"pure __rustc_proc_macro_decls_1111__ placeholder");
         let impure_sha = hash::hex_of(&impure_elf_bytes);
-        write_impure_macro_with_stamp(&pure_mac, ImpureDep::Clean, &pure_sha, None, None);
-        write_impure_macro_with_stamp(&impure_mac, ImpureDep::Clean, &impure_sha, None, None);
-        assert_eq!(cached_impure_macro(&pure_mac), Some(false));
-        assert_eq!(cached_impure_macro(&impure_mac), Some(true));
+        let clean_deps = ImpureDeps::default();
+        let verified_impure_deps = ImpureDeps {
+            verified: BTreeSet::from(["impure_mac".to_string()]),
+            fallback: BTreeSet::new(),
+        };
+        let fallback_impure_deps = ImpureDeps {
+            verified: BTreeSet::new(),
+            fallback: BTreeSet::from(["impure_mac".to_string()]),
+        };
+        write_impure_macro_with_stamp(&pure_mac, "pure_mac", &clean_deps, &pure_sha, None, None);
+        write_impure_macro_with_stamp(&impure_mac, "impure_mac", &clean_deps, &impure_sha, None, None);
+        assert_eq!(cached_impure_macros(&pure_mac), Some(BTreeSet::new()));
+        assert_eq!(
+            cached_impure_macros(&impure_mac),
+            Some(BTreeSet::from(["impure_mac".to_string()]))
+        );
 
-        write_impure_macro_with_stamp(&clean_lib, ImpureDep::Clean, &hash::hex_of(b"clean lib bytes"), None, None);
+        write_impure_macro_with_stamp(&clean_lib, "clean_lib", &clean_deps, &hash::hex_of(b"clean lib bytes"), None, None);
         write_impure_macro_with_stamp(
             &reexport_lib,
-            ImpureDep::VerifiedImpure,
+            "reexport_lib",
+            &verified_impure_deps,
             &hash::hex_of(b"reexport lib bytes"),
             None,
             None,
         );
-        // FallbackImpure must not persist a `1` sidecar onto a non-dylib rlib.
+        // FallbackImpure must not persist a sidecar onto a non-dylib rlib.
         let unrelated_lib = deps.join("libunrelated.rlib");
         fs::write(&unrelated_lib, b"unrelated").unwrap();
         write_impure_macro_with_stamp(
             &unrelated_lib,
-            ImpureDep::FallbackImpure,
+            "unrelated",
+            &fallback_impure_deps,
             &hash::hex_of(b"unrelated"),
             None,
             None,
         );
-        assert_eq!(cached_impure_macro(&unrelated_lib), None);
+        assert_eq!(cached_impure_macros(&unrelated_lib), None);
 
         // Missing file (ENOENT) must not be falsely flagged as impure.
         let missing_mac = deps.join(format!("libmissing.{dylib_ext}"));
@@ -19808,7 +20044,7 @@ mod tests {
 
         let dep_flag = format!("dependency={}", deps.display());
         let out_dir = deps.to_string_lossy().into_owned();
-        let eval = |externs: &[String]| {
+        let eval = |externs: &[String]| -> ImpureDeps {
             let mut cmd = vec![
                 "--crate-name".to_string(),
                 "app".to_string(),
@@ -19823,7 +20059,10 @@ mod tests {
                 cmd.push(e.clone());
             }
             cmd.push("src/lib.rs".to_string());
-            Invocation::parse(cmd.iter().map(String::as_str)).unwrap().loads_impure_macro()
+            Invocation::parse(cmd.iter().map(String::as_str))
+                .unwrap()
+                .loads_impure_macro()
+                .clone()
         };
 
         // Unrelated clean crate with pure macro + clean rlib in shared deps/ stays Clean.
@@ -19832,19 +20071,43 @@ mod tests {
                 format!("pure_mac={}", pure_mac.display()),
                 format!("clean_lib={}", clean_lib.display()),
             ]),
-            ImpureDep::Clean
+            clean_deps
         );
         // Un-sidecared pure proc-macro dylib stays Clean without triggering a dep-dir scan.
         assert_eq!(
             eval(&[format!("unsidecared_pure={}", unsidecared_pure_mac.display())]),
-            ImpureDep::Clean
+            clean_deps
         );
-        // Direct impure proc-macro is VerifiedImpure.
-        assert_eq!(eval(&[format!("impure_mac={}", impure_mac.display())]), ImpureDep::VerifiedImpure);
-        // Transitive re-export via rlib (without naming impure_mac) is VerifiedImpure.
-        assert_eq!(eval(&[format!("reexport_lib={}", reexport_lib.display())]), ImpureDep::VerifiedImpure);
-        // Unknown rlib without Forge sidecar falls back conservatively to FallbackImpure.
-        assert_eq!(eval(&[format!("unknown_lib={}", unknown_lib.display())]), ImpureDep::FallbackImpure);
+        // Direct impure proc-macro records verified provenance for `impure_mac`.
+        assert_eq!(eval(&[format!("impure_mac={}", impure_mac.display())]), verified_impure_deps);
+        // Transitive re-export via rlib (without naming impure_mac) propagates `impure_mac`.
+        assert_eq!(eval(&[format!("reexport_lib={}", reexport_lib.display())]), verified_impure_deps);
+        // Unknown rlib without Forge sidecar falls back conservatively to fallback provenance.
+        assert_eq!(eval(&[format!("unknown_lib={}", unknown_lib.display())]), fallback_impure_deps);
+
+        // Policy filtering: allowlisting `impure-mac` (normalized to `impure_mac`) unblocks it,
+        // while a unit loading BOTH an allowlisted macro and a second non-allowlisted impure
+        // macro remains blocked by the non-allowlisted macro.
+        let other_impure = deps.join(format!("libother_impure.{dylib_ext}"));
+        fs::write(&other_impure, &impure_elf_bytes).unwrap();
+        write_impure_macro_with_stamp(&other_impure, "other_impure", &clean_deps, &impure_sha, None, None);
+        let both = eval(&[
+            format!("reexport_lib={}", reexport_lib.display()),
+            format!("other_impure={}", other_impure.display()),
+        ]);
+        assert_eq!(
+            both.verified,
+            BTreeSet::from(["impure_mac".to_string(), "other_impure".to_string()])
+        );
+        let (allow_one, invalid) = PureMacroPolicy::parse_env("impure-mac");
+        assert!(invalid.is_empty());
+        assert!(!verified_impure_deps.is_blocked(&allow_one));
+        assert!(both.is_blocked(&allow_one));
+        assert_eq!(both.blocked_names(&allow_one), vec!["other_impure"]);
+        let (allow_both, _) = PureMacroPolicy::parse_env("impure-mac, other_impure");
+        assert!(!both.is_blocked(&allow_both));
+        let (allow_all, _) = PureMacroPolicy::parse_env("*");
+        assert!(!both.is_blocked(&allow_all));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -19883,7 +20146,8 @@ mod tests {
             "src/lib.rs".to_string(),
         ];
         let no_pm_inv = Invocation::parse(no_pm_args.iter().map(String::as_str)).unwrap();
-        assert!(SideEffectSnapshot::capture(&no_pm_inv, &target).is_none());
+        let default_policy = PureMacroPolicy::default();
+        assert!(SideEffectSnapshot::capture(&no_pm_inv, &target, &default_policy).is_none());
 
         let inv_args = [
             "--crate-name".to_string(),
@@ -19896,7 +20160,18 @@ mod tests {
             "src/lib.rs".to_string(),
         ];
         let inv = Invocation::parse(inv_args.iter().map(String::as_str)).unwrap();
-        let snap = SideEffectSnapshot::capture(&inv, &target).expect("direct proc-macro takes snapshot");
+        let (allow_demo, _) = PureMacroPolicy::parse_env("demo-mac");
+        assert!(
+            SideEffectSnapshot::capture(&inv, &target, &allow_demo).is_none(),
+            "allowlisted direct proc-macro skips runtime target snapshot"
+        );
+        let (allow_other, _) = PureMacroPolicy::parse_env("other-mac");
+        assert!(
+            SideEffectSnapshot::capture(&inv, &target, &allow_other).is_some(),
+            "non-matching allowlist still watches direct proc-macro"
+        );
+        let snap = SideEffectSnapshot::capture(&inv, &target, &default_policy)
+            .expect("direct proc-macro takes snapshot");
 
         // Writing inside Cargo's own `target/debug/deps`, `target/.forge-ids/`,
         // or `CARGO_MANIFEST_DIR` (e.g. editor swap / WAL file) is ignored.
@@ -19944,9 +20219,13 @@ mod tests {
 
         let sha = hash::hex_of(&bytes);
         let k1 = "1".repeat(64);
+        let impure_deps = ImpureDeps {
+            verified: BTreeSet::from(["impure_mac".to_string()]),
+            fallback: BTreeSet::new(),
+        };
         write_id_with_stamp(&rlib, &k1, &sha, true, Some(&stamp));
         write_manifest_reader_stamp_only(&rlib, true, Some(&stamp));
-        write_impure_macro_stamp_only(&rlib, ImpureDep::VerifiedImpure, Some(&stamp));
+        write_impure_macro_stamp_only(&rlib, "demo", &impure_deps, Some(&stamp));
 
         // Wait past the filesystem clock tick so settled() holds.
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -19956,7 +20235,10 @@ mod tests {
         assert_eq!(extern_id(&rlib), (unit_id(&k1, &sha), true));
         assert_eq!(take_extern_hash_count(), 0, "settled v3 record must avoid BLAKE3 re-hash");
         assert_eq!(cached_manifest_reader(&rlib), Some(true));
-        assert_eq!(cached_impure_macro(&rlib), Some(true));
+        assert_eq!(
+            cached_impure_macros(&rlib),
+            Some(BTreeSet::from(["impure_mac".to_string()]))
+        );
 
         // Same-length, mtime-preserving rewrite must invalidate the v3 stamp
         // (Unix st_ctime / Windows ChangeTime) and fall back to hashing.
@@ -19973,7 +20255,7 @@ mod tests {
         assert_eq!(take_extern_hash_count(), 1, "modified artifact must re-hash");
         // Stamp-only sidecars (`sha == "-"`) must return None once invalidated.
         assert_eq!(cached_manifest_reader(&rlib), None);
-        assert_eq!(cached_impure_macro(&rlib), None);
+        assert_eq!(cached_impure_macros(&rlib), None);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -20125,13 +20407,17 @@ mod tests {
         };
 
         let seed_stale = || {
+            let stale_impure = ImpureDeps {
+                verified: BTreeSet::from(["stale_mac".to_string()]),
+                fallback: BTreeSet::new(),
+            };
             for art in [&rmeta, &rlib] {
                 fs::write(art, b"stale-artifact").unwrap();
                 let stamp = extern_stamp_path(art).unwrap();
                 let sha = hash::hex_of(b"stale-artifact");
                 write_id_with_stamp(art, &"9".repeat(64), &sha, true, Some(&stamp));
                 write_manifest_reader_stamp_only(art, true, Some(&stamp));
-                write_impure_macro_stamp_only(art, ImpureDep::VerifiedImpure, Some(&stamp));
+                write_impure_macro_stamp_only(art, "foo", &stale_impure, Some(&stamp));
                 write_proc_macro_marker(art, true, Some(&stamp));
             }
         };
@@ -20215,5 +20501,47 @@ mod tests {
             let imp_text = fs::read_to_string(impure_macro_file(art)).unwrap();
             assert!(imp_text.starts_with("2\t0\t-\t"), "expected stamp-only impure-macro for {}, got {imp_text:?}", art.display());
         }
+    }
+
+    #[test]
+    fn pure_macro_policy_parses_normalizes_and_excludes_env_from_store_keys() {
+        assert!(!tracks_env(PURE_MACROS_ENV));
+        assert!(FRONT_END_ONLY_ENV.contains(&PURE_MACROS_ENV));
+
+        let (empty, inv) = PureMacroPolicy::parse_env("");
+        assert!(inv.is_empty() && !empty.allow_all && empty.allowed.is_empty());
+        let (none, inv) = PureMacroPolicy::parse_env("NONE");
+        assert!(inv.is_empty() && !none.allow_all && none.allowed.is_empty());
+
+        let (named, inv) = PureMacroPolicy::parse_env("sqlx-macros, ts_rs_macros  bad/token");
+        assert_eq!(inv, vec!["bad/token"]);
+        assert!(!named.allow_all);
+        assert!(named.allows("sqlx_macros"));
+        assert!(named.allows("ts_rs_macros"));
+        assert!(!named.allows("other_macro"));
+        assert!(!named.allows(UNKNOWN_IMPURE_MACRO));
+        assert_eq!(named.to_internal_env(), "sqlx_macros,ts_rs_macros");
+
+        let (all, inv) = PureMacroPolicy::parse_env("sqlx-macros,*");
+        assert!(inv.is_empty() && all.allow_all);
+        assert!(all.allows("anything") && all.allows(UNKNOWN_IMPURE_MACRO));
+        assert_eq!(all.to_internal_env(), "*");
+
+        assert_eq!(
+            dylib_crate_name(Path::new("/t/deps/libsqlx_macros-0123456789abcdef.so")).as_deref(),
+            Some("sqlx_macros")
+        );
+        assert_eq!(
+            dylib_crate_name(Path::new("/t/deps/libts_rs_macros-abcd.dylib")).as_deref(),
+            Some("ts_rs_macros")
+        );
+        assert_eq!(
+            dylib_crate_name(Path::new("C:/t/deps/sqlx_macros-abcd.dll")).as_deref(),
+            Some("sqlx_macros")
+        );
+        assert_eq!(
+            dylib_crate_name(Path::new("C:/t/deps/libfoo-abcd.dll")).as_deref(),
+            Some("libfoo")
+        );
     }
 }

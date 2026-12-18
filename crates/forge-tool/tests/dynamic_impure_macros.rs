@@ -1154,3 +1154,285 @@ pub fn val(_input: TokenStream) -> TokenStream {
         "expected >= {expected_hits} store hit(s) in second checkout: {stderr3}"
     );
 }
+
+fn write_allowlist_workspace(root: &Path) {
+    for d in ["net_ok_mac/src", "net_bad_mac/src", "wrap_ok/src", "app_ok/src", "app_both/src"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"net_ok_mac\", \"net_bad_mac\", \"wrap_ok\", \"app_ok\", \"app_both\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+
+    for (name, val) in [("net_ok_mac", 11u32), ("net_bad_mac", 22u32)] {
+        fs::write(
+            root.join(format!("{name}/Cargo.toml")),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n"
+            ),
+        )
+        .unwrap();
+        // Links `TcpStream::connect` into the proc-macro dylib (causing static
+        // impure detection just like sqlx-macros in offline mode) while only
+        // connecting if `RUN_LIVE_NET=1` is set.
+        fs::write(
+            root.join(format!("{name}/src/lib.rs")),
+            format!(
+                r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn emit_val(_input: TokenStream) -> TokenStream {{
+    if std::env::var_os("RUN_LIVE_NET").is_some() {{
+        let _ = std::net::TcpStream::connect("127.0.0.1:1");
+    }}
+    "pub const VAL: u32 = {val};".parse().unwrap()
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fs::write(
+        root.join("wrap_ok/Cargo.toml"),
+        "[package]\nname = \"wrap_ok\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nnet_ok_mac = { path = \"../net_ok_mac\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("wrap_ok/src/lib.rs"),
+        "pub use net_ok_mac::emit_val;\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app_ok/Cargo.toml"),
+        "[package]\nname = \"app_ok\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nwrap_ok = { path = \"../wrap_ok\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app_ok/src/lib.rs"),
+        "wrap_ok::emit_val!();\npub fn read() -> u32 { VAL }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("app_both/Cargo.toml"),
+        "[package]\nname = \"app_both\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nwrap_ok = { path = \"../wrap_ok\" }\nnet_bad_mac = { path = \"../net_bad_mac\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app_both/src/lib.rs"),
+        "pub mod ok { wrap_ok::emit_val!(); }\npub mod bad { net_bad_mac::emit_val!(); }\npub fn sum() -> u32 { ok::VAL + bad::VAL }\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn pure_macros_allowlist_recovers_transitive_store_hits_without_poisoning_sidecars() {
+    let tmp = TempDir::new("pure-macros-allowlist");
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    let target1 = tmp.path().join("target1");
+    let target2 = tmp.path().join("target2");
+    let target3 = tmp.path().join("target3");
+    let target4 = tmp.path().join("target4");
+    write_allowlist_workspace(&ws);
+
+    // 1. Default (no allowlist): `wrap_ok`, `app_ok`, and `app_both` bypass the
+    //    shared store and `--explain-misses` names the exact blocking macro(s).
+    let out1 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target1,
+        &["check", "--llvm", "--explain-misses", "-p", "app_ok"],
+        &[],
+    );
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(out1.status.success(), "default build failed: {stderr1}");
+    assert!(
+        stderr1.contains("loads impure proc-macro: net_ok_mac"),
+        "expected --explain-misses to name net_ok_mac: {stderr1}"
+    );
+    let wrap_sidecar = find_impure_sidecar(&target1, "wrap_ok")
+        .expect("wrap_ok .impure-macro sidecar must exist");
+    let wrap_sidecar_text = fs::read_to_string(&wrap_sidecar).unwrap();
+    assert!(
+        wrap_sidecar_text.starts_with("3\tnet_ok_mac\t"),
+        "expected v3 provenance sidecar on wrap_ok, got {wrap_sidecar_text:?}"
+    );
+
+    // 2. Allowlist `net-ok-mac` (hyphenated): `wrap_ok` and `app_ok` populate
+    //    the shared store in `target2` and hit the store in `target3`!
+    let out2 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target2,
+        &["check", "--llvm", "-p", "app_ok", "-p", "app_both"],
+        &[("FORGE_PURE_MACROS", "net-ok-mac")],
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "allowlisted populate failed: {stderr2}");
+
+    // Even when `wrap_ok` was stored under `FORGE_PURE_MACROS=net-ok-mac`, its
+    // sidecar must STILL truthfully record `net_ok_mac`.
+    let wrap_sidecar2 = find_impure_sidecar(&target2, "wrap_ok")
+        .expect("wrap_ok .impure-macro sidecar must exist in target2");
+    assert!(
+        fs::read_to_string(&wrap_sidecar2).unwrap().starts_with("3\tnet_ok_mac\t"),
+        "allowlisted build must still record truthful provenance"
+    );
+
+    // Fresh `target3` with `FORGE_PURE_MACROS=net-ok-mac`: `wrap_ok` + `app_ok`
+    // hit the shared store, while `app_both` STILL misses because `net_bad_mac`
+    // is not allowlisted.
+    let out3 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target3,
+        &["check", "--llvm", "--explain-misses", "-p", "app_ok", "-p", "app_both"],
+        &[("FORGE_PURE_MACROS", "net-ok-mac")],
+    );
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(out3.status.success(), "allowlisted warm build failed: {stderr3}");
+    // On Unix, net_ok_mac + net_bad_mac + wrap_ok + app_ok = 4 store hits;
+    // on Windows MSVC proc-macro DLLs are not stored, so wrap_ok + app_ok = 2 hits.
+    let min_hits = if proc_macro_links_cached() { 4 } else { 2 };
+    assert!(
+        parse_store_hits(&stderr3) >= min_hits,
+        "expected >= {min_hits} store hits (wrap_ok + app_ok): {stderr3}"
+    );
+    assert!(
+        stderr3.contains("loads impure proc-macro: net_bad_mac"),
+        "app_both must still be blocked specifically by net_bad_mac: {stderr3}"
+    );
+
+    // 3. Turning the allowlist OFF again in `target3` (where `wrap_ok` was
+    //    restored from the store!) and rebuilding `app_ok` in `target4` must
+    //    still bypass the store — proving zero sidecar poisoning!
+    let out4 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target4,
+        &["check", "--llvm", "--explain-misses", "-p", "app_ok"],
+        &[],
+    );
+    let stderr4 = String::from_utf8_lossy(&out4.stderr);
+    assert!(out4.status.success(), "non-allowlisted build failed: {stderr4}");
+    assert!(
+        stderr4.contains("loads impure proc-macro: net_ok_mac"),
+        "disabling FORGE_PURE_MACROS must immediately resume bypassing net_ok_mac: {stderr4}"
+    );
+
+    // 4. Wildcard `FORGE_PURE_MACROS=*` allows both `app_ok` and `app_both` to
+    //    populate and hit the store.
+    let target5 = tmp.path().join("target5");
+    let target6 = tmp.path().join("target6");
+    let out5 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target5,
+        &["check", "--llvm", "-p", "app_both"],
+        &[("FORGE_PURE_MACROS", "*")],
+    );
+    assert!(
+        out5.status.success(),
+        "wildcard populate failed: {}",
+        String::from_utf8_lossy(&out5.stderr)
+    );
+    let out6 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &target6,
+        &["check", "--llvm", "-p", "app_both"],
+        &[("FORGE_PURE_MACROS", "*")],
+    );
+    let stderr6 = String::from_utf8_lossy(&out6.stderr);
+    assert!(out6.status.success(), "wildcard warm build failed: {stderr6}");
+    let min_wild_hits = if proc_macro_links_cached() { 4 } else { 2 };
+    assert!(
+        parse_store_hits(&stderr6) >= min_wild_hits,
+        "expected >= {min_wild_hits} store hits under FORGE_PURE_MACROS=*: {stderr6}"
+    );
+}
+
+#[test]
+fn store_config_pure_macros_applies_and_env_overrides() {
+    let tmp = TempDir::new("pure-macros-config");
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    write_allowlist_workspace(&ws);
+
+    // Repo-local `.forge/config.toml` must NEVER weaken impure proc-macro bypass.
+    fs::create_dir_all(ws.join(".forge")).unwrap();
+    fs::write(ws.join(".forge/config.toml"), "[store]\npure_macros = [\"*\"]\n").unwrap();
+    let t_untrusted = tmp.path().join("t_untrusted");
+    let out_untrusted = run_forge(
+        &ws,
+        &home,
+        &store,
+        &t_untrusted,
+        &["check", "--llvm", "--explain-misses", "-p", "app_ok"],
+        &[],
+    );
+    let stderr_untrusted = String::from_utf8_lossy(&out_untrusted.stderr);
+    assert!(out_untrusted.status.success(), "untrusted build failed: {stderr_untrusted}");
+    assert!(
+        stderr_untrusted.contains("loads impure proc-macro: net_ok_mac"),
+        "repo-local .forge/config.toml must be ignored: {stderr_untrusted}"
+    );
+
+    // Trusted `$FORGE_HOME/config.toml` `[store] pure_macros` enables caching.
+    fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let cfg_path = home.join("config.toml");
+    fs::write(&cfg_path, "[store]\npure_macros = [\"net-ok-mac\"]\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let t1 = tmp.path().join("t1");
+    let t2 = tmp.path().join("t2");
+    let out1 = run_forge(&ws, &home, &store, &t1, &["check", "--llvm", "-p", "app_ok"], &[]);
+    assert!(out1.status.success(), "config populate failed: {}", String::from_utf8_lossy(&out1.stderr));
+    let out2 = run_forge(&ws, &home, &store, &t2, &["check", "--llvm", "-p", "app_ok"], &[]);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "config hit failed: {stderr2}");
+    let min_hits = if proc_macro_links_cached() { 3 } else { 2 };
+    assert!(
+        parse_store_hits(&stderr2) >= min_hits,
+        "expected >= {min_hits} store hits via [store] pure_macros: {stderr2}"
+    );
+
+    // `FORGE_PURE_MACROS=none` overrides `[store] pure_macros` from config.toml.
+    let t3 = tmp.path().join("t3");
+    let out3 = run_forge(
+        &ws,
+        &home,
+        &store,
+        &t3,
+        &["check", "--llvm", "--explain-misses", "-p", "app_ok"],
+        &[("FORGE_PURE_MACROS", "none")],
+    );
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(out3.status.success(), "env override build failed: {stderr3}");
+    assert!(
+        stderr3.contains("loads impure proc-macro: net_ok_mac"),
+        "FORGE_PURE_MACROS=none must override [store] pure_macros: {stderr3}"
+    );
+}

@@ -1529,8 +1529,12 @@ missing; `gc`.
   proc-macro, skipping storing that single unit when untracked writes occur
   (without persisting blame onto any proc-macro dylib so parallel builds can
   never poison pure proc-macros). Verified `.impure-macro` sidecars propagate
-  transitively through re-exporting libraries so units that load an impure
-  proc-macro directly or transitively bypass shared-store reads and writes
+  the underlying impure proc-macro crate names transitively through
+  re-exporting libraries so units that load an impure proc-macro directly or
+  transitively bypass shared-store reads and writes unless every reachable
+  impure proc-macro is explicitly allowlisted via `FORGE_PURE_MACROS` or
+  `[store] pure_macros` in trusted `$FORGE_HOME/config.toml` (sidecars remain
+  policy-independent so toggling the allowlist off never serves stale hits),
   while pure proc-macros (including read-only manifest readers and macros that
   spawn read-only subprocesses, even under forwarded third-party `cargo-*`
   plugins) and unrelated crates continue hitting the store. Note that stripped
