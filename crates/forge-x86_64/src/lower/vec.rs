@@ -944,6 +944,28 @@ impl<'a> Lower<'a> {
         src
     }
 
+    /// A register whose low 64 bits are those of the `v128` `src`, for an op
+    /// that reads nothing above them: the scalar of a single-use 64-bit
+    /// splat needs no `movddup` first.
+    pub(super) fn low_qword_reg(&mut self, src: Value, user: Inst) -> Reg {
+        let Some(d_splat) = self.fusable(src, user) else { return self.reg(src) };
+        let InstData::Splat { shape, arg } = *self.f.inst(d_splat) else { return self.reg(src) };
+        match shape {
+            VecShape::F64x2 => {
+                self.fuse(d_splat);
+                self.reg(arg)
+            }
+            VecShape::I64x2 => {
+                self.fuse(d_splat);
+                let rn = self.reg(arg);
+                let rd = self.new_vec();
+                self.emit(MInst::GprToXmm { sz: Sz::Q, rd, rn });
+                rd
+            }
+            _ => self.reg(src),
+        }
+    }
+
     /// For a 256-bit zero-extending widening `vpmovzx* ymm, src` reading
     /// `read_bytes` (`8` or `16`), if `src` is a fusable zero-extended
     /// half-width load `insertlane(0, load_{read_bytes/2}, 0)` (optionally

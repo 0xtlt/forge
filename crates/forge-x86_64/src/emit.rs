@@ -1959,6 +1959,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VexAluImm256 { .. }
         | MInst::VexUn256 { .. }
         | MInst::VexUnImm256 { .. }
+        | MInst::Vcvtps2ph { .. }
         | MInst::VexShiftImm256 { .. }
         | MInst::VexBlendv256 { .. }
         | MInst::VexBlendv { .. }
@@ -4051,6 +4052,7 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::VexAluImm256 { rd, .. }
         | MInst::VexUn256 { rd, .. }
         | MInst::VexUnImm256 { rd, .. }
+        | MInst::Vcvtps2ph { rd, .. }
         | MInst::VexShiftImm256 { rd, .. }
         | MInst::VexBlendv256 { rd, .. }
         | MInst::VexBlendv { rd, .. }
@@ -4531,6 +4533,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VexBlendv256 { .. }
         | MInst::VexMovmsk256 { .. }
         | MInst::VexPtest256 { .. }
+        | MInst::Vcvtps2ph { wide: true, .. }
         | MInst::VexBlendv { wide: true, .. }
         | MInst::VAluPoolV { wide: true, .. }
         | MInst::VexAluPool256 { .. }
@@ -4613,6 +4616,7 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::CVTDQ2PD
         | sse::CVTPS2PD
         | sse::CVTPD2PS
+        | sse::VCVTPH2PS
         | sse::PMOVZXBW
         | sse::PMOVZXBD
         | sse::PMOVZXBQ
@@ -7156,6 +7160,10 @@ impl Emitter<'_> {
             MInst::VexUnImm256 { op, rd, rn, imm } => {
                 let (map, pp, w, opc) = op.to_vex().expect("VexUnImm256 op has VEX map");
                 enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
+                self.b(imm);
+            }
+            MInst::Vcvtps2ph { wide, rd, rn, imm } => {
+                enc::vex_rr(self.code, VexMap::Of3a, VexPp::P66, false, wide, 0x1D, h(rn), 0, h(rd));
                 self.b(imm);
             }
             MInst::VexShiftImm256 { op, ext, rd, rn, amt } => {

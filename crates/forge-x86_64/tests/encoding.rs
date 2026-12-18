@@ -2899,6 +2899,48 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     check_bytes("avx-ymm-vex128", &cases);
 }
 
+/// F16C has only `VEX` forms. `vcvtps2ph` is the one whose destination is
+/// ModRM.rm and whose source is ModRM.reg, so each operand takes low and
+/// high registers, apart and together.
+#[test]
+fn f16c_encodings_match_clang() {
+    let exact = |mi: MInst, ymm: bool| encode_inst_avx(&mi, false, false, ymm).unwrap();
+    let up = |rd: u8, rn: u8| MInst::VUn { op: sse::VCVTPH2PS, rd: x(rd), rn: x(rn) };
+    let up256 = |rd: u8, rn: u8| MInst::VexUn256 { op: sse::VCVTPH2PS, rd: x(rd), rn: x(rn) };
+    let down = |wide: bool, rd: u8, rn: u8, imm: u8| MInst::Vcvtps2ph { wide, rd: x(rd), rn: x(rn), imm };
+    assert_eq!(exact(up(0, 1), false), [0xC4, 0xE2, 0x79, 0x13, 0xC1]);
+    assert_eq!(exact(up(8, 9), false), [0xC4, 0x42, 0x79, 0x13, 0xC1]);
+    assert_eq!(exact(up256(0, 1), true), [0xC4, 0xE2, 0x7D, 0x13, 0xC1]);
+    assert_eq!(exact(up256(8, 9), true), [0xC4, 0x42, 0x7D, 0x13, 0xC1]);
+    assert_eq!(exact(down(false, 0, 1, 4), false), [0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x04]);
+    assert_eq!(exact(down(false, 8, 1, 0), false), [0xC4, 0xC3, 0x79, 0x1D, 0xC8, 0x00]);
+    assert_eq!(exact(down(false, 0, 9, 0), false), [0xC4, 0x63, 0x79, 0x1D, 0xC8, 0x00]);
+    assert_eq!(exact(down(true, 0, 1, 3), true), [0xC4, 0xE3, 0x7D, 0x1D, 0xC8, 0x03]);
+    assert_eq!(exact(down(true, 8, 9, 3), true), [0xC4, 0x43, 0x7D, 0x1D, 0xC8, 0x03]);
+
+    let mut cases: Vec<(Vec<u8>, String)> = Vec::new();
+    for rd in 0..15u8 {
+        for rn in 0..15u8 {
+            let imm = (rd * 17) ^ rn;
+            cases.push((exact(up(rd, rn), false), format!("vcvtph2ps xmm{rd}, xmm{rn}")));
+            cases.push((exact(up256(rd, rn), true), format!("vcvtph2ps ymm{rd}, xmm{rn}")));
+            cases.push((exact(down(false, rd, rn, imm), false), format!("vcvtps2ph xmm{rd}, xmm{rn}, {imm}")));
+            cases.push((exact(down(true, rd, rn, imm), true), format!("vcvtps2ph xmm{rd}, ymm{rn}, {imm}")));
+        }
+    }
+    for imm in 0..=255u8 {
+        cases.push((exact(down(false, 3, 12, imm), false), format!("vcvtps2ph xmm3, xmm12, {imm}")));
+        cases.push((exact(down(true, 12, 3, imm), true), format!("vcvtps2ph xmm12, ymm3, {imm}")));
+    }
+    for (k, (mem, text)) in amodes().into_iter().enumerate() {
+        let r = (k % 15) as u8;
+        let op = sse::VCVTPH2PS;
+        cases.push((exact(MInst::VUnMem { op, rd: x(r), mem }, false), format!("vcvtph2ps xmm{r}, qword ptr {text}")));
+        cases.push((exact(MInst::VexUnMem256 { op, rd: x(r), mem }, true), format!("vcvtph2ps ymm{r}, xmmword ptr {text}")));
+    }
+    check_bytes("f16c", &cases);
+}
+
 #[test]
 fn avx_float_and_fma3_encodings_match_clang() {
     let ams = amodes();
