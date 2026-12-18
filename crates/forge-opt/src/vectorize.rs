@@ -119,6 +119,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let x86_64 = cx.decls.x86_64 || avx2;
     let target = Target {
         x86_64,
+        aarch64: cx.decls.aarch64 && !f.ptr_32 && !x86_64,
         avx2,
         widen_loads: (x86_64 || cx.decls.wasm_simd()) && o3,
         wide_uf: !f.ptr_32 && o3,
@@ -154,6 +155,8 @@ fn has_avx2(f: &Function, cx: &PassCtx) -> bool {
 /// What the target makes worthwhile.
 #[derive(Copy, Clone, Default)]
 struct Target {
+    /// AArch64 can sum adjacent byte counts with NEON widening pairwise adds.
+    aarch64: bool,
     /// Targeting x86-64 (SSE2..SSE4.2 baseline, optionally AVX2).
     x86_64: bool,
     /// Function enables AVX2 (native 256-bit `v256` integer/FP ops and per-lane variable shifts).
@@ -1020,6 +1023,8 @@ impl Analyzer<'_> {
                 let from = f.value_type(arg);
                 match op {
                     UnaryOp::NonNull => {}
+                    // Expanded in emit_body, never a wide VUnary in SLP or grouped plans.
+                    UnaryOp::Popcnt if self.target.aarch64 && from == rt && matches!(rt, Type::I16 | Type::I32 | Type::I64) => {}
                     UnaryOp::Bitcast if from.bits() == rt.bits() && (from.is_int() || from.is_float()) && (rt.is_int() || rt.is_float()) && rt.bits() <= 64 => {}
                     UnaryOp::Uext | UnaryOp::Sext if from.is_int() && rt.is_int() && from.bits() < rt.bits() && rt.bits() <= 64 => {
                         self.record_width(from)?;
@@ -1901,7 +1906,7 @@ pub(crate) fn const_addr_diff(
 }
 
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
-    let Target { x86_64, avx2, widen_loads, wide_uf, quick_uf2, stream_stores, max_uf, psadbw_widen } = target;
+    let Target { x86_64, avx2, widen_loads, wide_uf, quick_uf2, stream_stores, max_uf, psadbw_widen, .. } = target;
     let (&h, &b) = (chain.first()?, chain.last()?);
     if chain.len() > MAX_CHAIN {
         return None;
@@ -2685,9 +2690,17 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             ),
             _ => false,
         });
+    // Eight parts are paired before accumulation. Keep four independent
+    // accumulators for wide popcounts so every CNT chain can end in UADALP
+    // or UDOT directly into its accumulator.
+    let count_sum = |pk: &ParamKind| {
+        matches!(*pk, ParamKind::Red { op: BinaryOp::Iadd, x, .. }
+            if kinds.get(&x) == Some(&Kind::Vec)
+                && matches!(f.value_inst_data(x), Some(InstData::Unary { op: UnaryOp::Popcnt, ty: Type::I16 | Type::I32 | Type::I64, .. })))
+    };
     let mut uf = if part_major {
         pm_uf as u32
-    } else if wide && max_uf && n_ordered_fp_red == 0 && live(MAX_UF) <= MAX_UF_REGS {
+    } else if wide && max_uf && n_ordered_fp_red == 0 && live(MAX_UF) <= MAX_UF_REGS && !params.iter().any(count_sum) {
         MAX_UF as u32
     } else if wide && live(WIDE_UF) <= WIDE_UF_REGS {
         if n_ordered_fp_red > 0 && vec_bits == 256 { 2 } else { WIDE_UF as u32 }
@@ -4250,6 +4263,14 @@ impl Emitter<'_> {
                         UnaryOp::Trunc => {
                             let va = self.vec(f, arg, u);
                             self.emit_trunc_int(f, va, from, rt)
+                        }
+                        UnaryOp::Popcnt if rt != Type::I8 => {
+                            // CNT counts bytes. Each UADDLP doubles the lane width and
+                            // sums only bytes of the same original lane (at most 64 bits set).
+                            let arg = self.vec(f, arg, u);
+                            let counts = InstData::VUnary { op, shape: VecShape::I8x16, arg };
+                            let bytes = push(f, &mut self.vb_insts, counts, Type::V128);
+                            self.widen_pairs(f, bytes, Type::I8, rt, false)
                         }
                         UnaryOp::SToF | UnaryOp::UToF => {
                             let mut va = self.vec(f, arg, u);
@@ -7682,6 +7703,62 @@ block0(skip: i64, n: i64):
                 assert_eq!(steps(&optimized, &args) < steps(&original, &args), n >= vector_trips, "{args:?}");
             }
         }
+    }
+
+    #[test]
+    fn o3_wide_popcount_sums_keep_independent_accumulators() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            let src = fold_kernel(ty, "iadd", 0).replace("next = iadd acc, x", &format!("bits = popcnt.{ty} x\n  next = iadd acc, bits"));
+            let mut m = parse_module(&src).unwrap();
+            m.decls.aarch64 = true;
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            assert!(run(m.bodies[0].as_mut().unwrap(), &cx));
+            verify_module(&m).unwrap();
+            // Main loop plus one vector tail and the scalar remainder.
+            assert_eq!(kernel_loads(&m, ty), (if ty == Type::I8 { 9 } else { 5 }, 1));
+        }
+    }
+
+    #[test]
+    fn wide_popcount_uses_byte_counts_on_aarch64() {
+        for ty in [Type::I16, Type::I32, Type::I64] {
+            // Mix with the original lane: a sum of counts alone would miss permuted lanes.
+            let src = fold_kernel(ty, "iadd", 37).replace(
+                "next = iadd acc, x",
+                &format!("bits = popcnt.{ty} x\n  mixed = bxor bits, x\n  next = iadd acc, mixed"),
+            );
+            let mut original = parse_module(&src).unwrap();
+            verify_module(&original).unwrap();
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                for arm in [false, true] {
+                    original.decls.aarch64 = arm;
+                    original.decls.x86_64 = !arm;
+                    let mut m = original.clone();
+                    let cx = PassCtx { decls: &m.decls, level, attrs: None };
+                    let f = m.bodies[0].as_mut().unwrap();
+                    assert_eq!(run(f, &cx), arm, "{ty} {level:?} arm={arm}");
+                    if !arm {
+                        continue;
+                    }
+                    assert!(f.layout_insts().any(|(_, i)| matches!(
+                        f.inst(i),
+                        InstData::VUnary { op: UnaryOp::Popcnt, shape: VecShape::I8x16, .. }
+                    )));
+                    verify_module(&m).unwrap();
+                    for skip in [0, 1, 3] {
+                        for n in FOLD_LENS {
+                            let args = [Val::i64(skip * ty.bytes() as i64), Val::i64(n)];
+                            let before = run_outcome(&original, driver, &args, 100_000);
+                            assert!(before.result.is_ok());
+                            check_refines(&before, &run_outcome(&m, driver, &args, 100_000)).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        let wasm = wasm32_kernel("iadd", "iadd").replace("y = iadd x, k", "y = popcnt.i32 x");
+        assert!(!vectorize_kernel(&wasm).2);
     }
 
     #[test]
