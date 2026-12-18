@@ -1079,7 +1079,6 @@ fn finalized_sessions_under(incr_root: &Path) -> Vec<(String, String, PathBuf)> 
     found
 }
 
-#[cfg(unix)]
 fn collect_store_records(store_root: &Path, kind: &str) -> Vec<String> {
     let mut out = Vec::new();
     let dir = store_root.join("v2").join(kind);
@@ -1105,12 +1104,10 @@ fn collect_store_manifests(store_root: &Path) -> Vec<String> {
     collect_store_records(store_root, "units")
 }
 
-#[cfg(unix)]
 fn collect_store_incr_records(store_root: &Path) -> Vec<String> {
     collect_store_records(store_root, "incr")
 }
 
-#[cfg(unix)]
 fn collect_store_incr_packs(store_root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let packs = store_root.join("v2/incr-packs");
@@ -1130,7 +1127,6 @@ fn collect_store_incr_packs(store_root: &Path) -> Vec<PathBuf> {
     out
 }
 
-#[cfg(unix)]
 fn pending_ptrs_under(incr_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(incr_root.join(".forge-pending")) else {
@@ -1167,7 +1163,6 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
-#[cfg(unix)]
 const MULTI_MOD_WORKSPACE: &[(&str, &str)] = &[
     ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
     ("crates/big/Cargo.toml", "[package]\nname = \"big\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
@@ -1178,7 +1173,6 @@ const MULTI_MOD_WORKSPACE: &[(&str, &str)] = &[
     ("crates/app/src/main.rs", "fn main() { println!(\"{} {} {}\", big::origin(), big::a::fa(10), big::b::fb(10)); }\n"),
 ];
 
-#[cfg(unix)]
 fn write_multi_mod(root: &Path) {
     for (file, text) in MULTI_MOD_WORKSPACE {
         let path = root.join(file);
@@ -1737,20 +1731,231 @@ fn session_object_files(incr_root: &Path, name: &str) -> BTreeSet<(u64, u64)> {
     files
 }
 
+/// What became of each crate's incremental pack, in the order it happened.
+fn pack_fates(log: &str) -> Vec<(String, String)> {
+    log.lines()
+        .filter_map(|l| l.strip_prefix("forge:   incr-pack "))
+        .map(|l| {
+            let f: Vec<&str> = l.splitn(4, ' ').collect();
+            (f[0].to_string(), f[3].to_string())
+        })
+        .collect()
+}
+
+/// Whether units may take part: `-Zremap-cwd-prefix` needs a nightly rustc,
+/// or the plugin's.
+fn portable_sessions_available() -> bool {
+    std::env::var_os("FORGE_BACKEND").is_some()
+        || Command::new("rustc").arg("-vV").output().is_ok_and(|o| {
+            let vv = String::from_utf8_lossy(&o.stdout).into_owned();
+            vv.contains("nightly") || vv.contains("dev")
+        })
+}
+
+/// Every stored pack, uncompressed.
+fn unpacked_incr_packs(store_root: &Path) -> Vec<Vec<u8>> {
+    collect_store_incr_packs(store_root)
+        .iter()
+        .map(|p| zstd::stream::decode_all(fs::read(p).unwrap().as_slice()).unwrap())
+        .collect()
+}
+
+/// No stored pack names `dir`, as spelled or canonical, with either slash,
+/// in UTF-8 or UTF-16.
+fn assert_no_pack_names(store_root: &Path, dir: &Path) {
+    let real = plain_canonical(dir);
+    for data in unpacked_incr_packs(store_root) {
+        for path in [dir, &real] {
+            let path = path.to_str().unwrap();
+            for spelling in [path.to_string(), norm_slashes(path), path.replace('\\', r"\\")] {
+                let wide: Vec<u8> = spelling.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                assert!(!contains_bytes(&data, spelling.as_bytes()), "a pack names {spelling}");
+                assert!(!contains_bytes(&data, &wide), "a pack names {spelling} in UTF-16");
+            }
+        }
+    }
+}
+
+/// #1546: with `CARGO_TARGET_DIR` outside the workspace, a cold build stores
+/// its sessions, and the first edit in another checkout with another target
+/// directory starts from them. Nothing stored names either directory. Runs on
+/// Windows too, where LLVM's objects have no path without debug info.
+#[test]
+fn outside_target_dirs_share_incremental_packs_between_checkouts() {
+    if !portable_sessions_available() {
+        return;
+    }
+    let sandbox = Sandbox::new("outside-target-packs");
+    let outside = plain_canonical(&sandbox.0);
+    let (wt1, wt2) = (outside.join("wt1"), outside.join("wt2"));
+    // The second as `%TEMP%` spells it: a short name (`RUNNER~1`) on Windows CI.
+    let (target1, target2) = (outside.join("ext1"), sandbox.0.join("ext2"));
+    let store_root = sandbox.0.join("home/store");
+    for wt in [&wt1, &wt2] {
+        write_multi_mod(wt);
+        let manifest = wt.join("Cargo.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, format!("{text}[profile.dev]\ndebug = false\n")).unwrap();
+    }
+    let build = |cwd: &Path, target: &Path, extra: &[(&str, &str)]| {
+        let mut env = vec![("FORGE_STORE_INCREMENTAL", "1"), ("CARGO_TARGET_DIR", target.to_str().unwrap())];
+        env.extend_from_slice(extra);
+        let out = sandbox.forge(cwd, &["build", "-p", "big"], &env);
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        assert!(!log.contains("completely ignoring cache"), "{log}");
+        log
+    };
+
+    let log = build(&wt1, &target1, &[]);
+    assert_eq!(pack_fates(&log), [("big".into(), "stored".into())], "{log}");
+    assert!(log.contains("forge: incremental packs: 1 stored ("), "{log}");
+    assert_eq!(collect_store_incr_packs(&store_root).len(), 1);
+    assert_eq!(collect_store_incr_records(&store_root).len(), 1);
+    for dir in [&wt1, &target1] {
+        assert_no_pack_names(&store_root, dir);
+    }
+
+    // The other checkout takes the unit, and a pointer to its session.
+    let log = build(&wt2, &target2, &[]);
+    assert!(log.contains("forge:   hit big "), "{log}");
+    let incr2 = target2.join("debug/incremental");
+    assert!(finalized_sessions_under(&incr2).is_empty());
+    assert_eq!(pending_ptrs_under(&incr2).len(), 1, "{log}");
+
+    // Its first edit starts from the session the first checkout stored.
+    fs::write(wt2.join("crates/big/src/a.rs"), "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 99 }\n").unwrap();
+    let log = build(&wt2, &target2, &[("FORGE_TIME", "1")]);
+    assert_eq!(pack_fates(&log), [("big".into(), "restored".into())], "{log}");
+    assert!(log.lines().any(|l| l.starts_with("forge:   miss big ") && l.ends_with(" incremental")), "{log}");
+    assert!(pending_ptrs_under(&incr2).is_empty());
+    assert_eq!(finalized_sessions_under(&incr2).len(), 1);
+    // A cold build that stores its session from a directory spelled that way
+    // names neither spelling.
+    let (home, target3) = (outside.join("other-home"), sandbox.0.join("ext3"));
+    let all = build(&wt2, &target3, &[("FORGE_TIME", "1"), ("FORGE_HOME", home.to_str().unwrap())]);
+    assert_eq!(pack_fates(&all), [("big".into(), "stored".into())], "{all}");
+    for dir in [&wt2, &target3] {
+        assert_no_pack_names(&home.join("store"), dir);
+    }
+    if std::env::var_os("FORGE_BACKEND").is_some() {
+        // Forge's code does not depend on where it is written: only the
+        // edited module is compiled, of the three a build from nothing has.
+        let compiled = |log: &str| -> BTreeSet<String> {
+            log.lines().filter_map(|l| l.strip_prefix("[forge] cgu ")).filter_map(|l| Some(l.split_once(':')?.0.to_string())).collect()
+        };
+        assert_eq!(compiled(&log).len(), 1, "{log}");
+        assert!(compiled(&all).len() > 1, "{all}");
+    }
+    let log = build(&wt2, &target2, &[]);
+    assert!(!log.contains("forge:   miss "), "{log}");
+}
+
+/// The session of a crate that names its checkout or the target directory
+/// outside of it is never stored, even when the crate itself is, and the log
+/// says why.
+#[test]
+#[cfg(unix)]
+fn outside_target_dirs_never_store_a_session_that_names_them() {
+    if !portable_sessions_available() {
+        return;
+    }
+    let sandbox = Sandbox::new("outside-target-leaks");
+    let outside = sandbox.0.canonicalize().unwrap();
+    let (ws, target) = (outside.join("ws"), outside.join("ext"));
+    let store_root = sandbox.0.join("home/store");
+    write_multi_mod(&ws);
+    for (name, text) in [
+        ("place", "#[inline(never)] pub fn place() -> String { env!(\"CARGO_MANIFEST_DIR\").to_string() }\n"),
+        ("place_length", "pub const LENGTH: usize = env!(\"CARGO_MANIFEST_DIR\").len();\n"),
+        ("mark", "#[inline(never)] pub fn mark() -> String { env!(\"MARK\").to_string() }\n"),
+        ("mark_length", "pub const LENGTH: usize = env!(\"MARK\").len();\n"),
+        ("generated", "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n"),
+    ] {
+        let dir = ws.join("crates").join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")).unwrap();
+        fs::write(dir.join("src/lib.rs"), text).unwrap();
+    }
+    fs::write(ws.join("crates/generated/build.rs"), FILES.iter().find(|(f, _)| *f == "crates/generated/build.rs").unwrap().1).unwrap();
+
+    let mark = target.join("mark");
+    let env = [("FORGE_STORE_INCREMENTAL", "1"), ("CARGO_TARGET_DIR", target.to_str().unwrap()), ("MARK", mark.to_str().unwrap())];
+    let out = sandbox.forge(&ws, &["build"], &env);
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    let fates = pack_fates(&log);
+    let fate = |name: &str| fates.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name}: {log}")).1.as_str();
+    let unit = |name: &str, why: &str| {
+        let miss = format!("forge:   miss {name} ");
+        assert!(log.lines().any(|l| l.starts_with(&miss) && l.ends_with(&format!(" {why}"))), "{name}: {log}");
+    };
+    assert_eq!(fate("big"), "stored");
+    let names_checkout = format!("skipped: the session names {}", ws.display());
+    let names_target = "skipped: the crate is not stored (output embeds the target directory)";
+    for name in ["place", "place_length"] {
+        unit(name, "stored for this checkout only");
+        assert_eq!(fate(name), names_checkout, "{name}: {log}");
+    }
+    for name in ["mark", "mark_length"] {
+        unit(name, "output embeds the target directory");
+        assert_eq!(fate(name), names_target, "{name}: {log}");
+    }
+    unit("generated", "stored");
+    let out_dir = "the crate has a build script, and its OUT_DIR is in the target directory";
+    assert_eq!(fate("generated"), format!("skipped: {out_dir}"));
+    // The end of the build says it once for each reason.
+    for line in [
+        format!("forge:      2  the session names {}: ", ws.display()),
+        "forge:      2  the crate is not stored (output embeds the target directory): ".into(),
+        format!("forge:      1  {out_dir}: generated"),
+    ] {
+        assert!(log.contains(&line), "{line}\n{log}");
+    }
+    assert!(!collect_store_incr_packs(&store_root).is_empty());
+    for dir in [&ws, &target] {
+        assert_no_pack_names(&store_root, dir);
+    }
+
+    // Each crate still has its own session to start the next edit from.
+    let sessions = finalized_sessions_under(&target.join("debug/incremental"));
+    for name in ["place_length", "generated"] {
+        assert!(sessions.iter().any(|(c, _, _)| c.starts_with(&format!("{name}-"))), "{name}: {sessions:?}");
+    }
+
+    // `forge timings` says it without `FORGE_VERBOSE`, a plain build does not.
+    // The cargo of this test: the default toolchain may be a stable one.
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| env!("CARGO").into());
+    let backend = std::env::var("FORGE_BACKEND").ok();
+    for (subcommand, says) in [("timings", true), ("build", false)] {
+        let (home, target) = (outside.join(format!("{subcommand}-home")), outside.join(format!("{subcommand}-ext")));
+        let mut env = env.to_vec();
+        env.extend([("FORGE_HOME", home.to_str().unwrap()), ("CARGO_TARGET_DIR", target.to_str().unwrap()), ("CARGO_NET_OFFLINE", "true")]);
+        env.push(("FORGE_CARGO", &cargo));
+        let mut args = vec![subcommand];
+        match &backend {
+            Some(plugin) => env.push(("FORGE_BACKEND", plugin)),
+            None => args.push("--llvm"),
+        }
+        let out = sandbox.forge_cmd(&ws, &args, &env);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert_eq!(log.contains("forge: incremental packs: "), says, "{subcommand}: {log}");
+        assert_eq!(log.contains(&format!("forge:      1  {out_dir}: generated")), says, "{subcommand}: {log}");
+    }
+}
+
 /// #1346: `FORGE_STORE_INCREMENTAL=1` with `CARGO_TARGET_DIR` outside the
 /// workspace. A cold miss warms the checkout's own incremental directory and
 /// subsequent edits reuse that session: rustc links unchanged CGU `.o` files
-/// from the previous session into the new one. The session names the checkout,
-/// so nothing of it goes to the store, and another checkout still hits the
-/// units. Explicitly disabling the option leaves no session.
+/// from the previous session into the new one. The cold session goes to the
+/// store, and serves the same target directory once it is emptied.
+/// Explicitly disabling the option leaves no session.
 #[test]
 #[cfg(unix)]
 fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
-    let rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    let is_nightly = rustc_vv.contains("nightly") || rustc_vv.contains("dev");
     let use_llvm_only = std::env::var_os("FORGE_BACKEND").is_none();
-    // Units take part where `-Zremap-cwd-prefix` may be used.
-    if !is_nightly && use_llvm_only {
+    if !portable_sessions_available() {
         return;
     }
     let sandbox = Sandbox::new("outside-target-incr");
@@ -1780,18 +1985,22 @@ fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
     }
     let cold = session_object_files(&incr1, "big");
     assert!(!cold.is_empty(), "expected `.o` files in session for `big` in {}", incr1.display());
-    assert!(collect_store_incr_records(&store_root).is_empty(), "a session naming the checkout was stored");
+    let stored = collect_store_incr_packs(&store_root);
+    assert!(!stored.is_empty());
+    for dir in [&wt1, &target1] {
+        assert_no_pack_names(&store_root, dir);
+    }
     assert!(pending_ptrs_under(&incr1).is_empty());
     assert!(no_fresh_dirs(&incr1));
 
     // 2. Another checkout, with its own target directory, hits the units
-    //    and gets no session or pointer.
+    //    and gets pointers to their sessions.
     let (hits, misses) = build(&wt2, &on(&target2));
     assert!(hits.is_superset(&set(&["big", "app"])), "{hits:?} {misses:?}");
     assert!(misses.is_empty(), "{misses:?}");
     assert_eq!(run(&target2.join("debug/app")), "crates/big/src/lib.rs 11 37");
     assert!(finalized_sessions_under(&incr2).is_empty());
-    assert!(pending_ptrs_under(&incr2).is_empty());
+    assert!(pending_ptrs_under(&incr2).iter().any(|p| p.starts_with("big-")));
 
     // 3. Edit #1 in wt1 is incremental, from the cold session.
     fs::write(wt1.join("crates/big/src/a.rs"), "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 99 }\n").unwrap();
@@ -1807,7 +2016,7 @@ fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
         assert!(!cold.is_disjoint(&warm1), "rustc did not reuse a cold `.o` object of `big` on Edit #1");
     }
     assert_eq!(run(&target1.join("debug/app")), "crates/big/src/lib.rs 109 37");
-    assert!(collect_store_incr_records(&store_root).is_empty());
+    assert_eq!(collect_store_incr_packs(&store_root), stored);
     assert!(no_fresh_dirs(&incr1));
 
     // 4. Edit #2 in wt1 keeps reusing unchanged CGU `.o` objects across edits.
@@ -1823,12 +2032,31 @@ fn store_incremental_with_an_outside_target_dir_warms_the_first_edit() {
         assert!(!cold.is_disjoint(&warm2), "cold unchanged `.o` object of `big` was not reused through Edit #2");
     }
     assert_eq!(run(&target1.join("debug/app")), "crates/big/src/lib.rs 133 37");
-    assert!(collect_store_incr_records(&store_root).is_empty());
+    assert_eq!(collect_store_incr_packs(&store_root), stored);
     assert!(no_fresh_dirs(&incr1));
 
     // 5. And the next build has nothing to do.
     let (hits, misses) = build(&wt1, &on(&target1));
     assert!(hits.is_empty() && misses.is_empty(), "{hits:?} {misses:?}");
+
+    // 6. Emptied, target1 gets the units back, and an edit starts from the
+    //    stored session: LLVM's unchanged objects are used as they are.
+    fs::remove_dir_all(&target1).unwrap();
+    fs::write(wt1.join("crates/big/src/a.rs"), fs::read(wt2.join("crates/big/src/a.rs")).unwrap()).unwrap();
+    let (hits, misses) = build(&wt1, &on(&target1));
+    assert!(hits.is_superset(&set(&["big", "app"])) && misses.is_empty(), "{hits:?} {misses:?}");
+    assert!(finalized_sessions_under(&incr1).is_empty());
+    fs::write(wt1.join("crates/big/src/a.rs"), "#[inline(never)] pub fn fa(x: u32) -> u32 { x + 99 }\n").unwrap();
+    let env = [("FORGE_STORE_INCREMENTAL", "1"), ("CARGO_TARGET_DIR", target1.to_str().unwrap()), ("RUSTC_LOG", "rustc_codegen_ssa::base=info")];
+    let out = sandbox.forge(&wt1, &["build"], if use_llvm_only { &env } else { &env[..2] });
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(pack_fates(&log).contains(&("big".into(), "restored".into())), "{log}");
+    assert!(!log.contains("completely ignoring cache"), "{log}");
+    if use_llvm_only {
+        assert!(log.contains("codegen_instance(fa)") && !log.contains("codegen_instance(fb)"), "{log}");
+    }
+    assert_eq!(run(&target1.join("debug/app")), "crates/big/src/lib.rs 109 37");
 
     // Explicit opt-out also disables local warming.
     let wt3 = sandbox.0.join("wt3");
@@ -1959,7 +2187,7 @@ fn build_dir_in_cargo_config_and_env_resolves_for_cold_detection_and_incr_packs(
 
     // 2. Machine-wide external `build.build-dir = "<outside>/{workspace-path-hash}"` in
     //    `$CARGO_HOME/config.toml` resolves via cargo metadata, treats cold builds as cold,
-    //    stores compiled units across worktrees, and warms the local incremental session.
+    //    stores compiled units and packs across worktrees, and warms the local incremental session.
     {
         let sandbox = Sandbox::new("bd-external-hash");
         let outside = plain_canonical(&sandbox.0);
@@ -1982,6 +2210,9 @@ fn build_dir_in_cargo_config_and_env_resolves_for_cold_detection_and_incr_packs(
         assert!(hits1.is_empty(), "{hits1:?}");
         for name in ["big", "app"] {
             assert!(misses1.iter().any(|m| m == &(name.into(), "stored".into())), "{name}: {misses1:?}");
+        }
+        if expect_packs {
+            assert!(!collect_store_incr_packs(&sandbox.0.join("home/store")).is_empty());
         }
         // Second worktree gets full store hits from `v2/units/`.
         let (hits2, misses2) = sandbox.build(&wt2, &["build"], &env);
@@ -2056,7 +2287,7 @@ fn target_dir_config_and_env_resolve_for_cold_detection_and_incr_packs() {
         }
     }
 
-    // 2. `CARGO_TARGET_DIR` inside workspace writes `v2/incr-packs/`, and outside workspace
+    // 2. `CARGO_TARGET_DIR` inside or outside the workspace writes `v2/incr-packs/`,
     //    stores compiled units and warms the local incremental session.
     {
         let sandbox = Sandbox::new("td-env");
@@ -2103,6 +2334,7 @@ fn target_dir_config_and_env_resolve_for_cold_detection_and_incr_packs() {
                     .any(|(c, _, _)| c.starts_with("big-")),
                 "expected warmed local incremental session under external CARGO_TARGET_DIR"
             );
+            assert!(!collect_store_incr_packs(&home_out.join("store")).is_empty());
         }
     }
 }
