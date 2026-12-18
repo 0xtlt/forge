@@ -948,7 +948,7 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 /// ([`InlinePolicy::size_level`] above 0), where a smaller binary is the
 /// point (wasm32 modules most of all, whose `memcmp`/`memory.copy` are a
 /// call or one instruction).
-pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch", "tail_dup"];
+pub const SIZE_SKIPPED: &[&str] = &["peel", "tagsplit", "branch_dup", "slice_cmp", "small_copy", "loop_unswitch", "pgo_switch_peel", "tail_dup"];
 
 /// [`pipeline_early`] or [`pipeline_late`] for a size level: without
 /// [`SIZE_SKIPPED`] when it is above 0.
@@ -1552,7 +1552,13 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             fastpath::run(module, level, win64, !windows && !triple.starts_with("wasm"));
             record("fastpath", t0);
         }
-        if !module.decls.ptr_32 {
+        // Hot/cold splitting adds cold helper prologues, call stubs, alignment
+        // padding, and FDEs. When the root policy is not `-Copt-level=z`
+        // (`policy.size_level() < 2`), `pgo_split::run` enforces per-function
+        // `MinSize` gating so O2/O3 functions still split while `-Oz` deps do
+        // not; with an `-Oz` root (`policy.size_level() >= 2`), skip splitting
+        // for the whole module (matching `effective_size_level`).
+        if policy.size_level() < 2 && !module.decls.ptr_32 {
             let t0 = timing.then(Instant::now);
             pgo_split::run(module);
             record("pgo_split", t0);

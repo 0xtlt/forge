@@ -108,7 +108,9 @@ struct RegionPlan {
     nounwind: bool,
 }
 
-/// Outlines qualifying zero-count cold regions from hot functions across `m`.
+/// Outlines qualifying zero-count cold regions from hot functions across `m`,
+/// skipping `OptSize::MinSize` (`-Oz`) functions while preserving splitting for
+/// `OptSize::None` and `OptSize::Size` (`-Os`) functions.
 pub fn run(m: &mut Module) -> PgoSplitStats {
     let mut stats = PgoSplitStats::default();
     if disabled() || m.decls.ptr_32 {
@@ -122,6 +124,7 @@ pub fn run(m: &mut Module) -> PgoSplitStats {
         .filter_map(|(i, b)| {
             let f = b.as_ref()?;
             if crate::pgo::has_hot_pgo(f)
+                && f.opt_size.level() < 2
                 && f.layout.len() >= 3
                 && f.sig.variadic_from.is_none()
                 && !m.decls.funcs[i].name.contains(".cold.")
@@ -1438,5 +1441,175 @@ block2:
                 "cold block calling {helper} must not be re-outlined by pgo_split"
             );
         }
+    }
+
+    #[test]
+    fn skips_minsize_functions_while_splitting_speed_functions() {
+        let ir = r#"
+decl @cold_sink(i64) -> i64 import
+func @hot_fn(i64, i8) -> i64 export {
+block0(x: i64, fail: i8):
+  brif fail, block1, block2
+block1:
+  k = iconst.i64 5
+  a1 = iadd x, k
+  a2 = imul a1, k
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  a9 = iadd a8, k
+  r = call @cold_sink(a9)
+  return r
+block2:
+  return x
+}
+"#;
+        let run_direct = |opt_size: OptSize| -> (PgoSplitStats, bool) {
+            let mut m = parse_module(ir).unwrap();
+            verify_module(&m).unwrap();
+            let fid = m.decls.func_by_name("hot_fn").unwrap();
+            let f = m.bodies[fid.index()].as_mut().unwrap();
+            f.opt_size = opt_size;
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![0u64; f.blocks.len()];
+            let by_layout = [1000, 0, 1000];
+            for (i, &b) in f.layout.iter().enumerate() {
+                counts[b.index()] = by_layout[i];
+            }
+            f.pgo_block_counts = counts;
+            let stats = run(&mut m);
+            verify_module(&m).unwrap();
+            (stats, m.decls.func_by_name("hot_fn.cold.0").is_some())
+        };
+
+        let (speed_stats, speed_has_cold) = run_direct(OptSize::None);
+        assert_eq!(speed_stats.funcs_split, 1, "OptSize::None hot function must still split");
+        assert_eq!(speed_stats.regions_outlined, 1);
+        assert!(speed_has_cold);
+
+        // `pgo_split` only skips `-Oz` (`OptSize::MinSize`); `-Os` (`OptSize::Size`) still splits.
+        let (size_stats, size_has_cold) = run_direct(OptSize::Size);
+        assert_eq!(size_stats.funcs_split, 1, "OptSize::Size (-Os) hot function must still split");
+        assert_eq!(size_stats.regions_outlined, 1);
+        assert!(size_has_cold);
+
+        let (minsize_stats, minsize_has_cold) = run_direct(OptSize::MinSize);
+        assert_eq!(minsize_stats.funcs_split, 0, "OptSize::MinSize hot function must not split");
+        assert_eq!(minsize_stats.regions_outlined, 0);
+        assert!(!minsize_has_cold);
+
+        // Mixed-profile module under Default/Size policy splits OptSize::None and OptSize::Size
+        // while skipping OptSize::MinSize; whole-module MinSize policy (-Oz) skips splitting on all functions.
+        let mixed_ir = r#"
+decl @hot_work(i64) -> i64 import
+decl @cold_sink(i64) -> i64 import
+func @hot_speed(i64, i8) -> i64 export {
+block0(x: i64, fail: i8):
+  brif fail, block1, block2
+block1:
+  k = iconst.i64 5
+  a1 = iadd x, k
+  a2 = imul a1, k
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  a9 = iadd a8, k
+  r = call @cold_sink(a9)
+  return r
+block2:
+  h = call @hot_work(x)
+  return h
+}
+func @hot_size(i64, i8) -> i64 export {
+  opt_size s
+block0(x: i64, fail: i8):
+  brif fail, block1, block2
+block1:
+  k = iconst.i64 6
+  a1 = iadd x, k
+  a2 = imul a1, k
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  a9 = iadd a8, k
+  r = call @cold_sink(a9)
+  return r
+block2:
+  h = call @hot_work(x)
+  return h
+}
+func @hot_minsize(i64, i8) -> i64 export {
+  opt_size z
+block0(x: i64, fail: i8):
+  brif fail, block1, block2
+block1:
+  k = iconst.i64 7
+  a1 = iadd x, k
+  a2 = imul a1, k
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  a9 = iadd a8, k
+  r = call @cold_sink(a9)
+  return r
+block2:
+  h = call @hot_work(x)
+  return h
+}
+"#;
+        let run_pipeline = |policy: crate::InlinePolicy| -> (bool, bool, bool) {
+            let mut m = parse_module(mixed_ir).unwrap();
+            for name in ["hot_speed", "hot_size", "hot_minsize"] {
+                let fid = m.decls.func_by_name(name).unwrap();
+                let f = m.bodies[fid.index()].as_mut().unwrap();
+                f.pgo_entry_count = Some(1000);
+                let mut counts = vec![0u64; f.blocks.len()];
+                for (i, &b) in f.layout.iter().enumerate() {
+                    counts[b.index()] = [1000, 0, 1000][i];
+                }
+                f.pgo_block_counts = counts;
+            }
+            crate::optimize_module_hooked_for_target(
+                &mut m,
+                crate::OptLevel::O2,
+                None,
+                "x86_64-unknown-linux-gnu",
+                policy,
+            );
+            verify_module(&m).unwrap();
+            (
+                m.decls.func_by_name("hot_speed.cold.0").is_some(),
+                m.decls.func_by_name("hot_size.cold.0").is_some(),
+                m.decls.func_by_name("hot_minsize.cold.0").is_some(),
+            )
+        };
+
+        assert_eq!(
+            run_pipeline(crate::InlinePolicy::Default),
+            (true, true, false),
+            "mixed module at O2 must split OptSize::None and OptSize::Size and skip OptSize::MinSize"
+        );
+        assert_eq!(
+            run_pipeline(crate::InlinePolicy::Size),
+            (true, true, false),
+            "Size (-Os) policy must still split non-MinSize functions and skip OptSize::MinSize"
+        );
+        assert_eq!(
+            run_pipeline(crate::InlinePolicy::MinSize),
+            (false, false, false),
+            "whole-module MinSize (-Oz) must skip pgo_split on all functions"
+        );
     }
 }

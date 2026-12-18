@@ -12,8 +12,8 @@ use forge_ir::pgo::{
 };
 use forge_ir::{
     AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall, DataId, DataKind, DataReloc, FuncId,
-    Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind, Module, Signature,
-    SwitchData, Symbol, Type, Value,
+    Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind, Module, OptSize,
+    Signature, SwitchData, Symbol, Type, Value,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -1569,16 +1569,18 @@ const MIN_SWITCH_PEEL_COUNT: u64 = 64;
 
 /// Per-function optimization pass: peels one or two dominant contiguous case
 /// ranges of a hot multi-way `Switch` into direct compare-and-branch checks
-/// ahead of the jump table / binary search. Selection uses execution-count
-/// lower bounds: a primary range needs 60% of the switch count, then a second
-/// needs 32 executions and 50% of the remainder. Alternatively, two ranges
-/// without a 60% primary need 60% combined and at least 25% / 20% individually.
+/// ahead of the jump table / binary search. Skips `OptSize::Size` (`-Os`) and
+/// `OptSize::MinSize` (`-Oz`) functions to match `SIZE_SKIPPED`. Selection uses
+/// execution-count lower bounds: a primary range needs 60% of the switch count,
+/// then a second needs 32 executions and 50% of the remainder. Alternatively,
+/// two ranges without a 60% primary need 60% combined and at least 25% / 20%
+/// individually.
 pub fn peel_hot_switches(f: &mut Function, _cx: &crate::PassCtx) -> bool {
     peel_hot_switches_func(f)
 }
 
 pub fn peel_hot_switches_func(f: &mut Function) -> bool {
-    if !has_hot_pgo(f) || f.layout.len() < 2 {
+    if !has_hot_pgo(f) || f.opt_size != OptSize::None || f.layout.len() < 2 {
         return false;
     }
     repair_block_counts(f);
@@ -2544,5 +2546,199 @@ block3:
         for (k, &c) in [0i8, 1].iter().enumerate() {
             assert_eq!(i2.call("long_chain", &[forge_interp::Val::i8(c)]).unwrap(), before[k]);
         }
+    }
+
+    #[test]
+    fn pgo_switch_peel_skips_minsize_functions_and_keeps_speed_functions() {
+        let ir = r#"
+decl @arm(i32) -> i32 import
+func @dispatch(i32) -> i32 export {
+block0(tag: i32):
+  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
+block1:
+  v1 = iconst.i32 10
+  r1 = call @arm(v1)
+  return r1
+block2:
+  v2 = iconst.i32 20
+  r2 = call @arm(v2)
+  return r2
+block3:
+  v3 = iconst.i32 30
+  r3 = call @arm(v3)
+  return r3
+block4:
+  v4 = iconst.i32 40
+  r4 = call @arm(v4)
+  return r4
+block5:
+  v5 = iconst.i32 50
+  r5 = call @arm(v5)
+  return r5
+block6:
+  v6 = iconst.i32 99
+  r6 = call @arm(v6)
+  return r6
+}
+"#;
+        let run_direct = |opt_size: forge_ir::OptSize| -> (bool, bool) {
+            let mut m = parse_module(ir).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            f.opt_size = opt_size;
+            let blks = f.layout.clone();
+            f.pgo_entry_count = Some(1000);
+            let mut counts = vec![0u64; f.blocks.len()];
+            for (layout_i, cnt) in [(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)] {
+                counts[blks[layout_i].index()] = cnt;
+            }
+            f.pgo_block_counts = counts;
+            let changed = peel_hot_switches_func(f);
+            let entry = f.entry_block().unwrap();
+            let entry_is_brif = matches!(f.inst(f.terminator(entry).unwrap()), InstData::Brif { .. });
+            verify_module(&m).unwrap();
+            (changed, entry_is_brif)
+        };
+
+        assert_eq!(
+            run_direct(forge_ir::OptSize::None),
+            (true, true),
+            "OptSize::None hot switch must still be peeled"
+        );
+        assert_eq!(
+            run_direct(forge_ir::OptSize::Size),
+            (false, false),
+            "OptSize::Size (-Os) hot switch must not be peeled"
+        );
+        assert_eq!(
+            run_direct(forge_ir::OptSize::MinSize),
+            (false, false),
+            "OptSize::MinSize (-Oz) hot switch must not be peeled"
+        );
+
+        let mixed_ir = r#"
+decl @arm0(i32) -> i32 import
+decl @arm1(i32) -> i32 import
+decl @arm2(i32) -> i32 import
+decl @arm3(i32) -> i32 import
+decl @arm4(i32) -> i32 import
+decl @arm_def(i32) -> i32 import
+func @dispatch_speed(i32) -> i32 export {
+block0(tag: i32):
+  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
+block1:
+  r1 = call @arm0(tag)
+  return r1
+block2:
+  r2 = call @arm1(tag)
+  return r2
+block3:
+  r3 = call @arm2(tag)
+  return r3
+block4:
+  r4 = call @arm3(tag)
+  return r4
+block5:
+  r5 = call @arm4(tag)
+  return r5
+block6:
+  r6 = call @arm_def(tag)
+  return r6
+}
+func @dispatch_size(i32) -> i32 export {
+  opt_size s
+block0(tag: i32):
+  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
+block1:
+  r1 = call @arm0(tag)
+  return r1
+block2:
+  r2 = call @arm1(tag)
+  return r2
+block3:
+  r3 = call @arm2(tag)
+  return r3
+block4:
+  r4 = call @arm3(tag)
+  return r4
+block5:
+  r5 = call @arm4(tag)
+  return r5
+block6:
+  r6 = call @arm_def(tag)
+  return r6
+}
+func @dispatch_minsize(i32) -> i32 export {
+  opt_size z
+block0(tag: i32):
+  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
+block1:
+  r1 = call @arm0(tag)
+  return r1
+block2:
+  r2 = call @arm1(tag)
+  return r2
+block3:
+  r3 = call @arm2(tag)
+  return r3
+block4:
+  r4 = call @arm3(tag)
+  return r4
+block5:
+  r5 = call @arm4(tag)
+  return r5
+block6:
+  r6 = call @arm_def(tag)
+  return r6
+}
+"#;
+        let run_pipeline = |policy: crate::InlinePolicy| -> (bool, bool, bool) {
+            let mut m = parse_module(mixed_ir).unwrap();
+            for name in ["dispatch_speed", "dispatch_size", "dispatch_minsize"] {
+                let fid = m.decls.func_by_name(name).unwrap();
+                let f = m.bodies[fid.index()].as_mut().unwrap();
+                let blks = f.layout.clone();
+                f.pgo_entry_count = Some(1000);
+                let mut counts = vec![0u64; f.blocks.len()];
+                for (layout_i, cnt) in [(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)] {
+                    counts[blks[layout_i].index()] = cnt;
+                }
+                f.pgo_block_counts = counts;
+            }
+            crate::optimize_module_hooked_for_target(
+                &mut m,
+                crate::OptLevel::O2,
+                None,
+                "x86_64-unknown-linux-gnu",
+                policy,
+            );
+            verify_module(&m).unwrap();
+            let entry_peeled = |name: &str| {
+                let fid = m.decls.func_by_name(name).unwrap();
+                let f = m.body(fid).unwrap();
+                let entry = f.entry_block().unwrap();
+                matches!(f.inst(f.terminator(entry).unwrap()), InstData::Brif { .. })
+            };
+            (
+                entry_peeled("dispatch_speed"),
+                entry_peeled("dispatch_size"),
+                entry_peeled("dispatch_minsize"),
+            )
+        };
+
+        assert_eq!(
+            run_pipeline(crate::InlinePolicy::Default),
+            (true, false, false),
+            "mixed module at O2 must peel OptSize::None and skip OptSize::Size and OptSize::MinSize"
+        );
+        assert_eq!(
+            run_pipeline(crate::InlinePolicy::Size),
+            (false, false, false),
+            "whole-module Size (-Os) must skip pgo_switch_peel on all functions"
+        );
+        assert_eq!(
+            run_pipeline(crate::InlinePolicy::MinSize),
+            (false, false, false),
+            "whole-module MinSize (-Oz) must skip pgo_switch_peel on all functions"
+        );
     }
 }

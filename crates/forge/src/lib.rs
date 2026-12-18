@@ -327,6 +327,18 @@ pub fn compile_module_hooked(
         }
         forge_opt::inline::remove_dead_functions(&mut module);
     }
+    // Propagate the module's inline policy to individual bodies before post-opt
+    // PGO and codegen, preserving stricter per-crate settings imported by LTO.
+    let size = match opts.inline_policy {
+        InlinePolicy::Size => ir::OptSize::Size,
+        InlinePolicy::MinSize => ir::OptSize::MinSize,
+        _ => ir::OptSize::None,
+    };
+    if size != ir::OptSize::None {
+        for f in module.bodies.iter_mut().flatten() {
+            f.opt_size = f.opt_size.max(size);
+        }
+    }
     let pgo_layout = match &opts.pgo {
         PgoMode::Off => None,
         PgoMode::Gen { output_path, atomic } => {
@@ -380,18 +392,6 @@ pub fn compile_module_hooked(
             Some(layout)
         }
     };
-    // The backend sees individual bodies, not the module's inline policy.
-    // Preserve stricter per-crate settings imported by LTO.
-    let size = match opts.inline_policy {
-        InlinePolicy::Size => ir::OptSize::Size,
-        InlinePolicy::MinSize => ir::OptSize::MinSize,
-        _ => ir::OptSize::None,
-    };
-    if size != ir::OptSize::None {
-        for f in module.bodies.iter_mut().flatten() {
-            f.opt_size = f.opt_size.max(size);
-        }
-    }
     lap("prepare");
     let started = phase_start();
     let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();
@@ -1074,6 +1074,159 @@ block2:
             assert!(found_hot, "{triple}: missing hot_entry");
             assert!(found_cold_split, "{triple}: expected outlined hot_entry.cold.* in cold section");
         }
+    }
+
+    #[test]
+    fn post_opt_pgo_respects_inline_policy_for_splitting_and_switch_peeling() {
+        use object::{Object, ObjectSymbol};
+        let ir = r#"
+decl @ext_work(i64) -> i64 import
+decl @arm0(i32) -> i32 import
+decl @arm1(i32) -> i32 import
+decl @arm2(i32) -> i32 import
+decl @arm3(i32) -> i32 import
+decl @arm4(i32) -> i32 import
+decl @arm_def(i32) -> i32 import
+func @hot_entry(i64, i8) -> i64 export {
+block0(x: i64, fail: i8):
+  brif fail, block1, block2
+block1:
+  k1 = iconst.i64 3
+  a1 = iadd x, k1
+  a2 = imul a1, k1
+  a3 = bxor a2, x
+  a4 = iadd a3, a1
+  a5 = imul a4, k1
+  a6 = isub a5, x
+  a7 = iadd a6, a3
+  a8 = bxor a7, a5
+  a9 = iadd a8, k1
+  a10 = imul a9, a2
+  a11 = iadd a10, a4
+  return a11
+block2:
+  r = call @ext_work(x)
+  return r
+}
+func @hot_dispatch(i32) -> i32 export {
+block0(tag: i32):
+  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
+block1:
+  r1 = call @arm0(tag)
+  return r1
+block2:
+  r2 = call @arm1(tag)
+  return r2
+block3:
+  r3 = call @arm2(tag)
+  return r3
+block4:
+  r4 = call @arm3(tag)
+  return r4
+block5:
+  r5 = call @arm4(tag)
+  return r5
+block6:
+  r6 = call @arm_def(tag)
+  return r6
+}
+"#;
+        let base_mod = ir::parse::parse_module(ir).unwrap();
+
+        let split_fid = base_mod.decls.func_by_name("hot_entry").unwrap();
+        let split_fn = base_mod.body(split_fid).unwrap();
+        let split_mst = forge_opt::pgo::CfgMst::build(split_fn);
+        let mut split_counters = vec![0u64; split_mst.num_counters as usize];
+        for e in &split_mst.edges {
+            if let Some(ci) = e.counter_idx
+                && ((e.src == split_mst.v_root && e.dst == 0)
+                    || (e.src == 0 && split_mst.rpo[e.dst] == split_fn.layout[2])
+                    || (e.dst == split_mst.v_root && split_mst.rpo[e.src] == split_fn.layout[2]))
+            {
+                split_counters[ci as usize] = 1000;
+            }
+        }
+
+        let sw_fid = base_mod.decls.func_by_name("hot_dispatch").unwrap();
+        let sw_fn = base_mod.body(sw_fid).unwrap();
+        let sw_mst = forge_opt::pgo::CfgMst::build(sw_fn);
+        let mut sw_block_counts = vec![0u64; sw_fn.blocks.len()];
+        for (layout_i, cnt) in [(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)] {
+            sw_block_counts[sw_fn.layout[layout_i].index()] = cnt;
+        }
+        let mut sw_counters = vec![0u64; sw_mst.num_counters as usize];
+        for e in &sw_mst.edges {
+            let Some(ci) = e.counter_idx else { continue };
+            sw_counters[ci as usize] = if e.src == sw_mst.v_root && e.dst == 0 {
+                1000
+            } else if e.src == 0 {
+                sw_block_counts[sw_mst.rpo[e.dst].index()]
+            } else if e.dst == sw_mst.v_root {
+                sw_block_counts[sw_mst.rpo[e.src].index()]
+            } else {
+                0
+            };
+        }
+
+        let profile = std::sync::Arc::new(ir::pgo::PgoProfile::from_entries(vec![
+            ir::pgo::FuncProfile {
+                name: "hot_entry".into(),
+                cfg_hash: ir::pgo::cfg_hash(split_fn),
+                num_blocks: split_mst.rpo.len() as u32,
+                num_counters: split_mst.num_counters,
+                counters: split_counters,
+            },
+            ir::pgo::FuncProfile {
+                name: "hot_dispatch".into(),
+                cfg_hash: ir::pgo::cfg_hash(sw_fn),
+                num_blocks: sw_mst.rpo.len() as u32,
+                num_counters: sw_mst.num_counters,
+                counters: sw_counters,
+            },
+        ]));
+
+        // Pass an `after_inline` hook to force the post-opt PGO path.
+        let run_hooked = |inline_policy: InlinePolicy| -> (bool, bool) {
+            let opts = CompileOptions {
+                triple: "x86_64-unknown-linux-gnu".to_string(),
+                opt_level: OptLevel::O2,
+                inline_policy,
+                verify: true,
+                threads: 1,
+                relocatable_jump_tables: true,
+                pgo: PgoMode::Use(profile.clone()),
+                ..Default::default()
+            };
+            let mut hook = |_: &ir::Module| {};
+            let (bytes, _) = compile_module_hooked(base_mod.clone(), &opts, Some(&mut hook))
+                .unwrap_or_else(|e| panic!("hooked PGO compile failed for {inline_policy:?}: {e}"));
+            let obj = object::File::parse(&*bytes).unwrap();
+            let has_cold_split = obj
+                .symbols()
+                .filter_map(|s| s.name().ok())
+                .any(|n| n.contains("hot_entry.cold."));
+            // With `relocatable_jump_tables: true`, an unpeeled 5-case dense switch
+            // emits `.rodata.hot_dispatch`; peeling 2 dominant cases leaves 3 cases
+            // and eliminates the jump table section.
+            let has_jump_table = obj.section_by_name(".rodata.hot_dispatch").is_some();
+            (has_cold_split, !has_jump_table)
+        };
+
+        assert_eq!(
+            run_hooked(InlinePolicy::Default),
+            (true, true),
+            "post-opt PGO at Default must split hot_entry and peel hot_dispatch"
+        );
+        assert_eq!(
+            run_hooked(InlinePolicy::Size),
+            (true, false),
+            "post-opt PGO at Size (-Os) must still split hot_entry and skip peeling hot_dispatch"
+        );
+        assert_eq!(
+            run_hooked(InlinePolicy::MinSize),
+            (false, false),
+            "post-opt PGO at MinSize (-Oz) must skip both splitting and switch peeling"
+        );
     }
 
     /// `wasm32-wasip2` (WASI 0.2, whose link makes a component) has the
