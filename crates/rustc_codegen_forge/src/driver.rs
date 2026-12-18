@@ -335,6 +335,91 @@ fn opt_size_of(policy: crate::backend::InlinePolicy) -> crate::backend::ir::OptS
     }
 }
 
+fn inline_policy_of(size: crate::backend::ir::OptSize) -> crate::backend::InlinePolicy {
+    match size {
+        crate::backend::ir::OptSize::None => crate::backend::InlinePolicy::Default,
+        crate::backend::ir::OptSize::Size => crate::backend::InlinePolicy::Size,
+        crate::backend::ir::OptSize::MinSize => crate::backend::InlinePolicy::MinSize,
+    }
+}
+
+fn opt_level_from_number(level: u8) -> crate::backend::OptLevel {
+    match level {
+        0 => crate::backend::OptLevel::O0,
+        1 => crate::backend::OptLevel::O1,
+        2 => crate::backend::OptLevel::O2,
+        _ => crate::backend::OptLevel::O3,
+    }
+}
+
+/// Applies per-crate optimization levels and size policies across the root
+/// module and its loaded LTO dependencies before merging them into one module.
+///
+/// When the root crate is size-optimized (`-Os`/`-Oz`) or compiled at a lower
+/// optimization level than a dependency crate with surviving bodies (e.g. a
+/// workspace using `opt-level = "z"` with a per-package `opt-level = 3`
+/// override), promotes the merged module's `opt_level` and loosens its
+/// `inline_policy` to cover the fastest dependency while tagging the root and
+/// stricter dependencies with explicit per-function `opt_cap` / `opt_size`.
+/// Unoptimized bitcode rlibs (`l.level == 0`) inherit the root crate's level
+/// and size policy. When no dependency is faster or less size-restricted than
+/// the root, the root's options and bodies stay untouched.
+fn apply_mixed_lto_profiles(
+    own: &mut crate::backend::ir::Module,
+    loaded: &mut [crate::lto::Loaded],
+    opts: &mut crate::backend::CompileOptions,
+    override_opt: bool,
+) {
+    let root_level = level_number(opts.opt_level);
+    let root_size = opt_size_of(opts.inline_policy);
+
+    let (merged_level, merged_size) = if root_level == 0 || override_opt {
+        (root_level, root_size)
+    } else {
+        let mut max_level = root_level;
+        let mut min_size = root_size;
+        for l in loaded.iter() {
+            if l.level > 0 && l.module.bodies.iter().any(Option::is_some) {
+                max_level = max_level.max(l.level.min(3));
+                min_size = min_size.min(l.opt_size);
+            }
+        }
+        (max_level, min_size)
+    };
+
+    if merged_level != root_level {
+        opts.opt_level = opt_level_from_number(merged_level);
+    }
+    if merged_size != root_size {
+        opts.inline_policy = inline_policy_of(merged_size);
+    }
+
+    let tag_bodies = |m: &mut crate::backend::ir::Module, crate_level: u8, crate_size: crate::backend::ir::OptSize| {
+        let cap_level = crate_level > 0 && crate_level < merged_level;
+        let set_size = crate_size > merged_size;
+        if cap_level || set_size {
+            for b in m.bodies.iter_mut().flatten() {
+                if cap_level {
+                    b.opt_cap = if b.opt_cap == 0 { crate_level } else { b.opt_cap.min(crate_level) };
+                }
+                if set_size {
+                    b.opt_size = b.opt_size.max(crate_size);
+                }
+            }
+        }
+    };
+
+    tag_bodies(own, root_level, root_size);
+    for l in loaded.iter_mut() {
+        let (dep_level, dep_size) = if l.level == 0 {
+            (root_level, root_size)
+        } else {
+            (l.level.min(3), l.opt_size)
+        };
+        tag_bodies(&mut l.module, dep_level, dep_size);
+    }
+}
+
 /// Whether identical function bodies may share code: `-Z merge-functions`
 /// (the target's setting when not given), off only when it is `disabled`.
 fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
@@ -1129,29 +1214,12 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             private.extend(module.lto_private.drain(..));
             let mut asm_syms = FxHashSet::with_capacity_and_hasher(asm_cap, Default::default());
             asm_syms.extend(module.asm_syms.iter().cloned());
-            let own = std::mem::take(&mut module.module);
+            let mut own = std::mem::take(&mut module.module);
+            let mut loaded = loaded;
+            apply_mixed_lto_profiles(&mut own, &mut loaded, &mut module.opts, std::env::var_os("FORGE_OPT").is_some());
             let mut parts = Vec::with_capacity(1 + loaded.len());
             parts.push(own);
-            let level = level_number(module.opts.opt_level);
-            let root_size = opt_size_of(module.opts.inline_policy);
-            for mut l in loaded {
-                // Each crate keeps its own optimization level and size policy
-                // (e.g. the Forge-built std at O2, or dependency crates built
-                // with `opt-level = "s"` / `"z"`). Unoptimized bitcode rlibs
-                // (`l.level == 0`) stay uncapped so the LTO link optimizes them
-                // at the root crate's level.
-                let cap_level = l.level > 0 && l.level < level;
-                let set_size = l.opt_size > root_size;
-                if cap_level || set_size {
-                    for b in l.module.bodies.iter_mut().flatten() {
-                        if cap_level {
-                            b.opt_cap = if b.opt_cap == 0 { l.level } else { b.opt_cap.min(l.level) };
-                        }
-                        if set_size {
-                            b.opt_size = b.opt_size.max(l.opt_size);
-                        }
-                    }
-                }
+            for l in loaded {
                 private.extend(l.private);
                 asm_syms.extend(l.asm_syms);
                 parts.push(l.module);
@@ -2515,6 +2583,139 @@ fn debug_parallel_batched_lowering_non_incremental_and_incremental() {
             "incremental step {step} produced stale output"
         );
     }
+}
+
+#[test]
+fn apply_mixed_lto_profiles_preserves_hot_deps_under_size_root() {
+    use crate::backend::{CompileOptions, InlinePolicy, OptLevel, ir};
+    use crate::lto::Loaded;
+
+    let make_mod = |name: &str, opt_cap: u8, opt_size: ir::OptSize| -> ir::Module {
+        let mut m = ir::Module::new();
+        let id = m.declare_func(name, ir::Signature::default(), ir::Linkage::Export);
+        let mut f = ir::Function::new(name.to_string(), ir::Signature::default());
+        f.opt_cap = opt_cap;
+        f.opt_size = opt_size;
+        m.define_func(id, f);
+        m
+    };
+    let make_dep = |name: &str, level: u8, opt_size: ir::OptSize| Loaded {
+        module: make_mod(name, 0, ir::OptSize::None),
+        private: Vec::new(),
+        asm_syms: Vec::new(),
+        level,
+        opt_size,
+    };
+    let body_meta = |m: &ir::Module| -> (u8, ir::OptSize) {
+        let f = m.bodies.iter().flatten().next().unwrap();
+        (f.opt_cap, f.opt_size)
+    };
+    let make_opts = |opt_level: OptLevel, inline_policy: InlinePolicy| CompileOptions {
+        triple: "aarch64-apple-darwin".into(),
+        opt_level,
+        inline_policy,
+        ..Default::default()
+    };
+
+    // 1. Pure -Oz build (with another -Oz dep and an unoptimized bitcode dep)
+    //    leaves options and bodies completely untouched.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![
+        make_dep("cold_oz", 2, ir::OptSize::MinSize),
+        make_dep("raw_bc", 0, ir::OptSize::None),
+    ];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O2);
+    assert_eq!(opts.inline_policy, InlinePolicy::MinSize);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[0].module), (0, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[1].module), (0, ir::OptSize::None));
+
+    // 2. Mixed -Oz root + -O3 hot dep + -O2/-Os/-Oz/-O1/bitcode deps:
+    //    promotes module to O3 + Default while preserving each crate's exact
+    //    (opt_cap, opt_size) and inheriting root's -Oz for level-0 bitcode.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![
+        make_dep("hot_o3", 3, ir::OptSize::None),
+        make_dep("med_o2", 2, ir::OptSize::None),
+        make_dep("dep_o1", 1, ir::OptSize::None),
+        make_dep("dep_os", 2, ir::OptSize::Size),
+        make_dep("dep_oz", 2, ir::OptSize::MinSize),
+        make_dep("raw_bc", 0, ir::OptSize::None),
+    ];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O3);
+    assert_eq!(opts.inline_policy, InlinePolicy::Default);
+    assert_eq!(body_meta(&own), (2, ir::OptSize::MinSize));
+    assert_eq!(body_meta(&deps[0].module), (0, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[1].module), (2, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[2].module), (1, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[3].module), (2, ir::OptSize::Size));
+    assert_eq!(body_meta(&deps[4].module), (2, ir::OptSize::MinSize));
+    assert_eq!(body_meta(&deps[5].module), (2, ir::OptSize::MinSize));
+
+    // 3. Mixed -Oz root + -Os dep (no speed dep): loosens module policy to Size
+    //    and tags root with MinSize while keeping -Os dep at O2/Size.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![make_dep("dep_os", 2, ir::OptSize::Size)];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O2);
+    assert_eq!(opts.inline_policy, InlinePolicy::Size);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::MinSize));
+    assert_eq!(body_meta(&deps[0].module), (0, ir::OptSize::None));
+
+    // 4. Pruned/empty -O3 dep (0 surviving bodies) does not disturb pure -Oz.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![Loaded {
+        module: ir::Module::new(),
+        private: Vec::new(),
+        asm_syms: Vec::new(),
+        level: 3,
+        opt_size: ir::OptSize::None,
+    }];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::MinSize);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O2);
+    assert_eq!(opts.inline_policy, InlinePolicy::MinSize);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::None));
+
+    // 5. Mixed -O2 root + -O3 hot dep promotes module to O3 and caps root at O2.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::Default);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O3);
+    assert_eq!(opts.inline_policy, InlinePolicy::Default);
+    assert_eq!(body_meta(&own), (2, ir::OptSize::None));
+    assert_eq!(body_meta(&deps[0].module), (0, ir::OptSize::None));
+
+    // 6. -O0 root and explicit FORGE_OPT override never promote opt_level.
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+    let mut opts = make_opts(OptLevel::O0, InlinePolicy::Default);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O0);
+    assert_eq!(opts.inline_policy, InlinePolicy::Default);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::None));
+
+    let mut own = make_mod("root", 0, ir::OptSize::None);
+    let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::Default);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, true);
+    assert_eq!(opts.opt_level, OptLevel::O2);
+    assert_eq!(body_meta(&own), (0, ir::OptSize::None));
+
+    // 7. Monotonic preservation: pre-existing stricter opt_cap / opt_size stays.
+    let mut own = make_mod("root", 1, ir::OptSize::MinSize);
+    let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+    let mut opts = make_opts(OptLevel::O2, InlinePolicy::Size);
+    apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+    assert_eq!(opts.opt_level, OptLevel::O3);
+    assert_eq!(opts.inline_policy, InlinePolicy::Default);
+    assert_eq!(body_meta(&own), (1, ir::OptSize::MinSize));
 }
 
 #[test]

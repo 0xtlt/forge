@@ -4027,3 +4027,230 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Whole-program LTO preserves `-O3` speed optimizations on hot dependency
+/// crates when the root binary is compiled with `-C opt-level=z`, while keeping
+/// the root crate's own functions at `-Oz` and leaving pure `-Oz` builds
+/// unchanged.
+#[test]
+fn mixed_profile_lto_preserves_hot_o3_dep_under_oz_root() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("mixed-profile-lto");
+    let lib_src = dir.join("hot_dep.rs");
+    let bin_src = dir.join("main.rs");
+
+    std::fs::write(
+        &lib_src,
+        r#"
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn mixed_lto_hot_kernel(xs: *const u32, n: usize, d: u64) -> u64 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i < n {
+        sum = sum.wrapping_add(unsafe { *xs.add(i) }.wrapping_mul(3).wrapping_add(1));
+        i += 1;
+    }
+    (sum as u64).wrapping_add(d / 7)
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn mixed_lto_hot_unroll(mut x: u64) -> u64 {
+    let mut i = 0u64;
+    while i < 8 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(i ^ 1);
+        i += 1;
+    }
+    x
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &bin_src,
+        r#"
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn mixed_lto_root_cold(xs: *const u32, n: usize, d: u64) -> u64 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i < n {
+        sum = sum.wrapping_add(unsafe { *xs.add(i) }.wrapping_mul(3).wrapping_add(1));
+        i += 1;
+    }
+    (sum as u64).wrapping_add(d / 7)
+}
+
+fn main() {
+    let data: Vec<u32> = (0u32..64).collect();
+    let d = std::hint::black_box(1_000_003u64);
+    let hot = hot_dep::mixed_lto_hot_kernel(std::hint::black_box(data.as_ptr()), std::hint::black_box(data.len()), d);
+    let cold = mixed_lto_root_cold(std::hint::black_box(data.as_ptr()), std::hint::black_box(data.len()), d);
+    let unrolled = hot_dep::mixed_lto_hot_unroll(std::hint::black_box(42));
+    assert_eq!(hot, cold);
+    println!("{hot} {unrolled}");
+}
+"#,
+    )
+    .unwrap();
+
+    let extract_fn_ir = |stderr: &str, name: &str| -> String {
+        let needle = format!("func @{name}(");
+        let start = stderr
+            .rfind(&needle)
+            .unwrap_or_else(|| panic!("missing printed IR for `{name}` in stderr:\n{stderr}"));
+        let rest = &stderr[start..];
+        let end = rest.find("\n}\n").map_or(rest.len(), |i| i + 3);
+        rest[..end].to_string()
+    };
+
+    let build_and_run = |tag: &str, dep_opt: &str, root_opt: &str| -> (String, String) {
+        let out_dir = dir.join(tag);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let mut lib_cmd = rustc();
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                lib_cmd.env_remove(k);
+            }
+        }
+        let lib_out = lib_cmd
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args([
+                "--edition=2024",
+                "--crate-type=rlib",
+                "--crate-name=hot_dep",
+                "-Ccodegen-units=1",
+                "-Clinker-plugin-lto",
+            ])
+            .arg(format!("-Copt-level={dep_opt}"))
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg(&lib_src)
+            .env("FORGE_LTO", "1")
+            .output()
+            .unwrap();
+        assert!(
+            lib_out.status.success(),
+            "{tag}: hot_dep failed:\n{}",
+            String::from_utf8_lossy(&lib_out.stderr)
+        );
+        let rlib = out_dir.join("libhot_dep.rlib");
+        let sidecar = out_dir.join("libhot_dep.forge-lto");
+        assert!(sidecar.is_file(), "{tag}: expected LTO sidecar at {}", sidecar.display());
+
+        let exe = out_dir.join(if cfg!(windows) { "app.exe" } else { "app" });
+        let mut bin_cmd = rustc();
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                bin_cmd.env_remove(k);
+            }
+        }
+        let bin_out = bin_cmd
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args([
+                "--edition=2024",
+                "--crate-type=bin",
+                "--crate-name=app",
+                "-Ccodegen-units=1",
+                "-Clto=fat",
+            ])
+            .arg(format!("-Copt-level={root_opt}"))
+            .arg("--extern")
+            .arg(format!("hot_dep={}", rlib.display()))
+            .arg("-L")
+            .arg(format!("dependency={}", out_dir.display()))
+            .arg("-o")
+            .arg(&exe)
+            .arg(&bin_src)
+            .env("FORGE_LTO", "1")
+            .env("FORGE_TIME", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "mixed_lto_")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&bin_out.stderr).into_owned();
+        assert!(bin_out.status.success(), "{tag}: app link failed:\n{stderr}");
+        assert!(
+            stderr.contains("whole program of 2 crates"),
+            "{tag}: expected whole-program LTO merge of 2 crates:\n{stderr}"
+        );
+
+        let run = Command::new(&exe).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{tag}: app execution failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        (stderr, String::from_utf8_lossy(&run.stdout).trim().to_string())
+    };
+
+    // 1. Mixed profile: -O3 dependency linked into -Oz root binary.
+    let (mixed_stderr, mixed_stdout) = build_and_run("mixed-oz-o3", "3", "z");
+    let hot_kernel_ir = extract_fn_ir(&mixed_stderr, "mixed_lto_hot_kernel");
+    let hot_unroll_ir = extract_fn_ir(&mixed_stderr, "mixed_lto_hot_unroll");
+    let root_cold_ir = extract_fn_ir(&mixed_stderr, "mixed_lto_root_cold");
+
+    assert!(
+        !hot_kernel_ir.contains("opt_size") && !hot_kernel_ir.contains("opt_cap"),
+        "hot -O3 dep must keep OptSize::None and uncapped O3:\n{hot_kernel_ir}"
+    );
+    assert!(
+        hot_kernel_ir.contains("v128"),
+        "hot -O3 dep loop must auto-vectorize under -Oz root:\n{hot_kernel_ir}"
+    );
+    assert!(
+        !hot_kernel_ir.contains("udiv"),
+        "hot -O3 dep constant division must expand to multiply under -Oz root:\n{hot_kernel_ir}"
+    );
+    assert!(
+        !hot_unroll_ir.contains("opt_size") && !hot_unroll_ir.contains("opt_cap"),
+        "hot -O3 unroll fn must stay uncapped O3:\n{hot_unroll_ir}"
+    );
+    assert!(
+        !hot_unroll_ir.contains("brif "),
+        "hot -O3 fixed-trip loop must fully unroll at O3:\n{hot_unroll_ir}"
+    );
+
+    assert!(
+        root_cold_ir.contains("opt_size z"),
+        "root -Oz function must keep explicit opt_size z:\n{root_cold_ir}"
+    );
+    assert!(
+        root_cold_ir.contains("opt_cap 2"),
+        "root -Oz function must stay capped at O2:\n{root_cold_ir}"
+    );
+    assert!(
+        root_cold_ir.contains("udiv"),
+        "root -Oz function must keep scalar udiv by non-pow2 const:\n{root_cold_ir}"
+    );
+    assert!(
+        !root_cold_ir.contains("v128"),
+        "root -Oz function must not vectorize:\n{root_cold_ir}"
+    );
+
+    // 2. Pure -Oz build: both crates stay compact and root/dep are untouched.
+    let (pure_stderr, pure_stdout) = build_and_run("pure-oz", "z", "z");
+    let pure_hot_kernel_ir = extract_fn_ir(&pure_stderr, "mixed_lto_hot_kernel");
+    let pure_hot_unroll_ir = extract_fn_ir(&pure_stderr, "mixed_lto_hot_unroll");
+    let pure_root_cold_ir = extract_fn_ir(&pure_stderr, "mixed_lto_root_cold");
+
+    assert_eq!(mixed_stdout, pure_stdout, "mixed and pure -Oz binaries must compute identical results");
+    assert!(
+        !pure_hot_kernel_ir.contains("v128"),
+        "pure -Oz dep must not vectorize:\n{pure_hot_kernel_ir}"
+    );
+    assert!(
+        pure_hot_unroll_ir.contains("brif "),
+        "pure -Oz dep must not run O3 unroll:\n{pure_hot_unroll_ir}"
+    );
+    assert!(
+        !pure_root_cold_ir.contains("v128") && !pure_root_cold_ir.contains("opt_cap"),
+        "pure -Oz root must stay compact and untouched:\n{pure_root_cold_ir}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

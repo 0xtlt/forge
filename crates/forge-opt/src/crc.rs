@@ -209,7 +209,7 @@ pub fn run(m: &mut Module, level: OptLevel) {
             replace(f, b, i, state, id, poly);
         }
         f.resolve_all_aliases();
-        let cx = PassCtx { decls: &m.decls, level, attrs: None };
+        let cx = PassCtx { decls: &m.decls, level: crate::capped(level, f), attrs: None };
         dce::run(f, &cx);
         // The late rewrite introduces a symbol address after the usual LICM pass.
         crate::licm::run(f, &cx);

@@ -7,6 +7,31 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
+/// Combines `(opt_cap, opt_size)` across source functions for a shared helper
+/// or canonical merged body.
+///
+/// Picks the least size-restricted `opt_size` (`None < Size < MinSize`) and
+/// the highest optimization level (`0` = uncapped, otherwise `max(opt_cap)`),
+/// so a helper shared only by `-Oz` callers stays `-Oz` while a helper shared
+/// with an `-O2`/`-O3` caller is not degraded to size optimization.
+pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>) -> (u8, OptSize) {
+    let mut cap: Option<u8> = None;
+    let mut size: Option<OptSize> = None;
+    for f in funcs {
+        cap = Some(match cap {
+            None => f.opt_cap,
+            Some(0) => 0,
+            Some(_) if f.opt_cap == 0 => 0,
+            Some(c) => c.max(f.opt_cap),
+        });
+        size = Some(match size {
+            None => f.opt_size,
+            Some(s) => s.min(f.opt_size),
+        });
+    }
+    (cap.unwrap_or(0), size.unwrap_or(OptSize::None))
+}
+
 /// Whether `callee` is an in-place x86-64 inline assembly call
 /// (`forge_ir::x86_intrinsic::X86_ASM_PREFIX`), which can depend on its
 /// frame/`[rip]` position and requires literal `SymbolAddr` operands for `sym`
