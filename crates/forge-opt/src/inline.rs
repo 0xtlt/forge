@@ -6920,6 +6920,37 @@ block0:
     }
 
     #[test]
+    fn cycle_order_does_not_defer_wide_slot_promotion() {
+        // Both bodies exceed break_cycles' small-function limit. Neither
+        // may use the other's completion to decide whether to defer SROA.
+        let work = "  call @opaque()\n".repeat(41);
+        let gated = format!(r#"func @gated(i64) -> i64 export target_features "avx2" {{
+block0(x: i64):
+  z = call @probe(x)
+{work}  return z
+}}
+"#);
+        let probe = format!(r#"func @probe(i64) -> i64 export {{
+  ss0 = slot 32 align 8
+block0(x: i64):
+  p = stack_addr ss0
+  store notrap x, p
+  y = call @gated(x)
+  a = load.i64 notrap p
+  z = iadd y, a
+{work}  return z
+}}
+"#);
+        for (first, second) in [(&gated, &probe), (&probe, &gated)] {
+            let mut m = parse_module(&format!("decl @opaque() import\n{first}{second}")).unwrap();
+            optimize_module_staged(&mut m, OptLevel::O2, Some(&mut |_| {}), true, InlinePolicy::Default);
+            verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("probe").unwrap()).unwrap();
+            assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. })));
+        }
+    }
+
+    #[test]
     fn early_cache_preserves_the_late_pipelines_clean_mask() {
         use forge_ir::body_cache::{FunctionCache, with_body_cache};
 
