@@ -1558,16 +1558,32 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         // `MinSize` gating so O2/O3 functions still split while `-Oz` deps do
         // not; with an `-Oz` root (`policy.size_level() >= 2`), skip splitting
         // for the whole module (matching `effective_size_level`).
+        let mut did_direct_merge = false;
+        let mut pgo_did_split = false;
         if policy.size_level() < 2 && !module.decls.ptr_32 {
+            // Fold exact duplicates (summing PGO counts) before hot/cold
+            // splitting so identical monomorphizations merge into one body
+            // with combined profile counts instead of splitting asymmetrically.
+            let has_pgo = module.bodies.iter().any(|b| b.as_ref().is_some_and(pgo::has_hot_pgo));
+            if has_pgo && std::env::var_os("FORGE_NO_ICF").is_none() {
+                let t0 = timing.then(Instant::now);
+                merge_funcs::merge_direct_duplicates(module);
+                record("merge_direct(pre_split)", t0);
+                if options().verify_each {
+                    forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("pre-split direct merge: {e}"));
+                }
+                did_direct_merge = true;
+            }
             let t0 = timing.then(Instant::now);
-            pgo_split::run(module);
+            let split_stats = pgo_split::run(module);
+            pgo_did_split = split_stats.funcs_split > 0;
             record("pgo_split", t0);
             if options().verify_each {
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("pgo hot/cold splitting: {e}"));
             }
         }
         let t0 = timing.then(Instant::now);
-        merge_funcs::run_sized(module, policy.size_level());
+        merge_funcs::run_sized_inner(module, policy.size_level(), !did_direct_merge || pgo_did_split);
         record("merge_funcs", t0);
         if options().switch_lut && level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
             let t0 = timing.then(Instant::now);
