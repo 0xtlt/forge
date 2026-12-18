@@ -92,6 +92,19 @@ fn lsda_align(table: &[u8]) -> u64 {
     if table.starts_with(&[0xff, 0xff, 0x01]) { 1 } else { 4 }
 }
 
+/// Minimum function alignment in bytes for `arch`.
+///
+/// x86-64 instructions are variable-length and byte-aligned, so size-optimized
+/// functions (`-Os`/`-Oz`) can align to 1 byte (matching LLVM). Fixed-width
+/// instruction sets such as AArch64 require at least 4-byte alignment.
+#[inline]
+pub(crate) fn min_func_align(arch: object::Architecture) -> u32 {
+    match arch {
+        object::Architecture::X86_64 => 1,
+        _ => 4,
+    }
+}
+
 /// Pads an x86-64 executable section to `align` bytes with `int3` (`0xCC`) so
 /// gaps between functions in a shared `.text` section never decode as
 /// zero-byte `add [rax], al`.
@@ -599,6 +612,57 @@ mod streaming_tests {
                 assert!(
                     err.0.contains("simulated write failure"),
                     "{triple_str} limit={limit}: unexpected error: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_object_to_matches_write_object_for_align1_on_elf_macho_and_coff() {
+        let targets = [
+            ("x86_64-unknown-linux-gnu", true),
+            ("x86_64-unknown-linux-gnu", false),
+            ("aarch64-unknown-linux-gnu", true),
+            ("x86_64-apple-darwin", true),
+            ("aarch64-apple-darwin", true),
+            ("x86_64-pc-windows-msvc", true),
+            ("x86_64-pc-windows-msvc", false),
+            ("x86_64-pc-windows-gnu", true),
+            ("aarch64-pc-windows-msvc", true),
+        ];
+
+        for (triple_str, function_sections) in targets {
+            let triple = Triple::parse(triple_str).unwrap();
+            let (decls, mut funcs) = sample_module(&triple, true, true, triple.format != BinaryFormat::Coff, 2);
+            for (idx, (_, cf)) in funcs.iter_mut().enumerate() {
+                cf.align = 1;
+                if triple.arch == forge_codegen::Arch::X86_64 {
+                    // Use odd lengths on x86-64 so streaming matches odd offsets too.
+                    if idx % 2 == 0 {
+                        cf.code.push(0x90);
+                    }
+                }
+            }
+            for unwind_info in [true, false] {
+                let opts = ObjectOptions {
+                    unwind_info,
+                    fold_identical: true,
+                    function_sections,
+                    ..Default::default()
+                };
+                let expected = write_object(&triple, &decls, &funcs, &opts).unwrap();
+                let mut streamed = Vec::new();
+                write_object_to(&triple, &decls, &funcs, &opts, &mut streamed).unwrap();
+                assert_eq!(
+                    streamed, expected,
+                    "{triple_str} fs={function_sections} unwind={unwind_info}: align=1 streamed output differed"
+                );
+
+                let mut chunked = ChunkedVec { inner: Vec::new(), max_chunk: 5 };
+                write_object_to(&triple, &decls, &funcs, &opts, &mut chunked).unwrap();
+                assert_eq!(
+                    chunked.inner, expected,
+                    "{triple_str} fs={function_sections} unwind={unwind_info}: align=1 chunked output differed"
                 );
             }
         }

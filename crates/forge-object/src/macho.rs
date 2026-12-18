@@ -119,6 +119,7 @@ fn build<'a>(
 ) -> Result<MachoBuilt<'a>, ObjectError> {
     let x86 = triple.arch == Arch::X86_64;
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let min_func_align = crate::min_func_align(arch);
     let mut obj = Object::new(BinaryFormat::MachO, arch, Endianness::Little);
     obj.set_subsections_via_symbols();
     let mut bv = MachOBuildVersion::default();
@@ -381,13 +382,13 @@ fn build<'a>(
     // Code. Build the `__text` (and optional `__text_cold`) buffers once with
     // exact pre-sized capacities instead of growing `object`'s internal buffers.
     let mut text_cap = 0usize;
-    let mut text_align = 4u64;
+    let mut text_align = u64::from(min_func_align);
     let mut cold_cap = 0usize;
-    let mut cold_align = 4u64;
+    let mut cold_align = u64::from(min_func_align);
     let mut has_cold = false;
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] == k as u32 {
-            let align = cf.align.max(4) as usize;
+            let align = cf.align.max(min_func_align) as usize;
             let (cap, max_align) = if cf.cold {
                 has_cold = true;
                 (&mut cold_cap, &mut cold_align)
@@ -428,7 +429,7 @@ fn build<'a>(
             (text, &mut text_data)
         };
         let pad_byte = if x86 { 0xCC } else { 0 };
-        let align = cf.align.max(4) as usize;
+        let align = cf.align.max(min_func_align) as usize;
         let rem = buf.len() % align;
         if rem != 0 {
             buf.resize(buf.len() + (align - rem), pad_byte);
@@ -2275,5 +2276,165 @@ block0:
         assert_eq!(&text[0..2], &[0x90, 0xC3]);
         assert!(text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in __text, got {:02x?}", &text[2..16]);
         assert_eq!(text[16], 0xC3);
+    }
+
+    #[test]
+    fn x86_64_macho_align1_packs_odd_offsets_and_aarch64_stays_4() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+        // x86-64 with align 1: consecutive odd-length hot and cold functions pack with zero padding,
+        // and compact unwind, __eh_frame, and DWARF ranges resolve exact odd offsets.
+        let mut m = forge_ir::Module::default();
+        let h1 = m.declare_func("hot_1", Default::default(), Linkage::Export);
+        let h2 = m.declare_func("hot_2", Default::default(), Linkage::Export);
+        let c1 = m.declare_func("cold_1", Default::default(), Linkage::Export);
+        let c2 = m.declare_func("cold_2", Default::default(), Linkage::Export);
+        m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+            producer: "forge".into(),
+            name: "align1.rs".into(),
+            comp_dir: "/src".into(),
+            files: vec!["align1.rs".into()],
+            funcs: vec![
+                forge_ir::DebugFunc { func: h1, name: "hot_1".into(), linkage_name: "hot_1".into(), file: 0, line: 10 },
+                forge_ir::DebugFunc { func: h2, name: "hot_2".into(), linkage_name: "hot_2".into(), file: 0, line: 20 },
+                forge_ir::DebugFunc { func: c1, name: "cold_1".into(), linkage_name: "cold_1".into(), file: 0, line: 30 },
+                forge_ir::DebugFunc { func: c2, name: "cold_2".into(), linkage_name: "cold_2".into(), file: 0, line: 40 },
+            ],
+            vars: Vec::new(),
+            ..Default::default()
+        }));
+        let cfi = vec![0x41, 0x0e, 16, 0x86, 2];
+        let funcs = vec![
+            (
+                h1,
+                CompiledFunction {
+                    code: vec![0xC3], // 1 byte at offset 0
+                    align: 1,
+                    unwind: UnwindInfo::CompactUnwind(0x0201_0000),
+                    lines: vec![(0, forge_ir::pack_loc(0, 10, 1))],
+                    ..Default::default()
+                },
+            ),
+            (
+                h2,
+                CompiledFunction {
+                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], // 6 bytes at odd offset 1 (total __text = 7, odd)
+                    align: 1,
+                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
+                    lsda: vec![0xff, 0xff, 0x01, 0x00],
+                    lines: vec![(0, forge_ir::pack_loc(0, 20, 1))],
+                    ..Default::default()
+                },
+            ),
+            (
+                c1,
+                CompiledFunction {
+                    code: vec![0x90, 0x90, 0xC3], // 3 bytes at cold offset 0
+                    align: 1,
+                    cold: true,
+                    unwind: UnwindInfo::CompactUnwind(0x0201_0000),
+                    lines: vec![(0, forge_ir::pack_loc(0, 30, 1))],
+                    ..Default::default()
+                },
+            ),
+            (
+                c2,
+                CompiledFunction {
+                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], // 6 bytes at odd cold offset 3
+                    align: 1,
+                    cold: true,
+                    unwind: UnwindInfo::DwarfCfi(cfi),
+                    lines: vec![(0, forge_ir::pack_loc(0, 40, 1))],
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        let x86_triple = Triple::parse("x86_64-apple-darwin").unwrap();
+        let bytes = write(&x86_triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let text_sec = obj.section_by_name("__text").unwrap();
+        let cold_sec = obj.section_by_name("__text_cold").unwrap();
+        assert_eq!(text_sec.align(), 1);
+        assert_eq!(cold_sec.align(), 1);
+        assert_eq!(text_sec.data().unwrap().len(), 7);
+        assert_eq!(cold_sec.data().unwrap().len(), 9);
+        assert_eq!(cold_sec.address(), text_sec.address() + 7);
+
+        let sh1 = obj.symbol_by_name("_hot_1").unwrap();
+        let sh2 = obj.symbol_by_name("_hot_2").unwrap();
+        let sc1 = obj.symbol_by_name("_cold_1").unwrap();
+        let sc2 = obj.symbol_by_name("_cold_2").unwrap();
+        assert_eq!(sh1.address(), text_sec.address());
+        assert_eq!(sh2.address(), text_sec.address() + 1);
+        assert_eq!(sc1.address(), cold_sec.address());
+        assert_eq!(sc2.address(), cold_sec.address() + 3);
+
+        // Verify __eh_frame FDEs resolve exact odd pc_begin values for _hot_2 and _cold_2.
+        let eh = obj.section_by_name("__eh_frame").unwrap();
+        let eh_addr = eh.address();
+        let eh_data = eh.data().unwrap();
+        let mut at = 0usize;
+        let mut fde_pcs = Vec::new();
+        while at < eh_data.len() {
+            let len = u32::from_le_bytes(eh_data[at..at + 4].try_into().unwrap()) as usize;
+            let id = u32::from_le_bytes(eh_data[at + 4..at + 8].try_into().unwrap());
+            if id != 0 {
+                let pc_off = at + 8;
+                let rel = i64::from_le_bytes(eh_data[pc_off..pc_off + 8].try_into().unwrap());
+                fde_pcs.push((eh_addr + pc_off as u64).wrapping_add(rel as u64));
+            }
+            at += 4 + len;
+        }
+        assert_eq!(fde_pcs, vec![sh2.address(), sc2.address()]);
+
+        // Verify __debug_ranges matches odd cold_vmaddr and sizes.
+        let rdata = obj.section_by_name("__debug_ranges").unwrap().data().unwrap();
+        let words: Vec<u64> = rdata.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
+        assert_eq!(
+            words,
+            vec![
+                text_sec.address(),
+                text_sec.address() + 7,
+                cold_sec.address(),
+                cold_sec.address() + 9,
+                0,
+                0,
+            ]
+        );
+
+        // Mixed x86-64 alignments: align 1 functions pack together, align 16 pads and raises section align.
+        let mut mm = forge_ir::Module::default();
+        let ma = mm.declare_func("ma", Default::default(), Linkage::Export);
+        let mb = mm.declare_func("mb", Default::default(), Linkage::Export);
+        let mc = mm.declare_func("mc", Default::default(), Linkage::Export);
+        let mixed_funcs = vec![
+            (ma, CompiledFunction { code: vec![0xC3], align: 1, ..Default::default() }),
+            (mb, CompiledFunction { code: vec![0x90, 0xC3], align: 1, ..Default::default() }),
+            (mc, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
+        ];
+        let mixed_bytes = write(&x86_triple, &mm.decls, &mixed_funcs, &ObjectOptions::default()).unwrap();
+        let mixed_obj = object::File::parse(&*mixed_bytes).unwrap();
+        let mixed_text = mixed_obj.section_by_name("__text").unwrap();
+        assert_eq!(mixed_text.align(), 16);
+        assert_eq!(mixed_obj.symbol_by_name("_ma").unwrap().address(), 0);
+        assert_eq!(mixed_obj.symbol_by_name("_mb").unwrap().address(), 1);
+        assert_eq!(mixed_obj.symbol_by_name("_mc").unwrap().address(), 16);
+        assert!(mixed_text.data().unwrap()[3..16].iter().all(|&b| b == 0xCC));
+
+        // AArch64: align 1 and 0 still clamp to 4 bytes on both __text and __text_cold.
+        let mut marm = forge_ir::Module::default();
+        let ah = marm.declare_func("arm_hot", Default::default(), Linkage::Export);
+        let ac = marm.declare_func("arm_cold", Default::default(), Linkage::Export);
+        let ret_arm = 0xD65F_03C0u32.to_le_bytes().to_vec();
+        let arm_funcs = vec![
+            (ah, CompiledFunction { code: ret_arm.clone(), align: 1, ..Default::default() }),
+            (ac, CompiledFunction { code: ret_arm, align: 0, cold: true, ..Default::default() }),
+        ];
+        let arm_triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let arm_bytes = write(&arm_triple, &marm.decls, &arm_funcs, &ObjectOptions::default()).unwrap();
+        let arm_obj = object::File::parse(&*arm_bytes).unwrap();
+        assert_eq!(arm_obj.section_by_name("__text").unwrap().align(), 4);
+        assert_eq!(arm_obj.section_by_name("__text_cold").unwrap().align(), 4);
     }
 }

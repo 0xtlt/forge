@@ -782,3 +782,83 @@ fn wasm32_whole_program_body_cache_rebuild_keeps_ptr_32() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn opt_size_x86_64_objects_emit_align_1_and_aarch64_stays_4() {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+    let test = "opt_size_x86_64_objects_emit_align_1_and_aarch64_stays_4";
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let oz_only = r#"
+func @f_a(i64) -> i64 export {
+  opt_size z
+block0(x: i64):
+  v = iconst.i64 1
+  r = iadd x, v
+  return r
+}
+func @f_b(i64) -> i64 export {
+  opt_size z
+block0(x: i64):
+  v = iconst.i64 2
+  r = iadd x, v
+  return r
+}
+"#;
+    let oz_with_align16 = format!(
+        "{oz_only}\nfunc @f_aligned(i64) -> i64 export align 16 {{\n  opt_size z\nblock0(x: i64):\n  return x\n}}\n"
+    );
+
+    let compile_ir = |triple: &str, ir: &str| {
+        let m = forge::ir::parse::parse_module(ir).unwrap();
+        let opts = forge::CompileOptions {
+            triple: triple.to_string(),
+            opt_level: forge::OptLevel::O2,
+            verify: true,
+            threads: 1,
+            ..Default::default()
+        };
+        forge::compile_module(m, &opts).unwrap()
+    };
+
+    // x86-64 ELF: -Oz functions get sh_addralign = 1, explicit align 16 stays 16.
+    let elf_bytes = compile_ir("x86_64-unknown-linux-gnu", &oz_with_align16);
+    let elf_obj = object::File::parse(&*elf_bytes).unwrap();
+    assert_eq!(elf_obj.section_by_name(".text.f_a").unwrap().align(), 1);
+    assert_eq!(elf_obj.section_by_name(".text.f_b").unwrap().align(), 1);
+    assert_eq!(elf_obj.section_by_name(".text.f_aligned").unwrap().align(), 16);
+
+    // x86-64 Mach-O: -Oz-only __text has align = 1 and packs consecutive functions tightly.
+    let macho_bytes = compile_ir("x86_64-apple-darwin", oz_only);
+    let macho_obj = object::File::parse(&*macho_bytes).unwrap();
+    assert_eq!(macho_obj.section_by_name("__text").unwrap().align(), 1);
+
+    // x86-64 COFF: -Oz COMDAT .text gets IMAGE_SCN_ALIGN_1BYTES (align = 1), explicit align 16 stays 16.
+    let coff_bytes = compile_ir("x86_64-pc-windows-msvc", &oz_with_align16);
+    let coff_obj = object::File::parse(&*coff_bytes).unwrap();
+    let coff_align = |name: &str| {
+        let sym = coff_obj.symbol_by_name(name).unwrap();
+        coff_obj.section_by_index(sym.section_index().unwrap()).unwrap().align()
+    };
+    assert_eq!(coff_align("f_a"), 1);
+    assert_eq!(coff_align("f_b"), 1);
+    assert_eq!(coff_align("f_aligned"), 16);
+
+    // AArch64 ELF and Mach-O: -Oz functions remain 4-byte aligned.
+    let arm_elf_bytes = compile_ir("aarch64-unknown-linux-gnu", oz_only);
+    let arm_elf = object::File::parse(&*arm_elf_bytes).unwrap();
+    assert_eq!(arm_elf.section_by_name(".text.f_a").unwrap().align(), 4);
+
+    let arm_macho_bytes = compile_ir("aarch64-apple-darwin", oz_only);
+    let arm_macho = object::File::parse(&*arm_macho_bytes).unwrap();
+    assert_eq!(arm_macho.section_by_name("__text").unwrap().align(), 4);
+}
