@@ -1314,6 +1314,79 @@ fn lto_off_in_a_release_profile_warns() {
     assert!(lto_warnings(&["build", "--release", "--no-store"], &[("CARGO_PROFILE_RELEASE_LTO", "off"), ("FORGE_LTO", "0")]).is_empty());
 }
 
+/// Explicit `FORGE_LTO=1`, `FORGE_LTO=auto`, and `FORGE_LTO=local` override a
+/// profile's `lto = "off"` by passing `CARGO_PROFILE_<PROFILE>_LTO=false` to
+/// Cargo under Forge, while `FORGE_LTO=0` and `--llvm` preserve `lto = "off"`.
+#[test]
+fn forge_lto_overrides_profile_lto_off_and_supports_local_mode() {
+    let f = Fixture::new("lto-off-override");
+    f.setup();
+    let dir = f.toolchain_dir(PINNED);
+    script(
+        &dir.join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.97.0-nightly'; exit 0; fi\n\
+         echo \"lto=${FORGE_LTO:-unset} rel_lto=${CARGO_PROFILE_RELEASE_LTO:-unset} dist_lto=${CARGO_PROFILE_DIST_LTO:-unset} test_lto=${CARGO_PROFILE_TEST_LTO:-unset} bench_lto=${CARGO_PROFILE_BENCH_LTO:-unset}\"",
+    );
+    fs::write(
+        f.0.join("project/Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\
+         [profile.release]\nlto = \"off\"\n\
+         [profile.dist]\ninherits = \"release\"\n",
+    )
+    .unwrap();
+
+    // Default (unset FORGE_LTO): warns and leaves CARGO_PROFILE_RELEASE_LTO unset.
+    let def = f.forge(&["build", "--release", "--no-store"], &[]);
+    assert_eq!(def.code, 0, "{}", def.stderr);
+    assert!(warnings(&def).iter().any(|w| w.contains("FORGE_LTO=local")), "{}", def.stderr);
+    assert!(def.stdout.contains("lto=unset rel_lto=unset"), "{}", def.stdout);
+
+    // FORGE_LTO=0: silences warning and still preserves `lto = "off"`.
+    let zero = f.forge(&["build", "--release", "--no-store"], &[("FORGE_LTO", "0")]);
+    assert_eq!(zero.code, 0, "{}", zero.stderr);
+    assert!(warnings(&zero).is_empty(), "{}", zero.stderr);
+    assert!(zero.stdout.contains("lto=0 rel_lto=unset"), "{}", zero.stdout);
+
+    // FORGE_LTO=1 and FORGE_LTO=auto override `lto = "off"` with `false` for Cargo.
+    for mode in ["1", "auto"] {
+        let out = f.forge(&["build", "--release", "--no-store"], &[("FORGE_LTO", mode)]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(warnings(&out).is_empty(), "{}", out.stderr);
+        assert!(
+            out.stdout.contains(&format!("lto={mode} rel_lto=false")),
+            "mode={mode} stdout={}",
+            out.stdout
+        );
+    }
+
+    // FORGE_LTO=local overrides `lto = "off"` on release, inherited custom
+    // profiles, and test builds, while clearing FORGE_LTO for the plugin.
+    let local_rel = f.forge(&["build", "--release", "--no-store"], &[("FORGE_LTO", "local")]);
+    assert_eq!(local_rel.code, 0, "{}", local_rel.stderr);
+    assert!(warnings(&local_rel).is_empty(), "{}", local_rel.stderr);
+    assert!(local_rel.stdout.contains("lto=unset rel_lto=false"), "{}", local_rel.stdout);
+
+    let local_dist = f.forge(&["build", "--profile", "dist", "--no-store"], &[("FORGE_LTO", "local")]);
+    assert_eq!(local_dist.code, 0, "{}", local_dist.stderr);
+    assert!(warnings(&local_dist).is_empty(), "{}", local_dist.stderr);
+    assert!(local_dist.stdout.contains("lto=unset rel_lto=unset dist_lto=false"), "{}", local_dist.stdout);
+
+    let local_test = f.forge(&["test", "--release", "--no-store"], &[("FORGE_LTO", "local")]);
+    assert_eq!(local_test.code, 0, "{}", local_test.stderr);
+    assert!(warnings(&local_test).is_empty(), "{}", local_test.stderr);
+    assert!(
+        local_test.stdout.contains("lto=unset rel_lto=false dist_lto=unset test_lto=false bench_lto=false"),
+        "{}",
+        local_test.stdout
+    );
+
+    // Under `--llvm`, Forge does not override `Cargo.toml`'s `lto = "off"` and
+    // strips `FORGE_LTO=local` so LLVM store keys stay clean.
+    let llvm = f.forge(&["build", "--llvm", "--release", "--no-store"], &[("FORGE_LTO", "local")]);
+    assert_eq!(llvm.code, 0, "{}", llvm.stderr);
+    assert!(llvm.stdout.contains("lto=unset rel_lto=unset"), "{}", llvm.stdout);
+}
+
 #[test]
 fn directory_flag_uses_target_projects_toolchain_profile_and_config() {
     let f = Fixture::new("dir-flag");

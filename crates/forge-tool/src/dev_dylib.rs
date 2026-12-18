@@ -456,10 +456,10 @@ fn has_prefer_dynamic(inv: &Invocation<'_>) -> bool {
 }
 
 /// Forge's whole-program LTO (`FORGE_LTO`, read by the plugin as on unless
-/// empty or `0`). The front-end sets it for a profile with `lto` and passes
-/// cargo `CARGO_PROFILE_<NAME>_LTO=false`, so rustc sees no `-C lto`.
+/// empty, `0`, or `local`). The front-end sets it for a profile with `lto` and
+/// passes cargo `CARGO_PROFILE_<NAME>_LTO=false`, so rustc sees no `-C lto`.
 fn forge_lto_enabled(forge_lto: Option<&str>) -> bool {
-    forge_lto.is_some_and(|v| !v.is_empty() && v != "0")
+    forge_lto.is_some_and(|v| !matches!(v, "" | "0" | "local"))
 }
 
 /// `-Zsanitizer=...` or `-Cinstrument-coverage` (any value but off): their
@@ -1788,7 +1788,7 @@ mod tests {
                 "FORGE_LTO={on}"
             );
         }
-        for off in ["0", ""] {
+        for off in ["0", "", "local"] {
             assert!(check_lto("linux", "x86_64-unknown-linux-gnu", &[], true, Some(off)).is_ok(), "FORGE_LTO={off:?}");
         }
 
