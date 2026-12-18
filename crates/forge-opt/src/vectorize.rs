@@ -34,6 +34,8 @@
 //!   eight parts, completing each store before starting the next part.
 //!   On x86-64 and wasm32 with SIMD128, load-only loops can widen pairs of
 //!   unsigned 32-bit samples for 64-bit reductions, including widening products.
+//!   On AArch64, a load-only `i64` reduction adding a product of two widened
+//!   `i32` loads (signed or unsigned) loads 16-byte source vectors directly.
 //! * A sum may be wider than what it adds (`r + uext(x)`, `r + sext(x)`,
 //!   `x` of `W` bits): each vector of `x` is added to an accumulator of
 //!   the sum's lanes by pairwise widening additions (lanes `2k` and `2k + 1`
@@ -715,6 +717,10 @@ enum Widen {
     ExtendMasked { mask: Value, src: Value, signed: bool, invert: bool },
     /// Sum of an affine sequence at positions selected by byte flags.
     Masked { flags: Value, base: Value, stride: i64 },
+    /// AArch64 reduction of a widening 32x32 -> 64-bit product of two loaded
+    /// `i32` values, both zero-extended or both sign-extended (`a`/`b` are the
+    /// resolved source loads).
+    Product { a: Value, b: Value, signed: bool },
 }
 
 /// If `x` converts an `i8` boolean to a `0`/`1` count (`uext`/`sext` of `i8`,
@@ -777,6 +783,69 @@ fn widening(f: &Function, op: BinaryOp, x: Value, sum: Type) -> Option<(Value, b
     let narrower = matches!(from, Type::I8 | Type::I16 | Type::I32) && matches!(sum, Type::I16 | Type::I32 | Type::I64) && from.bits() < sum.bits();
     let mask = matches!(f.value_inst_data(src), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }));
     (narrower && !mask).then_some((src, ext == UnaryOp::Sext))
+}
+
+/// An AArch64 reduction `r' = r + imul(ext(a), ext(b))`, both operands the
+/// same signedness extending an `i32` load to `i64`. Returns the resolved
+/// source loaded values and whether the extensions are signed.
+fn widening_product(
+    f: &Function,
+    op: BinaryOp,
+    x: Value,
+    sum: Type,
+    uses: &FxHashMap<Value, u32>,
+    in_loop: &FxHashMap<Inst, ()>,
+) -> Option<(Value, Value, bool)> {
+    if op != BinaryOp::Iadd || sum != Type::I64 {
+        return None;
+    }
+    let x = f.resolve(x);
+    if f.value_type(x) != Type::I64 || uses.get(&x).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let ValueDef::Result(pi, 0) = f.value_def(x) else { return None };
+    if !in_loop.contains_key(&pi) {
+        return None;
+    }
+    let &InstData::Binary { op: BinaryOp::Imul, args: [ea, eb] } = f.value_inst_data(x)? else { return None };
+    let ext = |v: Value| -> Option<(Value, Value, bool)> {
+        let v = f.resolve(v);
+        let ValueDef::Result(ei, 0) = f.value_def(v) else { return None };
+        if !in_loop.contains_key(&ei) || f.value_type(v) != Type::I64 {
+            return None;
+        }
+        let InstData::Unary { op: eop @ (UnaryOp::Uext | UnaryOp::Sext), ty: Type::I64, arg } = *f.inst(ei) else { return None };
+        let src = f.resolve(arg);
+        if f.value_type(src) != Type::I32 {
+            return None;
+        }
+        let ValueDef::Result(li, 0) = f.value_def(src) else { return None };
+        if !in_loop.contains_key(&li) {
+            return None;
+        }
+        let InstData::Load { ty: Type::I32, flags, .. } = *f.inst(li) else { return None };
+        if flags.contains(MemFlags::VOLATILE) {
+            return None;
+        }
+        Some((v, src, eop == UnaryOp::Sext))
+    };
+    let ra = f.resolve(ea);
+    let rb = f.resolve(eb);
+    let (va, a, signed) = ext(ra)?;
+    if ra == rb {
+        if uses.get(&va).copied().unwrap_or(0) != 2 {
+            return None;
+        }
+        return Some((a, a, signed));
+    }
+    if uses.get(&va).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let (vb, b, signed_b) = ext(rb)?;
+    if uses.get(&vb).copied().unwrap_or(0) != 1 || signed != signed_b {
+        return None;
+    }
+    Some((a, b, signed))
 }
 
 /// An argument of the exit edge of a bottom-tested loop.
@@ -877,6 +946,24 @@ impl Analyzer<'_> {
 
     fn shape(ty: Type) -> Option<VecShape> {
         VecShape::from_lane(ty)
+    }
+
+    /// Whether `src` is a direct, nonvolatile, unit-stride `load.i32` in the
+    /// loop (a widening-product operand).
+    fn product_source(&mut self, src: Value) -> Option<()> {
+        let f = self.f;
+        let ValueDef::Result(li, 0) = f.value_def(src) else { return None };
+        if !self.in_loop.contains_key(&li) {
+            return None;
+        }
+        let InstData::Load { ty: Type::I32, flags, addr, .. } = *f.inst(li) else { return None };
+        if flags.contains(MemFlags::VOLATILE) {
+            return None;
+        }
+        match self.cls(addr, 0)? {
+            Kind::Uni { stride: 4, .. } => Some(()),
+            _ => None,
+        }
     }
 
     /// Classifies `v` (memoized). `None` = cannot vectorize.
@@ -1275,6 +1362,9 @@ fn vector_form(f: &Function, d: &InstData, ty: Type) -> Option<InstData> {
 
 /// On wasm32, every vector op the plan would emit lowers to SIMD128.
 fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
+    if plan.widen.iter().any(|w| matches!(w, Some(Widen::Product { .. }))) {
+        return false;
+    }
     if let Some(gp) = &plan.grouped {
         let z = Value::INVALID;
         return gp.exprs.iter().all(|e| match *e {
@@ -1337,7 +1427,7 @@ fn avx2_v256_ok(
     if kinds.values().any(|&k| k == Kind::PackedDwords) {
         return false;
     }
-    if widen.iter().any(|w| matches!(w, Some(Widen::Masked { .. }))) {
+    if widen.iter().any(|w| matches!(w, Some(Widen::Masked { .. } | Widen::Product { .. }))) {
         return false;
     }
     let body_ok = kinds.iter().all(|(&v, k)| {
@@ -2571,7 +2661,25 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     handled = true;
                 }
                 if !handled {
-                    if let Some((src, signed)) = widening(f, op, x, sum).filter(|&(v, s)| {
+                    let mut product = None;
+                    if target.aarch64
+                        && nstores == 0
+                        && an.max_w.is_none_or(|mw| mw == 32)
+                        && an.stride2_loads.is_empty()
+                        && stride2_stores.is_empty()
+                        && an.rev.is_empty()
+                        && let Some((a, b, signed)) = widening_product(f, op, x, sum, &uses, &an.in_loop)
+                        && an.product_source(a).is_some()
+                        && an.product_source(b).is_some()
+                    {
+                        product = Some((a, b, signed));
+                    }
+                    if let Some((a, b, signed)) = product {
+                        an.record_width(Type::I32)?;
+                        an.vec_operand(a, 0)?;
+                        an.vec_operand(b, 0)?;
+                        widen[k] = Some(Widen::Product { a, b, signed });
+                    } else if let Some((src, signed)) = widening(f, op, x, sum).filter(|&(v, s)| {
                         !f.ptr_32
                             && !packed(v, s)
                             && !matches!(an.kinds.get(&v), Some(Kind::Mask(_)))
@@ -2654,6 +2762,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     mask_w != cur_max_w || !an.stride2_loads.is_empty() || !stride2_stores.is_empty()
                 }
                 Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.stride2_loads.is_empty() || !stride2_stores.is_empty(),
+                Some(Widen::Product { .. }) => {
+                    cur_max_w != 32 || !an.stride2_loads.is_empty() || !stride2_stores.is_empty() || !an.rev.is_empty()
+                }
                 None => false,
             };
             if mismatch {
@@ -2693,6 +2804,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 };
                 nwiden = nwiden.max(2 + steps);
             }
+            Some(Widen::Product { .. }) => nwiden = nwiden.max(4),
             _ => {}
         }
     }
@@ -4280,6 +4392,54 @@ impl Emitter<'_> {
         }
     }
 
+    /// Emits one part of an AArch64 32x32 -> 64-bit widening product
+    /// reduction, accumulating its low and high halves into `acc` with one
+    /// `vimul.i64x2` + `viadd.i64x2` each (lowered to `umlal`/`smlal` and
+    /// their high halves). When both sources resolve to the same load, the
+    /// extension chain is shared as both operands (`vimul w, w`).
+    fn emit_product_chain(
+        &mut self,
+        f: &mut Function,
+        a: Value,
+        b: Value,
+        signed: bool,
+        u: u32,
+        mut acc: Value,
+    ) -> Value {
+        let shape = VecShape::I64x2;
+        let vty = shape.vec_type();
+        let zero = self.vconst(f, 0);
+        let same = f.resolve(a) == f.resolve(b);
+        let extend = |em: &mut Self, f: &mut Function, src: Value, idx: [u8; 16]| -> Value {
+            let va = em.vec(f, src, u);
+            let widened = push(f, &mut em.vb_insts, InstData::Shuffle { args: [va, zero], idx }, vty);
+            if signed {
+                let by = em.vsplat_const(f, shape, 32);
+                push(f, &mut em.vb_insts, InstData::VBinary { op: BinaryOp::Sshr, shape, args: [widened, by] }, vty)
+            } else {
+                widened
+            }
+        };
+        let (lo_idx, hi_idx) = if signed {
+            let lo = [16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7];
+            let hi = [16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15];
+            (lo, hi)
+        } else {
+            (VecShape::WIDEN_LOW_U32, VecShape::WIDEN_HIGH_U32)
+        };
+        for idx in [lo_idx, hi_idx] {
+            let (x, y) = if same {
+                let e = extend(self, f, a, idx);
+                (e, e)
+            } else {
+                (extend(self, f, a, idx), extend(self, f, b, idx))
+            };
+            let prod = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Imul, shape, args: [x, y] }, vty);
+            acc = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [acc, prod] }, vty);
+        }
+        acc
+    }
+
     /// The lanes of `v` (of type `from`) added in pairs, lanes `2k` and
     /// `2k + 1` extended to one lane of twice the width, until the lanes
     /// are `to`'s. No sum wraps: two `w`-bit values fit `2w` bits.
@@ -5236,6 +5396,14 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 let t = lane_ty_of(f, upd);
                 let shape = red_shape(f, k);
                 let vty = shape.vec_type();
+                if let Some(Widen::Product { a, b, signed }) = plan.widen[k] {
+                    for u in 0..uf {
+                        vacc_next[k][u as usize] = em.emit_product_chain(f, a, b, signed, u, vacc[k][u as usize]);
+                    }
+                    let init = em.vconst_of(f, vty, 0, 0);
+                    acc_init[k] = [init; MAX_UF];
+                    continue;
+                }
                 // On non-x86-64 (AArch64 NEON), `ExtendMask` accumulates the signed
                 // 0/-1 mask directly with `viadd` (`sadalp` / `sdot`) and subtracts
                 // the negated total in `mid` when `op == Iadd` (adds when `op == Isub`).
@@ -5325,6 +5493,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                                 em.widen_pairs(f, b01, from, to, false)
                             }
                         }
+                        Some(Widen::Product { .. }) => unreachable!("widening product handled above"),
                         Some(Widen::ExtendMasked { mask, src, signed, invert }) => {
                             let from = f.value_type(src);
                             let mshape = em.plan.shape_for(from);
@@ -10190,4 +10359,579 @@ block3:
         assert_eq!(max_vstores, 4, "simple 1-store AVX2 transform should unroll 4x:\n{f}");
     }
 
+
+    // ---- AArch64 widening 32x32 -> 64-bit product reductions
+
+    const S32_LOW_IDX: [u8; 16] = [16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7];
+    const S32_HIGH_IDX: [u8; 16] = [16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15];
+
+    fn product_values(n: usize) -> Vec<u64> {
+        const BASE: [u64; 8] = [
+            0,
+            1,
+            u32::MAX as u64,
+            0x8000_0000,
+            0x7fff_ffff,
+            0xffff_ffff,
+            2,
+            0xdead_beef,
+        ];
+        let mut v: Vec<u64> = BASE.iter().copied().take(n).collect();
+        if v.len() < n {
+            v.extend(fold_values(n + 11).into_iter().skip(11).take(n - v.len()));
+        }
+        v
+    }
+
+    fn product_values_b(n: usize) -> Vec<u64> {
+        let mut v: Vec<u64> = fold_values(n + 19).into_iter().skip(19).collect();
+        for (i, x) in v.iter_mut().enumerate() {
+            *x ^= (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        v
+    }
+
+    /// Top-tested counted loop (`counted`) or bottom-tested slice fold over
+    /// two `i32` slices (one for a self-square).
+    fn product_kernel(signed: bool, self_square: bool, counted: bool, init: u64) -> String {
+        let ext = if signed { "sext" } else { "uext" };
+        let data_a = fold_data(Type::I32, &product_values(160));
+        let data_b = fold_data(Type::I32, &product_values_b(160));
+        let addr = if self_square {
+            "  aa = iadd pa, off\n"
+        } else {
+            "  aa = iadd pa, off\n  bb = iadd pb, off\n"
+        };
+        let loads = if self_square {
+            "  x = load.i32 notrap aa\n".to_string()
+        } else {
+            "  x = load.i32 notrap aa\n  y = load.i32 notrap bb\n".to_string()
+        };
+        let exts = if self_square {
+            format!("  wx = {ext}.i64 x\n")
+        } else {
+            format!("  wx = {ext}.i64 x\n  wy = {ext}.i64 y\n")
+        };
+        let prod = if self_square {
+            "  prod = imul wx, wx\n".to_string()
+        } else {
+            "  prod = imul wx, wy\n".to_string()
+        };
+        let body = format!(
+            "  sh = iconst.i64 2\n  off = ishl i, sh\n{addr}{loads}{exts}{prod}  next = iadd acc, prod\n  one = iconst.i64 1\n  i2 = iadd i, one\n"
+        );
+        let kernel = if counted {
+            format!(
+                "func @kernel(i64, i64, i64) -> i64 export {{\nblock0(pa: i64, pb: i64, n: i64):\n  zero = iconst.i64 0\n  init = iconst.i64 {init}\n  jump block1(zero, init)\nblock1(i: i64, acc: i64):\n  go = icmp ult i, n\n  brif go, block2, block3\nblock2:\n{body}  jump block1(i2, next)\nblock3:\n  return acc\n}}\n"
+            )
+        } else {
+            format!(
+                "func @kernel(i64, i64, i64) -> i64 export {{\nblock0(pa: i64, pb: i64, n: i64):\n  zero = iconst.i64 0\n  init = iconst.i64 {init}\n  empty = icmp eq n, zero\n  brif empty, block3(init), block2(zero, init)\nblock2(i: i64, acc: i64):\n{body}  done = icmp eq n, i2\n  brif done, block3(next), block2(i2, next)\nblock3(r: i64):\n  return r\n}}\n"
+            )
+        };
+        format!(
+            "data @mem local rodata align 16 = \"{data_a}\"\ndata @other local rodata align 16 = \"{data_b}\"\n{kernel}func @drive(i64, i64) -> i64 export {{\nblock0(skip: i64, n: i64):\n  base = symbol_addr @mem\n  base2 = symbol_addr @other\n  sh = iconst.i64 2\n  off = ishl skip, sh\n  p = iadd base, off\n  q = iadd base2, off\n  r = call @kernel(p, q, n)\n  return r\n}}\n"
+        )
+    }
+
+    fn product_expected(
+        a: &[u64],
+        b: &[u64],
+        n: usize,
+        signed: bool,
+        self_square: bool,
+        init: u64,
+    ) -> u64 {
+        let mut acc = init;
+        for i in 0..n {
+            let x = a[i] as u32;
+            let y = if self_square { x } else { b[i] as u32 };
+            let p = if signed {
+                let (x, y) = (x as i32 as i64, y as i32 as i64);
+                x.wrapping_mul(y) as u64
+            } else {
+                u64::from(x).wrapping_mul(u64::from(y))
+            };
+            acc = acc.wrapping_add(p);
+        }
+        acc
+    }
+
+    fn vectorize_kernel_flags(
+        source: &str,
+        level: crate::OptLevel,
+        aarch64: bool,
+        x86_64: bool,
+    ) -> (Module, Module, bool) {
+        let original = parse_module(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        optimized.decls.aarch64 = aarch64;
+        optimized.decls.x86_64 = x86_64;
+        let cx = PassCtx {
+            decls: &optimized.decls,
+            level,
+            attrs: None,
+        };
+        let k = optimized.decls.func_by_name("kernel").unwrap();
+        let changed = crate::run_pass(
+            "loop_vectorize",
+            optimized.bodies[k.index()].as_mut().unwrap(),
+            &cx,
+        );
+        verify_module(&optimized).unwrap_or_else(|e| panic!("{e}\n{optimized}"));
+        (original, optimized, changed)
+    }
+
+    fn assert_product_ir(m: &Module, signed: bool, self_square: bool) {
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        let all: Vec<InstData> = f.layout_insts().map(|(_, i)| *f.inst(i)).collect();
+        assert!(
+            all.iter()
+                .any(|d| matches!(*d, InstData::Load { ty: Type::V128, .. })),
+            "{f}"
+        );
+        let imuls: Vec<_> = all
+            .iter()
+            .filter_map(|d| match *d {
+                InstData::VBinary {
+                    op: BinaryOp::Imul,
+                    shape: VecShape::I64x2,
+                    args,
+                } => Some(args),
+                _ => None,
+            })
+            .collect();
+        assert!(!imuls.is_empty(), "{f}");
+        if self_square {
+            assert!(
+                imuls.iter().all(|&[a, b]| f.resolve(a) == f.resolve(b)),
+                "{f}"
+            );
+        } else {
+            assert!(
+                imuls.iter().all(|&[a, b]| f.resolve(a) != f.resolve(b)),
+                "{f}"
+            );
+        }
+        let is_imul = |v: Value| {
+            matches!(
+                f.value_inst_data(f.resolve(v)),
+                Some(&InstData::VBinary {
+                    op: BinaryOp::Imul,
+                    shape: VecShape::I64x2,
+                    ..
+                })
+            )
+        };
+        let direct_adds = all
+            .iter()
+            .filter(|d| matches!(**d, InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I64x2, args: [a, b] } if is_imul(a) ^ is_imul(b)))
+            .count();
+        assert_eq!(
+            direct_adds,
+            imuls.len(),
+            "every product must feed its own accumulating add:\n{f}"
+        );
+        assert!(
+            all.iter().any(|d| matches!(
+                *d,
+                InstData::VReduce {
+                    op: BinaryOp::Iadd,
+                    shape: VecShape::I64x2,
+                    ..
+                }
+            )),
+            "{f}"
+        );
+        let idxs: Vec<[u8; 16]> = all
+            .iter()
+            .filter_map(|d| match *d {
+                InstData::Shuffle { idx, .. } => Some(idx),
+                _ => None,
+            })
+            .collect();
+        if signed {
+            assert!(idxs.contains(&S32_LOW_IDX), "{f}");
+            assert!(idxs.contains(&S32_HIGH_IDX), "{f}");
+            assert!(!idxs.contains(&VecShape::WIDEN_LOW_U32), "{f}");
+            assert!(
+                all.iter().any(|d| matches!(
+                    *d,
+                    InstData::VBinary { op: BinaryOp::Sshr, shape: VecShape::I64x2, args: [_, c] }
+                        if matches!(f.value_inst_data(f.resolve(c)), Some(InstData::Vconst { bits: [32, 32] }))
+                )),
+                "{f}"
+            );
+        } else {
+            assert!(idxs.contains(&VecShape::WIDEN_LOW_U32), "{f}");
+            assert!(idxs.contains(&VecShape::WIDEN_HIGH_U32), "{f}");
+            assert!(
+                !all.iter().any(|d| matches!(
+                    *d,
+                    InstData::VBinary {
+                        op: BinaryOp::Sshr,
+                        shape: VecShape::I64x2,
+                        ..
+                    }
+                )),
+                "{f}"
+            );
+        }
+        // Loads are 16-byte V128 source loads; extensions/products are not
+        // emitted as scalar work in the vector loop.
+        let mut vector_blocks = 0;
+        for &b in &f.layout {
+            let insts = f.block_insts(b);
+            if !insts.iter().any(|&i| {
+                matches!(
+                    f.inst(i),
+                    InstData::VBinary {
+                        op: BinaryOp::Imul,
+                        shape: VecShape::I64x2,
+                        ..
+                    }
+                )
+            }) {
+                continue;
+            }
+            vector_blocks += 1;
+            assert!(
+                insts
+                    .iter()
+                    .any(|&i| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. })),
+                "{f}"
+            );
+            assert!(
+                !insts
+                    .iter()
+                    .any(|&i| matches!(f.inst(i), InstData::Load { ty: Type::I32, .. })),
+                "{f}"
+            );
+            assert!(
+                !insts.iter().any(|&i| matches!(
+                    f.inst(i),
+                    InstData::Binary {
+                        op: BinaryOp::Imul,
+                        ..
+                    }
+                )),
+                "{f}"
+            );
+            assert!(
+                !insts.iter().any(|&i| matches!(
+                    f.inst(i),
+                    InstData::Unary {
+                        op: UnaryOp::Uext | UnaryOp::Sext,
+                        ..
+                    }
+                )),
+                "{f}"
+            );
+        }
+        assert!(vector_blocks > 0, "{f}");
+    }
+
+    fn check_product_refines(
+        original: &Module,
+        optimized: &Module,
+        signed: bool,
+        self_square: bool,
+        init: u64,
+        lens: &[i64],
+        skips: &[usize],
+    ) {
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let vals_a = product_values(160);
+        let vals_b = product_values_b(160);
+        for &skip in skips {
+            for &n in lens {
+                let args = [Val::i64(skip as i64), Val::i64(n)];
+                let before = run_outcome(original, driver, &args, 100_000);
+                assert!(
+                    before.result.is_ok(),
+                    "signed={signed} self_square={self_square} {args:?}: {:?}",
+                    before.result
+                );
+                let got = before.result.as_ref().unwrap()[0].as_u64();
+                let want = product_expected(
+                    &vals_a[skip..],
+                    &vals_b[skip..],
+                    n as usize,
+                    signed,
+                    self_square,
+                    init,
+                );
+                assert_eq!(
+                    got, want,
+                    "signed={signed} self_square={self_square} {args:?}"
+                );
+                let after = run_outcome(optimized, driver, &args, 100_000);
+                check_refines(&before, &after).unwrap_or_else(|e| {
+                    panic!("signed={signed} self_square={self_square} {args:?}: {e}")
+                });
+                if n >= 8 {
+                    assert!(
+                        steps(optimized, &args) < steps(original, &args),
+                        "signed={signed} self_square={self_square} {args:?}: {} vs {}",
+                        steps(optimized, &args),
+                        steps(original, &args)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_widening_product_ir_shapes_and_parts() {
+        for signed in [false, true] {
+            for self_square in [false, true] {
+                for counted in [false, true] {
+                    let src = product_kernel(signed, self_square, counted, 0);
+                    // O2: two parts, no separate one-part tail loop.
+                    let (_, optimized, changed) =
+                        vectorize_kernel_flags(&src, crate::OptLevel::O2, true, false);
+                    assert!(
+                        changed,
+                        "signed={signed} self_square={self_square} counted={counted}\n{src}"
+                    );
+                    assert_product_ir(&optimized, signed, self_square);
+                    let per = if self_square { 1 } else { 2 };
+                    assert_eq!(
+                        kernel_loads(&optimized, Type::I32),
+                        (per * 2, per),
+                        "{signed} {self_square} {counted}"
+                    );
+                    // O3: eight parts in the main loop, then one part a trip.
+                    let (_, optimized, changed) =
+                        vectorize_kernel_flags(&src, crate::OptLevel::O3, true, false);
+                    assert!(changed);
+                    assert_product_ir(&optimized, signed, self_square);
+                    assert_eq!(
+                        kernel_loads(&optimized, Type::I32),
+                        (per * 9, per),
+                        "{signed} {self_square} {counted}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_widening_product_refines_and_is_faster() {
+        let all_lens: Vec<i64> = (0..=140).collect();
+        let wrap_lens = [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 140];
+        for signed in [false, true] {
+            for self_square in [false, true] {
+                for counted in [false, true] {
+                    let src = product_kernel(signed, self_square, counted, 0);
+                    let (original, optimized) =
+                        optimize_with_target(&src, "aarch64-unknown-linux-gnu");
+                    assert_product_ir(&optimized, signed, self_square);
+                    check_product_refines(
+                        &original,
+                        &optimized,
+                        signed,
+                        self_square,
+                        0,
+                        &all_lens,
+                        &[0, 1, 3, 7],
+                    );
+                    let init = 0xffff_ffff_ffff_ff00u64;
+                    let src = product_kernel(signed, self_square, counted, init);
+                    let (original, optimized) =
+                        optimize_with_target(&src, "aarch64-unknown-linux-gnu");
+                    check_product_refines(
+                        &original,
+                        &optimized,
+                        signed,
+                        self_square,
+                        init,
+                        &wrap_lens,
+                        &[0, 1, 3, 7],
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_widening_product_negative_cases_stay_scalar() {
+        let base = product_kernel(false, false, true, 0);
+        let mixed = base.replace("wy = uext.i64 y", "wy = sext.i64 y");
+        let isub = base.replace("next = iadd acc, prod", "next = isub acc, prod");
+        let store = base.replace(
+            "  next = iadd acc, prod",
+            "  store notrap x, bb\n  next = iadd acc, prod",
+        );
+        let volatile = base.replace("x = load.i32 notrap aa", "x = load.i32 volatile aa");
+        let stride2 = base.replace(
+            "  sh = iconst.i64 2\n  off = ishl i, sh",
+            "  sh = iconst.i64 3\n  off = ishl i, sh",
+        );
+        let reversed = base.replace(
+            "  aa = iadd pa, off\n  bb = iadd pb, off",
+            "  aa = isub pa, off\n  bb = isub pb, off",
+        );
+        let masked = base
+            .replace(
+                "  x = load.i32 notrap aa",
+                "  x = load.i32 notrap aa\n  mask = iconst.i32 255\n  xm = band x, mask",
+            )
+            .replace("wx = uext.i64 x", "wx = uext.i64 xm");
+        let extra_ext = base.replace(
+            "  prod = imul wx, wy",
+            "  extra = iadd wx, wx\n  prod = imul wx, wy",
+        );
+        let extra_prod = base.replace(
+            "  prod = imul wx, wy",
+            "  prod = imul wx, wy\n  extra = iadd prod, prod",
+        );
+        for (name, src) in [
+            ("mixed", mixed),
+            ("isub", isub),
+            ("store", store),
+            ("volatile", volatile),
+            ("stride2", stride2),
+            ("reversed", reversed),
+            ("masked", masked),
+            ("extra_ext", extra_ext),
+            ("extra_prod", extra_prod),
+        ] {
+            assert_ne!(src, base, "{name} replacement failed:\n{base}");
+            let (_, _, changed) = vectorize_kernel_flags(&src, crate::OptLevel::O3, true, false);
+            assert!(!changed, "{name} must stay scalar:\n{src}");
+        }
+
+        // A self-square extension reused by a third instruction must not be
+        // accepted as a two-use shared product chain.
+        let self_square = product_kernel(false, true, true, 0);
+        let self_square_extra = self_square.replace(
+            "  prod = imul wx, wx",
+            "  extra = iadd wx, wx\n  prod = imul wx, wx",
+        );
+        assert_ne!(self_square_extra, self_square);
+        let (_, _, changed) =
+            vectorize_kernel_flags(&self_square_extra, crate::OptLevel::O3, true, false);
+        assert!(
+            !changed,
+            "self-square extension with extra use must stay scalar:\n{self_square_extra}"
+        );
+
+        // Plain i64 * i64 is not a widened product.
+        let i64_mul = r#"
+data @mem local data align 16 zero 640
+data @other local data align 16 zero 640
+func @kernel(i64, i64, i64) -> i64 export {
+block0(pa: i64, pb: i64, n: i64):
+  zero = iconst.i64 0
+  init = iconst.i64 0
+  jump block1(zero, init)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  aa = iadd pa, off
+  bb = iadd pb, off
+  x = load.i64 notrap aa
+  y = load.i64 notrap bb
+  prod = imul x, y
+  next = iadd acc, prod
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, next)
+block3:
+  return acc
+}
+"#;
+        assert!(
+            !vectorize_kernel_flags(i64_mul, crate::OptLevel::O3, true, false).2,
+            "{i64_mul}"
+        );
+    }
+
+    #[test]
+    fn aarch64_widening_product_target_gating_and_x86_wasm_paths() {
+        let unsigned_dot = product_kernel(false, false, true, 0);
+        let signed_dot = product_kernel(true, false, true, 0);
+        // No target: generic/zero flag gating leaves the loop scalar.
+        assert!(!vectorize_kernel_flags(&unsigned_dot, crate::OptLevel::O3, false, false).2);
+        // AArch64 O2 and O3 vectorize the pattern.
+        assert!(vectorize_kernel_flags(&unsigned_dot, crate::OptLevel::O2, true, false).2);
+        assert!(vectorize_kernel_flags(&unsigned_dot, crate::OptLevel::O3, true, false).2);
+        // x86-64 signed widening stays scalar (and O2 has no widen path).
+        assert!(!vectorize_kernel_flags(&signed_dot, crate::OptLevel::O3, false, true).2);
+        assert!(!vectorize_kernel_flags(&unsigned_dot, crate::OptLevel::O2, false, true).2);
+
+        // x86-64 O3 keeps its existing unsigned PackedDwords path.
+        let (_, x86, changed) =
+            vectorize_kernel_flags(&unsigned_dot, crate::OptLevel::O3, false, true);
+        assert!(
+            changed,
+            "x86-64 unsigned dot should still vectorize via PackedDwords"
+        );
+        let f = x86.body(x86.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(
+                *f.inst(i),
+                InstData::VBinary {
+                    op: BinaryOp::Imul,
+                    shape: VecShape::I64x2,
+                    ..
+                }
+            )),
+            "{f}"
+        );
+        assert!(
+            !f.layout_insts().any(|(_, i)| matches!(
+                *f.inst(i),
+                InstData::VBinary {
+                    op: BinaryOp::Sshr,
+                    shape: VecShape::I64x2,
+                    ..
+                }
+            )),
+            "x86 product path must not take the AArch64 signed pattern:\n{f}"
+        );
+
+        // wasm32 + simd128 keeps the existing unsigned path too.
+        let data_a = fold_data(Type::I32, &product_values(160));
+        let data_b = fold_data(Type::I32, &product_values_b(160));
+        let wasm_src = format!(
+            "ptr32\nwasm_simd\ndata @mem local rodata align 16 = \"{data_a}\"\ndata @other local rodata align 16 = \"{data_b}\"\nfunc @kernel(i32, i32, i32) -> i64 export {{\nblock0(pa: i32, pb: i32, n: i32):\n  zero = iconst.i32 0\n  init = iconst.i64 0\n  jump block1(zero, init)\nblock1(i: i32, acc: i64):\n  go = icmp ult i, n\n  brif go, block2, block3\nblock2:\n  sh = iconst.i32 2\n  off = ishl i, sh\n  aa = iadd pa, off\n  bb = iadd pb, off\n  x = load.i32 notrap aa\n  y = load.i32 notrap bb\n  wx = uext.i64 x\n  wy = uext.i64 y\n  prod = imul wx, wy\n  next = iadd acc, prod\n  one = iconst.i32 1\n  i2 = iadd i, one\n  jump block1(i2, next)\nblock3:\n  return acc\n}}\n"
+        );
+        let (_, wasm, changed) =
+            vectorize_kernel_flags(&wasm_src, crate::OptLevel::O3, false, false);
+        assert!(
+            changed,
+            "wasm32 simd128 unsigned dot should still vectorize"
+        );
+        let f = wasm
+            .body(wasm.decls.func_by_name("kernel").unwrap())
+            .unwrap();
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(
+                *f.inst(i),
+                InstData::VBinary {
+                    op: BinaryOp::Imul,
+                    shape: VecShape::I64x2,
+                    ..
+                }
+            )),
+            "{f}"
+        );
+        assert!(
+            !f.layout_insts().any(|(_, i)| matches!(
+                *f.inst(i),
+                InstData::VBinary {
+                    op: BinaryOp::Sshr,
+                    shape: VecShape::I64x2,
+                    ..
+                }
+            )),
+            "{f}"
+        );
+    }
 }
