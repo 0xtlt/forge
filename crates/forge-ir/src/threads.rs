@@ -16,12 +16,16 @@
 //!   blocking, and only the helper ever waits on them, never past the end of
 //!   a pool. With
 //!   `FORGE_NO_JOBSERVER_THREADS=1`, the calling thread only, as before;
+//! * under a Windows named-semaphore jobserver (`--jobserver-auth=<name>`),
+//!   the same, using non-blocking waits on the semaphore (see `Semaphore`)
+//!   and releasing each token on drop. With `FORGE_NO_JOBSERVER_THREADS=1`,
+//!   the calling thread only;
 //! * under any other jobserver, the calling thread only;
 //! * without a jobserver, every core, shared by all the pools of the process.
 //!
 //! `FORGE_CODEGEN_THREADS=<n>` is the limit where there can be extra threads:
-//! under a FIFO or pipe jobserver, they still need tokens, and under any
-//! other one there are none to be had, whatever the variable says.
+//! under a FIFO, pipe, or Windows semaphore jobserver, they still need tokens,
+//! and under any other one there are none to be had, whatever the variable says.
 //!
 //! What is compiled does not depend on any of this.
 
@@ -42,15 +46,21 @@ const POLL: Duration = Duration::from_millis(3);
 struct Config {
     /// The most threads one pool uses.
     cap: usize,
-    /// The same when `fifo` cannot be opened.
+    /// The same when the jobserver cannot be opened.
     without_fifo: usize,
     fifo: Option<PathBuf>,
     /// The descriptors of an inherited pipe jobserver: (read, write). They
     /// are not this process's own: [`Pipe::open`] duplicates them.
     pipe: Option<(i32, i32)>,
+    /// The name of an inherited Windows named-semaphore jobserver.
+    semaphore: Option<String>,
 }
 
 fn configure(var: impl Fn(&str) -> Option<String>, cores: usize) -> Config {
+    configure_for(var, cores, cfg!(windows))
+}
+
+fn configure_for(var: impl Fn(&str) -> Option<String>, cores: usize, windows: bool) -> Config {
     let explicit = var("FORGE_CODEGEN_THREADS").and_then(|v| v.trim().parse().ok()).filter(|&n: &usize| n > 0);
     // The variables jobserver clients read, in their order.
     let flags = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].iter().find_map(|name| var(name));
@@ -62,16 +72,24 @@ fn configure(var: impl Fn(&str) -> Option<String>, cores: usize) -> Config {
     // Under a jobserver no token can be taken from, an extra thread would be
     // one `make -j` does not know of.
     let without_fifo = if auth.is_some() { 1 } else { explicit.unwrap_or(if shared { 1 } else { cores }) };
-    // The A/B switch back to one thread on a pipe.
-    let pipe_threads = var("FORGE_NO_JOBSERVER_THREADS").is_none_or(|v| v.trim() == "0");
-    let pipe = auth.filter(|_| pipe_threads).and_then(|a| {
+    // The A/B switch back to one thread on a pipe or Windows semaphore.
+    let jobserver_threads = var("FORGE_NO_JOBSERVER_THREADS").is_none_or(|v| v.trim() == "0");
+    let pipe = auth.filter(|_| jobserver_threads).and_then(|a| {
         let (read, write) = a.split_once(',')?;
         Some((read.trim().parse().ok().filter(|&fd: &i32| fd >= 0)?, write.trim().parse().ok().filter(|&fd: &i32| fd >= 0)?))
     });
+    let semaphore = if windows {
+        auth.filter(|_| jobserver_threads)
+            .filter(|a| !a.is_empty() && !a.starts_with("fifo:") && !a.contains(',') && !a.contains('\0'))
+            .map(str::to_owned)
+    } else {
+        None
+    };
     match auth.and_then(|a| a.strip_prefix("fifo:")) {
-        Some(path) => Config { cap: explicit.unwrap_or(cores), without_fifo, fifo: Some(path.into()), pipe: None },
-        None if pipe.is_some() => Config { cap: explicit.unwrap_or(cores), without_fifo, fifo: None, pipe },
-        None => Config { cap: without_fifo, without_fifo, fifo: None, pipe: None },
+        Some(path) => Config { cap: explicit.unwrap_or(cores), without_fifo, fifo: Some(path.into()), pipe: None, semaphore: None },
+        None if pipe.is_some() => Config { cap: explicit.unwrap_or(cores), without_fifo, fifo: None, pipe, semaphore: None },
+        None if semaphore.is_some() => Config { cap: explicit.unwrap_or(cores), without_fifo, fifo: None, pipe: None, semaphore },
+        None => Config { cap: without_fifo, without_fifo, fifo: None, pipe: None, semaphore: None },
     }
 }
 
@@ -552,15 +570,108 @@ impl Pipe {
     }
 }
 
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub(super) type Handle = *mut c_void;
+
+    pub(super) const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub(super) const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
+    pub(super) const WAIT_OBJECT_0: u32 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub(super) fn OpenSemaphoreW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> Handle;
+        pub(super) fn WaitForSingleObject(hHandle: Handle, dwMilliseconds: u32) -> u32;
+        pub(super) fn ReleaseSemaphore(hSemaphore: Handle, lReleaseCount: i32, lpPreviousCount: *mut i32) -> i32;
+        pub(super) fn CloseHandle(hObject: Handle) -> i32;
+    }
+}
+
+/// A Windows named-semaphore jobserver shared with cargo or make.
+///
+/// Each token is one count of the semaphore: [`Semaphore::take`] does a
+/// non-blocking wait (`dwMilliseconds = 0`), and [`Semaphore::give`] releases
+/// one count back. No thread ever blocks on it and no token is held between
+/// pools.
+#[cfg(windows)]
+struct Semaphore {
+    handle: win32::Handle,
+}
+
+// SAFETY: A Win32 semaphore HANDLE is kernel-synchronized and safe to wait on
+// and release concurrently across threads; `CloseHandle` runs only on drop
+// when the last `Arc<Semaphore>` is gone.
+#[cfg(windows)]
+unsafe impl Send for Semaphore {}
+#[cfg(windows)]
+unsafe impl Sync for Semaphore {}
+
+#[cfg(windows)]
+impl Semaphore {
+    fn open(name: &str) -> Option<Semaphore> {
+        if name.is_empty() || name.contains('\0') {
+            return None;
+        }
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string; `OpenSemaphoreW`
+        // returns either a valid semaphore handle owned by this process or NULL.
+        let handle = unsafe { win32::OpenSemaphoreW(win32::SYNCHRONIZE | win32::SEMAPHORE_MODIFY_STATE, 0, wide.as_ptr()) };
+        (!handle.is_null()).then_some(Semaphore { handle })
+    }
+
+    /// Does not wait.
+    fn take(&self) -> bool {
+        // SAFETY: `self.handle` is a valid open semaphore handle.
+        unsafe { win32::WaitForSingleObject(self.handle, 0) == win32::WAIT_OBJECT_0 }
+    }
+
+    /// Gives back one token that [`Semaphore::take`] acquired.
+    fn give(&self) {
+        // SAFETY: `self.handle` is a valid open semaphore handle with `SEMAPHORE_MODIFY_STATE`.
+        unsafe {
+            win32::ReleaseSemaphore(self.handle, 1, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Semaphore {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is owned by this `Semaphore` and closed once here.
+        unsafe {
+            win32::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+enum Semaphore {}
+
+#[cfg(not(windows))]
+impl Semaphore {
+    fn open(_: &str) -> Option<Semaphore> {
+        None
+    }
+    fn take(&self) -> bool {
+        match *self {}
+    }
+    fn give(&self) {
+        match *self {}
+    }
+}
+
 struct Budget {
     /// Persistent workers are dropped first so every worker exits before
-    /// `fifo` / `pipe` are closed (matters for non-`'static` test budgets).
+    /// `fifo` / `pipe` / `semaphore` are closed (matters for non-`'static` test budgets).
     pool: WorkerPool,
     cap: usize,
     /// Threads the pools added to the ones that called them.
     extra: Arc<AtomicUsize>,
     fifo: Option<Arc<File>>,
     pipe: Option<Arc<Pipe>>,
+    semaphore: Option<Arc<Semaphore>>,
 }
 
 /// The right to run one more thread.
@@ -568,6 +679,7 @@ struct Permit {
     extra: Arc<AtomicUsize>,
     fifo: Option<Arc<File>>,
     pipe: Option<Arc<Pipe>>,
+    semaphore: Option<Arc<Semaphore>>,
     token: Option<u8>,
 }
 
@@ -579,6 +691,8 @@ impl Drop for Permit {
                 let _ = f.write_all(&[token]);
             } else if let Some(pipe) = &self.pipe {
                 pipe.give(token);
+            } else if let Some(semaphore) = &self.semaphore {
+                semaphore.give();
             }
         }
         self.extra.fetch_sub(1, Ordering::Release);
@@ -788,13 +902,15 @@ impl Budget {
     fn new(config: Config) -> Budget {
         let fifo = config.fifo.as_deref().and_then(open_fifo).map(Arc::new);
         let pipe = if fifo.is_none() { config.pipe.and_then(|fds| Pipe::open(fds, config.cap.saturating_sub(1))).map(Arc::new) } else { None };
-        let cap = if fifo.is_some() || pipe.is_some() { config.cap } else { config.without_fifo };
+        let semaphore = if fifo.is_none() && pipe.is_none() { config.semaphore.as_deref().and_then(Semaphore::open).map(Arc::new) } else { None };
+        let cap = if fifo.is_some() || pipe.is_some() || semaphore.is_some() { config.cap } else { config.without_fifo };
         Budget {
             pool: WorkerPool::new(cap.saturating_sub(1)),
             cap,
             extra: Arc::new(AtomicUsize::new(0)),
             fifo,
             pipe,
+            semaphore,
         }
     }
 
@@ -803,6 +919,7 @@ impl Budget {
             extra: self.extra.clone(),
             fifo: self.fifo.clone(),
             pipe: self.pipe.clone(),
+            semaphore: self.semaphore.clone(),
             token,
         }
     }
@@ -820,6 +937,11 @@ impl Budget {
             }
         } else if let Some(pipe) = &self.pipe {
             permit.token = Some(pipe.take()?);
+        } else if let Some(semaphore) = &self.semaphore {
+            if !semaphore.take() {
+                return None;
+            }
+            permit.token = Some(0);
         }
         Some(permit)
     }
@@ -870,6 +992,19 @@ impl Budget {
                         got += 1;
                     }
                     None => break,
+                }
+            }
+            if got < reserved {
+                self.extra.fetch_sub(reserved - got, Ordering::Release);
+            }
+        } else if let Some(semaphore) = &self.semaphore {
+            let mut got = 0usize;
+            for _ in 0..reserved {
+                if semaphore.take() {
+                    out.push(self.make_permit(Some(0)));
+                    got += 1;
+                } else {
+                    break;
                 }
             }
             if got < reserved {
@@ -1035,6 +1170,10 @@ mod tests {
         configure(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()), 14)
     }
 
+    fn config_for(vars: &[(&str, &str)], windows: bool) -> Config {
+        configure_for(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()), 14, windows)
+    }
+
     /// Runs a pool that wants `max` threads for `items` items of some length;
     /// returns (threads used, the most that ran at once).
     fn observe(budget: &Budget, max: usize, items: usize) -> (usize, usize) {
@@ -1052,8 +1191,8 @@ mod tests {
 
     #[test]
     fn cargo_s_pipe_means_its_tokens_and_no_jobserver_every_core() {
-        let pipe = |cap| Config { cap, without_fifo: 1, fifo: None, pipe: Some((3, 4)) };
-        let one = Config { cap: 1, without_fifo: 1, fifo: None, pipe: None };
+        let pipe = |cap| Config { cap, without_fifo: 1, fifo: None, pipe: Some((3, 4)), semaphore: None };
+        let one = Config { cap: 1, without_fifo: 1, fifo: None, pipe: None, semaphore: None };
         assert_eq!(config(&[]).cap, 14);
         assert_eq!(config(&[("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4 --jobserver-auth=3,4")]), pipe(14));
         assert_eq!(config(&[("CARGO_MAKEFLAGS", "-j")]).cap, 1);
@@ -1067,32 +1206,87 @@ mod tests {
                 assert_eq!(config(&[("FORGE_NO_JOBSERVER_THREADS", "0"), (name, flags)]), pipe(14));
                 // The way back to one thread.
                 assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), ("FORGE_NO_JOBSERVER_THREADS", "1"), (name, flags)]), one);
+                // On Unix, a Windows semaphore name gives no token; on Windows it selects the semaphore.
+                let sem_expected = if cfg!(windows) {
+                    Config { cap: 3, without_fifo: 1, fifo: None, pipe: None, semaphore: Some("a_semaphore".into()) }
+                } else {
+                    Config { cap: 1, without_fifo: 1, fifo: None, pipe: None, semaphore: None }
+                };
+                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (name, "--jobserver-auth=a_semaphore")]), sem_expected);
                 // No token, no thread: also when the variable asks for more.
-                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (name, "--jobserver-auth=a_semaphore")]), one);
+                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (name, "--jobserver-auth=")]), one);
             }
         }
         assert_eq!(config(&[("CARGO_MAKEFLAGS", "--jobserver-auth=-1,4")]), one);
         assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), ("CARGO_MAKEFLAGS", "-j")]).cap, 3);
         let fifo = config(&[("FORGE_CODEGEN_THREADS", "3"), ("MAKEFLAGS", "--jobserver-auth=fifo:/x/y")]);
-        assert_eq!(fifo, Config { cap: 3, without_fifo: 1, fifo: Some("/x/y".into()), pipe: None });
+        assert_eq!(fifo, Config { cap: 3, without_fifo: 1, fifo: Some("/x/y".into()), pipe: None, semaphore: None });
         for bad in ["0", "many", "-1"] {
             assert_eq!(config(&[("FORGE_CODEGEN_THREADS", bad), ("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")]), pipe(14));
         }
         let fifo = config(&[("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4 --jobserver-auth=fifo:/x/y")]);
-        assert_eq!(fifo, Config { cap: 14, without_fifo: 1, fifo: Some("/x/y".into()), pipe: None });
+        assert_eq!(fifo, Config { cap: 14, without_fifo: 1, fifo: Some("/x/y".into()), pipe: None, semaphore: None });
         // Cargo's variable comes before the one of the make that ran it.
         assert_eq!(config(&[("CARGO_MAKEFLAGS", "--jobserver-auth=3,4"), ("MAKEFLAGS", "--jobserver-auth=fifo:/x")]), pipe(14));
         // A FIFO that is not there any more.
         assert_eq!(Budget::new(fifo).cap, 1);
         // Descriptors that are not a pipe.
-        assert_eq!(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((1_000_000, 1_000_001)) }).cap, 1);
+        assert_eq!(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((1_000_000, 1_000_001)), semaphore: None }).cap, 1);
+        // A semaphore that does not exist (or on non-Windows).
+        assert_eq!(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: None, semaphore: Some("forge_ir_nonexistent_sem".into()) }).cap, 1);
+    }
+
+    #[test]
+    fn windows_semaphore_auth_parsing() {
+        let sem = |name: &str, cap| Config { cap, without_fifo: 1, fifo: None, pipe: None, semaphore: Some(name.into()) };
+        let one = Config { cap: 1, without_fifo: 1, fifo: None, pipe: None, semaphore: None };
+
+        for flags in [
+            "--jobserver-auth=__rust_jobserver_semaphore_1234",
+            "--jobserver-fds=__rust_jobserver_semaphore_1234",
+            "-j --jobserver-fds=__rust_jobserver_semaphore_1234 --jobserver-auth=__rust_jobserver_semaphore_1234",
+        ] {
+            for var in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+                assert_eq!(config_for(&[(var, flags)], true), sem("__rust_jobserver_semaphore_1234", 14));
+                assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), (var, flags)], true), sem("__rust_jobserver_semaphore_1234", 4));
+                assert_eq!(config_for(&[("FORGE_NO_JOBSERVER_THREADS", "0"), (var, flags)], true), sem("__rust_jobserver_semaphore_1234", 14));
+                assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), ("FORGE_NO_JOBSERVER_THREADS", "1"), (var, flags)], true), one);
+                // On non-Windows hosts, a semaphore name never yields extra threads.
+                assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), (var, flags)], false), one);
+            }
+        }
+
+        // Last flag wins, matching make semantics.
+        assert_eq!(
+            config_for(&[("CARGO_MAKEFLAGS", "--jobserver-fds=3,4 --jobserver-auth=gmake_semaphore_99")], true),
+            sem("gmake_semaphore_99", 14),
+        );
+
+        // Reject empty, NUL-containing, comma-containing, and fifo: values as semaphore names.
+        for bad in [
+            "--jobserver-auth=",
+            "--jobserver-fds=",
+            "--jobserver-auth=bad\0sem",
+            "--jobserver-auth=a,b",
+            "--jobserver-auth=-1,4",
+        ] {
+            assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), ("CARGO_MAKEFLAGS", bad)], true), one, "{bad:?}");
+        }
+        assert_eq!(
+            config_for(&[("CARGO_MAKEFLAGS", "--jobserver-auth=fifo:/tmp/js")], true),
+            Config { cap: 14, without_fifo: 1, fifo: Some("/tmp/js".into()), pipe: None, semaphore: None },
+        );
+        assert_eq!(
+            config_for(&[("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")], true),
+            Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((3, 4)), semaphore: None },
+        );
     }
 
     #[test]
     fn a_pool_never_exceeds_the_budget() {
-        let budget = Budget::new(Config { cap: 1, without_fifo: 1, fifo: None, pipe: None });
+        let budget = Budget::new(Config { cap: 1, without_fifo: 1, fifo: None, pipe: None, semaphore: None });
         assert_eq!(observe(&budget, 14, 4), (1, 1));
-        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None });
+        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None, semaphore: None });
         let (used, peak) = observe(&budget, 14, 30);
         assert_eq!(used, 3);
         assert!(peak <= 3);
@@ -1101,7 +1295,7 @@ mod tests {
 
     #[test]
     fn contending_batch_reservations_cannot_exceed_the_budget() {
-        let budget = Budget::new(Config { cap: 2, without_fifo: 2, fifo: None, pipe: None });
+        let budget = Budget::new(Config { cap: 2, without_fifo: 2, fifo: None, pipe: None, semaphore: None });
         let barrier = std::sync::Barrier::new(4);
         let acquired = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -1135,7 +1329,7 @@ mod tests {
     #[test]
     fn nested_pools_share_the_budget() {
         // The deferred libraries of a link, each compiled by a pool.
-        let budget = Budget::new(Config { cap: 4, without_fifo: 4, fifo: None, pipe: None });
+        let budget = Budget::new(Config { cap: 4, without_fifo: 4, fifo: None, pipe: None, semaphore: None });
         let (outer, active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
         budget.run(4, || {
             while outer.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1155,7 +1349,7 @@ mod tests {
 
     #[test]
     fn a_thread_that_runs_ahead_has_a_permit_until_it_ends() {
-        let budget = |cap| -> &'static Budget { Box::leak(Box::new(Budget::new(Config { cap, without_fifo: cap, fifo: None, pipe: None }))) };
+        let budget = |cap| -> &'static Budget { Box::leak(Box::new(Budget::new(Config { cap, without_fifo: cap, fifo: None, pipe: None, semaphore: None }))) };
         assert!(budget(1).try_spawn(|| ()).is_none());
         let two = budget(2);
         let (go, wait) = std::sync::mpsc::channel::<()>();
@@ -1172,7 +1366,7 @@ mod tests {
 
     #[test]
     fn a_panicking_worker_ends_the_pool() {
-        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None });
+        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None, semaphore: None });
         let first = AtomicUsize::new(0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             budget.run(8, || {
@@ -1196,7 +1390,7 @@ mod tests {
 
         static PANICKING_TASK: &(dyn Fn() + Sync) = &|| std::panic::panic_any(PanicsOnDrop);
         static FOLLOWUP_TASK: &(dyn Fn() + Sync) = &|| {};
-        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None });
+        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None, semaphore: None });
         let sync = RunSync::new();
         *sync.panic.lock().unwrap() = Some(Box::new("first worker panic"));
         sync.active.store(2, Ordering::Relaxed);
@@ -1229,10 +1423,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
         let mut server = open_fifo(&path).unwrap();
-        let budget = Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()), pipe: None });
+        let budget = Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()), pipe: None, semaphore: None });
         // No token (`-j1`): the calling thread does the work.
         assert_eq!(observe(&budget, 8, 4), (1, 1));
-        let ahead: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()), pipe: None })));
+        let ahead: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()), pipe: None, semaphore: None })));
         assert!(ahead.try_spawn(|| ()).is_none());
         server.write_all(b"ab").unwrap();
         let (used, peak) = observe(&budget, 8, 40);
@@ -1521,7 +1715,7 @@ mod tests {
         // SAFETY: the parent made them for this process.
         let (status, go) = unsafe { (OwnedFd::from_raw_fd(status), OwnedFd::from_raw_fd(go)) };
         // As rustc's: never dropped.
-        let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((read, write)) })));
+        let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((read, write)), semaphore: None })));
         let next = AtomicUsize::new(0);
         let used = budget.run(8, || {
             while next.fetch_add(1, Ordering::SeqCst) < 40 {
@@ -1705,7 +1899,7 @@ mod tests {
                 libc::sigismember(&set, libc::SIGUSR1) == 1
             };
             assert!(blocked, "the child did not inherit a blocked SIGUSR1");
-            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds) })));
+            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
             assert!(budget.pipe.is_some());
             // Each pool ends with the helper in a read of the empty pipe: its
             // only token is with the extra thread.
@@ -1737,7 +1931,7 @@ mod tests {
                 assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
             }
             trust_existing_sigusr1();
-            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds) })));
+            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
             assert!(budget.pipe.is_some());
             for _ in 0..5 {
                 run_until_helper_interrupted(budget);
@@ -1778,7 +1972,7 @@ mod tests {
             // Linux reports `SA_RESETHAND`; macOS does not, and there a
             // handler this crate did not install is not trusted: no helper,
             // so never a signal either way.
-            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds) })));
+            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
             assert!(budget.pipe.is_none(), "a helper that a second SIGUSR1 would kill the process for");
             assert_eq!(budget.cap, 1);
             for _ in 0..5 {
@@ -1811,7 +2005,7 @@ mod tests {
             // No handler yet: this crate installs its own and drives the
             // helper with it. The pipe is empty, so every pool ends with the
             // helper in a read.
-            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds) })));
+            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
             let pipe = budget.pipe.as_ref().expect("no helper with this crate's own handler");
             let pool = || {
                 let next = AtomicUsize::new(0);
@@ -1850,5 +2044,165 @@ mod tests {
         let jobserver = Jobserver::new(b"");
         in_child(concat!(module_path!(), "::a_sigusr1_handler_replaced_after_init_is_never_signalled").split_once("::").unwrap().1, &jobserver, false);
         assert_eq!(jobserver.tokens(), b"");
+    }
+
+    #[cfg(windows)]
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateSemaphoreW(
+            lpSemaphoreAttributes: *mut std::ffi::c_void,
+            lInitialCount: i32,
+            lMaximumCount: i32,
+            lpName: *const u16,
+        ) -> win32::Handle;
+    }
+
+    /// A Windows named-semaphore jobserver owned by a test; closed on drop.
+    #[cfg(windows)]
+    struct WinJobserver {
+        name: String,
+        handle: win32::Handle,
+    }
+
+    // SAFETY: A Win32 semaphore HANDLE is kernel-synchronized and safe to wait
+    // on and release concurrently across threads.
+    #[cfg(windows)]
+    unsafe impl Send for WinJobserver {}
+    #[cfg(windows)]
+    unsafe impl Sync for WinJobserver {}
+
+    #[cfg(windows)]
+    impl WinJobserver {
+        fn new(initial: i32, max: i32) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("forge_ir_threads_test_{}_{}", std::process::id(), id);
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 string; null
+            // security attributes use default process security.
+            let handle = unsafe { CreateSemaphoreW(std::ptr::null_mut(), initial, max, wide.as_ptr()) };
+            assert!(!handle.is_null(), "CreateSemaphoreW failed");
+            Self { name, handle }
+        }
+
+        fn release(&self, count: i32) {
+            // SAFETY: `self.handle` is a valid semaphore handle owned by this test.
+            assert_ne!(unsafe { win32::ReleaseSemaphore(self.handle, count, std::ptr::null_mut()) }, 0);
+        }
+
+        /// Verifies the semaphore holds exactly `expected` tokens by acquiring
+        /// `expected` tokens without blocking, confirming the next wait times
+        /// out with `WAIT_TIMEOUT`, and releasing all `expected` tokens back.
+        fn assert_count(&self, expected: usize) {
+            for i in 0..expected {
+                // SAFETY: `self.handle` is a valid semaphore handle owned by this test.
+                let r = unsafe { win32::WaitForSingleObject(self.handle, 0) };
+                assert_eq!(r, win32::WAIT_OBJECT_0, "expected token {i} of {expected}, got {r:#x}");
+            }
+            // SAFETY: `self.handle` is a valid semaphore handle owned by this test.
+            let extra = unsafe { win32::WaitForSingleObject(self.handle, 0) };
+            if expected > 0 {
+                self.release(expected as i32);
+            }
+            assert_eq!(extra, WAIT_TIMEOUT, "semaphore held more than {expected} tokens (got {extra:#x})");
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WinJobserver {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` is owned by this `WinJobserver` and closed once here.
+            unsafe {
+                win32::CloseHandle(self.handle);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn sem_config(name: &str, vars: &[(&str, &str)]) -> Config {
+        let flags = format!("-j --jobserver-auth={name}");
+        let mut vars = vars.to_vec();
+        vars.push(("CARGO_MAKEFLAGS", &flags));
+        config(&vars)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn semaphore_tokens_are_the_extra_threads_and_come_back() {
+        let jobserver = WinJobserver::new(0, 8);
+        let budget = Budget::new(sem_config(&jobserver.name, &[]));
+        assert!(budget.semaphore.is_some());
+        assert_eq!(budget.cap, 14);
+        // No token (`-j1`): the calling thread does the work.
+        assert_eq!(observe(&budget, 8, 4), (1, 1));
+        jobserver.assert_count(0);
+        // Release 2 tokens: caller + 2 tokens = at most 3 concurrent threads.
+        jobserver.release(2);
+        let (used, peak) = observe(&budget, 8, 40);
+        assert_eq!(used, 3);
+        assert!(peak <= 3, "peak {peak} exceeded caller + 2 tokens");
+        jobserver.assert_count(2);
+        // `FORGE_CODEGEN_THREADS` still caps the pool.
+        let capped = Budget::new(sem_config(&jobserver.name, &[("FORGE_CODEGEN_THREADS", "2")]));
+        let (used, peak) = observe(&capped, 8, 40);
+        assert_eq!(used, 2);
+        assert!(peak <= 2, "peak {peak} exceeded cap 2");
+        jobserver.assert_count(2);
+        // `FORGE_NO_JOBSERVER_THREADS=1` disables extra threads.
+        let disabled = Budget::new(sem_config(&jobserver.name, &[("FORGE_NO_JOBSERVER_THREADS", "1")]));
+        assert!(disabled.semaphore.is_none());
+        assert_eq!(disabled.cap, 1);
+        assert_eq!(observe(&disabled, 8, 20), (1, 1));
+        jobserver.assert_count(2);
+        // A token arriving while the pool runs grows the pool via polling.
+        let late_js = WinJobserver::new(0, 4);
+        let late_budget = Budget::new(sem_config(&late_js.name, &[]));
+        let (used, peak) = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                late_js.release(1);
+            });
+            observe(&late_budget, 8, 40)
+        });
+        assert_eq!(used, 2);
+        assert!(peak <= 2);
+        late_js.assert_count(1);
+        // Opening a missing or invalid semaphore name fails gracefully to 1 thread.
+        assert!(Semaphore::open("").is_none());
+        assert!(Semaphore::open("bad\0name").is_none());
+        let missing = Budget::new(sem_config("forge_ir_nonexistent_sem_xyz", &[]));
+        assert!(missing.semaphore.is_none());
+        assert_eq!(missing.cap, 1);
+        assert_eq!(observe(&missing, 8, 4), (1, 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_panicking_worker_gives_its_semaphore_tokens_back() {
+        let jobserver = WinJobserver::new(2, 2);
+        let budget = Budget::new(sem_config(&jobserver.name, &[]));
+        assert!(budget.semaphore.is_some());
+        let (next, active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let main = std::thread::current().id();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            budget.run(8, || {
+                while next.fetch_add(1, Ordering::SeqCst) < 200 {
+                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(2));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    // A worker holding a semaphore token panics.
+                    if std::thread::current().id() != main && peak.load(Ordering::SeqCst) == 3 {
+                        panic!("as expected");
+                    }
+                }
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(peak.into_inner(), 3);
+        assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
+        jobserver.assert_count(2);
     }
 }

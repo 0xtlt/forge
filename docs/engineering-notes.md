@@ -574,8 +574,10 @@ ones of its slots: a build that crashes or is killed releases them when its
 last compiler ends, and its directory is removed by the next build after
 that. (On Windows, a compiler ends with its wrapper.) A build stopped with `^Z` is not waited for. Only compilers are
 scheduled: build scripts, the C code they compile, rustdoc and tests are
-bounded by cargo alone. Extra threads need macOS, Linux or Android; elsewhere
-only the number of rustc processes is shared. Under an inherited jobserver
+bounded by cargo alone. Scheduler-issued FIFO tokens for extra threads need
+macOS, Linux or Android; on Windows only the number of rustc processes is
+shared by the scheduler, while extra threads inside rustc come from Cargo's or
+make's named-semaphore jobserver. Under an inherited jobserver
 (`make -j`) that is the case too: rustc's threads are the ones make has tokens
 for. `FORGE_SCHEDULER=0` turns all of it off.
 
@@ -605,9 +607,13 @@ something else changes its handler mid-run, the pool stops signaling and
 returns rather than hang, and the helper reads no more after its current
 read. On macOS a `SIGUSR1` handler Forge did not install (rustc's is
 vouched for by the backend) is not used, so there is then one thread per
-rustc.
-`FORGE_NO_JOBSERVER_THREADS=1` brings back one thread per rustc there. Under
-any other jobserver there is one thread per rustc. Everywhere
+rustc. On Windows, under a named-semaphore jobserver (`--jobserver-auth=<name>`
+from Cargo or GNU make), each extra thread takes a token with a non-blocking
+`WaitForSingleObject` and releases it on drop (also on panic), holding none
+between pools; no helper thread or signal is needed.
+`FORGE_NO_JOBSERVER_THREADS=1` brings back one thread per rustc under pipe and
+Windows semaphore jobservers. Under any other jobserver there is one thread per
+rustc. Everywhere
 `FORGE_CODEGEN_THREADS=<n>` is the most threads one rustc's pools use. Reading
 the dependencies' modules ahead of a link counts as one of them. A rustc
 started without any jobserver uses every core.
