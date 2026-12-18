@@ -2114,6 +2114,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// deps, audit, install) and never reach a compilation.
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
+    "FORGE_TURBO",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
 ];
@@ -2132,7 +2133,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
-          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND",
+          "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE",
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV,
           // The plugin's wall times, and nothing else: no output depends on
@@ -17947,6 +17948,10 @@ mod tests {
             assert_eq!(ForgeLinker::parse_env(bad), None, "{bad}");
         }
         assert!(!tracks_env("FORGE_LINKER"));
+        assert!(!tracks_env("FORGE_TURBO") && !keys_env("FORGE_TURBO"));
+        assert!(FRONT_END_ONLY_ENV.contains(&"FORGE_TURBO"));
+        assert!(!tracks_env("FORGE_CGU_CACHE") && !keys_env("FORGE_CGU_CACHE"));
+        assert!(!FRONT_END_ONLY_ENV.contains(&"FORGE_CGU_CACHE"));
     }
 
     #[test]

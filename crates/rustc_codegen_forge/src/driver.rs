@@ -92,6 +92,12 @@ pub(crate) struct ForgeModule {
     /// Encoded `-Cdebuginfo` level (`debuginfo_tag`), hashed into per-CGU
     /// cache scope keys so compiles with different debuginfo never collide.
     debuginfo: u8,
+    /// `-Ctarget-cpu` value (if set), hashed into per-CGU cache scope keys so
+    /// compiles targeting different CPUs never collide.
+    target_cpu: String,
+    /// `-Ctarget-feature` value (if set), hashed into per-CGU cache scope keys
+    /// so compiles with different CLI target features never collide.
+    target_feature: String,
     /// Canonical names of symbols from merged crates that whole-program dylib
     /// LTO internalized or pruned, to drop from `CrateInfo::linked_symbols`.
     dropped_linked_symbols: Vec<String>,
@@ -114,6 +120,8 @@ impl ForgeModule {
             whole_crate: false,
             stable_crate_id: 0,
             debuginfo: 0,
+            target_cpu: String::new(),
+            target_feature: String::new(),
             dropped_linked_symbols: Vec::new(),
         }
     }
@@ -766,6 +774,8 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     m.whole_crate = whole_crate;
     m.stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
     m.debuginfo = debuginfo_tag(tcx.sess.opts.debuginfo);
+    m.target_cpu = tcx.sess.opts.cg.target_cpu.clone().unwrap_or_default();
+    m.target_feature = tcx.sess.opts.cg.target_feature.clone();
     m
 }
 
@@ -829,9 +839,11 @@ fn hash_cgu_field(h: &mut blake3::Hasher, data: &[u8]) {
 fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> String {
     use crate::backend::{FramePointers, InlinePolicy, PgoMode, TlsModel};
     let mut h = blake3::Hasher::new();
-    hash_cgu_field(&mut h, b"forge-cgu-body-cache-v1");
+    hash_cgu_field(&mut h, b"forge-cgu-body-cache-v2");
     hash_cgu_field(&mut h, cache_id);
     hash_cgu_field(&mut h, module.opts.triple.as_bytes());
+    hash_cgu_field(&mut h, module.target_cpu.as_bytes());
+    hash_cgu_field(&mut h, module.target_feature.as_bytes());
     hash_cgu_field(&mut h, &module.stable_crate_id.to_le_bytes());
     hash_cgu_field(&mut h, name.as_bytes());
 
@@ -1645,6 +1657,8 @@ fn link_cgus(
     let mut asm_objects = Vec::new();
     let mut stable_crate_id = 0u64;
     let mut debuginfo = 0u8;
+    let mut target_cpu = String::new();
+    let mut target_feature = String::new();
     for (name, mut m) in modules {
         // After the IR merge, imports of the same name are indistinguishable.
         // Keep each global assembly namespace separate, even at -O (#1316).
@@ -1657,6 +1671,12 @@ fn link_cgus(
             stable_crate_id = m.stable_crate_id;
         }
         debuginfo = debuginfo.max(m.debuginfo);
+        if target_cpu.is_empty() && !m.target_cpu.is_empty() {
+            target_cpu = m.target_cpu;
+        }
+        if target_feature.is_empty() && !m.target_feature.is_empty() {
+            target_feature = m.target_feature;
+        }
         opts.get_or_insert(m.opts);
         assembly_linker = assembly_linker.or(m.assembly_linker);
         dump_ir |= m.dump_ir;
@@ -1718,6 +1738,8 @@ fn link_cgus(
     fm.whole_crate = true;
     fm.stable_crate_id = stable_crate_id;
     fm.debuginfo = debuginfo;
+    fm.target_cpu = target_cpu;
+    fm.target_feature = target_feature;
     (names.swap_remove(0), fm)
 }
 
@@ -1784,6 +1806,8 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("inline_policy", |m| m.opts.inline_policy = InlinePolicy::Size),
         ("whole_crate", |m| m.whole_crate = true),
         ("debuginfo", |m| m.debuginfo = 4),
+        ("target_cpu", |m| m.target_cpu = "native".into()),
+        ("target_feature", |m| m.target_feature = "+crc".into()),
         ("decls.debug", |m| m.module.decls.debug = Some(Default::default())),
         ("decls.unwind", |m| m.module.decls.unwind = true),
         ("tls.shared", |m| m.opts.tls.shared = !m.opts.tls.shared),
@@ -3504,6 +3528,8 @@ impl ExtraBackendMethods for ForgeDriver {
         let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
         m.stable_crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
         m.debuginfo = debuginfo_tag(tcx.sess.opts.debuginfo);
+        m.target_cpu = tcx.sess.opts.cg.target_cpu.clone().unwrap_or_default();
+        m.target_feature = tcx.sess.opts.cg.target_feature.clone();
         m
     }
 
