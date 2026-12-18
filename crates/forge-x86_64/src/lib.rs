@@ -394,16 +394,20 @@ impl TargetIsa for X64Isa {
                 .saturating_add(slot_bound)
                 .saturating_add(spill_bound)
                 .saturating_add(16);
-            // A frameless SysV function with a call and a loop can allocate
-            // rbp as a sixth callee-saved GPR. Without calls the caller-saved
-            // GPRs already cover values in a loop, so the extra push/pop
-            // would not pay for itself; over-aligned frames, stack protectors,
-            // inline asm that uses the stack and frames that could reach
-            // 64 KiB (where Linux < 4.20 refuses to expand the stack on a
-            // negative-offset probe below rsp) keep the frame record.
+            // A frameless SysV function with a call inside a non-cold loop can
+            // allocate rbp as a sixth callee-saved GPR. Skip size-optimized
+            // builds (which rely on the `[rbp - disp8]` window and `fp_bias`),
+            // functions whose calls are all outside non-cold loops (caller-saved
+            // GPRs already cover call-free loops), and stack-heavy functions
+            // where losing `[rbp - disp8]` turns many stack accesses into
+            // `[rsp + disp32]` / SIB encodings. Over-aligned frames, stack
+            // protectors, inline asm that uses the stack and frames that could
+            // reach 64 KiB (where Linux < 4.20 refuses to expand the stack on a
+            // negative-offset probe below rsp) also keep the frame record.
             let allow_rbp = self.elf()
                 && !self.darwin
                 && !win64
+                && !s.lower.opt_size
                 && self.frame_pointers.may_omit(s.lower.has_calls)
                 && s.lower.has_calls
                 && !s.lower.loop_parent.is_empty()
@@ -411,7 +415,30 @@ impl TargetIsa for X64Isa {
                 && !s.lower.asm_stack
                 && s.emit.eh.is_none()
                 && max_stack_align <= 16
-                && stack_bound <= emit::FRAMELESS_RBP_STACK_MAX;
+                && stack_bound <= emit::FRAMELESS_RBP_STACK_MAX
+                && {
+                    let has_loop_call = s.lower.mblocks.iter().any(|mb| {
+                        !mb.cold
+                            && mb.ir_block != u32::MAX
+                            && s.lower.loop_of.get(mb.ir_block as usize).copied().unwrap_or(u32::MAX) != u32::MAX
+                            && (mb.start..mb.end).any(|i| {
+                                matches!(
+                                    s.lower.insts[i as usize],
+                                    inst::MInst::Call { .. }
+                                        | inst::MInst::RawCall { .. }
+                                        | inst::MInst::CallInd { .. }
+                                        | inst::MInst::Invoke { .. }
+                                )
+                            })
+                    });
+                    if !has_loop_call {
+                        false
+                    } else {
+                        let slot_accesses = s.lower.insts.iter().filter(|mi| emit::slot_of(mi).is_some()).count();
+                        let max_accesses = if outgoing_bound.saturating_add(slot_bound) <= 128 { 16 } else { 8 };
+                        slot_accesses <= max_accesses
+                    }
+                };
             s.lower.allow_rbp = allow_rbp;
             let base_env = self.select_env(win64, vregs, upper::enabled(&features));
             let env_owned = allow_rbp.then(|| {

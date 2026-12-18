@@ -1771,7 +1771,15 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     for i in 0..n {
         let w = eff_want[i];
         if w != 0 && !(merged[i].0 == 0 && final_len < 16) {
-            max_align = max_align.max(w);
+            let mut fn_align = w;
+            // A call-free multi-cache-line loop (> 64 B) whose conditional
+            // backedge was phase-pinned (phase != 0, w == 32) spans several
+            // 64-byte op-cache windows; step function alignment to 64 bytes so
+            // unrelated 32-byte link shifts cannot flip its op-cache packing.
+            if w == 32 && phase[i] != 0 && merged[i].1 - merged[i].0 > 64 && !calls_in(merged[i].0, merged[i].1) {
+                fn_align = 64;
+            }
+            max_align = max_align.max(fn_align);
         }
         if pads[i] > 0 {
             positions.push(merged[i].0);
@@ -2176,9 +2184,24 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
                 }
             }
         }
+        if !counts.iter().any(|e| e.2.len() >= 2) {
+            continue;
+        }
+        // Only hoist `VAluPoolV` constants when the loop has spare vector
+        // registers to hold them without spilling or rematerializing: a
+        // folded `[rip + ...]` operand is cheaper than evicting live loop
+        // state (e.g. multi-way hash kernels) or emitting `vmovdqa [rip]`
+        // before every use.
+        let avail_vregs: usize = if crate::upper::enabled(&lc.features) { 30 } else { 15 };
+        let peak_vecs = loop_vec_pressure(lc, &loop_blocks[li], hdr);
+        let max_hoist = avail_vregs.saturating_sub(peak_vecs).min(2);
+        if max_hoist == 0 {
+            continue;
+        }
+        counts.sort_by_key(|a| std::cmp::Reverse(a.2.len()));
         let mut hoisted_here = 0usize;
         for (bits, wide, idxs) in counts {
-            if idxs.len() < 2 || hoisted_here >= 2 {
+            if idxs.len() < 2 || hoisted_here >= max_hoist {
                 continue;
             }
             let c = Reg::vreg(forge_codegen::VReg(lc.vreg_class.len() as u32));
@@ -2364,6 +2387,115 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
     if has_locs {
         lc.inst_locs = new_locs;
     }
+}
+
+/// Estimates peak simultaneous live vector virtual registers inside a loop.
+/// Counts vector vregs carried into/across the loop (header block params and
+/// vector vregs used in the loop but defined outside) plus the peak local
+/// vector vregs live simultaneously within any block of the loop.
+fn loop_vec_pressure(lc: &mut LowerCtx, blocks: &[u32], hdr: u32) -> usize {
+    use rustc_hash::{FxHashMap, FxHashSet};
+    let is_vec = |r: Reg, classes: &[RegClass]| -> Option<u32> {
+        let v = r.as_vreg()?;
+        matches!(classes.get(v.index()).copied(), Some(RegClass::Float | RegClass::Vector)).then_some(v.0)
+    };
+    let mut def_in_loop: FxHashSet<u32> = FxHashSet::default();
+    let mut def_block: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut live_in: FxHashSet<u32> = FxHashSet::default();
+    let mut cross_block: FxHashSet<u32> = FxHashSet::default();
+    let infos = std::mem::take(&mut lc.call_infos);
+    for &b in blocks {
+        let mb = &lc.mblocks[b as usize];
+        for &p in &lc.params_pool[mb.params.0 as usize..mb.params.1 as usize] {
+            if matches!(lc.vreg_class.get(p.index()).copied(), Some(RegClass::Float | RegClass::Vector)) {
+                let v = p.0;
+                def_in_loop.insert(v);
+                def_block.insert(v, b);
+                if b == hdr {
+                    live_in.insert(v);
+                }
+                cross_block.insert(v);
+            }
+        }
+        for i in mb.start as usize..mb.end as usize {
+            lc.insts[i].visit_operands(&infos, &mut |r, k| {
+                if k != OperandKind::Use
+                    && let Some(v) = is_vec(*r, &lc.vreg_class)
+                {
+                    def_in_loop.insert(v);
+                    def_block.entry(v).or_insert(b);
+                }
+            });
+        }
+    }
+    for &b in blocks {
+        let mb = &lc.mblocks[b as usize];
+        for i in mb.start as usize..mb.end as usize {
+            lc.insts[i].visit_operands(&infos, &mut |r, k| {
+                if k != OperandKind::Def
+                    && let Some(v) = is_vec(*r, &lc.vreg_class)
+                {
+                    if !def_in_loop.contains(&v) {
+                        live_in.insert(v);
+                        cross_block.insert(v);
+                    } else if def_block.get(&v).copied() != Some(b) {
+                        cross_block.insert(v);
+                    }
+                }
+            });
+        }
+    }
+    let mut peak = live_in.len();
+    let mut last_use: FxHashMap<u32, usize> = FxHashMap::default();
+    let mut active: FxHashSet<u32> = FxHashSet::default();
+    for &b in blocks {
+        let mb = &lc.mblocks[b as usize];
+        last_use.clear();
+        active.clear();
+        for i in mb.start as usize..mb.end as usize {
+            lc.insts[i].visit_operands(&infos, &mut |r, k| {
+                if k != OperandKind::Def
+                    && let Some(v) = is_vec(*r, &lc.vreg_class)
+                    && !live_in.contains(&v)
+                {
+                    last_use.insert(v, i);
+                }
+            });
+        }
+        for &v in last_use.keys() {
+            if def_block.get(&v).copied() != Some(b) {
+                active.insert(v);
+            }
+        }
+        peak = peak.max(live_in.len() + active.len());
+        for i in mb.start as usize..mb.end as usize {
+            let mut defs: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
+            let mut uses: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
+            lc.insts[i].visit_operands(&infos, &mut |r, k| {
+                if let Some(v) = is_vec(*r, &lc.vreg_class)
+                    && !live_in.contains(&v)
+                {
+                    if k != OperandKind::Def {
+                        uses.push(v);
+                    }
+                    if k != OperandKind::Use {
+                        defs.push(v);
+                    }
+                }
+            });
+            for v in uses {
+                if !cross_block.contains(&v) && last_use.get(&v).copied() == Some(i) {
+                    active.remove(&v);
+                }
+            }
+            for v in defs {
+                active.insert(v);
+            }
+            peak = peak.max(live_in.len() + active.len());
+        }
+    }
+    lc.call_infos = infos;
+    peak
 }
 
 /// Removes pure instructions whose virtual-register result is never used
@@ -3074,7 +3206,7 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
 }
 
 /// The stack slot an instruction addresses, if any.
-fn slot_of(mi: &MInst) -> Option<u32> {
+pub(crate) fn slot_of(mi: &MInst) -> Option<u32> {
     slot_access_of(mi).map(|(slot, _)| slot)
 }
 
@@ -10197,6 +10329,63 @@ block2(res: v128):
             assert_eq!(mem_after, 1, "{label}: only the unclobbered second load may fold into VAluMem");
             assert_eq!(loads_after, 1, "{label}: clobbered first V128 load must NOT be folded/dropped");
         }
+    }
+
+    #[test]
+    fn hoist_pool_consts_skips_under_high_vector_register_pressure() {
+        use crate::lower::MBlock;
+        use forge_codegen::reg::{RegClass, VReg};
+        let mut lc = LowerCtx::default();
+        lc.avx = true;
+        let mut alloc = |cls: RegClass| -> Reg {
+            let id = lc.vreg_class.len() as u32;
+            lc.vreg_class.push(cls);
+            Reg::vreg(VReg(id))
+        };
+        // 15 loop-carried vector registers saturate the 15-reg YMM file.
+        let live_vecs: Vec<Reg> = (0..15).map(|_| alloc(RegClass::Vector)).collect();
+        let tmp: Vec<Reg> = (0..13).map(|_| alloc(RegClass::Vector)).collect();
+        let r0 = alloc(RegClass::Vector);
+        let r1 = alloc(RegClass::Vector);
+
+        lc.num_mblock_ids = 2;
+        lc.loop_parent = vec![u32::MAX];
+        lc.loop_of = vec![u32::MAX, 0];
+        let b0_start = lc.insts.len() as u32;
+        lc.insts.push(MInst::Jump { target: 1 });
+        let b0_end = lc.insts.len() as u32;
+        lc.mblocks.push(MBlock { id: 0, ir_block: 0, start: b0_start, end: b0_end, ..MBlock::default() });
+
+        let p_start = lc.params_pool.len() as u32;
+        for &v in &live_vecs {
+            lc.params_pool.push(v.as_vreg().unwrap());
+        }
+        let p_end = lc.params_pool.len() as u32;
+        let b1_start = lc.insts.len() as u32;
+        for (idx, &v) in live_vecs[..13].iter().enumerate() {
+            lc.insts.push(MInst::VexAlu256 { op: sse::PADDD, rd: tmp[idx], rn: v, rm: live_vecs[13] });
+        }
+        lc.insts.push(MInst::VAluPoolV {
+            op: sse::PSHUFB,
+            rd: r0,
+            rn: live_vecs[13],
+            bits: [0x0100_0302_0504_0706, 0x0908_0b0a_0d0c_0f0e],
+            wide: true,
+        });
+        lc.insts.push(MInst::VAluPoolV {
+            op: sse::PSHUFB,
+            rd: r1,
+            rn: live_vecs[14],
+            bits: [0x0100_0302_0504_0706, 0x0908_0b0a_0d0c_0f0e],
+            wide: true,
+        });
+        lc.insts.push(MInst::Jump { target: 1 });
+        let b1_end = lc.insts.len() as u32;
+        lc.mblocks.push(MBlock { id: 1, ir_block: 1, params: (p_start, p_end), start: b1_start, end: b1_end, ..MBlock::default() });
+
+        hoist_pool_consts(&mut lc);
+        let pool_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
+        assert_eq!(pool_after, 2, "high-pressure vector loop must keep VAluPoolV folded instead of hoisting");
     }
 
 }

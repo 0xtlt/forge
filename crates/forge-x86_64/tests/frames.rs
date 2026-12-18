@@ -1415,3 +1415,179 @@ block3:
     assert_eq!(cf.code[0], 0x55, "push rbp: {:02x?}", cf.code);
     assert!(cf.code.windows(3).any(|w| w == [0x48, 0x89, 0xe5]), "mov rbp, rsp: {:02x?}", cf.code);
 }
+
+/// Size-optimized (`-Os`/`-Oz`) functions keep `rbp` as frame pointer so the
+/// `[rbp - disp8]` window and `fp_bias` shrink stack accesses.
+#[test]
+fn opt_size_loop_with_calls_keeps_frame_record() {
+    let ir = r#"
+decl @use(i64, i64, i64, i64, i64, i64) -> i64 import
+func @loop_call_oz(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 160 align 8
+block0(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64):
+  p = stack_addr ss0
+  store n, p
+  z = iconst.i64 0
+  jump block1(z, a, b, c, d, e, f)
+block1(i: i64, s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t = call @use(s0, s1, s2, s3, s4, s5)
+  store t, p
+  one = iconst.i64 1
+  ni = iadd i, one
+  n0 = iadd s0, t
+  n1 = iadd s1, t
+  n2 = iadd s2, t
+  n3 = iadd s3, t
+  n4 = iadd s4, t
+  n5 = iadd s5, t
+  jump block1(ni, n0, n1, n2, n3, n4, n5)
+block3:
+  ld = load.i64 p
+  r0 = iadd s0, s1
+  r1 = iadd r0, s2
+  r2 = iadd r1, s3
+  r3 = iadd r2, s4
+  r4 = iadd r3, s5
+  r5 = iadd r4, ld
+  return r5
+}
+"#;
+    for opt in [forge_ir::OptSize::Size, forge_ir::OptSize::MinSize] {
+        let mut m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        m.bodies.iter_mut().find_map(|b| b.as_mut()).unwrap().opt_size = opt;
+        let isa = forge_x86_64::X64Isa::new(Triple::parse(LINUX).unwrap()).with_frame_pointers(FramePointers::MayOmit);
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let cf = forge_codegen::TargetIsa::compile_function(&isa, &m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
+        assert_eq!(cf.code[0], 0x55, "{opt:?}: push rbp expected: {:02x?}", cf.code);
+        let sets_fp = cf.code.windows(3).any(|w| w == [0x48, 0x89, 0xe5])
+            || cf.code.windows(4).any(|w| w == [0x48, 0x8d, 0x6c, 0x24]);
+        assert!(sets_fp, "{opt:?}: mov rbp, rsp or biased lea rbp, [rsp + disp8] expected: {:02x?}", cf.code);
+    }
+}
+
+/// A function whose only calls are outside loops does not allocate `rbp` as a
+/// sixth callee-saved GPR when its stack frame benefits from `[rbp - disp8]`.
+#[test]
+fn call_free_loop_with_outside_call_keeps_frame_record() {
+    let ir = r#"
+decl @setup(i64) -> i64 import
+func @outside_call(i64, i64, i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 160 align 8
+block0(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64):
+  p = stack_addr ss0
+  t = call @setup(n)
+  store t, p
+  store a, p+8
+  store b, p+16
+  store c, p+24
+  store d, p+32
+  store e, p+40
+  store t, p+48
+  store a, p+56
+  store b, p+64
+  store c, p+72
+  z = iconst.i64 0
+  jump block1(z, a, b, c, d, e)
+block1(i: i64, s0: i64, s1: i64, s2: i64, s3: i64, s4: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  one = iconst.i64 1
+  ni = iadd i, one
+  n0 = iadd s0, s1
+  n1 = iadd s1, s2
+  n2 = iadd s2, s3
+  n3 = iadd s3, s4
+  n4 = iadd s4, t
+  jump block1(ni, n0, n1, n2, n3, n4)
+block3:
+  l0 = load.i64 p
+  l1 = load.i64 p+8
+  l2 = load.i64 p+16
+  r0 = iadd s0, s1
+  r1 = iadd r0, s2
+  r2 = iadd r1, s3
+  r3 = iadd r2, s4
+  r4 = iadd r3, l0
+  r5 = iadd r4, l1
+  r6 = iadd r5, l2
+  return r6
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    assert_eq!(cf.code[0], 0x55, "push rbp expected: {:02x?}", cf.code);
+    assert!(cf.code.windows(3).any(|w| w == [0x48, 0x89, 0xe5]), "mov rbp, rsp expected: {:02x?}", cf.code);
+}
+
+/// A stack-heavy function (`> 128` B slots and many direct slot accesses) keeps
+/// `rbp` as its frame pointer even when a loop makes calls, avoiding `[rsp + disp32]`
+/// encoding bloat across the frame.
+#[test]
+fn stack_heavy_loop_with_calls_keeps_frame_record() {
+    let ir = r#"
+decl @use(i64, i64, i64, i64, i64, i64) -> i64 import
+func @stack_heavy(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 192 align 8
+block0(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64):
+  p = stack_addr ss0
+  store a, p
+  store b, p+8
+  store c, p+16
+  store d, p+24
+  store e, p+32
+  store f, p+40
+  store n, p+48
+  store a, p+56
+  store b, p+64
+  store c, p+72
+  store d, p+80
+  store e, p+88
+  z = iconst.i64 0
+  jump block1(z, a, b, c, d, e, f)
+block1(i: i64, s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  t = call @use(s0, s1, s2, s3, s4, s5)
+  one = iconst.i64 1
+  ni = iadd i, one
+  n0 = iadd s0, t
+  n1 = iadd s1, t
+  n2 = iadd s2, t
+  n3 = iadd s3, t
+  n4 = iadd s4, t
+  n5 = iadd s5, t
+  jump block1(ni, n0, n1, n2, n3, n4, n5)
+block3:
+  l0 = load.i64 p
+  l1 = load.i64 p+8
+  l2 = load.i64 p+16
+  l3 = load.i64 p+24
+  l4 = load.i64 p+32
+  l5 = load.i64 p+40
+  l6 = load.i64 p+48
+  l7 = load.i64 p+56
+  r0 = iadd s0, s1
+  r1 = iadd r0, s2
+  r2 = iadd r1, s3
+  r3 = iadd r2, s4
+  r4 = iadd r3, s5
+  r5 = iadd r4, l0
+  r6 = iadd r5, l1
+  r7 = iadd r6, l2
+  r8 = iadd r7, l3
+  r9 = iadd r8, l4
+  r10 = iadd r9, l5
+  r11 = iadd r10, l6
+  r12 = iadd r11, l7
+  return r12
+}
+"#;
+    let cf = compile_fp(ir, FramePointers::MayOmit);
+    assert_eq!(cf.code[0], 0x55, "push rbp expected: {:02x?}", cf.code);
+    assert!(cf.code.windows(3).any(|w| w == [0x48, 0x89, 0xe5]), "mov rbp, rsp expected: {:02x?}", cf.code);
+}

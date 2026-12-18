@@ -2931,3 +2931,53 @@ block0(x: i64, y: i64):
         ],
     );
 }
+
+#[test]
+fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
+    // Find a call-free > 64 B loop body whose conditional backedge triggers
+    // JCC-erratum phase pinning (`phase == 16`, `w == 32`) by sweeping the
+    // number of body operations, and verify that its function alignment steps
+    // up to 64 bytes under -O3 while staying 4-byte aligned under -Oz.
+    let mut found_ir = None;
+    for ops in 14..=40 {
+        let mut ir = String::from(
+            "func @phase_kernel(i64, i64) -> i64 export {\n\
+             block0(n: i64, seed: i64):\n\
+               z = iconst.i64 0\n\
+               jump block1(z, seed)\n\
+             block1(i: i64, acc: i64):\n\
+               c = icmp ult i, n\n\
+               brif c, block2, block3\n\
+             block2:\n\
+               v0 = iadd acc, i\n",
+        );
+        for k in 1..=ops {
+            let op = if k % 2 == 1 { "bxor" } else { "iadd" };
+            let imm = 0x1234_5678u64.wrapping_add(k as u64 * 17);
+            ir += &format!("  k{k} = iconst.i64 {imm}\n  v{k} = {op} v{}, k{k}\n", k - 1);
+        }
+        ir += &format!(
+            "  one = iconst.i64 1\n\
+               i1 = iadd i, one\n\
+               jump block1(i1, v{ops})\n\
+             block3:\n\
+               return acc\n\
+             }}\n"
+        );
+        let cf = compile(&ir);
+        if cf.align == 64 {
+            found_ir = Some((ir, cf));
+            break;
+        }
+    }
+    let (ir, cf_speed) = found_ir.expect("expected a > 64B phase-pinned call-free loop to align to 64B");
+    assert_eq!(cf_speed.align, 64);
+
+    let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    m.bodies.iter_mut().find_map(|b| b.as_mut()).unwrap().opt_size = forge_ir::OptSize::MinSize;
+    let isa = forge_x86_64::X64Isa::new(forge_codegen::Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+    let (_, f) = m.defined_funcs().next().unwrap();
+    let cf_oz = forge_codegen::TargetIsa::compile_function(&isa, &m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
+    assert_eq!(cf_oz.align, 4, "-Oz function must stay 4-byte aligned");
+}
