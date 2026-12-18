@@ -855,6 +855,19 @@ fn run_loop_vec_for_target(src: &str, x86_64: bool, level: OptLevel) -> (Module,
     (orig, opt, changed)
 }
 
+fn run_loop_vec_for_arch(src: &str, arch: &str, level: OptLevel) -> (Module, Module, bool) {
+    let orig = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    verify_module(&orig).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let mut opt = orig.clone();
+    opt.decls.x86_64 = arch == "x86_64";
+    opt.decls.aarch64 = arch == "aarch64";
+    let id = opt.decls.func_by_name("kernel").unwrap();
+    let cx = PassCtx { decls: &opt.decls, level, attrs: None };
+    let changed = run_pass("loop_vectorize", opt.bodies[id.index()].as_mut().unwrap(), &cx);
+    verify_module(&opt).unwrap_or_else(|e| panic!("{e}\n{}", opt.body(id).unwrap()));
+    (orig, opt, changed)
+}
+
 fn has_v256(m: &Module, name: &str) -> bool {
     let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
     f.uses_v256()
@@ -4144,6 +4157,574 @@ block3:
     }
 }
 
+fn triple_split_source() -> String {
+    r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i64, i64) local noinline {
+  noalias_args 0 1 2 3
+block0(src: i64, r: i64, g: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  sn = nonnull.i64 src
+  rn = nonnull.i64 r
+  gn = nonnull.i64 g
+  bn = nonnull.i64 b
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  next = iadd i, one
+  i3 = imul i, three
+  sp = iadd sn, i3
+  rp = iadd rn, i
+  gp = iadd gn, i
+  bp = iadd bn, i
+  v0 = load.i8 notrap aligned sp
+  v1 = load.i8 notrap aligned sp+1
+  v2 = load.i8 notrap aligned sp+2
+  store notrap aligned v0, rp
+  store notrap aligned v1, gp
+  store notrap aligned v2, bp
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  n1 = umax n, one
+  n3 = imul n, three
+  s3 = umax n3, one
+  src = call @malloc(s3)
+  r = call @malloc(n1)
+  g = call @malloc(n1)
+  b = call @malloc(n1)
+  jump block1(z)
+block1(i: i64):
+  go0 = icmp ult i, n3
+  brif go0, block2, block3
+block2:
+  v = trunc.i8 i
+  k = iconst.i8 37
+  x = imul v, k
+  c = iconst.i8 11
+  y = iadd x, c
+  p = iadd src, i
+  store y, p
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  jump block4(z)
+block4(j: i64):
+  go1 = icmp ult j, n
+  brif go1, block5, block6
+block5:
+  rp1 = iadd r, j
+  gp1 = iadd g, j
+  bp1 = iadd b, j
+  sentinel = iconst.i8 170
+  store sentinel, rp1
+  store sentinel, gp1
+  store sentinel, bp1
+  nj = iadd j, one
+  jump block4(nj)
+block6:
+  call @kernel(src, r, g, b, n)
+  jump block7(z, z)
+block7(j2: i64, acc: i64):
+  go2 = icmp ult j2, n
+  brif go2, block8, block9
+block8:
+  rp2 = iadd r, j2
+  gp2 = iadd g, j2
+  bp2 = iadd b, j2
+  b0 = load.i8 rp2
+  b1 = load.i8 gp2
+  b2 = load.i8 bp2
+  f0 = uext.i64 b0
+  f1 = uext.i64 b1
+  f2 = uext.i64 b2
+  prime = iconst.i64 257
+  h0 = imul acc, prime
+  h1 = iadd h0, f0
+  h2 = imul h1, prime
+  h3 = iadd h2, f1
+  h4 = imul h3, prime
+  acc2 = iadd h4, f2
+  nj2 = iadd j2, one
+  jump block7(nj2, acc2)
+block9:
+  return acc
+}
+"#
+    .to_string()
+}
+
+fn triple_merge_source() -> String {
+    r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i64, i64) local noinline {
+  noalias_args 0 1 2 3
+block0(r: i64, g: i64, b: i64, dst: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  rn = nonnull.i64 r
+  gn = nonnull.i64 g
+  bn = nonnull.i64 b
+  dn = nonnull.i64 dst
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  next = iadd i, one
+  i3 = imul i, three
+  dp = iadd dn, i3
+  rp = iadd rn, i
+  gp = iadd gn, i
+  bp = iadd bn, i
+  v0 = load.i8 notrap aligned rp
+  v1 = load.i8 notrap aligned gp
+  v2 = load.i8 notrap aligned bp
+  store notrap aligned v0, dp
+  store notrap aligned v1, dp+1
+  store notrap aligned v2, dp+2
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  n1 = umax n, one
+  n3 = imul n, three
+  s3 = umax n3, one
+  dst = call @malloc(s3)
+  r = call @malloc(n1)
+  g = call @malloc(n1)
+  b = call @malloc(n1)
+  jump block1(z)
+block1(i: i64):
+  go0 = icmp ult i, n
+  brif go0, block2, block3
+block2:
+  v = trunc.i8 i
+  k1 = iconst.i8 37
+  k2 = iconst.i8 91
+  k3 = iconst.i8 163
+  x1 = imul v, k1
+  x2 = imul v, k2
+  x3 = imul v, k3
+  c1 = iconst.i8 11
+  c2 = iconst.i8 29
+  c3 = iconst.i8 47
+  y1 = iadd x1, c1
+  y2 = iadd x2, c2
+  y3 = iadd x3, c3
+  rp1 = iadd r, i
+  gp1 = iadd g, i
+  bp1 = iadd b, i
+  store y1, rp1
+  store y2, gp1
+  store y3, bp1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  jump block4(z)
+block4(j: i64):
+  go1 = icmp ult j, n3
+  brif go1, block5, block6
+block5:
+  dj = iadd dst, j
+  c4 = iconst.i8 170
+  store c4, dj
+  nj = iadd j, one
+  jump block4(nj)
+block6:
+  call @kernel(r, g, b, dst, n)
+  jump block7(z, z)
+block7(j2: i64, acc: i64):
+  go2 = icmp ult j2, n3
+  brif go2, block8, block9
+block8:
+  dj2 = iadd dst, j2
+  b0 = load.i8 dj2
+  e0 = uext.i64 b0
+  prime = iconst.i64 257
+  hash = imul acc, prime
+  acc2 = iadd hash, e0
+  nj2 = iadd j2, one
+  jump block7(nj2, acc2)
+block9:
+  return acc
+}
+"#
+    .to_string()
+}
+
+#[test]
+fn triple_structural_gate_and_non_vacuous_refinement() {
+    for (label, src) in [("split", triple_split_source()), ("merge", triple_merge_source())] {
+        for (arch, expect) in [("aarch64", true), ("x86_64", false), ("wasm", false)] {
+            let (orig, opt, changed) = run_loop_vec_for_arch(&src, arch, OptLevel::O3);
+            assert_eq!(changed, expect, "{label} {arch}");
+            let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+            let vloads = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })).count();
+            let vstores = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V128)).count();
+            let shuffles = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Shuffle { .. })).count();
+            let selects = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::VSelect { .. })).count();
+            let scalar_loads = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I8, .. })).count();
+            if expect {
+                assert_eq!((vloads, vstores, shuffles, selects, scalar_loads), (3, 3, 6, 0, 3), "{label} {arch}:\n{f}");
+                assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { .. } | InstData::CallIndirect { .. })), "{label} introduced a call:\n{f}");
+                // Guard keeps the exact scalar tail loop for up to 15 remaining iterations.
+                let guard = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Band, .. }));
+                assert!(guard, "{label} missing vector guard:\n{f}");
+            } else {
+                assert_eq!((vloads, vstores, shuffles, selects), (0, 0, 0, 0), "{label} {arch}:\n{f}");
+            }
+            if expect {
+                let drv = orig.decls.func_by_name("drive").unwrap();
+                for &n in &[0i64, 1, 2, 3, 15, 16, 17, 31, 32, 33, 47, 48, 49, 64, 65] {
+                    let before = run_outcome(&orig, drv, &[Val::i64(n)], 2_000_000);
+                    assert!(before.result.is_ok(), "{label} n={n}: {:?}", before.result);
+                    let after = run_outcome(&opt, drv, &[Val::i64(n)], 2_000_000);
+                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{label} n={n}: {e}"));
+                    if n >= 16 {
+                        // Non-vacuous: the result depends on every output byte.
+                        let expected: i64 = if label == "split" {
+                            (0..3 * n)
+                                .map(|j| ((j * 37 + 11) as u8) as i64)
+                                .fold(0i64, |h, x| h.wrapping_mul(257).wrapping_add(x))
+                        } else {
+                            (0..n)
+                                .flat_map(|j| {
+                                    [
+                                        ((j * 37 + 11) as u8) as i64,
+                                        ((j * 91 + 29) as u8) as i64,
+                                        ((j * 163 + 47) as u8) as i64,
+                                    ]
+                                })
+                                .fold(0i64, |h, x| h.wrapping_mul(257).wrapping_add(x))
+                        };
+                        assert_eq!(before.result.as_ref().unwrap(), &[Val::i64(expected)], "{label} driver n={n}");
+                        assert_eq!(after.result.as_ref().unwrap(), &[Val::i64(expected)], "{label} opt n={n}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn triple_permuted_lanes_vectorize_and_refine() {
+    let src = triple_split_source()
+        .replacen("  store notrap aligned v0, rp\n  store notrap aligned v1, gp\n", "  store notrap aligned v0, gp\n  store notrap aligned v1, rp\n", 1);
+    let (orig, opt, changed) = run_loop_vec_for_arch(&src, "aarch64", OptLevel::O2);
+    assert!(changed, "permuted split should vectorize at O2:\n{opt}");
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+    assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })), "{f}");
+    let drv = orig.decls.func_by_name("drive").unwrap();
+    for &n in &[0i64, 1, 15, 16, 17, 33] {
+        let before = run_outcome(&orig, drv, &[Val::i64(n)], 2_000_000);
+        assert!(before.result.is_ok(), "{:?}", before.result);
+        let after = run_outcome(&opt, drv, &[Val::i64(n)], 2_000_000);
+        check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}"));
+    }
+}
+
+#[test]
+fn triple_negatives_reject_partial_holes_stride_alias_flags_overflow_effects() {
+    let split = triple_split_source();
+    let merge = triple_merge_source();
+    let cases: Vec<(&str, String)> = vec![
+        ("split-noalias-unknown", split.replacen("  noalias_args 0 1 2 3\n", "", 1)),
+        ("merge-noalias-unknown", merge.replacen("  noalias_args 0 1 2 3\n", "", 1)),
+        (
+            "split-partial-triple",
+            split
+                .replacen("  v1 = load.i8 notrap aligned sp+1\n", "", 1)
+                .replacen("  store notrap aligned v1, gp\n", "", 1),
+        ),
+        ("split-hole", split.replacen("load.i8 notrap aligned sp+2", "load.i8 notrap aligned sp+3", 1)),
+        ("merge-hole", merge.replacen("store notrap aligned v2, dp+2", "store notrap aligned v2, dp+3", 1)),
+        (
+            "split-source-stride-4",
+            split
+                .replacen("three = iconst.i64 3", "four = iconst.i64 4", 1)
+                .replacen("i3 = imul i, three", "i3 = imul i, four", 1),
+        ),
+        (
+            "split-planar-stride-2",
+            split.replacen(
+                "  rp = iadd rn, i\n",
+                "  two = iconst.i64 2\n  i2 = imul i, two\n  rp = iadd rn, i2\n",
+                1,
+            ),
+        ),
+        ("split-no-notrap", split.replacen("load.i8 notrap aligned sp", "load.i8 aligned sp", 1)),
+        ("split-mixed-flags", split.replacen("store notrap aligned v1, gp", "store notrap v1, gp", 1)),
+        ("merge-mixed-flags", merge.replacen("store notrap aligned v2, dp+2", "store notrap v2, dp+2", 1)),
+        ("split-volatile", split.replacen("load.i8 notrap aligned sp+1", "load.i8 notrap volatile sp+1", 1)),
+        (
+            "split-shared-load",
+            split.replacen("store notrap aligned v1, gp", "store notrap aligned v0, gp", 1),
+        ),
+        (
+            "split-overlapping-source-dest",
+            split.replacen("rp = iadd rn, i", "rp = iadd sn, i", 1),
+        ),
+        (
+            "split-overlapping-planar-stores",
+            split.replacen("gp = iadd gn, i", "gp = iadd rn, i", 1),
+        ),
+        (
+            "merge-overlapping-source-dest",
+            merge.replacen("dp = iadd dn, i3", "dp = iadd rn, i3", 1),
+        ),
+        (
+            "split-offset-overflow",
+            split
+                .replacen("load.i8 notrap aligned sp\n", "load.i8 notrap aligned sp+2147483645\n", 1)
+                .replacen("load.i8 notrap aligned sp+1\n", "load.i8 notrap aligned sp+2147483646\n", 1)
+                .replacen("load.i8 notrap aligned sp+2\n", "load.i8 notrap aligned sp+2147483647\n", 1),
+        ),
+        (
+            "split-side-effect-call",
+            split.replacen("  v0 = load.i8 notrap aligned sp\n", "  dummy = call @malloc(one)\n  v0 = load.i8 notrap aligned sp\n", 1),
+        ),
+        (
+            "split-extra-store",
+            split.replacen("  jump block1(next)\n", "  store notrap aligned v0, rp\n  jump block1(next)\n", 1),
+        ),
+        (
+            "bottom-tested-triple",
+            r#"
+func @kernel(i64, i64, i64, i64, i64) local noinline {
+  noalias_args 0 1 2 3
+block0(src: i64, r: i64, g: i64, b: i64, n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  sn = nonnull.i64 src
+  rn = nonnull.i64 r
+  gn = nonnull.i64 g
+  bn = nonnull.i64 b
+  jump block1(z)
+block1(i: i64):
+  i3 = imul i, three
+  sp = iadd sn, i3
+  rp = iadd rn, i
+  gp = iadd gn, i
+  bp = iadd bn, i
+  v0 = load.i8 notrap aligned sp
+  v1 = load.i8 notrap aligned sp+1
+  v2 = load.i8 notrap aligned sp+2
+  store notrap aligned v0, rp
+  store notrap aligned v1, gp
+  store notrap aligned v2, bp
+  next = iadd i, one
+  go = icmp ult next, n
+  brif go, block1(next), block2
+block2:
+  return
+}
+"#
+            .to_string(),
+        ),
+    ];
+    for (label, src) in cases {
+        let (_, opt, changed) = run_loop_vec_for_arch(&src, "aarch64", OptLevel::O3);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(!changed, "{label} must stay scalar:\n{f}");
+        assert!(
+            !f.layout_insts().any(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty: Type::V128, .. } => true,
+                InstData::Store { value, .. } => f.value_type(value) == Type::V128,
+                _ => false,
+            }),
+            "{label} emitted vectors:\n{f}"
+        );
+    }
+}
+
+#[test]
+fn triple_o2_o3_pipeline_gate_and_scalar_controls() {
+    for (label, src) in [("split", triple_split_source()), ("merge", triple_merge_source())] {
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut m = parse_module(&src).unwrap();
+            crate::optimize_module_hooked_for_target(&mut m, level, None, "aarch64-unknown-linux-gnu", crate::InlinePolicy::Default);
+            verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(
+                f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })),
+                "{label} {level:?} did not vectorize:\n{f}"
+            );
+            let drv = m.decls.func_by_name("drive").unwrap();
+            let before = run_outcome(&m, drv, &[Val::i64(33)], 2_000_000);
+            assert!(before.result.is_ok());
+        }
+        for level in [OptLevel::O0, OptLevel::O1] {
+            let mut m = parse_module(&src).unwrap();
+            crate::optimize_module_hooked_for_target(&mut m, level, None, "aarch64-unknown-linux-gnu", crate::InlinePolicy::Default);
+            verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(
+                !f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })),
+                "{label} {level:?} must not vectorize:\n{f}"
+            );
+        }
+        // Function-level size controls also keep the vectorizer off.
+        let sized = src.replacen("func @kernel(i64, i64, i64, i64, i64) local noinline {\n", "func @kernel(i64, i64, i64, i64, i64) local noinline {\n  opt_size z\n", 1);
+        let mut m = parse_module(&sized).unwrap();
+        crate::optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, "aarch64-unknown-linux-gnu", crate::InlinePolicy::Default);
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })), "{label} opt_size z vectorized:\n{f}");
+    }
+}
 
 
-
+#[test]
+fn triple_min_lengths_offsets_and_exact_tail_refine() {
+    let src = r#"
+decl @malloc(i64) -> i64 import
+func @kernel(i64, i64, i64, i64, i64, i64, i64, i64) local noinline {
+  noalias_args 0 2 4 6
+block0(src: i64, sl: i64, r: i64, rl: i64, g: i64, gl: i64, b: i64, bl: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  three = iconst.i64 3
+  sn = nonnull.i64 src
+  rn = nonnull.i64 r
+  gn = nonnull.i64 g
+  bn = nonnull.i64 b
+  m1 = umin sl, rl
+  m2 = umin gl, m1
+  m3 = umin bl, m2
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, m3
+  brif go, block2, block3
+block2:
+  next = iadd i, one
+  i3 = imul i, three
+  sp = iadd sn, i3
+  rp = iadd rn, i
+  gp = iadd gn, i
+  bp = iadd bn, i
+  v0 = load.i8 notrap aligned sp
+  v1 = load.i8 notrap aligned sp+1
+  v2 = load.i8 notrap aligned sp+2
+  store notrap aligned v0, rp
+  store notrap aligned v1, gp
+  store notrap aligned v2, bp
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  three = iconst.i64 3
+  five = iconst.i64 5
+  sl = iadd n, five
+  rl = iadd n, two
+  bl = iadd n, three
+  n3 = imul n, three
+  sbytes = imul sl, three
+  salloc = iadd sbytes, one
+  ralloc = iadd rl, one
+  galloc = iadd n, one
+  balloc = iadd bl, one
+  sbase = call @malloc(salloc)
+  rbase = call @malloc(ralloc)
+  gbase = call @malloc(galloc)
+  bbase = call @malloc(balloc)
+  sp = iadd sbase, one
+  r = iadd rbase, one
+  g = iadd gbase, one
+  b = iadd bbase, one
+  jump block1(z)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  p0 = iadd r, i
+  p1 = iadd g, i
+  p2 = iadd b, i
+  c = iconst.i8 170
+  store c, p0
+  store c, p1
+  store c, p2
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  jump block4(z)
+block4(j: i64):
+  go2 = icmp ult j, sbytes
+  brif go2, block5, block6
+block5:
+  v = trunc.i8 j
+  k = iconst.i8 37
+  x = imul v, k
+  c2 = iconst.i8 11
+  y = iadd x, c2
+  ps = iadd sp, j
+  store y, ps
+  nj = iadd j, one
+  jump block4(nj)
+block6:
+  call @kernel(sp, sl, r, rl, g, n, b, bl)
+  jump block7(z, z)
+block7(j2: i64, acc: i64):
+  go3 = icmp ult j2, n
+  brif go3, block8, block9
+block8:
+  q0 = iadd r, j2
+  q1 = iadd g, j2
+  q2 = iadd b, j2
+  a0 = load.i8 q0
+  a1 = load.i8 q1
+  a2 = load.i8 q2
+  e0 = uext.i64 a0
+  e1 = uext.i64 a1
+  e2 = uext.i64 a2
+  s0 = iadd e0, e1
+  s1 = iadd s0, e2
+  acc2 = iadd acc, s1
+  nj2 = iadd j2, one
+  jump block7(nj2, acc2)
+block9:
+  return acc
+}
+"#;
+    let (orig, opt, changed) = run_loop_vec_for_arch(src, "aarch64", OptLevel::O3);
+    assert!(changed, "unequal-length offset split should vectorize:\n{opt}");
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+    assert!(
+        f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, .. })).count() == 3,
+        "{f}"
+    );
+    let drv = orig.decls.func_by_name("drive").unwrap();
+    for &n in &[0i64, 1, 2, 15, 16, 17, 31, 32, 33] {
+        let before = run_outcome(&orig, drv, &[Val::i64(n)], 2_000_000);
+        assert!(before.result.is_ok(), "n={n}: {:?}", before.result);
+        let after = run_outcome(&opt, drv, &[Val::i64(n)], 2_000_000);
+        check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}"));
+        let expected: i64 = (0..3 * n).map(|j| ((j * 37 + 11) as u8) as i64).sum();
+        assert_eq!(before.result.as_ref().unwrap(), &[Val::i64(expected)], "n={n}");
+        assert_eq!(after.result.as_ref().unwrap(), &[Val::i64(expected)], "n={n}");
+    }
+}

@@ -25,6 +25,7 @@ use crate::regs::*;
 
 mod crc;
 mod ops;
+mod triple;
 mod vec;
 
 /// A machine block produced by lowering.
@@ -2607,6 +2608,7 @@ impl<'a> Lower<'a> {
                 locs[..k].fill(first);
             }
         }
+        let triple = triple::recognize(f, self.c, b);
         for (k, &inst) in insts.iter().enumerate().rev() {
             let is_term = k + 1 == insts.len();
             if !is_term {
@@ -2630,6 +2632,8 @@ impl<'a> Lower<'a> {
             }
             if is_term {
                 block_args = self.lower_terminator(inst)?;
+            } else if let Some(t) = &triple && t.anchor == inst {
+                self.lower_vec_triple(t);
             } else {
                 self.lower_inst(inst)?;
             }

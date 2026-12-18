@@ -190,7 +190,7 @@ impl<'a> Lower<'a> {
     }
 
     /// A GPR holding `addr + offset` (for `ld1r`, which has no offset form).
-    fn addr_reg(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> Reg {
+    pub(super) fn addr_reg(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> Reg {
         let mem = self.amode(addr, offset, size, user);
         let rd = self.new_int();
         match mem {
