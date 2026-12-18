@@ -109,7 +109,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use forge_ir::{Function, InstData, Module, ModuleDecls};
+use forge_ir::{BinaryOp, Function, InstData, Module, ModuleDecls, UnaryOp, Value};
 
 /// Optimization level, mapped from rustc's `-Copt-level`.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Hash)]
@@ -1078,13 +1078,13 @@ pub(crate) fn imported_clean_mask(level: OptLevel, has_invoke: bool) -> u64 {
     }
 }
 
-pub(crate) fn run_pass_indices(indices: impl IntoIterator<Item = usize>, func: &mut Function, cx: &PassCtx) {
+pub(crate) fn run_pass_indices(indices: impl IntoIterator<Item = usize, IntoIter: Clone>, func: &mut Function, cx: &PassCtx) {
     let opts = options();
     run_pipeline(indices, func, cx, opts, &opts.steps, 0);
 }
 
 pub(crate) fn run_pass_indices_with_clean(
-    indices: impl IntoIterator<Item = usize>,
+    indices: impl IntoIterator<Item = usize, IntoIter: Clone>,
     func: &mut Function,
     cx: &PassCtx,
     initial_clean: u64,
@@ -1093,8 +1093,46 @@ pub(crate) fn run_pass_indices_with_clean(
     run_pipeline(indices, func, cx, opts, &opts.steps, initial_clean)
 }
 
+/// Whether `v` is the address of a stack slot, or a step from one. A few
+/// steps only: the chains are short, and unreachable code may hold cycles.
+fn is_slot_addr(f: &Function, mut v: Value) -> bool {
+    for _ in 0..8 {
+        v = match f.value_inst_data(v) {
+            Some(InstData::StackAddr { .. }) => return true,
+            Some(&InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast, arg, .. }) => arg,
+            Some(&InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] }) => {
+                if f.iconst_value(x).is_some() { y } else { x }
+            }
+            _ => return false,
+        };
+    }
+    false
+}
+
+/// How many times `f` hands the address of a stack slot to a call, stores
+/// it or passes it to a block: the uses that make `sroa` keep a slot in
+/// memory. One walk over the instructions, without allocating.
+fn count_slot_escapes(f: &Function) -> usize {
+    let mut n = 0;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => n += usize::from(is_slot_addr(f, value)),
+                InstData::Call { .. }
+                | InstData::CallIndirect { .. }
+                | InstData::Jump { .. }
+                | InstData::Brif { .. }
+                | InstData::Switch { .. }
+                | InstData::Invoke { .. } => f.for_each_arg(i, |v| n += usize::from(is_slot_addr(f, v))),
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
 fn run_pipeline(
-    indices: impl IntoIterator<Item = usize>,
+    indices: impl IntoIterator<Item = usize, IntoIter: Clone>,
     func: &mut Function,
     cx: &PassCtx,
     opts: &Options,
@@ -1177,7 +1215,17 @@ fn run_pipeline(
     // memory: the `sroa` and `instcombine` after the loop transforms are
     // where it is promoted (`Box::new` in a loop's preheader, then a load
     // and a store of the box on every iteration).
+    //
+    // Also set when a pass removes a use that let the address of a slot
+    // escape since the last `sroa` (`instcombine` folds the `memcmp` of a
+    // `str::split` iterator's needle once its length is a constant): the
+    // slot that `sroa` had to keep in memory may be promoted now.
     let mut new_slots = false;
+    // Whether an `sroa` after the loop transforms is still to come for the
+    // slots the last one left, and how many uses let them escape (counted
+    // before the first pass that could remove one).
+    let mut watch_escapes = false;
+    let mut slot_escapes: Option<usize> = None;
     // Alias facts are shared between steps of this pipeline only.
     struct Sharing;
     impl Drop for Sharing {
@@ -1190,10 +1238,15 @@ fn run_pipeline(
         util::resolve_aliases(func);
     }
     let _pipe_fast = util::pipe_fast_enter(func, true);
-    for idx in indices {
+    let mut indices = indices.into_iter();
+    while let Some(idx) = indices.next() {
         let step = steps[idx];
         if step.is_slp {
             in_stage_d = false;
+        }
+        if adaptive && step.is_sroa {
+            watch_escapes = !func.slots.is_empty() && indices.clone().any(|i| steps[i].is_runroll);
+            slot_escapes = None;
         }
         let mark_stage_d = step.is_runroll;
         if !vectorize && step.vectorizer {
@@ -1206,7 +1259,7 @@ fn run_pipeline(
             if in_stage_d && !loop_xform_changed {
                 let skip = match step.stage_d_kind {
                     1 => !new_slots,
-                    2 => !ifconv_changed && !new_slots,
+                    2 => !ifconv_changed && !new_slots && !stage_d_changed,
                     3 => !ifconv_changed && !stage_d_changed,
                     4 => !stage_d_changed,
                     _ => false,
@@ -1269,6 +1322,9 @@ fn run_pipeline(
                 in_stage_d = true;
             }
             continue;
+        }
+        if watch_escapes && !step.is_sroa && slot_escapes.is_none() {
+            slot_escapes = Some(count_slot_escapes(func));
         }
         alias::share(step.shares_alias);
         let made = (func.values.len(), func.insts.len());
@@ -1352,6 +1408,18 @@ fn run_pipeline(
                     new_slots = true;
                 } else if step.is_sroa {
                     new_slots = false;
+                } else if watch_escapes
+                    && !new_slots
+                    && !loop_xform_changed
+                    && let Some(before) = slot_escapes.filter(|&n| n > 0)
+                {
+                    let left = count_slot_escapes(func);
+                    if left < before {
+                        new_slots = true;
+                        // Whatever the pass is said to leave alone.
+                        slot_epoch += 1;
+                    }
+                    slot_escapes = Some(left);
                 }
                 if in_stage_d {
                     stage_d_changed = true;
