@@ -8,10 +8,15 @@ license.workspace = true
 [dependencies]
 forge-ir.workspace = true
 forge-codegen.workspace = true
-forge-wasm.workspace = true
+forge-wasm = { workspace = true, optional = true }
 object.workspace = true
 rustc-hash.workspace = true
 rustc-demangle = "0.1.28"
+
+[features]
+default = ["wasm"]
+# WebAssembly objects (forge-wasm); without it a Wasm target is refused.
+wasm = ["dep:forge-wasm"]
 
 [dev-dependencies]
 object = { workspace = true, features = ["read"] }
