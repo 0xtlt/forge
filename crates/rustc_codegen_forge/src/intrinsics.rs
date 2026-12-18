@@ -169,6 +169,18 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let b = fx.bcx.current_block().unwrap();
             fx.bcx.set_cold(b);
         }
+        sym::prefetch_read_data
+        | sym::prefetch_write_data
+        | sym::prefetch_read_instruction
+        | sym::prefetch_write_instruction => {
+            let (write, cache) = match intrinsic {
+                sym::prefetch_read_data => (0, 1),
+                sym::prefetch_write_data => (1, 1),
+                sym::prefetch_read_instruction => (0, 0),
+                _ => (1, 0),
+            };
+            codegen_prefetch(fx, generic_args, args, write, cache);
+        }
         sym::copy => {
             args!(fx, args => (src, dst, count));
             let elem = fx.layout_of(generic_args.type_at(0)).size.bytes();
@@ -1490,6 +1502,63 @@ fn codegen_float_intrinsic<'tcx>(
 pub(crate) type GenericArgs<'tcx> = ty::GenericArgs<'tcx>;
 #[cfg(not(forge_rustc_1_102))]
 pub(crate) type GenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
+
+/// Extracts the `const LOCALITY: i32` generic argument of a `prefetch_*`
+/// intrinsic, returning `None` if it is not a concrete scalar `i32` value.
+fn prefetch_const_locality<'tcx>(args: GenericArgs<'tcx>) -> Option<i32> {
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    use rustc_middle::ty::consts::ConstExt;
+    let c = args.get(1)?.as_const()?;
+    let leaf = c.try_to_value()?.try_to_leaf()?;
+    (leaf.size() == Size::from_bytes(4)).then(|| leaf.to_i32())
+}
+
+/// Lowers `core::intrinsics::prefetch_{read,write}_{data,instruction}`.
+/// Always evaluates runtime arguments for side effects; lowers valid locality
+/// hints (`0..=3`) to `__forge_x86_prefetch` on x86-64 and safely ignores
+/// invalid, out-of-range, or non-constant locality hints as a no-op.
+fn codegen_prefetch<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    generic_args: GenericArgs<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    write: i32,
+    cache: i32,
+) {
+    let values: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node)).collect();
+    let Some(ptr_arg) = values.first() else {
+        return;
+    };
+    let ptr = match ptr_arg.layout().backend_repr {
+        BackendRepr::Scalar(_) => ptr_arg.load_scalar(fx),
+        BackendRepr::ScalarPair { .. } => ptr_arg.load_scalar_pair(fx).0,
+        _ => return,
+    };
+    let runtime_locality = values
+        .get(1)
+        .filter(|v| matches!(v.layout().backend_repr, BackendRepr::Scalar(_)))
+        .map(|v| v.load_scalar(fx));
+    let locality = if generic_args.get(1).and_then(|a| a.as_const()).is_some() {
+        prefetch_const_locality(generic_args)
+    } else {
+        runtime_locality
+            .and_then(|v| fx.bcx.func.iconst_value(v))
+            .and_then(|k| i32::try_from(k).ok())
+    };
+    let Some(locality) = locality.filter(|&k| (0..=3).contains(&k)) else {
+        return;
+    };
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+        let write = fx.bcx.iconst(Type::I32, i64::from(write));
+        let locality = fx.bcx.iconst(Type::I32, i64::from(locality));
+        let cache = fx.bcx.iconst(Type::I32, i64::from(cache));
+        fx.lib_call(
+            "__forge_x86_prefetch",
+            &[Type::PTR, Type::I32, Type::I32, Type::I32],
+            &[],
+            &[ptr, write, locality, cache],
+        );
+    }
+}
 
 /// The ordering an atomic intrinsic is instantiated with: its const generic
 /// argument `idx`, a `core::intrinsics::AtomicOrdering`.
