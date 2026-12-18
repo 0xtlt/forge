@@ -3,6 +3,8 @@
 //! hot/cold function ordering.
 
 use std::cmp::Reverse;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::builder::{FunctionBuilder, SsaState};
@@ -120,6 +122,40 @@ impl UnionFind {
 }
 
 impl CfgMst {
+    /// Computes `(num_blocks, num_counters)` for `f` without constructing `DomTree`,
+    /// `LoopInfo`, or running Kruskal's algorithm.
+    ///
+    /// In the augmented CFG (`n` reachable RPO blocks plus 1 virtual root = `n + 1`
+    /// vertices), every vertex is reachable from entry and connected to `v_root`, so
+    /// any spanning tree has exactly `n` edges and the non-tree counter count is
+    /// always `total_edges - n`.
+    fn count_blocks_and_counters(f: &Function) -> (u32, u32) {
+        if f.layout.is_empty() {
+            return (0, 0);
+        }
+        let cfg = Cfg::compute(f);
+        let rpo = reverse_postorder(f, &cfg);
+        let n = rpo.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let mut total_edges = 1usize; // virtual entry edge `v_root -> 0`
+        let mut exit_edges = 0usize;
+        for &b in &rpo {
+            let succ_len = cfg.succs(b).len();
+            if succ_len == 0 {
+                total_edges += 1;
+                exit_edges += 1;
+            } else {
+                total_edges += succ_len;
+            }
+        }
+        if exit_edges == 0 {
+            total_edges += 1; // synthetic infinite-loop exit `0 -> v_root`
+        }
+        (n as u32, (total_edges - n) as u32)
+    }
+
     /// Builds the Ball-Larus Maximum Spanning Tree for `f`, keeping hot/inner-loop
     /// edges inside the spanning tree so only non-tree edges are instrumented.
     pub fn build(f: &Function) -> Self {
@@ -133,9 +169,13 @@ impl CfgMst {
             };
         }
         let cfg = Cfg::compute(f);
-        let rpo = reverse_postorder(f, &cfg);
-        let dom = DomTree::compute(f, &cfg);
-        let loops = LoopInfo::compute(f, &cfg, &dom);
+        Self::build_with_cfg(f, &cfg)
+    }
+
+    fn build_with_cfg(f: &Function, cfg: &Cfg) -> Self {
+        let rpo = reverse_postorder(f, cfg);
+        let dom = DomTree::compute(f, cfg);
+        let loops = LoopInfo::compute(f, cfg, &dom);
         let n = rpo.len();
         let v_root = n;
         let mut rpo_idx = vec![u32::MAX; f.blocks.len()];
@@ -422,6 +462,20 @@ pub fn instrument_function(
         return;
     }
     let cfg = Cfg::compute(f);
+    instrument_function_with_cfg(f, mst, &cfg, counters_data, counter_base, atomic);
+}
+
+fn instrument_function_with_cfg(
+    f: &mut Function,
+    mst: &CfgMst,
+    cfg: &Cfg,
+    counters_data: DataId,
+    counter_base: u32,
+    atomic: bool,
+) {
+    if mst.num_counters == 0 || mst.rpo.is_empty() {
+        return;
+    }
     let orig_succs: Vec<usize> = mst.rpo.iter().map(|&b| cfg.succs(b).len()).collect();
     let orig_preds: Vec<usize> = mst
         .rpo
@@ -1082,6 +1136,49 @@ fn emit_pgo_runtime(
     }
 }
 
+/// Lightweight per-function summary retained between Pass 1 and Pass 2 of
+/// [`instrument_module`] (24 bytes per function instead of a full [`CfgMst`]).
+#[derive(Copy, Clone)]
+struct FuncInstrumentSummary {
+    func_id: FuncId,
+    num_blocks: u32,
+    num_counters: u32,
+    cfg_hash: u64,
+}
+
+fn summarize_for_instrument(id: FuncId, f: &Function) -> Option<FuncInstrumentSummary> {
+    let (num_blocks, num_counters) = CfgMst::count_blocks_and_counters(f);
+    if num_counters == 0 {
+        return None;
+    }
+    Some(FuncInstrumentSummary {
+        func_id: id,
+        num_blocks,
+        num_counters,
+        cfg_hash: cfg_hash(f),
+    })
+}
+
+fn instrument_one(
+    f: &mut Function,
+    counters_data: DataId,
+    counter_base: u32,
+    expected_counters: u32,
+    atomic: bool,
+) {
+    if f.layout.is_empty() {
+        return;
+    }
+    let cfg = Cfg::compute(f);
+    let mst = CfgMst::build_with_cfg(f, &cfg);
+    let _ = expected_counters;
+    debug_assert_eq!(
+        mst.num_counters, expected_counters,
+        "Pass 1 counter summary must match CfgMst::build"
+    );
+    instrument_function_with_cfg(f, &mst, &cfg, counters_data, counter_base, atomic);
+}
+
 /// Instruments every defined function in `module` with MST edge counters and
 /// emits a self-contained zero-LLVM `.fprof` exit flush routine.
 pub fn instrument_module(
@@ -1094,37 +1191,82 @@ pub fn instrument_module(
         return PgoInstrumentStats::default();
     }
 
-    // Collect MSTs and metadata records before mutating any functions.
-    let mut plan: Vec<(FuncId, CfgMst, u32)> = Vec::new();
-    let mut records: Vec<FuncMetaRecord> = Vec::new();
+    // Pass 1: collect lightweight per-function summaries in parallel without
+    // retaining full `CfgMst` structures across the module.
+    let mut candidates: Vec<usize> = module
+        .bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, body)| {
+            let f = body.as_ref()?;
+            (!f.layout.is_empty()).then_some(i)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return PgoInstrumentStats::default();
+    }
+
+    let nc = candidates.len();
+    let threads = forge_ir::threads::limit().min(nc / 16 + 1);
+    let summaries: Vec<FuncInstrumentSummary> = if threads <= 1 {
+        candidates
+            .iter()
+            .filter_map(|&idx| {
+                let f = module.bodies[idx].as_ref().unwrap();
+                summarize_for_instrument(FuncId::new(idx), f)
+            })
+            .collect()
+    } else {
+        // Largest first for load balance; re-sort by FuncId afterwards for exact determinism.
+        let bodies = &module.bodies;
+        candidates.sort_by_key(|&idx| Reverse(bodies[idx].as_ref().unwrap().insts.len()));
+        let next = AtomicUsize::new(0);
+        let collected: Mutex<Vec<FuncInstrumentSummary>> = Mutex::new(Vec::with_capacity(nc));
+        forge_ir::threads::run(threads, || {
+            let mut local: Vec<FuncInstrumentSummary> = Vec::new();
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= nc {
+                    break;
+                }
+                let idx = candidates[k];
+                let f = bodies[idx].as_ref().unwrap();
+                if let Some(summary) = summarize_for_instrument(FuncId::new(idx), f) {
+                    local.push(summary);
+                }
+            }
+            if !local.is_empty() {
+                collected.lock().unwrap().extend(local);
+            }
+        });
+        let mut out = collected.into_inner().unwrap();
+        out.sort_unstable_by_key(|s| s.func_id.0);
+        out
+    };
+    drop(candidates);
+
+    // Deterministic prefix sum for counter offsets and metadata records in exact FuncId order.
+    let mut records: Vec<FuncMetaRecord> = Vec::with_capacity(summaries.len());
+    let mut plan: Vec<(FuncId, u32, u32)> = Vec::with_capacity(summaries.len());
     let mut total_counters: u32 = 0;
 
-    for (i, body) in module.bodies.iter().enumerate() {
-        let Some(f) = body.as_ref() else { continue };
-        if f.layout.is_empty() {
-            continue;
-        }
-        let id = FuncId::new(i);
-        let mst = CfgMst::build(f);
-        if mst.num_counters == 0 {
-            continue;
-        }
-        let Some(next_total) = total_counters.checked_add(mst.num_counters) else {
+    for summary in summaries {
+        let Some(next_total) = total_counters.checked_add(summary.num_counters) else {
             break;
         };
-        let hash = cfg_hash(f);
         records.push(FuncMetaRecord {
-            name: module.decls.func(id).name.clone(),
-            cfg_hash: hash,
-            num_blocks: mst.rpo.len() as u32,
-            num_counters: mst.num_counters,
+            name: module.decls.func(summary.func_id).name.clone(),
+            cfg_hash: summary.cfg_hash,
+            num_blocks: summary.num_blocks,
+            num_counters: summary.num_counters,
             counter_offset: total_counters,
         });
-        plan.push((id, mst, total_counters));
+        plan.push((summary.func_id, total_counters, summary.num_counters));
         total_counters = next_total;
     }
 
-    if plan.is_empty() {
+    let instrumented_funcs = plan.len();
+    if instrumented_funcs == 0 {
         return PgoInstrumentStats::default();
     }
 
@@ -1136,19 +1278,71 @@ pub fn instrument_module(
     module.decls.define_data(counters_data, 8, vec![0u8; (total_counters as usize) * 8], Vec::new());
 
     let meta_blob = build_meta_blob(&records, total_counters);
+    drop(records);
     let meta_len = meta_blob.len();
     let meta_data = declare_local_rodata(module, &format!("__forge_pgo_meta_{tag}"), meta_blob, 8);
 
-    for (id, mst, base) in &plan {
-        if let Some(f) = module.bodies[id.index()].as_mut() {
-            instrument_function(f, mst, counters_data, *base, atomic);
+    // Pass 2: rebuild each function's CfgMst on the fly, instrument in place using
+    // its precomputed counter_offset, and immediately drop the CfgMst.
+    let mut work: Vec<(&mut Function, u32, u32)> = Vec::with_capacity(instrumented_funcs);
+    {
+        let mut plan_iter = plan.into_iter().peekable();
+        for (i, body) in module.bodies.iter_mut().enumerate() {
+            let Some(&(id, base, expected_counters)) = plan_iter.peek() else {
+                break;
+            };
+            if id.index() == i {
+                plan_iter.next();
+                if let Some(f) = body.as_mut() {
+                    work.push((f, base, expected_counters));
+                }
+            }
         }
+    }
+
+    let inst_threads = forge_ir::threads::limit().min(work.len() / 16 + 1);
+    if inst_threads <= 1 {
+        for (f, base, expected_counters) in work {
+            instrument_one(f, counters_data, base, expected_counters, atomic);
+        }
+    } else {
+        // Largest first for load balance across worker threads. Each function is
+        // instrumented independently using its precomputed counter_offset.
+        work.sort_by_key(|(f, _, _)| Reverse(f.insts.len()));
+        let queue = Mutex::new(work.into_iter());
+        forge_ir::threads::run(inst_threads, || {
+            let mut batch: SmallVec<[(&mut Function, u32, u32); 16]> = SmallVec::new();
+            loop {
+                batch.clear();
+                {
+                    let mut q = queue.lock().unwrap();
+                    if let Some(first) = q.next() {
+                        let is_large = first.0.insts.len() >= 256;
+                        batch.push(first);
+                        if !is_large {
+                            for _ in 1..16 {
+                                match q.next() {
+                                    Some(item) => batch.push(item),
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                for (f, base, expected_counters) in batch.drain(..) {
+                    instrument_one(f, counters_data, base, expected_counters, atomic);
+                }
+            }
+        });
     }
 
     emit_pgo_runtime(module, target, mod_hash, output_path, meta_data, meta_len, counters_data, total_counters);
 
     PgoInstrumentStats {
-        instrumented_funcs: plan.len(),
+        instrumented_funcs,
         total_counters,
         mod_hash,
     }
@@ -2740,5 +2934,371 @@ block6:
             (false, false, false),
             "whole-module MinSize (-Oz) must skip pgo_switch_peel on all functions"
         );
+    }
+
+    #[test]
+    fn parallel_instrument_module_matches_single_threaded() {
+        use std::fmt::Write as _;
+
+        const CHILD: &str = "FORGE_TEST_PARALLEL_PGO_INSTRUMENT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let run_child = |threads: &str| {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "pgo::tests::parallel_instrument_module_matches_single_threaded",
+                        "--nocapture",
+                    ])
+                    .env_remove("CARGO_MAKEFLAGS")
+                    .env_remove("MAKEFLAGS")
+                    .env_remove("MFLAGS")
+                    .env("FORGE_CODEGEN_THREADS", threads)
+                    .env(CHILD, threads)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "threads={threads} failed: stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let single = run_child("1");
+            let multi = run_child("8");
+            fn extract(s: &str) -> &str {
+                let start = s.find("===BEGIN===").expect("missing BEGIN marker");
+                let end = s.find("===END===").expect("missing END marker");
+                &s[start..end]
+            }
+            assert_eq!(extract(&single), extract(&multi));
+            return;
+        }
+
+        let expected_threads: usize = std::env::var(CHILD).unwrap().parse().unwrap();
+        assert_eq!(forge_ir::threads::limit(), expected_threads);
+
+        let mut src = String::from("decl @may_throw() import\n");
+        // 160 defined functions (>= 128) mixing all CFG shapes and interleaved imports.
+        for i in 0..160usize {
+            if i % 20 == 0 {
+                writeln!(src, "decl @imp_{i}(i64) -> i64 import").unwrap();
+            }
+            match i % 7 {
+                0 => {
+                    writeln!(
+                        src,
+                        "func @single_{i}(i64) -> i64 export {{\nblock0(x: i64):\n  c = iconst.i64 {i}\n  y = iadd x, c\n  return y\n}}"
+                    )
+                    .unwrap();
+                }
+                1 => {
+                    writeln!(
+                        src,
+                        "func @diamond_{i}(i32, i32) -> i32 export {{\nblock0(a: i32, b: i32):\n  brif a, block1(a), block2(b)\nblock1(x: i32):\n  brif b, block2(x), block3(x)\nblock2(y: i32):\n  jump block3(y)\nblock3(z: i32):\n  return z\n}}"
+                    )
+                    .unwrap();
+                }
+                2 => {
+                    writeln!(
+                        src,
+                        "func @loop_{i}(i64) -> i64 export {{\nblock0(n: i64):\n  z = iconst.i64 0\n  jump block1(z, z)\nblock1(k: i64, acc: i64):\n  cond = icmp slt k, n\n  brif cond, block2, block3\nblock2:\n  one = iconst.i64 1\n  k1 = iadd k, one\n  acc1 = iadd acc, k\n  jump block1(k1, acc1)\nblock3:\n  return acc\n}}"
+                    )
+                    .unwrap();
+                }
+                3 => {
+                    writeln!(
+                        src,
+                        "func @sw_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  switch v, block4 [0: block1, 1: block2, 2: block3]\nblock1:\n  r1 = iconst.i32 10\n  return r1\nblock2:\n  r2 = iconst.i32 20\n  jump block4\nblock3:\n  trap 0\nblock4:\n  r4 = iconst.i32 40\n  return r4\n}}"
+                    )
+                    .unwrap();
+                }
+                4 => {
+                    // Function with unreachable block.
+                    writeln!(
+                        src,
+                        "func @unreach_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  brif v, block1, block2\nblock1:\n  a = iconst.i32 1\n  return a\nblock2:\n  b = iconst.i32 2\n  return b\nblock3:\n  dead = iconst.i32 99\n  return dead\n}}"
+                    )
+                    .unwrap();
+                }
+                5 => {
+                    // Function with infinite loop (no exit block -> synthetic exit edge).
+                    writeln!(
+                        src,
+                        "func @infloop_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  jump block1(v)\nblock1(x: i32):\n  one = iconst.i32 1\n  nx = iadd x, one\n  jump block1(nx)\n}}"
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    // Function with invoke + landingpad.
+                    writeln!(
+                        src,
+                        "func @inv_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  call @may_throw()\n  invoke block1(v), unwind block2\nblock1(x: i32):\n  return x\nblock2:\n  lp = landingpad\n  z = iconst.i32 0\n  return z\n}}"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let mut report = String::new();
+        for atomic in [false, true] {
+            let mut m = parse_module(&src).unwrap();
+            m.decls.unwind = true;
+            for body in m.bodies.iter_mut().flatten() {
+                forge_ir::unwind::split_unwind_edges(body);
+            }
+            let stats = instrument_module(&mut m, PgoTarget::Elf, "/tmp/pgo-det", atomic);
+            assert_eq!(stats.instrumented_funcs, 160);
+            assert!(stats.total_counters > 160);
+            verify_module(&m).unwrap();
+
+            let tag = format!("{:016x}", stats.mod_hash);
+            let meta_id = m.decls.data_by_name(&format!("__forge_pgo_meta_{tag}")).unwrap();
+            let cnt_id = m.decls.data_by_name(&format!("__forge_pgo_counters_{tag}")).unwrap();
+            let meta_bytes = &m.decls.datas[meta_id.index()].bytes;
+            let cnt_len = m.decls.datas[cnt_id.index()].bytes.len();
+            assert_eq!(cnt_len, (stats.total_counters as usize) * 8);
+
+            writeln!(
+                report,
+                "atomic={atomic} funcs={} counters={} mod_hash={:016x} meta_len={} cnt_len={}",
+                stats.instrumented_funcs, stats.total_counters, stats.mod_hash, meta_bytes.len(), cnt_len
+            )
+            .unwrap();
+            for &b in meta_bytes {
+                write!(report, "{b:02x}").unwrap();
+            }
+            writeln!(report, "\n{m}").unwrap();
+        }
+        println!("===BEGIN===\n{report}\n===END===");
+    }
+
+    #[test]
+    fn streamed_instrument_and_apply_profile_round_trip_edge_cases() {
+        // 1. Empty module (0 functions).
+        let mut empty = Module::new();
+        let empty_stats = instrument_module(&mut empty, PgoTarget::Elf, "/tmp/pgo-empty", false);
+        assert_eq!(empty_stats, PgoInstrumentStats::default());
+        assert!(empty.decls.datas.is_empty());
+        assert!(empty.decls.funcs.is_empty());
+
+        // 2. Import-only module (0 defined bodies).
+        let mut import_only = parse_module("decl @ext_only(i64) -> i64 import\n").unwrap();
+        let imp_stats = instrument_module(&mut import_only, PgoTarget::Elf, "/tmp/pgo-imp", false);
+        assert_eq!(imp_stats, PgoInstrumentStats::default());
+        assert!(import_only.decls.datas.is_empty());
+
+        // 3. Multi-function module with diamond, loop, unreachable block, infinite loop
+        // (synthetic exit edge), and switch with trap.
+        let ir = r#"
+decl @unused_ext(i32) import
+func @diamond(i32) -> i32 export {
+block0(c: i32):
+  brif c, block1, block2
+block1:
+  v1 = iconst.i32 10
+  jump block3(v1)
+block2:
+  v2 = iconst.i32 20
+  jump block3(v2)
+block3(r: i32):
+  return r
+}
+func @loop_sum(i32) -> i32 export {
+block0(n: i32):
+  z = iconst.i32 0
+  jump block1(z, z)
+block1(i: i32, acc: i32):
+  cond = icmp slt i, n
+  brif cond, block2, block3
+block2:
+  one = iconst.i32 1
+  i1 = iadd i, one
+  acc1 = iadd acc, i
+  jump block1(i1, acc1)
+block3:
+  return acc
+}
+func @with_unreachable(i32) -> i32 export {
+block0(c: i32):
+  brif c, block1, block2
+block1:
+  v1 = iconst.i32 1
+  return v1
+block2:
+  v2 = iconst.i32 2
+  return v2
+block3:
+  dead = iconst.i32 99
+  return dead
+}
+func @infinite_loop(i32) -> i32 export {
+block0(x: i32):
+  jump block1(x)
+block1(y: i32):
+  one = iconst.i32 1
+  y1 = iadd y, one
+  jump block1(y1)
+}
+func @switch_trap(i32) -> i32 export {
+block0(tag: i32):
+  switch tag, block3 [0: block1, 1: block2]
+block1:
+  v1 = iconst.i32 7
+  return v1
+block2:
+  trap 0
+block3:
+  v3 = iconst.i32 9
+  return v3
+}
+"#;
+        let orig = parse_module(ir).unwrap();
+        verify_module(&orig).unwrap();
+
+        // Verify fast Pass 1 counter summary matches full CfgMst::build on every function.
+        for (_, f) in orig.defined_funcs() {
+            let mst = CfgMst::build(f);
+            let (nb, nc) = CfgMst::count_blocks_and_counters(f);
+            assert_eq!(nb, mst.rpo.len() as u32, "num_blocks mismatch for {}", f.name);
+            assert_eq!(nc, mst.num_counters, "num_counters mismatch for {}", f.name);
+        }
+
+        let mut inst_mod = orig.clone();
+        let stats = instrument_module(&mut inst_mod, PgoTarget::Elf, "/tmp/pgo-rt", false);
+        verify_module(&inst_mod).unwrap();
+        assert_eq!(stats.instrumented_funcs, 5);
+
+        // Verify semantic equivalence of terminating instrumented functions via interpreter.
+        {
+            let mut i_orig = forge_interp::Interpreter::new(&orig);
+            let mut i_inst = forge_interp::Interpreter::new(&inst_mod);
+            for c in [0i32, 1, 5] {
+                assert_eq!(
+                    i_orig.call("diamond", &[forge_interp::Val::i32(c)]).unwrap(),
+                    i_inst.call("diamond", &[forge_interp::Val::i32(c)]).unwrap()
+                );
+                assert_eq!(
+                    i_orig.call("loop_sum", &[forge_interp::Val::i32(c)]).unwrap(),
+                    i_inst.call("loop_sum", &[forge_interp::Val::i32(c)]).unwrap()
+                );
+                assert_eq!(
+                    i_orig.call("with_unreachable", &[forge_interp::Val::i32(c)]).unwrap(),
+                    i_inst.call("with_unreachable", &[forge_interp::Val::i32(c)]).unwrap()
+                );
+            }
+            for tag in [0i32, 2, 99] {
+                assert_eq!(
+                    i_orig.call("switch_trap", &[forge_interp::Val::i32(tag)]).unwrap(),
+                    i_inst.call("switch_trap", &[forge_interp::Val::i32(tag)]).unwrap()
+                );
+            }
+        }
+
+        // Build a valid `.fprof` file from the embedded metadata blob + exact trace counters.
+        let tag = format!("{:016x}", stats.mod_hash);
+        let meta_id = inst_mod.decls.data_by_name(&format!("__forge_pgo_meta_{tag}")).unwrap();
+        let cnt_id = inst_mod.decls.data_by_name(&format!("__forge_pgo_counters_{tag}")).unwrap();
+        let meta_blob = &inst_mod.decls.datas[meta_id.index()].bytes;
+        assert_eq!(inst_mod.decls.datas[cnt_id.index()].bytes.len(), (stats.total_counters as usize) * 8);
+
+        // Helper to simulate MST non-tree counter increments for a set of block traces.
+        let trace_counters = |f: &Function, traces: &[&[usize]]| -> Vec<u64> {
+            let mst = CfgMst::build(f);
+            let mut counters = vec![0u64; mst.num_counters as usize];
+            let inc = |counters: &mut [u64], src: usize, dst: usize| {
+                let ei = mst
+                    .edges
+                    .iter()
+                    .position(|e| e.src == src && e.dst == dst)
+                    .unwrap_or_else(|| panic!("missing edge {src}->{dst} in {}", f.name));
+                if let Some(ci) = mst.edges[ei].counter_idx {
+                    counters[ci as usize] += 1;
+                }
+            };
+            for trace in traces {
+                let first = mst.rpo_idx[trace[0]] as usize;
+                inc(&mut counters, mst.v_root, first);
+                for w in trace.windows(2) {
+                    let u = mst.rpo_idx[w[0]] as usize;
+                    let v = mst.rpo_idx[w[1]] as usize;
+                    inc(&mut counters, u, v);
+                }
+                let last = mst.rpo_idx[*trace.last().unwrap()] as usize;
+                inc(&mut counters, last, mst.v_root);
+            }
+            counters
+        };
+
+        let mut all_counters: Vec<u64> = Vec::new();
+        // 1. diamond: 3 runs via block1, 1 run via block2.
+        let f_diamond = orig.body(orig.decls.func_by_name("diamond").unwrap()).unwrap();
+        all_counters.extend(trace_counters(
+            f_diamond,
+            &[&[0, 1, 3], &[0, 1, 3], &[0, 1, 3], &[0, 2, 3]],
+        ));
+        // 2. loop_sum: 2 runs (one with 3 iterations, one with 0 iterations).
+        let f_loop = orig.body(orig.decls.func_by_name("loop_sum").unwrap()).unwrap();
+        all_counters.extend(trace_counters(
+            f_loop,
+            &[&[0, 1, 2, 1, 2, 1, 2, 1, 3], &[0, 1, 3]],
+        ));
+        // 3. with_unreachable: 2 runs via block1, 1 run via block2 (block3 unreachable).
+        let f_unreach = orig.body(orig.decls.func_by_name("with_unreachable").unwrap()).unwrap();
+        all_counters.extend(trace_counters(f_unreach, &[&[0, 1], &[0, 1], &[0, 2]]));
+        // 4. infinite_loop: entry counter = 2, back-edge counter = 50.
+        let f_inf = orig.body(orig.decls.func_by_name("infinite_loop").unwrap()).unwrap();
+        let inf_mst = CfgMst::build(f_inf);
+        assert!(inf_mst.edges.iter().any(|e| e.is_synthetic_infinite_exit));
+        let mut inf_counters = vec![0u64; inf_mst.num_counters as usize];
+        for e in &inf_mst.edges {
+            if let Some(ci) = e.counter_idx {
+                if e.src == inf_mst.v_root && e.dst == 0 {
+                    inf_counters[ci as usize] = 2;
+                } else {
+                    inf_counters[ci as usize] = 50;
+                }
+            }
+        }
+        all_counters.extend(inf_counters);
+        // 5. switch_trap: 2 runs via block1, 1 via block2 (trap), 3 via block3.
+        let f_sw = orig.body(orig.decls.func_by_name("switch_trap").unwrap()).unwrap();
+        all_counters.extend(trace_counters(
+            f_sw,
+            &[&[0, 1], &[0, 1], &[0, 2], &[0, 3], &[0, 3], &[0, 3]],
+        ));
+
+        assert_eq!(all_counters.len(), stats.total_counters as usize);
+
+        let mut fprof = meta_blob.clone();
+        for &c in &all_counters {
+            fprof.extend_from_slice(&c.to_le_bytes());
+        }
+        let checksum = forge_ir::pgo::fnv1a_u64_slice(&all_counters);
+        fprof.extend_from_slice(&checksum.to_le_bytes());
+        fprof.extend_from_slice(&FPROF_TRAILER_MAGIC.to_le_bytes());
+
+        let profile = PgoProfile::read_bytes(&fprof).expect("valid .fprof round-trip");
+        assert_eq!(profile.len(), 5);
+
+        let mut applied = orig.clone();
+        let apply_stats = apply_profile(&mut applied, &profile);
+        assert_eq!(apply_stats.total, 5);
+        assert_eq!(apply_stats.matched, 5);
+        assert_eq!(apply_stats.mismatched, 0);
+        assert_eq!(apply_stats.missing, 0);
+        assert_eq!(apply_stats.hot, 5);
+        assert_eq!(apply_stats.cold, 0);
+
+        let check_counts = |name: &str, expected_entry: u64, expected_blocks: &[u64]| {
+            let fid = applied.decls.func_by_name(name).unwrap();
+            let f = applied.body(fid).unwrap();
+            assert_eq!(f.pgo_entry_count, Some(expected_entry), "{name} entry count");
+            assert_eq!(f.pgo_block_counts, expected_blocks, "{name} block counts");
+        };
+        check_counts("diamond", 4, &[4, 3, 1, 4]);
+        check_counts("loop_sum", 2, &[2, 5, 3, 2]);
+        check_counts("with_unreachable", 3, &[3, 2, 1, 0]);
+        check_counts("infinite_loop", 2, &[2, 50]);
+        check_counts("switch_trap", 6, &[6, 2, 1, 3]);
     }
 }
