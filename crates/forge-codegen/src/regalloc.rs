@@ -2386,6 +2386,12 @@ pub struct RegAllocator {
     /// that runs every turn of a loop counts for more than one that runs once
     /// on its way in.
     block_weight: Vec<u32>,
+    /// Per block: copy-coalescing weight. Equals `block_weight` when PGO counts
+    /// are supplied or in fast mode; otherwise refines `block_weight` with static
+    /// intra-loop branch-split frequencies so shallower paths outrank deeper
+    /// nested arms during copy affinity hinting and recoloring.
+    copy_weight: Vec<u32>,
+    has_pgo: bool,
     has_loops: bool,
     vreg_weights_ready: bool,
     /// Per vreg: sum of `block_weight[b]` over register uses (plus header
@@ -2561,9 +2567,11 @@ impl RegAllocator {
         self.prepare(f, env)?;
         self.find_loops(f, env);
         if self.fast {
+            self.copy_weight.clear();
             self.copy_adj_start.clear();
             self.copy_adj.clear();
         } else {
+            self.compute_copy_weights(f);
             self.build_copy_adj(f.vreg_class.len());
         }
         let t1 = now();
@@ -2648,6 +2656,7 @@ impl RegAllocator {
                 .max()
                 .unwrap_or(0)
         };
+        self.has_pgo = pgo_max > 0;
         if pgo_max > 0 {
             self.block_weight.extend((0..nb).map(|b| {
                 if f.is_block_cold(b) {
@@ -3615,7 +3624,98 @@ impl RegAllocator {
 
     // --------------------------------------------------------- allocation
 
-    /// Indexes `copy_edges` per vreg, weighted by block (loop depth).
+    /// Computes static CFG-refined block weights for copy coalescing and
+    /// recoloring. When PGO counts are available, uses `block_weight` verbatim.
+    /// Otherwise, splits each loop's base weight across non-cold non-exit
+    /// branches in topological order over intra-loop DAG edges so shallower
+    /// branches outrank deeper nested arms (for example in cascading if/else
+    /// chains like UTF-8 or varint decoding).
+    fn compute_copy_weights(&mut self, f: &RaFunc) {
+        let nb = f.blocks.len();
+        self.copy_weight.clear();
+        if self.has_pgo || nb <= 1 || !f.blocks.iter().any(|b| b.succ_len > 1) {
+            self.copy_weight.extend_from_slice(&self.block_weight);
+            return;
+        }
+        // `block_weight[b]` is `1 << (2 * depth)` for non-cold blocks (depth <= 4).
+        // `cap(b) = 16 * bw^2 = 16 << (4 * depth)` gives 4 bits of branch-split
+        // resolution inside each loop while preserving strict loop-depth hierarchy
+        // and staying far below `AVOID_LINK` (`1 << 31`).
+        let cap_of = |b: usize| -> u32 {
+            if f.is_block_cold(b) {
+                0
+            } else {
+                let bw = self.block_weight[b];
+                bw.saturating_mul(bw).saturating_mul(16)
+            }
+        };
+        let is_dag_edge = |b: usize, k: usize, s: usize| -> bool {
+            !f.is_block_cold(b)
+                && !f.is_block_cold(s)
+                && s != b
+                && !(self.has_loops && self.loop_edge[k])
+                && self.loop_end[s] == NONE
+                && self.loop_inner[s] == self.loop_inner[b]
+        };
+
+        let mut in_deg = vec![0u32; nb];
+        for (b, bl) in f.blocks.iter().enumerate() {
+            let start = bl.succ_start as usize;
+            let end = (bl.succ_start + bl.succ_len) as usize;
+            for (off, &succ) in f.succs[start..end].iter().enumerate() {
+                let s = succ as usize;
+                if is_dag_edge(b, start + off, s) {
+                    in_deg[s] += 1;
+                }
+            }
+        }
+
+        self.copy_weight.resize(nb, 0);
+        let mut queue = std::mem::take(&mut self.tmp_blocks);
+        queue.clear();
+        for (b, deg) in in_deg.iter().enumerate() {
+            if !f.is_block_cold(b) && *deg == 0 {
+                self.copy_weight[b] = cap_of(b);
+                queue.push(b as u32);
+            }
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let b = queue[head] as usize;
+            head += 1;
+            let fb = self.copy_weight[b];
+            let bl = &f.blocks[b];
+            let bw_b = self.block_weight[b];
+            let start = bl.succ_start as usize;
+            let end = (bl.succ_start + bl.succ_len) as usize;
+            let mut n_stay = 0u32;
+            for &succ in &f.succs[start..end] {
+                let s = succ as usize;
+                if !f.is_block_cold(s) && self.block_weight[s] >= bw_b {
+                    n_stay += 1;
+                }
+            }
+            let share = fb.checked_div(n_stay).map_or(0, |q| q.max(1));
+            for (off, &succ) in f.succs[start..end].iter().enumerate() {
+                let s = succ as usize;
+                if is_dag_edge(b, start + off, s) {
+                    self.copy_weight[s] = self.copy_weight[s].saturating_add(share).min(cap_of(s));
+                    in_deg[s] -= 1;
+                    if in_deg[s] == 0 {
+                        queue.push(s as u32);
+                    }
+                }
+            }
+        }
+        self.tmp_blocks = queue;
+        for (b, w) in self.copy_weight.iter_mut().enumerate() {
+            if !f.is_block_cold(b) && *w == 0 {
+                *w = cap_of(b);
+            }
+        }
+    }
+
+    /// Indexes `copy_edges` per vreg, weighted by block (loop depth and branch frequency).
     fn build_copy_adj(&mut self, nv: usize) {
         self.copy_adj_start.clear();
         self.copy_adj_start.resize(nv + 1, 0);
@@ -3637,7 +3737,7 @@ impl RegAllocator {
         fill.clear();
         fill.extend_from_slice(&self.copy_adj_start[..nv]);
         for &(a, b, blk) in &self.copy_edges {
-            let w = self.block_weight[blk as usize];
+            let w = self.copy_weight[blk as usize];
             self.copy_adj[fill[a as usize] as usize] = (b, w, blk);
             fill[a as usize] += 1;
             if b & PREG_TAG == 0 {
@@ -3714,7 +3814,7 @@ impl RegAllocator {
     fn cycle_regs(&self, vreg: u32) -> (PRegSet, bool) {
         let mut set = PRegSet::EMPTY;
         let mut hot = false;
-        for &(n, w, blk) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+        for &(n, _, blk) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
             if n & PREG_TAG != 0 {
                 continue;
             }
@@ -3729,7 +3829,7 @@ impl RegAllocator {
                     let r = self.last_reg[q as usize];
                     if r != NO_REG && r != rn {
                         set.insert(PReg(r));
-                        hot |= w > 1;
+                        hot |= self.block_weight[blk as usize] > 1;
                     }
                 }
             }
@@ -5304,7 +5404,7 @@ impl RegAllocator {
             has_moves |= if avoid { a == b } else { a != b };
             let b = self.inst_block[gap as usize] as usize;
             let block = &f.blocks[b];
-            let mut weight = self.block_weight[b];
+            let mut weight = self.copy_weight[b];
             // A remaining copy can keep an edge block and its jump alive.
             if edge && b != 0 && block.succ_len == 1 && block.inst_end - block.inst_start == 1
                 && f.insts[gap as usize].op_len == 0 && f.insts[gap as usize].clobber == NO_CLOBBER
@@ -8769,6 +8869,125 @@ mod hotness_eviction_tests {
             "`past` (no remaining reg use, only block-arg copy) should be evicted\n{}",
             ra.dump()
         );
+    }
+
+    #[test]
+    fn cascading_branch_loop_prefers_shallower_fast_path_for_phi_coalescing() {
+        // Depth-1 loop with a cascading 3-way branch:
+        //   B1 (header, weight 256) -> B2 (fast, 128) | B3 (mid, 128)
+        //   B3 -> B4 (arm2, 64) | B5 (deep, 64)
+        //   B5 -> B6 (arm3, 32) | B7 (arm4, 32)
+        // All four arms jump to B8(phi) -> B1.
+        // `v_fast` (defined in B1) is live through B3 and B5 (so it interferes
+        // with `v_arm2`, `v_arm3`, and `v_arm4` in a 3-register environment).
+        // `v_arm2` and `v_arm3` share a different register, while `v_arm4` can
+        // take `v_fast`'s register. Static copy weights give B2 (128) > B4+B6 (96),
+        // so `phi` must coalesce with `v_fast` leaving zero copy edits in B2.
+        let env = int_env(4);
+        let mut f = RaFunc::default();
+        let v_fast = f.new_vreg(RegClass::Int);
+        let v_shared = f.new_vreg(RegClass::Int);
+        let v_arm2 = f.new_vreg(RegClass::Int);
+        let v_arm3 = f.new_vreg(RegClass::Int);
+        let v_arm4 = f.new_vreg(RegClass::Int);
+        let phi = f.new_vreg(RegClass::Int);
+        let v_sum = f.new_vreg(RegClass::Int);
+        let v_next = f.new_vreg(RegClass::Int);
+
+        // B0 (entry): -> B1(v_init)
+        let v_init = f.new_vreg(RegClass::Int);
+        f.begin_block();
+        inst(&mut f, &[(v_init.into(), Def)]);
+        inst(&mut f, &[]);
+        f.add_succ(1);
+        f.add_arg(v_init);
+
+        // B1 (loop header): defines v_fast, branches to B2 (fast) or B3 (mid)
+        f.begin_block();
+        f.add_param(v_sum);
+        inst(&mut f, &[(v_fast.into(), Def)]);
+        inst(&mut f, &[(v_fast.into(), Use)]);
+        f.add_succ(2);
+        f.add_succ(3);
+
+        // B2 (fast arm, 50%): passes v_fast to B8
+        f.begin_block();
+        let b2_gap = f.insts.len() as u32;
+        inst(&mut f, &[]);
+        f.add_succ(8);
+        f.add_arg(v_fast);
+
+        // B3 (mid, 50%): defines v_shared from v_fast, tests v_fast, branches to B4 or B5
+        f.begin_block();
+        inst(&mut f, &[(v_shared.into(), Def), (v_fast.into(), Use)]);
+        inst(&mut f, &[(v_fast.into(), Use)]);
+        f.add_succ(4);
+        f.add_succ(5);
+
+        // B4 (arm2, 25%): computes v_arm2 reusing v_shared, passes v_arm2 to B8
+        f.begin_block();
+        let op_s = f.operands.len() as u32;
+        f.operands.push(Operand::new(v_arm2.into(), Def));
+        f.operands.push(Operand::new(v_shared.into(), Use));
+        f.add_inst(op_s, INST_REUSE_HINT, NO_CLOBBER);
+        inst(&mut f, &[]);
+        f.add_succ(8);
+        f.add_arg(v_arm2);
+
+        // B5 (deep, 25%): tests v_fast, branches to B6 or B7
+        f.begin_block();
+        inst(&mut f, &[(v_fast.into(), Use)]);
+        f.add_succ(6);
+        f.add_succ(7);
+
+        // B6 (arm3, 12.5%): computes v_arm3 reusing v_shared, passes v_arm3 to B8
+        f.begin_block();
+        let op_s = f.operands.len() as u32;
+        f.operands.push(Operand::new(v_arm3.into(), Def));
+        f.operands.push(Operand::new(v_shared.into(), Use));
+        f.add_inst(op_s, INST_REUSE_HINT, NO_CLOBBER);
+        inst(&mut f, &[]);
+        f.add_succ(8);
+        f.add_arg(v_arm3);
+
+        // B7 (arm4, 12.5%): v_fast is dead here; defines v_arm4 and passes it to B8
+        f.begin_block();
+        inst(&mut f, &[(v_arm4.into(), Def), (v_shared.into(), Use)]);
+        inst(&mut f, &[]);
+        f.add_succ(8);
+        f.add_arg(v_arm4);
+
+        // B8 (join): uses phi and v_sum -> branches to B9 (backedge) or B10 (exit)
+        f.begin_block();
+        f.add_param(phi);
+        inst(&mut f, &[(v_next.into(), Def), (v_sum.into(), Use), (phi.into(), Use)]);
+        f.add_succ(9);
+        f.add_succ(10);
+
+        // B9 (backedge): -> B1(v_next)
+        f.begin_block();
+        inst(&mut f, &[]);
+        f.add_succ(1);
+        f.add_arg(v_next);
+
+        // B10 (exit)
+        f.begin_block();
+        inst(&mut f, &[(v_next.into(), Use)]);
+
+        let mut ra = RegAllocator::new();
+        let mut out = RaOutput::default();
+        ra.run(&f, &env, &mut out).unwrap();
+
+        assert!(ra.copy_weight[2] > ra.copy_weight[4], "copy_weight={:?}", ra.copy_weight);
+        assert!(ra.copy_weight[4] > ra.copy_weight[6], "copy_weight={:?}", ra.copy_weight);
+        assert_eq!(
+            ra.last_reg[phi.index()],
+            ra.last_reg[v_fast.index()],
+            "phi should coalesce with the shallower fast-path value `v_fast`\n{}",
+            ra.dump()
+        );
+        let b2_copies = out.edits.iter().filter(|e| e.gap == b2_gap).count();
+        assert_eq!(b2_copies, 0, "fast-path edge B2 should have zero copy edits: {:?}", out.edits);
     }
 }
 

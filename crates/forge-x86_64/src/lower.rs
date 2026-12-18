@@ -151,6 +151,9 @@ pub struct LowerCtx {
     const_root: Vec<u32>,
     /// Float value properties (`F_NON_NAN`, `F_NOT_NEG_ZERO`, ...).
     fprop: Vec<u8>,
+    /// Per-value flag: non-entry narrow integer block parameter whose incoming
+    /// arguments are all known zero-extended in their 64-bit registers.
+    param_zext: Vec<bool>,
     alias: Vec<u32>,
     // per inst
     fused: Vec<bool>,
@@ -773,6 +776,7 @@ impl<'a> Lower<'a> {
         c.non_mask_uses.clear();
         c.non_mask_uses.resize(nv, 0);
         c.fprop.clear();
+        c.param_zext.clear();
         c.alias.clear();
         c.alias.resize(nv, NONE);
         c.fused.clear();
@@ -1145,6 +1149,7 @@ impl<'a> Lower<'a> {
         }
         if !self.c.fast {
             self.compute_fprop(entry);
+            self.compute_param_zext(entry);
 
             let has_loop = self.c.order.iter().any(|&b| {
                 let p = self.c.mblock_of[b.index()];
@@ -1193,6 +1198,9 @@ impl<'a> Lower<'a> {
         for k in 0..self.c.order.len() {
             let b = self.c.order[k];
             self.lower_block(b, b == entry)?;
+        }
+        if !self.c.fast {
+            sink_edge_insts(self.c);
         }
         self.plan_emission(entry);
         Ok(())
@@ -1677,6 +1685,77 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Propagates [`Self::known_zext`] through non-entry narrow integer block
+    /// parameters via an optimistic fixpoint: a parameter is known zero-extended
+    /// when every incoming block argument is known zero-extended.
+    fn compute_param_zext(&mut self, entry: Block) {
+        let f = self.f;
+        let mut has_param = false;
+        for &b in &self.c.order {
+            if b != entry && self.c.in_edges[b.index()] > 0 {
+                for &p in f.block_params(b) {
+                    let ty = f.value_type(p);
+                    if ty.is_int() && ty.bits() <= 32 {
+                        has_param = true;
+                        break;
+                    }
+                }
+                if has_param {
+                    break;
+                }
+            }
+        }
+        if !has_param {
+            return;
+        }
+        self.c.param_zext.resize(f.values.len(), false);
+        for &b in &self.c.order {
+            if b != entry && self.c.in_edges[b.index()] > 0 {
+                for &p in f.block_params(b) {
+                    let ty = f.value_type(p);
+                    if ty.is_int() && ty.bits() <= 32 {
+                        self.c.param_zext[p.index()] = true;
+                    }
+                }
+            }
+        }
+        // Value switches bypass their IR arms and may fill narrow (`i8`/`i16`)
+        // join parameters with a sign-extending table load (e.g. `LoadOp::S8L`),
+        // leaving bits above the parameter type set. Clear them before the
+        // fixpoint so downstream parameters also inherit `false`.
+        for vs in &self.c.value_switches {
+            for par in vs.narrow_table_join_params(f) {
+                self.c.param_zext[par.index()] = false;
+            }
+        }
+        let mut converged = false;
+        for _ in 0..16 {
+            let mut changed = false;
+            // Iterate `f.layout` (not `self.c.order`) so value switches whose
+            // arms bypass directly to a join block still check all incoming args.
+            for &b in &f.layout {
+                let Some(t) = f.terminator(b) else { continue };
+                f.for_each_dest(t, |bc| {
+                    let params = f.block_params(bc.block);
+                    let args = f.list(bc.args);
+                    for (&par, &arg) in params.iter().zip(args) {
+                        if self.c.param_zext[par.index()] && !self.known_zext(arg) {
+                            self.c.param_zext[par.index()] = false;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            self.c.param_zext.fill(false);
+        }
+    }
+
     // ------------------------------------------------------------ helpers
 
     #[inline]
@@ -2032,6 +2111,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => false,
             },
+            ValueDef::Param(..) => self.c.param_zext.get(v.index()).copied().unwrap_or(false),
             _ => false,
         }
     }
@@ -3454,6 +3534,376 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
             }
             _ => break,
         }
+    }
+}
+
+fn is_sinkable_pure(mi: &MInst) -> Option<VReg> {
+    match *mi {
+        MInst::Alu { op, flags: false, rd, rn, rm, .. }
+            if !matches!(op, AluOp::Adc | AluOp::Sbb) && rn.is_virtual() && rm.is_virtual() =>
+        {
+            rd.as_vreg()
+        }
+        MInst::AluImm { op, flags: false, rd, rn, .. }
+            if !matches!(op, AluOp::Adc | AluOp::Sbb) && rn.is_virtual() =>
+        {
+            rd.as_vreg()
+        }
+        MInst::ShiftImm { rd, rn, .. } | MInst::Un { rd, rn, .. } | MInst::Ext { rd, rn, .. }
+            if rn.is_virtual() =>
+        {
+            rd.as_vreg()
+        }
+        MInst::Mov { rd, rm } if rm.is_virtual() => rd.as_vreg(),
+        MInst::Lea { rd, mem, .. } => {
+            let ok = match mem {
+                AMode::Base { base, .. } => base.is_virtual(),
+                AMode::Index { base, index, .. } => base.is_virtual() && index.is_virtual(),
+                AMode::Slot { .. } => true,
+                AMode::SlotIndex { index, .. } => index.is_virtual(),
+                _ => false,
+            };
+            ok.then(|| rd.as_vreg()).flatten()
+        }
+        _ => None,
+    }
+}
+
+fn has_live_in_flags(insts: &[MInst]) -> bool {
+    for mi in insts {
+        if mi.reads_flags() {
+            return true;
+        }
+        if !mi.keeps_flags() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Sink pure single-def register instructions from a conditional-branch block
+/// into a single-predecessor successor when their result is only used there.
+///
+/// Moving such instructions past the branch avoids executing them on the other
+/// path, shrinks their live ranges in the branching block, and lets two-address
+/// operations (like pointer increments or shifts) update operands in place once
+/// those operands are dead along the target edge.
+fn sink_edge_insts(c: &mut LowerCtx) {
+    let nb = c.mblocks.len();
+    if nb < 2 || c.insts.is_empty() {
+        return;
+    }
+    let mut id_to_idx = vec![NONE; c.num_mblock_ids as usize];
+    for (li, mb) in c.mblocks.iter().enumerate() {
+        id_to_idx[mb.id as usize] = li as u32;
+    }
+    let mut pred_count = vec![0u32; nb];
+    pred_count[0] = 1;
+    let mut has_candidate = false;
+    for mb in &c.mblocks {
+        if mb.start == mb.end {
+            continue;
+        }
+        match c.insts[mb.end as usize - 1] {
+            MInst::Jump { target } => {
+                let s = id_to_idx[target as usize];
+                if s != NONE {
+                    pred_count[s as usize] += 1;
+                }
+            }
+            MInst::CondBr { taken, not_taken, .. } => {
+                for t in [taken, not_taken] {
+                    let s = id_to_idx[t as usize];
+                    if s != NONE {
+                        pred_count[s as usize] += 1;
+                    }
+                }
+                if taken != not_taken && mb.end - mb.start >= 2 {
+                    has_candidate = true;
+                }
+            }
+            MInst::CmpBr3 { eq, lt, gt } => {
+                for t in [eq, lt, gt] {
+                    let s = id_to_idx[t as usize];
+                    if s != NONE {
+                        pred_count[s as usize] += 1;
+                    }
+                }
+            }
+            MInst::Invoke { normal, pad, .. } => {
+                for t in [normal, pad] {
+                    let s = id_to_idx[t as usize];
+                    if s != NONE {
+                        pred_count[s as usize] += 1;
+                    }
+                }
+            }
+            MInst::JumpTable { start, len, .. } => {
+                for &t in &c.jt_targets[start as usize..(start + len) as usize] {
+                    let s = id_to_idx[t as usize];
+                    if s != NONE {
+                        pred_count[s as usize] += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_candidate {
+        return;
+    }
+
+    let nv = c.vreg_class.len();
+    let mut total_uses = vec![0u32; nv];
+    let mut def_count = vec![0u32; nv];
+    for mb in &c.mblocks {
+        for &p in &c.params_pool[mb.params.0 as usize..mb.params.1 as usize] {
+            def_count[p.index()] += 1;
+        }
+        for i in mb.start as usize..mb.end as usize {
+            c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
+                if let Some(v) = r.as_vreg() {
+                    match k {
+                        forge_codegen::OperandKind::Use => total_uses[v.index()] += 1,
+                        forge_codegen::OperandKind::Def | forge_codegen::OperandKind::EarlyDef => {
+                            def_count[v.index()] += 1;
+                        }
+                    }
+                }
+            });
+        }
+        for &a in &c.args_pool[mb.args.0 as usize..mb.args.1 as usize] {
+            total_uses[a.index()] += 1;
+        }
+    }
+
+    let mut uses_in_p = vec![0u32; nv];
+    let mut uses_in_p_after = vec![0u32; nv];
+    let mut succ_uses = [vec![0u32; nv], vec![0u32; nv]];
+    let mut p_written = vec![false; nv];
+    let mut touched_mark = vec![false; nv];
+    let mut touched: Vec<u32> = Vec::new();
+    let mut removed = vec![false; c.insts.len()];
+    let mut prepend: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    let mut any_sunk = false;
+
+    for p_li in 0..nb {
+        if !prepend[p_li].is_empty() {
+            continue;
+        }
+        let (p_start, p_end, p_args) = {
+            let p_mb = &c.mblocks[p_li];
+            (p_mb.start as usize, p_mb.end as usize, p_mb.args)
+        };
+        if p_end - p_start < 2 {
+            continue;
+        }
+        let MInst::CondBr { taken, not_taken, .. } = c.insts[p_end - 1] else {
+            continue;
+        };
+        if taken == not_taken {
+            continue;
+        }
+        let targets = [taken, not_taken];
+        let mut s_idx = [usize::MAX; 2];
+        let mut eligible = [false; 2];
+        let mut s_empty = [false; 2];
+        let mut s_cold = [false; 2];
+        for t in 0..2 {
+            let si = id_to_idx[targets[t] as usize];
+            if si == NONE {
+                continue;
+            }
+            let si = si as usize;
+            let smb = &c.mblocks[si];
+            if si != p_li
+                && pred_count[si] == 1
+                && smb.params.0 == smb.params.1
+                && !has_live_in_flags(&c.insts[smb.start as usize..smb.end as usize])
+            {
+                s_idx[t] = si;
+                eligible[t] = true;
+                s_empty[t] = smb.end - smb.start == 1;
+                s_cold[t] = smb.cold;
+            }
+        }
+        if !eligible[0] && !eligible[1] {
+            continue;
+        }
+
+        touched.clear();
+        let mark = |v: VReg, touched_mark: &mut [bool], touched: &mut Vec<u32>| {
+            let idx = v.index();
+            if !touched_mark[idx] {
+                touched_mark[idx] = true;
+                touched.push(v.0);
+            }
+        };
+        for i in p_start..p_end {
+            c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
+                if k == forge_codegen::OperandKind::Use
+                    && let Some(v) = r.as_vreg()
+                {
+                    mark(v, &mut touched_mark, &mut touched);
+                    uses_in_p[v.index()] += 1;
+                }
+            });
+        }
+        for &a in &c.args_pool[p_args.0 as usize..p_args.1 as usize] {
+            mark(a, &mut touched_mark, &mut touched);
+            uses_in_p[a.index()] += 1;
+            uses_in_p_after[a.index()] += 1;
+        }
+        c.insts[p_end - 1].visit_operands(&c.call_infos, &mut |r, k| {
+            if k == forge_codegen::OperandKind::Use
+                && let Some(v) = r.as_vreg()
+            {
+                mark(v, &mut touched_mark, &mut touched);
+                uses_in_p_after[v.index()] += 1;
+            }
+        });
+        for t in 0..2 {
+            if !eligible[t] {
+                continue;
+            }
+            let (s_start, s_end, s_args) = {
+                let smb = &c.mblocks[s_idx[t]];
+                (smb.start as usize, smb.end as usize, smb.args)
+            };
+            for i in s_start..s_end {
+                c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
+                    if k == forge_codegen::OperandKind::Use
+                        && let Some(v) = r.as_vreg()
+                    {
+                        mark(v, &mut touched_mark, &mut touched);
+                        succ_uses[t][v.index()] += 1;
+                    }
+                });
+            }
+            for &a in &c.args_pool[s_args.0 as usize..s_args.1 as usize] {
+                mark(a, &mut touched_mark, &mut touched);
+                succ_uses[t][a.index()] += 1;
+            }
+        }
+
+        let mut sunk_for: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+        let mut inputs: SmallVec<[VReg; 4]> = SmallVec::new();
+        let mut distinct: SmallVec<[VReg; 4]> = SmallVec::new();
+        for i in (p_start..p_end - 1).rev() {
+            let mut sunk_target = None;
+            if let Some(rd) = is_sinkable_pure(&c.insts[i])
+                && def_count[rd.index()] == 1
+                && total_uses[rd.index()] > 0
+            {
+                let target = if eligible[0] && total_uses[rd.index()] == succ_uses[0][rd.index()] {
+                    Some(0)
+                } else if eligible[1] && total_uses[rd.index()] == succ_uses[1][rd.index()] {
+                    Some(1)
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    inputs.clear();
+                    distinct.clear();
+                    c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
+                        if k == forge_codegen::OperandKind::Use
+                            && let Some(v) = r.as_vreg()
+                        {
+                            inputs.push(v);
+                            if !distinct.contains(&v) {
+                                distinct.push(v);
+                            }
+                        }
+                    });
+                    if distinct.iter().all(|v| !p_written[v.index()]) {
+                        let mut new_live = 0u32;
+                        let mut breaks_interference = false;
+                        for &u in &distinct {
+                            let idx = u.index();
+                            if total_uses[idx] == uses_in_p[idx] {
+                                new_live += 1;
+                            }
+                            if uses_in_p_after[idx] > 0 || total_uses[idx] > uses_in_p[idx] + succ_uses[t][idx] {
+                                breaks_interference = true;
+                            }
+                        }
+                        if new_live <= 1
+                            && (!s_empty[t] || s_cold[t] || !sunk_for[t].is_empty() || breaks_interference)
+                        {
+                            sunk_target = Some(t);
+                        }
+                    }
+                }
+            }
+            if let Some(t) = sunk_target {
+                removed[i] = true;
+                sunk_for[t].push(i);
+                any_sunk = true;
+                for &u in &inputs {
+                    let idx = u.index();
+                    mark(u, &mut touched_mark, &mut touched);
+                    uses_in_p[idx] -= 1;
+                    succ_uses[t][idx] += 1;
+                }
+            } else {
+                c.insts[i].visit_operands(&c.call_infos, &mut |r, k| {
+                    if let Some(v) = r.as_vreg() {
+                        mark(v, &mut touched_mark, &mut touched);
+                        match k {
+                            forge_codegen::OperandKind::Use => uses_in_p_after[v.index()] += 1,
+                            forge_codegen::OperandKind::Def | forge_codegen::OperandKind::EarlyDef => {
+                                p_written[v.index()] = true;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        for t in 0..2 {
+            if !sunk_for[t].is_empty() {
+                prepend[s_idx[t]] = std::mem::take(&mut sunk_for[t]);
+            }
+        }
+        for &v in &touched {
+            let idx = v as usize;
+            touched_mark[idx] = false;
+            uses_in_p[idx] = 0;
+            uses_in_p_after[idx] = 0;
+            succ_uses[0][idx] = 0;
+            succ_uses[1][idx] = 0;
+            p_written[idx] = false;
+        }
+    }
+
+    if !any_sunk {
+        return;
+    }
+
+    let dbg = !c.inst_locs.is_empty();
+    let mut new_insts = Vec::with_capacity(c.insts.len());
+    let mut new_locs = if dbg { Vec::with_capacity(c.inst_locs.len()) } else { Vec::new() };
+    for (li, mb) in c.mblocks.iter_mut().enumerate() {
+        let new_start = new_insts.len() as u32;
+        for &src_i in prepend[li].iter().rev() {
+            new_insts.push(c.insts[src_i]);
+            if dbg {
+                new_locs.push(c.inst_locs[src_i]);
+            }
+        }
+        for i in mb.start as usize..mb.end as usize {
+            if !removed[i] {
+                new_insts.push(c.insts[i]);
+                if dbg {
+                    new_locs.push(c.inst_locs[i]);
+                }
+            }
+        }
+        mb.start = new_start;
+        mb.end = new_insts.len() as u32;
+    }
+    c.insts = new_insts;
+    if dbg {
+        c.inst_locs = new_locs;
     }
 }
 

@@ -156,8 +156,7 @@ block3:
 /// `n` values live around a loop that calls nothing, besides the counter
 /// and the bound, then three ways out: a tail call and two returns. With a
 /// `slot` of that many bytes, stored to on entry and read on the way out.
-/// Seven values take callee-saved registers and a few spills, ten or more
-/// many spills.
+/// Seven values take callee-saved registers, fifteen or more many spills.
 fn leaf_loop(n: usize, slot: Option<u32>) -> String {
     let mut s = String::from("decl @g(i64) -> i64 import\nfunc @exits(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 export {\n");
     if let Some(size) = slot {
@@ -711,7 +710,10 @@ fn elf_leaf_epilogues_are_described_by_the_cfi() {
     // `ret` or the tail call's `jmp`; the code after an epilogue is in
     // the frame again (`remember_state` / `restore_state`). Spills, then
     // a slot too: `add rsp, imm8` and `add rsp, imm32`.
-    for ir in [leaf_loop(7, None), leaf_loop(6, Some(256))] {
+    let spill_ir = leaf_loop(11, None);
+    let slot_ir = leaf_loop(7, Some(256));
+    assert!(count(&compile(&spill_ir, LINUX).code, &[0x48, 0x83, 0xc4]) >= 1, "expected frameless `add rsp, imm8` epilogue");
+    for ir in [spill_ir, slot_ir] {
         leaf_cfi_follows_rsp(&ir);
     }
 }
@@ -953,7 +955,7 @@ fn optional_elf_frame_base_uses_both_halves_of_disp8() {
     // The last two arguments arrive on the stack. In size-optimized builds,
     // a 96-byte bias lets both (at rbp+112 and rbp+120) and the locals use
     // short offsets. Default (speed) builds keep the standard rbp = rsp base.
-    let ir = leaf_loop(12, None);
+    let ir = leaf_loop(18, None);
     let speed = compile_fp(&ir, FramePointers::MayOmit);
     assert!(speed.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "{:02x?}", speed.code);
     let UnwindInfo::DwarfCfi(speed_cfi) = &speed.unwind else { panic!("{:?}", speed.unwind) };
@@ -1034,7 +1036,7 @@ fn elf_leaf_spills_take_short_displacements() {
     // holds keeps its frame record, whose window below rbp is shorter to
     // address: no spill takes a 4-byte displacement either way.
     for slot in [None, Some(256)] {
-        for n in 6..=14 {
+        for n in 6..=18 {
             let cf = compile(&leaf_loop(n, slot), LINUX);
             let (d8, d32) = frame_disps(&cf.code);
             let fp = cf.code[0] == 0x55;
@@ -1042,7 +1044,7 @@ fn elf_leaf_spills_take_short_displacements() {
             if n == 6 || (n == 7 && slot.is_none()) {
                 assert!(!fp, "{what}");
             }
-            if n >= 10 {
+            if n >= 15 {
                 assert!(fp && d8 >= 2 * n, "{what}");
             }
             // The slot's address and its store at most.
