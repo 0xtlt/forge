@@ -81,6 +81,7 @@ pub mod sret_promote;
 mod switch_lut;
 pub mod vecload;
 pub mod fsched;
+pub mod regpress;
 pub mod idiom;
 pub mod loop_fill;
 pub mod sroa;
